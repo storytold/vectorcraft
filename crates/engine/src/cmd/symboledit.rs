@@ -644,7 +644,7 @@ fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: 
                 }
             }
             changed = true;
-            super::swatch::merge_stored(raw, &base, serde_json::to_value(&b).unwrap_or_default())
+            vectorcraft_brush::stored_art::merge_stored(raw, &base, serde_json::to_value(&b).unwrap_or_default())
         })
         .collect();
     if changed {

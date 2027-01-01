@@ -75,7 +75,7 @@ fn rename_in_brushes(d: &mut Document, from: &str, to: &str, bases: Option<&Vari
             }
         }
         if changed {
-            *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
+            *raw = brush::stored_art::merge_stored(raw.take(), &base, json!(b));
         }
     }
 }
@@ -1018,7 +1018,7 @@ fn edit_instances(d: &mut Document, names: &[String], mut wrap: Option<&mut Wrap
         }
         let edited = json!(b);
         if edited != base {
-            *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, edited);
+            *raw = brush::stored_art::merge_stored(raw.take(), &base, edited);
         }
     }
     Ok(())
@@ -1205,7 +1205,7 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
             // The check of the document's art below doesn't read the art of brushes.
             crate::cmd::intertwine::check_placed_in(art, &take.placed[before..], cmd)?;
         }
-        *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
+        *raw = brush::stored_art::merge_stored(raw.take(), &base, json!(b));
         changed = true;
     }
     if changed {

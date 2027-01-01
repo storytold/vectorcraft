@@ -637,16 +637,18 @@ fn stored(d: &Document, id: NodeId) -> Option<&Node> {
 /// `f` run on `d` with the art of its stored brushes set on it as [`with_brush_art`] sets it; the
 /// brushes whose art `f` changed are then written back into the library, the color masks of its
 /// images made for their pixels first. The ids it gives that art are the ones [`with_brush_art`]
-/// gives it in the same document.
+/// gives it in the same document. They are in the library before `f` runs, so an entry that `f`
+/// changes keeps the fields that a brush does not read ([`StoredArt::write_back`]).
 pub(crate) fn editing_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -> T {
     if !d.mounted_art.is_empty() {
         return f(d);
     }
+    StoredArt::persist_ids(d);
     let art = StoredArt::read(d);
     if art.is_empty() {
         return f(d);
     }
-    art.mount(d);
+    art.mount_as_stored(d);
     let before: Vec<Arc<Node>> = d.mounted_art.iter().map(|(n, _)| n.clone()).collect();
     let out = f(d);
     if d.mounted_art.len() != before.len() || d.mounted_art.iter().zip(&before).any(|((n, _), b)| !Arc::ptr_eq(n, b)) {

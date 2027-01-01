@@ -2344,6 +2344,60 @@ fn stored_brush_art_owner_names_a_repeated_name_as_listed() {
     assert_eq!(names, ["Dots", "Dots 2"]);
 }
 
+/// The brushes with type in their art, an opacity mask's art included, are read with the names that the
+/// Brushes panel lists. An edit writes only the entries whose stored art changes, which the measured bounds
+/// of type are not part of, and such an entry keeps the fields that a brush does not read. The other entries
+/// stay as stored, also one that does not read as a brush. An edit that fails writes nothing.
+#[test]
+fn an_edit_of_the_stored_art_writes_only_what_it_changed() {
+    use stored_art::StoredArt;
+    let mut d = Document::new(100.0, 100.0);
+    let dots = |art: Node| Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+    let letters = || type_art(Paint::solid(Color::BLACK), Paint::None);
+    d.unknown.insert(DOC_KEY.into(), serde_json::to_value([dots(rect_art(10.0, 4.0))]).unwrap());
+    assert!(StoredArt::read_with_type(&d).is_empty());
+    let mut masked = rect_art(10.0, 4.0);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(letters(), true)));
+    d.unknown.insert(DOC_KEY.into(), serde_json::to_value([dots(rect_art(10.0, 4.0)), dots(letters()), dots(masked)]).unwrap());
+    let list = d.unknown.get_mut(DOC_KEY).and_then(serde_json::Value::as_array_mut).unwrap();
+    let unread = json!({ "enabled": true });
+    for entry in &mut list[1..] {
+        entry["futureSetting"] = unread.clone();
+        entry["art"]["futureArtData"] = unread.clone();
+    }
+    list.insert(0, json!({ "name": "Odd", "type": "unknown" }));
+    let stored = d.unknown[DOC_KEY].clone();
+
+    let brushes = StoredArt::read_with_type(&d);
+    assert_eq!(brushes.roots().map(|(name, tile, _)| (name, tile)).collect::<Vec<_>>(), [("Dots 2", 0), ("Dots 3", 0)]);
+    let measured = brushes.edit(&mut d, |_, _, art| {
+        if let NodeKind::Text(t) = &mut Arc::make_mut(art).kind {
+            t.cached_bounds = Some(Rect::new(0.0, 0.0, 1.0, 1.0));
+        }
+        Ok::<(), &str>(())
+    });
+    assert_eq!((measured, &d.unknown[DOC_KEY]), (Ok(()), &stored));
+
+    let rename = |art: &mut Arc<Node>| Arc::make_mut(art).name = Some("changed".into());
+    let failed = StoredArt::read_with_type(&d).edit(&mut d, |name, _, art| {
+        rename(art);
+        if name == "Dots 3" { Err("stopped") } else { Ok(()) }
+    });
+    assert_eq!((failed, &d.unknown[DOC_KEY]), (Err("stopped"), &stored));
+
+    let renamed = StoredArt::read_with_type(&d).edit(&mut d, |name, _, art| {
+        if name == "Dots 3" {
+            rename(art);
+        }
+        Ok::<(), &str>(())
+    });
+    assert_eq!(renamed, Ok(()));
+    let (now, was) = (d.unknown[DOC_KEY].as_array().unwrap(), stored.as_array().unwrap());
+    assert_eq!((now.len(), &now[..3]), (4, &was[..3]));
+    assert_eq!((&now[3]["futureSetting"], &now[3]["art"]["futureArtData"]), (&unread, &unread));
+    assert_eq!(library(&d)[2].art()[0].name.as_deref(), Some("changed"));
+}
+
 /// `is_bristle` and `is_listed` answer as `find` does: a repeated name goes by its first brush, the numbered name by
 /// the later one, and a name the library does not have is no Bristle brush.
 #[test]
@@ -4879,6 +4933,48 @@ fn a_drawn_tile_has_no_instance_that_draws_with_a_brush() {
     assert!(matches!(&kept.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Plain"));
     tile.opacity = 0.0;
     assert!(drawn_tile(&doc, &tile).is_none(), "a tile at no opacity");
+}
+
+/// [`Brush::shown_art`] keeps of the art what strokes draw: of a scatter brush everything but an instance that
+/// draws with a brush, and of an art brush only the path. The path keeps the type in its opacity mask, and its
+/// stroke is a plain one.
+#[test]
+fn the_shown_art_of_a_brush_has_what_its_strokes_draw() {
+    use vectorcraft_doc::Symbol;
+
+    let mut doc = Document::new(20.0, 20.0);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let mut path = Node::path(NodeId(0), shapes::line((0.0, 0.0).into(), (10.0, 0.0).into()), look);
+    doc.symbols.push(Symbol { name: "Brushed".into(), art: Arc::new(path.clone()), dynamic: false });
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Brushed".into(), xf: Affine::IDENTITY });
+    let letters = || type_art(Paint::solid(Color::BLACK), Paint::None);
+    path.extras_mut().mask = Some(Box::new(OpacityMask::new(letters(), true)));
+    let art = Node::group(NodeId(0), [path, letters(), instance.clone()].map(Arc::new).into());
+    let scatter = Brush { name: "s".into(), kind: BrushKind::Scatter(Scatter { art: art.clone(), ..Default::default() }) };
+    let is_type = |n: &Node| matches!(n.kind, NodeKind::Text(_));
+    for (brush, members) in [(scatter, vec![false, true]), (art_brush(art.clone(), ArtScale::Stretch), vec![false])] {
+        let shown = brush.shown_art(&doc, &art, &mut Known::new()).unwrap();
+        let kept = shown.children().unwrap();
+        assert_eq!(kept.iter().map(|n| is_type(n)).collect::<Vec<_>>(), members, "{}", brush.name);
+        assert_eq!(kept[0].appearance.stroke().unwrap().brush, None, "{}", brush.name);
+        assert!(is_type(&kept[0].extras().mask.as_ref().unwrap().art), "{}", brush.name);
+    }
+    let type_only = art_brush(letters(), ArtScale::Stretch);
+    let instance_only = Brush { name: "instance".into(), kind: BrushKind::Scatter(Scatter { art: instance, ..Default::default() }) };
+    // An upright line has no extent along a stroke that takes the art from left to right.
+    let mut upright = Node::path(NodeId(0), shapes::line((0.0, 0.0).into(), (0.0, 10.0).into()), Appearance::default());
+    upright.extras_mut().mask = Some(Box::new(OpacityMask::new(letters(), true)));
+    let side = PatternBrush { side: upright.clone(), start: Some(rect_art(4.0, 4.0)), ..Default::default() };
+    let thin_side = Brush { name: "side".into(), kind: BrushKind::Pattern(side) };
+    for brush in [type_only, instance_only, art_brush(upright, ArtScale::Stretch), thin_side] {
+        for art in brush.art() {
+            assert!(brush.shown_art(&doc, art, &mut Known::new()).is_none(), "{}", brush.name);
+        }
+    }
+    let mut clear = art.clone();
+    clear.opacity = 0.0;
+    assert!(art_brush(clear.clone(), ArtScale::Stretch).shown_art(&doc, &clear, &mut Known::new()).is_none(), "art at no opacity");
 }
 
 /// [`TileColors`] gives brush art the colors its pieces have: those of the stroke's own colorization, and
@@ -7542,7 +7638,8 @@ fn tapered_stroke_scales_proportionally_at_100_50_and_10_percent() {
 }
 
 /// [`Brush::drawn_art`] gives the tiles of a Pattern brush that [`stroke_pieces`] makes pieces of: each
-/// tile has a color of its own here. All tiles count without a path or for a stroke with an effect.
+/// tile has a color of its own here. All tiles count without a path or for a stroke with an effect. Dashes
+/// change neither.
 #[test]
 fn drawn_art_is_the_tiles_that_the_path_takes() {
     let colors = [10, 60, 110, 160, 210].map(|gray| Color::rgb8(gray, gray, gray));
@@ -7583,12 +7680,16 @@ fn drawn_art_is_the_tiles_that_the_path_takes() {
         ] {
             let what = format!("{what}, corners {corners:?}, {sources:?}");
             let mut n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(path), Appearance::default());
-            let numbers = |n: &Node| brush.drawn_art(n, &stroke(1.0), || n.stroke_path()).into_iter().map(|(i, _)| i).collect::<Vec<_>>();
-            let drawn = numbers(&n);
+            let numbers = |n: &Node, st: &StrokeLayer| brush.drawn_art(n, st, || n.stroke_path()).into_iter().map(|(i, _)| i).collect::<Vec<_>>();
+            let drawn = numbers(&n, &stroke(1.0));
             assert_eq!([3, 4].map(|i| drawn.contains(&i)), [ends; 2], "{what}: the start and the end");
             let pieces = art_colors(&stroke_pieces(&doc, &brush, path, &stroke(1.0)));
             let seen: Vec<usize> = (0..5).filter(|i| pieces.iter().any(|c| c.to_hex() == colors[*i].to_hex())).collect();
             assert_eq!(drawn, seen, "{what}");
+            let dash = vectorcraft_doc::Dash { pattern: vec![4.0, 2.0], ..Default::default() };
+            let dashed = StrokeLayer { dash: Some(dash), ..stroke(1.0) };
+            assert_eq!(art_colors(&stroke_pieces(&doc, &brush, path, &dashed)), pieces, "{what}, with dashes");
+            assert_eq!(numbers(&n, &dashed), seen, "{what}, with dashes");
             // The path as a placed file that is reflected shows it, where its turns go the other way.
             let flip = Affine::scale_non_uniform(-1.0, 1.0);
             let placed = StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(flip)), ..stroke(1.0) };
@@ -7596,7 +7697,28 @@ fn drawn_art_is_the_tiles_that_the_path_takes() {
             assert_eq!(shown, seen, "{what}, reflected with its file");
             assert_eq!(brush.drawn_art(&n, &stroke(1.0), || None), brush.numbered_art(), "{what}, without a path");
             n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: json!({}), visible: true });
-            assert_eq!(numbers(&n).len(), brush.numbered_art().len(), "{what}, with an effect");
+            assert_eq!(numbers(&n, &stroke(1.0)).len(), brush.numbered_art().len(), "{what}, with an effect");
+            n.appearance.effects[0].visible = false;
+            assert_eq!(numbers(&n, &stroke(1.0)), seen, "{what}, with a hidden effect");
+        }
+    }
+}
+
+/// A path that is one anchor, or whose anchors are all at one place, draws no art of a brush, and
+/// [`Brush::drawn_art`] gives none.
+#[test]
+fn a_path_without_a_length_draws_no_art() {
+    let doc = Document::new(1.0, 1.0);
+    let mut anchor = BezPath::new();
+    anchor.move_to((10.0, 10.0));
+    let scatter = BrushKind::Scatter(Scatter { art: rect_art(4.0, 4.0), ..Default::default() });
+    let pattern = BrushKind::Pattern(PatternBrush { side: rect_art(4.0, 4.0), ..Default::default() });
+    let [scatter, pattern] = [("s", scatter), ("p", pattern)].map(|(name, kind)| Brush { name: name.into(), kind });
+    for brush in [scatter, art_brush(rect_art(4.0, 4.0), ArtScale::Stretch), pattern] {
+        for (path, drawn) in [(&anchor, 0), (&line(10.0, 10.0, 10.0, 10.0), 0), (&line(10.0, 10.0, 90.0, 10.0), 1)] {
+            let n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(path), Appearance::default());
+            assert_eq!(brush.drawn_art(&n, &stroke(1.0), || Some(path.clone())).len(), drawn, "{}: {path:?}", brush.name);
+            assert_eq!(stroke_pieces(&doc, &brush, path, &stroke(1.0)).is_empty(), drawn == 0, "{}: {path:?}", brush.name);
         }
     }
 }

@@ -848,17 +848,56 @@ impl Brush {
         }
     }
 
-    /// The numbered brush tiles that `stroke` of `n` can draw. For a Pattern brush, `path` supplies
-    /// the outline when the stroke's path is drawn as stored. Closed paths use no start or end tiles,
-    /// and paths without corners use no corner tiles. All tiles count when no path is supplied,
-    /// the stroke follows a mounted path or has dashes, or the object or stroke has effects.
+    /// Returns the numbered brush tiles that `stroke` of `n` can draw. `path` supplies the outline when the
+    /// stroke's path is drawn as stored. A path without a length uses no tiles. Of a Pattern brush, closed
+    /// paths use no start or end tiles, and paths without corners use no corner tiles. A tile counts even
+    /// when the path is too short for it. All tiles count when no path is supplied, the stroke follows a
+    /// mounted path, or the object or stroke has visible effects. A brush does not draw the dashes of its
+    /// stroke.
     pub fn drawn_art(&self, n: &Node, stroke: &StrokeLayer, path: impl FnOnce() -> Option<BezPath>) -> Vec<(usize, &Node)> {
-        let BrushKind::Pattern(p) = &self.kind else { return self.numbered_art() };
-        let follows_path =
-            n.appearance.effects.is_empty() && stroke.effects.is_empty() && stroke.dash.is_none() && n.extras().mounted_stroke_path.is_none();
-        let path = if follows_path { path() } else { None };
-        let drawn = path.map_or([true; 5], |path| warp::drawn_pattern_tiles(p, &path_in_file(stroke, &path)));
-        self.numbered_art().into_iter().filter(|(i, _)| drawn[*i]).collect()
+        let tiles = self.numbered_art();
+        let reshapes = |effects: &[Effect]| effects.iter().any(|e| e.visible);
+        if tiles.is_empty() || reshapes(&n.appearance.effects) || reshapes(&stroke.effects) || n.extras().mounted_stroke_path.is_some() {
+            return tiles;
+        }
+        let Some(path) = path() else { return tiles };
+        match &self.kind {
+            BrushKind::Pattern(p) => {
+                let drawn = warp::drawn_pattern_tiles(p, &path_in_file(stroke, &path));
+                tiles.into_iter().filter(|(i, _)| drawn[*i]).collect()
+            }
+            _ if has_length(&path) => tiles,
+            _ => vec![],
+        }
+    }
+
+    /// Returns `art`, a tile of the brush ([`Self::numbered_art`]), as the strokes of `doc` draw it
+    /// before placement. An Art or Pattern brush draws the paths of its art with their opacity masks.
+    /// It leaves out type, images and symbol instances outside those masks. All brushes leave out
+    /// instances and pattern paints that draw a brushed stroke ([`draws_brushed`], whose answers for
+    /// `doc` go to `known`). They draw the brushed strokes in their art as plain strokes.
+    /// Returns `None` when the tile itself is left out: it is at no opacity, an Art or Pattern brush
+    /// bends none of it, or it is an instance that draws a brushed stroke. A group stays when all its
+    /// members are such instances. No tile is drawn when the art of an Art brush or the side tile of a
+    /// Pattern brush has no extent along the stroke.
+    pub fn shown_art(&self, doc: &Document, art: &Node, known: &mut Known) -> Option<Node> {
+        let placeable = match &self.kind {
+            BrushKind::Art(a) => warp::art_brush_placeable(a),
+            BrushKind::Pattern(p) => warp::pattern_side_placeable(p),
+            _ => true,
+        };
+        if !placeable || art.opacity <= 0.0 {
+            return None;
+        }
+        let shown = match &self.kind {
+            BrushKind::Scatter(_) => art.clone(),
+            _ => warp::tile_art(art)?,
+        };
+        let mut shown = vec![shown];
+        leave_out_brushed(doc, &mut shown, known);
+        let mut shown = shown.pop()?;
+        colorize::strip_brushes(&mut shown);
+        Some(shown)
     }
 
     /// Does the brush draw art of its own, which a stroke painted with a gradient or a pattern
@@ -2513,6 +2552,14 @@ pub(crate) fn file_stroke(stroke: &StrokeLayer) -> Option<(StrokeLayer, Affine)>
         Some(AppearanceItem::Stroke(own)) => Some((own.clone(), placed)),
         _ => None,
     }
+}
+
+/// Whether `path` has a segment with a length, which the art of a brush follows.
+fn has_length(path: &BezPath) -> bool {
+    path.segments().any(|segment| {
+        let curve = segment.to_cubic();
+        [curve.p1, curve.p2, curve.p3].iter().any(|p| p.distance(curve.p0) > 1e-9)
+    })
 }
 
 /// `path` as `stroke` has it in the coordinates its art is made in ([`file_stroke`]).

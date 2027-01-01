@@ -424,7 +424,7 @@ fn reroute_in_brushes(next: &mut Document, pass: Pass, masks: &mut ChangedMasks,
             }
         }
         if routed_any {
-            *raw = super::swatch::merge_stored(raw.take(), &base, json!(brush));
+            *raw = vectorcraft_brush::stored_art::merge_stored(raw.take(), &base, json!(brush));
             changed = true;
         }
     }

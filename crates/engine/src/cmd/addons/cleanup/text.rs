@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
+use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_doc::random_transform::settle_appearance;
 use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{
@@ -20,7 +21,7 @@ use vectorcraft_doc::{
 use vectorcraft_text::{FontDb, FontMatch, FontName, edit};
 
 use crate::cmd::compositefonts;
-use crate::cmd::fonts::{art_texts_of, edit_art_texts_of, font_unavailable, warn_set_fonts};
+use crate::cmd::fonts::{art_texts_of, edit_art_texts_of, family_to_set, font_unavailable, warn_set_fonts};
 use crate::cmd::textedit::{editing_range, editing_story};
 use crate::cmd::typecmd::{realign_in_place, refresh_bounds, with_contour_scale_warning};
 use crate::cmd::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, has_selection, switch_or, text_param};
@@ -114,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Missing Fonts…",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{font?: family (default: Source Sans 3; any family name or alias)} replace unavailable fonts and retained PostScript names that differ from the displayed face throughout the document, including hidden and locked type, masks, symbols, patterns and graph designs, as one undo step. Use the closest style of an ordinary replacement, also in unavailable parts of composite fonts whose missing family draws type. A composite replacement sets the type in that font. Fails if no fonts are missing, if the only missing fonts in use are parts of the replacement composite font, if a composite font hides the replacement's stored family, or if the replacement is unavailable (includes font folder problems) → {runs (style runs changed or drawn in a changed part), font, warning? (unavailable part fonts and styles), warningDetails? (warnings one by one)}",
+            "{font?: family (default: Source Sans 3; any family name or alias)} replace unavailable fonts and retained PostScript names that differ from the displayed face throughout the document, including hidden and locked type, masks, symbols, patterns, brushes and graph designs, as one undo step. Type that a font embedded in the file draws keeps its PostScript name when its family is available. Use the closest style of an ordinary replacement, also in unavailable parts of composite fonts whose missing family draws type. A composite replacement sets the type in that font. Fails if no fonts are missing, if the only missing fonts in use are parts of the replacement composite font, if a composite font hides the replacement's stored family, or if the replacement is unavailable (includes font folder problems) → {runs (style runs changed or drawn in a changed part), font, warning? (unavailable part fonts and styles), warningDetails? (warnings one by one)}",
             has_doc,
             replace_fonts
         ),
@@ -663,15 +664,16 @@ fn is_missing(db: &FontDb, family: &str, style: &str) -> bool {
 }
 
 /// Is run `run` set in a font that isn't available, or does it keep a PostScript name that the face
-/// drawing it doesn't have? The parts of a composite font are for [`missing_parts`].
-fn names_missing(db: &FontDb, run: &TextRun) -> bool {
+/// drawing it doesn't have? The name of a run that a face the file carries draws (`embedded`) is not
+/// checked. The parts of a composite font are for [`missing_parts`].
+fn names_missing(db: &FontDb, run: &TextRun, embedded: bool) -> bool {
     if run.text.is_empty() || (run.inline.is_some() && edit::is_inline_text(&run.text)) {
         return false;
     }
     let st = &run.style;
     let Some((face, matched)) = db.resolve(&st.font_family, &st.font_style) else { return true };
     (matched == FontMatch::Missing && db.composite_font(&st.font_family).is_none())
-        || st.font_postscript.as_ref().is_some_and(|name| {
+        || st.font_postscript.as_ref().filter(|_| !embedded).is_some_and(|name| {
             let face = db.face_version(&st.font_family, &st.font_style, st.font_version.as_deref()).unwrap_or(face);
             !face.postscript_names().iter().any(|alias| alias.eq_ignore_ascii_case(name))
         })
@@ -726,7 +728,7 @@ struct Replacement {
 struct MissingType {
     /// The type on the layers with runs that take the replacement font themselves.
     ids: Vec<NodeId>,
-    /// Whether type in opacity masks or in the art of symbols, patterns and graph designs has such runs.
+    /// Whether type in opacity masks or in the art of symbols, patterns, brushes and graph designs has such runs.
     in_art: bool,
     /// The missing fonts of composite font parts that the other runs are drawn in.
     fonts: BTreeSet<FontName>,
@@ -742,7 +744,9 @@ impl Replacement {
         let in_part = |i: usize, r: &TextRun| {
             self.composite && parts.get(i).is_some_and(|fonts| !fonts.is_empty()) && !CompositeFont::same_name(&r.style.font_family, &self.family)
         };
-        t.runs.iter().enumerate().map(|(i, r)| names_missing(self.db, r) || in_part(i, r)).collect()
+        let file_faces = self.db.file_faces(t);
+        let embedded = |i: usize| file_faces.get(i).is_some_and(Option::is_some);
+        t.runs.iter().enumerate().map(|(i, r)| names_missing(self.db, r, embedded(i)) || in_part(i, r)).collect()
     }
 
     /// The runs of `t` that take the replacement font itself ([`Self::takes`]).
@@ -751,8 +755,8 @@ impl Replacement {
         self.takes(t, &parts)
     }
 
-    /// The type of `d` in missing fonts: on its layers, in opacity masks and in the art of symbols, patterns and
-    /// graph designs, hidden or locked type included, which exports name when its font is missing.
+    /// The type of `d` in missing fonts: on its layers, in opacity masks and in the art of symbols, patterns,
+    /// brushes and graph designs, hidden or locked type included, which exports name when its font is missing.
     fn find(&self, d: &Document) -> MissingType {
         let mut found = MissingType::default();
         for l in &d.layers {
@@ -764,7 +768,7 @@ impl Replacement {
                 }
             });
         }
-        for (_, t, _) in art_texts_of(d) {
+        for (_, t, _) in art_texts_of(d, &StoredArt::read_with_type(d)) {
             found.in_art |= self.find_in(t, &mut found);
         }
         found
@@ -838,11 +842,8 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
     // The composite fonts are the document's, whatever another session of this process registered last.
     let own_fonts = compositefonts::lend_active(s, db);
     // Any name of the family is stored as its own name, and a composite font as its own name.
-    let composite = db.composite_font(wanted).is_some();
-    let family = db.stored_family(wanted, "Regular").ok_or_else(|| font_unavailable(C, "the replacement font is not available"))?;
-    if !composite && db.composite_font(&family).is_some() {
-        return Err(bad(C, format!("`{family}` is also the name of a composite font of the document, which hides that font")));
-    }
+    let known = family_to_set(db, wanted, "Regular", C)?;
+    let (family, composite) = known.ok_or_else(|| font_unavailable(C, "the replacement font is not available"))?;
     let to = Replacement { db, family, composite };
     let d = &s.doc()?.doc;
     let found = to.find(d);
@@ -904,7 +905,7 @@ fn replacement_part_fonts(db: &FontDb, d: &Document, family: &str) -> BTreeSet<F
             }
         });
     }
-    for (_, t, _) in art_texts_of(d) {
+    for (_, t, _) in art_texts_of(d, &StoredArt::read_with_type(d)) {
         add(t);
     }
     fonts

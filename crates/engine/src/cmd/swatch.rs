@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde_json::{Value, json};
+use vectorcraft_brush::stored_art::merge_stored;
 use vectorcraft_color::swatch::InkColor;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientMethod, GradientStop, Paint, Swatch, SwatchGroup, tint_percent};
 use vectorcraft_doc::inks::MixedStops;
@@ -1046,56 +1047,6 @@ fn edit_brush_library(d: &mut Document, edit: &mut dyn FnMut(&mut vectorcraft_br
         d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), Value::Array(lib));
     }
     in_brushes
-}
-
-/// `new` (a definition as written after an edit) with the parts of `raw` (its stored entry) that
-/// `base` (the definition as read from `raw` and written before the edit) does not hold. An object
-/// keeps the fields of `raw` that `base` leaves out, and drops the fields that `base` holds and
-/// `new` leaves out. An array takes the length of `new`, each element merged with the one it was in
-/// `raw`: the one with its `id`, as elements before it may have gone, else the one at the same index.
-/// An element whose `id` is new to the array has none. An object's automatic layer name under its earlier key is dropped when
-/// `base` holds it: a definition with both keys can't be read.
-pub(super) fn merge_stored(raw: Value, base: &Value, new: Value) -> Value {
-    match (raw, new) {
-        (Value::Object(mut raw), Value::Object(new)) => {
-            if base.get("auto_layer_name").is_some() {
-                raw.remove("eps_page_layer");
-            }
-            let mut out = serde_json::Map::new();
-            for (k, v) in new {
-                let v = match raw.remove(&k) {
-                    Some(r) => merge_stored(r, base.get(k.as_str()).unwrap_or(&Value::Null), v),
-                    None => v,
-                };
-                out.insert(k, v);
-            }
-            out.extend(raw.into_iter().filter(|(k, _)| base.get(k.as_str()).is_none()));
-            Value::Object(out)
-        }
-        (Value::Array(mut raw), Value::Array(new)) => {
-            let id = |v: &Value| v.get("id").and_then(Value::as_u64);
-            // Where each id is in `base`, which holds the elements of `raw` in their order; `None` for
-            // an id that several have.
-            let mut places: HashMap<u64, Option<usize>> = HashMap::new();
-            for (i, v) in base.as_array().into_iter().flatten().enumerate() {
-                if let Some(id) = id(v) {
-                    places.entry(id).and_modify(|place| *place = None).or_insert(Some(i));
-                }
-            }
-            let merged = new.into_iter().enumerate().map(|(i, v)| {
-                let place = match id(&v).filter(|_| !places.is_empty()) {
-                    Some(id) => places.get(&id).map(|place| place.unwrap_or(i)),
-                    None => Some(i),
-                };
-                match place.and_then(|i| Some((i, raw.get_mut(i)?))) {
-                    Some((i, r)) => merge_stored(r.take(), base.get(i).unwrap_or(&Value::Null), v),
-                    None => v,
-                }
-            });
-            Value::Array(merged.collect())
-        }
-        (_, new) => new,
-    }
 }
 
 /// The solid colors of the fills and strokes under `nodes` (type runs' fills and strokes included,

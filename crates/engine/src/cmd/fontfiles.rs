@@ -3,11 +3,13 @@
 //! [`super::findfiles`]), and copying the files the user chooses into VectorCraft's own Fonts
 //! folder, which the font scan reads (`text.addFontFiles`).
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
+use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_doc::Document;
 use vectorcraft_text::{FontDb, FontFace, FontMatch, OpenedFont, WantedFont, WantedFonts};
 
@@ -50,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Missing Fonts",
             [],
             None,
-            "{} → {fonts: [{family, style, status: missing|substitute, resolved: {family, style}, type1?: the PostScript name of the font when it is installed only as a Type 1 file (.pfb, .pfa, .t1), which can't be read}] (sorted by name; at most 1000), count, fontsNextToDocument?} the fonts the active document's type uses, in its layers, its symbols, its patterns and its graph designs, opacity masks included (for type in a composite font, the fonts of the parts its characters are drawn in), that aren't available as named: missing (the family is unknown and the fallback family stands in) or substitute (the family is there but not the style; resolved names the stand-in), as text.fonts says. CSS generic families such as sans-serif and names longer than 256 bytes are left out. fontsNextToDocument: the Fonts folder next to the saved document (File › Package writes it), when there is one and a search may start there (not in another app's folders, such as a mail app's attachments)",
+            "{} → {fonts: [{family, style, status: missing|substitute, resolved: {family, style}, type1?: the PostScript name of the font when it is installed only as a Type 1 file (.pfb, .pfa, .t1), which can't be read}] (sorted by name; at most 1000), count, fontsNextToDocument?} the fonts the active document's type uses, in its layers, its symbols, its patterns, its brushes and its graph designs, opacity masks included (for type in a composite font, the fonts of the parts its characters are drawn in), that aren't available as named: missing (the family is unknown and the fallback family stands in) or substitute (the family is there but not the style; resolved names the stand-in), as text.fonts says. CSS generic families such as sans-serif and names longer than 256 bytes are left out. fontsNextToDocument: the Fonts folder next to the saved document (File › Package writes it), when there is one and a search may start there (not in another app's folders, such as a mail app's attachments)",
             has_doc,
             missing
         ),
@@ -115,7 +117,7 @@ pub(crate) fn may_copy(face: &FontFace) -> bool {
     }
 }
 
-/// The fonts the type of `d` uses, in its layers, symbols, patterns and graph designs, opacity masks included (a composite font's parts, those
+/// The fonts the type of `d` uses, in its layers, symbols, patterns, brushes and graph designs, opacity masks included (a composite font's parts, those
 /// its characters are drawn in, in place of its name), that aren't available as named (sorted by family and style, each once whatever version its type names; at most 1000). CSS generic families such as `sans-serif`
 /// ([`vectorcraft_text::GENERIC_FAMILIES`]) and names longer than 256 bytes are left out. The composite fonts are those of `d`,
 /// also when another document is in front.
@@ -141,7 +143,7 @@ pub fn missing_fonts(d: &Document) -> Vec<MissingFont> {
         .collect()
 }
 
-/// Whether type of `d` is set in one of the `styles` of `family`, in its layers, symbols, patterns and graph designs, opacity masks and
+/// Whether type of `d` is set in one of the `styles` of `family`, in its layers, symbols, patterns, brushes and graph designs, opacity masks and
 /// the parts of composite fonts included. Letter case makes no difference. Type can name the font by any name that gives
 /// exactly that font, such as its PostScript name. Type of another style that the font stands in for is not counted.
 pub fn uses_font(d: &Document, family: &str, styles: &[impl AsRef<str>]) -> bool {
@@ -154,12 +156,24 @@ pub fn uses_font(d: &Document, family: &str, styles: &[impl AsRef<str>]) -> bool
     super::fonts::used_fonts(d).iter().any(|(used, style, _)| is_font(used, style) || resolves(used, style))
 }
 
+/// The document `d` with the art of its brushes that holds type mounted ([`Document::mounted_art`]), where
+/// [`vectorcraft_text::for_each_text`] finds that type.
+fn with_brush_type(d: &Document) -> Cow<'_, Document> {
+    let brushes = StoredArt::read_with_type(d);
+    if brushes.is_empty() {
+        return Cow::Borrowed(d);
+    }
+    let mut mounted = d.clone();
+    brushes.mount_as_stored(&mut mounted);
+    Cow::Owned(mounted)
+}
+
 /// `text.missingFonts`'s answer for the open document `st`, where searches go by `rules` (this
 /// computer's when `None`).
 pub fn missing_fonts_of(st: &DocState, rules: Option<&findfiles::Rules>) -> Value {
     let missing = missing_fonts(&st.doc);
     let named: Vec<(&str, &str)> = missing.iter().map(|m| (m.family.as_str(), m.style.as_str())).collect();
-    let type1 = FontDb::global().type1_names(&st.doc, &named);
+    let type1 = if named.is_empty() { vec![] } else { FontDb::global().type1_names(&with_brush_type(&st.doc), &named) };
     let fonts: Vec<Value> = missing.iter().zip(&type1).map(|(m, type1)| missing_font_row(m, type1.as_deref())).collect();
     let mut out = json!({ "count": fonts.len(), "fonts": fonts });
     if let Some(dir) = fonts_next_to_document(st, rules) {
@@ -451,6 +465,31 @@ pub(crate) fn include_rescan_result(out: &mut Value, r: &Value) {
     if let Some(details) = r.get("warningDetails") {
         out["warningDetails"] = details.clone();
     }
+}
+
+/// `text.missingFonts` reads the PostScript names that the type in the art of brushes keeps, by which
+/// [`FontDb::type1_names`] finds a Type 1 font.
+#[cfg(test)]
+#[test]
+fn the_type_in_brushes_is_read_for_the_names_it_keeps() {
+    use vectorcraft_doc::{NodeId, NodeKind};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": "Kept Brush Family"})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Keep a name", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(NodeId(id)).unwrap().kind else { panic!("not type") };
+        t.runs[0].style.font_postscript = Some("KeptBrush-Name".into());
+        Ok(())
+    })
+    .unwrap();
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Tags", "ids": [id]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id]})).unwrap();
+
+    let read = with_brush_type(&s.doc().unwrap().doc);
+    let mut names = vec![];
+    vectorcraft_text::for_each_text(&read, |t| names.push(t.runs[0].style.font_postscript.as_deref()));
+    assert_eq!(names, [Some("KeptBrush-Name")]);
 }
 
 #[cfg(test)]
