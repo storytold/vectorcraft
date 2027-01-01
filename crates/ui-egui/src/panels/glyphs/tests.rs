@@ -1791,12 +1791,19 @@ fn a_character_goes_in_in_the_font_the_panel_shows() {
     assert_eq!(runs_of(&app, &id), [run("xyzw", &own)]);
 }
 
+/// The center of the grid's cell of the recent glyph `name`. The row above the grid shows the glyph first.
+fn grid_cell(panel: &mut crate::tests::panel_harness::Panel, name: &str) -> egui::Pos2 {
+    panel.frame();
+    let cells = panel.rects(name);
+    let [_, cell] = cells.as_slice() else { panic!("the row and the grid show the glyph: {cells:?}") };
+    cell.center()
+}
+
 /// A recent glyph is described, drawn and inserted in the font it was picked from while the panel shows the text's font: with a
 /// double-click in the row above the grid, also over the alternates of a selected character and where it has none, and with
 /// Insert Glyph in the menu of its cell in Recently Used. Each insertion is one undo step.
 #[test]
 fn a_recent_glyph_is_drawn_and_inserted_in_the_font_it_was_picked_from() {
-    use craft::ui::contract::Role;
     use vectorcraft_text::test_fonts::alternates_family;
     let (text, b) = ("ayz", GlyphCell::Char('B'));
     let inter = FontDb::global().face("Inter", "Regular").expect("the bundled font");
@@ -1819,8 +1826,8 @@ fn a_recent_glyph_is_drawn_and_inserted_in_the_font_it_was_picked_from() {
         let undo = undo_len(&app);
         let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
         if category == "Recently Used" {
-            // The cell of the grid. The row above the grid shows the glyph first.
-            panel.secondary_click_nth(Role::LIST_BOX_OPTION, 1);
+            let cell = grid_cell(&mut panel, "B, U+0042, Inter Regular");
+            panel.secondary_click_at(cell);
             panel.click_menu_item("Insert Glyph");
         } else {
             panel.double_click("B, U+0042, Inter Regular");
@@ -1878,7 +1885,6 @@ fn a_recent_glyph_over_a_listing_of_its_font_is_drawn_in_the_face_it_is_inserted
 /// that stands in for it has no glyph for the character: with a double-click and with Insert Glyph in the menu of its cell.
 #[test]
 fn a_recent_glyph_of_a_font_that_is_not_installed_is_inserted_with_a_warning() {
-    use craft::ui::contract::Role;
     let family = "Unavailable Glyph Family";
     let fallback = FontDb::global().face(family, "Regular").expect("a font stands in");
     assert!(gid_of(&fallback, 'B').is_some() && gid_of(&fallback, '\u{E01}').is_none(), "it has a B and no Thai letter");
@@ -1896,8 +1902,8 @@ fn a_recent_glyph_of_a_font_that_is_not_installed_is_inserted_with_a_warning() {
             show_category(&mut app, "Recently Used");
             app.ui.glyphs_panel.recent = vec![recent_of(&ch.to_string(), family)];
             let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
-            // The cell of the grid. The row above the grid shows the glyph first.
-            panel.secondary_click_nth(Role::LIST_BOX_OPTION, 1);
+            let cell = grid_cell(&mut panel, &format!("{ch}, U+0E01, {family} Regular"));
+            panel.secondary_click_at(cell);
             panel.click_menu_item("Insert Glyph");
             check(&mut panel.app());
         } else {
@@ -1922,10 +1928,8 @@ fn the_pop_up_of_a_recent_glyph_offers_the_alternates_of_its_font() {
     let name = source(&mut app).describe(family, "Regular", GlyphCell::Glyph(u2)).name.expect("the glyph has a name");
     let (plain, undo) = (glyph_ids(&app, &id), undo_len(&app));
     let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
-    // The row above the grid shows the glyph first. The cell of the grid has the pop-up.
-    let cells = panel.rects(&format!("a, U+0061, {family} Regular"));
-    let [_, cell] = cells.as_slice() else { panic!("the row and the grid show the glyph: {cells:?}") };
-    panel.frame_with(vec![egui::Event::PointerMoved(cell.center())]);
+    let cell = grid_cell(&mut panel, &format!("a, U+0061, {family} Regular"));
+    panel.frame_with(vec![egui::Event::PointerMoved(cell)]);
     panel.frame();
     panel.click("Show Alternates");
     panel.click(&format!("{name}, glyph {u2}"));
