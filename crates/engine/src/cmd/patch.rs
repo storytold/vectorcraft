@@ -771,6 +771,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     }
     st.inline_resolved = inline;
     st.revision += 1;
+    st.note_edit_after_entry(&began);
     wrap_warnings.into_iter().for_each(|warning| s.note_settled_warning(warning));
     s.clear_deferred_overlay_cache();
     let open = s.active().and_then(|st| st.interaction.as_ref());
