@@ -385,7 +385,7 @@ mod tests {
             let reached = before_export(app, Some(uid), Some(&path));
             assert!(!app.background.writes_for(uid), "the document has no background writes");
             assert!(app.session.active().unwrap().own_file_at(&path).is_none(), "the first export replaced the hard link");
-            assert!(for_export(app, Some(uid), &path, reached.as_ref()).is_ok(), "the second export is allowed");
+            for_export(app, Some(uid), &path, reached.as_ref()).expect("the second export is allowed");
         });
     }
 
@@ -427,7 +427,7 @@ mod tests {
         let mut target = crate::file_asks::as_automated(&mut app, true, |app| OwnTarget::of(app, uid, &path, false)).unwrap();
         std::fs::remove_file(&link).unwrap();
         target.approve(&path);
-        assert!(target.check(&path).is_ok(), "no file is there");
+        target.check(&path).expect("no file is there");
         std::fs::write(&link, "another program's new file").unwrap();
         assert!(matches!(target.check(&path), Err(vectorcraft_engine::EngineError::ChangedOnDisk)));
     }
@@ -446,7 +446,7 @@ mod tests {
         let writing = target().unwrap();
         std::fs::remove_file(&own).unwrap();
         writing.written_after(&own, true, || Some([7; 32]));
-        assert!(target().is_ok(), "no file is there");
+        target().expect("no file is there");
         std::fs::write(&own, "another program's version").unwrap();
         assert!(target().is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)));
     }
