@@ -2934,7 +2934,8 @@ fn an_image_under_a_raster_effect_keeps_its_spot_plate_without_separations() {
             let [(None, BlendMode::Normal, under), (Some(ink), BlendMode::Multiply, [_, _, _, amount])] = &images[..] else {
                 panic!("{mode}, {job}: {images:?}")
             };
-            assert!(under.iter().zip(process).all(|(a, b)| a.abs_diff(b) <= 3), "{mode}, {job}: {under:?} for {process:?}");
+            let farthest = under.iter().zip(process).map(|(a, b)| a.abs_diff(b)).max();
+            assert!(farthest.is_some_and(|difference| difference <= 3), "{mode}, {job}: {under:?} for {process:?}");
             assert!(ink == "Gold" && amount.abs_diff(204) <= 5, "{mode}, {job}: {amount} of {ink}");
         }
     }

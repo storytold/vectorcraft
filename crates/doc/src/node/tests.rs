@@ -3766,9 +3766,9 @@ fn mask_art(n: &Node) -> &Arc<Node> {
 
 #[test]
 fn counting_nested_shared_masks_includes_each_use_and_saturates() {
-    let nest = |inner, level| {
+    let nest = |inner: Node, level: u64| {
         let mask = OpacityMask::new(inner, true);
-        let masked = |id| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone()))));
+        let masked = |id: u64| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone()))));
         Node::group(NodeId(10 * level), vec![masked(10 * level + 1), masked(10 * level + 2)])
     };
     let once = nest(plain_square(1), 1);
