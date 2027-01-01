@@ -55,6 +55,23 @@ fn key(a: &Anchor, b: &Anchor) -> Key {
     (u128::from(hash(0)) << 64) | u128::from(hash(1))
 }
 
+/// Whether a trace made with `params` has seam fills where its filled paths share edges: Abutting
+/// with Fills, not Flat Logo.
+fn seams_enabled(params: &TraceParams) -> bool {
+    params.method == Method::Abutting && params.fills && params.mode != Mode::Logo
+}
+
+/// Whether [`seam_fills`] makes any for `paths` traced with `params`: two of the paths that take
+/// part share an edge. It stops at the first shared edge and keeps about 40 bytes for each segment
+/// it has read until then.
+pub fn has_seams(paths: &[TracedPath], params: &TraceParams) -> bool {
+    if !seams_enabled(params) {
+        return false;
+    }
+    let mut owner = HashMap::new();
+    filled_segments(paths).any(|(i, segment)| *owner.entry(segment).or_insert(i) != i)
+}
+
 /// The seam fills of a trace of a `size` (width, height in pixels) image made with `params`, for
 /// Abutting with Fills (not Flat Logo): strokes to draw under every path of `paths` (bottom-most
 /// first), clipped to the image's box. Filled paths that became a live shape (Shapes) take no part:
@@ -63,7 +80,7 @@ fn key(a: &Anchor, b: &Anchor) -> Key {
 /// bytes for each segment of `paths` while it runs. `None` for any other trace, or when no filled
 /// paths share an edge.
 pub fn seam_fills(paths: &[TracedPath], params: &TraceParams, size: (u32, u32)) -> Option<SeamFills> {
-    if params.method != Method::Abutting || !params.fills || params.mode == Mode::Logo {
+    if !seams_enabled(params) {
         return None;
     }
     fills(paths, size)
@@ -81,18 +98,23 @@ fn segments(sp: &SubPath) -> impl Iterator<Item = (&Anchor, &Anchor)> {
     (0..count).filter_map(move |k| Some((sp.anchors.get(k)?, sp.anchors.get((k + 1) % n)?)))
 }
 
+/// The path index and key of each segment with distinct endpoints in a filled path.
+fn filled_segments(paths: &[TracedPath]) -> impl Iterator<Item = (usize, Key)> + '_ {
+    paths
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| filled(p))
+        .flat_map(|(i, p)| p.path.subpaths.iter().flat_map(segments).filter(|(a, b)| a.p != b.p).map(move |(a, b)| (i, key(a, b))))
+}
+
 /// [`seam_fills`] of Abutting `paths` traced from a `size` image, whatever the settings.
 fn fills(paths: &[TracedPath], size: (u32, u32)) -> Option<SeamFills> {
     // For each segment, the first path it is in, and whether another path has it too.
     let mut owner: HashMap<Key, (usize, bool)> = HashMap::new();
-    for (i, p) in paths.iter().enumerate().filter(|(_, p)| filled(p)) {
-        for sp in &p.path.subpaths {
-            for (a, b) in segments(sp).filter(|(a, b)| a.p != b.p) {
-                let e = owner.entry(key(a, b)).or_insert((i, false));
-                if e.0 != i {
-                    e.1 = true;
-                }
-            }
+    for (i, segment) in filled_segments(paths) {
+        let e = owner.entry(segment).or_insert((i, false));
+        if e.0 != i {
+            e.1 = true;
         }
     }
     // One fill per color (per path, for a gradient), in the order of the first path it lies under.
@@ -298,6 +320,40 @@ mod tests {
 
     fn color(method: Method) -> TraceParams {
         TraceParams { mode: Mode::Color, colors: 2, method, ignore_white: false, ..TraceParams::default() }
+    }
+
+    #[test]
+    fn has_seams_matches_seam_fills() {
+        let left_ring = [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)];
+        let right_ring = [(2.0, 0.0), (4.0, 0.0), (4.0, 2.0), (2.0, 2.0)];
+        let left = polygon(&[&left_ring], 10);
+        let right = polygon(&[&right_ring], 20);
+        let shared = [left.clone(), right.clone()];
+        let apart = [left.clone(), polygon(&[&[(4.0, 0.0), (6.0, 0.0), (6.0, 2.0), (4.0, 2.0)]], 20)];
+        let corner = [left.clone(), polygon(&[&[(2.0, 2.0), (4.0, 2.0), (4.0, 4.0), (2.0, 4.0)]], 20)];
+        let one_path = [polygon(&[&left_ring, &right_ring], 10)];
+        let shape = TracedShape::Rectangle { center: Point::new(3.0, 1.0), width: 2.0, height: 2.0, radius: 0.0, rotation: 0.0 };
+        let live_shape = [left, TracedPath { shape: Some(shape), ..right }];
+
+        let abutting = color(Method::Abutting);
+        let overlapping = color(Method::Overlapping);
+        let no_fills = TraceParams { fills: false, ..abutting.clone() };
+        let logo = TraceParams { mode: Mode::Logo, ..abutting.clone() };
+        let cases = [
+            ("shared edge", shared.as_slice(), &abutting, true),
+            ("separate squares", apart.as_slice(), &abutting, false),
+            ("shared corner", corner.as_slice(), &abutting, false),
+            ("shared edge within one path", one_path.as_slice(), &abutting, false),
+            ("live shape", live_shape.as_slice(), &abutting, false),
+            ("Overlapping", shared.as_slice(), &overlapping, false),
+            ("Fills off", shared.as_slice(), &no_fills, false),
+            ("Flat Logo", shared.as_slice(), &logo, false),
+        ];
+        for (name, paths, params, expected) in cases {
+            let has = has_seams(paths, params);
+            assert_eq!(has, expected, "{name}");
+            assert_eq!(seam_fills(paths, params, (100, 100)).is_some(), has, "{name}");
+        }
     }
 
     #[test]

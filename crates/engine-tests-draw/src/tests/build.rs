@@ -9900,6 +9900,128 @@ fn image_trace_auto_grouping_groups_what_is_inside() {
     assert_eq!(expanded.children().unwrap().len(), 2);
 }
 
+/// A target of `rings` square rings inside each other, each `width` pixels wide and black or white in
+/// turn, the outermost black, on white.
+fn target(rings: u32, width: u32) -> vectorcraft_trace::Raster {
+    let side = 2 * rings * width + 4;
+    vectorcraft_trace::Raster::from_fn(side, side, |x, y| {
+        let from_edge = x.min(y).min(side - 1 - x).min(side - 1 - y);
+        let black = from_edge.checked_sub(2).is_some_and(|d| (d / width).is_multiple_of(2));
+        if black { [0, 0, 0, 255] } else { [255, 255, 255, 255] }
+    })
+}
+
+/// The settings that trace each ring of a [`target`] as a path.
+fn target_params(method: &str, grouping: bool) -> Value {
+    json!({"mode": "blackAndWhite", "noise": 1, "method": method, "autoGrouping": grouping})
+}
+
+/// How many levels of objects `n` has, with itself as the first.
+fn levels(n: &Node) -> usize {
+    1 + n.children().into_iter().flatten().map(|c| levels(c)).max().unwrap_or(0)
+}
+
+/// Auto Grouping traces an image of more rings inside each other than objects can be nested: the
+/// groups go as deep as fits, the rings nested deeper join the group around them, and a warning says
+/// so. As many rings as fit give no warning. The picture is the same as without groups.
+#[test]
+fn image_trace_auto_grouping_stops_at_the_nesting_limit() {
+    // The layer is the first level and the tracing the second: 30 are left for the paths.
+    let fit = u32::try_from(vectorcraft_doc::MAX_DEPTH - 2).unwrap();
+    for (method, width) in [("abutting", 2), ("overlapping", 1)] {
+        for rings in [fit, fit + 1, fit + 6] {
+            let image = target(rings, width);
+            for command in ["imageTrace.make", "imageTrace.makeAndExpand"] {
+                let what = format!("{command}, {method}, {rings} rings");
+                let make = |grouping: bool| {
+                    let mut s = session();
+                    add_image(&mut s, &image, Affine::IDENTITY);
+                    let r = s.execute(command, &json!({"params": target_params(method, grouping)})).unwrap();
+                    assert_eq!(r["paths"], rings + 1, "{what}: the rings and the white around them");
+                    (s, r)
+                };
+                let (grouped, r) = make(true);
+                let warnings = if rings > fit { json!([vectorcraft_doc::depth::merged_note()]) } else { json!([]) };
+                assert_eq!(r["warnings"], warnings, "{what}");
+                let tracing = node(&grouped, NodeId(r["id"].as_u64().unwrap()));
+                assert_eq!(1 + levels(&tracing), vectorcraft_doc::MAX_DEPTH, "{what}: the groups go as deep as fits");
+                let (flat, r) = make(false);
+                assert_eq!(r["warnings"], json!([]), "{what}, without groups");
+                assert!(render_doc(&grouped, true).pixels == render_doc(&flat, true).pixels, "{what}: the picture is the same without groups");
+            }
+        }
+    }
+}
+
+/// An image inside groups leaves fewer levels for its tracing. At 30 deep one level of groups fits. At
+/// 31 deep the paths are traced without groups and without the seam fills, which are in a group, and
+/// warnings say so. At 32 deep no path fits: the trace is refused, and the document stays as it is.
+#[test]
+fn image_trace_fits_the_levels_left_under_a_nested_image() {
+    let max = vectorcraft_doc::MAX_DEPTH;
+    let image = target(6, 2);
+    for command in ["imageTrace.make", "imageTrace.makeAndExpand"] {
+        for (depth, grouping) in [(max - 2, false), (max - 2, true), (max - 1, false), (max - 1, true), (max, false), (max, true)] {
+            let what = format!("{command}, an image {depth} deep, autoGrouping {grouping}");
+            let mut s = session();
+            let img = add_image(&mut s, &image, Affine::IDENTITY);
+            for _ in 2..depth {
+                s.execute("object.group", &json!({})).unwrap();
+            }
+            let before = Arc::clone(&s.doc().unwrap().doc);
+            let r = s.execute(command, &json!({"id": img.0, "params": target_params("abutting", grouping)}));
+            if depth == max {
+                assert!(r.unwrap_err().to_string().contains(TOO_DEEP), "{what}");
+                assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "{what}: the document stays as it is");
+                continue;
+            }
+            let r = r.unwrap();
+            assert_eq!(r["paths"], 7, "{what}: the rings and the white around them");
+            let groups_fit = depth == max - 2;
+            let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            let naming = |text: &str| warnings.iter().filter(|w| w.contains(text)).count();
+            let (merged, no_seam_fills) = (usize::from(grouping), usize::from(!groups_fit));
+            assert_eq!(naming(&vectorcraft_doc::depth::merged_note()), merged, "{what}: {warnings:?}");
+            assert_eq!(naming("seam fills"), no_seam_fills, "{what}: {warnings:?}");
+            assert_eq!(warnings.len(), merged + no_seam_fills, "{what}: {warnings:?}");
+            let tracing = node(&s, NodeId(r["id"].as_u64().unwrap()));
+            let seam_fills = tracing.children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).count();
+            // In a group, the rings are one object beside the white around them.
+            let items = if groups_fit && grouping { 2 } else { 7 };
+            assert_eq!((seam_fills, traced_paths(&tracing).len()), (usize::from(groups_fit), items), "{what}");
+        }
+    }
+}
+
+/// The art of an opacity mask that is being edited is on a layer of its own and in the masked object,
+/// where it is deeper: Auto Grouping fits the levels left there, also when the mask holds several
+/// objects, which are in a group.
+#[test]
+fn image_trace_auto_grouping_fits_the_mask_being_edited() {
+    for several in [false, true] {
+        let mut s = session();
+        let img = add_image(&mut s, &target(20, 2), Affine::IDENTITY);
+        let masked = rect(&mut s, 0.0, 0.0, 84.0, 84.0);
+        s.execute("object.arrange.bringToFront", &json!({"ids": [img.0]})).unwrap();
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [masked.0, img.0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [masked.0]})).unwrap();
+        // Sixteen groups, the layer and the object itself: the object is 18 deep.
+        for _ in 0..16 {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        s.execute("transparency.editOpacityMask", &json!({"id": masked.0})).unwrap();
+        let on_layer = s.doc().unwrap().selection.objects.clone();
+        assert_eq!(on_layer.len(), 1, "the image is the mask's art");
+        if several {
+            rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        }
+        let r = s.execute("imageTrace.make", &json!({"id": on_layer[0].0, "params": target_params("abutting", true)})).unwrap();
+        assert_eq!(r["warnings"], json!([vectorcraft_doc::depth::merged_note()]), "several objects: {several}");
+        let mask = node(&s, masked).extras().mask.clone().unwrap();
+        assert_eq!(18 + levels(&mask.art), vectorcraft_doc::MAX_DEPTH, "several objects: {several}");
+    }
+}
+
 /// Gradients: an image that is one linear gradient is one path filled with it, the gradient's line
 /// where the image lies; without the option it is bands of flat colour, as saved documents have it.
 #[test]

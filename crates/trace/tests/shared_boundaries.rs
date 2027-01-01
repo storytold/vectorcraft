@@ -474,13 +474,11 @@ fn an_outline_returning_to_its_junction_survives_the_loosest_fit() {
     assert_none(wrong);
 }
 
-/// With Shapes, a region whose outline is a shape becomes that exact shape, but where its outline
-/// runs through a junction (two parts of the other colour touch at a corner) the neighbour keeps
-/// the traced curve: in Black and White (where the threshold moves hard edges by 1/256 px) the
-/// square and its neighbour part by up to 0.0039 px, and a square on the image's corner reaches
-/// 0.002 px past the frame.
+/// With Shapes, a region becomes an exact shape only together with the hole it fills. A square whose
+/// outline runs through a junction (two parts of the other color touch at a corner) or along the
+/// image's border keeps the traced outline that its neighbor shares, also in Black and White, where
+/// the threshold moves hard edges by 1/256 px.
 #[test]
-#[ignore = "Shapes replaces a region touching a junction with an exact shape that its neighbour does not share (lib.rs Layers::layer, the Shapes branch): up to 0.0039 px apart in Black and White"]
 fn shapes_keep_the_edges_a_region_shares_at_a_junction() {
     let mut wrong = vec![];
     for art in returning_arts() {

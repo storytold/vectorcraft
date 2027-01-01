@@ -36,6 +36,15 @@ pub(crate) fn is_trace_source(d: &Document, id: NodeId) -> bool {
 /// The name of the clip group that holds an Abutting trace's seam fills (see [`tr::seam_fills`]).
 const SEAM_FILLS_NAME: &str = "Seam Fills";
 
+/// The warning of a trace whose seam fills are left out because the image is nested too deep for
+/// their group.
+const SEAMS_TOO_DEEP: &str =
+    "The image is nested too deep for its tracing to have seam fills, so thin lines of the background can show where two colors meet.";
+
+/// The warning of a trace that gets no seam fills because of the anchor limit ([`seams_within`]).
+const SEAMS_OVER_LIMIT: &str =
+    "The tracing has too many anchor points to have seam fills as well, so thin lines of the background can show where two colors meet.";
+
 /// Whether `n` can be a trace's seam fills group: a clip group named as one, or a clip group whose
 /// members after the clipping path are all stroked paths without fills, or all filled paths
 /// without strokes (the strokes' outlines, on a stretched image), so that it is still found after
@@ -661,7 +670,11 @@ fn traced_color(to: Option<&crate::cmd::paint::StoreIn>, display: Option<&Cms>, 
 /// inside it (`parents`, as the tracer gives them) in a group with them, in the order they had:
 /// abutting paths painted in another order would show a seam where they meet. Without parents,
 /// the nodes as they are.
-fn grouped(d: &mut Document, nodes: Vec<Node>, parents: &[Option<usize>]) -> Vec<Arc<Node>> {
+///
+/// The groups go at most `levels` levels deep, their paths included: a path on the last level gets
+/// no group of its own, and the paths inside it join the group around it. Also returns whether any
+/// path did.
+fn grouped(d: &mut Document, nodes: Vec<Node>, parents: &[Option<usize>], levels: usize) -> (Vec<Arc<Node>>, bool) {
     let n = nodes.len();
     let mut inside: Vec<Vec<usize>> = vec![vec![]; n];
     let mut roots = vec![];
@@ -671,16 +684,29 @@ fn grouped(d: &mut Document, nodes: Vec<Node>, parents: &[Option<usize>]) -> Vec
             None => roots.push(i),
         }
     }
-    // Outermost first, so that backwards each path comes after those inside it.
-    let mut order = roots.clone();
+    // Each path, its level and the path whose group it is in. Outermost first, so that backwards
+    // each path comes after those inside it.
+    let mut order: Vec<(usize, usize, Option<usize>)> = roots.iter().map(|&i| (i, 1, None)).collect();
+    let mut merged = false;
     let mut at = 0;
-    while let Some(&i) = order.get(at) {
-        order.extend(inside.get(i).into_iter().flatten());
+    while let Some(&(i, level, around)) = order.get(at) {
         at += 1;
+        if level < levels {
+            order.extend(inside.get(i).into_iter().flatten().map(|&c| (c, level + 1, Some(i))));
+            continue;
+        }
+        let deeper = inside.get_mut(i).map(std::mem::take).unwrap_or_default();
+        merged |= !deeper.is_empty();
+        order.extend(deeper.iter().map(|&c| (c, level, around)));
+        match around.and_then(|p| inside.get_mut(p)) {
+            Some(of) => of.extend(deeper),
+            None => roots.extend(deeper),
+        }
     }
+    roots.sort_unstable();
     let mut nodes: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
     let mut built: Vec<Option<Arc<Node>>> = vec![None; n];
-    for &i in order.iter().rev() {
+    for &(i, ..) in order.iter().rev() {
         let Some(node) = nodes.get_mut(i).and_then(Option::take) else { continue };
         let mut within: Vec<(usize, Arc<Node>)> = inside.get(i).into_iter().flatten().filter_map(|&c| Some((c, built.get_mut(c)?.take()?))).collect();
         let made = if within.is_empty() {
@@ -697,7 +723,22 @@ fn grouped(d: &mut Document, nodes: Vec<Node>, parents: &[Option<usize>]) -> Vec
     // (Paths that are inside each other in a ring are reached from no root: the tracer makes none,
     // and they are kept all the same.)
     let ring = nodes.into_iter().flatten().map(Arc::new).collect::<Vec<_>>();
-    roots.iter().filter_map(|&r| built.get_mut(r)?.take()).chain(ring).collect()
+    (roots.iter().filter_map(|&r| built.get_mut(r)?.take()).chain(ring).collect(), merged)
+}
+
+/// How many levels of objects fit inside the object `target` ([`vectorcraft_doc::MAX_DEPTH`]). The
+/// art on the layer of an opacity mask being edited is also in the masked object, where it is as
+/// much deeper as that object is deeper than the layer.
+fn levels_below(d: &Document, target: NodeId) -> usize {
+    let up = d.ancestry(target).unwrap_or_default();
+    let mut depth = up.len();
+    if let Some(edit) = d.mask_edit.filter(|edit| up.first() == Some(&edit.layer)) {
+        let masked = d.ancestry(edit.object).map_or(0, |up| up.len());
+        let parts = d.children(Some(edit.layer)).map_or(0, |art| art.iter().filter(|n| !n.is_ruler_guide()).count());
+        // The mask holds one object as it is, and several in a group.
+        depth += masked.saturating_sub(1) + usize::from(parts != 1);
+    }
+    vectorcraft_doc::MAX_DEPTH.saturating_sub(depth)
 }
 
 /// The `byColor` param of an Expand (false when not given).
@@ -1481,7 +1522,8 @@ pub struct Traced {
     exceeded_ink_cap: bool,
     /// The matching limit used for this trace, retained for the warning on a handed-in trace.
     ink_cap: usize,
-    /// Warnings from decoding the source, returned by Make even for a handed-in trace.
+    /// Warnings from decoding the source and making the seam fills, returned by Make even for a
+    /// handed-in trace.
     warnings: Vec<String>,
 }
 
@@ -1609,7 +1651,8 @@ fn trace_with_limits(
     }
     let size = (raster.width, raster.height);
     let outlined = seam_unit(inputs.image.xf, raster_xf(&inputs.image, size)).is_none();
-    let seams = seams_within(&res, &params, size, MAX_TRACE_ANCHORS, outlined, steps)?;
+    let (seams, left_out) = seams_within(&res, &params, size, MAX_TRACE_ANCHORS, outlined, steps)?;
+    warnings.extend(left_out.map(String::from));
     let inks = match &shown {
         Some(shown) if !counts.is_empty() => nearest_inks(counts, shown, traced_colors(&res, seams.as_ref()), steps)?,
         _ => HashMap::new(),
@@ -1663,8 +1706,9 @@ fn seam_unit(img_xf: craft_geom::Affine, xf: craft_geom::Affine) -> Option<f64> 
 /// many anchors as the paths and the clip at most [`SEAM_CLIP_ANCHORS`], so a trace whose paths
 /// have more than half of `max` less four gets none. Outlines, which have more anchors, are
 /// counted as each is made, and none is made when [`SEAM_OUTLINE_ANCHORS`] times the strokes'
-/// anchors would not fit, or once those made so far no longer fit. [`EngineError::Cancelled`]
-/// once `steps` answers `false`.
+/// anchors would not fit, or once those made so far no longer fit. Returns [`SEAMS_OVER_LIMIT`]
+/// when the trace has shared edges eligible for seam fills and the anchor budget leaves them out.
+/// Returns [`EngineError::Cancelled`] when `steps` returns `false`.
 fn seams_within(
     res: &tr::TraceResult,
     params: &tr::TraceParams,
@@ -1672,27 +1716,27 @@ fn seams_within(
     max: usize,
     outlined: bool,
     steps: &(dyn Fn(u64, u64) -> bool + Sync),
-) -> Result<Option<tr::SeamFills>> {
+) -> Result<(Option<tr::SeamFills>, Option<&'static str>)> {
     if res.anchor_count().saturating_mul(2).saturating_add(SEAM_CLIP_ANCHORS) > max {
-        return Ok(None);
+        return Ok((None, tr::has_seams(&res.paths, params).then_some(SEAMS_OVER_LIMIT)));
     }
-    let Some(mut seams) = tr::seam_fills(&res.paths, params, size) else { return Ok(None) };
+    let Some(mut seams) = tr::seam_fills(&res.paths, params, size) else { return Ok((None, None)) };
     if outlined {
         let strokes = seams.strokes.iter().map(|tp| tp.path.anchor_count()).sum::<usize>();
         let estimate = strokes.saturating_mul(SEAM_OUTLINE_ANCHORS).saturating_add(SEAM_CLIP_ANCHORS);
         if res.anchor_count().saturating_add(estimate) > max {
-            return Ok(None);
+            return Ok((None, Some(SEAMS_OVER_LIMIT)));
         }
         let budget = max.saturating_sub(res.anchor_count()).saturating_sub(SEAM_CLIP_ANCHORS);
         if !outline_seams(&mut seams.strokes, budget, steps)? {
-            return Ok(None);
+            return Ok((None, Some(SEAMS_OVER_LIMIT)));
         }
         seams.strokes.retain(|tp| !tp.path.is_empty());
         if seams.strokes.is_empty() {
-            return Ok(None);
+            return Ok((None, None));
         }
     }
-    Ok(Some(seams))
+    Ok((Some(seams), None))
 }
 
 /// The most anchors the seam fills' clip has: the image's box cut to the box of the traced paths
@@ -1923,8 +1967,11 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     if stop.as_ref().is_some_and(|i| i.is_set()) {
         return Err(EngineError::Cancelled);
     }
-    let (id, wrap_dropped) = s.edit(label, |d, sel| {
+    let (id, left_out) = s.edit(label, |d, sel| {
+        // What the tracing has no room for.
+        let mut left_out: Vec<String> = vec![];
         let mut src = d.node(target).cloned().ok_or(EngineError::NoNode(target))?;
+        let levels = levels_below(d, target);
         let mut image = if is_trace_group(&src) {
             src.children()
                 .and_then(|c| c.first())
@@ -1948,11 +1995,16 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
                 |g| traced_gradient(g, xf, &color),
             )
         };
+        // The members of a group are a level deeper than the paths beside it.
+        if seam_fills.is_some() && levels < 2 {
+            left_out.push(SEAMS_TOO_DEEP.into());
+        }
+        let seam_fills = seam_fills.as_ref().filter(|_| levels > 1);
         // Abutting: the seam fills, in a clip group of their own under every path, clipped to the
         // image's box within the traced paths' box: strokes, or on an image stretched more one
         // way, their outlines filled.
         let strokes: Vec<Arc<Node>> = seam_fills
-            .iter()
+            .into_iter()
             .flat_map(|f| &f.strokes)
             .filter_map(|tp| {
                 let outline = match (tp.stroke, seam_unit) {
@@ -2014,7 +2066,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         // The seam fills' clip is the image's box cut to the box of the traced paths, so the group
         // stays within the box the paths measure.
         let art = traced.iter().filter_map(Node::geometric_bounds).reduce(|a, b| a.union(b));
-        if let (Some(f), Some(art)) = (seam_fills.as_ref().filter(|_| !strokes.is_empty()), art) {
+        if let (Some(f), Some(art)) = (seam_fills.filter(|_| !strokes.is_empty()), art) {
             let corners: Vec<Point> = f.clip.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| xf * a.p)).collect();
             let inside = within_box(&corners, art);
             if inside.len() >= 3 {
@@ -2028,7 +2080,11 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
                 children.push(Arc::new(g));
             }
         }
-        children.extend(grouped(d, traced, &res.parents));
+        let (traced, merged) = grouped(d, traced, &res.parents, levels);
+        children.extend(traced);
+        if merged {
+            left_out.push(vectorcraft_doc::depth::merged_note());
+        }
         if group_by_color {
             children = color_groups(c, d, children)?;
         }
@@ -2041,7 +2097,9 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         // Tracing again a tracing that is already without the options removes none of them.
         let had_wrap = expand || src.extras().wrap.is_some();
         let wrap_left = g.take_text_wrap(wrapped);
-        let wrap_dropped = wrap_left && had_wrap;
+        if wrap_left && had_wrap {
+            left_out.push(WRAPS_DROPPED.into());
+        }
         if !expand
             && g.extras().wrap.is_none()
             && let Some(hidden) = g.children_mut().and_then(|c| c.first_mut())
@@ -2088,11 +2146,9 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         }
         put_tracing(d, target, g)?;
         sel.set([gid]);
-        Ok((gid, wrap_dropped))
+        Ok((gid, left_out))
     })?;
-    if wrap_dropped {
-        warnings.push(WRAPS_DROPPED.into());
-    }
+    warnings.extend(left_out);
     if exceeded_ink_cap && !converted.borrow().is_empty() {
         let mut limit = ink_cap.to_string();
         for at in (1..limit.len()).rev().skip(2).step_by(3) {
@@ -2312,6 +2368,55 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
+mod auto_group_tests {
+    use super::*;
+
+    /// What [`grouped`] makes of one path for each of `parents`: each path as its index, and each
+    /// group as its members in parentheses. Also whether any path joined the group around it.
+    fn nesting(parents: &[Option<usize>], levels: usize) -> (String, bool) {
+        fn write(items: &[Arc<Node>]) -> String {
+            items.iter().map(|n| n.children().map_or_else(|| n.name.clone().unwrap_or_default(), |members| format!("({})", write(members)))).collect()
+        }
+        let mut d = Document::new(100.0, 100.0);
+        let nodes = (0..parents.len())
+            .map(|i| {
+                let mut n = Node::path(d.alloc_id(), craft_geom::PathData::default(), Appearance::default());
+                n.name = Some(i.to_string());
+                n
+            })
+            .collect();
+        let (items, merged) = grouped(&mut d, nodes, parents, levels);
+        (write(&items), merged)
+    }
+
+    /// A path whose group would go below the last level gets none, and the paths inside it join the
+    /// group around it in the order of their indices.
+    #[test]
+    fn groups_stop_at_the_last_level() {
+        // Five paths, each inside the one before.
+        let chain = [None, Some(0), Some(1), Some(2), Some(3)];
+        // Two outer paths, 2 and 5. Paths 0 and 1 are inside 2 and 6 inside 0; 3 is inside 5 and 4 inside 3.
+        let branches = [Some(2), Some(2), None, Some(5), Some(3), None, Some(0)];
+        let cases: [(&[Option<usize>], usize, &str, bool); 11] = [
+            (&chain, 6, "(0(1(2(34))))", false),
+            (&chain, 5, "(0(1(2(34))))", false),
+            (&chain, 4, "(0(1(234)))", true),
+            (&chain, 3, "(0(1234))", true),
+            (&chain, 2, "(01234)", true),
+            (&chain, 1, "01234", true),
+            (&branches, 3, "((06)12)((34)5)", false),
+            (&branches, 2, "(0126)(345)", true),
+            (&branches, 1, "0123456", true),
+            (&[None, None, None], 1, "012", false),
+            (&[], 1, "", false),
+        ];
+        for (parents, levels, made, merged) in cases {
+            assert_eq!(nesting(parents, levels), (made.to_string(), merged), "{parents:?} on {levels} levels");
+        }
+    }
+}
+
+#[cfg(test)]
 mod color_group_tests {
     use super::*;
     use craft_geom::{PathData, SubPath};
@@ -2508,7 +2613,9 @@ mod color_group_tests {
 
 #[cfg(test)]
 mod trace_limit_tests {
-    use super::{MAX_TRACE_ANCHORS, SEAM_CLIP_ANCHORS, SEAM_OUTLINE_ANCHORS, keep_warnings, outline_seams, seams_within, trace_warnings};
+    use super::{
+        MAX_TRACE_ANCHORS, SEAM_CLIP_ANCHORS, SEAM_OUTLINE_ANCHORS, SEAMS_OVER_LIMIT, keep_warnings, outline_seams, seams_within, trace_warnings,
+    };
     use vectorcraft_trace as tr;
 
     #[test]
@@ -2527,13 +2634,26 @@ mod trace_limit_tests {
         assert!(anchors + all.as_ref().map_or(0, tr::SeamFills::anchor_count) <= 2 * anchors + SEAM_CLIP_ANCHORS);
         let go = |_: u64, _: u64| true;
         // Twice the paths' anchors and the clip's eight at most leave room for any seam fills.
-        assert_eq!(seams_within(&res, &params, (24, 16), 2 * anchors + SEAM_CLIP_ANCHORS, false, &go).unwrap(), all);
-        // One anchor short of that: none.
-        assert_eq!(seams_within(&res, &params, (24, 16), 2 * anchors + SEAM_CLIP_ANCHORS - 1, false, &go).unwrap(), None);
+        assert_eq!(seams_within(&res, &params, (24, 16), 2 * anchors + SEAM_CLIP_ANCHORS, false, &go).unwrap(), (all.clone(), None));
+        // One anchor short of that: none, with a warning.
+        let short = 2 * anchors + SEAM_CLIP_ANCHORS - 1;
+        assert_eq!(seams_within(&res, &params, (24, 16), short, false, &go).unwrap(), (None, Some(SEAMS_OVER_LIMIT)));
+        // Overlapping makes no seam fills, so the limit leaves none out.
+        let overlapping = tr::TraceParams { method: tr::Method::Overlapping, ..params.clone() };
+        assert_eq!(seams_within(&res, &overlapping, (24, 16), short, false, &go).unwrap(), (None, None));
+        // With Ignore White, the two black squares have no shared edge.
+        let squares = tr::Raster::from_fn(32, 24, |x, y| {
+            if (6..16).contains(&y) && ((3..13).contains(&x) || (19..29).contains(&x)) { [0, 0, 0, 255] } else { [255; 4] }
+        });
+        let bw = tr::TraceParams { mode: tr::Mode::BlackAndWhite, method: tr::Method::Abutting, ignore_white: true, ..tr::TraceParams::default() };
+        let separate = tr::trace(&squares, &bw);
+        assert!(separate.paths.len() >= 2, "{separate:?}");
+        let short = 2 * separate.anchor_count() + SEAM_CLIP_ANCHORS - 1;
+        assert_eq!(seams_within(&separate, &bw, (32, 24), short, false, &go).unwrap(), (None, None));
         // Outlined, the seam fills are filled paths, within SEAM_OUTLINE_ANCHORS of the strokes'
         // anchors each.
         let strokes = |f: &tr::SeamFills| f.strokes.iter().map(|tp| tp.path.anchor_count()).sum::<usize>();
-        let outlined = seams_within(&res, &params, (24, 16), MAX_TRACE_ANCHORS, true, &go).unwrap().unwrap();
+        let outlined = seams_within(&res, &params, (24, 16), MAX_TRACE_ANCHORS, true, &go).unwrap().0.unwrap();
         assert!(!outlined.strokes.is_empty(), "{res:?}");
         assert_eq!(outlined.strokes.len(), all.as_ref().unwrap().strokes.len(), "one outline for each seam fill: {outlined:?}");
         assert!(outlined.strokes.iter().all(|tp| tp.stroke.is_none() && !tp.path.is_empty()), "{outlined:?}");
@@ -2547,14 +2667,14 @@ mod trace_limit_tests {
         let anchors = res.anchor_count();
         let all = tr::seam_fills(&res.paths, &params, (32, 32)).unwrap();
         let n = strokes(&all);
-        let outlined = seams_within(&res, &params, (32, 32), MAX_TRACE_ANCHORS, true, &go).unwrap().unwrap();
+        let outlined = seams_within(&res, &params, (32, 32), MAX_TRACE_ANCHORS, true, &go).unwrap().0.unwrap();
         assert!(strokes(&outlined) > anchors, "{} outline anchors, {anchors} in the paths", strokes(&outlined));
         assert!(strokes(&outlined) <= SEAM_OUTLINE_ANCHORS * n, "{} outline anchors, {n} stroke anchors", strokes(&outlined));
         let fits = anchors + SEAM_OUTLINE_ANCHORS * n + SEAM_CLIP_ANCHORS;
         assert!(fits > 2 * anchors + SEAM_CLIP_ANCHORS, "{fits}, {anchors} in the paths");
-        assert_eq!(seams_within(&res, &params, (32, 32), fits, true, &go).unwrap(), Some(outlined.clone()));
-        assert_eq!(seams_within(&res, &params, (32, 32), fits - 1, true, &go).unwrap(), None);
-        assert_eq!(seams_within(&res, &params, (32, 32), fits - 1, false, &go).unwrap(), Some(all.clone()));
+        assert_eq!(seams_within(&res, &params, (32, 32), fits, true, &go).unwrap(), (Some(outlined.clone()), None));
+        assert_eq!(seams_within(&res, &params, (32, 32), fits - 1, true, &go).unwrap(), (None, Some(SEAMS_OVER_LIMIT)));
+        assert_eq!(seams_within(&res, &params, (32, 32), fits - 1, false, &go).unwrap(), (Some(all.clone()), None));
         // The outlines are counted as each is made: they stop at the first one past the budget, so
         // outlines with more anchors than the estimate allows are refused too.
         let need = strokes(&outlined);

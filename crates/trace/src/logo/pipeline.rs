@@ -685,7 +685,7 @@ pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize)
             }
             // More real outlines than we will fit is refused, not silently truncated.
             if outers.len() + holes.len() >= MAX_LOOPS_PER_CLASS {
-                return Err(TraceError::TooComplex { max: max_anchors });
+                return Err(TraceError::TooManyOutlines { max: MAX_LOOPS_PER_CLASS });
             }
             let pts = to_pixels(&lp, u);
             if a2 < 0.0 { outers.push((a2.abs() / 2.0, pts)) } else { holes.push(pts) }
