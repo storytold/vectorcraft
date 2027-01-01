@@ -1417,6 +1417,9 @@ struct Reader<'a> {
     look_ended: Option<NodeId>,
     /// The drawn group or live envelope of the plug-in group whose `XP` was read last.
     plugin_group: Option<NodeId>,
+    /// The brushed path of a version 8 file that was read last, or its drawn look, and how many of its last
+    /// object tags are those of the group whose place it took. Tags that it gets itself go before them.
+    group_tags: Option<(NodeId, usize)>,
     /// A gradient mesh just ended (`/End X!`), its own state (`Xy`) not yet read: also after its
     /// dictionary (its name, its opacity mask and the mask's art).
     mesh_ended: bool,
@@ -2051,6 +2054,7 @@ impl<'a> Reader<'a> {
             group_ended: false,
             look_ended: None,
             plugin_group: None,
+            group_tags: None,
             mesh_ended: false,
             layer_state: None,
             mesh_undo: None,

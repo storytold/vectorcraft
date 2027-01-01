@@ -31892,8 +31892,9 @@ fn a_version_8_brush_fallback_keeps_the_paths_state() {
     assert!(drawn.visible && !drawn.locked, "{a:#?}");
 }
 
-/// A version 8 path that comes out of its group has the group's tags after its own, and the group's name and
-/// URL where it has none, also as its drawn look. A note tells of the tags that don't fit.
+/// A version 8 path that comes out of its group has the group's tags after its own, those after the record of
+/// its brush included, and the group's name and URL where it has none, also as its drawn look. A note tells of
+/// the tags that don't fit.
 #[test]
 fn a_version_8_brushed_path_keeps_the_name_and_tags_of_its_group() {
     let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
@@ -31906,19 +31907,22 @@ fn a_version_8_brushed_path_keeps_the_name_and_tags_of_its_group() {
     let group_tags = [tag("Role", "group"), tag("Source", "original")];
     for (what, record, live) in [("live", good, true), ("its drawn look", vec![], false)] {
         let path = version_8_brushed(CALLIGRAPHIC, &look, &record).replace("%_U\n", &format!("%_U\n{of_group}"));
-        for (own, name, kept) in [(0, "group", 2), (62, "path", 2), (63, "path", 1)] {
+        for (own, after, name, kept) in [(0, 0, "group", 2), (62, 0, "path", 2), (63, 0, "path", 1), (0, 1, "group", 2), (62, 1, "path", 1)] {
+            let what = format!("{what}, {own} and {after}");
             let of_path = if own == 0 { String::new() } else { state("path", &"%_/Role (path) XT\n".repeat(own)) };
-            let r = read_ok(&format!("{def}{}", layer(&path.replace("%_S\n", &format!("%_S\n{of_path}")))));
+            let path = path.replace("%_S\n", &format!("%_S\n{of_path}")) + &"/Role (after) XT\n".repeat(after);
+            let r = read_ok(&format!("{def}{}", layer(&path)));
             let a = art(&r.doc);
-            let [object] = a.as_slice() else { panic!("{what}, {own}: {a:#?}") };
-            assert_eq!(matches!(object.kind, NodeKind::Path { .. }), live, "{what}, {own}: {a:#?}");
-            assert_eq!(object.name.as_deref(), Some(name), "{what}, {own}");
+            let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
+            assert_eq!(matches!(object.kind, NodeKind::Path { .. }), live, "{what}: {a:#?}");
+            assert_eq!(object.name.as_deref(), Some(name), "{what}");
             let (url, tags) = tags(object);
-            assert_eq!(url, format!("https://example.com/{name}"), "{what}, {own}");
+            assert_eq!(url, format!("https://example.com/{name}"), "{what}");
             let mut expected = vec![tag("Role", "path"); own];
+            expected.extend(vec![tag("Role", "after"); after]);
             expected.extend(group_tags.iter().take(kept).cloned());
-            assert_eq!(tags, expected, "{what}, {own}");
-            assert_eq!(r.warnings.iter().any(|w| w == read::GROUP_TAGS), kept < 2, "{what}, {own}: {:?}", r.warnings);
+            assert_eq!(tags, expected, "{what}");
+            assert_eq!(r.warnings.iter().any(|w| w == read::GROUP_TAGS), kept < 2, "{what}: {:?}", r.warnings);
         }
     }
 }

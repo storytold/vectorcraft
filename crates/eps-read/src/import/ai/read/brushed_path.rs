@@ -140,7 +140,7 @@ impl Reader<'_> {
     /// on its stroke, or goes, and what the brush drew stays.
     pub(super) fn end_brushed_path(&mut self) {
         let Some(PendingBrushedPath { plugin, tool, record: (len, hex), hidden, drawn_ended }) = self.brushed_path.take() else { return };
-        let Some(object) = self.take_brushed_source(hidden, drawn_ended) else {
+        let Some((object, of_group)) = self.take_brushed_source(hidden, drawn_ended) else {
             return self.end_plugin_group(&plugin, drawn_ended);
         };
         let bytes = hex_bytes(&hex).filter(|bytes| bytes.len() == len).unwrap_or_default();
@@ -160,6 +160,7 @@ impl Reader<'_> {
         }
         // The tags and the state block that follow are the brushed path's.
         self.plugin_group = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
+        self.group_tags = self.plugin_group.map(|id| (id, of_group));
         self.set_after_object(true);
     }
 
@@ -176,9 +177,9 @@ impl Reader<'_> {
 
     /// Take out the path on `%_` lines before what its brush drew, the last object, which is on `%_`
     /// lines too when `hidden` and is the group `drawn_ended`. A path alone in its group has the group's
-    /// state, and its name and attributes where it has none. `None`, with nothing taken out, when the
-    /// last two objects aren't those.
-    fn take_brushed_source(&mut self, hidden: bool, drawn_ended: Option<NodeId>) -> Option<Node> {
+    /// state, and its name and attributes where it has none. Returns also how many of its last object tags
+    /// are the group's. `None`, with nothing taken out, when the last two objects aren't those.
+    fn take_brushed_source(&mut self, hidden: bool, drawn_ended: Option<NodeId>) -> Option<(Node, usize)> {
         let children = &self.frames.last()?.children;
         let before = |end: usize| children.get(..end).and_then(|c| last_kept(c, &self.legacy_left_out));
         let drawn = before(children.len())?;
@@ -197,8 +198,8 @@ impl Reader<'_> {
         let mut source = remove_group(frame, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
         show_look_members(&mut source, &self.own_states, &self.joined_hidden);
         // A group of several objects isn't a brushed path; it goes all the same.
-        let NodeKind::Group { children, .. } = &source.kind else { return Some(source) };
-        let [only] = children.as_slice() else { return Some(source) };
+        let NodeKind::Group { children, .. } = &source.kind else { return Some((source, 0)) };
+        let [only] = children.as_slice() else { return Some((source, 0)) };
         let mut object = Node::clone(only);
         object.visible &= source.visible;
         if source.locked && !object.locked {
@@ -206,13 +207,17 @@ impl Reader<'_> {
         }
         object.locked |= source.locked;
         object.name = object.name.take().or_else(|| source.name.clone());
-        if source.extras().attrs.as_deref().is_some_and(|attrs| !merge_group_attributes(&mut object, attrs)) {
-            self.warn(GROUP_TAGS);
+        let mut of_group = 0;
+        if let Some(attrs) = source.extras().attrs.as_deref() {
+            of_group = merge_group_attributes(&mut object, attrs);
+            if of_group < attrs.data.len() {
+                self.warn(GROUP_TAGS);
+            }
         }
         if self.partly_read.contains(&source.id) {
             self.partly_read.insert(object.id);
         }
-        Some(object)
+        Some((object, of_group))
     }
 
     /// Read `object`, taken from before what its brush drew, as a newer file's object with the art style

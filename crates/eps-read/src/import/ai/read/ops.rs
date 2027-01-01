@@ -232,10 +232,12 @@ impl<'a> Reader<'a> {
 
     /// `/identifier (string) XT` (version 7 specification §7): a tag on the object before it. The
     /// `AdobeURL` tag sets the object's URL, and every other tag is added to the object's data in
-    /// order, up to [`MAX_TAGS`]. The brushed-path tag ([`super::brushed_path::TAG`]) is ignored when
-    /// its string is empty. Tags with no preceding object, an empty identifier, or an identifier or
-    /// string longer than [`MAX_TAG_TEXT`] bytes are ignored, as are tags in a pattern's or brush's
-    /// art. A compound clipping path's tags stay with the clipping path itself.
+    /// order, up to [`MAX_TAGS`]. The tags of a group whose place the object took stay after them
+    /// ([`Reader::group_tags`]), and a note tells when one of those goes for lack of room. The
+    /// brushed-path tag ([`super::brushed_path::TAG`]) is ignored when its string is empty. Tags with
+    /// no preceding object, an empty identifier, or an identifier or string longer than
+    /// [`MAX_TAG_TEXT`] bytes are ignored, as are tags in a pattern's or brush's art. A compound
+    /// clipping path's tags stay with the clipping path itself.
     fn object_tag(&mut self, vals: &[V], hidden: bool) {
         let [.., V::Name(id), V::Str(value)] = vals else {
             self.note_unknown("XT", hidden);
@@ -252,13 +254,23 @@ impl<'a> Reader<'a> {
             at -= 1;
         }
         let Some(n) = kids.get_mut(at) else { return };
-        n.edit_attrs(|a| {
+        let object = n.id;
+        let of_group = self.group_tags.filter(|(of, _)| *of == object).map_or(0, |(_, tags)| tags);
+        let left_out = n.edit_attrs(|a| {
+            let own = a.data.len().saturating_sub(of_group);
             if id == URL_TAG {
                 a.url = value;
-            } else if a.data.len() < MAX_TAGS {
-                a.data.push((id, value));
+            } else if own < MAX_TAGS {
+                a.data.insert(own, (id, value));
             }
+            let left_out = a.data.len() > MAX_TAGS;
+            a.data.truncate(MAX_TAGS);
+            left_out
         });
+        if left_out {
+            self.group_tags = Some((object, of_group.saturating_sub(1)));
+            self.warn(super::brushed_path::GROUP_TAGS);
+        }
     }
 
     pub(super) fn op(&mut self, w: &str, hidden: bool) -> Result<(), String> {
