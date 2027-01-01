@@ -6,6 +6,7 @@ use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, O
 use super::*;
 
 mod placed_libraries;
+mod stored_entries;
 
 fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> BezPath {
     let mut bp = BezPath::new();
@@ -2221,7 +2222,7 @@ fn library_defaults_store_and_find() {
     store(&mut d, &lib);
     assert!(find(&d, "Chain").is_none());
     assert_eq!(library(&d).len(), lib.len());
-    assert_eq!(unique_name(&lib, "Arrow"), "Arrow 2");
+    assert_eq!(unique_name(&d, &lib, "Arrow"), "Arrow 2");
 }
 
 /// A stored library that repeats a name reads with the first brush of that name as stored and each
@@ -2294,7 +2295,7 @@ fn stored_brush_art_mounts_and_writes_back_only_what_changed() {
         list.insert(1, odd.clone());
     }
     let stored = d.unknown[DOC_KEY].clone();
-    let art = StoredArt::read(&d);
+    let mut art = StoredArt::read(&d);
     art.mount(&mut d);
     let owners: Vec<&serde_json::Value> = d.mounted_art.iter().map(|(_, o)| o).collect();
     assert_eq!(
@@ -2324,7 +2325,7 @@ fn stored_brush_art_mounts_and_writes_back_only_what_changed() {
     assert_eq!(find(&d, "Dots").unwrap().art()[0].name.as_deref(), Some("changed"));
     // Mounting again gives the same ids and changes nothing, so writing back leaves the library as it is.
     let again = d.unknown[DOC_KEY].clone();
-    let art = StoredArt::read(&d);
+    let mut art = StoredArt::read(&d);
     art.mount(&mut d);
     assert_eq!(d.mounted_art.iter().map(|(n, _)| n.id).collect::<Vec<_>>(), ids);
     art.write_back(&mut d);
@@ -2405,7 +2406,7 @@ fn brush_art_written_back_finds_its_renamed_entry_and_numbers_added_art() {
         |n: &str| Brush { name: n.into(), kind: BrushKind::Scatter(Scatter { art: numbered(linked_art(2.0, 2.0), &mut 50), ..Default::default() }) };
     // Two brushes the same apart from the ids mounting gives the second.
     d.unknown.insert(DOC_KEY.into(), serde_json::to_value([scatter("Dots"), scatter("Dots")]).unwrap());
-    let art = StoredArt::read(&d);
+    let mut art = StoredArt::read(&d);
     art.mount(&mut d);
     assert_eq!(d.mounted_art[0].0.id, NodeId(50));
     let second = d.mounted_art[1].0.id;
