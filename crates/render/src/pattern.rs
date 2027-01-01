@@ -33,6 +33,7 @@ use vello_cpu::peniko::{ImageQuality, ImageSampler};
 use vello_cpu::{Pixmap, RenderContext};
 
 use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
+use crate::brush_fx::add_brush_cuts;
 use crate::contour::ContourCounts;
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::fx::{BandPixels, TileId};
@@ -67,11 +68,12 @@ type TileKey = (
 );
 
 /// A tile hit includes the pixmap and its x and y scales, the decode failures, the contour gradient and Rasterize band
-/// fallback counts, whether its Rasterize images depended on the frame's band work, the band pixels it charges, and
-/// the count of white strokes that Vector Halftone could not cut apart.
+/// fallback counts, whether its Rasterize images depended on the frame's band work, the band pixels it charges, the
+/// count of white strokes that Vector Halftone could not cut apart, and the count of brush strokes cut at the limit.
 /// Its flags indicate whether an image was left out, whether Low-quality 3D can change the tile, whether it holds
 /// editor marks, and whether it fell back from the round lobe inside tight curves. Its nesting comes last.
-type TileHit = (Arc<Pixmap>, f64, f64, (crate::paint::DecodeFailures, ContourCounts, u64, bool, BandPixels, u64), bool, bool, bool, bool, Nesting);
+type TileHit =
+    (Arc<Pixmap>, f64, f64, (crate::paint::DecodeFailures, ContourCounts, u64, bool, BandPixels, u64, u64), bool, bool, bool, bool, Nesting);
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
@@ -148,6 +150,9 @@ struct TileEntry {
     /// drawn again when there is more room for them ([`crate::paint::DecodeFailures::has_more_room`]).
     failed: crate::paint::DecodeFailures,
     uncut_strokes: u64,
+    /// The brush strokes cut at the limit while the tile was drawn: each frame that draws from the
+    /// tile counts them again ([`add_brush_cuts`]).
+    brush_cuts: u64,
     /// Whether a trimmed stroke fell back to keeping its lobes while drawing the tile.
     lobe_fallback: bool,
     rasterize_band_fallbacks: u64,
@@ -529,6 +534,10 @@ fn rasterize(
     #[cfg(test)]
     if tests::REPORT_LOBE_FALLBACK.take() {
         note_lobe_fallback();
+    }
+    #[cfg(test)]
+    if tests::REPORT_BRUSH_CUT.take() {
+        add_brush_cuts(1);
     }
     (image, left_out, marks.get(), r.stats.contours(), band_pixels, repeats)
 }
@@ -1013,7 +1022,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                         e.pixmap.clone(),
                         e.sx,
                         e.sy,
-                        (e.failed.clone(), e.contours, e.rasterize_band_fallbacks, e.band_work_fallback, band_pixels, e.uncut_strokes),
+                        (e.failed.clone(), e.contours, e.rasterize_band_fallbacks, e.band_work_fallback, band_pixels, e.uncut_strokes, e.brush_cuts),
                         e.image_left_out,
                         e.draft_sensitive,
                         e.editor_marks,
@@ -1053,12 +1062,13 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let kept = |r: &mut Renderer, (pm, sx, sy, work, image_left_out, _, editor_marks, lobe_fallback, nesting): TileHit| {
         #[cfg(test)]
         HITS.set(HITS.get() + 1);
-        let (failed, contours, band_fallbacks, band_work_fallback, band_pixels, uncut) = work;
+        let (failed, contours, band_fallbacks, band_work_fallback, band_pixels, uncut, brush_cuts) = work;
         r.stats.add_contours(contours);
         r.replay_band_pixels(&band_pixels);
         keep_marks(editor_marks);
         failed.count_again();
         add_uncut_strokes(uncut);
+        add_brush_cuts(brush_cuts);
         if lobe_fallback {
             note_lobe_fallback();
         }
@@ -1077,7 +1087,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let images = (f.opts.mark_undecoded_images, f.opts.image_smoothing(), f.opts.hard_image_masks, f.opts.three_d_draft && draft_sensitive);
             let (w, h) = def.raster_size(scale);
             let (before, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
-            let uncut_before = uncut_strokes();
+            let (uncut_before, cuts_before) = (uncut_strokes(), vectorcraft_brush::strokes_cut());
             let band_fallbacks = crate::rasterize_band_fallbacks();
             let work_fallbacks = crate::fx::band_work_fallbacks();
             let (previews, reads) = (crate::placed_document::stand_ins(), crate::placed_document::tile_reads());
@@ -1164,6 +1174,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     pixmap: pm.clone(),
                     failed,
                     uncut_strokes: uncut_strokes().wrapping_sub(uncut_before),
+                    brush_cuts: vectorcraft_brush::strokes_cut().wrapping_sub(cuts_before),
                     lobe_fallback,
                     rasterize_band_fallbacks: crate::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                     band_work_fallback,
@@ -1219,8 +1230,8 @@ fn set_tile_paint(ctx: &mut RenderContext, pm: Arc<Pixmap>, xf: Affine, scale: (
 
 /// A swatch thumbnail of pattern `name`: the tiling around the tile, fitted into `size`². In a
 /// document the page draws through ink planes (a CMYK document), the swatch is drawn through them
-/// too, so its colors match the page's as drawn with the default display options (no proof and
-/// no rich black); translucent art is shown on no paper.
+/// too, so its colors match the page's as the canvas shows it without a proof
+/// ([`RenderOptions::for_preview`]); translucent art is shown on no paper.
 pub fn render_pattern_swatch(doc: &Document, name: &str, size: u32) -> Option<Rendered> {
     pattern_swatch(doc, name, size)
 }
@@ -1241,20 +1252,23 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
     let px = size.clamp(1, 1024) as u16;
     let at = (region, (px, px), true);
     let images = (false, (true, false), true, false);
-    let opts = RenderOptions::default();
-    let tile = || TileDraw { brush_plate: doc.brush_plate.as_ref(), ..Default::default() };
+    let opts = RenderOptions::for_preview();
+    let tile = |ink| TileDraw { ink, brush_plate: doc.brush_plate.as_ref(), ..Default::default() };
     crate::contour::begin_frame();
     // A document the page draws through ink planes ([`Renderer::blends_in_cmyk`]) shows its
     // swatches through them too, so a swatch has the colors its pattern has on the page.
     let pixels = if Renderer::blends_in_cmyk(doc, &opts) {
-        let (cmy, k) = with_tile_renderer(|r| {
-            let (cmy, ..) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::Cmy, ..tile() }, images, <Vec<u8> as FramePixels>::finish);
-            let (k, ..) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::K, ..tile() }, images, <Vec<u8> as FramePixels>::finish);
-            (cmy, k)
+        let (cmy, k, rich) = with_tile_renderer(|r| {
+            let mut plane = |ink| rasterize_as(r, doc, def, at, tile(ink), images, <Vec<u8> as FramePixels>::finish).0;
+            let (cmy, k) = (plane(Ink::Cmy), plane(Ink::K));
+            let covers = crate::ink::needs_black_coverage(&opts) && crate::ink::holds_pure_black(&cmy, &k);
+            let rich = if covers { crate::ink::black_coverage(&plane(Ink::BlackCoverage)) } else { Vec::new() };
+            (cmy, k, rich)
         });
-        crate::ink::compose_as(&cmy, &k, &[], &opts, 0).0
+        crate::ink::compose_as(&cmy, &k, &rich, &opts, 0).0
     } else {
-        with_tile_renderer(|r| rasterize_as(r, doc, def, at, tile(), images, P::finish)).0
+        let ink = if opts.rich_black { Ink::RichBlack } else { Ink::Display };
+        with_tile_renderer(|r| rasterize_as(r, doc, def, at, tile(ink), images, P::finish)).0
     };
     Some(Rendered { width: px as u32, height: px as u32, pixels })
 }

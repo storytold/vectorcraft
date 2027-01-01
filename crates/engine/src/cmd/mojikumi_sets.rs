@@ -9,7 +9,7 @@ use vectorcraft_doc::{MojikumiSet, NodeKind, ParaStyle};
 pub use vectorcraft_eps::mojikumi_file::MAX_FILE_BYTES;
 use vectorcraft_eps::mojikumi_file::read_file;
 
-use super::fileio::{read_file_head, write_file};
+use super::fileio::{read_file_head, write_data_file};
 use super::textstyles::each_node_with_text_mut;
 use super::typecmd::refresh_bounds;
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param};
@@ -178,7 +178,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let (bytes, warnings) = file_bytes(&sets)?;
     match path {
         Some(path) => {
-            write_file(path, &bytes)?;
+            write_data_file(s, path, &bytes, EXPORT)?;
             Ok(json!({ "path": path, "count": sets.len(), "warnings": warnings }))
         }
         None => Ok(json!({ "dataBase64": vectorcraft_format::base64_encode(&bytes), "count": sets.len(), "warnings": warnings })),

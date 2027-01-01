@@ -7,6 +7,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
+use vectorcraft_color::cms::Intent;
 
 use crate::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
 
@@ -44,6 +45,39 @@ pub struct LinkInfo {
     /// Mapped spot plates that were absent when the linked file was last read.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub absent_plates: BTreeSet<String>,
+    /// How the colors of a linked image are made from those its file stores.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub pixels: LinkedPixels,
+}
+
+/// How a linked image makes its colors from those its file stores, each time the file is read. A
+/// profile is given by its name, as [`crate::ColorProfiles`] gives a document's: the one the
+/// document had when the image was linked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkedPixels {
+    /// As the file stores them.
+    #[default]
+    File,
+    /// The RGB numbers of a file without a profile are read in the profile `rgb`. A file with a
+    /// profile is shown through its own.
+    Untagged { rgb: String },
+    /// The RGB numbers are read in the profile `rgb`, whatever profile the file embeds.
+    Numbers { rgb: String },
+    /// The inks are converted from the profile the file embeds into the profile `cmyk`, with this
+    /// rendering intent and with or without black-point compensation.
+    Converted { cmyk: String, intent: Intent, bpc: bool },
+}
+
+impl LinkedPixels {
+    /// The name of the profile it reads the numbers in or converts the inks into.
+    pub fn profile(&self) -> Option<&str> {
+        match self {
+            Self::File => None,
+            Self::Untagged { rgb } | Self::Numbers { rgb } => Some(rgb),
+            Self::Converted { cmyk, .. } => Some(cmyk),
+        }
+    }
 }
 
 /// The link an object was given, which stays the same while its file is read again

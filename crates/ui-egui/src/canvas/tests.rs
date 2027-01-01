@@ -2688,6 +2688,10 @@ fn a_frame_drawn_again_at_a_new_placed_value_draws_where_the_bitmaps_since_the_l
 /// a dark grey. A rich black shows the same either way.
 #[test]
 fn appearance_of_black_on_screen_shows_pure_black_as_rgb_black() {
+    // Other tests draw previews with `blackOnScreen`.
+    if !crate::testing::in_own_process("canvas::tests::appearance_of_black_on_screen_shows_pure_black_as_rgb_black") {
+        return;
+    }
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
     app.canvas.worker_started = true; // render on this thread
@@ -3542,6 +3546,24 @@ fn the_task_bar_leaves_isolate_out_while_an_opacity_mask_is_edited() {
     app.session.execute("transparency.editOpacityMask", &json!({"id": obj})).unwrap();
     group(&mut app, 200.0);
     assert_eq!(task_bar_actions(&mut app), ["Ungroup", "Duplicate"]);
+}
+
+/// The Contextual Task Bar offers Ungroup for a group used as a clipping path only while Ungroup Keeps Clipping Masks
+/// is off.
+#[test]
+fn the_task_bar_offers_ungroup_for_a_group_mask_only_while_ungroup_takes_it_apart() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("selection");
+    let [art, a, b] =
+        [20, 30, 50].map(|x| app.session.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 40, "height": 40})).unwrap()["id"].clone());
+    let mask = app.session.execute("object.group", &json!({"ids": [a, b]})).unwrap()["id"].clone();
+    app.session.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [mask]})).unwrap();
+    assert!(task_bar_actions(&mut app).contains(&"Ungroup"));
+    app.session.execute("prefs.set", &json!({"key": "ungroupKeepsClippingMasks", "value": true})).unwrap();
+    let actions = task_bar_actions(&mut app);
+    assert!(actions.contains(&"Duplicate") && !actions.contains(&"Ungroup"), "{actions:?}");
 }
 
 /// The names of the actions the Contextual Task Bar shows, in order; none while it isn't shown.
@@ -7606,9 +7628,11 @@ fn rotated_view_cross_guide_shows_only_while_dragging_and_latches_past_shift_rel
 
     // Eyedropper sampling with Rotate View selected must not show the cross.
     app.select_tool("rotateView");
-    app.run("window.panel", json!({"panel": "findReplaceArt", "open": true})).unwrap();
+    let fill = vectorcraft_engine::cmd::search_replace::ConditionField::FillColor;
+    app.ui.search_replace_panel.conditions[0].set_field(fill);
+    app.run("window.panel", json!({"panel": "advancedSearchReplace", "open": true})).unwrap();
     run(&mut app, &ctx, vec![]);
-    let field = crate::color_fields::ColorField::FindReplaceArt { row: 1, replace: false };
+    let field = crate::color_fields::ColorField::SearchReplace { row: 1, replace: false };
     crate::color_fields::activate(&mut app, field);
     crate::color_fields::set_sampling(&mut app, field, true);
     run(&mut app, &ctx, vec![]);
@@ -7635,7 +7659,7 @@ fn rotated_view_cross_guide_shows_only_while_dragging_and_latches_past_shift_rel
     assert_eq!(red_cross_lines(&eyedropper_rotate_done, red).len(), 0, "cross hides on release");
     run(&mut app, &ctx, vec![egui::Event::ModifiersChanged(none), key(egui::Key::Space, false, none)]);
     crate::color_fields::set_sampling(&mut app, field, false);
-    app.run("window.panel", json!({"panel": "findReplaceArt", "open": false})).unwrap();
+    app.run("window.panel", json!({"panel": "advancedSearchReplace", "open": false})).unwrap();
     app.run("view.rotateReset", json!({})).unwrap();
     run(&mut app, &ctx, vec![]);
 

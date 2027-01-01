@@ -4915,7 +4915,7 @@ fn an_update_read_retries_only_targets_that_keep_their_links() {
     let im = image(&s, id);
     assert_eq!((im.link.unwrap().path, im.width), (other.clone(), 30));
 
-    s.execute("edit.undo", &json!({})).unwrap();
+    // The update found the image as the relink left it, so the last step is the relink's.
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.assignProfile", &json!({"rgb": vectorcraft_color::cms::SRGB})).unwrap();
     s.execute("links.relink", &json!({"ids": [id.0], "path": other})).unwrap();

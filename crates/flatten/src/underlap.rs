@@ -172,7 +172,7 @@ impl SharedEdges {
             let id = d.alloc_id();
             let n = Node::path(id, path.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
             let opts = vectorcraft_render::RenderOptions { background: None, ..Default::default() };
-            alphas(&vectorcraft_render::Renderer::new().render_region_with(&isolated_doc(&d, vec![n]), area, scale, &opts).pixels).collect()
+            alphas(&vectorcraft_render::Renderer::for_pictures().render_region_with(&isolated_doc(&d, vec![n]), area, scale, &opts).pixels).collect()
         };
         // What gaps that count as closed leave open of a pixel, and the rounding of the two.
         let open = (2.0 * CLOSE * scale * 255.0).min(127.0) as u16 + 2;

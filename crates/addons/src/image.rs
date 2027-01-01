@@ -89,11 +89,12 @@ fn colors_error(cmd: &str) -> vectorcraft_engine_base::EngineError {
 }
 
 /// The colors `v` lists to command `cmd`: an array of strings, or one string of them split by
-/// commas or spaces. Each is read as [`Color::from_hex`] reads it; one with an alpha part is refused.
+/// commas, spaces, tabs or line breaks (LF, CR or CRLF), with empty entries left out. Each is read
+/// as [`Color::from_hex`] reads it; one with an alpha part is refused.
 fn colors(v: &Value, cmd: &str) -> Result<Vec<[u8; 3]>> {
     // One past the most is enough to tell a list that is too long.
     let texts: Vec<&str> = match v {
-        Value::String(s) => s.split([',', ' ', '\t', '\n']).filter(|t| !t.is_empty()).take(MAX_COLORS + 1).collect(),
+        Value::String(s) => s.split([',', ' ', '\t', '\r', '\n']).filter(|t| !t.is_empty()).take(MAX_COLORS + 1).collect(),
         Value::Array(a) => a.iter().take(MAX_COLORS + 1).map(Value::as_str).collect::<Option<_>>().ok_or_else(|| colors_error(cmd))?,
         _ => return Err(colors_error(cmd)),
     };

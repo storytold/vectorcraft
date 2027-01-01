@@ -124,6 +124,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     // Outline Object on an image's fill or stroke follows the outline Image Trace makes of its
     // opaque area.
     &["trace", "effects"],
+    // The copies and tiles of a brush are placed by the box of its art, whose type is laid out first.
+    &["text", "brush"],
     // Preview bounds hold the brush art in a Rasterize image.
     &["brush", "effects"],
     // Remove Background and color masks read an image's pixels, Random Fill finds the series of a graph, and

@@ -149,8 +149,9 @@ fn draw(art: &SampleArt, size: [u32; 2], density: f32, ink: egui::Color32) -> Re
 
 /// `doc` on a transparent picture of `size` pixels with `density` pixels per point.
 pub(super) fn render(doc: &vectorcraft_doc::Document, [width, height]: [u32; 2], density: f32) -> egui::ColorImage {
-    let options = vectorcraft_render::RenderOptions { background: None, artboards: false, ..Default::default() };
-    let image = vectorcraft_render::Renderer::new().render_words(doc, width, height, Affine::scale(f64::from(density)), &options);
+    let preview = vectorcraft_render::RenderOptions::for_preview();
+    let options = vectorcraft_render::RenderOptions { background: None, artboards: false, ..preview };
+    let image = vectorcraft_render::Renderer::for_pictures().render_words(doc, width, height, Affine::scale(f64::from(density)), &options);
     crate::canvas::color_image_owned(image)
 }
 

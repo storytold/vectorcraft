@@ -42,11 +42,12 @@ pub mod handles;
 pub mod hit;
 mod id_index;
 pub mod image_quad;
-pub use id_index::{path_copies, path_lookups, tree_walks};
+pub use id_index::{IdMap, IdSet, path_copies, path_lookups, tree_walks};
 pub mod ink_names;
 pub mod inks;
 mod inline;
 pub mod intertwine;
+pub mod kept_results;
 pub mod shared;
 mod symbol_export_type;
 mod symbol_nine_slice;
@@ -79,6 +80,8 @@ mod mem;
 pub use mem::{appearance_heap_bytes, paint_heap_bytes};
 pub mod metadata;
 pub mod mockup;
+mod mojikumi_names;
+pub mod named_space;
 mod nearest;
 pub use nearest::NearestFinder;
 pub mod node;
@@ -98,7 +101,7 @@ pub mod png_rows;
 pub mod ppi;
 pub mod process_setting;
 pub mod profiles;
-mod pucker_bloat;
+pub mod pucker_bloat;
 pub mod puppet;
 pub mod random_transform;
 pub mod range;
@@ -178,7 +181,7 @@ pub use graph::{
     SERIES_LINE_WIDTH, SeriesPaint, SeriesStrokeStyle, TickLength, ValueAxisSide, default_gray, default_series_color,
 };
 pub use hit::{Hit, HitKind};
-pub use links::{LinkInfo, PlacementOptions};
+pub use links::{LinkInfo, LinkedPixels, PlacementOptions};
 pub use live::{
     BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSplit, EnvelopeKind,
     GradientMesh, MeshPoint,
@@ -186,7 +189,6 @@ pub use live::{
 pub use live_paint::{GapOptions, GapSize};
 pub use metadata::{CopyrightStatus, DocMetadata};
 pub use node::Knockout;
-pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
     BentType, ChangedMasks, ClipPaintBounds, Clipped, Extras, ExtrasMut, HiddenTextPaint, ImageMarks, ImageObject, LAYER_COLORS, LayerColor,
@@ -196,6 +198,7 @@ pub use node::{
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use node::{MAX_THREE_D_MEMBERS, fewest_solid_members};
 pub use node::{RepeaterExtent, Scaling};
+pub use node::{changed_nodes, changed_nodes_where};
 pub use orient::OrientedBox;
 pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, StandIn, TileType};
 pub use perspective::PerspectiveAttachment;

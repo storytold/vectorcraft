@@ -740,13 +740,14 @@ impl Renderer {
     /// When a plug-in has been installed or removed since the last check
     /// ([`effects::plugin_revision`]), drop what the caches keep from plug-in effects: the effect
     /// geometry of paths with a plug-in effect, the cull bounds of objects that have one or hold one,
-    /// of symbol instances and placed documents and of the objects that hold them, the regions of clipping paths that
+    /// of objects measured by symbol or brush art ([`holds_named_art`]) and placed documents and of the
+    /// objects that hold them, the regions of clipping paths that
     /// have one or hold one, and the art drawn for the effects of
     /// objects that have a plug-in effect or hold one. Rasters of raster effects and evaluations of live objects hold
     /// the revision in their keys when what they draw has a plug-in effect (`fx::Inputs`,
     /// `live::resources_key`). Bounds kept for a pass over artboards are dropped for objects that
-    /// hold a plug-in effect, a symbol instance or a placed document, and all of those that hold
-    /// brush art are dropped ([`Self::let_go_of_pass_brush_art`]).
+    /// hold a plug-in effect, symbol or brush art or a placed document, and all the brush art kept for
+    /// it is dropped ([`Self::let_go_of_pass_brush_art`]).
     ///
     /// The same caches are dropped when a live-effect plug-in that paints its pieces is installed
     /// and the names of `doc`'s swatches or patterns have changed since the last check: whether its
@@ -766,17 +767,18 @@ impl Renderer {
             self.paint_names = names;
         }
         if stale {
-            self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !measures_symbol_art(&e.0) && !crate::holds_placed_document(&e.0));
+            // The art of symbols, brushes and placed documents can hold a plug-in effect.
+            let measures = |n: &Node| holds_plugin_effect(n) || holds_named_art(n) || crate::holds_placed_document(n);
+            self.pass_bounds.retain(|_, e| !measures(&e.0));
             self.let_go_of_pass_brush_art();
             self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !measures_symbol_art(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_geom.retain(|e| !effects::has_plugin_effect(&e.node));
             // The members of a group, symbol art and placed documents can hold a plug-in effect.
             self.fx_stages.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_reach.retain(|_, e| !holds_plugin_effect(&e.group));
-            self.shown_bounds
-                .retain(|_, e| e.0.upgrade().is_some_and(|n| !holds_plugin_effect(&n) && !holds_instance(&n) && !crate::holds_placed_document(&n)));
-            self.geom.retain(|_, e| !holds_plugin_effect(&e.node) && !holds_instance(&e.node) && !crate::holds_placed_document(&e.node));
-            self.forget_wide_layers(|n| holds_plugin_effect(n) || holds_instance(n) || crate::holds_placed_document(n));
+            self.shown_bounds.retain(|_, e| e.0.upgrade().is_some_and(|n| !measures(&n)));
+            self.geom.retain(|_, e| !measures(&e.node));
+            self.forget_wide_layers(measures);
             // The art of a group holds what its members' plug-in effects draw.
             self.fx_arts.retain(|(node, ..)| !holds_plugin_effect(node));
             // A clipping path's plug-in effects shape the region it clips to.
@@ -1479,6 +1481,7 @@ impl Renderer {
         // doesn't dim it: it is no object around the isolated one.
         let shared_masks = std::mem::take(&mut self.shared_masks);
         let settled = std::mem::replace(&mut self.isolation_settled, true);
+        let brush = std::mem::take(&mut self.brush_overprints);
         let outer = (
             std::mem::take(&mut self.knockout),
             std::mem::take(&mut self.nested),
@@ -1541,6 +1544,7 @@ impl Renderer {
         (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture, self.queued, self.held) = outer;
         self.shared_masks = shared_masks;
         self.isolation_settled = settled;
+        self.brush_overprints = brush;
         if incomplete {
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
                 self.rasterize_band = Some(crate::RasterizeBand::Rejected);
@@ -1556,8 +1560,17 @@ impl Renderer {
     fn draw_arc_body(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         let outer = self.isolation_settled;
         self.isolation_settled = outer || f.opts.isolated == Some(a.id);
-        self.draw_arc_now(ctx, f, a);
+        self.in_blend_of(a, |r| r.draw_arc_now(ctx, f, a));
         self.isolation_settled = outer;
+    }
+
+    /// `draw`s `n`. In the art of a brush that blends as one picture, the inline graphics of type cover what is
+    /// below them in it, so [`Self::brush_overprints`] is off there.
+    fn in_blend_of(&mut self, n: &Node, draw: impl FnOnce(&mut Self)) {
+        let outer = self.brush_overprints;
+        self.brush_overprints &= n.blend == vectorcraft_color::BlendMode::Normal;
+        draw(self);
+        self.brush_overprints = outer;
     }
 
     /// [`Self::draw_arc_body`] with isolation mode's dimming settled for the isolated object.
@@ -1731,6 +1744,11 @@ impl Renderer {
 
     /// [`Self::draw_node`] after culling and Layer Options.
     fn draw_layer_node(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
+        self.in_blend_of(n, |r| r.draw_layer_node_in_brush(ctx, f, n));
+    }
+
+    /// [`Self::draw_layer_node`] with [`Self::brush_overprints`] as `n` has it.
+    fn draw_layer_node_in_brush(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
         // Isolation mode: the art around the isolated container draws dimmed (#833).
         if let Some((isolated, path)) = self.isolation_path(f) {
             // A container on the way down to it draws as usual: its members decide.
@@ -2233,11 +2251,14 @@ impl Renderer {
     /// copy of the art of a placed file (`kept`: kept between frames, see [`Self::draw_kept_node`]).
     pub(crate) fn draw_placed_art(&mut self, ctx: &mut RenderContext, f: &Frame, art: &Arc<Node>, kept: bool) {
         let outer = std::mem::replace(&mut self.made_again, !kept);
+        // The type in a symbol is part of that symbol's picture, not of a brush's art.
+        let brush = std::mem::take(&mut self.brush_overprints);
         if kept {
             self.draw_kept_node(ctx, f, art);
         } else {
             self.draw_forced_arc(ctx, f, art);
         }
+        self.brush_overprints = brush;
         self.made_again = outer;
     }
 

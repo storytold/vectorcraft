@@ -28,8 +28,9 @@
 //! the bytes, and such an entry says where they are (`"blob": [offset, length]`) instead of giving
 //! `data`; v5 may hold live stars; v6 may hold a document on an infinite canvas
 //! (`document.canvas`, [`INFINITE_CANVAS_SINCE`]), which no older version is written for. A save
-//! writes [`version_for`] the document unless told a version: 6 for an infinite canvas, 5 for a
-//! standard one, so apps that read version 5 open it. Every
+//! writes [`version_for`] the document unless told a version: 6 for an infinite canvas, a Pucker &
+//! Bloat amount past 100% either way or a Mojikumi set that VectorCraft 0.28 added, 5 for any other
+//! document, so apps that read version 5 open it. Every
 //! version loads, and [`save_with`] writes any of them for older apps (under the
 //! format name `drawcraft`, which every version reads). Readers reject files whose `version` is
 //! newer than they support.
@@ -43,7 +44,7 @@
 //! its Pucker & Bloat amounts halved when it opens
 //! ([`vectorcraft_doc::Document::migrate_pucker_bloat`]); [`save_with`] writes a version 3 document
 //! (version 1 with the Twist angles) with them doubled back for a file version older than
-//! [`LIVE_STAR_SINCE`]. A document before version 5 has its Scribble angles, which turned clockwise,
+//! [`EFFECT_VALUES_SINCE`]. A document before version 5 has its Scribble angles, which turned clockwise,
 //! negated when it opens ([`vectorcraft_doc::Document::migrate_scribble_angles`]), and they are
 //! negated back for the same file versions.
 #![forbid(unsafe_code)]
@@ -55,7 +56,11 @@ mod atomic;
 mod folder_flush;
 mod legacy;
 mod stream;
+#[cfg(not(target_arch = "wasm32"))]
+mod unfinished;
 mod unpack;
+#[cfg(windows)]
+mod windows_replace;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -72,12 +77,15 @@ use vectorcraft_doc::node::{MAX_BUFFERED_VALUES, MAX_READ_NODES, with_node_budge
 use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, Source, SourceError, free_memory};
 use vectorcraft_doc::{Document, ImageBlob};
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "test-access"))]
+pub use atomic::refuse_next_rename;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
 pub use atomic::{
-    OverwriteError, keep_permissions, name_taken, overwrite_cut_short, parent_flushed, put_in_place, read_only_location, rename_no_replace,
-    sync_file, write_atomic, write_atomic_checked, write_atomic_with, write_new_checked, write_new_with,
+    OverwriteError, Replacing, keep_permissions, name_taken, names_kept_content, overwrite_cut_short, parent_flushed, put_in_place,
+    read_only_location, rename_no_replace, sync_file, write_atomic, write_atomic_checked, write_atomic_checked_with, write_atomic_with,
+    write_atomic_with_check, write_new_checked, write_new_with,
 };
 use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
@@ -86,8 +94,14 @@ pub use craft_vectorcraft_format::{
     BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INFINITE_CANVAS_SINCE, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION,
     PREVIEW_MAX, is_compressed, json_part, sniff,
 };
+#[cfg(all(unix, not(target_arch = "wasm32"), feature = "test-access"))]
+pub use folder_flush::fail_next_folder_flush;
 use stream::{Counted, Out};
+#[cfg(not(target_arch = "wasm32"))]
+pub use unfinished::{copies_left_by_a_save, remove_unfinished};
 use unpack::Limits;
+#[cfg(windows)]
+pub use windows_replace::put as replace_keeping_permissions;
 
 /// The newest version VectorCraft writes and opens. The shared envelope crate also accepts version 7,
 /// for live hearts, arrows and gears, which this document model does not hold: such a file is
@@ -98,6 +112,17 @@ pub const VERSION: u32 = INFINITE_CANVAS_SINCE;
 /// Twist angles as they are. A save for an older version writes placed documents as the art they
 /// show, the radius in points and Twist angles negated back, as apps of those versions read them.
 pub const PLACED_SINCE: u32 = 4;
+
+/// The first version whose files keep Pucker & Bloat amounts and Scribble angles as they are.
+/// VectorCraft 0.25.3 to 0.27 open version 5 files without looking at the document's own version,
+/// move an anchor half its amount and turn the angles clockwise. A save for an older version than
+/// this writes both values as those apps read them, in a version 3 document. Version 5 files that
+/// hold a version 5 document (release candidates of 0.28 wrote them) open with their values as they
+/// are.
+///
+/// A change to what a stored value means needs a new document version, its conversion both ways,
+/// and a file version that apps reading the value the old way refuse or get converted.
+pub const EFFECT_VALUES_SINCE: u32 = INFINITE_CANVAS_SINCE;
 
 /// The most pixels on the longer side of the preview VectorCraft embeds ([`SaveOptions::preview`]):
 /// the largest thumbnail size of the freedesktop.org thumbnail specification (xx-large). Files saved
@@ -195,6 +220,12 @@ pub enum FormatError {
     /// share of [`DOCUMENT_CHUNK`].
     #[error("the document has more objects or path points than a VectorCraft file can hold. Save it in another format or split it.")]
     TooMuchArt,
+    /// Every artboard reaches beyond the canvas, whose coordinate limit this holds. Reading removes such
+    /// artboards and refuses a file with none left, so the file couldn't be opened again.
+    #[error(
+        "every artboard reaches beyond the canvas (more than {0} pt from the origin), so the file couldn't be opened again: make an artboard smaller or move it closer to the origin"
+    )]
+    ArtboardsBeyondCanvas(f64),
     #[error("can't encode the document: {0}")]
     Encode(String),
     /// The file can't be read any further, or the read was canceled.
@@ -254,6 +285,10 @@ pub struct SaveOptions {
     /// Settles the groups that placed documents become in a version older than [`PLACED_SINCE`]
     /// ([`placed_as_groups_settled`]). `None` leaves out the Pathfinder effects of those with a 3D effect.
     pub settle_groups: Option<fn(&mut Document)>,
+    /// Write a document whose artboards all reach beyond its canvas too, for a program that takes the
+    /// JSON itself, as an exporter plug-in does. [`load_file`] refuses such a file, so without this
+    /// writing it is the error [`FormatError::ArtboardsBeyondCanvas`].
+    pub artboards_beyond_canvas: bool,
 }
 
 /// The most decimal places [`SaveOptions::precision`] rounds path geometry to.
@@ -272,6 +307,7 @@ impl Default for SaveOptions {
             pdf_compatible: None,
             precision: None,
             settle_groups: None,
+            artboards_beyond_canvas: false,
         }
     }
 }
@@ -340,27 +376,40 @@ struct Body {
     limited: Limited,
 }
 
-/// The effect settings, a hidden effect's too, that the version [`save_to`] wrote can't hold: the
-/// file has the nearest value the apps of that version take, so its art looks different there and
-/// when it opens here again.
+/// What opens changed from the file [`save_to`] wrote.
+///
+/// For the settings of effects (a hidden effect's too) and paragraphs that the file's version can't
+/// hold, the file has the nearest value the apps of that version take, so its art looks different
+/// there and when it opens here again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Limited {
-    /// A Pucker & Bloat amount past 100% either way, before version [`LIVE_STAR_SINCE`]
+    /// Objects, artboards or guides, the ruler origin or the center of the drawing area beyond the
+    /// canvas, which reading removes or resets ([`Document::has_beyond_canvas`]).
+    pub beyond_canvas: bool,
+    /// A Pucker & Bloat amount past 100% either way, before version [`EFFECT_VALUES_SINCE`]
     /// ([`Document::store_legacy_pucker_bloat`]).
     pub pucker_bloat: bool,
     /// A Color Halftone radius outside 4 to 127 pt, before version [`PLACED_SINCE`]
     /// ([`Document::halftone_radii_to_points`]).
     pub halftone_radius: bool,
+    /// A Mojikumi set that apps before version [`EFFECT_VALUES_SINCE`] don't know
+    /// ([`Document::store_known_mojikumi`]).
+    pub mojikumi: bool,
 }
 
 /// `doc` as [`save_to`] writes it with `o`: without editing-mode working copies, with placed
 /// documents as their art for older versions, path geometry rounded to `o.precision`, and its
 /// images taken out. An infinite canvas is refused for a version older than
-/// [`INFINITE_CANVAS_SINCE`]: apps of those versions would remove its far art.
+/// [`INFINITE_CANVAS_SINCE`]: apps of those versions would remove its far art. A document whose
+/// artboards all reach beyond its canvas is refused too, since reading refuses it, unless
+/// `o.artboards_beyond_canvas` is set.
 fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     let version = o.version;
     if doc.canvas.is_infinite() && version < INFINITE_CANVAS_SINCE {
         return Err(FormatError::InfiniteCanvasTooOld(version));
+    }
+    if !o.artboards_beyond_canvas && !doc.artboards.is_empty() && !doc.artboards.iter().any(|a| doc.canvas.contains_rect(a.rect)) {
+        return Err(FormatError::ArtboardsBeyondCanvas(doc.coord_limit()));
     }
     let mut d = doc.without_edit_modes().into_owned();
     // Ruler guides are saved in the document's `guides` list, as before they were nodes, so every
@@ -387,19 +436,21 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     if let Some(decimals) = o.precision {
         d.round_geometry(decimals.min(MAX_PRECISION));
     }
+    let beyond_canvas = d.has_beyond_canvas(d.canvas);
     // The blobs go in the file's `images` (only those the document uses).
     let blobs = std::mem::take(&mut d.images);
     if version < 3 {
         d.store_legacy_color_profiles();
     }
-    // Every app that doesn't read version 5 moves an anchor half its Pucker & Bloat amount. (So do
-    // VectorCraft 0.25.3 to 0.27.0, which read version 5 with the amounts as they are.) Before the
-    // conversions below, which mark the document a still earlier version. Those apps also turn a
+    // Every app that doesn't read version 6 moves an anchor half its Pucker & Bloat amount. Before
+    // the conversions below, which mark the document a still earlier version. Those apps also turn a
     // Scribble's lines clockwise, whose conversion comes first: it leaves an earlier document alone.
-    let mut limited = Limited::default();
-    if version < LIVE_STAR_SINCE {
+    let mut limited = Limited { beyond_canvas, ..Limited::default() };
+    if version < EFFECT_VALUES_SINCE {
         d.store_legacy_scribble_angles();
         limited.pucker_bloat = d.store_legacy_pucker_bloat();
+        // Those apps refuse a file that names a Mojikumi set they don't know.
+        limited.mojikumi = d.store_known_mojikumi();
     }
     // Apps before version 4 take Color Halftone's Max Radius in points (#3260), and predate
     // 0.21.0, turning Twist the other way. The radii first: their conversion runs only on a
@@ -530,11 +581,21 @@ pub fn save(doc: &Document, pretty: bool) -> Vec<u8> {
     save_with(doc, &SaveOptions { pretty, version: version_for(doc), ..SaveOptions::default() }).unwrap_or_default()
 }
 
-/// The version a save writes `doc` in when no version is asked for: [`INFINITE_CANVAS_SINCE`] for
-/// a document on an infinite canvas, and [`LIVE_STAR_SINCE`] for one on a standard canvas, which
-/// holds everything such a document has and which apps that read version 5 open.
+/// The version a save writes `doc` in when no version is asked for: the lowest from
+/// [`LIVE_STAR_SINCE`] that holds everything the document has, so that apps that read version 5 open
+/// it when they can show it. It is [`INFINITE_CANVAS_SINCE`] for a document on an infinite canvas and
+/// [`EFFECT_VALUES_SINCE`] for one with a Pucker & Bloat amount past 100% either way or a Mojikumi
+/// set that apps of version 5 don't know. The working copy of an opacity mask or a symbol being
+/// edited isn't saved and doesn't count.
 pub fn version_for(doc: &Document) -> u32 {
-    if doc.canvas.is_infinite() { INFINITE_CANVAS_SINCE } else { LIVE_STAR_SINCE }
+    let doc = doc.without_edit_modes();
+    if doc.canvas.is_infinite() {
+        INFINITE_CANVAS_SINCE
+    } else if doc.has_uncapped_pucker_bloat() || doc.has_late_mojikumi() {
+        EFFECT_VALUES_SINCE
+    } else {
+        LIVE_STAR_SINCE
+    }
 }
 
 /// Documents up to this many objects are saved pretty-printed (readable, diffable); larger ones
@@ -565,8 +626,8 @@ const JSON_CHUNK: usize = 64 << 10;
 /// [`save_with`], written to `w` as it is made: the JSON is serialized straight into it (through
 /// the compressor when compressing) and the images are copied in from the document, so the file
 /// is never held in memory as a whole. Give it a buffered writer. On an error `w` has part of a
-/// file: write to a temporary file ([`write_atomic_with`]). Returns the settings that the version
-/// written can't hold.
+/// file: write to a temporary file ([`write_atomic_with`]). Returns the effect settings the version
+/// can't hold and whether reopening removes or resets anything beyond the canvas.
 pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited, FormatError> {
     save_to_within(doc, o, Limits::default(), save_budget(), w)
 }
@@ -992,6 +1053,8 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
     // before the radii, whose conversion marks the document today's version.
     doc.migrate_pucker_bloat();
     doc.migrate_scribble_angles();
+    // A file for an earlier app holds a known preset beside a paragraph style's custom Mojikumi set.
+    doc.restore_style_mojikumi();
     // A document before version 3: Color Halftone's Max Radius in points becomes pixels (#3260).
     doc.migrate_halftone_radii();
     doc.fix_next_id();
@@ -2408,7 +2471,7 @@ mod tests {
             let json = String::from_utf8(unpack::Unpacked::new(&bytes).unwrap().json().to_vec()).unwrap();
             let at = json.find("\"amount\":").unwrap() + "\"amount\":".len();
             let saved: f64 = json[at..].split([',', '}']).next().unwrap().trim().parse().unwrap();
-            assert_eq!(saved, if version < LIVE_STAR_SINCE { 80.0 } else { 40.0 }, "file version {version}");
+            assert_eq!(saved, if version < 6 { 80.0 } else { 40.0 }, "file version {version}");
             assert_eq!(amount(&load(&bytes).unwrap()), 40.0, "file version {version} opens as it was");
         }
         for version in 1..4 {
@@ -2416,6 +2479,77 @@ mod tests {
             let old = load(&save(&d, false)).unwrap();
             assert_eq!((old.version, amount(&old)), (vectorcraft_doc::FORMAT_VERSION, 20.0), "document version {version}");
         }
+    }
+
+    /// Without a version asked for, a document is written as version 5 while that holds its Pucker &
+    /// Bloat amounts and Mojikumi sets, and as version 6 when it doesn't. A version 5 file asked for
+    /// has the nearest values and is reported.
+    #[test]
+    fn a_save_without_a_version_writes_6_for_values_that_5_cannot_hold() {
+        use vectorcraft_doc::{CharStyle, Mojikumi, NodeKind, TextObject};
+        let doc = |amount: f64, mojikumi: Mojikumi| {
+            let mut d = Document::new(100.0, 100.0);
+            let (l, id) = (d.layers[0].id, d.alloc_id());
+            let mut type_object = TextObject::point(craft_geom::Point::new(10.0, 10.0), "「あ」", CharStyle::default());
+            type_object.para.mojikumi = mojikumi;
+            let mut n = Node::new(id, NodeKind::Text(Box::new(type_object)));
+            let params = serde_json::json!({"amount": amount});
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.puckerBloat".into(), params, visible: true });
+            d.insert(Some(l), 0, n).unwrap();
+            d
+        };
+        let mojikumi = Limited { mojikumi: true, ..Limited::default() };
+        for (d, version, limited, set) in [
+            (doc(100.0, Mojikumi::YakumonoHankaku), 5, Limited::default(), Mojikumi::YakumonoHankaku),
+            (doc(-100.5, Mojikumi::LineEndHalf), 6, Limited { pucker_bloat: true, ..Limited::default() }, Mojikumi::LineEndHalf),
+            (doc(50.0, Mojikumi::TsumeGumi), 6, mojikumi, Mojikumi::YakumonoHankaku),
+            (doc(50.0, Mojikumi::GyomatsuYakumonoZenkakuOrHankaku), 6, mojikumi, Mojikumi::LineEndHalf),
+        ] {
+            assert_eq!(load_info(&save(&d, false)).unwrap().1.version, version, "{limited:?}");
+            assert_eq!(save_to(&d, &SaveOptions { version: 6, ..SaveOptions::default() }, Vec::new()).unwrap(), Limited::default());
+            let mut five = Vec::new();
+            assert_eq!(save_to(&d, &SaveOptions { version: 5, ..SaveOptions::default() }, &mut five).unwrap(), limited);
+            let back = load(&five).unwrap();
+            assert_eq!(version_for(&back), 5, "the values it was given fit");
+            let NodeKind::Text(type_object) = &back.layers[0].children().unwrap()[0].kind else { panic!("the type") };
+            assert_eq!(type_object.para.mojikumi, set, "a set earlier apps know");
+        }
+    }
+
+    /// The working copy of an opacity mask being edited isn't saved, so its values don't ask for
+    /// version 6.
+    #[test]
+    fn the_layer_of_a_mask_being_edited_does_not_choose_the_version() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.alloc_id();
+        let mut copy = Node::layer(layer, "Mask", vectorcraft_doc::LayerColor::Preset(1));
+        let params = serde_json::json!({"amount": 150.0});
+        copy.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.puckerBloat".into(), params, visible: true });
+        d.layers.push(std::sync::Arc::new(copy));
+        assert_eq!(version_for(&d), 6, "an ordinary layer");
+        d.mask_edit = Some(vectorcraft_doc::MaskEdit { object: vectorcraft_doc::NodeId(99), layer });
+        assert_eq!(version_for(&d), 5);
+        assert_eq!(load_info(&save(&d, false)).unwrap().1.version, 5);
+    }
+
+    /// Release candidates of 0.28 wrote version 5 files with a version 5 document, whose values are
+    /// those of today: they open as they are.
+    #[test]
+    fn a_version_5_file_with_a_version_5_document_keeps_its_values() {
+        let mut d = Document::new(100.0, 100.0);
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        let mut look = Appearance::default_art();
+        for (effect, params) in
+            [("distort.puckerBloat", serde_json::json!({"amount": 150.0})), ("stylize.scribble", serde_json::json!({"angle": 40.0}))]
+        {
+            look.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+        }
+        d.insert(Some(l), 0, Node::path(id, shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0)), look.clone())).unwrap();
+        let mut file: serde_json::Value = serde_json::from_slice(&save(&d, false)).unwrap();
+        assert_eq!((&file["version"], &file["document"]["version"]), (&6.into(), &5.into()));
+        file["version"] = 5.into();
+        let back = load(&serde_json::to_vec(&file).unwrap()).unwrap();
+        assert_eq!(back.node(id).unwrap().appearance.effects, look.effects);
     }
 
     /// A Scribble's angle turns counterclockwise since document version 5: a document from before
@@ -2435,7 +2569,7 @@ mod tests {
             let json = String::from_utf8(unpack::Unpacked::new(&bytes).unwrap().json().to_vec()).unwrap();
             let at = json.find("\"angle\":").unwrap() + "\"angle\":".len();
             let saved: f64 = json[at..].split([',', '}']).next().unwrap().trim().parse().unwrap();
-            assert_eq!(saved, if version < LIVE_STAR_SINCE { -40.0 } else { 40.0 }, "file version {version}");
+            assert_eq!(saved, if version < 6 { -40.0 } else { 40.0 }, "file version {version}");
             let back = load(&bytes).unwrap();
             assert_eq!((back.version, angle(&back)), (vectorcraft_doc::FORMAT_VERSION, 40.0), "file version {version} opens as it was");
         }
@@ -2962,7 +3096,7 @@ mod tests {
             let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             let (document, saved) = match version {
                 ..4 => (1, r#""angle":-30.0"#),
-                4 => (3, r#""angle":30.0"#),
+                4 | 5 => (3, r#""angle":30.0"#),
                 _ => (now, r#""angle":30.0"#),
             };
             assert_eq!(v["document"]["version"], document, "file version {version}");
@@ -2985,7 +3119,7 @@ mod tests {
         assert!(matches!(load(&serde_json::to_vec(&v).unwrap()), Err(FormatError::TooNew(99))));
     }
 
-    /// A standard canvas is saved as version 5, which VectorCraft 0.25 and 0.26 read, and a
+    /// A standard canvas is saved as version 5, which VectorCraft 0.25.3 to 0.27 read, and a
     /// version 6 file reads, in each form a reader takes, with every version newer than 6 refused.
     #[test]
     fn standard_files_are_version_5_and_version_6_files_read() {

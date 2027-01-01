@@ -247,6 +247,8 @@ pub struct Renderer {
     letters_grids: FrameCache<frame::ArtInTypeGrid, (std::sync::Weak<Node>, (Affine, AntiAlias))>,
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
+    /// Whether small frames are rasterized on the calling thread ([`Self::for_pictures`]).
+    for_pictures: bool,
     geom: PtrMap<usize, GeomEntry>,
     /// Objects with effects as Outline view draws and measures them, without those effects, by the
     /// address of the object (see [`Self::plain_in`]): the object, its copy and the frame stamp
@@ -335,6 +337,9 @@ pub struct Renderer {
     /// How many outlines of such art `strokes` has been given since they were last let go
     /// ([`Self::forget_made`]).
     made_strokes: usize,
+    /// Whether the art being drawn is that of a brush on a stroke that shows overprinting: the inline graphics
+    /// and color glyphs of its type then darken what is below them ([`Self::draw_type_picture`]).
+    brush_overprints: bool,
     /// Whether the art being drawn was made by a live object or an effect.
     in_made_art: bool,
     /// How much of that art the frame has drawn, counted for [`RenderOptions::made_art`].
@@ -737,6 +742,7 @@ impl Default for Renderer {
 #[cfg(test)]
 use tests::fontchange as tests_fontchange;
 
+mod black_on_screen;
 mod blobs;
 mod bounds;
 mod clock;
@@ -754,6 +760,7 @@ mod thin;
 mod threads;
 mod view_items;
 
+pub use black_on_screen::{rich_black_on_screen, save_rich_black_on_screen, set_rich_black_on_screen_by, take_back_rich_black_on_screen};
 pub use bounds::with_path_brush_hits;
 pub use bounds::{
     bounds_within_limit, brush_art_bounds_with, brush_art_meets_with, drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art,

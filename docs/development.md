@@ -121,7 +121,7 @@ When the interface thread stays in one part of a frame for 3 s (VectorCraft's ow
 
 | Variable | Effect |
 |---|---|
-| `VECTORCRAFT_CONTROL_PORT` | Same as `--control <port>`, which overrides it; a value that isn't a port from 1 to 65535 stops the app |
+| `VECTORCRAFT_CONTROL_PORT` | Same as `--control <port>`, which overrides it; 0 picks a free port, and a value that isn't a port from 0 to 65535 stops the app. Both need a folder to read from and one to write to, or neither while the person lets agents use files outside their folders ([Confining file access](control-protocol.md#confining-file-access)) |
 | `VECTORCRAFT_IN_WINDOW_MENUS` | Any value but empty or `0`: same as `--in-window-menus` (see [macOS: the menu bar](#macos-the-menu-bar)) |
 | `VECTORCRAFT_PRESENT_MODE` | Same as `--present-mode`, which overrides it: `fifo`, `autovsync` or `novsync`; any other value stops the app (see [Desktop graphics processor](#desktop-graphics-processor)) |
 | `VECTORCRAFT_FRAME_LATENCY` | Same as `--frame-latency`, which overrides it: `1` to `3` frames; any other value stops the app (see [Desktop graphics processor](#desktop-graphics-processor)) |
@@ -239,9 +239,9 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   stack, which puts the UI language's faces after the interface face (ahead of it for a script
   that face lacks and that doesn't fit a Latin row, such as Georgian), then the other scripts'
   faces, then the installed fonts it finds for other scripts on the desktop. On the web the
-  `startup` and `demand` faces of `crates/text/web-fonts.txt` are served under `fonts/ui/`
-  instead (`cargo xtask web-fonts`, the Trunk hook, publishes them there): the stack fetches the UI
-  language's at once and the others the first time text needs them.
+  interface fetches the `startup`, `demand` and `background+interface` faces from their
+  `fonts/<sha16>/<file>` URLs. It fetches the UI language's faces at once and the others when
+  text needs them.
 - Document tab titles: desktop builds also embed the Noto Sans Condensed SemiBold row of the
   checkout's opt-in `fonts/latin-manifest.txt` (`Embed::tab_face` in `crates/text/build.rs`).
   By default, document tab titles use this face, scaled to the x-height of the
@@ -307,19 +307,26 @@ Desktop builds load craft-fonts' Arabic families into the document font database
 Arabic first, the fallback for Arabic text; the others are picked by name).
 
 The web build doesn't embed them (wasm size). Instead `crates/text/web-fonts.txt` lists the faces
-it fetches from beside the wasm, `startup` (before the app starts), `background` (after) or `demand`
-(only when the interface's text needs the face's script):
+it fetches from beside the wasm. `startup` faces load before the app starts, `background` faces
+load afterward for documents, and `demand` faces load when the interface needs them.
+`background+interface` faces such as NanumGothic load in the background for document fallback
+and can also be requested by the interface.
 
 - `crates/text/build.rs` turns the list into `vectorcraft_text::WEB_FONTS` (URL
   `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest) and `SERVED_FONTS` (the
-  `startup` and `demand` faces, with their URLs in `fonts/ui/`).
-- `cargo xtask web-fonts` (`xtask/src/web_fonts.rs`), the Trunk `post_build` hook, copies the files,
-  checking each one's SHA-256. The `startup` and `background` faces go to `fonts/<sha16>/`, and the
-  `startup` and `demand` faces to `fonts/ui/`. A listed face the checkout lacks is skipped with a
-  warning, as in `build.rs`, so an older craft-fonts just means fewer fonts.
-- `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, for documents from the URLs in
-  `WEB_FONTS` (without the `demand` faces) and for the interface from those in `SERVED_FONTS`. It logs
-  `web font …` for any document font that fails.
+  `startup`, `demand` and `background+interface` faces, with the same URLs).
+- `cargo xtask web-fonts` (`xtask/src/web_fonts.rs`), the Trunk `post_build` hook, copies each file
+  there once with its license, checking the font's SHA-256. A listed face the checkout lacks is
+  skipped with a warning, as in `build.rs`, so an older craft-fonts just means fewer fonts.
+- `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, for documents from `WEB_FONTS`
+  (without the `demand` faces) and for the interface from `SERVED_FONTS`. It logs
+  `web font …` for any document font that fails. A request that gets no bytes for 30 seconds is ended
+  (`font_download.rs`). When it brought at least 64 KiB, the app asks at once for the rest of the file
+  with a `Range` request; a server without byte ranges sends the whole file again. Otherwise the fetch
+  fails. The interface font stack fetches its faces again later and continues from the bytes that
+  arrived. The document font database does without a `startup`, `background` or
+  `background+interface` face until the page loads again. The app checks each complete file against its
+  SHA-256.
 
 Try it: `cd apps/vectorcraft-web && CRAFT_FONTS_DIR=$PWD/../../../craft-fonts trunk serve`. To serve
 another craft-fonts face on the web, add a line to `web-fonts.txt`.
@@ -505,7 +512,7 @@ The pull request gate runs on Linux and gives each test a process of its own. Th
 - `clock-step`: test code adds to a `SystemTime`, or takes from it, a duration that is not a whole number of 100 ns steps. Windows drops the rest, so `clock + Duration::from_nanos(1)` equals `clock` there. Use `Duration::from_nanos(100)` or more. The rule works out the nanoseconds through constants, locals, sums and products. An `Instant` and a plain `Duration` can take any step.
 - `shared-folder`: two tests of one file use the same folder under `std::env::temp_dir()`, and one of them, or the function that makes the folder, removes it. A process id in the name does not tell two tests of one process apart. Use `vectorcraft_testkit::TempDir`, or give each test a name of its own.
 - `shared-color`: a unit test assigns a document color profile (`edit.assignProfile`), or changes Color Settings, in the process it shares. Other tests then convert colors through that profile, also when the change is made inside `cms::with_active`. Start the test with `if !in_own_process("path::of::the_test") { return; }` (`crate::tests::in_own_process` in the engine and the renderer, `crate::testing::in_own_process` in the app). A test that starts its child process itself has to do so, and return, in the branch that runs without the child's variable or argument: `if std::env::var_os(CHILD).is_none() { … return; }`. The rule also reports a test that makes the change through a function of its file. Put the guard in each test and not in the function: a guard there starts the test it names, and another test that calls the function then checks nothing.
-- `shared-state`: a test changes another setting of the whole process with nothing that holds the tests beside it back: the hyphenation exceptions, the trimming of inner stroke lobes, the font folders, the proof view, the language pack backend, Safe Mode, or, in an integration test, a language other than English. Start the test with `in_own_process`, or hold a guard from its first line (`let _serial = serial();`) that every test reading the setting takes. A guard does not restore the setting: put the earlier value back before the guard goes away, also when the test fails, in the `Drop` of a value declared after the guard. `SETTERS` in `xtask/src/test_lint/shared_state.rs` lists the functions. The rule leaves out the only test of a file in the `tests` folder itself, and a call that sets the value in use again. In a unit test of an engine crate, a guard is not enough for a change of the fonts or the Language packs, because the documents of the tests beside it get a new revision: the commands of `FONT_COMMANDS` in the same file (such as `text.rescanFonts`), the `fontsFolder` preference, `loadDocumentFonts` as a preference or in an open and the `load_document_fonts` field (each unless set to `false`), `use_document_fonts`, `fonts_changed`, `packs_changed` and `packs::set_backend`, also with the backend in use, need `in_own_process`.
+- `shared-state`: a test changes another setting of the whole process with nothing that holds the tests beside it back: the hyphenation exceptions, the trimming of inner stroke lobes, how previews show pure CMYK black (the `blackOnScreen` preference), the font folders, the proof view, the language pack backend, Safe Mode, or, in an integration test, a language other than English. Start the test with `in_own_process`, or hold a guard from its first line (`let _serial = serial();`) that every test reading the setting takes. A guard does not restore the setting: put the earlier value back before the guard goes away, also when the test fails, in the `Drop` of a value declared after the guard. `SETTERS` and `PREFERENCES` in `xtask/src/test_lint/shared_state.rs` list the functions and the preferences. The rule leaves out the only test of a file in the `tests` folder itself, and a call that sets the value in use again. In a unit test of an engine crate, a guard is not enough for a change of the fonts or the Language packs, because the documents of the tests beside it get a new revision: the commands of `FONT_COMMANDS` in the same file (such as `text.rescanFonts`), the `fontsFolder` preference, `loadDocumentFonts` as a preference or in an open and the `load_document_fonts` field (each unless set to `false`), `use_document_fonts`, `fonts_changed`, `packs_changed` and `packs::set_backend`, also with the backend in use, need `in_own_process`.
 - `cache-key`: two tests of one file call `placed_document::prime` with one literal key. The cache of placed files belongs to the process, so each test can draw the file of the other. Give each test a key of its own. The rule follows the key through the `PlacedDocument`, locals, constants, and the parameters of the file's functions and closures. It does not follow a key from `format!` or an `if`, or compare the keys of two files. It does not report two tests that each keep the guard of one lock, such as `serial()` or `TURN.lock()`, in a local until they use the key. Name a lock of another file by the same path in both tests.
 
 The name in `in_own_process` has to be that of the test the guard is in, with all its modules, or without any for a helper that adds them. A guard that names another test starts that one and returns, so the test checks nothing. The last four rules report such a guard and do not count that test beside another one.
@@ -661,11 +668,13 @@ egui keeps the nodes of an accessibility tree in a hash map and lists them in th
 
 ### Values, messages and frames a test loses
 
-The lint also fails on a hit of these seven rules:
+The lint also fails on a hit of these nine rules:
 
+- `hidden-error`: `assert!(s.execute(id, &params).is_ok())` fails without the error, so a log from another system does not say what went wrong. Show it in the message, `assert!(r.is_ok(), "{:?}", r.err())`, or call `unwrap` where the test checks more. The rule reads `assert!`, `debug_assert!` and `prop_assert!`, and each operand of an outer `&&`. It does not report a message that shows the result by its name (the same call in the message runs again and can give another result), the result of `catch_unwind` or of the `join()` of a thread, whose panic is in the log already, or a test with `#[should_panic]`. A test that `only-weak` finds gets no second hit, also when a comment allows that one.
+- `either-outcome`: `assert!(matches!(r, Ok(_) | Err(TOO_LARGE)))` and `assert!(r.is_ok() || r.is_err())` pass when the call succeeds and when it fails, so a change from one to the other passes too. Assert the outcome that the code has for this input. The rule reports a `matches!` that takes an `Ok` and an `Err` when one of them takes any value, and an `||` of the two opposite answers about one expression. It does not report a pattern with an `if`, or one that names both values (`Ok(3) | Err(3)`).
 - `dropped-parse`: a test collects parsed values with `filter_map(|t| t.parse().ok())` or `flat_map(|t| t.parse())`. A value that the code wrote wrong, such as `12pt`, is then not in the list, and the assertions about the rest pass. Leave out what is no value by what it is, then `unwrap` each parse: `d.split(' ').filter(|t| !t.is_empty()).map(|t| t.parse::<f64>().unwrap())`. The rule also reads `from_str`, `from_str_radix`, a `.parse().ok()?` inside the closure, and a function or closure of the file that is passed by name. It does not report `find_map`, or a parse with a value to use instead (`.ok().unwrap_or(0)`).
 - `message-borrow`: the message of an `assert_eq!` or `assert_ne!` borrows or locks a value that a compared operand still holds, as in `assert_eq!(lefts(&panel.app()), [10.0], "{}", panel.app().ui.status)`. When the values differ, the test panics with `RefCell already mutably borrowed` instead of its message, and with a `Mutex` it hangs. Bind the compared value to a local first, or let a helper take the panel and borrow the app itself. `assert!` drops the values of its condition before it writes the message, so it is not reported.
-- `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`.
+- `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`. The rule also reports `ctx.run_ui(…).shapes`, and `let out = ctx.run_ui(…);` when the rest of the block reads only other fields of `out` or drops it: write `let mut out` and call `out.textures_delta.clear()`. Clearing both `out.textures_delta.set` and `out.textures_delta.free` counts too. An assignment to `out` drops the frame that it had, so clear that one first, unless the new value is made from it (`out = painted(out)`). An `out` that the test gives to a function or returns is not followed.
 - `idle-frame`: a test draws the app with `tick` or `app_frame` and expects a `repaint_delay` of `Duration::MAX`, so no more frames. The app scans the system's fonts in the background and asks for a frame when the scan ends, so the test fails when that happens during the frame. Call `vectorcraft_text::FontDb::global().wait_for_installed()` before the first frame. The rule follows the functions of the same file. A wait inside an `if` still counts. It does not report a comparison that ends a loop, or a test that calls a function of another file with `settle` or `steady` in its name.
 - `replaced-window`: a test opens a file or a dialog in its app and then calls `threaded(&mut app)` or `with_jobs(&mut app, …)` of the `background` test module. Both give the app a new window, and the open dialogs stay in the old one, so the test does not find them. Call `threaded_in_window(&mut app)`, which keeps the window, or give the app its jobs before the dialog opens. The rule follows the functions of the same file. It does not find a dialog that a command opens.
 - `unmade-folder`: a test saves a file to a path such as `dir.file("doc/art.vectorcraft")` in a test folder it has just made, and nothing before the save names the folder `doc`. The save fails, because it makes no folders. Call `std::fs::create_dir_all(dir.file("doc"))` first. The rule does not read a `Folder` that the file defines or gets from an `include!`.
@@ -840,6 +849,12 @@ A TIFF file can hold several images, and the first of them can be a small previe
 
 - `uncut-outline` reports `node_outline` in the code of `crates/tools/src` and `crates/engine/src/cmd` that ships, unless the function also uses `shape_builder_shapes`, `shown_paths`, `clip_area` or `is_masked`. `shape_builder_shapes` cuts a path to every mask around it. `shown_paths` cuts the paths inside the object it gets to the masks inside that object. Give it the outermost clip group to include all the masks. `clip_area` gives the outline that one clip group clips to. It leaves the group's members uncut. The rule does not follow an import under another name or check which object a helper gets. It does not find a function that reads the path of an object without `node_outline`, and it does not read `builder/clipped.rs`, which holds the helpers. When no mask can be around the path, or the tool changes hidden parts on purpose, write `// test-lint: allow uncut-outline <reason>` on the line above.
 
+### Live effects in brush art
+
+`vectorcraft_brush::reach`, `reach_within` and `reach_inside` measure how far a brush paints past a path from the definition of the brush. They leave out the live effects in the brush art, such as an Offset Path, which can paint much farther. `BrushArtBaker::reach` in `crates/effects` gives what those effects add. Code that culls or crops an object by its box needs both.
+
+- `brush-reach` reads code that ships under `crates/`, skipping `crates/brush`. It skips `apps/`. It reports each use of the three functions through `vectorcraft_brush::`. It does not report a result compared with 0, which only asks whether there is a brush. It also does not report a function that calls `draws_live_brush_art`, `reach_past_paths`, `reach_past_paths_within`, `live_art_reach` or a method `reach` with three or more arguments, as that of `BrushArtBaker` takes. The rule does not check which object those calls get, and it does not follow an imported name. When the code draws no brush art, or its caller adds the effects, write `// test-lint: allow brush-reach <reason>` on the line above.
+
 ### The clipping path of a group
 
 Files keep the clipping path of a clip group or clipping layer first among its members, under the art. An open document keeps it on top and marks it, except in art that it mounts only for a time, which keeps the order of a file. Take it with `Node::clipping_path` or `Node::clipping_path_index`. For a list of members, use `clipping_path_in` or `split_clipping_path` of `vectorcraft_doc`.
@@ -851,6 +866,12 @@ Files keep the clipping path of a clip group or clipping layer first among its m
 A Transform effect with Random on takes its values by the id of its object. `settle_own` in `crates/doc/src/random_transform.rs` writes the values of that id into the effect, so that a copy with another id draws the same. The steps of a blend and the copies of a repeat are drawn with the effects of their keys and sources under id 0, so `settle_own` on a key or a source moves them.
 
 - `settled-copies` reports a call of `settle_own` in the code that ships when every object in some art gets it: a function that reads `children_mut` and calls itself, or a loop or a closure over `children_mut`. Call `random_transform::settle_for_new_ids` when the objects get other ids, or leave out what is in a blend or a repeat, as `effects::settle_random` does. The rule does not report a function that names both `Blend` and `Repeat`, or a call in an `if` or a `match`, such as one for objects with id 0. It does not know which objects the art can have. Where it can hold neither a blend nor a repeat, write `// test-lint: allow settled-copies <reason>` on the line above.
+
+### Numbers and switches of an effect
+
+A file can store a number of an effect as text, such as `"10 pt"`, and a switch as `1` or `0`. The effects draw with these values. They read them with the functions of `crates/doc/src/random_transform.rs`: `num` for a number with a default, `number` for one that can be missing, `flag` for a switch and `copies` for the copies of a Transform. Code that shows or compares all the parameters takes them from `effects::drawn_params`, which gives the numbers and switches that the effect draws with. Three numbers are not read from text, and the effect draws with their default instead: the `precision` of a Pathfinder effect, and `environmentRotation` and `environmentIntensity` of a 3D effect. The numbers in a list, such as the `corners` of a Free Distort, are not read from text either.
+
+- `effect-param-read` reports a number or a switch of `params` in the code that ships that is read with `as_f64`, `as_i64`, `as_u64` or `as_bool`, or compared with `true` or `false`. Such code works with another value than the one that is drawn. It reads the field `params` of any value but a command. In `crates/doc`, `crates/effects`, `crates/eps`, `crates/eps-read` and `crates/svg` it also reads a local with the name `params` or `p`. In every crate it reads a local of any name that a `let` gives the result of `merged_params` or `upgrade_params`. It does not report a local that a `let` without `mut` gives the result of `drawn_params`. One with `mut` can take other values later, so it counts as one of `merged_params`. The rule reads each use of a name as the binding in scope there. It does not follow another local, or a list or an object inside a parameter. The table `KEEPS` in `xtask/src/test_lint/effect_param_read.rs` lists the functions that keep a direct read, with the reason. For another one, write `// test-lint: allow effect-param-read <reason>` on the line above.
 
 ### Opacity masks inside other art
 
@@ -945,6 +966,12 @@ The rule follows the imports of the file and takes a scope from the closure of `
 
 A call that changes the disk, such as `std::fs::write` or `File::create`, needs a check for writing, also where the function is passed on as a value (`map(std::fs::create_dir_all)`). Otherwise the rule accepts any check that comes earlier in the same function and in the same builds, so see for yourself that it checks the path that is opened and that a refusal stops the function. The rule does not tell whether `OpenOptions` or `File::options` opens a file for writing, so a write opened that way passes after a check for reading. It does not find `is_file()`, `is_dir()` and `metadata()` of a path, a function of `std::fs` imported by name (`use std::fs::read;`), a writer imported under another name (`use vectorcraft_format::write_atomic as save;`), or a call through another library than `vectorcraft_format`.
 
+### Files written over an open drawing
+
+A path from a command's params can be a link to the file of an open document. In a command that writes something else than the drawing, write such a path with `fileio::write_data_file`, or with `fileio::DataFiles` when the session changes while it writes. Both refuse the link. The interface calls `fileio::check_data_file` before it writes.
+
+`cargo xtask test-lint` fails when code that ships in `crates/engine` calls `write_file`, `write_file_leaving`, `write_file_with` or `write_or_return` of `fileio`, unless the call is inside `file_access::unconfined` or its function is in `CHECKED` in `xtask/src/test_lint/drawing_write.rs`, with the number of its calls and what keeps the drawing there. When a call goes, lower its number or take the function off the list. The rule reads all of the engine on every run. It does not find a writer that is passed on as a value or imported under another name.
+
 ### Random values
 
 A key, a salt, a token or an id that no other run may get comes from `getrandom::fill` or `getrandom::u64`. Both give random numbers on each system and in the browser, and an error when there are none. Return the error, or leave out what needs the value.
@@ -1036,7 +1063,8 @@ The rule does not report a list inside a `format!`, which is a part of one sente
 | `egui::Grid`, `ui.columns(…)`, `ui.columns_const(…)` | `craft::ui::layout_components::Grid`, which puts its cells one under another where they do not fit beside each other |
 | The host services `reveal`, `open_file`, `open_file_url`, `open_in_photocraft` and `open_in_application`, the open and reveal functions of `craft::platform::open`, and `std::process::Command::new` in the interface | `io::reveal_path`, `io::open_in_app` or `io::open_original`, which refuse a control request |
 | `io::file_url` in `ui-egui` and `ui-dialogs`, for a file to open in the browser | `io::save::view_written` in `ui-egui`, which opens a written file only for a person; a dialog leaves the opening to `ui-egui` |
-| `panels::color_key()` and `vectorcraft_render::color_settings_key(cms)` in `ui-egui` and `ui-dialogs`, for the key of a picture of art | `panels::picture_key()`, or `panels::picture_key_of(cms)` for a picture in the colors of its own document, which also change when a plug-in is installed or removed. Add `panels::definitions(doc)` where the art can draw symbols, patterns, brushes or images by name, and `panels::node_version(node)` for the object. `COLOR_KEYS` in the same file lists the keys that stay as they are: those of colors, paints and outlines, and those with the plug-ins beside the color settings |
+| `panels::color_key()` and `vectorcraft_render::color_settings_key(cms)` in `ui-egui` and `ui-dialogs`, for the key of a picture of art | `panels::picture_key()`, or `panels::picture_key_of(cms)` for a picture in the colors of its own document, which also change when a plug-in is installed or removed, and when the canvas shows pure CMYK black in another way. Add `panels::definitions(doc)` where the art can draw symbols, patterns, brushes or images by name, and `panels::node_version(node)` for the object. `COLOR_KEYS` in the same file lists the keys that stay as they are: those of colors, paints and outlines, and those with what else changes the picture beside the color settings |
+| `RenderOptions::default()`, `RenderOptions { …, ..Default::default() }` and the methods of the renderer without options (`render_region`, `render_node`, `render_node_thumbnail`, `render_thumbnail` and their `_words` forms) in `ui-egui` and `ui-dialogs` | `RenderOptions::for_preview()`, or `RenderOptions::for_region_preview(white)` for an area of the document, with a method that takes options, such as `render_region_with`. Both show pure CMYK black as the canvas does (Appearance of Black › On Screen), which the defaults do not. Make the options where the picture is asked for, and not in the job that draws it. Take the color settings there too (`cms::active()`), and draw inside `cms::with_active` in the job. Pictures that do not stand for the canvas, such as a printed sheet, are in `keeps` |
 | `RandomState::new`, `RandomState::default` of the standard library | `getrandom::fill` or `getrandom::u64`. In the web app `RandomState` has the same keys at each load, and it reports no error when the system has no random numbers |
 | `d.reid(node)` in the commands of the engine and in `crates/addons`, `crates/effects`, `crates/flatten` and `crates/graph` | `d.reid_with_connectors(node)`, `d.reid_connector_parts(parts)` for objects copied together or `d.reid_drawn(art)` for drawn art, which attach the connectors in the copy to the objects copied with them. Copies of one path, image or type object are in `keeps` |
 | `LinkBase::default()`, and the encoders of `fileio` without a base: `encode`, `encode_all`, `encode_with_notes`, `encode_with_warnings` and `pdf::encode` | `encode_all_with_base` and the others that take a base, with `LinkBase::of(st)`, or with `LinkBase::file(path)` for a file that is not open. Without a base, a linked file is not looked for beside the document, and the output gets its preview |
@@ -1047,7 +1075,7 @@ The rule does not report a list inside a `format!`, which is a part of one sente
 
 The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
 
-To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, `.name(_, _)` for such a call with two arguments, `Type::new(caption) before its control` for a caption, `a.b` for any use of a field, `.b` for a use of that field of any value that is no assignment, or `a.b =` for an assignment to a field. `.a.b` and `.a.b =`, with a dot at the start, leave out a local named `a`, and `.b =` takes that field of any value. `.a().b` is any use of the field `b` of what a call of `a` gives, and the rule does not follow a local that holds it. List each path that a function has, because the rule does not follow a name that another file exports again. Write the shared item between backticks with its full path in `instead`. The rule then knows that name in a `*` import of its module, and an import around that block does not count.
+To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `a::b::Type { ..Default::default() }` for a literal that takes the fields it does not name from `Default::default()`, `.name()` for a method of any type, `.name(_, _)` for such a call with two arguments, `Type::new(caption) before its control` for a caption, `a.b` for any use of a field, `.b` for a use of that field of any value that is no assignment, or `a.b =` for an assignment to a field. `.a.b` and `.a.b =`, with a dot at the start, leave out a local named `a`, and `.b =` takes that field of any value. `.a().b` is any use of the field `b` of what a call of `a` gives, and the rule does not follow a local that holds it. List each path that a function has, because the rule does not follow a name that another file exports again. Write the shared item between backticks with its full path in `instead`. The rule then knows that name in a `*` import of its module, and an import around that block does not count.
 
 The rule scans the whole repository and the normal run fails on every hit, including hits on unchanged lines. `--all` lists the hits and does not fail on them. A `// test-lint: allow` comment does not exempt a hit. A function that has to keep the direct call goes into `keeps` of the row with the reason. An entry in `keeps` is reported if its function no longer has the call.
 
@@ -1266,6 +1294,7 @@ crate counts as changed when it owns a changed file, or reads one that `[package
   then, and its result says how many of the tests passed. It fails when a test failed, and names it, or when the build
   had an error. A test that hangs fails when it reaches nextest's own limit of 30 minutes before that; otherwise the
   full CI finds it.
+- The result also counts the tests that ended early because something was missing, such as a font. The log names them.
 
 `cargo xtask ci changed origin/main` runs the same tests on your computer, for the committed and the uncommitted
 changes of tracked files. Run `git fetch origin main` first, so that it compares with the newest base. In a clone of
@@ -1282,6 +1311,10 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   doesn't run. `cargo xtask ci` runs the same two as its `test` and `doctests` steps. nextest ends a
   test that runs for 30 minutes as failed (`slow-timeout` in `.config/nextest.toml`); `cargo test` has
   no such limit.
+- Below each nextest run, `cargo xtask` lists the tests that passed but printed that they skip something
+  (a line with `SKIPPED:`), with that line. A plain `cargo nextest run` does not show what a passing test prints. In a
+  build with `CRAFT_FONTS_REQUIRED=1`, the run fails when a test misses a font of the build: its line says
+  `built without …` or names `craft-fonts` or `CRAFT_FONTS_DIR`.
 - On main, and on a pull request [once a label starts them](#when-ci-runs), CI builds the tests in
   one job for each group of crates in `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui`), `interface-tests` (its test
   crates), `engine` (`vectorcraft-engine`), `engine-tests` (its test crates and
@@ -1408,7 +1441,8 @@ macOS reads synchronously. Keep helper target gates aligned with their callers i
 dead-code warnings across the workspace.
 
 `Cargo.toml` denies these clippy lints for the whole workspace, and `cargo xtask ci` runs clippy with
-`-D warnings`. Its last step, `cargo xtask wasm`, runs clippy again for `wasm32-unknown-unknown`, which
+`-D warnings`. The step also fails when Cargo itself warns about the workspace, for example about a key in a manifest
+that it does not use. Its last step, `cargo xtask wasm`, runs clippy again for `wasm32-unknown-unknown`, which
 covers the web app and the code of the other crates that only the web build compiles. The gate targets the current stable Rust (`rust-version` in `Cargo.toml` is only the
 minimum that builds the app, and no toolchain is pinned): when a new stable adds lints, they are fixed
 in the code:

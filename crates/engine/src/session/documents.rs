@@ -116,6 +116,7 @@ impl Session {
             preview_count: 0,
             prefs: Prefs::default(),
             unit_overrides: crate::units::UnitOverrides::default(),
+            keyboard_increment_override: None,
             caps_lock: false,
             caps_lock_set: false,
             can_invert_text_selection: false,
@@ -164,7 +165,6 @@ impl Session {
             replaying: false,
             drawn_by_hand: false,
             updating_changed_links: false,
-            preview_effect_origins: Vec::new(),
             shape_drawn: false,
             prefs_resets: Vec::new(),
             setter: vectorcraft_doc::process_setting::Setter::unique(),
@@ -245,6 +245,9 @@ impl Session {
             action_art: None,
             step_art: Vec::new(),
             rotate_pivot_rel: None,
+            step_origins: Vec::new(),
+            watched_effects: Default::default(),
+            replaced_effects: Vec::new(),
             closed: Default::default(),
             batch_step_prefix: None,
             restoring_selection: false,
@@ -352,6 +355,7 @@ impl Session {
             script_prints: Vec::new(),
             script_workspaces: None,
             script_workspace_changes: Vec::new(),
+            saving_files: Vec::new(),
             window_views: vec![],
             script_copy_first: cfg!(target_arch = "wasm32"),
         }
@@ -853,10 +857,11 @@ impl Session {
     /// last changed ([`Session::poll_fonts`]). Typing that keeps the active document from it is kept
     /// first, as one undo step; under another interaction, the document on show is laid out. While a
     /// script, a plug-in call or a tool holds the documents, they stay as they are, and a copy laid out
-    /// in the fonts now is written ([`Session::with_layout_now`]).
+    /// in the fonts now is written ([`Session::with_layout_now`]). An error, with the documents as they
+    /// were, when the work around it is canceled while it waits.
     pub fn finish_fonts(&mut self) -> Result<()> {
         if self.awaits_fonts() {
-            vectorcraft_text::FontDb::global().wait_for_installed();
+            vectorcraft_text::FontDb::global().wait_for_installed_or_cancel()?;
         }
         self.poll_fonts();
         if self.holds_type_layout() {
@@ -1176,6 +1181,7 @@ impl Session {
         st.also_imported_from = old.also_imported_from.clone();
         st.import_losses = old.import_losses.clone();
         st.source_file = old.source_file.clone();
+        st.own_file = old.own_file.clone();
         st.other_losses = old.other_losses.clone();
         st.view = old.view.clone();
         st.new_type_attrs.clone_from(old.chosen_new_type_attrs());

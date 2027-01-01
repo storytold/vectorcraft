@@ -300,6 +300,8 @@ pub struct CanvasCache {
     /// Escape cancelled the tool's press while the button is still down: its release still sends the tool its Up,
     /// which gives back a selection tool Cmd lent.
     pub escaped_press: bool,
+    /// Command IDs for the B chords a Rotate drag took. Ignore their repeats until a fresh press.
+    pub drag_took: Vec<String>,
     /// The press of a tool that samples the screen when it is let go outside the window
     /// (`tool_adapter::ScreenPress`), while the button is down.
     pub(crate) screen_press: Option<canvas::ScreenPress>,
@@ -412,7 +414,8 @@ pub struct CanvasCache {
     pub(crate) css_shown: Option<(crate::panels::css_properties::CssKey, Arc<crate::panels::css_properties::Shown>)>,
     /// The SVG Options dialog's SVG code, for every input it reads (compared with `==`).
     pub(crate) svg_code: Option<(crate::dialogs::svg_options::SvgCodeKey, Arc<str>)>,
-    /// The Export for Screens dialog's artboard thumbnails, by document uid, revision and stroke trimming key.
+    /// The Export for Screens dialog's artboard thumbnails, by
+    /// [`artboards_key`](vectorcraft_ui_dialogs::export_for_screens::artboards_key).
     pub artboard_thumbs: Option<ArtboardThumbsCache>,
     /// The families the document uses, for the document's fonts key.
     pub document_families: Option<(FontsKey, Arc<[String]>)>,

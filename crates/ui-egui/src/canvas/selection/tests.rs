@@ -10,6 +10,7 @@ use super::super::outline::{OVERLAY_MAX_ANCHORS, OVERLAY_MAX_EDIT_ANCHORS};
 use super::*;
 
 mod object_centers;
+mod starts;
 mod turned;
 
 include!("../../tests/support/canvas/selection/tests.rs");
@@ -626,11 +627,14 @@ fn a_huge_selection_shows_its_bounds_instead_of_every_outline() {
     assert!(outlines(&app, st)[0].paths[0].elements().len() < 10, "a rectangle, not the outline");
     assert!(shown_paths(&marks(&app)).is_empty(), "no anchors either");
     assert!(dots(&app, st).origins.is_empty());
+    app.session.prefs.mark_path_start = true;
+    assert!(path_starts(&app, app.session.active().unwrap(), None).is_empty(), "no rings while only the bounds show");
     app.run("edit.undo", json!({})).unwrap();
     app.run("path.create", json!({"d": format!("M20 20 {} Z", points(200))})).unwrap();
     let st = app.session.active().unwrap();
     assert!(outlines(&app, st)[0].paths[0].elements().len() > 200, "a path of few points is outlined whole");
     assert_eq!(shown_paths(&marks(&app)).len(), 1);
+    assert_eq!(path_starts(&app, st, None).len(), 1, "the smaller selection shows its ring");
 }
 
 /// Anchors and handles cost far more to draw than outlines: a selection with too many points for them keeps its
@@ -1605,22 +1609,27 @@ fn send(app: &mut VectorcraftApp, kinds: &[vectorcraft_tools::PointerKind], at: 
     }
 }
 
+/// The box outlined once the pointer has moved to `at`. A tool that snaps answers from the snap of that move, which
+/// holds only while the fonts stay the same, so the first scan of the installed fonts has to end before the move.
+fn outline_box_after_move(app: &mut VectorcraftApp, at: Point) -> Option<craft_geom::Rect> {
+    vectorcraft_text::FontDb::global().wait_for_installed();
+    send(app, &[vectorcraft_tools::PointerKind::Move], at);
+    outline_box(app, at, NO_KEYS)
+}
+
 /// With Rotate, Reflect, Scale and Shear, Object Highlighting outlines the object whose path a click would snap to: a
 /// member of a group by itself, and a selected object too, but nothing inside a fill or over empty canvas. With Reflect
 /// the outline also shows while the axis waits for its second point, so one line can be the axis.
 #[test]
 fn transform_tools_outline_the_object_the_click_snaps_to() {
-    use vectorcraft_tools::PointerKind::{Down, Move, Up};
+    use vectorcraft_tools::PointerKind::{Down, Up};
     let mut app = blank();
     let line = id_of(&app.run("path.create", json!({"d": "M300 100 L300 300"})).unwrap());
     let other = id_of(&app.run("path.create", json!({"d": "M400 100 L400 300"})).unwrap());
     app.run("select.set", json!({"ids": [line.0, other.0]})).unwrap();
     app.run("object.group", json!({})).unwrap();
     app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
-    let hover_box = |app: &mut VectorcraftApp, x: f64, y: f64| {
-        send(app, &[Move], Point::new(x, y));
-        outline_box(app, Point::new(x, y), NO_KEYS)
-    };
+    let hover_box = |app: &mut VectorcraftApp, x: f64, y: f64| outline_box_after_move(app, Point::new(x, y));
     let (on_line, axis) = (Point::new(301.0, 150.0), rect(300.0, 100.0, 300.0, 300.0));
     for tool in ["rotate", "reflect", "scale", "shear"] {
         app.select_tool(tool);
@@ -1660,8 +1669,7 @@ fn drawing_tools_outline_the_object_the_first_point_snaps_to() {
     for tool in ["rectangle", "lineSegment", "arc", "pen", "smartPen", "curvature", "scissors", "dimension"] {
         app.select_tool(tool);
         for (at, outlined) in [(Point::new(301.0, 150.0), true), (Point::new(250.0, 350.0), false)] {
-            send(&mut app, &[vectorcraft_tools::PointerKind::Move], at);
-            let shown = outline_box(&mut app, at, NO_KEYS);
+            let shown = outline_box_after_move(&mut app, at);
             assert_eq!(same_box(shown, rect(300.0, 100.0, 300.0, 300.0)), outlined, "{tool} at {at:?}: {shown:?}");
         }
     }

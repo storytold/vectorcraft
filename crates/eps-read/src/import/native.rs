@@ -53,6 +53,7 @@ mod slots;
 mod stored_wrap;
 mod symbol_type;
 mod symbols_left_out;
+mod tile_words;
 
 #[cfg(test)]
 pub(super) use build::placed_documents;
@@ -61,7 +62,9 @@ use build::{Frame, MADE, prune_unseen};
 pub use build::{MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
 #[cfg(test)]
 pub(crate) use build::{PAGE_TYPE_ALONE, PAGE_TYPE_AS_OUTLINES, READ_AFRESH, StepsRead, ready_blends, waiting_art};
-pub(crate) use build::{data_effect_scaling, keep_steps_in_symbols, place_instances_by, place_instances_in, put_back_in_symbols, scale_read_symbols};
+pub(crate) use build::{
+    data_effect_scaling, keep_steps_in_symbols, place_instances_by, place_instances_in, put_back_in_symbols, scale_read_symbols, scale_symbol_art,
+};
 #[cfg(test)]
 use compare::{
     MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, PageView, Shares, compare, compared, comparison_render, comparison_samples, differ, differ_in_colour,
@@ -74,6 +77,7 @@ pub use layers::{
 #[cfg(test)]
 pub(crate) use layers::{EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, PAGES_APART};
 pub(super) use layers::{layered, on_header_artboard, program_alone};
+pub(super) use page_on_layers::letters;
 #[cfg(test)]
 pub(crate) use page_pictures::PICTURE_PIXELS;
 pub use page_pictures::{is_page_picture, page_picture_key};

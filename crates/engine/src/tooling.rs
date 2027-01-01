@@ -285,6 +285,22 @@ fn warnings_of(reply: &Value) -> Option<UiRequest> {
     UiRequest::warnings(warnings.into_iter().map(str::to_string).collect())
 }
 
+/// [`warnings_of`] the reply of a command a tool ran, or of the first step that warned when the
+/// command is a `command.batch` without a warning of its own.
+fn command_warnings_of(reply: &Value) -> Option<UiRequest> {
+    std::iter::once(reply).chain(reply["results"].as_array().into_iter().flatten()).find_map(warnings_of)
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_reports_the_first_step_that_warned() {
+    let batch = serde_json::json!({"results": [{"id": 1}, {"warning": "First"}, {"warning": "Second"}]});
+    assert_eq!(command_warnings_of(&batch), Some(UiRequest::Status("First".into())));
+    let own = serde_json::json!({"warning": "Own", "results": [{"warning": "First"}]});
+    assert_eq!(command_warnings_of(&own), Some(UiRequest::Status("Own".into())));
+    assert_eq!(command_warnings_of(&serde_json::json!({"results": [{"id": 1}]})), None);
+}
+
 /// A reply that lists its warnings keeps them apart, whether a command or a preview gave it. One
 /// warning is a status message, and a preview's warnings are asked for once.
 #[cfg(test)]
@@ -383,6 +399,11 @@ pub(crate) fn holds_text_selection(id: &str) -> bool {
 }
 
 impl Session {
+    /// Whether tools can pick guides that the current view shows.
+    pub fn guides_pickable(&self, guides_visible: bool) -> bool {
+        guides_visible && !self.guides_locked()
+    }
+
     pub fn tool_id(&self) -> &'static str {
         self.tool.id()
     }
@@ -1181,7 +1202,7 @@ impl Session {
                 None
             },
             snap_to_slices: self.prefs.snap_to_slices && !self.menu.slices_hidden,
-            guides_pickable: view.guides && !self.menu.guides_locked,
+            guides_pickable: self.guides_pickable(view.guides),
             guides_visible: view.guides,
             allow_snapping,
             hide_templates: view.hide_templates,
@@ -1205,7 +1226,7 @@ impl Session {
             tool_paints: self.tool_paints(!self.fill_active) || armed_for_tool,
             appearance_item: self.appearance_item(),
             constrain_angle: self.prefs.constrain_angle,
-            keyboard_increment: self.prefs.keyboard_increment,
+            keyboard_increment: self.keyboard_increment(),
             freeform_point: if self.tool.id() == "eyedropper" { self.pick_freeform_point() } else { self.selected_freeform_point() },
             freeform_point_added: self.selected_freeform_point().is_some_and(|i| self.added_freeform_point_tag(i).is_some()),
             freeform_point_removed: self
@@ -2591,6 +2612,12 @@ impl Session {
         self.tool.busy()
     }
 
+    /// Whether the running Rotate drag turns only the selection's bounding box; `None` while none runs
+    /// ([`vectorcraft_tools::Tool::rotating_box_only`]).
+    pub fn tool_rotating_box_only(&self) -> Option<bool> {
+        self.tool.rotating_box_only()
+    }
+
     /// Whether the active tool's pointer is loaded with text from a port and no press is placing it
     /// ([`vectorcraft_tools::Tool::holds_loaded_text`]).
     pub fn tool_holds_loaded_text(&self) -> bool {
@@ -2759,6 +2786,11 @@ impl Session {
     /// arrives there in (see `Tool::drawing_end`).
     pub fn tool_drawing_end(&mut self, view: ViewInfo) -> Option<(Point, Option<craft_geom::Vec2>)> {
         self.with_tool_cx(view, |t, cx| t.drawing_end(cx))
+    }
+
+    /// The end of an open path that the active tool is drawing on from (see `Tool::continued_end`).
+    pub fn tool_continued_end(&mut self, view: ViewInfo) -> Option<vectorcraft_tools::ContinuedEnd> {
+        self.with_tool_cx(view, |t, cx| t.continued_end(cx))
     }
 
     /// The outline of the active tool's brush tip while its center is at the pointer (see
@@ -3856,7 +3888,7 @@ impl Session {
                     let result = self.execute(&cmd, &p);
                     self.set_drawn_by_hand(outer);
                     let result = result?;
-                    ui.extend(warnings_of(&result));
+                    ui.extend(command_warnings_of(&result));
                     let caret = result["caret"].as_u64().and_then(|caret| usize::try_from(caret).ok());
                     pasted = place.zip(caret).map(|((id, before), caret)| (id, before + caret)).or(pasted);
                     if let Some(id) = result.get("id").and_then(Value::as_u64) {
@@ -4086,6 +4118,8 @@ impl Session {
                 it.preview_run,
                 it.tool_preview,
                 it.preview_request.clone(),
+                it.artboards_again.clone(),
+                it.origins.clone(),
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -4132,6 +4166,8 @@ impl Session {
                 it.preview_run = interaction_fields.11;
                 it.tool_preview = interaction_fields.12;
                 it.preview_request = interaction_fields.13;
+                it.artboards_again = interaction_fields.14;
+                it.origins = interaction_fields.15;
             }
             let uid = st.uid;
             self.restore_interaction_mesh_picks(uid);
@@ -4152,7 +4188,8 @@ pub(crate) fn is_drawing_preview(command: &str, params: &Value) -> bool {
     draws_selectable_art(draw) || (command == "command.batch" && crate::cmd::fileio::is_shape_trail(params))
 }
 
-fn draws_selectable_art(command: &str) -> bool {
+/// Whether `command` draws art that honors Select Newly Drawn Objects.
+pub(crate) fn draws_selectable_art(command: &str) -> bool {
     crate::DRAWS_SHAPE.contains(&command) || crate::DRAWS_NEW_ART.contains(&command)
 }
 

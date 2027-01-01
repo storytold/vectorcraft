@@ -390,14 +390,12 @@ impl Document {
         out
     }
     /// The name web output gives slice `area`: its options' name, else `<document>_<number>`
-    /// (two digits at least, `Untitled-1_03`).
-    pub fn slice_name(&self, area: &SliceArea) -> String {
+    /// (two digits at least, `Untitled-1_03`), where `document` is the document's name without a
+    /// file extension.
+    pub fn slice_name(&self, area: &SliceArea, document: &str) -> String {
         match area.id.and_then(|id| self.slice_options(id)).filter(|o| !o.name.is_empty()) {
             Some(o) => o.name.clone(),
-            None => {
-                let stem = self.title.rsplit_once('.').map_or(self.title.as_str(), |(s, _)| s);
-                format!("{stem}_{:02}", area.number)
-            }
+            None => format!("{document}_{:02}", area.number),
         }
     }
 }

@@ -679,6 +679,105 @@ fn a_file_with_an_editing_copy_warns_once_of_an_incomplete_effect() {
     }
 }
 
+/// An export warns of an incomplete effect in the brush art it draws.
+#[test]
+fn an_incomplete_effect_in_brush_art_gives_a_warning() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::TextKind;
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let made = s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 60, "height": 20})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let black = |fill, stroke| Appearance::basic(fill, stroke, 1.0);
+    let brushed = |brush: &str| {
+        let mut look = black(Paint::None, Paint::solid(Color::BLACK));
+        look.stroke_mut().unwrap().brush = Some(brush.into());
+        look
+    };
+    let pdf_warnings = |s: &mut Session| {
+        let out = s.execute("document.exportPdf", &json!({"preserveEditing": false, "thumbnails": false})).unwrap();
+        out["warnings"].as_array().into_iter().flatten().filter(|w| **w == INCOMPLETE_EFFECTS).count()
+    };
+    let export_warnings = |s: &mut Session, params: &Value| {
+        let out = s.execute("document.export", params).unwrap();
+        let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+        warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count()
+    };
+    for (brush, want) in [("Stamps", 1), ("Other", 0)] {
+        s.edit("Set Up", |d, _| {
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+            let plain = Node::path(NodeId(0), square, black(Paint::solid(Color::BLACK), Paint::None));
+            let mut art = plain.clone();
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            art.appearance.effects.push(absent);
+            let brushes = [("Stamps", art), ("Other", plain)]
+                .map(|(name, art)| Brush { name: name.into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) });
+            vectorcraft_brush::store(d, &brushes);
+            d.node_mut(id).unwrap().appearance = brushed(brush).into();
+            Ok(())
+        })
+        .unwrap();
+        let exports = [
+            json!({"format": "svg"}),
+            json!({"format": "eps"}),
+            json!({"format": "emf"}),
+            json!({"format": "dxf"}),
+            json!({"format": "ai", "aiVersion": "7"}),
+        ];
+        for params in exports {
+            assert_eq!(export_warnings(&mut s, &params), want, "{params}, {brush}");
+        }
+        assert_eq!(pdf_warnings(&mut s), want, "pdf, {brush}");
+    }
+    // An EPS and a legacy .ai hold the brush art as art made before they are written. They tell only of the
+    // strokes that they show: not of one off the artboard, and not of a hidden one that the file leaves out.
+    let eps = json!({"format": "eps", "useArtboards": true});
+    let ai = |hidden: &str| json!({"format": "ai", "aiVersion": "7", "hiddenObjects": hidden});
+    let cases =
+        [("Stamps", true, 0.0, [1, 1, 1]), ("Stamps", false, 0.0, [0, 1, 0]), ("Stamps", true, 300.0, [0, 0, 0]), ("Other", true, 0.0, [0, 0, 0])];
+    for (brush, visible, moved, want) in cases {
+        s.edit("Set Up", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            n.transform(Affine::translate((moved, 0.0)), false);
+            n.visible = visible;
+            n.appearance = brushed(brush).into();
+            Ok(())
+        })
+        .unwrap();
+        let got = [&eps, &ai("layer"), &ai("omit")].map(|params| export_warnings(&mut s, params));
+        assert_eq!(got, want, "{brush}, visible: {visible}, moved by {moved}: EPS, then .ai with hidden objects kept and left out");
+    }
+
+    let line = s.execute("shape.line", &json!({"x1": 120, "y1": 50, "x2": 121, "y2": 50})).unwrap();
+    let line = NodeId(line["id"].as_u64().unwrap());
+    // The first stamp is 2.5 pt from the start.
+    for (scale, want) in [(100, 0), (400, 1)] {
+        s.edit("Set Up", |d, _| {
+            let mut look = brushed("Stamps");
+            look.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"scaleH": scale}), visible: true });
+            d.node_mut(line).unwrap().appearance = look.into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(export_warnings(&mut s, &json!({"format": "svg"})), want, "svg, line scaled to {scale}%");
+    }
+
+    s.edit("Set Up", |d, _| {
+        d.remove(line).unwrap();
+        let mut frame = text(d, false, &[]);
+        let NodeKind::Text(t) = &mut frame.kind else { panic!("expected text") };
+        t.xf = Affine::IDENTITY;
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(110.0, 20.0, 180.0, 80.0)) };
+        t.runs[0].text.clear();
+        t.type_path_paint = Some(Box::new(brushed("Stamps")));
+        d.insert(d.default_layer(), usize::MAX, frame).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(pdf_warnings(&mut s), 1, "pdf, Stamps on the area type frame");
+}
+
 /// A legacy .ai warns of an incomplete effect only when it holds the object with it: a hidden object that
 /// `hiddenObjects` leaves out gives no warning, but one on a hidden layer, which is written, does.
 #[test]

@@ -1,6 +1,6 @@
 use super::brush_reach::{
-    BrushWork, PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, brush_art_bounds_each, images_around, made_brush_art_bounds_with,
-    path_brush_bounds, stroke_outline,
+    BrushWork, PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, brush_art_bounds_each, images_around, keep_live_brush_art,
+    made_brush_art_bounds_with, path_brush_bounds, stroke_outline,
 };
 use super::predicates::{
     as_layers_draw, draws_type_rows, has_fx, has_object_fx, has_own_effects, is_container, with_letters_room, without_own_effects,
@@ -821,6 +821,15 @@ fn without_undrawn(n: &Node) -> std::borrow::Cow<'_, Node> {
         *children = members.filter(|(i, c)| c.visible || clip == Some(*i)).map(|(_, c)| Arc::new(without_undrawn(&c).into_owned())).collect();
     }
     std::borrow::Cow::Owned(drawn)
+}
+
+/// What `f` returns, given the measure of the box that an object paints: [`export_cull_bounds`] with every
+/// stroke measured by the spikes and corners it draws, as [`unspiked_bounds`] does. Objects measured one by
+/// one share its limits, as the members of one group do.
+pub(super) fn tight_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
+    let work = OutputWork::measuring(true);
+    work.letters.set(true);
+    sharing_live_brushes(|| f(&|n| output_bounds(symbols, n, &work)))
 }
 
 /// [`three_d_art_bounds`] of `art` without the view `items` in it.
@@ -2222,7 +2231,7 @@ fn own_art_holds<'a>(symbols: &'a SymbolBoxes, name: &str, wanted: &dyn Fn(&Node
 
 /// Does the art of a symbol shown by `n` as an instance or inline graphic hold an object that
 /// `wanted` accepts ([`symbol_art_holds`])?
-pub(super) fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
+pub(crate) fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
     any_shown_symbol(n, |name| symbol_art_holds(symbols, name, kind, wanted))
 }
 
@@ -2250,7 +2259,7 @@ fn draws_live_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
         _ => false,
     };
     if live {
-        let paints = |c: &Node| crate::brush_fx::pad(symbols, c) > 0.0 || effects::has_painted_effects(c);
+        let paints = |c: &Node| crate::brush_fx::draws_brushed(symbols, c) || effects::has_painted_effects(c);
         let mut brushed = false;
         n.walk(&mut |c| {
             brushed = brushed || paints(c) || shown_symbol_art_holds(symbols, c, "live brush paint", &paints);
@@ -2266,6 +2275,16 @@ fn draws_live_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
     }
 }
 
+/// Does [`live_brush_bounds`] measure `n` as one: is it a live object, or a group, layer or symbol instance
+/// with effects of its own?
+pub(super) fn draws_as_live(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => true,
+        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::SymbolInstance { .. } => has_object_fx(n),
+        _ => false,
+    }
+}
+
 /// The bounds of `n`, a live object with brushed strokes or an object whose own effects draw one
 /// ([`draws_live_brushes`]), when `work` asks for its letters: what `n` paints with each brushed
 /// stroke measured by its width, and the brush art of those strokes. `None` for other objects, and
@@ -2273,15 +2292,11 @@ fn draws_live_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
 /// of a box that has that room ([`sizes_image`]), around placed documents, and when some of the brush
 /// art is not made ([`made_brush_art_bounds_with`]).
 fn live_brush_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_results: bool, work: &OutputWork) -> Option<Option<Rect>> {
-    let whole = match &n.kind {
-        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => true,
-        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::SymbolInstance { .. } => has_object_fx(n),
-        _ => false,
-    };
-    if !whole || !work.letters.get() || framed(n) || !draws_live_brushes(symbols, n) {
+    if !draws_as_live(n) || !work.letters.get() || framed(n) || !draws_live_brushes(symbols, n) {
         return None;
     }
     let art = counted_brush_art(symbols, &Default::default(), n)?;
+    keep_live_brush_art(n, art);
     let symbols = boxes_beside_brush_art(symbols, n);
     let bare = crate::brush_fx::without_brush_art(|| cull_bounds_in(&symbols, n, after_reshape, false, painted_results, work));
     Some(craft_geom::union_opt(bare, art))
@@ -2448,7 +2463,7 @@ fn brush_art_is_plain(symbols: &SymbolBoxes, n: &Node) -> bool {
         let Some(name) = stroke.brush.as_deref() else { return true };
         let look = || {
             // One lookup for all brushes, as it reads the document's whole brush library.
-            let brushes = symbols.kept("brush lookup", "", vectorcraft_brush::BrushLookup::default);
+            let brushes = vectorcraft_brush::BrushLookup::of(symbols);
             brushes.stroke(symbols.document(), stroke).is_none_or(|brush| !brush.art().into_iter().any(holds_other))
         };
         stroke.brush_placement.is_none() && *symbols.kept("plain brush art", name, look)
@@ -2881,7 +2896,8 @@ fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_
     // One with effects keeps the room, since its effects also draw around the brush art.
     let piece = |c: &Node| {
         if !crate::brush_fx::leaves_brush_art_out() && vectorcraft_brush::has_brush(c) && !has_fx(c) && painted_cull_bounds(symbols, c).is_none() {
-            let brushed = vectorcraft_brush::expand(doc, c).and_then(|art| art.visual_bounds_with(symbols));
+            let art = vectorcraft_brush::without_counting_cuts(|| vectorcraft_brush::expand(doc, c));
+            let brushed = art.and_then(|art| art.visual_bounds_with(symbols));
             craft_geom::union_opt(cull_bounds_in(symbols, c, after_reshape, false, painted_results, work), brushed)
         } else {
             member_cull_bounds(symbols, c, after_reshape, true, painted_results, work)
@@ -2930,7 +2946,7 @@ fn inline_image_bounds(symbols: &SymbolBoxes, n: &Node, t: &vectorcraft_doc::Tex
     }
     let doc = symbols.document();
     let resolved = doc.inline_resolved(t);
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &resolved);
+    let layout = vectorcraft_text::laid_out(&resolved);
     let mut bounds = None;
     for placed in &layout.inlines {
         let Some(name) = resolved.runs.get(placed.run).and_then(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()) else { continue };
@@ -3992,7 +4008,7 @@ fn draws_clips_whole(symbols: &SymbolBoxes, n: &Node) -> bool {
 }
 
 /// Is `n`, or does it or the symbol art in it hold, a layer whose Preview is off, other than a template?
-fn holds_outlined_layer(symbols: &SymbolBoxes, n: &Node) -> bool {
+pub(super) fn holds_outlined_layer(symbols: &SymbolBoxes, n: &Node) -> bool {
     node_holds(symbols, "outlined layer", n, |n| matches!(n.kind, NodeKind::Layer { preview: false, template: false, .. }))
 }
 
@@ -4690,7 +4706,7 @@ fn walk_shown_art(n: &Node, culls: bool, baking: Baking, kept: bool, held: Optio
 
 /// Is art on this thread being drawn or measured in outline, in Outline view or in a layer whose
 /// Preview is off?
-fn draws_in_outline() -> bool {
+pub(super) fn draws_in_outline() -> bool {
     crate::placed_document::LayerMode::now().is_some_and(|m| m.outline)
 }
 

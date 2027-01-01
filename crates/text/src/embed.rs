@@ -9,6 +9,8 @@ use skrifa::raw::TableProvider;
 use skrifa::raw::tables::head::MacStyle;
 use skrifa::raw::types::Tag;
 use skrifa::{GlyphId, MetadataProvider};
+use unicode_normalization::char::{decompose_canonical, is_combining_mark};
+use unicode_script::{Script, UnicodeScript};
 use write_fonts::dump_table;
 use write_fonts::tables::os2::{Os2, SelectionFlags};
 use write_fonts::tables::post::Post;
@@ -71,14 +73,22 @@ pub struct EmbeddedFont {
     pub data: Vec<u8>,
     /// CFF outlines (`font/otf`) rather than TrueType ones (`font/ttf`).
     pub cff: bool,
-    /// Only the glyphs of the characters asked for; false: the whole face, as its licence asks
-    /// (or when it can't be subset).
+    /// Only the glyphs of the characters asked for; false: the whole face, as its licence asks,
+    /// for its layout features ([`FontFace::needs_layout_for`]) or as it can't be subset.
     pub subset: bool,
 }
 
 const CMAP: Tag = Tag::new(b"cmap");
 const OS2: Tag = Tag::new(b"OS/2");
 const POST: Tag = Tag::new(b"post");
+const GDEF: Tag = Tag::new(b"GDEF");
+const GPOS: Tag = Tag::new(b"GPOS");
+const GSUB: Tag = Tag::new(b"GSUB");
+/// The tables of a font for Apple systems that take the place of `GSUB` and `GPOS`, and those they read.
+const MORX: Tag = Tag::new(b"morx");
+const KERX: Tag = Tag::new(b"kerx");
+const ANKR: Tag = Tag::new(b"ankr");
+const FEAT: Tag = Tag::new(b"feat");
 /// The length of a version 0 `OS/2` table.
 const OS2_LEN: usize = 78;
 /// The length of the header of a `post` table.
@@ -107,7 +117,8 @@ impl FontFace {
 
     /// The face as a font file to embed: the glyphs of `chars` alone when its licence allows
     /// subsetting, else the whole face. Ligatures, kerning and other layout features are left out
-    /// of subsets (viewers draw each character's own glyph). A named instance of a variable font
+    /// of subsets (viewers draw each character's own glyph), so a face that sets some of `chars` by them
+    /// ([`Self::needs_layout_for`]) is embedded whole. A named instance of a variable font
     /// ([`FontFace::variations`]) is embedded as a static font of that instance (the variable file
     /// would show its default instance), CFF2 outlines becoming TrueType ones. A face that maps its
     /// characters only in a Mac Roman table, which browsers refuse, gets a Unicode `cmap`, also
@@ -116,25 +127,61 @@ impl FontFace {
     /// embedding, a kept partial font's licence forbids subsetting ([`Self::embedding`]), or the
     /// font can't be read.
     pub fn embed(&self, chars: &[char]) -> Option<EmbeddedFont> {
+        self.embed_with(chars, self.needs_layout_for(chars))
+    }
+
+    /// [`Self::embed`] for a file that may not hold the whole face, or whose type is set without the
+    /// face's layout features: a face that [`Self::needs_layout_for`] `chars` is subset too, without
+    /// those features. The answer is still the whole face ([`EmbeddedFont::subset`] is false) when the
+    /// licence forbids subsetting or the outlines can't be subset.
+    pub fn embed_subset(&self, chars: &[char]) -> Option<EmbeddedFont> {
+        self.embed_with(chars, false)
+    }
+
+    /// Whether the face has one of the characters in `chars` that fonts set by layout features
+    /// ([`is_set_by_layout`]), and such features: without them, tone marks and the vowels above and
+    /// below overlap the consonant or one another, and consonants don't form conjuncts. A font kept
+    /// with a document has just some of its font's glyphs and doesn't count.
+    pub fn needs_layout_for(&self, chars: &[char]) -> bool {
+        if self.partial || !chars.iter().any(|c| is_set_by_layout(*c)) {
+            return false;
+        }
+        let Some(font) = self.skrifa() else { return false };
+        let map = CharacterMap::new(&font);
+        [GSUB, GPOS, MORX, KERX].iter().any(|t| font.table_data(*t).is_some()) && chars.iter().any(|c| is_set_by_layout(*c) && map.map(*c).is_some())
+    }
+
+    /// Whether the static font that [`Self::embed`] makes of the face, a named instance of a variable
+    /// font, can place marks elsewhere than the face does: its layout tables change along the axes, and
+    /// the static font has them as they are in the default instance ([`static_layout_table`]).
+    pub fn marks_vary(&self) -> bool {
+        let Some(font) = self.skrifa().filter(|_| !self.variations().is_empty() && !self.location().is_default()) else { return false };
+        let varies = |tag: Tag| font.table_data(tag).is_some_and(|t| static_layout_table(tag, t.as_bytes()) != t.as_bytes());
+        [GDEF, GPOS, GSUB].into_iter().any(varies)
+    }
+
+    /// The face as a font file to embed, whole when its licence asks for that or `layout` is set: a face
+    /// then keeps its layout features.
+    fn embed_with(&self, chars: &[char], layout: bool) -> Option<EmbeddedFont> {
         let font = self.skrifa()?;
         let cff = [b"CFF ", b"CFF2"].iter().any(|t| font.table_data(Tag::new(t)).is_some());
-        let whole = || Some(EmbeddedFont { data: sfnt(font.table_directory.sfnt_version(), whole_tables(&font))?, cff, subset: false });
         let instance = !self.variations().is_empty();
+        let whole = || {
+            if instance {
+                return whole_instance(self, &font, layout);
+            }
+            Some(EmbeddedFont { data: sfnt(font.table_directory.sfnt_version(), whole_tables(&font))?, cff, subset: false })
+        };
         match self.embedding() {
             Embedding::Forbidden => None,
-            // Every glyph of the instance, keeping their ids.
-            Embedding::Whole if instance => {
-                let all: Vec<char> = CharacterMap::new(&font).mappings().filter_map(|(c, _)| char::from_u32(c)).collect();
-                subset(self, &font, &all, true).map(|(data, cff)| EmbeddedFont { data, cff, subset: false })
-            }
             Embedding::Whole => whole(),
-            Embedding::Subset => match subset(self, &font, chars, false) {
-                Some((data, cff)) => Some(EmbeddedFont { data, cff, subset: true }),
-                // Outlines the subsetter can't read: what the licence allows anyway (a named
-                // instance can't be embedded whole, which would show the default instance).
-                None if !instance => whole(),
-                None => None,
-            },
+            Embedding::Subset => {
+                let kept = if layout { whole() } else { None };
+                kept.or_else(|| subset(self, &font, chars, false).map(|(data, cff)| EmbeddedFont { data, cff, subset: true }))
+                    // Outlines the subsetter can't read, so it can't make the static font of a named
+                    // instance either: what the licence allows anyway.
+                    .or_else(|| if instance { None } else { whole() })
+            }
         }
     }
 
@@ -171,6 +218,92 @@ fn post_is_whole(post: &[u8], glyphs: u16) -> bool {
     let Some((count, indices)) = post.get(POST_LEN..).and_then(|names| names.split_first_chunk::<2>()) else { return false };
     let count = u16::from_be_bytes(*count);
     count >= glyphs && indices.len() >= 2 * usize::from(count)
+}
+
+/// Whether a font sets `c`, a character of a script written from left to right, by its layout features:
+/// a combining mark of Thai, Lao, Khmer, Myanmar, Tibetan or an Indic script (a vowel or tone mark, or
+/// the sign that joins two consonants), or a letter of one of those scripts that decomposes
+/// canonically into parts that include a mark. The shaper can use features such as `nukt` to form
+/// the letter from those parts. Thai and Lao sara am also count because their compatibility
+/// decompositions start with a mark. Letters of Mongolian and Phags-pa count because they join.
+/// An Inherited or Common combining mark counts when its script extensions explicitly include
+/// Devanagari.
+pub fn is_set_by_layout(c: char) -> bool {
+    match c.script() {
+        Script::Thai
+        | Script::Lao
+        | Script::Khmer
+        | Script::Myanmar
+        | Script::Tibetan
+        | Script::Devanagari
+        | Script::Bengali
+        | Script::Gurmukhi
+        | Script::Gujarati
+        | Script::Oriya
+        | Script::Tamil
+        | Script::Telugu
+        | Script::Kannada
+        | Script::Malayalam
+        | Script::Sinhala => {
+            if is_combining_mark(c) || matches!(c, '\u{0e33}' | '\u{0eb3}') {
+                return true;
+            }
+            let mut has_mark = false;
+            if c.is_alphabetic() {
+                decompose_canonical(c, |part| has_mark |= is_combining_mark(part));
+            }
+            has_mark
+        }
+        Script::Mongolian | Script::Phags_Pa => c.is_alphabetic(),
+        Script::Inherited | Script::Common if is_combining_mark(c) => {
+            let extensions = c.script_extension();
+            !extensions.is_inherited() && !extensions.is_common() && extensions.contains_script(Script::Devanagari)
+        }
+        _ => false,
+    }
+}
+
+/// `face`, a named instance of the variable font `font`, as a static font with every glyph, keeping
+/// their ids; with `layout`, with the font's layout tables ([`static_layout_table`]) as well.
+fn whole_instance(face: &FontFace, font: &skrifa::FontRef<'_>, layout: bool) -> Option<EmbeddedFont> {
+    let all: Vec<char> = CharacterMap::new(font).mappings().filter_map(|(c, _)| char::from_u32(c)).collect();
+    let (data, cff) = subset(face, font, &all, true)?;
+    if !layout {
+        return Some(EmbeddedFont { data, cff, subset: false });
+    }
+    let instance = skrifa::FontRef::new(&data).ok()?;
+    let mut with_layout = tables(&instance);
+    for tag in [GDEF, GPOS, GSUB, MORX, KERX, ANKR, FEAT] {
+        if let Some(table) = font.table_data(tag) {
+            put(&mut with_layout, tag, Cow::Owned(static_layout_table(tag, table.as_bytes())));
+        }
+    }
+    let data = sfnt(instance.table_directory.sfnt_version(), with_layout)?;
+    Some(EmbeddedFont { data, cff, subset: false })
+}
+
+/// `table`, a layout table (`tag`) of a variable font, for a static font of the same glyphs: `GDEF`,
+/// `GPOS` and `GSUB` without their offset to the data that changes them along the axes, which browsers
+/// refuse in a font without an `fvar` table, and others as they are. Positions are those of the font's
+/// default instance.
+/// <https://learn.microsoft.com/en-us/typography/opentype/spec/gdef#gdef-header>
+/// <https://learn.microsoft.com/en-us/typography/opentype/spec/gpos#gpos-header>
+pub(crate) fn static_layout_table(tag: Tag, table: &[u8]) -> Vec<u8> {
+    // The minor version that adds the offset, and where it is: `itemVarStoreOffset` in `GDEF`,
+    // `featureVariationsOffset` in `GPOS` and `GSUB`.
+    let mut out = table.to_vec();
+    let (since, offset) = match tag {
+        GDEF => (3, 14..18),
+        GPOS | GSUB => (1, 10..14),
+        _ => return out,
+    };
+    let minor = out.get(2..4).map_or(0, |v| v.iter().fold(0, |n, b| n << 8 | u16::from(*b)));
+    if minor >= since
+        && let Some(offset) = out.get_mut(offset)
+    {
+        offset.fill(0);
+    }
+    out
 }
 
 /// Every table of `font`, by tag.

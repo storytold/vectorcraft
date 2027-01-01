@@ -58,6 +58,39 @@ fn a_save_after_a_canvas_change_writes_the_version_the_canvas_needs() {
     assert_eq!(vectorcraft_format::load_file(&std::fs::read(&path).unwrap()).unwrap().info.version, 5);
 }
 
+/// The next save writes version 6 once the document has a Pucker & Bloat amount that version 5 can't
+/// hold, and version 5 again without it. A version chosen for older apps stays.
+#[test]
+fn a_save_after_a_large_pucker_bloat_amount_writes_the_version_that_holds_it() {
+    let dir = crate::tests_links::Folder::new("amount-version");
+    let path = dir.file("art.vectorcraft");
+    let mut s = new_doc("standard");
+    rect(&mut s);
+    let version = |s: &mut Session| {
+        let next = s.execute("file.formatOptions", &json!({})).unwrap()["options"]["version"]["value"].clone();
+        s.execute("document.save", &json!({})).unwrap();
+        let written = vectorcraft_format::load_file(&std::fs::read(&path).unwrap()).unwrap().info.version;
+        assert_eq!(next, json!(written), "the options show the version the save writes");
+        written
+    };
+    s.execute("file.saveAs", &json!({"path": path, "version": 5})).unwrap();
+    assert_eq!(version(&mut s), 5);
+    s.execute("effect.apply", &json!({"effect": "distort.puckerBloat", "params": {"amount": 150}})).unwrap();
+    assert_eq!(version(&mut s), 6);
+    // A save during a dialog's preview writes the drawing from before it.
+    s.begin_interaction("Pucker & Bloat").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("effect.setParams", &json!({"index": 0, "params": {"amount": 50}})).unwrap();
+    assert_eq!(vectorcraft_format::version_for(&s.doc().unwrap().doc), 5, "the preview would fit version 5");
+    assert_eq!(version(&mut s), 6);
+    s.cancel_interaction().unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(version(&mut s), 5);
+    s.execute("file.saveAs", &json!({"path": path, "version": 4})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "distort.puckerBloat", "params": {"amount": 150}})).unwrap();
+    assert_eq!(version(&mut s), 4, "chosen for an older app");
+}
+
 /// A remembered option that is null stands for an option left out: `file.formatOptions` reports the
 /// version the canvas needs and the other options' defaults, as the next save writes them.
 #[test]

@@ -555,7 +555,7 @@ pub(crate) fn start_next(app: &mut VectorcraftApp) -> bool {
     }
     crate::panels::swatches::remember_selection(app);
     app.session.script_printers = crate::print::script_printers(app);
-    app.session.script_workspaces = Some(crate::workspaces::for_script(&app.ui));
+    app.session.script_workspaces = Some(crate::workspaces::for_script(app));
     let started = app.session.script_palette_start();
     app.session.script_printers = None;
     app.session.script_workspaces = None;

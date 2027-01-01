@@ -26,7 +26,7 @@ use vectorcraft_doc::hit::{drawn_object, placed_within};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes, artboard_holds};
 use vectorcraft_engine::{DocState, Prefs, ViewInfo};
 use vectorcraft_render::RenderOptions;
-use vectorcraft_tools::{HoverTarget, Mods};
+use vectorcraft_tools::{ContinuedEnd, HoverTarget, Mods};
 
 use crate::caches::{HoverOutlineCache, HoverOutlineKey, Hovered};
 use crate::panels::memo::Memo;
@@ -51,6 +51,14 @@ const KEY_ANCHOR_GROW: f32 = 2.0;
 const KEY_ANCHOR_GAP: f32 = 2.0;
 /// The radius of point type's origin dot, in points.
 const ORIGIN_RADIUS: f32 = 2.5;
+/// The radius of the ring around the first anchor of a path (Selection & Anchor Display › Mark the First Anchor of
+/// Selected Paths) at the default anchor size, in points. It grows with the anchors, so that they stay inside it.
+const START_RING_RADIUS: f32 = 10.0;
+/// The lines of that ring, from the first drawn to the last: their widths in points and colors. The red line has a white
+/// line and a black one on both sides, so it stands out on art of any color.
+const START_RING_LINES: [(f32, Color32); 3] = [(8.0, Color32::BLACK), (6.0, Color32::WHITE), (3.0, Color32::from_rgb(0xe8, 0x11, 0x2d))];
+/// The most rings the canvas draws at once. With more of them in view it draws none.
+const MAX_START_RINGS: usize = 500;
 
 /// The outlines of the selected objects in one layer colour, as the `SelectionOutline` takes them.
 pub(super) struct Outlined {
@@ -114,6 +122,19 @@ pub(super) struct Dots {
     pub grow: f32,
     /// The registration point of a selected symbol instance.
     pub registrations: Vec<(Point, Color32)>,
+    /// The anchors with a ring: the first one of each selected path ([`path_starts`]).
+    pub starts: Vec<Point>,
+}
+
+impl Dots {
+    /// Whether there is nothing to draw, with the registration points drawn only if `registrations_visible`.
+    fn is_empty(&self, registrations_visible: bool) -> bool {
+        self.centers.is_empty()
+            && self.origins.is_empty()
+            && (!registrations_visible || self.registrations.is_empty())
+            && self.key_anchor.is_none()
+            && self.starts.is_empty()
+    }
 }
 
 /// A hash of what a `SelectionOutline` is given: every element of `paths` and of `key`, the element kinds, and
@@ -1138,6 +1159,47 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
     out
 }
 
+/// The anchors that get a ring with Selection & Anchor Display › Mark the First Anchor of Selected Paths on: the first
+/// anchor of each subpath of the selected paths, those in selected groups and compound paths included. The subpath that a
+/// tool draws on from one of its ends (`continued`), selected or not, has the ring at its other end instead. None during
+/// Halftone Preview, and none for a selection that shows only its bounds ([`too_big`]).
+fn path_starts(app: &VectorcraftApp, st: &DocState, continued: Option<ContinuedEnd>) -> Vec<Point> {
+    let mut out = vec![];
+    if !app.session.prefs.mark_path_start || hidden(app, st) || too_big(app, st) {
+        return out;
+    }
+    let hides = view_hides(app);
+    let mut marked: HashSet<NodeId> = HashSet::new();
+    for id in &st.selection.objects {
+        let Some(node) = drawn_object(&st.doc, *id) else { continue };
+        walk_drawn(&node, hides, &mut |n| {
+            let NodeKind::Path { path, .. } = &n.kind else { return };
+            // A path can be selected beside the group it is in.
+            if !marked.insert(n.id) {
+                return;
+            }
+            let drawn_on = continued.filter(|end| end.path == n.id).map(|end| end.subpath);
+            let others = path.subpaths.iter().enumerate().filter(|(si, _)| Some(*si) != drawn_on);
+            out.extend(others.filter_map(|(_, sp)| sp.anchors.first()).map(|anchor| anchor.p));
+        });
+    }
+    out.extend(continued.map(|end| end.other));
+    out
+}
+
+/// The rings around `starts` that reach into `rect`, `grow` points bigger than at the default anchor size when that is
+/// positive. None when there are more than [`MAX_START_RINGS`].
+fn start_rings(starts: &[Point], view: &CanvasView, rect: Rect, grow: f32) -> Vec<Shape> {
+    let radius = START_RING_RADIUS + grow.max(0.0);
+    let outer = radius + START_RING_LINES[0].0 / 2.0;
+    let shown: Vec<_> =
+        starts.iter().map(|at| view.to_screen(*at)).filter(|at| rect.distance_sq_to_pos(*at) <= outer * outer).take(MAX_START_RINGS + 1).collect();
+    if shown.len() > MAX_START_RINGS {
+        return vec![];
+    }
+    shown.into_iter().flat_map(|at| START_RING_LINES.map(|(width, color)| Shape::circle_stroke(at, radius, Stroke::new(width, color)))).collect()
+}
+
 /// The base square size and key anchor stroke for [`SelectionDots`].
 #[derive(Clone, Debug, PartialEq, ComponentStyle)]
 struct DotsStyle {
@@ -1187,6 +1249,8 @@ impl Component for SelectionDots<'_> {
         let painter = ui.content_painter(cx);
         let square = |at: Point, side: f32| Rect::from_center_size(view.to_screen(at), vec2(side, side));
         let side = selection_dot_side(style.side, dots.grow);
+        // Under the other dots, so that a center point or the key anchor's frame stays whole.
+        painter.painter.extend(start_rings(&dots.starts, &view, cx.rect, dots.grow));
         for &(at, color) in &dots.centers {
             painter.painter.add(Shape::rect_filled(square(at, side), 0.0, color));
         }
@@ -1902,6 +1966,21 @@ fn tool_draws_points(app: &mut VectorcraftApp) -> bool {
     app.session.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::CurvePoint { .. }))
 }
 
+/// The end of an open path that the active tool is drawing on from, while the first anchors of paths are marked and the
+/// canvas shows the `current` document.
+fn continued_end(app: &mut VectorcraftApp, current: bool) -> Option<ContinuedEnd> {
+    if !current || !app.session.prefs.mark_path_start {
+        return None;
+    }
+    let view = app.view_info();
+    app.session.tool_continued_end(view)
+}
+
+/// Whether document `st` has nothing to mark: nothing selected, and no path that a tool draws on from its end.
+fn nothing_to_mark(st: &DocState, continued: Option<ContinuedEnd>) -> bool {
+    st.selection.is_empty() && st.selection.key.is_none() && st.selection.key_anchor.is_none() && continued.is_none()
+}
+
 /// Shows the marks of the selection in window `win`'s document in the canvas body, in the order the old canvas drew
 /// them: the hover outline, the outlines, the anchors, then the dots. They show only with the edges on, and not on the
 /// document of a Revolve edit. A `Pane` body is display-only, so it shows no hover.
@@ -1914,6 +1993,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     // Measured once per revision and kept; `outlines` reads it.
     app.selection_bounds_of(win.0);
     let tool_points = current && tool_draws_points(app);
+    let continued = continued_end(app, current);
     // While Cmd is held, the marks of the selection tool a press borrows.
     let tool = super::shown_tool(app, ui.ctx());
     let hovered = if kind == BodyKind::Live {
@@ -1937,19 +2017,19 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     }
     if kind == BodyKind::Live
         && current
-        && app.ui.find_replace_art_panel.highlight_active
-        && app.ui.find_replace_art_panel.highlighted_doc == Some(st.uid)
-        && app.ui.find_replace_art_panel.highlighted_revision == st.revision
-        && !app.ui.find_replace_art_panel.highlighted_ids.is_empty()
+        && app.ui.search_replace_panel.highlight_active
+        && app.ui.search_replace_panel.highlighted_doc == Some(st.uid)
+        && app.ui.search_replace_panel.highlighted_revision == st.revision
+        && !app.ui.search_replace_panel.highlighted_ids.is_empty()
     {
         let hides = view_hides(app);
         let boxes = st.doc.node_boxes();
         let resolved: Vec<_> = app
             .ui
-            .find_replace_art_panel
+            .search_replace_panel
             .highlighted_ids
             .iter()
-            .take(crate::panels::find_replace_art::HIGHLIGHT_LIMIT)
+            .take(crate::panels::search_replace::HIGHLIGHT_LIMIT)
             .filter_map(|&raw| drawn_object(&st.doc, NodeId(raw)))
             .collect();
         let mut combined = craft_geom::BezPath::new();
@@ -1970,8 +2050,8 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
                 .show_at(ui, rect);
         }
     }
-    let view = view_key(app, st, tool, tool_points);
-    if st.selection.is_empty() && st.selection.key.is_none() && st.selection.key_anchor.is_none() {
+    let view = view_key(app, st, tool, tool_points, continued);
+    if nothing_to_mark(st, continued) {
         // A temporary deselection paints no marks. Keep the last selection's marks only
         // while the same drawing and display settings still hold them.
         if app.canvas.selection_marks.as_ref().is_some_and(|kept| kept.view != view || kept.doc.as_ptr() != Arc::as_ptr(&st.doc)) {
@@ -1979,13 +2059,13 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         }
         return;
     }
-    let key = marks_key(app, st, tool, tool_points);
-    let marks = match app.canvas.selection_marks.take() {
+    let key = marks_key(st, view);
+    let kept = app.canvas.selection_marks.take();
+    let build = || SelectionMarks::build(app, st, tool, tool_points, continued, (key, view));
+    let marks = match kept {
         Some(kept) if kept.key == key => kept,
-        Some(kept) if kept.view == view && kept.selection == st.selection => {
-            kept.follow(st, key).unwrap_or_else(|| SelectionMarks::build(app, st, tool, tool_points, (key, view)))
-        }
-        _ => SelectionMarks::build(app, st, tool, tool_points, (key, view)),
+        Some(kept) if kept.view == view && kept.selection == st.selection => kept.follow(st, key).unwrap_or_else(build),
+        _ => build(),
     };
     for o in &marks.outlines {
         let mut outline = SelectionOutline::solid("Selection", &o.paths).color(DataColor::new(o.color)).revision(o.revision);
@@ -1997,8 +2077,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     paint_anchor_marks(ui, rect, &marks);
     let dots = &marks.dots;
     let registrations_visible = app.ui.screen_mode != 3;
-    if !(dots.centers.is_empty() && dots.origins.is_empty() && (!registrations_visible || dots.registrations.is_empty()) && dots.key_anchor.is_none())
-    {
+    if !dots.is_empty(registrations_visible) {
         SelectionDots { common: Common::new(), dots, registrations_visible }.label("Selection dots").show_at(ui, rect);
     }
     app.canvas.selection_marks = Some(marks);
@@ -2028,7 +2107,7 @@ pub(crate) struct SelectionMarks {
 }
 
 impl SelectionMarks {
-    fn build(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool, (key, view): (u64, u64)) -> Self {
+    fn build(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool, continued: Option<ContinuedEnd>, (key, view): (u64, u64)) -> Self {
         #[cfg(test)]
         tests::MARKS_BUILT.with(|built| built.set(built.get() + 1));
         let doc = Arc::downgrade(&st.doc);
@@ -2040,7 +2119,7 @@ impl SelectionMarks {
             doc,
             outlines: outlines(app, st),
             anchors: anchors(app, st, tool, tool_points),
-            dots: dots(app, st),
+            dots: Dots { starts: path_starts(app, st, continued), ..dots(app, st) },
             mesh: std::cell::RefCell::new(None),
         }
     }
@@ -2096,25 +2175,30 @@ impl SelectionMarks {
         for (at, _) in dots.origins.iter_mut().chain(&mut dots.centers).chain(&mut dots.key_anchor) {
             *at += by;
         }
+        for at in &mut dots.starts {
+            *at += by;
+        }
     }
 }
 
-/// What the selection's marks are built from: the document and its selection (its uid and revision), and what
-/// [`view_key`] hashes.
-fn marks_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) -> u64 {
+/// What the selection's marks are built from: the document and its selection (its uid and revision), and `view`, the
+/// [`view_key`].
+fn marks_key(st: &DocState, view: u64) -> u64 {
     let mut h = DefaultHasher::new();
-    (st.revision, view_key(app, st, tool, tool_points)).hash(&mut h);
+    (st.revision, view).hash(&mut h);
     h.finish()
 }
 
 /// What the selection's marks are built from besides the document's content and the selection: the document (its
 /// uid), the parts the view hides, Halftone Preview, the tool whose marks show, whether that tool draws its own points,
-/// and the Selection & Anchor Display preferences.
-fn view_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) -> u64 {
+/// the path end the active tool draws on from, and the Selection & Anchor Display preferences.
+fn view_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool, continued: Option<ContinuedEnd>) -> u64 {
     let mut h = DefaultHasher::new();
     let hides = view_hides(app);
     (st.uid, hides.templates, hides.guides, hidden(app, st), tool, tool_points).hash(&mut h);
     let prefs = &app.session.prefs;
+    let continued = continued.map(|end| (end.path, end.subpath, end.other.x.to_bits(), end.other.y.to_bits()));
+    (prefs.mark_path_start, continued).hash(&mut h);
     (prefs.anchor_size, prefs.show_handles_multiple_anchors, prefs.handle_style.as_str(), hides_whole_anchors(prefs, tool)).hash(&mut h);
     h.finish()
 }

@@ -9,9 +9,15 @@
 //! * Preserve Embedded Profiles keeps the image as its file has it. A CMYK image, a linked one too,
 //!   shows its inks through its own profile in an RGB document.
 //!
-//! An image without a profile, one of gray samples and the plates of a DCS or spot PSD file stay as they are. A
-//! linked image shows its file, so it keeps the file's pixels until it is embedded; that is
-//! VectorCraft's own rule.
+//! An image of gray samples and the plates of a DCS or spot PSD file stay as they are. The RGB numbers
+//! of an image file without a profile that File › Place, Replace Image or a link brings in are read in
+//! the document's RGB space under every policy ([`RasterImage::untagged`]), unless the file says in
+//! another way which space they are in.
+//!
+//! A linked image has the colors an embedded one gets. When these differ from the ones the file's own
+//! pixels show, its link says how to make them ([`ImagePolicies::link_pixels`]), and each read of the
+//! file makes them again ([`linked_colors`]). Convert to Working Space leaves the pixels of the others
+//! alone until they are embedded, because they show the colors of the file's profile already.
 //!
 //! The answer to the question File › Open asks about the profile an image file embeds, or doesn't
 //! ([`ImageProfile`]), stands in for the policy of the image's colors ([`ImageAnswer`]).
@@ -26,8 +32,9 @@ use image::DynamicImage;
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::{self, Cms, CmykLut, ColorSettings, IccProfile, Intent, Policy, ProfileKind};
 use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc, untagged_cmyk_tiff, valid_icc};
+use vectorcraft_doc::named_space::{NamedSpace, named_rgb_space};
 use vectorcraft_doc::source::Source;
-use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
+use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkedPixels, Node, NodeKind};
 
 use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, RasterImage, as_png, image_clip, png_with_clip, stored};
 use super::psdread::{NOT_CMYK, NOT_RGB};
@@ -41,6 +48,15 @@ const UNUSABLE_CMYK_NOTE_PREFIX: &str = "the CMYK profile the image embeds can't
 /// Suppress the unusable CMYK policy note when the PSD reader already warned about the profile.
 pub(crate) fn keep_policy_note(note: &str, warnings: &[String]) -> bool {
     !note.starts_with(UNUSABLE_CMYK_NOTE_PREFIX) || !warnings.iter().any(|warning| warning.contains(psdread::CMYK_PROFILE_NOTE_PREFIX))
+}
+
+/// The note for an image that keeps its colors because the `space` profile it embeds can't be used, and `why`.
+fn unusable_note(space: &str, why: &str) -> String {
+    if space == "CMYK" {
+        format!("{UNUSABLE_CMYK_NOTE_PREFIX}{why}), so its colors were not converted")
+    } else {
+        format!("the RGB profile the image embeds can't be used ({why}), so its colors were not converted")
+    }
 }
 
 /// The converter processes this many pixels at a time.
@@ -66,7 +82,8 @@ pub(crate) enum ImageProfile {
     /// There is nothing to ask. These are VectorCraft's own rules: an image of gray samples, or a
     /// BMP or PCX one whose palette holds only grays, has no gray working space to compare with, and
     /// an image that was, or may have been, read into other colors than its file stores, or without
-    /// the profile its file has, says nothing about that file.
+    /// the profile its file has, says nothing about that file. An image whose file says without a
+    /// profile that its numbers are sRGB lacks none.
     Unasked,
     /// The image has colors of this model and no profile that can be used for them.
     Missing(ColorMode),
@@ -79,12 +96,12 @@ impl ImageProfile {
     /// was read into: those of a layered file share one profile, and any with inks make it a CMYK
     /// one. `None` for a file without images. `stores_rgb` is what the reader of the file says
     /// ([`super::Reading::stores_rgb`]). Decodes no pixels. Without `stores_rgb`, a file on disk is one
-    /// of a format whose first bytes tell about its colors, or of which this reads the parts that do.
+    /// of a format whose first bytes tell about its colors, of which this reads the parts that do, or
+    /// whose image was read from the whole file.
     pub(super) fn of(d: &Document, format: &str, source: Source<'_>, stores_rgb: Option<bool>) -> Result<Option<Self>> {
         if d.images.is_empty() {
             return Ok(None);
         }
-        let file = source.head();
         let blobs = || d.images.values().filter(|blob| !blob.is_separated());
         let mut cmyk = blobs().filter(|blob| blob.is_cmyk()).peekable();
         if cmyk.peek().is_some() {
@@ -108,19 +125,9 @@ impl ImageProfile {
         if embedded.is_some() {
             return Ok(embedded);
         }
-        let untagged = match format {
-            _ if let Some(stores_rgb) = stores_rgb => stores_rgb,
-            // An image without a profile from these readers may have been converted to sRGB from the
-            // colors its file stores.
-            "heif" | "avif" | "jpeg2000" | "jxl" => false,
-            // Grays that are read as RGB, and a BMP's profile, which its reader leaves out.
-            "bmp" => !bmp_names_profile(file) && !bmp_is_gray(file).unwrap_or(false),
-            "pcx" => !pcxread::is_gray(source)?,
-            "pxr" => !pxrread::is_gray(file),
-            "tga" => !tgaread::is_gray(file),
-            _ => true,
-        };
-        Ok(Some(if untagged { Self::Missing(ColorMode::Rgb) } else { Self::Unasked }))
+        // Numbers in another space that the file names show as sRGB, so the image can be given its profile.
+        let missing = named_color_space(source)? != Some(NamedSpace::Srgb) && stores_untagged_rgb(format, source, stores_rgb)?;
+        Ok(Some(if missing { Self::Missing(ColorMode::Rgb) } else { Self::Unasked }))
     }
 
     /// The question about it under the working settings `working` (whether or not they ask it): none
@@ -138,6 +145,54 @@ impl ImageProfile {
             }
         }
     }
+}
+
+/// Whether an image without a profile that was read from `source`, a file of format `format`, has the
+/// RGB numbers the file stores, and the file doesn't say that they have a profile. `stores_rgb` is what
+/// the reader of the file says ([`super::Reading::stores_rgb`]).
+fn stores_untagged_rgb(format: &str, source: Source<'_>, stores_rgb: Option<bool>) -> Result<bool> {
+    let file = source.head();
+    Ok(match format {
+        _ if let Some(stores_rgb) = stores_rgb => stores_rgb,
+        // An image without a profile from these readers may have been converted to sRGB from the
+        // colors its file stores.
+        "heif" | "avif" | "jpeg2000" | "jxl" => false,
+        // Grays that are read as RGB, and a BMP's profile, which its reader leaves out. Only in a BMP or PCX
+        // file does a palette of grays make a gray image; the palette of any other file counts as RGB.
+        "bmp" => !bmp_names_profile(file) && !bmp_is_gray(file).unwrap_or(false),
+        "pcx" => !pcxread::is_gray(source)?,
+        "pxr" => !pxrread::is_gray(file),
+        "tga" => !tgaread::is_gray(file),
+        _ => true,
+    })
+}
+
+/// Set [`RasterImage::untagged`] of `img`, which was read from `source`, a file of format `format`,
+/// with what its reader says in `stores_rgb`. An image whose file names the space of its numbers is not
+/// untagged.
+pub(crate) fn note_untagged(img: &mut RasterImage, format: &str, source: Source<'_>, stores_rgb: Option<bool>) -> Result<()> {
+    let blob = &img.blob;
+    let no_profile = || rgb_icc(&blob.bytes).is_some_and(|icc| !usable_rgb(&icc).is_ok_and(|own| converts(&own)));
+    img.untagged = !blob.is_cmyk()
+        && !blob.is_separated()
+        && no_profile()
+        && named_color_space(source)?.is_none()
+        && stores_untagged_rgb(format, source, stores_rgb)?;
+    Ok(())
+}
+
+/// The space that the PNG, JPEG, WebP or BMP file `source` names for its RGB numbers without an ICC
+/// profile: a BMP in its header, the others as [`named_rgb_space`] says. `None` for a TIFF file, whose
+/// reader looks for it ([`super::tiffread::untagged_rgb`]).
+fn named_color_space(source: Source<'_>) -> Result<Option<NamedSpace>> {
+    use craft_image_codecs::Format;
+    let head = source.head();
+    if head.starts_with(b"BM") {
+        return Ok(bmp_rgb_space(head));
+    }
+    // A file of these formats on disk is in memory already: its image was read from all of it.
+    let held = matches!(craft_image_codecs::detect(head), Some(Format::Png | Format::Jpeg | Format::WebP));
+    Ok(if held { named_rgb_space(source.whole()?.head()) } else { None })
 }
 
 /// What the answer to the [`ProfileQuestion`] about an image file does with its image.
@@ -333,8 +388,8 @@ impl ImagePolicies {
     }
 
     /// Whether a linked CMYK image shows its inks through the profile it embeds. Convert to Working
-    /// Space keeps the colors that profile gives them, and a linked image keeps its file's inks, so
-    /// under that policy an RGB document shows them through the profile too.
+    /// Space keeps the colors that profile gives them, and in an RGB document a linked image keeps its
+    /// file's inks, so under that policy an RGB document shows them through the profile too.
     pub(crate) fn linked_own_profiles(&self) -> bool {
         self.own_profiles() || (self.cmyk == Policy::Convert && self.mode != ColorMode::Cmyk)
     }
@@ -402,6 +457,20 @@ impl ImagePolicies {
         }
     }
 
+    /// [`Self::plan`] for `img`, whose file can store RGB numbers without a profile
+    /// ([`RasterImage::untagged`]): they are read in the document's RGB space.
+    fn plan_of(&self, img: &RasterImage) -> Plan {
+        let plan = self.plan(&img.blob);
+        if !img.untagged || self.cms.rgb_is_srgb() {
+            return plan;
+        }
+        match plan {
+            Plan::Keep => Plan::AssignRgb(None),
+            Plan::Unusable("RGB", why) => Plan::AssignRgb(Some(why)),
+            plan => plan,
+        }
+    }
+
     fn plan_cmyk(&self, blob: &ImageBlob) -> Plan {
         if self.cmyk == Policy::PreserveEmbedded {
             return Plan::Keep;
@@ -456,12 +525,35 @@ impl ImagePolicies {
         self.linked_own_profiles() && blob.is_cmyk() && matches!(self.plan(blob), Plan::ConvertCmyk(..))
     }
 
-    /// [`Self::choose_shown_profile`] for `img` as a linked image, which keeps its file's pixels: its
+    /// [`Self::choose_shown_profile`] for `img` as a linked image, with the pixels of its file: its
     /// inks also show through the profile its file embeds under Convert to Working Space
     /// ([`Self::linked_own_profiles`]). That policy leaves an image of printing plates as it is.
     pub(crate) fn choose_linked_profile(&self, img: &mut RasterImage) -> Option<String> {
         let own = self.linked_own_profiles() && (self.keeps_cmyk_profiles() || !img.blob.is_separated());
         show_through(img, own)
+    }
+
+    /// How linked image `img`, as its file has it, makes its colors when a document takes it in by these
+    /// policies: what its link says from then on. It is the same whatever profile the file embeds now,
+    /// because each read makes the colors again and the file can have another one by then.
+    pub(crate) fn link_pixels(&self, img: &RasterImage) -> LinkedPixels {
+        let settings = self.cms.settings();
+        let name = |profile: &str| cms::canonical_name(profile).to_owned();
+        if img.blob.is_separated() {
+            LinkedPixels::File
+        } else if img.blob.is_cmyk() {
+            if self.cmyk == Policy::Convert && self.mode == ColorMode::Cmyk {
+                LinkedPixels::Converted { cmyk: name(&settings.cmyk), intent: settings.intent, bpc: settings.bpc }
+            } else {
+                LinkedPixels::File
+            }
+        } else if self.rgb == Policy::Off {
+            LinkedPixels::Numbers { rgb: name(&settings.rgb) }
+        } else if self.cms.rgb_is_srgb() {
+            LinkedPixels::File
+        } else {
+            LinkedPixels::Untagged { rgb: name(&settings.rgb) }
+        }
     }
 
     /// [`Self::choose_shown_profile`] for the image objects in `nodes`, opacity masks included, with
@@ -485,25 +577,20 @@ impl ImagePolicies {
     /// [`Self::embedded`] gives for them.
     fn recolored(&self, img: RasterImage) -> Result<(RasterImage, Option<String>)> {
         let mut bpc_skipped = false;
-        let unusable = |space: &str, why: &str| {
-            if space == "CMYK" {
-                format!("{UNUSABLE_CMYK_NOTE_PREFIX}{why}), so its colors were not converted")
-            } else {
-                format!("the RGB profile the image embeds can't be used ({why}), so its colors were not converted")
-            }
-        };
-        let (space, made) = match self.plan(&img.blob) {
+        let (space, made) = match self.plan_of(&img) {
             Plan::Keep => {
                 let note = self.spot_profile_note(&img.blob).or_else(|| self.left_out_note(img.icc_left_out, img.blob.is_cmyk()));
                 return Ok((img, note));
             }
-            Plan::Unusable(space, why) => return Ok((img, Some(unusable(space, &why)))),
+            Plan::Unusable(space, why) => return Ok((img, Some(unusable_note(space, &why)))),
             Plan::AssignRgb(why) => {
                 let made = self.with_rgb_numbers(&img);
                 cancel::check()?;
+                let left_out = self.left_out_note(img.icc_left_out, false);
                 return Ok(match made {
-                    Ok(made) => (RasterImage { note: img.note, gray: img.gray, ..made }, why.map(|why| unusable("RGB", &why))),
-                    Err(why) => (img, Some(format!("the image was not given the assigned profile: {why}"))),
+                    Ok(made) => (RasterImage { note: img.note, gray: img.gray, ..made }, why.map(|why| unusable_note("RGB", &why)).or(left_out)),
+                    Err(why) if self.assigns_rgb() => (img, Some(format!("the image was not given the assigned profile: {why}"))),
+                    Err(why) => (img, Some(format!("the image was not given the document's RGB profile: {why}"))),
                 });
             }
             Plan::RgbNumbers => ("RGB", self.with_rgb_numbers(&img)),
@@ -570,6 +657,7 @@ impl ImagePolicies {
                 clip,
                 note: None,
                 icc_left_out: false,
+                untagged: false,
                 embedded_profile: None,
                 gray: false,
             };
@@ -654,6 +742,12 @@ impl ImagePolicies {
         !self.same_settings(other)
     }
 
+    /// Are the RGB numbers of an image without a profile read in the same profile by these policies as by
+    /// `other`?
+    pub(crate) fn same_rgb_space(&self, other: &Self) -> bool {
+        self.cms.same_source_profile(&other.cms, ProfileKind::Rgb)
+    }
+
     /// Are these the policies, the color settings and the color mode of `other`? Then a file is read the
     /// same way for both, also one whose inks become RGB.
     pub(crate) fn same_as(&self, other: &Self) -> bool {
@@ -688,14 +782,16 @@ impl ImagePolicies {
         Some(format!("the PSD keeps its embedded CMYK profile with its spot plates despite the CMYK policy ({})", self.cmyk.label()))
     }
 
-    /// The note for a linked image whose colors can change when the policies apply to it embedded. A
-    /// CMYK one under a policy that keeps the ink amounts has none: it shows its inks through the
-    /// document's profile linked and embedded.
+    /// The note for a linked image whose pixels change when the policies apply to it embedded. One that
+    /// has the colors of an embedded one already has none: a CMYK image under a policy that keeps the
+    /// ink amounts, which shows them through the document's profile, and an image whose link makes its
+    /// colors ([`Self::link_pixels`]).
     pub(crate) fn linked_note(&self, blob: &ImageBlob) -> Option<String> {
         let (space, policy) = match self.plan(blob) {
             Plan::Keep => return self.spot_profile_note(blob),
-            Plan::Unusable(..) | Plan::CmykNumbers => return None,
-            Plan::RgbNumbers | Plan::AssignRgb(_) | Plan::ConvertRgb(_) => ("RGB", self.rgb),
+            Plan::Unusable(..) | Plan::CmykNumbers | Plan::RgbNumbers | Plan::AssignRgb(_) => return None,
+            Plan::ConvertCmyk(..) if self.mode == ColorMode::Cmyk => return None,
+            Plan::ConvertRgb(_) => ("RGB", self.rgb),
             Plan::ConvertCmyk(..) => ("CMYK", self.cmyk),
         };
         let policy = policy.label();
@@ -792,6 +888,80 @@ impl ImagePolicies {
     }
 }
 
+/// The note for a linked image whose recorded intent and black-point compensation could not be used.
+fn other_intent_note() -> String {
+    "the linked image was converted with the rendering intent and black-point compensation of the document's color settings: its own could not be used".into()
+}
+
+/// The note for a linked image that keeps its file's colors because those of its link could not be made, and `why`.
+fn file_colors_note(why: &str) -> String {
+    format!("the linked image keeps its file's colors: {why}")
+}
+
+/// `cms` with the rendering intent `intent` and black-point compensation `bpc`. `cms` itself when it
+/// has them already, or when its profiles can't be loaded again.
+fn converting(cms: Arc<Cms>, intent: Intent, bpc: bool) -> Arc<Cms> {
+    let settings = cms.settings();
+    if (settings.intent, settings.bpc) == (intent, bpc) {
+        return cms;
+    }
+    Cms::new(&ColorSettings { intent, bpc, ..settings.clone() }).map_or(cms, Arc::new)
+}
+
+/// The note for `img`, a linked image that has a profile or lacks the one its numbers need, when `cms`
+/// has the working space in the place of the profile that `pixels` names, which is not loaded.
+fn unloaded_profile_note(cms: &Cms, pixels: &LinkedPixels, img: &RasterImage) -> Option<String> {
+    let (space, used) = match pixels {
+        LinkedPixels::Converted { .. } => ("CMYK", &cms.settings().cmyk),
+        _ => ("RGB", &cms.settings().rgb),
+    };
+    let named = cms::canonical_name(pixels.profile()?);
+    if cms::canonical_name(used) == named {
+        return None;
+    }
+    let takes = if img.blob.is_cmyk() {
+        img.blob.cmyk_icc_profile().is_some()
+    } else {
+        img.untagged || rgb_icc(&img.blob.bytes).is_some_and(|icc| !icc.is_empty())
+    };
+    takes.then(|| format!("the {space} profile “{named}” of the linked image is not loaded: its colors were made with the working {space} space"))
+}
+
+/// `img`, the image of a linked file as the file has it, with the colors that `pixels`, what its link
+/// says, makes from it → a note when they could not be made, so that the image has its file's pixels,
+/// when the profile the link names is not loaded, or when its inks converted without the rendering
+/// intent or black-point compensation the link asks for. An error when the work is canceled.
+pub(crate) fn linked_colors(img: RasterImage, pixels: &LinkedPixels) -> Result<(RasterImage, Option<String>)> {
+    let as_file = |img: RasterImage| RasterImage { untagged: false, ..img };
+    let cmyk = img.blob.is_cmyk();
+    let cms = match pixels {
+        LinkedPixels::Untagged { rgb } if img.untagged && !cmyk => cms::for_document(Some(rgb), None),
+        LinkedPixels::Numbers { rgb } if !cmyk => cms::for_document(Some(rgb), None),
+        LinkedPixels::Converted { cmyk: to, intent, bpc } if cmyk => converting(cms::for_document(None, Some(to)), *intent, *bpc),
+        _ => return Ok((as_file(img), None)),
+    };
+    let unloaded = unloaded_profile_note(&cms, pixels, &img);
+    let used = (cms.settings().intent, cms.settings().bpc);
+    let other_intent = matches!(pixels, LinkedPixels::Converted { intent, bpc, .. } if used != (*intent, *bpc));
+    let policies = ImagePolicies { rgb: Policy::Off, cmyk: Policy::Convert, ..ImagePolicies::with(cms) };
+    let mut bpc_skipped = false;
+    let made = match policies.plan_of(&img) {
+        Plan::RgbNumbers | Plan::AssignRgb(_) => policies.with_rgb_numbers(&img),
+        Plan::ConvertCmyk(own, icc) => policies.converted_cmyk(&img, &own, &icc, &mut bpc_skipped),
+        Plan::Unusable("CMYK", why) => return Ok((as_file(img), Some(unusable_note("CMYK", &why)))),
+        _ => return Ok((as_file(img), unloaded)),
+    };
+    cancel::check()?;
+    Ok(match made {
+        Ok(made) => {
+            let made = RasterImage { note: img.note, gray: img.gray, embedded_profile: img.embedded_profile, ..made };
+            let note = unloaded.or_else(|| other_intent.then(other_intent_note));
+            (made, note.or_else(|| bpc_skipped.then(|| CMYK_BPC_WARNING.to_owned())))
+        }
+        Err(why) => (as_file(img), Some(file_colors_note(why))),
+    })
+}
+
 /// Change with `f` the nodes of `n`'s tree for which `wants` holds, except those of opacity masks.
 /// Copies out of the shared art only the branches that hold one.
 fn edit_outside_masks(n: &mut Arc<Node>, wants: &impl Fn(&Node) -> bool, f: &impl Fn(&mut Node)) {
@@ -874,6 +1044,17 @@ pub(crate) fn rgb_icc(bytes: &[u8]) -> Option<Vec<u8>> {
 /// `MBED` or `LINK` then, stored with its last letter first.
 fn bmp_names_profile(file: &[u8]) -> bool {
     file.get(14..18) == Some(&124u32.to_le_bytes()[..]) && matches!(file.get(70..74), Some(b"DEBM" | b"KNIL"))
+}
+
+/// The space that the header of BMP `file`, of 108 bytes or more, names for its colors: sRGB (the type
+/// `sRGB`, stored with its last letter first), or the calibrated RGB that it describes (the type 0).
+fn bmp_rgb_space(file: &[u8]) -> Option<NamedSpace> {
+    let size = u32::from_le_bytes(file.get(14..18)?.try_into().ok()?);
+    match file.get(70..74)? {
+        b"BGRs" if size >= 108 => Some(NamedSpace::Srgb),
+        b"\0\0\0\0" if size >= 108 => Some(NamedSpace::Other),
+        _ => None,
+    }
 }
 
 /// Is every color in the color table of BMP `file` a gray? The format has no gray type, so that is

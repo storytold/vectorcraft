@@ -5,7 +5,7 @@
 //! art is written whole and gradients and patterns as one colour. Contour gradients are written
 //! as one colour in both formats.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -16,8 +16,8 @@ use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, 
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::inks::{freeform_pixels, ink_ramp, shown_gradient, shown_rgb8, shown_solid};
 use vectorcraft_doc::{
-    AppearanceItem, ColorMode, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, MAX_INLINE_DEPTH, Node, NodeKind, PatternDef,
-    StrokeLayer, SymbolBoxes,
+    AppearanceItem, ColorMode, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, MAX_INLINE_DEPTH, Node, NodeId, NodeKind,
+    PatternDef, StrokeLayer, SymbolBoxes,
 };
 use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, stroke};
@@ -139,6 +139,14 @@ pub(crate) enum Op {
 }
 
 impl Op {
+    /// Is this a fill, a stroke or an unpainted path with a line or curve in it?
+    fn is_drawn_path(&self) -> bool {
+        match self {
+            Op::Fill { path, .. } | Op::Stroke { path, .. } | Op::Unpainted { path } => path.segments().next().is_some(),
+            Op::Image { .. } | Op::Clip { .. } | Op::Unclip => false,
+        }
+    }
+
     /// Place this operation, drawn in the space of a pattern's tile, by the tile's placement `m`.
     fn place(&mut self, m: Affine) {
         match self {
@@ -270,6 +278,8 @@ pub(crate) struct Scene<'a> {
     /// decoded, left out).
     images: HashMap<(String, Option<String>, bool), Option<Arc<Image>>>,
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in brush art.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     /// The opacity of the containers around the current object.
     opacity: f32,
     /// Symbols, brush art and pattern tiles being written inside one another.
@@ -306,6 +316,10 @@ pub(crate) struct Scene<'a> {
     raster: bool,
     /// Objects left to look at for `cropped` and the raster effects warning.
     look_left: usize,
+    /// The groups to tell of ([`Self::with_groups`]).
+    groups: HashSet<NodeId>,
+    /// Whether a fill, a stroke or an unpainted path was written for one of `groups`.
+    group_written: bool,
 }
 
 impl<'a> Scene<'a> {
@@ -323,6 +337,7 @@ impl<'a> Scene<'a> {
             warnings: vec![],
             images: HashMap::new(),
             brushes: Default::default(),
+            brush_effects: if clips { Default::default() } else { vectorcraft_effects::BrushArtBaker::with_unclipped_slices() },
             opacity: 1.0,
             nest: 0,
             symbol_nodes: 0,
@@ -340,7 +355,16 @@ impl<'a> Scene<'a> {
             cropped: 0,
             raster: false,
             look_left: vectorcraft_effects::MAX_LOOKED_AT,
+            groups: HashSet::new(),
+            group_written: false,
         }
+    }
+
+    /// The scene that tells whether it writes paths of `groups`, by their ids in the document
+    /// ([`Self::run_by_layer`]).
+    pub fn with_groups(mut self, groups: HashSet<NodeId>) -> Self {
+        self.groups = groups;
+        self
     }
 
     /// The scene with plain strokes left to the writer's pen, for a writer that outlines them
@@ -403,16 +427,17 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// The operations of each top-level layer of the document, in its paint order, and the
-    /// warnings. Unlike [`Scene::run`], nothing is clipped to the region.
-    pub fn run_by_layer(mut self) -> (Vec<Vec<Op>>, Vec<String>) {
+    /// The operations of each top-level layer of the document, in its paint order, the warnings, and
+    /// whether paths of a group given to [`Self::with_groups`] were written. Unlike [`Scene::run`],
+    /// nothing is clipped to the region.
+    pub fn run_by_layer(mut self) -> (Vec<Vec<Op>>, Vec<String>, bool) {
         let doc = self.doc;
         let mut layers = Vec::with_capacity(doc.layers.len());
         for l in &doc.layers {
             self.layer(l);
             layers.push(std::mem::take(&mut self.ops));
         }
-        (layers, self.warnings)
+        (layers, self.warnings, self.group_written)
     }
 
     fn warned(&self, w: &str) -> bool {
@@ -538,6 +563,10 @@ impl<'a> Scene<'a> {
         }
         self.opacity = opacity;
         self.raster = raster;
+        // The art of a symbol, a brush or a pattern (`nest`) is not the document's own group.
+        if !self.group_written && self.nest == 0 && self.groups.contains(&n.id) {
+            self.group_written = self.ops.get(first..).is_some_and(|ops| ops.iter().any(Op::is_drawn_path));
+        }
         let written = self.painted > painted;
         // Off the region, a look loses nothing unless some of its art was written.
         if !off || written {
@@ -643,11 +672,14 @@ impl<'a> Scene<'a> {
     }
 
     /// Can the brush art along the strokes in `n` reach the region
-    /// ([`vectorcraft_brush::reach_within`], and `brushed_symbols` for symbol art)? Along glyphs
+    /// ([`vectorcraft_brush::reach_within`], `brushed_symbols` for symbol art, and
+    /// [`vectorcraft_effects::BrushArtBaker::reach`] for live effects)? Along glyphs
     /// outside a type area it reaches that much past the type's own reach. Its pieces are tested
     /// again one by one.
     fn brush_art_reaches_region(&self, n: &Node) -> bool {
-        let reach = vectorcraft_brush::reach_within(&self.brushed_symbols, n) + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n);
+        let reach = vectorcraft_brush::reach_within(&self.brushed_symbols, n)
+            + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n)
+            + self.brush_effects.reach(&self.brushed_symbols, &self.brushes, n);
         n.visual_bounds_with(&self.brushed_symbols).is_some_and(|b| overlaps(b.inflate(reach, reach), self.region))
     }
 
@@ -819,7 +851,7 @@ impl<'a> Scene<'a> {
                 }
                 // Tiles that can't overlap one another (grid and brick tilings whose art stays in
                 // its tile) may be merged: see `merge_tiles`.
-                let per_tile = tiles_apart(def).then(|| shown_art(def).count());
+                let per_tile = (tiles_apart(def) && self.brush_art_in_tile(def)).then(|| shown_art(def).count());
                 let (first, outer, painted) = (self.ops.len(), self.opacity, self.painted);
                 self.opacity *= opacity.clamp(0.0, 1.0);
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
@@ -896,12 +928,27 @@ impl<'a> Scene<'a> {
         }
         .drawn_under(placed);
         let doc = self.doc;
-        let brushes = &self.brushes;
+        let (brushes, effects) = (&self.brushes, &self.brush_effects);
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);
-            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+            let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left);
+            // Pieces that already hold too much are measured as they are.
+            Some(if *left == 0 { pieces } else { effects.measure(doc, pieces) })
         };
         self.tile_work.reserve(doc, def, count, writer, &mut art)
+    }
+
+    /// Does the brush art of the objects in a tile of `def`, with the live effects in it, stay in the tile?
+    /// Art that can't be measured counts as leaving it.
+    fn brush_art_in_tile(&self, def: &PatternDef) -> bool {
+        let tile = def.tile.inflate(INSIDE_TOL, INSIDE_TOL);
+        let mut left = vectorcraft_effects::MAX_LOOKED_AT;
+        let mut brush =
+            |path: &BezPath, st: &StrokeLayer, left: &mut usize| self.brush_effects.box_along(&self.symbols, &self.brushes, path, st, left);
+        let mut inside = |art: &Node| {
+            vectorcraft_effects::brush_art_box(self.doc, art, &mut left, &mut brush).is_some_and(|b| b.is_none_or(|b| tile.contains_rect(b)))
+        };
+        shown_art(def).all(|art| vectorcraft_brush::reach_within(&self.brushed_symbols, art) <= 0.0 || inside(art))
     }
 
     /// Try whole tiles first. If they cannot merge, or the symbols off the page took the room of
@@ -1114,7 +1161,7 @@ impl<'a> Scene<'a> {
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
         let doc = self.doc;
         let b = self.brushes.stroke(doc, st)?;
-        Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
+        Some(self.brush_effects.bake(doc, vectorcraft_brush::stroke_pieces(doc, &b, bp, st)))
     }
 
     /// Image `im` of node `n`, decoded once for each color it is written in ([`ImageColor`]) and
@@ -1257,6 +1304,7 @@ fn cropped(img: &Image, xf: Affine, clip: Rect) -> Option<(Image, u32, u32)> {
 
 /// Do the instances of `def` stay apart? A grid or brick tiling places its tiles side by side, so
 /// art that stays in its tile never overlaps another instance's; hex tilings overlap their tiles.
+/// Brush art isn't measured ([`Scene::brush_art_in_tile`]).
 fn tiles_apart(def: &vectorcraft_doc::PatternDef) -> bool {
     use vectorcraft_doc::TileType;
     let tiling = matches!(def.tile_type, TileType::Grid | TileType::BrickByRow { .. } | TileType::BrickByColumn { .. });

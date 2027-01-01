@@ -5330,13 +5330,20 @@ fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelop
 
 /// New values for a Transform effect whose random results an expansion kept make it a plain one, also
 /// when the values it had, `randomSettled` included, are given with them. Hiding it, or giving it the
-/// values it has, does not.
+/// values it has, does not, also when a file stores a number as text and a switch as a number.
 #[test]
 fn an_edited_transform_effect_no_longer_keeps_random_results() {
+    for (move_h, random) in [(json!(25), json!(false)), (json!("25 pt"), json!(0))] {
+        edits_of_a_settled_transform(&move_h, &random);
+    }
+}
+
+/// [`an_edited_transform_effect_no_longer_keeps_random_results`] for one way to store the effect's values.
+fn edits_of_a_settled_transform(move_h: &Value, random: &Value) {
     let mut s = session();
     let mut art = rect(502, 0.0, 10.0, look(RED));
     let map = json!([0.0, 1.0, -1.0, 0.0]);
-    let params = json!({"moveH": 25, "random": false, "randomSettled": true, "referenceMap": map, "moveMap": map});
+    let params = json!({"moveH": move_h, "random": random, "randomSettled": true, "referenceMap": map, "moveMap": map});
     art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
     let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     host.raise_next_id(1000);
@@ -5351,7 +5358,8 @@ fn an_edited_transform_effect_no_longer_keeps_random_results() {
         p.as_object_mut().unwrap().extend(edit.as_object().unwrap().clone());
         s.execute("effect.setParams", &p).unwrap();
         let effect = &s.doc().unwrap().doc.node(NodeId(502)).unwrap().appearance.effects[0];
-        assert_eq!((effect.params["moveH"].as_f64(), effect.params.get("randomSettled").is_some()), (Some(25.0), kept), "{edit}");
+        let moved = vectorcraft_doc::random_transform::number(&effect.params, "moveH");
+        assert_eq!((moved, effect.params.get("randomSettled").is_some()), (Some(25.0), kept), "{edit} over {move_h}");
     }
 }
 

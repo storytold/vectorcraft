@@ -10,6 +10,7 @@ use std::io::Read;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use vectorcraft_doc::cancel;
 use vectorcraft_doc::cmyk::{TooLarge, copied, zeroed};
 use vectorcraft_doc::source::{Chunks, Source, SourceError};
 
@@ -200,17 +201,42 @@ impl<'a> Part<'a> {
 
     /// Fills `out` with what the zlib stream in this part starts with.
     pub(super) fn inflate_into(&self, out: &mut [u8]) -> Result<(), String> {
-        let read = if let Some(bytes) = self.in_memory() {
-            flate2::read::ZlibDecoder::new(bytes).read_exact(out)
-        } else {
-            let buffer = vec![0; usize::try_from(self.len.min(SAMPLES)).unwrap_or_default()];
-            flate2::read::ZlibDecoder::new_with_buf(self.source.reader(self.at).take(self.len), buffer).read_exact(out)
-        };
-        read.map_err(|e| match e.downcast::<SourceError>() {
+        self.inflated().read_exact(out).map_err(|e| self.inflate_error(e))
+    }
+
+    /// Checks for the end of the zlib stream with cancellable, bounded reads.
+    pub(super) fn inflates_short_of(&self, wanted: u64) -> Result<bool, String> {
+        let mut reader = self.inflated().take(wanted);
+        let mut buffer = [0; 32 << 10];
+        while reader.limit() > 0 {
+            cancel::check().map_err(|e| self.failed(e.into()))?;
+            match reader.read(&mut buffer) {
+                Ok(0) => return Ok(true),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(true),
+                Err(e) => return Err(self.inflate_error(e)),
+            }
+        }
+        Ok(false)
+    }
+
+    /// What the zlib stream in this part gives.
+    fn inflated(&self) -> Box<dyn Read + '_> {
+        if let Some(bytes) = self.in_memory() {
+            return Box::new(flate2::read::ZlibDecoder::new(bytes));
+        }
+        let buffer = vec![0; usize::try_from(self.len.min(SAMPLES)).unwrap_or_default()];
+        Box::new(flate2::read::ZlibDecoder::new_with_buf(self.source.reader(self.at).take(self.len), buffer))
+    }
+
+    /// The text of an error of [`Self::inflated`].
+    fn inflate_error(&self, e: std::io::Error) -> String {
+        match e.downcast::<SourceError>() {
             Ok(e) => self.failed(e),
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => TRUNCATED.into(),
             Err(e) => format!("the PSD file's image data can't be read: {e}"),
-        })
+        }
     }
 
     /// Its bytes in order, for the structure of the file.

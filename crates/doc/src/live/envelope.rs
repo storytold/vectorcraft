@@ -1448,7 +1448,7 @@ impl crate::Document {
     pub fn keep_envelope_sources<T>(&mut self, ids: &[NodeId], edit: impl FnOnce(&mut Self) -> T) -> T {
         let replaced: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
         // One object has its path in the index.
-        let paths: std::collections::HashMap<NodeId, Vec<usize>> =
+        let paths: crate::IdMap<Vec<usize>> =
             if let [id] = ids { self.index_path(*id).map(|path| (*id, path)).into_iter().collect() } else { self.index_paths(ids.iter().copied()) };
         let mut looked_at = std::collections::HashSet::new();
         let mut found = vec![];

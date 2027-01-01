@@ -30,27 +30,45 @@ pub const RANDOM_SETTLED: &str = "randomSettled";
 /// The Transform effects among them take the shares of the object too.
 pub const RASTER_BEFORE: &str = "_rasterEffects";
 
-/// Number param (also accepts numeric strings such as `"10 pt"`); non-finite → default.
-pub fn num(p: &Value, key: &str, default: f64) -> f64 {
-    match p.get(key) {
-        Some(Value::Number(n)) => n.as_f64(),
-        Some(Value::String(s)) => {
+/// The number that an effect reads `v` as: a number, the number that text such as `"10 pt"` starts with, or
+/// 1 or 0 for `true` or `false`. `None` for any other value, or a number that is not finite.
+pub fn read_number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
             let t: String = s.trim().chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')).collect();
             t.parse().ok()
         }
-        Some(Value::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
         _ => None,
     }
     .filter(|v| v.is_finite())
-    .unwrap_or(default)
 }
 
-pub fn flag(p: &Value, key: &str, default: bool) -> bool {
-    match p.get(key) {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
-        _ => default,
+/// Parameter `key` of the effect params `p` as a number ([`read_number`]). `None` without a readable one,
+/// for which the effect draws with its own default.
+pub fn number(p: &Value, key: &str) -> Option<f64> {
+    p.get(key).and_then(read_number)
+}
+
+/// [`number`], or `default` without a readable one.
+pub fn num(p: &Value, key: &str, default: f64) -> f64 {
+    number(p, key).unwrap_or(default)
+}
+
+/// The switch that an effect reads `v` as: `true` or `false`, or a number, which is on unless it is 0. `None`
+/// for any other value.
+pub fn read_switch(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => Some(n.as_f64().is_some_and(|v| v != 0.0)),
+        _ => None,
     }
+}
+
+/// Parameter `key` of the effect params `p` as a switch ([`read_switch`]), or `default` without a readable one.
+pub fn flag(p: &Value, key: &str, default: bool) -> bool {
+    p.get(key).and_then(read_switch).unwrap_or(default)
 }
 
 /// How many copies the Transform effect with params `p` makes, at most 1,000. It makes none with its
@@ -490,6 +508,27 @@ mod tests {
         let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
         n.appearance.effects = effects;
         n
+    }
+
+    #[test]
+    fn a_number_is_read_from_text_and_a_switch_from_a_number() {
+        for (value, number_of, on) in [
+            (json!(2.5), Some(2.5), true),
+            (json!(0), Some(0.0), false),
+            (json!(" -10 pt"), Some(-10.0), false),
+            (json!("wide"), None, false),
+            (json!("1e999"), None, false),
+            (json!(true), Some(1.0), true),
+            (json!(false), Some(0.0), false),
+            (json!(null), None, false),
+            (json!([3]), None, false),
+        ] {
+            let params = json!({"key": value});
+            assert_eq!((number(&params, "key"), flag(&params, "key", false)), (number_of, on), "{params}");
+            assert_eq!(num(&params, "key", 7.0), number_of.unwrap_or(7.0), "{params}");
+        }
+        assert_eq!((number(&json!({}), "key"), number(&json!(null), "key")), (None, None));
+        assert!(flag(&json!({"key": "off"}), "key", true), "text is no switch");
     }
 
     /// Text counts as the number it holds, and part of a copy is none.

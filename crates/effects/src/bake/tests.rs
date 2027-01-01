@@ -12025,6 +12025,45 @@ fn tiles_in_layers_written_differently_count_where_most_is_written() {
     }
 }
 
+/// The tile of a pattern that only the hidden one of two layers shows is baked for an export that writes
+/// hidden objects in that layer alone, whichever of the two comes first.
+#[test]
+fn tiles_that_only_one_layer_has_written_are_baked() {
+    for hidden in [0, 1] {
+        let mut d = doc_with(patterned(710, "None"));
+        d.add_layer(None);
+        let layer = d.layers[hidden].id;
+        d.insert(Some(layer), 0, patterned(711, "Tile")).unwrap();
+        Arc::make_mut(&mut d.layers[hidden]).visible = false;
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(moved_square(800))]));
+        let written = |l: &Node| WrittenLayers { hidden: !l.visible, hidden_objects: !l.visible, ..ALL };
+        let out = bake_document_placing_symbols_by_layer(&d, true, &written);
+        assert!(out.is_some_and(|d| tile_moved(&d, "Tile")), "layer {hidden} is hidden");
+    }
+}
+
+/// With room for one distorted Repeater, a hidden one in a tile takes nothing from the shown one beside it
+/// where the export writes hidden objects only in a layer that does not show the tile. Where that layer shows
+/// the tile too, the hidden one, which comes first, takes the room.
+#[test]
+fn a_hidden_repeater_in_a_tile_is_charged_only_where_a_layer_has_it_written() {
+    for shown in [false, true] {
+        let mut d = doc_with(patterned(700, "Tile"));
+        let layer = d.add_layer(None);
+        if shown {
+            d.insert(Some(layer), 0, patterned(701, "Tile")).unwrap();
+        }
+        d.node_mut(layer).unwrap().visible = false;
+        let hidden = Node { visible: false, ..distorted_repeater(900) };
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(hidden), Arc::new(distorted_repeater(910))]));
+        let room = repeater_cost(&d, &distorted_repeater(910));
+        let written = |l: &Node| WrittenLayers { hidden: !l.visible, hidden_objects: !l.visible, ..ALL };
+        let out = with_repeater_allowance(room, || bake_document_placing_symbols_by_layer(&d, true, &written)).unwrap();
+        let live: Vec<bool> = out.patterns[0].art.iter().map(|n| matches!(n.kind, NodeKind::Repeat(_))).collect();
+        assert_eq!(live, [!shown, shown], "in the hidden layer: {shown}");
+    }
+}
+
 /// The size of a file counts the copies in what shows: a hidden clip group and a pattern tile count only
 /// for the rest. A Repeat without instances counts its source, which a crop can show.
 #[test]
@@ -12554,4 +12593,416 @@ fn type_with_graphics_or_color_glyphs_has_more_than_one_look() {
     let NodeKind::Text(t) = &mut framed.kind else { panic!("type") };
     t.type_path_paint = None;
     assert!(!paints_type_in_more_than_one_look(&framed), "letters in the type's own fill alone");
+}
+
+/// The strokes that a writer draws share the limit on what the effects in brush art make: art that no
+/// longer fits stays as it is and counts for the warning. A stroke drawn again counts once. Art without
+/// effects isn't touched.
+#[test]
+fn brush_art_of_all_strokes_shares_one_limit() {
+    let d = doc_with(copied_square(900, 1));
+    let baker = BrushArtBaker::default();
+    let square = |x: f64| {
+        let mut n = copied_square(0, 50);
+        n.transform(Affine::translate((x, 0.0)), false);
+        vec![n]
+    };
+    let plain = || {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        vec![Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)]
+    };
+    let (before, lost) = (made::LIMIT.replace(80), art_left_out());
+    let measured = [0.0, 20.0].map(|x| baker.measure(&d, square(x)).iter().map(Node::count).sum::<usize>());
+    let counts = [0.0, 0.0, 20.0, 0.0].map(|x| baker.bake(&d, square(x)).iter().map(Node::count).sum::<usize>());
+    baker.measure(&d, square(40.0));
+    // The same square with other effects is another stroke.
+    let other = baker.bake(&d, vec![copied_square(0, 60)]).iter().map(Node::count).sum::<usize>();
+    let untouched = baker.bake(&d, plain());
+    let lost_here = art_left_out();
+    let mut e = d.clone();
+    e.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(copied_square(910, 1)) });
+    let elsewhere = baker.bake(&e, square(60.0)).iter().map(Node::count).sum::<usize>();
+    assert_eq!(art_left_out() - lost_here, 1);
+    let placed = baker.bake(&e, vec![Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY })]);
+    made::LIMIT.set(before);
+    assert!(!matches!(placed[0].kind, NodeKind::SymbolInstance { .. }), "the symbols of the other document count: {placed:?}");
+    assert!(counts[0] > 50, "{counts:?}");
+    assert_eq!(counts, [counts[0], counts[0], 1, counts[0]], "only the copies of the second stroke don't fit");
+    assert_eq!(measured, [counts[0]; 2], "measuring takes nothing");
+    assert_eq!(other, 1, "the copies of the other effect don't fit");
+    assert_eq!(art_left_out() - lost, 3, "the strokes that didn't fit");
+    assert_eq!(elsewhere, 1, "another document shares the limit");
+    assert_eq!(untouched, plain());
+}
+
+/// The reach of live effects in brush art is their distance at the size of each copy: a half-size stamp is
+/// offset as far as a whole one. It counts for a stroke in a group and in the art of a symbol too, and a
+/// stamped symbol counts with the effects in its own art. Art without effects adds nothing.
+#[test]
+fn live_effects_in_brush_art_reach_past_the_stroke() {
+    use vectorcraft_brush::{Brush, BrushKind, BrushLookup, Scatter};
+    let square = |effects: Vec<Effect>| {
+        let mut n = Node::path(
+            NodeId(0),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        n.appearance.effects = effects;
+        n
+    };
+    let offset = || square(vec![fx("path.offsetPath", json!({"offset": 40}))]);
+    let stamp = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    let line = || {
+        let path = shapes::line(Point::new(100.0, 200.0), Point::new(140.0, 200.0));
+        let mut n = Node::path(NodeId(1), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+        n.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+        n
+    };
+    let reach = |art: Node, size: f64, n: Node| {
+        let mut d = doc_with(square(vec![]));
+        d.symbols.extend([symbol("Stamp", offset()), symbol("Line", line())]);
+        vectorcraft_brush::store(
+            &mut d,
+            &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, size: (size, size), ..Default::default() }) }],
+        );
+        let (baker, symbols, brushes) = (BrushArtBaker::default(), d.symbol_boxes(), BrushLookup::default());
+        let (reach, past_path) = (baker.reach(&symbols, &brushes, &n), baker.reach_past_paths(&symbols, &brushes, &n));
+        // The path has no width, so the distance from it is up to half the stroke more.
+        assert!(
+            if reach == 0.0 { past_path == 0.0 } else { (past_path - reach - 0.25).abs() < 0.3 },
+            "{past_path} past the path, {reach} past the box"
+        );
+        reach
+    };
+    // The stroke is 1 pt wide, and its box can end at the ends of the line.
+    let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 0.6, "{what}: {got}, not {want}");
+    near(reach(offset(), 100.0, line()), 44.5, "a whole stamp");
+    near(reach(offset(), 50.0, line()), 42.0, "a half-size stamp");
+    // A brush places a symbol by its origin, here a corner of the square, and not by the middle of its art.
+    near(reach(stamp, 100.0, line()), 49.5, "a stamped symbol");
+    near(reach(offset(), 100.0, Node::group(NodeId(2), vec![Arc::new(line())])), 44.5, "a group");
+    let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY });
+    near(reach(offset(), 100.0, instance), 44.5, "a symbol instance");
+    assert_eq!(reach(square(vec![]), 100.0, line()), 0.0, "art without effects");
+    assert_eq!(reach(offset(), 100.0, square(vec![])), 0.0, "an object without a brush");
+}
+
+#[test]
+fn anchors_in_baked_brush_art_use_the_reach_budget() {
+    use vectorcraft_brush::{Brush, BrushKind, BrushLookup, Scatter, piece_size, stroke_pieces_within};
+
+    let mut art =
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.appearance.effects.push(fx("distort.zigZag", json!({"size": 2, "ridges": 100, "points": "corner"})));
+    let mut d = doc_with(art.clone());
+    let brush = Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+    vectorcraft_brush::store(&mut d, std::slice::from_ref(&brush));
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some(brush.name.clone());
+    let path = |y| shapes::line(Point::new(100.0, y), Point::new(140.0, y));
+    let first = Arc::new(Node::path(NodeId(1), path(200.0), look.clone()));
+    let second = Arc::new(Node::path(NodeId(2), path(220.0), look.clone()));
+    let group = Node::group(NodeId(3), vec![first.clone(), second]);
+    let (baker, symbols, brushes) = (BrushArtBaker::default(), d.symbol_boxes(), BrushLookup::default());
+
+    let mut plain_left = usize::MAX;
+    let mut plain_box = |path: &_, stroke: &_, left: &mut usize| brushes.box_along(&symbols, path, stroke, left);
+    assert!(matches!(crate::brush_box::brush_art_box(&d, &group, &mut plain_left, &mut plain_box), Some(Some(_))));
+    let plain_cost = usize::MAX - plain_left;
+    let mut piece_left = usize::MAX;
+    let pieces = stroke_pieces_within(&d, &brush, &path(200.0).to_bezpath(), look.stroke().unwrap(), &mut piece_left);
+    let plain_piece_cost = usize::MAX - piece_left;
+    assert!(plain_piece_cost > 0);
+    let baked = baker.measure(&d, pieces);
+    let baked_nodes = baked.iter().map(Node::count_with_masks).sum::<usize>();
+    let budget = plain_cost + baked_nodes + 1;
+    assert!(baked.iter().map(piece_size).sum::<usize>() > budget);
+
+    let mut group_left = budget;
+    assert_eq!(baker.reach_past_paths_within(&symbols, &brushes, &group, &mut group_left), UNMEASURED_REACH);
+    let mut first_left = budget;
+    let reach = baker.reach_past_paths_within(&symbols, &brushes, &first, &mut first_left);
+    assert!(reach > 0.0 && reach < UNMEASURED_REACH, "{reach}");
+
+    for mut left in [0, plain_piece_cost] {
+        let start = left;
+        assert_eq!(baker.reach_past_paths_within(&symbols, &brushes, &first, &mut left), UNMEASURED_REACH, "budget {start}");
+    }
+}
+
+/// A line at `y` with the brush `Stamps`.
+fn stamped_line(y: f64) -> Node {
+    let path = shapes::line(Point::new(100.0, y), Point::new(140.0, y));
+    let mut n = Node::path(NodeId(1), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    n.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+    n
+}
+
+/// Stores the Art brush `Stamps` of a square with 50 copies, each 1 pt to the right of the one before.
+fn store_stamps(d: &mut Document) {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+    let art = ArtBrush { art: copied_square(0, 50), ..Default::default() };
+    vectorcraft_brush::store(d, &[Brush { name: "Stamps".into(), kind: BrushKind::Art(art) }]);
+}
+
+/// The strokes whose reach is measured share a limit on what the effects in their brush art make, apart
+/// from that of the strokes written. One that no longer fits can reach anywhere, and one measured again
+/// takes nothing more.
+#[test]
+fn measuring_the_reach_of_many_strokes_makes_no_more_than_the_limit() {
+    let mut d = doc_with(copied_square(900, 1));
+    store_stamps(&mut d);
+    let (boxes, brushes) = (d.symbol_boxes(), vectorcraft_brush::BrushLookup::default());
+    let before = made::LIMIT.replace(80);
+    let baker = BrushArtBaker::default();
+    let lost = art_left_out();
+    let measured = [200.0, 220.0, 200.0].map(|y| baker.reach(&boxes, &brushes, &stamped_line(y)));
+    let baked = baker.bake(&d, vec![copied_square(0, 50)])[0].count();
+    let culling = BrushArtBaker::default();
+    let past_paths = [200.0, 220.0, 200.0].map(|y| culling.reach_past_paths(&boxes, &brushes, &stamped_line(y)));
+    let lost = art_left_out() - lost;
+    made::LIMIT.set(before);
+    assert!((measured[0] - 50.0).abs() < 1.0, "the last copy is 50 pt past the line: {measured:?}");
+    assert_eq!(measured, [measured[0], vectorcraft_doc::MAX_COORD, measured[0]]);
+    assert!((past_paths[0] - 50.0).abs() < 1.5, "the last copy is 50 pt past the path: {past_paths:?}");
+    assert_eq!(past_paths, [past_paths[0], UNMEASURED_REACH, past_paths[0]]);
+    assert!(baked > 50, "measuring takes nothing from what is written: {baked}");
+    assert_eq!(lost, 0, "measuring leaves nothing out");
+}
+
+/// The strokes looked at for an incomplete effect share a limit on what the effects in their brush art make,
+/// apart from that of the strokes written. The copies of one that no longer fits are the last made, and the
+/// strokes past the limit count without a look at where they show.
+#[test]
+fn looking_for_incomplete_effects_in_many_strokes_makes_no_more_than_the_limit() {
+    const COPIES: usize = 50;
+    let d = doc_with(copied_square(900, 1));
+    let stroke = |x: f64| {
+        let mut n = copied_square(0, COPIES);
+        n.transform(Affine::translate((x, 0.0)), false);
+        n
+    };
+    let before = made::LIMIT.replace(80);
+    let baker = BrushArtBaker::default();
+    let (lost, counted, mut asked) = (art_left_out(), crate::incomplete_brush_art(), 0);
+    crate::distort::COPIES_MADE.set(0);
+    for x in 0..20 {
+        baker.note_incomplete(&d, &stroke(20.0 * f64::from(x)), || {
+            asked += 1;
+            false
+        });
+    }
+    let made = crate::distort::COPIES_MADE.get();
+    let (lost, counted) = (art_left_out() - lost, crate::incomplete_brush_art() - counted);
+    let baked = baker.bake(&d, vec![stroke(0.0)])[0].count();
+    made::LIMIT.set(before);
+    assert!((COPIES..=2 * COPIES).contains(&made), "only the first stroke fits in the limit: {made} copies");
+    assert_eq!((counted, asked), (19, 0), "strokes past the limit, and how many were asked where they show");
+    assert!(baked > COPIES, "looking takes nothing from what is written: {baked}");
+    assert_eq!(lost, 0, "looking leaves nothing out");
+}
+
+/// Brush art is looked for in a symbol that shows itself, in its own art or through another symbol, as in
+/// any other: one without a brush adds no reach, and a brush is found from each symbol that shows it.
+#[test]
+fn live_brush_art_is_looked_for_in_symbols_that_show_themselves() {
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let mut d = doc_with(copied_square(900, 1));
+    store_stamps(&mut d);
+    let group = |members: Vec<Node>| Node::group(NodeId(2), members.into_iter().map(Arc::new).collect());
+    let show = |name: &str| instance(3, name, Affine::IDENTITY);
+    add_symbol(&mut d, "Loop", group(vec![copied_square(0, 1), show("Loop")]));
+    add_symbol(&mut d, "There", group(vec![copied_square(0, 1), show("Back")]));
+    add_symbol(&mut d, "Back", group(vec![copied_square(0, 1), show("There")]));
+    add_symbol(&mut d, "Brushed", group(vec![stamped_line(200.0), show("Through")]));
+    add_symbol(&mut d, "Through", group(vec![copied_square(0, 1), show("Brushed")]));
+    let boxes = d.symbol_boxes();
+    let names = ["Loop", "There", "Back", "Through", "Brushed"];
+    let found = names.map(|name| draws_live_brush_art(&boxes, &brushes, &show(name)));
+    assert_eq!(found, [false, false, false, true, true], "{names:?}");
+    assert_eq!(BrushArtBaker::default().reach(&boxes, &brushes, &show("Loop")), 0.0);
+}
+
+/// Measuring brush art leaves the count of the blends whose steps were left out as it was, and baking it
+/// adds to it.
+#[test]
+fn measuring_brush_art_counts_no_lost_blend_steps() {
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let shape = |id: u64, x: f64| ring(id, x, vectorcraft_doc::ShapeMode::Subtract, blue);
+    let pieces = || vec![three_steps(&shape(820, 0.0), &shape(830, 200.0))];
+    let (d, baker) = (doc_with(copied_square(900, 1)), BrushArtBaker::default());
+    let before = blend_steps_left_out();
+    with_repeater_allowance(0, || baker.measure(&d, pieces()));
+    assert_eq!(blend_steps_left_out(), before);
+    with_repeater_allowance(0, || baker.bake(&d, pieces()));
+    assert_eq!(blend_steps_left_out(), before + 1);
+}
+
+/// Measuring brush art leaves the allowance for images as it was, also when the art is an image whose colors
+/// are adjusted. Baking the art takes that image from it.
+#[test]
+fn measuring_brush_art_takes_no_image_from_the_allowance() {
+    use crate::render_allowance::{Allowance, with_allowance};
+    use vectorcraft_brush::{Brush, BrushKind, BrushLookup, Scatter};
+
+    let images = adjusted_image_blend();
+    let photo = || images.node(NodeId(830)).unwrap().clone();
+    let mut d = doc_with(copied_square(900, 1));
+    d.images = images.images.clone();
+    let kind = BrushKind::Scatter(Scatter { art: photo(), ..Default::default() });
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Stamps".into(), kind }]);
+    let (baker, symbols, brushes, line) = (BrushArtBaker::default(), d.symbol_boxes(), BrushLookup::default(), stamped_line(200.0));
+    let one = Allowance { images: 1, pixels: 1, refused: false };
+    let left = |work: &dyn Fn()| with_allowance(one, work).1;
+    assert_eq!(left(&|| drop(baker.measure(&d, vec![photo()]))), one, "the art alone");
+    assert_eq!(left(&|| assert!(baker.reach(&symbols, &brushes, &line) < vectorcraft_doc::MAX_COORD)), one, "past the box");
+    assert_eq!(left(&|| assert!(baker.reach_past_paths(&symbols, &brushes, &line) < UNMEASURED_REACH)), one, "past the path");
+    assert_eq!(left(&|| drop(baker.bake(&d, vec![photo()]))), Allowance { images: 0, pixels: 0, refused: false }, "baked");
+}
+
+/// An effect left incomplete in brush art counts once for the warning, in a stamped symbol too, and not when
+/// the art is only measured.
+#[test]
+fn an_incomplete_effect_in_brush_art_counts_once_it_is_baked() {
+    let mut art = copied_square(0, 2);
+    art.appearance.effects.push(fx("plugin.test.effects.absent", json!({})));
+    let mut d = doc_with(copied_square(900, 1));
+    d.symbols.push(symbol("Stamp", art.clone()));
+    let stamp = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    for (what, piece) in [("a path", art), ("a symbol instance", stamp)] {
+        let baker = BrushArtBaker::default();
+        let before = crate::incomplete_bakes();
+        let brush_before = crate::incomplete_brush_art();
+        let measured = baker.measure(&d, vec![piece.clone()]);
+        assert_eq!(crate::incomplete_bakes(), before, "{what}, measured");
+        assert_eq!(crate::incomplete_brush_art(), brush_before, "{what}, measured");
+        let baked = baker.bake(&d, vec![piece]);
+        assert_eq!(crate::incomplete_bakes(), before + 1, "{what}, baked");
+        assert_eq!(crate::incomplete_brush_art(), brush_before + 1, "{what}, baked");
+        let boxes = |pieces: &[Node]| pieces.iter().map(Node::geometric_bounds).collect::<Vec<_>>();
+        assert_eq!(boxes(&measured), boxes(&baked), "{what}");
+    }
+}
+
+/// Hide color adjustments on art that takes plate ink. The mask keeps its own colors and adjustments.
+#[test]
+fn hiding_adjustments_keeps_them_in_opacity_masks() {
+    let green = || fx("adjust.hueSaturation", json!({"hue": 120}));
+    let mut square = copied_square(0, 50);
+    square.appearance.effects.push(green());
+    square.appearance.items[0].effects_mut().push(green());
+    let mask = with_effects(copied_square(0, 0), &[("adjust.hueSaturation", json!({"hue": 120}))]);
+    let masked = square.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true))));
+    let mut framed = type_node(0);
+    let NodeKind::Text(t) = &mut framed.kind else { panic!("type") };
+    let mut frame = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    frame.effects.push(green());
+    t.type_path_paint = Some(Box::new(frame));
+    let mut group = Node::group(NodeId(0), vec![Arc::new(masked), Arc::new(framed)]);
+    crate::hide_adjustments(&mut group);
+    let [masked, framed] = &group.children().unwrap()[..] else { panic!("two objects") };
+    let fill = masked.appearance.items[0].effects();
+    let shown = [&masked.appearance.effects[0], &fill[1], &fill[0]].map(|e| e.visible);
+    assert_eq!(shown, [false, false, true], "the object's adjustment, the fill's adjustment and the Transform effect");
+    assert!(crate::has_adjustment(&masked.extras().mask.as_ref().unwrap().art), "the art of its mask");
+    let NodeKind::Text(t) = &framed.kind else { panic!("type") };
+    assert!(!t.type_path_paint.as_ref().unwrap().effects[0].visible, "the frame of type");
+}
+
+#[test]
+fn baking_brush_art_keeps_the_document_symbol_of_an_inline_graphic() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut d = Document::new(100.0, 100.0);
+    add_symbol(&mut d, "S", moved_square(800));
+    let text = showing_inline(901, vec![vectorcraft_doc::InlineArt::new("S")]);
+    let stamp = instance(902, "S", Affine::IDENTITY);
+    let group = Node::group(NodeId(900), vec![Arc::new(text), Arc::new(stamp)]);
+    let baked = BrushArtBaker::default().bake(&d, vec![group]);
+    let [text, stamp] = &baked[0].children().unwrap()[..] else { panic!("type and a stamp") };
+    assert_eq!(inline_symbols(text).collect::<Vec<_>>(), [d.symbols[0].name.as_str()]);
+    assert!(!matches!(stamp.kind, NodeKind::SymbolInstance { .. }), "the stamp was baked");
+}
+
+/// Strokes whose art lies elsewhere count apart toward the limits, whatever the art is made of.
+#[test]
+fn the_brush_art_of_two_strokes_counts_apart() {
+    let image = |x: f64| {
+        let kind = NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::translate((x, 0.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        }));
+        Node::new(NodeId(0), kind)
+    };
+    let instance = |x: f64| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::translate((x, 0.0)) });
+    let text = |x: f64| Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 0.0), "Ab", CharStyle::default()))));
+    let path = |x: f64| Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default());
+    let kinds: [(&str, &dyn Fn(f64) -> Node); _] = [("an image", &image), ("a symbol instance", &instance), ("type", &text), ("a path", &path)];
+    for (what, make) in kinds {
+        let key = |xs: &[f64]| brush_art::key(&xs.iter().map(|x| make(*x)).collect::<Vec<_>>());
+        assert_eq!(key(&[0.0, 20.0]), key(&[0.0, 20.0]), "{what}, drawn again");
+        assert_ne!(key(&[0.0, 20.0]), key(&[5.0, 25.0]), "{what} in another place");
+        assert_ne!(key(&[0.0, 20.0]), key(&[0.0]), "{what} once less");
+        let with = |params: serde_json::Value| {
+            let mut n = make(0.0);
+            n.appearance.effects = vec![fx("distort.transform", params)];
+            brush_art::key(&[n])
+        };
+        assert_ne!(with(json!({"copies": 1})), with(json!({"copies": 2})), "{what} with other effects");
+    }
+    let closed = path(0.0);
+    let mut open = closed.clone();
+    open.path_data_mut().unwrap().subpaths[0].closed = false;
+    assert_ne!(brush_art::key(&[closed]), brush_art::key(&[open]), "open and closed paths");
+
+    let regular = text(0.0);
+    let mut large = regular.clone();
+    let NodeKind::Text(t) = &mut large.kind else { panic!("type") };
+    t.runs[0].style.size *= 2.0;
+    assert_ne!(brush_art::key(&[regular]), brush_art::key(&[large]), "different type sizes");
+}
+
+/// Baking an image with a color adjustment makes a new image, which the document of the writer doesn't
+/// have: the piece holds its pixels.
+#[test]
+fn a_recolored_image_in_brush_art_holds_its_pixels() {
+    let mut d = Document::new(100.0, 100.0);
+    let png = craft_image_codecs::Image::from_raw(
+        1,
+        1,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        vec![200, 40, 40, 255],
+    )
+    .unwrap();
+    let png = craft_image_codecs::encode(&png, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    d.images.insert("k".into(), vectorcraft_doc::ImageBlob::new("image/png", png));
+    let mut n = Node::new(
+        NodeId(0),
+        NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 1,
+            height: 1,
+            xf: Affine::scale(20.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    n.appearance.effects.push(fx("adjust.hueSaturation", json!({"hue": 120})));
+    let baked = BrushArtBaker::default().bake(&d, vec![Node::group(NodeId(0), vec![Arc::new(n)])]);
+    let mut keys = vec![];
+    baked[0].walk(&mut |n| {
+        if let NodeKind::Image(im) = &n.kind {
+            assert!(d.image_blob(im).is_some(), "{}", im.key);
+            keys.push(im.key.clone());
+        }
+    });
+    assert!(keys.len() == 1 && keys[0] != "k", "{keys:?}");
 }

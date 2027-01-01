@@ -18,10 +18,13 @@ use craft::ui::dialog::DialogId;
 use craft::ui::dialog::{DialogResult, PromptChoice, StandardPrompt};
 use sha2::{Digest as _, Sha256};
 use vectorcraft_engine::READ_ONLY_LOCATION;
+#[cfg(not(target_arch = "wasm32"))]
+use vectorcraft_engine::cmd::fileio::OwnFile;
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::export::{file_url, open_in_app_for_person};
 use super::open::{HOST_FILE_NAME_LIMIT, cleaned_host_file_name, host_file_name, host_name_taken, note_recent, other_host_names};
+use super::own_file::OwnTarget;
 use super::{
     EngineError, Format, Progress, SAVE_FORMATS, SaveMode, SavePlan, SavedView, Services, TEMPLATE_FORMATS, Value, VectorcraftApp, Writer,
     background, dialogs, fileio, json, progress, svg_options,
@@ -308,6 +311,9 @@ pub(crate) struct Saves {
     pub(crate) written_beside: HashMap<u64, Vec<String>>,
     /// The files the OK of the replace question allows the save it runs again to replace.
     pub(crate) replace_files_ok: Vec<String>,
+    /// The documents' own files that an OK of that question allowed to replace, as they were then
+    /// ([`super::own_file::note_approved`]). They count only while [`Self::replace_files_ok`] names the file.
+    pub(super) approved_own: Vec<fileio::OwnFile>,
     /// Those of them that a save wrote before it stopped to ask, with their versions then: until it
     /// writes them again, a later question's OK allows them only while they are unchanged.
     finished_before: Vec<(String, Version)>,
@@ -360,6 +366,7 @@ impl Saves {
             waker,
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
+            approved_own: Vec::new(),
             finished_before: Vec::new(),
             free_names: fileio::NewNames::default(),
             replace_unanswered: Vec::new(),
@@ -841,7 +848,7 @@ type Wrote = (FileStamp, Option<[u8; 32]>);
 /// Whether the file at `path` holds the bytes `digest` was taken of. A file that the file access in force may not read, that
 /// cannot be read or that is replaced before it is opened does not.
 #[cfg(not(target_arch = "wasm32"))]
-fn holds(path: &Path, digest: [u8; 32]) -> bool {
+pub(super) fn holds(path: &Path, digest: [u8; 32]) -> bool {
     let read = || {
         vectorcraft_engine::file_access::check_read(&path.to_string_lossy()).ok()?;
         let before = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
@@ -857,7 +864,7 @@ fn holds(path: &Path, digest: [u8; 32]) -> bool {
 }
 
 /// `fill`, writing through a SHA-256 of the bytes it writes into `hash`, started again on each call.
-fn digesting_fill<'a>(
+pub(super) fn digesting_fill<'a>(
     fill: &'a mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
     hash: &'a mut Option<Sha256>,
 ) -> impl FnMut(&mut dyn std::io::Write) -> std::io::Result<()> + 'a {
@@ -882,12 +889,28 @@ impl std::io::Write for Digesting<'_> {
     }
 }
 
+/// Records the version that a save with the reply `out` wrote (`wrote`) as the one of document `uid`'s own
+/// file, when it wrote that file, also when it stopped at a later file to ask. When the document was reverted
+/// since the save started, with `reverts` before it, the version of its file stays: the save noted what it
+/// wrote as it wrote it, and Revert may have read a newer one after that.
+#[cfg(not(target_arch = "wasm32"))]
+fn note_own_version(app: &mut VectorcraftApp, uid: u64, out: &Result<Value, String>, wrote: Option<Wrote>, reverts: u64) {
+    let path = out.as_ref().ok().filter(|v| v.get("cancelled").is_none()).and_then(|v| v["path"].as_str());
+    if let (Some(path), Some((stamp, digest))) = (path, wrote) {
+        if app.session.documents().iter().any(|st| st.uid == uid && st.reverts != reverts && st.own_file_at(path).is_some()) {
+            return;
+        }
+        app.session.note_own_file(uid, path, OwnFile::written(path, stamp.len(), stamp.modified(), digest));
+    }
+}
+
 /// A save's end: the flow is free again (and the watcher knows the new version of a file the
 /// document took), and the caller that waits for it is told, unless a question or a fallback picker
 /// goes on with it. `id` is the flow's write the save ran, if any, and `wrote` the written file's
 /// stamp, taken on the thread that wrote it, with the digest of the bytes written: the watcher records that version, so a change made between the write and this call is
 /// asked about by the next save in place, and the same bytes put back are not. When the save's
-/// file-access `scope` may not read the file, the stamp alone is recorded, without a digest.
+/// file-access `scope` may not read the file, the stamp alone is recorded, without a digest. `reverts` is the
+/// document's count as the save started.
 #[cfg(not(target_arch = "wasm32"))]
 fn finish(
     app: &mut VectorcraftApp,
@@ -896,9 +919,11 @@ fn finish(
     scope: ScopeHandle,
     out: &Result<Value, String>,
     (id, wrote): (Option<WriteId>, Option<Wrote>),
+    reverts: u64,
 ) {
     // An engine save not taken in yet is older than the version recorded here.
     engine_saves(app);
+    note_own_version(app, uid, out, wrote, reverts);
     let (stamp, own_write) = (wrote.map(|(stamp, _)| stamp), id.is_some());
     let written = out.as_ref().ok().filter(|v| v.get("cancelled").is_none() && v.get("pending").is_none());
     // A copy written over the document's own file is that file's new version too.
@@ -1575,6 +1600,13 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
         // The picker opens again before the document's work that waited for this save.
         return background::ahead(app, |app| ask_again(app, mode, &params, ask, target, retrying, (name, folder)));
     }
+    // Asked before the question whether to replace the file, whose OK could not save there.
+    let mut picked = first;
+    picked.format = fileio::format_for_name(&path).unwrap_or(picked.format);
+    picked.path = Some(path.clone());
+    if let Some(r) = ask_for_another_name(app, mode, &picked, &params, ask) {
+        return r;
+    }
     let source = app.session.active().map(|d| (d.uid, d.reverts)).ok_or("no document")?;
     let write = move |app: &mut VectorcraftApp, path: String| {
         // A control request can make another document active, or close or revert this one, while the question is open.
@@ -1850,6 +1882,15 @@ pub(crate) fn write_to(services: &mut Services, path: &str, bytes: &[u8]) -> Res
     Ok(())
 }
 
+/// [`write_to`] for a file that holds something else than the drawing: a set of shortcuts or actions, a
+/// library, a report. It does not replace the file of an open document ([`fileio::check_data_file`]).
+pub(crate) fn write_data_to(app: &mut VectorcraftApp, path: &str, bytes: &[u8]) -> Result<(), String> {
+    if !is_web(app) {
+        fileio::check_data_file(&app.session, path)?;
+    }
+    write_to(&mut app.services, path, bytes)
+}
+
 /// Runs `write` to write the file `path`, then `then` with what it returned. When the writer finds that
 /// another program has put a file at a name that was free ([`fileio::expect_new`]), that file is kept, and
 /// a question asks before replacing it: `write` runs again on its OK (the reply is `{pending: "replaceFile"}`).
@@ -1863,6 +1904,7 @@ pub(crate) fn write_asking<T>(
 }
 
 /// Like [`write_asking`], with a loss check against the original drawing's source before asking and again on OK.
+/// A link to the document's own file under a name of another format is refused before anything is written.
 pub(crate) fn write_asking_for_source<T>(
     app: &mut VectorcraftApp,
     path: String,
@@ -1870,6 +1912,9 @@ pub(crate) fn write_asking_for_source<T>(
     mut write: impl FnMut(&mut VectorcraftApp, &str) -> Result<T, String> + 'static,
     then: impl FnOnce(&mut VectorcraftApp, String, T) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    if let Some(source) = source.as_ref().filter(|_| !is_web(app)) {
+        source.check_drawing(&path)?;
+    }
     // Without a window there is nobody to ask, and the error says that another program made the file.
     let (written, taken) = if app.dialogs().is_some() { fileio::asking_if_taken(|| write(app, &path)) } else { (write(app, &path), false) };
     if taken && written.is_err() {
@@ -1885,12 +1930,14 @@ pub(crate) fn write_asking_for_source<T>(
     then(app, path, written?)
 }
 
-/// Refuses to overwrite the source file when reading it left content out.
-pub(super) fn check_source_overwrite(source: Option<&fileio::LossySource>, path: &str) -> Result<(), String> {
-    if let Some(losses) = source.and_then(|source| fileio::source_overwrite_losses(source, path)) {
+/// Refuses to overwrite the source file when reading it left content out, and a link to the
+/// document's own file under a name of another format.
+pub(crate) fn check_source_overwrite(source: Option<&fileio::LossySource>, path: &str) -> Result<(), String> {
+    let Some(source) = source else { return Ok(()) };
+    if let Some(losses) = fileio::source_overwrite_losses(source, path) {
         return Err(lossy_overwrite_error(path, losses));
     }
-    Ok(())
+    source.check_drawing(path)
 }
 
 /// Explains what overwriting the source file would permanently lose.
@@ -1986,7 +2033,7 @@ pub(crate) fn write_named_in(
         |_| false,
         move |app, path| {
             let write = move |app: &mut VectorcraftApp, path: &str| {
-                write_to(&mut app.services, path, &bytes).inspect_err(|e| report_write_error_over(app, over, false, path, e))
+                write_data_to(app, path, &bytes).inspect_err(|e| report_write_error_over(app, over, false, path, e))
             };
             write_asking(app, path, write, move |app, path, ()| then(app, path))
         },
@@ -2178,9 +2225,9 @@ fn with_extension(path: &str, ext: &str, keeps: impl Fn(&Format) -> bool) -> Str
 /// The active document's file name with extension `ext`, and its folder.
 pub(super) fn suggested(app: &VectorcraftApp, ext: &str) -> (String, Option<String>) {
     let st = app.session.active();
-    let t = st.map(|d| d.path.clone().unwrap_or_else(|| d.doc.title.clone())).unwrap_or_else(|| "Untitled".into());
+    let stem = st.map_or_else(|| "Untitled".into(), |d| d.save_stem());
     let folder = st.and_then(|d| d.path.as_deref()).and_then(|p| std::path::Path::new(p).parent()).map(|p| p.to_string_lossy().to_string());
-    (format!("{}.{ext}", fileio::file_stem(&t)), folder.filter(|f| !f.is_empty()))
+    (format!("{stem}.{ext}"), folder.filter(|f| !f.is_empty()))
 }
 
 /// The save panel's file type, `(label, extensions)`, for the files `write_named` and
@@ -2656,6 +2703,9 @@ pub(super) fn save_suggesting(
         return Ok(dialogs::save_options::open(app, mode.command(), first.format, &first.name, true));
     }
     if let Some(path) = first.path.clone() {
+        if let Some(r) = ask_for_another_name(app, mode, &first, p, ask_options) {
+            return r;
+        }
         if let Some(r) = ask_before_losing(app, &path, save_command(mode), p) {
             return Ok(r);
         }
@@ -2990,9 +3040,17 @@ pub(crate) struct ReplaceRules {
     allowed: Vec<String>,
     /// The host says which files are there, so the others are written only while they are not.
     creates: bool,
+    /// The document's own file ([`Losing::drawing`]).
+    drawing: Option<Arc<fileio::LossySource>>,
 }
 
 impl ReplaceRules {
+    /// Refuses `path` right before it is written when it is a link to the document's own file under a
+    /// name of another format ([`fileio::LossySource::check_drawing`]).
+    pub(crate) fn check_drawing(&self, path: &str, format: Option<&str>) -> Result<(), String> {
+        self.drawing.as_ref().map_or(Ok(()), |drawing| drawing.check_drawing_as(path, format))
+    }
+
     /// Whether to ask about a file.
     pub(crate) fn check(&self) -> Option<&fileio::ReplaceCheck> {
         self.check.as_ref()
@@ -3020,6 +3078,8 @@ impl ReplaceRules {
 pub(super) struct Losing {
     /// The document's [`fileio::lossy_source`]; none on the web, whose exports are downloads.
     source: Option<fileio::LossySource>,
+    /// The same with the document's own file, also when nothing was left out or the loss is acknowledged.
+    drawing: Option<Arc<fileio::LossySource>>,
     allowed: Vec<LosingFile>,
     /// The request's `acknowledgeLoss: true`: `source` is none, also when a question's OK runs it again.
     acknowledged: bool,
@@ -3055,8 +3115,15 @@ impl Losing {
     pub(super) fn new(app: &mut VectorcraftApp, source: Option<fileio::LossySource>, p: &Value) -> Self {
         let ok = std::mem::take(&mut app.saves.replace_losing_ok);
         let acknowledged = ok.any || p["acknowledgeLoss"] == json!(true);
-        let source = source.filter(|_| !acknowledged && !is_web(app));
-        Self { source, allowed: ok.files, acknowledged }
+        let drawing = source.filter(|_| !is_web(app));
+        let source = drawing.clone().filter(|source| !acknowledged && source.has_losses());
+        Self { source, drawing: drawing.map(Arc::new), allowed: ok.files, acknowledged }
+    }
+
+    /// Refuses `p` when it is a link to the document's own file under a name of another format
+    /// ([`fileio::LossySource::check_drawing`]).
+    pub(super) fn check_drawing(&self, p: &str, format: Option<&str>) -> Result<(), String> {
+        self.drawing.as_ref().map_or(Ok(()), |drawing| drawing.check_drawing_as(p, format))
     }
 
     /// Whether to ask before the export writes `p`: a source file until a question said what that
@@ -3087,7 +3154,7 @@ impl Losing {
     /// What the question about replacing `files` says of the source files among them, a line for
     /// each, and `again`, which its OK runs with those files allowed.
     pub(super) fn asking(self, files: &[String], again: dialogs::confirm::Then) -> (String, dialogs::confirm::Then) {
-        let Self { source, mut allowed, acknowledged } = self;
+        let Self { source, mut allowed, acknowledged, .. } = self;
         let (lost, note) = losing_files(source.as_ref(), files, LOSING_EXPORT);
         allowed.extend(lost.into_iter().map(|(path, lost)| LosingFile { path, source: lost.file }));
         let again = Box::new(move |app: &mut VectorcraftApp| {
@@ -3135,7 +3202,7 @@ impl ReplaceAsk {
         // The source file is asked about without an `exists` service too.
         let check = (exists.is_some() || losing.source.is_some())
             .then(|| -> fileio::ReplaceCheck { Arc::new(move |p: &str| asks.asks(exists.as_ref(), &path, &known, p)) });
-        let rules = ReplaceRules { check, allowed, creates };
+        let rules = ReplaceRules { check, allowed, creates, drawing: losing.drawing.clone() };
         Self { rules, doc, scope: ScopeHandle::capture(), automated: app.automation_asked(), losing }
     }
 
@@ -3274,6 +3341,59 @@ pub(crate) fn ask_before_losing_then(
     let (message, detail) = losing_question(path, fileio::source_overwrite_losses(source?, path)?);
     dialogs::confirm::ask_then(app, &message, &detail, then);
     Some(json!({ "pending": dialogs::confirm::KIND }))
+}
+
+/// Refuses `plan`, a save of the active document, when it would give the document a file that another open document has or
+/// that a running save is giving one ([`fileio::check_not_open_elsewhere`]). A download on the web takes no file.
+fn check_not_open_elsewhere(app: &mut VectorcraftApp, plan: &SavePlan) -> vectorcraft_engine::Result<()> {
+    if is_web(app) {
+        return Ok(());
+    }
+    tell_saving_files(app);
+    fileio::check_not_open_elsewhere(&app.session, plan)
+}
+
+/// Gives the session the files that running saves make their documents' own ([`vectorcraft_engine::Session::saving_files`]),
+/// when such a save starts or ends and before a command that can save: the steps of a batch, a script and a script
+/// palette's handler save in the engine.
+pub(crate) fn tell_saving_files(app: &mut VectorcraftApp) {
+    app.session.saving_files = app.background.own_files().map(|(uid, file)| (uid, file.to_string())).collect();
+}
+
+/// The error message `e` of a refused save for the message window, which names the command nowhere.
+fn refusal_reason(e: &EngineError) -> String {
+    match e {
+        EngineError::BadParams { msg, .. } => msg.clone(),
+        e => e.to_string(),
+    }
+}
+
+/// The answer to a save (`mode`, `p`), planned as `plan`, to a file that another open document has
+/// ([`check_not_open_elsewhere`]), `None` for any other save. A person is asked for another name: the question's button opens
+/// the save panel again in the folder of that file, for the same format and options (`ask_options` as in [`save`]). The save
+/// of a client, or one without a window to ask in, fails.
+#[cfg(not(target_arch = "wasm32"))]
+fn ask_for_another_name(app: &mut VectorcraftApp, mode: SaveMode, plan: &SavePlan, p: &Value, ask_options: bool) -> Option<Result<Value, String>> {
+    let path = plan.path.clone()?;
+    let refused = check_not_open_elsewhere(app, plan).err()?;
+    if app.automation_asked() || replacement_window(app).is_err() {
+        report_write_error(app, false, &path, &refusal_reason(&refused));
+        return Some(Err(refused.to_string()));
+    }
+    let message = crate::i18n::fmt(tl!("“{name}” is already open."), &[("name", &fileio::file_name(&path))]);
+    let detail = tl!("Save this document under another name, or close the other one first.");
+    let name = format!("{}.{}", fileio::file_stem(&plan.name), plan.format.extensions[0]);
+    let folder = Path::new(&path).parent().filter(|folder| !folder.as_os_str().is_empty()).map(Path::to_path_buf);
+    let params = with_path(p, &path);
+    let again = move |app: &mut VectorcraftApp| ask_again(app, mode, &params, ask_options, SaveTarget::As, true, (name, folder));
+    dialogs::confirm::ask_in_document_to(app, &message, detail, tl!("Save As…"), Box::new(again));
+    Some(Ok(json!({ "pending": dialogs::confirm::KIND })))
+}
+
+/// The web downloads a file under its name whatever other documents are called.
+#[cfg(target_arch = "wasm32")]
+fn ask_for_another_name(_: &mut VectorcraftApp, _: SaveMode, _: &SavePlan, _: &Value, _: bool) -> Option<Result<Value, String>> {
+    None
 }
 
 /// The question asked before writing `path` over the file a document was read from, whose reading
@@ -3531,6 +3651,8 @@ fn check_host_outputs(paths: &[&str], content_named: Range<usize>, occupied: &Ha
 
 /// Validate before discarding a dialog preview or applying a pending draft, then snapshot the save.
 fn prepare_save(app: &mut VectorcraftApp, plan: SavePlan) -> vectorcraft_engine::Result<(fileio::SaveJob, Option<&'static str>)> {
+    // Another document can have taken the file while this save waited in the queue or for an answer.
+    check_not_open_elsewhere(app, &plan)?;
     let draft_note = crate::panels::svg_source::prepare_for_save(app, |session| plan.validate(session))?;
     let job = fileio::save_job(&mut app.session, plan)?;
     Ok((job, draft_note))
@@ -3738,6 +3860,12 @@ fn write_claimed(
             );
         }
     }
+    // A save that automation asked for asks no question about a changed file.
+    let own_file = match plan.path.as_deref() {
+        Some(path) => OwnTarget::of(app, uid, path, compared.is_some())?,
+        None => OwnTarget::default(),
+    };
+    let over_own = plan.path.as_deref().is_some_and(|path| own_file.is_at(path));
     // The written file's stamp, taken on the thread that wrote it, with the digest of the bytes
     // written to it.
     #[cfg(not(target_arch = "wasm32"))]
@@ -3757,14 +3885,10 @@ fn write_claimed(
     // The files the document was read from: the save asks before it replaces one. An automatic save, and one without a window to
     // ask in, is refused. While the automatic save still compares its file or asks about it, this save is another one.
     let quiet = plan.mode == SaveMode::Save && crate::autosave::saving(app, uid) && !flow_asks(app, uid);
-    let source_files = plan.lossy_source.clone().filter(|_| !quiet && !is_web(app) && replacement_window(app).is_ok());
+    let source_files = plan.lossy_source.clone().filter(|source| source.has_losses() && !quiet && !is_web(app) && replacement_window(app).is_ok());
     let mode = plan.mode;
     let (job, draft_note) = prepare_save(app, plan).map_err(|e| {
-        let reason = match &e {
-            EngineError::BadParams { msg, .. } => msg.clone(),
-            e => e.to_string(),
-        };
-        report_write_error(app, false, &refused, &reason);
+        report_write_error(app, false, &refused, &refusal_reason(&e));
         e.to_string()
     })?;
     let (retargets, target) = (job.plan().retargets(), job.plan().path.clone());
@@ -3838,6 +3962,12 @@ fn write_claimed(
     let rewritten = finished_before.clone();
     let asks_losing = source_files.is_some();
     let write_file = move |write: Writer| {
+        // The writes before this one have ended.
+        let own_file = own_path.as_deref().map_or_else(OwnTarget::default, |path| {
+            let target = own_file.reaching(path);
+            // The files per artboard and the linked images get their names from the encoder.
+            if job.streams() { target } else { target.reaching_beside([path]) }
+        });
         let mut own_refused = false;
         let mut observed = |p: &str, r: vectorcraft_engine::Result<()>| {
             own_refused = own_path.as_deref() == Some(p) && matches!(&r, Err(EngineError::ReadOnlyLocation(_)));
@@ -3851,11 +3981,11 @@ fn write_claimed(
                 return Ok(json!({ "replaces": replaced }));
             }
         }
-        let mut name_error = None;
+        let mut refused = None;
         let mut free = Vec::new();
         let check = |paths: &[&str], content_named: Range<usize>, untouched: &[usize]| {
             if let Some(error) = occupied.as_ref().and_then(|occupied| check_host_outputs(paths, content_named, occupied)) {
-                name_error = Some(error);
+                refused = Some(error);
                 return Some(Value::Null);
             }
             let path = job.plan().path.as_deref().unwrap_or_default();
@@ -3870,6 +4000,11 @@ fn write_claimed(
             let replaces = |p: &str| !replaced_files(exists.as_ref(), path, &known, [p]).is_empty();
             let replaced: Vec<&str> = writes.clone().filter(|p| loses(p) || replaces(p)).collect();
             if replaced.is_empty() {
+                // Before the first file is written, so that a refusal leaves no part of the save.
+                if let Some(error) = writes.clone().find_map(|p| own_file.check(p).err()) {
+                    refused = Some(error.to_string());
+                    return Some(Value::Null);
+                }
                 free.push(FreeNames::note(exists.as_ref(), path, &known, writes));
                 return None;
             }
@@ -3889,7 +4024,8 @@ fn write_claimed(
                 late = Some(p.to_string());
                 return Err(EngineError::Cancelled);
             }
-            let (written, taken) = fileio::asking_if_taken(write);
+            own_file.check(p)?;
+            let (written, taken) = own_file.replacing(p, || fileio::asking_if_taken(write));
             if taken && written.is_err() {
                 late = Some(p.to_string());
                 return Err(EngineError::Cancelled);
@@ -3900,38 +4036,45 @@ fn write_claimed(
         };
         // The digest of the bytes written to the document's file, taken as they are written.
         let mut digest = None::<[u8; 32]>;
-        let mut note = |p: &str, d: Option<[u8; 32]>| {
+        let mut note = |p: &str, success, d: Option<[u8; 32]>| {
             if own_path.as_deref() == Some(p) {
                 digest = d;
             }
+            own_file.written_after(p, success, || d);
         };
         let r = match (save_stream, save_write, stream) {
             (Some(stream), _, _) => job.write_streamed(&mut |p, fill| {
                 put(p, &mut || {
                     let mut hash = None;
-                    let r = stream(p, &mut digesting_fill(&mut *fill, &mut hash));
-                    note(p, hash.map(|h| h.finalize().into()));
+                    let r = stream(p, &mut digesting_fill(&mut own_file.checking_fill(p, &mut *fill), &mut hash));
+                    let digest = hash.map(|h| h.finalize().into());
+                    note(p, r.is_ok(), digest);
                     observed(p, r)
                 })
             }),
             (_, Some(write), _) => job.write_unless_with_content_names(check, |p, b| {
                 put(p, &mut || {
-                    note(p, Some(content_digest(b)));
-                    observed(p, write(p, b))
+                    let digest = Some(content_digest(b));
+                    let r = write(p, b);
+                    note(p, r.is_ok(), digest);
+                    observed(p, r)
                 })
             }),
             (_, _, Some(stream)) => job.write_streamed(&mut |p, fill| {
                 put(p, &mut || {
                     let mut hash = None;
-                    let r = stream(p, &mut digesting_fill(&mut *fill, &mut hash));
-                    note(p, hash.map(|h| h.finalize().into()));
+                    let r = stream(p, &mut digesting_fill(&mut own_file.checking_fill(p, &mut *fill), &mut hash));
+                    let digest = hash.map(|h| h.finalize().into());
+                    note(p, r.is_ok(), digest);
                     r.map_err(writer_error)
                 })
             }),
             _ => job.write_unless_with_content_names(check, |p, b| {
                 put(p, &mut || {
-                    note(p, Some(content_digest(b)));
-                    write(p, b).map_err(writer_error)
+                    let digest = Some(content_digest(b));
+                    let r = write(p, b);
+                    note(p, r.is_ok(), digest);
+                    r.map_err(writer_error)
                 })
             }),
         };
@@ -3946,7 +4089,7 @@ fn write_claimed(
             }
             None => r,
         };
-        if let Some(error) = name_error {
+        if let Some(error) = refused {
             return Err(error);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -4038,7 +4181,8 @@ fn write_claimed(
             return Ok(asked);
         }
         // The document may have closed meanwhile: the file is written all the same.
-        done.complete(&mut app.session, uid);
+        let not_updated = asked_scope.clone().run(|| done.complete(&mut app.session, uid));
+        fileio::add_save_warnings(&mut r, not_updated);
         if let Some(note) = draft_note {
             prepend_save_note(&mut r, note);
         }
@@ -4077,17 +4221,22 @@ fn write_claimed(
         #[cfg(not(target_arch = "wasm32"))]
         if !handed.get() {
             let stamp = stamp.lock().unwrap_or_else(PoisonError::into_inner).take();
-            finish(app, uid, retargets, finish_scope.clone(), &out, (write_id, stamp));
+            finish(app, uid, retargets, finish_scope.clone(), &out, (write_id, stamp), reverts);
         }
         out
     };
     let source = app.session.active().filter(|st| retargets && st.uid == uid).map(|st| st.doc.clone());
+    let own_file = target.clone().filter(|_| retargets);
     let queued_label = label.clone();
     let start = move |app: &mut VectorcraftApp| {
         starting_sets.set(app.ui.status_sets);
         let r = background::run_saving(app, enabled, label, uid, progress, work, then)?;
         if r["background"] == true {
-            app.background.note_save(source, flow);
+            app.background.note_save(source, own_file, flow);
+            if over_own {
+                app.background.note_over_own(uid);
+            }
+            tell_saving_files(app);
         }
         Ok(r)
     };
@@ -4125,6 +4274,31 @@ mod tests {
 
     use super::{LOSING_EXPORT, LOSING_SAVE, NO_FILE_TO_SAVE, SaveMode, losing_note, losing_question, plan, plan_acknowledged, write_plan};
     use crate::{Services, VectorcraftApp};
+
+    /// A save that ends in the background after Revert read a newer version of the file leaves that one as the
+    /// document's version. Without a Revert since it started, its own version is the document's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_save_that_ends_after_a_revert_keeps_the_version_that_was_read() {
+        let folder = vectorcraft_testkit::TempDir::new("save-ends-after-revert");
+        let own = folder.join("own.svg");
+        let path = own.to_string_lossy().into_owned();
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        app.run("document.save", json!({"path": path})).unwrap();
+        let newer = std::fs::read(&own).unwrap();
+        app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+        app.run("document.save", json!({"path": path})).unwrap();
+        let (uid, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+        let wrote = (super::FileStamp::at(&own).unwrap(), Some(super::content_digest(&std::fs::read(&own).unwrap())));
+        std::fs::write(&own, newer).unwrap();
+        app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        for (started, changed) in [(reverts, false), (reverts + 1, true)] {
+            super::note_own_version(&mut app, uid, &Ok(json!({"path": path})), Some(wrote), started);
+            assert_eq!(app.session.active().unwrap().own_file().unwrap().changed(), changed, "reverts: {started}");
+        }
+    }
 
     /// The questions asked before replacing the file a document was read from show the import's
     /// warnings in the interface language: three of them, and how many more there are.

@@ -168,8 +168,9 @@ impl ThumbSource<BrushThumb> for BrushPictures<'_> {
     }
 
     fn revision(&self, thumb: &BrushThumb, _: &ThumbRequest) -> Revision {
-        // A brush's art can hold plug-in effects.
-        Revision::of(&(thumb.key, vectorcraft_render::effects::stroke::trim_key(), vectorcraft_plugins::registry::revision()))
+        // A brush's art can hold plug-in effects, and pure CMYK black shows as the canvas shows it.
+        let drawn = (vectorcraft_plugins::registry::revision(), vectorcraft_render::rich_black_on_screen());
+        Revision::of(&(thumb.key, vectorcraft_render::effects::stroke::trim_key(), drawn))
     }
 
     fn render(&self, thumb: &BrushThumb, request: &ThumbRequest) -> ThumbRender {
@@ -268,7 +269,7 @@ pub(crate) fn sample_definition(doc: &Document, def: &Value, rect: Rect, at: egu
             proof: Some(ProofSetup { target: ProofTarget::Rgb(SRGB.into()), preserve_numbers: true, ..Default::default() }),
             ..Default::default()
         };
-        let image = vectorcraft_render::Renderer::new().render_region_with(&preview, craft_geom::Rect::new(0.0, 0.0, w, h), scale, &opts);
+        let image = vectorcraft_render::Renderer::for_pictures().render_region_with(&preview, craft_geom::Rect::new(0.0, 0.0, w, h), scale, &opts);
         let (width, height) = (image.width as usize, image.height as usize);
         let x = ((at.x - rect.left()) / rect.width() * width as f32) as usize;
         let y = ((at.y - rect.top()) / rect.height() * height as f32) as usize;
@@ -492,7 +493,7 @@ struct BrushSource<'a> {
     uid: u64,
     reverts: u64,
     revision: u64,
-    /// The color settings and plug-ins the previews are drawn with ([`super::picture_key`]).
+    /// What the previews show besides the document ([`super::picture_key`]).
     pictures: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's brushes and resources are fixed")]
     doc: Option<&'a Document>,

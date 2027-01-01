@@ -354,7 +354,7 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let state = |p: &Value| {
-            let on = |key: &str| p.get(key).and_then(Value::as_bool).unwrap_or(false);
+            let on = |key: &str| effects::flag(p, key, false);
             (effects::surface_maps(p), effects::maps_runs(p), [on(effects::MAP_SHADE), on(effects::MAP_INVISIBLE)])
         };
         let (before, after) = (state(&merged), state(&params));

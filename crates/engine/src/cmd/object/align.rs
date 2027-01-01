@@ -10,8 +10,8 @@ use super::{optical_center, transform::transform_patterns};
 use crate::cmd::edit::outermost;
 use crate::cmd::oncanvas::{holding, stored_move};
 use crate::interaction::OwnCenters;
-use vectorcraft_doc::hit::{drawn_document, drawn_key_transforms, drawn_transform};
-use vectorcraft_doc::{NodeKind, TextKind, TransformedMasks};
+use vectorcraft_doc::hit::{drawn_document, drawn_key_transforms, drawn_transform, held_by_placing_blends};
+use vectorcraft_doc::{IdMap, IdSet, NodeKind, TextKind, TransformedMasks};
 use vectorcraft_render::effects::preview::BrushBoxes;
 
 impl Session {
@@ -31,19 +31,23 @@ impl Session {
     /// moves is measured there. The box around the selection and its handles, square to the page
     /// with General › Keep Bounding Box Square to the Page on.
     pub fn shown_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
-        self.drawn_box(ids, self.prefs.bounding_box_stays_square)
+        self.drawn_box(ids, self.bounds_measure(), self.prefs.bounding_box_stays_square)
     }
     /// [`Session::shown_box`] at the angle the objects keep, whatever that preference says: the box
     /// that `basis: "box"` names.
     pub fn kept_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
-        self.drawn_box(ids, false)
+        self.kept_box_with(ids, self.bounds_measure())
+    }
+    /// [`Session::kept_box`] measured by `measure` instead of by the preferences.
+    pub(crate) fn kept_box_with(&self, ids: &[NodeId], measure: effects::preview::Measure) -> Option<OrientedBox> {
+        self.drawn_box(ids, measure, false)
     }
     /// The box of `ids` where the canvas shows them, with `square` square to the page.
-    fn drawn_box(&self, ids: &[NodeId], square: bool) -> Option<OrientedBox> {
+    fn drawn_box(&self, ids: &[NodeId], measure: effects::preview::Measure, square: bool) -> Option<OrientedBox> {
         let doc = &self.doc().ok()?.doc;
         let ids = outermost(doc, ids.to_vec());
         let shown = drawn_document(doc, ids.iter().copied());
-        effects::preview::box_bounds_with(&shown, &ids, self.bounds_measure(), square)
+        effects::preview::box_bounds_with(&shown, &ids, measure, square)
     }
     /// The center of the bounding box of each of `ids`, none inside another, less those without bounds: the box the
     /// canvas shows with the object alone selected ([`Session::shown_box`]), or without `drawn` the box where the
@@ -164,10 +168,11 @@ fn with_placed<'a>(d: &'a Document, ids: &[NodeId]) -> Cow<'a, Document> {
 
 /// The objects of `ids` that a blend draws away from where they are stored, each with its
 /// [`drawn_transform`], looked up once for the members of one container and once for all the
-/// keys of one blend ([`drawn_key_transforms`]).
-fn placements(d: &Document, ids: &[NodeId]) -> std::collections::HashMap<NodeId, Affine> {
-    let mut known = std::collections::HashMap::new();
-    for &id in ids {
+/// keys of one blend ([`drawn_key_transforms`]). Objects that no such blend holds are not looked up.
+fn placements(d: &Document, ids: &[NodeId]) -> IdMap<Affine> {
+    let mut known = IdMap::default();
+    let held = held_by_placing_blends(d, ids.iter().copied());
+    for &id in &held {
         let by = placed_by(d, id);
         if known.contains_key(&by) {
             continue;
@@ -179,7 +184,7 @@ fn placements(d: &Document, ids: &[NodeId]) -> std::collections::HashMap<NodeId,
             }
         }
     }
-    let placed = ids.iter().map(|&id| (id, known.get(&placed_by(d, id)).copied().unwrap_or(Affine::IDENTITY)));
+    let placed = held.iter().map(|&id| (id, known.get(&placed_by(d, id)).copied().unwrap_or(Affine::IDENTITY)));
     placed.filter(|(_, m)| *m != Affine::IDENTITY).collect()
 }
 
@@ -319,7 +324,8 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
     let d = &s.doc()?.doc;
     let moved: Vec<NodeId> = moves.iter().map(|(id, _)| *id).collect();
     let placed = placements(d, &moved);
-    let holders: std::collections::HashSet<NodeId> = moved.iter().map(|id| placed_by(d, *id)).collect();
+    // An object that no blend can draw away from its place has no turned key around it.
+    let holders: IdSet = held_by_placing_blends(d, moved.iter().copied()).into_iter().map(|id| placed_by(d, id)).collect();
     holding(s, holders, |s| {
         s.edit_with_mesh_transforms(label, |d, _, record| {
             let on_area_before = super::on_drawing_area(d, &moved);
