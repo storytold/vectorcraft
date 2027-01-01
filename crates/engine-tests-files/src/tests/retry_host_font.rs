@@ -52,6 +52,20 @@ fn a_host_font_that_could_not_be_loaded_is_asked_for_again() {
     assert!(matches!(db.settle(&face, Err("HTTP 503".into())), Settled::Refused(_)));
     assert_eq!(host_font(&mut s, FAMILY), "failed");
     assert!(db.take_face_requests(usize::MAX).is_empty());
+    // A batch played back once the font arrived would fail over this step, and lose the others.
+    let retry_step = json!({"command": "text.retryHostFont", "params": {"family": FAMILY}});
+    let type_step = json!({"command": "text.create", "params": {"x": 10, "y": 90, "text": "Ab"}});
+    for (command, params) in
+        [("command.batch", json!({"commands": [type_step, retry_step]})), ("action.batch", json!({"folder": ".", "commands": [retry_step]}))]
+    {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains("`text.retryHostFont` runs on its own, not as a batch step"), "{command}: {e}");
+    }
+    s.begin_interaction("Preview").unwrap();
+    let e = s.preview("text.retryHostFont", &retry_step["params"]).unwrap_err().to_string();
+    s.cancel_interaction().unwrap();
+    assert!(e.contains("`text.retryHostFont` runs on its own, not as a preview"), "{e}");
+    assert_eq!(host_font(&mut s, FAMILY), "failed", "a refused step asks for nothing");
     let (steps, doc) = (crate::tests::history(&s), std::sync::Arc::clone(&s.active().unwrap().doc));
     let journaled = s.journal.len();
     retry(&mut s, FAMILY).unwrap();

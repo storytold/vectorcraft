@@ -49,8 +49,16 @@ fn take() -> Vec<FaceRequest> {
 
 /// The fetch of `face` fails, and the shell says so.
 fn fail(app: &mut VectorcraftApp, face: &FaceRequest) {
-    let Settled::Refused(why) = FontDb::global().settle(face, Err("HTTP 503".into())) else { panic!("refused") };
-    app.host_font_refused(face, &why);
+    fail_together(app, std::slice::from_ref(face));
+}
+
+/// The fetches of `faces` fail in one frame.
+fn fail_together(app: &mut VectorcraftApp, faces: &[FaceRequest]) {
+    let refused = faces.iter().map(|face| {
+        let Settled::Refused(why) = FontDb::global().settle(face, Err("HTTP 503".into())) else { panic!("refused") };
+        (face.clone(), why)
+    });
+    app.host_fonts_refused(&refused.collect::<Vec<_>>());
 }
 
 /// `hostFont` of the open dialog's rows.
@@ -225,7 +233,8 @@ fn a_retry_leaves_a_later_status_line() {
     fail(&mut app, &take()[0]);
     pump(&mut app);
     assert!(app.ui.status.contains("HTTP 503"), "it stays while the font is failed: {}", app.ui.status);
-    app.status("Something else");
+    // Some messages are written without counting in `status_sets`.
+    app.ui.status = "Something else".into();
     assert!(FontDb::global().retry_host_face(FAMILY, "Regular"));
     pump(&mut app);
     assert_eq!(app.ui.status, "Something else");
@@ -245,7 +254,7 @@ fn the_line_about_a_failed_font_is_kept_in_english() {
     let wrong = FontDb::global().settle(&face, Ok(b"another file".to_vec()));
     let Settled::Refused(wrong) = wrong else { panic!("refused") };
     for (why, reason) in [(wrong, "(it isn't the file its font list names: "), (Refusal::Fetch("HTTP 503".into()), "(HTTP 503)")] {
-        crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || app.host_font_refused(&face, &why));
+        crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || app.host_fonts_refused(&[(face.clone(), why)]));
         let line = &app.ui.status;
         assert!(line.starts_with("Aa Host Family Regular couldn't be loaded (") && line.contains(reason), "{line}");
         assert!(line.ends_with("): its text shows in another font"), "{line}");
@@ -269,4 +278,184 @@ fn an_open_dialog_of_other_fonts_lists_a_host_font_that_fails() {
     pump(&mut app);
     assert_eq!(rows(&app), [json!("failed"), Value::Null]);
     assert!(app.ui.pending_fonts.is_empty(), "its dialog is open already");
+}
+
+/// One line names all the fonts that failed in a frame, and keeps those an open document still misses:
+/// not one that another source gave, nor one whose document closed.
+#[test]
+fn the_line_about_failed_fonts_names_those_still_missing() {
+    if !in_own_process("dialogs::missing_fonts::host_fonts::tests::the_line_about_failed_fonts_names_those_still_missing") {
+        return;
+    }
+    let [regular, _] = give_index();
+    let mut app = app_for(&folder("host-line"));
+    document(&mut app, FAMILY, "Regular");
+    document(&mut app, FAMILY, "Bold");
+    let line = |style: &str| format!("{FAMILY} {style} couldn't be loaded (HTTP 503): its text shows in another font");
+    fail_together(&mut app, &take());
+    pump(&mut app);
+    assert_eq!(app.ui.status, format!("{}; {}", line("Regular"), line("Bold")));
+    assert_eq!(app.status_parts(), [line("Regular"), line("Bold")], "each is translated on its own");
+    FontDb::global().add_font(regular);
+    pump(&mut app);
+    assert_eq!(app.ui.status, line("Bold"));
+    app.session.execute("file.close", &json!({"index": 1})).unwrap();
+    pump(&mut app);
+    assert_eq!(app.ui.status, "", "no open document misses it");
+}
+
+/// A font that another source gave while the host's was fetched is not missing when that fetch fails.
+#[test]
+fn a_failed_font_that_another_source_gave_says_nothing() {
+    if !in_own_process("dialogs::missing_fonts::host_fonts::tests::a_failed_font_that_another_source_gave_says_nothing") {
+        return;
+    }
+    let [regular, _] = give_index();
+    let mut app = app_for(&folder("host-other-source"));
+    document(&mut app, FAMILY, "Regular");
+    let face = take().remove(0);
+    FontDb::global().add_font(regular);
+    let before = app.ui.status.clone();
+    fail(&mut app, &face);
+    assert_eq!((app.ui.status.as_str(), app.ui.pending_fonts.len()), (before.as_str(), 0));
+}
+
+/// A font that fails when no open document lists it, its type undone or only in placed art, is named
+/// all the same, until another source gives it.
+#[test]
+fn a_failed_font_no_document_lists_is_named() {
+    if !in_own_process("dialogs::missing_fonts::host_fonts::tests::a_failed_font_no_document_lists_is_named") {
+        return;
+    }
+    let [regular, bold] = give_index();
+    let mut app = app_for(&folder("host-unlisted"));
+    document(&mut app, FAMILY, "Regular");
+    let face = take().remove(0);
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(missing_fonts(&app.session.active().unwrap().doc).is_empty(), "the undo took the type away");
+    fail(&mut app, &face);
+    pump(&mut app);
+    FontDb::global().add_font(bold);
+    pump(&mut app);
+    assert!(app.ui.status.contains("couldn't be loaded (HTTP 503)"), "{}", app.ui.status);
+    assert!(app.ui.pending_fonts.is_empty(), "no document has a dialog to open");
+    FontDb::global().add_font(regular);
+    pump(&mut app);
+    assert_eq!(app.ui.status, "");
+}
+
+/// While an edit is under way the line follows the fonts, but not what the edit does to the document.
+#[test]
+fn the_line_follows_fonts_during_an_edit() {
+    if !in_own_process("dialogs::missing_fonts::host_fonts::tests::the_line_follows_fonts_during_an_edit") {
+        return;
+    }
+    let [regular, _] = give_index();
+    let mut app = app_for(&folder("host-editing"));
+    document(&mut app, FAMILY, "Regular");
+    document(&mut app, FAMILY, "Bold");
+    fail_together(&mut app, &take());
+    pump(&mut app);
+    let bold = app.status_parts().remove(1);
+    // An edit that takes the Bold type away for now, as a preview does.
+    app.session.begin_interaction("Preview").unwrap();
+    app.session.active_mut().unwrap().doc = app.session.documents()[0].doc.clone();
+    FontDb::global().add_font(regular);
+    follow_notice(&mut app);
+    assert_eq!(app.ui.status, bold, "Regular came from another source");
+    assert!(FontDb::global().retry_host_face(FAMILY, "Bold"));
+    follow_notice(&mut app);
+    assert!(app.session.active().unwrap().interaction.is_some(), "still in the edit");
+    assert_eq!(app.ui.status, "");
+}
+
+/// A font that fails while a preview hides its type still brings its document's dialog.
+#[test]
+fn a_font_that_fails_during_a_preview_brings_the_dialog() {
+    if !in_own_process("dialogs::missing_fonts::host_fonts::tests::a_font_that_fails_during_a_preview_brings_the_dialog") {
+        return;
+    }
+    give_index();
+    let mut app = app_for(&folder("host-preview"));
+    document(&mut app, "No Such Font Family", "Regular");
+    let uid = document(&mut app, FAMILY, "Regular");
+    let face = take().remove(0);
+    app.ui.pending_fonts.clear();
+    app.session.begin_interaction("Preview").unwrap();
+    app.session.active_mut().unwrap().doc = app.session.documents()[0].doc.clone();
+    fail(&mut app, &face);
+    assert_eq!(app.ui.pending_fonts, [uid]);
+}
+
+/// A refusal that new indexes replaced before the shell handed it over says nothing.
+#[test]
+fn a_replaced_refusal_says_nothing() {
+    if !in_own_process("dialogs::missing_fonts::host_fonts::tests::a_replaced_refusal_says_nothing") {
+        return;
+    }
+    give_index();
+    let mut app = app_for(&folder("host-replaced"));
+    document(&mut app, FAMILY, "Regular");
+    let face = take().remove(0);
+    let Settled::Refused(why) = FontDb::global().settle(&face, Err("HTTP 503".into())) else { panic!("refused") };
+    give_index();
+    let before = app.ui.status.clone();
+    app.host_fonts_refused(&[(face, why)]);
+    assert_eq!(app.ui.status, before);
+}
+
+/// With no document open, no type shows in another font.
+#[test]
+fn a_font_that_fails_with_no_document_open_says_nothing() {
+    if !in_own_process("dialogs::missing_fonts::host_fonts::tests::a_font_that_fails_with_no_document_open_says_nothing") {
+        return;
+    }
+    give_index();
+    let mut app = app_for(&folder("host-closed"));
+    document(&mut app, FAMILY, "Regular");
+    let face = take().remove(0);
+    app.session.execute("file.close", &json!({})).unwrap();
+    let before = app.ui.status.clone();
+    fail(&mut app, &face);
+    assert_eq!(app.ui.status, before);
+}
+
+/// Try Again for one font doesn't open the dialog the person closed when only another is missing.
+#[test]
+fn try_again_for_a_font_given_since_opens_no_closed_dialog() {
+    if !in_own_process("dialogs::missing_fonts::host_fonts::tests::try_again_for_a_font_given_since_opens_no_closed_dialog") {
+        return;
+    }
+    let [regular, _] = give_index();
+    let mut app = app_for(&folder("host-other-font"));
+    let uid = document(&mut app, FAMILY, "Regular");
+    app.run("text.create", json!({"x": 10, "y": 80, "text": "Type", "font": FAMILY, "style": "Bold"})).unwrap();
+    let faces = take();
+    app.host_font_failures.dismissed.insert(uid);
+    app.host_font_failures.retried.insert((uid, FAMILY.into(), "Regular".into()));
+    FontDb::global().add_font(regular);
+    fail_together(&mut app, &faces);
+    assert!(app.ui.pending_fonts.is_empty(), "{:?}", app.ui.pending_fonts);
+}
+
+/// Try Again counts until the font fails, also when that failure says nothing.
+#[test]
+fn a_silent_failure_ends_what_try_again_asked() {
+    if !in_own_process("dialogs::missing_fonts::host_fonts::tests::a_silent_failure_ends_what_try_again_asked") {
+        return;
+    }
+    let [regular, _] = give_index();
+    let mut app = app_for(&folder("host-silent"));
+    let uid = document(&mut app, FAMILY, "Regular");
+    let face = take().remove(0);
+    app.host_font_failures.retried.insert((uid, FAMILY.into(), "Regular".into()));
+    FontDb::global().add_font(regular);
+    fail(&mut app, &face);
+    assert!(app.host_font_failures.retried.is_empty());
+}
+
+#[test]
+fn rows_whose_names_join_alike_have_buttons_of_their_own() {
+    let [a, b] = [("Roboto", "Condensed Bold"), ("Roboto Condensed", "Bold")].map(|(family, style)| json!({"family": family, "style": style}));
+    assert_ne!(retry_id(&a), retry_id(&b));
 }
