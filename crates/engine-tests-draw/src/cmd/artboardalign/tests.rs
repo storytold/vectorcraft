@@ -375,7 +375,7 @@ fn between_locked_preserves_start_order_even_when_artboards_overlap() {
         let steps = undo_steps(&s);
         let result = s.execute("artboard.distributeSpacing", &json!({"indices": [0, 1, 2, 3, 4], "betweenLocked": true}));
         if fits {
-            assert!(result.is_ok());
+            result.expect("overlap preserves start order");
             let after = corners(&s);
             assert_eq!([after[0], after[2], after[4]], [before[0], before[2], before[4]], "locked anchors stay");
             assert!(after[2].0 < after[3].0 && after[3].0 < after[4].0, "negative gap preserves start order");
