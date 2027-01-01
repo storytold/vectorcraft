@@ -2211,22 +2211,41 @@ fn unpainted_area(id: NodeId, bounds: Option<Rect>) -> Node {
     area
 }
 
+/// [`unpainted_area`], hidden.
+fn hidden_area(id: NodeId, bounds: Option<Rect>) -> Arc<Node> {
+    let mut area = unpainted_area(id, bounds);
+    area.visible = false;
+    Arc::new(area)
+}
+
 /// Replace hidden objects with hidden unpainted rectangles of the same size. `regrouped`: `n` is a member of a
 /// layer that has become a group. A layer's hidden objects are in its visual bounds, which its Crop Marks go
-/// around, and not in its geometric bounds, so the rectangle is in a layer of its own there. What live objects
-/// make their art from stays.
+/// around, and not in its geometric bounds, so the rectangle is in a layer of its own there and as large as the
+/// object with its strokes. An object whose strokes reach past it has such a layer elsewhere too, beside the
+/// rectangle of its own size. What live objects make their art from stays.
 fn with_hidden_areas(n: &mut Arc<Node>, regrouped: bool, boxes: &SymbolBoxes, new_id: &mut dyn FnMut() -> NodeId) {
     if is_hidden_art(n) {
-        let mut area = unpainted_area(new_id(), n.geometric_bounds_with(boxes));
-        area.visible = false;
-        if regrouped {
-            let inside = std::mem::replace(&mut area, Node::layer(new_id(), "", vectorcraft_doc::LayerColor::Preset(0)));
-            (area.visible, area.opacity) = (false, 0.0);
-            if let Some(members) = area.children_mut() {
-                members.push(Arc::new(inside));
-            }
+        let (own, with_strokes) = (n.geometric_bounds_with(boxes), n.visual_bounds_with(boxes));
+        let mut areas = vec![];
+        if !regrouped {
+            areas.push(hidden_area(new_id(), own));
         }
-        *n = Arc::new(area);
+        if regrouped || own != with_strokes {
+            let mut layer = Node::layer(new_id(), "", vectorcraft_doc::LayerColor::Preset(0));
+            (layer.visible, layer.opacity) = (false, 0.0);
+            if let Some(members) = layer.children_mut() {
+                members.push(hidden_area(new_id(), with_strokes));
+            }
+            areas.push(Arc::new(layer));
+        }
+        *n = match <[Arc<Node>; 1]>::try_from(areas) {
+            Ok([area]) => area,
+            Err(both) => {
+                let mut group = Node::group(new_id(), both);
+                (group.visible, group.opacity) = (false, 0.0);
+                Arc::new(group)
+            }
+        };
         return;
     }
     if matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && has_hidden_art(n) {

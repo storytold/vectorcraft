@@ -6712,23 +6712,30 @@ fn hidden_objects_keep_their_side_of_what_the_effects_of_a_group_draw() {
     }
 }
 
-/// The Crop Marks of a blurred layer or group go around its hidden objects too. They stay there in the image when the
-/// hidden objects are kept beside it. A Transform effect of a layer is measured without them, and that of a
-/// group with them.
+/// The Crop Marks of a blurred layer or group go around its hidden objects too, with their strokes. They stay there in
+/// the image when the hidden objects are kept beside it. A Transform effect of a layer is measured without them, and
+/// that of a group with them, but without their strokes.
 #[test]
 fn effects_of_a_blurred_layer_or_group_stay_measured_as_with_its_hidden_objects() {
     for layers in [false, true] {
         for e in [effect("cropMarks", serde_json::json!({})), effect("distort.transform", serde_json::json!({"scaleH": 50.0}))] {
-            let what = format!("{e:?}, layers: {layers}");
-            let mut doc = Document::new(100.0, 100.0);
-            let small = shape(&mut doc, shapes::rectangle(Rect::new(30.0, 30.0, 40.0, 40.0)), red(), Paint::None);
-            let mut off = bare_square(&mut doc, 20.0, 80.0, false);
-            off.visible = false;
-            let outer = dressed(&mut doc, layers, vec![small, off], vec![e, effect("blur.gaussian", serde_json::json!({}))]);
-            place_dressed(&mut doc, outer);
-            let pixels = image_pixels(&doc);
-            assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (false, false), "{what}");
-            assert!(image_pixels(&doc) == pixels, "{what}");
+            let [bare, stroked] = [0.0, 10.0].map(|width| {
+                let what = format!("{e:?}, layers: {layers}, stroke: {width}");
+                let mut doc = Document::new(100.0, 100.0);
+                let small = shape(&mut doc, shapes::rectangle(Rect::new(30.0, 30.0, 40.0, 40.0)), red(), Paint::None);
+                let mut off = bare_square(&mut doc, 20.0, 80.0, false);
+                off.visible = false;
+                if width > 0.0 {
+                    off.appearance = Appearance::basic(Paint::None, red(), width).into();
+                }
+                let outer = dressed(&mut doc, layers, vec![small, off], vec![e.clone(), effect("blur.gaussian", serde_json::json!({}))]);
+                place_dressed(&mut doc, outer);
+                let pixels = image_pixels(&doc);
+                assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (false, false), "{what}");
+                assert!(image_pixels(&doc) == pixels, "{what}");
+                pixels
+            });
+            assert_eq!(bare != stroked, e.id == "cropMarks", "{e:?}, layers: {layers}");
         }
     }
 }
