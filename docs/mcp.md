@@ -23588,7 +23588,9 @@ folder, or the packet as text; at most 8 MB, more than any saved template holds)
 and takes the template's, `keep` keeps the fields and takes each one the template gives, and `append` keeps the fields,
 adds the template's keywords and takes its other fields only where the field is empty. A value `file.info` would
 refuse is left out. With `apply: false` nothing changes and the reply is the merged File Info, merged into `base` (the
-fields as `file.info` takes them) when given; the File Info dialog uses this for Import. A missing or bad `mode`, a
+fields as `file.info` takes them) when given; the File Info dialog uses this for Import. The
+[control protocol](control-protocol.md) says how OK and Import in that dialog merge its edits and the keywords in
+`__keyword` with the document's current fields. A missing or bad `mode`, a
 file that is not XMP and a file over 8 MB are refused. `file.info.templates {create?}` lists the folder's `.xmp` files
 (the first 1,000 by name) as `{name, file, path}`, with the `folder` where the caller's file access shows full
 paths; `create: true` makes the folder first. `applyTemplate`'s `name` takes either a listed `name` or its `file`.
