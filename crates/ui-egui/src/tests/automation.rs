@@ -2066,6 +2066,45 @@ fn css_cut_and_3d_exports_follow_the_background_write_of_the_documents_file() {
     std::fs::remove_dir_all(base).unwrap();
 }
 
+/// The Asset Export panel's Export of a 3D asset that automation presses tells that another program changed the document's
+/// file, here at a hard link with the name of a mesh file. It writes none of its files then, also not the pictures that are
+/// exported with the meshes.
+#[test]
+fn a_panel_export_of_3d_assets_keeps_another_programs_version_of_the_documents_file() {
+    const OTHER: &str = "another program's version";
+
+    for (background, with_pictures) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("in the background: {background}, with pictures: {with_pictures}");
+        let shared: SharedWriteFn = std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+        let (mut app, _tx, base) = confined_with("own-panel-3d", Some(shared));
+        let (own, folder) = (base.join("out/doc.svg"), s(base.join("out")));
+        changed_document(&mut app, &own);
+        let flat = app.run("assets.add", json!({"name": "Flat"})).unwrap()["assets"][0].clone();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        let solid = app.run("assets.add3D", json!({"format": "obj"})).unwrap()["assets"][0].clone();
+        let meshes = json!({"assets": [solid], "folder": folder});
+        let made = app.run("assets.export3D", meshes.clone()).unwrap();
+        let files: Vec<PathBuf> = made["files"].as_array().unwrap().iter().filter_map(Value::as_str).map(PathBuf::from).collect();
+        let [link, _] = &files[..] else { panic!("a mesh and its materials: {made}") };
+        files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+        std::fs::hard_link(&own, link).unwrap();
+        // Written in place, so the link leads to it too.
+        std::fs::write(&own, OTHER).unwrap();
+
+        app.session.prefs.background_export = background;
+        let pictures = with_pictures.then(|| ("assets.export", json!({"assets": [flat], "folder": folder})));
+        let export = |app: &mut VectorcraftApp| crate::panels::asset_export::write_assets(app, Some(meshes), pictures);
+        let exported = crate::file_asks::as_automated(&mut app, true, export);
+        crate::background::wait_all(&mut app);
+        let refused = exported.map_or_else(|refused| refused, |()| app.ui.status.clone());
+        assert!(refused.contains(vectorcraft_engine::CHANGED_ON_DISK), "{what}: {refused}");
+        assert_eq!(std::fs::read_to_string(link).unwrap(), OTHER, "{what}");
+        let there = std::fs::read_dir(base.join("out")).unwrap().count();
+        assert_eq!(there, 2, "{what}: the document's file and the link to it are all that is there");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
+
 /// An automated export to the file that a running Save As makes the document's own waits for that save and compares the
 /// version it wrote: one that another program put there since stays, and no other file of the export is written.
 #[test]

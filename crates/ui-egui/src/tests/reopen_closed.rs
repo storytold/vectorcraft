@@ -214,6 +214,89 @@ fn a_document_being_read_keeps_its_place_when_the_list_is_cleared() {
     }
 }
 
+/// A closed document whose file changes while it is read, and is asked for by another path to it, still opens in its tab
+/// place with its view. The first read opens if the second fails. After Cancel Opening, the file opens as any other.
+#[test]
+fn a_document_being_read_keeps_its_place_when_its_file_is_read_again_by_another_path() {
+    for (cancel, decodes) in [(false, true), (true, true), (false, false)] {
+        let folder = TempDir::new("reopen-other-path");
+        std::fs::create_dir(folder.join("sub")).unwrap();
+        let mut app = app();
+        let path = saved(&mut app, &folder, "a.vectorcraft");
+        new_doc(&mut app, "B");
+        app.sync_views();
+        (app.views[0].zoom, app.views[0].fitted) = (3.0, true);
+        close(&mut app, 0);
+        change_on_disk(&path);
+        let other = folder.join("sub/../a.vectorcraft").to_string_lossy().into_owned();
+        crate::opening::tests::with_threads(|| {
+            run(&mut app, LAST, json!({}));
+            answer_changed(&mut app, PromptChoice::Alternate);
+            if decodes {
+                change_on_disk(&path);
+            } else {
+                std::fs::write(&path, b"not a VectorCraft document").unwrap();
+            }
+            io::open_file(&mut app, &other, true).unwrap();
+            assert_eq!(app.opening.pending.iter().map(|p| &p.path).collect::<Vec<_>>(), [&other]);
+            if cancel {
+                run(&mut app, "file.cancelOpen", json!({}));
+            } else {
+                crate::opening::tests::open_ready(&mut app);
+                if !decodes {
+                    assert_eq!(app.opening.pending.iter().map(|p| &p.path).collect::<Vec<_>>(), [&path]);
+                    let message = crate::tests::picks::open_dialogs(&app).pop().expect("the failed open is reported").id;
+                    crate::tests::picks::cancel_dialog(&mut app, message);
+                    crate::opening::tests::open_ready(&mut app);
+                }
+            }
+        });
+        if cancel {
+            io::open_path(&mut app, &other).unwrap();
+            assert_eq!((titles(&app), listed(&app).len()), (vec!["B".to_owned(), "a.vectorcraft".into()], 1));
+        } else {
+            assert_eq!((titles(&app), app.views[0].zoom), (vec!["a.vectorcraft".to_owned(), "B".into()], 3.0));
+            assert!(listed(&app).is_empty(), "the closed document is open again");
+        }
+    }
+}
+
+/// An import that finishes while a closed document is being read opens at the end of the tab strip.
+#[test]
+fn an_import_of_a_file_being_reopened_leaves_the_closed_tab_for_its_read() {
+    for spelling in ["a.ai", "sub/../a.ai"] {
+        let folder = TempDir::new("reopen-beside-import");
+        std::fs::create_dir(folder.join("sub")).unwrap();
+        let mut app = app();
+        let path = saved(&mut app, &folder, "a.ai");
+        let pdf = folder.join("other.pdf");
+        run(&mut app, "document.export", json!({"path": pdf.to_string_lossy(), "format": "pdf", "preserveEditing": false}));
+        new_doc(&mut app, "B");
+        app.sync_views();
+        (app.views[0].zoom, app.views[0].fitted) = (3.0, true);
+        close(&mut app, 0);
+        std::fs::copy(&pdf, &path).unwrap();
+        let import_path = folder.join(spelling);
+
+        crate::opening::tests::with_threads(|| {
+            run(&mut app, LAST, json!({}));
+            answer_changed(&mut app, PromptChoice::Alternate);
+            assert_eq!(app.opening.pending.iter().map(|p| &p.path).collect::<Vec<_>>(), [&path]);
+            let imported = io::open_path_with(&mut app, &import_path.to_string_lossy(), &json!({"textAs": "outlines"})).unwrap();
+            assert_eq!(imported["index"], 1);
+            assert_eq!(app.session.active_index(), Some(1));
+            assert_eq!(listed(&app), ["a.ai"]);
+            assert_ne!(app.views[1].zoom, 3.0);
+            let imported = app.session.active().unwrap().uid;
+
+            crate::opening::tests::open_ready(&mut app);
+            assert_eq!((app.session.active_index(), titles(&app).len(), listed(&app).len()), (Some(0), 3, 0));
+            assert_eq!(app.views[0].zoom, 3.0);
+            assert_eq!(app.session.documents()[2].uid, imported);
+        });
+    }
+}
+
 /// The records of a closed document's saves stay while it can be reopened, and go once it can't.
 #[test]
 fn save_records_go_when_the_closed_document_can_no_longer_reopen() {

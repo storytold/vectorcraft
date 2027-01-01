@@ -8227,6 +8227,45 @@ fn saving_a_file_for_each_artboard_refreshes_the_open_documents_that_place_one()
     }
 }
 
+/// A document that a client confined to one folder opened shows the new version of the artboard file in that folder. An
+/// artboard file that is a link to a file outside the folder stays as it is there, and the save tells nothing about it.
+#[cfg(unix)]
+#[test]
+fn a_save_refreshes_only_the_artboard_files_that_the_documents_opener_may_read() {
+    let (dir, outside) = (Folder::new("placed-artboards-roots"), Folder::new("placed-artboards-outside"));
+    let src = dir.file("logo.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 0);
+    let mut s = session();
+    s.execute("document.open", &json!({"path": src})).unwrap();
+    s.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 50, "height": 50})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap();
+    let child = s.active_index().unwrap();
+    let files = s.execute("document.save", &json!({"separateArtboards": true})).unwrap()["files"].clone();
+    let [readable, linked] = [1_usize, 2].map(|i| files[i].as_str().expect("an artboard's file").to_string());
+    std::fs::rename(&linked, outside.file("second.vectorcraft")).unwrap();
+    std::os::unix::fs::symlink(outside.file("second.vectorcraft"), &linked).unwrap();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    place(&mut s, &readable);
+    place(&mut s, &linked);
+    let parent = s.active_index().unwrap();
+    s.active_mut().unwrap().opened_by = crate::file_access::AutomationRoots::new(&[&dir.0], &[]).unwrap();
+    let hash = |file: &String| vectorcraft_doc::links::hash_bytes(&std::fs::read(file).unwrap());
+    let before = [&readable, &linked].map(hash);
+
+    s.execute("document.activate", &json!({"index": child})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#1414e6"})).unwrap();
+    let saved = s.execute("document.save", &json!({"separateArtboards": true})).unwrap();
+    assert_eq!(saved["warnings"], json!([]));
+    let now = [&readable, &linked].map(hash);
+    assert!(now[0] != before[0] && now[1] != before[1], "the save writes both files");
+    let mut shown = vec![];
+    s.documents()[parent].doc.visit_placed(|_, p| shown.push((p.link.path.clone(), p.link.hash.clone())));
+    shown.sort();
+    let [[new, _], [_, old]] = [now, before];
+    assert_eq!(shown, [(readable, Some(new)), (linked, Some(old))]);
+}
+
 /// Placed documents inside a symbol and a pattern of another open document are read again when
 /// their file is saved, as one in the layers is.
 #[test]

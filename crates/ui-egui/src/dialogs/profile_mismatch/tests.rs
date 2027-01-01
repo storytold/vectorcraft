@@ -367,17 +367,31 @@ fn a_question_waits_for_an_open_dialog(app: &mut VectorcraftApp, tagged: &[u8]) 
 fn a_file_waiting_for_its_question_is_not_read_again(app: &mut VectorcraftApp, tagged: &[u8]) {
     let dir = crate::tests_folder::Folder::new("profile-mismatch-reopen");
     let path = dir.file("waiting.vectorcraft", tagged);
-    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = reads.clone();
+    app.services.read = Some(Box::new(move |path| {
+        count.set(count.get() + 1);
+        std::fs::read(path).map_err(|e| e.to_string())
+    }));
     let docs = app.session.documents().len();
     assert_eq!(crate::io::open_path(app, &path).unwrap(), json!({ "dialog": OPEN_KIND }));
-    assert_eq!(crate::io::open_path(app, &path).unwrap(), Value::Null, "the asked file is not read again");
-    assert!(app.queued_profile_opens.is_empty(), "no second question");
     let id = open_id::<ProfileMismatchDialog>(app);
+    set_field(app, id, "action", json!("useEmbedded")).unwrap();
+    let replacement = vectorcraft_format::save(&vectorcraft_doc::Document::new(15.0, 15.0), false);
+    assert_ne!(replacement.len(), tagged.len());
+    std::fs::write(&path, replacement).unwrap();
+    assert_eq!(crate::io::open_path(app, &path).unwrap(), Value::Null, "the asked file is not read again");
+    assert_eq!(reads.get(), 1);
+    assert_eq!(fields(app, id)["action"], "useEmbedded");
+    assert!(app.queued_profile_opens.is_empty(), "no second question");
     answer_ok(app, id);
     assert_eq!(app.session.documents().len(), docs + 1);
+    assert_eq!(app.session.doc().unwrap().doc.artboards[0].rect.width(), 100.0);
+    assert_eq!(rgb_profile(app).as_deref(), Some(cms::WIDE_GAMUT_RGB));
     // Closed, so the next open reads the file again instead of bringing its tab to the front.
     app.session.execute("file.close", &json!({})).unwrap();
     app.sync_views();
+    std::fs::write(&path, tagged).unwrap();
 
     crate::dialogs::confirm::tell(app, "Waiting", "");
     assert_eq!(crate::io::open_path(app, &path).unwrap(), json!({ "dialog": OPEN_KIND, "queued": true }));

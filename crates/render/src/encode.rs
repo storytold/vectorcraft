@@ -117,17 +117,22 @@ impl RasterExportOptions {
     /// the size that [`crate::raster_size`] allows. For it, the error is for an image larger than
     /// the file or the memory beside `held` bytes of other files of the same export holds.
     pub fn pixel_size(&self, region: Rect, format: RasterFormat, held: u64) -> Result<(u32, u32), String> {
+        self.pixel_size_in(region, format, held, crate::options::memory())
+    }
+
+    /// [`Self::pixel_size`] on a computer with `memory` bytes.
+    pub(crate) fn pixel_size_in(&self, region: Rect, format: RasterFormat, held: u64, memory: Option<u64>) -> Result<(u32, u32), String> {
+        use crate::options::{EXPORT_PEAK_BYTES, PSD_PEAK_BYTES, check_tiled_memory, raster_size_in};
+
         let scale = self.scale();
         let (w, h) = crate::region_pixels(region, scale);
         if scale.is_finite() && self.tiled(format, w, h) {
-            crate::options::check_tiled_size(w, h, held)?;
+            check_tiled_memory(w, h, held, memory)?;
             tiff::check_gray_size(w, h, &self.tiff)?;
             return Ok((w, h));
         }
-        if scale.is_finite() && format == RasterFormat::Psd {
-            crate::options::check_raster_size(w, h, crate::options::PSD_PEAK_BYTES)?;
-        }
-        crate::raster_size(region, scale)
+        let peak_bytes = if format == RasterFormat::Psd { PSD_PEAK_BYTES } else { EXPORT_PEAK_BYTES };
+        raster_size_in(region, scale, peak_bytes, memory)
     }
 
     /// Is an image of `w` × `h` pixels drawn in tiles and written as they come

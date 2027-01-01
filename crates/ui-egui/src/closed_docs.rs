@@ -295,7 +295,8 @@ fn read_again(app: &mut VectorcraftApp, uid: u64, path: &str, changed: bool) -> 
 }
 
 /// A document has opened from a file in tab `index`: when it is a closed document being read again,
-/// it goes to that one's tab place and takes its view.
+/// it goes to that one's tab place and takes its view. While the file is still being read to open, the
+/// document comes from another request for it, such as one with import options, and stays where it is.
 pub(crate) fn opened(app: &mut VectorcraftApp, index: usize) {
     if app.closed_docs.reading.is_empty() {
         return;
@@ -303,6 +304,9 @@ pub(crate) fn opened(app: &mut VectorcraftApp, index: usize) {
     // A file that Save can't write back to, such as a .ai file another app wrote, is not the document's own.
     let Some(path) = app.session.documents().get(index).and_then(|d| d.path.clone().or_else(|| d.links_from.clone())) else { return };
     let Some(i) = app.closed_docs.reading.iter().position(|r| r.path == path) else { return };
+    if crate::opening::reading_to_open(app, &path) {
+        return;
+    }
     let Reading { uid, changed, .. } = app.closed_docs.reading.remove(i);
     let index = app.session.place_reopened(uid, index);
     app.sync_views();
@@ -315,6 +319,26 @@ pub(crate) fn opened(app: &mut VectorcraftApp, index: usize) {
 /// The reads of the files `paths` were canceled: a file opened from one of them later is not its closed document's.
 pub(crate) fn reads_canceled(app: &mut VectorcraftApp, paths: &[&str]) {
     keep_reading(app, |_, r| !paths.contains(&r.path.as_str()));
+}
+
+/// The file that was read from the paths `replaced` is read again from `path`: the closed documents that wait for one of
+/// those reads wait for the new one → their uids, each with the path from before, for [`restore_read_paths`].
+pub(crate) fn follow_replacement(app: &mut VectorcraftApp, path: &str, replaced: &[&str]) -> Vec<(u64, String)> {
+    app.closed_docs
+        .reading
+        .iter_mut()
+        .filter(|r| r.path != path && replaced.contains(&r.path.as_str()))
+        .map(|r| (r.uid, std::mem::replace(&mut r.path, path.to_owned())))
+        .collect()
+}
+
+/// The reads from before go on ([`follow_replacement`]): the closed documents in `paths` wait for theirs again.
+pub(crate) fn restore_read_paths(app: &mut VectorcraftApp, paths: Vec<(u64, String)>) {
+    for (uid, path) in paths {
+        if let Some(read) = app.closed_docs.reading.iter_mut().find(|r| r.uid == uid) {
+            read.path = path;
+        }
+    }
 }
 
 /// Each frame, once the answers are in: a file whose open was canceled or failed is no longer read

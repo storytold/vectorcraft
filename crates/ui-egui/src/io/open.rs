@@ -1282,15 +1282,14 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref(), p)? {
         return Ok(r);
     }
-    let mut outdated = crate::opening::Outdated::default();
     // A request with import options can open another document than the one being read.
-    if !fileio::gives_import_options(p) && being_read(app, path, canonical.as_deref()) {
-        // A file that was replaced since it was read is read again.
-        let Some(taken) = crate::opening::take_outdated(app, path, canonical.as_deref()) else { return Ok(Value::Null) };
-        outdated = taken;
+    if fileio::gives_import_options(p) || !being_read(app, path, canonical.as_deref()) {
+        return read_to_open(app, path, background, p);
     }
+    // A file that was replaced since it was read is read again.
+    let Some(outdated) = crate::opening::take_outdated(app, path, canonical.as_deref()) else { return Ok(Value::Null) };
     let r = read_to_open(app, path, background, p);
-    outdated.end(app, r.is_ok());
+    outdated.end(app, path, r.is_ok());
     r
 }
 

@@ -62,6 +62,8 @@ pub struct Pending {
     pages: Arc<PageCount>,
     /// [`Reading::version`].
     version: Option<SourceStamp>,
+    /// The reads of the file as it was before, which go on when this one fails.
+    replaces: Outdated,
 }
 
 /// How far the thread reading a file has got through a PDF's pages: the counts its import
@@ -184,6 +186,8 @@ pub struct Converting {
     hidden: bool,
     /// [`crate::export_progress::now`] when the conversion started.
     started: f64,
+    /// As [`Pending::replaces`].
+    replaces: Outdated,
 }
 
 impl Converting {
@@ -457,26 +461,54 @@ pub(crate) fn continue_read(
     track(app, path, Reading { version, ..reading }, scope, template, hidden, then)
 }
 
-/// The reads of a file that another program has replaced since they read it ([`take_outdated`]).
+/// The reads of a file that another program has replaced since they read it ([`take_outdated`]). They stop when this is
+/// dropped.
 #[derive(Default)]
 pub(crate) struct Outdated {
     pending: Vec<Pending>,
     converting: Vec<Converting>,
     /// The entries of the conversions in [`Opening::read_stamps`].
     stamps: BTreeMap<String, Option<SourceStamp>>,
+    /// The closed documents that these reads bring back, each with the path its file is read from
+    /// ([`crate::closed_docs::follow_replacement`]).
+    reopens: Vec<(u64, String)>,
+}
+
+impl Drop for Outdated {
+    fn drop(&mut self) {
+        self.pending.iter().map(|p| &p.token).chain(self.converting.iter().map(|c| &c.token)).for_each(CancelToken::cancel);
+    }
 }
 
 impl Outdated {
-    /// Stops these reads when the file is being read again or has opened (`replaced`). Otherwise they go on.
-    pub(crate) fn end(self, app: &mut VectorcraftApp, replaced: bool) {
-        if replaced {
-            self.pending.iter().map(|p| &p.token).chain(self.converting.iter().map(|c| &c.token)).for_each(CancelToken::cancel);
-        } else {
-            app.opening.pending.splice(0..0, self.pending);
-            app.opening.converting.splice(0..0, self.converting);
-            app.opening.read_stamps.extend(self.stamps);
+    /// After the file at `path` was asked for again: these reads go on when it couldn't be read (`reread` is false), wait
+    /// for the outcome of its new read or conversion while that runs, and stop when the file has opened or asks for its
+    /// import options.
+    pub(crate) fn end(self, app: &mut VectorcraftApp, path: &str, reread: bool) {
+        if !reread {
+            return self.resume(app);
+        }
+        let Opening { pending, converting, .. } = &mut app.opening;
+        let read = pending.iter_mut().filter(|p| !p.template && p.path == path).map(|p| &mut p.replaces);
+        let converted = converting.iter_mut().filter(|c| c.opens() && c.path.as_deref() == Some(path)).map(|c| &mut c.replaces);
+        if let Some(replaces) = read.chain(converted).next_back() {
+            *replaces = self;
         }
     }
+
+    /// These reads go on, after the others.
+    fn resume(mut self, app: &mut VectorcraftApp) {
+        crate::closed_docs::restore_read_paths(app, std::mem::take(&mut self.reopens));
+        app.opening.pending.append(&mut self.pending);
+        app.opening.converting.append(&mut self.converting);
+        app.opening.read_stamps.append(&mut self.stamps);
+    }
+}
+
+/// Whether the file at `path` is still being read or converted to open without import options ([`Reading::version`]).
+pub(crate) fn reading_to_open(app: &VectorcraftApp, path: &str) -> bool {
+    app.opening.pending.iter().any(|p| !p.template && p.path == path && p.version.is_some())
+        || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref() == Some(path))
 }
 
 /// Takes the reads and conversions that open the file at `path` (`canonical`: its resolved form) off their lists, when
@@ -492,14 +524,16 @@ pub(crate) fn take_outdated(app: &mut VectorcraftApp, path: &str, canonical: Opt
     let reads = |p: &Pending| !p.template && same(&p.path);
     let converts = |c: &Converting| c.opens() && c.path.as_deref().is_some_and(same);
     let noted = |c: &Converting| read_stamps.get(c.path.as_deref()?).copied().flatten();
-    let current = |version: Option<SourceStamp>| version.is_none_or(|version| version == now);
+    let current = |version: Option<SourceStamp>| version.is_none_or(|version| !version.differs_from(now));
     if pending.iter().any(|p| reads(p) && current(p.version)) || converting.iter().any(|c| converts(c) && current(noted(c))) {
         return None;
     }
     let pending: Vec<_> = pending.extract_if(.., |p| reads(p)).collect();
     let converting: Vec<_> = converting.extract_if(.., |c| converts(c)).collect();
     let stamps = converting.iter().filter_map(|c| Some((c.path.clone()?, noted(c)))).collect();
-    let outdated = Outdated { pending, converting, stamps };
+    let read: Vec<_> = pending.iter().map(|p| p.path.as_str()).chain(converting.iter().filter_map(|c| c.path.as_deref())).collect();
+    let reopens = crate::closed_docs::follow_replacement(app, path, &read);
+    let outdated = Outdated { pending, converting, stamps, reopens };
     clear_status(app, outdated.pending.iter().map(|p| &p.label).chain(outdated.converting.iter().map(|c| &c.label)));
     Some(outdated)
 }
@@ -584,6 +618,7 @@ fn convert_drawing_with(
         automated,
         hidden: false,
         started,
+        replaces: Outdated::default(),
     });
 }
 
@@ -595,7 +630,21 @@ fn track(app: &mut VectorcraftApp, path: &str, reading: Reading, scope: ScopeHan
     let label = format!("Opening {name}", name = fileio::file_name(path));
     let (started, automated) = (crate::export_progress::now(app), app.automation_is_acting());
     let path = path.to_string();
-    app.opening.pending.push(Pending { path, label: label.clone(), template, done, scope, automated, token, hidden, started, then, pages, version });
+    app.opening.pending.push(Pending {
+        path,
+        label: label.clone(),
+        template,
+        done,
+        scope,
+        automated,
+        token,
+        hidden,
+        started,
+        then,
+        pages,
+        version,
+        replaces: Outdated::default(),
+    });
     let status = format!("{label}…");
     app.status(status.clone());
     json!({ "background": true, "status": status })
@@ -733,7 +782,11 @@ pub fn poll(app: &mut VectorcraftApp) {
                 continue;
             }
         }
+        let failed = r.1.is_err();
         c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, (c.path, c.origin), c.place.as_ref(), c.placed_in, c.hidden));
+        if failed {
+            c.replaces.resume(app);
+        }
         if !may_open(app, c.automated) {
             return;
         }
@@ -758,23 +811,36 @@ pub fn poll(app: &mut VectorcraftApp) {
         };
         let p = app.opening.pending.remove(i);
         listed -= 1;
-        // The status bar no longer says it is opening.
-        if app.ui.status == format!("{}…", p.label) {
-            app.ui.status.clear();
-        }
-        let remaining = app.opening.pending.len();
-        p.scope.run(|| finish(app, &p.path, r, p.hidden, p.then));
-        // A read sent back to a job keeps its origin.
-        for next in app.opening.pending.iter_mut().skip(remaining) {
-            next.automated = p.automated;
-        }
+        let automated = p.automated;
+        finish_pending(app, p, r);
         // A file that opened and asks about its links or fonts holds back the others too.
-        if !may_open(app, p.automated) {
+        if !may_open(app, automated) {
             return;
         }
     }
     // The next of the files picked together, once the one before it has opened.
     open_queued(app);
+}
+
+/// [`finish`] of the read `p`, which gave `r`. The reads that it replaces go on when the file couldn't be opened, and wait
+/// for the rest of its read when that goes on in a job.
+fn finish_pending(app: &mut VectorcraftApp, p: Pending, r: Result<ReadFile, String>) {
+    clear_status(app, std::iter::once(&p.label));
+    let remaining = app.opening.pending.len();
+    let result = p.scope.run(|| finish(app, &p.path, r, p.hidden, p.then));
+    // A read sent back to a job keeps its origin.
+    for next in app.opening.pending.iter_mut().skip(remaining) {
+        next.automated = p.automated;
+    }
+    match result {
+        Ok(reply) if reply["background"] == true => {
+            if let Some(next) = app.opening.pending.get_mut(remaining) {
+                next.replaces = p.replaces;
+            }
+        }
+        Err(_) => p.replaces.resume(app),
+        Ok(_) => {}
+    }
 }
 
 /// The progress window's Cancel: the files being read, the files picked with them that wait their
@@ -894,12 +960,12 @@ pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
 /// Open a file read off the UI thread, as [`crate::io::open_reporting`] opens one read at once,
 /// after the profile question Edit › Color Settings asks about it, if any
 /// ([`crate::dialogs::profile_mismatch::open_or_ask_then`]).
-/// `then` runs once it has opened; when the rest of its read goes on off the UI thread, it waits for that.
-fn finish(app: &mut VectorcraftApp, path: &str, r: Result<ReadFile, String>, hidden: bool, then: Option<Then>) {
+/// `then` runs once it has opened; when the rest of its read goes on off the UI thread, it waits for that. → the reply of
+/// the open, also when the file waits for an answer or for the rest of its read; an error is reported.
+fn finish(app: &mut VectorcraftApp, path: &str, r: Result<ReadFile, String>, hidden: bool, then: Option<Then>) -> Result<Value, String> {
     use crate::dialogs::profile_mismatch::{OpenRead, open_or_ask_then};
-    if let Err(e) = r.and_then(|file| open_or_ask_then(app, file, Some(path.to_string()), OpenRead::Background { hidden }, then)) {
-        crate::io::report_open_error(app, &fileio::file_name(path), &e);
-    }
+    r.and_then(|file| open_or_ask_then(app, file, Some(path.to_string()), OpenRead::Background { hidden }, then))
+        .inspect_err(|e| crate::io::report_open_error(app, &fileio::file_name(path), e))
 }
 
 /// Wait until every file being opened has been read, keeping each result for [`poll`].

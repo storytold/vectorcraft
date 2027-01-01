@@ -2134,7 +2134,8 @@ pub(super) mod tests {
     }
 
     /// A drawing that another program replaces while it is converted is converted again when it is asked for again, and
-    /// opens as it is now. When the new file can't be read, the drawing from before opens, and the file counts as changed.
+    /// opens as it is now. When the new file can't be read or converted, the drawing from before opens, and the file
+    /// counts as changed. Cancel in the import options of the new drawing opens neither.
     #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
     #[test]
     fn a_drawing_replaced_while_it_is_converted_opens_as_it_is_now() {
@@ -2142,29 +2143,46 @@ pub(super) mod tests {
         let wider = String::from_utf8(drawing()).unwrap().replace("\n100\n", "\n200\n");
         let wider = craft_dwg::dxf_to_dwg_as(wider.as_bytes(), "AC1018").unwrap();
         let read = |p: &str| std::fs::read(p).map_err(|e| e.to_string());
-        for (readable, width) in [(true, 200.0), (false, 100.0)] {
+        for (change, width) in [("replaced", Some(200.0)), ("canceled", None), ("in use", Some(100.0)), ("no drawing", Some(100.0))] {
             let (_dir, plan) = dwg_file("dxf-import-dwg-replaced");
             crate::opening::tests::with_threads(|| {
                 let mut app = host::app();
                 app.services.read = Some(Box::new(read));
                 io::open_file(&mut app, &plan, true).unwrap();
-                std::fs::write(&plan, &wider).unwrap();
+                std::fs::write(&plan, if change == "no drawing" { &b"AC1018\0\0"[..] } else { &wider }).unwrap();
                 // The two files can have the same size. Their times differ also where a file keeps whole seconds.
                 crate::tests_folder::settle(&plan);
-                if !readable {
+                if change == "in use" {
                     app.services.read = Some(Box::new(|_: &str| Err("the file is in use".into())));
                 }
                 let asked = io::open_file(&mut app, &plan, true);
-                assert_eq!(asked.err().is_some_and(|e| e.contains("the file is in use")), !readable);
-                assert_eq!(app.opening.converting.len(), 1, "one conversion goes on");
+                assert_eq!(asked.err().is_some_and(|e| e.contains("the file is in use")), change == "in use");
+                assert_eq!(app.opening.converting.len(), 1, "one conversion is listed");
                 finish_conversions(&mut app);
+                if change == "no drawing" {
+                    let message = crate::dialogs::confirm::open_message(&app).map(|(message, _)| message);
+                    assert_eq!(message.as_deref(), Some("Can't open “plan.dwg”."));
+                    let message = crate::tests::picks::open_dialogs(&app).pop().unwrap().id;
+                    crate::tests::picks::cancel_dialog(&mut app, message);
+                    finish_conversions(&mut app);
+                }
+                assert!(host::is_open(&app, KIND), "{change}: the import options are open");
+                let Some(width) = width else {
+                    let ctx = app.ui_ctx.clone().unwrap();
+                    host::cancel(&app, KIND);
+                    crate::dialogs::host::pump(&mut app, &ctx);
+                    finish_conversions(&mut app);
+                    assert!(!host::is_open(&app, KIND), "the drawing from before is not asked about");
+                    assert_eq!((app.session.documents().len(), app.opening.converting.len()), (0, 0));
+                    return;
+                };
                 host::confirm(&mut app, KIND).unwrap();
                 let w = app.session.doc().unwrap().doc.artboards[0].rect.width();
-                assert!((w - width * Unit::Millimeters.points()).abs() < 1e-6, "the new file can be read: {readable}, {w}");
+                assert!((w - width * Unit::Millimeters.points()).abs() < 1e-6, "{change}: {w}");
                 // The open document comes to the front when the file is still the one it was made from.
                 app.services.read = Some(Box::new(read));
                 io::open_file(&mut app, &plan, true).unwrap();
-                assert_eq!(app.opening.converting.len(), usize::from(!readable));
+                assert_eq!(app.opening.converting.len(), usize::from(change != "replaced"), "{change}");
             });
         }
     }

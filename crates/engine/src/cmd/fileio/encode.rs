@@ -1941,19 +1941,19 @@ fn raster_boards(pick: &ArtboardPick, use_artboards: Option<bool>, count: usize)
 
 /// The areas of the page that an export of `doc` in the raster format `f` with the params `p` draws:
 /// its `rect`, else its artboards. `None` when it draws the bounds of all visible art
-/// (`useArtboards: false`) and when the params do not read.
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn raster_regions(doc: &Document, f: &Format, p: &Value) -> Option<Vec<Rect>> {
-    let use_artboards = use_artboards(C, p).ok()?;
+/// (`useArtboards: false`).
+pub(super) fn raster_regions(doc: &Document, f: &Format, p: &Value) -> Result<Option<Vec<Rect>>> {
+    if let Some(rect) = page_rect(f, p)? {
+        return Ok(Some(vec![rect]));
+    }
+    let use_artboards = use_artboards(C, p)?;
     if use_artboards == Some(false) {
-        return None;
+        return Ok(None);
     }
-    if let Some(rect) = page_rect(f, p).ok()? {
-        return Some(vec![rect]);
-    }
-    let pick: ArtboardPick = options(f, p).ok()?;
-    let chosen = raster_boards(&pick, use_artboards, doc.artboards.len()).ok()?;
-    chosen.into_iter().map(|b| doc.artboards.get(b).map(|board| board.rect)).collect()
+    let pick: ArtboardPick = options(f, p)?;
+    let chosen = raster_boards(&pick, use_artboards, doc.artboards.len()).map_err(|e| bad(C, e))?;
+    let region = |b: usize| doc.artboards.get(b).map(|board| board.rect).ok_or_else(|| bad(C, format!("no artboard {}", b + 1)));
+    chosen.into_iter().map(region).collect::<Result<Vec<Rect>>>().map(Some)
 }
 
 /// A copy of `doc` with one artboard, `rect`(exports of the art's or the selection's bounds).
@@ -2072,13 +2072,13 @@ fn raster_format(f: &Format) -> RasterFormat {
 /// The pixels of the file that shows `region` in the raster format `f` with `settings`, which get the
 /// resolution that makes the file `size` when the export gives a width or a height. That scale comes
 /// first, as it was asked for. An error when the format, or this computer beside `held` bytes of other
-/// files of the export, can't write an image of that size.
+/// files of the export, can't write an image of that size. The file counts as held for the next one.
 fn fitted_pixels(
     f: &Format,
     region: Rect,
     size: Option<ScreenSize>,
     settings: &mut RasterExportOptions,
-    held: u64,
+    held: &mut u64,
 ) -> Result<(Option<f64>, (u32, u32))> {
     let requested_scale = size.map(|size| size.scale_for(C, region)).transpose()?;
     if let Some(scale) = requested_scale {
@@ -2086,16 +2086,27 @@ fn fitted_pixels(
     }
     let scale = settings.scale();
     check_format_size(f, region.width() * scale, region.height() * scale)?;
-    let (width, height) = settings.pixel_size(region, raster_format(f), held).map_err(|e| bad(C, e))?;
+    let (width, height) = settings.pixel_size(region, raster_format(f), *held).map_err(|e| bad(C, e))?;
     check_jxl_size(f, width, height)?;
+    // Only grayscale TIFFs are checked against `held`: a byte a pixel.
+    *held = held.saturating_add(u64::from(width) * u64::from(height));
     Ok((requested_scale, (width, height)))
 }
 
-/// Refuses an export of `region` of `doc` in the raster format `f` with the params `p` whose image has a
-/// size that [`encode_all`] refuses, without drawing it.
-pub(super) fn check_raster_file(doc: &Document, f: &Format, region: Rect, p: &Value) -> Result<()> {
+/// Refuses an export of `doc` in the raster format `f` with the params `p` when one of its images has a size
+/// that [`encode_all`] refuses, without drawing it. The files of the links are looked for from `base`.
+pub(super) fn check_raster_file(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Result<()> {
     let o: RasterOptions = options(f, p)?;
-    fitted_pixels(f, region, o.pixel_size()?, &mut o.settings(None, doc.raster_ppi())?, 0).map(drop)
+    let (size, mut settings) = (o.pixel_size()?, o.settings(None, doc.raster_ppi())?);
+    let regions = match raster_regions(doc, f, p)? {
+        Some(regions) => regions,
+        None => {
+            let art = crate::cmd::place::document::measured_full(doc, base, |full| art_page(C, f.id, full, p, base, false, |_| false))?;
+            art.iter().flat_map(|(page, _)| &page.artboards).map(|board| board.rect).collect()
+        }
+    };
+    let mut held = 0;
+    regions.into_iter().try_for_each(|region| fitted_pixels(f, region, size, &mut settings, &mut held).map(drop))
 }
 
 /// Refuse a JPEG XL export of `width` × `height` pixels its encoder can't write.
@@ -2580,10 +2591,8 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             for b in chosen {
                 let region = doc.artboards.get(b).ok_or_else(|| bad(C, format!("no artboard {}", b + 1)))?.rect;
                 // `width` or `height`: each file gets the scale that makes its region that size.
-                let (requested_scale, (width, height)) = fitted_pixels(f, region, size, &mut settings, held)?;
-                // Only grayscale TIFFs are checked against `held`: a byte a pixel.
-                held = held.saturating_add(u64::from(width) * u64::from(height));
-                images.push((b, region, requested_scale, settings.ppi, (width, height)));
+                let (requested_scale, pixels) = fitted_pixels(f, region, size, &mut settings, &mut held)?;
+                images.push((b, region, requested_scale, settings.ppi, pixels));
             }
             for (done, (b, region, requested_scale, ppi, (width, height))) in images.into_iter().enumerate() {
                 vectorcraft_doc::cancel::check()?;

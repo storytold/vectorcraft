@@ -212,6 +212,11 @@ impl OwnTarget {
         }
     }
 
+    /// [`Self::approve`] for each of `paths`.
+    pub(super) fn approve_all(&mut self, paths: &[String]) {
+        paths.iter().for_each(|path| self.approve(path));
+    }
+
     /// Notes that bytes with the SHA-256 `digest` were written to the file at `path`. When the file is gone by
     /// now, the version known before stays: a file that another program puts there later is compared with it.
     fn written(&self, path: &str, digest: impl FnOnce() -> Option<[u8; 32]>) {

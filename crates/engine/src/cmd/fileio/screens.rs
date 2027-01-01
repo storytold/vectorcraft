@@ -1967,7 +1967,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             // The writer checks each file's size too, but only once earlier files are written.
             let (art, region) = item.for_row(row);
             let options = row.options_for(region, item.artboard)?;
-            check_raster_file(art, row.format, region, &options).map_err(|e| crate::cmd::assets::of_cmd(C, e))?;
+            check_raster_file(art, row.format, &options, base).map_err(|e| crate::cmd::assets::of_cmd(C, e))?;
         }
     }
     // Before the folder is made or any row is written, with the artboards each file holds.

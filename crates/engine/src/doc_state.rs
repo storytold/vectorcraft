@@ -76,6 +76,12 @@ impl PartialEq for SourceStamp {
 }
 
 impl SourceStamp {
+    /// Whether `now` has a different size or modification time, or both file identities are known
+    /// and their devices or inodes differ.
+    pub fn differs_from(&self, now: Self) -> bool {
+        *self != now || self.id.zip(now.id).is_some_and(|(was, now)| was[..2] != now[..2])
+    }
+
     /// The stamp of a file of `size` bytes last changed at `modified`, from which no link keeps its time.
     pub(crate) fn new(size: u64, modified: Option<std::time::SystemTime>) -> Self {
         let modified = modified.map(|t| match t.duration_since(std::time::UNIX_EPOCH) {

@@ -227,9 +227,8 @@ impl OwnFile {
                 return true;
             }
         }
-        // The contents are not known: another file has another device or inode, the first two numbers of its id.
-        let other_id = |(now, was): ([u64; 4], [u64; 4])| if self.by_change_time { now != was } else { now[..2] != was[..2] };
-        now != stamp || now.id.zip(stamp.id).is_some_and(other_id)
+        // The contents are not known. The identity holds the change time too.
+        stamp.differs_from(now) || self.by_change_time && now.id.zip(stamp.id).is_some_and(|(now, was)| now != was)
     }
 }
 
