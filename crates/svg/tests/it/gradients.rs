@@ -1083,6 +1083,8 @@ fn each_gradient_mixes_as_its_own_element_says() {
         (pixels.clone() + &linked(r#"x2="50%""#) + &a + &both, vec![false, true, true]),
         // The gradients of the first two objects look the same, and the first one has a made-up id.
         (gradient("a", LINEAR) + r##"<linearGradient id="b" href="#a"/>"## + &b + &a + moved_b, vec![false, true, false]),
+        // The gradient of the first object could be one of `b` too, by its lengths and transform.
+        (boxed.clone() + &linked("") + r##"<rect width="1" height="1" fill="url(#a)"/>"## + &a + &b, vec![false, false, true]),
         (boxed + &linked("") + &shown("a") + &b, vec![false, true]),
         (pixels.clone() + &linked("") + &shown("b"), vec![true]),
         (pixels.clone() + &through_radial + &a + &both, vec![false, true, true]),
