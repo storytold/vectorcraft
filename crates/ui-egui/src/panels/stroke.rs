@@ -217,9 +217,13 @@ const ARROW_ALIGN: [(ArrowAlign, &str, &str, &str); 2] = [
     (ArrowAlign::Tip, "tip", "dc-arrow-tip", tl_later!("Tip on the end point")),
 ];
 
-/// Which Align button is on, and whether they are usable (only a stroke with a head can be aligned).
-fn arrow_align_state(st: Option<&StrokeLayer>) -> (ArrowAlign, bool) {
-    st.map_or((ArrowAlign::default(), false), |s| (s.arrow_align, s.start_arrow.is_some() || s.end_arrow.is_some()))
+/// Which Align button is on (none while the edited strokes differ in it), and whether the Align buttons and the Scale
+/// fields are usable. Only a stroke with a head can be scaled and aligned: the shown stroke `st`, or another one where
+/// the heads at an end differ.
+fn arrow_align_state(st: Option<&StrokeLayer>, mixed: &StrokeMixed) -> (Mixed<ArrowAlign>, bool) {
+    let align = if mixed.arrow_align { Mixed::Mixed } else { Mixed::Same(st.map(|s| s.arrow_align).unwrap_or_default()) };
+    let has_head = mixed.start_arrow || mixed.end_arrow || st.is_some_and(|s| s.start_arrow.is_some() || s.end_arrow.is_some());
+    (align, has_head)
 }
 
 /// The full pattern and alignment the Dashed Line section shows: the stroke's dashes, or with
@@ -923,12 +927,12 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.stroke_panel.editor_gesture = gesture;
     }
     Divider::horizontal().show(ui);
-    dimmed(ui, on, |ui| arrow_rows(app, ui, st.as_ref(), mixed.arrow_scale, target));
+    dimmed(ui, on, |ui| arrow_rows(app, ui, st.as_ref(), &mixed, target));
     Divider::horizontal().show(ui);
     Field::new(tl!("Profile")).show(ui, |ui, _| {
         Row::new().wrap(true).show(ui, |ui, _| {
             profile_select(app, ui);
-            dimmed(ui, on, |ui| flip_buttons(app, ui, st.as_ref()));
+            dimmed(ui, on, |ui| flip_buttons(app, ui, st.as_ref(), mixed.profile));
         });
     });
 }
@@ -941,10 +945,10 @@ fn typed_scales(ends: [Mixed<Option<f64>>; 2]) -> Option<[Option<f64>; 2]> {
     ends.iter().any(Option::is_some).then_some(ends)
 }
 
-/// The arrowhead rows: the start and end heads with Swap, the two scales with their link, each blank while `differs`
-/// says that the selected strokes differ in it, and the alignment. `target` is the current edit target used to track
-/// scale gestures.
-fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, differs: (bool, bool), target: EditTarget) {
+/// The arrowhead rows for the shown stroke `st`: the start and end heads with Swap, the two scales with their link, and
+/// the alignment. A head and the alignment show mixed, and a scale shows blank, while `mixed` says that the edited
+/// strokes differ in it. `target` is the current edit target used to track scale gestures.
+fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, mixed: &StrokeMixed, target: EditTarget) {
     let mut gesture = app.ui.stroke_panel.scale_gesture.clone();
     let scale_target = gesture_target(&mut gesture, target.clone());
     let mut updated = false;
@@ -956,9 +960,10 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, d
             Entry::new(a, name)
         })
         .collect();
+    let head_of = |differs: bool, head: Option<Arrowhead>| if differs { Mixed::Mixed } else { Mixed::Same(head) };
     let heads = [
-        (st.and_then(|s| s.start_arrow.clone()), true, tl!("Start arrowhead"), "startArrow"),
-        (st.and_then(|s| s.end_arrow.clone()), false, tl!("End arrowhead"), "endArrow"),
+        (head_of(mixed.start_arrow, st.and_then(|s| s.start_arrow.clone())), true, tl!("Start arrowhead"), "startArrow"),
+        (head_of(mixed.end_arrow, st.and_then(|s| s.end_arrow.clone())), false, tl!("End arrowhead"), "endArrow"),
     ];
     Field::new(tl!("Arrowheads")).show(ui, |ui, _| {
         // The two heads share the width the Swap button leaves, on one line.
@@ -977,8 +982,11 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, d
                         })
                     });
                 // A head outside the list (one an opened file brought) is drawn and named on the face, not listed.
-                let listed = entries.iter().any(|entry| entry.value() == Some(head));
-                let select = if listed { select } else { select.unlisted_label(unlisted_arrow_name(head.as_ref())) };
+                let unlisted = head.same().filter(|head| !entries.iter().any(|entry| entry.value() == Some(*head)));
+                let select = match unlisted {
+                    Some(head) => select.unlisted_label(unlisted_arrow_name(head.as_ref())),
+                    None => select,
+                };
                 let out = with_values(
                     ui,
                     |values| {
@@ -997,8 +1005,8 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, d
             }
         });
     });
-    let (arrow_align, has_head) = arrow_align_state(st);
-    let scale = st.map_or((100.0, 100.0), |s| s.arrow_scale);
+    let (arrow_align, has_head) = arrow_align_state(st, mixed);
+    let (scale, differs) = (st.map_or((100.0, 100.0), |s| s.arrow_scale), mixed.arrow_scale);
     let shown = [(scale.0, differs.0), (scale.1, differs.1)].map(|(scale, differs)| if differs { Mixed::Mixed } else { Mixed::Same(Some(scale)) });
     let linked = app.ui.stroke_panel.scale_linked;
     let out = Field::new(tl!("Scale"))
@@ -1048,9 +1056,10 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, d
     }
 }
 
-/// The Flip Along and Flip Across buttons: on only for a stroke with a profile that a brush does not keep the size of.
-fn flip_buttons(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>) {
-    let can_flip = st.is_some_and(|s| s.profile.is_some()) && brush_keeps_size(app, st).is_none();
+/// The Flip Along and Flip Across buttons: on only while an edited stroke has a profile that a brush does not keep the
+/// size of. That is the shown stroke `st`, or any of them while `differs` says that their profiles are not the same.
+fn flip_buttons(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, differs: bool) {
+    let can_flip = (differs || st.is_some_and(|s| s.profile.is_some())) && brush_keeps_size(app, st).is_none();
     // On a path drawn from left to right, Flip Along mirrors the profile left to right and Flip Across top to bottom.
     for (icon, label, way) in [("dc-flip-left-right", tl!("Flip Along"), "along"), ("dc-flip-top-bottom", tl!("Flip Across"), "across")] {
         if IconButton::new(IconId::new(icon)).label(label).enabled(can_flip).show(ui).clicked() {
@@ -1347,13 +1356,15 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
 }
 
 /// What [`profile_select`] shows and what picks in it can do, for a caller that shows it only when this changes: the
-/// shown stroke, the listed profiles, the brush state and the commands that are on.
+/// shown stroke, whether the edited strokes differ in their profile, the listed profiles, the brush state and the
+/// commands that are on.
 pub(crate) fn profile_select_inputs(app: &mut VectorcraftApp, ctx: &egui::Context) -> impl PartialEq + Send + Sync + use<> {
     let shown = current_stroke(app);
     let brushed = brush_keeps_size(app, shown.as_ref());
     let enabled = ["stroke.widthProfile.add", "stroke.widthProfile.delete", "stroke.widthProfile.reset"];
     (
         shown,
+        stroke_mixed(app, ctx).profile,
         brushed,
         crate::dock::inputs::stroke_profiles(app, ctx),
         crate::menus::control_enabled(app, "stroke.set"),
@@ -1366,7 +1377,8 @@ pub(crate) fn profile_select_inputs(app: &mut VectorcraftApp, ctx: &egui::Contex
 /// profile is picked, the built-in profiles come first and then the saved ones. While the strokes draw with a brush
 /// ([`brush_keeps_size`]) the select says why; it is disabled while every one is uniform, and opens only the Uniform
 /// row, which removes the profiles, while one has a profile. A profile no row shows is named on the closed face
-/// (its row's name, or Custom for an unsaved one) without being added to the list.
+/// (its row's name, or Custom for an unsaved one) without being added to the list. While the strokes differ in their
+/// profile, the face reads Mixed, no row is picked, and there is no profile to add or delete.
 pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Closing the last document under a running gesture closes its edit scope and keeps the previewed defaults, as a
     // document change does, even when the picker sends no cancel.
@@ -1385,7 +1397,8 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.stroke_panel.profile_generation += 1;
     }
     let shown = current_stroke(app);
-    let cur = shown.as_ref().and_then(|s| s.profile.as_ref());
+    let differs = stroke_mixed(app, ui.ctx()).profile;
+    let cur = shown.as_ref().filter(|_| !differs).and_then(|s| s.profile.as_ref());
     // While the select's gesture runs, the list, tooltip and enabled flag stay as the gesture found them, also while it
     // previews Uniform on a brushed stroke.
     let brushed = if select_running(app, "profile") {
@@ -1396,7 +1409,7 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut entries = vec![];
     let mut picked = String::new();
     for e in app.session.profile_entries().filter(|e| brushed != Some(true) || e.matches(None)) {
-        if e.matches(cur) {
+        if !differs && e.matches(cur) {
             picked = e.id.to_string();
         }
         // A saved profile's name is the user's.
@@ -1418,8 +1431,8 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         _ => None,
     };
     // The tooltip names the shown profile, which the Control bar's face draws without its name.
-    let shown_name =
-        entries.iter().find(|e| !picked.is_empty() && e.id == picked).map(|e| e.label.as_str()).or(unlisted.as_ref().map(|u| u.0.as_str()));
+    let listed = entries.iter().find(|e| !picked.is_empty() && e.id == picked).map(|e| e.label.as_str());
+    let shown_name = listed.or(unlisted.as_ref().map(|u| u.0.as_str())).or(differs.then(|| tl!("Mixed")));
     let named = shown_name.map_or_else(
         || tl!("Variable Width Profile").to_owned(),
         |name| crate::i18n::fmt(tl!("Variable Width Profile: {profile}"), &[("profile", name)]),
@@ -1434,7 +1447,8 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
             && crate::menus::enabled(app, "stroke.widthProfile.delete"),
         can_reset: crate::menus::enabled(app, "stroke.widthProfile.reset"),
     };
-    let select = ProfileSelect::new(tl!("Profile"), Bind::given(picked), entries, paint_profile, actions);
+    let value = if differs { Mixed::Mixed } else { Mixed::Same(picked) };
+    let select = ProfileSelect::new(tl!("Profile"), Bind::given(value), entries, paint_profile, actions);
     let select = match unlisted {
         Some((label, points)) => select.unlisted(label, points),
         None => select,
@@ -1520,9 +1534,10 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let options = if app.ui.stroke_panel.hide_options { tl!("Show Options") } else { tl!("Hide Options") };
     states.set(CommandRef::new("ui.stroke.options"), CommandState::new().title(options));
     let enabled = |id: &str| crate::menus::enabled(app, id);
-    states.set(add_profile(app), CommandState::new().title(tl!("Add to Profiles…")).enabled(enabled("stroke.widthProfile.add")));
-    // Deletes the selected stroke's saved profile.
-    let shown = current_stroke(app).and_then(|s| s.profile);
+    // Add and Delete act on the profile that the Profile select shows, which is none while the edited strokes differ.
+    let differs = super::stroke_mixed_now(app).profile;
+    states.set(add_profile(app), CommandState::new().title(tl!("Add to Profiles…")).enabled(!differs && enabled("stroke.widthProfile.add")));
+    let shown = current_stroke(app).filter(|_| !differs).and_then(|s| s.profile);
     let saved = shown.as_ref().and_then(|p| app.session.profile_entry(Some(p))).is_some_and(|e| !e.built_in);
     states.set(CommandRef::new("stroke.widthProfile.delete"), CommandState::new().title(tl!("Delete Profile")).enabled(saved));
     states.set(
@@ -1776,9 +1791,9 @@ mod tests {
         fn shown_then_measured(app: &mut VectorcraftApp, ui: &mut Ui) {
             let st = current_stroke(app);
             let target = edit_target(app, ui.ctx());
-            arrow_rows(app, ui, st.as_ref(), (false, false), target.clone());
+            arrow_rows(app, ui, st.as_ref(), &StrokeMixed::default(), target.clone());
             let mut sizing = ui.new_child(egui::UiBuilder::new().scope_id(ui.scope_id()).sizing_pass().invisible());
-            arrow_rows(app, &mut sizing, st.as_ref(), (false, false), target);
+            arrow_rows(app, &mut sizing, st.as_ref(), &StrokeMixed::default(), target);
         }
 
         let (mut app, _) = profiled_line(None);

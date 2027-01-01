@@ -75,11 +75,6 @@ fn the_arrowhead_scale_keeps_every_digit_typed_in_a_panel_that_measures_itself()
     assert_eq!(stroke_of(&p.app(), a).arrow_scale, (50.0, 100.0));
 }
 
-/// How many undo steps the document has.
-fn undo_steps(app: &VectorcraftApp) -> usize {
-    app.session.active().unwrap().history.undo.len()
-}
-
 /// The number of a stroke that a field of the Stroke panel shows.
 type Read = fn(&vectorcraft_doc::StrokeLayer) -> Option<f64>;
 

@@ -235,12 +235,16 @@ impl ProfileSelect {
     }
 
     /// The closed control's face for the pick `current`. In a bar (`in_bar`) it shows the profile's picture alone; the
-    /// name stays the control's value, and the tooltip `profile_select` gives it names the profile.
+    /// name stays the control's value, and the tooltip `profile_select` gives it names the profile. A mixed value shows
+    /// its word and no picture, in a bar as well.
     fn face(&self, current: Option<&String>, in_bar: bool) -> SelectFace<'static> {
         let (text, points, placeholder) = self.display_for(current);
+        let face = SelectFace::new(text).fit(true);
+        if placeholder {
+            return face.placeholder();
+        }
         let paint = self.paint;
-        let face = SelectFace::new(text).fit(true).thumb(profile_thumb_aspect(), move |cx, rect| paint(cx, rect, points.as_deref())).name(!in_bar);
-        if placeholder { face.placeholder() } else { face }
+        face.thumb(profile_thumb_aspect(), move |cx, rect| paint(cx, rect, points.as_deref())).name(!in_bar)
     }
 
     fn has_separator(&self) -> bool {
@@ -327,12 +331,12 @@ impl Component for ProfileSelect {
     }
 
     fn measure(&mut self, cx: &MeasureCx<'_, Self>) -> Vec2 {
-        let in_bar = cx.env.get::<InBar>().0;
-        let mut size = cx.face(self.face(cx.value(), in_bar));
-        // A picture alone is as wide for every pick, so a bar's control takes only its own width.
-        if in_bar {
-            return size;
+        // A picture alone is as wide for every pick, so a bar's control takes only its own width. The word of a mixed
+        // value elides to that width.
+        if cx.env.get::<InBar>().0 {
+            return cx.face(self.face(self.entries.first().map(|e| &e.id), true));
         }
+        let mut size = cx.face(self.face(cx.value(), false));
         // Only a saved profile's name is capped; the built-ins below keep the room their labels need in any language.
         size.x = size.x.min(CLOSED_MAX_WIDTH);
         let paint = self.paint;

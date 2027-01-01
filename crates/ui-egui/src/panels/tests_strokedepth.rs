@@ -16,8 +16,8 @@ use super::*;
 
 include!("../tests/support/panels/tests_strokedepth.rs");
 
-/// Runs the ≡ menu row of command `id` the way the menu does: only when its state is enabled.
-fn menu_row(app: &mut VectorcraftApp, id: &str) {
+/// The command of the ≡ menu row with the command id `id`, and whether the row is enabled.
+fn menu_command(app: &VectorcraftApp, id: &str) -> (craft::keymap::CommandRef, bool) {
     let mut states = CommandStates::new();
     stroke::menu_states(app, &mut states);
     let rows = stroke::menu_rows(app);
@@ -28,7 +28,14 @@ fn menu_row(app: &mut VectorcraftApp, id: &str) {
             _ => None,
         })
         .unwrap_or_else(|| panic!("no menu row {id}"));
-    assert!(states.get(&command).is_some_and(|s| s.is_enabled()), "{id} is disabled");
+    let enabled = states.get(&command).is_some_and(|s| s.is_enabled());
+    (command, enabled)
+}
+
+/// Runs the ≡ menu row of command `id` the way the menu does: only when its state is enabled.
+fn menu_row(app: &mut VectorcraftApp, id: &str) {
+    let (command, enabled) = menu_command(app, id);
+    assert!(enabled, "{id} is disabled");
     app.run(&command.id, command.params).unwrap();
 }
 
@@ -170,6 +177,37 @@ fn flip_buttons_leave_a_brushed_strokes_profile_alone() {
     assert!(!panel.enabled("Flip Along") && !panel.enabled("Flip Across"), "the buttons are off on a brushed stroke");
     let before = profile_points(&panel.app());
     assert!(before.is_some());
+}
+
+/// Add to Profiles and Delete Profile act on the one profile the select shows. Both are off, in the list's footer and in
+/// the ≡ menu, while the selected strokes have different profiles.
+#[test]
+fn different_profiles_leave_none_to_add_or_delete() {
+    use craft::ui::contract::Role;
+    let mut panel = panel();
+    let a = panel.app().session.active().unwrap().selection.objects[0].0;
+    run(&mut panel.app(), "shape.line", json!({"x1": 10, "y1": 150, "x2": 150, "y2": 150}));
+    let b = panel.app().session.active().unwrap().selection.objects[0].0;
+    run(&mut panel.app(), "select.set", json!({"ids": [a]}));
+    set_profile(&mut panel.app(), custom());
+    // Whether Add and Delete are on, in the footer and in the menu.
+    let enabled = |panel: &mut Panel| {
+        panel.frame();
+        panel.click_role("Profile", Role::COMBO_BOX);
+        let footer = ["Add to Profiles", "Delete Profile"].map(|name| panel.enabled(name));
+        panel.key(Key::Escape, Modifiers::NONE);
+        let app = panel.app();
+        [footer, ["ui.paramDialog", "stroke.widthProfile.delete"].map(|id| menu_command(&app, id).1)]
+    };
+    for (saved, alone) in [(false, [true, false]), (true, [false, true])] {
+        run(&mut panel.app(), "select.set", json!({"ids": [a]}));
+        if saved {
+            run(&mut panel.app(), "stroke.widthProfile.add", json!({"name": "Mine"}));
+        }
+        assert_eq!(enabled(&mut panel), [alone; 2], "one stroke, its profile saved: {saved}");
+        run(&mut panel.app(), "select.set", json!({"ids": [a, b]}));
+        assert_eq!(enabled(&mut panel), [[false; 2]; 2], "a uniform stroke with it, its profile saved: {saved}");
+    }
 }
 
 /// With several objects selected, the select is dimmed only while every one of their strokes

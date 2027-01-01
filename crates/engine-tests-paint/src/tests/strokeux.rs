@@ -134,6 +134,35 @@ fn a_null_arrow_scale_keeps_each_strokes_own() {
     assert_eq!(s.new_art_stroke().arrow_scale, (60.0, 90.0));
 }
 
+/// The head at each end, the alignment of the heads and the width profile are compared on their own. A stroke with the
+/// width points of Uniform has the same profile as a stroke without one.
+#[test]
+fn heads_their_alignment_and_the_width_profile_are_compared() {
+    let mut s = session();
+    let lines = [20, 60].map(|y| NodeId(run(&mut s, "shape.line", json!({"x1": 10, "y1": y, "x2": 90, "y2": y}))["id"].as_u64().unwrap()));
+    select(&mut s, &lines);
+    let differs = |s: &Session| {
+        let mixed = s.active().unwrap().stroke_mixed();
+        [mixed.start_arrow, mixed.end_arrow, mixed.arrow_align, mixed.profile]
+    };
+    assert_eq!(differs(&s), [false; 4], "two new lines");
+    for (place, (key, value)) in
+        [("startArrow", "Barbed"), ("endArrow", "Barbed"), ("arrowAlign", "tip"), ("profile", "lens")].into_iter().enumerate()
+    {
+        run(&mut s, "stroke.set", json!({"ids": [lines[1].0], key: value}));
+        let mut only = [false; 4];
+        only[place] = true;
+        assert_eq!(differs(&s), only, "{key} of the second line");
+        run(&mut s, "stroke.set", json!({ key: value }));
+        assert_eq!(differs(&s), [false; 4], "{key} of both lines");
+    }
+
+    run(&mut s, "stroke.set", json!({"profile": "uniform"}));
+    run(&mut s, "stroke.widthProfile.set", json!({"ids": [lines[1].0], "points": [[0, 1, 1], [1, 1, 1]]}));
+    let stored = lines.map(|id| s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().profile.is_some());
+    assert_eq!((stored, differs(&s)), ([false, true], [false; 4]), "the width points of Uniform");
+}
+
 #[test]
 fn stroke_unit_follows_the_preference() {
     let mut s = session();

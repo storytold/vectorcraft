@@ -1255,15 +1255,10 @@ pub(crate) fn current_stroke(app: &VectorcraftApp) -> Option<StrokeLayer> {
 
 /// Returns which Stroke panel values the edited strokes do not share and whether Align Stroke applies
 /// ([`vectorcraft_engine::Session::stroke_mixed`]), cached by document revision and active Appearance row.
-/// While the Type tool edits text, the selected characters' stroke shows as it is, and aligns to their glyphs.
-/// While the Live Paint Bucket is active, the panel shows the one stroke it paints with, as it does
-/// with nothing selected.
+/// [`one_stroke_shown`] says when the panel shows one stroke instead.
 pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeMixed {
-    if character::text_editing(app).is_some() {
-        return StrokeMixed { can_align: true, ..Default::default() };
-    }
-    if app.session.tool_paints(true) {
-        return StrokeMixed { can_align: true, ..Default::default() };
+    if let Some(one) = one_stroke_shown(app) {
+        return one;
     }
     let Some(st) = app.session.active() else { return StrokeMixed::default() };
     let key = (st.uid, st.revision, app.session.appearance_item());
@@ -1275,6 +1270,23 @@ pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeM
             mixed
         }
     }
+}
+
+/// [`stroke_mixed`] for readers without a `Ui`, such as the Stroke panel menu's states: from the same cache while the
+/// app has its interface context, else from a walk of the selection.
+pub(crate) fn stroke_mixed_now(app: &VectorcraftApp) -> StrokeMixed {
+    match &app.ui_ctx {
+        Some(ctx) => stroke_mixed(app, ctx),
+        None => one_stroke_shown(app).unwrap_or_else(|| app.session.stroke_mixed()),
+    }
+}
+
+/// The [`StrokeMixed`] of a panel that shows one stroke: no value differs and Align Stroke applies. While the Type tool
+/// edits text, the selected characters' stroke shows as it is, and aligns to their glyphs. While the Live Paint Bucket
+/// is active, the panel shows the one stroke it paints with, as it does with nothing selected.
+fn one_stroke_shown(app: &VectorcraftApp) -> Option<StrokeMixed> {
+    let one = character::text_editing(app).is_some() || app.session.tool_paints(true);
+    one.then(|| StrokeMixed { can_align: true, ..Default::default() })
 }
 
 /// The objects a selection field edits, as a field's edit target: the document with how many times File › Revert,

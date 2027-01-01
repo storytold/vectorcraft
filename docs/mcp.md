@@ -17474,6 +17474,9 @@ Each row of the open list shows the profile's picture and name, for built-in and
 long for the list ends in an ellipsis, and the row's tooltip shows it whole.
 The Control bar's Profile drop-down shows only the selected profile's picture and names it in the tooltip, while the
 Stroke and Properties panels show the name on the drop-down itself.
+While the selected strokes have different profiles, the drop-down reads Mixed in all three places, no row is picked, and
+Add to Profiles and Delete Profile are off. The Stroke panel's Flip buttons are on while any selected stroke has a
+profile.
 When a document opens while the Profile list is open and was browsed with no document open, or stayed open as the
 last document closed during a preview, the list closes and the new document's stroke defaults stay as they were.
 
@@ -17492,7 +17495,9 @@ none): arrows (`Arrow`, `NotchedArrow`, `LineArrow`, `Barbed`, `Concave`, `Doubl
 `Bracket`, `Fork`, `Cross`, `Plus`). Each head fits a box about four times its weight long and wide. A head's weight
 is the stroke weight scaled by `arrowScale`, at least 0.25 pt. `stroke.setAdvanced {arrowScale: [start, end]}` sets
 the scales in percent, and with `null` for an end each stroke keeps its own there; the Stroke panel shows a Scale field
-blank while the selected strokes differ in it. `LineArrow` has two arms of the head's weight (the
+blank while the selected strokes differ in it. An arrowhead menu of the panel reads Mixed while the selected strokes
+have different heads at its end, and no Align button is on while they differ in the alignment.
+`LineArrow` has two arms of the head's weight (the
 line's weight at 100 % for lines of 0.25 pt or more) at right angles and spreads twice as wide. `NotchedArrow` is
 slender (2.4 weights across at its barbs), its sides bend in halfway back, and it has a V-shaped notch in its back.
 When a Transform effect of the object or of the stroke makes copies of a path with an end that takes an arrowhead, each

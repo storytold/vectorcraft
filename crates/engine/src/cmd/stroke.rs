@@ -942,6 +942,11 @@ impl DocState {
     }
 }
 
+/// The width profile of `st`, `None` also for width points that make the plain Uniform stroke.
+fn varied_profile(st: &StrokeLayer) -> Option<&WidthProfile> {
+    st.profile.as_ref().filter(|p| p.preset_id() != Some("uniform"))
+}
+
 /// Which values `strokes` do not share, with `can_align` for whether Align Stroke applies to them.
 fn compare_strokes(strokes: &[StrokeLayer], can_align: bool) -> StrokeMixed {
     let Some((first, rest)) = strokes.split_first() else { return StrokeMixed { can_align, ..Default::default() } };
@@ -953,7 +958,11 @@ fn compare_strokes(strokes: &[StrokeLayer], can_align: bool) -> StrokeMixed {
         miter_limit: differs(|a, b| a.miter_limit == b.miter_limit),
         align: differs(|a, b| a.align == b.align),
         dash: differs(|a, b| a.dash == b.dash),
+        start_arrow: differs(|a, b| a.start_arrow == b.start_arrow),
+        end_arrow: differs(|a, b| a.end_arrow == b.end_arrow),
         arrow_scale: (differs(|a, b| a.arrow_scale.0 == b.arrow_scale.0), differs(|a, b| a.arrow_scale.1 == b.arrow_scale.1)),
+        arrow_align: differs(|a, b| a.arrow_align == b.arrow_align),
+        profile: differs(|a, b| varied_profile(a) == varied_profile(b)),
         can_align,
     }
 }
