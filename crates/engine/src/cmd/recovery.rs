@@ -1643,7 +1643,11 @@ fn shown_location(store: &dyn RecoveryStore) -> Value {
 }
 
 fn read_meta(store: &dyn RecoveryStore, file: &str) -> Meta {
-    store.read(&format!("{file}{META_EXT}")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    try_read_meta(store, file).unwrap_or_default()
+}
+
+fn try_read_meta(store: &dyn RecoveryStore, file: &str) -> Option<Meta> {
+    store.read(&format!("{file}{META_EXT}")).ok().and_then(|b| serde_json::from_slice(&b).ok())
 }
 
 /// A copy of one document, snapshotted and ready to encode and store anywhere (the background
@@ -2080,7 +2084,7 @@ fn discard_copy(store: &dyn RecoveryStore, area: &str, file: &str, named: bool, 
     if !(owned || named) {
         return Err(format!("`{file}` is not an owned recovery copy"));
     }
-    let images = read_meta(store, file).images;
+    let meta = read_meta(store, file);
     let gone = || store.list_area(area).is_ok_and(|entries| !entries.contains(&document));
     if let Err(error) = store.remove(&document) {
         if gone() {
@@ -2098,22 +2102,37 @@ fn discard_copy(store: &dyn RecoveryStore, area: &str, file: &str, named: bool, 
     }
     let removed = if owned { store.remove(&details).map(|()| true) } else { store.remove_damaged(&details, &remains_of_details) };
     cleanup(removed.and_then(|removed| if removed { Ok(()) } else { stays(&details) }), warnings);
-    if images.is_empty() {
-        return Ok(());
+    if !meta.images.is_empty() {
+        cleanup(check_discarded_images(store, area, &meta, warnings), warnings);
     }
-    // An image that is the store's own goes with the last copy of the area ([`tidy`]). One that changed since it was
-    // written stays then. Of one that is gone, the receipt goes now: only the details name it.
-    match store.list_area(area) {
-        Ok(entries) => {
-            for image in images.values().map(|r| format!("{area}/{}", r.blob)) {
-                if !entries.contains(&image) {
-                    cleanup(store.remove_receipt(&image), warnings);
-                } else if !store.recorded(&image) {
-                    cleanup(stays(&image), warnings);
-                }
-            }
+    Ok(())
+}
+
+/// Warn about replaced images even when [`tidy`] leaves the area in use. Remove a missing image's
+/// receipt only when the remaining copies' details show that none uses it.
+fn check_discarded_images(store: &dyn RecoveryStore, area: &str, meta: &Meta, warnings: &mut Vec<String>) -> std::result::Result<(), String> {
+    let entries = store.list_area(area)?;
+    let mut missing = BTreeSet::new();
+    let blobs: BTreeSet<_> = meta.images.values().map(|r| r.blob.as_str()).collect();
+    for blob in blobs {
+        let image = format!("{area}/{blob}");
+        if !entries.contains(&image) {
+            missing.insert(blob);
+        } else if !store.owns(&image) {
+            cleanup(stays(&image), warnings);
         }
-        Err(e) => cleanup::<()>(Err(e), warnings),
+    }
+    for (_, copy) in copies_in(&entries) {
+        if missing.is_empty() {
+            break;
+        }
+        let Some(meta) = try_read_meta(store, &copy) else { return Ok(()) };
+        for image in meta.images.values() {
+            missing.remove(image.blob.as_str());
+        }
+    }
+    for blob in missing {
+        cleanup(store.remove_receipt(&format!("{area}/{blob}")), warnings);
     }
     Ok(())
 }
@@ -2594,7 +2613,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     // A details entry that is missing or can't be parsed does not say whether a script's command
     // changed the document: the copy restores as one a script opened, and the details written for
     // it say so.
-    let read = store.read(&format!("{file}{META_EXT}")).ok().and_then(|b| serde_json::from_slice::<Meta>(&b).ok());
+    let read = try_read_meta(store, file);
     let missing_details = read.is_none();
     let mut meta = read.unwrap_or_else(|| Meta { by_script: true, ..Meta::default() });
     // The restored document is unsaved work, whatever the files on disk hold.
