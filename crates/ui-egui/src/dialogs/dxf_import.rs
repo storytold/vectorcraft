@@ -1006,8 +1006,12 @@ fn show(
     let source = Source { place, name: name.to_string(), path, file, converted };
     // OK reads the references in the file access scope the previews read them in, narrowed to that of the caller that
     // gives it.
-    let scope = dialog.scope.clone();
-    open_held(app, dialog, move |app, choices| scope.clone().within_current().run(|| confirm(app, &source, choices))).is_some()
+    let (scope, apart) = (dialog.scope.clone(), crate::closed_docs::is_apart(app));
+    open_held(app, dialog, move |app, choices| {
+        let open = |app: &mut VectorcraftApp| confirm(app, &source, choices);
+        scope.clone().within_current().run(|| crate::closed_docs::opening_apart(app, apart, open))
+    })
+    .is_some()
 }
 
 /// `file.place` with params `p` asks first (true) when they name a `.dxf`, `.dwg`, `.dws` or `.dwt`

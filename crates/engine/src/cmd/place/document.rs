@@ -2676,6 +2676,20 @@ mod tests {
         }
     }
 
+    /// A placed document in the original tile of the pattern being edited takes the link that its file was found with.
+    #[test]
+    fn a_placement_in_the_original_tile_takes_the_recovered_link() {
+        let mut doc = Document::new(40.0, 20.0);
+        let placed = Node::new(NodeId(9), NodeKind::PlacedDocument(Box::new(placement("tile"))));
+        let original = Some(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(placed)]));
+        doc.pattern_edit = Some(vectorcraft_doc::PatternEdit { pattern: "Tile".into(), layer: doc.layers[0].id, original });
+        let found = LinkInfo::new("found/tile.vectorcraft");
+        super::super::super::links::use_placed_sources(&mut doc, &BTreeMap::from([("tile".to_string(), found.clone())]));
+        let mut links = vec![];
+        doc.visit_placed(|_, p| links.push(p.link.clone()));
+        assert_eq!(links, [found]);
+    }
+
     /// The name and the bytes of a placed file, which are no document.
     fn file(name: &str) -> (String, ImageBlob) {
         (name.into(), ImageBlob::new(MIME, format!("the file {name}").into_bytes()))

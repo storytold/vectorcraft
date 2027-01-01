@@ -498,9 +498,26 @@ fn a_file_asked_for_with_importer_params_while_it_is_read_opens_beside_it() {
     app.run("file.open", json!({"path": file, "params": {"density": 7}})).unwrap();
     open_ready(&mut app);
     let width = |st: &vectorcraft_engine::DocState| st.doc.layers.iter().find_map(|layer| layer.geometric_bounds()).map(|b| b.width());
-    let mut opened: Vec<_> = app.session.documents().iter().filter_map(width).collect();
-    opened.sort_by(f64::total_cmp);
-    assert_eq!(opened, [50.0, 100.0]);
+    let widths = |app: &VectorcraftApp| {
+        let mut opened: Vec<_> = app.session.documents().iter().filter_map(width).collect();
+        opened.sort_by(f64::total_cmp);
+        opened
+    };
+    assert_eq!(widths(&app), [50.0, 100.0]);
+
+    // The other way round, the file is read for the request without parameters too, and read again when it changes.
+    app.run("file.closeAll", json!({})).unwrap();
+    assert!(app.session.documents().is_empty());
+    let import = json!({"importer": "plugin.test.opening.meanwhile", "path": file, "params": {"density": 7}});
+    assert_eq!(crate::io::open_with_on(&mut app, &import, true).unwrap()["background"], true);
+    for reads in [2, 2] {
+        assert_eq!(crate::io::open_file(&mut app, &file, true).unwrap()["background"], true);
+        assert_eq!(app.opening.pending.len(), reads, "the import and one read of the file");
+        let longer = [std::fs::read(&file).unwrap(), b" ".to_vec()].concat();
+        std::fs::write(&file, longer).unwrap();
+    }
+    open_ready(&mut app);
+    assert_eq!(widths(&app), [50.0, 100.0]);
     app.run("plugin.remove", json!({"id": "test.opening.meanwhile"})).unwrap();
 }
 

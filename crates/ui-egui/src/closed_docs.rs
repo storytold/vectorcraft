@@ -44,6 +44,8 @@ pub(crate) struct ClosedDocs {
     reading: Vec<Reading>,
     /// The document the open question is about, and the folders its caller may read.
     asking: Option<(u64, ScopeHandle)>,
+    /// The request that runs now asks for a document of its own ([`opening_apart`]).
+    apart: bool,
 }
 
 impl ClosedDocs {
@@ -294,19 +296,26 @@ fn read_again(app: &mut VectorcraftApp, uid: u64, path: &str, changed: bool) -> 
     r
 }
 
-/// Sets aside the closed documents being read from `path` while `open` runs.
-pub(crate) fn without_reading<T>(app: &mut VectorcraftApp, path: &str, open: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
-    let reading: Vec<_> = app.closed_docs.reading.extract_if(.., |read| read.path == path).collect();
+/// Runs `open`, a step of a request to open a file. With `apart`, the request asks for a document of its own, such as
+/// one with import options: a document that opens meanwhile is no closed document being read again. What outlasts `open`,
+/// such as a question or a read on a job, keeps [`is_apart`] and continues through this function.
+pub(crate) fn opening_apart<T>(app: &mut VectorcraftApp, apart: bool, open: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
+    let previous = std::mem::replace(&mut app.closed_docs.apart, apart);
     let result = open(app);
-    app.closed_docs.reading.extend(reading);
+    app.closed_docs.apart = previous;
     result
 }
 
+/// Whether the request that runs now asks for a document of its own ([`opening_apart`]).
+pub(crate) fn is_apart(app: &VectorcraftApp) -> bool {
+    app.closed_docs.apart
+}
+
 /// A document has opened from a file in tab `index`: when it is a closed document being read again,
-/// it goes to that one's tab place and takes its view. While the file is still being read to open, the
-/// document comes from another request for it, such as one with import options, and stays where it is.
+/// it goes to that one's tab place and takes its view. A document that a request of its own opens
+/// ([`opening_apart`]) stays where it is, and so does one that opens while the file is still being read to open.
 pub(crate) fn opened(app: &mut VectorcraftApp, index: usize) {
-    if app.closed_docs.reading.is_empty() {
+    if app.closed_docs.apart || app.closed_docs.reading.is_empty() {
         return;
     }
     // A file that Save can't write back to, such as a .ai file another app wrote, is not the document's own.

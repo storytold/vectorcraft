@@ -3133,7 +3133,7 @@ struct Nested<'a> {
 
 impl Nested<'_> {
     /// Every root of `d`: the layers (whose own objects are left alone), then the art of symbols,
-    /// graph designs and patterns, then [`Document::mounted_art`].
+    /// graph designs and patterns, then [`Document::mounted_art`], then the original tile of the pattern being edited.
     fn run(self, d: &mut Document) {
         self.run_on(d, false);
     }
@@ -3151,7 +3151,8 @@ impl Nested<'_> {
         for root in d.symbols.iter_mut().map(|s| &mut s.art).chain(d.graph_designs.iter_mut().map(|g| &mut g.art)) {
             self.root(root);
         }
-        for root in d.patterns.iter_mut().flat_map(|p| &mut p.art).chain(d.mounted_art.iter_mut().map(|(n, _)| n)) {
+        let original = d.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()).flat_map(|p| &mut p.art);
+        for root in d.patterns.iter_mut().flat_map(|p| &mut p.art).chain(d.mounted_art.iter_mut().map(|(n, _)| n)).chain(original) {
             self.root(root);
         }
         for _ in first..self.next {

@@ -2381,8 +2381,16 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     let base = crate::cmd::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
     let many_colors = share_pens(&mut rows, &items, base)?;
     let folder = o.folder.as_deref().filter(|f| !f.is_empty());
-    if let Some(dir) = folder {
-        create_dir(dir)?;
+    // The folder of a ZIP is made once the archive is ready, so an export that fails before then makes none.
+    match folder {
+        Some(dir) if o.zip => {
+            crate::file_access::check_write(dir).map_err(EngineError::Other)?;
+            if std::fs::metadata(dir).is_ok_and(|at| !at.is_dir()) {
+                return Err(bad(C, format!("`folder` {dir} is a file")));
+            }
+        }
+        Some(dir) => create_dir(dir)?,
+        None => {}
     }
     let mut out = Output::sharing(o.zip);
     // The notes on the options, then the encoders' notes for every file, each once.
@@ -2517,6 +2525,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
         let zip_name = zip_name(&naming);
         return match folder {
             Some(dir) => {
+                create_dir(dir)?;
                 let path = format!("{dir}/{zip_name}");
                 writer(&path, &zip)?;
                 Ok(json!({ "path": path, "bytes": zip.len(), "files": names, "warnings": warnings }))

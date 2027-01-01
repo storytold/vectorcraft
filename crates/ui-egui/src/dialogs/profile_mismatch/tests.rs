@@ -405,6 +405,85 @@ fn a_file_waiting_for_its_question_is_not_read_again(app: &mut VectorcraftApp, t
     assert_eq!(app.session.documents().len(), docs + 1);
 }
 
+/// A file that changed while it was read is read again and asks about its profile. The read from before goes on when the
+/// file can't be opened after the answer, and stops once it has opened or the question is canceled. This holds for a read
+/// on a job and for one at once, for a question that waits behind another dialog, and when the rest of the read goes on in
+/// a job. `tagged` asks with the settings in force.
+#[cfg(unix)]
+fn the_read_from_before_waits_for_the_answer_about_the_new_file(tagged: &[u8]) {
+    use vectorcraft_engine::file_access::{self, AutomationRoots};
+
+    use crate::opening::tests::{open_ready, with_threads};
+    use crate::tests::picks::{cancel_dialog, open_dialogs};
+
+    let before = vectorcraft_format::save(&vectorcraft_doc::Document::new(15.0, 15.0), false);
+    for (read, then, widths) in [
+        ("on a job", "fails", vec![15.0]),
+        ("on a job, the rest too", "fails", vec![15.0]),
+        ("at once", "fails", vec![15.0]),
+        ("at once behind a message", "fails", vec![15.0]),
+        ("on a job", "opens", vec![100.0]),
+        ("on a job, the rest too", "opens", vec![100.0]),
+        ("on a job", "is canceled", vec![]),
+    ] {
+        let dir = crate::tests_folder::Folder::new("profile-mismatch-replaced");
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let path = dir.file("Poster.vectorcraft", &before);
+        let again = dir.join("sub/../Poster.vectorcraft").to_string_lossy().into_owned();
+        let roots = AutomationRoots::new(&[dir.as_path()], &[]).unwrap();
+        let mut app = app();
+        app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+        let docs = app.session.documents().len();
+        let on_job = read.starts_with("on a job");
+        file_access::confine(roots.as_ref(), || {
+            assert_eq!(crate::io::open_file(&mut app, &path, true).unwrap()["background"], true);
+            std::fs::write(&path, tagged).unwrap();
+            if read == "at once behind a message" {
+                crate::dialogs::confirm::tell(&mut app, "Waiting", "");
+            }
+            let asked = crate::io::open_file(&mut app, &again, on_job).unwrap();
+            assert_eq!(asked["background"] == true, on_job, "{read}: {asked}");
+        });
+        if on_job {
+            open_ready(&mut app);
+        } else if read == "at once behind a message" {
+            assert_eq!(app.queued_profile_opens.len(), 1);
+            let id = open_id::<crate::dialogs::confirm::Message>(&app);
+            answer_cancel(&mut app, id);
+        }
+        assert!(app.pending_profile_open.is_some() && app.opening.pending.is_empty(), "{read}: only the question is left");
+
+        if then == "fails" {
+            std::fs::remove_dir(&sub).unwrap();
+        }
+        let mut answer = || {
+            let id = open_id::<ProfileMismatchDialog>(&app);
+            if then == "is canceled" {
+                answer_cancel(&mut app, id);
+            } else {
+                assert!(answer_ok(&mut app, id));
+            }
+            // The rest of the new read, then the one from before, once the message about the failure is closed.
+            for _ in 0..2 {
+                if let Some(message) = open_dialogs(&app).pop() {
+                    assert_eq!(then, "fails", "{read}");
+                    cancel_dialog(&mut app, message.id);
+                }
+                open_ready(&mut app);
+            }
+        };
+        if read == "on a job, the rest too" {
+            with_threads(answer)
+        } else {
+            answer()
+        }
+        let opened: Vec<_> = app.session.documents()[docs..].iter().map(|st| st.doc.artboards[0].rect.width()).collect();
+        assert_eq!(opened, widths, "{read}, the new file {then}");
+        assert!(app.opening.pending.is_empty(), "{read}, the new file {then}");
+    }
+}
+
 /// A file read off the UI thread waits for another file's question, and Color Settings change so
 /// that it has none any more: once the first question closes, the rest of its read is done off the
 /// UI thread too, and it opens when that is done. `tagged` asks with the settings in force, which
@@ -885,6 +964,8 @@ fn opening_and_pasting_ask_about_profiles() {
     files_opened_together_ask_in_turn(&mut app, &tagged);
     a_question_waits_for_an_open_dialog(&mut app, &tagged);
     a_file_waiting_for_its_question_is_not_read_again(&mut app, &tagged);
+    #[cfg(unix)]
+    the_read_from_before_waits_for_the_answer_about_the_new_file(&tagged);
     a_background_open_whose_question_is_gone_finishes_off_the_ui_thread(&mut app, &tagged);
     files_picked_together_keep_background_visibility_through_profile_confirmation(&mut app, &tagged);
     files_picked_together_wait_for_deferred_profile_questions(&mut app, &tagged);
