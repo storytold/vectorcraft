@@ -134,7 +134,11 @@ fn head(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sym: &Symbol) ->
     if art_anchors(&sym.art) > MAX_ART_ANCHORS {
         return Err(TOO_DETAILED);
     }
-    let art = baked_art(d, sym).ok_or(TOO_DETAILED)?;
+    let mut art = baked_art(d, sym).ok_or(TOO_DETAILED)?;
+    let factor = paint_scale(d, sym);
+    if factor > 1.0 {
+        art.transform(Affine::scale(factor), true);
+    }
     let mut shapes = Shapes::default();
     painted(d, brushes, &art, &mut shapes);
     if shapes.too_detailed {
@@ -154,6 +158,14 @@ fn head(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sym: &Symbol) ->
         return Err(TOO_DETAILED);
     }
     Ok(h)
+}
+
+/// How much larger than at its natural size the baked art of `sym` is when its shapes are outlined,
+/// clipped and united. These steps drop what is thinner than 0.01 pt, so art smaller than the
+/// 20 × 20 square that New Symbol stores it in is enlarged to that size, which keeps its thin parts.
+fn paint_scale(d: &Document, sym: &Symbol) -> f64 {
+    let [x, _, _, y, ..] = d.symbol_natural_xf(&sym.name).as_coeffs();
+    (1.0 / x.min(y)).clamp(1.0, 20.0)
 }
 
 /// The anchors of the paths in `n` and of the pieces of its gradient meshes ([`mesh_anchors`]), its

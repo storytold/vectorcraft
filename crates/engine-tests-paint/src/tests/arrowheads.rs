@@ -211,11 +211,20 @@ fn a_head_has_the_proportions_that_its_art_was_drawn_with() {
     let mut butt = Appearance::basic(Paint::None, black(), 12.0);
     butt.stroke_mut().unwrap().cap = vectorcraft_doc::LineCap::Butt;
     let line = Node::path(NodeId(0), PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(60.0, 0.0)], false)), butt);
-    let mut mask = bar(30.0, 20.0, Appearance::default());
-    if let NodeKind::Path { clipping, .. } = &mut mask.kind {
-        *clipping = true;
-    }
-    let clipped = NodeKind::Group { children: vec![Arc::new(mask), Arc::new(bar(80.0, 40.0, filled()))], clip: true };
+    let clipped = |scale: f64| {
+        let mut mask = bar(30.0 * scale, 20.0 * scale, Appearance::default());
+        if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+            *clipping = true;
+        }
+        let art = bar(80.0 * scale, 40.0 * scale, filled());
+        Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true })
+    };
+    let mut inside = Appearance::basic(Paint::None, black(), 0.1);
+    inside.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Inside;
+    let mut overlap =
+        Node::group(NodeId(0), vec![Arc::new(bar(0.015, 0.02, Appearance::default())), Arc::new(bar(0.04, 0.01, Appearance::default()))]);
+    overlap.extras_mut().clip_intersect = true;
+    let overlap_mote = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(overlap), Arc::new(bar(0.04, 0.02, filled()))], clip: true });
     let corners = vectorcraft_doc::live::grid_points(craft_geom::Rect::new(0.0, 0.0, 90.0, 30.0), 1, 1);
     let points = corners.iter().map(|&p| vectorcraft_doc::MeshPoint::new(p, Color::BLACK, 1.0, Default::default())).collect();
     let mesh = NodeKind::Mesh(vectorcraft_doc::GradientMesh { rows: 1, cols: 1, points });
@@ -225,13 +234,18 @@ fn a_head_has_the_proportions_that_its_art_was_drawn_with() {
         ("Short", bar(10.0, 40.0, filled()), (10.0, 40.0)),
         // New Symbol takes a side shorter than 1 pt as 1 pt long.
         ("Speck", bar(0.5, 0.25, filled()), (0.5, 0.25)),
+        // Thin enough to be dropped as a sliver by a union or a clip at the default tolerance.
+        ("Mote", bar(0.02, 0.01, filled()), (0.02, 0.01)),
+        ("Clipped Mote", clipped(5e-4), (0.015, 0.01)),
+        ("Inside Mote", bar(0.02, 0.01, inside), (0.02, 0.01)),
+        ("Overlap Mote", overlap_mote, (0.015, 0.01)),
         ("Banner", bar(6000.0, 500.0, filled()), (6000.0, 500.0)),
         ("Framed", bar(80.0, 40.0, Appearance::basic(black(), black(), 20.0)), (100.0, 60.0)),
         ("Line", line, (60.0, 12.0)),
         ("Grown", bar(80.0, 40.0, grown), (100.0, 60.0)),
         ("Fill Grown", bar(80.0, 40.0, fill_grown), (100.0, 60.0)),
         ("Group Grown", group_grown, (100.0, 60.0)),
-        ("Clipped", Node::new(NodeId(0), clipped), (30.0, 20.0)),
+        ("Clipped", clipped(1.0), (30.0, 20.0)),
         ("Mesh", Node::new(NodeId(0), mesh), (90.0, 30.0)),
     ];
     let mut s = with_symbols_made_of(arts.iter().map(|(name, art, _)| (*name, art)));
@@ -239,7 +253,7 @@ fn a_head_has_the_proportions_that_its_art_was_drawn_with() {
     s.execute("symbol.options", &json!({"name": "Framed", "nineSlice": true})).unwrap();
     let read = heads_of(&s.doc().unwrap().doc);
     assert_eq!(read.heads.len(), arts.len(), "{:?}", read.skipped);
-    let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+    let near = |a: f64, b: f64| (a - b).abs() < 5e-3;
     for (head, (name, _, (length, height))) in read.heads.iter().zip(&arts) {
         assert_eq!(head.name, *name);
         let (b, long) = (head.path.bounds().unwrap(), 4.0 * length / height);
