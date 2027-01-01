@@ -1718,7 +1718,7 @@ mod tests {
         let prefix = format!(".doc.vectorcraft.{}-", std::process::id());
         let suffix = format!("w{}.tmp", host_hash());
         let counter = name.strip_prefix(&prefix).unwrap().strip_suffix(&suffix).unwrap();
-        assert!(counter.parse::<u64>().is_ok(), "{name}");
+        counter.parse::<u64>().expect("the counter between the process and the host is a number");
     }
 
     #[test]
