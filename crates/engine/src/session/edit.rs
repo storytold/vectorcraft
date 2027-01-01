@@ -2943,7 +2943,7 @@ impl Session {
             Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
         } else if preview.0 == "object.transformEach" && preview_replaced_doc {
             Some(LastTransform::Each(cmd::menucmds::repeated_each_params(&preview.1, st.doc.coord_limit())))
-        } else if cmd::repeats_artboards(&preview.0) && changed {
+        } else if cmd::repeats_artboards(&preview.0) && preview_replaced_doc {
             artboards_again.map(|again| LastTransform::Artboards(Box::new(again)))
         } else {
             None
