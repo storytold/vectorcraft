@@ -1124,12 +1124,34 @@ fn is_plain_container(n: &Node) -> bool {
 /// Template layers are excluded. An empty region list checks the whole document.
 pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
-    let over = raster_art_over_any(&scoped, regions);
+    loses_effect_in(&scoped, &held_art_over(&scoped, regions, held), held)
+}
+
+/// The art of `doc` over `regions`, or all of it without regions, that `held` lets a file hold.
+fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> Document {
+    let over = raster_art_over_any(doc, regions);
     let mut shown = shown_art(&over, &[], held.hidden);
     if let Some(layers) = super::pdf::without_left_out(&shown.layers, held.non_printing) {
         shown.layers = layers;
     }
-    loses_effect_in(&scoped, &shown, held)
+    shown
+}
+
+/// Whether the art of `doc` over `regions` that `held` lets a file hold has an image shown as its preview that
+/// lacks a color adjustment, and whether it has an image that one takes the spot channels of. That art is baked
+/// by itself to tell.
+pub(crate) fn adjusted_image_losses(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> (bool, bool) {
+    use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
+    use vectorcraft_render::effects::WrittenLayers;
+
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let shown = held_art_over(&scoped, regions, held);
+    // As in `loses_effect_in`: `shown` has only the art to check.
+    let all = WrittenLayers { hidden: true, non_printing: held.non_printing, hidden_objects: true, masks: held.masks, tiles: held.tiles };
+    let count = uncut_strokes();
+    let lost = vectorcraft_render::without_rasterize_band_fallbacks(|| vectorcraft_render::effects::adjusted_image_losses(&shown, all));
+    restore_uncut_strokes(count);
+    lost
 }
 
 /// [`shows_incomplete_effect`] for the art `shown` of `doc`, whose placed files have their brushes in it.

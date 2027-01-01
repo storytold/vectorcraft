@@ -24,6 +24,12 @@ pub trait ColorVisitor {
     fn linked_image(&mut self, _im: &mut crate::ImageObject, _embedded_profile: bool) -> Option<String> {
         None
     }
+    /// Recolor `n`, an image with a color mask made from its pixels ([`ColorMask::made_for`]), when the pass
+    /// gives it the masked pixels: whether it changed. By default `None`, and it is recolored as the other
+    /// images are, and its mask by [`Self::color_mask`].
+    fn masked_image(&mut self, _n: &mut Node) -> Option<bool> {
+        None
+    }
     /// Bring `mask`, the color mask of an image whose key [`Self::image`] changed from `own` to
     /// `new`, along with the image's colors. By default it stays as it is, and the engine makes the
     /// masked pixels again from the new ones.
@@ -77,6 +83,9 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
     }
     let embedded_profile = n.extras().embedded_profile;
     let masked = matches!((&n.kind, Document::color_mask_of(n)), (NodeKind::Image(im), Some(m)) if m.made_for(im) && m.key != im.key);
+    let has_mask = matches!((&n.kind, Document::color_mask_of(n)), (NodeKind::Image(im), Some(m)) if m.made_for(im));
+    let settled = if has_mask && reach.images && !colorized { v.masked_image(n) } else { None };
+    changed += usize::from(settled == Some(true));
     // The key of an image's pixels before and after they are recoloured.
     let mut recoloured: Option<(String, String)> = None;
     match &mut n.kind {
@@ -102,7 +111,7 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
         }
         // An image holding its own pixels is a glyph's (emoji in outlined type): it keeps its
         // colours, as the glyph does in type.
-        NodeKind::Image(im) if reach.images && !colorized && im.pixels.is_none() => {
+        NodeKind::Image(im) if reach.images && !colorized && im.pixels.is_none() && settled.is_none() => {
             let key = if im.link.is_some() { v.linked_image(im, embedded_profile) } else { v.image(&im.key, embedded_profile, masked) };
             if let Some(k) = key {
                 recoloured = Some((std::mem::replace(&mut im.key, k.clone()), k));

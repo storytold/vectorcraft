@@ -541,3 +541,121 @@ fn a_neutral_adjustment_of_a_link_that_is_not_loaded_expands() {
         assert_eq!(image(&s), [(key, true, 0)], "{effect}");
     }
 }
+
+/// Expand Appearance keeps the key, the link and the color mask of an image that the adjustment doesn't change,
+/// also when the mask hides some of the pixels.
+#[test]
+fn an_image_that_keeps_its_colors_keeps_its_link_and_its_color_mask() {
+    for unloaded in [false, true] {
+        let dir = Folder::new("adjust-gray-masked");
+        let pic = dir.file("gray.png");
+        // White, with a gray half on the right.
+        let mut bytes = vec![];
+        image::RgbaImage::from_fn(640, 320, |x, _| image::Rgba(if x < 320 { [255; 4] } else { [80, 80, 80, 255] }))
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        write(&pic, &bytes);
+        let mut s = session();
+        let id = place(&mut s, &pic);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let mask = json!({"background": "colors", "colors": "#ffffff", "contiguous": false, "tolerance": 0, "softness": 0});
+        assert_ne!(s.execute("addon.image.colorMask", &mask).unwrap()["hidden"], 0);
+        if unloaded {
+            reopen_without(&mut s, "gray-masked", &pic);
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        }
+        let of = |s: &Session| {
+            let mut found = vec![];
+            let doc = &s.doc().unwrap().doc;
+            doc.layers[0].walk(&mut |n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    found.push((im.clone(), vectorcraft_doc::Document::color_mask_of(n).cloned()));
+                }
+            });
+            found
+        };
+        let before = of(&s);
+        assert!(before[0].0.link.is_some() && before[0].1.is_some());
+        s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        assert!(!s.doc().unwrap().doc.any_node(|n| !n.appearance.effects.is_empty()), "expanded");
+        assert_eq!(of(&s), before, "unloaded {unloaded}");
+    }
+}
+
+/// Expand leaves everything in an object whose adjusted linked image isn't loaded as it is, and gives the missing
+/// file as the only reason.
+#[test]
+fn expand_leaves_all_of_a_group_whose_link_is_not_loaded() {
+    let (mut s, id) = opened_without_its_file("adjust-group-stays", (640, 320), [255, 0, 0], 25.0);
+    let text = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Stays type", "size": 24})).unwrap()["id"].clone();
+    let path = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].clone();
+    s.execute("paint.setStroke", &json!({"ids": [path], "color": "#102030"})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [path], "weight": 4})).unwrap();
+    let mesh = s.execute("shape.rectangle", &json!({"x": 90, "y": 10, "width": 40, "height": 40})).unwrap()["id"].clone();
+    s.execute("object.mesh.create", &json!({"ids": [mesh], "rows": 2, "cols": 2})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, text, path, mesh]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+    let group = s.doc().unwrap().selection.objects.clone();
+    // Alone, and beside an object that expands.
+    let other = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [other], "color": "#102030"})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [other], "weight": 4})).unwrap();
+    let before = s.doc().unwrap().doc.node(group[0]).unwrap().clone();
+    s.execute("select.set", &json!({"ids": [group[0].0]})).unwrap();
+    let error = s.execute("object.expand", &json!({"object": true, "fill": true, "stroke": true})).unwrap_err().to_string();
+    assert!(error.contains("linked files") && error.contains("adjust-group-stays.png"), "{error}");
+    assert_eq!(s.doc().unwrap().doc.node(group[0]), Some(&before), "alone");
+
+    s.execute("select.set", &json!({"ids": [group[0].0, other]})).unwrap();
+    let r = s.execute("object.expand", &json!({"object": true, "fill": true, "stroke": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(group[0]), Some(&before), "beside another object");
+    assert!(s.doc().unwrap().doc.node(NodeId(other)).is_none_or(|n| n.appearance.items.len() < 2), "the other one expands");
+    let details = r["warningDetails"].as_array().unwrap();
+    assert!(matches!(&details[..], [only] if only.as_str().unwrap().contains("adjust-group-stays.png")), "{r}");
+}
+
+/// Printing and a PDF export say that a linked image lacks its adjustment only when it is written: not when the
+/// image, or a group that holds it, is hidden, and not when it lies outside the artboards that are written.
+#[test]
+fn only_images_that_are_written_count_as_lacking_their_adjustment() {
+    let missing = vectorcraft_render::effects::ADJUSTMENTS_LEFT_OUT;
+    for grouped in [false, true] {
+        let dir = Folder::new("adjust-written");
+        let (pic, saved) = (dir.file("photo.png"), dir.file("poster.vectorcraft"));
+        write(&pic, &png(640, 320, [255, 0, 0]));
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200, "artboards": 2})).unwrap();
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[1].rect = craft_geom::Rect::new(1000.0, 0.0, 1300.0, 200.0);
+        let mut ids = vec![s.execute("file.place", &json!({"path": pic, "at": [1150, 100]})).unwrap()["ids"][0].as_u64().unwrap()];
+        s.execute("object.scale", &json!({"sx": 25, "sy": 25})).unwrap();
+        // The adjustment is on the image, or on the group around it.
+        if grouped {
+            ids.push(s.execute("shape.rectangle", &json!({"x": 1100, "y": 50, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+            s.execute("select.set", &json!({"ids": ids})).unwrap();
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+        s.execute("document.save", &json!({"path": saved})).unwrap();
+        std::fs::remove_file(&pic).unwrap();
+        s.execute("document.open", &json!({"path": saved})).unwrap();
+
+        for visible in [true, false] {
+            Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(NodeId(ids[0])).unwrap().visible = visible;
+            for board in [2, 1] {
+                let settings = json!({"artboards": "range", "range": board.to_string()});
+                let pdf = dir.file("out.pdf");
+                for (command, params) in [
+                    ("file.print", json!({"settings": settings, "format": "pdf"})),
+                    ("file.print", json!({"settings": settings, "format": "postscript"})),
+                    ("document.export", json!({"path": pdf, "artboards": [board - 1]})),
+                ] {
+                    let r = s.execute(command, &params).unwrap();
+                    let warned = r["warnings"].as_array().is_some_and(|all| all.iter().any(|w| w == missing));
+                    assert_eq!(warned, visible && board == 2, "{command} {params}, visible {visible}, grouped {grouped}: {}", r["warnings"]);
+                }
+            }
+        }
+    }
+}

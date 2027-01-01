@@ -163,8 +163,8 @@ const ROWS: &[Row] = &[
             Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_blend_loss", why: "the copy is searched for images" },
             Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
-                function: "shows_incomplete_effect",
-                why: "the copy is baked to look for effects left incomplete and not written",
+                function: "held_art_over",
+                why: "the copy is baked to look for effects left incomplete and adjusted images, and not written",
             },
             Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",

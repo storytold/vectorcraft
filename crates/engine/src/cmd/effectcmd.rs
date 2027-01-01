@@ -3846,6 +3846,8 @@ struct Unexpanded {
     budget: (u32, u64, bool),
     random_blend_refused: bool,
     names_in_art: super::place::adopt::NamesInArt,
+    /// [`effects::adjusted_image_counts`]: nothing is lost of what stays.
+    adjusted_images: (u64, u64),
 }
 
 impl Unexpanded {
@@ -3856,6 +3858,7 @@ impl Unexpanded {
             document: joins.then(|| d.clone()),
             images: (images && !joins).then(|| d.images.keys().cloned().collect()),
             budget: (raster.images, raster.pixels, raster.blends_lost),
+            adjusted_images: effects::adjusted_image_counts(),
             random_blend_refused: raster.random_blend_refused,
             names_in_art: raster.names_in_art.clone(),
         }
@@ -3874,6 +3877,7 @@ impl Unexpanded {
             d.images.retain(|key, _| keys.contains(key));
         }
         (raster.images, raster.pixels, raster.blends_lost) = self.budget;
+        effects::restore_adjusted_image_counts(self.adjusted_images);
     }
 }
 
@@ -4717,13 +4721,16 @@ pub(super) struct EffectObjects {
     pub(super) left: usize,
     /// The objects that stay as they are because their effects made more than that, and what is in them.
     pub(super) whole: HashSet<NodeId>,
-    /// The objects that Expand Appearance leaves for surrounding 3D faces, and their descendants.
+    /// The objects that Expand Appearance leaves for surrounding 3D faces or for linked files that aren't
+    /// loaded, and their descendants.
     pub(super) held: HashSet<NodeId>,
+    /// Those of them left for linked files.
+    pub(super) unloaded: HashSet<NodeId>,
 }
 
 impl EffectObjects {
     pub(super) fn new() -> Self {
-        Self { left: vectorcraft_doc::live::max_generated(), whole: HashSet::new(), held: HashSet::new() }
+        Self { left: vectorcraft_doc::live::max_generated(), whole: HashSet::new(), held: HashSet::new(), unloaded: HashSet::new() }
     }
 }
 
@@ -5054,7 +5061,7 @@ fn expand_appearance_of(
     let expanded = edit_reporting_peer_losses(s, "Expand Appearance", |d, sel| d.keep_envelope_sources(&roots, |d| expand(d, sel)));
     objects.left = raster.objects_left;
     let d = &s.doc()?.doc;
-    for n in raster.refused.iter().chain(&unloaded).filter_map(|id| d.node(*id)) {
+    for n in raster.refused.iter().filter_map(|id| d.node(*id)) {
         n.walk(&mut |c| {
             objects.whole.insert(c.id);
         });
@@ -5062,6 +5069,12 @@ fn expand_appearance_of(
     for n in held.iter().filter_map(|id| d.node(*id)) {
         n.walk(&mut |c| {
             objects.held.insert(c.id);
+        });
+    }
+    for n in unloaded.iter().filter_map(|id| d.node(*id)) {
+        n.walk(&mut |c| {
+            objects.held.insert(c.id);
+            objects.unloaded.insert(c.id);
         });
     }
     let ((ids, copies), peers_dropped) = expanded?;

@@ -1708,3 +1708,41 @@ fn recoloring_an_image_with_spot_plates_warns_that_they_are_gone() {
         assert_eq!(expanded["warning"].as_str().is_some_and(|w| w.contains(lost)), warns, "{expanded}");
     }
 }
+
+/// Expand Appearance leaves an image as it is when the image of its shadow would be one too many. It keeps its
+/// spot plates, so nothing says that they are gone, though other objects expand.
+#[test]
+fn an_image_that_stays_as_it_is_keeps_its_spot_plates_without_a_warning() {
+    let dir = temp_dir("adjust-spots-left");
+    let path = write(&dir, "pic.eps", &two_plates());
+    let mut s = session();
+    // Images of a pixel or two each.
+    s.execute("document.rasterEffectsSettings", &json!({"resolution": 1})).unwrap();
+    let first = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 3}})).unwrap();
+    // As many as one Expand Appearance makes images of.
+    let mut ids = vec![first];
+    s.edit("t", |d, _| {
+        let blurred = d.node(NodeId(first)).unwrap().clone();
+        for _ in 1..1_024 {
+            let mut copy = blurred.clone();
+            copy.id = d.alloc_id();
+            ids.push(copy.id.0);
+            let NodeKind::Layer { children, .. } = &mut std::sync::Arc::make_mut(&mut d.layers[0]).kind else { panic!("a layer") };
+            children.push(std::sync::Arc::new(copy));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let id = s.execute("file.place", &json!({ "path": path })).unwrap()["ids"][0].clone();
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": {}})).unwrap();
+    ids.push(id.as_u64().unwrap());
+    let out = s.execute("effect.expandAppearance", &json!({ "ids": ids })).unwrap();
+    assert_eq!(out["rasterLeft"], 1, "{}", out["warning"]);
+    let image = image_of(&s, &id);
+    let NodeKind::Image(im) = &image.kind else { not_an_image() };
+    assert!(!s.doc().unwrap().doc.images[&im.key].spot_plates().is_empty(), "the image stays");
+    let lost = vectorcraft_render::effects::SPOT_PLATES_RECOLORED;
+    assert!(!out["warning"].as_str().unwrap().contains(lost), "{}", out["warning"]);
+}

@@ -375,6 +375,23 @@ impl LeftOut {
         left_out.then_some(effects::ADJUSTMENTS_LEFT_OUT).into_iter().chain(recolored.then_some(effects::SPOT_PLATES_RECOLORED))
     }
 
+    /// Whether there are [`Self::adjusted_image_warnings`].
+    pub(crate) fn lost_adjusted_images(self) -> bool {
+        effects::adjusted_image_counts() != (self.adjustments, self.spot_plates)
+    }
+
+    /// `self`, with the losses of adjusted images so far forgotten that the art of `doc` over `regions`, the
+    /// parts of it that a file shows, doesn't have ([`super::fileio::adjusted_image_losses`]). A file that shows
+    /// no part of `doc` has none.
+    pub(crate) fn adjusted_images_over(self, doc: &Document, regions: &[Rect], held: super::fileio::HeldArt) -> Self {
+        if !self.lost_adjusted_images() {
+            return self;
+        }
+        let (left_out, recolored) = if regions.is_empty() { (false, false) } else { super::fileio::adjusted_image_losses(doc, regions, held) };
+        let now = effects::adjusted_image_counts();
+        Self { adjustments: if left_out { self.adjustments } else { now.0 }, spot_plates: if recolored { self.spot_plates } else { now.1 }, ..self }
+    }
+
     /// Whether [`effects::incomplete_bakes`] has changed since then.
     pub(crate) fn left_incomplete(self) -> bool {
         effects::incomplete_bakes() != self.incomplete
@@ -4190,8 +4207,10 @@ pub(super) fn export_pdf_noting(
     if fallback && !exported.warnings.iter().any(|w| w == warning) {
         exported.warnings.push(warning.into());
     }
-    // The caller checks which blends and document effects the pages show.
-    let left_out = LeftOut { blend_steps: effects::blend_steps_left_out(), ..left_out.without_incomplete_effects() };
+    // The caller checks which blends, document effects and adjusted images the pages show.
+    let (adjustments, spot_plates) = effects::adjusted_image_counts();
+    let blend_steps = effects::blend_steps_left_out();
+    let left_out = LeftOut { blend_steps, adjustments, spot_plates, ..left_out.without_incomplete_effects() };
     note_left_out(left_out, &mut exported.warnings);
     Ok((exported, lost))
 }
