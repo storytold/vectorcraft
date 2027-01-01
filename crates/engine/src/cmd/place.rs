@@ -936,7 +936,10 @@ fn linked_document(
 fn native_copy(name: String, format: &'static Format, src: PlacedFile<'_>, page: u32, bounding: bool, cmd: &str) -> Result<Loaded> {
     let a = match src.file {
         FileSource::File(_) => document::native_art(src.name, src.file, page, bounding, cmd)?,
-        memory => document::document_art(src.name, fileio::FileBytes::whole(memory)?, src.path, page, bounding, PageBox::Crop, cmd)?,
+        memory => {
+            let source = (fileio::FileBytes::whole(memory)?, None, PdfArtUse::Editable);
+            document::opened_document_art(src.name, source, Some(super::links::LinkBase::file(src.path)), page, bounding, PageBox::Crop, cmd)?
+        }
     };
     Ok(editable_copy(name, format, a))
 }
@@ -1406,10 +1409,11 @@ fn psd_objects(layers: &[Arc<Node>]) -> Vec<Node> {
         .collect()
 }
 
-/// What [`pdf_art`] reads a page for.
+/// What the art of a file is read for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PdfArtUse {
-    /// Objects of the document, whose type can be edited.
+    /// Objects of the document, whose type can be edited. Their links to missing files name the places that
+    /// the file's own folder gives them.
     Editable,
     /// A page that is only drawn.
     Preview,
@@ -1495,16 +1499,18 @@ fn pdf_art(
     } else {
         false
     };
-    // Linked images show their files, found from its folder, and those of missing files stay linked to
-    // that folder. Its placed documents can place this file again: one already being read further up, or
-    // past the most nested reads, keeps its links as stored, as a VectorCraft document's do.
+    // Linked images show their files, found from its folder. In an editable copy, those of missing files
+    // stay linked to that folder. Its placed documents can place this file again: one already being read
+    // further up, or past the most nested reads, keeps its links as stored, as a VectorCraft document's do.
     if alone
         && let Some(base) = base
         && let Some(_reading) = document::Reading::enter(bytes)
     {
         let links = super::links::resolve(&mut doc, base, false, false);
         fileio::clear_resolved_preview_notices(&doc, &mut warnings);
-        super::links::anchor_missing_relative(&mut doc, base);
+        if usage == PdfArtUse::Editable {
+            super::links::anchor_missing_relative(&mut doc, base);
+        }
         warnings.extend(links.warnings);
     }
     // A nested read Cancel cut short leaves a link unresolved; such art isn't returned to be cached.

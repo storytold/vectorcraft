@@ -483,7 +483,9 @@ fn a_drawing_saved_in_another_folder_finds_its_missing_images_beside_the_drawing
 #[test]
 fn the_missing_images_of_a_placed_drawing_are_saved_relative_to_the_document() {
     let (source, destination) = (Linked::new("placed-saved-source"), Linked::new("placed-saved-destination"));
-    std::fs::remove_file(source.0.join("img").join("photo.png")).unwrap();
+    for folder in [&source, &destination] {
+        std::fs::remove_file(folder.0.join("img").join("photo.png")).unwrap();
+    }
     let path = destination.0.join("art.vectorcraft").to_string_lossy().into_owned();
     page().execute("document.save", &json!({"path": path})).unwrap();
     let mut s = Session::new();

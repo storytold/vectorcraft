@@ -193,8 +193,9 @@ pub(crate) fn document_art<'a>(
 
 /// [`document_art`] of `source` and, for a PDF already read, `opened`: the PDF `source` as
 /// [`vectorcraft_pdf::open_pdf`] read it without a password, so its page is read without reading
-/// the file again. `usage` controls editing data checks and text size recovery for PDF pages.
-fn opened_document_art(
+/// the file again. `usage` controls editing data checks and text size recovery for PDF pages, and whether
+/// links to missing files stay linked to the folder of `base`.
+pub(super) fn opened_document_art(
     name: &str,
     (source, opened, usage): (fileio::FileBytes<'_>, Option<&vectorcraft_pdf::Opened>, PdfArtUse),
     base: Option<LinkBase<'_>>,
@@ -222,12 +223,12 @@ fn opened_document_art(
     // Reading an EPS file can draw the placed documents in it, each read here in turn: what is read
     // is kept on the heap, and shown by a function of its own, so that a level takes little stack.
     let l = Box::new(fileio::load(name, bytes)?);
-    loaded_art(l, &file, base.map(|base| (base, hash_bytes(bytes))), page, bounding, cmd)
+    loaded_art(l, &file, base.map(|base| (base, hash_bytes(bytes))), usage, page, bounding, cmd)
 }
 
-/// [`document_art`] of the VectorCraft document at `path`, whose reader takes the parts it needs of the
-/// open `file`.
-pub(crate) fn native_art(path: &str, file: FileSource<'_>, page: u32, bounding: bool, cmd: &str) -> Result<DocumentArt> {
+/// The art of the VectorCraft document at `path` for an editable copy, as [`opened_document_art`] gives it.
+/// The reader takes the parts it needs of the open `file`.
+pub(super) fn native_art(path: &str, file: FileSource<'_>, page: u32, bounding: bool, cmd: &str) -> Result<DocumentArt> {
     let name = fileio::file_name(path);
     check_size(&name, file.len(), cmd)?;
     let read = fileio::load_source(path, file).and_then(|l| {
@@ -238,7 +239,7 @@ pub(crate) fn native_art(path: &str, file: FileSource<'_>, page: u32, bounding: 
     // A file that changed while it was read is the error, whatever the reader made of it.
     file.finish()?;
     let (l, hash) = read?;
-    loaded_art(l, &name, Some((LinkBase::file(Some(path)), hash)), page, bounding, cmd)
+    loaded_art(l, &name, Some((LinkBase::file(Some(path)), hash)), PdfArtUse::Editable, page, bounding, cmd)
 }
 
 /// The most bytes to read of a file of `len` bytes: [`MAX_FILE`], or all of a longer file that the free
@@ -285,19 +286,20 @@ pub(super) fn held<'a>(name: &str, file: FileSource<'a>, cmd: &str) -> Result<fi
 }
 
 /// The art of the document `l`, read from the file `file`, as [`opened_document_art`] gives it.
-/// `base`: where its links are looked for from, and the hash of the file.
+/// `base`: where its links are looked for from, and the hash of the file. `usage`: what the art is for.
 #[inline(never)]
 fn loaded_art(
     mut l: Box<fileio::Loaded>,
     file: &str,
     base: Option<(LinkBase<'_>, String)>,
+    usage: PdfArtUse,
     page: u32,
     bounding: bool,
     cmd: &str,
 ) -> Result<DocumentArt> {
-    // Its linked images show their files, and those of missing files stay linked to its folder. Its
-    // placed documents stay as they are, unless their stored bytes are lost, when resolving reads their
-    // files, which can place this one again.
+    // Its linked images show their files. In an editable copy, those of missing files stay linked to its
+    // folder. Its placed documents stay as they are, unless their stored bytes are lost, when resolving
+    // reads their files, which can place this one again.
     // A document already being read further up, or past [`MAX_NESTED_READS`] of them, has its links
     // left as stored.
     let keeps_layers = base.is_none();
@@ -306,7 +308,9 @@ fn loaded_art(
     {
         let links = super::super::links::resolve(&mut l.doc, base, false, false);
         l.clear_resolved_link_warnings();
-        super::super::links::anchor_missing_relative(&mut l.doc, base);
+        if usage == PdfArtUse::Editable {
+            super::super::links::anchor_missing_relative(&mut l.doc, base);
+        }
         l.warnings.extend(links.warnings);
     }
     vectorcraft_doc::cancel::check()?;
@@ -449,10 +453,16 @@ pub(crate) fn read_document(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<
     let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     #[cfg(test)]
     DOCUMENT_READS.with(|n| n.set(n.get() + 1));
-    let a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
+    let a = document_art(p.link.name(), bytes, known_path(p), p.page(), p.bounding, p.page_box, "draw").ok()?;
     let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
     let (doc, art) = doc.read_with_open_fills_hidden(art);
     Some((doc, art, a.frame))
+}
+
+/// The path of the file of `p`, from whose folder its links are followed. A file that was never found can
+/// have a path without a root, which names no folder.
+fn known_path(p: &PlacedDocument) -> Option<&str> {
+    Some(p.link.path.as_str()).filter(|path| Path::new(path).has_root())
 }
 
 #[cfg(test)]
@@ -2501,7 +2511,7 @@ fn expand_copies(
     let DocumentArt { doc: mut src, mut nodes, clip, frame, flows_between_layers, .. } = opened_document_art(
         p.link.name(),
         ((&bytes).into(), None, PdfArtUse::Editable),
-        Some(LinkBase::file(Some(&p.link.path))),
+        Some(LinkBase::file(known_path(p))),
         p.page(),
         p.bounding,
         p.page_box,
