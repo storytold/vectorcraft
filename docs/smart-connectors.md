@@ -84,7 +84,8 @@ Direct Selection and Smart Connector tools. Each drag is one undo step and Esc c
 
 More ways to edit:
 
-- **Next route:** double-click a dot.
+- **Next route:** double-click a dot of a connector that is selected. A double-click that selects the connector
+  with its first click, or one on its label, is a double-click on the connector ([Labels](#labels)).
 - **Add or remove a waypoint** of a straight or curved route: press with Cmd (Ctrl) on the line or on a waypoint,
   without moving. An elbow has no waypoints to add this way: drag its legs.
 - **Move the whole connector:** press elsewhere on the line and drag, when its ends are free.
@@ -98,6 +99,9 @@ More ways to edit:
 With a connector selected, the Contextual Task Bar changes its route, corner radius, arrowheads, weight, dashes and
 color. The Properties panel's **Smart Connector** section changes its route, corner radius and the port of each end,
 and switches its arrowheads and dashes. Weight, color and every other stroke setting are in the Stroke panel.
+The first arrowhead a connector gets there has its tip on the connector's end, so that it touches the shape. A
+stroke has one arrowhead alignment for both ends: a connector that has an arrowhead keeps its alignment when it gets
+the other one.
 
 ### By keyboard
 
@@ -124,6 +128,13 @@ connector has one label; double-clicking a connector that has one selects it.
   place on the route nearest to where you put it. A change of its type size or its lines leaves it centered there.
 - It is deleted with its connector, and Duplicate, Copy and Paste take it along with its connector. So do Group, New
   Symbol, Redefine Symbol and Duplicate Linked, and Hide hides it with its connector.
+- It stays directly above its connector when the connector is arranged (Bring to Front, Bring Forward, Send
+  Backward, Send to Back, Send to Current Layer).
+- A command that puts other art in the place of the connector, such as Outline Stroke or Expand, leaves the label
+  as ordinary type. Rasterize has it in the image.
+- An export of the selection, an asset collected for export and a pattern made of the connector have its label too.
+  With a file or an asset for each object, the label is in the one of its connector.
+- Each copy of a connector in an expanded Repeat keeps its label.
 
 ## What a connector keeps
 

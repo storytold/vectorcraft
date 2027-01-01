@@ -825,6 +825,38 @@ fn an_attached_end_keeps_the_keyboard_with_the_connector_tool() {
     assert!(info(&panel)["end"].is_null(), "the arrow key moves the end off its port: {}", info(&panel));
 }
 
+/// A double click on the middle of a connector that is not selected is one on the connector: it gets its label and
+/// keeps its route, though the first click put a dot under the second. On a connector that is selected already, the
+/// double click on the dot gives the next route.
+#[test]
+fn a_double_click_on_the_middle_changes_the_route_only_of_a_connector_that_was_selected() {
+    use crate::tests::panel_harness::Panel;
+    let mut unselected = app();
+    let id = unselected.run("connector.create", json!({"start": [60, 80], "end": [260, 80], "route": "straight"})).unwrap()["id"].clone();
+    unselected.run("select.set", json!({"ids": []})).unwrap();
+    unselected.select_tool("selection");
+    let mut panel = Panel::new(unselected, crate::canvas::show);
+    let info = |panel: &Panel| panel.app().run("connector.get", json!({"id": id})).unwrap();
+    let middle = panel.app().canvas_view().unwrap().to_screen(Point::new(160.0, 80.0));
+
+    panel.double_click_at(middle);
+    assert_eq!(info(&panel)["route"], "straight", "the route stays");
+    assert!(!info(&panel)["label"].is_null(), "the connector has its label: {}", info(&panel));
+
+    // A connector that is selected, in a canvas of its own: these two clicks are not counted on from the two before.
+    let mut selected = app();
+    let id = selected.run("connector.create", json!({"start": [60, 80], "end": [260, 80], "route": "straight"})).unwrap()["id"].clone();
+    selected.run("connector.set", json!({"id": id, "waypoints": [[160, 140]]})).unwrap();
+    selected.run("select.set", json!({"ids": [id]})).unwrap();
+    selected.select_tool("selection");
+    let mut panel = Panel::new(selected, crate::canvas::show);
+    let info = |panel: &Panel| panel.app().run("connector.get", json!({"id": id})).unwrap();
+    let dot = panel.app().canvas_view().unwrap().to_screen(Point::new(110.0, 110.0));
+    panel.frame();
+    panel.double_click_at(dot);
+    assert_ne!(info(&panel)["route"], "straight", "the double click on a dot of a selected connector gives the next route");
+}
+
 /// Each handle of a selected connector is a focus stop. On the focused handle the arrow keys move a waypoint and an
 /// end, Delete removes a waypoint, Enter makes a waypoint of a plus sign, and Tab goes on to the next handle.
 #[test]

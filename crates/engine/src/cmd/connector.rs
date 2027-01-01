@@ -130,19 +130,21 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(id) => {
             let node = id.as_u64().and_then(|id| st.doc.node(NodeId(id)));
-            let found = node.and_then(|node| Some((node.extras().connector?, Appearance::clone(&node.appearance))));
+            let found = node.and_then(|node| Some((node.extras().connector?, Appearance::clone(&node.appearance), node.geometric_bounds())));
             Some(found.ok_or_else(|| bad(CREATE, "`like` must be the id of a smart connector"))?)
         }
     };
-    let route = route_param(p, CREATE)?.or(like.as_ref().map(|(connector, _)| connector.route)).unwrap_or(Route::Straight);
-    let radius = like.as_ref().and_then(|(connector, _)| connector.radius);
+    let route = route_param(p, CREATE)?.or(like.as_ref().map(|(connector, ..)| connector.route)).unwrap_or(Route::Straight);
+    let radius = like.as_ref().and_then(|(connector, ..)| connector.radius);
+    // Where the followed connector is: a gradient placed on it lies at the same place on the new one.
+    let like_bounds = like.as_ref().and_then(|(.., bounds)| *bounds);
     let parent = st.target_parent_for_path()?;
     let arrow = match given(p, "arrow") {
         None => None,
         Some(_) => Some(switch_or(p, "arrow", false, CREATE)?),
     };
     let mut look = match like {
-        Some((_, appearance)) => super::newart::NewArt::plain(appearance),
+        Some((_, appearance, _)) => super::newart::NewArt::plain(appearance),
         None => {
             let stroke = if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() };
             super::newart::NewArt::plain_stroke(&s.paint, stroke, s.paint.stroke_width.max(1.0))
@@ -174,6 +176,9 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         let id = doc.alloc_id();
         let mut node = Node::path(id, route.path_through(from, to, &waypoints, radius), Appearance::default());
         look.place(&mut node);
+        if let (Some(from), Some(to)) = (like_bounds, node.geometric_bounds()) {
+            node.appearance.rebase_gradients(from, to);
+        }
         node.extras_mut().connector = Some(Connector { route, start, end, keep_copied_route: false, radius });
         node.extras_mut().connector_waypoints = waypoints;
         doc.insert(parent, usize::MAX, node)?;
@@ -349,12 +354,22 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 /// ([`with_labels`]), each object once: a command that takes a connector into a group or a symbol, or hides it,
 /// takes its label too. `roots` as they are when no label is added.
 pub(crate) fn with_labels_once(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    labels_once(doc, roots, true)
+}
+
+/// [`with_labels_once`] for a command that reads the objects and leaves them as they are, as an export does: a
+/// label that is locked goes with its connector too.
+pub(crate) fn with_labels_read(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    labels_once(doc, roots, false)
+}
+
+fn labels_once(doc: &Document, roots: &[NodeId], editable: bool) -> Vec<NodeId> {
     let mut all = with_labels(doc, roots);
     let mut seen = std::collections::HashSet::new();
     let mut at = 0;
     all.retain(|id| {
         at += 1;
-        seen.insert(*id) && (at <= roots.len() || doc.is_editable(*id))
+        seen.insert(*id) && (at <= roots.len() || !editable || doc.is_editable(*id))
     });
     if all.len() == roots.len() {
         return roots.to_vec();
@@ -471,8 +486,10 @@ fn label(s: &mut Session, p: &Value) -> Result<Value> {
 /// Keeps each connector label at its place on its connector's route, in the same history step as the edit that
 /// changed the route. A label whose center is not where it was put has been moved by hand: it takes the place on
 /// the route nearest to where it is now. A label whose connector is gone goes with it, and one whose connector is
-/// an ordinary path now is type like any other.
-pub(crate) fn refresh_labels(doc: &mut Arc<Document>, selection: &mut Selection) {
+/// an ordinary path now is type like any other. So is one whose connector the edit replaced with other art, as
+/// Outline Stroke and Expand do: the connector is gone and the document has art that `before`, the document
+/// before the edit, did not have.
+pub(crate) fn refresh_labels(before: Option<&Document>, doc: &mut Arc<Document>, selection: &mut Selection) {
     enum Change {
         Remove,
         Unlink,
@@ -485,9 +502,17 @@ pub(crate) fn refresh_labels(doc: &mut Arc<Document>, selection: &mut Selection)
         }
     });
     let mut changes = Vec::new();
+    let mut replaced = None;
     for (id, label, center, position) in labels {
         let Some(connector) = doc.node(label.connector) else {
-            changes.push((id, Change::Remove));
+            let replaced = *replaced.get_or_insert_with(|| {
+                before.is_some_and(|before| {
+                    let mut new = false;
+                    doc.walk(|node| new |= before.node(node.id).is_none());
+                    new
+                })
+            });
+            changes.push((id, if replaced { Change::Unlink } else { Change::Remove }));
             continue;
         };
         let Some(route) = connector.path_data().filter(|_| connector.extras().connector.is_some()) else {
@@ -2097,6 +2122,116 @@ mod tests {
             let doc = &session.active().unwrap().doc;
             assert!(doc.node(label).is_none(), "{command}: the label is not left on the canvas");
             assert_eq!(labels_in(&doc.symbol(&name).unwrap().art), 1, "{command}: the symbol has the label of its connector");
+        }
+    }
+
+    /// A session with a labeled connector, selected: the connector and its label.
+    fn labeled_connector(session: &mut Session) -> (NodeId, NodeId) {
+        let id = session.execute("connector.create", &json!({"start": [20, 40], "end": [220, 40]})).unwrap()["id"].clone();
+        let label = session.execute("connector.label", &json!({"id": id, "text": "yes"})).unwrap()["id"].clone();
+        session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        (NodeId(id.as_u64().unwrap()), NodeId(label.as_u64().unwrap()))
+    }
+
+    /// Outline Stroke and Expand put other art in the place of a connector: its label stays, as ordinary type.
+    /// Rasterize has the label in the image.
+    #[test]
+    fn a_label_stays_as_type_when_other_art_replaces_its_connector_and_is_in_its_image() {
+        for (command, params) in [("object.path.outlineStroke", json!({})), ("object.expand", json!({"fill": false, "stroke": true}))] {
+            let mut session = Session::new();
+            session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+            let (wire, label) = labeled_connector(&mut session);
+            session.execute(command, &params).unwrap();
+            let doc = &session.active().unwrap().doc;
+            assert!(doc.node(wire).is_none_or(|node| node.extras().connector.is_none()), "{command}: the connector is other art now");
+            let label = doc.node(label).unwrap_or_else(|| panic!("{command}: the label is kept"));
+            assert!(
+                matches!(label.kind, vectorcraft_doc::NodeKind::Text(_)) && label.extras().connector_label.is_none(),
+                "{command}: the label is ordinary type"
+            );
+        }
+
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let (wire, label) = labeled_connector(&mut session);
+        let alone = session.active().unwrap().doc.node(wire).unwrap().visual_bounds();
+        let image = session.execute("object.rasterize", &json!({"ppi": 72})).unwrap()["id"].as_u64().unwrap();
+        let doc = &session.active().unwrap().doc;
+        assert!(doc.node(wire).is_none() && doc.node(label).is_none(), "the image replaces both");
+        let (image, alone) = (doc.node(NodeId(image)).unwrap().visual_bounds().unwrap(), alone.unwrap());
+        assert!(image.height() > alone.height() + 1.0, "the image is as tall as the label, not as the line: {image:?}, {alone:?}");
+    }
+
+    /// A gradient placed on the stroke of the followed connector lies on the new connector as it lies on that one.
+    #[test]
+    fn a_gradient_placed_on_the_followed_connector_moves_to_the_new_one() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let first = session.execute("connector.create", &json!({"start": [20, 40], "end": [220, 60]})).unwrap()["id"].as_u64().unwrap();
+        session.execute("paint.setGradientGeom", &json!({"ids": [first], "stroke": true, "start": [20, 40], "end": [220, 60]})).unwrap();
+        let geom = |session: &Session, id: u64| {
+            let node = session.active().unwrap().doc.node(NodeId(id)).unwrap();
+            let Paint::Gradient(gradient) = &node.appearance.stroke().unwrap().paint else { panic!("no gradient on the stroke") };
+            gradient.geom.expect("a placed gradient")
+        };
+        let by = 300.0;
+        let next = session.execute("connector.create", &json!({"start": [20, 40.0 + by], "end": [220, 60.0 + by], "like": first})).unwrap();
+        let (was, now) = (geom(&session, first), geom(&session, next["id"].as_u64().unwrap()));
+        assert!(now.start.y.min(now.end.y) > was.start.y.max(was.end.y), "the gradient is on the new connector: {was:?}, {now:?}");
+        let moved = session.execute("connector.create", &json!({"start": [20, 40], "end": [220, 60], "like": first})).unwrap();
+        let same = geom(&session, moved["id"].as_u64().unwrap());
+        assert!(same.start.distance(was.start) < 1e-6 && same.end.distance(was.end) < 1e-6, "a connector at the same place has it at the same place");
+    }
+
+    /// A selected connector is exported with its label, and collected for export and made a pattern tile with it.
+    #[test]
+    fn a_label_is_exported_collected_and_made_a_pattern_with_its_connector() {
+        let texts = |art: &[Arc<Node>]| {
+            let mut count = 0;
+            art.iter().for_each(|node| node.walk(&mut |n| count += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Text(_)))));
+            count
+        };
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let (wire, label) = labeled_connector(&mut session);
+        let st = session.active().unwrap();
+        let alone = st.doc.node(wire).unwrap().visual_bounds().unwrap();
+        let (exported, bounds) = crate::cmd::fileio::selection_doc(st, "document.exportSelection", "svg").unwrap();
+        assert_eq!(texts(&exported.layers), 1, "the exported selection has the label");
+        assert!(bounds.height() > alone.height() + 1.0, "and room for it: {bounds:?}, {alone:?}");
+        let only = crate::cmd::fileio::export_source(st, &json!({"selectedOnly": true})).unwrap();
+        assert_eq!(texts(&only.layers), 1, "`selectedOnly` has the label");
+
+        let assets = session.execute("assets.add", &json!({})).unwrap();
+        assert_eq!(assets["added"], 1);
+        let doc = &session.active().unwrap().doc;
+        assert_eq!(doc.assets[0].nodes, vec![wire, label], "one asset of the connector and its label");
+
+        let name = session.execute("object.pattern.make", &json!({"edit": false})).unwrap()["name"].as_str().unwrap().to_string();
+        let doc = &session.active().unwrap().doc;
+        assert_eq!(texts(&doc.patterns.iter().find(|pattern| pattern.name == name).unwrap().art), 1, "the tile has the label");
+    }
+
+    /// The label lies directly above its connector after the connector is brought up past other art or sent to
+    /// another layer.
+    #[test]
+    fn a_label_stays_directly_above_its_connector_when_the_connector_is_arranged() {
+        for command in ["object.arrange.bringToFront", "object.arrange.bringForward", "object.arrange.sendToCurrentLayer"] {
+            let mut session = Session::new();
+            session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+            let (wire, label) = labeled_connector(&mut session);
+            let above = session.execute("shape.rectangle", &json!({"x": 100, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+            if command.ends_with("Layer") {
+                session.execute("layer.new", &json!({"top": true})).unwrap();
+            }
+            session.execute("select.set", &json!({"ids": [wire.0]})).unwrap();
+            session.execute(command, &json!({})).unwrap();
+            let doc = &session.active().unwrap().doc;
+            let place = |id: NodeId| doc.index_path(id).unwrap();
+            let (mut next, at) = (place(wire), place(label));
+            *next.last_mut().unwrap() += 1;
+            assert_eq!(at, next, "{command}: the label is the object above its connector");
+            assert!(place(wire) > place(NodeId(above)), "{command}: the connector is above the rectangle");
         }
     }
 

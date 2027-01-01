@@ -45,11 +45,21 @@ pub fn only_connectors(doc: &Document, selection: &Selection) -> bool {
 /// What a double-click at `p` on connector `id` does with the Selection and Direct Selection tools: it gives the
 /// connector its label where it was clicked, and the Type tool, which takes the click again, edits the label there.
 /// A connector that has its label has it selected.
-pub(crate) fn label_at(cx: &ToolContext, id: NodeId, p: Point) -> Vec<Action> {
+pub fn label_at(cx: &ToolContext, id: NodeId, p: Point) -> Vec<Action> {
     let mut labelled = false;
     cx.doc.walk(|n| labelled |= n.extras().connector_label.is_some_and(|label| label.connector == id));
     let label = Action::Exec("connector.label".into(), json!({ "id": id.0, "at": [p.x, p.y] }));
     if labelled { vec![label] } else { vec![label, Action::SwitchTool("type".into())] }
+}
+
+/// Whether `p` is on the label of connector `id`. The canvas gives a double-click there to the label, also where a
+/// handle of the connector lies on it.
+pub fn on_label(cx: &ToolContext, id: NodeId, p: Point) -> bool {
+    let mut on = false;
+    cx.doc.walk(|n| {
+        on |= n.extras().connector_label.is_some_and(|label| label.connector == id) && n.geometric_bounds().is_some_and(|bounds| bounds.contains(p));
+    });
+    on
 }
 
 /// The connector that a press or a marquee on its label `id` selects with the Selection, Direct Selection and Group

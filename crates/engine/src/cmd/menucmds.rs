@@ -1410,6 +1410,8 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, "Don't Fill Open Paths hides the fills, and nothing else would be drawn"));
         }
     }
+    // A smart connector's label is in the image with it.
+    let roots = super::connector::with_labels_once(&st.doc, &roots);
     let nodes: Vec<Node> = roots.iter().filter_map(|id| st.doc.node(*id).cloned()).collect();
     let failed = vectorcraft_render::decode_failures();
     let mut image = rasterize_whole_art(&st.doc, nodes, p, C)?;

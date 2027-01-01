@@ -894,6 +894,34 @@ pub(super) fn handle_key(app: &mut VectorcraftApp, view: &CanvasView, index: u64
     }
 }
 
+/// A double click at `p` on a dot of connector `id`. On a connector that was selected before the double click it
+/// gives the next route. When the first of the two clicks selected the connector, the dot was not there to be
+/// clicked: the double click is one on the connector, which gives it a label or selects the one it has, as a double
+/// click anywhere else on its line does with `tool`. So is a double click on the label, which a dot can lie on.
+fn double_click_dot(app: &mut VectorcraftApp, tool: &str, id: vectorcraft_doc::NodeId, p: Point, selected_before: bool) {
+    let info = app.view_info();
+    let labels = matches!(tool, "selection" | "directSelection");
+    if selected_before && !(labels && app.session.with_tool_context(info, |cx| connector_edit::on_label(cx, id, p))) {
+        next_route(app, id);
+        return;
+    }
+    if !labels {
+        return;
+    }
+    let before = app.session.tool_id();
+    let actions = app.session.with_tool_context(info, |cx| connector_edit::label_at(cx, id, p));
+    let result = app.session.apply_actions(actions);
+    super::apply_requests(app, result);
+    // A new label is edited at once, as after a double click on the line ([`super::tool_adapter`]).
+    if before != "type" && app.session.tool_id() == "type" {
+        app.session.set_tool_option("prevTool", &serde_json::json!(before));
+        app.session.set_tool_option("editAtPress", &serde_json::json!(true));
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            super::tool_adapter::dispatch(app, &PointerEvent::new(kind, p.x, p.y), info);
+        }
+    }
+}
+
 /// Gives connector `id` the route after its own, in the order the options list them.
 pub(super) fn next_route(app: &mut VectorcraftApp, id: vectorcraft_doc::NodeId) {
     use vectorcraft_doc::connector::Route;
@@ -974,21 +1002,33 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         // The lent tool takes the press as a plain one, as the session lends it. A connector's handles are the same
         // with every tool, and read Cmd themselves.
         mods.cmd &= !lent || widget == Widget::Connector;
-        // The line of a connector that a click, not a drag, is released on.
+        // The dot on the line of a connector that a click, not a drag, is released on, and where.
         let clicked = match (&held, g) {
-            (Some(Held { drag: Drag::Connector(drag), .. }), Gesture::Release(_)) if !drag.moved() => drag.line(),
+            (Some(Held { drag: Drag::Connector(drag), .. }), Gesture::Release(p)) if !drag.moved() => drag.line().map(|id| (id, p)),
             _ => None,
         };
         advance(app, &mut held, widget, g, mods);
         if widget != Widget::Connector {
             continue;
         }
-        // A double click on a connector's line gives it the next route.
-        if let Some(id) = clicked
-            && !(mods.cmd || mods.alt || mods.shift)
-            && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
-        {
-            next_route(app, id);
+        let Some((id, p)) = clicked.filter(|_| !(mods.cmd || mods.alt || mods.shift)) else { continue };
+        // The click before this one, when it was on a dot of the same connector and close enough in time to be the
+        // first of a double click: the connector was selected before the double click began.
+        let click_id = super::canvas_id(win).with("connector_dot_click");
+        let now = ui.input(|i| i.time);
+        let within = ui.ctx().options(|o| o.input_options.max_double_click_delay + o.input_options.max_click_duration);
+        let first: Option<(vectorcraft_doc::NodeId, f64)> = ui.data(|d| d.get_temp(click_id));
+        let double = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+        ui.data_mut(|d| {
+            if double {
+                d.remove::<(vectorcraft_doc::NodeId, f64)>(click_id);
+            } else {
+                d.insert_temp(click_id, (id, now));
+            }
+        });
+        if double {
+            let selected_before = first.is_some_and(|(on, at)| on == id && now - at <= within);
+            double_click_dot(app, tool, id, p, selected_before);
         }
     }
     ui.data_mut(|d| {

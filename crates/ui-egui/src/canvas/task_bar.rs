@@ -321,12 +321,16 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     // Smart connectors alone: the bar has the connector's own controls in place of a path's actions, which do not
     // apply to a line the app routes.
     let connector = (app.session.tool_id() != "artboard" && vectorcraft_tools::connector_edit::only_connectors(&st.doc, &st.selection)).then(|| {
+        // The strokes the bar's controls show ([`crate::toolbar::connector_bar`]): the shown stroke for the first
+        // connector, and for each the one that `stroke.set` changes.
+        let look = |s: &vectorcraft_doc::StrokeLayer| (s.start_arrow.clone(), s.end_arrow.clone(), s.dash.clone(), s.width);
+        let item = app.session.appearance_item();
         let shown = |id: &vectorcraft_doc::NodeId| {
             let node = st.doc.node(*id)?;
-            let stroke = node.appearance.painted_strokes().next().map(|s| (s.start_arrow.clone(), s.end_arrow.clone(), s.dash.clone(), s.width));
-            Some(format!("{:?} {stroke:?}", node.extras().connector))
+            Some(format!("{:?} {:?}", node.extras().connector, crate::toolbar::targeted_stroke(node, item).map(look)))
         };
-        st.selection.objects.iter().filter_map(shown).collect::<Vec<_>>().join("\n")
+        let first = format!("{:?}", app.session.shown_stroke().as_ref().map(look));
+        std::iter::once(first).chain(st.selection.objects.iter().filter_map(shown)).collect::<Vec<_>>().join("\n")
     });
     let mut items: Vec<Action> = vec![];
     let none = || json!({});

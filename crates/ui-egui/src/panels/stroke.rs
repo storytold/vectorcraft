@@ -914,8 +914,9 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The start and the end arrowhead of `st`, each a list of the heads drawn as the canvas draws them; a pick sets
-/// that head on the selection's stroke, with its tip on the end point where `tip` is set (a smart connector's
-/// head touches the shape its end is attached to). Returns whether either was used. The Stroke panel and a smart connector's
+/// that head on the selection's stroke. Where `tip` is set, the first head a stroke gets has its tip on the end point
+/// (a smart connector's head touches the shape its end is attached to); a stroke that has a head keeps the alignment
+/// it has, which is one for both ends. Returns whether either was used. The Stroke panel and a smart connector's
 /// Contextual Task Bar show them. A head that `mixed` marks (the start, the end) differs among the selected objects
 /// and is shown as mixed.
 pub(crate) fn arrow_selects(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, tip: bool, mixed: [bool; 2]) -> bool {
@@ -932,6 +933,8 @@ pub(crate) fn arrow_selects(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&S
         (st.and_then(|s| s.start_arrow.clone()), true, tl!("Start arrowhead"), "startArrow"),
         (st.and_then(|s| s.end_arrow.clone()), false, tl!("End arrowhead"), "endArrow"),
     ];
+    // A stroke with a head has its alignment already, and the other head is drawn by it.
+    let tip = tip && mixed == [false, false] && heads.iter().all(|(head, ..)| head.is_none());
     for (head, start, label, key) in &heads {
         let (start, key) = (*start, *key);
         let shown = if mixed[usize::from(!start)] { Mixed::Mixed } else { Mixed::Same(head.clone()) };

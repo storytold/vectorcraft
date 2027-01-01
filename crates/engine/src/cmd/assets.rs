@@ -165,7 +165,15 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let name = super::recorded_text(p, "name", C)?.and_then(clean_name);
     let multiple = recorded_switch_or(p, "multiple", true, C)?;
-    let sets: Vec<Vec<NodeId>> = if multiple { ids.iter().map(|id| vec![*id]).collect() } else { vec![ids] };
+    // A smart connector's label is in the asset of its connector.
+    let d = &s.doc()?.doc;
+    let sets: Vec<Vec<NodeId>> = if multiple {
+        let sets: Vec<Vec<NodeId>> = ids.iter().map(|id| super::connector::with_labels_read(d, &[*id])).collect();
+        let taken: HashSet<NodeId> = sets.iter().zip(&ids).flat_map(|(set, id)| set.iter().copied().filter(move |held| held != id)).collect();
+        sets.into_iter().zip(&ids).filter(|(_, id)| !taken.contains(id)).map(|(set, _)| set).collect()
+    } else {
+        vec![super::connector::with_labels_read(d, &ids)]
+    };
     if name.is_some() && sets.len() > 1 {
         return Err(bad(C, "a name names one asset: give multiple: false, or one object"));
     }

@@ -212,7 +212,7 @@ fn refresh_path_attachments(
         snapped |= cmd::keep_aligned_in(current, &placed);
     }
     if connectors {
-        cmd::connector::refresh_labels(doc, selection);
+        cmd::connector::refresh_labels(Some(before), doc, selection);
     }
     snapped
 }
@@ -300,7 +300,7 @@ fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selecti
     }
     if doc.connectors {
         // The labels of the connectors routed again here go with them in the same step.
-        cmd::connector::refresh_labels(doc, selection);
+        cmd::connector::refresh_labels(None, doc, selection);
     }
     Ok(snapped)
 }

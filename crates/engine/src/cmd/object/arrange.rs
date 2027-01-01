@@ -12,7 +12,8 @@ pub(super) enum Arrange {
 }
 
 pub(super) fn arrange(s: &mut Session, how: Arrange) -> Result<Value> {
-    let mut ids = selected_roots(s)?;
+    // A smart connector's label stays directly above it, so that its backing covers the line.
+    let mut ids = crate::cmd::connector::with_labels_once(&s.doc()?.doc, &selected_roots(s)?);
     if matches!(how, Arrange::Forward | Arrange::Front) {
         ids.reverse();
     }
@@ -76,6 +77,8 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
     let ids = selected_roots(s)?;
     // Ids are reused after undo: the remembered current layer must still be a layer.
     let st = s.doc()?;
+    // A smart connector's label goes to the layer with it.
+    let ids = crate::cmd::connector::with_labels_once(&st.doc, &ids);
     let layer = st.current_layer().or_else(|| st.doc.default_layer()).ok_or_else(|| EngineError::Other("no current layer".into()))?;
     // When the current layer is hidden or locked, or is inside a hidden or locked layer, the
     // command fails with the error that `DocState::target_parent` gives for new art.

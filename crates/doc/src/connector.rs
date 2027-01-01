@@ -1534,6 +1534,36 @@ mod tests {
         }
     }
 
+    /// Art with a labeled connector twice, as a Repeat has it: once the second copy has IDs of its own, its label
+    /// names its own connector.
+    #[test]
+    fn repeated_art_keeps_each_label_with_its_own_connector() {
+        use std::sync::Arc;
+        for grouped in [false, true] {
+            let mut doc = Document::new(500.0, 500.0);
+            let mut first = joined(&mut doc, 0.0);
+            let mut label = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(60.0, 5.0, 80.0, 15.0)), Appearance::default_art());
+            label.extras_mut().connector_label = Some(Label { connector: first[2].id, at: 0.5, offset: Vec2::ZERO, placed: Point::new(70.0, 10.0) });
+            first.push(Arc::new(label));
+            let second = first.clone();
+            let children =
+                if grouped { [first, second].map(|art| Arc::new(Node::group(doc.alloc_id(), art))).to_vec() } else { [first, second].concat() };
+            let mut art = Node::group(doc.alloc_id(), children);
+            doc.with_connectors_kept(&mut art, |doc, art| {
+                let children = art.children_mut().unwrap();
+                let repeated = if grouped { Arc::make_mut(&mut children[1]).children_mut().unwrap().as_mut_slice() } else { &mut children[4..] };
+                repeated.iter_mut().for_each(|n| Arc::make_mut(n).id = doc.alloc_id());
+            });
+            let children = art.children().unwrap();
+            let kept: Vec<Arc<Node>> =
+                if grouped { children.iter().flat_map(|group| group.children().unwrap().clone()).collect() } else { children.clone() };
+            assert_ne!(kept[2].id, kept[6].id);
+            for copy in kept.chunks(4) {
+                assert_eq!(copy[3].extras().connector_label.map(|label| label.connector), Some(copy[2].id), "grouped: {grouped}");
+            }
+        }
+    }
+
     /// A drawn copy keeps the end whose port is there and detaches the one whose object the art moved.
     #[test]
     fn a_drawn_copy_detaches_an_end_away_from_its_port() {

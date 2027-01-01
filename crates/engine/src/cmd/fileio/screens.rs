@@ -2638,12 +2638,15 @@ fn items(
     rows: &[Row],
     art: Option<crate::cmd::links::LinkBase<'_>>,
 ) -> Result<Vec<Item>> {
+    // A selected smart connector is written with its label: in the file of the selection, and in its own file when
+    // each object has one.
+    let with_labels = crate::cmd::connector::with_labels_read(doc, selected);
     // Without the Full Document or artboards, the crops of the objects cut out.
     let cut_out: Option<Vec<NodeId>> = match (&o.assets, &o.layers) {
         _ if art.is_none() || o.full_document => None,
         (Some(ids), _) => Some(ids.iter().filter_map(|id| doc.asset(*id)).flat_map(|a| a.nodes.iter().copied()).collect()),
         (None, Some(ids)) => Some(ids.iter().flat_map(|id| layer_art(doc, *id)).collect()),
-        (None, None) => selection.map(|_| selected.to_vec()),
+        (None, None) => selection.map(|_| with_labels.clone()),
     };
     let crops = art.zip(cut_out).map(|(base, ids)| OutputCrops::of(doc, &ids, base));
     // The art of `ids` alone, as an item named `name`, cut once for each crop the rows need in
@@ -2749,7 +2752,7 @@ fn items(
             let row_kinds = RowArt::of_rows(rows);
             for id in selected {
                 let name = doc.node(*id).map(|n| n.display_name()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Selection".into());
-                let cuts = cuts_of(&[*id], &name);
+                let cuts = cuts_of(&crate::cmd::connector::with_labels_read(doc, &[*id]), &name);
                 // The rows whose file shows nothing of the object write none of it.
                 let empty = match art {
                     Some(base) => empty_cuts(&cuts, &row_kinds, base),
@@ -2759,7 +2762,7 @@ fn items(
                     pieces.push((name, cuts, empty));
                 }
             }
-        } else if let Some(cuts) = alone(selected, "Selection") {
+        } else if let Some(cuts) = alone(&with_labels, "Selection") {
             pieces.push(("Selection".to_string(), cuts, Vec::new()));
         }
         if pieces.is_empty() {

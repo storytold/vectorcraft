@@ -520,6 +520,8 @@ fn pattern_make(s: &mut Session, p: &Value) -> Result<Value> {
     if roots.is_empty() {
         return Err(bad(C, "select the art for the pattern tile"));
     }
+    // A smart connector's label is in the tile with it.
+    let roots = super::connector::with_labels_read(&s.doc()?.doc, &roots);
     let tt = tile_type_param(p, C, TileType::Grid)?;
     check_numbers(p, &["width", "height"], C)?;
     let (w, h) = (p.get("width").and_then(Value::as_f64), p.get("height").and_then(Value::as_f64));

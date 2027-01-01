@@ -56,7 +56,7 @@ impl ConnectorScopes {
     }
 
     /// Points the connectors of `n`, a tree that kept its shape while some of its nodes got new IDs, at
-    /// the new IDs of their targets. `source` is the tree with the IDs from before. A target that is not
+    /// the new IDs of their targets, and each connector label at the new ID of its connector. `source` is the tree with the IDs from before. A target that is not
     /// in the tree stays. A dimension whose target repeats without one next to it measures the first.
     fn follow(&mut self, source: &Node, n: &mut Node) {
         let at = self.next;
@@ -67,6 +67,7 @@ impl ConnectorScopes {
             Some(targets) => self.target(at, source.id, id).or_else(|| (kept_id && targets.iter().any(|&(_, new)| new == id)).then_some(id)),
         };
         restore_connector(source, n, renamed);
+        restore_label(source, n, renamed);
         if self.dimensions
             && let Some(mut measured) = source.extras().dimension.as_ref().and_then(|d| d.source.clone())
             && let Some(dimension) = n.extras_if_any().and_then(|e| e.dimension.as_mut())

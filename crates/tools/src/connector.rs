@@ -81,11 +81,14 @@ impl Rewire {
             return (Vec::new(), None);
         };
         let stored = &node.extras().connector_waypoints;
+        // The corners the route has before its end moves: the ones it is drawn with when it was turned, as
+        // `connector.set` and the handles have them.
+        let turned = node.path_data().and_then(|drawn| connector.turned_corners(drawn, stored));
         let was = match connector_ends(node) {
-            Some([a, b]) if matches!(connector.route, Route::Elbow | Route::Rounded) => {
+            Some([a, b]) if matches!(connector.route, Route::Elbow | Route::Rounded) => turned.unwrap_or_else(|| {
                 let [from, to] = route_ends(cx, End { at: a, binding: connector.start }, End { at: b, binding: connector.end }, [true; 2]);
                 elbow_through(from, to, stored)
-            }
+            }),
             _ => Vec::new(),
         };
         let waypoints = match was.as_slice() {
@@ -994,6 +997,31 @@ mod tests {
         let overlays = tool.overlays(&ctx);
         let Overlay::Path { path, .. } = &overlays[0] else { panic!("missing preview") };
         assert!(path.elements().iter().any(|el| el.end_point() == Some(waypoint)), "{path:?}");
+    }
+
+    /// An elbow with two free ends that was turned a quarter is drawn upright first. The preview of a drag of its
+    /// last end keeps the first corner it is drawn with, as `connector.set` does on the release, and not the corner
+    /// the route from its ends would have.
+    #[test]
+    fn a_dragged_end_of_a_turned_elbow_previews_the_legs_it_is_drawn_with() {
+        use vectorcraft_doc::connector::{Attachment, Connector};
+        let drawn = [(500.0, 300.0), (500.0, 400.0), (700.0, 400.0), (700.0, 500.0)].map(Point::from);
+        let (mut doc, _) = doc_with_live_rect();
+        let wire = doc.alloc_id();
+        let line = Route::Elbow.path_through(Attachment::free(drawn[0]), Attachment::free(drawn[3]), &drawn[1..3], None);
+        let mut node = Node::path(wire, line, Default::default());
+        node.extras_mut().connector = Some(Connector { route: Route::Elbow, start: None, end: None, keep_copied_route: false, radius: None });
+        doc.insert(Some(doc.layers[0].id), 1, node).unwrap();
+        let mut selection = Selection::default();
+        selection.set([wire]);
+        let paint = paint();
+        let ctx = cx(&doc, &selection, &paint);
+        let mut tool = ConnectorTool::default();
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, drawn[3].x, drawn[3].y));
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Move, drawn[3].x, drawn[3].y + 10.0));
+        let overlays = tool.overlays(&ctx);
+        let Overlay::Path { path, .. } = &overlays[0] else { panic!("missing preview") };
+        assert!(path.elements().iter().any(|el| el.end_point().is_some_and(|p| p.distance(drawn[1]) < 1e-6)), "{path:?}");
     }
 
     #[test]

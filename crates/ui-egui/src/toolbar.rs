@@ -1435,6 +1435,7 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         ("endArrow", tl!("End Arrowhead"), state(|s| s.end_arrow.is_some()), json!("Triangle")),
         ("dash", tl!("Dashed"), state(|s| s.dash.is_some()), json!([6, 4])),
     ];
+    let no_arrowheads = look[..2].iter().all(|(_, _, on, _)| *on == Mixed::Same(false));
     let mut restyle = None;
     let route_key = |route| serde_json::to_value(route).ok().and_then(|v| CONNECTOR_ROUTES.iter().map(|&(key, _)| key).find(|key| v == *key));
     let route = match route_key(connector.route) {
@@ -1493,9 +1494,10 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
                 // A switch the connectors differ in shows a dash, and a click turns it on for all of them.
                 let picked = Checkbox::new(Bind::given(*on)).label(*label).id_salt(*key).show(ui).events.committed().copied();
                 if let Some(now) = picked.filter(|now| Mixed::Same(*now) != *on) {
-                    // An arrowhead's tip sits on the connector's end, so that it touches the attached shape.
+                    // The first arrowhead's tip sits on the connector's end, so that it touches the attached shape. A
+                    // stroke has one alignment for both ends: where a connector has an arrowhead, it stays.
                     let mut params = json!({ *key: if now { value.clone() } else { Value::Null } });
-                    if now && *key != "dash" {
+                    if now && *key != "dash" && no_arrowheads {
                         params["arrowAlign"] = json!("tip");
                     }
                     restyle = Some(params);
@@ -1520,7 +1522,7 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// The stroke of `node` that `stroke.set` changes: the stroke on the active Appearance row `item` where the object
 /// has one there, else its top stroke.
-fn targeted_stroke(node: &vectorcraft_doc::Node, item: Option<usize>) -> Option<&vectorcraft_doc::StrokeLayer> {
+pub(crate) fn targeted_stroke(node: &vectorcraft_doc::Node, item: Option<usize>) -> Option<&vectorcraft_doc::StrokeLayer> {
     let row = item.and_then(|index| node.appearance.item_of_kind(Some(index), false));
     row.and_then(|row| node.appearance.stroke_at(Some(row))).or_else(|| node.appearance.stroke())
 }
