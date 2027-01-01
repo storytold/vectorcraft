@@ -85,7 +85,7 @@ pub(crate) use invoke::{graph_dialog, snapping_options_opener, story_start};
 #[cfg(test)]
 pub(crate) use labels::effect_item_label;
 pub use labels::{CONTEXT_LABELS, DYNAMIC_LABELS, display_label, dynamic_label, item_shortcut, menu_strings};
-pub(crate) use labels::{action_state, actions, all_item_shortcuts, flip_state, shows_a_name};
+pub(crate) use labels::{action_state, actions, all_item_shortcuts, flip_state, names_side, shows_a_name};
 pub(crate) use labels::{holds_plugin_commands, item_shortcut_in, listed_shortcut_in, lists_plugin};
 pub(crate) use model::{MAC_LABELS, home_key, home_showing};
 pub(crate) use run::{check_call, check_request_path, given_index, normalize_panel, only_params, opt_bool, opt_index, opt_number, opt_text};

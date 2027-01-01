@@ -116,6 +116,12 @@ pub(crate) fn actions(id: &str) -> Option<[&'static str; 2]> {
     action(id).map(|&(_, on, off, _)| [on, off])
 }
 
+/// Whether the label of item `id` of [`SWITCHES`] names a side of the tab strip. The direction of the interface gives the
+/// side, and choosing the item does not change it.
+pub(crate) fn names_side(id: &str) -> bool {
+    id == "file.closeToTheRight"
+}
+
 /// The label item `id` of [`FLIPS`] shows now.
 fn flip_label(app: &VectorcraftApp, id: &str) -> Option<String> {
     flip(id).map(|&(_, on, off, state)| {

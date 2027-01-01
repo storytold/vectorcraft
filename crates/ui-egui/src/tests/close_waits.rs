@@ -1025,6 +1025,40 @@ fn a_saved_steps_close_at_once_counts_as_a_waiting_close_alls() {
     }
 }
 
+/// Of the documents that a control request's close closes, those that a person's waiting close closes too are listed for
+/// reopening, and the others are not. The reply counts them all.
+#[test]
+fn a_requests_close_lists_what_a_persons_waiting_close_closes_too() {
+    let [all, others, right, one] = ["file.closeAll", "file.closeOthers", "file.closeToTheRight", "file.close"];
+    let at = |index: usize| json!({"index": index});
+    // The person's close, the request's, its reply, and which of the three documents are listed then. The first is being
+    // saved.
+    let rows: [(_, _, _, &[usize]); _] = [
+        ((others, at(2)), (all, json!({})), json!({"closed": 3}), &[1, 0]),
+        ((others, at(2)), (right, at(0)), json!({"closed": 2}), &[1]),
+        ((one, at(0)), (all, json!({})), json!({"closed": 3}), &[0]),
+        ((one, at(0)), (others, at(1)), json!({"closed": 2}), &[0]),
+        ((one, at(0)), (one, at(0)), Value::Null, &[0]),
+    ];
+    for (person, request, reply, expected) in rows {
+        let case = format!("{person:?}, then {request:?}");
+        let gate = Gate::default();
+        let (mut app, _) = app(gate.clone());
+        start_save(&mut app, A);
+        for _ in 0..2 {
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        }
+        let open = uids(&app);
+        assert_eq!(app.run(person.0, person.1).unwrap(), json!({"pending": "saving"}), "{case}");
+        gate.open();
+        assert_eq!(crate::file_asks::as_automated(&mut app, true, |app| app.run(request.0, request.1)).unwrap(), reply, "{case}");
+        let closed = reply["closed"].as_u64().unwrap_or(1) as usize;
+        assert_eq!(uids(&app).len(), open.len() - closed, "{case}");
+        let expected: Vec<u64> = expected.iter().map(|i| open[*i]).collect();
+        assert_eq!(listed(&app), expected, "{case}");
+    }
+}
+
 /// A control request's Close All waits for the files and closes everything before a person's Close All goes on. The
 /// documents are listed as the person's.
 #[test]

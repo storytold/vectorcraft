@@ -564,7 +564,7 @@ fn cancel_gives_up_a_waiting_close_others_that_would_ask_again() {
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     let open = uids(&app);
     assert_eq!(app.run("file.close", json!({"index": 1})).unwrap(), json!({"pending": "saveChanges"}));
-    assert_eq!(app.run("file.closeOthers", json!({"index": 2})).unwrap(), json!({"pending": "saving"}));
+    assert_eq!(app.run("file.closeOthers", json!({"index": 2})).unwrap(), json!({"pending": "saveChanges"}));
     answer(&mut app, CloseAnswer::Cancel);
     release(&mut app, &gate);
     assert_eq!(uids(&app), open);

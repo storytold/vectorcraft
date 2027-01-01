@@ -135,6 +135,21 @@ fn close_others_and_close_to_the_right_refuse_a_document_that_is_not_open() {
     }
 }
 
+/// In a saved step, a null `index` or `view` reads as left out: the step closes what it closes without them.
+#[test]
+fn a_null_in_a_saved_close_reads_as_left_out() {
+    for (command, params, left) in [
+        ("file.close", json!({"index": null}), "ACD"),
+        ("file.closeOthers", json!({"index": null, "view": null}), "B"),
+        ("file.closeToTheRight", json!({"index": null, "view": null}), "AB"),
+    ] {
+        let mut s = four();
+        assert!(s.set_active(1), "{command}");
+        s.replay(command, &params).unwrap();
+        assert_eq!(order(&s), left, "{command}");
+    }
+}
+
 /// A saved step whose params are not an object closes nothing.
 #[test]
 fn a_saved_close_without_an_object_closes_nothing() {

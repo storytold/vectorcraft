@@ -16,7 +16,6 @@
 //! client's close waits for the files before it replies. Quit also waits for a font that is being
 //! installed or removed ([`background::look_up_to_the_end`]).
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
@@ -140,6 +139,11 @@ impl Waiting {
         self.all.is_some() && self.by_others.iter().all(|other| other.1.is_some())
     }
 
+    /// Does a File › Close or a tab's × of document `uid` wait that a person asked for?
+    fn one_by_person(&self, uid: u64) -> bool {
+        self.docs.contains(&uid) && self.by_others.iter().all(|other| other.1 != Some(uid))
+    }
+
     /// Who asked for the waiting close of document `doc`, or of all of them, which goes on now. A Close All or Quit that
     /// a person still waits for closes `doc` too, so it is theirs.
     fn take_by(&mut self, doc: Option<u64>) -> By {
@@ -182,7 +186,8 @@ pub(crate) struct Closing {
     then: Then,
     /// Who asked for the operation, whoever answers its questions.
     by: By,
-    /// The documents that a person asked to close while a Close All or Quit that no person asked for was closing them.
+    /// The documents that a person asked to close one by one while an operation on more than one, which no person asked
+    /// for, was closing them.
     by_person: Vec<u64>,
     /// The document whose save ends in a later frame (its Save As, a replace question or its write).
     saving: Option<u64>,
@@ -195,9 +200,11 @@ pub(crate) struct Closing {
 }
 
 impl Closing {
-    /// Who document `uid` closes for.
-    fn by_of(&self, uid: u64) -> By {
-        if self.by_person.contains(&uid) { By::Person(None) } else { self.by.clone() }
+    /// Who document `uid` closes for when the operation closes it now: a person who asked for that document or whose waiting
+    /// close closes it too ([`closes_now`]), or else who asked for the operation.
+    fn by_of(&self, app: &mut VectorcraftApp, uid: u64) -> By {
+        let by = if self.by_person.contains(&uid) { By::Person(None) } else { self.by.clone() };
+        closes_now(app, by, &(Then::Close, Some(uid)))
     }
 
     /// The index of document `uid`, while it is open and the operation closes it: Close Others and Close to the Right
@@ -215,25 +222,19 @@ impl Closing {
 }
 
 /// `by` asks for the close `subject`. When that is a person and the close in progress has it `covered`, what they asked
-/// for closes for them.
+/// for closes for them. A Close Others or Close to the Right waits in any case, and [`closes_now`] finds it there.
 fn join_closing(app: &mut VectorcraftApp, subject: &Subject, by: &By, covered: bool) {
     let By::Person(all) = by else { return };
-    // Close All and Quit name no documents.
-    let named = match subject {
-        (Then::CloseTabs(tabs), None) => Some(tabs.documents(app)),
-        (_, doc) => doc.map(|uid| vec![uid]),
-    };
     let Some(closing) = app.closing.as_mut().filter(|closing| covered && matches!(closing.by, By::Other)) else { return };
-    match named {
-        None => {
+    match subject {
+        (Then::CloseTabs(_), None) => {}
+        (_, None) => {
             closing.by = By::Person(Some(all.clone().unwrap_or_else(|| app.session.closing_all())));
             closing.by_person.clear();
         }
-        Some(_) if closing.then == Then::Close => closing.by = By::Person(None),
-        Some(uids) => {
-            let known: HashSet<u64> = closing.by_person.iter().copied().collect();
-            closing.by_person.extend(uids.into_iter().filter(|uid| !known.contains(uid)));
-        }
+        (_, Some(_)) if closing.then == Then::Close => closing.by = By::Person(None),
+        (_, Some(uid)) if !closing.by_person.contains(uid) => closing.by_person.push(*uid),
+        (_, Some(_)) => {}
     }
 }
 
@@ -691,8 +692,8 @@ pub fn close(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
 }
 
 /// Who closes what the close `subject` closes, when `by` asks for it and nothing holds it: the person, while their Close
-/// All or Quit waits, or a Close Others or Close to the Right of theirs that closes all of it too. A close of one document
-/// that the person asks for then belongs to the one that waits as well.
+/// All or Quit waits, or a Close Others or Close to the Right of theirs that closes all of it too, or their close of that
+/// one document. A close of one document that the person asks for then belongs to the one of more that waits as well.
 fn closes_now(app: &mut VectorcraftApp, by: By, subject: &Subject) -> By {
     if matches!(by, By::Person(Some(_))) {
         return by;
@@ -708,7 +709,10 @@ fn closes_now(app: &mut VectorcraftApp, by: By, subject: &Subject) -> By {
             By::Other => None,
         })
     };
-    let Some(began) = began else { return by };
+    let Some(began) = began else {
+        let waits = matches!(by, By::Other) && subject.1.is_some_and(|uid| app.close_waits.one_by_person(uid));
+        return if waits { By::Person(Some(app.session.closing_all().before_step())) } else { by };
+    };
     app.session.closing_all_goes_on(began);
     By::Person(Some(began.before_step()))
 }
@@ -812,12 +816,9 @@ fn close_several(app: &mut VectorcraftApp, then: Then, by: By, started: Option<&
         app.status("quit");
         return Ok(Value::Null);
     }
-    if app.session.documents().is_empty() {
-        return Ok(json!({ "closed": 0 }));
-    }
-    let r = closed_docs::closing(app, &by, None, |session| session.execute("file.closeAll", &json!({}))).map_err(|e| e.to_string());
-    app.sync_views();
-    r
+    let documents: Vec<usize> = (0..app.session.documents().len()).collect();
+    close_documents(app, &documents, Some(("file.closeAll", json!({}))), &by)?;
+    Ok(json!({ "closed": documents.len() }))
 }
 
 /// Does any open document have unsaved edits, including SVG Source drafts?
@@ -877,6 +878,31 @@ fn close_now(app: &mut VectorcraftApp, i: usize, front: Option<u64>, by: &By) ->
         crate::panels::artboards::select(app, selected);
     }
     Ok(r)
+}
+
+/// Closes `documents`, which are in tab order, without asking, for `by` or for the person whose waiting close closes a
+/// document too ([`closes_now`]). `command` is the engine's command that closes the same ones, if there is one, with its
+/// params: it runs when they all close for `by`, so the journal and an action that is being recorded get the one step that
+/// was asked for. Otherwise each document closes in a step of its own. Without documents there is no step.
+fn close_documents(app: &mut VectorcraftApp, documents: &[usize], command: Option<(&str, Value)>, by: &By) -> Result<(), String> {
+    if documents.is_empty() {
+        return Ok(());
+    }
+    let by_of = |app: &mut VectorcraftApp, i: usize| {
+        let uid = app.session.documents().get(i).map(|d| d.uid);
+        closes_now(app, by.clone(), &(Then::Close, uid))
+    };
+    let apart = matches!(by, By::Other) && documents.iter().any(|i| matches!(by_of(app, *i), By::Person(_)));
+    if let Some((id, params)) = command.filter(|_| !apart) {
+        let r = closed_docs::closing(app, by, None, |session| session.execute(id, &params));
+        app.sync_views();
+        return r.map(drop).map_err(|e| e.to_string());
+    }
+    for i in documents.iter().rev() {
+        let by = by_of(app, *i);
+        close_now(app, *i, None, &by)?;
+    }
+    Ok(())
 }
 
 /// Saves document `i` and closes it. `false` when the save asked first (replacing a file that
@@ -1022,8 +1048,7 @@ fn finish_save(app: &mut VectorcraftApp, uid: u64) {
 
 /// Closes document `uid`, whose save ended with `failure` or none, and carries the operation on.
 fn after_save(app: &mut VectorcraftApp, uid: u64, mut closing: Closing, failure: Option<String>) {
-    // A Close All or Quit that a person asked for meanwhile closes the document too, and so may a Close Others.
-    let by = closes_now(app, closing.by_of(uid), &(Then::Close, Some(uid)));
+    let by = closing.by_of(app, uid);
     let step = match (closing.position(app, uid), failure) {
         (Some(i), None) => match close_now(app, i, closing.front, &by) {
             Ok(_) => closing.guard.saved(),
@@ -1083,32 +1108,33 @@ fn carry_on(app: &mut VectorcraftApp, mut closing: Closing, uid: Option<u64>, mu
                 }
             },
             GuardStep::Discard(uid) => {
+                let by = closing.by_of(app, uid);
                 if let Some(i) = closing.position(app, uid)
-                    && let Err(e) = close_now(app, i, closing.front, &closing.by_of(uid))
+                    && let Err(e) = close_now(app, i, closing.front, &by)
                 {
                     app.status(e);
                     return Err(Stopped(Some(uid)));
                 }
                 closing.guard.discarded()
             }
-            GuardStep::Save(uid) => match closing.position(app, uid) {
-                None => closing.guard.saved(),
-                Some(i) => match save_then_close(app, i, closing.front, &closing.by_of(uid)) {
-                    Ok(true) => closing.guard.saved(),
+            GuardStep::Save(uid) => {
+                let by = closing.by_of(app, uid);
+                match closing.position(app, uid).map(|i| save_then_close(app, i, closing.front, &by)) {
+                    None | Some(Ok(true)) => closing.guard.saved(),
                     // Save As or the replace-file question is open, or the file is being written: the
                     // guard stays in `saving`.
-                    Ok(false) => {
+                    Some(Ok(false)) => {
                         closing.saving = Some(uid);
                         closing.written = false;
                         app.closing = Some(closing);
                         return Ok(());
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         app.status(e);
                         return Err(Stopped(Some(uid)));
                     }
-                },
-            },
+                }
+            }
         };
     }
 }
@@ -1283,6 +1309,28 @@ mod tests {
         assert!(!question_open(&app) && !app.close_waits.any());
     }
 
+    /// A document that a saved step's Close Others closes can be reopened when a person's Close Others, which waits for the
+    /// answer to its question, closes that document too. The person's then goes on and asks about the last one it closes.
+    #[test]
+    fn a_saved_steps_close_others_lists_what_a_persons_waiting_one_closes_too() {
+        for given in [CloseAnswer::DontSave, CloseAnswer::Save] {
+            let mut app = app();
+            let (ctx, _) = four_saved(&mut app);
+            let uids: Vec<u64> = app.session.documents().iter().map(|d| d.uid).collect();
+            assert_eq!(app.replay(OTHERS, json!({ "index": 1 })).unwrap(), json!({ "pending": KIND }), "{given:?}");
+            assert_eq!(app.run(OTHERS, json!({ "index": 2 })).unwrap(), json!({ "pending": KIND }), "{given:?}");
+            // The questions about A and C. Only the step closes C.
+            for answered in [given, CloseAnswer::DontSave] {
+                answer(&mut app, &ctx, answered);
+            }
+            assert_eq!(open_and_front(&app).0, "B", "{given:?}");
+            let listed: Vec<u64> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+            assert_eq!(listed, [uids[0], uids[3]], "{given:?}: A and D");
+            crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+            assert_eq!(pending(&app), Some(0), "{given:?}: the question about B");
+        }
+    }
+
     /// Cancel at a document stops the close that asked about it. A Close to the Right that waits and leaves that document
     /// open goes on, also when the canceled close would have closed the same tabs.
     #[test]
@@ -1345,6 +1393,39 @@ mod tests {
             let error = app.replay(command, json!([1])).unwrap_err();
             assert!(error.contains("the params must be an object"), "{command}: {error}");
             assert_eq!(docs(&app), 2, "{command}");
+        }
+    }
+
+    /// A null `index` or `view` closes nothing and is an error. In a saved step it reads as left out, so the step closes the
+    /// tabs beside the current one.
+    #[test]
+    fn close_others_and_close_to_the_right_take_a_null_only_in_a_saved_step() {
+        for (command, key) in [(OTHERS, "index"), (OTHERS, "view"), (TO_THE_RIGHT, "index"), (TO_THE_RIGHT, "view")] {
+            let mut app = app();
+            for _ in 0..3 {
+                new_doc(&mut app, false);
+            }
+            app.session.set_active(0);
+            let params = json!({ key: null });
+            let error = app.run(command, params.clone()).unwrap_err();
+            assert!(error.contains(&format!("`{key}`")), "{command} {params}: {error}");
+            assert_eq!(docs(&app), 3, "{command} {params}");
+            assert_eq!(app.replay(command, params.clone()).unwrap(), json!({ "closed": 2 }), "{command} {params}");
+        }
+    }
+
+    /// A key that Close Others and Close to the Right do not know is an error that names it, and nothing closes.
+    #[test]
+    fn close_others_and_close_to_the_right_refuse_a_key_they_do_not_know() {
+        for close in [CloseBeside::Others, CloseBeside::ToTheRight] {
+            let mut app = app();
+            for _ in 0..2 {
+                new_doc(&mut app, false);
+            }
+            app.session.set_active(0);
+            let error = close_beside(&mut app, close, &json!({ "indxe": 0 })).unwrap_err();
+            assert!(error.contains("`indxe`"), "{close:?}: {error}");
+            assert_eq!(docs(&app), 2, "{close:?}");
         }
     }
 
@@ -1675,6 +1756,11 @@ mod tests {
         assert_eq!(app.views.iter().map(|v| v.zoom).collect::<Vec<_>>(), vec![2.0, 3.0]);
         assert_eq!(app.run("file.close", json!({})).unwrap(), Value::Null);
         assert_eq!(docs(&app), 1);
+        // Close All closes the last one. Once no document is open, it closes none.
+        for closed in [1, 0] {
+            assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({ "closed": closed }));
+            assert_eq!(docs(&app), 0);
+        }
         assert!(!question_open(&app));
     }
 

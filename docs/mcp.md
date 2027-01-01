@@ -1559,8 +1559,9 @@ the suite) keep the agent to the folders you give it:
   closed last. Close All lists the front document first, and a document closed by a control request, a script, an action
   or a plug-in is not listed. While a person's Close All or Quit waits for a file to be written, a control request's
   `file.close`, `file.closeOthers`, `file.closeToTheRight` or `file.closeAll` counts as the person's, so what it closes
-  is listed. So does a request's close of tabs that a person's waiting Close Others or Close to the Right closes. A
-  document that a person asks to close while a request's own close waits for a file is listed too.
+  is listed. While a person's Close, Close Others or Close to the Right waits, a document that it closes is also listed
+  when a control request or an action closes that document first. A document that a person asks to close while a
+  request's own close waits for a file is listed too.
   A document that `library.editGraphic` or `library.editText` opened saves to its library item again if it still did when
   it was closed. When the item was
   deleted since the close, or another document has it open for editing or saved to it since, the reopened one no longer
@@ -6281,7 +6282,9 @@ wrong. A value that is not a number gets `` `dx` must be a number, not "10" ``: 
 `guide.add`, `toggle` in `guide.select` and `object.slice.select`, `copy` in `guide.move` and `delete` in
 `select.editSaved`. `name` in `select.save` and `newName` in `select.editSaved` must be strings, and `index` in
 `file.close` and `index` and `view` in `file.closeOthers` and `file.closeToTheRight` must be non-negative integers. An
-explicit null is refused; omit the key to keep its default.
+explicit null is refused; omit the key to keep its default. In a saved step of these three commands, a null `index` or
+`view` counts as omitted, so the step still closes documents. The desktop app also reads a null `index` of `file.close`
+as omitted.
 
 A name, a text, a list of names or a word that chooses a mode is refused in the same way when a command can go without it.
 These are some of them: `axis` in `path.average` and `path.mirrorCut`, `which` in `path.setHandle`, `mode` in
@@ -11001,7 +11004,8 @@ answer with the toolbar's command buttons, and `window.toolbar.list` reports `co
 that needs params a click does not give (`toolbar.addTool`) or an `at` past the end is also an error and changes
 nothing. `toolbar.removeCommand` with a command the toolbar has no button for, a tool's id included, is not an error:
 it answers with the toolbar's command buttons unchanged. A click on a button runs what the command's menu item runs, so a
-command whose item ends in … opens its dialog, and the button is dimmed while that item is. A command that is no
+command whose item ends in … opens its dialog, and the button is dimmed while that item is. The button of
+`file.closeToTheRight` is named Close to the Left in a right-to-left interface, as its menu item is. A command that is no
 longer installed, such as an uninstalled plug-in's, keeps its button, dimmed and labeled with its id, until it is
 installed again or removed. Buttons for unavailable commands and items that are not built yet show why they are dimmed
 when they receive keyboard focus. `toolbar.reset {toolbar}` takes the buttons off with the tools. The buttons are kept
@@ -22613,8 +22617,11 @@ the current one when the current one closes. In the desktop app they ask about e
 `file.closeAll` does, and Cancel leaves the rest open. They do not ask about a document that keeps a view. When they
 ask, or wait for a file that is still being written, the reply has `pending` in place of `closed`, and no count follows.
 Use `answer_dialog` to answer the question. While an earlier close asks about unsaved changes, both commands wait for
-its answer and then go on. A reply with `pending: "replaceFiles"` means that the close did not start: request it again
-after you answer the question of the save or export.
+its answer and then go on. When the answer is Cancel, a waiting command that closes the document in question is given up,
+and a waiting command that leaves that document open goes on. The same happens when a close of several documents stops
+because one of them was not saved. To run a command that was given up, request it again. A reply with
+`pending: "replaceFiles"` means that the close did not start: request it again after you answer the question of the save
+or export.
 `window.arrange.tile` (Window › Arrange › Tile) shows every open document in its own pane, edge to edge in the document
 area, in a grid of as many columns as the square root of the number of windows, rounded up, filled column by column in
 tab order, and fits each document to its pane. Each view of a document counts as a window (see `window.newWindow` below). With fewer than two windows open it

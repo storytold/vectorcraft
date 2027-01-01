@@ -707,6 +707,9 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry
             if let Some([on, off, _]) = actions {
                 let entry = |label: &str| entry_of(&Draft { label: label.to_string(), ..d.clone() });
                 toggles.push(Toggle { at, id: d.id.clone(), on: entry(on), off: entry(off) });
+                if menus::names_side(&d.id) && menus::action_state(app, &d.id) == Some(true) {
+                    return entry(on);
+                }
             }
             entry_of(d)
         })
@@ -738,13 +741,15 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
 
 /// What the palette's entries are built from besides the tool homes: the catalog's generation
 /// (the language, the menu layout, the plug-ins, the shortcuts and the fonts), the Scripts folder's
-/// listing for Add Command, whether the homes follow the native menu bar, and what the settings
-/// inside windows are listed from.
+/// listing for Add Command, whether the homes follow the native menu bar, the direction of the interface,
+/// and what the settings inside windows are listed from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BuildKey {
     catalog: u64,
     scripts: u64,
     native: bool,
+    /// Whether the interface runs from the right, which a label that names a side follows ([`menus::names_side`]).
+    from_the_right: bool,
     /// The host state the settings inside windows are listed by, while they are (`searchFindsSettings`).
     settings: Option<crate::prefs_dialog::SettingsHost>,
 }
@@ -756,6 +761,7 @@ impl BuildKey {
             catalog: app.menus.catalog_generation(),
             scripts: crate::scripts_menu::revision(),
             native: app.services.native_menu.is_some(),
+            from_the_right: app.ui_direction().is_rtl(),
             settings: app.session.prefs.search_finds_settings.then(|| crate::prefs_dialog::settings_host(app)),
         }
     }
@@ -766,7 +772,8 @@ impl BuildKey {
 #[derive(Clone)]
 pub(crate) struct Built {
     /// The entries the toolbars' command buttons read. The label of a [`Toggle`] stays the same here: a
-    /// toolbar's button shows the state by looking pressed.
+    /// toolbar's button shows the state by looking pressed. A label that names a side is the one for the direction
+    /// of the interface ([`menus::names_side`]).
     entries: Vec<HelpEntry>,
     /// The entries as the palette lists and searches them: each [`Toggle`] has its entry for its state, and the
     /// `options` follow.
@@ -3073,16 +3080,29 @@ mod tests {
         }
     }
 
-    /// The row of Close to the Right names the side that the tabs after the current one are on, also when the direction of
-    /// the interface changes after the palette was first opened.
+    /// Close to the Right names the side that the tabs after the current one are on, also when the direction of the
+    /// interface changes after the names were first read: on a toolbar's button, in the list of commands to add to a toolbar
+    /// and in the palette's row.
     #[test]
-    fn the_row_that_closes_the_tabs_after_the_current_one_names_their_side() {
+    fn the_command_that_closes_the_tabs_after_the_current_one_names_their_side() {
+        const ID: &str = "file.closeToTheRight";
         let mut window = Window::new();
+        let ctx = crate::testing::ui_context();
         for (direction, label) in [("ltr", "Close to the Right"), ("rtl", "Close to the Left"), ("ltr", "Close to the Right")] {
             window.app.session.prefs.ui_direction = direction.to_owned();
+            let (mut buttons, mut found) = (Vec::new(), Vec::new());
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                buttons = button_texts(&mut window.app, ui, &[ID.to_owned()]);
+                found = command_matches(&mut window.app, ui, "close to the", 10);
+            });
+            out.textures_delta.clear();
+            let button = buttons[0].as_ref().expect("a toolbar can hold it");
+            assert_eq!(button.label, label, "{direction}: the button");
+            assert!(button.name.ends_with(label), "{direction}: the button's name is {}", button.name);
+            assert!(found.contains(&(ID.to_owned(), button.name.clone())), "{direction}: the list to add from has {found:?}");
             window.app.ui.palette_open = true;
             window.frame(vec![]);
-            assert_eq!(entry(&window.built().rows, "file.closeToTheRight").label().as_str(), label, "{direction}");
+            assert_eq!(entry(&window.built().rows, ID).label().as_str(), label, "{direction}: the row");
         }
     }
 

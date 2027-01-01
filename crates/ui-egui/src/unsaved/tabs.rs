@@ -10,12 +10,12 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{Subject, Then, close_all_then, close_now, position, refuse_while_picking};
+use super::{Subject, Then, close_all_then, close_documents, position, refuse_while_picking};
 use crate::VectorcraftApp;
-use crate::closed_docs::{self, By};
+use crate::closed_docs::By;
 use crate::doc_windows::views::{TabId, Win, close_window, current, find_tab, numbers, show_window, shown, tab_id, windows};
 use crate::doc_windows::{docked_windows, floats};
-use crate::menus::given_index;
+use crate::menus::{given_index, opt_index};
 
 /// Close Others or Close to the Right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,10 +89,12 @@ impl CloseBeside {
 
 /// Runs `close` with the params `p`, for view `view` of document `index`. Without `view` all the views of document
 /// `index` stay, and without `index` it is asked for the current document, and for its current view without either.
-/// Returns `{closed}`, the number of tabs and floating windows that closed, or what it waits for, as Close All does.
+/// A null is an error, except in a saved step, where it reads as left out. Returns `{closed}`, the number of tabs and
+/// floating windows that closed, or what it waits for, as Close All does.
 pub(crate) fn close_beside(app: &mut VectorcraftApp, close: CloseBeside, p: &Value) -> Result<Value, String> {
     crate::menus::only_params(p, &["index", "view"])?;
-    let (index, view) = (given_index(p, "index")?, given_index(p, "view")?);
+    let read = if app.session.replaying() { opt_index } else { given_index };
+    let (index, view) = (read(p, "index")?, read(p, "view")?);
     refuse_while_picking(app)?;
     app.sync_views();
     let i = index.or(app.session.active_index()).ok_or("no document open")?;
@@ -138,12 +140,6 @@ impl Tabs {
         position(app, uid).is_some_and(|i| self.closes_at(app, i))
     }
 
-    /// The documents that close with them, in tab order.
-    pub(super) fn documents(&self, app: &VectorcraftApp) -> Vec<u64> {
-        let open = app.session.documents().iter().enumerate();
-        open.filter(|(i, _)| self.closes_at(app, *i)).map(|(_, d)| d.uid).collect()
-    }
-
     /// Whether what the close `subject` closes is all among them. Close All and Quit close every tab, later ones too.
     pub(super) fn cover(&self, app: &VectorcraftApp, subject: &Subject) -> bool {
         match subject {
@@ -165,7 +161,8 @@ pub(super) fn close_tabs(app: &mut VectorcraftApp, tabs: &Tabs, front: Option<u6
     }
     let mut documents: Vec<usize> = whole.into_iter().map(|w| w.0).collect();
     documents.dedup();
-    close_documents(app, tabs, &documents, front, by)?;
+    let command = engine_command(app, tabs, &documents, front);
+    close_documents(app, &documents, command, by)?;
     Ok(json!({ "closed": closing.len() }))
 }
 
@@ -180,25 +177,13 @@ fn show_kept(app: &mut VectorcraftApp, tabs: &Tabs, front: Option<u64>) {
     }
 }
 
-/// Closes `documents`, which are in tab order. Where the engine's command closes the same ones, that command runs, so
-/// the journal and an action that is being recorded get the one step that was asked for. The step has no parameters when
-/// the close was asked for the current window alone, with its document `front` in front, and otherwise the `index` of the
-/// document it was asked for.
-fn close_documents(app: &mut VectorcraftApp, tabs: &Tabs, documents: &[usize], front: Option<u64>, by: &By) -> Result<(), String> {
-    if documents.is_empty() {
-        return Ok(());
-    }
+/// The engine's command for the close of `tabs` with its params, or `None` where it does not close the same `documents`,
+/// which are in tab order. It has no params when the close was asked for the current window alone, with its document
+/// `front` in front, and otherwise the `index` of the document it was asked for.
+fn engine_command(app: &VectorcraftApp, tabs: &Tabs, documents: &[usize], front: Option<u64>) -> Option<(&'static str, Value)> {
     let open = 0..app.session.documents().len();
     let same = |target: &usize| open.filter(|i| tabs.close.closes_document(*i, *target)).eq(documents.iter().copied());
-    let Some(target) = position(app, tabs.target.0).filter(same) else {
-        for i in documents.iter().rev() {
-            close_now(app, *i, None, by)?;
-        }
-        return Ok(());
-    };
+    let target = position(app, tabs.target.0).filter(same)?;
     let for_current = !tabs.whole && front == Some(tabs.target.0) && current(app) == find_tab(app, tabs.target);
-    let p = if for_current { json!({}) } else { json!({ "index": target }) };
-    let r = closed_docs::closing(app, by, None, |session| session.execute(tabs.close.id(), &p));
-    app.sync_views();
-    r.map(drop).map_err(|e| e.to_string())
+    Some((tabs.close.id(), if for_current { json!({}) } else { json!({ "index": target }) }))
 }
