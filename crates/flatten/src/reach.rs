@@ -661,7 +661,7 @@ impl Outline {
             let side = (l.a, l.outward() * self.outward);
             let straight = from.1.dot(side.1) >= BEND && to.1.dot(side.1) >= BEND;
             let long = hole && l.a.distance(l.b) > LONGEST;
-            let fits = [(from, to), (to, from), (&before.1, from), (from, &before.1)].iter().all(|(p, q)| clear(**p, **q, ROOM));
+            let fits = [(from, to), (to, from), (&before.1, from)].iter().all(|(p, q)| clear(**p, **q, ROOM));
             if long || !straight || !fits || !clear(before.0, side, FAR) || !clear(after.1, side, FAR) {
                 return false;
             }
@@ -2077,14 +2077,25 @@ mod tests {
             let corners = (0..12 * times).map(|i| (f64::from(i) * std::f64::consts::FRAC_PI_6).sin_cos());
             polygon(&corners.map(|(y, x)| (3.0 * x, 3.0 * y)).collect::<Vec<_>>())
         };
+        // Each side of this hexagon is four lines, which are short enough for a hole with room.
+        let hexagon = {
+            let corner = |i: u32| (Vec2::from_angle(f64::from(i) * std::f64::consts::FRAC_PI_3) * 2.8).to_point();
+            let places = (0..24).map(|i| corner(i / 4).lerp(corner(i / 4 + 1), f64::from(i % 4) / 4.0));
+            PathData::single(SubPath::polyline(&places.collect::<Vec<_>>(), true))
+        };
+        // A hole whose bounds overlap those of one around the origin with a radius of 3.
+        let other = shapes::ellipse(Rect::new(2.0, 2.0, 8.0, 8.0));
         for (what, parts, contour, wall, roomy) in [
             ("a round hole", vec![square(20.0), hole(dot(0.0, 1.25, 1.25))], 1, None, true),
             ("a hole that is too narrow", vec![square(20.0), hole(dot(0.0, 1.1, 1.1))], 1, None, false),
+            ("a hole that is a little too narrow", vec![square(20.0), hole(dot(0.0, 1.15, 1.15))], 1, None, false),
             ("a wide hole", vec![square(40.0), hole(dot(0.0, 12.0, 12.0))], 1, None, true),
             ("a hole with long lines", vec![square(40.0), hole(dot(0.0, 17.0, 17.0))], 1, None, false),
             ("an oval hole", vec![square(20.0), hole(dot(0.0, 4.0, 3.0))], 1, None, true),
             ("an oval hole with narrow ends", vec![square(20.0), hole(dot(0.0, 4.0, 1.2))], 1, None, false),
             ("a square hole", vec![square(20.0), hole(square(1.5))], 1, None, false),
+            ("a hole with six corners", vec![square(20.0), hole(hexagon)], 1, None, false),
+            ("a hole beside another", vec![square(20.0), hole(dot(0.0, 3.0, 3.0)), hole(other)], 1, None, true),
             ("a hole with an island", with(dot(0.0, 1.0, 1.0)), 1, None, false),
             ("the island", with(dot(0.0, 1.0, 1.0)), 2, None, true),
             ("an island near the side of its hole", with(dot(0.0, 5.0, 5.0)), 2, None, false),
@@ -2092,6 +2103,7 @@ mod tests {
             ("a hole beside a wall", wide_hole(), 1, Some([(6.2, -10.0), (6.2, 10.0)]), false),
             ("a hole far from a wall", wide_hole(), 1, Some([(16.0, -10.0), (16.0, 10.0)]), true),
             ("a round part", vec![dot(0.0, 3.0, 3.0)], 0, None, true),
+            ("a small round part", vec![dot(0.0, 0.1, 0.1)], 0, None, false),
             ("a square part", vec![square(5.0)], 0, None, true),
             ("a part near another", vec![dot(0.0, 3.0, 3.0), dot(7.0, 3.0, 3.0)], 0, None, false),
             ("a part far from another", vec![dot(0.0, 3.0, 3.0), dot(12.0, 3.0, 3.0)], 0, None, true),

@@ -137,7 +137,7 @@ impl Moved {
     fn new(outline: &Outline, contour: usize, by: f64) -> Option<Self> {
         let lines = outline.lines_of(contour);
         let straight = |l: &Line| outline.curves.get(l.curve).is_some_and(|c| c.straight);
-        if lines.len() < 3 || !lines.iter().all(straight) {
+        if !lines.iter().all(straight) {
             return None;
         }
         let (mut corners, mut inner, mut taken) = (vec![], vec![], vec![]);
@@ -252,6 +252,10 @@ mod tests {
         };
         let angle = |width: f64| polygon([(0.0, 0.0), (10.0, 0.0), (10.0, width), (width, width), (width, 10.0), (0.0, 10.0)]);
         let notch = polygon([(0.0, 0.0), (4.0, 0.0), (4.0, 0.3), (6.0, 0.3), (6.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+        // The point of this notch lies outside the side across from it, and inside once both have moved.
+        let through = polygon([(1.0, 7.0), (10.0, 3.0), (7.0, 12.0), (5.0, 3.0), (2.0, 12.0)]);
+        // The bounds of this triangle overlap those of a square that it stays clear of.
+        let triangle = polygon([(20.0, 30.0), (40.0, 5.0), (40.0, 30.0)]);
         for (what, parts, expected) in [
             ("a square", vec![square()], [1, 0, 0]),
             ("a circle", vec![circle(0.0, 5.0)], [0, 0, 1]),
@@ -261,10 +265,13 @@ mod tests {
             ("circles apart", vec![circle(0.0, 5.0), circle(14.1, 5.0)], [0, 2, 0]),
             ("circles near each other", vec![circle(0.0, 5.0), circle(14.0, 5.0)], [0, 0, 2]),
             ("a third square far from them", vec![square(), rectangle(11.0, 0.0, 10.0, 10.0), rectangle(31.0, 0.0, 10.0, 10.0)], [1, 0, 2]),
+            ("a triangle beside them", vec![square(), rectangle(11.0, 0.0, 10.0, 10.0), triangle], [1, 0, 2]),
             ("the same square twice", vec![square(), square()], [0, 0, 2]),
             ("a square in one that runs the same way", vec![square(), rectangle(3.0, 3.0, 4.0, 4.0)], [0, 0, 2]),
             ("a hole that stays open", vec![square(), hole(rectangle(4.5, 3.0, 1.1, 4.0))], [2, 0, 0]),
             ("a hole that closes", vec![square(), hole(rectangle(4.5, 3.0, 1.0, 4.0))], [1, 1, 0]),
+            ("a hole whose sides would pass each other", vec![square(), hole(rectangle(4.5, 3.0, 0.9, 4.0))], [1, 1, 0]),
+            ("a hole that all but closes", vec![square(), hole(polygon([(3.0, 3.0), (5.04, 3.0), (3.0, 4.53)]))], [1, 1, 0]),
             ("a hole beside the area", vec![square(), hole(rectangle(20.0, 3.0, 4.0, 4.0))], [1, 0, 1]),
             ("an island", around().into_iter().chain([rectangle(12.0, 12.0, 16.0, 16.0)]).collect(), [3, 0, 0]),
             ("an island near the side of its hole", around().into_iter().chain([rectangle(11.0, 11.0, 18.0, 18.0)]).collect(), [0, 0, 3]),
@@ -277,6 +284,7 @@ mod tests {
             ("a corner that is almost straight", vec![polygon([(0.0, 0.0), (5.0, -0.001), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)])], [0, 1, 0]),
             ("sides that go away", vec![notch], [0, 1, 0]),
             ("a contour that crosses itself", vec![polygon([(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)])], [0, 0, 1]),
+            ("a notch that goes through the far side", vec![through], [0, 1, 0]),
             ("a line there and back", vec![polygon([(0.0, 0.0), (10.0, 0.0)])], [0, 1, 0]),
             ("a single point beside a square", vec![square(), polygon([(20.0, 0.0)])], [1, 0, 0]),
             ("nothing", vec![], [0, 0, 0]),
