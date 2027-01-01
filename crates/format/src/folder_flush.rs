@@ -66,11 +66,26 @@ fn silent() -> MutexGuard<'static, Silent> {
 /// Where the system starts no thread, the folder is flushed on the calling thread, for as long as
 /// that takes.
 pub(crate) fn flush_folder(folder: FolderId, open: impl Fn() -> io::Result<File> + Send + Sync + 'static) -> io::Result<bool> {
+    #[cfg(feature = "test-access")]
+    if FAIL_NEXT_FLUSH.replace(false) {
+        return Err(io::Error::other("injected folder flush failure"));
+    }
     #[cfg(test)]
     if let Some((wait, injected)) = tests::INJECTED.with_borrow(Clone::clone) {
         return flush_within(folder, wait, injected);
     }
     flush_within(folder, FLUSH_WAIT, Arc::new(flush_opened(folder, open)))
+}
+
+#[cfg(feature = "test-access")]
+thread_local! {
+    static FAIL_NEXT_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the next folder flush on this thread fail.
+#[cfg(feature = "test-access")]
+pub fn fail_next_folder_flush() {
+    FAIL_NEXT_FLUSH.set(true);
 }
 
 /// A flush of `folder`, which `open` opens. Once `open` has given that folder, each further run

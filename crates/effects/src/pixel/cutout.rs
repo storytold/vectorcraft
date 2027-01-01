@@ -402,6 +402,7 @@ mod tests {
             px,
             center: Point::ORIGIN,
             size,
+            painted: None,
             channels: Channels::Rgb,
             line: 1.0,
             extent: 0.5 * size.hypot(),

@@ -48,7 +48,7 @@ fn shaded(base: f64, s: f64) -> f64 {
 
 /// The bounds of what the object paints: the box round the covered pixels, along the axes
 /// of the [`Place`] they are measured in: the document's, or those that a texture frame carries.
-/// (The bounds in [`PixelSpace`] leave room for miters and what else a stroke can reach.)
+/// ([`PixelSpace::size`] leaves room for miters and what else a stroke can reach.)
 pub(super) struct Bounds {
     /// The middle of the box.
     center: Point,

@@ -772,7 +772,7 @@ mod tests {
             for id in ["A", "B"] {
                 let mut named = FileClaims::new();
                 library(id, &[FILE]).add_claims(id, &mut named);
-                let stamp = SourceStamp { size: 1, modified: None, link_time: Some(1) };
+                let stamp = SourceStamp { link_time: Some(1), ..SourceStamp::new(1, None) };
                 libraries.other_claims.insert(id.into(), (stamp, named));
             }
             for id in ["A", "B"] {
@@ -787,7 +787,7 @@ mod tests {
     fn another_library_folder_starts_without_the_claims_of_the_one_before() {
         let dir = vectorcraft_testkit::TempDir::new("library-linked-other-folder");
         let mut libraries = Libraries::default();
-        let stamp = SourceStamp { size: 1, modified: None, link_time: Some(1) };
+        let stamp = SourceStamp { link_time: Some(1), ..SourceStamp::new(1, None) };
         libraries.other_claims.insert("Brand".into(), (stamp, FileClaims::new()));
         libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
         assert_eq!(libraries.other_claims.len(), 0);

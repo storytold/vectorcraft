@@ -9,6 +9,7 @@ mod arearesize;
 mod bitmapglyphs;
 mod black_on_screen;
 mod blend;
+mod brushartfx;
 mod changed;
 mod charstroke;
 mod clip;
