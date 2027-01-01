@@ -28504,17 +28504,21 @@ fn a_masks_art_warns_about_the_effects_its_group_loses() {
 
 /// The hidden member of a group whose Pathfinder effect is written applied stays where it is when a
 /// Transform effect of the group, or of a group around it, moves the pieces, or a 3D effect of the
-/// group turns them, and a warning says so. Without a hidden member, or with a shadow alone, there is
-/// no warning.
+/// group turns them, and a warning says so. So does the hidden member of a group that has only a 3D
+/// effect or a Vector Halftone. Without a hidden member, or with a shadow alone, there is no warning.
 #[test]
 fn a_hidden_member_without_the_effect_that_moves_the_pieces_is_warned_about() {
     use serde_json::json;
+    use vectorcraft_effects::addons::halftone;
+    halftone::set_art(vectorcraft_render::addons::halftone::art);
     let moves = || fx("distort.transform", json!({"moveH": 40.0}));
     let trim = || fx("pathfinder.trim", json!({}));
     for (own, around, hidden, warns) in [
         (vec![trim(), moves()], None, true, true),
         (vec![trim()], Some(moves()), true, true),
         (vec![trim(), fx("threeD.rotate", json!({}))], None, true, true),
+        (vec![fx("threeD.extrude", json!({}))], None, true, true),
+        (vec![fx(halftone::HALFTONE, json!({"frequency": 10.0}))], None, true, true),
         (vec![trim(), moves()], None, false, false),
         (vec![trim(), drop_shadow()], None, true, false),
     ] {

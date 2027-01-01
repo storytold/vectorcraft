@@ -33,9 +33,9 @@ pub fn art_draws(doc: &Document, n: &Node, clear_counts: bool, left: &mut usize,
     without_lobe_fallback(|| Drawn::new(doc, clear_counts, left, brush_art).node(n, true))
 }
 
-/// Does `item`, a fill or stroke of `n`, draw anything in `doc`? As [`art_draws`], art at 0% opacity
-/// not counted.
-pub(crate) fn item_draws(doc: &Document, n: &Node, item: &AppearanceItem, left: &mut usize, brush_art: BrushArt<'_>) -> bool {
+/// Does `item`, a fill or stroke of `n`, draw anything in `doc`? Uses the shared budget `left` as
+/// in [`art_draws`] and skips art at 0% opacity.
+pub fn item_draws(doc: &Document, n: &Node, item: &AppearanceItem, left: &mut usize, brush_art: BrushArt<'_>) -> bool {
     without_lobe_fallback(|| Drawn::new(doc, false, left, brush_art).item(n, item))
 }
 

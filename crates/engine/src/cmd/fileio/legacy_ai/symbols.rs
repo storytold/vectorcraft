@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::placed_document::MAX_DEPTH;
-use vectorcraft_doc::{Document, LayerColor, Node, NodeId, NodeKind, PlacedDocument, Symbol, symbol_overrides};
+use vectorcraft_doc::{Document, LayerColor, Node, NodeId, NodeKind, PlacedDocument, Symbol, SymbolIndex, symbol_overrides};
 use vectorcraft_eps::HiddenObjects;
 use vectorcraft_render::DrawMark;
 use vectorcraft_render::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
@@ -40,6 +40,11 @@ pub(crate) struct Placed {
     pub(crate) left: bool,
     /// The name budget leaves some symbols unchecked.
     pub(crate) unchecked: bool,
+    /// Hidden objects that the file would hold are lost in art that took the place of instances
+    /// ([`vectorcraft_eps::HIDDEN`]).
+    pub(crate) hidden_lost: bool,
+    /// So are some that the file leaves out with [`HiddenObjects::Omit`].
+    pub(crate) hidden_omitted: bool,
 }
 
 impl Placed {
@@ -99,6 +104,7 @@ pub(super) fn place(
     }
     let mut placer = Placer {
         symbols: art,
+        index: d.symbol_boxes().index(),
         dressed,
         refused: HashSet::new(),
         counts: HashMap::new(),
@@ -106,6 +112,7 @@ pub(super) fn place(
         images: Arc::new(d.images.keys().cloned().collect()),
         room: limits.placed,
         work: limits.made,
+        looks: vectorcraft_render::effects::MAX_LOOKED_AT,
         hidden,
         omit: false,
         brushes,
@@ -281,6 +288,8 @@ fn keeps_seeded(n: &Node) -> bool {
 
 struct Placer<'a> {
     symbols: HashMap<String, Arc<Node>>,
+    /// The symbol names and positions in the document.
+    index: SymbolIndex,
     dressed: HashSet<String>,
     /// The symbols whose expanded art keeps a random Transform effect when an instance changes nothing
     /// in it. That depends neither on where an instance is nor on how many others it is in: the art is
@@ -296,6 +305,9 @@ struct Placer<'a> {
     room: usize,
     /// What is left of [`MAX_MADE_OBJECTS`]. Discarded art still takes from this budget.
     work: usize,
+    /// What is left of [`vectorcraft_render::effects::MAX_LOOKED_AT`] for what the placed art shows
+    /// ([`vectorcraft_eps::keep_hidden_in`]).
+    looks: usize,
     hidden: HiddenObjects,
     /// The file leaves out the hidden objects of the layer at hand.
     omit: bool,
@@ -436,6 +448,10 @@ impl Placer<'_> {
         };
         // The writer treats the placed root as visible, even when it is a nested instance.
         art.visible = true;
+        let mut art = Arc::new(art);
+        let lost = vectorcraft_eps::keep_hidden_in(d, &mut art, self.omit, &mut self.looks, &self.index);
+        let report = if self.omit { &mut self.placed.hidden_omitted } else { &mut self.placed.hidden_lost };
+        *report |= lost;
         let id = art.id;
         let mut templates = HashSet::new();
         art.walk(&mut |n| {
@@ -446,7 +462,7 @@ impl Placer<'_> {
         // Expansion finds an object by its place in the layers, so the art takes theirs meanwhile.
         let mut page = Node::layer(d.alloc_id(), "", LayerColor::Preset(0));
         if let Some(children) = page.children_mut() {
-            children.push(Arc::new(art));
+            children.push(art);
         }
         let before = page.count_with_masks();
         let layers = std::mem::replace(&mut d.layers, vec![Arc::new(page)]);

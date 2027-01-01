@@ -1161,26 +1161,34 @@ mod tests {
         assert_eq!(kept, [true, true, true, false, false, false]);
     }
 
-    /// The hidden member that a Pathfinder effect leaves out of the art it makes is kept beside it in an
-    /// instance's art baked where it is placed.
+    /// The hidden member that a Pathfinder or 3D effect or a Vector Halftone leaves out of the art it makes is
+    /// kept beside it in an instance's art baked where it is placed.
     #[test]
-    fn a_hidden_member_of_a_pathfinder_group_stays_in_an_instances_baked_art() {
-        let boxes = [Rect::new(0.0, 0.0, 60.0, 60.0), Rect::new(40.0, 40.0, 100.0, 100.0)];
-        let mut doc = badge(&boxes, fx("pathfinder.add", serde_json::json!({})));
-        let mut hidden = square(&mut doc, Rect::new(5.0, 5.0, 10.0, 10.0));
-        hidden.name = Some("Unseen".into());
-        hidden.visible = false;
-        Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().push(Arc::new(hidden));
-        let art = (*doc.symbols[0].art).clone();
-        let baked = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0)).baked_where_placed(art, true);
-        assert!(!vectorcraft_effects::needs_bake(&baked), "{baked:?}");
-        let mut unseen = vec![];
-        baked.walk(&mut |n| {
-            if n.name.as_deref() == Some("Unseen") {
-                unseen.push(n.visible);
-            }
-        });
-        assert_eq!(unseen, [false], "{baked:?}");
+    fn a_hidden_member_of_a_group_drawn_as_other_art_stays_in_an_instances_baked_art() {
+        use vectorcraft_effects::addons::halftone;
+        halftone::set_art(vectorcraft_render::addons::halftone::art);
+        for (effect, params) in [
+            ("pathfinder.add", serde_json::json!({})),
+            ("threeD.extrude", serde_json::json!({})),
+            (halftone::HALFTONE, serde_json::json!({"frequency": 10.0})),
+        ] {
+            let boxes = [Rect::new(0.0, 0.0, 60.0, 60.0), Rect::new(40.0, 40.0, 100.0, 100.0)];
+            let mut doc = badge(&boxes, fx(effect, params));
+            let mut hidden = square(&mut doc, Rect::new(5.0, 5.0, 10.0, 10.0));
+            hidden.name = Some("Unseen".into());
+            hidden.visible = false;
+            Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().push(Arc::new(hidden));
+            let art = (*doc.symbols[0].art).clone();
+            let baked = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0)).baked_where_placed(art, true);
+            assert!(!vectorcraft_effects::needs_bake(&baked), "{effect}: {baked:?}");
+            let mut unseen = vec![];
+            baked.walk(&mut |n| {
+                if n.name.as_deref() == Some("Unseen") {
+                    unseen.push(n.visible);
+                }
+            });
+            assert_eq!(unseen, [false], "{effect}: {baked:?}");
+        }
     }
 
     /// Baking a Pathfinder group in placed art keeps its hidden group and the hidden member of that

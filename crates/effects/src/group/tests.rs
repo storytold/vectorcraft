@@ -145,6 +145,42 @@ fn the_listed_pathfinder_operations_are_those_that_replace_members() {
     assert!(!cuts_members(&group_with(crate::TRAP)) && !PATHFINDER_OPERATIONS.contains(&crate::TRAP), "Trap keeps the members");
 }
 
+/// A Pathfinder operation, a 3D effect and a Vector Halftone draw other art in place of a group's members.
+/// Once the appearance is expanded, so does a raster effect that makes an image of them, on the group or on
+/// a fill that it paints. A shadow goes below the members, and a hidden effect does nothing. Neither does a 3D
+/// effect of a group with an object that it can't take, such as an instance of a missing symbol.
+#[test]
+fn effects_that_remake_a_groups_members() {
+    const BLUR: &str = "blur.gaussian";
+    const SHADOW: &str = "stylize.dropShadow";
+    for (effects, remakes, expanded) in [
+        (&["pathfinder.add"][..], true, true),
+        (&["threeD.extrude"], true, true),
+        (&[crate::addons::halftone::HALFTONE], true, true),
+        (&[BLUR], false, true),
+        (&[SHADOW, BLUR], false, true),
+        (&[SHADOW], false, false),
+        (&[crate::TRAP], false, false),
+        (&["distort.zigZag"], false, false),
+    ] {
+        let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)]);
+        g.appearance.effects = effects.iter().map(|id| Effect { id: (*id).into(), params: serde_json::json!({}), visible: true }).collect();
+        assert_eq!((remakes_members(None, &g), remakes_members_expanded(None, &g)), (remakes, expanded), "{effects:?}");
+        g.appearance.effects.iter_mut().for_each(|e| e.visible = false);
+        assert!(!remakes_members_expanded(None, &g), "{effects:?}, hidden");
+    }
+    for (paint, expanded) in [(Paint::solid(Color::BLACK), true), (Paint::None, false)] {
+        let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK)]);
+        g.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+        g.appearance.items[0].effects_mut().push(Effect { id: BLUR.into(), params: serde_json::json!({}), visible: true });
+        assert_eq!((remakes_members(None, &g), remakes_members_expanded(None, &g)), (false, expanded), "a blur on a fill");
+    }
+    let missing = NodeKind::SymbolInstance { symbol: "Missing".into(), xf: craft_geom::Affine::IDENTITY };
+    let mut flat = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), Arc::new(Node::new(NodeId(2), missing))]);
+    flat.appearance.effects.push(Effect { id: "threeD.extrude".into(), params: serde_json::json!({}), visible: true });
+    assert!(!remakes_members(Some(&Document::new(100.0, 100.0)), &flat));
+}
+
 /// The area of path or compound path `n`.
 fn area(n: &Node) -> f64 {
     po::area(&geometry(n).unwrap().0, FillRule::NonZero).abs()
