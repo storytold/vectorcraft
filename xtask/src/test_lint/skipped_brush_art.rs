@@ -43,10 +43,10 @@ fn goes_through_art(m: &[u8], span: Span) -> bool {
     first.iter().any(|owner| rest.iter().all(|others| others.contains(owner))) || takes_apart(m, span)
 }
 
-/// The values whose field `list` the code in `span` reads, as they are written: `s.doc` in `s.doc.layers`.
-fn owners<'a>(m: &'a [u8], list: &str, (from, to): Span) -> BTreeSet<&'a [u8]> {
+/// Collects the receivers of the field `list` in `span`, ignoring whitespace around their dots.
+fn owners<'a>(m: &'a [u8], list: &str, (from, to): Span) -> BTreeSet<Vec<&'a [u8]>> {
     let fields = words(m, list.as_bytes(), from, to).into_iter().filter(|&at| m[..at].trim_ascii_end().ends_with(b"."));
-    fields.map(|at| receiver(m, at)).map(|(from, to)| &m[from..to]).collect()
+    fields.map(|at| receiver(m, at)).map(|(from, to)| m[from..to].split(|&b| b == b'.').map(<[u8]>::trim_ascii).collect()).collect()
 }
 
 /// Whether the code in `span` has a `let Document { … }`, with or without a path before the name or a type after the
@@ -109,6 +109,8 @@ mod tests {
         // A document that is a field, and a chain over several lines.
         let field = with(WALK, "d.", "self.doc.");
         assert_eq!(lines_in(FILE, &field), [2]);
+        let wrapped_field = with(&field, "self.doc.layers", "self\n        .doc.layers");
+        assert_eq!(lines_in(FILE, &wrapped_field), [2]);
         let lines = with(WALK, "d.layers.iter()", "d\n        .layers\n        .iter()");
         assert_eq!(lines_in(FILE, &lines), [2]);
         let bound = "fn keep(d: &mut Document) {\n    let Document { layers, symbols, graph_designs, patterns, .. } = d;\n    visit(layers, symbols, graph_designs, patterns);\n}\n";

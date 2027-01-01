@@ -14689,17 +14689,19 @@ Defined copy made with `swatch.library.copyToUser` holds the swatches alone, so 
 swatches, patterns, symbols, styles, brushes and images its art uses, in the same undo step as the graph change.
 `graph.design {new: name | true, ids?|id?}` makes a design of the selection or of the objects given, in their stacking
 order whatever order `ids` lists them in; an id that names no object is an error.
-`graph.design {library, add: name | [names]}` copies designs without applying them and returns `{added, existing}`, and
-`graph.design {library}` lists the library's designs. A design the document already has under the same name stays as it
-is. `graph.column` and `graph.marker` with no `design`, and `graph.design {}`, list the loaded libraries that hold
-designs as `libraries: [{library, name, designs}]`. Copying a graph and pasting it into another document brings the designs its series
-draw with in the same way; a pasted graph, one in the art of a pasted symbol, pattern or brush included, is drawn again
-with the document's design of that name when that design would draw it otherwise. The graphs already in the document that
-draw with a design the copy or paste adds, one a copied design's art uses included, are drawn again with it. That and
-`graph.design {new}`, `{rename, to}` and `{delete}` change the graphs in opacity masks, symbols, pattern tiles and the art
-of brushes as they change those in the layers, and `unused` leaves out a design that only such a graph names. Area type in
-that art wraps around the graphs as they are now. When that is too much work, the type keeps the shapes it had and the
-reply has a warning: in `warning` of `graph.design`, and in `warnings` of a paste.
+`graph.design {library, add: name | [names]}` copies designs into the document without assigning them to the selection
+and returns `{added, existing}`. A design the document already has under the same name stays as it is.
+`graph.design {library}` lists the library's designs. `graph.column` and `graph.marker` with no `design`, and
+`graph.design {}`, list the loaded libraries that hold designs as `libraries: [{library, name, designs}]`.
+Copying a graph and pasting it into another document brings the designs its series draw with in the same way.
+A pasted graph is drawn again with the document's design of that name when that design would draw it differently.
+Library import, paste and `graph.design {new}` redraw graphs already in the document that name a design they add.
+Paste also brings in designs used by the art of a copied design. Redraws reach graphs in opacity masks, symbols,
+pattern tiles and the art of brushes as well as those in the layers. `graph.design {rename, to}` and `{delete}`
+reach graphs in those same places.
+The `unused` list leaves out any design named by such a graph. Area type wraps around the redrawn graphs.
+When that is too much work, the type keeps its existing shapes and the reply reports this in `warning` for
+`graph.design` and in `warnings` for paste.
 `swatch.library.copyToUser {library}` copies a loaded library into the user library folder of the desktop
 app (a library file as it is; a document's swatches or a library loaded from `data` or `dataBase64`
 as `.vcswatches`; a library with pattern swatches is refused) under a name no file there has, and lists it as User

@@ -103,6 +103,54 @@ fn a_graph_in_brush_art_is_drawn_again_when_wrapping_its_type_is_too_much_work()
 }
 
 #[test]
+fn an_added_brush_redraws_its_graph_when_the_wrap_budget_is_spent() {
+    use crate::cmd::clipboard::resources::Imported;
+    use crate::cmd::textwrap::{AddedWrap, KEPT_SHAPES, WrapRefreshBudget};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    let design = s.doc().unwrap().doc.graph_designs[0].clone();
+    let area = json!({"x": 100, "y": 100, "text": "word ".repeat(40), "size": 12, "area": {"width": 300, "height": 200}});
+    let text = s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Coin"})).unwrap();
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    s.execute("object.textWrap.make", &json!({"ids": [id.0]})).unwrap();
+    s.execute("brush.new", &json!({"type": "art", "name": "Chart", "ids": [text, id.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [text, id.0]})).unwrap();
+
+    let mut d = (*s.doc().unwrap().doc).clone();
+    d.graph_designs.push(design);
+    let brush_art = |d: &vectorcraft_doc::Document| vectorcraft_brush::find(d, "Chart").unwrap().art()[0].clone();
+    let shapes = |art: &vectorcraft_doc::Node| {
+        let NodeKind::Text(t) = &art.children().unwrap()[0].kind else { panic!("the area type is at the back") };
+        t.wrap.clone()
+    };
+    let draws_design =
+        |art: &vectorcraft_doc::Node| matches!(series(&art.children().unwrap()[1], 0).children().unwrap()[0].kind, NodeKind::Group { .. });
+    let before = brush_art(&d);
+    assert!(!draws_design(&before));
+    let old_shapes = shapes(&before);
+    assert!(!old_shapes.is_empty());
+    let lay_out = |mut wrap: AddedWrap| {
+        let mut d = d.clone();
+        let mut imported = Imported::default();
+        imported.added_brushes.insert("Chart".into());
+        imported.kept_designs.insert("Coin".into());
+        imported.lay_out_added(&mut d, &mut wrap);
+        let art = brush_art(&d);
+        assert!(draws_design(&art));
+        (art, imported.warnings)
+    };
+    let (art, warnings) = lay_out(AddedWrap { budget: WrapRefreshBudget::spent(), ..AddedWrap::new() });
+    assert_eq!(shapes(&art), old_shapes);
+    assert_eq!(warnings, [KEPT_SHAPES]);
+    let (_, warnings) = lay_out(AddedWrap::new());
+    assert!(warnings.is_empty());
+}
+
+#[test]
 fn tick_values_end_on_the_maximum_and_never_run_away() {
     // Counted, not accumulated: an offset range keeps its last tick.
     let t = super::tick_values(1e10, 1e10 + 1.0, 0.01);

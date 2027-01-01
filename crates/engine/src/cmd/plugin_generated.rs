@@ -79,6 +79,11 @@ fn changed(g: &GeneratedArt) -> String {
     format!("the generated art of “{name}” ({id}) doesn't match the hash its file gave: the art stays as it is")
 }
 
+/// Reports changed generated art read from stored brushes when its generator is installed.
+pub(super) fn changed_brush_notes(art: &[GeneratedArt]) -> impl Iterator<Item = String> {
+    art.iter().filter(|g| generate::named(&g.plugin).is_ok()).map(changed)
+}
+
 /// What opening `doc` says about its generated art objects, those in the art of its brushes included,
 /// each note once: those whose plug-in isn't installed or is installed as a plug-in of another kind,
 /// those whose saved fields are damaged, and those whose art doesn't match its file's hash. Opening

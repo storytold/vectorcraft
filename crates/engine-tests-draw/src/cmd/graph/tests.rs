@@ -6029,6 +6029,19 @@ fn a_design_brought_in_from_a_library_redraws_the_graphs_in_symbols_that_name_it
 }
 
 #[test]
+fn a_design_brought_in_from_a_library_redraws_the_graphs_in_brushes_that_name_it() {
+    let mut s = Session::new();
+    let lib = load_coin_library(&mut s);
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    make_chart_brush(&mut s, "Chart stamp");
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    assert!(!paints_with_swatch(series(&brush_graph(&s, "Chart stamp"), 0), "Gold"));
+    s.execute("graph.design", &json!({"library": lib, "add": "Coin"})).unwrap();
+    assert!(paints_with_swatch(series(&brush_graph(&s, "Chart stamp"), 0), "Gold"));
+}
+
+#[test]
 fn a_design_brought_in_from_a_library_leaves_a_scatter_graph_that_names_it_for_a_slot_it_does_not_plot() {
     let mut s = Session::new();
     let lib = load_coin_library(&mut s);
