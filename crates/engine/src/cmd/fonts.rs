@@ -6749,8 +6749,10 @@ mod tests {
         assert_eq!(s.execute("text.replaceFont", &change("from", Value::Null)).unwrap(), json!({"runs": 2}));
         assert_eq!(brush_families(&s), families("Source Sans 3"));
         let back = json!({"from": {"family": "Source Sans 3", "style": false}, "to": {"family": "Inter"}});
-        let saved = crate::cmd::reading_saved_step(true, || s.execute("text.replaceFont", &back)).unwrap();
-        assert_eq!(saved, json!({"runs": 2}), "a saved step");
+        let was = s.set_replaying(true);
+        let saved = s.execute("text.replaceFont", &back);
+        s.set_replaying(was);
+        assert_eq!(saved.unwrap(), json!({"runs": 2}), "a saved step");
         assert_eq!(brush_families(&s), families("Inter"));
     }
 
