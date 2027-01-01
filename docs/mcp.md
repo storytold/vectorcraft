@@ -4790,14 +4790,20 @@ of `range` (default all; `{name}-{artboard}.ai` when several, listed in the resu
 or a colorize color (except a colorized image of black and white pixels, which is written as a 1-bit image mask in
 its color with its white pixels clear),
 `hiddenObjects: "layer"` (default: a hidden layer of each layer's hidden objects), `"omit"` or `"visible"`, and
-`outlineText: true` to write type as outlines instead of text objects. A layer's or group's own fills, strokes and
-effects are written without the art of the template sublayers inside it, and that art is written on its own. The
-effects of a symbol instance are written without the template sublayers of its symbol, which are left out there. A layer
-stays a layer when its own effects are expanded: Crop Marks become a group above its art, outside its clipping. The
-format has no layer transparency, so a layer with opacity, a blending mode or an opacity mask is written opaque, with a
-warning. A layer at 0% opacity is written without its art, and neither it nor a transparent layer without art to write
-gives that warning. The fills, strokes and effects in a symbol's art are expanded for each of its instances, those in
-nested symbols too. VectorCraft keeps up to 100,000 objects from symbol expansions in one file, in symbols up to 8 deep in one
+`outlineText: true` to write type as outlines instead of text objects. The hidden objects in a group or layer whose
+effect draws other art in place of its members (Pathfinder, 3D, Vector Halftone, or a raster effect that makes it an
+image, such as a blur) are written the same way, without that effect, also in a symbol's art. The file leaves out
+those that such an effect removes in a blend, repeat or other live object, in a symbol instance that an effect on it
+or around it expands or replaces, in a clipping group whose clipping path has no outline to copy (painted type without
+characters that has an effect, for example), and beside a template sublayer in such a group or layer, with a warning.
+A layer's or group's own fills, strokes and effects are written without the art of the template sublayers inside it,
+and that art is written on its own. The effects of a symbol instance are written without the template sublayers of
+its symbol, which are left out there. A layer stays a layer when its own effects are expanded: Crop Marks become a
+group above its art, outside its clipping. The format has no layer transparency, so a layer with opacity, a blending
+mode or an opacity mask is written opaque, with a warning. A layer at 0% opacity is written without its art, and
+neither it nor a transparent layer without art to write gives that warning. The fills, strokes and effects in a
+symbol's art are expanded for each of its instances, those in nested symbols too.
+VectorCraft keeps up to 100,000 objects from symbol expansions in one file, in symbols up to 8 deep in one
 another. It stops starting expansions once they have made 1,000,000 objects, including discarded art. They also render
 up to 4,096 images and 1,024 megapixels for raster effects, Vector Halftone and recolored images, including those of
 discarded art, and all the pixels of a Rasterize image that is drawn in bands. An instance past one of these limits, in
@@ -4810,7 +4816,8 @@ instance's other objects are still expanded. The raster effects (shadows, glows,
 tiles, blends, envelopes, repeats and other live objects are left out, with a warning. Another warning says when art more than 8 deep in symbols and live objects is left out. The symbol instances that remain
 after the expansion above are written as their art, with at most 16,000,000 objects in all in one file. An instance whose art could pass the limit is left out, with a
 warning, and later instances that fit are still written. With
-`transparentImages: "flatten"`, the visible see-through images of template layers are left out; hidden ones are
+`transparentImages: "flatten"`, a visible see-through image on a template layer is flattened with the art of the
+template layers under it, without their dimming, and other images are flattened without that art; hidden images are
 written as `hiddenObjects` says. Each file holds the objects that touch its page after their effects are expanded. The
 page of the art's bounds (`useArtboards: false`, and Full Document in `document.exportForScreens`) is measured without
 template layers, so template objects outside those bounds are left out of the file unless they are in a group that

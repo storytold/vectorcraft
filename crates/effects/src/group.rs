@@ -240,6 +240,21 @@ pub fn cuts_members(n: &Node) -> bool {
     n.is_compound_shape() || (has_pathfinder(n) && n.appearance.effects.iter().any(replaces_members))
 }
 
+/// Does `n` draw other art in place of everything in it: that of a Pathfinder operation
+/// ([`cuts_members`]), a 3D effect that takes its art ([`crate::takes_three_d_art`], with the symbols of
+/// `doc`) or a Vector Halftone? None of it comes from the hidden objects in `n`.
+/// An operation or a halftone past its limits that leaves the members as they are counts too.
+pub fn remakes_members(doc: Option<&Document>, n: &Node) -> bool {
+    cuts_members(n) || crate::addons::halftone::has_halftone(n) || crate::takes_three_d_art(doc, n)
+}
+
+/// [`remakes_members`] when the appearance of `n` is expanded. A raster effect of `n`, or of a fill or
+/// stroke that it paints, makes one image of everything in it then, unless it paints below the art
+/// ([`crate::RasterFx::is_below`]).
+pub fn remakes_members_expanded(doc: Option<&Document>, n: &Node) -> bool {
+    crate::raster_fx_below(n, n.appearance.items.len()).iter().any(|fx| !fx.is_below()) || remakes_members(doc, n)
+}
+
 /// Is `e` a visible Pathfinder effect whose operation gives the members other shapes? Trap does not, and
 /// neither does a Subtract or Minus Back that applies after the paint ([`Effect::leaves_members`]).
 pub fn replaces_members(e: &Effect) -> bool {

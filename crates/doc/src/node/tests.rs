@@ -3611,6 +3611,27 @@ fn type_path_frame_stroke_transparency_is_independent_of_characters() {
     assert!(!n.shows_transparency());
 }
 
+/// A path in a compound path gives it only an outline, so what makes the path itself see-through doesn't
+/// count there, as it does in a group. What the compound path has does.
+#[test]
+fn the_paths_of_a_compound_path_show_no_transparency_of_their_own() {
+    let square = || Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let mut faint = square();
+    faint.opacity = 0.5;
+    let mut blended = square();
+    blended.blend = BlendMode::Multiply;
+    let mut shaded = square();
+    shaded.appearance.effects.push(crate::Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true });
+    for (what, member) in [("opacity", faint), ("a blend mode", blended), ("an effect", shaded)] {
+        let compound = |member: Node| Node::new(NodeId(2), NodeKind::Compound { children: vec![Arc::new(member)], rule: FillRule::NonZero });
+        assert!(Node::group(NodeId(2), vec![Arc::new(member.clone())]).shows_transparency(), "{what} in a group");
+        assert!(!compound(member).shows_transparency(), "{what} in a compound path");
+        let mut own = compound(square());
+        own.opacity = 0.5;
+        assert!(own.shows_transparency(), "the compound path's own opacity");
+    }
+}
+
 #[test]
 fn clipping_marks_can_be_set_and_cleared_on_different_node_kinds() {
     let rect = |id: u64, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 2.0)), Appearance::default_art()));

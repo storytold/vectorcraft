@@ -271,7 +271,7 @@ private editing data. VectorCraft:
   paths painted with colors and plain lines, within a pattern's tile, are kept, when they have no effects (a Drop Shadow
   or Gaussian Blur, for example), opacity mask or rounded live corners, and are not in a hidden group with effects, fills
   or strokes of its own, in a clipping group, or in a group in it that has an opacity mask (the others are left out with a
-  warning).
+  warning). The hidden members of a group or layer with a 3D effect or a Vector Halftone are kept in the same way.
   Groups keep them when their members are paths, compound paths, type, images that aren't distorted, symbol instances, gradient meshes, blends, envelopes or such groups; a member keeps effects and a graphic style of its own
   where it would keep them outside the group (an image with a Warp, a Transform or a Drop Shadow, for example), except an envelope of type, and a group in the group may have effects of its own, but no group in that one may. Of groups in one another that only have a link to a graphic style, the two outermost keep it, with a warning for the others. A group also keeps its effects around a radial, grid or mirror repeat of paths, compound paths and groups of them without effects, opacity masks, brushes, several fills or strokes or graphic styles, when its effects leave its members' outlines as they are; the repeat is written as a group of its copies, with a warning. A group loses its effects, with a warning, around a graph, another repeat, a placed document, a blend with type in its key objects or an image whose effects are left out outside a group too, around some of the frames of a thread and not all, around a fill or stroke with an effect of its own, and around a path or type with a Warp or, beside effects, dashes aligned to corners, and type with a brush: these members keep their own art styles instead.
   Type must be written as type, and instances, meshes, blends and envelopes live, so a group with type, a blend or an envelope loses its effects in an opacity mask's art, and a group with any of these, an image or a member with effects loses them in a graph, as a clipping group does. When the group's effects change its members' outlines, a member's strokes are plain lines, its fills are not pattern
@@ -643,7 +643,7 @@ private editing data. VectorCraft:
   `{name}-{artboard}.ai` when there are several. It has no transparency: objects are written opaque, and images
   with see-through pixels, opacity or a blending mode are flattened (an opaque image of themselves and the art
   under them, clipped to where they show, along a smooth outline traced at the image's own resolution; that art stays) or omitted (Transparent Images,
-  `transparentImages: "flatten"|"omit"`). Type is written as editable text objects (point type, area type and type
+  `transparentImages: "flatten"|"omit"`). Only the images on template layers are flattened with the art of template layers. Type is written as editable text objects (point type, area type and type
   on a path, with their fonts' PostScript names, sizes, colours, alignment, indents, leading, tracking and
   scaling, the Standard Vertical Roman Alignment and Tate-chu-yoko marks as `TV` and `TY`, word and letter spacing
   as `TW` and `TC`, Roman Hanging Punctuation as `Tq`, hyphenation as `Th`, tab stops as `Xb`, `Xe` and `XB`, and
@@ -659,6 +659,11 @@ private editing data. VectorCraft:
   in the file), and Text: Outlines (`outlineText: true`) writes
   all type as outlines. The format can hide only layers: hidden objects go to a hidden layer of their own above
   their layer, are omitted, or are made visible (Hidden Objects, `hiddenObjects: "layer"|"omit"|"visible"`).
+  The hidden objects in a group or layer whose effect draws other art in place of its members (Pathfinder, 3D, Vector
+  Halftone, or a raster effect that makes it an image) are written so too, without that effect; those that such an effect
+  removes in a live object, in a symbol instance that an effect expands or replaces, in a clipping group whose clipping
+  path has no outline to copy (painted type without characters that has an effect, for example), and beside a template
+  sublayer are left out, with a warning.
   Sublayers become groups; appearances, effects and brushes are expanded; object names are left out, and so are the
   notes, URLs, tags, fold angles, Show Center settings and other data of objects, those in the symbols, pattern
   tiles, placed files and brushes they draw with included, with a warning (ruler guides, which the file does not hold,

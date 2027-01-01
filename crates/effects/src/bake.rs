@@ -4498,16 +4498,35 @@ fn bake_live_object(d: &mut Document, n: &Node, place: Place, faces: bool) -> Op
     bake_live_contents(d, n, place, faces)
 }
 
+/// Compound path `n` without the effects that its members carry, which draw nothing: it paints the members'
+/// outlines as they are stored ([`Node::stroke_path`]), and a member that an effect makes a group would leave no
+/// outline. In a clipping path, whose region some of those effects reshape ([`bake_clip`]), `n` stays as it is.
+#[inline(never)]
+fn without_member_effects(n: &Node) -> Node {
+    let mut m = n.clone();
+    if baking_clipping_path() {
+        return m;
+    }
+    let carries = |c: &Node| !c.appearance.effects.is_empty() || c.appearance.items.iter().any(|i| !i.effects().is_empty());
+    for c in m.children_mut().into_iter().flatten().filter(|c| carries(c)) {
+        let appearance = &mut Arc::make_mut(c).appearance;
+        appearance.effects.clear();
+        for item in &mut appearance.items {
+            item.effects_mut().clear();
+        }
+    }
+    m
+}
+
 /// [`bake_object`] for `n`, an object with members and without art of its own in their place: `n` with its
-/// members baked. Returns `None` if the blend's steps group exceeds [`STEP_ROOM`]. `faces` is the
-/// [`FACES`] of `n`. In an envelope, type is baked without a frame that only its Crop Marks draw, as the
-/// envelope bends it.
+/// members baked, or a compound path without their effects ([`without_member_effects`]). Returns `None` if the
+/// blend's steps group exceeds [`STEP_ROOM`]. `faces` is the [`FACES`] of `n`. In an envelope, type is baked
+/// without a frame that only its Crop Marks draw, as the envelope bends it.
 fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
     let _frames = MarkedFramesLeftOut::for_members_of(n);
-    if matches!(n.kind, NodeKind::Compound { .. })
-        && (has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_geometry(item_effects(i))))
-    {
-        return bake_leaf(d, n);
+    if matches!(n.kind, NodeKind::Compound { .. }) {
+        let reshaped = has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_geometry(item_effects(i)));
+        return if reshaped { bake_leaf(d, n) } else { Some(without_member_effects(n)) };
     }
     // Members that give their shaded faces are baked first: what the clipping path paints does not.
     let mut m = n.clone();
