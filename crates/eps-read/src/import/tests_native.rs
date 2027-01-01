@@ -2658,6 +2658,25 @@ fn a_pdf_parts_grid_goes_with_the_trim_box_of_its_page() {
     assert!(!read && grid_of(&doc).is_null(), "the grid may be on the page whose place isn't known: {notes:?}");
 }
 
+/// The grid of several artboards is as large as the trim boxes of the pages, so it comes in when the pages were
+/// placed at that scale.
+#[test]
+fn a_grid_among_several_artboards_needs_one_scale_for_the_pages_and_their_trim_boxes() {
+    let data = data_with_grid(two_board_entries());
+    // Pages in units of 2 points. The trim boxes are as large as the pages, or half as large.
+    let open = |trust: bool, trim: f64| {
+        let layers = crate::AiLayers::decode(&private(&data)).with_pdf_trim(Some(craft_geom::Affine::IDENTITY), Some(vec![(trim, trim); 2]));
+        let page = in_points(two_pages(None), 2.0);
+        let (doc, notes, read) = crate::layered_ai_from(layers, page, vec![], false, trust, 2.0, Default::default()).unwrap();
+        assert_eq!(read, trust, "{notes:?}");
+        grid_of(&doc)
+    };
+    let (got, want) = (open(false, 200.0), open(true, 200.0));
+    assert_eq!(want["kind"], 2, "the layers have the grid");
+    assert!(vectorcraft_testkit::invariants::json_approx_eq(&got, &want, 1e-9), "{got}, not {want}");
+    assert!(open(false, 100.0).is_null(), "the grid would lie beside the second page");
+}
+
 /// A PDF part uses the grid of editing data without layers when its artboards lie where the pages do.
 #[test]
 fn a_pdf_part_has_the_grid_of_layerless_data_when_its_artboards_match_the_pages() {

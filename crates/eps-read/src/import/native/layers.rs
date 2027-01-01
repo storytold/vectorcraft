@@ -582,9 +582,12 @@ impl EditingCopy<'_> {
         }
         use_symbols(data, visible, own_palette, page, &style_inks, warnings, &mut read);
         use_variables(data, visible, warnings, &mut read);
-        // The grid can be on any of several artboards: it comes in when each page lies where its artboard is.
-        let in_place = |k: f64| page_moves(&boards, visible, k).iter().all(|v| v.hypot() <= 0.5);
-        if boards.len() <= 1 || board_scale(&boards, visible, units).is_some_and(in_place) {
+        // The grid can be on any of several artboards: it comes in when each page lies where its artboard is, and
+        // the pages were placed at the scale of the grid, which is that of their trim boxes.
+        let pages = board_scale(&boards, visible, units);
+        let in_place = |k: f64| pages == Some(k) && page_moves(&boards, visible, k).iter().all(|v| v.hypot() <= 0.5);
+        let trim_sizes = trim.and_then(|t| t.sizes.as_deref());
+        if boards.len() <= 1 || page_scale(visible, unit, canvas, &boards, trim_sizes).is_some_and(in_place) {
             use_grid(data, visible, page);
         }
         add_notes(warnings, read.notes());
