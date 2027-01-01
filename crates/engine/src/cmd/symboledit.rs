@@ -137,7 +137,7 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
         leave(s, &json!({}))?;
     }
     if let Some(i) = s.doc()?.isolation {
-        super::settle_interaction(s)?;
+        settle(s, true)?;
         super::distortcmds::finish_edit_text(s.doc_mut()?, i);
     }
     s.end_text_edit();
@@ -156,6 +156,7 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let previous = std::mem::replace(&mut st.history.symbol_edit_return, back);
     let (isolation, active_layer) = (st.isolation, st.active_layer);
+    let selection = st.selection.clone();
     let layer = s.edit(ENTER, |d, sel| {
         let layer = begin(d, sel, &name, xf, instance)?;
         if let Some(e) = d.symbol_edit.as_mut() {
@@ -172,7 +173,7 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(err);
         }
     };
-    remember_entry(st);
+    remember_entry(st, selection);
     show_editing(s, layer)?;
     let mut out = json!({ "name": name, "layer": layer.0 });
     if let Some(i) = instance {
@@ -181,11 +182,29 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Keeps the state right after entering in the open interaction, when a batch or a plug-in run entered
-/// ([`crate::Interaction::symbol_entered`]).
-fn remember_entry(st: &mut crate::DocState) {
+/// Keeps the edit in progress, such as a drag, as its own undo step before symbol editing is entered or left
+/// ([`super::settle_interaction`]). A batch goes on with its own step instead when the command makes an edit
+/// (`edits`) or the batch has made one, so that the whole batch is one undo step.
+pub(crate) fn settle(s: &mut Session, edits: bool) -> Result<()> {
+    let st = s.doc()?;
+    let goes_on = |it: &crate::Interaction| edits || !it.swatch_edits.is_empty() || st.edited_apart_from_modes(&it.doc, &st.doc);
+    if s.batch_stash.is_some() && st.interaction.as_ref().is_some_and(goes_on) {
+        return Ok(());
+    }
+    super::settle_interaction(s)
+}
+
+/// [`settle`] before symbol editing is left. Leaving is an edit unless it takes the entering step back.
+pub(crate) fn settle_to_leave(s: &mut Session) -> Result<()> {
+    let edits = !only_entered(s.doc()?);
+    settle(s, edits)
+}
+
+/// Keeps the state right after entering and `selection`, the one from before it, in the open interaction, when a batch
+/// or a plug-in run entered ([`crate::Interaction::symbol_entered`]).
+fn remember_entry(st: &mut crate::DocState, selection: Selection) {
     if let Some(it) = &mut st.interaction {
-        it.symbol_entered = Some(st.doc.clone());
+        it.symbol_entered = Some((st.doc.clone(), selection));
     }
 }
 
@@ -223,39 +242,71 @@ fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance
     Ok(layer)
 }
 
+/// Whether the symbol being edited is as it was when editing was entered, and the document was not saved since:
+/// taking the entering step back would undo what the save changed.
+fn entry_is_unchanged(st: &crate::DocState) -> bool {
+    st.doc.symbol_edit.as_ref().is_some_and(|e| !e.changed && !saved_in_mode(st, e.layer))
+}
+
+/// Whether the document was saved while a symbol was edited on `layer`.
+fn saved_in_mode(st: &crate::DocState, layer: NodeId) -> bool {
+    st.saved_doc.symbol_edit.as_ref().is_some_and(|e| e.layer == layer)
+}
+
+/// Whether the last undo step only entered the mode, so that leaving takes it back. Not when the open interaction
+/// entered, nor after edits that were undone, since their redo steps hold the editing layer. The last step is the
+/// entering step only when it starts from the document entering started from: a batch step that entered after other
+/// edits starts from before them. Palette identity edits joined to that step must stay even when the symbol's art did
+/// not change, and so must other edits made after entering that the step holds, such as those of the undo group or
+/// batch that entered.
+fn only_entered(st: &crate::DocState) -> bool {
+    entry_is_unchanged(st)
+        && st.interaction.as_ref().is_none_or(|it| it.symbol_entered.is_none())
+        && st.history.redo.is_empty()
+        && st.history.undo.last().is_some_and(|entry| {
+            !entry.edited_after_entry
+                && entry.swatch_edits.is_empty()
+                && st.history.symbol_edit_return.before.as_ref().is_some_and(|before| Arc::ptr_eq(before, &entry.doc))
+        })
+}
+
+/// The document and the selection from before symbol editing was entered, when nothing changed since: the entering step
+/// goes from the undo steps, or the entry from the open interaction that made it.
+fn take_back_entry(st: &mut crate::DocState) -> Option<(Arc<Document>, Selection)> {
+    if let Some(it) = &st.interaction {
+        let (entered, _) = it.symbol_entered.as_ref()?;
+        if !entry_is_unchanged(st) || !it.swatch_edits.is_empty() || st.edited_apart_from_modes(entered, &st.doc) {
+            return None;
+        }
+        let before = st.history.symbol_edit_return.before.clone()?;
+        let (_, selection) = st.interaction.as_mut()?.symbol_entered.take()?;
+        return Some((before, selection));
+    }
+    if !only_entered(st) {
+        return None;
+    }
+    let entry = st.history.undo.pop()?;
+    Some((entry.doc, Arc::unwrap_or_clone(entry.selection)))
+}
+
 /// Leave symbol editing mode (`symbol.exitEditing`); a no-op outside it. `object.exitIsolation` runs
 /// it too while a symbol is edited. Isolation and the current layer go back to what they were
 /// before. When nothing changed since editing was entered, the entering step is taken back instead of
-/// a step being added, so the document and its redo steps are as they were. Ruler guides and art
-/// outside the symbol that changed meanwhile stay in the document, so leaving is then an edit: a step
-/// of its own, or part of the step of an open undo group.
+/// a step being added, so the document and its redo steps are as they were. Otherwise leaving is an
+/// edit ([`leave_by_edit`]), and ruler guides and art outside the symbol that changed meanwhile stay in
+/// the document.
 pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     let Some(se) = s.doc()?.doc.symbol_edit.clone() else { return ok() };
-    super::settle_interaction(s)?;
+    settle_to_leave(s)?;
     super::distortcmds::finish_edit_text(s.doc_mut()?, se.layer);
     s.end_text_edit();
     let st = s.doc_mut()?;
-    let unchanged = !st.doc.symbol_edit.as_ref().is_some_and(|e| e.changed);
     // Saved while editing: the saved file holds no editing layer, so leaving keeps it saved.
-    let saved_here = st.saved_doc.symbol_edit.as_ref().is_some_and(|e| e.layer == se.layer);
+    let saved_here = saved_in_mode(st, se.layer);
     let clean = !st.is_dirty();
-    // Not after edits that were undone (their redo steps hold the editing layer), nor after a save
-    // (taking the entering step back would undo what the save changed). The last step is the
-    // entering step only when it starts from the document entering started from: a batch step
-    // that entered after other edits starts from before them. Palette identity edits joined to
-    // that step must stay even when the symbol's art did not change, and so must other edits made
-    // after entering that the step holds, such as those of the undo group or batch that entered.
     let mut outer = Return::default();
-    if unchanged
-        && !saved_here
-        && st.history.redo.is_empty()
-        && let Some(entry) = st.history.undo.last()
-        && !entry.edited_after_entry
-        && entry.swatch_edits.is_empty()
-        && st.history.symbol_edit_return.before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &entry.doc))
-        && let Some(entry) = st.history.undo.pop()
-    {
-        let now = std::mem::replace(&mut st.doc, entry.doc);
+    if let Some((before, selection)) = take_back_entry(st) {
+        let now = std::mem::replace(&mut st.doc, before);
         st.take_freed_svg_source_targets(now.peek_next_id());
         // What changed outside the undo history while editing (the current symbol and brush, the
         // perspective grid's view, export settings, the grid preferences) stays as it is now.
@@ -265,10 +316,15 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
             d.unknown = now.unknown.clone();
             d.export_settings = now.export_settings.clone();
             d.grid = now.grid.clone();
-            // A bookmark on the restored state stays on it.
+            // A bookmark on the restored state stays on it, and an interaction that started there made no edit.
+            if let Some(it) = &mut st.interaction
+                && std::ptr::eq(Arc::as_ptr(&it.doc), back)
+            {
+                it.doc = st.doc.clone();
+            }
             st.history.rebind_bookmarks(back, &st.doc);
         }
-        st.selection = Arc::unwrap_or_clone(entry.selection);
+        st.selection = selection;
         st.selection.prune(&st.doc);
         let back = std::mem::take(&mut st.history.symbol_edit_return);
         st.history.redo = Arc::unwrap_or_clone(back.redo);
@@ -277,10 +333,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         st.rollbacks += 1;
         st.symbol_entries_taken_back.push(st.doc.peek_next_id()..now.peek_next_id());
     } else {
-        edit_out(s, true, "Exit Symbol Editing Mode", |d, sel| {
-            finish(d, sel);
-            Ok(())
-        })?;
+        leave_by_edit(s)?;
         if saved_here && clean {
             s.doc_mut()?.mark_saved();
         }
@@ -303,6 +356,30 @@ pub(crate) fn edit_out<T>(s: &mut Session, leaving: bool, label: &str, f: impl F
         s.doc_mut()?.history.symbol_edit_return = back;
     }
     r
+}
+
+/// Leaves symbol editing by an edit. In an open undo group or the open edit of a batch ([`settle`]) it is part of that
+/// step. Otherwise it joins the step of the last edit made in the mode: one Undo takes that edit back and returns to the
+/// mode, and a bookmark on the state before leaving moves to the state after it. Without an edit made in the mode it is a
+/// step of its own.
+fn leave_by_edit(s: &mut Session) -> Result<()> {
+    let st = s.doc_mut()?;
+    let joins = st.interaction.is_none() && st.undo_group.is_none() && st.history.undo.last().is_some_and(|e| e.edited_symbol(&st.doc));
+    let steps = st.history.undo.len();
+    // The history's limits apply once the two steps are one.
+    let hold = joins.then(|| st.history.mark());
+    let left = edit_out(s, true, "Exit Symbol Editing Mode", |d, sel| {
+        finish(d, sel);
+        Ok(())
+    });
+    if let Some(hold) = hold {
+        let st = s.doc_mut()?;
+        if st.history.undo.len() > steps {
+            st.history.join_newest(&st.doc);
+        }
+        st.history.release(&hold, crate::history::Holds::new(&st.doc, st.interaction.as_ref(), st.undo_group.as_ref()));
+    }
+    left
 }
 
 /// Leave symbol editing inside an edit (no-op when not editing): drop the editing layer and select
@@ -933,8 +1010,13 @@ pub(super) fn write_back(before: &Document, d: &mut Document, wrap: &mut super::
     }
     let inv = se.xf.inverse();
     let mut masks = TransformedMasks::default();
-    let parts: Vec<Arc<Node>> = art
-        .iter()
+    // The gradients that effects fit to the shapes they make keep their look in the symbol.
+    let drawn = Node::group(se.layer, art.clone());
+    let drawn = vectorcraft_render::effects::pinned_as_drawn(d, &drawn).unwrap_or(drawn);
+    let parts: Vec<Arc<Node>> = drawn
+        .children()
+        .into_iter()
+        .flatten()
         .map(|n| {
             let mut n = (**n).clone();
             n.transform_with(inv, false, &mut masks);

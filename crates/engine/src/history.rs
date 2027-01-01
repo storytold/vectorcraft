@@ -695,6 +695,14 @@ impl HistoryEntry {
         self.origin
     }
 
+    /// Whether the step, which led to `now`, holds an edit made in the symbol editing `now` is in: it
+    /// started there, or it entered symbol editing and the symbol's art has changed since.
+    pub(crate) fn edited_symbol(&self, now: &Document) -> bool {
+        let Some(editing) = &now.symbol_edit else { return false };
+        let started_there = || self.doc.symbol_edit.as_ref().is_some_and(|e| e.layer == editing.layer);
+        self.next_symbol_editing && (editing.changed || started_there())
+    }
+
     /// The step that undoing (redoing) the step `costs` came from makes: it keeps `doc`, the
     /// document before the undo, whose next state is now `now` (that step's document). Its figures
     /// are that step's the other way round when `doc` is still the document they were taken
@@ -1160,6 +1168,20 @@ impl History {
         self.rebind_seen_current(&entry.doc);
         self.undo.push(entry);
         self.seen_now = None;
+    }
+
+    /// Makes the newest undo step part of the one before it, which then leads to `now`, the current
+    /// document, and keeps its name. A bookmark on the state between the two moves to `now`.
+    pub(crate) fn join_newest(&mut self, now: &Arc<Document>) {
+        let Some(newest) = self.undo.pop() else { return };
+        self.rebind_bookmarks(Arc::as_ptr(&newest.doc), now);
+        // Undo still tells what changed after the earlier step without a step of its own.
+        let unrecorded = self.undo.last().map(|e| e.unrecorded.clone());
+        self.recost_last(now);
+        if let (Some(e), Some(unrecorded)) = (self.undo.last_mut(), unrecorded) {
+            e.unrecorded = unrecorded;
+        }
+        self.join_swatch_edits(newest.swatch_edits);
     }
 
     /// The state that the undo step that entered symbol editing for the return now led to: the one the

@@ -178,7 +178,7 @@ pub use placed::{
     place_from_file, place_symbol_effects, placed_symbol_effects, plain_transforms, symbol_looks,
 };
 pub use placed_image::PlacedImage;
-pub use placement::pinned_gradient_item;
+pub use placement::{pinned_as_drawn, pinned_gradient_item};
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, MAX_IMAGE_DRAWS, OutlinePlacements, PixelGrid, RASTERIZE, RasterFx, Rasterize, SHADOW_MAX_OFFSET, below_only_from,
     blend_mode, changes_pixels, color_param, drawn_rasterize, effect_mode, follow_items, has_raster_effects, item_effects_in,

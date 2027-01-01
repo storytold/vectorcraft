@@ -2540,8 +2540,8 @@ fn a_moved_group_draws_its_coarser_glow_round_a_members_shadow_from_the_kept_ras
 #[test]
 fn thirty_stacked_glows_draw_thirty_silhouettes_cached_or_not() {
     // GUARDS: each glow is of the content with the glows before it; drawing those again for every glow costs 2^n.
-    // A shape draws through the shadow cache, a symbol instance without it (the filter layers).
-    // Each glow's silhouette is drawn once.
+    // A shape's glows are kept for later frames and a symbol instance's are not. Each glow's silhouette is
+    // drawn once, and both objects look the same.
     let glows: Vec<(&str, serde_json::Value)> =
         (0..30).map(|k| ("stylize.outerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 20, "blur": 1 + k % 4}))).collect();
     let shape = doc_with(Rect::new(30.0, 30.0, 70.0, 70.0), Color::BLACK, glows.clone());
@@ -2557,13 +2557,47 @@ fn thirty_stacked_glows_draw_thirty_silhouettes_cached_or_not() {
     instance.appearance.effects = glows.into_iter().map(|(id, p)| Effect { id: id.into(), params: p, visible: true }).collect();
     let l = instanced.layers[0].id;
     instanced.insert(Some(l), 0, instance).unwrap();
-    for d in [&shape, &instanced] {
+    let [kept, made_again] = [&shape, &instanced].map(|d| {
         let before = super::renderer::silhouettes();
-        let p = render(d).pixel(25, 50);
+        let picture = render(d);
         let drawn = super::renderer::silhouettes() - before;
         assert_eq!(drawn, 30, "silhouettes drawn for 30 glows");
+        let p = picture.pixel(25, 50);
         assert!(p[1] < 250, "the glows show: {p:?}");
-    }
+        picture.pixels
+    });
+    assert!(made_again == kept, "the instance glows as the shape does");
+}
+
+/// While interacting, the shadow of a symbol instance is made only where the view can show it, and looks as it
+/// does in a still frame, which makes all of it.
+#[test]
+fn an_instances_shadow_past_the_view_is_left_out_while_interacting() {
+    let mut d = Document::new(100.0, 100.0);
+    let art =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: std::sync::Arc::new(art) });
+    let mut instance =
+        Node::new(d.alloc_id(), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::translate((30.0, 30.0)) });
+    let shadow = json!({"mode": "normal", "opacity": 100, "x": 4, "y": 4, "blur": 2, "color": "#ff0000"});
+    instance.appearance.effects = vec![Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    // The view shows 10 by 10 points around the bottom right corner of the square, and its shadow is 40 points wide.
+    let view = Affine::translate((-650.0, -650.0)) * Affine::scale(10.0);
+    let draw = |interacting: bool| {
+        let mut r = Renderer::new();
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), interacting, ..Default::default() };
+        let picture = r.render(&d, 100, 100, view, &opts);
+        (picture, r.stats.view_sized)
+    };
+    let ((still, whole), (live, part)) = (draw(false), draw(true));
+    assert_eq!(whole, 0, "the still frame makes the whole shadow");
+    assert!(part > 0, "the interactive frame makes what shows of it");
+    let beside = still.pixel(65, 20);
+    assert!(beside[0] > 250 && beside[1] < 20, "the shadow shows beside the square: {beside:?}");
+    let worst = still.pixels.iter().zip(&live.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(worst <= 1, "the frames differ by {worst}");
 }
 
 #[test]

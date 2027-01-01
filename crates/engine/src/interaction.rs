@@ -63,9 +63,9 @@ pub struct Interaction {
     pub(crate) appearance_item_baseline: Option<crate::cmd::appearance::ActiveItem>,
     /// A command remapped the baseline rows, even if the user subsequently reselected a row.
     pub(crate) appearance_rows_changed: bool,
-    /// The state right after symbol editing was entered in this interaction. The step of a batch or
-    /// a plug-in run that entered is compared with it in [`crate::DocState::keep_interaction`].
-    pub(crate) symbol_entered: Option<Arc<Document>>,
+    /// The document after entering symbol editing and the selection before entering. These track edits after entry
+    /// and let an unchanged entry be taken back within the interaction.
+    pub(crate) symbol_entered: Option<(Arc<Document>, Selection)>,
     /// How far [`crate::DocState::rollbacks`] advanced while the preview on show was away and came back as it was, set
     /// aside for a command ([`crate::Session::put_back_interaction`]) or put back after one failed
     /// ([`crate::DocState::note_preview_put_back`]): what the preview made kept its IDs.

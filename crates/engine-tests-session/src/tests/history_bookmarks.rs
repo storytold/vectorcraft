@@ -317,6 +317,27 @@ fn leaving_symbol_editing_after_a_change_discards_the_saved_redo_bookmark() {
     assert!(st.history.bookmark(id).is_none());
 }
 
+/// Leaving is part of the undo step of the last edit made in the mode, so a bookmark on the state after that edit is on
+/// the state after leaving, and stays with it through Undo.
+#[test]
+fn leaving_symbol_editing_keeps_the_last_edits_bookmark_on_the_current_state() {
+    let mut s = session_with_steps(1);
+    let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    s.execute("symbol.edit", &json!({"id": instance["id"]})).unwrap();
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    let id = add(&mut s, json!({"name": "Moved"}));
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.symbol_edit.is_none());
+    let r = s.execute("history.bookmarks", &json!({})).unwrap();
+    assert_eq!(r["bookmarks"][0]["id"], json!(id));
+    assert_eq!(r["bookmarks"][0]["index"], r["current"]);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let r = s.execute("history.bookmarks", &json!({})).unwrap();
+    assert_eq!(r["bookmarks"][0]["id"], json!(id));
+    assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1));
+}
+
 #[test]
 fn bookmarks_are_renamed_noted_and_removed_without_an_undo_step() {
     let mut s = session_with_steps(1);

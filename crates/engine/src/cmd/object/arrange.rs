@@ -750,8 +750,14 @@ fn leave_isolation(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     if let Some(leave_mode) = leave_mode {
+        // Leaving symbol editing in a batch is part of the batch's undo step.
+        let of_symbol = st.doc.mask_edit.is_none() && st.doc.pattern_edit.is_none();
         if let Some(i) = st.isolation {
-            crate::cmd::settle_interaction(s)?;
+            if of_symbol {
+                crate::cmd::symboledit::settle_to_leave(s)?;
+            } else {
+                crate::cmd::settle_interaction(s)?;
+            }
             add_drawn_live_paint(s, i, None)?;
             crate::cmd::distortcmds::finish_edit_text(s.doc_mut()?, i);
         }

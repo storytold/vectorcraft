@@ -3395,16 +3395,31 @@ struct Joined {
     source: usize,
 }
 
-/// Do `a` and `b` paint the same? What Don't Fill Open Paths did with a fill
-/// ([`open_fills::OpenFill`]) does not change what the fill paints.
+/// Do `a` and `b` paint the same? Placed gradients can differ by rounding, and the fill's open-path setting
+/// ([`open_fills::OpenFill`]) does not affect this comparison.
 fn same_items(a: &[AppearanceItem], b: &[AppearanceItem]) -> bool {
-    let same = |a: &AppearanceItem, b: &AppearanceItem| match (a, b) {
-        (AppearanceItem::Fill(a), AppearanceItem::Fill(b)) if a.open != b.open => {
-            let mut b = b.clone();
-            b.open = a.open;
-            *a == b
+    fn same_item(a: &AppearanceItem, b: &AppearanceItem) -> bool {
+        if a == b {
+            return true;
         }
-        _ => a == b,
+        let (Paint::Gradient(left), Paint::Gradient(right)) = (a.paint(), b.paint()) else { return false };
+        let (Some(left_geom), Some(right_geom)) = (&left.geom, &right.geom) else { return false };
+        if !(left.is_placed() && right.is_placed() && left_geom.start.distance(right_geom.start) <= 1e-6)
+            || left.gradient.stops != right.gradient.stops
+        {
+            return false;
+        }
+        let appearance = |item: &AppearanceItem| Appearance { items: vec![item.clone()], ..Default::default() };
+        appearance(a).approx_eq(&appearance(b))
+    }
+
+    let same = |a: &AppearanceItem, b: &AppearanceItem| match (a, b) {
+        (AppearanceItem::Fill(fill), AppearanceItem::Fill(other)) if fill.open != other.open => {
+            let mut other = other.clone();
+            other.open = fill.open;
+            same_item(a, &AppearanceItem::Fill(other))
+        }
+        _ => same_item(a, b),
     };
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
 }
