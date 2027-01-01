@@ -1588,10 +1588,17 @@ fn find_control(ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     }
 }
 
-/// The command that a request asks for in `command`, or in `id` when it has no `command`.
+/// The command that a request asks for in `command`, or in `id` when it has no `command`, with its checked params.
 /// Both fields must be strings when they are present and non-null.
-fn command_of(p: &Value) -> Result<&str, String> {
-    crate::menus::opt_text(p, "command")?.or(crate::menus::opt_text(p, "id")?).ok_or_else(|| "missing `command`".into())
+fn command_of<'a>(session: &vectorcraft_engine::Session, p: &'a Value) -> Result<(&'a str, Value), String> {
+    let id = crate::menus::opt_text(p, "command")?.or(crate::menus::opt_text(p, "id")?).ok_or("missing `command`")?;
+    let params = p.get("params").filter(|params| !params.is_null()).cloned().unwrap_or(json!({}));
+    // A key the command's description doesn't name is an error, not a default (#1442).
+    crate::menus::check_request_params(session, id, &params)?;
+    // A command that no list describes is not in that check: params that aren't an object would
+    // run it with its defaults.
+    vectorcraft_engine::cmd::params::check_object(id, &params).map_err(|e| e.to_string())?;
+    Ok((id, params))
 }
 
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
@@ -1601,21 +1608,10 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
         "engine.execute" | "ui.menu.invoke" | "command" => {
-            let id = match command_of(p) {
-                Ok(id) => id,
+            let (id, params) = match command_of(&app.session, p) {
+                Ok(command) => command,
                 Err(e) => return err(e),
             };
-            let params = p.get("params").cloned().unwrap_or(json!({}));
-            let params = if params.is_null() { json!({}) } else { params };
-            // A key the command's description doesn't name is an error, not a default (#1442).
-            if let Err(e) = crate::menus::check_request_params(&app.session, id, &params) {
-                return err(e);
-            }
-            // A command that no list describes is not in that check: params that aren't an object would
-            // run it with its defaults.
-            if let Err(e) = vectorcraft_engine::cmd::params::check_object(id, &params) {
-                return err(e.to_string());
-            }
             if method == "ui.menu.invoke"
                 && let Some(reply) = invoke_as_menu(app, ctx, id, &params)
             {
