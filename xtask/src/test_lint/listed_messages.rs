@@ -540,6 +540,14 @@ fn messages_of_two_crates() {
     }"#,
                 vec!["svg: first", "pdf: second", "eps: third"],
             ),
+            // A list has braces of its own before those of the loop.
+            (
+                r#"
+    for (krate, text) in [("pdf", "first"), ("eps", Row { text: "second" }.text)] {
+        assert!(message_literals_in(&[krate]).contains(text));
+    }"#,
+                vec!["pdf: first"],
+            ),
             // A local in the body of a loop has the name that the loop gives.
             (
                 r#"
