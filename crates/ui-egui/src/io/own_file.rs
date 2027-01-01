@@ -63,9 +63,13 @@ impl OwnTarget {
         let file = app.session.documents().iter().find(|st| st.uid == uid).map(|st| st.own_file_cell()).unwrap_or_default();
         let replaces = |file: &OwnFile| app.saves.replace_files_ok.iter().any(|path| file.is_at(path));
         let version = |file: OwnFile| app.saves.approved_own.iter().find(|approved| approved.path() == file.path()).cloned();
-        let approved = file.get().filter(replaces).and_then(version);
-        let unasked = !answered && app.automation_asked();
-        Self { file, began: FileMoment::now(), unasked, reached: Vec::new(), approved, picked: PickedOwn::of(app) }
+        let own = file.get();
+        let approved = own.clone().filter(replaces).and_then(version);
+        let (unasked, picked) = (!answered && app.automation_asked(), PickedOwn::of(app));
+        // Another program can have put another file at the path that the save panel's answer named.
+        let led_there = |(_, version): &&Reached| own.as_ref().is_some_and(|own| own.path() == version.path());
+        let reached = picked.0.iter().filter(|_| unasked).filter(led_there).cloned().collect();
+        Self { file, began: FileMoment::now(), unasked, reached, approved, picked }
     }
 
     /// A moment before the write starts, for what records the version it left ([`OwnFileCell::set`]).
@@ -86,7 +90,7 @@ impl OwnTarget {
     fn unchecked(app: &VectorcraftApp, uid: u64, path: &str, answered: bool) -> Self {
         let target = Self::capture(app, uid, answered);
         // A write of the document still in progress may put the app's own file at `path` first.
-        if app.background.writes_for(uid) { target } else { target.reaching(path) }
+        if app.background.writes_for(uid) { Self { reached: Vec::new(), ..target } } else { target.reaching(path) }
     }
 
     /// The target for a write to `path` that is encoded next: when `path` leads to the document's file now,
@@ -255,7 +259,7 @@ pub(super) fn before_export(app: &mut VectorcraftApp, uid: Option<u64>, path: Op
     {
         keeping_front(app, |app| super::background::wait_for_files_of(app, uid));
     }
-    OwnTarget::unchecked(app, uid, path, false).reached.pop()
+    OwnTarget::unchecked(app, uid, path, false).reached.into_iter().find(|(reached, _)| reached == path)
 }
 
 /// The active document's own file, before an export is encoded that writes at once into the folders of `paths`
@@ -278,7 +282,7 @@ pub(super) fn for_export(app: &mut VectorcraftApp, uid: Option<u64>, path: &str,
     let Some(uid) = uid else { return Ok(OwnTarget::default()) };
     before_write_at_once(app, uid, path, false);
     let mut target = OwnTarget::unchecked(app, uid, path, false);
-    if target.reached.is_empty() {
+    if target.reached_at(path).is_none() {
         target.reached.extend(reached.cloned());
     }
     target.check(path).map_err(|e| e.to_string())?;
@@ -613,15 +617,16 @@ mod tests {
             let services = crate::Services { write_shared: Some(std::sync::Arc::new(write)), ..crate::Services::default() };
             let mut app = VectorcraftApp::new(Session::new(), services);
             crate::testing::background::threaded(&mut app);
-            let rectangle = |app: &mut VectorcraftApp| app.run("shape.rectangle", json!({"x": 5, "y": 5, "width": 20, "height": 20})).unwrap();
+            let rectangle = |app: &mut VectorcraftApp, x: u8| app.run("shape.rectangle", json!({"x": x, "y": 5, "width": 20, "height": 20})).unwrap();
             app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
             app.run("document.save", json!({"path": path})).unwrap();
-            rectangle(&mut app);
+            rectangle(&mut app, 5);
             // With options no dialog asks for them.
             let params = json!({"path": path, "options": {}});
             let saving = crate::file_asks::as_automated(&mut app, automated, |app| app.run("file.saveAs", params)).unwrap();
             assert_eq!(saving["background"], true, "{about}");
             vectorcraft_testkit::wait_until("the writer of the save", || held.load(Ordering::SeqCst));
+            let first = std::fs::read(&own).unwrap();
             if writes_first {
                 std::fs::write(&own, OTHER).unwrap();
             }
@@ -631,7 +636,13 @@ mod tests {
 
             let last = std::fs::read(&own).unwrap();
             assert_eq!(last == OTHER.as_bytes(), writes_first, "{about}");
-            rectangle(&mut app);
+            // At another place than the first one, which the Revert took back: the next save writes other bytes.
+            rectangle(&mut app, 20);
+            // Another program puts the version before that one back.
+            std::fs::write(&own, &first).unwrap();
+            let refused = app.run("document.save", json!({}));
+            assert!(refused.is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{about}: the version before is back");
+            std::fs::write(&own, &last).unwrap();
             app.run("document.save", json!({})).unwrap_or_else(|e| panic!("{about}: {e}"));
             assert_ne!(std::fs::read(&own).unwrap(), last, "{about}");
             std::fs::write(&own, "a later version").unwrap();
@@ -774,7 +785,7 @@ mod tests {
         if id == "file.exportAs" {
             press_ok(app, true, id);
         }
-        assert!(app.file_asks.waiting_for_pick(), "{id} {params} opens a save panel: {reply:?}, {}", app.ui.status);
+        assert_eq!(picker.requests().len(), 1, "{id} {params} opens a save panel: {reply:?}, {}", app.ui.status);
         picker.answer_saved(&path.to_string_lossy(), None);
         let ctx = app.ui_ctx.clone().unwrap();
         crate::testing::picks::poll(app, &ctx);
@@ -877,7 +888,10 @@ mod tests {
                 answer_panel(&mut app, &picker, id, &params, &folder.join(answer));
                 assert_eq!(std::fs::read_to_string(&file).unwrap(), THEIRS, "{what}: nothing is written before the question");
                 if changed {
-                    std::fs::write(&own, LATER).unwrap();
+                    // A new file in the place of the one there, which can be a link: most programs save so.
+                    let new = folder.join("new");
+                    std::fs::write(&new, LATER).unwrap();
+                    std::fs::rename(&new, &file).unwrap();
                 }
                 // The first answer ends an export that leaves the file as it is.
                 let stays = changed && asks != [Asks::Name];

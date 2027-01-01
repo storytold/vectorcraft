@@ -1295,7 +1295,7 @@ fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
     }
     // The line an export sets in place of Cancel Export's is replaced by the next export it reached.
     let cancel_line = job.kind == Kind::Export && job.cancelled() && app.background.export_cancel_line == Some(app.ui.status_sets);
-    let Job { label, sets, line, failure_note_at, then, .. } = job;
+    let Job { label, sets, line, failure_note_at, owner, then, .. } = job;
     let shown = status_unchanged(app, sets, &line);
     let before = app.ui.status_sets;
     let refusal = failure_note_at.filter(|(at, status)| *at == before && *status == app.ui.status);
@@ -1303,6 +1303,10 @@ fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
     let previous = std::mem::replace(&mut app.background.displaced_status, displaced);
     let result = then(app, r);
     app.background.displaced_status = previous;
+    // File › Revert can have read the file that the job wrote meanwhile.
+    if let Some(uid) = owner {
+        app.session.settle_own_file(uid);
+    }
     if cancel_line {
         app.background.export_cancel_line = Some(app.ui.status_sets);
     }

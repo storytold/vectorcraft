@@ -398,7 +398,8 @@ mod tests {
     /// The copies of a document opened by a name in another case are found where the file system takes
     /// both names for one file, and are another document's elsewhere. That also goes for a name that is too
     /// long for its copies, whose stem is the start of it. Another name that starts the same has other
-    /// copies, and the ones with the stem that earlier versions gave every long name belong to none.
+    /// copies, and the ones with the stem that earlier versions gave every long name belong to none. A file
+    /// named as the stem of another one has copies of its own.
     #[test]
     fn copies_are_found_by_the_case_rules_of_the_file_system() {
         let dir = vectorcraft_testkit::TempDir::new("copies-in-another-case");
@@ -425,6 +426,11 @@ mod tests {
         for other in [format!("{start}.other").as_str(), "vectorcraft", "VectorCraft"] {
             assert_eq!(found(other), Vec::<PathBuf>::new(), "{other}");
         }
+        let named = dir.join("vectorcraft");
+        let copy = crate::atomic::temp_path(&named).unwrap().with_extension("old");
+        std::fs::write(&copy, b"old").unwrap();
+        let alike = temp_stem(&named).unwrap();
+        assert_eq!([found("vectorcraft"), found(&alike)], [vec![copy], vec![]], "{alike}");
     }
 
     /// Content that an error named under its `.tmp` name is found while its process runs, by the mark

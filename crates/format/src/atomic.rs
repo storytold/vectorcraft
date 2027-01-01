@@ -1654,14 +1654,20 @@ const MAX_STEM_NAME: usize = 180;
 /// that is too long with [`name_letters`]. `None` for a path without a file name.
 ///
 /// Earlier versions wrote `vectorcraft` for every file with a long name. Nothing says which file those are
-/// for, so no file has that stem: one that is named `vectorcraft`, in any case, has letters too.
+/// for, so no file has that stem: one that is named `vectorcraft`, in any case, has letters too. So has one
+/// whose name ends as a stem with letters does, which would be the stem of another file.
 pub(crate) fn temp_stem(target: &Path) -> Option<String> {
     let exact = target.file_name()?;
     let name = exact.to_string_lossy();
-    if name.len() <= MAX_STEM_NAME && !name.eq_ignore_ascii_case("vectorcraft") {
+    if name.len() <= MAX_STEM_NAME && !name.eq_ignore_ascii_case("vectorcraft") && !ends_in_letters(&name) {
         return Some(name.into_owned());
     }
     Some(format!("{}~{}", &name[..name.floor_char_boundary(MAX_STEM_NAME)], name_letters(exact)))
+}
+
+/// Whether `name` ends in a `~` and sixteen letters, as [`name_letters`] gives them.
+fn ends_in_letters(name: &str) -> bool {
+    name.rsplit_once('~').is_some_and(|(_, letters)| letters.len() == 16 && letters.bytes().all(|byte| byte.is_ascii_alphabetic()))
 }
 
 /// Sixteen letters that tell apart the files whose names start the same. Each has four bits of a hash of the

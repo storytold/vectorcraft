@@ -258,10 +258,20 @@ impl Known {
         Self { began, ended: FileMoment::now(), file }
     }
 
-    /// Whether this version is later than `other`. When each of the two began before the other ended, the file
-    /// tells: the later one is the one that is there.
+    /// Whether each of the two began before the other ended, so that the moments don't tell which is later.
+    fn overlaps(&self, other: &Self) -> bool {
+        self.began <= other.ended && other.began <= self.ended
+    }
+
+    /// Whether the file holds this version now.
+    fn is_there(&self) -> bool {
+        self.file.as_ref().is_some_and(OwnFile::is_there)
+    }
+
+    /// Whether this version is later than `other`. When the two overlap, the file tells: the later one is the one
+    /// that is there.
     fn is_later_than(&self, other: &Self) -> bool {
-        self.began > other.ended || other.began <= self.ended && self.file.as_ref().is_some_and(OwnFile::is_there)
+        self.began > other.ended || self.overlaps(other) && self.is_there()
     }
 
     /// Whether both versions are known to have the same contents.
@@ -319,6 +329,25 @@ impl OwnFileCell {
     pub(crate) fn note_read(&mut self, file: Option<OwnFile>, began: FileMoment) {
         self.read = Known::new(file, began);
     }
+
+    /// Ends the overlap of the version read and the one written: the one that is there now counts as read or
+    /// written now. When the other one is there again later, another program put it there.
+    fn settle(&mut self) {
+        let now = FileMoment::now();
+        let written = self.written().clone();
+        if !self.read.overlaps(&written) {
+            return;
+        }
+        // Also where automation may not write, which would count either version as there.
+        let is_there = |known: &Known| crate::file_access::unconfined(|| known.is_there());
+        if is_there(&self.read) {
+            self.note_read(self.read.file.clone(), now);
+        } else if is_there(&written)
+            && let Some(file) = written.file
+        {
+            self.set(file, now);
+        }
+    }
 }
 
 impl DocState {
@@ -349,6 +378,14 @@ impl Session {
             st.own_file = OwnFileCell::default();
         }
         st.own_file.set(OwnFile { path: own, ..written }, began);
+    }
+
+    /// Ends a write of document `uid` in the background. When the app read the document's file meanwhile, the
+    /// version that is there now is the later one from now on.
+    pub fn settle_own_file(&mut self, uid: u64) {
+        if let Some(st) = self.document_mut(uid) {
+            st.own_file.settle();
+        }
     }
 }
 
