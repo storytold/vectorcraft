@@ -16092,10 +16092,11 @@ object with that mask, and formats without masks do not count them. Those in the
 PDF, print, EPS, EMF and legacy `.ai`) count after those in the layers. Print as Bitmap draws each Repeater with its distortion and
 effects, so it gives no such warning. A Repeater in the art of a
 linked placed document keeps its distortion within the same limit, which counts it before the document's own Repeaters,
-and once however often the file is placed, also when the file is only in an opacity mask or a pattern tile of the document. The Repeaters of
+and once however often the file is placed, also when the file is only in an opacity mask, a pattern tile or the art of a
+brush of the document. The Repeaters of
 a file that does not draw count after the document's own: one placed only at 0% opacity, only with an empty frame,
 only among the original shapes of a Shaper group, only in a Repeater without copies or among the sources of a Template
-Repeater that no area draws, or only in opacity masks or pattern tiles that the export leaves out. SVG Tiny 1.2, EPS, DXF, EMF,
+Repeater that no area draws, only in the art of brushes whose strokes do not paint, or only in opacity masks or pattern tiles that the export leaves out. SVG Tiny 1.2, EPS, DXF, EMF,
 WMF, PICT, HP-GL and legacy `.ai` leave out the masks, DXF, WMF, PICT and HP-GL leave out the tiles, and every export
 leaves out a tile inside four others. A file at 0% opacity that a visible blend
 of two or more keys can show in its steps counts as one that draws. So does one in an inline graphic that fits in its type,

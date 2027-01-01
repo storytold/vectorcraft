@@ -23,7 +23,19 @@ fn in_a_mask(_: &mut Document, n: Node) -> Node {
 
 fn in_a_tile(d: &mut Document, n: Node) -> Node {
     d.patterns.push(vectorcraft_doc::PatternDef::new("Placed", vec![Arc::new(n)]));
-    patterned(702, "Placed")
+    patterned(704, "Placed")
+}
+
+/// A level line of 200 pt with a Scatter brush that draws `n` at 50 and 150 pt along it, if `n` is as wide as
+/// [`PAGE`].
+fn in_a_brush(d: &mut Document, n: Node) -> Node {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let kind = BrushKind::Scatter(Scatter { art: n, ..Default::default() });
+    vectorcraft_brush::store(d, &[Brush { name: "Placed".into(), kind }]);
+    let path = shapes::line(Point::new(100.0, 200.0), Point::new(300.0, 200.0));
+    let mut line = Node::path(NodeId(705), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    line.appearance.stroke_mut().unwrap().brush = Some("Placed".into());
+    line
 }
 
 fn with_an_empty_frame(_: &mut Document, mut n: Node) -> Node {
@@ -65,18 +77,51 @@ fn file_in_file(outer: &str, xf: Affine, art: &Node, hold: impl FnOnce(Node) -> 
 /// shows it.
 #[test]
 fn effects_in_a_placed_file_are_baked_wherever_it_shows() {
-    let holds: [(&str, Hold); _] = [("a layer", as_it_is), ("a symbol", in_a_symbol), ("a mask", in_a_mask), ("a pattern tile", in_a_tile)];
+    let holds: [(&str, Hold); _] =
+        [("a layer", as_it_is), ("a symbol", in_a_symbol), ("a mask", in_a_mask), ("a pattern tile", in_a_tile), ("the art of a brush", in_a_brush)];
     let turned = Affine::translate((30.0, 40.0)) * craft_geom::rotate_deg(30.0) * Affine::scale_non_uniform(2.0, 0.5);
     for (place, hold) in holds {
         for xf in [Affine::IDENTITY, turned] {
             let (d, n) = showing("effects-baked", xf, file_of(moved_square(900)), hold);
+            let scoped = vectorcraft_brush::with_placed_brushes(&d);
             for placing in [None, Some((true, u64::MAX, ALL))] {
-                let out = bake(&d, placing).unwrap();
+                let out = bake(&scoped, placing).unwrap();
                 let want = xf.transform_rect_bbox(MOVED);
                 assert_boxes(&written_boxes(&out, &n), &[want], &format!("in {place}, placed by {xf:?}, placing {placing:?}"));
             }
         }
     }
+}
+
+/// A file that only a brush shows draws, and the export warns when it does not fit, only where a stroke with the
+/// brush paints.
+#[test]
+fn a_file_in_the_art_of_a_brush_draws_where_a_stroke_paints() {
+    const KEY: &str = "effects-in-a-brush";
+    let (d, _) = showing(KEY, Affine::IDENTITY, file_of(moved_square(900)), in_a_brush);
+    let (mut hidden, mut clear, mut plain) = (d.clone(), d.clone(), d.clone());
+    hidden.node_mut(NodeId(705)).unwrap().appearance.stroke_mut().unwrap().visible = false;
+    clear.node_mut(NodeId(705)).unwrap().appearance.stroke_mut().unwrap().opacity = 0.0;
+    plain.node_mut(NodeId(705)).unwrap().appearance.stroke_mut().unwrap().brush = None;
+    for (what, d, draws) in [("a stroke", d, true), ("a hidden stroke", hidden, false), ("a clear stroke", clear, false), ("no brush", plain, false)]
+    {
+        let drawn = drawn_files(&vectorcraft_brush::with_placed_brushes(&d), ALL);
+        assert_eq!(drawn, HashSet::from_iter(draws.then(|| KEY.to_owned())), "{what}");
+    }
+}
+
+/// A stroke reaches as far as an effect moves the art of a file in its brush.
+#[test]
+fn a_brushed_stroke_reaches_as_far_as_the_art_of_a_file_in_its_brush() {
+    let mut far = moved_square(900);
+    far.appearance.effects = vec![fx("distort.transform", json!({"moveH": 200}))];
+    let (d, _) = showing("effects-reach-from-a-brush", Affine::IDENTITY, file_of(far), in_a_brush);
+    let out = bake_document(&vectorcraft_brush::with_placed_brushes(&d)).unwrap();
+    let (symbols, brushes) = (out.symbol_boxes(), vectorcraft_brush::BrushLookup::default());
+    let reach = BrushArtBaker::default().reach(&symbols, &brushes, out.node(NodeId(705)).unwrap());
+    // The last copy has the middle of the page 50 pt before the end of the line, and the square, with its stroke
+    // of 1 pt, ends 170.5 pt to the right of that middle. The box of the line can end up to 0.5 pt past it.
+    assert!((reach - 120.25).abs() < 0.5, "{reach}");
 }
 
 /// Art that an effect in a placed file moves into the next tile brings the copy before a cell into that cell. A
@@ -112,7 +157,7 @@ fn copies_of_a_tile_follow_the_art_of_its_placed_files() {
     }
 }
 
-/// So are those in a file that is placed in the file.
+/// The effects in a file that is placed in a placed file are baked too.
 #[test]
 fn effects_in_a_file_placed_in_a_placed_file_are_baked() {
     let (outer, inner) = (Affine::translate((5.0, 0.0)) * Affine::scale(2.0), Affine::translate((30.0, 40.0)) * Affine::scale(0.5));

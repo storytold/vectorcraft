@@ -2174,27 +2174,37 @@ fn repeater_symbols(d: &Document, layers: WrittenLayers) -> RepeaterSymbols {
 
 /// The placed files that the layers of `d` show, a file after those placed in it, each with the
 /// deepest level ([`LEVEL`]) at which its art takes the place of a placed document: also in the art of
-/// symbols, as their instances and the inline graphics in type show it. What an export of `written` does not
-/// write is left out, and hidden objects where that is `None` (a bake that places no symbols), except in a blend.
-/// Placed documents used as clipping geometry are left out. `clear`: also those at 0% opacity
-/// ([`undrawn`]), those among the original shapes of a Shaper group, those in a Repeater that makes no
-/// copies, those among the sources of a Template Repeater that no area draws, those only in pattern tiles
-/// nested too deep to draw ([`vectorcraft_doc::pattern::MAX_TILE_DEPTH`]), and placements with an empty
-/// frame. `masks`: also those in enabled opacity masks, including a clipped Repeater's boundary and the parts
-/// a clipping path paints. `tiles`: also those in the tiles of the patterns that the art paints with.
-fn shown_files(d: &Document, written: Option<WrittenLayers>, clear: bool, masks: bool, tiles: bool) -> Vec<(String, usize)> {
+/// symbols, as their instances and the inline graphics in type show it, and in the art of the brushes that
+/// strokes draw with. What an export of `written` does not write is left out, and hidden objects where that is
+/// `None` (a bake that places no symbols), except in a blend. Placed documents used as clipping geometry are
+/// left out. `clear`: also those at 0% opacity ([`undrawn`]), those of strokes that draw nothing, those among
+/// the original shapes of a Shaper group, those in a Repeater that makes no copies, those among the sources of a
+/// Template Repeater that no area draws, those only in pattern tiles nested too deep to draw
+/// ([`vectorcraft_doc::pattern::MAX_TILE_DEPTH`]), and placements with an empty frame. `masks`: also those in
+/// enabled opacity masks, including a clipped Repeater's boundary and the parts a clipping path paints.
+/// `tiles`: also those in the tiles of the patterns that the art paints with. `brushes` reads the brushes.
+fn shown_files(
+    d: &Document,
+    written: Option<WrittenLayers>,
+    clear: bool,
+    masks: bool,
+    tiles: bool,
+    brushes: &vectorcraft_brush::BrushLookup,
+) -> Vec<(String, usize)> {
     /// A symbol, with the paths of the objects in its art that an instance gives an opacity
     /// ([`symbol_overrides::SymbolOverride::path`]), and whether that hides them. Without them where
     /// objects at 0% opacity count too.
     type ShownSymbol = (String, Vec<(Vec<u32>, bool)>);
-    /// The layers, or the art of a symbol, pattern or placed file.
+    /// The key of the placed file that a brush is from, `None` for one of the document, and its name.
+    type ShownBrush = (Option<Arc<str>>, String);
+    /// The layers, or the art of a symbol, pattern, brush or placed file.
     struct Part {
         /// The key of a placed file.
         file: Option<String>,
         /// Whether the art is that of a pattern's tile.
         tile: bool,
-        /// The symbols, patterns and files that the art shows, as places in [`Files::parts`], with how many
-        /// levels below the art's own root theirs starts.
+        /// The symbols, patterns, brushes and files that the art shows, as places in [`Files::parts`], with how
+        /// many levels below the art's own root theirs starts.
         shows: Vec<(usize, usize)>,
     }
     struct Files<'a> {
@@ -2203,12 +2213,14 @@ fn shown_files(d: &Document, written: Option<WrittenLayers>, clear: bool, masks:
         clear: bool,
         masks: bool,
         tiles: bool,
+        lookup: &'a vectorcraft_brush::BrushLookup,
         symbol_art: HashMap<&'a str, &'a Arc<Node>>,
         /// The sizes of the inline graphics in type, each symbol measured once.
         inline_bounds: vectorcraft_doc::InlineBounds<'a>,
-        /// Where the symbols, patterns and files found are in `parts`.
+        /// Where the symbols, patterns, brushes and files found are in `parts`.
         symbols: HashMap<ShownSymbol, usize>,
         patterns: HashMap<String, usize>,
+        brushes: HashMap<ShownBrush, usize>,
         files: HashMap<String, usize>,
         parts: Vec<Part>,
         /// The art that is not looked through yet, with the part it is in: `None` for a placed file, whose
@@ -2318,6 +2330,30 @@ fn shown_files(d: &Document, written: Option<WrittenLayers>, clear: bool, masks:
             self.shows(part, shown, level);
         }
 
+        /// `part` shows the art of the brushes that the strokes of `n`, `level` deep in it, draw with. The copies
+        /// along a stroke are in a group in the place of `n`.
+        fn add_brushes(&mut self, n: &Node, in_blend: bool, part: usize, level: usize) {
+            // The steps of a blend can show hidden strokes.
+            let any = self.clear || in_blend || shows_hidden_members(n, in_blend);
+            let draws = |s: &&StrokeLayer| any || s.visible && s.opacity > 0.0 && !s.paint.is_none();
+            for stroke in vectorcraft_doc::placed_document::brushed_strokes(n).filter(draws) {
+                let Some(name) = &stroke.brush else { continue };
+                let key: ShownBrush = (stroke.brush_placement.clone(), name.clone());
+                let shown = if let Some(&shown) = self.brushes.get(&key) {
+                    shown
+                } else {
+                    let Some(brush) = self.lookup.stroke(self.doc, stroke) else { continue };
+                    let shown = self.parts.len();
+                    self.parts.push(Part { file: None, tile: false, shows: vec![] });
+                    // A brush draws its art also when the root of that art is hidden.
+                    self.left.extend(brush.art().into_iter().map(|art| (shown, Some(symbol_overrides::root_shown(&Arc::new(art.clone()))))));
+                    self.brushes.insert(key, shown);
+                    shown
+                };
+                self.shows(part, shown, level + 1);
+            }
+        }
+
         fn leaves_out(&self, n: &Node, in_blend: bool) -> bool {
             let left_out = self.written.map_or(!n.visible, |written| written.leave_out(n));
             (left_out || !self.clear && n.opacity <= 0.0) && !in_blend
@@ -2336,13 +2372,15 @@ fn shown_files(d: &Document, written: Option<WrittenLayers>, clear: bool, masks:
             }
         }
 
-        /// Look through the masks and the pattern tiles of a painted part and the members of any group of paint pieces.
+        /// Look through the masks, the pattern tiles and the brush art of a painted part and the members of any
+        /// group of paint pieces.
         fn add_clip_part(&mut self, n: &Node, part: usize, level: usize) {
             if self.leaves_out(n, false) {
                 return;
             }
             self.add_mask(n, part, level);
             self.add_tiles(n, false, part, level);
+            self.add_brushes(n, false, part, level);
             if let NodeKind::Group { children, clip: false } = &n.kind {
                 for child in children {
                     self.add_clip_part(child, part, level + 1);
@@ -2357,6 +2395,7 @@ fn shown_files(d: &Document, written: Option<WrittenLayers>, clear: bool, masks:
             }
             self.add_mask(n, part, level);
             self.add_tiles(n, in_blend, part, level);
+            self.add_brushes(n, in_blend, part, level);
             let members: Cow<[Arc<Node>]> = match &n.kind {
                 NodeKind::PlacedDocument(p) => {
                     let file = if let Some(&file) = self.files.get(&p.key) {
@@ -2397,9 +2436,7 @@ fn shown_files(d: &Document, written: Option<WrittenLayers>, clear: bool, masks:
             let inside = level + if live { 3 } else { 1 };
             let blend = shows_hidden_members(n, in_blend);
             let clip_at = n.clipping_path_index();
-            if (self.masks || self.tiles)
-                && let Some(clip) = clip_at.and_then(|at| members.get(at))
-            {
+            if let Some(clip) = clip_at.and_then(|at| members.get(at)) {
                 let paint = clip.clip_paint();
                 for painted in [paint.background, paint.fill, paint.stroke].iter().flatten() {
                     self.add_clip_part(painted, part, inside);
@@ -2419,10 +2456,12 @@ fn shown_files(d: &Document, written: Option<WrittenLayers>, clear: bool, masks:
         clear,
         masks,
         tiles,
+        lookup: brushes,
         symbol_art: HashMap::new(),
         inline_bounds: d.inline_bounds(),
         symbols: HashMap::new(),
         patterns: HashMap::new(),
+        brushes: HashMap::new(),
         files: HashMap::new(),
         parts: vec![Part { file: None, tile: false, shows: vec![] }],
         left: vec![],
@@ -2536,9 +2575,10 @@ impl PlacedFiles {
         let (mut drawn, mut others) = (vec![], vec![]);
         if d.mounted_files().any(|read| live(read.shown_art())) || d.symbols.iter().any(|s| live(&s.art)) {
             let tiles = written.map_or(masks, |written| written.tiles);
-            let keys: HashSet<String> = shown_files(d, written, false, masks, tiles).into_iter().map(|(key, _)| key).collect();
+            let brushes = vectorcraft_brush::BrushLookup::default();
+            let keys: HashSet<String> = shown_files(d, written, false, masks, tiles, &brushes).into_iter().map(|(key, _)| key).collect();
             // A file has one baked art for all its places, so the levels are those of all of them.
-            (drawn, others) = shown_files(d, written, true, true, true).into_iter().partition(|(key, _)| keys.contains(key));
+            (drawn, others) = shown_files(d, written, true, true, true, &brushes).into_iter().partition(|(key, _)| keys.contains(key));
         }
         Self { effects, drawn, others, nodes: (0, 0), too_many: vectorcraft_doc::live::max_generated(), gave_back: false }
     }

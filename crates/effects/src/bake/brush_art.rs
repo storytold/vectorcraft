@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use craft_geom::{BezPath, Rect, Shape};
+use craft_geom::{BezPath, Rect, Shape, union_opt};
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, MAX_COORD, Node, NodeKind, StrokeLayer, SymbolBoxes};
 
@@ -432,19 +432,20 @@ fn may_need_baking(piece: &Node) -> bool {
     needs_bake(piece) || any_with_masks(piece, &mut |n| matches!(n.kind, NodeKind::SymbolInstance { .. }) || n.extras().mask.is_some())
 }
 
-/// Does the art of `brush` have a visible live effect, or a symbol instance, whose art can have one?
+/// Does the art of `brush` have a visible live effect, or a symbol instance or placed file, whose art can have
+/// one?
 fn has_live_art(brush: &vectorcraft_brush::Brush) -> bool {
     let live = |art: &Node| {
         any_with_masks(art, &mut |n| {
             let mut effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(item_effects));
-            matches!(n.kind, NodeKind::SymbolInstance { .. }) || effects.any(|e| e.visible)
+            matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)) || effects.any(|e| e.visible)
         })
     };
     brush.art().into_iter().any(|art| needs_bake(art) || live(art))
 }
 
 /// Can `n`, an object in it or the art of a symbol or placed file they show draw with a brush whose art has
-/// live effects, or symbol instances, whose art can have them?
+/// live effects, or symbol instances or placed files, whose art can have them?
 pub fn draws_live_brush_art(symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node) -> bool {
     let (live, shown) = live_strokes(symbols, brushes, n);
     live || shown.iter().any(|name| *symbols.kept("live brush art of a symbol", name, || symbol_draws_live_brush_art(symbols, brushes, name)))
@@ -473,8 +474,9 @@ fn symbol_draws_live_brush_art(symbols: &SymbolBoxes, brushes: &BrushLookup, nam
     false
 }
 
-/// Whether `n`, an object in it or a placed file they show draws with a brush whose art has live effects or
-/// symbol instances, and the names of the symbols they show, as far as it looked before it found one.
+/// Whether `n`, an object in it or a placed file they show draws with a brush whose art has live effects,
+/// symbol instances or placed files, and the names of the symbols they show, as far as it looked before it
+/// found one.
 fn live_strokes(symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node) -> (bool, Vec<String>) {
     let doc = symbols.document();
     let mut shown = vec![];
@@ -506,7 +508,8 @@ fn live_strokes(symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node) -> (bool
     (found, shown)
 }
 
-/// The box of `piece` with the room of the raster effects in it.
+/// The box of `piece`, with the art of the files placed in it ([`crate::file_art_box`]) and the room of the
+/// raster effects in it.
 fn painted_box(symbols: &SymbolBoxes, piece: &Node) -> Option<Rect> {
     fn room(n: &Node, b: Rect) -> f64 {
         let outset = |effects: &[Effect]| crate::raster::outset(effects, b, n.id.0);
@@ -514,7 +517,7 @@ fn painted_box(symbols: &SymbolBoxes, piece: &Node) -> Option<Rect> {
         let members = n.children().into_iter().flatten().map(|c| room(c, b)).fold(0.0, f64::max);
         outset(&n.appearance.effects) + items + members
     }
-    let b = piece.visual_bounds_with(symbols)?;
+    let b = union_opt(piece.visual_bounds_with(symbols), crate::file_art_box(symbols, piece))?;
     let room = room(piece, b);
     Some(b.inflate(room, room))
 }
