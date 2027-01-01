@@ -352,7 +352,7 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
     let stroke = kurbo::Stroke::new(width).with_join(kurbo::Join::Round).with_caps(kurbo::Cap::Round);
     let outline = crate::stroke::expand(&center.to_bezpath(), &stroke, 0.05);
     // Replacement geometry inherits the object's fill rule, so remove overlapping windings.
-    let region = craft_pathops::stroke_region(std::slice::from_ref(&outline));
+    let region = crate::stroke::kept_region(&outline);
     if region.is_empty() {
         // Normalization is bounded and can fail on dense, wide strokes. Keep the existing
         // outline rather than discard the artwork or retry with a larger complexity budget.

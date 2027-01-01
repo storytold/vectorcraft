@@ -120,7 +120,8 @@ Except for the dialogs of a script, a command does not wait for an answer in a d
 - `do script` waits while its script shows an `alert`, a `confirm` or another dialog, until a person answers it in the window.
 
 `save` applies an edit waiting in the SVG Source panel first, as the window's Save does. When that edit cannot be applied, `save`
-writes the drawing without it and gives no error, and the document's `modified` stays true.
+writes the drawing without it and gives an error that says so. The edit stays in the panel, the document's `modified`
+stays true, and `close` with `saving yes` leaves the document open.
 
 `save`, `export` and a `close` that saves first wait for every file VectorCraft is writing. Any other `close` waits only
 while a file of its own document is being written or is queued behind other files, and fails when that file cannot be
@@ -1797,13 +1798,32 @@ hidden tab (whose frames the browser pauses) answers when it is shown again.
 
 ## Save location errors
 
-A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem returns
-`READ_ONLY_LOCATION: <reason>`. The reason retains the path and system message. This is a
+A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem, and a save over a
+read-only file, return `READ_ONLY_LOCATION: <reason>`. The reason retains the path and system message. This is a
 stable prefix within the existing error string, not a new response field or JSON-RPC code.
-An automation-root denial, an encoding failure, and an error retaining recovery copies do
-not use this code. Choose a writable destination and explicitly save there; automation never
+An automation-root denial, an encoding failure, an error retaining recovery copies, and a
+file that another program holds open (on Windows) do not use this code. Choose a writable destination and explicitly save there; automation never
 opens the fallback Save As panel. Failed saves keep the original document path and modified
 state; multi-file saves may already have written other output files.
+
+A save or an export over the document's own file returns `CHANGED_ON_DISK: <reason>` when another program
+changed that file since VectorCraft read or wrote it. The file is left as it is, and the document keeps its
+path and modified state. This holds for `app.save`, `app.export`, `document.save`, `file.saveCopy`,
+`document.export`, `document.exportSelection`, `document.exportForOffice`, `document.exportPdf`,
+`document.exportForWeb`, `document.exportForWeb.saveColorTable` and `file.print`, in the window, headless and in a
+batch, and for `file.saveForWeb` in the window. It also holds when the path names the file through `..` or a link, and
+for the files written beside the path (a file per artboard, linked images, a web page's images). A file that has
+other bytes counts as changed, and one with the same bytes and another modification time does not. When the bytes
+last read or written are not known, which can be so for a file larger than 64 MiB until it is saved, or the file
+cannot be read now, it counts as changed if its size, its modification time or, on macOS and Linux, the file
+itself differs. The same bytes with another modification time then count as changed, and an edit in place that keeps
+the size and the modification time is not noticed.
+The last comparison is right before the file is replaced: what another program writes between the two is written over.
+A save or an export that writes several files compares them before it writes the first one.
+Write to another file to keep both versions. Export for Screens, font exports, `css.export` and `cut.export` do not make
+this check. VectorCraft looks for links to the document's file beside the path before it encodes the files: a file that
+another program puts in the place of such a link while they are encoded is kept too. In a folder that it cannot list,
+VectorCraft finds no links, and such a file is written over.
 
 `app.save` with `wait: true` returns the write failure in its reply (`save_file` already asks
 for this on the desktop). Without waiting, an accepted background save still replies before

@@ -1338,7 +1338,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     }
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;
-    let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
+    let bytes = read_for_open(app, path, fileio::freehand_input_limit()).map_err(|e| fileio::naming_copies_left(path, e))?;
     // The background read gives back the buffer's spare room on its job.
     let bytes = if background { Arc::new(bytes) } else { fileio::share_file(bytes) };
     if background && opens_as_content(path, &bytes).is_none() {
