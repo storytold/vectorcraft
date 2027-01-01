@@ -691,6 +691,24 @@ fn source_layout_keeps_letters_apart_in_live_text() {
     }
 }
 
+/// Source spacing that a Character Direction put out of use stays unused in live text, where a Standard composer
+/// leaves that direction out: the letters that the layout joins stay joined.
+#[test]
+fn source_layout_out_of_use_keeps_no_letters_apart_in_live_text() {
+    let glyphs = |t: &TextObject| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.len();
+    let st = CharStyle { features: vec!["liga".into(), "dlig".into()], ..tracked("Source Serif 4", 0.0) };
+    let doc = with_type(area_doc(vec![run("fi", st)], 280.0, Justify::Left), |t| {
+        t.para.composer = vectorcraft_doc::Composer::StandardEveryLine;
+        t.keep_source_spacing(None, true);
+        assert_eq!(glyphs(t), 2);
+        t.runs[0].style.char_direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+        assert_eq!(glyphs(t), 1, "the spacing is out of use");
+    });
+    let svg = export(&doc, &ExportOptions::default());
+    assert!(svg.contains("<text") && !svg.contains("&quot;liga&quot; 0"), "{svg}");
+    assert_eq!(glyphs(&the_text(&vectorcraft_svg::import(&svg).unwrap())), 1, "{svg}");
+}
+
 /// Type in a font with contextual ligatures (`clig`) and no standard ones opens with the ligatures it
 /// was saved with. In a font that also has standard ones, a setting for `clig` alone leaves those.
 #[test]

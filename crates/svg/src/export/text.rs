@@ -2298,9 +2298,11 @@ fn without_unused_directions(t: &TextObject) -> Option<TextObject> {
     if !changed {
         return None;
     }
-    // The source spacing is kept for type with that direction, and holds without it.
-    if let Some(spacing) = t.source_spacing_in_use() {
-        undirected.keep_source_spacing(spacing.optical.clone(), spacing.separate);
+    // Source spacing in use was kept for type with that direction, and holds without it. One that is out of use could
+    // fit the type again without the direction.
+    match t.source_spacing_in_use() {
+        Some(spacing) => undirected.keep_source_spacing(spacing.optical.clone(), spacing.separate),
+        None => undirected.source_spacing = None,
     }
     Some(undirected)
 }
