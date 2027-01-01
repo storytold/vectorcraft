@@ -11,6 +11,8 @@ use vectorcraft_render::{DecodeFailures, decode_failures};
 
 /// Once this many pictures are remembered, another one makes the app forget them all, and those shown are made again.
 const MAX_REMEMBERED: usize = 1024;
+/// The most forgotten pictures whose ids are kept. Past this many, only those forgotten last are.
+const MAX_FORGOTTEN: usize = 64 * MAX_REMEMBERED;
 
 /// Each slow draw adds this multiple of its draw time to the viewport's rest before slow retries.
 /// A job uses the same multiple for its own wait.
@@ -101,8 +103,8 @@ impl Lacking {
 struct Pictures {
     /// By [`picture_id`].
     known: HashMap<u64, Picture>,
-    /// The pictures that showed without an image when all were forgotten the last time. [`Self::find`] puts one that
-    /// is used again back into `known`.
+    /// The pictures that showed without an image when they were forgotten, at most [`MAX_FORGOTTEN`].
+    /// [`Self::find`] puts one that is used again back into `known`.
     forgotten: HashSet<u64>,
     /// The [`Picture::tries`] of a picture that isn't in `known`. It rises past those forgotten, so
     /// that a store holding one of them doesn't take it for current.
@@ -139,7 +141,10 @@ impl Pictures {
         }
         if self.find(id).is_none() && self.known.len() >= MAX_REMEMBERED {
             self.first = self.known.values().map(|picture| picture.tries).fold(self.first, u64::max) + 1;
-            self.forgotten = self.known.drain().filter(|(_, picture)| picture.incomplete).map(|(known, _)| known).collect();
+            if self.forgotten.len() + self.known.len() > MAX_FORGOTTEN {
+                self.forgotten.clear();
+            }
+            self.forgotten.extend(self.known.drain().filter(|(_, picture)| picture.incomplete).map(|(known, _)| known));
         }
         let first = self.first;
         let picture = self.known.entry(id).or_insert(Picture { tries: first, incomplete: true, lacking: None });

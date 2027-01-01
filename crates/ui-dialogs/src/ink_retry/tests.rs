@@ -41,25 +41,28 @@ fn a_forgotten_picture_is_made_again() {
     assert_eq!(pictures.tries(1, 20.0 + INKS_RETRY_SECS, 0.0), (4, None), "and again while it lacks the image");
 }
 
+/// Notes more new pictures without an image than are remembered, so that all are forgotten.
+fn forget_all(pictures: &mut Pictures) {
+    let from = pictures.first * 10_000 + 100;
+    for id in from..=from + MAX_REMEMBERED as u64 {
+        pictures.note(id, true, Some(10.0));
+    }
+}
+
 /// A picture that is forgotten while it shows without its image is tried again when making it again fails, also when
-/// it is forgotten once more meanwhile. One that had its images, or was never made without one, isn't.
+/// it is forgotten once more meanwhile, or all are forgotten again before it is used. One that had its images, or was
+/// never made without one, isn't.
 #[test]
 fn a_forgotten_picture_that_could_not_be_made_again_is_tried_again() {
     let mut pictures = Pictures::default();
-    let forget_all = |table: &mut Pictures| {
-        let from = table.first * 10_000 + 100;
-        for id in from..=from + MAX_REMEMBERED as u64 {
-            table.note(id, true, Some(10.0));
-        }
-    };
     let lacking = Lacking { since: Some(20.0), wait: INKS_RETRY_SECS, slow: false };
-    let [shown, being_made, complete, never_made] = [1, 2, 3, 4];
-    for id in [shown, being_made, complete] {
+    let [shown, being_made, complete, never_made, unused] = [1, 2, 3, 4, 5];
+    for id in [shown, being_made, complete, unused] {
         pictures.note(id, true, Some(0.0));
     }
     pictures.note(complete, false, Some(1.0));
     forget_all(&mut pictures);
-    assert!([shown, being_made, complete].iter().all(|id| !pictures.known.contains_key(id)), "all are forgotten");
+    assert!([shown, being_made, complete, unused].iter().all(|id| !pictures.known.contains_key(id)), "all are forgotten");
     assert!(pictures.note_failed(being_made, lacking), "it was being made when it was forgotten");
     for id in [complete, never_made] {
         pictures.tries(id, 20.0, 0.0);
@@ -68,12 +71,24 @@ fn a_forgotten_picture_that_could_not_be_made_again_is_tried_again() {
     let (again, _) = pictures.tries(shown, 20.0, 0.0);
     forget_all(&mut pictures);
     assert!(pictures.note_failed(shown, lacking), "it was forgotten twice");
+    assert!(pictures.note_failed(unused, lacking), "all were forgotten twice before it was used");
     let (failed, left) = pictures.tries(shown, 20.0, 0.0);
     assert!(failed > again, "{failed} is a later making than {again}");
     assert_eq!(left, Some(INKS_RETRY_SECS));
     assert_eq!(pictures.tries(shown, 20.0 + INKS_RETRY_SECS, 0.0), (failed + 1, None));
     pictures.note(shown, false, Some(30.0));
     assert!(!pictures.note_failed(shown, lacking), "the one shown has its images");
+}
+
+/// The ids of forgotten pictures stay within their limit, and those forgotten last are kept.
+#[test]
+fn the_ids_of_forgotten_pictures_stay_within_their_limit() {
+    let mut pictures = Pictures::default();
+    for _ in 0..=MAX_FORGOTTEN / MAX_REMEMBERED {
+        forget_all(&mut pictures);
+        assert!((1..=MAX_FORGOTTEN).contains(&pictures.forgotten.len()), "{}", pictures.forgotten.len());
+    }
+    assert!(pictures.forgotten.len() < MAX_FORGOTTEN / 2, "only those forgotten last are left: {}", pictures.forgotten.len());
 }
 
 /// Two stores that keep a picture under one key each make their own again.
