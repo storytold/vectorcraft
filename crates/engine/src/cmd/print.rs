@@ -866,7 +866,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(crate) fn print_with_art(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value> {
-    with_print_stroke_warnings(|| print_job(s, p, preview))
+    with_print_stroke_warnings(|| super::fileio::over_own_file_at(s, p, |s| print_job(s, p, preview)))
 }
 
 /// The warnings about strokes that a print job drew another way or in part.
