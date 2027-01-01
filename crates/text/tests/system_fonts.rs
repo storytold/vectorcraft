@@ -15,6 +15,9 @@ fn a_fresh_session_finds_installed_fonts_by_name() {
         eprintln!("no system fonts installed: nothing to check");
         return;
     };
+    // A new folder has no saved font list, so the scan reads every installed font.
+    let list = tempfile::tempdir().unwrap();
+    vectorcraft_text::set_saved_font_list_dir(list.path().to_path_buf());
     // The first lookup in the session: nothing has scanned the font folders yet.
     let face = FontDb::global().face(family, "Regular").unwrap();
     assert_eq!(&face.family, family);

@@ -260,6 +260,14 @@ pub fn hold_global_scan(font_dirs: Vec<std::path::PathBuf>) -> Option<HeldScan> 
     crate::FontDb::make_global(db).then_some(held)
 }
 
+/// Whether the first scan of `db`'s installed fonts was asked for on a background thread: by
+/// [`FontDb::scan_in_background`](crate::FontDb::scan_in_background), by a lookup that does not wait for the scan, or
+/// by one that can be canceled while it waits. A lookup that scans on its own thread does not count.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn first_scan_started(db: &crate::FontDb) -> bool {
+    db.first_scan_started()
+}
+
 /// The family of [`variable_font`].
 pub const VARIABLE_FAMILY: &str = "Varitest Sans";
 

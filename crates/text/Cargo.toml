@@ -86,6 +86,8 @@ ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] 
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# Folders for saved font lists, removed when a test ends.
+tempfile = "3"
 # `build/language_names.rs` is tested in the crate.
 ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
 # Packs the table of letter shapes that `examples/letter_shapes.rs` writes.

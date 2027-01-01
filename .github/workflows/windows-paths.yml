@@ -104,7 +104,9 @@ jobs:
       archive-command: >-
         VECTORCRAFT_EMBED_FONTS=1 cargo nextest archive --locked -p vectorcraft-engine --lib
         --archive-file "$NEXTEST_ARCHIVE_FILE"
+      # The tests share a saved list of the installed fonts, as in windows-tests.yml.
       shard-command: >-
+        VECTORCRAFT_TEST_FONT_LISTS="$RUNNER_TEMP/font-lists"
         cargo nextest run --archive-file "$NEXTEST_ARCHIVE_FILE" --workspace-remap .
         --partition "count:$GATE_SHARD/$GATE_SHARDS" --no-fail-fast
 
