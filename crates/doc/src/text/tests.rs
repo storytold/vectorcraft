@@ -2045,6 +2045,41 @@ fn a_wrap_object_in_a_wrap_group_has_the_type_of_the_group_below_it() {
     assert_eq!(below, [true, false, true, true, true, true]);
 }
 
+/// A wrap object over area type is found while either of them, a group or their layer is hidden only among
+/// those of every object. Area type and wrap objects that are left out count for neither.
+#[test]
+fn hidden_wrap_objects_and_type_count_once_every_object_shows() {
+    use crate::{Document, Node, NodeId, NodeKind};
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let scene = |hidden: u64| {
+        let mut square = clip_member(20, Rect::new(0.0, 40.0, 10.0, 60.0));
+        square.extras_mut().wrap = Some(TextWrap::default());
+        square.visible = hidden != 20;
+        let mut text = Node::new(NodeId(10), NodeKind::Text(Box::new(area_type())));
+        text.visible = hidden != 10;
+        let mut group = Node::group(NodeId(30), vec![Arc::new(square)]);
+        group.visible = hidden != 30;
+        let mut d = Document::new(300.0, 300.0);
+        let layer = d.default_layer();
+        d.insert(layer, usize::MAX, text).unwrap();
+        d.insert(layer, usize::MAX, group).unwrap();
+        Arc::make_mut(&mut d.layers[0]).visible = hidden != 1;
+        d
+    };
+    for (what, hidden) in [("nothing", 0), ("the layer", 1), ("the type", 10), ("the wrap object", 20), ("its group", 30)] {
+        let d = scene(hidden);
+        let shown: Vec<_> = wrap_ids_with_area_type_below(&d).collect();
+        assert_eq!(shown, if hidden == 0 { vec![NodeId(20)] } else { vec![] }, "{what} hidden");
+        let every = |left_out: HashSet<NodeId>| wrap_ids_with_any_area_type_below(&d, &left_out).collect::<Vec<_>>();
+        assert_eq!(every(HashSet::new()), [NodeId(20)], "{what} hidden");
+        for id in [10, 20, 30] {
+            assert!(every(HashSet::from([NodeId(id)])).is_empty(), "{what} hidden, {id} left out");
+        }
+    }
+}
+
 /// Only the area type below a wrap object with an outline in its layer gets wrap shapes: not that above
 /// it or in another layer, nor that below an open line of two points, which has no outline to wrap around.
 #[test]
