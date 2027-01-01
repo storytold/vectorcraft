@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::GradientStop;
 
 /// The number of sets of gradients that a stop keeps a mark for.
-const MAX_MARKS: usize = 16;
+const MAX_MARKS: usize = 256;
 
 /// The marks that pair a stop with stops of other gradients. A matching edit that changes the stop order or count
 /// marks the stops of the edited gradients ([`StopMatcher`]), including stops without partners. The marks last for
@@ -142,7 +142,11 @@ impl StopMatcher {
 /// at its own index, else the first. `found` and `others` hold the numbers of the marks that count for each stop.
 fn pair(found: &[Vec<u64>], others: &[Vec<u64>], out: &mut [Option<usize>], taken: &mut [bool]) {
     for (i, (marks, other)) in found.iter().zip(others).enumerate() {
-        if out[i].is_none() && !taken[i] && marks.iter().any(|id| other.contains(id)) {
+        if out[i].is_some() || taken[i] {
+            continue;
+        }
+        let other: HashSet<&u64> = other.iter().collect();
+        if marks.iter().any(|id| other.contains(id)) {
             (out[i], taken[i]) = (Some(i), true);
         }
     }
@@ -233,12 +237,25 @@ mod tests {
         }
     }
 
+    /// Two gradients are edited together, and then one of them is edited with each of a hundred others. The stops of the
+    /// two still go together as before.
+    #[test]
+    fn a_pair_outlasts_edits_with_many_other_gradients() {
+        let (mut a, mut b) = (stops(&[0.0, 0.5, 0.6, 1.0]), stops(&[0.0, 0.5, 0.9, 1.0]));
+        edit_each(&mut [&mut a, &mut b], 1, 1, |stops, i| move_stop(stops, i, 0.7).0);
+        for among in 2..102 {
+            let mut other = stops(&[0.0, 0.2, 0.4, 1.0]);
+            edit_each(&mut [&mut a, &mut other], among, 3, |stops, i| move_stop(stops, i, 0.95).0);
+        }
+        assert_eq!(partners(&a, &b, 1), [Some(0), Some(2), Some(1), Some(3)]);
+    }
+
     /// A stop that was edited with many sets of gradients keeps only its latest marks, and they still give its partner.
     #[test]
     fn a_stop_keeps_the_marks_of_its_latest_edits() {
         let (mut a, mut b) = (stops(&[0.0, 0.5, 0.6, 1.0]), stops(&[0.0, 0.5, 0.9, 1.0]));
         edit_each(&mut [&mut a, &mut b], 1, 1, |stops, i| move_stop(stops, i, 0.7).0);
-        for among in 2..=3 * MAX_MARKS as u64 {
+        for among in 2..=MAX_MARKS as u64 + 10 {
             edit_each(&mut [&mut a, &mut b], among, 1, |stops, _| stops.to_vec());
         }
         let marks: Vec<usize> = a.iter().chain(&b).map(|stop| stop.selection_tag.marks().len()).collect();

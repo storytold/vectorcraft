@@ -17191,9 +17191,10 @@ gradient is shown, it is the first one that the edit changes. Each other gradien
 counted one, and stays as it is when it has no such stop. At first, the stops with the same index go together. An edit
 with `matching` that moves, adds, copies or removes a stop can change the order of the stops in only some of the
 gradients. The stops that went together before such an edit still do afterward, and so do the stops that it adds. Undo
-and Redo restore these pairs, and files do not store them. When `stops` replaces all stops of a gradient, those with the
-same index go together again. The Color and Gradient panels, the stop popover, the Color Picker and the Gradient tool
-send `matching`:
+and Redo restore these pairs, and files do not store them. Each gradient keeps the pairs of the last 256 sets of
+gradients that it was edited with. When `stops` replaces all stops of a gradient, those with the same index go together
+again. An edit with `stops` that changes no gradient leaves the pairs as they are. The Color and Gradient panels, the
+stop popover, the Color Picker and the Gradient tool send `matching`:
 
 ```json
 {"name":"run_command","arguments":{"command":"paint.editGradient","params":{"stop":{"action":"add","offset":0.4,"matching":true},"keepModel":true}}}

@@ -2393,7 +2393,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(m) = mode
         && !selected
-        && (for_tool.is_some() || p.get("ids").is_none())
+        && (setup.for_tool.is_some() || p.get("ids").is_none())
     {
         s.edit_new_art_stroke(|st| st.gradient_mode = m);
     }
