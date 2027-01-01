@@ -1154,18 +1154,26 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
         assert_eq!(load_problems(&report), "the backup of the settings file is used; defaults used for: ui.help_bar");
     }
 
-    /// A malformed action of the backup used for an empty file is told too, and the copy has the text of the backup.
+    /// A malformed action of the backup used for an empty or damaged file is told too, and the copy has the text of the
+    /// backup.
     #[test]
     fn a_malformed_action_of_a_backup_is_told_and_kept() {
-        let dir = temp();
-        let backup = "schema_version = 1\n[ui]\naction_sets = [{ name = \"Mine\", actions = [7] }]\n";
-        std::fs::write(dir.path().join("config.toml.bak"), backup).unwrap();
-        let (report, status) = start_in(dir.path(), "", "");
-        let kept = kept_files(dir.path());
-        assert_eq!(kept.len(), 1, "{kept:?}");
-        assert_eq!(status, format!("{BACKUP_USED}. {ACTIONS_LEFT_OUT}. The original file is kept as {}", file_name(&kept[0])));
-        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), backup);
-        assert_eq!(load_problems(&report), "the backup of the settings file is used; unreadable parts left out of: ui.action_sets");
+        for damaged in ["", "[ui\n"] {
+            let dir = temp();
+            let backup = "schema_version = 1\n[ui]\naction_sets = [{ name = \"Mine\", actions = [7] }]\n";
+            std::fs::write(dir.path().join("config.toml.bak"), backup).unwrap();
+            let (report, status) = start_in(dir.path(), damaged, "");
+            let moved = report.broken_moved_to.as_ref().map(|path| file_name(path));
+            assert_eq!(moved.is_some(), !damaged.is_empty(), "{damaged:?}");
+            let kept: Vec<_> = kept_files(dir.path()).into_iter().filter(|path| moved.as_ref() != Some(&file_name(path))).collect();
+            assert_eq!(kept.len(), 1, "{damaged:?}: {kept:?}");
+            assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), backup, "{damaged:?}");
+            let told = |the: &str| moved.as_ref().map(|name| format!("{the} damaged file is kept as {name}")).unwrap_or_default();
+            let copy = format!("{ACTIONS_LEFT_OUT}. The original file is kept as {}", file_name(&kept[0]));
+            assert_eq!(status, format!("{BACKUP_USED}{}. {copy}", told(". The")), "{damaged:?}");
+            let left_out = "unreadable parts left out of: ui.action_sets";
+            assert_eq!(load_problems(&report), format!("the backup of the settings file is used{}; {left_out}", told("; the")), "{damaged:?}");
+        }
     }
 
     /// A file of a newer version keeps its values, so only the notice that changes are not saved applies.
