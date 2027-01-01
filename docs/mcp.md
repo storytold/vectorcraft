@@ -30534,7 +30534,7 @@ is drawn, and the text after its tab stays where it was. In left-to-right area t
 marker to the left edge, so a first line without a tab of its own gets no-break spaces in place of the tab. Their kerning
 makes them as wide as the marker's tab, and the paragraph gets no tab stop. With System Layout on or Fractional Widths off
 they take the whole points that fit in that width, so the marker can move right by less than a point, and with a Desired Glyph Scaling other than 100% each of its characters
-can move by a little more. In horizontal type
+can move by a little more. In type that Scale Text Attributes scaled, the scaled point takes the place of the point. In horizontal type
 the characters get the inverse of a Desired Glyph Scaling other than 100% in their Horizontal Scale, so they keep the
 marker's shape. When the marker's tab went to the left indent, the paragraph gets a left-aligned tab stop without a leader there, in place of any stop there, so that
 the text after the tab starts where it started after the marker. When the marker's tab went to a tab stop, the
@@ -31526,7 +31526,7 @@ SVG export writes it as a negative `startOffset`. Releasing it to point type kee
 was drawn.
 
 While the Type tool edits type on a path, the Right arrow moves the caret the way the path runs and the Left arrow moves
-it back, also where the path runs to the left on the page and where the type holds right-to-left text. With a selection,
+it back, also in vertical type, where the path runs to the left on the page and where the type holds right-to-left text. With a selection,
 each arrow goes to the end of the selection on its side.
 
 SVG export writes type on a path with a paragraph break between its characters as outlines, with a warning, because a

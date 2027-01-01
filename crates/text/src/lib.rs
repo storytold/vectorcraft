@@ -1335,14 +1335,14 @@ pub fn selection_quads(layout: &TextLayout, a: usize, b: usize) -> Vec<[Point; 4
 }
 
 /// How far along the path from the line's start the caret for byte `byte` stands among `glyphs`, the
-/// line of type on a path: the advances of the glyphs before it. A cluster drawn with several glyphs
-/// is measured whole.
+/// line of type on a path: the advances of the glyphs before it and its place in its own cluster
+/// ([`PositionedGlyph::caret_offset`]). A cluster drawn with several glyphs is measured whole.
 fn place_on_path(glyphs: &[PositionedGlyph], byte: usize) -> f64 {
     let covers = |g: &PositionedGlyph| g.byte <= byte && g.byte + g.len > byte;
-    let (i, share) = if let Some((i, g)) = glyphs.iter().enumerate().find(|(_, g)| covers(g)) {
-        (i, g.width_stops().take_while(|&(stop, _)| stop <= byte).last().map_or(0.0, |(_, share)| share))
+    let (i, inside) = if let Some(i) = glyphs.iter().position(covers) {
+        (i, true)
     } else if let Some((i, _)) = glyphs.iter().enumerate().max_by_key(|(_, g)| g.byte + g.len) {
-        (i, 1.0)
+        (i, false)
     } else {
         return 0.0;
     };
@@ -1351,7 +1351,8 @@ fn place_on_path(glyphs: &[PositionedGlyph], byte: usize) -> f64 {
     let length = |part: &[PositionedGlyph]| part.iter().map(|g| g.advance).sum::<f64>();
     let (line, start) = before.split_at(i - before.iter().rev().take_while(same).count());
     let cluster = length(start) + after.iter().take_while(same).map(|g| g.advance).sum::<f64>();
-    length(line) + cluster * if g.rtl { 1.0 - share } else { share }
+    let along = if inside { g.caret_offset(byte, cluster) } else { cluster };
+    length(line) + if g.rtl { cluster - along } else { along }
 }
 
 /// Whether the caret for byte `a` stands to the right of the one for byte `b`. On a path, whether it

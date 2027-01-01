@@ -1265,8 +1265,9 @@ fn convert_to_text_keeps_the_markers_of_right_aligned_area_type() {
         assert_eq!(text_at(&s, id).plain_text(), converted, "{case}");
         assert_eq!(drawn_glyphs(&s, id), before, "{case}: every glyph is drawn where it was");
         assert_eq!(tab_stops(&s, id, 0).len(), stops, "{case}: tab stops");
-        let first = converted.find("One").or_else(|| converted.find("The")).unwrap();
-        assert_eq!(reply["inserted"][0], json!({"id": id, "at": 0, "length": first}), "{case}");
+        let first_paragraph = |text: &str| text.lines().next().unwrap().len();
+        let marker = first_paragraph(&converted) - first_paragraph(text);
+        assert_eq!(reply["inserted"][0], json!({"id": id, "at": 0, "length": marker}), "{case}");
         assert_eq!(marker_count(&s, id), 0, "{case}: the list is off");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(text_at(&s, id).plain_text(), text, "{case}: one undo step");
