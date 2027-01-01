@@ -8,9 +8,18 @@ use crate::cmd::fonts::MEASURED;
 use crate::*;
 
 /// The formats whose exports draw type, with the options that they are exported with here.
-fn formats() -> [(&'static str, Value); 4] {
-    [("pdf", json!({"format": "pdf"})), ("svg", json!({"format": "svg"})), ("png", json!({"format": "png"})), ("eps", json!({"format": "eps"}))]
+fn formats() -> [(&'static str, Value); 5] {
+    [
+        ("pdf", json!({"format": "pdf"})),
+        (LIVE_SVG, json!({"format": "svg"})),
+        ("svg with outlines", json!({"format": "svg", "outlineText": true})),
+        ("png", json!({"format": "png"})),
+        ("eps", json!({"format": "eps"})),
+    ]
 }
+
+/// The one of [`formats`] that keeps type as text and names its fonts.
+const LIVE_SVG: &str = "svg";
 
 fn session() -> Session {
     let mut s = Session::new();
@@ -43,7 +52,40 @@ fn an_export_lays_out_each_type_object_once() {
     }
 }
 
+/// An SVG places the characters of new area type from the layout that it draws, as if the type had no
+/// Mojikumi. Type with characters that Mojikumi spaces, or that are turned, stretched or set apart
+/// from the start of the line, is also laid out as an SVG reader sets it.
+#[test]
+fn an_svg_lays_out_area_type_again_only_where_a_reader_sets_it_differently() {
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+    let export = |text: &str, mojikumi: &str, first: Value| {
+        let mut s = session();
+        let area = json!({"x": 20, "y": 20, "text": text.repeat(8), "size": 12, "area": {"width": 260, "height": 170}});
+        let id = s.execute("text.create", &area).unwrap()["id"].clone();
+        s.execute("text.setFormat", &json!({"id": id, "mojikumi": mojikumi})).unwrap();
+        if !first.is_null() {
+            let mut style = first;
+            (style["id"], style["start"], style["end"]) = (id, json!(0), json!(1));
+            s.execute("text.setRangeStyle", &style).unwrap();
+        }
+        let before = layouts_on_this_thread();
+        let out = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+        (out["dataBase64"].as_str().unwrap().to_string(), layouts_on_this_thread() - before)
+    };
+    let latin = "boats on the water ";
+    let (with, layouts) = export(latin, "lineEndHalf", Value::Null);
+    assert_eq!(layouts, 1);
+    let (without, _) = export(latin, "none", Value::Null);
+    assert_eq!(with, without);
+    assert_eq!(export("雅A楽 ", "lineEndHalf", Value::Null).1, 2);
+    // The style of the first character. A stretched one is measured with and without the kerning of the font.
+    for (first, layouts) in [(json!({"rotation": 10}), 2), (json!({"kerningBefore": 100}), 2), (json!({"hScale": 150}), 3)] {
+        assert_eq!(export(latin, "lineEndHalf", first.clone()).1, layouts, "{first}");
+    }
+}
+
 /// The warnings about the fonts and the text that does not fit come from the layouts that the drawing uses.
+/// An SVG that keeps the type as text names its font, so the export draws nothing in another font.
 #[test]
 fn the_warnings_of_type_laid_out_once_are_complete() {
     for (format, options) in formats() {
@@ -52,7 +94,8 @@ fn the_warnings_of_type_laid_out_once_are_complete() {
         let text = json!({"x": 20, "y": 20, "text": "boats ".repeat(80), "font": "Nonexistent Sans Probe", "size": 12, "area": area});
         let id = vectorcraft_doc::NodeId(s.execute("text.create", &text).unwrap()["id"].as_u64().unwrap());
         let found = warnings(&mut s, &options);
-        assert_eq!(found.iter().filter(|w| w.contains("Nonexistent Sans Probe")).count(), 1, "{format}: {found:?}");
+        let substituted = usize::from(format != LIVE_SVG);
+        assert_eq!(found.iter().filter(|w| w.contains("Nonexistent Sans Probe")).count(), substituted, "{format}: {found:?}");
         assert!(found.contains(&crate::cmd::typecmd::export_overflow_warning(&[id]).unwrap()), "{format}: {found:?}");
     }
 }
