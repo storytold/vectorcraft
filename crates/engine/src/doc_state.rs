@@ -1495,8 +1495,8 @@ impl DocState {
         let entered_later = later.iter().any(|e| self.history.symbol_edit_return.entered_by(e));
         // Whether a step that an enclosing batch recorded before this one cleared the steps to redo: it goes back to the
         // document that they go forward from.
-        let (earlier, aside) = (&self.history.undo[..from], self.history.join_redo_from());
-        let cleared_before = aside.is_some_and(|aside| earlier.iter().any(|e| Arc::ptr_eq(&e.doc, aside)));
+        let aside = self.history.join_redo_from().cloned();
+        let cleared_before = aside.as_ref().is_some_and(|aside| self.history.undo[..from].iter().any(|e| Arc::ptr_eq(&e.doc, aside)));
         let uid = self.uid;
         let step = &mut self.history.undo[from];
         if several {
@@ -1512,7 +1512,7 @@ impl DocState {
         let goes_back =
             |before: &Arc<Document>| same_content.same(before, &step.doc) || step.doc.unchanged_since(&with_unrecorded_of(&step.doc, before));
         // The steps to redo that were set aside fit the document that the joined step goes back to.
-        let redo_fits = several && !cleared_before && self.history.join_redo_from().is_some_and(goes_back);
+        let redo_fits = several && !cleared_before && aside.as_ref().is_some_and(goes_back);
         let start = began.docs.iter().find(|st| st.uid == uid).filter(|before| goes_back(&before.doc));
         if let Some(before) = start {
             let (marks, group) = (began.gradient_marks, self.undo_group.as_ref().filter(|_| in_group));
