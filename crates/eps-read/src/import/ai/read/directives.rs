@@ -377,7 +377,7 @@ impl<'a> Reader<'a> {
     /// same. What is left to read is searched once, up to the first layer or the end of the page,
     /// without the documents it includes (a placed file declares a scale of its own) and the
     /// sections whose comments [`Self::comment`] doesn't read.
-    fn scale_for_definitions(&mut self) -> f64 {
+    pub(super) fn scale_for_definitions(&mut self) -> f64 {
         if let Some(scale) = self.definitions_scale {
             return scale;
         }

@@ -32,6 +32,7 @@ use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Swatch, recolor::ColorKey};
 use vectorcraft_doc::live::BlendSpacing;
 use vectorcraft_doc::{Appearance, Artboard, ImageBlob, PatternDef, PlacedDocument, Symbol, SymbolBoxes, TextKind, TextObject, WrapShape};
+use vectorcraft_pdf::ArtPages;
 
 /// Which box of the editing copy is the page.
 #[derive(Clone, Copy)]
@@ -95,9 +96,11 @@ pub(super) struct Frame<'a> {
     pub(super) whole: bool,
     /// The PDF page areas and their moves into the editing document.
     pub(super) pages: Vec<(Rect, Affine)>,
-    /// The pages after the first that show artboards of the layers' document, each with that
-    /// artboard (as many as [`MAX_PIXELS_COMPARED`] allows): the layers are compared with them as
-    /// with the first.
+    /// Which of `pages` drew each object of `page`, when the import of the PDF tells.
+    pub(super) art_pages: Option<&'a ArtPages>,
+    /// The pages after the first that show artboards of the layers' document, in the order of
+    /// [`Self::pages`], each with that artboard (as many as [`MAX_PIXELS_COMPARED`] allows): the
+    /// layers are compared with them as with the first.
     pub(super) more: Vec<(Rect, Rect)>,
     /// The page draws the layers that show and don't print ([`Page::ExportedArt`]).
     pub(super) non_printing: bool,
@@ -108,12 +111,31 @@ pub(super) struct Frame<'a> {
     pub(super) lines: LineStrokes,
 }
 
+impl Frame<'_> {
+    /// The index in [`Self::pages`] of the page that has the object `n` of [`Self::page`], whose box is
+    /// `bounds`: the one that drew it, or the one with most of the box when that isn't known.
+    pub(super) fn page_of(&self, n: &Node, bounds: Rect) -> usize {
+        let drawn_by = self.art_pages.and_then(|pages| pages.page_of(n)).filter(|page| *page < self.pages.len());
+        drawn_by.unwrap_or_else(|| page_for(bounds, self.pages.iter().map(|(area, _)| *area)))
+    }
+}
+
 #[cfg(test)]
 impl<'a> Frame<'a> {
     /// The one page of `page` on `rect`, in the same place in the layers' document.
     pub(super) fn alone(page: &'a Document, rect: Rect) -> Self {
-        let pages = vec![(rect, Affine::IDENTITY)];
-        Self { page, page_rect: rect, rect, whole: false, pages, more: vec![], non_printing: false, says_hidden: true, lines: LineStrokes::new() }
+        Self {
+            page,
+            page_rect: rect,
+            rect,
+            whole: false,
+            pages: vec![(rect, Affine::IDENTITY)],
+            art_pages: None,
+            more: vec![],
+            non_printing: false,
+            says_hidden: true,
+            lines: LineStrokes::new(),
+        }
     }
 }
 
@@ -486,7 +508,8 @@ pub(super) fn build_from(
     trust: bool,
     unit: f64,
 ) -> Result<(Document, Vec<String>), String> {
-    let text = &mut ReadText::default();
+    let (text, no_pages) = (&mut ReadText::default(), ArtPages::default());
+    let visible = visible.map(|visible| (visible, &no_pages));
     // Changed where it is: a copy of the document would take stack while a file placed in it is read.
     let mut built = build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, text, &mut false, &mut false);
     if let Ok((doc, _)) = &mut built {
@@ -590,13 +613,13 @@ fn wrap_offsets_to_units<'a>(nodes: impl Iterator<Item = &'a mut Node>, to_units
 /// `visible` carries (see [`SlotFonts::make`]). `page_inks` is set when the page's notes on mixed
 /// inks can hold for the document: some of it is the page's type or art, the layers' own art
 /// loses inks that its colors mix ([`Structure::mixed_inks`]), or a placed file shows only its
-/// preview, which may lack mixed inks. Without a page (`visible`), the document is drawn `unit` times
-/// as large as the data has it.
+/// preview, which may lack mixed inks. `visible`: the file read as its page, and which of its pages drew
+/// each object. Without it, the document is drawn `unit` times as large as the data has it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_weighing(
     structure: Box<Structure>,
     data: &[u8],
-    visible: Option<&Document>,
+    visible: Option<(&Document, &ArtPages)>,
     fonts: Option<&PageFonts>,
     page: Page,
     outlined: bool,
@@ -607,6 +630,7 @@ pub(super) fn build_weighing(
     page_inks: &mut bool,
     visual_mismatch: &mut bool,
 ) -> Result<(Document, Vec<String>), String> {
+    let (visible, art_pages) = visible.unzip();
     let complete = read_without_shown_type(&structure, data, visible, text);
     let Structure {
         mut doc,
@@ -721,7 +745,7 @@ pub(super) fn build_weighing(
         let shift = Affine::translate(Vec2::new(rect.x0 - page_rect.x0, rect.y0 - page_rect.y0));
         for l in &visible.layers {
             if let Some(c) = l.children() {
-                text_objects(c, l.visible, &line_strokes, &mut shown, &mut hidden);
+                text_objects(c, l.visible, &line_strokes, art_pages, &mut shown, &mut hidden);
             }
         }
         let taken: BTreeSet<NodeId> = shown.iter().chain(&hidden).flatten().map(|n| n.id).collect();
@@ -751,25 +775,15 @@ pub(super) fn build_weighing(
                 (*page, move_to_doc)
             })
             .collect();
-        // The page with most of an object, the first for what is on none.
-        let page_of = |object: &[Arc<Node>]| {
-            extent(object).and_then(|r| {
-                let inside = |p: &Rect| p.intersect(r).area().max(0.0);
-                pages.iter().enumerate().skip(1).filter(|(_, p)| inside(p) > inside(&page_rect)).max_by(|a, b| inside(a.1).total_cmp(&inside(b.1)))
-            })
-        };
         // Pages cropped to the art are copies of one another: the type is the first page's.
         if cropped {
             for objects in [&mut shown, &mut hidden, &mut lone] {
-                objects.retain(|o| page_of(o).is_none());
+                objects.retain(|object| page_of_object(object, &pages, art_pages) == 0);
             }
         }
         for object in shown.iter_mut().chain(hidden.iter_mut()).chain(lone.iter_mut()) {
-            let on = page_of(object);
-            let shift = match on.and_then(|(i, page)| Some((board_of(i)?, page))) {
-                Some((board, page)) => Affine::translate(board.rect.origin() - page.origin()),
-                None => shift,
-            };
+            let on = page_of_object(object, &pages, art_pages);
+            let shift = page_moves.get(on).filter(|_| on > 0).map_or(shift, |(_, page_move)| *page_move);
             move_object(object, &mut line_outlines, shift);
         }
         // Pages cropped to the art are copies of the first, and a PDF saved with some of the
@@ -791,7 +805,8 @@ pub(super) fn build_weighing(
             drop_guides_off_boards(&mut doc);
         }
         let non_printing = page.includes_non_printing();
-        frame = Some(Frame { page: visible, page_rect, rect, whole, pages: page_moves, more, non_printing, says_hidden, lines: line_strokes });
+        frame =
+            Some(Frame { page: visible, page_rect, rect, whole, pages: page_moves, art_pages, more, non_printing, says_hidden, lines: line_strokes });
     }
     let mut infos = vec![];
     collect_slots(&doc.layers, true, &mut infos);
@@ -2001,10 +2016,18 @@ pub(super) fn inside(art: Rect, bounds: Rect) -> bool {
     art.x0 >= bounds.x0 - ART_MARGIN && art.y0 >= bounds.y0 - ART_MARGIN && art.x1 <= bounds.x1 + ART_MARGIN && art.y1 <= bounds.y1 + ART_MARGIN
 }
 
+/// The index among `pages` of the page that has the page's object `object` (the nodes it came in as): the one
+/// that drew it, which `art_pages` gives, or the one with most of it when that isn't known, the first for
+/// what is on none.
+fn page_of_object(object: &[Arc<Node>], pages: &[Rect], art_pages: Option<&ArtPages>) -> usize {
+    let drawn_by = object.iter().find_map(|n| art_pages?.page_of(n)).filter(|page| *page < pages.len());
+    drawn_by.unwrap_or_else(|| extent(object).map_or(0, |bounds| page_for(bounds, pages.iter().copied())))
+}
+
 /// Pick the page holding the most of a box. The first page wins a tie.
-pub(super) fn page_for(bounds: Rect, pages: &[Rect]) -> usize {
+fn page_for(bounds: Rect, pages: impl IntoIterator<Item = Rect>) -> usize {
     let mut best = (0, 0.0);
-    for (i, page) in pages.iter().enumerate() {
+    for (i, page) in pages.into_iter().enumerate() {
         let area = page.intersect(bounds).area().max(0.0);
         if area > best.1 {
             best = (i, area);
@@ -2298,22 +2321,23 @@ fn page_node_has_drawing_state(node: &Node) -> bool {
         || !node.appearance.effects.is_empty()
 }
 
-/// The visible art of `nodes` with its bounds, those of an outline in `lines` its stroke's: the art
-/// of an object that a stretched line reaches out of has the line too. A fill and its outlined line
-/// have the same bounds ([`box_with_line`]), so an object has both or neither.
-fn index_page(nodes: &[Arc<Node>], pages: &[Rect], moves: &[Affine], lines: &LineStrokes, art: &mut Vec<PageArt>, stateful_ancestor: bool) {
+/// The visible art of `nodes` with its page ([`Frame::page_of`]) and its bounds, those of an outline in
+/// [`Frame::lines`] its stroke's: the art of an object that a stretched line reaches out of has the
+/// line too. A fill and its outlined line have the same bounds ([`box_with_line`]), so an object has
+/// both or neither.
+fn index_page(nodes: &[Arc<Node>], frame: &Frame<'_>, moves: &[Affine], art: &mut Vec<PageArt>, stateful_ancestor: bool) {
     for (at, node) in nodes.iter().enumerate().filter(|(_, n)| n.visible) {
         let start = art.len();
         let mut indexed = false;
-        if let Some(bounds) = box_with_line(nodes, at, |n| lines.get(&n.id).unwrap_or(n).visual_bounds()) {
-            let page = page_for(bounds, pages);
+        if let Some(bounds) = box_with_line(nodes, at, |n| frame.lines.get(&n.id).unwrap_or(n).visual_bounds()) {
+            let page = frame.page_of(node, bounds);
             if let Some(shift) = moves.get(page) {
                 art.push(PageArt { node: Arc::clone(node), bounds: shift.transform_rect_bbox(bounds), page, end: start + 1, stateful_ancestor });
                 indexed = true;
             }
         }
         if let Some(children) = node.children() {
-            index_page(children, pages, moves, lines, art, stateful_ancestor || page_node_has_drawing_state(node));
+            index_page(children, frame, moves, art, stateful_ancestor || page_node_has_drawing_state(node));
         }
         let end = art.len();
         if indexed && let Some(entry) = art.get_mut(start) {
@@ -3053,13 +3077,12 @@ const MAX_OWNER_CHECKS: usize = 1 << 26;
 /// The page art of `frame`, each piece moved to its artboard by the shift of its page in `moves`, and the
 /// places of the pieces in the order of their left edges.
 fn page_art(frame: &Frame<'_>, moves: &[Affine]) -> (Vec<PageArt>, Vec<usize>) {
-    let pages: Vec<Rect> = frame.pages.iter().map(|(page, _)| *page).collect();
     let mut art = Vec::new();
     for layer in &frame.page.layers {
         if layer.visible
             && let Some(children) = layer.children()
         {
-            index_page(children, &pages, moves, &frame.lines, &mut art, false);
+            index_page(children, frame, moves, &mut art, false);
         }
     }
     let mut by_x: Vec<usize> = (0..art.len()).collect();
@@ -3217,7 +3240,7 @@ impl MemberArt<'_> {
     /// Returns the bounds of page art that depends on an ancestor or lacks the group's state.
     /// The boxes are on one page ([`page_of_boxes`]). Returns `None` if the scan exceeds `unfit_checks_left`.
     fn unfit(&self, editing: &Node, areas: &[Rect], unfit_checks_left: &mut usize) -> Option<Vec<Rect>> {
-        let page = page_for(*areas.first()?, self.pages);
+        let page = page_for(*areas.first()?, self.pages.iter().copied());
         let near = areas.iter().map(|area| starting_in(*area, self.art, self.by_x).len()).sum();
         let left = unfit_checks_left.checked_sub(near);
         *unfit_checks_left = left.unwrap_or(0);
@@ -3323,10 +3346,11 @@ fn lacks_page(area: Rect, pages: &[Rect], artboards: &[Artboard]) -> bool {
 
 /// The one of the `pages` that art in the boxes `areas` is on, or why the page's art can't stand in for it.
 fn page_of_boxes(areas: &[Rect], pages: &[Rect], artboards: &[Artboard]) -> Result<usize, &'static str> {
-    let on = areas.first().map_or(0, |area| page_for(*area, pages));
+    let page_of = |area: &Rect| page_for(*area, pages.iter().copied());
+    let on = areas.first().map_or(0, page_of);
     for area in areas {
         // Each page has its own copy of art across artboards: one page's art can't stand in for it.
-        if page_for(*area, pages) != on || pages.iter().filter(|page| page.intersect(*area).area() > 0.0).count() > 1 {
+        if page_of(area) != on || pages.iter().filter(|page| page.intersect(*area).area() > 0.0).count() > 1 {
             return Err("an unread object lies on more than one artboard");
         }
         // An artboard that has no page (a PDF part saved with some of the artboards) has no art
@@ -6046,7 +6070,6 @@ const INK_POINTS: usize = 256;
 fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
     struct Walk<'a> {
         frame: &'a Frame<'a>,
-        pages: Vec<Rect>,
         near: &'a [Rect],
         clips: Vec<Rect>,
         /// The clipping paths around the node walked, by shape: `None` for one this can't read.
@@ -6066,7 +6089,7 @@ fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
                 .iter()
                 .any(|r| !matches!(r.style.fill, vectorcraft_color::Paint::None) || !matches!(r.style.stroke, vectorcraft_color::Paint::None))
             && let Some(bounds) = n.visual_bounds()
-            && let Some((_, shift)) = w.frame.pages.get(page_for(bounds, &w.pages))
+            && let Some((_, shift)) = w.frame.pages.get(w.frame.page_of(n, bounds))
         {
             let shift = *shift;
             if w.near.iter().any(|b| shift.transform_rect_bbox(bounds).intersect(*b).area() > 0.0) {
@@ -6104,15 +6127,7 @@ fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
         }
         lineage.pop();
     }
-    let mut w = Walk {
-        frame,
-        pages: frame.pages.iter().map(|(page, _)| *page).collect(),
-        near,
-        clips: vec![],
-        shapes: vec![],
-        budget: CLIP_WORK,
-        out: vec![],
-    };
+    let mut w = Walk { frame, near, clips: vec![], shapes: vec![], budget: CLIP_WORK, out: vec![] };
     for l in &frame.page.layers {
         walk(l, &mut vec![], &mut w);
     }
@@ -8860,6 +8875,7 @@ mod candidate_tests {
             rect: first,
             whole: false,
             pages: vec![(first, Affine::IDENTITY), (second, Affine::IDENTITY)],
+            art_pages: None,
             more: vec![],
             non_printing: false,
             says_hidden: true,
@@ -8894,6 +8910,32 @@ mod candidate_tests {
         *doc.node_mut(id).unwrap() = narrow;
         let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new());
         assert_eq!(result.unwrap_err(), "an unread object lies on an artboard that has no page");
+    }
+
+    /// Art and type that a page draws over the artboard after its own go to the page's own artboard. When the
+    /// page that drew them isn't known, they go to the artboard of the page with most of them.
+    #[test]
+    fn what_a_page_draws_over_the_next_one_goes_to_its_own_artboard() {
+        let pages = [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(120.0, 0.0, 220.0, 100.0)];
+        let boards = [pages[0], Rect::new(0.0, 150.0, 100.0, 250.0)];
+        let moves = [Affine::IDENTITY, Affine::translate((-120.0, 150.0))];
+        let mut page = black_page(&[Rect::new(90.0, 10.0, 200.0, 20.0)]);
+        let style = vectorcraft_doc::CharStyle { size: 14.0, ..Default::default() };
+        let text = TextObject::point(craft_geom::Point::new(95.0, 50.0), "Over the edge", style);
+        let text = Node::new(page.alloc_id(), NodeKind::Text(Box::new(text)));
+        let (layer, end) = (page.layers[0].id, NodeId(text.id.0 + 1));
+        page.insert(Some(layer), 1, text).unwrap();
+        let [bar, text] = page.layers[0].children().unwrap().as_slice() else { panic!("the bar and the type") };
+        let drawn_by_the_first = ArtPages::new(vec![bar.id, end], end);
+        for (art_pages, on) in [(Some(&drawn_by_the_first), 0), (None, 1)] {
+            assert_eq!(page_of_object(std::slice::from_ref(text), &pages, art_pages), on);
+            let frame = Frame { pages: pages.into_iter().zip(moves).collect(), art_pages, ..Frame::alone(&page, pages[0]) };
+            let (art, _) = page_art(&frame, &moves);
+            assert_eq!(art.iter().map(|piece| piece.page).collect::<Vec<_>>(), [on, on]);
+            let lines = page_lines(&frame, &[boards[0].union(boards[1])]);
+            let [(line, _)] = lines.as_slice() else { panic!("one line: {lines:?}") };
+            assert_eq!(boards.map(|board| board.intersect(*line).area() > 0.0), [on == 0, on == 1], "{line:?}");
+        }
     }
 
     /// An unread object is replaced by a filled shape of the page and its outlined line together: by
@@ -11127,10 +11169,10 @@ mod candidate_tests {
         }
         let gray = filled_rect(&mut page, file, vectorcraft_color::Color::gray(0.5));
         page.insert(Some(on), 0, gray).unwrap();
-        let (mut free, mut text) = (None, ReadText::default());
+        let (mut free, mut text, no_pages) = (None, ReadText::default(), ArtPages::default());
         let (page_inks, mismatch) = (&mut false, &mut false);
-        let opened =
-            build_weighing(structure, &data, Some(&page), None, Page::Artboard, false, trust, 1.0, &mut free, &mut text, page_inks, mismatch);
+        let page = Some((&page, &no_pages));
+        let opened = build_weighing(structure, &data, page, None, Page::Artboard, false, trust, 1.0, &mut free, &mut text, page_inks, mismatch);
         (opened, live, art_id)
     }
 

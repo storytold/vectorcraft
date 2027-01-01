@@ -216,7 +216,7 @@ pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
 };
-pub(crate) use document::{free_swatch_name, link_copies, linked_styles, program_artboard, slot_frame, slot_of};
+pub(crate) use document::{canvas_scale, data_units, free_swatch_name, link_copies, linked_styles, program_artboard, slot_frame, slot_of};
 use graph::Graph;
 pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
@@ -240,7 +240,7 @@ pub use ops::{
 };
 pub use ops::{compared_in_mask, effects_countable, outlines_countable};
 pub(crate) use ops::{mask_for_look, put_mask, show_look_members, take_attributes};
-pub(crate) use perspective::{scale_perspective, take_plane};
+pub(crate) use perspective::{perspective_grid, scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
 #[cfg(test)]

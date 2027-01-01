@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::{ColorMode, Symbol};
+use vectorcraft_pdf::ArtPages;
 
 use super::build::Frame;
 use super::plan::{FlowedPathMatches, FlowedRegion, measure_thread};
@@ -80,6 +81,54 @@ pub(super) fn without_undrawn(doc: &Document, non_printing: bool) -> Option<Box<
         }
     }
     Some(d)
+}
+
+/// An object that reaches out of the area of the page that drew it: its id, the index of that page and the
+/// object's box.
+type Overhang = (NodeId, usize, Rect);
+
+/// The objects that show on the pages of `frame` and reach out of the area of the page that drew them. None
+/// for a single page, and no object whose page isn't known.
+fn overhangs(frame: &Frame<'_>) -> Vec<Overhang> {
+    fn collect(nodes: &[Arc<Node>], frame: &Frame<'_>, art_pages: &ArtPages, out: &mut Vec<Overhang>) {
+        for n in nodes.iter().filter(|n| n.visible) {
+            if n.is_layer() {
+                collect(n.children().map_or(&[], Vec::as_slice), frame, art_pages, out);
+            } else if let Some(page) = art_pages.page_of(n)
+                && let Some((area, _)) = frame.pages.get(page)
+                && let Some(bounds) = n.visual_bounds()
+                && area.union(bounds) != *area
+            {
+                out.push((n.id, page, bounds));
+            }
+        }
+    }
+    let mut out = vec![];
+    if let Some(art_pages) = frame.art_pages.filter(|_| frame.pages.len() > 1) {
+        collect(&frame.page.layers, frame, art_pages, &mut out);
+    }
+    out
+}
+
+/// `doc`, a file's pages in a row, without the `overhangs` of the other pages on `area`, that of the page
+/// `page`: the file's page doesn't have them. `None` when there are none.
+#[inline(never)]
+fn page_alone(doc: &Document, overhangs: &[Overhang], page: usize, area: Rect) -> Option<Box<Document>> {
+    fn hide(n: &mut Arc<Node>, ids: &HashSet<NodeId>) {
+        if n.is_layer() {
+            Arc::make_mut(n).children_mut().into_iter().flatten().for_each(|child| hide(child, ids));
+        } else if ids.contains(&n.id) {
+            Arc::make_mut(n).visible = false;
+        }
+    }
+    let on_it = overhangs.iter().filter(|(_, on, bounds)| *on != page && bounds.intersect(area).area() > 0.0);
+    let ids: HashSet<NodeId> = on_it.map(|(id, ..)| *id).collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let mut alone = Box::new(doc.clone());
+    alone.layers.iter_mut().for_each(|layer| hide(layer, &ids));
+    Some(alone)
 }
 
 /// Can the layers of `doc` print differently on a page in CMYK (`page_cmyk`) by the colors their
@@ -641,10 +690,14 @@ impl PageView {
         // Drawn on nothing and then seen on white: blending modes have no page to blend with, as in
         // the app that wrote the file.
         let mut renderer = new_renderer();
+        let overhangs = overhangs(frame);
         let pages = planned
             .into_iter()
-            .map(|(ra, region, scale, moved)| {
-                Page::on(frame.page, comparison_render(&mut renderer, frame.page, ra, scale, samples), ra, region, scale, moved)
+            .enumerate()
+            .map(|(i, (ra, region, scale, moved))| {
+                let alone = page_alone(frame.page, &overhangs, i, ra);
+                let page = alone.as_deref().unwrap_or(frame.page);
+                Page::on(page, comparison_render(&mut renderer, page, ra, scale, samples), ra, region, scale, moved)
             })
             .collect();
         Self {
@@ -1790,11 +1843,37 @@ mod tests {
             rect: first,
             whole: false,
             pages: vec![],
+            art_pages: None,
             more,
             non_printing: false,
             says_hidden: true,
             lines: HashMap::new(),
         }
+    }
+
+    /// A page is compared without what the other pages draw over it, also what they have on a sublayer. Its own
+    /// art stays, and so does an object whose page isn't known.
+    #[test]
+    fn a_page_is_compared_without_what_the_others_draw_over_it() {
+        let areas = [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(120.0, 0.0, 220.0, 100.0)];
+        let mut page = Document::new(100.0, 100.0);
+        let layer = page.layers[0].id;
+        let sublayer = Node::layer(page.alloc_id(), "Sublayer", vectorcraft_doc::LayerColor::Preset(0));
+        let sublayer = page.insert(Some(layer), 0, sublayer).unwrap();
+        let first = square(&mut page, sublayer, Rect::new(80.0, 10.0, 160.0, 20.0));
+        let second = square(&mut page, layer, Rect::new(60.0, 40.0, 140.0, 50.0));
+        let unknown = square(&mut page, layer, Rect::new(10.0, 70.0, 210.0, 80.0));
+        let art_pages = ArtPages::new(vec![first, second], unknown);
+        let pages = areas.map(|area| (area, Affine::IDENTITY)).to_vec();
+        let frame = Frame { pages, art_pages: Some(&art_pages), ..frame_of(&page, &areas[..1]) };
+        let found = overhangs(&frame);
+        for (i, hidden) in [second, first].into_iter().enumerate() {
+            let alone = page_alone(&page, &found, i, areas[i]).unwrap();
+            let shown = [first, second, unknown].map(|id| alone.node(id).unwrap().visible);
+            assert_eq!(shown, [first, second, unknown].map(|id| id != hidden), "page {i}");
+        }
+        let clear = Rect::new(0.0, 0.0, 50.0, 100.0);
+        assert!(page_alone(&page, &found, 0, clear).is_none(), "the second page draws nothing there");
     }
 
     #[test]
