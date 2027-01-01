@@ -142,7 +142,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "embedFonts",
         ty: "boolean",
         default: "false",
-        description: "embed the fonts type uses as @font-face, subset to the characters used (whole when the font's licence forbids subsetting, left out with a warning when it forbids embedding, or when a font used from a document's own Fonts folder can only be embedded whole and its file is outside the automation read roots); type in a font only the document carries is written as outlines, with a warning, when this is false or the font can't be embedded with every glyph the type uses; right-to-left or mixed-direction type that needs the kerning, ligatures or joined, mirrored or placed glyphs a subset leaves out, or that uses a font that is left out, is written as outlines, with a warning, when this is true",
+        description: "embed the fonts type uses as @font-face, subset to the characters used (whole when the font's licence forbids subsetting or the type has the vowel, tone or joining marks of Thai, Lao, Khmer, Myanmar, Tibetan or an Indic script or the joined letters of Mongolian or Phags-pa, which a subset can't set, left out with a warning when it forbids embedding, or when a font used from a document's own Fonts folder can only be embedded whole and its file is outside the automation read roots); type in a font only the document carries is written as outlines, with a warning, when this is false or the font can't be embedded with every glyph the type uses; right-to-left or mixed-direction type that needs the kerning, ligatures or joined, mirrored or placed glyphs a subset leaves out, or that uses a font that is left out, is written as outlines, with a warning, when this is true",
     },
     FormatOption {
         name: "variableData",
@@ -240,9 +240,9 @@ pub(crate) fn preserves_editing(doc: &Document, p: &Value) -> bool {
 
 /// The native document Preserve Editing embeds: `doc`, without an Export for Screens `folder`
 /// outside the read roots of the request being served (the open document keeps it).
-fn native_attachment(doc: &Document) -> Result<Vec<u8>, vectorcraft_format::FormatError> {
+fn native_attachment(doc: &Document) -> super::native::SavedAttachment {
     let doc = super::access::for_native_file(doc, false);
-    vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() })
+    super::native::save_attachment(&doc, &vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() })
 }
 
 /// The page of an SVG of `doc` without an artboard: what its visible art draws, brush art and
@@ -303,6 +303,7 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: LinkBase
     if trims_inner_lobes() { with_raster_lobe_fallbacks(encode) } else { encode() }
 }
 
+/// Encode SVG files with prepared raster effects and warnings for the artwork they contain.
 fn encode_flattening(
     doc: &Document,
     p: &Value,
@@ -335,17 +336,17 @@ fn encode_flattening(
         chosen.then(|| boards.iter().flatten().filter_map(|b| doc.artboards.get(*b)).map(|a| a.rect).collect());
     let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
     let _written = crate::cmd::rasterfx::WrittenHidden::enter(hidden);
+    let held = super::HeldArt { masks: opts.profile != vectorcraft_svg::Profile::Tiny12, ..super::HeldArt::with_hidden(hidden) };
     // Linked images written as links are checked where they are written.
     if !links && !warnings.is_empty() {
         let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
         let written = over.as_ref().unwrap_or(doc);
-        let tiny = (opts.profile == vectorcraft_svg::Profile::Tiny12).then(|| crate::cmd::links::without_svg_tiny_masks(written, opts.hidden_layers));
-        warnings = crate::cmd::fonts::drawn_preview_warnings(&warnings, tiny.as_ref().unwrap_or(written), &[], None, hidden);
+        warnings = crate::cmd::fonts::drawn_preview_warnings(&warnings, written, &[], None, (held, crate::cmd::fonts::EffectImages::SvgTiny));
     }
     // Inspect the original text that the file holds before effects are flattened. Some SVG export
     // paths turn type into pixels, bypassing the lower-level text writer's omission warning.
     let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref(), hidden);
-    use crate::cmd::rasterfx::{BLENDS_LOST, contour_counts, contour_warnings, rasterize_band_warning};
+    use crate::cmd::rasterfx::{BLENDS_LOST, contour_counts, contour_warnings, cut_brush_warning, rasterize_band_warning};
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
     use vectorcraft_render::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
 
@@ -364,36 +365,47 @@ fn encode_flattening(
     let prepare = |source: &Document| {
         without_rasterize_band_fallbacks(|| {
             let before = rasterize_band_fallbacks();
+            let cut_before = vectorcraft_brush::strokes_cut();
             let (prepared, outline) = with_lobe_fallback(|| flatten(source));
-            (prepared, outline, rasterize_band_warning(before))
+            let cut = cut_brush_warning(cut_before);
+            if cut.is_some() {
+                vectorcraft_brush::restore_strokes_cut(cut_before);
+            }
+            (prepared, outline, rasterize_band_warning(before), cut)
         })
     };
     let contours = contour_counts();
-    let ((flat, previews, lost, blends_lost), outline, band) = without_lobe_fallback(|| prepare(doc));
+    let ((flat, previews, lost, blends_lost), outline, band, cut) = without_lobe_fallback(|| prepare(doc));
     let drew_contours = contour_warnings(contours).next().is_some();
     let native = native.and_then(|saved| super::encode::editing_attachment(saved, |warning| warnings.push(warning)));
     opts.preserve_editing = native.is_some();
     let mut enc = Encoded { warnings, ..Encoded::default() };
-    if outline {
+    if outline || cut.is_some() {
         let regions = regions.as_deref().unwrap_or_default();
-        let written_outline = without_lobe_fallback(|| {
+        let (written_outline, written_cut) = without_lobe_fallback(|| {
             let artwork = warning_art(doc, regions, &opts);
-            let (_, written_outline, _) = prepare(&artwork);
-            written_outline
-                || (!regions.is_empty()
-                    && padding_sources_report_outline(doc, regions, &opts, |source| {
-                        let ((prepared, ..), fallback, _) = prepare(source);
-                        fallback
+            let (_, written_outline, _, written_cut) = prepare(&artwork);
+            let padding_reports = |reports: fn(bool, Option<&'static str>) -> bool| {
+                !regions.is_empty()
+                    && padding_sources_report_warning(doc, regions, &opts, |source| {
+                        let ((prepared, ..), outline, _, cut) = prepare(source);
+                        reports(outline, cut)
                             && super::export::art_over_any(prepared.as_ref().unwrap_or(source), regions)
                                 .layers
                                 .iter()
                                 .any(|layer| holds_artwork(layer))
-                    }))
+                    })
+            };
+            (
+                outline && (written_outline || padding_reports(|outline, _| outline)),
+                cut.filter(|_| written_cut.is_some() || padding_reports(|_, cut| cut.is_some())),
+            )
         });
         if written_outline {
             note_lobe_fallback();
             enc.warnings.push(STROKE_OUTLINE_LOBES.into());
         }
+        enc.add_warnings(written_cut);
     }
     if band.is_some() {
         let regions = regions.as_deref().unwrap_or_default();
@@ -434,6 +446,7 @@ fn encode_flattening(
             }
         }
     };
+    let verified = |link: &vectorcraft_doc::LinkInfo| checks.verified(link);
     let observer = (links || !blends_lost.is_empty()).then_some(&observe as &vectorcraft_svg::ImageSourceObserver<'_>);
     // SVG Tiny leaves out the raster effects that are not images by now, so its page has no room for them.
     let unfiltered = (!filters && boards.contains(&None)).then(|| {
@@ -447,7 +460,9 @@ fn encode_flattening(
         let over = artboard.filter(|_| chosen).and_then(|b| doc.artboards.get(b)).map(|a| super::export::art_over(doc, a.rect, &mut renderer));
         let art_bounds = if artboard.is_none() { without_lobe_fallback(|| art_page_bounds(measured, opts.hidden_layers)) } else { None };
         let file = ExportOptions { artboard, art_bounds, artboard_title: chosen, ..opts.clone() };
-        let mut out = vectorcraft_svg::export_full_observing_image_sources(over.as_ref().unwrap_or(doc), &file, native.as_deref(), observer);
+        let cut_before = vectorcraft_brush::strokes_cut();
+        let mut out =
+            vectorcraft_svg::export_full_with_image_checks(over.as_ref().unwrap_or(doc), &file, native.as_deref(), observer, Some(&verified));
         let bytes = out.take_bytes();
         for l in out.linked {
             if !enc.linked.iter().any(|e| e.name == l.name) {
@@ -459,6 +474,7 @@ fn encode_flattening(
                 enc.warnings.push(w);
             }
         }
+        enc.add_warnings(cut_brush_warning(cut_before));
         enc.add_setting_notes(out.setting_notes);
         written_type.add(out.written_type);
         enc.files.push((artboard, if compressed { vectorcraft_svg::compress_bytes(&bytes) } else { bytes }));
@@ -470,14 +486,15 @@ fn encode_flattening(
     checks.warn(&mut enc.warnings);
     if let Some(previews) = previews {
         let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
-        previews.left_out(crate::cmd::fonts::placed_left_out(over.as_ref().unwrap_or(doc), hidden));
+        let (past_limits, without_file) = crate::cmd::fonts::placed_left_out(over.as_ref().unwrap_or(doc), held);
+        previews.left_out(past_limits, without_file);
         previews.warn(&mut enc.warnings);
     }
     if written_blend_loss.get() {
         enc.warnings.push(BLENDS_LOST.into());
     }
     let art = || Cow::Owned(baked_as_written(doc, &opts));
-    enc.warnings.extend(font_warnings(&crate::cmd::fonts::KeptType { written: &written_type, art: &art }));
+    enc.warnings.extend(font_warnings(&crate::cmd::fonts::KeptType { written: &written_type, art: &art, sources: &Default::default() }));
     for warning in text_warnings {
         if !enc.warnings.contains(&warning) {
             enc.warnings.push(warning);
@@ -488,7 +505,7 @@ fn encode_flattening(
     let members = member_effects_warning(doc, regions.as_deref().unwrap_or_default(), &opts, &lost.members_left);
     enc.warnings.extend(members.map(str::to_owned));
     enc.areas = regions;
-    enc.held = super::HeldArt { hidden, masks: opts.profile != vectorcraft_svg::Profile::Tiny12, tiles: true, non_printing: true };
+    enc.held = held;
     Ok(enc)
 }
 
@@ -1067,7 +1084,7 @@ fn svg_and_emf_report_baked_fallbacks_in_rasterized_compound_members() {
 
 /// Match the SVG writer's artwork and resource reach when checking a preparation warning. The
 /// sources that reach `regions` only through raster padding are checked by
-/// [`padding_sources_report_outline`], which crops their prepared art as the writer does.
+/// [`padding_sources_report_warning`], which crops their prepared art as the writer does.
 fn warning_art(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions) -> Document {
     let over = if regions.is_empty() { Cow::Borrowed(doc) } else { Cow::Owned(super::export::art_over_any(doc, regions)) };
     let tiny = opts.profile == vectorcraft_svg::Profile::Tiny12;
@@ -1098,7 +1115,7 @@ fn holds_artwork(n: &Node) -> bool {
 /// first and one at a time only when `reports` holds for all of them together, so sources whose
 /// images all miss `regions`, or that report nothing, take one preparation and the rest at most
 /// one more for each source.
-fn padding_sources_report_outline(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions, reports: impl Fn(&Document) -> bool) -> bool {
+fn padding_sources_report_warning(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions, reports: impl Fn(&Document) -> bool) -> bool {
     fn padding_only(n: &Node, artwork: &Document, out: &mut Vec<NodeId>) {
         let plain = matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. })
             && n.appearance.items.is_empty()
@@ -1124,6 +1141,96 @@ fn padding_sources_report_outline(doc: &Document, regions: &[craft_geom::Rect], 
         reports(&warning_art(&source, &[], opts))
     };
     !ids.is_empty() && check(&ids) && (ids.len() == 1 || ids.iter().any(|id| check(std::slice::from_ref(id))))
+}
+
+/// SVG reports cuts in raster effects only when their artwork is written.
+#[cfg(test)]
+#[test]
+fn selected_svg_artboards_report_only_their_cut_brush_strokes() {
+    use craft_geom::{Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut, strokes_cut};
+    use vectorcraft_doc::Appearance;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut second = doc.artboards[0].clone();
+    second.id += 1;
+    second.rect = Rect::new(700.0, 0.0, 800.0, 100.0);
+    doc.artboards.push(second);
+    let id = doc.alloc_id();
+    let art = Node::path(id, shapes::rectangle(Rect::new(720.0, 20.0, 750.0, 50.0)), Appearance::default_art());
+    doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+
+    let flatten = |d: &Document, _| {
+        if d.node(id).is_some() {
+            restore_strokes_cut(strokes_cut() + 1);
+        }
+        (None, LostImages::default(), Default::default())
+    };
+    for (params, count) in [(json!({"artboard": 0}), 0), (json!({"artboard": 1}), 1), (json!({"artboards": [0, 1]}), 1)] {
+        let svg = encode_flattening(&doc, &params, false, LinkBase::default(), flatten).unwrap();
+        assert_eq!(svg.warnings.iter().filter(|w| *w == STROKE_CUT).count(), count, "{params}");
+    }
+
+    let preparations = std::cell::Cell::new(0);
+    let svg = encode_flattening(&doc, &json!({"artboard": 1}), false, LinkBase::default(), |_, _| {
+        preparations.set(preparations.get() + 1);
+        (None, LostImages::default(), Default::default())
+    })
+    .unwrap();
+    assert!(!svg.warnings.iter().any(|w| w == STROKE_CUT));
+    assert_eq!(preparations.get(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn svg_reports_a_cut_live_brush_stroke() {
+    use serde_json::json;
+    use vectorcraft_brush::STROKE_CUT;
+
+    let mut session = crate::Session::new();
+    session.add_document(crate::cmd::webexport::scatter_stroke_at_limit(), None);
+    let reply = session.execute("document.serialize", &json!({"format": "svg", "preserveEditing": false})).unwrap();
+    assert_eq!(reply["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(STROKE_CUT)).count(), 1);
+}
+
+/// A cut in a raster effect is reported when the prepared image reaches the artboard.
+#[cfg(test)]
+#[test]
+fn svg_reports_brush_cuts_when_raster_padding_reaches_the_artboard() {
+    use craft_geom::{Rect, shapes};
+    use serde_json::json;
+    use std::sync::Arc;
+    use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut, strokes_cut};
+    use vectorcraft_doc::{Appearance, Effect, setup::Background};
+
+    for (x, reaches) in [(110.0, true), (700.0, false)] {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 72.0;
+        doc.raster_effects.background = Background::White;
+        doc.raster_effects.clipping_mask = false;
+        doc.raster_effects.add_around = 20.0;
+        let path = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 30.0, x + 12.0, 42.0)), Appearance::default_art());
+        let id = doc.alloc_id();
+        let mut art = Node::group(id, vec![Arc::new(path)]);
+        art.appearance.effects.push(Effect { id: "blur.radial".into(), params: json!({"amount": 4, "quality": "draft"}), visible: true });
+        doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+        let regions = [doc.artboards[0].rect];
+        assert!(super::export::art_over_any(&doc, &regions).node(id).is_none());
+        assert!(super::export::raster_art_over_any(&doc, &regions).node(id).is_some());
+
+        let before = strokes_cut();
+        let svg = encode_flattening(&doc, &json!({"artboard": 0}), false, LinkBase::default(), |d, filters| {
+            if d.node(id).is_some() {
+                restore_strokes_cut(strokes_cut() + 1);
+            }
+            crate::cmd::rasterfx::flatten_pixel_effects_for(d, filters)
+        })
+        .unwrap();
+        assert_eq!(std::str::from_utf8(&svg.files[0].1).unwrap().contains("<image"), reaches, "source x={x}");
+        assert_eq!(svg.warnings.iter().filter(|w| *w == STROKE_CUT).count(), usize::from(reaches), "source x={x}");
+        assert_eq!(strokes_cut(), before, "preparation restores the cut count");
+    }
 }
 
 /// A raster preparation fallback belongs only to an export whose art includes the affected node.

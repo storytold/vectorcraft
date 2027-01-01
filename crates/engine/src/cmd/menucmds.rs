@@ -111,6 +111,15 @@ pub fn specs() -> Vec<CommandSpec> {
             transform_each
         ),
         cmd!(
+            "object.transformEachByKey",
+            "Transform Each with Key Object",
+            [],
+            None,
+            "{on?: bool (omitted: toggle)} the Control bar's Transform Each switch, shown in Object Options with two or more outermost whole objects selected, no selected ruler guides, and a key object with bounds among those objects (select.key); saved with the preferences, off by default. When on for an eligible selection, the Selection tool's bounding box is the key object's, and a drag of its handles or with the Rotate, Scale, Shear or Reflect tool transforms the key object, and each other selected object as much about its own center (keyObjectEach of object.transform); a move, a copy (Alt), a drag of pattern tiles alone and the transform commands act on the selection as one → {on}",
+            super::always,
+            transform_each_by_key
+        ),
+        cmd!(
             "object.resetBoundingBox",
             "Reset Bounding Box",
             ["Object", "Transform"],
@@ -637,6 +646,14 @@ fn scale_factor(target: f64, current: f64) -> f64 {
     if current.abs() > 1.0e-9 { (target / current).clamp(-1.0e7, 1.0e7) } else { 1.0 }
 }
 
+/// `object.transformEachByKey`: turns the Control bar's Transform Each switch on or off.
+fn transform_each_by_key(s: &mut Session, p: &Value) -> Result<Value> {
+    let on = switch_or(p, "on", !s.prefs.transform_key_object_each, "object.transformEachByKey")?;
+    s.prefs.transform_key_object_each = on;
+    s.note_journal("on", json!(on));
+    Ok(json!({ "on": on }))
+}
+
 fn transform_each(s: &mut Session, p: &Value) -> Result<Value> {
     transform_each_as(s, p, "Transform Each")
 }
@@ -896,13 +913,14 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         Ok(targets)
     };
     let ids = s.edit_with_mesh_transforms_validated(label, edit, |stage| extent_check.validate(stage, label))?;
+    let in_batch = s.batch_stash.is_some();
     let st = s.doc_mut()?;
-    if st.interaction.is_none() {
+    if crate::history::TransformAgain::keeps_step(st, in_batch) {
         let mut params = repeated_each_params(p, st.doc.coord_limit());
         if sc.strokes {
             params["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
         }
-        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Each(params)), None);
+        crate::history::TransformAgain::record_step(st, in_batch, true, Some(crate::LastTransform::Each(params)), None);
     }
     Ok(ids_json(&ids))
 }
@@ -923,19 +941,21 @@ fn render_pixels(
     if region.width() * region.height() * scale * scale > MAX_PIXELS || w > side || h > side {
         return Err(EngineError::Other("image would be too large; lower the resolution".into()));
     }
-    let mut r = vectorcraft_render::Renderer::new();
-    let mut img = r.render_region_with(doc, region, scale, opts);
+    let mut img = vectorcraft_render::Renderer::for_pictures().render_region_with(doc, region, scale, opts);
     color.convert_pixels(&mut img.pixels, opts.background.is_some());
     Ok(img)
 }
 
-/// The warnings from drawing a raster image.
-fn raster_warnings(failed: u64, band_fallbacks: u64, contours: (usize, usize), uncut_before: u64) -> Vec<&'static str> {
+/// The warnings from drawing a raster image. `strokes` holds the counts of white strokes left in
+/// halftone dots and brush pieces refused at the stroke limit before the draw.
+fn raster_warnings(failed: u64, band_fallbacks: u64, contours: (usize, usize), strokes: (u64, u64)) -> Vec<&'static str> {
+    let (uncut_before, cut_before) = strokes;
     super::rasterfx::undecoded_warning(failed)
         .into_iter()
         .chain(super::rasterfx::rasterize_band_warning(band_fallbacks))
         .chain(super::rasterfx::contour_warnings(contours))
         .chain(super::rasterfx::uncut_strokes_warning(uncut_before))
+        .chain(super::rasterfx::cut_brush_warning(cut_before))
         .collect()
 }
 
@@ -951,10 +971,10 @@ fn render_png(
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = super::rasterfx::contour_counts();
-    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
+    let strokes = (vectorcraft_render::addons::halftone::uncut_strokes(), vectorcraft_brush::strokes_cut());
     let img = render_pixels(doc, region, scale, opts, color)?;
     super::rasterfx::refuse_without_inks(failed)?;
-    let warnings = raster_warnings(failed, band_fallbacks, contours, uncut_before);
+    let warnings = raster_warnings(failed, band_fallbacks, contours, strokes);
     Ok((img.to_png().map_err(EngineError::Other)?, img.width, img.height, warnings))
 }
 
@@ -968,7 +988,7 @@ fn cmyk_raster(
     opts: &vectorcraft_render::RenderOptions,
     img: &vectorcraft_render::Rendered,
 ) -> Result<(vectorcraft_doc::ImageBlob, Option<Vec<u8>>)> {
-    let inks = vectorcraft_render::Renderer::new().render_region_inks(doc, region, scale, opts);
+    let inks = vectorcraft_render::Renderer::for_pictures().render_region_inks(doc, region, scale, opts);
     let alpha = img.pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
     let pixels = super::rasterfx::InkPixels::new(img.width, img.height, inks, alpha);
     let blob = pixels.image().ok_or_else(|| EngineError::Other("the CMYK image couldn't be written".into()))?;
@@ -1229,7 +1249,7 @@ fn rasterize_art_showing(
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = super::rasterfx::contour_counts();
-    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
+    let strokes = (vectorcraft_render::addons::halftone::uncut_strokes(), vectorcraft_brush::strokes_cut());
     // Object › Rasterize drops an image that lacks an effect ([`rasterize_whole_art`]), so it is not
     // drawn, or not encoded, once one could not be applied.
     let whole = || {
@@ -1251,7 +1271,7 @@ fn rasterize_art_showing(
             (vectorcraft_doc::ImageBlob::new(mime, bytes), None)
         }
     };
-    let mut warnings = raster_warnings(failed, band_fallbacks, contours, uncut_before);
+    let mut warnings = raster_warnings(failed, band_fallbacks, contours, strokes);
     warnings.extend(uncut);
     let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
     Ok(Rasterized { blob, alpha, width: img.width, height: img.height, xf, clip, warnings })
@@ -1999,13 +2019,14 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
             * Affine::translate(-o)
             * bi.xf;
     }
+    let read_png = |png: &[u8]| image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(|e| bad(C, e.to_string()));
     // The image drawn as a PNG, with its size and drawing warnings.
     let draw = |tmp: vectorcraft_doc::Document| -> Result<(Vec<u8>, u32, u32, Vec<&'static str>)> {
         let (png, w, h, warnings) =
             render_png(&tmp, region, scale, &RasterExportOptions::default().render_options(RasterFormat::Png), RasterColorModel::Document)?;
         // At a resolution asked for, the drawing is resampled to the box's size at that resolution.
         let Some(t) = target else { return Ok((png, w, h, warnings)) };
-        let drawn = image::load_from_memory(&png).map_err(|e| bad(C, e.to_string()))?.into_rgba8();
+        let drawn = read_png(&png)?.into_rgba8();
         // Only the decoded pixels are held while they are resampled.
         drop(png);
         let (tw, th) = ((r.width() * t).round().max(1.0) as u32, (r.height() * t).round().max(1.0) as u32);
@@ -2027,11 +2048,10 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
             let mut tmp = isolated_doc(&st.doc, vec![bare]);
             tmp.images.insert(key, blob);
             let (masked, _, _, masked_warnings) = draw(tmp)?;
-            let read = |png: &[u8]| image::load_from_memory(png).map_err(|e| bad(C, e.to_string()));
             // Masked pixels that can't be decoded draw nothing: the mask is made again after the edit.
             if masked_warnings != warnings {
                 None
-            } else if hides_any(&read(&png)?, &read(&masked)?) {
+            } else if hides_any(&read_png(&png)?, &read_png(&masked)?) {
                 Some(MaskPixels::Masked(vectorcraft_doc::ImageBlob::new("image/png", masked)))
             } else {
                 Some(MaskPixels::Own)

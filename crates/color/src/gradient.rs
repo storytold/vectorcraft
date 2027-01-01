@@ -11,6 +11,7 @@ use crate::{Color, ContourGradient};
 mod image;
 pub use image::{image_area, shown_area};
 mod inks;
+mod links;
 mod midpoints;
 pub use midpoints::{MAX_SMOOTH_MIDPOINTS, MidpointCurve};
 mod pieces;
@@ -1205,15 +1206,27 @@ pub fn remove_stop(stops: &[GradientStop], i: usize) -> Option<Vec<GradientStop>
     Some(v)
 }
 
-/// Move stop `i` to `offset`, keeping the list sorted. Returns the stops and the stop's new index.
+/// Move stop `i` to `offset`, keeping the list sorted. It keeps to the side it came from among the stops at its new
+/// offset, so a stop that only reaches a neighbor's offset does not swap with it. Returns the stops and the stop's new
+/// index.
 pub fn move_stop(stops: &[GradientStop], i: usize, offset: f32) -> (Vec<GradientStop>, usize) {
     let mut v = stops.to_vec();
     if i >= v.len() {
         return (v, i);
     }
     let mut s = v.remove(i);
+    let from = s.offset;
     s.offset = offset.clamp(0.0, 1.0);
-    let ni = place_stop(&mut v, s);
+    let ni = if s.offset > from {
+        let to = v.iter().position(|o| o.offset >= s.offset).unwrap_or(v.len());
+        v.insert(to, s);
+        to
+    } else if s.offset < from {
+        place_stop(&mut v, s)
+    } else {
+        v.insert(i, s);
+        i
+    };
     (v, ni)
 }
 
@@ -1226,17 +1239,8 @@ pub fn duplicate_stop(stops: &[GradientStop], i: usize, offset: f32) -> (Vec<Gra
 }
 
 /// The range a midpoint edit keeps a stop's [`GradientStop::midpoint`] in, as a fraction of the span to the next stop:
-/// [`set_midpoint`], [`midpoint_from_pos`] and the Gradient panel hold edits to it.
+/// [`midpoint_from_pos`] and the Gradient panel hold edits to it.
 pub const MIDPOINT_RANGE: std::ops::RangeInclusive<f32> = 0.13..=0.87;
-
-/// Set the midpoint between stop `i` and `i + 1` (clamped to [`MIDPOINT_RANGE`]).
-pub fn set_midpoint(stops: &[GradientStop], i: usize, m: f32) -> Vec<GradientStop> {
-    let mut v = stops.to_vec();
-    if let Some(s) = v.get_mut(i) {
-        s.midpoint = m.clamp(*MIDPOINT_RANGE.start(), *MIDPOINT_RANGE.end());
-    }
-    v
-}
 
 /// Absolute position (0..1) of the midpoint diamond after stop `i`.
 pub fn midpoint_pos(stops: &[GradientStop], i: usize) -> Option<f32> {
@@ -1681,13 +1685,20 @@ impl GradientGeom {
     /// `overlap` (opaque stops), each wedge runs on to the seam and the next is drawn over it, so
     /// no hairline of what lies below shows between neighbors and the seam stays sharp.
     pub fn conic_wedges(&self, b: Rect, n: usize, overlap: bool) -> Vec<(Vec<Point>, f64)> {
+        self.conic_wedges_until(b, n, |k, n| if overlap { n as f64 } else { (k + 1) as f64 })
+    }
+
+    /// [`Self::conic_wedges`], where wedge `k` of `n` ends at `end(k, n)`, counted in wedges.
+    /// It covers its own part of the turn at least. NaN and negative infinity end at the wedge's
+    /// own edge. Positive infinity extends to the seam.
+    pub fn conic_wedges_until(&self, b: Rect, n: usize, end: impl Fn(usize, usize) -> f64) -> Vec<(Vec<Point>, f64)> {
         let n = n.clamp(1, MAX_CONIC_WEDGES);
         let frame = self.conic_frame();
         let r = fan_radius(frame, b);
         (0..n)
             .map(|k| {
                 let from = k as f64 / n as f64;
-                let to = if overlap { 1.0 } else { (k + 1) as f64 / n as f64 };
+                let to = end(k, n).max((k + 1) as f64).min(n as f64) / n as f64;
                 (fan(frame, r, from, to), (k as f64 + 0.5) / n as f64)
             })
             .collect()

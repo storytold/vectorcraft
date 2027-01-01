@@ -807,6 +807,16 @@ fn untranslated_report_checks_import_and_export_warnings() {
         ("engine", vectorcraft_engine::cmd::bristle_strokes::WARNING),
         ("engine", "the CMYK profile the image embeds can't be used ({why}), so its colors were not converted"),
         ("engine", "the RGB profile the image embeds can't be used ({why}), so its colors were not converted"),
+        ("engine", "the image was not given the document's RGB profile: {why}"),
+        ("engine", "the linked image keeps its file's colors: {why}"),
+        (
+            "engine",
+            concat!(
+                "the linked image was converted with the rendering intent and black-point compensation of the document's color settings: ",
+                "its own could not be used",
+            ),
+        ),
+        ("engine", "the {space} profile “{named}” of the linked image is not loaded: its colors were made with the working {space} space"),
         ("eps-read", "an image VectorCraft can't read was left out"),
         ("eps-read", "art in a part of the file that VectorCraft doesn't know (`{ty}`) was left out"),
         ("eps-read", "it decompresses to more than {_1} MB"),
@@ -875,6 +885,7 @@ fn untranslated_report_checks_import_and_export_warnings() {
         ("svg", "CSS variables without a usable value were left out: {names} and others"),
         ("svg", "CSS variables set on or around a <use> don't change what it shows: {names}"),
         ("svg", "CSS variables set on or around a <use> don't change what it shows: {names} and others"),
+        ("svg", "SVG holds the saved preview of a linked image whose file is missing, unreadable or changed (relink or update it)"),
         ("text-import", "the Word document's drawn shapes were left out"),
     ];
     for (krate, warning) in listed {

@@ -197,12 +197,28 @@ pub(crate) struct InlineSizes(Box<[(String, Option<Rect>)]>);
 impl InlineSizes {
     /// Those of the type in `art` of `doc`.
     pub(crate) fn of(doc: &Document, art: &Node) -> Self {
+        Self::collect(doc, [art], false)
+    }
+
+    /// Those of the type in all of `art`, including its opacity masks.
+    pub(crate) fn of_all<'a>(doc: &Document, art: impl IntoIterator<Item = &'a Node>) -> Self {
+        Self::collect(doc, art, true)
+    }
+
+    fn collect<'a>(doc: &Document, art: impl IntoIterator<Item = &'a Node>, masks: bool) -> Self {
         let mut names: Vec<&str> = vec![];
-        art.walk(&mut |n| {
-            if let NodeKind::Text(t) = &n.kind {
-                names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()));
+        for node in art {
+            let mut find = |n: &'a Node| {
+                if let NodeKind::Text(t) = &n.kind {
+                    names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()));
+                }
+            };
+            if masks {
+                vectorcraft_doc::swatches::walk_with_masks(node, &mut find);
+            } else {
+                node.walk(&mut find);
             }
-        });
+        }
         if names.is_empty() {
             return Self::default();
         }
@@ -402,6 +418,9 @@ pub struct FrameStats {
     pub view_sized: usize,
     bounded_view_sized: usize,
     view_sized_bounds: Option<Rect>,
+    /// The worker threads the frame's rasterizer was made with; 0 when the calling thread rasterized it.
+    /// A web build has none, whatever [`crate::Renderer::threads`] holds.
+    pub threads: u16,
     /// How many threads composed the frame from its two ink planes, in a CMYK document that shows
     /// transparency; 0 for other frames.
     pub ink_threads: usize,
@@ -526,7 +545,9 @@ std::thread_local! {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Frame<'a> {
-    /// Drawing into a multithreaded context: vello filter layers must be rendered offscreen.
+    /// Drawing with a renderer that has worker threads: vello filter layers must be rendered offscreen, as
+    /// a multithreaded context can't draw them. A small frame of [`crate::Renderer::for_pictures`] sets it too,
+    /// though its context has no threads, so that its effects are drawn and charged as in other frames.
     pub(crate) mt: bool,
     /// Drawing offscreen input or output other than an interactive screen view: a raster kept for
     /// pans is filtered again after a pan by part of a pixel. Only frames drawn into the screen

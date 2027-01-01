@@ -73,15 +73,17 @@ pub enum ImageSource<'a> {
 /// A callback receiving the drawing document, image key and emitted source.
 pub type ImageSourceObserver<'a> = dyn Fn(&Document, &str, ImageSource<'_>) + 'a;
 
+pub(crate) type ImageCallbacks<'a> = (Option<&'a ImageSourceObserver<'a>>, Option<&'a dyn Fn(&LinkInfo) -> bool>);
+
 /// Format native path data at SVG Source precision.
 pub fn source_path_data(path: &PathData) -> String {
     Writer::write_path_data(path, Affine::IDENTITY, crate::source::DECIMALS)
 }
 
-pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageSourceObserver<'_>>) -> Output {
+pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, images: ImageCallbacks<'_>) -> Output {
     let _profiles = vectorcraft_render::keep_cmyk_profiles();
     let (mut out, fallback) =
-        stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe, None).0));
+        stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, images, None).0));
     if fallback {
         out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
     }
@@ -91,7 +93,7 @@ pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>
 /// `doc` as SVG Source with `opts`, and whether objects were left out because it passed `limit` bytes.
 pub(crate) fn source_projection(doc: &Document, opts: &ExportOptions, limit: Option<usize>) -> (crate::source::Projection, bool) {
     let _lent = FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    let (output, assigned_ids, stopped) = vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, None, None, limit));
+    let (output, assigned_ids, stopped) = vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, None, (None, None), limit));
     (crate::source::Projection { source: output.svg, assigned_ids }, stopped)
 }
 
@@ -100,7 +102,7 @@ fn export_scoped(
     doc: &Document,
     opts: &ExportOptions,
     native: Option<&[u8]>,
-    observe: Option<&ImageSourceObserver<'_>>,
+    images: ImageCallbacks<'_>,
     limit: Option<usize>,
 ) -> (Output, HashMap<NodeId, String>, bool) {
     let drawn = doc.with_open_fills_hidden();
@@ -119,7 +121,7 @@ fn export_scoped(
     let unique = opts.object_ids == ObjectIds::Unique;
     // Unique ids: write the body once with a placeholder prefix ([`UNIQUE_PLACEHOLDER`]),
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
-    let (mut out, ids, stopped) = write(doc, source, opts, native, if unique { UNIQUE_PLACEHOLDER } else { "" }, observe, limit);
+    let (mut out, ids, stopped) = write(doc, source, opts, native, if unique { UNIQUE_PLACEHOLDER } else { "" }, images, limit);
     if stopped {
         return (out, ids, stopped);
     }
@@ -229,7 +231,7 @@ fn write(
     opts: &ExportOptions,
     native: Option<&[u8]>,
     id_prefix: &str,
-    observe_image: Option<&ImageSourceObserver<'_>>,
+    (observe_image, verified_image_link): ImageCallbacks<'_>,
     limit: Option<usize>,
 ) -> (Output, HashMap<NodeId, String>, bool) {
     let rect = opts
@@ -266,6 +268,7 @@ fn write(
         pattern_reach: 0,
         filter_context: FilterContext::default(),
         brushes: Default::default(),
+        brush_effects: Default::default(),
         knockout: doc.page_knockout,
         knockout_restores: true,
         knockout_unrestored: false,
@@ -303,6 +306,7 @@ fn write(
         stopped: false,
         linked: Vec::new(),
         observe_image,
+        verified_image_link,
         instance_xf: Affine::IDENTITY,
         outer_xf: Affine::IDENTITY,
         placed_patterns: 0,
@@ -875,6 +879,8 @@ struct Writer<'a> {
     art_reach: HashMap<String, PaintReach>,
     /// The brushes of the document and of its placed files, each looked up when a stroke names it.
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in brush art.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     /// Features written approximately (once each).
     warnings: Vec<String>,
     /// Notes on how the options were applied (once each).
@@ -892,6 +898,7 @@ struct Writer<'a> {
     /// Image files the SVG links to ([`ImageMode::Link`]).
     linked: Vec<LinkedImage>,
     observe_image: Option<&'a ImageSourceObserver<'a>>,
+    verified_image_link: Option<&'a dyn Fn(&LinkInfo) -> bool>,
     /// The transform of the symbol instances written out as their own art around the object
     /// being written (document space; identity outside them, in symbol defs and in pattern tiles).
     instance_xf: Affine,

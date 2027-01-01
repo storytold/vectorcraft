@@ -29,8 +29,7 @@ pub(crate) struct Library {
 /// The active document's name without its extension: the library name the save commands use when
 /// none is given.
 fn document_name(app: &VectorcraftApp) -> Option<String> {
-    let title = app.session().active()?.title();
-    Some(title.rsplit_once('.').map_or(title.as_str(), |(s, _)| s).to_string())
+    Some(app.session().active()?.save_stem())
 }
 
 /// Open the dialog for `library`: `extra` rows sit under the Name row. `names` are the items selected in the

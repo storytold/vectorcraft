@@ -150,6 +150,94 @@ fn replacing_a_file_opened_with_losses_asks_with_what_is_lost() {
     }
 }
 
+/// The refusal to replace the document's own file through a link with a name of another format.
+const REPLACES_DRAWING: &str = "would replace the drawing with another format";
+
+/// Runs `id` with `p` → the error of the command, or of the work it left to the background.
+fn refusal(app: &mut VectorcraftApp, id: &str, p: &Value) -> String {
+    let error = app.run(id, p.clone()).err().unwrap_or_default();
+    crate::background::wait_all(app);
+    if error.is_empty() { app.ui.status.clone() } else { error }
+}
+
+/// A file of an export that is a link to the open drawing under a name of another format is
+/// refused before anything is written, without a question, also when the loss is acknowledged.
+#[test]
+fn an_export_refuses_a_link_to_the_open_drawing_without_asking() {
+    for background in [false, true] {
+        for (id, name) in [("file.exportAs", "Art.png"), ("file.export.pdf", "Art.pdf")] {
+            let dir = TempDir::new("exports-drawing");
+            let (out, drawing) = (dir.join("out"), dir.join("drawing.svg"));
+            std::fs::create_dir(&out).unwrap();
+            std::fs::write(&drawing, b"the original").unwrap();
+            let mut p = json!({"path": out.join(name).to_string_lossy()});
+            if id == "file.exportAs" {
+                p["useArtboards"] = json!(true);
+            }
+            let mut app = app(background);
+            export(&mut app, id, &p);
+            let files = files_under(&out);
+            let link = files.last().expect("the export wrote a file");
+            files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+            std::fs::hard_link(&drawing, link).unwrap();
+            app.session.doc_mut().unwrap().imported_from = Some(drawing.to_string_lossy().into_owned());
+            for acknowledged in [false, true] {
+                p["acknowledgeLoss"] = json!(acknowledged);
+                let error = refusal(&mut app, id, &p);
+                let case = format!("{id}, background: {background}, acknowledged: {acknowledged}");
+                assert!(error.contains(REPLACES_DRAWING), "{case}: {error}");
+                assert!(open_replace_files(&app).is_none() && open_question(&app).is_none(), "{case}");
+                assert_eq!(files_under(&out), [link.as_path()], "{case}: nothing is written before the check");
+                assert_eq!(std::fs::read(&drawing).unwrap(), b"the original", "{case}");
+            }
+        }
+    }
+}
+
+/// A native file whose path comes to lead to the open drawing while it is written doesn't replace it.
+#[test]
+fn a_native_export_refuses_a_late_link_to_the_open_drawing() {
+    for at_start in [true, false] {
+        let dir = TempDir::new("exports-drawing-streamed");
+        let (drawing, target) = (dir.join("drawing.svg"), dir.join("Art.vectorcraft"));
+        std::fs::write(&drawing, b"the original").unwrap();
+        let mut app = app(false);
+        app.session.doc_mut().unwrap().imported_from = Some(drawing.to_string_lossy().into_owned());
+        streaming_over(&mut app, &drawing, &target, at_start);
+        let error = refusal(&mut app, "file.exportAs", &json!({"format": "vectorcraft", "path": target.to_string_lossy()}));
+        assert!(error.contains(REPLACES_DRAWING), "at the start: {at_start}: {error}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"the original", "at the start: {at_start}");
+    }
+}
+
+/// A staged native export checks the drawing again when the replacement answer writes it.
+#[test]
+fn a_staged_native_export_refuses_a_link_to_the_open_drawing_after_consent() {
+    const ORIGINAL: &[u8] = b"the original";
+
+    let dir = TempDir::new("exports-drawing-staged");
+    let (drawing, source, target) = (dir.join("drawing.svg"), dir.join("source.eps"), dir.join("Art.vectorcraft"));
+    std::fs::write(&drawing, ORIGINAL).unwrap();
+    std::fs::write(&source, ORIGINAL).unwrap();
+    let mut app = app(false);
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some(drawing.to_string_lossy().into_owned());
+    st.format = "svg";
+    opened_with_losses(&mut app, &source);
+
+    streaming_over(&mut app, &source, &target, true);
+    export(&mut app, "file.exportAs", &json!({"format": "vectorcraft", "path": target}));
+    assert!(asks_about(&app, &target) && names_the_loss(&app, &target));
+    std::fs::remove_file(&target).unwrap();
+    std::fs::hard_link(&drawing, &target).unwrap();
+    answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert!(app.ui.status.contains(REPLACES_DRAWING), "{}", app.ui.status);
+    assert!(open_replace_files(&app).is_none());
+    assert_eq!(std::fs::read(&drawing).unwrap(), ORIGINAL);
+    assert_eq!(std::fs::read(&target).unwrap(), ORIGINAL);
+}
+
 /// The question about several files the document was read from says what replacing each one loses.
 #[test]
 fn replacing_two_files_read_with_losses_says_what_each_loses() {

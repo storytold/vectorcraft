@@ -13,7 +13,7 @@ use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
-use vectorcraft_render::drawn_bounds_with;
+use vectorcraft_render::drawn_bounds_with_brush_art_apart;
 
 use super::super::super::edit::selected_roots;
 use super::super::super::object::choice;
@@ -75,39 +75,42 @@ fn mark_bounds(s: &mut Session, p: &Value) -> Result<Value> {
     let mut held: HashMap<NodeId, bool> = HashMap::new();
     let mut measured = HashSet::new();
     let mut too_small = false;
-    for id in roots {
-        if d.node(id).is_none_or(|n| n.is_guide()) {
-            continue;
-        }
-        let id = measured_object(d, id);
-        if !measured.insert(id) {
-            continue;
-        }
-        let Some(n) = d.node(id).filter(|n| !n.is_guide()) else { continue };
-        let placed = matches!(n.kind, NodeKind::Blend { .. }).then(|| {
-            let mut art = vectorcraft_render::effects::expand_live_deep(Some(d), n);
-            art.appearance = n.appearance.clone();
-            // A Pathfinder effect would combine the keys and steps in the group. Those of a blend with
-            // a 3D effect combine only its faces.
-            art.take_effects_as_group(n);
-            art
-        });
-        let n = placed.as_ref().unwrap_or(n);
-        let bounds = if visual { drawn_bounds_with(&symbols, n) } else { n.geometric_bounds_with(&symbols) };
-        let Some(r) = bounds.filter(|r| r.width() > FLAT || r.height() > FLAT) else { continue };
-        // Corner legs are at most half a side, so an object too small for any leg gets no marks.
-        let (lx, ly) = legs(r, length);
-        if rectangle || lx > FLAT || ly > FLAT {
-            let at = anchor(d, id, &mut held);
-            // Marks placed outside the isolated art could not be selected or edited there.
-            if isolation.is_some_and(|iso| iso == at || !d.ancestry(at).is_some_and(|a| a.contains(&iso))) {
-                return Err(bad(C, "the marks would go outside the isolated art: exit isolation mode first"));
+    drawn_bounds_with_brush_art_apart(|measure| {
+        for id in roots {
+            if d.node(id).is_none_or(|n| n.is_guide()) {
+                continue;
             }
-            marked.push((at, r));
-        } else {
-            too_small = true;
+            let id = measured_object(d, id);
+            if !measured.insert(id) {
+                continue;
+            }
+            let Some(n) = d.node(id).filter(|n| !n.is_guide()) else { continue };
+            let placed = matches!(n.kind, NodeKind::Blend { .. }).then(|| {
+                let mut art = vectorcraft_render::effects::expand_live_deep(Some(d), n);
+                art.appearance = n.appearance.clone();
+                // A Pathfinder effect would combine the keys and steps in the group. Those of a blend with
+                // a 3D effect combine only its faces.
+                art.take_effects_as_group(n);
+                art
+            });
+            let n = placed.as_ref().unwrap_or(n);
+            let bounds = if visual { measure(&symbols, n) } else { n.geometric_bounds_with(&symbols) };
+            let Some(r) = bounds.filter(|r| r.width() > FLAT || r.height() > FLAT) else { continue };
+            // Corner legs are at most half a side, so an object too small for any leg gets no marks.
+            let (lx, ly) = legs(r, length);
+            if rectangle || lx > FLAT || ly > FLAT {
+                let at = anchor(d, id, &mut held);
+                // Marks placed outside the isolated art could not be selected or edited there.
+                if isolation.is_some_and(|iso| iso == at || !d.ancestry(at).is_some_and(|a| a.contains(&iso))) {
+                    return Err(bad(C, "the marks would go outside the isolated art: exit isolation mode first"));
+                }
+                marked.push((at, r));
+            } else {
+                too_small = true;
+            }
         }
-    }
+        Ok(())
+    })?;
     if marked.is_empty() {
         if too_small {
             return Err(bad(C, "nothing to mark: the selection is too small for corner marks"));

@@ -87,7 +87,7 @@ impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
     fn render(&self, key: &SymbolThumb, request: &ThumbRequest) -> ThumbRender {
         #[cfg(any(test, feature = "testing"))]
         counters::RENDERED.with(|c| c.set(c.get() + 1));
-        let mut renderer = vectorcraft_render::Renderer::new();
+        let mut renderer = vectorcraft_render::Renderer::for_pictures();
         let img = match key {
             SymbolThumb::Symbol { .. } => render_thumb(&mut renderer, self.doc, self.name, request.side),
             SymbolThumb::Art { w, h, art, .. } => {
@@ -107,8 +107,6 @@ fn symbol_thumbs(ctx: &egui::Context) -> Thumbnails<SymbolThumb> {
 thread_local! {
     /// The art for each painted [`Thumbs`] key, tracked until the art is gone even if its picture leaves the store.
     static PAINTED_ART: RefCell<HashMap<u64, Weak<Node>>> = RefCell::new(HashMap::new());
-    /// The lists that showed symbol pictures since [`forget_dropped_symbols`] last dropped one ([`note_list`]).
-    static PICTURE_LISTS: RefCell<HashSet<egui::Id>> = RefCell::new(HashSet::new());
 }
 
 impl SymbolThumb {
@@ -131,13 +129,9 @@ fn note_art(doc: &Document, name: &str, thumb: &SymbolThumb) {
     });
 }
 
-/// Notes that the list `list` shows symbol pictures, for [`forget_dropped_symbols`].
-pub fn note_list(list: egui::Id) {
-    PICTURE_LISTS.with_borrow_mut(|lists| lists.insert(list));
-}
-
-/// Drops notes and thumbnails whose art is gone. The lists' kept drawings can hold pictures after eviction, so removing
-/// a note invalidates those drawings even if the thumbnail is already gone.
+/// Drops notes and thumbnails whose art is gone. A kept drawing can hold a picture after the store evicted it, so
+/// removing a note also drops every drawing noted for the context ([`crate::graphics::forget_drawings`]), those without
+/// symbols included: each view that painted document pictures runs once more when it next shows.
 pub fn forget_dropped_symbols(ctx: &egui::Context) {
     let mut dropped = HashSet::new();
     PAINTED_ART.with_borrow_mut(|painted| {
@@ -151,9 +145,7 @@ pub fn forget_dropped_symbols(ctx: &egui::Context) {
     });
     if !dropped.is_empty() {
         symbol_thumbs(ctx).retain(ctx, |thumb| !dropped.contains(&thumb.symbol()));
-        for list in PICTURE_LISTS.take() {
-            craft::ui::runtime::invalidate_owner(ctx, list);
-        }
+        crate::graphics::forget_drawings(ctx);
     }
 }
 
@@ -193,8 +185,8 @@ pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Docu
 /// ([`document_symbols`], `library_symbols`): a symbol's key is its name, its art and every
 /// resource the art uses ([`art_resources`]: the symbols it nests, patterns with their options,
 /// swatches and colour groups, gradients, images, styles…), and whether the document is CMYK (drawn
-/// through ink planes), plus the active color settings and profiles, so a thumbnail renders again when one of those changes and stays cached when
-/// anything else does.
+/// through ink planes), plus what pictures show besides the document ([`super::picture_key`]), so a thumbnail renders
+/// again when one of those changes and stays cached when anything else does.
 pub struct Thumbs {
     /// Each symbol's key and what it counts by address.
     keys: HashMap<String, (u64, Counted)>,
@@ -229,7 +221,8 @@ impl Thumbs {
     }
 }
 
-/// [`Thumbs`] of document `doc` at `revision`, with the current color context and plug-ins.
+/// [`Thumbs`] of document `doc` at `revision`, with what pictures show besides the document now
+/// ([`super::picture_key`]).
 pub fn document_symbols(doc: &Arc<Document>, revision: u64) -> Rc<Thumbs> {
     thread_local! {
         static MEMO: RefCell<Memo<Document, Thumbs>> = RefCell::new(Memo::default());
@@ -239,7 +232,8 @@ pub fn document_symbols(doc: &Arc<Document>, revision: u64) -> Rc<Thumbs> {
 
 /// Symbol `name` of `doc` rendered `px` pixels wide: an instance at its natural size, alone on a
 /// copy of `doc` that keeps its resources (the symbols it nests, patterns, images, swatches,
-/// brushes, graphic styles) but none of its art. White paper goes beneath each ink plane.
+/// brushes, graphic styles) but none of its art. White paper goes beneath each ink plane, and pure CMYK black
+/// is as the canvas shows it.
 fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, name: &str, px: u32) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
     let (w, h) = symbol_size(doc, name);
     let mut d = doc.clone();
@@ -248,12 +242,12 @@ fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, name: &str
     let id = d.alloc_id();
     let xf = craft_geom::Affine::scale_non_uniform(w / 20.0, h / 20.0);
     d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf })).ok()?;
-    r.render_node_thumbnail_words(&d, d.node(id)?, px, Some([255; 4]))
+    r.render_node_thumbnail_words_with(&d, d.node(id)?, px, Some([255; 4]), &vectorcraft_render::RenderOptions::for_preview())
 }
 
 /// Symbol `name` of `doc` (an instance at its natural size, as [`render_thumb`] places it) drawn
 /// into `w` × `h` pixels with its bounds `art` stretched to fill them. `None` for bounds with no
-/// area. White paper goes beneath each ink plane, as in [`render_thumb`].
+/// area. The paper and pure CMYK black are as in [`render_thumb`].
 fn render_art(
     r: &mut vectorcraft_render::Renderer,
     doc: &Document,
@@ -275,7 +269,7 @@ fn render_art(
     let view = craft_geom::Affine::scale_non_uniform(f64::from(w) / aw, f64::from(h) / ah) * craft_geom::Affine::translate((-art.x0, -art.y0));
     let (w, h) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
     d.insert(Some(layer), 0, n).ok()?;
-    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..vectorcraft_render::RenderOptions::for_preview() };
     Some(r.render_words(&d, u32::from(w), u32::from(h), view, &opts))
 }
 

@@ -3630,6 +3630,52 @@ fn a_filter_run_made_elsewhere_keeps_its_document_data() {
     assert_eq!(s.doc().unwrap().doc.plugin_data(id), Some(&json!({"pens": 2})), "undone with its objects");
 }
 
+/// A run that waits for its document to be laid out in the fonts ([`cmd::plugin::WaitingRun`]) can
+/// start after that, on the document as it then is. Any other change ends the wait.
+#[test]
+fn a_waiting_filter_run_ends_with_any_change_but_a_new_layout() {
+    use cmd::plugin::{Ready, WaitingRun};
+    /// What a change is called, and what makes it.
+    type Change = (&'static str, fn(&mut Session));
+    const ID: &str = "test.engine.waiting";
+    fn install_filter(s: &mut Session) {
+        install_wat(s, &tpl::returning(&tpl::manifest(ID, "filter", "{}"), r#"{"objects":[]}"#));
+    }
+    let mut s = session();
+    install_filter(&mut s);
+    let a = rect(&mut s, 10.0, "#ff0000");
+    run(&mut s, "text.create", json!({"x": 10, "y": 80, "text": "Type"}));
+    let p = json!({"id": ID});
+    let changes: [Change; _] = [
+        ("an edit", |s| {
+            run(s, "paint.setFill", json!({"color": "#00ff00"}));
+        }),
+        ("another selection", |s| {
+            run(s, "select.none", json!({}));
+        }),
+        ("another document in front", |s| {
+            run(s, "file.new", json!({"width": 400, "height": 200}));
+        }),
+        ("the plug-in installed again", install_filter),
+    ];
+    for (change, make) in changes {
+        s.set_active(0);
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        let mut waiting = WaitingRun::new(&s, p.clone()).unwrap();
+        let st = s.doc().unwrap();
+        let revision = st.revision;
+        st.doc.type_measured.set(u64::MAX);
+        s.poll_fonts();
+        assert!(s.doc().unwrap().revision > revision, "{change}: the type was not laid out again before it");
+        assert!(waiting.current(&s), "{change}: laying type out again ended the wait");
+        assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Now, "{change}");
+        assert!(waiting.run().current(&s), "{change}: the run needs the new layout");
+        make(&mut s);
+        assert!(!waiting.current(&s), "{change}");
+        assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Never, "{change}");
+    }
+}
+
 /// A plug-in of API level 2 that uses the host imports lists `progress`, which the user grants like
 /// any permission; a filter run made elsewhere then reports its progress, as a share, to the
 /// progress the caller shows, and sees the caller's Cancel.
@@ -4367,6 +4413,44 @@ fn install_draw_rectangle_then_remove(s: &mut Session, id: &str) {
     let first = "(drop (call $vc_call (i32.const 0x2000) (i32.const 15) (i32.const 0x2100) (i32.const 34)))";
     let wasm = wat::parse_str(tpl::with_imports(&manifest, imports, first, r#"{"objects":[]}"#)).unwrap();
     run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
+}
+
+/// A command-calling filter that moves a path out and back leaves undo and redo alone.
+#[test]
+fn a_calling_filter_with_canceling_moves_keeps_redo() {
+    let mut s = session();
+    let path = run(&mut s, "path.create", json!({"d": "M 10 10 H 30 V 30 Z"}))["id"].as_u64().unwrap();
+    run(&mut s, "object.move", json!({"dx": 4, "dy": 0}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.none", json!({}));
+    let id = "test.engine.calls.cancelingmoves";
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let command = "object.transform";
+    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["{command}"]}}"#);
+    let mut imports = format!(
+        r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
+           (data (i32.const 0x2000) "{command}")"#
+    );
+    let mut calls = String::new();
+    for (at, dx) in [(0x2100, 8), (0x2200, -8)] {
+        let params = json!({"ids": [path], "matrix": [1, 0, 0, 1, dx, 0]}).to_string();
+        imports.push_str(&format!(r#" (data (i32.const {at}) "{}")"#, tpl::string(&params)));
+        calls.push_str(&format!(
+            " (drop (call $vc_call (i32.const 0x2000) (i32.const {}) (i32.const {at}) (i32.const {})))",
+            command.len(),
+            params.len()
+        ));
+    }
+    let wasm = wat::parse_str(tpl::with_imports(&manifest, &imports, &calls, r#"{"objects":[]}"#)).unwrap();
+    run(&mut s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
+    let st = s.doc().unwrap();
+    let (before, undo) = (st.doc.clone(), st.history.undo.len());
+    assert_eq!(st.history.redo.len(), 1);
+    run(&mut s, "plugin.run", json!({"id": id}));
+    let st = s.doc().unwrap();
+    assert!(st.same_content(&before));
+    assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo, 1));
+    run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
 /// A filter may return a gradient of its input, with a contour distance no command sets, once a

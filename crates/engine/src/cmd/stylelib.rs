@@ -476,7 +476,7 @@ fn library_of(d: &Document, names: &[String], name: String, cmd: &str) -> Result
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graphicStyle.saveLibrary";
     let st = s.doc()?;
-    let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
+    let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| st.save_stem(), str::to_string);
     let names = names_param(p, C)?;
     let (lib, left_out) = library_of(&st.doc, &names, name, C)?;
     if let Some(brush) = left_out.first()
@@ -503,9 +503,16 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     check_tile_brushes(&lib, C, RECOVERY)?;
     check_library_tiles(&lib, C, RECOVERY)?;
     let mut out = json!({ "count": lib.len() });
-    s.style_libraries.write(p, &lib.name, STYLES_EXT, FileData::Text(style_libs::write(&lib)), &mut out, C)?;
+    let files = super::fileio::DataFiles::of(s, C);
+    s.style_libraries.write(p, &lib.name, STYLES_EXT, FileData::Text(style_libs::write(&lib)), &mut out, &files)?;
+    if style_libs::draws_differently_in_earlier_apps(&lib) {
+        out["warnings"] = json!([EARLIER_APPS_DIFFER]);
+    }
     Ok(out)
 }
+
+/// The warning for a library [`style_libs::draws_differently_in_earlier_apps`] is true for.
+const EARLIER_APPS_DIFFER: &str = "a Pucker & Bloat amount is past 100%: VectorCraft 0.27 and earlier move the anchors of this library's styles half as far, and slope Scribble lines the other way";
 
 fn pattern_tile_uses_files(tile: &PatternDef) -> bool {
     tile.art.iter().any(|root| {

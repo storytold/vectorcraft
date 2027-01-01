@@ -542,7 +542,7 @@ font-technology	Variable	Variabla
 	Close All	Stäng alla
 	Close Library	Stäng bibliotek
 	Close Path	Stäng bana
-	Close paths when ends are within:	Stäng banor när ändarna är inom:
+	Close paths when ends are within	Stäng banor när ändarna är inom
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK-färg
@@ -1084,7 +1084,9 @@ page-box	Trim	Renskuret format
 	Edit Pattern	Redigera mönster
 	Edit PDF Preset	Redigera PDF-förinställning
 	Edit Print Preset	Redigera utskriftsförinställning
-	Edit selected paths within:	Redigera markerade banor inom:
+	Edit selected paths	Redigera markerade banor
+	Edit selected paths within	Redigera markerade banor inom
+	Within:	Inom:
 	Edit Selection	Redigera markering
 	Edit Selection…	Redigera markering…
 	Edit Symbol	Redigera symbol
@@ -2135,10 +2137,10 @@ page-box	Trim	Renskuret format
 	Join Tool	Sammanfogningsverktyg
 	Justification…	Justering…
 	Justify all lines	Marginaljustera alla rader
-	Align Top	Justera överkant
-	Align Center	Centrera vertikalt
-	Align Bottom	Justera nederkant
-	Justify Vertically	Marginaljustera vertikalt
+	Align Text to Top	Justera överkant
+	Center Text Vertically	Centrera vertikalt
+	Align Text to Bottom	Justera nederkant
+	Justify Text Vertically	Marginaljustera vertikalt
 	Justify with last line aligned center	Marginaljustera med sista raden centrerad
 	Justify with last line aligned left	Marginaljustera med sista raden vänsterjusterad
 	Justify with last line aligned right	Marginaljustera med sista raden högerjusterad

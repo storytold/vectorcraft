@@ -187,10 +187,8 @@ fn bricks_wider_than_a_pixel_stay_as_strong_zoomed_out() {
 }
 
 #[test]
-fn pastel_heather_shows_its_canvas_on_flat_color() {
-    let library = vectorcraft_doc::style_libs::builtin_style_library("painted-sketched").unwrap();
-    let params = library.style("Pastel Heather").unwrap().appearance.effects[0].params.clone();
-    let relief = pastel_relief(params, [167, 140, 165, 255], 1.0, 0.0);
+fn rough_pastels_show_a_deep_canvas_on_flat_color() {
+    let relief = pastel_relief(json!({"texture": "canvas", "relief": 45, "lightDirection": "topLeft"}), [167, 140, 165, 255], 1.0, 0.0);
     assert!(relief > 3.0, "{relief}");
 }
 

@@ -247,7 +247,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                     ui.view.smart_guides,
                     crate::menus::toggle_on(app, "view.transparencyGrid", &Value::Null) == Some(true),
                 ),
-                (prefs.keyboard_increment, prefs.constrain_angle, prefs.hide_properties_snap_options, ui.properties_panel.grid_options_open),
+                (session.keyboard_increment(), prefs.constrain_angle, prefs.hide_properties_snap_options, ui.properties_panel.grid_options_open),
                 ui.open_panel.clone(),
                 ui.paint_popover,
                 (
@@ -273,7 +273,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 ),
                 (character(app, ctx), stroke_profiles(app, ctx), length_format(app)),
                 (file_capabilities(app), crate::place::selection_can_edit_original(app)),
-                panels::properties::memo_quick_actions(app),
+                (panels::properties::memo_quick_actions(app), panels::pathfinder::shortcut_inputs(app, ctx)),
                 (session.global_edit_options.clone(), st.is_some_and(|st| st.global_edit.is_some()), session.trace_presets_revision()),
                 (vectorcraft_render::effects::stroke::trim_key(), borrowed(ctx, "new-doc-presets", &prefs.new_doc_presets)),
             ),

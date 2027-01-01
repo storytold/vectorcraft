@@ -1063,11 +1063,15 @@ impl Writer<'_> {
 
     /// Warn when a pattern defined in the data has a path in its tile, or in an opacity mask of a tile
     /// written as one repeat of its tiling ([`Fold`]), that loses its Warp
-    /// ([`Writer::warped_patterns`]). A pattern that nothing uses and no swatch holds isn't defined.
-    /// A warning while the tile is written would leave out a brush whose art first uses it.
+    /// ([`Writer::warped_patterns`]) or another geometry effect ([`Writer::distorted_tiles`]). A pattern
+    /// that nothing uses and no swatch holds isn't defined. A warning while the tile is written would
+    /// leave out a brush whose art first uses it.
     pub(in crate::ai_editing) fn warn_warped_patterns(&mut self) {
         if self.warped_patterns.iter().any(|name| self.patterns.find(name).is_some()) {
             self.warn(super::WARPED_PATHS);
+        }
+        if self.distorted_tiles.iter().any(|name| self.patterns.find(name).is_some()) {
+            self.warn(super::DISTORTED_PATHS);
         }
     }
 
@@ -1216,9 +1220,6 @@ impl Writer<'_> {
         self.patterns.sizes.insert(name.to_string(), self.objects - before.objects);
         if folded.is_some() {
             self.warn(super::PATTERN_FOLDED);
-            if super::styles::copy_loses_warp(self.pattern_styled.get(name)) {
-                self.warped_patterns.insert(name.to_string());
-            }
             self.lost_folded_styles(name);
         }
         let whole = self.symbols_left_out == before.symbols_left_out;
@@ -1650,6 +1651,7 @@ impl TileCheck<'_, '_> {
                     Some(k) if *clip => &children[k..=k],
                     _ => &children[..],
                 };
+                // test-lint: allow brush-reach the editing data holds brush art without its live effects
                 fits(vectorcraft_brush::reach(self.symbols, n)) && drawn.iter().filter(|c| !c.is_guide()).all(|c| self.holds(c, left, nest))
             }
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -1692,6 +1694,7 @@ impl TileCheck<'_, '_> {
                 })
             }
             _ => {
+                // test-lint: allow brush-reach the editing data holds brush art without its live effects
                 if !fits(vectorcraft_brush::reach_within(self.symbols, n))
                     || !n.visual_bounds_with(self.symbol_brushes).is_some_and(|b| self.room.contains_rect(b))
                 {

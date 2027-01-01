@@ -22,7 +22,8 @@
 //!   ([`PATTERN_RASTER_CANVAS`]); in an EPS, `%%VectorCraftTemplateLayers: Flagged`
 //!   ([`TEMPLATE_LAYERS_FLAGGED`]); with a text document, `%%VectorCraftLastLines: Direction`
 //!   ([`LAST_LINES_BY_DIRECTION`]); with a Scribble, `%%VectorCraftScribbleAngles: Counterclockwise`
-//!   ([`SCRIBBLE_ANGLES`]).
+//!   ([`SCRIBBLE_ANGLES`]); with a linked image's preview, `%%VectorCraftPlacedPreviews: StraightAlpha`
+//!   ([`STRAIGHT_PREVIEWS`]).
 //! - Setup: the gradients the art uses as `n Bn` and a definition of each (§3.5: `%AI5_BeginGradient:
 //!   (name)`, `(name) type stops Bd`, `[`, each stop on a `%_` line as `color style opacity 6 midpoint
 //!   rampPoint Bs`, `BD`, `%AI5_EndGradient`), those only the swatches use in a non-printing block
@@ -108,11 +109,14 @@
 //!   channel; flags 0 gray, 1 RGB, 2 CMYK, 16 more with an alpha channel), `%%BeginData:` counting
 //!   `XI`, its line end and the color samples, `XI`, the samples in binary (8 bits, rows from the
 //!   top, CMYK images with their ink amounts, RGB images as numbers in the document's RGB profile
-//!   when the data holds one) followed by the alpha channel, `%%EndData`, `XH`,
+//!   when the data holds one, and gray samples as the levels they show in sRGB)
+//!   followed by the alpha channel, `%%EndData`, `XH`,
 //!   `%AI5_EndRaster`, `N`. The matrix (to ten decimals) is an art-space matrix applied to the
 //!   pixels with their rows running downwards; in a pattern's tile, it is in the canvas's space
 //!   turned y up about art space's origin, as the reader takes it. In a part on `%_` lines, `XI`
 //!   and the samples are not, and `%_%%EndData` ends them.
+//!   An image with equal RGB samples in every pixel uses gray samples when its profile keeps the
+//!   levels neutral within one step of rounding. If the profile gives them a tint, it uses RGB samples.
 //!   An image colorized with a spot ink or Registration is in that ink's Separation space
 //!   instead: `0 O` or `1 O` (its color's overprint), then `1 [c m y k /DeviceCMYK (name)
 //!   /Separation] XC` (`r g b /DeviceRGB` for an ink that isn't CMYK) in place of `XN`, the
@@ -131,7 +135,7 @@
 //!   `%%FileType: 1`, `[matrix] llx lly urx ury 4 4 0` and `(path)` with `` ` ``, `%%IncludeFile:`,
 //!   the folder relative to the document's between `%AI28_BeginPlacedRelativePath` and its end,
 //!   a preview of at most 256 pixels a side between `%AI26_BeginPlacedObjectPreview` and its end
-//!   (`w h rowBytes 32 17 `, then rows of premultiplied ARGB), each in versioned content, `~`,
+//!   (`w h rowBytes 32 17 `, then rows of ARGB with straight alpha), each in versioned content, `~`,
 //!   `%AI5_EndPlace`. The box is the file's pixels at art space's origin on the canvas; the matrix
 //!   takes it into art space. In opacity masks, pattern tiles and symbols, linked images are
 //!   embedded.
@@ -269,7 +273,7 @@
 //! the first artboard's top-left corner. On the canvas ([`CANVAS_SIZE`] points square, y down) the
 //! artboards together are centered; each artboard's `RulerOrigin` is its top-left corner there, and
 //! `%AI3_TemplateBox` holds the canvas's center in art space. What the form above can't hold is written as plain filled and stroked paths, each such
-//! loss a warning: type the text document can't hold (threaded in opacity masks or pattern tiles or there with
+//! loss a warning: type the text document can't hold (threaded in opacity masks, there or in pattern tiles with
 //! attributes the text document doesn't hold, in the opacity masks of symbols' art, in a large canvas's
 //! pattern tiles, in patterns that an envelope distorts and in art cut to a clipping object, mirrored, turned or unevenly scaled area type
 //! and type on a path, inline graphics, ruby, gradient paint in a symbol's definition, a pattern's tile or an envelope's
@@ -377,8 +381,9 @@ mod writer;
 mod zstd;
 pub(crate) use vectorcraft_eps_read::ai_editing::{
     COMPACT_UNLINKED_MASK, CREATOR_TEXT, IMAGES_IN_PROFILE, LAST_LINES_BY_DIRECTION, LAYER_DIM_ALL_ART_KEY, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS,
-    SCRIBBLE_ANGLES, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
+    SCRIBBLE_ANGLES, STRAIGHT_PREVIEWS, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
 };
+pub(crate) use writer::walk_placed;
 
 use program::Program;
 use writer::Writer;
@@ -534,15 +539,20 @@ struct Written {
 /// ([`vectorcraft_brush::carry_placed_brushes`]). When the copies that all the clipping paths make do not
 /// fit in the limit on generated objects, the clipping paths are written without them. A stroke that
 /// the characters of type have inside or outside their outlines is written as the type object's own where
-/// an art style holds it ([`writer::with_own_strokes`]).
+/// an art style holds it ([`writer::with_own_strokes`]). Type made of a frame of a thread, such as that in a
+/// symbol's art, is written as type that shows the same on its own ([`writer::with_frames_apart`]). The data that
+/// objects keep ([`crate::object_data`]) is left out with a warning.
 fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool, eps_page: Option<Rect>) -> Result<Written, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let live = (keep_wraps, true, writer::ImageEffects::All, writer::ImagesCrowded::default());
     let source = vectorcraft_brush::carry_placed_brushes(source, false);
+    let object_data = crate::object_data::has_object_data(&source);
     // The writer holds the region of each clip group.
     let fits = vectorcraft_effects::measured_without_clip_copies(&source);
     let source = fits.as_ref().unwrap_or(&source);
+    let apart = writer::with_frames_apart(source);
+    let source = apart.as_ref().unwrap_or(source);
     let own_strokes = writer::with_own_strokes(source);
     let (source, own_strokes) = own_strokes.as_ref().map_or((source, None), |(doc, ids)| (doc, Some(ids)));
     let refused = Refused { own_strokes: own_strokes.cloned().unwrap_or_default(), ..Refused::default() };
@@ -553,6 +563,9 @@ fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep
     }
     if fits.is_some() && !out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT) {
         out.warnings.push(writer::OBJECT_LIMIT.into());
+    }
+    if object_data {
+        out.warnings.push(crate::object_data::NOT_IN_EDITING_DATA.into());
     }
     Ok(out)
 }
@@ -602,15 +615,18 @@ impl Refused {
 const MAX_LINK_RETRIES: usize = 8;
 
 /// Weigh the paths with a Warp that `w` may write live, once it holds the objects with art styles, and
-/// warn of the art without one: `unstyled_warps` ([`writer::unstyled_warps`]). The writer warns of the
-/// others where it writes them.
-fn weigh_warps(w: &mut Writer, unstyled_warps: bool) {
+/// warn of the art without one: `unstyled_warps` ([`writer::unstyled_warps`]) and `unstyled_distorts`
+/// ([`writer::unstyled_distorts`]). The writer warns of the others where it writes them.
+fn weigh_warps(w: &mut Writer, unstyled_warps: bool, unstyled_distorts: bool) {
     if w.canvas_scale == 1.0 {
         w.weigh_warped_paths();
         if unstyled_warps {
             w.warnings.push(writer::WARPED_PATHS.to_string());
         }
-    } else if unstyled_warps {
+        if unstyled_distorts {
+            w.warnings.push(writer::DISTORTED_PATHS.to_string());
+        }
+    } else if unstyled_warps || unstyled_distorts {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
     w.weigh_masked();
@@ -665,7 +681,9 @@ fn export_held_inner(
     let styled = writer::styled_objects(doc);
     let (symbol_styled, pattern_styled) = writer::styled_definitions(doc);
     let mut unstyled_warps = writer::unstyled_warps(doc, &styled, &symbol_styled);
+    let mut unstyled_distorts = writer::unstyled_distorts(doc, &styled, &symbol_styled);
     let mut warped_patterns = writer::warped_patterns(doc, &pattern_styled);
+    let mut distorted_tiles = writer::distorted_tiles(doc, &pattern_styled);
     // The instances on the layers of a large canvas are written as their symbols' art as baking left it.
     let unbaked_type = if scale == 1.0 { writer::unbaked_type(doc) } else { BTreeMap::new() };
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
@@ -695,8 +713,9 @@ fn export_held_inner(
     let expanded = baked.as_ref().map(|baked| ExpandedLive::of(doc, baked)).unwrap_or_default();
     // The type in the art baking made of the instances on the layers. A large canvas has them as their
     // outlines.
+    let mut placed_strokes = HashSet::new();
     let (mut expanded_type, incomplete_type) = match &mut baked {
-        Some(baked) if scale == 1.0 => writer::type_back(doc, baked, copies),
+        Some(baked) if scale == 1.0 => writer::type_back(doc, baked, copies, &mut placed_strokes),
         _ => (writer::ExpandedType::new(), false),
     };
     let type_outlined = baked.as_ref().is_some_and(|baked| writer::outlines_instance_type(doc, baked, &expanded_type));
@@ -704,6 +723,9 @@ fn export_held_inner(
         let (copied, patterns) = writer::baked_copies_lose_warp(doc, b, &symbol_styled);
         unstyled_warps |= copied;
         warped_patterns.extend(patterns);
+        let (copied, patterns) = writer::baked_copies_lose_distort(doc, b, &symbol_styled);
+        unstyled_distorts |= copied;
+        distorted_tiles.extend(patterns);
     }
     if !mask_images.is_empty() {
         baked.get_or_insert_with(|| doc.clone()).images.extend(mask_images);
@@ -815,7 +837,7 @@ fn export_held_inner(
         w.warnings.push(writer::PARAGRAPH_STYLES.to_string());
     }
     w.max_objects = max_objects;
-    w.warped_patterns = warped_patterns;
+    (w.warped_patterns, w.distorted_tiles) = (warped_patterns, distorted_tiles);
     w.image_effects = image_effects;
     w.images_crowded = crowded;
     w.warnings.extend((incomplete || incomplete_type).then(|| writer::INCOMPLETE_EFFECTS.to_string()));
@@ -828,14 +850,16 @@ fn export_held_inner(
     (w.applied_groups, w.defined_groups) = (applied_groups, defined_groups);
     w.styled = styled.clone();
     w.own_strokes = refused.own_strokes.clone();
+    w.placed_strokes = placed_strokes;
     if scale == 1.0 {
         w.warped_art = writer::WarpedArt::of(doc, &symbol_styled, &pattern_styled, &w.warped_patterns);
+        w.distorted_art = writer::WarpedArt::of_distorts(doc, &symbol_styled, &pattern_styled, &w.distorted_tiles);
     }
     (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
     (w.unbaked_type, w.expanded_type) = (unbaked_type, expanded_type);
     w.distorted_patterns = writer::distorted_patterns(doc);
     w.panel_styles(own_styles, &refused.names, &refused.past, refused.pattern_links.as_ref().map(|plan| &plan.ids));
-    weigh_warps(&mut w, unstyled_warps);
+    weigh_warps(&mut w, unstyled_warps, unstyled_distorts);
     if keep_wraps {
         // The document before baking, which leaves the wrap objects that may be written as they are
         // unchanged. A wrap object's art style is made here as it is made when the object is written:
@@ -2053,6 +2077,9 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     }
     if w.scribbles {
         let _ = writeln!(s, "%{SCRIBBLE_ANGLES}");
+    }
+    if w.places_files() {
+        let _ = writeln!(s, "%{STRAIGHT_PREVIEWS}");
     }
     // The user and the organization (§2.1.1).
     ps::push_comment(&mut s, "%%For: ", &format!("{} ()", ps::bytes(doc.metadata.author.as_bytes())));

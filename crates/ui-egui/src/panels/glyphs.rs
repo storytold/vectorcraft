@@ -1,5 +1,6 @@
 //! Glyphs panel: every character the current font maps (its cmap), drawn from the font's own
-//! outlines; Show › Entire Font adds the glyphs no character maps, by glyph id. Double-click
+//! outlines, or in its own colors for a color glyph ([`colors`]); Show › Entire Font adds the glyphs
+//! no character maps, by glyph id. Double-click
 //! inserts the character, in the font the panel shows, at the Type tool's caret (or appends it to
 //! the selected text objects).
 //! The character selected with the Type tool is marked in the grid.
@@ -38,6 +39,7 @@ use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
+use craft::ui::style::StyleCx;
 use craft_geom::{Affine, BezPath, PathEl};
 use egui::{Color32, ColorImage, Ui};
 use serde_json::{Value, json};
@@ -47,6 +49,7 @@ use vectorcraft_text::{ContextAlternate, ContextAlternates, FeatureChange, FontD
 
 use crate::VectorcraftApp;
 
+mod colors;
 mod insertion;
 
 use insertion::{PLACEHOLDER, Way};
@@ -186,20 +189,25 @@ pub(crate) fn rasterize(path: &BezPath, w: usize, h: usize) -> Vec<u8> {
     acc.into_iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect()
 }
 
-/// Glyph `gid` of `face` in a square of `px` pixels: white, with its coverage in the alpha channel.
-fn glyph_image(face: &FontFace, gid: u32, px: u32) -> ColorImage {
-    let px = px.clamp(1, 1024);
+/// Font units (y down, baseline at 0) → the pixels of a cell of `px` pixels a side, with glyph `gid`
+/// of `face` centered on its advance.
+fn cell_placement(face: &FontFace, gid: u32, px: u32) -> Affine {
     let (asc, desc) = face.vertical_metrics();
     let em = (asc + desc).max(1.0);
     let s = px as f64 * 0.8 / em;
-    let adv = face.advance(gid);
-    let mut path = (*FontDb::global().outline(face, gid)).clone();
-    // Font units (y down, baseline at 0) → pixels, centred on the advance.
-    let ox = (px as f64 - adv * s) * 0.5;
+    let ox = (px as f64 - face.advance(gid) * s) * 0.5;
     let oy = px as f64 * 0.1 + asc * s;
-    path.apply_affine(Affine::translate((ox, oy)) * Affine::scale(s));
+    Affine::translate((ox, oy)) * Affine::scale(s)
+}
+
+/// The outline of glyph `gid` of `face` in a square of `px` pixels: `ink`, with its coverage in the
+/// alpha channel.
+fn outline_image(face: &FontFace, gid: u32, px: u32, ink: Color32) -> ColorImage {
+    let px = px.clamp(1, 1024);
+    let mut path = (*FontDb::global().outline(face, gid)).clone();
+    path.apply_affine(cell_placement(face, gid, px));
     let mask = rasterize(&path, px as usize, px as usize);
-    ColorImage::new([px as usize, px as usize], mask.iter().map(|&a| Color32::from_rgba_premultiplied(a, a, a, a)).collect())
+    ColorImage::new([px as usize, px as usize], mask.iter().map(|&a| ink.gamma_multiply_u8(a)).collect())
 }
 
 /// The glyph `face` draws for character `c`.
@@ -361,6 +369,8 @@ pub(crate) struct VcGlyphs {
     listing: Option<Listing>,
     /// Shown in place of the grid when there is nothing to list.
     empty: Option<String>,
+    /// The text color, for glyphs with colors of their own that also paint with it.
+    ink: Color32,
 }
 
 impl VcGlyphs {
@@ -378,14 +388,15 @@ impl VcGlyphs {
                     fit: None,
                     listing: Some(listing),
                     empty: None,
+                    ink: Color32::BLACK,
                 },
-                Err(note) => VcGlyphs { family, style, face: None, revision: 0, fit: None, listing: None, empty: Some(note) },
+                Err(note) => VcGlyphs { family, style, face: None, revision: 0, fit: None, listing: None, empty: Some(note), ink: Color32::BLACK },
             };
         }
         let fit = face.as_ref().map(|f| Fit::of(app, f));
         let empty = face.is_none().then(|| tl!("No fonts are available.").to_string());
         let revision = face.as_ref().map_or(0, |face| u64::from(face.id()));
-        VcGlyphs { family, style, face, revision, fit, listing: None, empty }
+        VcGlyphs { family, style, face, revision, fit, listing: None, empty, ink: Color32::BLACK }
     }
 
     /// The source of `face` alone: it draws glyphs and describes nothing about the selection.
@@ -398,8 +409,31 @@ impl VcGlyphs {
             fit: None,
             listing: None,
             empty: None,
+            ink: Color32::BLACK,
         }
     }
+
+    /// The source with the text color of `ui`, which color glyphs can paint with.
+    pub(crate) fn in_text_color_of(self, ui: &Ui) -> Self {
+        let env = Env::of(ui);
+        let ink = StyleCx::of_env(ui.ctx(), &env).color(env.tokens.color.text.normal).egui();
+        self.in_ink(ink)
+    }
+
+    /// The source with `ink` as the text color. Its pictures of a font with color glyphs hold `ink` and
+    /// colors shown through the color settings, so its revision changes with both. The panel tints the
+    /// glyphs of other fonts itself.
+    fn in_ink(mut self, ink: Color32) -> Self {
+        self.ink = ink;
+        if self.face.as_ref().is_some_and(|face| face.has_colour_glyphs()) {
+            let mut revision = DefaultHasher::new();
+            (self.revision, ink.to_array(), super::picture_key()).hash(&mut revision);
+            // Face-only revisions are u32 IDs. Keep these in a separate range.
+            self.revision = revision.finish() | (1 << 63);
+        }
+        self
+    }
+
     /// The family and style the panel shows.
     fn font(&self) -> (&str, &str) {
         (&self.family, &self.style)
@@ -442,7 +476,16 @@ impl GlyphSource for VcGlyphs {
 
     fn glyph(&self, _family: &str, _style: &str, cell: GlyphCell, px: u32) -> Option<ColorImage> {
         let face = self.face.as_ref()?;
-        Some(glyph_image(face, gid_of_cell(face, cell)?, px))
+        let gid = gid_of_cell(face, cell)?;
+        if face.is_colour_glyph(gid) {
+            return Some(colors::image(face, gid, px, self.ink));
+        }
+        // White: the panel tints it with the text color.
+        Some(outline_image(face, gid, px, Color32::WHITE))
+    }
+
+    fn own_colors(&self, _family: &str, _style: &str, cell: GlyphCell) -> bool {
+        self.face.as_ref().is_some_and(|face| face.has_colour_glyphs() && gid_of_cell(face, cell).is_some_and(|gid| face.is_colour_glyph(gid)))
     }
 
     fn revision(&self) -> u64 {
@@ -521,7 +564,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !super::measuring(ui) {
         app.ui.glyphs_marked = marked;
     }
-    let source = VcGlyphs::of(app);
+    let source = VcGlyphs::of(app).in_text_color_of(ui);
     let (mut family, mut style) = {
         let (family, style) = source.font();
         (family.to_string(), style.to_string())
@@ -1213,7 +1256,7 @@ fn insert_character(app: &mut VectorcraftApp, face: &FontFace, c: char, gid: u32
         Some(base) => {
             if insert(app, base).is_some_and(|reply| reply.get("warning").is_none()) {
                 app.status(crate::i18n::fmt(
-                    tl!("Inserted {base} (U+{code}) instead of a presentation form: the font joins it to its neighbors by position."),
+                    tl_later!("Inserted {base} (U+{code}) instead of a presentation form: the font joins it to its neighbors by position."),
                     &[("base", &base.to_string()), ("code", &format!("{:04X}", base as u32))],
                 ));
             }
@@ -1252,7 +1295,7 @@ fn insert_alternate(app: &mut VectorcraftApp, face: &FontFace, c: char, gid: u32
             None => style.map(|s| s.font_family).unwrap_or_default(),
         };
         app.status(crate::i18n::fmt(
-            tl!("{glyph} is a glyph of {font}, not of the font the selected text is set in ({text_font})."),
+            tl_later!("{glyph} is a glyph of {font}, not of the font the selected text is set in ({text_font})."),
             &[("glyph", &glyph_label(face, picked)), ("font", &format!("{} {}", face.family, face.style)), ("text_font", &text_font)],
         ));
         return;

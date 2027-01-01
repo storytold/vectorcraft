@@ -267,6 +267,19 @@ fn a_tool_path_that_is_not_a_string_is_refused() {
 }
 
 #[test]
+fn a_rendered_picture_does_not_replace_the_open_drawing_through_a_link() {
+    let dir = TempFolder::new("fileio-render-link");
+    let mut h = two_boards();
+    let (own, link) = (tmp(&dir, "own.vectorcraft"), tmp(&dir, "picture.png"));
+    text(&call_tool(&mut h, "save_file", &json!({"path": own})));
+    let before = std::fs::read(&own).unwrap();
+    std::fs::hard_link(&own, &link).unwrap();
+    let e = h.call("ui.render", json!({"path": link})).unwrap_err();
+    assert!(e.contains("the file of an open document"), "{e}");
+    assert_eq!(std::fs::read(&own).unwrap(), before);
+}
+
+#[test]
 fn export_tool_lists_engine_formats_and_options() {
     let tools = tool_definitions();
     let export = tools.iter().find(|t| t["name"] == "export").unwrap();
@@ -752,6 +765,23 @@ fn readonly_save_file_keeps_the_stable_error_prefix() {
         assert!(r.is_error);
         assert_eq!(r.content[0]["text"], "save_file: READ_ONLY_LOCATION: Poster.svg: injected refusal");
     }
+}
+
+#[test]
+fn save_file_and_export_keep_another_programs_version_of_the_file() {
+    let dir = TempFolder::new("fileio-changed");
+    let own = tmp(&dir, "own.svg");
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 50, "height": 50}})).unwrap();
+    let saved = call_tool(&mut h, "save_file", &json!({"path": own}));
+    assert!(!saved.is_error, "{saved:?}");
+    std::fs::write(&own, "another program's version").unwrap();
+    for (tool, args) in [("save_file", json!({})), ("export", json!({"path": own}))] {
+        let r = call_tool(&mut h, tool, &args);
+        let text = r.content[0]["text"].as_str().unwrap_or_default();
+        assert!(r.is_error && text.contains(vectorcraft_engine::CHANGED_ON_DISK), "{tool}: {text}");
+    }
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "another program's version");
 }
 
 fn pdf_pages(pdf: &[u8]) -> usize {

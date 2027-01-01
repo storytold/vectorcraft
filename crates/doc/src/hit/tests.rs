@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Appearance, Node};
+use crate::{Appearance, Node, Selection};
 use craft_geom::shapes;
 use std::sync::Arc;
 use vectorcraft_color::{Color, Paint};
@@ -52,6 +52,32 @@ fn stroked(d: &mut Document, points: &[(f64, f64)], closed: bool) -> NodeId {
 }
 
 const FRAME: [(f64, f64); 4] = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
+
+/// Transform Each needs two whole objects with no selected anchors or ruler guides.
+#[test]
+fn transform_each_key_needs_two_whole_objects() {
+    let mut d = Document::new(200.0, 200.0);
+    let other = stroked(&mut d, &FRAME, true);
+    let key = d.alloc_id();
+    let child = d.alloc_id();
+    let layer = d.layers[0].id;
+    let path = Node::path(child, shapes::rectangle(Rect::new(120.0, 120.0, 160.0, 160.0)), Appearance::default_art());
+    d.insert(Some(layer), 0, Node::group(key, vec![Arc::new(path)])).unwrap();
+    let guide = d.add_ruler_guide(&crate::Guide::new(false, 110.0));
+
+    let mut selection = Selection { objects: vec![key, other], key: Some(key), ..Selection::default() };
+    assert_eq!(transform_each_key(&d, &selection), Some(key));
+    selection.anchors.insert(other, [(0, 0)].into());
+    assert_eq!(transform_each_key(&d, &selection), None, "direct-selected anchor");
+    selection.anchors.clear();
+    selection.toggle_guide(guide);
+    assert_eq!(transform_each_key(&d, &selection), None, "selected ruler guide");
+    selection.toggle_guide(guide);
+    selection.objects = vec![key];
+    assert_eq!(transform_each_key(&d, &selection), None, "one object");
+    selection.objects.push(child);
+    assert_eq!(transform_each_key(&d, &selection), None, "one object and its child");
+}
 
 #[test]
 fn an_unfilled_closed_path_is_hit_inside_unless_by_path_only_or_in_outline() {
@@ -3009,6 +3035,42 @@ fn objects_of_a_blend_are_given_where_they_are_drawn() {
     assert!(drawn_object(&d, NodeId(9999)).is_none());
     assert!(HeldKeys::of(&d, [plain, lead_id, blend]).is_empty(), "only turned keys are held");
     assert!(!HeldKeys::of(&d, [inside]).is_empty());
+}
+
+/// Whether a blend draws objects away from their stored places is worked out once for each container that
+/// holds them. The objects of a turned key are found with their placement, in any company.
+#[test]
+fn objects_are_placed_by_reading_each_container_once() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let bar = |id, y: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(-10.0, y - 5.0, 30.0, y + 5.0)), Appearance::default_art()));
+    let mut plain: Vec<NodeId> = (0..20).map(|_| d.alloc_id()).collect();
+    for id in &plain[..10] {
+        d.insert(Some(l), usize::MAX, (*bar(*id, 100.0)).clone()).unwrap();
+    }
+    let group = d.alloc_id();
+    d.insert(Some(l), usize::MAX, Node::group(group, plain[10..].iter().map(|id| bar(*id, 150.0)).collect())).unwrap();
+    plain.extend([group, l, NodeId(9999)]);
+    let containers_read = |ids: &[NodeId]| {
+        drawn::PLACING_READS.set(0);
+        (held_by_placing_blends(&d, ids.iter().copied()), drawn::PLACING_READS.get())
+    };
+    assert_eq!(containers_read(&plain), (vec![], 2), "the layer and the group");
+    assert!(HeldKeys::of(&d, plain.iter().copied()).is_empty());
+    assert_eq!(drawn_transforms(&d, plain.iter().copied()), vec![]);
+
+    let (lead, spec) = lead_and_turning_spec(d.alloc_id());
+    let (blend, key, inside) = (d.alloc_id(), d.alloc_id(), [d.alloc_id(), d.alloc_id()]);
+    let keys = vec![lead, Arc::new(Node::group(key, vec![bar(inside[0], 30.0), bar(inside[1], 40.0)])), bar(d.alloc_id(), 230.0)];
+    d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+    let mixed = plain.iter().copied().chain([blend, key]).chain(inside);
+    assert_eq!(held_by_placing_blends(&d, mixed), [key, inside[0], inside[1]], "the layer holds the blend itself");
+    let mut moved = drawn_transforms(&d, plain.iter().copied().chain([blend, key]).chain(inside));
+    moved.sort_by_key(|(id, _)| *id);
+    assert_eq!(moved, [key, inside[0], inside[1]].map(|id| (id, drawn_transform(&d, id))));
+    for id in [key, inside[0], inside[1]] {
+        assert!(!HeldKeys::of(&d, plain.iter().copied().chain([id])).is_empty(), "{id:?}");
+    }
 }
 
 /// [`walk_drawn`] visits every object where [`drawn_object`] and [`drawn_transform`] put it, also in

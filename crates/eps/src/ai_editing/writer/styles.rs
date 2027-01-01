@@ -23,7 +23,7 @@ use vectorcraft_doc::live::MAX_HOOK_DEPTH;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, GraphicStyle, ImageObject, Knockout, Node, NodeId, NodeKind, PatternDef,
-    StrokeAlign, StrokeLayer, SymbolBoxes, TextKind, TextObject,
+    RepeatKind, RepeatSpec, StrokeAlign, StrokeLayer, SymbolBoxes, TextKind, TextObject, random_transform,
 };
 
 use super::blends::LiveBlend;
@@ -47,8 +47,9 @@ pub(in crate::ai_editing) const DEFINITION_STYLES: &str = "on a large canvas, ob
 pub(in crate::ai_editing) const FOLDED_STYLES: &str = "objects in the opacity masks of patterns written as one repeat of their tiles are written without an art style in the editing data for other apps: a plain fill and stroke stay editable, but live effects and stacks of fills and strokes no longer stay together as one editable style";
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
-pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 2,048 comparisons with artboards, or once the effects compared have made 8 million points or 32 million lines";
-pub(in crate::ai_editing) const OUTLINE_WORK: &str = "paths, compound paths and groups with Zig Zag or Pucker & Bloat are written as their drawn look, without their live effects, in the editing data for other apps when they have more than 100,000 segments, or once the effects compared with drawn looks have made 8 million points or 32 million lines";
+pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp that shows and bends is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 2,048 comparisons with artboards, or once the effects compared have made 8 million points or 32 million lines";
+pub(in crate::ai_editing) const DISTORTED_PATHS: &str = "paths and compound paths with a geometry effect other than a Warp on the object, such as a Distort & Transform effect, are written as their drawn look, without this effect, in the editing data for other apps when the data can't hold it, as with Roughen, Tweak, a Transform with Random or an effect of a plug-in, when it can't hold it with the rest of the object's appearance, as with a Transform, Twist or Free Distort beside another effect, a gradient or an opacity mask, or a Twist or a Transform that scales or turns on an object with a stroke, when the last copy that a Transform makes doesn't show, past the first 256 objects with such copies or 1,000,000 parts drawn for them, when the object limit has no room for the object beside its drawn look, when they define a knockout shape or are clipping paths, and when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects";
+pub(in crate::ai_editing) const OUTLINE_WORK: &str = "paths, compound paths and groups with Zig Zag or Pucker & Bloat are written as their drawn look, without their live effects, in the editing data for other apps when they have more than 100,000 segments, when the outline that the effect draws takes more than 2,000 lines or is too long to compare, when there is not enough room in the file's outline comparison limits, or once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const COPY_WORK: &str = "objects other than type and images with a Transform that makes copies are written as their drawn look, without their live effects, in the editing data for other apps once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const MASK_COMPARISONS: &str = "objects in opacity masks whose effects or dashes are compared with artboards when the file is opened are written as their drawn look, without live effects, in the editing data for other apps past the 2,048 comparisons with artboards that they share with envelopes, images, paths and type, and once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const APPLIED_PATHFINDERS: &str = "groups whose Pathfinder effect the editing data can't hold are written as the pieces it makes, where it can no longer be edited, in the editing data for other apps; their other effects stay live";
@@ -75,9 +76,16 @@ struct Place {
 /// The envelopes counted for the art of each symbol in each place it is written.
 type PlacedEnvelopes = HashMap<(String, Place), usize>;
 
-/// What one drawing of an object takes of the work left for geometry effects, and how many times more that
-/// was taken for it ([`Writer::outlines_fit`]); `None` for one that didn't fit.
-type FittedWork = Option<(vectorcraft_effects::EffectWork, usize)>;
+/// What one drawing takes, how many extra drawings take that much again, and what its outline comparison takes.
+#[derive(Clone, Copy)]
+pub(super) struct FittedDrawing {
+    cost: vectorcraft_effects::EffectWork,
+    extra: usize,
+    comparison: Option<OutlineWork>,
+}
+
+/// The work kept for an object, or `None` if it does not fit.
+pub(super) type FittedWork = Option<FittedDrawing>;
 
 /// What an object about to be written with its style takes ([`Writer::style_room`]).
 struct StyleRoom {
@@ -322,6 +330,15 @@ fn id_counts(art: &Node) -> HashMap<NodeId, usize> {
     times
 }
 
+/// How many objects of `nodes` have each id, those of opacity masks' art included.
+pub(super) fn id_counts_with_masks(nodes: &[Arc<Node>]) -> HashMap<NodeId, usize> {
+    let mut times: HashMap<NodeId, usize> = HashMap::new();
+    for n in nodes {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| *times.entry(n.id).or_default() += 1);
+    }
+    times
+}
+
 /// `n` with what `new` gives for it, or else for the objects in its layers and groups, in their place;
 /// `None` when nothing changes.
 pub(super) fn with_objects(n: &Arc<Node>, new: &mut dyn FnMut(&Arc<Node>) -> Option<Arc<Node>>) -> Option<Arc<Node>> {
@@ -391,17 +408,29 @@ fn links_in_envelopes(n: &Node, linked: &mut HashSet<u32>) {
 }
 
 /// Do the layers or symbols of `doc` hold a path or compound path with a Warp, or an effect on a fill
-/// or stroke, that no art style is looked for ([`unstyled_warp`])? `layers` and `symbols` are what
+/// or stroke, that no art style is looked for ([`unstyled_path`])? `layers` and `symbols` are what
 /// [`styled_objects`] and [`styled_definitions`] find in them.
 pub(in crate::ai_editing) fn unstyled_warps(doc: &Document, layers: &StyledMap, symbols: &BTreeMap<String, StyledMap>) -> bool {
-    doc.layers.iter().any(|l| unstyled_warp(l, Some(layers), false)) || doc.symbols.iter().any(|s| unstyled_warp(&s.art, symbols.get(&s.name), false))
+    unstyled_paths(doc, layers, symbols, loses_warp)
 }
 
-/// The symbols of `doc` whose art, copied, loses the Warp of a path in an opacity mask
-/// ([`copy_loses_warp`]): their own, or that of a symbol they place. `symbols` is what
+/// Do the layers or symbols of `doc` hold a path or compound path with another geometry effect on the
+/// object ([`loses_distort`]) that no art style is looked for? The rest is as in [`unstyled_warps`].
+pub(in crate::ai_editing) fn unstyled_distorts(doc: &Document, layers: &StyledMap, symbols: &BTreeMap<String, StyledMap>) -> bool {
+    unstyled_paths(doc, layers, symbols, loses_distort)
+}
+
+/// Is there in the layers or symbols of `doc` a path that `loses` an effect ([`unstyled_path`])?
+fn unstyled_paths(doc: &Document, layers: &StyledMap, symbols: &BTreeMap<String, StyledMap>, loses: fn(&Node) -> bool) -> bool {
+    doc.layers.iter().any(|l| unstyled_path(l, Some(layers), false, loses))
+        || doc.symbols.iter().any(|s| unstyled_path(&s.art, symbols.get(&s.name), false, loses))
+}
+
+/// The symbols of `doc` whose art, copied, has a path in an opacity mask that `loses` an effect there
+/// ([`copy_loses`]): their own, or that of a symbol they place. `symbols` is what
 /// [`styled_definitions`] finds in them.
-fn warped_symbols<'a>(doc: &'a Document, symbols: &BTreeMap<String, StyledMap>) -> HashSet<&'a str> {
-    let own = doc.symbols.iter().filter(|s| copy_loses_warp(symbols.get(&s.name)));
+fn warped_symbols<'a>(doc: &'a Document, symbols: &BTreeMap<String, StyledMap>, loses: fn(&Node) -> bool) -> HashSet<&'a str> {
+    let own = doc.symbols.iter().filter(|s| copy_loses(symbols.get(&s.name), loses));
     let mut warped: HashSet<&str> = own.map(|s| s.name.as_str()).collect();
     let mut found = !warped.is_empty();
     while found {
@@ -415,7 +444,8 @@ fn warped_symbols<'a>(doc: &'a Document, symbols: &BTreeMap<String, StyledMap>) 
     warped
 }
 
-/// The symbols and patterns of a document whose own art, copied, loses the Warp of a path.
+/// The symbols and patterns of a document whose own art, copied, loses the Warp of a path
+/// ([`WarpedArt::of`]), or another geometry effect ([`WarpedArt::of_distorts`]).
 #[derive(Default)]
 pub(in crate::ai_editing) struct WarpedArt<'a> {
     symbols: HashSet<&'a str>,
@@ -448,8 +478,30 @@ impl<'a> WarpedArt<'a> {
         patterns: &BTreeMap<String, StyledMap>,
         tiles: &HashSet<String>,
     ) -> Self {
-        let symbols = doc.symbols.iter().filter(|s| copy_loses_warp(symbols.get(&s.name)));
-        let patterns = doc.patterns.iter().filter(|p| tiles.contains(&p.name) || copy_loses_warp(patterns.get(&p.name)));
+        Self::losing(doc, symbols, patterns, tiles, loses_warp)
+    }
+
+    /// [`Self::of`] for the other geometry effects on a path ([`loses_distort`]), with `tiles` the
+    /// patterns of [`distorted_tiles`].
+    pub(in crate::ai_editing) fn of_distorts(
+        doc: &'a Document,
+        symbols: &BTreeMap<String, StyledMap>,
+        patterns: &BTreeMap<String, StyledMap>,
+        tiles: &HashSet<String>,
+    ) -> Self {
+        Self::losing(doc, symbols, patterns, tiles, loses_distort)
+    }
+
+    /// [`Self::of`] for the paths that `loses` names.
+    fn losing(
+        doc: &'a Document,
+        symbols: &BTreeMap<String, StyledMap>,
+        patterns: &BTreeMap<String, StyledMap>,
+        tiles: &HashSet<String>,
+        loses: fn(&Node) -> bool,
+    ) -> Self {
+        let symbols = doc.symbols.iter().filter(|s| copy_loses(symbols.get(&s.name), loses));
+        let patterns = doc.patterns.iter().filter(|p| tiles.contains(&p.name) || copy_loses(patterns.get(&p.name), loses));
         WarpedArt { symbols: symbols.map(|s| s.name.as_str()).collect(), patterns: patterns.map(|p| p.name.as_str()).collect() }
     }
 
@@ -556,6 +608,20 @@ pub(in crate::ai_editing) fn baked_copies_lose_warp(
     baked: &Document,
     symbols: &BTreeMap<String, StyledMap>,
 ) -> (bool, HashSet<String>) {
+    baked_copies_lose(doc, baked, symbols, loses_warp)
+}
+
+/// [`baked_copies_lose_warp`] for the other geometry effects on a path ([`loses_distort`]).
+pub(in crate::ai_editing) fn baked_copies_lose_distort(
+    doc: &Document,
+    baked: &Document,
+    symbols: &BTreeMap<String, StyledMap>,
+) -> (bool, HashSet<String>) {
+    baked_copies_lose(doc, baked, symbols, loses_distort)
+}
+
+/// [`baked_copies_lose_warp`] for the paths that `loses` names.
+fn baked_copies_lose(doc: &Document, baked: &Document, symbols: &BTreeMap<String, StyledMap>, loses: fn(&Node) -> bool) -> (bool, HashSet<String>) {
     // A blend, repeat or the like may be baked as copies of its art, instances included, which have
     // other ids. In one (`in_live`), an object is known to be copied when it or something it is in
     // (`bent`) has something of its own to bake.
@@ -568,7 +634,7 @@ pub(in crate::ai_editing) fn baked_copies_lose_warp(
         n.extras().mask.as_ref().is_some_and(|m| lost(&m.art, false, false, warped, kept))
             || n.children().into_iter().flatten().any(|c| lost(c, in_live, bent, warped, kept))
     }
-    let warped = warped_symbols(doc, symbols);
+    let warped = warped_symbols(doc, symbols, loses);
     if warped.is_empty() {
         return (false, HashSet::new());
     }
@@ -594,27 +660,38 @@ pub(in crate::ai_editing) fn baked_copies_lose_warp(
 }
 
 /// The names of the patterns of `doc` whose tile art holds a path or compound path with a Warp, or an
-/// effect on a fill or stroke, that no art style is looked for ([`unstyled_warp`]). `patterns` is what
+/// effect on a fill or stroke, that no art style is looked for ([`unstyled_path`]). `patterns` is what
 /// [`styled_definitions`] finds in them.
 pub(in crate::ai_editing) fn warped_patterns(doc: &Document, patterns: &BTreeMap<String, StyledMap>) -> HashSet<String> {
-    let warped = |p: &&PatternDef| p.art.iter().any(|a| unstyled_warp(a, patterns.get(&p.name), false));
-    doc.patterns.iter().filter(warped).map(|p| p.name.clone()).collect()
+    unstyled_patterns(doc, patterns, loses_warp)
 }
 
-/// Is there in `n` a path or compound path with a Warp or an effect on a fill or stroke
-/// ([`loses_warp`]) that [`Writer::with_style`] never sees? Such a path is not in `styled`, the
+/// The patterns of `doc` whose tile art, its opacity masks' art included, has a path or compound path
+/// with another geometry effect on the object ([`loses_distort`]) that no art style is looked for.
+pub(in crate::ai_editing) fn distorted_tiles(doc: &Document, patterns: &BTreeMap<String, StyledMap>) -> HashSet<String> {
+    unstyled_patterns(doc, patterns, loses_distort)
+}
+
+/// The patterns of `doc` with a path in their tile art that `loses` an effect ([`unstyled_path`]).
+fn unstyled_patterns(doc: &Document, patterns: &BTreeMap<String, StyledMap>, loses: fn(&Node) -> bool) -> HashSet<String> {
+    let lost = |p: &&PatternDef| p.art.iter().any(|a| unstyled_path(a, patterns.get(&p.name), false, loses));
+    doc.patterns.iter().filter(lost).map(|p| p.name.clone()).collect()
+}
+
+/// Is there in `n` a path or compound path that `loses` an effect ([`loses_warp`], [`loses_distort`])
+/// and that [`Writer::with_style`] never sees? Such a path is not in `styled`, the
 /// objects that may have an art style: it defines a knockout shape, or is in the art of a symbol or
 /// pattern, in a blend, or in a group whose effects change its members. Or it is a clipping object,
 /// or in one (`clips`: `n` is, outside its opacity masks).
-fn unstyled_warp(n: &Node, styled: Option<&StyledMap>, clips: bool) -> bool {
-    if n.extras().mask.as_ref().is_some_and(|m| unstyled_warp(&m.art, styled, false)) {
+fn unstyled_path(n: &Node, styled: Option<&StyledMap>, clips: bool, loses: fn(&Node) -> bool) -> bool {
+    if n.extras().mask.as_ref().is_some_and(|m| unstyled_path(&m.art, styled, false, loses)) {
         return true;
     }
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-        return loses_warp(n) && (clips || styled.is_none_or(|s| !s.contains_key(&n.id)));
+        return loses(n) && (clips || styled.is_none_or(|s| !s.contains_key(&n.id)));
     }
     let clip_at = n.clipping_path_index();
-    n.children().into_iter().flatten().enumerate().any(|(i, c)| unstyled_warp(c, styled, clips || clip_at == Some(i)))
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| unstyled_path(c, styled, clips || clip_at == Some(i), loses))
 }
 
 /// Is group `n` a clipping group whose clipping object isn't a path or compound path with points? Its
@@ -883,8 +960,9 @@ fn holds(n: &Node, is: fn(&Node) -> bool) -> bool {
     }
 }
 
-/// Is `n` type, or a group holding any?
-fn holds_type(n: &Node) -> bool {
+/// Is `n` type, or does any object in it ([`Node::children`], at any depth) hold some? Opacity masks aren't
+/// looked at.
+pub(super) fn holds_type(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_)) || n.children().is_some_and(|c| c.iter().any(|c| holds_type(c)))
 }
 
@@ -920,19 +998,39 @@ fn is_warp(e: &Effect) -> bool {
 /// effect that changes geometry on a fill or stroke that paints ([`bent_row`]), shown or hidden: one
 /// whose drawn look alone loses the effect?
 pub(super) fn loses_warp(n: &Node) -> bool {
-    let warped = bent_row(n) || n.appearance.effects.iter().any(is_warp);
-    warped
-        && match &n.kind {
-            NodeKind::Path { path, guide: false, .. } => has_points(path),
-            NodeKind::Compound { .. } => has_points(&compound_path(n)),
-            _ => false,
-        }
+    (bent_row(n) || n.appearance.effects.iter().any(is_warp)) && drawn_path(n)
+}
+
+/// Is `n` a path other than a guide, or a compound path, with points?
+fn drawn_path(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { path, guide: false, .. } => has_points(path),
+        NodeKind::Compound { .. } => has_points(&compound_path(n)),
+        _ => false,
+    }
+}
+
+/// Is `n` a path or compound path with points, other than a guide, that has an effect that changes
+/// geometry on the object, shown or hidden, and doesn't lose a Warp or an effect on a fill or stroke
+/// ([`loses_warp`]): one whose drawn look alone loses that effect?
+pub(super) fn loses_distort(n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| vectorcraft_effects::is_geometry(&e.id)) && !loses_warp(n) && drawn_path(n)
+}
+
+/// [`copy_loses_warp`] for the other geometry effects on the object ([`loses_distort`]).
+pub(super) fn copy_loses_distort(styled: Option<&StyledMap>) -> bool {
+    copy_loses(styled, loses_distort)
 }
 
 /// Does a path or compound path among `styled`, the objects of a definition that may have an art
 /// style, lose an effect ([`loses_warp`]) in a copy of the definition's art, which has no art styles?
 pub(super) fn copy_loses_warp(styled: Option<&StyledMap>) -> bool {
-    styled.is_some_and(|objects| objects.values().any(|n| loses_warp(n)))
+    copy_loses(styled, loses_warp)
+}
+
+/// Is there a path or compound path among `styled` that `loses` an effect ([`copy_loses_warp`])?
+fn copy_loses(styled: Option<&StyledMap>, loses: fn(&Node) -> bool) -> bool {
+    styled.is_some_and(|objects| objects.values().any(|n| loses(n)))
 }
 
 /// Has path or compound path `n` a Warp that shows on the object, or an effect that shows on a fill or
@@ -941,20 +1039,122 @@ fn compared_path(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && crate::import::bends_path(&n.appearance)
 }
 
-/// Has `n`, which isn't type, a Zig Zag or Pucker & Bloat that shows on the object: one whose outline
-/// the reader compares with the drawn look's? (Of the other objects it compares that aren't under a
-/// Warp, those with dashes aligned to corners or one centered width array are never written with a
-/// style, and [`Writer::copies_after`] counts those whose Transform makes copies.)
+/// The most lines that the reader compares of one outline under Zig Zag or Pucker & Bloat.
+const MAX_COMPARED_LINES: usize = 2_000;
+
+/// The reader's limit on point-to-line distances for one object's outline comparison.
+const MAX_COMPARED_DISTANCES: f64 = 4_000_000.0;
+
+/// The reader's spacing in points between samples along each line.
+const OUTLINE_SAMPLE_SPACING: f64 = 0.125;
+
+/// The lines and distances left for outline comparisons or taken by one comparison.
+#[derive(Clone, Copy, Default)]
+pub(super) struct OutlineWork {
+    pub(super) lines: usize,
+    pub(super) pairs: usize,
+}
+
+impl OutlineWork {
+    /// The reader allows 16 objects' worth of counted and flattened segments and point-to-segment distances per file.
+    pub(super) const FILE: Self = Self { lines: 16 * crate::import::MAX_OUTLINE_LINES, pairs: 16 * 4_000_000 };
+}
+
+/// The reader counts a lone anchor as one segment.
+fn outline_segments(path: &PathData) -> usize {
+    path.subpaths.iter().map(|s| s.segment_count().max(1)).sum()
+}
+
+/// Count the source path and the segments Zig Zag reserves before drawing it. Pucker & Bloat
+/// reserves one output segment per input segment. The members of a compound path or group count as
+/// objects too, at any depth.
+fn outline_reservation(orig: &Node) -> usize {
+    fn counted(n: &Node, times: usize) -> usize {
+        let own = n.path_data().map_or(0, outline_segments).saturating_mul(times).saturating_add(1);
+        n.children().into_iter().flatten().fold(own, |total, child| total.saturating_add(counted(child, times)))
+    }
+    let times = orig
+        .appearance
+        .effects
+        .iter()
+        .filter(|e| e.visible && e.id == "distort.zigZag")
+        .fold(1_usize, |times, e| times.saturating_mul(e.params["ridges"].as_f64().unwrap_or(4.0).clamp(0.0, 100.0) as usize + 1));
+    counted(orig, times)
+}
+
+/// The outlines of the paths in the drawn look `look`, a path, a compound path or a group that doesn't
+/// clip of them. Other art has none.
+fn look_outline(look: &Node) -> Option<PathData> {
+    match &look.kind {
+        NodeKind::Path { path, .. } => Some(path.clone()),
+        NodeKind::Compound { .. } => Some(compound_path(look)),
+        NodeKind::Group { children, clip: false } => {
+            Some(PathData::new(children.iter().filter_map(|c| look_outline(c)).flat_map(|p| p.subpaths).collect()))
+        }
+        _ => None,
+    }
+}
+
+/// The segments the reader counts in the drawn look `look`: one at least for each path.
+fn look_segments(look: &Node) -> usize {
+    let members: usize = look.children().into_iter().flatten().map(|c| look_segments(c)).sum();
+    members.saturating_add(look.path_data().map_or(0, outline_segments)).max(1)
+}
+
+/// Check the drawn path or compound path against the reader's line and distance limits, and it or a
+/// drawn group against what the file has `left`. Flatten curves to within 0.025 points and count one
+/// distance per sample in each direction, including both ends of each line, at `scale` times the size
+/// of `look`: the reader compares at the document's size, and a large canvas is written smaller. The
+/// reader can check additional distances. Other looks take no work here.
+fn outline_comparable(look: &Node, orig: &Node, left: OutlineWork, scale: f64) -> Option<OutlineWork> {
+    use kurbo::{PathEl, Point};
+
+    let Some(path) = look_outline(look) else { return Some(OutlineWork::default()) };
+    let (mut start, mut last) = (Point::ZERO, Point::ZERO);
+    let mut lines = 0;
+    let mut distances = 0.0;
+    craft_geom::flatten(path.to_bezpath(), 0.025 / scale, |el| {
+        let to = match el {
+            PathEl::MoveTo(p) => {
+                (start, last) = (p, p);
+                return;
+            }
+            PathEl::LineTo(p) => p,
+            PathEl::ClosePath => start,
+            _ => return,
+        };
+        lines += 1;
+        distances += 2.0 * (((to - last).hypot() * scale / OUTLINE_SAMPLE_SPACING).ceil() + 2.0);
+        last = to;
+    });
+    // The objects of a group are compared each with its own part of the look.
+    let group = matches!(look.kind, NodeKind::Group { .. });
+    let comparable = group || (lines <= MAX_COMPARED_LINES && distances <= MAX_COMPARED_DISTANCES);
+    if !comparable {
+        return None;
+    }
+    // The reader counts the look, then the segments the effect makes and one object, and flattens
+    // both outlines. It also keeps the count of segments that a later effect, such as Convert to
+    // Shape, takes away.
+    let made = outline_segments(&path).saturating_add(1);
+    let made = made.max(outline_reservation(orig));
+    let lines = look_segments(look).saturating_add(made).saturating_add(2 * lines);
+    let work = OutlineWork { lines, pairs: distances as usize + 1 };
+    (work.lines <= left.lines && work.pairs <= left.pairs).then_some(work)
+}
+
+/// Does the reader compare the object's outline for a visible Zig Zag or an active Pucker & Bloat?
+/// Type uses a separate comparison. [`Writer::copies_after`] counts comparisons for Transform copies.
 fn outline_compared(n: &Node) -> bool {
-    !matches!(n.kind, NodeKind::Text(_))
-        && n.appearance.effects.iter().any(|e| e.visible && matches!(e.id.as_str(), "distort.zigZag" | "distort.puckerBloat"))
+    let effects = &n.appearance.effects;
+    !matches!(n.kind, NodeKind::Text(_)) && (effects.iter().any(|e| e.visible && e.id == "distort.zigZag") || crate::import::puckers_outline(effects))
 }
 
 /// Is `n` a path or compound path whose appearance the reader reads with its Warps and the effects on
 /// its fills and strokes live ([`crate::import::read_parsed_style`]'s `path_warp`) where it draws as
 /// its drawn look: a Warp on the object or effects on fills or strokes that paint, [`MAX_PATH_WARPS`]
 /// of them at most, those on fills and strokes of the kinds the reader takes there
-/// ([`crate::import::path_row_takes`]), and each Warp drawn with the map the reader gives every Warp;
+/// ([`crate::import::path_row_takes`]), and no Warp that the reader's map draws otherwise ([`warp_map_changes`]);
 /// solid colors but for one gradient fill at most, shown, neither repeated nor reflected, and one the
 /// data holds as a gradient ([`writable_gradient`]: not a freeform or contour one); no brushes, dashes
 /// aligned to corners and path ends, or arrowheads; and on the object no effect the drawn look is
@@ -962,7 +1162,6 @@ fn outline_compared(n: &Node) -> bool {
 fn warped_path(n: &Node) -> bool {
     let ap = &n.appearance;
     let rows = || ap.items.iter().filter(|i| !i.paint().is_none());
-    let same_map = |e: &Effect| !is_warp(e) || vectorcraft_effects::map_version(&e.params) == vectorcraft_effects::WARP_NET;
     let held = |i: &AppearanceItem| match i {
         AppearanceItem::Fill(f) => match &f.paint {
             Paint::Gradient(g) => f.visible && !g.gradient.is_spread() && writable_gradient(&g.gradient),
@@ -984,7 +1183,7 @@ fn warped_path(n: &Node) -> bool {
         && rows().next().is_some()
         && rows().all(|i| held(i) && i.effects().iter().all(taken))
         && rows().filter(|i| matches!(i.paint(), Paint::Gradient(_))).count() <= 1
-        && ap.effects.iter().chain(rows().flat_map(AppearanceItem::effects)).all(same_map)
+        && !ap.effects.iter().chain(rows().flat_map(AppearanceItem::effects)).any(warp_map_changes)
         && !ap
             .effects
             .iter()
@@ -1010,8 +1209,7 @@ fn gradient_stays(look: &Node, orig: &Node) -> bool {
     placed(orig, &mut own);
     let Some(own) = own.first() else { return true };
     placed(look, &mut drawn);
-    let same = |g: &GradientPaint| matches!((&g.geom, &own.geom), (Some(a), Some(b)) if same_place(a, b));
-    !drawn.is_empty() && drawn.iter().all(same)
+    !drawn.is_empty() && drawn.iter().all(|g| same_place(g, own))
 }
 
 /// `n`, in the art of an opacity mask, as the reader compares it with its drawn look on each page once the
@@ -1444,7 +1642,8 @@ fn group_members(children: &[Arc<Node>], clip: bool, bent: bool, nesting: bool) 
 /// May `n` be a member of a group written with an art style, written as it is and read back as it is: a
 /// path, a compound path, a symbol instance, or (unless the group's effects change its members'
 /// outlines, `bent`) type, an image that isn't distorted, a gradient mesh, a blend or an envelope
-/// ([`live_art_reads`]), or a group of these? Whether type is written as type and live art live is
+/// ([`live_art_reads`]), a repeat of plain art, which is written as a group of its copies
+/// ([`plain_copies`]), or a group of these? Whether type is written as type and live art live is
 /// known once it is ([`Writer::at_group`]). Unless the group is `bent`, a member may have live effects
 /// of its own that its own art style holds ([`styled_member`]). Not a graph: on `%_` lines it would be
 /// its art, without its data.
@@ -1464,8 +1663,22 @@ fn group_member(n: &Node, bent: bool, nesting: bool) -> bool {
             NodeKind::Mesh(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. } => !bent && live_art_reads(n),
             NodeKind::Text(_) => !bent,
             NodeKind::Image(_) => !bent && !n.is_distorted_image(),
+            NodeKind::Repeat(r) => !bent && plain_copies(r),
             _ => false,
         }
+}
+
+/// Is repeat `r`, a radial, grid or mirror one, of paths, compound paths and groups of them alone
+/// ([`plain_member`]), without opacity masks and without an art style of their own ([`needs_style`])?
+/// In a group written with an art style its copies are then the same art in the group's drawn look and
+/// in the group itself.
+fn plain_copies(r: &RepeatSpec) -> bool {
+    let masked = |n: &Node| {
+        let mut found = false;
+        n.walk(&mut |m| found |= m.extras().mask.is_some());
+        found
+    };
+    !matches!(r.kind, RepeatKind::Repeater(_)) && r.source.iter().all(|s| plain_member(s) && !needs_style(s) && !masked(s))
 }
 
 /// May `n`, a member of a group written with an art style, be written with an art style of its own for
@@ -1874,9 +2087,9 @@ fn blur_deviation(radius: f64, ppi: f64) -> f64 {
     if radius <= longest && written * (2.0 * 72.0 / ppi) > longest { written - 1.0 / scale } else { written }
 }
 
-/// `p`'s entry `key` as a number.
+/// `p`'s entry `key` as the number that the effect draws with, stored as a number or as text.
 fn num(p: &Value, key: &str) -> Option<f64> {
-    p.get(key)?.as_f64().filter(|v| v.is_finite())
+    random_transform::number(p, key)
 }
 
 /// `p`'s entry `key` as text, for comparing: lower case, letters and digits only.
@@ -1884,9 +2097,9 @@ fn word(p: &Value, key: &str) -> Option<String> {
     Some(p.get(key)?.as_str()?.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase())
 }
 
-/// `p`'s entry `key` as a switch.
+/// `p`'s entry `key` as the switch that the effect draws with, stored as a boolean or as a number.
 fn flag(p: &Value, key: &str) -> Option<bool> {
-    p.get(key)?.as_bool()
+    p.get(key).and_then(random_transform::read_switch)
 }
 
 impl Writer<'_> {
@@ -2376,7 +2589,7 @@ impl Writer<'_> {
                 d.bool("ConvertCustom", true);
                 // The reader takes one after the stack without this text for one that an earlier version
                 // wrote there, which applies to the members.
-                if flag(p, vectorcraft_effects::PATHFINDER_AFTER_PAINT) == Some(true) && vectorcraft_effects::after_paint_matters(id) {
+                if random_transform::flag(p, vectorcraft_effects::PATHFINDER_AFTER_PAINT, false) && vectorcraft_effects::after_paint_matters(id) {
                     let (_, label, _) = vectorcraft_effects::PATHFINDER_EFFECTS.iter().find(|(listed, ..)| *listed == id)?;
                     d.text("DisplayString", label);
                 }
@@ -2753,17 +2966,18 @@ impl Writer<'_> {
     /// checks from those left, so a save makes no more of them than the reader. On a large canvas,
     /// [`drawn_on_large_canvas`] tells which objects have none. `None` too, with a warning, for an object
     /// whose geometry effects need more than is left for the comparisons ([`Self::outline_fits`],
-    /// [`ImageLook::NoWork`]).
+    /// [`ImageLook::NoWork`]), and for a drawn path whose outline exceeds the reader's line or
+    /// distance limit ([`Self::outline_style_fits`]).
     fn found_style(&mut self, n: &Node, orig: &Node) -> Option<FoundStyle> {
         let warped = warped_image(orig);
         if !warped && !outline_compared(orig) {
             return self.style_read(n, orig);
         }
         // The pieces of an image's drawn look have its id: no style is looked for on them once it is refused.
-        if self.outlines_fit.get(&orig.id) != Some(&None) {
+        if !self.outlines_fit.get(&orig.id).is_some_and(Option::is_none) {
             let mark = self.definitions_mark();
             let style = self.style_read(n, orig)?;
-            if self.outline_fits(orig) {
+            if self.outline_style_fits(n, orig, warped) {
                 return Some(style);
             }
             self.definitions_rollback(mark);
@@ -2771,6 +2985,36 @@ impl Writer<'_> {
         self.drawn_warps += usize::from(warped);
         self.warn(if warped { WARPED_IMAGES } else { OUTLINE_WORK });
         None
+    }
+
+    /// Do the geometry effects of `orig`, drawn as `look`, fit in what is left for the file's outline
+    /// comparisons and in [`Self::outline_fits`]? The comparison's work is taken once for each object.
+    /// Effects that make more segments on the way than the reader takes for one object
+    /// ([`crate::import::effects_countable`]) don't fit, however few the drawn look has.
+    fn outline_style_fits(&mut self, look: &Node, orig: &Node, warped: bool) -> bool {
+        if warped || brushed(orig) {
+            return self.outline_fits(orig);
+        }
+        if !crate::import::effects_countable(orig) {
+            self.outlines_fit.insert(orig.id, None);
+            return false;
+        }
+        // The wrap preflight supplies the original object in place of its drawn look.
+        let charge = !std::ptr::eq(look, orig) && self.outlines_fit.get(&orig.id).and_then(|fit| (*fit)?.comparison).is_none();
+        let left = if charge { self.outline_work_left } else { OutlineWork::FILE };
+        let Some(work) = outline_comparable(look, orig, left, self.canvas_scale) else {
+            self.outlines_fit.insert(orig.id, None);
+            return false;
+        };
+        if !self.outline_fits(orig) {
+            return false;
+        }
+        if charge && let Some(Some(fit)) = self.outlines_fit.get_mut(&orig.id) {
+            self.outline_work_left.lines -= work.lines;
+            self.outline_work_left.pairs -= work.pairs;
+            fit.comparison = Some(work);
+        }
+        true
     }
 
     /// Do the geometry effects of `orig` fit in what is left for this file's comparisons with drawn
@@ -2797,13 +3041,13 @@ impl Writer<'_> {
         let taken = match self.outlines_fit.get(&orig.id) {
             Some(None) => return false,
             Some(taken) => *taken,
-            None => self.work_left().work_out(orig).map(|cost| (cost, 0)),
+            None => self.work_left().work_out(orig).map(|cost| FittedDrawing { cost, extra: 0, comparison: None }),
         };
         let extra = self.more_drawings(orig) / 4;
-        let taken = taken.and_then(|(cost, before)| {
-            let more = extra.saturating_sub(before);
-            let work = vectorcraft_effects::EffectWork::new(cost.anchors().saturating_mul(more), cost.lines().saturating_mul(more));
-            self.work_left().take(work).then_some((cost, before.max(extra)))
+        let taken = taken.and_then(|fit| {
+            let more = extra.saturating_sub(fit.extra);
+            let work = vectorcraft_effects::EffectWork::new(fit.cost.anchors().saturating_mul(more), fit.cost.lines().saturating_mul(more));
+            self.work_left().take(work).then_some(FittedDrawing { extra: fit.extra.max(extra), ..fit })
         });
         if taken.is_none() {
             give_back_work(work_in(&mut self.warped_type, &mut self.effect_work), start, &mut self.work_refunds);
@@ -2836,18 +3080,25 @@ impl Writer<'_> {
 
     /// Object `id` isn't written with the style found for it, as its copies or its pages don't fit: what
     /// was taken of [`Self::work_left`] since `start` goes back ([`give_back_work`]), and so does what its
-    /// style took before ([`Self::drawings_fit`]), beyond what [`Self::outlines_fit`] held for it then,
+    /// style took before ([`Self::outline_style_fits`]), beyond what [`Self::outlines_fit`] held for it then,
     /// `fitted`, which is put back there.
     fn work_back(&mut self, id: NodeId, fitted: Option<FittedWork>, start: vectorcraft_effects::EffectWork) {
         let taken = self.outlines_fit.get(&id).copied().flatten();
-        let drawings = |(_, more): (vectorcraft_effects::EffectWork, usize)| more.saturating_add(1);
-        let before = taken.map_or(start, |(cost, more)| {
-            let times = drawings((cost, more)).saturating_sub(fitted.flatten().map_or(0, drawings));
+        let drawings = |fit: FittedDrawing| fit.extra.saturating_add(1);
+        let before = taken.map_or(start, |fit| {
+            let times = drawings(fit).saturating_sub(fitted.flatten().map_or(0, drawings));
+            let cost = fit.cost;
             start.plus(vectorcraft_effects::EffectWork::new(cost.anchors().saturating_mul(times), cost.lines().saturating_mul(times)))
         });
         let given = give_back_work(work_in(&mut self.warped_type, &mut self.effect_work), before, &mut self.work_refunds);
         if !given || taken.is_none() {
             return;
+        }
+        if fitted.flatten().and_then(|fit| fit.comparison).is_none()
+            && let Some(work) = taken.and_then(|fit| fit.comparison)
+        {
+            self.outline_work_left.lines += work.lines;
+            self.outline_work_left.pairs += work.pairs;
         }
         match fitted {
             Some(fitted) => self.outlines_fit.insert(id, fitted),
@@ -3168,8 +3419,15 @@ impl Writer<'_> {
     }
 
     /// Warns that the objects of the opacity masks in pattern `name`, whose definition holds copies of
-    /// its art without ids ([`Self::folded_art`]), are written without their art styles.
+    /// its art without ids ([`Self::folded_art`]), are written without their art styles, and notes it
+    /// among the patterns that lose the geometry effects of a path ([`Self::warn_warped_patterns`]).
     pub(super) fn lost_folded_styles(&mut self, name: &str) {
+        if copy_loses_warp(self.pattern_styled.get(name)) {
+            self.warped_patterns.insert(name.to_string());
+        }
+        if copy_loses_distort(self.pattern_styled.get(name)) {
+            self.distorted_tiles.insert(name.to_string());
+        }
         if self.pattern_styled.get(name).is_some_and(|styled| styled.values().any(|n| loses_look(n))) {
             self.warn(FOLDED_STYLES);
         }
@@ -3432,18 +3690,17 @@ impl Writer<'_> {
     }
 
     /// Does the reader give type `n` an art style of its appearance, as far as its fills, strokes and
-    /// effects go: without a Warp, on the object or on a fill or stroke that paints, drawn with another
-    /// map than the one the reader gives every Warp or beside dashes aligned to corners and path ends, or
-    /// a brush on a stroke that paints, unless it is one written live
+    /// effects go: without a Warp, on the object or on a fill or stroke that paints, that the map the
+    /// reader gives every Warp draws otherwise ([`warp_map_changes`]) or that is beside dashes aligned to
+    /// corners and path ends, or a brush on a stroke that paints, unless it is one written live
     /// ([`Self::live_brush`]), and an Art brush only where the reader compares it with the look
     /// ([`crate::import::art_strokes`], [`Self::art_reads`])? Not type in perspective: its text object
     /// is flat. [`Self::warp_reads`] says whether type under a Warp stays type, and
     /// [`Self::dashes_read`] whether type with dashes aligned to corners does.
     fn type_style_reads(&mut self, n: &Node) -> bool {
         let ap = &n.appearance;
-        let other_map = |e: &Effect| e.id.starts_with("warp.") && vectorcraft_effects::map_version(&e.params) != vectorcraft_effects::WARP_NET;
         let rows = ap.items.iter().filter(|i| !i.paint().is_none()).flat_map(AppearanceItem::effects);
-        if n.projection().is_some() || ap.effects.iter().chain(rows).any(other_map) {
+        if n.projection().is_some() || ap.effects.iter().chain(rows).any(warp_map_changes) {
             return false;
         }
         if brushed(n) {
@@ -4000,7 +4257,8 @@ impl Writer<'_> {
     /// its style behind.
     fn dashed_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
         let effects = || orig.appearance.effects.iter().chain(orig.appearance.items.iter().flat_map(AppearanceItem::effects));
-        let outlined = |e: &Effect| e.id == "distort.zigZag" || (e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0));
+        let outlined =
+            |e: &Effect| e.id == "distort.zigZag" || (e.id == "distort.puckerBloat" && random_transform::number(&e.params, "amount") != Some(0.0));
         let unread = |e: &Effect| outlined(e) || (e.visible && !vectorcraft_effects::is_geometry(&e.id));
         if !dashed_path(orig) || !self.may_compare_dashes(orig) || effects().any(unread) {
             return None;
@@ -4082,8 +4340,8 @@ impl Writer<'_> {
     /// reads, is written with it. `None` when its copies don't fit, or the reader would keep its
     /// drawn look because its last copy doesn't show ([`crate::import::last_copy_shows`]; so too once
     /// drawing objects to see that has taken [`Self::copy_draws`], or [`Self::work_left`], which warns):
-    /// it is written as its drawn look, and its link to a graphic style counts as left out
-    /// ([`STYLE_LINKS`]). An image takes none of them: the reader counts it with the envelopes
+    /// it is written as its drawn look, with a warning for a path ([`Self::lost_path_effects`]), and its
+    /// link to a graphic style counts as left out ([`STYLE_LINKS`]). An image takes none of them: the reader counts it with the envelopes
     /// ([`Self::shape_check_left`]), and its copies are compared with its drawn look before
     /// ([`draws_as_look`]).
     fn copies_after(&mut self, orig: &Node) -> Option<crate::import::CopyChecks> {
@@ -4099,14 +4357,21 @@ impl Writer<'_> {
                 drawn.to_mut().extras_mut().mask = None;
             }
         }
-        let left = self.copies_left.after_written(&drawn)?;
-        self.copy_draws = self.copy_draws.after_written(&drawn)?;
+        let checks = self.copies_left.after_written(&drawn).zip(self.copy_draws.after_written(&drawn));
         let doc = self.doc;
-        let Some(shows) = crate::import::last_copy_shows(&drawn, doc, self.work_left()) else {
-            self.warn(COPY_WORK);
-            return None;
-        };
-        shows.then_some(left)
+        let mut shown = None;
+        if let Some((left, draws)) = checks {
+            self.copy_draws = draws;
+            let Some(shows) = crate::import::last_copy_shows(&drawn, doc, self.work_left()) else {
+                self.warn(COPY_WORK);
+                return None;
+            };
+            shown = shows.then_some(left);
+        }
+        if shown.is_none() && self.canvas_scale == 1.0 {
+            self.lost_path_effects(orig);
+        }
+        shown
     }
 
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
@@ -4136,7 +4401,7 @@ impl Writer<'_> {
     /// with a Warp, or an effect on a fill or stroke ([`loses_warp`]), has one only where the reader keeps
     /// it live ([`Self::path_reads`]) with a check, taken before those symbols take theirs, and warns when
     /// it is written without.
-    pub(super) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
+    pub(in crate::ai_editing) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
         let NodeKind::Text(t) = &orig.kind else { return self.with_object_style(n, orig) };
         // In a group that is written again without its style, the type is looked at again.
         let at_group = self.at_group();
@@ -4155,7 +4420,7 @@ impl Writer<'_> {
             // Type that baking leaves with an appearance of its own takes two objects at least, as type
             // with a style and as outlines: without room for them it is left out before it is laid out.
             // A copy of art that holds it keeps what fits, as it does when outlines have no room.
-            if lent && !self.has_room(2) && !texts::plain(n) {
+            if lent && !self.has_room(2) && !self.plain_type(n) {
                 return !self.take_objects(2);
             }
             #[cfg(test)]
@@ -4190,7 +4455,13 @@ impl Writer<'_> {
                 (Some(name), Some(typed)) if !aligned || self.dashes_read(n, orig, &typed.text) => {
                     // Taken first: the type's opacity mask, written with it, may hold paths that take more.
                     self.dash_checks_left -= usize::from(aligned);
+                    let charges = self.charges();
                     let styling = self.styled_object(n, orig, name, Some(typed), self.copies_left, None);
+                    if styling == Styling::Cut && self.has_own_stroke(orig.id) {
+                        // [`Self::text`] writes the stroke on the characters, which may fit: the definition or
+                        // envelope that holds the type isn't short of art.
+                        self.forget_left_out(charges);
+                    }
                     self.dash_checks_left += usize::from(aligned && styling != Styling::Written);
                     Some(styling)
                 }
@@ -4223,6 +4494,16 @@ impl Writer<'_> {
         name.is_some()
     }
 
+    /// Warns that `orig` is written as its drawn look without the effect of its own that changes
+    /// geometry, when it is a path or compound path with one ([`loses_warp`], [`loses_distort`]).
+    pub(super) fn lost_path_effects(&mut self, orig: &Node) {
+        if loses_warp(orig) {
+            self.warn(WARPED_PATHS);
+        } else if loses_distort(orig) {
+            self.warn(DISTORTED_PATHS);
+        }
+    }
+
     /// [`Self::with_style`] for `orig`, which isn't type.
     fn with_object_style(&mut self, n: &Node, orig: &Node) -> bool {
         // A member of a group being written with an art style has none that the reader compares. Nor has
@@ -4234,8 +4515,8 @@ impl Writer<'_> {
         }
         let warped = loses_warp(orig);
         let placed = (!self.in_graph || self.hidden > 0) && self.group_held(orig);
-        // On a large canvas a path with a Warp has no style ([`drawn_on_large_canvas`]), and the warning
-        // about that ([`Self::lost_large_style`]).
+        // On a large canvas a path with a Warp has no style ([`drawn_on_large_canvas`]), and any object
+        // without one has the warning about that ([`Self::lost_large_style`]).
         let full_size = self.canvas_scale == 1.0;
         let live_kind = matches!(orig.kind, NodeKind::Mesh(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. });
         if placed && !live_kind && !self.mask_pages_left(orig) {
@@ -4267,8 +4548,9 @@ impl Writer<'_> {
         };
         let Some(name) = name else {
             self.instance_texts_unused(charges);
-            if warped && full_size {
-                self.warn(WARPED_PATHS);
+            // [`OUTLINE_WORK`] tells of a path whose effects don't fit.
+            if full_size && (warped || !self.outlines_fit.get(&orig.id).is_some_and(Option::is_none)) {
+                self.lost_path_effects(orig);
             }
             return false;
         };
@@ -4330,9 +4612,7 @@ impl Writer<'_> {
                 // The instance written without a style prepares its entries again.
                 self.instance_entries = None;
             }
-            if warped {
-                self.warn(WARPED_PATHS);
-            }
+            self.lost_path_effects(orig);
             // The art baking made of an instance is counted as a copy again there.
             let copied = std::mem::replace(&mut self.copied, around);
             self.without_style(n, orig);
@@ -4700,7 +4980,8 @@ impl Writer<'_> {
     /// instance is `on_layers` ([`Self::on_live_layers`]), its type is as baking leaves it there, and the
     /// type that may be written with an art style ([`styled_objects`]) comes with it, by id, as it is
     /// before baking. Type whose id other objects of the art have, as the pieces that 9-slice guides cut
-    /// it into do, gets an id of its own, but for the frames of a thread, which have no style here.
+    /// it into do, gets an id of its own, but for the frames of a thread, which have no style here. So does
+    /// type whose characters have a stroke beside their outlines ([`Self::own_placed_strokes`]).
     pub(super) fn placed_type(&mut self, art: Node, on_layers: bool) -> (Arc<Node>, StyledMap) {
         let art = Arc::new(art);
         if !on_layers || !holds_type(&art) {
@@ -4720,6 +5001,7 @@ impl Writer<'_> {
             Some(Arc::new(own))
         })
         .unwrap_or(art);
+        let art = self.own_placed_strokes(&art, &mut from).unwrap_or(art);
         let mut lent = styled_in(std::slice::from_ref(&art), is_type, false);
         lent.retain(|id, _| !shared(*id));
         let baked = with_objects(&art, &mut |n| {
@@ -4743,6 +5025,83 @@ impl Writer<'_> {
             Some(baked)
         });
         (baked.unwrap_or(art), lent)
+    }
+
+    /// `art`, a symbol's art that [`Self::placed_type`] makes ready, with the stroke that the characters of
+    /// type have beside their outlines as a stroke of the object's own ([`texts::with_own_stroke`]), at the
+    /// weight that the instance draws it. Such type gets an id of its own, noted in
+    /// [`Self::placed_strokes`] and in `from` with the id it had in the symbol. `None` when there is none.
+    fn own_placed_strokes(&mut self, art: &Arc<Node>, from: &mut HashMap<NodeId, NodeId>) -> Option<Arc<Node>> {
+        let (art, ids) = texts::own_strokes_in(std::slice::from_ref(art), &mut |n| {
+            if self.thread_of(n.id).is_some() {
+                return None;
+            }
+            let mut own = texts::with_own_stroke(n)?;
+            own.id = self.scratch_doc().alloc_id();
+            let before = from.get(&n.id).copied().unwrap_or(n.id);
+            from.insert(own.id, before);
+            Some(own)
+        })?;
+        self.placed_strokes.extend(ids);
+        art.into_iter().next()
+    }
+
+    /// `root`, the art of the symbol being defined, with the stroke that the characters of type have beside
+    /// their outlines as a stroke of the object's own ([`texts::with_own_stroke`]), which that type's art
+    /// style holds: it is among [`Self::styled`] and [`Self::own_strokes`] then. Type that baking changes
+    /// and type whose id another object of the art has are left as they are, and so is all of it in a symbol
+    /// with 9-slice guides (`sliced`) when the art would have another box with its strokes, which the file
+    /// measures the guides from. `None` when there is none.
+    pub(super) fn own_symbol_strokes(&mut self, root: &Node, sliced: bool) -> Option<Arc<Node>> {
+        if !holds_type(root) {
+            return None;
+        }
+        let root = [Arc::new(root.clone())];
+        let times = id_counts_with_masks(&root);
+        let mut styled = vec![];
+        let (art, ids) = texts::own_strokes_in(&root, &mut |n| {
+            // The type before baking, whose opacity mask is baked for its style.
+            let orig = self.styled.get(&n.id).map_or(n, Arc::as_ref);
+            if times.get(&n.id) != Some(&1) || !is_type(orig) || vectorcraft_effects::needs_bake(orig) {
+                return None;
+            }
+            let own = texts::with_own_stroke(n)?;
+            styled.push((n.id, Arc::new(texts::with_own_stroke(orig)?)));
+            Some(own)
+        })?;
+        if sliced {
+            let boxes = self.doc.symbol_boxes();
+            let drawn = |art: &[Arc<Node>]| art.first().and_then(|n| n.visual_bounds_with(&boxes));
+            if drawn(&root) != drawn(&art) {
+                return None;
+            }
+        }
+        self.styled.extend(styled.into_iter().filter(|(id, _)| ids.contains(id)));
+        self.own_strokes = ids;
+        art.into_iter().next()
+    }
+
+    /// Is `id` that of type whose characters' stroke is a stroke of the object's own where the art is being
+    /// written: on the layers, in the art of the symbol being defined, in an envelope's contents
+    /// ([`Self::own_strokes`]) or in an instance written as its art ([`Self::placed_strokes`])? Other art
+    /// can have objects with the ids of the first three.
+    pub(super) fn has_own_stroke(&self, id: NodeId) -> bool {
+        let on_layers = self.drawn == 0 && !self.in_symbol && self.defining.is_empty();
+        let in_contents = self.contents_level.is_some_and(|contents| contents.level == (self.hidden, self.nest));
+        let placed = on_layers || in_contents || self.in_symbols_own_art();
+        self.placed_strokes.contains(&id) || (placed && self.own_strokes.contains(&id))
+    }
+
+    /// Type `n` as [`Self::text`] writes it without an art style, when that isn't as it is: with the stroke
+    /// moved from its characters on them again ([`Self::has_own_stroke`]).
+    pub(super) fn on_characters(&self, n: &Node) -> Option<Node> {
+        if self.has_own_stroke(n.id) { texts::with_character_stroke(n) } else { None }
+    }
+
+    /// Is type `n` without fills, strokes and effects of its own when it is written without an art style
+    /// ([`texts::plain`])?
+    fn plain_type(&self, n: &Node) -> bool {
+        texts::plain(self.on_characters(n).as_ref().unwrap_or(n))
     }
 
     /// The type of the symbol being defined was `written` with an art style as object `id`, when it is
@@ -5122,11 +5481,11 @@ impl Writer<'_> {
     /// May object `n` (as baking left it; `orig` before baking), with no room for its look's group and
     /// itself, fit without its style: a stack with a gradient fill ([`graded_stack`]), a path with a stroke
     /// inside or outside it or of varying width ([`sided_path`]), a group that holds type, type with the
-    /// stroke of its characters ([`Writer::own_strokes`]), or an object other than type whose drawn look
+    /// stroke of its characters ([`Writer::has_own_stroke`]), or an object other than type whose drawn look
     /// fits whole ([`room_after`])?
     fn may_fit_unstyled(&self, n: &Node, orig: &Node, typed: bool) -> bool {
         let typed_group = matches!(orig.kind, NodeKind::Group { .. }) && holds_type(orig);
-        let own_stroke = self.own_strokes.contains(&orig.id);
+        let own_stroke = self.has_own_stroke(orig.id);
         graded_stack(orig)
             || sided_path(orig)
             || typed_group
@@ -5155,7 +5514,7 @@ impl Writer<'_> {
     /// path with a stroke inside or outside it or of varying width ([`sided_path`]) without
     /// room for the objects are written as their drawn look instead, which may fit
     /// ([`Styling::Cut`]), and so are live art, a group that holds type and type with the stroke of its
-    /// characters ([`Writer::own_strokes`]), without the style, any object
+    /// characters ([`Writer::has_own_stroke`]), without the style, any object
     /// whose drawn look alone fits ([`Self::may_fit_unstyled`]) and in a copy of art any object without
     /// room for the name or for the text of its type. So too when some of the look's art, of
     /// the object or of its opacity mask's art is left out for a limit after that, live art, `live`
@@ -5294,7 +5653,7 @@ impl Writer<'_> {
         }
         // The document's own object, or its copy in a layer of its own: its dictionary and its
         // members' name their variables.
-        let of_document = self.layered == Some(n.id) || self.doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
+        let of_document = self.layered == Some(n.id) || self.of_document(n);
         // Another object being written so may hold this one, in a member's opacity mask.
         let outer_level = std::mem::replace(&mut self.own_level, of_document.then_some((self.hidden, self.nest)));
         let own_bytes = self.styled_itself(n, orig, typed, fit, xy);
@@ -5828,7 +6187,7 @@ fn without_effects(n: &Node) -> Node {
 /// type's own fills and strokes at another place. A pattern that the look doesn't have (hidden, say)
 /// is placed by the style.
 fn type_paints(n: &Node, orig: &Node, t: &TextObject, defs: &GradientDefs, doc: &Document) -> Option<(Appearance, BezPath)> {
-    let bounds = t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+    let bounds = t.xf.transform_rect_bbox(vectorcraft_text::laid_out(t).bounds);
     let mut placed = (*orig.appearance).clone();
     placed.pin_gradients(bounds);
     let outlines;
@@ -5856,17 +6215,15 @@ fn type_paints(n: &Node, orig: &Node, t: &TextObject, defs: &GradientDefs, doc: 
         };
         // The reader takes a stroke that shows only with its gradient in a look that draws anything.
         let shows = || matches!(item, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0) && look.visual_bounds().is_some();
-        if placed.gradient.is_spread() || !keeps_its_place(placed, bounds) {
+        if placed.geom.is_none() || placed.gradient.is_spread() || !keeps_its_place(placed, bounds) {
             return None;
         }
-        let place = placed.geom?;
         // Gradients written with the same stops share a name in the file, unless they are of two swatches.
         let mut same = drawn.gradients.iter().filter(|g| defs.one_definition(g, placed, doc)).peekable();
         let fitted = same.peek().is_none();
-        let at_place = |g: &GradientPaint| g.geom.is_some_and(|g| same_place(&g, &place));
         let read_there = match shared.get(&i) {
-            Some(read) => at_place(read),
-            None => same.all(|g| at_place(g)),
+            Some(read) => same_place(read, placed),
+            None => same.all(|g| same_place(g, placed)),
         };
         if (fitted && (own.geom.is_some() || shows())) || !read_there {
             return None;
@@ -5992,9 +6349,12 @@ fn same_pattern_place(a: &Affine, b: &Affine) -> bool {
     a.as_coeffs().iter().zip(b.as_coeffs()).enumerate().all(|(i, (a, b))| (a - b).abs() <= if i < 4 { 1e-6 } else { 1e-3 })
 }
 
-/// Do gradients placed at `a` and `b` lie at the same place, to a thousandth of a point, and run the
-/// same way however short they are, as the reader asks of them?
-fn same_place(a: &GradientGeom, b: &GradientGeom) -> bool {
+/// Do gradients `a` and `b` lie at the same place, to a thousandth of a point, and run the same way
+/// however short they are, as the reader asks of them? The sign of an aspect ratio counts only where
+/// it shows ([`GradientGeom::drawn_as`]). `false` when one of them has no place of its own.
+fn same_place(a: &GradientPaint, b: &GradientPaint) -> bool {
+    let place = |g: &GradientPaint| g.geom.map(|geom| geom.drawn_as(g.gradient.kind));
+    let (Some(a), Some(b)) = (place(a), place(b)) else { return false };
     let near = |p: Point, q: Point| (p - q).hypot() <= 1e-3;
     let focal = match (a.focal, b.focal) {
         (Some(p), Some(q)) => near(p, q),
@@ -6109,20 +6469,23 @@ fn filled_even_odd(n: &Node) -> bool {
 /// effects of their own, and no Warp, Distort & Transform or Blur effect? Those are written only in
 /// the Graphic Styles panel's styles, apart from those on images ([`warped_image`],
 /// [`live_effects_image`]), Warps and the effects of fills and strokes on a path or compound path
-/// ([`warped_path`]), Gaussian Blur on a path or compound path, and Zig Zag or Pucker & Bloat with a
-/// brushed stroke.
-/// Pucker & Bloat requires the whole object to move with its outline ([`crate::import::reshapes_whole`]).
-/// Gaussian Blur on a path or compound path uses the file's radius setting, which has no linear-light
-/// option. [`object_reads`] checks that the style preserves the effect's settings, and
-/// [`Writer::brushed_style_reads`] checks the brushed stroke with its effects.
+/// ([`warped_path`]), Gaussian Blur on any object, Transform, Twist, Free Distort, Zig Zag
+/// or Pucker & Bloat on a path or compound path painted with solid colors and no brush, and Zig Zag or
+/// Pucker & Bloat with a brushed stroke.
+/// With a brush, Pucker & Bloat requires the whole object to move with its outline ([`crate::import::reshapes_whole`]).
+/// Gaussian Blur uses the file's radius setting, which has no linear-light option. [`object_reads`]
+/// checks that the style preserves the effect's settings, and [`Writer::brushed_style_reads`] checks
+/// the brushed stroke with its effects.
 fn own_style_holds(n: &Node) -> bool {
     let ap = &n.appearance;
     let brushed = brushed(n);
     let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let solid = || ap.items.iter().all(|i| i.paint().is_none() || i.paint().color().is_some());
     let panel_only = |e: &Effect| match e.id.as_str() {
         "distort.zigZag" if brushed => false,
         "distort.puckerBloat" if brushed && path => !crate::import::reshapes_whole(n, ap),
-        "blur.gaussian" if path => e.params["linear"].as_bool() == Some(true),
+        "distort.transform" | "distort.twist" | "distort.freeDistort" | "distort.zigZag" | "distort.puckerBloat" if path && !brushed => !solid(),
+        "blur.gaussian" => random_transform::flag(&e.params, "linear", false),
         id => ["warp.", "distort.", "blur."].iter().any(|p| id.starts_with(p)),
     };
     ap.items.iter().filter(|i| !i.paint().is_none()).all(|i| i.effects().is_empty()) && !ap.effects.iter().any(panel_only)
@@ -6186,7 +6549,8 @@ fn in_document_colors<'a>(doc: &Document, ap: &'a Appearance) -> Cow<'a, Appeara
 /// path with a style it reads on any object, a paint stack ([`paint_stack`]), a stroke inside or
 /// outside it or of varying width ([`sided_path`]), one pattern fill
 /// ([`pattern_filled`]) or Warps and effects on fills and strokes ([`warped_path`]), or a group, symbol instance, gradient mesh, blend or envelope with no fills or strokes of its own and no Zig Zag (which the reader compares with the drawn look
-/// of a path or compound path), with effects that move the outline only where the reader reads them
+/// of a path or compound path), with Pucker & Bloat on a path or compound path only where the whole
+/// object moves with its outline ([`crate::import::reshapes_whole`]), with effects that move the outline only where the reader reads them
 /// ([`crate::import::parsed_moves_with`]), and Pucker & Bloat and Pathfinder effects only on a group
 /// that doesn't clip, or an image with a style of one Warp ([`warped_image`]),
 /// of Warps and Transforms with or without other effects ([`shaped_image`]) or of shadows, glows,
@@ -6224,6 +6588,7 @@ fn object_reads(
     let group = matches!(n.kind, NodeKind::Group { .. });
     let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
     let image = matches!(n.kind, NodeKind::Image(_));
+    let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let live = matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. });
     let zig_zag = || read.appearance.effects.iter().any(|e| e.id == "distort.zigZag");
     let image_reads = read.image_shape && (warped_image(n) || shaped_image(n)) || read.simple && raster_effects_image(n);
@@ -6232,6 +6597,7 @@ fn object_reads(
         || ((group || instance || live) && (!read.appearance.items.is_empty() || zig_zag()))
         || ((instance || matches!(n.kind, NodeKind::Group { clip: true, .. })) && crate::import::puckers_outline(&read.appearance.effects))
         || (!matches!(n.kind, NodeKind::Group { clip: false, .. }) && read.pathfinder)
+        || (path && crate::import::puckers_outline(&read.appearance.effects) && !crate::import::reshapes_whole(n, &read.appearance))
         || !crate::import::parsed_moves_with(st, n)
     {
         return false;
@@ -6248,7 +6614,7 @@ fn object_reads(
     }
     let measured = |e: &Effect| e.visible && vectorcraft_effects::takes_stroke_bounds(&e.id);
     let key = vectorcraft_effects::STROKE_BOUNDS;
-    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && read.appearance.effects.iter().any(measured) {
+    if path && read.appearance.effects.iter().any(measured) {
         if let Some((look, left)) = look {
             if *left > 0 && read.appearance.has_drawn_stroke() {
                 // The parsed style starts with stroke bounds off.
@@ -6256,7 +6622,7 @@ fn object_reads(
             }
         } else {
             // The pattern preflight checks only the style text.
-            for e in expected.to_mut().effects.iter_mut().filter(|e| measured(e) && e.params[key].as_bool() == Some(true)) {
+            for e in expected.to_mut().effects.iter_mut().filter(|e| measured(e) && random_transform::flag(&e.params, key, false)) {
                 e.params[key] = false.into();
             }
         }
@@ -6507,8 +6873,9 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 /// `#rrggbb`. A Warp's or Free Distort's map `version` is left out: the file holds the effect's
 /// settings, and the reader gives every one it reads the newest map, so a warp saved before the
 /// version existed is written with its settings as before. An object whose Free Distort would draw
-/// another way is told apart by [`distorts_apart`]. A Warp's or Twist's `strokeBounds` counts only when
-/// it is on: the reader infers it from the drawn look. A Feather's `wide` is left out too: the file holds
+/// another way is told apart by [`distorts_apart`]. A switch that the defaults leave out
+/// ([`vectorcraft_effects::is_optional_switch`]) counts only when it is on; the reader infers a Warp's or
+/// Twist's `strokeBounds` from the drawn look. A Feather's `wide` is left out too: the file holds
 /// its radius alone, and the reader gives every one it reads the wide fade. A Pathfinder effect's Pathfinder Options are the
 /// ones it draws with, the defaults where it holds none, and no Divide and Outline Will Remove
 /// Unpainted Artwork for an operation that doesn't use it. Its precision is the text of the number
@@ -6516,8 +6883,13 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 /// different settings, and one scaled and scaled back is the same.
 /// An explicit Transform `stackOrder: "below"` is left out when no brushed stroke is painted,
 /// since the reader omits it and only brushed strokes paint differently with it set; `"above"` stays.
+/// A number stored as text and a switch stored as a number are the ones that the effect draws with
+/// ([`vectorcraft_effects::drawn_params`]).
 fn normalized_params(e: &Effect, brushed: bool) -> Value {
-    let mut p = vectorcraft_effects::merged_params(&e.id, &e.params);
+    let mut p = vectorcraft_effects::drawn_params(&e.id, &e.params);
+    if let Value::Object(m) = &mut p {
+        m.retain(|key, v| !vectorcraft_effects::is_optional_switch(&e.id, key) || *v == Value::Bool(true));
+    }
     if vectorcraft_effects::takes_pathfinder_options(&e.id) {
         let mut options = vectorcraft_effects::PathfinderEffectOptions::from_params(&p);
         options.remove_unpainted &= crate::import::pathfinder_removes_unpainted(&e.id);
@@ -6531,12 +6903,6 @@ fn normalized_params(e: &Effect, brushed: bool) -> Value {
         && let Value::Object(m) = &mut p
     {
         m.remove("version");
-    }
-    if vectorcraft_effects::takes_stroke_bounds(&e.id)
-        && let Value::Object(m) = &mut p
-        && m.get(vectorcraft_effects::STROKE_BOUNDS) != Some(&Value::Bool(true))
-    {
-        m.remove(vectorcraft_effects::STROKE_BOUNDS);
     }
     if e.id == "stylize.feather"
         && let Value::Object(m) = &mut p
@@ -6596,6 +6962,61 @@ pub(super) fn near(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A group with a drop shadow takes an art style around a repeat of a square with one fill. It takes
+    /// none around a repeat of a square with two fills or a Repeater, nor with an Offset Path, which
+    /// changes the outlines of its members.
+    #[test]
+    fn a_group_takes_an_art_style_around_a_repeat_of_plain_art() {
+        use craft_geom::shapes;
+        let square = |size: f64, fills: usize| {
+            let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+            let look = Appearance { items: vec![fill; fills], ..Appearance::default() };
+            Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), look))
+        };
+        let grid = |fills: usize| RepeatSpec::grid(vec![square(5.0, fills)], 8.0, 12.0);
+        let shadow = ("stylize.dropShadow", serde_json::json!({}));
+        let offset = ("path.offsetPath", serde_json::json!({"offset": 3.0}));
+        let cases = [
+            ("a grid", grid(1), &shadow, true),
+            ("a grid of a square with two fills", grid(2), &shadow, false),
+            ("a Repeater", RepeatSpec::repeater(vec![square(5.0, 1)], square(50.0, 1)), &shadow, false),
+            ("a grid, with an Offset Path", grid(1), &offset, false),
+        ];
+        for (what, repeat, (effect, params), styled) in cases {
+            let mut n = Node::group(NodeId(2), vec![Arc::new(Node::new(NodeId(3), NodeKind::Repeat(repeat)))]);
+            n.appearance.effects = vec![vectorcraft_effects::new_effect(effect, params).unwrap()];
+            assert_eq!(styled_group(&n, true), styled, "{what}");
+        }
+    }
+
+    /// A radial or diamond gradient with a negative aspect ratio is at the same place as one with the
+    /// ratio's size, which is what a Transform effect makes of it. A conic one sweeps the other way.
+    #[test]
+    fn a_gradient_with_a_negative_aspect_ratio_is_where_it_is_drawn() {
+        let graded = |kind: GradientKind, aspect: f64| {
+            let geom = GradientGeom { start: Point::new(50.0, 50.0), end: Point::new(90.0, 50.0), aspect, focal: None };
+            GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient { kind, ..Gradient::default() }) }
+        };
+        let filled = |g: GradientPaint| {
+            let fill = AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(g))));
+            let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+            Node::path(NodeId(7), shape, Appearance { items: vec![fill], ..Appearance::default() })
+        };
+        for (kind, alike) in [(GradientKind::Radial, true), (GradientKind::Diamond, true), (GradientKind::Conic, false)] {
+            let stays = |look: f64, own: f64| gradient_stays(&filled(graded(kind, look)), &filled(graded(kind, own)));
+            let found = [stays(0.5, -0.5), stays(-0.5, 0.5), stays(-0.5, -0.5), stays(0.5, -0.4)];
+            assert_eq!(found, [alike, alike, true, false], "{kind:?}");
+        }
+        for kind in [GradientKind::Radial, GradientKind::Diamond] {
+            let own = graded(kind, -0.5);
+            let mut moved = own.clone();
+            moved.transform(kurbo::Affine::translate((5.0, 0.0)));
+            assert!(!same_place(&moved, &own), "{kind:?}: moved");
+            moved.transform(kurbo::Affine::translate((-5.0, 0.0)));
+            assert!(same_place(&moved, &own), "{kind:?}: moved back: {:?}", moved.geom);
+        }
+    }
 
     /// Only a written live brush style warns that its drawn look omits the fade.
     #[test]
@@ -7023,6 +7444,63 @@ mod tests {
         }
     }
 
+    /// A switch that the defaults of an effect leave out is compared as on when it is stored as `1`, and is
+    /// left out when it is off.
+    #[test]
+    fn a_switch_without_a_default_counts_only_when_it_is_on() {
+        use serde_json::json;
+        for (id, key) in [("warp.arc", vectorcraft_effects::STROKE_BOUNDS), ("blur.gaussian", "linear"), ("path.outlineStroke", "onArt")] {
+            for (stored, compared) in [(json!(1), Some(true)), (json!(true), Some(true)), (json!(0), None), (json!(false), None)] {
+                let effect = Effect { id: id.into(), params: json!({ key: stored }), visible: true };
+                assert_eq!(normalized_params(&effect, false).get(key).and_then(Value::as_bool), compared, "{id}: {stored}");
+            }
+        }
+    }
+
+    /// A number stored as text and a switch stored as a number are written as the ones that the effect
+    /// draws with, and compared with what is read back as those.
+    #[test]
+    fn text_and_numbers_for_switches_are_written_as_the_effect_draws_them() {
+        use serde_json::json;
+        let doc = Document::new(200.0, 200.0);
+        let mut writer = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        for (id, key, stored, entry, compared) in [
+            ("stylize.feather", "radius", json!("8 pt"), "\n8 /Real (Radius) ,", json!(8.0)),
+            ("distort.transform", "copies", json!("2"), "\n2 /Int (numCopies) ,", json!(2.0)),
+            ("distort.transform", "reflectX", json!(1), "\n1 /Bool (reflectX) ,", json!(true)),
+            ("distort.transform", "objects", json!(0), "\n0 /Bool (transformObjects) ,", json!(false)),
+            ("convertToShape.ellipse", "relative", json!(1), "\n0 /Real (Absolute) ,", json!(true)),
+            ("pathfinder.softMix", "mixingRate", json!("100 %"), "\n1 /Real (Mix) ,", json!(100.0)),
+        ] {
+            let effect = Effect { id: id.into(), params: json!({ key: stored }), visible: true };
+            let filter = writer.effect_filter(&effect).unwrap();
+            assert!(filter.contains(entry), "{id} {key}: {filter}");
+            assert_eq!(normalized_params(&effect, false)[key], compared, "{id} {key}");
+        }
+        // A Pathfinder effect takes no precision from text.
+        let precision =
+            |params: Value| normalized_params(&Effect { id: "pathfinder.divide".into(), params, visible: true }, false)["precision"].clone();
+        let (text, default) = (precision(json!({"precision": "5 pt"})), precision(json!({})));
+        assert_eq!(text, default);
+        assert_ne!(precision(json!({"precision": 5.0})), default);
+    }
+
+    /// A blur on a path or a group has a style of its own, and one in linear light has none, whichever way
+    /// the switch is stored.
+    #[test]
+    fn a_blur_in_linear_light_stored_as_a_number_has_no_style_of_its_own() {
+        for (linear, holds) in [(0, true), (1, false)] {
+            let blur = Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 5.0, "linear": linear}), visible: true };
+            let black = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 1.0);
+            let plain = Node::path(NodeId(8), craft_geom::shapes::rectangle(Rect::new(30.0, 30.0, 130.0, 110.0)), black);
+            let mut group = Node::group(NodeId(9), vec![Arc::new(plain.clone())]);
+            group.appearance.effects.push(blur.clone());
+            let mut path = plain;
+            path.appearance.effects.push(blur);
+            assert_eq!([&path, &group].map(own_style_holds), [holds; 2], "{linear}");
+        }
+    }
+
     #[test]
     fn a_warp_style_requires_the_drawn_look_to_show_stroke_bounds() {
         let doc = Document::new(200.0, 200.0);
@@ -7036,6 +7514,16 @@ mod tests {
         let mut writer = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
         assert!(writer.object_style(&plain, &path).is_none());
         assert!(writer.object_style(&stroked, &path).is_some());
+        // The same Warp with its bend as text and the switch as a number draws the same look.
+        let params = &mut path.appearance.effects[0].params;
+        params["bend"] = "50 %".into();
+        params[vectorcraft_effects::STROKE_BOUNDS] = 1.into();
+        assert!(writer.object_style(&stroked, &path).is_some());
+        assert!(writer.object_style(&plain, &path).is_none());
+        // Without a drawn look, as before a pattern is defined, the style reads whether or not the switch is on.
+        let (appearance, outline) = placed_appearance(&stroked, &path, &writer.gradients, &doc).unwrap();
+        let on = PaintOn::Object(outline.as_ref().map(|p| (p, object_rule(&path))));
+        assert!(writer.reads_without_patterns(&path, &appearance, on));
     }
 
     /// A path with a Warp that the object limit leaves out gives back what it took of the page: the

@@ -4104,7 +4104,764 @@ fn a_linked_cmyk_image_shows_the_colors_convert_to_working_space_keeps() {
 
     exec(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
     let r = exec(&mut s, "file.place", json!({"path": large, "link": true}));
-    assert_eq!((notes(&r), shown_through_own(&s)), (1, vec![false]), "{r}");
+    assert_eq!((notes(&r), shown_through_own(&s)), (0, vec![false]), "{r}");
+}
+
+/// Whether the one image of the document in front is linked.
+fn is_linked(s: &Session) -> bool {
+    matches!(&image_nodes(s)[..], [n] if matches!(&n.kind, vectorcraft_doc::NodeKind::Image(im) if im.link.is_some()))
+}
+
+/// Under Convert to Working Space, a CMYK document converts the inks of a linked CMYK image from the
+/// profile its file embeds into the document's, whether Place or Relink links it and each time the
+/// file is read, as Place converts an embedded one.
+#[test]
+fn a_cmyk_document_converts_the_inks_of_a_linked_image() {
+    let _g = settings();
+    let dir = fresh_dir("linked-cmyk-in-cmyk");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let (path, untagged) = (dir.join("magenta.tif"), dir.join("untagged.tif"));
+    std::fs::write(&path, magenta_cmyk_tiff(Some(&icc))).unwrap();
+    std::fs::write(&untagged, magenta_cmyk_tiff(None)).unwrap();
+    let place = |file: &std::path::Path, link: bool| {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "convert"}));
+        exec(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+        exec(&mut s, "file.place", json!({"path": file, "link": link}));
+        assert_eq!(is_linked(&s), link);
+        s
+    };
+    let want = drawn_image(&place(&path, false));
+    let raw = drawn_image(&place(&untagged, true));
+    assert!(!near_rgb(want, raw), "the inks convert to others: {want:?}, {raw:?}");
+
+    let mut s = place(&path, true);
+    assert_eq!(drawn_image(&s), want, "placed");
+    let id = image_nodes(&s)[0].id.0;
+    std::fs::write(&path, cmyk_tiff(24, [0, 255, 0, 0], Some(&icc))).unwrap();
+    assert_eq!(exec(&mut s, "links.update", json!({"ids": [id]}))["updated"], json!([id]));
+    assert_eq!(drawn_image(&s), want, "read again");
+
+    let mut s = place(&untagged, true);
+    let id = image_nodes(&s)[0].id.0;
+    exec(&mut s, "links.relink", json!({"ids": [id], "path": path}));
+    assert_eq!(drawn_image(&s), want, "relinked");
+    assert_eq!(only_image(&s).0.cmyk_icc_profile(), None, "in the document's profile");
+}
+
+fn unusable_linked_profile_notes(reply: &serde_json::Value) -> usize {
+    reply["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(|note| note.matches(UNUSABLE_CMYK_PROFILE).count() + note.matches("can't be used for its CMYK colors").count())
+        .sum()
+}
+
+#[test]
+fn placing_a_linked_cmyk_image_reports_an_unusable_profile_once() {
+    let _restore = restored_settings();
+    let dir = fresh_dir("place-unusable-linked-profile");
+    let (path, plain) = (dir.join("wrong-profile.tif"), dir.join("no-profile.tif"));
+    let srgb = cms::icc_bytes(cms::SRGB).unwrap();
+    std::fs::write(&path, magenta_cmyk_tiff(Some(&srgb))).unwrap();
+    std::fs::write(&plain, magenta_cmyk_tiff(None)).unwrap();
+    let place = |path: &std::path::Path, link| {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "convert"}));
+        exec(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+        let reply = exec(&mut s, "file.place", json!({"path": path, "link": link}));
+        (unusable_linked_profile_notes(&reply), drawn_image(&s))
+    };
+    let (embedded_notes, embedded) = place(&path, false);
+    let (linked_notes, linked) = place(&path, true);
+    assert_eq!(linked_notes, embedded_notes);
+    assert!(linked_notes > place(&plain, true).0);
+    assert_eq!(linked, embedded);
+    let [_, _, (name, psd)] = magenta_cmyk_files(&broken_cmyk_icc());
+    let psd_path = dir.join(name);
+    std::fs::write(&psd_path, psd).unwrap();
+    assert_eq!(place(&psd_path, true).0, linked_notes);
+}
+
+#[test]
+fn output_reports_a_recovered_linked_images_unusable_profile_once() {
+    let _restore = restored_settings();
+    let dir = fresh_dir("output-unusable-linked-profile");
+    let path = dir.join("wrong-profile.tif");
+    let srgb = cms::icc_bytes(cms::SRGB).unwrap();
+    std::fs::write(&path, cmyk_tiff(300, [0, 255, 0, 0], Some(&srgb))).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "convert"}));
+    exec(&mut s, "file.new", json!({"width": 600, "height": 400, "colorMode": "cmyk"}));
+    let placed = exec(&mut s, "file.place", json!({"path": path, "at": [150, 200]}));
+    exec(&mut s, "file.place", json!({"path": path, "at": [450, 200]}));
+    for blob in std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).images.values_mut() {
+        blob.bytes = blob.proxy.as_ref().unwrap().clone();
+        assert!(blob.is_proxy());
+    }
+    for (command, params) in [("document.export", json!({"format": "pdf"})), ("file.print", json!({ "format": "pdf" }))] {
+        let reply = exec(&mut s, command, params);
+        let count = unusable_linked_profile_notes(&reply);
+        assert!(count > 0, "{command}");
+        assert_eq!(count, unusable_linked_profile_notes(&placed), "{command}");
+    }
+}
+
+#[test]
+fn a_data_set_reports_the_linked_color_note_once_like_relink() {
+    let _restore = restored_settings();
+    let dir = fresh_dir("dataset-unusable-linked-profile");
+    let plain = dir.join("no-profile.tif");
+    let tiff = dir.join("wrong-profile.tif");
+    std::fs::write(&plain, magenta_cmyk_tiff(None)).unwrap();
+    let srgb = cms::icc_bytes(cms::SRGB).unwrap();
+    std::fs::write(&tiff, magenta_cmyk_tiff(Some(&srgb))).unwrap();
+    let [_, _, (name, psd)] = magenta_cmyk_files(&broken_cmyk_icc());
+    let psd_path = dir.join(name);
+    std::fs::write(&psd_path, psd).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "convert"}));
+    exec(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    for _ in 0..2 {
+        exec(&mut s, "file.place", json!({"path": plain}));
+    }
+    let ids: Vec<_> = image_nodes(&s).iter().map(|node| node.id.0).collect();
+    exec(&mut s, "variable.define", json!({"name": "Photo", "kind": "image"}));
+    exec(&mut s, "variable.bind", json!({"variable": "Photo", "ids": ids}));
+    for (row, path) in [("TIFF", tiff), ("PSD", psd_path)] {
+        let relinked = exec(&mut s, "links.relink", json!({"path": path, "ids": ids}));
+        exec(&mut s, "links.relink", json!({"path": plain, "ids": ids}));
+        exec(&mut s, "dataset.new", json!({"name": row, "values": {"Photo": path}}));
+        let selected = exec(&mut s, "dataset.select", json!({"name": row}));
+        assert_eq!(selected["applied"], json!(ids.len()));
+        let count = unusable_linked_profile_notes(&selected);
+        assert_eq!(count, unusable_linked_profile_notes(&relinked), "{row}");
+        assert_eq!(count, 1, "{row}");
+    }
+}
+
+/// A PNG chunk of the type `kind` with `data`. It goes after the first 33 bytes of a PNG, its signature
+/// and `IHDR`.
+#[allow(clippy::unwrap_used, reason = "a test helper: data too long for a chunk fails the test")]
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let body = [&kind[..], data].concat();
+    [&u32::try_from(data.len()).unwrap().to_be_bytes()[..], &body, &crc32fast::hash(&body).to_be_bytes()].concat()
+}
+
+#[test]
+fn a_turned_linked_png_keeps_its_named_color_space() {
+    let _restore = restored_settings();
+    let dir = fresh_dir("turned-linked-png");
+    let (plain, tagged) = (dir.join("plain.png"), dir.join("srgb.png"));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(3, 2, image::Rgb(GREEN)).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    let turned = png_chunk(b"eXIf", exif);
+    let padding = png_chunk(b"vpAg", &vec![0; vectorcraft_doc::source::HEAD]);
+    let named = [&png[..33], &turned, &padding, &png_chunk(b"sRGB", &[0]), &png[33..]].concat();
+    std::fs::write(&plain, [&png[..33], &turned, &padding, &png[33..]].concat()).unwrap();
+    std::fs::write(&tagged, &named).unwrap();
+    let place = |path: &std::path::Path| {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "preserveEmbedded"}));
+        exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+        let reply = exec(&mut s, "file.place", json!({"path": path}));
+        assert_eq!(reply["warnings"], json!([]));
+        let (_, pixels, _) = only_image(&s);
+        assert!(pixels.height() > pixels.width());
+        s
+    };
+    let mut placed_plain = place(&plain);
+    let named_profile = only_image(&place(&tagged)).2;
+    assert!(only_image(&placed_plain).2.is_some());
+    assert!(named_profile.is_none());
+    std::fs::write(&plain, named).unwrap();
+    let id = image_nodes(&placed_plain)[0].id.0;
+    assert_eq!(exec(&mut placed_plain, "links.update", json!({"ids": [id]}))["updated"], json!([id]));
+    assert_eq!(only_image(&placed_plain).2, named_profile);
+}
+
+/// A BMP file of one 24-bit pixel with a header of `size` bytes, 108 or 124, of the color space type
+/// `kind`.
+fn typed_bmp(size: u32, kind: &[u8; 4]) -> Vec<u8> {
+    let start = 14 + size;
+    let mut file = b"BM".to_vec();
+    for field in [start + 4, 0, start, size, 1, 1, 0x0018_0001, 0, 4] {
+        file.extend(field.to_le_bytes());
+    }
+    file.resize(start as usize, 0);
+    file[70..74].copy_from_slice(kind);
+    file.extend([90, 20, 200, 0]);
+    file
+}
+
+/// A BMP file whose header says that its colors are sRGB or calibrated RGB keeps them, and one that
+/// says nothing about them takes the document's profile.
+#[test]
+fn a_bmp_that_names_its_color_space_keeps_its_colors() {
+    let _restore = restored_settings();
+    let dir = fresh_dir("typed-bmp");
+    let path = dir.join("pixel.bmp");
+    let profile_of = |size, kind| {
+        std::fs::write(&path, typed_bmp(size, kind)).unwrap();
+        let mut s = session();
+        exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+        exec(&mut s, "file.place", json!({"path": path}));
+        only_image(&s).2
+    };
+    let unnamed = profile_of(124, b" niW");
+    assert_eq!(unnamed.as_deref(), Some(&cms::icc_bytes(cms::DISPLAY_P3).unwrap()[..]));
+    for (size, kind) in [(124, b"BGRs"), (108, b"BGRs"), (108, b"\0\0\0\0")] {
+        assert_eq!(profile_of(size, kind), None, "{size} {kind:?}");
+    }
+}
+
+/// EXIF data whose ColorSpace is `value`. The first directory only names the Exif directory, which has
+/// that tag.
+fn exif_color_space(value: u16) -> Vec<u8> {
+    let [low, high] = value.to_le_bytes();
+    let first = [1, 0, 0x69, 0x87, 4, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0];
+    let exif = [1, 0, 0x01, 0xa0, 3, 0, 1, 0, 0, 0, low, high, 0, 0, 0, 0, 0, 0];
+    [&b"II\x2a\0\x08\0\0\0"[..], &first, &exif].concat()
+}
+
+/// RGB images of [`GREEN`] without an ICC profile: the name and the bytes of each file, and whether the
+/// file says in another way that its numbers are sRGB.
+#[allow(clippy::unwrap_used, reason = "a test helper: an image that can't be written fails the test")]
+fn green_files_without_a_profile() -> Vec<(&'static str, Vec<u8>, bool)> {
+    use craft_image_codecs::{ChannelLayout, Format, Image, encode};
+    let encoded = |format, color_space| {
+        let samples = GREEN.repeat((GREEN_SIDE * GREEN_SIDE) as usize);
+        let mut image = Image::from_u8(GREEN_SIDE, GREEN_SIDE, ChannelLayout::Rgb, samples).unwrap();
+        image.meta.exif = Some(exif_color_space(color_space));
+        encode(&image, format, &Default::default()).unwrap()
+    };
+    let (jpeg, srgb) = (untagged_green_jpeg(), exif_color_space(1));
+    let named = jpeg_with_exif(&jpeg, &srgb);
+    // The EXIF data comes after the bytes at the start of a file that are read to tell its format.
+    let comment = vec![0; vectorcraft_doc::source::HEAD / 2];
+    let far = (0..2).fold(named.clone(), |file, _| jpeg_with_segment(&file, 0xfe, &comment));
+    let png = untagged_green_png();
+    let gamma = png_chunk(b"gAMA", &45_455u32.to_be_bytes());
+    let chromaticities = [31_270u32, 32_900, 64_000, 33_000, 30_000, 60_000, 15_000, 6_000].map(u32::to_be_bytes).concat();
+    vec![
+        ("named.jpg", named, true),
+        ("far.jpg", far, true),
+        ("uncalibrated.jpg", jpeg_with_exif(&jpeg, &exif_color_space(0xffff)), false),
+        // The data ends within the Exif directory.
+        ("damaged.jpg", jpeg_with_exif(&jpeg, &srgb[..30]), false),
+        ("named.webp", encoded(Format::WebP, 1), true),
+        ("uncalibrated.webp", encoded(Format::WebP, 0xffff), false),
+        ("named.tif", encoded(Format::Tiff, 1), true),
+        ("uncalibrated.tif", encoded(Format::Tiff, 0xffff), false),
+        ("named.png", [&png[..33], &gamma, &png_chunk(b"cHRM", &chromaticities), &png[33..]].concat(), true),
+        ("gamma.png", [&png[..33], &gamma, &png[33..]].concat(), false),
+    ]
+}
+
+/// A session whose document is assigned the RGB profile Display P3.
+fn display_p3_session() -> Session {
+    let mut s = session();
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+    s
+}
+
+/// Checks that the one image of the document in front has the numbers [`GREEN`]: without a profile, as
+/// sRGB, when its file `named` that space, else with the profile Display P3.
+#[allow(clippy::unwrap_used, reason = "a test helper: a built-in profile that can't be read fails the test")]
+fn check_green_in_srgb_or_p3(s: &Session, named: bool, what: &str) {
+    let p3 = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let numbers = GREEN.map(i32::from);
+    let in_p3 = green_through(&p3, &cms::working());
+    assert!(!near_rgb(in_p3, numbers), "the profiles differ: {in_p3:?}");
+    let (_, pixels, icc) = only_image(s);
+    assert!(icc.as_deref() == (!named).then_some(&*p3), "{what}: the profile");
+    for px in end_pixels(&pixels) {
+        assert!(near_rgb(px, numbers), "{what}: {px:?}, not {numbers:?}");
+    }
+    let (got, want) = (drawn_image(s), if named { numbers } else { in_p3 });
+    assert!(near_rgb(got, want), "{what}: shown as {got:?}, not {want:?}");
+}
+
+/// A placed image whose file says without a profile that its numbers are sRGB keeps its colors in a
+/// document of another RGB profile, linked or embedded. The numbers of the others are the document's.
+#[test]
+fn a_placed_image_that_names_srgb_keeps_its_colors() {
+    let _g = settings();
+    let dir = fresh_dir("names-srgb");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    for (name, file, named) in green_files_without_a_profile() {
+        let path = dir.join(name);
+        std::fs::write(&path, file).unwrap();
+        for link in [true, false] {
+            let mut s = display_p3_session();
+            let r = exec(&mut s, "file.place", json!({"path": path, "link": link}));
+            assert_eq!(r["warnings"], json!([]), "{name}, link: {link}");
+            check_green_in_srgb_or_p3(&s, named, &format!("{name}, link: {link}"));
+        }
+    }
+}
+
+/// Every command that reads an image file for an image already in the document looks for the color space
+/// in its EXIF data, and Update Links does so again when another file is at the path.
+#[test]
+fn a_jpeg_is_asked_for_its_color_space_each_time_it_is_read() {
+    let _g = settings();
+    let dir = fresh_dir("names-srgb-again");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (path, first) = (dir.join("photo.jpg"), dir.join("first.png"));
+    std::fs::write(&first, green_png(&cms::icc_bytes(cms::SRGB).unwrap())).unwrap();
+    let [srgb, uncalibrated] = [1, 0xffff].map(|color_space| jpeg_with_exif(&untagged_green_jpeg(), &exif_color_space(color_space)));
+    for (file, other, named) in [(&srgb, &uncalibrated, true), (&uncalibrated, &srgb, false)] {
+        let check = |s: &Session, named: bool, how: &str| check_green_in_srgb_or_p3(s, named, &format!("{how}, names sRGB: {named}"));
+        std::fs::write(&path, file).unwrap();
+        let mut s = display_p3_session();
+        exec(&mut s, "file.place", json!({"path": first}));
+        let id = image_nodes(&s)[0].id.0;
+        exec(&mut s, "links.relink", json!({"ids": [id], "path": path}));
+        check(&s, named, "relinked");
+        check(&opened_again(&mut s, &dir), named, "the document opened again");
+        std::fs::write(&path, other).unwrap();
+        assert_eq!(exec(&mut s, "links.update", json!({"ids": [id]}))["updated"], json!([id]));
+        check(&s, !named, "updated from the other file");
+        exec(&mut s, "links.embed", json!({"ids": [id]}));
+        check(&s, !named, "embedded");
+        exec(&mut s, "links.replaceEmbedded", json!({"ids": [id], "dataBase64": b64(file)}));
+        check(&s, named, "replaced");
+    }
+}
+
+/// An image file that names sRGB without a profile isn't missing one when it opens: the profile that an
+/// answer assigns to a file without one goes neither to the document nor to the image.
+#[test]
+fn an_opened_image_file_that_names_srgb_takes_no_assigned_profile() {
+    let _g = settings();
+    let dir = fresh_dir("names-srgb-open");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let used = json!({"issue": "missing", "model": "rgb", "choice": "assign"});
+    for (name, file, named) in green_files_without_a_profile() {
+        let path = dir.join(name);
+        std::fs::write(&path, file).unwrap();
+        let mut s = session();
+        let r = exec(&mut s, "document.open", json!({"path": path, "profileChoice": "assign", "assignProfile": cms::DISPLAY_P3}));
+        assert_eq!(r.get("profileChoice"), (!named).then_some(&used), "{name}");
+        let ds = s.doc().unwrap();
+        assert_eq!(ds.is_dirty(), !named, "{name}: unsaved changes");
+        assert_eq!(doc_profiles(&ds.doc).0.as_deref(), (!named).then_some(cms::DISPLAY_P3), "{name}");
+        check_green_in_srgb_or_p3(&s, named, name);
+    }
+}
+
+/// `s` saved in `dir` and opened again from there.
+fn opened_again(s: &mut Session, dir: &std::path::Path) -> Session {
+    let document = dir.join("saved.vectorcraft");
+    exec(s, "file.saveAs", json!({"path": document}));
+    let mut again = session();
+    exec(&mut again, "document.open", json!({"path": document}));
+    again
+}
+
+/// Under Off, the RGB numbers of a linked image show through the document's profile, as an embedded
+/// image's do, however it is linked, after each read of its file and while the file is missing. The
+/// link keeps this when the policy changes.
+#[test]
+fn a_linked_rgb_image_under_off_shows_its_numbers_in_the_document() {
+    let _g = settings();
+    let dir = fresh_dir("linked-rgb-off");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    // Larger than a preview, so that the document saves one.
+    let green = |side: u32| tagged_png(&image::RgbImage::from_pixel(side, side, image::Rgb(GREEN)).into(), &icc);
+    let (path, other) = (dir.join("green.png"), dir.join("white.png"));
+    std::fs::write(&path, green(300)).unwrap();
+    std::fs::write(&other, tagless_png()).unwrap();
+    let numbers = GREEN.map(i32::from);
+    let own = green_through(&icc, &cms::working());
+    assert!(!near_rgb(own, numbers), "the profiles differ: {own:?}");
+    let check = |s: &Session, how: &str| {
+        assert!(is_linked(s), "{how}");
+        let got = drawn_image(s);
+        assert!(near_rgb(got, numbers), "{how}: {got:?}, not {numbers:?}");
+    };
+
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "off"}));
+    let r = exec(&mut s, "file.place", json!({"path": path}));
+    assert_eq!(r["warnings"], json!([]), "it has the colors of an embedded one");
+    check(&s, "placed");
+    let id = image_nodes(&s)[0].id.0;
+    exec(&mut s, "links.relink", json!({"ids": [id], "path": other}));
+    exec(&mut s, "variable.define", json!({"name": "Photo", "kind": "image"}));
+    exec(&mut s, "variable.bind", json!({"variable": "Photo", "ids": [id]}));
+    exec(&mut s, "dataset.new", json!({"name": "Green", "values": {"Photo": path}}));
+    exec(&mut s, "dataset.select", json!({"name": "Green"}));
+    check(&s, "from a data set");
+    exec(&mut s, "links.relink", json!({"ids": [id], "path": other}));
+    exec(&mut s, "links.relink", json!({"ids": [id], "path": path}));
+    check(&s, "relinked");
+
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "preserveEmbedded"}));
+    std::fs::write(&path, green(320)).unwrap();
+    assert_eq!(exec(&mut s, "links.update", json!({"ids": [id]}))["updated"], json!([id]));
+    check(&s, "read again under another policy");
+    let opened = opened_again(&mut s, &dir);
+    assert!(!only_image(&opened).0.is_proxy(), "its file was read");
+    check(&opened, "opened again");
+    std::fs::remove_file(&path).unwrap();
+    let mut missing = opened_again(&mut s, &dir);
+    assert!(only_image(&missing).0.is_proxy(), "its file is missing");
+    check(&missing, "with its preview");
+
+    std::fs::write(&path, green(320)).unwrap();
+    let id = image_nodes(&missing)[0].id.0;
+    exec(&mut missing, "links.embed", json!({"ids": [id]}));
+    let got = drawn_image(&missing);
+    assert!(!is_linked(&missing) && near_rgb(got, numbers), "embedded: {got:?}, not {numbers:?}");
+}
+
+/// The RGB numbers of a file without a profile are read in the document's RGB profile under every
+/// policy: Place gives the image that profile, linked or embedded, and so do Relink and Replace Image.
+/// In an sRGB document the image keeps its file's bytes, and a PNG that says its colors are sRGB keeps
+/// them in every document.
+#[test]
+fn an_rgb_image_without_a_profile_takes_the_documents() {
+    let _g = settings();
+    let dir = fresh_dir("untagged-rgb");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let png = untagged_green_png();
+    let marked = vectorcraft_render::encode::png::with_srgb(png.clone());
+    let red = tagged_png(&image::RgbImage::from_pixel(8, 8, image::Rgb([255, 0, 0])).into(), &cms::icc_bytes(cms::SRGB).unwrap());
+    let (path, srgb, first) = (dir.join("green.png"), dir.join("srgb.png"), dir.join("red.png"));
+    for (file, bytes) in [(&path, &png), (&srgb, &marked), (&first, &red)] {
+        std::fs::write(file, bytes).unwrap();
+    }
+    let p3 = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let numbers = GREEN.map(i32::from);
+    let in_p3 = green_through(&p3, &cms::working());
+    assert!(!near_rgb(in_p3, numbers), "the profiles differ: {in_p3:?}");
+    let start = |policy: &str, profile: &str| {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy}));
+        exec(&mut s, "edit.assignProfile", json!({"rgb": profile}));
+        s
+    };
+    let check = |s: &Session, how: &str| {
+        let (_, pixels, kept) = only_image(s);
+        assert_eq!(kept.as_deref(), Some(&*p3), "{how}");
+        assert_eq!(end_pixels(&pixels), [numbers; 2], "{how}");
+        let got = drawn_image(s);
+        assert!(near_rgb(got, in_p3), "{how}: {got:?}, not {in_p3:?}");
+    };
+    for policy in ["off", "preserveEmbedded", "convert"] {
+        for link in [true, false] {
+            let how = format!("{policy}, link: {link}");
+            let mut s = start(policy, cms::DISPLAY_P3);
+            let r = exec(&mut s, "file.place", json!({"path": path, "link": link}));
+            assert_eq!(r["warnings"], json!([]), "{how}");
+            assert_eq!(is_linked(&s), link, "{how}");
+            check(&s, &how);
+
+            let mut s = start(policy, cms::SRGB);
+            exec(&mut s, "file.place", json!({"path": path, "link": link}));
+            assert!(only_image(&s).0.bytes.as_slice() == png.as_slice(), "{how}: in an sRGB document");
+            let mut s = start(policy, cms::DISPLAY_P3);
+            exec(&mut s, "file.place", json!({"path": srgb, "link": link}));
+            assert!(only_image(&s).0.bytes.as_slice() == marked.as_slice(), "{how}: marked as sRGB");
+        }
+        let mut s = start(policy, cms::DISPLAY_P3);
+        exec(&mut s, "file.place", json!({"path": first}));
+        let id = image_nodes(&s)[0].id.0;
+        exec(&mut s, "links.relink", json!({"ids": [id], "path": path}));
+        check(&s, &format!("{policy}, relinked"));
+        exec(&mut s, "links.embed", json!({"ids": [id]}));
+        check(&s, &format!("{policy}, relinked and embedded"));
+        let mut s = start(policy, cms::DISPLAY_P3);
+        exec(&mut s, "file.place", json!({"path": first, "link": false}));
+        let id = image_nodes(&s)[0].id.0;
+        exec(&mut s, "links.replaceEmbedded", json!({"ids": [id], "dataBase64": b64(&png)}));
+        check(&s, &format!("{policy}, replaced"));
+    }
+
+    // The link keeps the profile it was made with, and an image read ahead of Place takes the one the
+    // document has when it is placed.
+    let mut s = start("preserveEmbedded", cms::DISPLAY_P3);
+    exec(&mut s, "file.place", json!({"path": path}));
+    check(&opened_again(&mut s, &dir), "opened again");
+    let mut s = start("preserveEmbedded", cms::SRGB);
+    let read = s.prepare_place(&json!({"path": path})).unwrap().read().unwrap();
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+    s.place_read(read).unwrap();
+    check(&s, "read ahead");
+}
+
+/// The files that the SVG in the reply `r` shows, in order; none for a reply without text.
+fn hrefs(r: &serde_json::Value) -> Vec<&str> {
+    r["text"].as_str().unwrap_or_default().split("href=\"").skip(1).filter_map(|rest| rest.split('"').next()).collect()
+}
+
+/// An SVG with linked images holds the pixels of an image whose colors the document makes otherwise
+/// than its file, and links to the file of one that shows the file's own colors.
+#[test]
+fn an_svg_links_only_to_files_that_show_the_colors_of_the_document() {
+    let _g = settings();
+    let dir = fresh_dir("svg-linked-policy");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    // Larger than a preview, so that the document saves one.
+    let green = |profile: &str| tagged_png(&image::RgbImage::from_pixel(300, 20, image::Rgb(GREEN)).into(), &cms::icc_bytes(profile).unwrap());
+    let path = dir.join("green.png");
+    let links_to_file = |s: &mut Session| {
+        let r = exec(s, "document.serialize", json!({"format": "svg", "images": "link", "preserveEditing": false}));
+        let links = hrefs(&r).iter().map(|href| href.ends_with("green.png")).collect::<Vec<_>>();
+        (links, r["warnings"].as_array().map_or(0, Vec::len))
+    };
+    // Under Off, an sRGB file shows its own colors in an sRGB document.
+    for (policy, profile, links) in [("preserveEmbedded", cms::WIDE_GAMUT_RGB, true), ("off", cms::WIDE_GAMUT_RGB, false), ("off", cms::SRGB, true)] {
+        std::fs::write(&path, green(profile)).unwrap();
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy}));
+        exec(&mut s, "file.place", json!({"path": path}));
+        assert_eq!(links_to_file(&mut s), (vec![links], 0), "{policy}, {profile}");
+        if !links {
+            exec(&mut s, "file.saveAs", json!({"path": dir.join("saved.vectorcraft")}));
+            std::fs::remove_file(&path).unwrap();
+            let mut missing = opened_again(&mut s, &dir);
+            assert!(only_image(&missing).0.is_proxy(), "the file is missing");
+            assert_eq!(links_to_file(&mut missing), (vec![false], 1), "the preview, with a warning");
+        }
+    }
+}
+
+#[test]
+fn shared_link_previews_recover_each_color_rule() {
+    use vectorcraft_doc::{LinkedPixels, NodeKind};
+    let _restore = restored_settings();
+    let dir = fresh_dir("shared-link-preview-colors");
+    let path = dir.join("green.png");
+    let icc = cms::icc_bytes(cms::SRGB).unwrap();
+    std::fs::write(&path, tagged_png(&image::RgbImage::from_pixel(300, 40, image::Rgb(GREEN)).into(), &icc)).unwrap();
+
+    let mut s = session();
+    exec(&mut s, "file.new", json!({"width": 700, "height": 400}));
+    for (policy, x) in [("preserveEmbedded", 150), ("off", 350), ("off", 550)] {
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy, "rgb": cms::SRGB}));
+        exec(&mut s, "file.place", json!({"path": path, "at": [x, 200]}));
+    }
+    let mut images = image_nodes(&s);
+    images.sort_by_key(|n| n.id);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Image(im) = &mut doc.node_mut(images[2].id).unwrap().kind else { panic!("an image") };
+    im.link.as_mut().unwrap().pixels = LinkedPixels::Numbers { rgb: cms::DISPLAY_P3.to_owned() };
+    let original_key = im.key.clone();
+    assert_eq!(doc.images.len(), 1, "all three links start with shared pixels");
+
+    let opened = opened_again(&mut s, &dir);
+    let doc = &opened.doc().unwrap().doc;
+    let mut images = image_nodes(&opened);
+    images.sort_by_key(|n| n.id);
+    let keys: Vec<_> = images
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Image(im) => Some(&im.key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys[0], &original_key);
+    assert_eq!(keys[0], keys[1], "equal colors share an image");
+    assert_ne!(keys[0], keys[2], "different colors have a separate image");
+    assert_ne!(doc.images[keys[0]].bytes, doc.images[keys[2]].bytes);
+
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let blob = doc.images.get_mut(&original_key).unwrap();
+    blob.bytes = blob.proxy.as_ref().unwrap().clone();
+    assert!(blob.is_proxy());
+    let reply = exec(&mut s, "document.serialize", json!({"format": "svg", "images": "embed", "preserveEditing": false}));
+    let embedded: std::collections::BTreeSet<_> = reply["text"]
+        .as_str()
+        .unwrap()
+        .split("href=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .filter(|href| href.starts_with("data:image/"))
+        .collect();
+    assert_eq!(embedded.len(), 2, "output holds both sets of colors");
+}
+
+#[test]
+fn missing_links_keep_their_shared_preview_in_either_order() {
+    use vectorcraft_doc::{LinkedPixels, NodeKind};
+    let _restore = restored_settings();
+    for missing in [0, 1] {
+        let dir = fresh_dir("missing-shared-link-preview");
+        let paths = [dir.join("first.png"), dir.join("second.png")];
+        let icc = cms::icc_bytes(cms::SRGB).unwrap();
+        let png = tagged_png(&image::RgbImage::from_pixel(300, 40, image::Rgb(GREEN)).into(), &icc);
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "preserveEmbedded", "rgb": cms::SRGB}));
+        let ids = paths.each_ref().map(|path| {
+            std::fs::write(path, &png).unwrap();
+            let placed = exec(&mut s, "file.place", json!({"path": path, "link": true}));
+            vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap())
+        });
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Image(im) = &mut doc.node_mut(ids[1 - missing]).unwrap().kind else { panic!("an image") };
+        im.link.as_mut().unwrap().pixels = LinkedPixels::Numbers { rgb: cms::DISPLAY_P3.to_owned() };
+        let original_key = im.key.clone();
+        let preview = doc.images[&original_key].proxy.clone().unwrap();
+        assert_eq!(doc.images.len(), 1);
+        std::fs::remove_file(&paths[missing]).unwrap();
+
+        let opened = opened_again(&mut s, &dir);
+        let doc = &opened.doc().unwrap().doc;
+        let keys = ids.map(|id| {
+            let NodeKind::Image(im) = &doc.node(id).unwrap().kind else { panic!("an image") };
+            &im.key
+        });
+        assert_eq!(keys[missing], &original_key);
+        assert_eq!(doc.images[keys[missing]].bytes, preview);
+        assert_ne!(keys[1 - missing], keys[missing]);
+        assert!(!doc.images[keys[1 - missing]].is_proxy());
+    }
+}
+
+#[test]
+fn svg_embeds_a_color_policy_link_when_the_source_changes() {
+    let _restore = restored_settings();
+    let dir = fresh_dir("svg-changed-policy-source");
+    let path = dir.join("green.png");
+    let green =
+        |profile: &str, width| tagged_png(&image::RgbImage::from_pixel(width, 40, image::Rgb(GREEN)).into(), &cms::icc_bytes(profile).unwrap());
+    std::fs::write(&path, green(cms::SRGB, 300)).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "off", "rgb": cms::SRGB}));
+    exec(&mut s, "file.place", json!({"path": path}));
+    let svg = |s: &mut Session| exec(s, "document.serialize", json!({"format": "svg", "images": "link", "preserveEditing": false}));
+    let unchanged = svg(&mut s);
+    let links: Vec<_> = hrefs(&unchanged).iter().map(|href| href.ends_with("green.png")).collect();
+    assert_eq!(links, [true], "an unchanged file supplies the same colors");
+    std::fs::write(&path, green(cms::WIDE_GAMUT_RGB, 320)).unwrap();
+    let changed = svg(&mut s);
+    let sidecar = changed["linked"][0]["name"].as_str().unwrap();
+    assert_eq!(hrefs(&changed), [sidecar], "the changed file supplies different colors, so the SVG uses the exported pixels");
+}
+
+/// Under Off, a linked image whose file has the document's profile keeps showing its numbers when the
+/// file is saved with another one, and Update Links reports a JPEG whose pixels are cut short.
+#[test]
+fn a_link_made_under_off_reads_the_numbers_of_every_later_file() {
+    let _g = settings();
+    let dir = fresh_dir("linked-off-later");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let path = dir.join("green.jpg");
+    std::fs::write(&path, green_jpeg(&cms::icc_bytes(cms::SRGB).unwrap())).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "off"}));
+    exec(&mut s, "file.place", json!({"path": path}));
+    let first = drawn_image(&s);
+    let wide = green_jpeg(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
+    std::fs::write(&path, &wide).unwrap();
+    let ids = json!({"ids": [image_nodes(&s)[0].id.0]});
+    assert_eq!(exec(&mut s, "links.update", ids.clone())["updated"], ids["ids"]);
+    let got = drawn_image(&s);
+    assert!(near_rgb(got, first), "{got:?}, not {first:?}");
+
+    // Two links that show one file alike and take other colors from it later are read apart.
+    std::fs::write(&path, green_jpeg(&cms::icc_bytes(cms::SRGB).unwrap())).unwrap();
+    let mut both = session();
+    for policy in ["preserveEmbedded", "off"] {
+        exec(&mut both, "edit.colorSettings", json!({"rgbPolicy": policy}));
+        exec(&mut both, "file.place", json!({"path": path}));
+    }
+    let keys = |s: &Session| {
+        let key = |n: &vectorcraft_doc::Node| if let vectorcraft_doc::NodeKind::Image(im) = &n.kind { im.key.clone() } else { String::new() };
+        image_nodes(s).iter().map(key).collect::<std::collections::BTreeSet<_>>().len()
+    };
+    assert_eq!(keys(&both), 1, "one image");
+    std::fs::write(&path, &wide).unwrap();
+    exec(&mut both, "links.update", json!({}));
+    assert_eq!(keys(&both), 2, "with the profile of the file and without it");
+
+    // The scan starts at the last SOS marker.
+    let scan = wide.windows(2).rposition(|w| w == [0xff, 0xda]).unwrap();
+    std::fs::write(&path, &wide[..scan]).unwrap();
+    let kept = only_image(&s).0;
+    let updated = s.execute("links.update", &ids);
+    assert!(updated.is_err() || updated.as_ref().is_ok_and(|r| r["updated"] == json!([])), "{updated:?}");
+    assert!(only_image(&s).0.bytes == kept.bytes, "the image stays");
+}
+
+/// Place and Update Links read the palette of a Targa file alike: an unchanged file keeps its image.
+#[test]
+fn a_targa_palette_of_grays_is_read_alike_by_place_and_update() {
+    let _g = settings();
+    let dir = fresh_dir("linked-targa-palette");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let path = dir.join("grays.tga");
+    // 2 x 2 pixels of 8 bits, with a palette of two 24-bit colors.
+    let header = [0, 1, 1, 0, 0, 2, 0, 24, 0, 0, 0, 0, 2, 0, 2, 0, 8, 0];
+    std::fs::write(&path, [&header[..], &[90, 90, 90, 200, 200, 200], &[0, 1, 1, 0]].concat()).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+    exec(&mut s, "file.place", json!({"path": path}));
+    let placed = only_image(&s);
+    let ids = json!({"ids": [image_nodes(&s)[0].id.0]});
+    assert_eq!(exec(&mut s, "links.update", ids.clone())["updated"], ids["ids"]);
+    let updated = only_image(&s);
+    assert_eq!((updated.0.content_key(), updated.2), (placed.0.content_key(), placed.2));
+}
+
+/// Update Links says when the profile a link names is not loaded any more.
+#[test]
+fn a_link_whose_profile_is_gone_is_read_with_a_warning() {
+    const NAME: &str = "Gone";
+    let _g = settings();
+    let dir = fresh_dir("linked-profile-gone");
+    let _reset = ColorSettingsReset { profile: Some(NAME), paths: vec![] };
+    let (icc, path) = (dir.join("gone.icc"), dir.join("green.png"));
+    std::fs::write(&icc, icc_named(NAME)).unwrap();
+    std::fs::write(&path, untagged_green_png()).unwrap();
+    let mut s = session();
+    exec(&mut s, "color.loadProfile", json!({"path": icc}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": NAME}));
+    exec(&mut s, "file.place", json!({"path": path}));
+    let ids = json!({"ids": [image_nodes(&s)[0].id.0]});
+    let named = |r: &serde_json::Value| r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| w.as_str().unwrap().contains(NAME)).count());
+    assert_eq!(named(&exec(&mut s, "links.update", ids.clone())), 0);
+    exec(&mut s, "edit.assignProfile", json!({"rgb": null}));
+    cms::unregister_icc(NAME);
+    assert_eq!(named(&exec(&mut s, "links.update", ids)), 1);
+}
+
+/// The inks of a linked image are converted with the rendering intent and the black-point compensation
+/// Color Settings had when it was linked, also when its file is read after they change.
+#[test]
+fn a_linked_cmyk_image_keeps_the_intent_it_converts_with() {
+    let _g = restored_settings();
+    let dir = fresh_dir("linked-cmyk-intent");
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let path = dir.join("inks.tif");
+    // Paper and dark inks, which the intents and black-point compensation convert to other amounts.
+    std::fs::write(&path, cmyk_tiff(16, [40, 30, 30, 235], Some(&icc))).unwrap();
+    let absolute = json!({"cmykPolicy": "convert", "intent": "absoluteColorimetric", "bpc": false});
+    let relative = json!({"cmykPolicy": "convert", "intent": "relativeColorimetric", "bpc": true});
+    let place = |settings: &serde_json::Value| {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", settings.clone());
+        exec(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+        exec(&mut s, "file.place", json!({"path": path}));
+        s
+    };
+    let other = only_image(&place(&absolute)).0.content_key();
+    let mut s = place(&relative);
+    let first = only_image(&s).0.content_key();
+    assert_ne!(first, other, "the settings convert the inks to other amounts");
+    exec(&mut s, "edit.colorSettings", absolute);
+    let ids = json!({"ids": [image_nodes(&s)[0].id.0]});
+    assert_eq!(exec(&mut s, "links.update", ids.clone())["updated"], ids["ids"]);
+    assert_eq!(only_image(&s).0.content_key(), first, "converted as before");
 }
 
 /// A linked CMYK image that Embed Image can't convert, such as for lack of memory, keeps its inks and its
@@ -5132,9 +5889,9 @@ fn an_image_whose_policy_changes_later_is_converted_ahead_too() {
     }
 }
 
-/// An image whose profile can't be used is embedded as its file has it when the policy converts
-/// colors, and the reply says so: a damaged RGB profile, and an RGB profile in a CMYK file. Under Off
-/// it is embedded as its file has it too, also in a document with an RGB profile of its own.
+/// An image whose profile can't be used keeps its numbers when the policy converts colors, and the
+/// reply says so: a damaged RGB profile, and an RGB profile in a CMYK file. Under Off it keeps them
+/// too. RGB numbers are given the document's own RGB profile, as those of a file without one are.
 #[test]
 fn an_unusable_embedded_profile_is_reported_instead_of_converted() {
     let _g = settings();
@@ -5147,10 +5904,15 @@ fn an_unusable_embedded_profile_is_reported_instead_of_converted() {
             exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy, "cmykPolicy": policy}));
             exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
             let r = exec(&mut s, "file.place", json!({"name": name, "dataBase64": b64(bytes)}));
-            assert_eq!(image_nodes(&s).len(), 1, "{name}, {policy}");
-            let images = &s.doc().unwrap().doc.images;
-            assert_eq!(images.len(), 1, "{name}, {policy}");
-            assert!(images.values().all(|blob| blob.bytes.as_slice() == bytes.as_slice()), "{name}, {policy}: kept as it is");
+            if model == "RGB" {
+                let (_, pixels, kept) = only_image(&s);
+                assert_eq!(kept.as_deref(), Some(&*cms::icc_bytes(cms::DISPLAY_P3).unwrap()), "{policy}");
+                assert_eq!(end_pixels(&pixels), [GREEN.map(i32::from); 2], "{policy}");
+            } else {
+                assert_eq!(image_nodes(&s).len(), 1, "{policy}");
+                let images: Vec<_> = s.doc().unwrap().doc.images.values().map(|blob| blob.bytes.as_slice()).collect();
+                assert!(images == [bytes.as_slice()], "{policy}: kept as it is");
+            }
             let warnings = r["warnings"].as_array().unwrap();
             assert_eq!(warnings.len(), usize::from(policy == "convert"), "{name}, {policy}: {warnings:?}");
             for warning in warnings {
@@ -5178,21 +5940,36 @@ fn green_tiff_of((width, height): (u32, u32), ppi: f64, icc: &[u8]) -> Vec<u8> {
     write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi, icc: Some(icc), xmp: None }).unwrap()
 }
 
-/// A JPEG of [`GREEN`] with the ICC profile `icc`.
+/// A JPEG of [`GREEN`] without a profile.
 #[allow(clippy::unwrap_used, reason = "a test helper: a JPEG that can't be written fails the test")]
-fn green_jpeg(icc: &[u8]) -> Vec<u8> {
+fn untagged_green_jpeg() -> Vec<u8> {
     let mut plain = Vec::new();
     let img = image::RgbImage::from_pixel(GREEN_SIDE, GREEN_SIDE, image::Rgb(GREEN));
     img.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut plain, 100)).unwrap();
-    vectorcraft_doc::cmyk::jpeg_with_icc(&plain, icc).unwrap()
+    plain
+}
+
+/// A JPEG of [`GREEN`] with the ICC profile `icc`.
+#[allow(clippy::unwrap_used, reason = "a test helper: a profile that can't be written fails the test")]
+fn green_jpeg(icc: &[u8]) -> Vec<u8> {
+    vectorcraft_doc::cmyk::jpeg_with_icc(&untagged_green_jpeg(), icc).unwrap()
+}
+
+/// JPEG `jpeg` with a segment of `data` and the marker `marker` before its other ones.
+#[allow(clippy::unwrap_used, reason = "a test helper: data too long for a segment fails the test")]
+fn jpeg_with_segment(jpeg: &[u8], marker: u8, data: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(data.len() + 2).unwrap().to_be_bytes();
+    [&jpeg[..2], &[0xff, marker], &len, data, &jpeg[2..]].concat()
+}
+
+/// JPEG `jpeg` with the EXIF data `exif`.
+fn jpeg_with_exif(jpeg: &[u8], exif: &[u8]) -> Vec<u8> {
+    jpeg_with_segment(jpeg, 0xe1, &[&b"Exif\0\0"[..], exif].concat())
 }
 
 /// JPEG `jpeg` with an EXIF block whose Orientation turns it a quarter.
-#[allow(clippy::unwrap_used, reason = "a test helper: an EXIF block too long for its segment fails the test")]
 fn turned_jpeg(jpeg: &[u8]) -> Vec<u8> {
-    let exif = [b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0".as_slice(), &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0], &[0; 4]].concat();
-    let len = u16::try_from(exif.len() + 2).unwrap().to_be_bytes();
-    [&jpeg[..2], &[0xff, 0xe1], &len, &exif, &jpeg[2..]].concat()
+    jpeg_with_exif(jpeg, &[b"II\x2a\0\x08\0\0\0\x01\0".as_slice(), &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0], &[0; 4]].concat())
 }
 
 /// Little-endian TIFF `tiff`, which names no orientation, with one that turns it a quarter: its
@@ -5772,17 +6549,6 @@ fn the_question_about_an_image_file_is_about_its_image() {
     let mut table = [[90; 3]; 256];
     let core_gray = bmp(true, &table);
     table[255] = [90, 90, 91];
-    // A BMP file of one 24-bit pixel with a 124-byte header of the color space type `kind`.
-    let typed_bmp = |kind: &[u8; 4]| {
-        let mut file = b"BM".to_vec();
-        for field in [142u32, 0, 138, 124, 1, 1, 0x0018_0001, 0, 4] {
-            file.extend(field.to_le_bytes());
-        }
-        file.resize(138, 0);
-        file[70..74].copy_from_slice(kind);
-        file.extend([90, 20, 200, 0]);
-        file
-    };
     let mut rgb_bmp = std::io::Cursor::new(Vec::new());
     image::RgbImage::from_pixel(4, 4, image::Rgb([90; 3])).write_to(&mut rgb_bmp, image::ImageFormat::Bmp).unwrap();
     // Inks with an alpha channel are read into RGB.
@@ -5851,7 +6617,13 @@ fn the_question_about_an_image_file_is_about_its_image() {
     let [_, (_, one_way_jpeg), _] = magenta_cmyk_files(&one_way);
     let name_of = |icc: &[u8]| Some(cms::IccProfile::from_bytes(None, icc).unwrap().name);
     let (mismatch, missing) = (ProfileIssue::Mismatch, ProfileIssue::Missing);
-    for (name, bytes, want) in [
+    let png = untagged_green_png();
+    let png_in_p3 = [&png[..33], &png_chunk(b"cICP", &[12, 13, 0, 1]), &png[33..]].concat();
+    let without_a_profile = green_files_without_a_profile().into_iter().map(|(name, bytes, named)| {
+        let asked = (!named).then_some((missing, Rgb, None, "assignWorking"));
+        (name, bytes, asked)
+    });
+    for (name, bytes, want) in without_a_profile.chain([
         ("wide.png", green_png(&wide), Some((mismatch, Rgb, name_of(&wide), "convert"))),
         ("wide.jpg", green_jpeg(&wide), Some((mismatch, Rgb, name_of(&wide), "convert"))),
         ("wide.tif", green_tiff(&wide), Some((mismatch, Rgb, name_of(&wide), "convert"))),
@@ -5867,9 +6639,13 @@ fn the_question_about_an_image_file_is_about_its_image() {
         ("core-gray.bmp", core_gray, None),
         ("core-color.bmp", bmp(true, &table), Some((missing, Rgb, None, "assignWorking"))),
         ("rgb.bmp", rgb_bmp.into_inner(), Some((missing, Rgb, None, "assignWorking"))),
-        ("srgb.bmp", typed_bmp(b"BGRs"), Some((missing, Rgb, None, "assignWorking"))),
-        ("embedded.bmp", typed_bmp(b"DEBM"), None),
-        ("linked.bmp", typed_bmp(b"KNIL"), None),
+        ("srgb.bmp", typed_bmp(124, b"BGRs"), None),
+        ("srgb.png", vectorcraft_render::encode::png::with_srgb(untagged_green_png()), None),
+        // The image shows the numbers of these two as sRGB, which isn't the space they name.
+        ("calibrated.bmp", typed_bmp(124, b"\0\0\0\0"), Some((missing, Rgb, None, "assignWorking"))),
+        ("p3.png", png_in_p3, Some((missing, Rgb, None, "assignWorking"))),
+        ("embedded.bmp", typed_bmp(124, b"DEBM"), None),
+        ("linked.bmp", typed_bmp(124, b"KNIL"), None),
         ("press.tif", magenta_cmyk_tiff(Some(&press)), Some((mismatch, Cmyk, name_of(&press), "discard"))),
         ("own.tif", magenta_cmyk_tiff(Some(&own_press)), None),
         ("plain.tif", magenta_cmyk_tiff(None), Some((missing, Cmyk, None, "leave"))),
@@ -5884,7 +6660,7 @@ fn the_question_about_an_image_file_is_about_its_image() {
         ("wide-big.tif", big_tiff(&wide), Some((mismatch, Rgb, name_of(&wide), "convert"))),
         ("swapped.jp2", jpeg_2000, Some((mismatch, Rgb, name_of(&swapped), "convert"))),
         ("plain.jp2", include_bytes!("fixtures/jpeg2000/checker.jp2").to_vec(), None),
-    ] {
+    ]) {
         let read = |p: &serde_json::Value, ask: bool| read_for_open_asking(name, &bytes, None, p, false, false, ask).unwrap();
         let asked = read(&json!({}), true).question();
         assert_eq!(asked.map(|q| (q.issue, q.model, q.profile, q.default.id())), want, "{name}");
@@ -7374,8 +8150,10 @@ fn embed_image_reads_a_key_color_in_srgb_in_the_numbers_of_the_image() {
     let masked = ImageBlob::png(masked.into_inner());
     for (policy, preview) in [("off", false), ("off", true), ("convert", false), ("convert", true)] {
         let mut s = session();
-        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy}));
+        // Linked with the profile of its file.
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "preserveEmbedded"}));
         exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy}));
         let node = image_nodes(&s)[0].clone();
         let NodeKind::Image(im) = &node.kind else { panic!("an image") };
         let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);

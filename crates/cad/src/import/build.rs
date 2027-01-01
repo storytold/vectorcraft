@@ -864,7 +864,7 @@ impl<'d, 'a> Build<'d, 'a> {
             warnings.push(format!("entities of these types are left out: {}", list.join(", ")));
         }
         if bounds.is_none() {
-            warnings.push(format!("the {} layout has no art", layout.name));
+            warnings.push(format!("the {}{}", layout.name, crate::note_kind::NO_ART));
         }
         Ok(Built { document: doc, warnings, refused })
     }
@@ -2735,6 +2735,33 @@ mod tests {
         // Desktop saves use the file's per-chunk limits.
         assert_eq!(SAVE_LIMITS.is_none(), !cfg!(target_family = "wasm"));
         assert!(!run(None).warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
+    }
+
+    /// What the import leaves out or changes is a loss. A limit of the saved copy, a check that was not made
+    /// and an empty layout, whatever its name, are not.
+    #[test]
+    fn warnings_tell_whether_the_drawing_holds_more_than_the_document() {
+        for note in [
+            NESTED,
+            TOO_MANY,
+            UNGROUPED,
+            TOO_MANY_POINTS,
+            TOO_MUCH_BLOCK_WORK,
+            TOO_MANY_DASHES,
+            TOO_SMALL,
+            TOO_MUCH_TEXT,
+            UNWRAPPED,
+            PLOT_LOST,
+            NO_IMAGE_FILE,
+            FAR_CLIPS,
+            IMAGE_SIZE,
+        ] {
+            assert!(crate::is_loss(note), "{note}");
+        }
+        let empty = format!("the left out{}", crate::note_kind::NO_ART);
+        for note in [TOO_LARGE_TO_SAVE, UNCHECKED_COLUMNS, &empty] {
+            assert!(!crate::is_loss(note), "{note}");
+        }
     }
 
     /// Two dashes and two dots: the group, its two paths and four pieces, in 8 path elements.

@@ -41,8 +41,6 @@ const MAX_SUB: usize = 4000;
 /// each reach it still add up. Six times what one track at its own cap draws, so it bites only
 /// where the caps were multiplying.
 const MAX_ANCHORS: usize = 2_000_000;
-/// Nodes [`anchors_of`] walks into before it gives up and charges the whole budget.
-const MAX_WALK: usize = 10_000;
 /// Bound extra splits in one piece even when an imported profile supplies many width points.
 const MAX_WIDTH_BREAKS: usize = 256;
 /// Points on each side of the box an Auto-Sliced pattern brush corner masks its tiles with.
@@ -2086,24 +2084,28 @@ fn run_corners(a: &ArtBrush, t: &Track, along: AlongMap) -> Vec<(usize, f64)> {
 
 /// An art brush's art along `bp`. With a width that follows the pen (its pressure, tilt, bearing
 /// or rotation), the art is as wide as what `stroke` recorded at each point gives (half way
-/// without a recording). The copies come off `room`.
-pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut Room<'_>) -> Vec<Node> {
-    let mut out = vec![];
+/// without a recording). The copies come off `room`. `anchors`: those of the stroke's art so far, to
+/// which the copies add theirs.
+pub(crate) fn art(
+    a: &ArtBrush,
+    bp: &BezPath,
+    weight: f64,
+    stroke: &StrokeLayer,
+    origin: Vec2,
+    anchors: &mut usize,
+    room: &mut Room<'_>,
+) -> Vec<Node> {
+    let mut out = Budget { out: vec![], anchors: *anchors, room };
     each_run(a, bp, weight, stroke, origin, &mut |t, run, (art, b), cross, width| {
-        if !room.start(art) {
-            return ControlFlow::Break(());
-        }
-        let piece = run_map(a, run, b, cross, width).and_then(|(along, cross)| {
+        let placed = out.place(art, || {
+            let (along, cross) = run_map(a, run, b, cross, width)?;
             let corners = run_corners(a, t, along);
             bend_widened(t, art, b, along, cross, &WidthVariation { corners: &corners, ..*width })
         });
-        if let Some(n) = piece {
-            room.charge(&n, || anchors_of(&n));
-            out.push(n);
-        }
-        ControlFlow::Continue(())
+        if placed { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
     });
-    out
+    *anchors = out.anchors;
+    out.out
 }
 
 /// At least as many objects and points as [`art`] works out for `bp`, counted before any is made: each
@@ -2313,9 +2315,19 @@ fn spacing_width(art: &Node, bounds: Rect) -> f64 {
 }
 
 /// The width the renderer spaces copies of the scatter brush's artwork by, or None when the
-/// artwork has no geometric bounds and the renderer places no copy.
+/// artwork has no geometric bounds and the renderer places no copy. An inline graphic of unknown size in
+/// the artwork's type counts as a square; [`scatter_art_width_in`] takes its size from the document.
 pub fn scatter_art_width(sc: &Scatter) -> Option<f64> {
-    sc.art.geometric_bounds().map(|b| spacing_width(&sc.art, b))
+    measured_width(&crate::type_boxes::measured_art(None, &sc.art))
+}
+
+/// [`scatter_art_width`] in `doc`, whose symbols give the inline graphics in the artwork's type their size.
+pub fn scatter_art_width_in(doc: &Document, sc: &Scatter) -> Option<f64> {
+    measured_width(&crate::type_boxes::measured_art(Some(doc), &sc.art))
+}
+
+fn measured_width(art: &Node) -> Option<f64> {
+    art.geometric_bounds().map(|b| spacing_width(art, b))
 }
 
 /// Returns whether any track of `bp` reaches the first copy's position, half a step from its
@@ -2347,29 +2359,45 @@ pub(crate) fn random_reach(
     bp: &BezPath,
     weight: f64,
     stroke: &StrokeLayer,
+    doc: Option<&Document>,
+    mut left: Option<&mut usize>,
     art_box: impl FnOnce(&Node) -> Option<Rect>,
 ) -> Option<f64> {
     let modes = sc.modes();
     if !modes.contains(&Variation::Random) {
         return None;
     }
-    let b = sc.art.geometric_bounds()?;
-    if !scatter_can_place(sc, spacing_width(&sc.art, b), bp, weight, stroke) {
+    // Charge before layout when needed, and otherwise only when a copy can be placed.
+    let charge_before_layout = left.is_some() && crate::type_boxes::holds_estimate(&sc.art);
+    let mut charge = || {
+        let Some(left) = left.as_deref_mut() else { return true };
+        Room::Size(left).charge(&sc.art, || anchors_of(&sc.art));
+        *left > 0
+    };
+    if charge_before_layout && !charge() {
+        return None;
+    }
+    let art = crate::type_boxes::measured_art(doc, &sc.art);
+    let b = art.geometric_bounds()?;
+    if !scatter_can_place(sc, spacing_width(&art, b), bp, weight, stroke) {
+        return None;
+    }
+    if !charge_before_layout && !charge() {
         return None;
     }
     let [size_mode, _, scatter_mode, _] = modes;
     let most = |(first, second): (f64, f64), mode| if mode == Variation::Fixed { first.abs() } else { first.abs().max(second.abs()) };
     let size = most(sc.size, size_mode).max(1.0) / 100.0 * weight;
     let off = most(sc.scatter, scatter_mode) / 100.0 * b.height().max(1e-3) * size;
-    let (stroked, c) = (sc.art.visual_bounds().map_or(b, |a| a.union(b)), b.center());
-    let shown = art_box(&sc.art)?.union(stroked);
+    let (stroked, c) = (art.visual_bounds().map_or(b, |a| a.union(b)), b.center());
+    let shown = art_box(&art)?.union(stroked);
     let corner = (c.x - stroked.x0).max(stroked.x1 - c.x).hypot((c.y - stroked.y0).max(stroked.y1 - c.y));
     let effects = (stroked.x0 - shown.x0).max(shown.x1 - stroked.x1).hypot((stroked.y0 - shown.y0).max(shown.y1 - stroked.y1));
     Some(off + corner * size + effects * size.max(1.0))
 }
 
 /// A scatter brush's copies along `bp`, taken off `room`. `anchors`: those of the stroke's art so
-/// far, to which the copies add theirs.
+/// far, to which the copies add theirs. Stops placing copies when the budget refuses one.
 pub(crate) fn scatter(
     sc: &Scatter,
     bp: &BezPath,
@@ -2384,10 +2412,7 @@ pub(crate) fn scatter(
     let ah = b.height().max(1e-3);
     let [size_mode, spacing_mode, scatter_mode, rotation_mode] = sc.modes();
     let mut out = Budget { out: vec![], anchors: *anchors, room };
-    for t in tracks(bp, TRACK_TOL) {
-        if out.full() {
-            break;
-        }
+    'tracks: for t in tracks(bp, TRACK_TOL) {
         let l = t.len();
         // What the pen recorded at arc length `at` (the values themselves without a recording).
         let pen_at = |at: f64| PenAt::of(stroke, if l > 1e-9 { at / l } else { 0.0 });
@@ -2425,7 +2450,7 @@ pub(crate) fn scatter(
                 Some(n)
             };
             if !out.place(&sc.art, copy) {
-                break;
+                break 'tracks;
             }
         }
     }
@@ -2433,19 +2458,20 @@ pub(crate) fn scatter(
     out.out
 }
 
-/// Anchors `n` and its children hold. Walked with a stack rather than by recursion, and a tree
-/// deeper or wider than [`MAX_WALK`] nodes is charged the whole budget rather than undercounted,
-/// so an art tile cannot buy room by nesting.
+/// Anchors `n` and its children hold ([`anchors_and_nodes`]).
 pub(crate) fn anchors_of(n: &Node) -> usize {
+    anchors_and_nodes(n).0
+}
+
+/// The anchors `n`, its children and its opacity masks hold, and how many nodes these are. Walked with
+/// a stack rather than by recursion.
+fn anchors_and_nodes(n: &Node) -> (usize, usize) {
     let (mut total, mut seen) = (0usize, 0usize);
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
         seen += 1;
-        if seen > MAX_WALK {
-            return MAX_ANCHORS;
-        }
         if let NodeKind::Path { path, .. } = &n.kind {
-            total = total.saturating_add(path.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>());
+            total = total.saturating_add(path_anchors(path));
         }
         if let Some(c) = n.children() {
             stack.extend(c.iter().map(Arc::as_ref));
@@ -2454,7 +2480,7 @@ pub(crate) fn anchors_of(n: &Node) -> usize {
             stack.push(&m.art);
         }
     }
-    total
+    (total, seen)
 }
 
 fn path_anchors(path: &PathData) -> usize {
@@ -2506,6 +2532,20 @@ impl Room<'_> {
         }
     }
 
+    /// Whether [`Self::start`] gives none of `art` a piece now.
+    pub(crate) fn takes_none(&self, art: &[&Node]) -> bool {
+        let Room::Objects { left, .. } = self else { return self.spent() };
+        let too_large = |art: &&Node| {
+            let (mut objects, mut points) = (0_usize, 0_usize);
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+                objects += 1;
+                points = points.saturating_add(held_points(n));
+            });
+            objects >= left.copied || points >= left.points
+        };
+        left.spent() || art.iter().all(too_large)
+    }
+
     /// Take a copy of `art` off what is left before a piece is made of it, whatever the piece keeps
     /// of the art. False when nothing is left for the piece.
     fn start(&mut self, art: &Node) -> bool {
@@ -2543,9 +2583,8 @@ impl Room<'_> {
                 **left = left.saturating_sub(size);
             }
             Room::Objects { left, doc, known } => {
-                // Every anchor of a piece of any size, where [`anchors_of`] gives up past [`MAX_WALK`] nodes.
-                // The mask of an instance that is left out later is one of them: it was made for the
-                // piece too, and only its objects come off the room for copies.
+                // Every anchor of the piece, also in the mask of an instance that is left out later: it was
+                // made for the piece too, and only its objects come off the room for copies.
                 vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
                     if let NodeKind::Path { path, .. } = &n.kind {
                         left.points = left.points.saturating_sub(path_anchors(path));
@@ -2563,6 +2602,7 @@ impl Room<'_> {
 /// total is therefore the budget plus at most one piece.
 struct Budget<'a, 'r> {
     out: Vec<Node>,
+    /// The anchors of the pieces, or the objects of each piece that has more of those.
     anchors: usize,
     room: &'a mut Room<'r>,
 }
@@ -2600,16 +2640,33 @@ impl Budget<'_, '_> {
         if self.full() {
             return;
         }
-        let anchors = anchors_of(&n);
+        let (anchors, nodes) = anchors_and_nodes(&n);
         self.room.charge(&n, || anchors);
-        self.anchors = self.anchors.saturating_add(anchors);
+        // Art of type, images or symbol instances has few anchors or none.
+        self.anchors = self.anchors.saturating_add(anchors.max(nodes));
         self.out.push(n);
     }
 
-    /// Whether the budget is spent, so the caller can stop walking the path.
+    /// Whether the budget is spent. Call when another piece is needed. If the stroke limit
+    /// refuses it, [`within_limit`] records the refusal.
     fn full(&self) -> bool {
-        self.anchors >= MAX_ANCHORS || self.room.spent()
+        self.room.spent() || !within_limit(self.anchors)
     }
+}
+
+/// How many anchors a stroke whose art holds `anchors` so far has left.
+pub(crate) fn anchors_left(anchors: usize) -> usize {
+    MAX_ANCHORS.saturating_sub(anchors)
+}
+
+/// Whether a stroke whose art holds `anchors` so far may take another piece.
+/// Records a refusal at the stroke limit ([`crate::strokes_cut`]).
+pub(crate) fn within_limit(anchors: usize) -> bool {
+    let within = anchors < MAX_ANCHORS;
+    if !within {
+        crate::note_cut_stroke();
+    }
+    within
 }
 
 /// A tile placed on [s0, s1] of the track (stretched along, `cross` across).
@@ -3268,12 +3325,12 @@ pub(crate) fn pattern(
     let inner_tile = inner.as_ref().map(Corner::Art).or(pb.inner_source.map(Corner::Source));
     let mut out = Budget { out: vec![], anchors: *anchors, room };
     for t in tracks_at(bp, TRACK_TOL, origin) {
-        if out.full() {
-            break;
-        }
         let l = t.len();
         if l <= 1e-9 {
             continue;
+        }
+        if out.full() {
+            break;
         }
         // The scale at arc length `s` of the track; on a closed track a point before its start or
         // past its end wraps round as `Track::frame` places it (its end itself keeps the scale at
@@ -3369,9 +3426,6 @@ pub(crate) fn pattern(
         let runs = pattern_runs(&corners, l, t.closed);
         let nruns = runs.len();
         for (ri, (mut a, mut b, ca, cb)) in runs.into_iter().enumerate() {
-            if out.full() {
-                break;
-            }
             let extension = |corner: Option<usize>, at, start| {
                 let (i, _) = corners[*corner.as_ref()?];
                 let (incoming, outgoing) = t.in_out(i);
@@ -3380,6 +3434,10 @@ pub(crate) fn pattern(
             let start_trim = trim(ca).1;
             let end_trim = trim(cb).0;
             let (run_start, run_end) = (a + start_trim, b - end_trim);
+            // A run that its corner tiles cover needs no tile.
+            if run_end - run_start > 1e-6 && out.full() {
+                break;
+            }
             let collar = |corner: Option<usize>, seam, sign| {
                 width_collar(corner.and_then(|ci| custom_widths[ci]), (seam, sign), (run_end - run_start, t.len()), sides)
             };
@@ -3405,9 +3463,7 @@ pub(crate) fn pattern(
             if let (true, true, Some(st)) = (ends.0, ends.1, &start) {
                 a += place_end_tile(&mut out, st, (a, b), true, &ks, marks.as_deref(), |tile_art, from, to| tile(tile_art, from, to, k));
             }
-            if let (true, true, Some(en)) = (ends.0, ends.2, &end)
-                && !out.full()
-            {
+            if let (true, true, Some(en)) = (ends.0, ends.2, &end) {
                 b -= place_end_tile(&mut out, en, (a, b), false, &ks, marks.as_deref(), |tile_art, from, to| tile(tile_art, from, to, k));
             }
             let avail = b - a;

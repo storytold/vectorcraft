@@ -36,12 +36,14 @@ use crate::{CropTo, ImportOptions, ImportReport, PdfError, TextAs};
 mod actual_text;
 mod actual_text_parts;
 mod apart;
+mod brackets;
 mod builder;
 mod cid;
 mod cover;
 mod device;
 mod entry;
 mod layer_clips;
+mod note_kind;
 mod overlap;
 mod reshaped;
 mod state;
@@ -51,6 +53,7 @@ mod type3_size;
 
 #[cfg(test)]
 pub(crate) use apart::TEST_MAX_WORK;
+pub(crate) use brackets::{type_pairs, type_unpaired};
 pub(crate) use cid::replacement;
 #[cfg(test)]
 pub(crate) use cid::{CidText, font_chars, identify_glyph, unify_radical};
@@ -68,6 +71,7 @@ pub use entry::{
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use entry::{form_content_of, function_evaluations_of, imports_of};
+pub use note_kind::is_loss;
 pub(crate) use state::{OutlinedLines, closed_subpaths, round3};
 #[cfg(test)]
 pub(crate) use turns::TEST_MAX_COMPARISONS;

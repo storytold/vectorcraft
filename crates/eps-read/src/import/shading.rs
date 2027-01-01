@@ -28,7 +28,7 @@ const MAX_TAPS: usize = 256;
 /// Work one patch costs against the operation budget.
 const PATCH_OPS: u64 = 64;
 
-const TOO_MANY_PATCHES: &str = "shadings of more than 4096 patches or triangles were left out";
+pub(super) const TOO_MANY_PATCHES: &str = "shadings of more than 4096 patches or triangles were left out";
 
 /// The numbers of a shading's vertices: from an array, or packed in bits ([`Packed`]).
 enum Vertices {

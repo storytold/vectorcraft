@@ -342,7 +342,7 @@ fn moved_letters<'d>(drawing: Drawing<'_, 'd>, live: &LiveType<'d>, view: Affine
     let doc = drawing.symbols.document();
     let t = doc.inline_resolved(t);
     let t = &*t;
-    let laid = vectorcraft_text::shared_layout(t).unwrap_or_else(|| Arc::new(vectorcraft_text::layout(FontDb::global(), t)));
+    let laid = vectorcraft_text::shared_layout(t).unwrap_or_else(|| vectorcraft_text::laid_out(t));
     let mut moved = Arc::clone(&laid);
     if Arc::make_mut(&mut moved).snap_to_pixels(view * t.xf) {
         moved_glyphs(drawing.symbols, (n, t), (&laid, &moved), add);

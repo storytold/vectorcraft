@@ -44,6 +44,8 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
+mod art_pages;
+pub use art_pages::ArtPages;
 mod device_n;
 mod editing;
 mod encrypt;
@@ -94,7 +96,7 @@ pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, 
 pub use import::{
     CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE, PAGE_AGAIN_STEP,
     PAGE_EDGE_TOLERANCE, PAGE_STEP, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
-    holds_outlines, import, import_opened, import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_layer_order_note,
+    holds_outlines, import, import_opened, import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_layer_order_note, is_loss,
     is_outlines_note, page_step, pages_read_again,
 };
 #[cfg(any(test, feature = "read-count"))]
@@ -290,6 +292,8 @@ pub struct ImportReport {
     /// `document`: in this one they are told apart, by less than any output shows. `None`: `document`
     /// has none, or its colors weren't asked for ([`ImportOptions::placed`]).
     pub apart: Option<Box<vectorcraft_doc::Document>>,
+    /// The page that drew each object of `document`.
+    pub art_pages: ArtPages,
 }
 
 /// Result of an export with non-fatal warnings (features approximated or dropped).

@@ -7,7 +7,7 @@ use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::SavedView;
 
-use crate::cmd::fileio::{SaveMode, save_plan};
+use crate::cmd::fileio::{SaveMode, save_plan, screen_file_names, screen_first_file_at};
 use crate::*;
 
 fn session() -> Session {
@@ -38,6 +38,154 @@ fn b64(v: &Value) -> Vec<u8> {
 
 fn objects(s: &Session) -> usize {
     s.doc().unwrap().doc.node_count()
+}
+
+/// Save As and Save to the file of another open document are refused, however the path is spelled and whether or not that
+/// document has unsaved changes: the file and both documents stay as they were. Its own file, a new name and the file of a
+/// document closed since are saved to, and a copy still goes over the other document's file.
+#[test]
+fn a_save_does_not_take_the_file_of_another_open_document() {
+    let d = dir("open-elsewhere");
+    let mut s = session();
+    let (own, other) = (path(&d, "own.vectorcraft"), path(&d, "other.vectorcraft"));
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+    s.execute("document.save", &json!({"path": other})).unwrap();
+    std::fs::create_dir(d.join("sub")).unwrap();
+    let mut spellings = vec![other.clone(), path(&d.join("sub").join(".."), "other.vectorcraft")];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&other, d.join("link.vectorcraft")).unwrap();
+        spellings.push(path(&d, "link.vectorcraft"));
+        std::fs::hard_link(&other, d.join("hard.vectorcraft")).unwrap();
+        spellings.push(path(&d, "hard.vectorcraft"));
+    }
+    let before = std::fs::read(&other).unwrap();
+    for changed in [false, true] {
+        if changed {
+            s.execute("document.activate", &json!({"index": 1})).unwrap();
+            rect(&mut s);
+        }
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        for command in ["file.saveAs", "document.save"] {
+            for spelling in &spellings {
+                let refused = s.execute(command, &json!({"path": spelling})).unwrap_err().to_string();
+                assert!(refused.contains("open in another document"), "{command} {spelling}: {refused}");
+            }
+        }
+        assert_eq!(std::fs::read(&other).unwrap(), before, "nothing is written");
+        let files: Vec<_> = s.documents().iter().map(|st| (st.path.clone(), st.is_dirty())).collect();
+        assert_eq!(files, [(Some(own.clone()), false), (Some(other.clone()), changed)]);
+    }
+    // The other document's file was deleted: it is still that document's, also through a link that leads nowhere now. The
+    // hard link is a file of its own then. A name in another case may be the same file.
+    std::fs::remove_file(&other).unwrap();
+    spellings.push(path(&d, "Other.vectorcraft"));
+    for spelling in spellings.iter().filter(|spelling| !spelling.ends_with("hard.vectorcraft")) {
+        let refused = s.execute("file.saveAs", &json!({"path": spelling})).unwrap_err().to_string();
+        assert!(refused.contains("open in another document"), "{spelling}: {refused}");
+    }
+    assert!(!std::path::Path::new(&other).exists());
+    // What a save could do before, it still does.
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    s.execute("file.saveCopy", &json!({"path": other})).unwrap();
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    s.execute("file.close", &json!({})).unwrap();
+    s.execute("file.saveAs", &json!({"path": other})).unwrap();
+    assert_eq!(s.doc().unwrap().path.as_deref(), Some(other.as_str()));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A deleted file of another open document, and a file that a running save has yet to write, are that document's in
+/// another Unicode spelling of the name too, in either case: a file system can take the spellings for one name.
+#[test]
+fn a_save_does_not_take_another_unicode_spelling_of_the_file_of_another_open_document() {
+    let d = dir("open-elsewhere-unicode");
+    let mut s = session();
+    let composed = path(&d, "caf\u{e9} \u{1f0} \u{3b1}\u{345}\u{301}.vectorcraft");
+    s.execute("document.save", &json!({"path": composed})).unwrap();
+    std::fs::remove_file(&composed).unwrap();
+    let owner = s.active().unwrap().uid;
+    s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+    let refused_spellings = |s: &mut Session| {
+        // The last word's two marks also come in the other order.
+        for name in ["cafe\u{301} j\u{30c}", "CAFE\u{301} J\u{30c}", "CAF\u{c9} J\u{30c}"] {
+            let spelling = path(&d, &format!("{name} \u{3b1}\u{301}\u{345}.vectorcraft"));
+            let refused = s.execute("file.saveAs", &json!({"path": spelling})).unwrap_err().to_string();
+            assert!(refused.contains("open in another document"), "{name:?}: {refused}");
+        }
+    };
+    refused_spellings(&mut s);
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("file.close", &json!({})).unwrap();
+    s.saving_files = vec![(owner, composed)];
+    refused_spellings(&mut s);
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "nothing was written");
+    // Another letter is another name.
+    let plain = path(&d, "cafe j \u{3b1}.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": plain})).unwrap();
+    assert_eq!(s.doc().unwrap().path.as_deref(), Some(plain.as_str()));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// The exports and libraries of a document without a file take its whole name, less a file extension
+/// the app knows: `project.v2` keeps its last part and `Poster.svg` gives `Poster`.
+#[test]
+fn exports_and_libraries_of_an_unsaved_document_keep_every_part_of_its_name() {
+    let d = dir("dotted-names");
+    for (title, stem) in [("project.v2", "project.v2"), ("Poster.svg", "Poster")] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2, "name": title})).unwrap();
+        rect(&mut s);
+        let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let names = |r: &Value| r["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let boards = names(&run("document.export", json!({"format": "png", "useArtboards": true})));
+        assert_eq!(boards, [format!("{stem}-Artboard-1.png"), format!("{stem}-Artboard-2.png")]);
+        let screens = names(&run("document.exportForScreens", json!({"range": "1", "name": "<filename>", "formats": [{"format": "svg"}]})));
+        assert_eq!(screens, [format!("{stem}.svg")]);
+        let screens = json!({"range": "1", "name": "<filename>", "formats": [{"format": "svg"}]});
+        assert_eq!(screen_first_file_at(&s, &screens, None).unwrap(), format!("{stem}.svg"));
+        assert_eq!(screen_file_names(&s, &screens).unwrap(), [format!("{stem}.svg")]);
+        let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let web = names(&run("document.exportForWeb", json!({"output": "html", "outputSettings": {"fileName": "<document>-web"}})));
+        assert_eq!(web, [format!("{stem}.html"), format!("images/{stem}-web.gif")]);
+        assert_eq!(run("css.export", json!({"scope": "all", "unnamed": true}))["name"], format!("{stem}.css"));
+        let copies = run("addon.document.exportAllOpen", json!({"folder": d, "format": "svg"}));
+        assert_eq!(copies["failed"], json!([]));
+        assert!(d.join(format!("{stem}.svg")).is_file(), "{copies}");
+        for id in ["swatch.library.save", "graphicStyle.saveLibrary"] {
+            let library: Value = serde_json::from_str(run(id, json!({}))["data"].as_str().unwrap()).unwrap();
+            assert_eq!(library["name"], stem, "{id}");
+        }
+        run("symbol.new", json!({"name": "Mark"}));
+        for id in ["brush.saveLibrary", "symbol.saveLibrary"] {
+            assert_eq!(vectorcraft_format::load(&b64(&run(id, json!({})))).unwrap().title, stem, "{id}");
+        }
+        run("object.slice.create", json!({"x": 0, "y": 0, "width": 20, "height": 30}));
+        assert_eq!(run("slice.list", json!({}))["slices"][0]["name"], format!("{stem}_01"));
+        assert_eq!(names(&run("document.exportForWeb", json!({})))[0], format!("images/{stem}_01.gif"));
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A document with only its default title exports under the stem of its saved file.
+#[test]
+fn exports_of_a_saved_untitled_document_use_its_file_stem() {
+    let d = dir("saved-untitled-export");
+    let mut s = Session::new();
+    let title = s.peek_untitled();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    rect(&mut s);
+    assert_eq!(s.doc().unwrap().doc.title, title);
+    s.execute("file.saveAs", &json!({"path": path(&d, "project.v2.vectorcraft")})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.title, title);
+
+    for cmd in ["document.export", "document.serialize"] {
+        let r = s.execute(cmd, &json!({"format": "png", "useArtboards": true})).unwrap();
+        let names: Vec<_> = r["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["project.v2-Artboard-1.png", "project.v2-Artboard-2.png"], "{cmd}");
+    }
+    let _ = std::fs::remove_dir_all(d);
 }
 
 /// A client confined by automation roots: a save without a path writes the document's own file, and

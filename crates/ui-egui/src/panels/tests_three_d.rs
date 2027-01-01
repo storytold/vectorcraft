@@ -364,6 +364,419 @@ fn removing_and_replacing_a_3d_effect_does_not_seed_removed_settings() {
     assert_eq!(merged["depth"], json!(50.0), "undone removal keeps the cache cleared and uses default depth");
 }
 
+/// The depth of the selection's effect after Extrude, a depth of 70, Plane, `edit` and Extrude again.
+fn depth_after(edit: impl FnOnce(&mut VectorcraftApp)) -> Value {
+    depth_after_in(app(), edit)
+}
+
+/// [`depth_after`] of the selection in `app`.
+fn depth_after_in(mut app: VectorcraftApp, edit: impl FnOnce(&mut VectorcraftApp)) -> Value {
+    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0}})).unwrap();
+    set_type(&mut app, "plane").unwrap();
+    edit(&mut app);
+    set_type(&mut app, "extrude").unwrap();
+    let (id, params) = effect(&app);
+    assert_eq!(id, "threeD.extrude");
+    vectorcraft_effects::merged_params(&id, &params)["depth"].clone()
+}
+
+/// A 3D effect that one command puts in the place of another does not take the settings remembered for
+/// the one before it.
+#[test]
+fn a_3d_effect_replaced_by_one_command_takes_the_default_settings() {
+    let batch = depth_after(|app| {
+        let steps = json!([
+            {"command": "effect.remove", "params": {"index": 0, "item": null}},
+            {"command": "effect.apply", "params": {"effect": "threeD.rotate", "item": null}},
+        ]);
+        app.run("command.batch", json!({"commands": steps})).unwrap();
+    });
+    let copied = depth_after(|app| {
+        let (to, from) = beside_a_rotated_square(app);
+        app.run("select.set", json!({"ids": [to]})).unwrap();
+        app.run("appearance.copyFrom", json!({"source": from, "ids": [to]})).unwrap();
+    });
+    let copied_in_reverse = depth_after(|app| {
+        let (to, from) = beside_a_rotated_square(app);
+        app.run("select.set", json!({"ids": [from]})).unwrap();
+        app.run("appearance.copyFrom", json!({"source": to, "reverse": true})).unwrap();
+        app.run("select.set", json!({"ids": [to]})).unwrap();
+    });
+    let restyled = depth_after(|app| {
+        app.run("graphicStyle.new", json!({"name": "Turned"})).unwrap();
+        let (to, from) = beside_a_rotated_square(app);
+        app.run("graphicStyle.redefine", json!({"name": "Turned", "id": from})).unwrap();
+        app.run("select.set", json!({"ids": [to]})).unwrap();
+    });
+    assert_eq!([batch, copied, copied_in_reverse, restyled], [50.0; 4].map(|depth| json!(depth)));
+}
+
+/// An appearance copied onto a member of a compound path goes onto the compound path, which then does not
+/// take the settings remembered for its earlier 3D effect.
+#[test]
+fn a_3d_effect_copied_onto_a_compound_by_its_member_takes_the_default_settings() {
+    for reverse in [false, true] {
+        let mut app = app();
+        let outer = app.session.active().unwrap().selection.objects[0].0;
+        let member = app.run("shape.rectangle", json!({"x": 120, "y": 120, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [outer, member]})).unwrap();
+        let compound = app.run("object.compoundPath.make", json!({})).unwrap()["id"].as_u64().unwrap();
+        let depth = depth_after_in(app, |app| {
+            let (_, from) = beside_a_rotated_square(app);
+            app.run("select.set", json!({"ids": [from]})).unwrap();
+            let copy = if reverse { json!({"source": member, "reverse": true}) } else { json!({"source": from, "ids": [member]}) };
+            app.run("appearance.copyFrom", copy).unwrap();
+            app.run("select.set", json!({"ids": [compound]})).unwrap();
+        });
+        assert_eq!(depth, json!(50.0), "reverse: {reverse}");
+    }
+}
+
+/// The compound path is found also when the batch deletes the member it named.
+#[test]
+fn a_3d_effect_copied_onto_a_compound_by_a_deleted_member_takes_the_default_settings() {
+    let mut app = app();
+    let outer = app.session.active().unwrap().selection.objects[0].0;
+    let mut hole = |x: i32| app.run("shape.rectangle", json!({"x": x, "y": 120, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    let (kept, member) = (hole(120), hole(160));
+    app.run("select.set", json!({"ids": [outer, kept, member]})).unwrap();
+    let compound = app.run("object.compoundPath.make", json!({})).unwrap()["id"].as_u64().unwrap();
+    let depth = depth_after_in(app, |app| {
+        let (_, from) = beside_a_rotated_square(app);
+        let steps = json!([
+            {"command": "appearance.copyFrom", "params": {"source": from, "ids": [member]}},
+            {"command": "layer.delete", "params": {"ids": [member]}},
+        ]);
+        app.run("command.batch", json!({"commands": steps})).unwrap();
+        app.run("select.set", json!({"ids": [compound]})).unwrap();
+    });
+    assert_eq!(depth, json!(50.0));
+}
+
+/// Transferring a copy of an appearance leaves the source's 3D effect in place and replaces the target's.
+#[test]
+fn a_transferred_copy_keeps_the_3d_settings_of_its_source() {
+    let [source, target] = [true, false].map(|from_kept| {
+        depth_after(|app| {
+            let (kept, other) = beside_a_rotated_square(app);
+            let (from, to) = if from_kept { (kept, other) } else { (other, kept) };
+            app.run("appearance.transfer", json!({"source": from, "target": to, "copy": true})).unwrap();
+            app.run("select.set", json!({"ids": [kept]})).unwrap();
+        })
+    });
+    assert_eq!([source, target], [json!(70.0), json!(50.0)]);
+}
+
+/// A whole appearance put in the place of an object's own replaces its 3D effect also when the new effect is
+/// equal to it. The object that gives the appearance keeps its settings.
+#[test]
+fn a_3d_effect_replaced_by_an_equal_one_takes_the_default_settings() {
+    let effects = |app: &VectorcraftApp, id: u64| {
+        let doc = &app.session.active().unwrap().doc;
+        doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects.clone()
+    };
+    let depths = ["given", "transferred", "copied", "styled", "redefined"].map(|way| {
+        depth_after(|app| {
+            let (kept, other) = beside_a_rotated_square(app);
+            app.run("appearance.transfer", json!({"source": kept, "target": other, "copy": true})).unwrap();
+            app.run("select.set", json!({"ids": [kept]})).unwrap();
+            app.run("graphicStyle.new", json!({"name": "Flat"})).unwrap();
+            app.run("select.set", json!({"ids": [other]})).unwrap();
+            app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+            assert_eq!(effects(app, kept), effects(app, other), "{way}");
+            let (command, params) = match way {
+                "given" => ("appearance.transfer", json!({"source": kept, "target": other, "copy": true})),
+                "transferred" => ("appearance.transfer", json!({"source": other, "target": kept, "copy": true})),
+                "copied" => ("appearance.copyFrom", json!({"source": other, "ids": [kept]})),
+                "styled" => {
+                    app.run("graphicStyle.new", json!({"name": "Red"})).unwrap();
+                    ("graphicStyle.apply", json!({"name": "Red", "ids": [kept]}))
+                }
+                _ => ("graphicStyle.redefine", json!({"name": "Flat", "id": other})),
+            };
+            app.run(command, params).unwrap();
+            app.run("select.set", json!({"ids": [kept]})).unwrap();
+        })
+    });
+    assert_eq!(depths, [70.0, 50.0, 50.0, 50.0, 50.0].map(|depth| json!(depth)));
+}
+
+/// Redefining a graphic style leaves the 3D effects of the objects linked to another style in place.
+#[test]
+fn a_redefined_style_keeps_the_3d_settings_of_objects_with_another_style() {
+    let depth = depth_after(|app| {
+        app.run("graphicStyle.new", json!({"name": "Keep"})).unwrap();
+        let (kept, other) = beside_a_rotated_square(app);
+        app.run("select.set", json!({"ids": [other]})).unwrap();
+        app.run("graphicStyle.new", json!({"name": "Turned"})).unwrap();
+        app.run("effect.apply", json!({"effect": "stylize.dropShadow", "item": null})).unwrap();
+        app.run("graphicStyle.redefine", json!({"name": "Turned", "id": other})).unwrap();
+        app.run("select.set", json!({"ids": [kept]})).unwrap();
+    });
+    assert_eq!(depth, json!(70.0));
+}
+
+/// A copied appearance replaces the 3D effect when the Eyedropper options at the time of the copy take the
+/// whole appearance, whatever a later step of the batch makes of the options.
+#[test]
+fn a_copied_appearance_counts_with_the_eyedropper_options_it_ran_with() {
+    let [whole, partial] = [true, false].map(|weight| {
+        depth_after(|app| {
+            let options = |weight: bool| json!({"pickUp": {"appearance": {"stroke": {"weight": weight}}}});
+            let (kept, other) = beside_a_rotated_square(app);
+            app.run("select.set", json!({"ids": [kept]})).unwrap();
+            app.run("eyedropper.setOptions", options(weight)).unwrap();
+            let steps = json!([
+                {"command": "appearance.copyFrom", "params": {"source": other, "ids": [kept]}},
+                {"command": "eyedropper.setOptions", "params": options(!weight)},
+            ]);
+            app.run("command.batch", json!({"commands": steps})).unwrap();
+        })
+    });
+    assert_eq!([whole, partial], [json!(50.0), json!(70.0)]);
+}
+
+/// The steps of a batch count for the document each ran on, in a batch that activates another one.
+#[test]
+fn a_3d_effect_replaced_in_a_batch_that_switches_documents_counts_for_its_own() {
+    let [other_document, own_document] = [1, 0].map(|edited| {
+        depth_after(|app| {
+            let turned = json!({"effect": "threeD.rotate", "item": null});
+            let id = app.session.active().unwrap().selection.objects[0];
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+            assert_eq!(app.session.active().unwrap().selection.objects[0], id, "the documents number their objects alike");
+            app.run("effect.apply", turned.clone()).unwrap();
+            app.run("document.activate", json!({"index": 1 - edited})).unwrap();
+            let steps = json!([
+                {"command": "document.activate", "params": {"index": edited}},
+                {"command": "effect.remove", "params": {"index": 0, "item": null}},
+                {"command": "effect.apply", "params": turned},
+                {"command": "document.activate", "params": {"index": 1 - edited}},
+            ]);
+            app.run("command.batch", json!({"commands": steps})).unwrap();
+            app.run("document.activate", json!({"index": 0})).unwrap();
+        })
+    });
+    assert_eq!([other_document, own_document], [json!(70.0), json!(50.0)]);
+}
+
+/// A 3D effect that a preview or a failed batch replaced is back in its place afterwards, with its remembered
+/// settings. A committed preview replaces it.
+#[test]
+fn a_3d_effect_replaced_for_a_while_keeps_its_remembered_settings() {
+    let steps = [
+        json!({"command": "effect.remove", "params": {"index": 0, "item": null}}),
+        json!({"command": "effect.apply", "params": {"effect": "threeD.rotate", "item": null}}),
+    ];
+    // The steps run in the preview, or as commands of their own beside a preview of a move.
+    let [canceled, committed, canceled_beside, committed_beside] =
+        [(false, false), (true, false), (false, true), (true, true)].map(|(commit, beside)| {
+            depth_after(|app| {
+                app.session.begin_interaction("Edit").unwrap();
+                if beside {
+                    app.session.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+                    for step in &steps {
+                        app.session.execute(step["command"].as_str().unwrap(), &step["params"]).unwrap();
+                    }
+                } else {
+                    app.session.preview("command.batch", &json!({"commands": steps})).unwrap();
+                }
+                if commit {
+                    app.session.commit_interaction().unwrap();
+                } else {
+                    app.session.cancel_interaction().unwrap();
+                }
+            })
+        });
+    let failed = depth_after(|app| {
+        let [remove, apply] = steps.clone();
+        let refused = json!({"command": "effect.remove", "params": {"index": 9, "item": null}});
+        app.run("command.batch", json!({"commands": [remove, apply, refused]})).unwrap_err();
+    });
+    assert_eq!([canceled, canceled_beside, failed], [70.0; 3].map(|depth| json!(depth)));
+    assert_eq!([committed, committed_beside], [50.0; 2].map(|depth| json!(depth)));
+}
+
+/// What other commands do beside the replacement in a preview: a copy leaves it to the preview, which Cancel
+/// takes back. A failed batch keeps the preview it commits first, and a selection step that a previewed batch
+/// skips leaves the replacement of the steps before it.
+#[test]
+fn a_3d_effect_replaced_in_a_preview_counts_only_with_its_commit() {
+    let steps = [
+        json!({"command": "effect.remove", "params": {"index": 0, "item": null}}),
+        json!({"command": "effect.apply", "params": {"effect": "threeD.rotate", "item": null}}),
+    ];
+    let copied = depth_after(|app| {
+        app.session.begin_interaction("Edit").unwrap();
+        app.session.active_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+        app.session.preview("command.batch", &json!({"commands": steps})).unwrap();
+        app.session.execute("edit.copy", &json!({})).unwrap();
+        app.session.discard_dialog_preview().unwrap();
+    });
+    let committed_by_a_failed_batch = depth_after(|app| {
+        app.session.begin_interaction("Edit").unwrap();
+        app.session.preview("command.batch", &json!({"commands": steps})).unwrap();
+        let refused = json!({"command": "effect.remove", "params": {"index": 9, "item": null}});
+        app.session.execute("command.batch", &json!({"commands": [refused]})).unwrap_err();
+        assert!(!app.session.in_interaction());
+    });
+    let with_a_skipped_step = depth_after(|app| {
+        let id = app.session.active().unwrap().selection.objects[0].0;
+        let [remove, apply] = steps.clone();
+        let skipped = json!({"command": "select.typePath", "params": {"ids": [id]}, "restoredSelection": true});
+        app.session.begin_interaction("Edit").unwrap();
+        let reply = app.session.preview("command.batch", &json!({"commands": [remove, apply, skipped]})).unwrap();
+        assert_eq!(reply["results"][2]["skipped"], json!(true));
+        app.session.commit_interaction().unwrap();
+    });
+    assert_eq!([copied, committed_by_a_failed_batch, with_a_skipped_step], [70.0, 50.0, 50.0].map(|depth| json!(depth)));
+}
+
+/// Edits of one document leave the settings remembered for the object with the same id in another one,
+/// and an edit that a script made before it activated another document counts for its own.
+#[test]
+fn a_3d_effect_replaced_in_one_document_keeps_the_settings_of_another() {
+    let turned = json!({"effect": "threeD.rotate", "item": null});
+    let first = json!({"index": 0, "item": null});
+    let other_document = depth_after(|app| {
+        let id = app.session.active().unwrap().selection.objects[0];
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+        assert_eq!(app.session.active().unwrap().selection.objects[0], id, "the documents number their objects alike");
+        app.run("effect.apply", turned.clone()).unwrap();
+        app.run("effect.remove", first.clone()).unwrap();
+        app.run("command.batch", json!({"commands": [{"command": "effect.apply", "params": turned}, {"command": "effect.remove", "params": first}]}))
+            .unwrap();
+        app.run("document.activate", json!({"index": 0})).unwrap();
+    });
+    let before_a_switch = depth_after(|app| {
+        app.run("graphicStyle.new", json!({"name": "Turned"})).unwrap();
+        let (kept, from) = beside_a_rotated_square(app);
+        app.run("select.set", json!({"ids": [kept]})).unwrap();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        let redefined = json!({"name": "Turned", "id": from});
+        for (command, params) in [("graphicStyle.redefine", redefined), ("document.activate", json!({"index": 1}))] {
+            app.session.execute(command, &params).unwrap();
+        }
+        app.run("document.activate", json!({"index": 0})).unwrap();
+    });
+    assert_eq!([other_document, before_a_switch], [json!(70.0), json!(50.0)]);
+}
+
+/// Canceling an undo group in one document does not count the commands that ran in another one before its
+/// settings were remembered.
+#[test]
+fn a_canceled_undo_group_keeps_the_3d_settings_of_another_document() {
+    let mut app = app();
+    let square = json!({"x": 100, "y": 100, "width": 100, "height": 100});
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    app.run("shape.rectangle", square).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("edit.undoGroup.begin", json!({"label": "Move"})).unwrap();
+    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.rotate", "item": null})).unwrap();
+    app.run("effect.remove", json!({"index": 0, "item": null})).unwrap();
+    let depth = depth_after_in(app, |app| {
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        app.run("edit.undoGroup.end", json!({"cancel": true})).unwrap();
+        app.run("document.activate", json!({"index": 1})).unwrap();
+    });
+    assert_eq!(depth, json!(70.0));
+}
+
+/// The selected object, and a new square with a 3D Rotate effect.
+fn beside_a_rotated_square(app: &mut VectorcraftApp) -> (u64, u64) {
+    let selected = app.session.active().unwrap().selection.objects[0].0;
+    let square = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"ids": [square], "effect": "threeD.rotate", "item": null})).unwrap();
+    (selected, square)
+}
+
+/// An effect replaced right after an undo group was canceled, in one batch or by commands that run one by
+/// one, loses its remembered settings.
+#[test]
+fn a_3d_effect_replaced_after_a_canceled_undo_group_takes_the_default_settings() {
+    let depth = depth_after(|app| {
+        app.run("edit.undoGroup.begin", json!({"label": "Move"})).unwrap();
+        for _ in 0..2 {
+            app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+        }
+        let steps = json!([
+            {"command": "edit.undoGroup.end", "params": {"cancel": true}},
+            {"command": "effect.remove", "params": {"index": 0, "item": null}},
+            {"command": "effect.apply", "params": {"effect": "threeD.rotate", "item": null}},
+        ]);
+        app.run("command.batch", json!({"commands": steps})).unwrap();
+    });
+    // A script that cancels the group and then runs its commands one by one.
+    let one_by_one = depth_after(|app| {
+        app.run("edit.undoGroup.begin", json!({"label": "Move"})).unwrap();
+        for _ in 0..6 {
+            app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+        }
+        let selected = app.session.active().unwrap().selection.objects[0].0;
+        for (command, params) in [
+            ("edit.undoGroup.end", json!({"cancel": true})),
+            ("effect.remove", json!({"index": 0, "item": null})),
+            ("effect.apply", json!({"effect": "threeD.rotate", "item": null})),
+            ("select.set", json!({"ids": [selected]})),
+        ] {
+            app.session.execute(command, &params).unwrap();
+        }
+        app.run("select.set", json!({"ids": [selected]})).unwrap();
+    });
+    assert_eq!([depth, one_by_one], [json!(50.0), json!(50.0)]);
+}
+
+/// Commands read together, as those of one script run, can each have acted on another selection.
+#[test]
+fn a_3d_effect_replaced_before_another_selection_takes_the_default_settings() {
+    let depth = depth_after(|app| {
+        let (kept, square) = beside_a_rotated_square(app);
+        app.run("select.set", json!({"ids": [kept]})).unwrap();
+        for (command, params) in [
+            ("effect.remove", json!({"index": 0, "item": null})),
+            ("effect.apply", json!({"effect": "threeD.rotate", "item": null})),
+            ("select.set", json!({"ids": [square]})),
+        ] {
+            app.session.execute(command, &params).unwrap();
+        }
+        app.run("select.set", json!({"ids": [kept]})).unwrap();
+    });
+    assert_eq!(depth, json!(50.0));
+}
+
+/// Commands that leave the 3D effect in its place keep its remembered settings: a batch that removes the
+/// effect after it, one that removes another object's 3D effect, and copies that take no effects along.
+#[test]
+fn edits_beside_a_3d_effect_keep_its_remembered_settings() {
+    let after = depth_after(|app| {
+        app.run("effect.apply", json!({"effect": "stylize.dropShadow", "item": null})).unwrap();
+        let steps = json!([
+            {"command": "object.move", "params": {"dx": 5, "dy": 0}},
+            {"command": "effect.remove", "params": {"index": 1, "item": null}},
+        ]);
+        app.run("command.batch", json!({"commands": steps})).unwrap();
+    });
+    let elsewhere = depth_after(|app| {
+        let (kept, other) = beside_a_rotated_square(app);
+        let steps = json!([{"command": "effect.remove", "params": {"ids": [other], "index": 0, "item": null}}]);
+        app.run("command.batch", json!({"commands": steps})).unwrap();
+        app.run("select.set", json!({"ids": [kept]})).unwrap();
+    });
+    let paint_only = depth_after(|app| {
+        let (kept, other) = beside_a_rotated_square(app);
+        app.run("select.set", json!({"ids": [kept]})).unwrap();
+        app.run("appearance.copyFrom", json!({"source": other, "defaultsOnly": true})).unwrap();
+        app.run("appearance.copyFrom", json!({"source": other, "pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+    });
+    assert_eq!([after, elsewhere, paint_only], [70.0; 3].map(|depth| json!(depth)));
+}
+
 /// In a panel too narrow for the four object types, the More tabs menu applies the type that does not fit.
 #[test]
 fn the_more_tabs_menu_applies_an_object_type_that_does_not_fit() {
@@ -643,6 +1056,25 @@ fn a_custom_bevel_sends_its_name_and_points() {
     send(&mut app, pick("Steps", steps.clone()), Live::Released);
     let p = fx(&app, a);
     assert_eq!((&p[vectorcraft_effects::BEVEL_NAME], &p[vectorcraft_effects::BEVEL_PROFILE]), (&json!("Steps"), &steps));
+}
+
+/// The rows show a depth stored as text and a switch stored as a number as the effect draws them, and two
+/// effects that draw the same are not marked as different.
+#[test]
+fn rows_show_stored_text_and_numbers_as_the_effect_draws_them() {
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"depth": 30.0, "cap": false}})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let stored = &mut doc.node_mut(vectorcraft_doc::NodeId(a)).unwrap().appearance.effects[0].params;
+    stored["depth"] = json!("30 pt");
+    stored["cap"] = json!(0);
+    let (rows, fields) = super::rows(&app, &target(&app).unwrap());
+    let shown = form::json_of(&rows, &fields);
+    assert_eq!((&shown["depth"], &shown["cap"]), (&json!(30), &json!(false)));
+    assert!(!fields.is_mixed("depth") && !fields.is_mixed("cap"));
 }
 
 /// With one Extrude & Bevel on a custom bevel and one without, picking that custom bevel sends its
@@ -1416,6 +1848,25 @@ fn expand_as_wireframes_tracks_effect_visibility_and_supports_classic() {
     assert!(!group.children().unwrap().is_empty());
     assert_eq!(st.selection.objects, [id]);
     assert_eq!(undo_len(&app), history + 1);
+}
+
+#[test]
+fn expand_as_wireframes_names_its_shortcut_above_the_help() {
+    use crate::tests::panel_harness::Panel;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app();
+    set_type(&mut app, "plane").unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.app().run("shortcuts.set", json!({"id": "effect.expandAsWireframes", "shortcut": "Shift+F11", "force": true})).unwrap();
+    let button = "Expand as Wireframes";
+    panel.hover(button);
+    panel.advance(2.0);
+    panel.frame();
+    panel.frame();
+    let named = crate::keymap::with_keys(button, &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+    let tip = format!("{named}\n{}", super::EXPAND_WIREFRAMES_HELP);
+    assert_eq!(panel.painted(&tip).len(), 1, "{:?}", panel.texts());
 }
 
 /// With Trace Strokes as Single Lines on, the panel's button gives a stroked plane as one path.

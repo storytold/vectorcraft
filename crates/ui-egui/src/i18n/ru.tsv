@@ -552,7 +552,7 @@ font-technology	Variable	Вариативные
 	Close All	Закрыть всё
 	Close Library	Закрыть библиотеку
 	Close Path	Замкнуть контур
-	Close paths when ends are within:	Замыкать контуры, если концы ближе:
+	Close paths when ends are within	Замыкать контуры, если концы ближе
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	Цвет CMYK
@@ -1100,7 +1100,9 @@ page-box	Trim	Обрезной формат
 	Edit Pattern	Редактировать узор
 	Edit PDF Preset	Редактировать набор PDF
 	Edit Print Preset	Редактировать набор печати
-	Edit selected paths within:	Редактировать выбранные контуры в пределах:
+	Edit selected paths	Редактировать выбранные контуры
+	Edit selected paths within	Редактировать выбранные контуры в пределах
+	Within:	В пределах:
 	Edit Selection	Редактировать выделение
 	Edit Selection…	Редактировать выделение…
 	Edit Symbol	Редактировать символ
@@ -2222,10 +2224,10 @@ file-filter	Templates	Шаблоны
 	Join Tool	Инструмент «Соединение»
 	Justification…	Выключка…
 	Justify all lines	Выключить все строки
-	Align Top	Выровнять по верху
-	Align Center	Выровнять по середине
-	Align Bottom	Выровнять по низу
-	Justify Vertically	Выключка по вертикали
+	Align Text to Top	Выровнять по верху
+	Center Text Vertically	Выровнять по середине
+	Align Text to Bottom	Выровнять по низу
+	Justify Text Vertically	Выключка по вертикали
 	Justify with last line aligned center	Выключить с последней строкой по центру
 	Justify with last line aligned left	Выключить с последней строкой по левому краю
 	Justify with last line aligned right	Выключить с последней строкой по правому краю

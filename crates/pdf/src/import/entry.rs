@@ -62,12 +62,13 @@ pub(super) const OUTLINE_MEMORY: u64 = 64;
 /// and their opacity masks, lines of type, and the copies of mask art each masked object takes. It is
 /// half of what a saved document of one chunk may hold to open again
 /// ([`vectorcraft_doc::node::MAX_READ_NODES`]: 4M, 512K in the web build), leaving room for the
-/// groups, clips and layers around them. A page of a million paths still comes in whole, as an
+/// groups, clips and layers around them. A page of a million short paths still comes in whole, as an
 /// SVG or CAD drawing of two million objects does. What it stops is a small file drawing one form
 /// over and over, which neither the scan's operator limit nor the interpreter's budgets bound
 /// (#3569: 1 KB drawing 25 squares 32,000 times took 877 MB, about 1 KB an object, so this is
-/// about 2 GB). The objects made only to mask objects that overlap one by one are not among them: they
-/// are a quarter as many at most ([`Builder::split_objects_left`]).
+/// about 2 GB). A long path drawn, or a long clip round art, counts as more objects
+/// ([`Builder::charge`]). The objects made only to mask objects that overlap one by one are not among
+/// them: they are a quarter as many at most ([`Builder::split_objects_left`]).
 const MAX_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 2;
 
 /// Warning: the import reached [`MAX_OBJECTS`].
@@ -85,6 +86,12 @@ pub(crate) const WITHHELD_ART_PRINTS: &str =
 /// Warning: a group that can't be split by layer holds art of a hidden layer and other art.
 pub(crate) const HIDDEN_ART_MOVED: &str =
     "some art of a hidden layer is in one group with other art, so it went to that art's layer as a hidden object";
+
+/// Warning: hidden layers opened without their art, which showing them for the import would have changed.
+pub(super) const HIDDEN_LAYERS_LEFT_OUT: &str = "the original PDF layer visibility was kept and the art of hidden layers was left out";
+
+/// Warning: hidden layers opened without their art, as the file couldn't be read with them shown.
+pub(super) const HIDDEN_LAYERS_UNREAD: &str = "the art of hidden layers couldn't be read and was left out";
 
 /// Warning: no room was left for a copy of a clipping path on the art of each layer it cuts
 /// ([`Builder::pop_clip`]).
@@ -153,6 +160,11 @@ pub(crate) const MASKS_SHOW_BELOW: &str = "art with a soft mask stays in a form 
 /// an explicit mask or an image mask bounds.
 pub(crate) const MASK_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
      in a knockout group, the art under the clear parts of some images and image masks is hidden";
+
+/// Warning: [`MAX_OBJECTS`] left no room for the group of an element of a knockout group whose opacity or soft
+/// mask is part of its shape.
+pub(super) const SHAPE_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
+     in a knockout group, some see-through art hides all of the art below it, some of which it should show";
 
 /// Warning: the limits of an import left no room for a copy of a soft mask on each of two objects that
 /// overlap.
@@ -1122,6 +1134,8 @@ fn read_pages(
     if only_text && !art_boxes {
         return Err(PdfError::PlaceholderOnly);
     }
+    // The first id after the pages' own objects.
+    let art_end = vectorcraft_doc::NodeId(b.next);
     // The groups' layers stack as the pages mark them (the art outside them stays where it was
     // drawn): a group that first paints on a later page doesn't go on top of the others. Art that
     // overlaps keeps the order the pages paint it in, where some order of the layers does that.
@@ -1234,6 +1248,7 @@ fn read_pages(
         user_unit,
         srgb_but,
         apart,
+        art_pages: crate::ArtPages::new(b.pages.starts, art_end),
     })))
 }
 
@@ -1350,11 +1365,7 @@ fn reopen_with_groups_on(
         .filter(|p| Ocgs::read(p).list.is_empty());
     let mut notes = vec![];
     if hide && turned_on.is_none() {
-        let note = if visibility_changes {
-            "the original PDF layer visibility was kept and the art of hidden layers was left out"
-        } else {
-            "the art of hidden layers couldn't be read and was left out"
-        };
+        let note = if visibility_changes { HIDDEN_LAYERS_LEFT_OUT } else { HIDDEN_LAYERS_UNREAD };
         notes.push(note.to_string());
     }
     let all_on = turned_on.is_some();
@@ -1371,8 +1382,8 @@ fn interpreter_settings(sink: Arc<Mutex<Vec<String>>>, incomplete: Arc<AtomicBoo
     InterpreterSettings {
         warning_sink: Arc::new(move |w| {
             let msg = match w {
-                InterpreterWarning::UnsupportedFont => "a font could not be read; its text was skipped",
-                InterpreterWarning::ImageDecodeFailure => "an image could not be decoded and was skipped",
+                InterpreterWarning::UnsupportedFont => super::note_kind::FONT_SKIPPED,
+                InterpreterWarning::ImageDecodeFailure => super::note_kind::IMAGE_SKIPPED,
                 InterpreterWarning::ContentTruncated => {
                     incomplete.store(true, Ordering::Relaxed);
                     return;

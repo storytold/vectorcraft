@@ -78,7 +78,7 @@ pub(crate) fn objects_in_range(d: &Document, ids: &[NodeId]) -> bool {
     if d.has_lookup_cache() || ids.len() <= 16 {
         return ids.iter().all(|id| d.node(*id).is_none_or(node_ok));
     }
-    let want: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+    let want: vectorcraft_doc::IdSet = ids.iter().copied().collect();
     let mut ok = true;
     d.walk(|n| {
         if ok && want.contains(&n.id) && !node_ok(n) {

@@ -589,15 +589,11 @@ pub(super) struct Names<'a> {
 }
 
 impl<'a> Names<'a> {
-    pub(super) fn new(doc: &Document, s: &'a WebSettings, when: [i64; 6]) -> Self {
-        Self {
-            o: &s.output_settings,
-            document: fileio::file_stem(&doc.title),
-            ext: s.format.ext(),
-            when,
-            taken: HashSet::new(),
-            next: HashMap::new(),
-        }
+    /// The names of an export of the document named `document` ([`crate::DocState::title_file_stem`]), cut to
+    /// [`MAX_RENDERED`] bytes so that the number of an unnamed slice still fits.
+    pub(super) fn new(document: &str, s: &'a WebSettings, when: [i64; 6]) -> Self {
+        let document = &document[..document.floor_char_boundary(MAX_RENDERED)];
+        Self { o: &s.output_settings, document: document.to_string(), ext: s.format.ext(), when, taken: HashSet::new(), next: HashMap::new() }
     }
 
     /// What `pattern` makes of `name`, the `number`th image, cut to [`MAX_RENDERED`] bytes.
@@ -650,7 +646,7 @@ impl<'a> Names<'a> {
     pub(super) fn slice(&mut self, doc: &Document, cell: &Cell<'_>) -> String {
         let number = cell.area.number;
         let own = cell.area.id.and_then(|id| doc.slice_options(id)).is_some_and(|o| !o.name.is_empty());
-        let default = doc.slice_name(cell.area);
+        let default = doc.slice_name(cell.area, &self.document);
         let mut name = default.clone();
         if !own && !self.o.slice_name.trim().is_empty() {
             name = self.pattern(&self.o.slice_name, &name, number);
@@ -799,10 +795,11 @@ fn xml_name(id: &str) -> bool {
     id.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-/// What a page shows: the name it is titled by, the image size, each cell with its image file, and the copied
-/// background file.
+/// What a page shows: the name it is titled by, the document's name for its unnamed slices, the image size, each cell
+/// with its image file, and the copied background file.
 pub(super) struct Page<'a> {
     pub(super) stem: &'a str,
+    pub(super) document: &'a str,
     pub(super) size: (u32, u32),
     pub(super) placed: &'a [(Option<&'a Cell<'a>>, Option<String>)],
     pub(super) background: Option<&'a str>,
@@ -983,7 +980,7 @@ impl Page<'_> {
             _ if s.output_settings.xhtml => match markup::xhtml(&o.text) {
                 Ok(text) => text,
                 Err(reason) => {
-                    let slice = cell.map(|c| doc.slice_name(c.area)).unwrap_or_default();
+                    let slice = cell.map(|c| doc.slice_name(c.area, self.document)).unwrap_or_default();
                     warnings.push(format!("the HTML of slice `{slice}` could not be written as XHTML and was kept as it is: {reason}"));
                     o.text
                 }

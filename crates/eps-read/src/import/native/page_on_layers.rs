@@ -13,6 +13,7 @@ mod pages;
 use std::collections::HashMap;
 
 use pages::{put_pages_on_layers, scattered};
+use vectorcraft_pdf::ArtPages;
 
 use super::ai::slot_frame;
 use super::build::undrawn;
@@ -86,21 +87,28 @@ pub(super) struct OnLayers {
 }
 
 /// Put the art of `visible`, the PDF part of a `.ai`, on the layers of `data`, its editing data as read.
-/// `texts`: the text document of that data. `unit`: the size in points of a unit of the page's user space.
+/// `art_pages`: the page that drew each object of `visible`. `texts`: the text document of that data.
+/// `units`: how many points a unit of that data can be on the pages, when it isn't one.
 /// `None`, with the layers of `visible` as they were, when [`put_art_on_layers`], for one page on one layer
 /// named for it, or [`put_pages_on_layers`], for several pages, gives that. `None` too when the data has
 /// only one layer for one page, when the art of several pages already is on the file's layers
 /// ([`scattered`]), or when the artboards of the data aren't the pages.
-pub(super) fn put_on_layers(visible: &mut Document, data: &Structure, texts: Option<&Texts>, unit: f64) -> Option<OnLayers> {
+pub(super) fn put_on_layers(
+    visible: &mut Document,
+    art_pages: &ArtPages,
+    data: &Structure,
+    texts: Option<&Texts>,
+    units: [f64; 2],
+) -> Option<OnLayers> {
     if visible.artboards.len() > 1 {
-        let to_pages = to_pages(visible, &data.doc, unit).filter(|_| scattered(&visible.layers, &data.doc.layers))?;
-        return put_pages_on_layers(visible, data, texts, &to_pages);
+        let to_pages = to_pages(visible, &data.doc, units).filter(|_| scattered(&visible.layers, &data.doc.layers))?;
+        return put_pages_on_layers(visible, art_pages, data, texts, &to_pages);
     }
     let [page_layer] = visible.layers.as_slice() else { return None };
     if !is_page_layer(page_layer) || layer_count(&data.doc.layers) < 2 {
         return None;
     }
-    let to_page = to_page(visible, &data.doc, unit)?;
+    let to_page = to_page(visible, &data.doc, units)?;
     put_art_on_layers(visible, data, texts, to_page, false).map(|left_empty| OnLayers { left_empty, pages_apart: false, page_of: HashMap::new() })
 }
 
@@ -206,14 +214,14 @@ fn layer_count(nodes: &[Arc<Node>]) -> usize {
 }
 
 /// The document of the editing data → the page, when each has one artboard and they are of the same size
-/// in points or in units of `unit` points.
-fn to_page(visible: &Document, data: &Document, unit: f64) -> Option<Affine> {
+/// in points or in units of one of `units` points.
+fn to_page(visible: &Document, data: &Document, units: [f64; 2]) -> Option<Affine> {
     let ([page], [board]) = (visible.artboards.as_slice(), data.artboards.as_slice()) else { return None };
     let (page, board) = (page.rect, board.rect);
     let fits = |k: &f64| {
         k.is_finite() && *k > 0.0 && (board.width() * k - page.width()).abs() <= 0.5 * k && (board.height() * k - page.height()).abs() <= 0.5 * k
     };
-    let k = [1.0, unit].into_iter().find(fits)?;
+    let k = std::iter::once(1.0).chain(units).find(fits)?;
     Some(board_to_page(board, page, k))
 }
 
@@ -223,7 +231,7 @@ fn board_to_page(board: Rect, page: Rect, k: f64) -> Affine {
 }
 
 /// [`to_page`] for each of several artboards, when each document has as many.
-fn to_pages(visible: &Document, data: &Document, unit: f64) -> Option<Vec<Affine>> {
+fn to_pages(visible: &Document, data: &Document, units: [f64; 2]) -> Option<Vec<Affine>> {
     let (pages, boards) = (&visible.artboards, &data.artboards);
     if pages.len() < 2 || pages.len() != boards.len() {
         return None;
@@ -233,13 +241,13 @@ fn to_pages(visible: &Document, data: &Document, unit: f64) -> Option<Vec<Affine
         let same = |a: f64, b: f64| (a * k - b).abs() <= 0.5 * k;
         k.is_finite() && *k > 0.0 && pairs().all(|(board, page)| same(board.width(), page.width()) && same(board.height(), page.height()))
     };
-    let k = [1.0, unit].into_iter().find(fits)?;
+    let k = std::iter::once(1.0).chain(units).find(fits)?;
     Some(pairs().map(|(board, page)| board_to_page(board, page, k)).collect())
 }
 
 /// The characters of `text` that a page draws, in lower case: small capitals and capitals can come out of
 /// a page as either. Spaces and line ends are left out.
-fn letters(text: &str) -> Arc<str> {
+pub(in super::super) fn letters(text: &str) -> Arc<str> {
     text.chars().filter(|c| !c.is_whitespace() && !c.is_control()).flat_map(char::to_lowercase).collect::<String>().into()
 }
 

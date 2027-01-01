@@ -1,4 +1,4 @@
-use super::run::{normalize_panel, opt_bool, toolbar_double, toolbar_panel};
+use super::run::{normalize_panel, opt_bool, opt_text, toolbar_double, toolbar_panel};
 use super::slots::{perspective_grid, recent_font_slot, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
 use super::{Brightness, Value, VectorcraftApp};
 use crate::i18n::LangExt as _;
@@ -232,11 +232,13 @@ pub(crate) fn shown_state_with(
     why_off: &mut dyn FnMut(&str) -> Option<Option<String>>,
 ) -> Option<(bool, Option<bool>)> {
     let en = why_off(id).is_none()
+        && (id != crate::dialogs::guide_grid::CMD || guide_grid_opens(app))
         && (id != "ui.menuDialog"
-            || if p.get("command").and_then(Value::as_str) == Some("addon.arrange.artboardGuides") {
-                why_off("addon.arrange.artboardGuides").is_none()
-            } else {
-                app.session.active().is_some_and(|d| !d.selection.is_empty())
+            || match opt_text(p, "command") {
+                Err(_) => false,
+                Ok(Some("addon.arrange.artboardGuides")) => why_off("addon.arrange.artboardGuides").is_none(),
+                Ok(Some(crate::dialogs::guide_grid::CMD)) => guide_grid_opens(app),
+                Ok(_) => app.session.active().is_some_and(|d| !d.selection.is_empty()),
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
         && !super::snapping_presets::is_status(id, p)
@@ -275,6 +277,18 @@ pub fn shortcut_of(app: &VectorcraftApp, key: &str) -> Option<Chord> {
 /// before the window's first frame.
 pub(crate) fn all_shortcuts_of(app: &VectorcraftApp, key: &str) -> Arc<[Chord]> {
     command_chords(app)(&crate::keymap::command_of(key))
+}
+
+/// `name` with every shortcut of command `id`, for the hover text of a button that runs it.
+pub(crate) fn name_with_keys(app: &VectorcraftApp, name: &str, id: &str) -> String {
+    crate::keymap::with_keys(name, &all_shortcuts_of(app, id))
+}
+
+/// The hover text of a button named `name` that runs `command` and explains it with `help`: `help` alone while the
+/// command has no shortcut, else the name with every shortcut on a line above it.
+pub(crate) fn help_with_keys(app: &VectorcraftApp, name: &str, help: &str, command: &CommandRef) -> String {
+    let chords = command_chords(app)(command);
+    if chords.is_empty() { help.to_owned() } else { format!("{}\n{help}", crate::keymap::with_keys(name, &chords)) }
 }
 
 /// The shortcut each command shows, as [`shortcut_of`] reads it, for a caller that asks for many: the
@@ -330,6 +344,11 @@ pub(crate) fn home_covers_document(app: &VectorcraftApp) -> bool {
 /// Whether there is an active document and the Home screen leaves it visible.
 fn document_shown(app: &VectorcraftApp) -> bool {
     shown_document(app).is_some()
+}
+
+/// Whether the Guide Grid dialog can open: a document shows, and Trim View does not hide its guides.
+fn guide_grid_opens(app: &VectorcraftApp) -> bool {
+    document_shown(app) && !app.ui.view.trim_view
 }
 
 /// The active document ([`vectorcraft_engine::DocState::uid`]) while the Home screen leaves it visible.
@@ -423,7 +442,7 @@ pub fn enabled(app: &VectorcraftApp, id: &str) -> bool {
 /// covering the document leaves the control on: its edit shows the document ([`reveal_changed`]).
 pub(crate) fn control_enabled(app: &VectorcraftApp, id: &str) -> bool {
     match vectorcraft_engine::find_command(id) {
-        Some(c) if home_covers_document(app) => (c.enabled)(&app.session).is_ok(),
+        Some(c) if home_covers_document(app) => c.offered(&app.session).is_ok(),
         _ => enabled(app, id),
     }
 }
@@ -479,7 +498,7 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
         return Some(None);
     }
     if let Some(c) = vectorcraft_engine::find_command(id) {
-        return match (c.enabled)(&app.session) {
+        return match c.offered(&app.session) {
             Ok(()) if matches!(id, "graph.setData" | "graph.setType" | "graph.column" | "graph.marker") => {
                 let has_graph = *graph_selection.get_or_insert_with(|| {
                     #[cfg(test)]

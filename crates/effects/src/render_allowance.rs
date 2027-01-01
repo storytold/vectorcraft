@@ -27,6 +27,15 @@ pub fn with_allowance<T>(allowance: Allowance, f: impl FnOnce() -> T) -> (T, All
     (result, CURRENT.get().unwrap_or(allowance))
 }
 
+/// Runs `f` with what is left of the current allowance, and puts the allowance back as it was before: for
+/// measurements, whose images are not part of what is rendered.
+pub fn put_back_after<T>(f: impl FnOnce() -> T) -> T {
+    match CURRENT.get() {
+        Some(allowance) => with_allowance(allowance, f).0,
+        None => f(),
+    }
+}
+
 /// Whether image work is limited on this thread.
 pub fn is_active() -> bool {
     CURRENT.get().is_some()
@@ -92,6 +101,19 @@ mod tests {
         });
         assert_eq!(left, Allowance { images: 0, pixels: 6, refused: true });
         assert!(take_pixels(u64::MAX));
+    }
+
+    #[test]
+    fn puts_back_what_a_measurement_takes_or_is_refused() {
+        let allowance = Allowance { images: 2, pixels: 10, refused: false };
+        let ((), left) = with_allowance(allowance, || {
+            assert_eq!(put_back_after(|| (take_image(6), take_image(6), refused())), (true, false, true));
+            assert!(!refused());
+            assert!(take_image(10));
+        });
+        assert_eq!(left, Allowance { images: 1, pixels: 0, refused: false });
+        assert!(put_back_after(|| take_image(u64::MAX)));
+        assert!(!is_active());
     }
 
     #[test]
