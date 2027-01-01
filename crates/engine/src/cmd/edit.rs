@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Vec2};
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, IdMap, IdSet, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, TransformedMasks, Unit};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
@@ -2571,9 +2571,8 @@ fn run_paste(
     Ok(pasted)
 }
 
-/// For the pasted objects `ids` and ruler guides `guides` of `d`, which reach past the coordinate limit: a move that takes
-/// all of them onto the canvas, next to the place `off` away, where the objects are centered. `None` when the objects, or
-/// the objects and the guides along an axis, reach too far to fit anywhere.
+/// For the pasted objects `ids` and ruler guides `guides` of `d`, which reach past the coordinate limit: the move nearest to
+/// `off`, which centers the objects, that takes all of them onto the canvas. `None` when they fit nowhere.
 fn fitting_move(d: &Document, ids: &[NodeId], guides: &[NodeId], off: Vec2) -> Option<Vec2> {
     let limit = d.coord_limit();
     // The guides move with the objects, so one along an axis has the same room there as they have.
@@ -2589,38 +2588,61 @@ fn fitting_move(d: &Document, ids: &[NodeId], guides: &[NodeId], off: Vec2) -> O
             slanted.push((normal, pos));
         }
     }
-    let settled = |margin: f64| {
-        // The move nearest to `by` along one direction that takes what reaches from `from` to `to` there between the
-        // limits, `margin` from them where there is room.
-        let fit = |from: f64, to: f64, by: f64| {
-            let room = limit - (to - from) / 2.0;
-            let edge = limit - margin.min(room);
-            (room >= 0.0).then(|| by.max(-edge - from).min(edge - to))
-        };
-        let mut by = off;
-        // A guide at an angle moves the objects along both axes, which can take them past the limit again, and each turn
-        // gets closer to where all of them fit. The objects go last, as they can have no margin. A guide almost along an
-        // edge and far from the objects can need more turns than these. The paste is refused then, as it is when they fit
-        // nowhere.
-        for _ in 0..1000 {
-            let was = by;
-            for &(normal, pos) in &slanted {
-                let along = normal.dot(by);
-                by += normal * (fit(pos, pos, along)? - along);
-            }
-            by = Vec2::new(fit(b.x0, b.x1, by.x)?, fit(b.y0, b.y1, by.y)?);
-            if within(by - was, 1e-6) {
-                break;
-            }
-        }
-        Some(by)
+    // The least and the largest move along one direction that keep what reaches from `from` to `to` there between the limits,
+    // `margin` from them where there is room.
+    let span = |from: f64, to: f64, margin: f64| {
+        let room = limit - (to - from) / 2.0;
+        let edge = limit - margin.min(room);
+        (room >= 0.0).then(|| (-edge - from, edge - to))
+    };
+    let nearest = |margin: f64| {
+        let ((x0, x1), (y0, y1)) = (span(b.x0, b.x1, margin)?, span(b.y0, b.y1, margin)?);
+        let bands = slanted.iter().map(|&(normal, pos)| Some((normal, span(pos, pos, margin)?))).collect::<Option<Vec<_>>>()?;
+        nearest_in_bands(off, Rect::new(x0, y0, x1, y1), &bands)
     };
     // What the pixel grid moves can end up to a point further on after another move, so it is kept that far from the edge
     // where there is room. The rest is for rounding.
     let margin = if grid_moves(d, ids) == GridMoves::Nothing { ON_POINT } else { 1.0 + ON_POINT };
-    let by = settled(margin)?;
-    // The guides at an angle can have room for a smaller margin only.
-    if slanted.iter().all(|&(normal, pos)| (pos + normal.dot(by)).abs() <= limit) { Some(by) } else { settled(ON_POINT / 100.0) }
+    // Guides at an angle can have room for a smaller margin only.
+    nearest(margin).or_else(|| nearest(ON_POINT / 100.0))
+}
+
+/// The point of `area` nearest to `to` that lies in every band of `bands`. The points of the band `(normal, (low, high))`
+/// are from `low` to `high` along `normal`, which has the length 1, and the point can be a few millionths off that.
+/// `None` when there is no such point.
+fn nearest_in_bands(to: Vec2, area: Rect, bands: &[(Vec2, (f64, f64))]) -> Option<Vec2> {
+    const ROUNDING: f64 = 1e-6;
+    let in_area = |p: Vec2| Vec2::new(p.x.max(area.x0).min(area.x1), p.y.max(area.y0).min(area.y1));
+    let sides = [(Vec2::new(1.0, 0.0), (area.x0, area.x1)), (Vec2::new(0.0, 1.0), (area.y0, area.y1))];
+    let mut at = in_area(to);
+    for (i, &(normal, (low, high))) in bands.iter().enumerate() {
+        let edge = normal.dot(at).max(low).min(high);
+        if (normal.dot(at) - edge).abs() <= ROUNDING {
+            continue;
+        }
+        // `at`, the nearest point without this band, is past this edge of it. The nearest point with the band is then on the
+        // edge, in the part of it that the area and the bands before this one share.
+        let along = Vec2::new(-normal.y, normal.x);
+        let (mut first, mut last) = (f64::NEG_INFINITY, f64::INFINITY);
+        for &(other, (low, high)) in sides.iter().chain(bands.iter().take(i)) {
+            let (start, slope) = (other.dot(normal) * edge, other.dot(along));
+            let (low, high) = (low - ROUNDING - start, high + ROUNDING - start);
+            if slope == 0.0 {
+                // The other band runs along the edge, which is in it or beside it.
+                if low > 0.0 || high < 0.0 {
+                    return None;
+                }
+            } else {
+                first = first.max((low / slope).min(high / slope));
+                last = last.min((low / slope).max(high / slope));
+            }
+        }
+        if first > last {
+            return None;
+        }
+        at = in_area(normal * edge + along * along.dot(to).max(first).min(last));
+    }
+    Some(at)
 }
 
 /// What a paste says when its objects are not on the point it was to center them on, next to the edge of the canvas for

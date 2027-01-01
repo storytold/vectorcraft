@@ -577,25 +577,26 @@ fn a_centered_paste_refused_for_another_reason_is_not_moved() {
     assert_eq!(st.history.undo.len(), steps);
 }
 
-/// Pasted objects go onto the canvas together with their guides. An object as wide as the canvas fits at one place, also
-/// with a guide on its edge, and so do guides as far apart. Anything wider fits nowhere. A guide at an angle moves the
-/// objects along both axes, and they stay on the canvas then.
+/// Pasted objects go onto the canvas together with their guides, as near to the point as they can. An object as wide as the
+/// canvas fits at one place, also with a guide on its edge, and so do guides as far apart. Anything wider fits nowhere. A
+/// guide at an angle moves the objects along both axes, and they stay on the canvas then.
 #[test]
 fn pasted_objects_go_onto_the_canvas_with_their_guides() {
     use craft_geom::{Rect, shapes};
     use vectorcraft_doc::Guide;
 
     let limit = Document::new(400.0, 300.0).coord_limit();
-    let moved = |bounds: Rect, guides: &[Guide]| {
+    let moved_near = |off: Vec2, bounds: Rect, guides: &[Guide]| {
         let mut d = Document::new(400.0, 300.0);
         let (layer, id) = (d.layers[0].id, d.alloc_id());
         d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(bounds), Default::default())).unwrap();
         let ids: Vec<_> = guides.iter().map(|guide| d.add_ruler_guide(guide)).collect();
-        let by = fitting_move(&d, &[id], &ids, Vec2::ZERO)?;
+        let by = fitting_move(&d, &[id], &ids, off)?;
         let farthest = guides.iter().map(|guide| (guide.pos + guide.normal().dot(by)).abs()).fold(0.0, f64::max);
         assert!(d.canvas.contains_rect(bounds + by) && farthest <= limit, "{by:?} takes {bounds:?} or {guides:?} past the limit");
         Some(by)
     };
+    let moved = |bounds: Rect, guides: &[Guide]| moved_near(Vec2::ZERO, bounds, guides);
     let (near, far) = (100.0 - limit, 100.0 + limit);
     let small = Rect::new(0.0, 0.0, 20.0, 20.0);
     let (wide, tall) = (Rect::new(near, 0.0, far, 20.0), Rect::new(0.0, near, 20.0, far));
@@ -615,12 +616,23 @@ fn pasted_objects_go_onto_the_canvas_with_their_guides() {
 
     // The guide runs down to the right, 1000 pt too far down to the left. The square is in the lower right corner, where it
     // can only go up to take the guide onto the canvas, as an object as wide as the canvas can anywhere.
-    let slanted = |pos: f64| Guide { angle: -45.0, ..Guide::new(false, pos) };
+    let slanted = |angle: f64, pos: f64| Guide { angle, ..Guide::new(false, pos) };
     let corner = Rect::new(limit - 10.0, limit - 10.0, limit + 10.0, limit + 10.0);
     for (bounds, left) in [(corner, 10.0), (wide, 100.0)] {
-        let by = moved(bounds, &[slanted(limit + 1000.0)]).unwrap();
+        let by = moved(bounds, &[slanted(-45.0, limit + 1000.0)]).unwrap();
         assert!(within(by - Vec2::new(-left, -left - 1000.0 * 2f64.sqrt()), 0.01), "{bounds:?}: {by:?}");
     }
-    // Two such guides that fit with half a thousandth of a point to spare.
-    assert!(moved(small, &[slanted(limit + 1000.0), slanted(1000.0005 - limit)]).is_some());
+    // The steeper the guide, the further up that object goes.
+    let (sin, cos) = 89f64.to_radians().sin_cos();
+    let by = moved(wide, &[slanted(89.0, limit + 200.0)]).unwrap();
+    assert!(within(by - Vec2::new(-100.0, (100.0 * sin - 200.0 - ON_POINT) / cos), 0.01), "{by:?}");
+    // Two guides on the edge of the canvas that cross where they are keep an object that fits there from a point far away.
+    let crossing = [slanted(-140.0, -limit), slanted(92.0, limit)];
+    let by = moved_near(Vec2::new(2_480_000.0, 1_000_000.0), Rect::new(-3_980_000.0, 1_799_990.0, 3_820_000.0, 1_800_010.0), &crossing).unwrap();
+    assert!(within(by, 0.01), "{by:?}");
+    // Parallel guides that fit with half a thousandth of a point to spare, and some that are a point too far apart.
+    assert!(moved(small, &[slanted(-45.0, limit + 1000.0), slanted(-45.0, 1000.0005 - limit)]).is_some());
+    assert_eq!(moved(small, &[slanted(-45.0, limit + 1000.0), slanted(-45.0, 999.0 - limit)]), None);
+    // An object as large as the canvas can't go up for a guide.
+    assert_eq!(moved(Rect::new(near, near, far, far), &[slanted(-45.0, limit + 1.0)]), None);
 }

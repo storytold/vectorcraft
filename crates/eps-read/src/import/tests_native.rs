@@ -8,7 +8,7 @@ use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PatternDef, Unit};
 
 use crate::import::import;
 use crate::import::native::{
-    EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, LAYERS_UNREAD, PAGE_TYPE_ALONE, PAGE_TYPE_AS_OUTLINES, PAGES_APART,
+    EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, LAYERS_UNREAD, PAGE_TYPE_ALONE, PAGE_TYPE_AS_OUTLINES, PAGES_APART, PAGES_IN_A_ROW,
     SHOWN_ART_LEFT_OUT, SYMBOL_TYPE_UNREAD, SYMBOLS_LEFT_OUT,
 };
 
@@ -6559,7 +6559,7 @@ fn an_ai_file_read_as_its_pdf_part_keeps_its_artboard_layout() {
 
 /// The pages of a `.ai` read as its PDF part take the names of its artboards and stay in their row when the
 /// layout of the artboards, drawn at the scale of the pages, would put a page or art on one past the largest
-/// coordinate. Art that is past it in the row doesn't count.
+/// coordinate, and a note says so. Art that is past it in the row doesn't count.
 #[test]
 fn an_ai_file_read_as_its_pdf_part_stays_in_a_row_when_its_layout_leaves_the_canvas() {
     use craft_geom::{Rect, shapes};
@@ -6621,6 +6621,7 @@ fn an_ai_file_read_as_its_pdf_part_stays_in_a_row_when_its_layout_leaves_the_can
         for (data, unit) in [(&large_canvas, 1.0), (&in_units, 10.0)] {
             let (d, w, read) = crate::layered_ai(&private(data), pdf.clone(), vec![], false, false, unit).unwrap();
             assert!(!read && w.iter().any(|w| w.contains(LAYERS_UNREAD)), "{what}: {w:?}");
+            assert_eq!(w.iter().filter(|w| *w == PAGES_IN_A_ROW).count(), usize::from(left == row), "{what}: {w:?}");
             let boards: Vec<_> = d.artboards.iter().map(|a| (a.name.as_str(), a.rect)).collect();
             assert_eq!(boards, [("First", Rect::new(0.0, 0.0, 1000.0, 1000.0)), ("Second", Rect::new(left, 0.0, left + 1000.0, 1000.0))], "{what}");
             // Each object is as far from its page as before.

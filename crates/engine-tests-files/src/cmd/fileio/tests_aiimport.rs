@@ -2260,14 +2260,17 @@ fn two_boards_ai(setup: &str, side: i32, second: [i32; 4]) -> Vec<u8> {
 }
 
 /// A `.ai` whose layers can't be read and whose artboards, at the scale of its large canvas, would lie past
-/// the largest coordinate opens with the pages of its PDF part in a row, where it can be edited.
+/// the largest coordinate opens with the pages of its PDF part in a row, where it can be edited. One warning
+/// says so, also when the file is read a second time to open its type as outlines.
 #[test]
 fn a_large_canvas_ai_with_an_artboard_past_the_canvas_opens_where_it_can_be_edited() {
     let file = two_boards_ai("%AI24_LargeCanvasScale: 10\n", 10, [500_000, 10, 500_030, 0]);
     for params in [json!({}), json!({"textAsDefault": "outlines", "textAsDefaultForAi": true})] {
         let mut s = Session::new();
         let r = open(&mut s, "far.ai", &file, params.clone()).unwrap();
-        assert!(r["warnings"].to_string().contains("they come from its PDF part"), "{params}: {r}");
+        let warnings = r["warnings"].to_string();
+        assert!(warnings.contains("they come from its PDF part"), "{params}: {r}");
+        assert_eq!(warnings.matches("the artboards come in side by side").count(), 1, "{params}: {r}");
         let d = &s.doc().unwrap().doc;
         assert_eq!(d.artboards.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["One", "Two"], "{params}: {r}");
         let (one, two) = (d.artboards[0].rect, d.artboards[1].rect);
