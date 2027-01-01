@@ -19,7 +19,7 @@ use craft::ui::dialog::{DialogResult, PromptChoice, StandardPrompt};
 use sha2::{Digest as _, Sha256};
 use vectorcraft_engine::READ_ONLY_LOCATION;
 #[cfg(not(target_arch = "wasm32"))]
-use vectorcraft_engine::cmd::fileio::OwnFile;
+use vectorcraft_engine::cmd::fileio::{FileMoment, OwnFile};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::export::{file_url, open_in_app_for_person};
@@ -890,17 +890,13 @@ impl std::io::Write for Digesting<'_> {
 }
 
 /// Records the version that a save with the reply `out` wrote (`wrote`) as the one of document `uid`'s own
-/// file, when it wrote that file, also when it stopped at a later file to ask. When the document was reverted
-/// since the save started, with `reverts` before it, the version of its file stays: the save noted what it
-/// wrote as it wrote it, and Revert may have read a newer one after that.
+/// file, when it wrote that file, also when it stopped at a later file to ask. The save `began` before it
+/// wrote: a version that Revert or a later write left in the file since then stays the document's.
 #[cfg(not(target_arch = "wasm32"))]
-fn note_own_version(app: &mut VectorcraftApp, uid: u64, out: &Result<Value, String>, wrote: Option<Wrote>, reverts: u64) {
+fn note_own_version(app: &mut VectorcraftApp, uid: u64, out: &Result<Value, String>, wrote: Option<Wrote>, began: FileMoment) {
     let path = out.as_ref().ok().filter(|v| v.get("cancelled").is_none()).and_then(|v| v["path"].as_str());
     if let (Some(path), Some((stamp, digest))) = (path, wrote) {
-        if app.session.documents().iter().any(|st| st.uid == uid && st.reverts != reverts && st.own_file_at(path).is_some()) {
-            return;
-        }
-        app.session.note_own_file(uid, path, OwnFile::written(path, stamp.len(), stamp.modified(), digest));
+        app.session.note_own_file(uid, path, OwnFile::written(path, stamp.len(), stamp.modified(), digest), began);
     }
 }
 
@@ -909,8 +905,8 @@ fn note_own_version(app: &mut VectorcraftApp, uid: u64, out: &Result<Value, Stri
 /// goes on with it. `id` is the flow's write the save ran, if any, and `wrote` the written file's
 /// stamp, taken on the thread that wrote it, with the digest of the bytes written: the watcher records that version, so a change made between the write and this call is
 /// asked about by the next save in place, and the same bytes put back are not. When the save's
-/// file-access `scope` may not read the file, the stamp alone is recorded, without a digest. `reverts` is the
-/// document's count as the save started.
+/// file-access `scope` may not read the file, the stamp alone is recorded, without a digest. `began` is a
+/// moment before the save wrote.
 #[cfg(not(target_arch = "wasm32"))]
 fn finish(
     app: &mut VectorcraftApp,
@@ -919,11 +915,11 @@ fn finish(
     scope: ScopeHandle,
     out: &Result<Value, String>,
     (id, wrote): (Option<WriteId>, Option<Wrote>),
-    reverts: u64,
+    began: FileMoment,
 ) {
     // An engine save not taken in yet is older than the version recorded here.
     engine_saves(app);
-    note_own_version(app, uid, out, wrote, reverts);
+    note_own_version(app, uid, out, wrote, began);
     let (stamp, own_write) = (wrote.map(|(stamp, _)| stamp), id.is_some());
     let written = out.as_ref().ok().filter(|v| v.get("cancelled").is_none() && v.get("pending").is_none());
     // A copy written over the document's own file is that file's new version too.
@@ -3865,6 +3861,8 @@ fn write_claimed(
         Some(path) => OwnTarget::of(app, uid, path, compared.is_some())?,
         None => OwnTarget::default(),
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let began = own_file.began();
     let over_own = plan.path.as_deref().is_some_and(|path| own_file.is_at(path));
     // The written file's stamp, taken on the thread that wrote it, with the digest of the bytes
     // written to it.
@@ -4221,7 +4219,7 @@ fn write_claimed(
         #[cfg(not(target_arch = "wasm32"))]
         if !handed.get() {
             let stamp = stamp.lock().unwrap_or_else(PoisonError::into_inner).take();
-            finish(app, uid, retargets, finish_scope.clone(), &out, (write_id, stamp), reverts);
+            finish(app, uid, retargets, finish_scope.clone(), &out, (write_id, stamp), began);
         }
         out
     };
@@ -4276,7 +4274,7 @@ mod tests {
     use crate::{Services, VectorcraftApp};
 
     /// A save that ends in the background after Revert read a newer version of the file leaves that one as the
-    /// document's version. Without a Revert since it started, its own version is the document's.
+    /// document's version. When it wrote after the Revert, its own version is the document's.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_save_that_ends_after_a_revert_keeps_the_version_that_was_read() {
@@ -4288,15 +4286,16 @@ mod tests {
         app.run("document.save", json!({"path": path})).unwrap();
         let newer = std::fs::read(&own).unwrap();
         app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+        let before = super::FileMoment::now();
         app.run("document.save", json!({"path": path})).unwrap();
-        let (uid, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+        let uid = app.session.active().unwrap().uid;
         let wrote = (super::FileStamp::at(&own).unwrap(), Some(super::content_digest(&std::fs::read(&own).unwrap())));
         std::fs::write(&own, newer).unwrap();
         app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
         app.run("file.revert", json!({"confirmed": true})).unwrap();
-        for (started, changed) in [(reverts, false), (reverts + 1, true)] {
-            super::note_own_version(&mut app, uid, &Ok(json!({"path": path})), Some(wrote), started);
-            assert_eq!(app.session.active().unwrap().own_file().unwrap().changed(), changed, "reverts: {started}");
+        for (began, changed) in [(before, false), (super::FileMoment::now(), true)] {
+            super::note_own_version(&mut app, uid, &Ok(json!({"path": path})), Some(wrote), began);
+            assert_eq!(app.session.active().unwrap().own_file().unwrap().changed(), changed, "began before the Revert: {}", began == before);
         }
     }
 

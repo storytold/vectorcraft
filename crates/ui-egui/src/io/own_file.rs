@@ -1,7 +1,7 @@
 //! Writes over the document's own file that nobody can be asked about: a save or an export that
 //! automation wants leaves a version that another program wrote as it is ([`OwnFile::check`]).
 
-use super::fileio::{OwnFile, OwnFileCell, SaveMode, one_file};
+use super::fileio::{FileMoment, OwnFile, OwnFileCell, SaveMode, one_file};
 use super::{VectorcraftApp, fileio};
 
 /// A document's own file, for a write that may replace it.
@@ -9,6 +9,8 @@ use super::{VectorcraftApp, fileio};
 pub(super) struct OwnTarget {
     /// The version that the app last read or wrote, shared with the document and its other writes.
     file: OwnFileCell,
+    /// A moment before the write starts.
+    began: FileMoment,
     /// Automation asked for the write and nobody answered a question about the file, so a changed one is
     /// not replaced.
     unasked: bool,
@@ -26,9 +28,9 @@ impl OwnTarget {
     /// A target that compares `file`, as for a write that automation asked for.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn unasked_for_test(file: OwnFile) -> Self {
-        let target = Self { unasked: true, ..Self::default() };
-        target.file.set(file);
-        target
+        let known = OwnFileCell::default();
+        known.set(file, FileMoment::now());
+        Self { file: known, began: FileMoment::now(), unasked: true, ..Self::default() }
     }
 
     /// The file of document `uid`, for a write that starts now. `answered`: the changed file was asked
@@ -38,7 +40,13 @@ impl OwnTarget {
         let replaces = |file: &OwnFile| app.saves.replace_files_ok.iter().any(|path| file.is_at(path));
         let version = |file: OwnFile| app.saves.approved_own.iter().find(|approved| approved.path() == file.path()).cloned();
         let approved = file.get().filter(replaces).and_then(version);
-        Self { file, unasked: !answered && app.automation_asked(), reached: Vec::new(), approved }
+        Self { file, began: FileMoment::now(), unasked: !answered && app.automation_asked(), reached: Vec::new(), approved }
+    }
+
+    /// A moment before the write starts, for what records the version it left ([`OwnFileCell::set`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn began(&self) -> FileMoment {
+        self.began
     }
 
     /// [`Self::capture`] for a write to `path`. An error when `path` is that file and must not be
@@ -89,7 +97,7 @@ impl OwnTarget {
     /// that led to the file.
     pub(super) fn for_file(&self, path: &str) -> Self {
         let reached = self.compared_at(path).map(|file| (path.to_string(), file)).into_iter().collect();
-        Self { file: self.file.clone(), unasked: self.unasked, reached, approved: self.approved.clone() }
+        Self { file: self.file.clone(), began: self.began, unasked: self.unasked, reached, approved: self.approved.clone() }
     }
 
     fn file_at(&self, path: &str) -> Option<OwnFile> {
@@ -152,7 +160,7 @@ impl OwnTarget {
     pub(super) fn replacing<T>(&self, path: &str, write: impl FnOnce() -> T) -> T {
         let (out, placed) = fileio::comparing_own_file(self.compared_at(path), path, write);
         if let Some(placed) = placed {
-            self.file.set(placed);
+            self.file.set(placed, self.began);
         }
         out
     }
@@ -185,7 +193,7 @@ impl OwnTarget {
             && let Some(digest) = digest()
             && let Some(written) = OwnFile::just_written(file.path(), digest)
         {
-            self.file.set(written);
+            self.file.set(written, self.began);
         }
     }
 
@@ -531,6 +539,83 @@ mod tests {
         target().expect("no file is there");
         std::fs::write(&own, "another program's version").unwrap();
         assert!(target().is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)));
+    }
+
+    /// The app knows what a save in the background wrote only once its writer returns. A Revert meanwhile reads
+    /// the version that another program put in the place of the save's, or the one before the save puts its own
+    /// in place. Either way the next save replaces the version that came last, and no later one.
+    #[test]
+    fn a_save_and_a_revert_meanwhile_count_in_the_order_of_the_file() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const OTHER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="9" height="9"/></svg>"#;
+        for (writes_first, automated) in [(true, false), (true, true), (false, false), (false, true)] {
+            let about = format!("the save writes first: {writes_first}, automated: {automated}");
+            let folder = vectorcraft_testkit::TempDir::new("own-target-revert-meanwhile");
+            let own = folder.join("own.svg");
+            let path = own.to_string_lossy().into_owned();
+            let (held, go_on) = (std::sync::Arc::new(AtomicBool::new(false)), crate::testing::background::Gate::default());
+            let (holds, gate) = (held.clone(), go_on.clone());
+            let write = move |p: &str, b: &[u8]| {
+                let hold = || {
+                    holds.store(true, Ordering::SeqCst);
+                    gate.wait();
+                };
+                if !writes_first {
+                    hold();
+                }
+                let written = fileio::write_atomic(std::path::Path::new(p), b).map_err(|e| e.to_string());
+                if writes_first {
+                    hold();
+                }
+                written
+            };
+            let services = crate::Services { write_shared: Some(std::sync::Arc::new(write)), ..crate::Services::default() };
+            let mut app = VectorcraftApp::new(Session::new(), services);
+            crate::testing::background::threaded(&mut app);
+            let rectangle = |app: &mut VectorcraftApp| app.run("shape.rectangle", json!({"x": 5, "y": 5, "width": 20, "height": 20})).unwrap();
+            app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+            app.run("document.save", json!({"path": path})).unwrap();
+            rectangle(&mut app);
+            let saving = crate::file_asks::as_automated(&mut app, automated, |app| app.run("file.saveAs", json!({"path": path}))).unwrap();
+            assert_eq!(saving["background"], true, "{about}");
+            vectorcraft_testkit::wait_until("the writer of the save", || held.load(Ordering::SeqCst));
+            if writes_first {
+                std::fs::write(&own, OTHER).unwrap();
+            }
+            app.run("file.revert", json!({"confirmed": true})).unwrap();
+            go_on.open();
+            crate::background::wait_all(&mut app);
+
+            let last = std::fs::read(&own).unwrap();
+            assert_eq!(last == OTHER.as_bytes(), writes_first, "{about}");
+            rectangle(&mut app);
+            app.run("document.save", json!({})).unwrap_or_else(|e| panic!("{about}: {e}"));
+            assert_ne!(std::fs::read(&own).unwrap(), last, "{about}");
+            std::fs::write(&own, "a later version").unwrap();
+            let refused = app.run("document.save", json!({}));
+            assert!(refused.is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{about}");
+        }
+    }
+
+    /// A save records what it wrote again when it ends. When a later write has put its own version in the file by
+    /// then, also one that was asked for while the save ran, that version stays.
+    #[test]
+    fn a_save_that_ends_after_a_later_write_leaves_its_version() {
+        let folder = vectorcraft_testkit::TempDir::new("own-target-later-write");
+        let path = folder.join("own.svg").to_string_lossy().into_owned();
+        let write = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            OwnFile::just_written(&path, craft::platform::watch::content_digest(bytes)).unwrap()
+        };
+        let (known, save, later) = (OwnFileCell::default(), FileMoment::now(), FileMoment::now());
+        let saved = write(b"saved");
+        known.set(saved.clone(), save);
+        known.set(write(b"later"), later);
+        known.set(saved, save);
+        assert!(!known.get().unwrap().changed(), "the later write's version");
+        std::fs::write(&path, b"other").unwrap();
+        assert!(known.get().unwrap().changed(), "another program's version");
     }
 
     /// An automated copy with a file for each artboard, the last of them the document's file, which another program
