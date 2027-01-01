@@ -169,13 +169,13 @@ pub use ate::{
     MAX_AREA_LENGTH, MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS,
     MAX_SPACING_NUMBER, MAX_STORY, MAX_STORY_TABS, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES,
     NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, OpenType, STRAIGHT_TURN, dictionary_language_code, held_features, held_leader, holds_sized_type,
-    justification_percent, length_fraction, linked_own_scales, record_version, recover_ai_page_sizes, spacing_share, turn_under,
+    justification_percent, length_fraction, linked_own_scales, record_version, recover_ai_page_sizes, spacing_share, takes_line, turn_under,
 };
 pub use file_fonts::PageFonts;
 pub use native::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
-    decode_ai_private, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page_picture_key, put_back_on_layers,
+    ai_pdf_part_again, decode_ai_private, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page_picture_key,
 };
 pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
 pub(crate) use native::{
