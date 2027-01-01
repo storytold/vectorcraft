@@ -773,6 +773,32 @@ fn a_batch_keeps_redo_when_a_step_that_ends_the_edit_is_between_moves_that_take_
     }
 }
 
+/// Steps of a batch that take each other back bring back the steps to redo from before the first of them, also when an
+/// Undo step or an action between them left and cleared others.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn canceling_steps_bring_back_the_redo_from_before_the_first_of_them() {
+    let square = moved_square().1;
+    let by = |dx: i32| move_object(square, dx);
+    let [undo, redo] = ["edit.undo", "edit.redo"].map(|command| json!({"command": command, "params": {}}));
+    let between = json!([by(1), by(2), undo, by(-1)]);
+    let action = json!({"command": "action.batch", "params": {"source": "datasets", "commands": between}});
+    for commands in [between.clone(), json!([by(1), undo, redo, by(-1)]), json!([by(20), action, by(-20)]), json!([action, by(20), action, by(-20)])]
+    {
+        let (mut s, _) = moved_square();
+        run(&mut s, "dataset.new", json!({"name": "One"}));
+        run(&mut s, "dataset.select", json!({"name": "One"}));
+        run(&mut s, "object.move", by(5)["params"].clone());
+        run(&mut s, "edit.undo", json!({}));
+        let count = steps(&s);
+        assert_eq!((left_edge(&s, square), count.1), (Some(15.0), 1));
+        run(&mut s, "command.batch", json!({ "commands": commands }));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), count), "{commands}");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(20.0), (count.0 + 1, 0)), "{commands}: Redo");
+    }
+}
+
 #[test]
 fn canceling_moves_keep_the_redo_created_by_an_undo_in_the_batch() {
     let (mut s, square) = isolated_square();

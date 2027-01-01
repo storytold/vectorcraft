@@ -88,6 +88,10 @@ pub struct HistoryEntry {
     /// What Transform Again repeated on this step's `doc` side: put back by Undo and Redo while
     /// General › Transform Again Follows Undo History is on.
     pub(crate) transform_again: TransformAgain,
+    /// The redo steps that this step cleared while the history is held ([`History::clear_redo`]). They go forward from
+    /// `doc`, and a batch that joins the step away puts them back ([`History::put_back_redo`]). None of them keeps
+    /// steps of its own here.
+    pub(crate) cleared_redo: Option<Arc<Vec<HistoryEntry>>>,
 }
 
 /// The [`crate::LastTransform::Matrix`] option that holds the `[dx, dy]` the selected ruler guides
@@ -298,6 +302,7 @@ impl Clone for HistoryEntry {
             appearance_item_changed: self.appearance_item_changed,
             appearance_item_remaps: self.appearance_item_remaps,
             transform_again: self.transform_again.clone(),
+            cleared_redo: self.cleared_redo.clone(),
         }
     }
 }
@@ -715,6 +720,7 @@ impl HistoryEntry {
             appearance_item_changed: false,
             appearance_item_remaps: 0,
             transform_again: TransformAgain::default(),
+            cleared_redo: None,
         }
     }
 
@@ -797,6 +803,7 @@ impl HistoryEntry {
             appearance_item_changed: false,
             appearance_item_remaps: 0,
             transform_again: TransformAgain::default(),
+            cleared_redo: None,
         }
     }
 
@@ -955,8 +962,6 @@ pub struct History {
     pub(crate) held: bool,
     /// The first redo stack cleared while held, for rollback to a checkpoint.
     pub(crate) set_aside: Option<Arc<Vec<HistoryEntry>>>,
-    /// The redo steps cleared by the edits a batch can still join away.
-    pub(crate) join_redo: Option<JoinRedo>,
     /// The history to restore when leaving symbol editing without a change.
     pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
     /// Applied identity edits from trimmed working undo steps, oldest first. Only script
@@ -1041,7 +1046,6 @@ impl Default for History {
             kept: KeptSteps::default(),
             held: false,
             set_aside: None,
-            join_redo: None,
             symbol_edit_return: Default::default(),
             swatch_prefix: None,
             bookmarks: Vec::new(),
@@ -1072,14 +1076,6 @@ pub(crate) struct HistoryMark {
 struct Nested {
     /// Whether the enclosing hold had already set the redo steps aside.
     set_aside: bool,
-    join_redo: Option<JoinRedo>,
-}
-
-/// The redo steps that a batch brings back when it joins its edits away at the document they belong to.
-#[derive(Clone, Debug)]
-pub(crate) struct JoinRedo {
-    from: Arc<Document>,
-    steps: Arc<Vec<HistoryEntry>>,
 }
 
 /// One stack of a [`HistoryMark`].
@@ -1246,7 +1242,6 @@ impl History {
 
     /// Records the state Undo left, including changes made without a step.
     pub(crate) fn push_redo(&mut self, entry: HistoryEntry) {
-        self.join_redo = None;
         self.rebind_seen_current(&entry.doc);
         self.redo.push(entry);
     }
@@ -1261,8 +1256,9 @@ impl History {
     }
 
     fn steps(&self) -> impl Iterator<Item = &HistoryEntry> {
-        let join = self.join_redo.iter().filter(|join| self.set_aside.as_ref().is_none_or(|first| !Arc::ptr_eq(first, &join.steps)));
-        self.undo.iter().chain(&self.redo).chain(self.set_aside.iter().flat_map(|steps| steps.iter())).chain(join.flat_map(|join| join.steps.iter()))
+        let held = self.undo.iter().chain(&self.redo).filter_map(|e| e.cleared_redo.as_ref());
+        let others = held.filter(|steps| self.set_aside.as_ref().is_none_or(|first| !Arc::ptr_eq(first, steps)));
+        self.undo.iter().chain(&self.redo).chain(self.set_aside.iter().chain(others).flat_map(|steps| steps.iter()))
     }
 
     /// Returns the documents that Undo, Redo, and leaving symbol editing can put back.
@@ -1385,7 +1381,7 @@ impl History {
         self.note_kept(self.undo.len());
         self.undo.clear();
         self.redo.clear();
-        self.take_set_aside();
+        self.drop_cleared_redo();
         self.symbol_edit_return = Default::default();
     }
 
@@ -1396,7 +1392,7 @@ impl History {
         self.redo.clear();
         self.bookmarks.clear();
         self.held = false;
-        self.take_set_aside();
+        self.drop_cleared_redo();
         self.start_swatch_prefix();
     }
 
@@ -1565,21 +1561,24 @@ impl History {
             return false;
         }
         self.held = true;
-        self.take_set_aside();
+        self.drop_cleared_redo();
         true
     }
 
     /// Ends what [`History::hold`] began: the limits apply again.
     pub(crate) fn let_go(&mut self, holds: Holds<'_>) {
         self.held = false;
-        self.take_set_aside();
+        self.drop_cleared_redo();
         self.trim(holds);
     }
 
-    /// Releases the redo steps held for joining and takes those held for rollback.
-    fn take_set_aside(&mut self) -> Option<Arc<Vec<HistoryEntry>>> {
-        self.join_redo = None;
-        self.set_aside.take()
+    /// Lets go of the redo steps that were kept while the history was held: those for a rollback, and those that each
+    /// step cleared.
+    fn drop_cleared_redo(&mut self) {
+        for e in self.undo.iter_mut().chain(&mut self.redo) {
+            e.cleared_redo = None;
+        }
+        self.set_aside = None;
     }
 
     /// A [`HistoryMark`] of the history now, which is held ([`History::hold`]) until
@@ -1599,45 +1598,42 @@ impl History {
             seen_now: self.seen_now.clone(),
         };
         if !self.hold() {
-            mark.nested = Some(Nested { set_aside: self.set_aside.is_some(), join_redo: self.join_redo.clone() });
+            mark.nested = Some(Nested { set_aside: self.set_aside.is_some() });
         }
         mark
     }
 
     /// Clears the redo steps, saving them for a cancelable group when given. A held checkpoint
-    /// ([`History::mark`]) keeps its first cleared stack for rollback. A batch can give back the stack from
-    /// before the edits it joins away. An empty stack leaves that candidate in place across split edits.
-    /// `from` is the document the cleared steps go forward from. The caller prunes the bookmarks.
-    pub(crate) fn clear_redo(&mut self, from: Option<&Arc<Document>>, group_redo: Option<&mut Vec<HistoryEntry>>) {
+    /// ([`History::mark`]) keeps its first cleared stack for rollback. With `by_step` it is the newest undo step that
+    /// clears them, and while the history is held that step keeps them ([`HistoryEntry::cleared_redo`]). The caller
+    /// prunes the bookmarks.
+    pub(crate) fn clear_redo(&mut self, by_step: bool, group_redo: Option<&mut Vec<HistoryEntry>>) {
         let sets_aside = self.held && self.set_aside.is_none();
-        let joins = self.held && !self.redo.is_empty();
-        let redo = std::mem::take(&mut self.redo);
-        let save = sets_aside || joins;
+        let keeps = self.held && by_step && !self.redo.is_empty();
+        let mut redo = std::mem::take(&mut self.redo);
+        for e in &mut redo {
+            e.cleared_redo = None;
+        }
+        let save = sets_aside || keeps;
         let saved = if let Some(group_redo) = group_redo {
             *group_redo = redo;
             save.then(|| Arc::new(group_redo.clone()))
         } else {
             save.then(|| Arc::new(redo))
         };
-        if joins {
-            self.join_redo = from.zip(saved.as_ref()).map(|(from, steps)| JoinRedo { from: from.clone(), steps: steps.clone() });
+        if keeps && let Some(step) = self.undo.last_mut() {
+            step.cleared_redo.clone_from(&saved);
         }
         if sets_aside {
             self.set_aside = saved;
         }
     }
 
-    /// The document the redo steps set aside for a batch join go forward from.
-    pub(crate) fn join_redo_from(&self) -> Option<&Arc<Document>> {
-        self.join_redo.as_ref().map(|redo| &redo.from)
-    }
-
-    /// Puts back the redo steps cleared by the edits the batch joins away, unless Undo has left other steps.
-    pub(crate) fn put_back_redo(&mut self) {
-        if self.redo.is_empty()
-            && let Some(redo) = self.join_redo.take()
-        {
-            self.redo = Arc::unwrap_or_clone(redo.steps);
+    /// Puts back `redo`, which a step that a batch joined away had cleared ([`HistoryEntry::cleared_redo`]), unless
+    /// Undo has left other steps.
+    pub(crate) fn put_back_redo(&mut self, redo: Arc<Vec<HistoryEntry>>) {
+        if self.redo.is_empty() {
+            self.redo = Arc::unwrap_or_clone(redo);
         }
     }
 
@@ -1655,11 +1651,10 @@ impl History {
         self.symbol_edit_return = mark.symbol_edit_return;
         // A nested mark gives back only the redo steps set aside after it was taken.
         if mark.nested.as_ref().is_none_or(|n| !n.set_aside)
-            && let Some(redo) = self.take_set_aside()
+            && let Some(redo) = self.set_aside.take()
         {
             self.redo = Arc::unwrap_or_clone(redo);
         }
-        self.join_redo = mark.nested.as_ref().and_then(|n| n.join_redo.clone());
         let undo = mark.undo.put_back(&mut self.undo);
         let redo = mark.redo.put_back(&mut self.redo);
         let intact = self.rewrites == mark.rewrites && undo && redo;
@@ -1670,6 +1665,7 @@ impl History {
             return intact;
         }
         self.held = false;
+        self.drop_cleared_redo();
         self.limit = mark.limit;
         self.byte_budget = mark.byte_budget;
         self.prune_bookmarks(holds);
