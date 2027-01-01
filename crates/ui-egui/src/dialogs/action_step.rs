@@ -7,13 +7,15 @@ use std::collections::{BTreeMap, HashSet};
 use craft::automation::actions::{ActionList, ActionStep};
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
-use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamTab};
+use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult, ParamTab};
 use serde_json::{Map, Value};
 use vectorcraft_doc::appearance::ON_ART;
 
+use super::color_context::OwnerProfiles;
 use super::command::{self, Setting};
 use super::effect_params::{EffectCx, effect_params, heading, loads_texture};
 use super::host::{HeldOptions, open_held_with};
+use super::row_color::same_color;
 use super::{effect, form};
 use crate::VectorcraftApp;
 
@@ -48,8 +50,7 @@ impl Rows {
             cx.on_art = plays.and_then(|params| step_on_art(app, id, params));
             return Some(Self::Effect(Box::new(cx)));
         }
-        let params = command::step_params(step.params.as_object()?).into_owned();
-        Some(Self::Command { id: step.command.clone(), params, setting: Setting::of(app) })
+        Some(Self::Command { id: step.command.clone(), params: step.params.as_object()?.clone(), setting: Setting::of(app) })
     }
 
     /// The rows and tabs while the dialog holds `fields`.
@@ -75,7 +76,7 @@ impl Rows {
     /// The params that `fields` stand for.
     fn values(&self, fields: &DialogFields) -> Map<String, Value> {
         match self {
-            Self::Command { id, params, setting } => form::json_of(&command::step_rows(id, params, *setting), fields),
+            Self::Command { id, params, setting } => form::json_in(command::color_form(id), &command::step_rows(id, params, *setting), fields),
             Self::Effect(cx) => effect::params_of_rows(&cx.id, &effect_params(cx, fields), fields),
         }
     }
@@ -86,7 +87,7 @@ impl Rows {
             Self::Command { id, params, setting } => {
                 let rows = command::step_rows(id, params, *setting);
                 let shown = params.iter().filter(|(key, _)| rows.iter().any(|row| row.key == **key)).map(|(k, v)| (k.clone(), v.clone())).collect();
-                form::fields_of(&rows, &shown)
+                form::fields_in(command::color_form(id), &rows, &shown)
             }
             Self::Effect(cx) => {
                 let recorded = step.params.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -98,22 +99,28 @@ impl Rows {
                         None => values.remove(ON_ART),
                     };
                 }
-                form::fields_of(&effect_params(cx, &DialogFields::new()), &values)
+                effect::fields_of_params(&cx.id, &effect_params(cx, &DialogFields::new()), &values)
             }
         }
     }
 
-    /// `step` with the values of `fields` that differ from `opened`; every other param stays as it was recorded.
-    fn edited(&self, step: &ActionStep, opened: &Map<String, Value>, fields: &DialogFields) -> ActionStep {
-        let mut changed = self.values(fields);
-        changed.retain(|key, value| opened.get(key) != Some(value));
+    /// `step` with the values of `fields` that differ from those of `opened`; every other param stays as it was recorded.
+    /// Colors compare as the rows show them, since two of them can have the same `#rrggbb` in the working RGB space.
+    fn edited(&self, step: &ActionStep, opened: &DialogFields, fields: &DialogFields) -> ActionStep {
+        let (before, mut changed) = (self.values(opened), self.values(fields));
+        changed.retain(|key, value| match (opened.color(key), fields.color(key)) {
+            (Some(opened), Some(shown)) => !same_color(opened, shown),
+            _ => before.get(key) != Some(value),
+        });
         let mut params = step.params.as_object().cloned().unwrap_or_default();
         match self {
             Self::Command { .. } => {
-                if let (Some(recorded), Some(picked)) = (params.get("color"), changed.get_mut("color"))
-                    && let Some(color) = command::in_recorded_model(recorded, picked)
-                {
-                    *picked = color;
+                for (key, written) in &mut changed {
+                    if let (Some(recorded), Some(picked)) = (params.get(key), fields.color(key))
+                        && let Some(color) = command::picked_components(key, recorded, picked)
+                    {
+                        *written = color;
+                    }
                 }
                 params.extend(changed);
             }
@@ -177,7 +184,7 @@ pub(crate) fn steps_with_dialog(app: &VectorcraftApp, list: &ActionList) -> Hash
             vectorcraft_engine::find_command(command).is_some()
                 && !BATCHES.contains(&command)
                 && !crate::menus::plays_in_app(command)
-                && step.params.as_object().is_some_and(|params| !command::step_rows(command, &command::step_params(params), setting).is_empty())
+                && step.params.as_object().is_some_and(|params| !command::step_rows(command, params, setting).is_empty())
         };
         if has_dialog {
             found.insert(at);
@@ -199,7 +206,7 @@ pub(crate) fn open(
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let rows = Rows::of(app, &step, plays).ok_or("the step has no dialog")?;
     let fields = rows.opening(app, &step);
-    let opened = rows.values(&fields);
+    let opened = fields.clone();
     let (shown, title) = (rows.clone(), rows.title());
     let dialog = HostedParamDialog::new(&ctx, KEY, fields, move |fields| {
         let (params, tabs) = shown.layout(fields);
@@ -207,5 +214,14 @@ pub(crate) fn open(
         ParamDialog::new(KEY, title.clone(), params).tabs(tabs).collection_body(false).values(Bind::bound(fields))
     });
     let options = HeldOptions { cancel: Some(Box::new(cancel)), ..Default::default() };
-    open_held_with(app, dialog, move |app, answer| ok(app, rows.edited(&step, &opened, &answer.fields)), options).ok_or_else(|| "no window".into())
+    // The rows hold display colors. OK writes the numbers that show as them in the opening document, through the profiles
+    // that it has by then.
+    let document = app.session.active().map(|st| st.uid);
+    let profiles = OwnerProfiles::of_active(app);
+    let confirm = move |app: &mut VectorcraftApp, answer: &ParamResult| {
+        profiles.follow(app.session.documents().iter().find(|st| Some(st.uid) == document).map(|st| &*st.doc));
+        let edited = profiles.scoped(|| rows.edited(&step, &opened, &answer.fields));
+        ok(app, edited)
+    };
+    open_held_with(app, dialog, confirm, options).ok_or_else(|| "no window".into())
 }
