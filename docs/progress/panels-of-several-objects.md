@@ -1,0 +1,31 @@
+# Panels show a mixed state while the selected objects differ
+
+A setting in a panel or in the Control bar covers every selected object that it edits. While these objects differ in it, a
+number field is blank, a drop-down reads Mixed, a check box shows a dash, and no button of a group is on. A value set there goes
+to each of the objects in one undo step. Leaving a blank field blank, or clearing what was typed into it, changes nothing.
+Before, the settings below showed the values of the first selected object.
+
+- **Live shapes:** The Corner drop-downs of rectangles and polygons in the Transform and Properties panels compare the corners
+  that they set, also those for the single corners of rectangles. Make Sides Equal is on while any selected polygon has sides of
+  different lengths.
+- **Opacity:** The Opacity fields of the Properties panel and the Control bar compare the selected objects, as the field of the
+  Transparency panel does. The field in the Control bar also shows the opacity of a targeted layer and of picked mesh points.
+- **Transparency panel:** Isolate Blending, Opacity & Mask Define Knockout Shape, Clip and Invert Mask compare the selected
+  objects. Clip and Invert Mask are on while any selected object has an opacity mask. With several type paths selected, Opacity
+  and Blend Mode compare the active Appearance row of each.
+- **Stroke:** The arrowheads at both ends, their alignment and the width profile compare the selected strokes. The width profile
+  does so in the Stroke panel, the Properties panel and the Control bar. Scale and Align are on while any selected stroke has an
+  arrowhead, and Flip Along and Flip Across are on while any has a width profile. Add to Profiles and Delete Profile are off
+  while the profiles differ.
+- **Blend panel:** Every option compares the selected blends. Type and Ramp are on while any selected blend has steps that
+  follow its spine.
+- **Envelopes in the Control bar:** The style, the orientation, the bend and the distortions of warps, or the rows and columns
+  of meshes, compare the selected envelopes. They show for an envelope anywhere in the selection. Rows and Columns show only
+  while every selected envelope is a mesh. While the contents of only some of the envelopes are edited, Edit Envelope and Edit
+  Contents are both off, and either of them goes to every selected envelope.
+
+Tests: `crates/ui-egui-tests-panels/src/panels/transform/shape/tests.rs`,
+`crates/ui-egui-tests-panels/src/panels/properties/tests.rs`, `crates/ui-egui-tests-panels/src/panels/transparency.rs`,
+`crates/ui-egui-tests-panels/src/panels/tests_stroke.rs`, `crates/ui-egui-tests-panels/src/panels/tests_blend.rs`,
+`crates/ui-egui-tests-canvas/src/chrome/tests.rs`, `crates/engine-tests-paint/src/tests/opacitymask.rs` and
+`crates/engine-tests-paint/src/tests/strokeux.rs`.

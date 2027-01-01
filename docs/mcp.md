@@ -10010,7 +10010,10 @@ vectorcraft-cli run --cmd script.startup.run --params '{"reason": "launch"}'
 
 Transparency and opacity-mask commands take `ids` (or `id`), so they need no selection. Opacity is a percentage
 (0..100) in every command (`transparency.set`, `object.setProps`, `appearance.setItem`). `transparency.info` returns
-the Transparency panel's values, with `null` where the objects differ. Making a mask from one object gives it an
+the Transparency panel's values, with `null` where the objects differ. While the selected objects differ in opacity, the
+Opacity field of the Transparency panel, the Properties panel and the Control bar is blank, and the check box of a
+transparency or mask option in which they differ shows a dash. Clip and Invert Mask show and set the options of every
+selected mask, also when the first selected object has none. Making a mask from one object gives it an
 empty mask and enters mask editing: art drawn then becomes the mask, and the mask commands act on the masked object
 until `transparency.stopEditingOpacityMask`. While a mask is edited, `object.exitIsolation` (Esc, the isolation bar's
 back arrow, Exit Isolation Mode) leaves mask editing the same way, in one undo step. Saves and exports never include
@@ -20228,7 +20231,9 @@ document's coordinate limit (±4,000,000 pt on a standard canvas, ±1,000,000,00
 shape already has records no undo step; the same holds for `polygonAngle`. Every other number field of a shape's
 Properties section, such as Sides, Radius, Ratio, Pie Start Angle and Line Length, is blank, too, when the selected
 shapes of that kind differ in it. A number typed there, or a scrub, is one undo step for all of them, and clearing the
-field gives each shape its own number back. A Corner Radius field gives the radii back when it is left blank.
+field gives each shape its own number back. A Corner Radius field gives the radii back when it is left blank. A Corner
+drop-down there reads Mixed while the corners that it sets have different kinds, and a kind picked in it goes to all of
+them. Make Sides Equal is on while any selected polygon has sides of different lengths.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.setLiveShape","params":{"rectangleAngle":30}}}
@@ -34221,8 +34226,8 @@ take and record `meshPoints` in the same way; with a stroke, a gradient or a pat
 item, a list with points is an error. These are VectorCraft's own rules. When the first selected object is a
 gradient mesh with points picked, the Fill proxy, the Color panel, the Color Wheel and `paint.proxies` show its first
 picked point's color, and `fillMixed` compares the picked points' colors with each other and with the fills of the other
-selected objects. The Transparency panel shows the picked points' opacity (blank when it differs), and the Control
-bar shows the first picked point's opacity.
+selected objects. The Transparency panel and the Control bar show the picked points' opacity, and their fields are blank
+when it differs.
 
 A solid color dragged from the Color or Swatches panel or a Fill proxy and dropped on a selected gradient mesh, while the
 Fill proxy is active, recolors the mesh point under the pointer (within 5 screen pixels), else the four points around the

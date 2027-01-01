@@ -1326,7 +1326,7 @@ fn flip_buttons_count_the_profile_of_every_selected_stroke() {
 #[test]
 fn a_profile_select_of_different_strokes_is_mixed_and_sets_each() {
     type Show = fn(&mut VectorcraftApp, &mut egui::Ui);
-    let hosts: [(&str, Show, egui::Vec2); 3] = [
+    let hosts: [(&str, Show, egui::Vec2); _] = [
         ("the Stroke panel", stroke::show, egui::vec2(300.0, 1600.0)),
         ("the Properties panel", properties::show, egui::vec2(300.0, 1600.0)),
         ("the Control bar", crate::chrome::control_bar, egui::vec2(2400.0, 900.0)),
