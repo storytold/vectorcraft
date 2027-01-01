@@ -14,7 +14,7 @@ use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::meshedit::EditPoints;
 
 use super::clipboard::SwatchChoices;
-use super::object::{GridMoves, grid_moves};
+use super::object::{GridMoves, grid_moves, grid_moves_each};
 use super::{
     CommandSpec, Result, Session, always, bad, can_clear_history, can_redo, can_undo, check_numbers, checked_ids_param, clock_date, cmd, date_param,
     f64_req, finite_numbers, has_clipboard, has_doc, has_selection, has_selection_guides_or_artboard_tool, has_selection_or_guides, index, number_or,
@@ -2572,39 +2572,64 @@ fn run_paste(
 }
 
 /// For the pasted objects `ids` and ruler guides `guides` of `d`, which reach past the coordinate limit: the move nearest to
-/// `off`, which centers the objects, that takes all of them onto the canvas. `None` when they fit nowhere.
+/// `off`, which centers the objects, that takes all of them onto the canvas. `None` when they fit nowhere. Objects that the
+/// pixel grid moves can need the grid to bring them back from up to a point past the limit after the move.
 fn fitting_move(d: &Document, ids: &[NodeId], guides: &[NodeId], off: Vec2) -> Option<Vec2> {
+    const ROUNDING: f64 = ON_POINT / 100.0;
     let limit = d.coord_limit();
+    // The bounds of the objects that the pixel grid moves, and of what goes exactly as far as the paste is moved.
+    let nothing = Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let (mut snapped, mut exact) = (nothing, nothing);
+    for (id, moves) in ids.iter().zip(grid_moves_each(d, ids)) {
+        if let Some(bounds) = d.node(*id).and_then(|n| n.geometric_bounds()) {
+            let part = if moves == GridMoves::Nothing { &mut exact } else { &mut snapped };
+            *part = part.union(bounds);
+        }
+    }
+    if snapped == nothing && exact == nothing {
+        return None;
+    }
     // The guides move with the objects, so one along an axis has the same room there as they have.
-    let mut b = ids.iter().filter_map(|id| d.node(*id)?.geometric_bounds()).reduce(|a, b| a.union(b))?;
     let mut slanted = vec![];
     for guide in guides.iter().filter_map(|id| d.ruler_guide(*id)) {
         let (normal, pos) = (guide.normal(), guide.pos);
         if normal.y == 0.0 {
-            (b.x0, b.x1) = (b.x0.min(normal.x * pos), b.x1.max(normal.x * pos));
+            exact = exact.union(Rect { x0: normal.x * pos, x1: normal.x * pos, ..nothing });
         } else if normal.x == 0.0 {
-            (b.y0, b.y1) = (b.y0.min(normal.y * pos), b.y1.max(normal.y * pos));
+            exact = exact.union(Rect { y0: normal.y * pos, y1: normal.y * pos, ..nothing });
         } else {
             slanted.push((normal, pos));
         }
     }
     // The least and the largest move along one direction that keep what reaches from `from` to `to` there between the limits,
-    // `margin` from them where there is room.
+    // `margin` from them where there is room. What is wider than the canvas goes to its middle.
     let span = |from: f64, to: f64, margin: f64| {
-        let room = limit - (to - from) / 2.0;
-        let edge = limit - margin.min(room);
-        (room >= 0.0).then_some((-edge - from, edge - to))
+        let edge = limit - margin.min(limit - (to - from) / 2.0);
+        (-edge - from, edge - to)
     };
-    let nearest = |margin: f64| {
-        let ((x0, x1), (y0, y1)) = (span(b.x0, b.x1, margin)?, span(b.y0, b.y1, margin)?);
-        let bands = slanted.iter().map(|&(normal, pos)| Some((normal, span(pos, pos, margin)?))).collect::<Option<Vec<_>>>()?;
-        nearest_in_bands(off, Rect::new(x0, y0, x1, y1), &bands)
+    let moves = |part: Rect, margin: f64| {
+        let ((x0, x1), (y0, y1)) = (span(part.x0, part.x1, margin), span(part.y0, part.y1, margin));
+        Rect::new(x0, y0, x1, y1)
+    };
+    let fits = |part: Rect, past: f64| part.width().max(part.height()) / 2.0 <= limit + past;
+    // The move nearest to `to` that keeps the objects that the pixel grid moves `grid` from the limits, and the rest `rest`.
+    // With a `grid` below 0, those objects can go that far past the limits.
+    let nearest = |to: Vec2, grid: f64, rest: f64| {
+        let (a, b) = (moves(snapped, grid), moves(exact, rest));
+        let area = Rect::new(a.x0.max(b.x0), a.y0.max(b.y0), a.x1.min(b.x1), a.y1.min(b.y1));
+        let shared = area.x0 <= area.x1 + ROUNDING && area.y0 <= area.y1 + ROUNDING;
+        if !(shared && fits(snapped, (-grid).max(0.0)) && fits(exact, 0.0)) {
+            return None;
+        }
+        let bands: Vec<_> = slanted.iter().map(|&(normal, pos)| (normal, span(pos, pos, rest))).collect();
+        nearest_in_bands(to, area, &bands)
     };
     // What the pixel grid moves can end up to a point further on after another move, so it is kept that far from the edge
     // where there is room. The rest is for rounding.
-    let margin = if grid_moves(d, ids) == GridMoves::Nothing { ON_POINT } else { 1.0 + ON_POINT };
-    // Guides at an angle can have room for a smaller margin only.
-    nearest(margin).or_else(|| nearest(ON_POINT / 100.0))
+    let margin = if snapped == nothing { ON_POINT } else { 1.0 + ON_POINT };
+    // With less room, what the grid moves gets all of it: the move is the one nearest to where that has its margin.
+    let roomy = nearest_in_bands(off, moves(snapped, margin), &[])?;
+    nearest(off, margin, margin).or_else(|| nearest(roomy, ROUNDING, ROUNDING)).or_else(|| nearest(roomy, -1.0, ROUNDING))
 }
 
 /// The point of `area` nearest to `to` that lies in every band of `bands`. The points of the band `(normal, (low, high))`

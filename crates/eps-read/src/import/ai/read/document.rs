@@ -1700,7 +1700,7 @@ impl VariableRead {
 /// [`read`] can't read. Data without a `variableSets` element isn't read. `names` reads the
 /// library's names and keeps the notes on them.
 pub fn variables(data: &[u8], names: &mut obj::Names) -> VariableRead {
-    if crate::import::ai::find(data, b"variableSets").is_none() {
+    if !names_variable_sets(data) {
         return VariableRead::default();
     }
     let mut r = reader_aside(data);
@@ -1730,6 +1730,29 @@ pub fn variables(data: &[u8], names: &mut obj::Names) -> VariableRead {
         absorb_library_names(&r.variables, r.names, names);
         r.variables
     })
+}
+
+/// Has the editing data `data` the name of a `variableSets` element, as it is, or in a string with escapes or in
+/// hexadecimal digits?
+fn names_variable_sets(data: &[u8]) -> bool {
+    use crate::import::ai::find;
+    const NAME: &[u8] = b"variableSets";
+    if find(data, NAME).is_some() {
+        return true;
+    }
+    // The element is an `/XMLNode`, a name, which has no escapes.
+    if find(data, b"/XMLNode").is_none() {
+        return false;
+    }
+    let mut lex = Lexer::new(data);
+    let mut dictionaries = Dictionaries::default();
+    while let Some(t) = lex.next_token() {
+        dictionaries.pass(&t.tok, &mut lex, None);
+        if matches!(&t.tok, Tok::Str(text) | Tok::Hex(text) if find(text, NAME).is_some()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Take into `names` the notes of `read` on the names of the variables and data sets of `library`.

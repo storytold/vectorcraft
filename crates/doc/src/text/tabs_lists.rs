@@ -206,12 +206,14 @@ pub struct ParaList {
     /// ([`Self::depth`]). The file saves it only when it is not 1.
     #[serde(skip_serializing_if = "is_first_level", deserialize_with = "read_level")]
     pub level: u8,
-    /// The number a numbered paragraph is given, 1 to [`MAX_LIST_START`]: the numbered paragraphs
+    /// The number a numbered paragraph is given, 1 or more: the numbered paragraphs
     /// after it at its level count on from it ([`Self::next_marker`]). None: it counts on from the
-    /// numbered paragraph before it. A bulleted paragraph does not use it. A paragraph made
+    /// numbered paragraph before it. A bulleted paragraph does not use it. A command or a dialog
+    /// gives at most [`MAX_LIST_START`]; a paragraph in type taken out of its thread is given the
+    /// number it showed there, which can be larger. A paragraph made
     /// with Return in a paragraph that has one does not take it, and a paragraph style does not
-    /// keep it. A saved number outside the range is read as the nearest one. The file saves it
-    /// only when it is set.
+    /// keep it. A saved number that does not fit is read as the nearest one that does. The file
+    /// saves it only when it is set.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_start")]
     pub start: Option<u32>,
 }
@@ -224,18 +226,15 @@ impl Default for ParaList {
     }
 }
 
-/// The largest number a numbered paragraph can be given ([`ParaList::start`]).
+/// The largest number a command or a dialog gives a numbered paragraph ([`ParaList::start`]).
 pub const MAX_LIST_START: u32 = 999_999_999;
 
-/// Reads a saved list start, a whole number or null, as the nearest of 1 to [`MAX_LIST_START`],
-/// so a start such as 0 or 5000000000 opens the file at 1 or [`MAX_LIST_START`]. Anything else
-/// is an error.
+/// Reads a saved list start, a whole number or null, as the nearest of 1 to [`u32::MAX`], so a
+/// start such as 0 or 5000000000 opens the file at 1 or 4294967295. Anything else is an error.
 fn read_start<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
     let start = match serde_json::Value::deserialize(d)? {
         serde_json::Value::Null => return Ok(None),
-        serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => {
-            n.as_i64().map_or(i64::from(MAX_LIST_START), |n| n.clamp(1, i64::from(MAX_LIST_START)))
-        }
+        serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => n.as_i64().map_or(i64::from(u32::MAX), |n| n.clamp(1, i64::from(u32::MAX))),
         _ => return Err(serde::de::Error::custom("a list start must be a whole number")),
     };
     u32::try_from(start).map(Some).map_err(serde::de::Error::custom)
@@ -333,7 +332,7 @@ impl ParaList {
         Self { level, ..self }
     }
 
-    /// This list with the paragraph numbered `start` (1 to [`MAX_LIST_START`]; None: on from the
+    /// This list with the paragraph numbered `start` (1 or more; None: on from the
     /// paragraph before).
     pub fn starting_at(self, start: Option<u32>) -> Self {
         Self { start, ..self }
@@ -367,7 +366,7 @@ impl ParaList {
     /// of the levels deeper than its own back to 0, so a deeper paragraph after it counts from 1
     /// again; a bulleted one has its bullet and leaves the count of its level as it is, and a
     /// numbered one adds one to the count of its level and is numbered with it, or with the number
-    /// it is given ([`Self::start`]), which becomes the count of its level. A paragraph back at a
+    /// it is given ([`Self::start`]; 0 counts as 1), which becomes the count of its level. A paragraph back at a
     /// shallower level then goes on with that level's count.
     pub fn next_marker(list: Option<ParaList>, empty: bool, counts: &mut ListCounts) -> Option<String> {
         let Some(list) = list else {
@@ -383,7 +382,7 @@ impl ParaList {
         }
         let count = &mut counts.0[level];
         if list.number.is_some() {
-            *count = list.start.map_or_else(|| count.saturating_add(1), |s| s.clamp(1, MAX_LIST_START));
+            *count = list.start.map_or_else(|| count.saturating_add(1), |s| s.max(1));
         }
         Some(list.marker(*count))
     }

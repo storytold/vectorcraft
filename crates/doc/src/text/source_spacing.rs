@@ -47,6 +47,21 @@ impl OpticalSpacing {
         let space = space.map_or(0.0, |(_, space)| *space);
         (space.abs() < Self::MAX_ABS).then_some(space)
     }
+
+    /// This spacing for the text with one character of `len` bytes in place of its characters at bytes `replaced`, the
+    /// last of which is at byte `last`. The new character has the kerning after that one.
+    pub fn with_one_character(&self, replaced: &std::ops::Range<usize>, last: usize, len: usize) -> Self {
+        let place = |byte: usize| match byte {
+            _ if byte < replaced.start => Some(byte),
+            _ if byte == last => Some(replaced.start),
+            _ if byte < replaced.end => None,
+            _ => Some(byte - replaced.end + replaced.start + len),
+        };
+        Self {
+            spaces: self.spaces.iter().filter_map(|&(byte, space)| Some((place(byte)?, space))).collect(),
+            unknown: self.unknown.iter().filter_map(|&byte| place(byte)).collect(),
+        }
+    }
 }
 
 /// `style` without what only paints its characters or sets them larger, higher or further apart:
