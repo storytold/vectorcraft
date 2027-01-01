@@ -1125,6 +1125,11 @@ pub(super) fn build_weighing(
         // paragraphs each holds: type the page's art replaced, or an empty frame left out, links no
         // paragraph style.
         let at = doc.index_paths(made.iter().map(|(_, _, id)| *id));
+        let shown = made.iter().filter_map(|(story, _, id)| {
+            let NodeKind::Text(t) = &doc.node_at(at.get(id)?)?.kind else { return None };
+            Some((*id, read.shown_text(*story, t)?))
+        });
+        let text_shown = shown.collect();
         let kept = made.iter().filter_map(|(story, frame, id)| {
             let NodeKind::Text(t) = &doc.node_at(at.get(id)?)?.kind else { return None };
             Some((*id, read.own_scale(*story, *frame)?, &**t))
@@ -1154,6 +1159,7 @@ pub(super) fn build_weighing(
         texts.note_paints_left_out(&mut notes);
         doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, unlinked, symbols_own_size, &mut notes).into();
         tidy_scaled_styles(&mut doc, unlinked, &kept);
+        doc.text_shown = text_shown;
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
     // assets follow the live envelopes left, and their type. Other steps take objects out (a blank

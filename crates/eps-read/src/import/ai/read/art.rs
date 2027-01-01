@@ -299,7 +299,11 @@ fn readable_eps(bytes: &[u8]) -> Option<Vec<String>> {
     #[cfg(any(test, feature = "work-count"))]
     crate::INCLUDED_EPS_READS.with(|n| n.set(n.get() + 1));
     let warnings = vectorcraft_doc::placed_document::with_previews(|| {
-        crate::import::read_checked(bytes, true, false, crate::NameEncoding::default(), false).ok().map(|r| r.warnings)
+        let read = crate::import::read_checked(bytes, true, false, crate::NameEncoding::default(), false).ok()?;
+        let (db, d) = (vectorcraft_text::FontDb::global(), &read.document);
+        let hidden = vectorcraft_text::thread::hiding_shown_text(db, d, d.layers.iter().map(|l| &**l));
+        let note = vectorcraft_text::thread::hidden_text_note(hidden.len());
+        Some(read.warnings.into_iter().chain(note).collect())
     });
     EPS_CHECKS.with_borrow_mut(|c| {
         if c.len() >= MAX_EPS_CHECKS {
