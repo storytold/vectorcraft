@@ -1074,6 +1074,12 @@ fn tail_candidate(p: &str) -> bool {
     }
 }
 
+/// Whether the stored path of a link names one place on this system, whatever document it is in: an absolute
+/// path or a `file:` URL of this computer.
+pub(super) fn names_fixed_place(path: &str) -> bool {
+    Path::new(path).is_absolute() || craft_docpath::resolve_absolute(path, None).is_ok()
+}
+
 /// The file name of `link` after its last one, two or three folders (`Links/a.png`,
 /// `Art/Links/a.png`), `/`-separated and relative, shortest first. A folder that names a drive or
 /// a place (`C:`, `.`, `..`) or holds a control character ends them: they stay inside the folder
@@ -2248,12 +2254,12 @@ impl OutputImageCache {
     }
 
     /// Whether all links with this key and color rule lead to the file at `path`. A link leads to the first
-    /// file that can be read at the places that its path names or, when that is not absolute on this system,
-    /// its relative path.
+    /// file that can be read at the places that its path names or, when that names no fixed place
+    /// ([`names_fixed_place`]), its relative path.
     fn all_lead_to(&mut self, key: &str, pixels: &LinkedPixels, base: LinkBase, path: &str) -> bool {
         let Some(links) = self.key_places.get(&(key.to_owned(), pixels.clone())).cloned() else { return false };
         links.into_iter().all(|(stored, relative)| {
-            let relative = relative.filter(|_| Path::new(&stored).is_relative());
+            let relative = relative.filter(|_| !names_fixed_place(&stored));
             let link = LinkInfo { relative, ..LinkInfo::new(stored) };
             let mut files = stored_places(&link, base).inspect(|place| watch_output_file(place)).filter_map(found_at);
             let first = files.find_map(|mut file| {
@@ -5613,23 +5619,24 @@ fn set_found_paths(d: &mut Document, base: LinkBase) {
     set_link_paths(d, &wanted);
 }
 
-/// Sets each non-absolute link in `d` to the location of its file or to the place its paths name
-/// from `base`. A followable rooted path takes precedence over the stored relative path when the
-/// file is absent. Unread previews receive keys for their new paths. A link loses its relative path
-/// when it gets a new path, when there is a file at its absolute path, or when its absolute path names
-/// the same place as its relative path.
+/// Sets each link in `d` whose path names no fixed place ([`names_fixed_place`]) to the location of its file
+/// or to the place its paths name from `base`. A followable rooted path takes precedence over the stored
+/// relative path when the file is absent. Unread previews receive keys for their new paths. A link loses
+/// its relative path when it gets a new path, when there is a file at the fixed place of its path, or when
+/// its relative path names that place too.
 pub(crate) fn anchor_missing_relative(d: &mut Document, base: LinkBase) {
     if base.doc.is_none() {
         return;
     }
     let follow = |path: &str| follow_from(path, base.relative, base.doc, fileio::document_path);
     let anchor = |l: &LinkInfo| {
-        if Path::new(&l.path).is_relative() {
+        if !names_fixed_place(&l.path) {
             return located_path(l, base).or_else(|| missing_anchor(l, base));
         }
         let relative = l.relative.as_deref()?;
-        let there = || follow(&l.path).is_some_and(|path| file_stamp(&path).is_some());
-        (follow(relative).as_deref() == Some(l.path.as_str()) || there()).then(|| l.path.clone())
+        let place = follow(&l.path);
+        let same = follow(relative).as_ref() == Some(place.as_ref().unwrap_or(&l.path));
+        (same || place.is_some_and(|place| file_stamp(&place).is_some())).then(|| l.path.clone())
     };
     editing_brush_art(d, |d| {
         let mut anchored = BTreeMap::new();
@@ -8565,14 +8572,21 @@ mod tests {
         let (photo, gone) = (dir.file("drawing/photo.png"), dir.file("drawing/gone.png"));
         write(&photo, &png(4, 2, RED));
         for (path, relative, kept) in [(&photo, "img/photo.png", false), (&gone, "gone.png", false), (&gone, "img/gone.png", true)] {
-            let link = LinkInfo { relative: Some(relative.into()), ..LinkInfo::new(path.as_str()) };
-            let placed = if kept { link.clone() } else { LinkInfo::new(path.as_str()) };
-            let mut d = previewed(&[(link, "key".to_string())], b"preview");
+            for path in [path.clone(), file_url(path)] {
+                let link = LinkInfo { relative: Some(relative.into()), ..LinkInfo::new(path.as_str()) };
+                let placed = if kept { link.clone() } else { LinkInfo::new(path.as_str()) };
+                let mut d = previewed(&[(link, "key".to_string())], b"preview");
 
-            anchor_missing_relative(&mut d, LinkBase::file(Some(&doc)));
+                anchor_missing_relative(&mut d, LinkBase::file(Some(&doc)));
 
-            assert_eq!(links_and_keys(&d), [(placed, "key".to_string())], "{path} and {relative}");
+                assert_eq!(links_and_keys(&d), [(placed, "key".to_string())], "{path} and {relative}");
+            }
         }
+    }
+
+    /// The `file:` URL of an absolute path.
+    fn file_url(path: &str) -> String {
+        format!("file:///{}", path.replace('\\', "/").trim_start_matches('/'))
     }
 
     /// A missing file is saved with its place in the folder of the file the document was read from: the one
@@ -9112,9 +9126,9 @@ mod tests {
         }
     }
 
-    /// An image whose file was never read outputs the file at its relative path when its stored path is
-    /// not absolute on this system and the links of all images that share its key lead to that file. The
-    /// relative file can be used even when the file at its stored path can't be read.
+    /// An image whose file was never read outputs the file at its relative path when its stored path names
+    /// no fixed place and the links of all images that share its key lead to that file. The relative file can
+    /// be used even when the file at its stored path can't be read.
     #[test]
     fn output_takes_the_file_at_the_relative_path_of_a_link_never_read() {
         let dir = Folder::new("output-relative");
@@ -9143,12 +9157,15 @@ mod tests {
             }
         }
 
-        let absolute = LinkInfo { path: dir.file("missing/logo.png"), ..one };
-        let key = unread_preview_key(&absolute, &preview).unwrap();
-        let d = previewed(&[(absolute, key.clone())], &preview);
-        let (out, warnings) = full_linked_images(&d, &d, LinkBase::file(Some(&base)));
-        assert!(out.images[&key].is_proxy(), "{warnings:?}");
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let missing = dir.file("missing/logo.png");
+        for path in [file_url(&missing), missing] {
+            let fixed = LinkInfo { path: path.clone(), ..one.clone() };
+            let key = unread_preview_key(&fixed, &preview).unwrap();
+            let d = previewed(&[(fixed, key.clone())], &preview);
+            let (out, warnings) = full_linked_images(&d, &d, LinkBase::file(Some(&base)));
+            assert!(out.images[&key].is_proxy(), "{path}: {warnings:?}");
+            assert_eq!(warnings.len(), 1, "{path}: {warnings:?}");
+        }
     }
 
     /// Two paths that differ in case give an image that was never read one key, while the two links can lead

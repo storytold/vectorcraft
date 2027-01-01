@@ -24024,8 +24024,9 @@ with New Document from State keeps the same places, so a document moved while it
 once they are back in that folder. A file placed without a link keeps its linked files that are missing or cannot be read
 at their places in its own folder. A link whose file is at its full path has only that path until the document is saved.
 A path that names no place on this system stays as it is. An export reads a linked file that was never read once it has
-turned up at the link's path. It can also read the file at the relative path when the link's path is not a full one on
-this system. When several links share the stored preview, all of them must lead to the file that is read.
+turned up at the link's path. It can also read the file at the relative path when the link's path is neither a full one
+on this system nor a `file:` URL of this computer. When several links share the stored preview, all of them must lead to
+the file that is read.
 In the open document, a link
 is looked for at its path, then at its relative path from the folder of the file the document was opened from and from
 the document's own folder, then by name in the document's own folder and in that of the file it was opened from, then after the last one, two or three folders of its path

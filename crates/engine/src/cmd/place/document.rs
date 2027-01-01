@@ -2367,9 +2367,9 @@ fn verified_copy_paths<'a, 'c: 'a>(
 }
 
 /// Loads with `load` the first file at the places of `p` that is the one it shows. A file that was never
-/// read is taken at the place of its path. The file at its relative path is taken when its path is not
-/// absolute on this system, all placed documents of its key have the same relative path (`one_place`),
-/// and the search includes their own paths. Otherwise that file is treated as an alternate.
+/// read is taken at the place of its path. The file at its relative path is taken when its path names no
+/// fixed place ([`super::super::links::names_fixed_place`]), all placed documents of its key have the same
+/// relative path (`one_place`), and the search includes their own paths. Otherwise that file is treated as an alternate.
 /// When `load` gives nothing for a file that was never read, the search goes on.
 fn verified_placed_file(
     p: &PlacedDocument,
@@ -2379,12 +2379,12 @@ fn verified_placed_file(
     exhausted: &mut bool,
     mut load: impl FnMut(String, Vec<u8>) -> Option<LoadedPlacedFile>,
 ) -> Option<LoadedPlacedFile> {
-    use super::super::links::{follow_from, matches_image_key, stored_places, unread_preview_key, watch_output_hash};
+    use super::super::links::{follow_from, matches_image_key, names_fixed_place, stored_places, unread_preview_key, watch_output_hash};
 
     let original = follow_from(&p.link.path, base.doc, base.doc, fileio::document_path);
     let unread =
         unread_preview_key(&p.link, &preview.bytes).is_some_and(|key| matches_image_key(&p.key, &key_for(&key, p.page(), p.bounding, p.page_box)));
-    let trust_relative = one_place && search != OutputSearch::Copies && Path::new(&p.link.path).is_relative();
+    let trust_relative = one_place && search != OutputSearch::Copies && !names_fixed_place(&p.link.path);
     let named = |path: &str| original.as_deref() == Some(path) || (trust_relative && stored_places(&p.link, base).any(|place| place == path));
     let mut seen = HashSet::new();
     for path in search.places(&p.link, base).filter(|path| seen.insert(path.clone())) {
@@ -2837,14 +2837,18 @@ mod tests {
         let folder = Folder::new("placed-eps-absolute");
         let dest = folder.file("plan.vectorcraft");
         write(&folder.file("img/art.eps"), RED_RECTANGLE_EPS);
-        let (placed, blob) = unread_eps(&folder.file("old/art.eps"), "img/art.eps");
-        let key = placed.key.clone();
-        let d = document_with_eps([placed], &blob);
+        let gone = folder.file("old/art.eps");
+        let url = format!("file:///{}", gone.replace('\\', "/").trim_start_matches('/'));
+        for path in [gone, url] {
+            let (placed, blob) = unread_eps(&path, "img/art.eps");
+            let key = placed.key.clone();
+            let d = document_with_eps([placed], &blob);
 
-        let (out, warnings) = super::full_documents(&d, LinkBase::file(Some(&dest)));
+            let (out, warnings) = super::full_documents(&d, LinkBase::file(Some(&dest)));
 
-        assert!(out.images[&key].is_proxy(), "{warnings:?}");
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(out.images[&key].is_proxy(), "{path}: {warnings:?}");
+            assert_eq!(warnings.len(), 1, "{path}: {warnings:?}");
+        }
     }
 
     #[test]
