@@ -553,6 +553,14 @@ impl VectorcraftApp {
         if self.outside.active { self.outside.folders.clone() } else { self.automation_roots.clone() }
     }
 
+    /// The files an Apple event may use: any while “Let agents use files outside their folders” is on, as a session that
+    /// names no folders may, and those in [`Self::agent_folders`] otherwise. A window started with `--control` keeps
+    /// events to its own folders whatever the setting says.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn event_roots(&self) -> Option<std::sync::Arc<AutomationRoots>> {
+        if !self.started_with_control() && self.grants_any_file() { Some(self.any_file_roots()) } else { self.agent_folders() }
+    }
+
     /// Whether a request that may use any file left work to a later pass, which an Apple event waits for.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn any_file_work_waits(&self, ctx: &egui::Context) -> bool {
@@ -609,9 +617,19 @@ impl VectorcraftApp {
         self.with_origin(self.dialog_roots(), run)
     }
 
-    /// Runs any other control request, or an Apple event, within the configured automation roots, whatever is open.
+    /// Runs any other control request within the configured automation roots, whatever is open.
     pub(crate) fn with_request_origin<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Result<T, String> {
         self.with_origin(self.automation_roots.clone(), run)
+    }
+
+    /// Runs an Apple event within `roots`, those of [`Self::event_roots`], whatever is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_event_origin<T>(
+        &mut self,
+        roots: Option<std::sync::Arc<AutomationRoots>>,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> Result<T, String> {
+        self.with_origin(roots, run)
     }
 
     fn with_origin<T>(&mut self, roots: Option<std::sync::Arc<AutomationRoots>>, run: impl FnOnce(&mut Self) -> T) -> Result<T, String> {

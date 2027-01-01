@@ -1355,6 +1355,42 @@ fn blending_in_a_placed_file_or_brush_art_is_reported() {
     }
 }
 
+/// The brush art of a group's own stroke counts as the group paints it: an opaque stroke blends as the brush
+/// does, a translucent one only over several shapes, and one without a shape to paint not at all.
+#[test]
+fn blending_in_the_brush_art_of_a_groups_own_stroke_is_reported() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, AppearanceItem, NodeKind, StrokeLayer, Symbol};
+
+    // The shapes in the group, the opacity of its stroke, the blend mode in the brush, and whether it is lost.
+    for (shapes, opacity, blend, lost) in [
+        (1, 1.0, BlendMode::Multiply, true),
+        (1, 1.0, BlendMode::Normal, false),
+        (1, 0.5, BlendMode::Multiply, false),
+        (2, 0.5, BlendMode::Multiply, true),
+        (0, 1.0, BlendMode::Multiply, false),
+    ] {
+        let doc = shaded(|b| {
+            let art = Node { blend, ..grey(b, "Dot") };
+            store(&mut b.doc, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            // An instance gives its group no shape to paint.
+            let plain = Arc::new(grey(b, "Plain"));
+            b.doc.symbols.push(Symbol { name: "Mark".into(), art: plain, dynamic: false });
+            let kind = NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY };
+            let mut members = vec![Arc::new(Node::new(b.alloc(), kind))];
+            members.extend((0..shapes).map(|_| Arc::new(grey(b, "Member"))));
+            let mut group = Node::group(b.alloc(), members);
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+            (stroke.brush, stroke.opacity) = (Some("Brush".into()), opacity);
+            group.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() }.into();
+            b.add(group);
+        });
+        let want: &[&str] = if lost { &["Shading"] } else { &[] };
+        assert_eq!(export_lost(&doc, PsdOptions::default()).1, want, "{shapes} shapes at {opacity}, {blend:?}");
+    }
+}
+
 /// For paths and type paths drawn as stored, only open paths use the start tile. A malformed entry
 /// takes no number from the two brushes stored under the same name.
 #[test]

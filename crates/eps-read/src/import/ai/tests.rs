@@ -9102,6 +9102,36 @@ fn glyph_names_that_say_no_letter_are_noted_where_type_uses_them() {
     assert!(crate::is_loss(UNREAD_NAMES), "writing over the file would keep the wrong letters");
 }
 
+/// Glyph names after a number that is no code are left out, and type at a code that has no other name is noted,
+/// as the name can be its own. A number past the last code gives no note.
+#[test]
+fn glyph_names_after_a_number_that_is_no_code_are_noted() {
+    use crate::import::text::UNREAD_NAMES;
+    let te = |pairs: &str| format!("[{pairs}\nTE\n");
+    let tz = "%AI3_BeginEncoding: _Helvetica Helvetica\n[ 65.5/B\n/_Helvetica/Helvetica 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n";
+    let cases = [
+        (te("65.5/B"), "A", 1),
+        (te("-1/B"), "A", 1),
+        (te("65.5/B 65/C"), "A", 0),
+        (te("65.5/B 65/C"), "B", 1),
+        // A pair says that the code shows nothing.
+        (te("65.5/B 65/.notdef"), "A", 0),
+        (te("65/.notdef 65.5/B"), "A", 0),
+        (format!("{}{}", te("65/.notdef"), te("65.5/B")), "A", 0),
+        (te("65.5 66/C"), "A", 0),
+        (te("256/B"), "A", 0),
+        (tz.to_string(), "A", 1),
+        // The encoding of a font that the type is not in, and a code that `TE` names.
+        (tz.replace("Helvetica", "Courier"), "A", 0),
+        (format!("{}{tz}", te("65/C")), "A", 0),
+    ];
+    for (setup, chars, notes) in cases {
+        let data = type_stream7(&point_type("", chars)).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{setup}%%EndSetup"));
+        let r = read(data.as_bytes()).unwrap();
+        assert_eq!(r.warnings.iter().filter(|w| w.as_str() == UNREAD_NAMES).count(), notes, "{setup} {chars}: {:?}", r.warnings);
+    }
+}
+
 /// A font's name is read up to 256 bytes, in `Tf`, `TZ` and the comment that begins an encoding. A
 /// re-encoded font with a longer name is still the font it was made from, with its own encoding.
 #[test]

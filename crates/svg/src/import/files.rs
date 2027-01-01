@@ -1942,18 +1942,18 @@ impl Files {
         let opens = reuse.as_ref().is_err_and(|lost| links::open_circles(&keyed, read, lost, &mut circles_opened));
         let (opened, repeated) = circles_opened.apply_counting(&keyed);
         self.count_text(&keyed, opened.len().saturating_add(repeated))?;
-        let (cost, reuse) = if opens {
-            let xml = self.edited_xml(&opened)?;
-            (cost_of(&xml, cost)?, circles::measure(&xml))
-        } else {
-            (cost, reuse)
+        let opened_xml = if opens { Some(self.edited_xml(&opened)?) } else { None };
+        let (cost, reuse, read) = match &opened_xml {
+            Some(xml) => (cost_of(xml, cost)?, circles::measure(xml), xml),
+            None => (cost, reuse, read),
         };
         let Ok(reuse) = reuse else { return leave_out(&self.endless, true) };
         let outside = reuse.outside;
         // In a `style`, the edits can write links that the image has in text usvg doesn't read.
+        let height = super::height_as_read(read, opens || matches!(keyed, Cow::Owned(_)), height, left);
+        drop(opened_xml);
         // usvg reads the text into an XML tree of its own beside the one here, as in the SVG holding it.
-        let room = chunks::need_tree(&opened);
-        let height = match room.and_then(|()| super::height_as_read(&opened, opens || matches!(keyed, Cow::Owned(_)), height, left)) {
+        let height = match height.and_then(|height| chunks::need_tree(&opened).map(|()| height)) {
             Ok(height) => height,
             Err(e) => {
                 // It isn't shown: only its text and selector tests stay counted.

@@ -325,7 +325,7 @@ fn save_for_web_ignores_slices_in_temporary_edit_layers() {
         assert!(vectorcraft_render::encode::output_slice_layout(&doc).is_empty());
         for clip_to_artboard in [false, true] {
             let settings = WebSettings { format: WebFormat::Png24, slices: SliceScope::All, clip_to_artboard, ..Default::default() };
-            let saved = export_files(&doc, &[], &settings, false, "drawing", [2026, 12, 28, 0, 0, 0]).unwrap();
+            let saved = export_files(&doc, &[], &settings, false, ("drawing", "drawing"), [2026, 12, 28, 0, 0, 0]).unwrap();
             assert_eq!(saved.files.len(), 1, "mask {mask}, clip to artboard {clip_to_artboard}");
             assert!(saved.files[0].whole);
         }
