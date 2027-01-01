@@ -6572,25 +6572,27 @@ fn draws_with(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
 }
 
 /// [`draws_with`], without the objects at 0% opacity in the groups of `n` and the fills and strokes at
-/// 0% opacity of paths and compound paths. One without paint of its own draws in a group whose own fill or
-/// stroke shows.
+/// 0% opacity of paths and compound paths. A group whose own fill or stroke shows draws it on the paths,
+/// compound paths and type in it, also on those without paint and those at 0% opacity.
 pub(super) fn draws_opaque(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
-    draws_opaque_with(n, hidden, all, false)
+    draws_opaque_with(n, hidden, all, (true, false))
 }
 
-/// [`draws_opaque`], in a group whose own fill or stroke shows when `group_paints`.
-fn draws_opaque_with(n: &Node, hidden: &HashSet<NodeId>, all: bool, group_paints: bool) -> bool {
-    let paints = || n.appearance.items.iter().any(|i| item_shows(i) && !i.paint().is_none());
+/// [`draws_opaque`] for an object in groups. `opaque`: neither it nor a group around it is at 0% opacity.
+/// `painted`: a group around it shows a fill or stroke of its own.
+fn draws_opaque_with(n: &Node, hidden: &HashSet<NodeId>, all: bool, (opaque, painted): (bool, bool)) -> bool {
+    let paints = || opaque && n.appearance.items.iter().any(|i| item_shows(i) && !i.paint().is_none());
     if hidden.contains(&n.id) {
         return false;
     }
     match (&n.kind, n.children()) {
         (NodeKind::Group { .. }, Some(children)) => {
-            let group_paints = group_paints || paints();
-            children.iter().any(|c| (all || c.visible) && c.opacity > 0.0 && draws_opaque_with(c, hidden, all, group_paints))
+            let painted = painted || paints();
+            children.iter().any(|c| (all || c.visible) && draws_opaque_with(c, hidden, all, (opaque && c.opacity > 0.0, painted)))
         }
-        (NodeKind::Path { .. } | NodeKind::Compound { .. }, _) => (group_paints && !n.is_guide()) || (draws_with(n, hidden, all) && paints()),
-        _ => draws_with(n, hidden, all),
+        (NodeKind::Path { .. } | NodeKind::Compound { .. }, _) => (painted && !n.is_guide()) || (draws_with(n, hidden, all) && paints()),
+        (NodeKind::Text(_), _) => opaque || painted,
+        _ => opaque && draws_with(n, hidden, all),
     }
 }
 
@@ -8449,16 +8451,31 @@ mod tests {
             }
             group
         };
-        let nothing =
-            [Node::group(NodeId(1), vec![]), Node::group(NodeId(1), vec![square(2, Paint::None)]), group_fill(false, 1.0), group_fill(true, 0.0)];
+        // The object in a group that `n` is, at 0% opacity. The fill of `n` draws on it, and its own doesn't draw.
+        let clear_member = |mut n: Node| {
+            for member in n.children_mut().into_iter().flatten() {
+                Arc::make_mut(member).opacity = 0.0;
+            }
+            n
+        };
+        let filled_around =
+            |n: Node| Node { appearance: Appearance::basic(black.clone(), Paint::None, 0.0).into(), ..Node::group(NodeId(3), vec![Arc::new(n)]) };
+        let unpainted = || Node::group(NodeId(1), vec![square(2, Paint::None)]);
+        let nothing = [
+            Node::group(NodeId(1), vec![]),
+            unpainted(),
+            group_fill(false, 1.0),
+            group_fill(true, 0.0),
+            clear_member(Node::group(NodeId(1), vec![square(2, black.clone())])),
+            clear_member(Node::group(NodeId(3), vec![Arc::new(group_fill(true, 1.0))])),
+        ];
         let drawn = [
             Node::group(NodeId(1), vec![square(2, black.clone())]),
             group_fill(true, 1.0),
             Node::group(NodeId(3), vec![Arc::new(group_fill(true, 1.0))]),
-            Node {
-                appearance: Appearance::basic(black.clone(), Paint::None, 0.0).into(),
-                ..Node::group(NodeId(3), vec![Arc::new(Node::group(NodeId(1), vec![square(2, Paint::None)]))])
-            },
+            filled_around(unpainted()),
+            clear_member(group_fill(true, 1.0)),
+            clear_member(filled_around(unpainted())),
         ];
         for (mode, on_a_path) in [(StrokeGradientMode::Along, true), (StrokeGradientMode::Across, false), (StrokeGradientMode::Within, false)] {
             for stacked in [false, true] {
