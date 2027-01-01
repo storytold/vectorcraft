@@ -1,12 +1,14 @@
 # Rows of the language catalogs (crates/ui-egui/src/i18n/*.tsv) whose English text is in no string of the code.
 # `cargo xtask catalog-rows` reads this file. Each line has the first two columns of a row as the catalogs write
-# them: the context, which is empty for most rows, a tab and the English text.
+# them: the context, which is empty for most rows, a tab and the English text. A space at the end of a line is
+# written as `\s`.
 #
 # Most of these labels were removed or reworded. Give the rows of a reworded label its present text, or remove
 # the rows of a label that is gone, in every catalog, and then take the line out of this file. A change cannot
-# add a line.
+# add a line. The app also makes labels from the names of parameters, and shows `clearOverrides` as
+# `Clear Overrides`: look for such a name in the code before you remove a row.
 	 on the canvas to create one
-	 to change one side  |
+	 to change one side  | \s
 	(Custom)
 	(closest)
 	1 Layer
@@ -17,7 +19,6 @@
 	A later row takes this shortcut
 	A quick press of a key runs its shortcut. Holding the key for the delay runs the tool or command in its Hold column instead. A hold shortcut is a letter, digit or punctuation key, alone or with Shift.
 	Accessibility
-	Add Around
 	Add Condition
 	Add filters from the list above
 	Add to Stack
@@ -29,14 +30,12 @@
 	Align Stroke to Outside
 	Align Stroke:
 	Align Text
-	Align to Corners and Ends
 	All colours are within the CMYK gamut
 	All shortcuts reset to defaults.
 	Alt:
 	Alternates for Current Selection
 	Animation
 	Animation effects
-	Anti Alias
 	Anti-aliased Artwork
 	Anti-aliasing Method
 	Append adds the default set after the current sets instead.
@@ -57,19 +56,12 @@
 	Auto ({percent}%)
 	Automate
 	BLANK DOCUMENT PRESETS
-	Background Level
 	Bevel Join
-	Black Intensity
-	Border Thickness
 	Brush Affects:
-	Brush Detail
 	Brush Libraries (on the roadmap)
 	Built-in Libraries
 	Butt
 	Butt Cap
-	Cell Size
-	Center X
-	Center Y
 	Centered
 	Change Screen Mode (F)
 	Change to:
@@ -79,7 +71,6 @@
 	Choose Saved Geometry
 	Choose a filter
 	City
-	Clear Amount
 	Clear Find Color
 	Clear Hold
 	Clear Overrides
@@ -112,19 +103,14 @@
 	Condition
 	Condition identifier:
 	Contains
-	Contiguous
 	Convert the colors to the working space
 	Convert to Global
 	Copied the CSS of {rules} object(s)
 	Copy Color Value (Hex)
 	Couldn't {} {name}: {e}
 	Country
-	Crack Brightness
-	Crack Depth
-	Crack Spacing
 	Create Document
 	Create New Action
-	Create New Fields by
 	Create New Set
 	Create New {kind} Style
 	Create PDF layers from top-level layers
@@ -132,17 +118,10 @@
 	Current Colors (0)
 	Current page
 	DWG (use DXF)
-	Dark Intensity
 	Dark gray
-	Dash 1
-	Dash 2
-	Dash 3
-	Dash 4
-	Dash 5
 	Dashed Line
 	Date format
 	Default Fill and Stroke (D)
-	Definition
 	Delete Character Style
 	Delete Font
 	Delete Paragraph Style
@@ -157,7 +136,6 @@
 	Differences from VectorCraft Default:
 	Differences from [Default]:
 	Direct Selection
-	Direction Balance
 	Discard the embedded profile
 	Discarded {} recovered document(s)
 	Display Bitmaps as Anti-aliased Images
@@ -188,22 +166,13 @@
 	Duplicate {kind} Style
 	Dynamic
 	Each entry of the file is matched to a VectorCraft tool, command or panel. Check the matches and answer what is left.
-	Edge Brightness
-	Edge Intensity
-	Edge Thickness
-	Edge Width
 	Edit PDF Preset
 	Edit Print Preset
 	Edit the selected point's colour in the Color panel
-	Eliminate
 	Embedded {n} image(s)
 	Embedded {n} image(s); {missing} missing: relink them first
-	Empty Text Paths
 	Enable in-menu font previews
 	Enclosing Lasso
-	End Length
-	End Percent
-	End Shape
 	Endpoint
 	Erase
 	Every (minutes)
@@ -212,7 +181,6 @@
 	Exact dash lengths
 	Example: {sample}
 	Exceptions (comma separated)
-	Exclude Pure Black
 	Exclude from playback
 	Expand 1 Selected
 	Expand Object
@@ -231,35 +199,24 @@
 	Fill or Stroke
 	Find & Replace Art
 	Find Whole Word
-	First Baseline
 	Fit dashes to corners and ends
 	Focus
 	Folder Name:
-	Foreground Level
 	From the next start, VectorCraft draws the window's title bar even where the desktop would draw it, unless System Title Bar is on.
 	From the next start, the desktop version draws with this kind of graphics processor; Automatic prefers the one that drives the display. The web version does not use it.
 	From the next start, the desktop version shows frames without waiting for the display's refresh, at most 240 a second; off, the display paces them.
 	From the next start, the system draws the window's title bar where VectorCraft would otherwise draw its own.
 	From the next start, the window shows each frame without waiting for the display's refresh where the graphics driver allows, at most 240 frames a second.
 	Full Screen
-	Gap 1
-	Gap 2
-	Gap 3
-	Gap 4
-	Gap 5
 	Gap Length:
 	Gap Preview Color:
 	General › Placement › X
 	General › Thumbnails
 	Geometry Name
 	Global Process Color, CMYK
-	Glow Amount
-	Glow Brightness
 	Gradient (. or Shift+.)
 	Gradient (.)
 	Gradient Fill: click to apply
-	Grain Type
-	Graininess
 	Graphic Styles (4)
 	Graphics map onto planar faces: pick the Plane or Extrude object type.
 	Graphics map onto the Plane, Extrude and Revolve object types.
@@ -267,14 +224,10 @@
 	Greek & Cyrillic
 	Grid view
 	Grids In Back
-	Grommet Inset
-	Grommets
 	Group Selection
 	Group with
-	Grout Width
 	Harmony Rules:
 	Head:
-	Height/Width
 	Help › Safe Mode…
 	Hidden Layers
 	Hidden text
@@ -303,16 +256,13 @@
 	In the menu bar: {path}
 	In the {group} group: press and hold to open it
 	In:
-	Include Clip Groups
 	Include Tints
 	Include detail
-	Ink Limit
 	Interface Theme
 	Interface language
 	Items that open a dialog, and File, Window and Help menu items, are not listed.
 	Join the ArtCraft Discord
 	Join the ArtCraft Discord…
-	Joins
 	Joins:
 	Keep Tools Beside the Canvas
 	Keep this row's colors (exclude)
@@ -332,11 +282,7 @@
 	Level 2
 	Level 3
 	Level 4
-	Light Direction
-	Light Intensity
 	Light gray
-	Light/Dark Balance
-	Lighten Grout
 	Limit:
 	Line Angle:
 	Line Length:
@@ -356,8 +302,6 @@
 	Makes the document tabs taller and their names larger.
 	Manage Presets
 	Material added to the drawing. Could not save it to the User Library.
-	Max Count
-	Max. Radius
 	Maximum angle
 	Measures objects with their strokes and shape-changing effects for size, position and alignment; shadows, glows and blurs are not measured.
 	Metadata:
@@ -402,7 +346,6 @@
 	On the desktop, exports to files and packages are written in the background while you keep editing, except 3D exports; off, you wait for them.
 	On the desktop, the .wasm plug-ins in this folder load at startup and when you click OK with a new folder here, except in Safe Mode; the web version does not load them.
 	One File of the Selection
-	One per Object
 	Opacity: 50% Multiply
 	Opacity: Default
 	Open a document to search and replace art attributes.
@@ -429,7 +372,6 @@
 	Part of ArtCraft. MIT OR Apache-2.0. Fonts: Source Sans 3, Inter, JetBrains Mono, Noto Sans SC (OFL). Icons: Lucide (ISC) + VectorCraft.
 	Paste Special
 	Path type:
-	Pattern Type
 	Percent:
 	Performance & Storage
 	Perimeter
@@ -443,7 +385,6 @@
 	Platform:
 	Point:
 	Polygonal Lasso
-	Posterization
 	Precise Cursors
 	Preset {number}
 	Preset {}
@@ -458,7 +399,6 @@
 	Profile inclusion:
 	Projecting Cap
 	Protect
-	Protect Corners
 	Put back in the dock
 	Put back in the toolbar
 	Pyramid
@@ -477,14 +417,12 @@
 	Reduction:
 	Registry name:
 	Relaxed
-	Relief
 	Relinked {n} image(s)
 	Relinked {n} image(s); not in that folder: {}
 	Relinked {} image(s)
 	Reload
 	Remember My Choices
 	Remove Condition
-	Remove White Overprint
 	Remove the shortcut
 	Remove “{keyword}”
 	Rename Character Style
@@ -511,11 +449,8 @@
 	Restored {} recovered document(s): save them to keep them
 	Restricted Colors
 	Reveal in Finder
-	Reverse Traps
 	Right-click an item to move it into this group.
 	Right-to-Left Paragraph Direction
-	Ripple Magnitude
-	Ripple Size
 	Rotation by Tone
 	Rotation relative to:
 	SAVED
@@ -550,7 +485,6 @@
 	Serif / Mincho
 	Set Geometry to Random, Dispersed, Halton, Hammersley or Scattered to use this option.
 	Set base color
-	Shadow Intensity
 	Shaft:
 	Shapes past the first 2,048, or more than 16 groups deep, were not compared.
 	Show Centerline Command
@@ -579,12 +513,7 @@
 	Smart Guides (⌘U)
 	Snap to Unit
 	Spot Colors (0)
-	Spray Radius
-	Square Size
 	Standard:
-	Start Length
-	Start Percent
-	Start Shape
 	Start With:
 	Start from VectorCraft Defaults
 	Step up or down
@@ -593,12 +522,8 @@
 	Stretch
 	Stroke (X), double-click for the Color Picker
 	Stroke Cap
-	Stroke Direction
 	Stroke Join
-	Stroke Length
-	Stroke Pressure
 	Stroke Type
-	Stroke Width
 	Strokes use one or more of these brushes. Take the brushes off those strokes and delete the brushes?
 	Subscript (on the roadmap)
 	Subset fonts below:
@@ -613,13 +538,11 @@
 	Table style
 	Tablet 1024×768
 	Tail:
-	Tangents
 	Tap
 	Templates…
 	Text Displayed in Cell
 	Text Displayed in Cell:
 	Text Overflow
-	Texture Coverage
 	Texture Image
 	The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.
 	The PDF preset keeps the flattener preset but not the Custom… settings.
@@ -640,8 +563,6 @@
 	This document has no bookmarks.
 	This document uses no available fonts
 	This system has no screen color sampler
-	Tile Size
-	Tint Reduction
 	Tip:
 	Toggle single/double column
 	Tools take a single key (optionally with Shift)
@@ -649,7 +570,6 @@
 	Total Width:
 	Total of All Slices
 	Translate
-	Traps with Process Color
 	Trim mark weight:
 	Turn off Data Recovery for complex documents
 	Type sizes, leading and baseline shift show in this unit, and numbers typed for them are read in it.
@@ -665,7 +585,6 @@
 	VectorCraft documents: one locked object, updated when the file changes.
 	VectorCraft stores this choice, but Copy and Cut do not use a legacy vector clipboard format yet.
 	Version {version} — open-source vector illustration in pure Rust.
-	Vertical Align
 	Vertical Area Type
 	Vertical Scale %
 	Vertical Type
@@ -680,7 +599,6 @@
 	When pasting text
 	While Zoom with Mouse Wheel is off, the mouse wheel with Cmd/Ctrl held scrolls the canvas sideways.
 	While you rotate art or guides by dragging, shows a tick every 5° around the pivot and snaps the turn to a tick the pointer comes near.
-	White Intensity
 	With Don't include profiles and a CMYK output intent, every CMYK color is written as DeviceCMYK unless it is converted to a CMYK destination of another profile.
 	Working RGB
 	Write pages longer than 200 in at full size in points

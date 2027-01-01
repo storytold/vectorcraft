@@ -2494,25 +2494,34 @@ fn cat_file(root: &Path, batch: &str, rev: &str, paths: &[&str]) -> Option<Vec<u
 }
 
 fn resolve_base(root: &Path, explicit: Option<String>) -> Result<String, String> {
+    find_base(root, explicit)?
+        .ok_or_else(|| "test-lint: no upstream/main or origin/main to compare with; pass --base <rev> or set TEST_LINT_BASE".into())
+}
+
+/// The commit that the change is compared with: `explicit`, `TEST_LINT_BASE`, the first parent on GitHub
+/// Actions, or else [`base_on_main`].
+fn find_base(root: &Path, explicit: Option<String>) -> Result<Option<String>, String> {
     if let Some(rev) = explicit.or_else(|| std::env::var("TEST_LINT_BASE").ok().filter(|v| !v.is_empty())) {
         return git(root, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])
+            .map(Some)
             .map_err(|_| format!("test-lint: base `{rev}` is not a commit"));
     }
     if std::env::var_os("GITHUB_ACTIONS").is_some() {
         if let Ok(parent) = git(root, &["rev-parse", "--verify", "--quiet", "HEAD^1^{commit}"]) {
-            return Ok(parent);
+            return Ok(Some(parent));
         }
         let head = git(root, &["rev-parse", "HEAD"])?;
         git(root, &["fetch", "--no-tags", "--quiet", "--depth=2", "origin", &head])?;
         return git(root, &["rev-parse", "--verify", "--quiet", "HEAD^1^{commit}"])
+            .map(Some)
             .map_err(|_| "test-lint: HEAD has no parent to compare with (set TEST_LINT_BASE)".into());
     }
-    for main in ["upstream/main", "origin/main"] {
-        if let Ok(base) = git(root, &["merge-base", "HEAD", main]) {
-            return Ok(base);
-        }
-    }
-    Err("test-lint: no upstream/main or origin/main to compare with; pass --base <rev> or set TEST_LINT_BASE".into())
+    Ok(base_on_main(root))
+}
+
+/// The commit where the work left main, or `None` when the clone has no `upstream/main` and no `origin/main`.
+fn base_on_main(root: &Path) -> Option<String> {
+    ["upstream/main", "origin/main"].into_iter().find_map(|main| git(root, &["merge-base", "HEAD", main]).ok())
 }
 
 /// The patch from `base` to the work tree of the Rust files, without lines around the changed ones.
@@ -23629,6 +23638,29 @@ mod tests {
         for expected in [".cargo/config.toml: `[env]` has no line", &format!("{reader}: 1 calls of"), &format!("{tests}:4: ")] {
             assert!(problems.contains(expected), "{expected} is not in {problems}");
         }
+    }
+
+    /// A commit that is named comes before main, and `upstream` comes before `origin`.
+    #[test]
+    fn a_clone_without_main_has_no_base() {
+        let repo = TempRepo::new("no-main");
+        git(&repo, &["init", "--quiet"]).unwrap();
+        let author = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
+        let commit = |message: &str| {
+            git(&repo, &[&author[..], &["commit", "--quiet", "--allow-empty", "-m", message]].concat()).unwrap();
+            git(&repo, &["rev-parse", "HEAD"]).unwrap()
+        };
+        let first = commit("first");
+        assert_eq!(base_on_main(&repo), None);
+        git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+        let second = commit("second");
+        assert_eq!(base_on_main(&repo).as_ref(), Some(&first));
+        git(&repo, &["update-ref", "refs/remotes/upstream/main", "HEAD"]).unwrap();
+        assert_eq!(base_on_main(&repo), Some(second));
+
+        assert_eq!(find_base(&repo, Some("HEAD^".into())), Ok(Some(first)));
+        let error = find_base(&repo, Some("gone".into())).unwrap_err();
+        assert!(error.contains("`gone`"), "{error}");
     }
 
     #[test]

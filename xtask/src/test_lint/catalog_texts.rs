@@ -9,6 +9,7 @@
 //! - A string has its English text. A row of plural forms (`@plural`) needs a string for each form.
 //! - A string has the text with another ending (none, `:` or `…`), and the same catalog has a row for that
 //!   string. The app adds or removes such an ending before it looks some labels up.
+//! - The app makes the text from the name of a parameter ([`labels_of`]): `strokeWidth` gives `Stroke Width`.
 //! - [`BUILT`] names the text, which the code puts together while it runs.
 //! - [`KNOWN`] lists the row. A change can take lines out of that file and cannot add one.
 //!
@@ -24,12 +25,24 @@ use serde_json::Value;
 
 use super::catalog_rows::{CATALOGS, Rows, code, rows_of};
 use super::removed_message::that_ship;
-use super::{File, is_scanned, is_test_file, loops, parallel, path_overrides, read_all, read_small, resolve_base, texts_at, unescape};
+use super::{File, find_base, is_scanned, is_test_file, loops, parallel, path_overrides, read_all, read_small, skip_ws, texts_at, unescape};
 use crate::pdf_deps::REPO;
 
 /// The rows that may lack a text, one on each line: the context, a tab and the English text as a catalog
-/// writes them, without spaces at the end.
+/// writes them. A space at the end of a line is written as `\s`.
 const KNOWN: &str = "xtask/catalog-rows-without-text.txt";
+
+/// The file with `humanize`, which makes a label from the name of a parameter. Its strings are the labels of
+/// the names that have one of their own, with the `:` that the app takes off before it looks a label up.
+const HUMANIZE: &str = "crates/ui-dialogs/src/form.rs";
+
+/// The dialog that has a field for each parameter of a command. The engine gives some of these parameters, so
+/// each string of the file can be the name of one.
+const COMMAND_DIALOG: &str = "crates/ui-egui/src/dialogs/command.rs";
+
+/// The folders whose JSON objects have the parameters that dialogs make fields from: the effects, and the menu
+/// items that open [`COMMAND_DIALOG`].
+const PARAMETERS: &[&str] = &["crates/effects/src/", "crates/ui-egui/src/addons/", "crates/ui-egui/src/menus/"];
 
 /// Files, and the texts that the code puts together from the words in their strings. A comma separates two
 /// texts.
@@ -63,6 +76,13 @@ const CLOSEST: usize = 3;
 
 /// The context and the English text of a row.
 type Row = (String, String);
+
+/// A string in the code, with its escapes read.
+struct Literal {
+    text: String,
+    /// Whether it is the key of an entry in a JSON object: a colon follows it.
+    is_key: bool,
+}
 
 /// What [`check`] compares.
 struct Input<'a> {
@@ -109,9 +129,16 @@ pub fn run(root: &Path) -> Result<(), String> {
     };
     let catalogs = read(&|path| path.strip_prefix(CATALOGS).is_some_and(|name| !name.contains('/') && name.ends_with(".tsv")))?;
     let mut sources = read(&|path| is_scanned(path) && !path.starts_with("xtask/"))?;
+    parameters_have_files(&sources)?;
     sources.extend(shared(&crate::pdf_deps::resolved(root)?)?);
     let known = read_small(root, KNOWN).unwrap_or_default();
-    let base = texts_at(root, &resolve_base(root, None)?, &[KNOWN.to_owned()])?.remove(KNOWN);
+    let base = match find_base(root, None)? {
+        Some(revision) => texts_at(root, &revision, &[KNOWN.to_owned()])?.remove(KNOWN),
+        None => {
+            println!("catalog-rows: {KNOWN} is not compared with main, because this clone has no upstream/main or origin/main");
+            None
+        }
+    };
     let found = check(&Input { sources: &sources, catalogs: &catalogs, built: BUILT, known: &known, base: base.as_deref() })?;
     let report = report(&found);
     if !report.is_empty() {
@@ -153,14 +180,59 @@ fn report(found: &Found) -> String {
     parts.join("\n")
 }
 
-/// The sources of the crates of craft-libs that `metadata`, the output of `cargo metadata`, names. Each crate
-/// is named as a folder of `craft-libs/crates`, so that the module files of two crates stay apart.
+/// An error when a file or a folder that [`labels_of`] reads the names of parameters from is not in `sources`.
+fn parameters_have_files(sources: &[(String, String)]) -> Result<(), String> {
+    let places = [HUMANIZE, COMMAND_DIALOG].into_iter().chain(PARAMETERS.iter().copied());
+    let missing: Vec<&str> = places.filter(|place| !sources.iter().any(|(path, _)| path.starts_with(place))).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!("catalog-rows: there is no source file at {}. Correct the path in {}.", missing.join(", "), file!()))
+}
+
+/// The entries of an array in the output of `cargo metadata`.
+fn entries(array: &Value) -> impl Iterator<Item = &Value> {
+    array.as_array().into_iter().flatten()
+}
+
+/// The ids of the packages whose code can ship, from `metadata`, the output of `cargo metadata`: the packages of
+/// this repository without `xtask` and the crates for tests, and each package that one of these uses through a
+/// dependency that is not only for tests or build scripts.
+fn packages_that_ship(metadata: &Value) -> HashSet<&str> {
+    let root = Path::new(metadata["workspace_root"].as_str().unwrap_or_default());
+    let members: HashSet<&str> = entries(&metadata["workspace_members"]).filter_map(Value::as_str).collect();
+    let ships = |package: &&Value| {
+        let manifest = Path::new(package["manifest_path"].as_str().unwrap_or_default());
+        let path = manifest.strip_prefix(root).unwrap_or(manifest).to_string_lossy().replace('\\', "/");
+        !path.starts_with("xtask/") && !is_test_file(&path)
+    };
+    let packages = entries(&metadata["packages"]).filter(ships).filter_map(|package| package["id"].as_str());
+    let mut open: Vec<&str> = packages.filter(|id| members.contains(id)).collect();
+
+    let is_normal = |dependency: &&Value| entries(&dependency["dep_kinds"]).any(|kind| kind["kind"].is_null());
+    let mut used: HashMap<&str, Vec<&str>> = HashMap::new();
+    for node in entries(&metadata["resolve"]["nodes"]) {
+        let packages = entries(&node["deps"]).filter(is_normal).filter_map(|dependency| dependency["pkg"].as_str());
+        used.insert(node["id"].as_str().unwrap_or_default(), packages.collect());
+    }
+    let mut found = HashSet::new();
+    while let Some(id) = open.pop() {
+        if found.insert(id) {
+            open.extend(used.get(id).into_iter().flatten());
+        }
+    }
+    found
+}
+
+/// The sources of the crates of craft-libs whose code can ship, from `metadata`, the output of `cargo metadata`.
+/// Each crate is named as a folder of `craft-libs/crates`, so that the module files of two crates stay apart.
 fn shared(metadata: &Value) -> Result<Vec<(String, String)>, String> {
     let source = format!("git+{REPO}?");
+    let used = packages_that_ship(metadata);
     let mut read = vec![];
-    for package in metadata.get("packages").and_then(Value::as_array).into_iter().flatten() {
-        let text = |key: &str| package.get(key).and_then(Value::as_str).unwrap_or_default();
-        if !text("source").starts_with(&source) {
+    for package in entries(&metadata["packages"]) {
+        let text = |key: &str| package[key].as_str().unwrap_or_default();
+        if !text("source").starts_with(&source) || !used.contains(text("id")) {
             continue;
         }
         let Some(folder) = Path::new(text("manifest_path")).parent() else { continue };
@@ -172,7 +244,7 @@ fn shared(metadata: &Value) -> Result<Vec<(String, String)>, String> {
         read.extend(sources.into_iter().map(|(path, src)| (format!("craft-libs/crates/{}/{path}", text("name")), src)));
     }
     if read.is_empty() {
-        return Err(format!("catalog-rows: cargo metadata names no crate of {REPO}"));
+        return Err(format!("catalog-rows: cargo metadata names no crate of {REPO} that the app uses"));
     }
     Ok(read)
 }
@@ -198,11 +270,12 @@ fn check(input: &Input) -> Result<Found, String> {
     }
 
     let files = strings(input.sources);
-    let texts: HashSet<&str> = files.iter().flat_map(|(_, texts)| texts).map(String::as_str).collect();
+    let texts: HashSet<&str> = files.iter().flat_map(|(_, strings)| strings).map(|string| string.text.as_str()).collect();
+    let made: HashSet<String> = files.iter().flat_map(|(path, strings)| labels_of(path, strings)).collect();
     let built: HashSet<&str> = input.built.iter().flat_map(|(_, list)| list.split(", ")).collect();
     let has_text = |(context, text): &Row| match context.as_str() {
         "@plural" => text.split('|').all(|form| texts.contains(form)),
-        "" => texts.contains(text.as_str()) || built.contains(text.as_str()),
+        "" => texts.contains(text.as_str()) || made.contains(text) || built.contains(text.as_str()),
         _ => texts.contains(text.as_str()),
     };
     let mut lost: BTreeMap<String, (&Row, Vec<&str>)> = BTreeMap::new();
@@ -229,8 +302,11 @@ fn check(input: &Input) -> Result<Found, String> {
     let is_known = |line: &str| known.contains(line) && at_base.as_ref().is_none_or(|base| base.contains(line));
     let lost: Vec<(&Row, Vec<&str>)> = lost.into_iter().filter(|(line, _)| !is_known(line)).map(|(_, row)| row).collect();
 
-    let labels: Vec<(&str, BTreeSet<String>)> =
-        if lost.is_empty() { vec![] } else { texts.iter().filter(|text| is_label(text)).map(|text| (*text, words_of(text))).collect() };
+    let mut labels: Vec<(&str, BTreeSet<String>)> = vec![];
+    if !lost.is_empty() {
+        let made = made.iter().map(String::as_str).filter(|label| !texts.contains(label));
+        labels.extend(texts.iter().copied().chain(made).filter(|text| is_label(text)).map(|text| (text, words_of(text))));
+    }
     let lost = parallel::map(&lost, |(row, languages)| {
         let (context, text) = *row;
         let lacks_row = |label: &str| {
@@ -246,9 +322,9 @@ fn check(input: &Input) -> Result<Found, String> {
 
 /// The texts of an entry of [`BUILT`] that no catalog has a row for, or with a word that is in no string of the
 /// files of the entry, each with the reason.
-fn unused_texts((paths, list): &Built, files: &[(String, Vec<String>)], rows: &HashMap<&Row, Vec<&str>>) -> Vec<(String, String)> {
-    let texts = files.iter().filter(|(path, _)| paths.contains(&path.as_str())).flat_map(|(_, texts)| texts);
-    let words: BTreeSet<String> = texts.flat_map(|text| words_of(text)).collect();
+fn unused_texts((paths, list): &Built, files: &[(String, Vec<Literal>)], rows: &HashMap<&Row, Vec<&str>>) -> Vec<(String, String)> {
+    let strings = files.iter().filter(|(path, _)| paths.contains(&path.as_str())).flat_map(|(_, strings)| strings);
+    let words: BTreeSet<String> = strings.flat_map(|string| words_of(&string.text)).collect();
     let mut unused = vec![];
     for text in list.split(", ") {
         if let Some(word) = words_of(text).difference(&words).next() {
@@ -261,10 +337,10 @@ fn unused_texts((paths, list): &Built, files: &[(String, Vec<String>)], rows: &H
 }
 
 /// Each file of `sources` with code that ships, and the strings of that code.
-fn strings(sources: &[(String, String)]) -> Vec<(String, Vec<String>)> {
+fn strings(sources: &[(String, String)]) -> Vec<(String, Vec<Literal>)> {
     let code: Vec<&(String, String)> = sources.iter().filter(|(path, _)| !is_test_file(path)).collect();
     let found = parallel::map(&code, |(path, src)| (path.clone(), strings_of(path, src)));
-    let found = found.into_iter().filter(|(_, texts)| !texts.is_empty()).collect();
+    let found = found.into_iter().filter(|(_, strings)| !strings.is_empty()).collect();
     let by_path: HashMap<&str, &str> = sources.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect();
     let read = |path: &str| by_path.get(path).map(|src| (*src).to_owned());
     // rustfmt writes the attribute of a module in another file as `#[path = "…"]`.
@@ -273,29 +349,60 @@ fn strings(sources: &[(String, String)]) -> Vec<(String, Vec<String>)> {
     that_ship(found, &read, &overrides).collect()
 }
 
-/// The strings in the code of `src` that ships when its module does, with their escapes read.
-fn strings_of(path: &str, src: &str) -> Vec<String> {
+/// The strings in the code of `src` that ships when its module does.
+fn strings_of(path: &str, src: &str) -> Vec<Literal> {
     let file = File::new(path, src);
     let Some(m) = loops::shipped(&file, &[]) else { return vec![] };
     let quotes: Vec<usize> = (0..m.len()).filter(|&at| m[at] == b'"').collect();
-    let text = |&[open, close]: &[usize; 2]| {
+    let string = |&[open, close]: &[usize; 2]| {
         // The `r` of a raw string is before its quote and its `#` signs.
         let is_raw = m[..open].iter().rev().find(|&&c| c != b'#') == Some(&b'r');
         let text = &src[open + 1..close];
-        if is_raw { text.to_owned() } else { unescape(text) }
+        let text = if is_raw { text.to_owned() } else { unescape(text) };
+        Literal { text, is_key: m.get(skip_ws(&m, close + 1)) == Some(&b':') }
     };
-    quotes.as_chunks::<2>().0.iter().map(text).collect()
+    quotes.as_chunks::<2>().0.iter().map(string).collect()
+}
+
+/// The labels that the app makes from the strings of the file `path`. The ones in [`HUMANIZE`] are such labels
+/// with a colon. The ones in [`COMMAND_DIALOG`] are names of parameters, and so are the keys of the JSON objects
+/// in [`PARAMETERS`].
+fn labels_of(path: &str, strings: &[Literal]) -> Vec<String> {
+    if path == HUMANIZE {
+        return strings.iter().filter_map(|string| string.text.strip_suffix(':')).map(str::to_owned).collect();
+    }
+    let has_parameters = PARAMETERS.iter().any(|folder| path.starts_with(folder));
+    let names = strings.iter().filter(|string| path == COMMAND_DIALOG || (has_parameters && string.is_key));
+    names.map(|string| label_of(&string.text)).collect()
+}
+
+/// The label that `humanize` in [`HUMANIZE`] makes from `name` when the name has no label of its own, without
+/// the colon: the first letter is uppercase, and each later uppercase letter has a space before it.
+fn label_of(name: &str) -> String {
+    let mut letters = name.chars();
+    let mut label: String = letters.next().into_iter().flat_map(char::to_uppercase).collect();
+    for letter in letters {
+        if letter.is_uppercase() {
+            label.push(' ');
+        }
+        label.push(letter);
+    }
+    label
 }
 
 /// A row as [`KNOWN`] lists it.
 fn written((context, text): &Row) -> String {
     let column = |text: &str| text.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t");
-    format!("{}\t{}", column(context), column(text)).trim_end().to_owned()
+    let line = format!("{}\t{}", column(context), column(text));
+    match line.strip_suffix(' ') {
+        Some(start) => format!("{start}\\s"),
+        None => line,
+    }
 }
 
 /// The rows that the text of [`KNOWN`] lists. A line that starts with `#` is a comment.
 fn listed(known: &str) -> BTreeSet<&str> {
-    known.lines().map(str::trim_end).filter(|line| !line.is_empty() && !line.starts_with('#')).collect()
+    known.lines().filter(|line| !line.trim().is_empty() && !line.starts_with('#')).collect()
 }
 
 /// `text` with each other ending of a label: none, `:` or `…`.
@@ -416,6 +523,44 @@ mod tests {
         assert_eq!(found.lost, [lost]);
     }
 
+    /// The names are the keys of JSON objects in the folders with parameters, and each string of the dialog. Such a
+    /// label has no colon, and a string with the other ending counts in the file of `humanize` alone.
+    #[test]
+    fn a_label_that_the_app_makes_from_the_name_of_a_parameter_counts() {
+        let sources = [
+            ("crates/effects/src/registry.rs", "fn defaults() { json!({ \"strokeWidth\": 2, \"join\" : \"roundJoin\" }); }\n"),
+            ("crates/ui-egui/src/menus/tools.rs", "fn menu() { item(\"Clean Up…\", json!({ \"emptyTextPaths\": true })); }\n"),
+            (COMMAND_DIALOG, "const LENGTHS: &[&str] = &[\"firstBaseline\"];\n"),
+            (HUMANIZE, "fn humanize() { show(\"Dash 1:\"); }\n"),
+            (APP, "fn values() { show(json!({ \"lineHeight\": 1 }), \"Gap 1:\"); }\n"),
+        ];
+        let labels = ["Dash 1", "Empty Text Paths", "First Baseline", "Gap 1", "Join", "Line Height", "Round Join", "Stroke Width", "Stroke Width:"];
+        let rows = format!("{}menu\tStroke Width\tKonturbreite\n", rows(&labels));
+        let found = found_in(&sources, &[("de", &rows)], &[], "", None);
+        let lost: Vec<(&str, &str)> = found.lost.iter().map(|lost| (lost.context.as_str(), lost.text.as_str())).collect();
+        assert_eq!(lost, [("", "Gap 1"), ("", "Line Height"), ("", "Round Join"), ("", "Stroke Width:"), ("menu", "Stroke Width")]);
+    }
+
+    #[test]
+    fn the_row_of_a_renamed_parameter_is_reported_with_its_new_label() {
+        let effects = "fn defaults() { json!({ \"strokeLength\": 2, \"edgeWidth\": 1 }); }\n";
+        let found = found_in(&[("crates/effects/src/registry.rs", effects)], &[("de", &rows(&["Edge Width", "Stroke Width"]))], &[], "", None);
+        let lost = Lost { context: String::new(), text: "Stroke Width".into(), languages: vec!["de".into()], closest: vec!["Stroke Length".into()] };
+        assert_eq!(found.lost, [lost]);
+    }
+
+    #[test]
+    fn a_moved_file_with_names_of_parameters_is_an_error() {
+        let mut sources = owned(&[(HUMANIZE, ""), (COMMAND_DIALOG, ""), ("crates/effects/src/lib.rs", ""), ("crates/ui-egui/src/menus/file.rs", "")]);
+        let error = parameters_have_files(&sources).unwrap_err();
+        assert!(error.contains("crates/ui-egui/src/addons/") && !error.contains(HUMANIZE), "{error}");
+        sources.push(("crates/ui-egui/src/addons/cleanup.rs".into(), String::new()));
+        assert_eq!(parameters_have_files(&sources), Ok(()));
+        sources.remove(0);
+        let error = parameters_have_files(&sources).unwrap_err();
+        assert!(error.contains(HUMANIZE) && !error.contains(COMMAND_DIALOG), "{error}");
+    }
+
     #[test]
     fn a_reworded_label_is_reported_with_the_closest_text_that_has_no_row() {
         let labels = [
@@ -454,15 +599,15 @@ mod tests {
         assert_eq!(closest("…", &labels, &|_| true), Vec::<String>::new());
     }
 
-    /// The line of a row with spaces at its end lacks them, and the file can have the line endings of Windows.
+    /// A space at the end of a row is `\s` in its line, and the file can have the line endings of Windows.
     #[test]
     fn a_listed_row_needs_no_text() {
-        let rows = format!("{}menu\tOld\tAlt\n", rows(&["Gone  ", r"Two\nlines", "Back", "Lost"]));
-        let known = "# Rows without a text.\r\n\r\n\tBack\r\n\tGone\r\n\tNever\r\n\tTwo\\nlines\r\nmenu\tOld\r\n";
+        let rows = format!("{}menu\tOld\tAlt\n", rows(&["Gone", "Gone  ", "Left ", r"Two\nlines", "Back", "Lost"]));
+        let known = "# Rows without a text.\r\n\r\n\tBack\r\n\tGone \\s\r\n\tLeft\r\n\tTwo\\nlines\r\nmenu\tOld\r\n";
         let found = found(&app(&["Back"]), &[("de", &rows)], &[], known, None);
-        assert_eq!(texts(&found), ["Lost"]);
+        assert_eq!(texts(&found), ["Gone", "Left ", "Lost"]);
         let lines: Vec<&str> = found.lines.iter().map(|(line, _)| line.as_str()).collect();
-        assert_eq!(lines, ["\tBack", "\tNever"]);
+        assert_eq!(lines, ["\tBack", "\tLeft"]);
         assert_ne!(found.lines[0].1, found.lines[1].1);
     }
 
@@ -487,6 +632,33 @@ mod tests {
         assert!(found.built[0].1.contains(APP) && found.built[0].1.contains("`shine`"), "{}", found.built[0].1);
     }
 
+    /// A package that another one uses, and the kind of the dependency.
+    type Used<'a> = (&'a str, Option<&'a str>);
+
+    /// The folder of a package, its source, which a package of this repository lacks, and the packages that it uses.
+    type Package<'a> = (&'a str, Option<&'a str>, &'a [Used<'a>]);
+
+    /// The output of `cargo metadata` for `packages` with their folders in `folder`.
+    fn metadata(folder: &Path, packages: &[Package]) -> Value {
+        let id = |path: &str| format!("id of {path}");
+        let package = |&(path, source, _): &Package| {
+            let name = path.rsplit('/').next();
+            json!({ "id": id(path), "name": name, "source": source, "manifest_path": folder.join(path).join("Cargo.toml") })
+        };
+        let node = |&(path, _, used): &Package| {
+            let used: Vec<Value> =
+                used.iter().map(|&(path, kind)| json!({ "pkg": id(path), "dep_kinds": [{ "kind": kind, "target": null }] })).collect();
+            json!({ "id": id(path), "deps": used })
+        };
+        let members: Vec<String> = packages.iter().filter(|(_, source, _)| source.is_none()).map(|(path, ..)| id(path)).collect();
+        json!({
+            "packages": packages.iter().map(package).collect::<Vec<_>>(),
+            "resolve": { "nodes": packages.iter().map(node).collect::<Vec<_>>() },
+            "workspace_members": members,
+            "workspace_root": folder,
+        })
+    }
+
     /// The crates of craft-libs are found by their source, and their tests are left out.
     #[test]
     fn a_text_of_a_shared_crate_counts() {
@@ -501,10 +673,10 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         }
-        let package =
-            |name: &str, source: &str| json!({ "name": name, "source": source, "manifest_path": folder.path().join(name).join("Cargo.toml") });
-        let other = package("other", "registry+https://github.com/rust-lang/crates.io-index");
-        let mut sources = shared(&json!({ "packages": [package("dials", &format!("git+{REPO}?rev=1#1")), other] })).unwrap();
+        let source = format!("git+{REPO}?rev=1#1");
+        let app: Package = ("crates/app", None, &[("dials", None), ("other", None)]);
+        let other: Package = ("other", Some("registry+https://github.com/rust-lang/crates.io-index"), &[]);
+        let mut sources = shared(&metadata(folder.path(), &[app, ("dials", Some(&source), &[]), other])).unwrap();
         sources.sort();
         let paths: Vec<&str> = sources.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(paths, ["craft-libs/crates/dials/src/knob.rs", "craft-libs/crates/dials/src/lib.rs"]);
@@ -513,8 +685,32 @@ mod tests {
         let found = check(&Input { sources: &sources, catalogs: &catalogs, built: &[], known: "", base: None }).unwrap();
         assert_eq!(texts(&found), ["Other", "Tested"]);
 
-        let error = shared(&json!({ "packages": [other] })).unwrap_err();
+        let error = shared(&metadata(folder.path(), &[app, other])).unwrap_err();
         assert!(error.contains(REPO), "{error}");
+    }
+
+    /// The app uses `dials`, which uses `knobs`. Only tests, a build script and `xtask` use the others.
+    #[test]
+    fn a_shared_crate_that_only_tests_use_does_not_ship() {
+        let source = format!("git+{REPO}?rev=1#1");
+        let source = Some(source.as_str());
+        let metadata = metadata(
+            Path::new("C:/work"),
+            &[
+                ("crates/app", None, &[("dials", None), ("fixtures", Some("dev")), ("icons", Some("build"))]),
+                ("crates/testkit", None, &[("samples", None), ("crates/app", None)]),
+                ("xtask", None, &[("reports", None)]),
+                ("dials", source, &[("knobs", None), ("fixtures", Some("dev"))]),
+                ("knobs", source, &[("dials", None)]),
+                ("fixtures", source, &[("samples", None)]),
+                ("icons", source, &[]),
+                ("samples", source, &[]),
+                ("reports", source, &[]),
+            ],
+        );
+        let mut shipped: Vec<&str> = packages_that_ship(&metadata).into_iter().collect();
+        shipped.sort_unstable();
+        assert_eq!(shipped, ["id of crates/app", "id of dials", "id of knobs"]);
     }
 
     #[test]

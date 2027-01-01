@@ -99,13 +99,13 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
     Ok(hits.into_iter().filter(|(text, _)| removed.contains_key(text)).map(|(_, hit)| hit).collect())
 }
 
-/// Those of the files `found`, each with texts of it, that code which ships can load: no `cfg` on a `mod`
-/// declaration above them keeps them to test builds.
-pub(super) fn that_ship(
-    found: Vec<(String, Vec<String>)>,
+/// Those of the files `found`, each with what was found in it, that code which ships can load: no `cfg` on a
+/// `mod` declaration above them keeps them to test builds.
+pub(super) fn that_ship<T>(
+    found: Vec<(String, T)>,
     read: &dyn Fn(&str) -> Option<String>,
     overrides: &Overrides,
-) -> impl Iterator<Item = (String, Vec<String>)> {
+) -> impl Iterator<Item = (String, T)> {
     let paths: Vec<String> = found.iter().map(|(path, _)| path.clone()).collect();
     let of_tests = kept_to_tests(&paths, read, overrides);
     found.into_iter().filter(move |(path, _)| !of_tests.contains(path))
