@@ -11,8 +11,9 @@
 //! string gives the text of its catalog row: a placeholder without its format, or doubled braces when it is no
 //! format string, and the text of a constant for its name in braces. The strings of a `concat!` count as one.
 //!
-//! A text that a test takes from a constant of another crate is not looked up. The step does not tell whether a scan
-//! reads the place where the string stands. The test itself does.
+//! A text that a test takes from a constant of another crate is not looked up, and neither is one that a test expects
+//! to be absent (`!engine.contains(text)`). The step does not tell whether a scan reads the place where the string
+//! stands. The test itself does.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
