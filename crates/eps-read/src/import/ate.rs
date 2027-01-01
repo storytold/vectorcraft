@@ -1175,10 +1175,11 @@ impl Texts {
                 let mut style = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON, &[]);
                 let normal = name == NORMAL_CHAR_STYLE;
                 let hiding = if hidden { over_hidden.get(&index) } else { None };
-                if !normal {
-                    let paragraph = hiding.map(|run| self.para_characters(*run));
-                    let paragraph = paragraph.as_deref().unwrap_or(&normal_paragraph);
-                    style.stroke_width = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON, paragraph).stroke_width;
+                if !normal && style.stroke.is_some() {
+                    // A style that leaves it to the paragraph whether type has a stroke can have none in one of the two.
+                    let paragraphs = hiding.map(|run| self.para_characters(*run)).into_iter().chain([normal_paragraph.clone()]);
+                    let mut styles = paragraphs.map(|given| self.character_style(Some(sheet), MAX_SHEETS_BASED_ON, &given));
+                    style.stroke_width = styles.find(|s| s.stroke.is_some()).map_or(style.stroke_width, |s| s.stroke_width);
                 }
                 let over_hidden = hidden && (!given || hiding.is_some());
                 let inherits_weight = if own_data {
@@ -1247,14 +1248,14 @@ impl Texts {
             let mut paras = paras.into_iter().filter(|(n, _)| *n > 0).map(|(n, run)| (n, says(run).then_some(run)));
             let (mut left, mut over) = paras.next().unwrap_or((usize::MAX, normal));
             // The return that ends the last paragraph is no type ([`Story::made_node`]).
-            let empty = text.strip_suffix('\r').unwrap_or(text).is_empty();
+            let typed = text.strip_suffix('\r').unwrap_or(text).chars().count();
             // Runs stop at the end of the text, and the last one takes what is left of it ([`Self::char_runs`]).
-            let (mut remaining, last) = (text.chars().count(), runs.len().saturating_sub(1));
+            let (mut remaining, last) = (typed, runs.len().saturating_sub(1));
             for (at, (n, run)) in runs.into_iter().enumerate() {
                 let mut rest = if at == last { remaining } else { n.min(remaining) };
                 remaining -= rest;
                 let sheet = run.and_then(|run| sheet_index(based_on_char(run), &self.char_sheets));
-                if empty && at == 0 {
+                if typed == 0 && at == 0 {
                     find(sheet, over);
                 }
                 while rest > 0 {
@@ -5474,17 +5475,21 @@ mod tests {
             }
         }
         // Over a paragraph style that turns the stroke off beside a weight of its own, the character style sets that weight,
-        // and over the Normal paragraph style alone the one of that style.
-        for (paragraph, given) in [("1", 28.0), ("0", 20.0)] {
+        // and over the Normal paragraph style alone the one of that style. So does one that has the color of a stroke alone,
+        // whose type has no stroke in the paragraph that turns it off.
+        let color_alone = stroke.trim_start_matches("/57 true ");
+        for (paragraph, keys, given) in [("1", stroke, 28.0), ("0", stroke, 20.0), ("1", color_alone, 20.0)] {
             let sheets = [("Normal", "/5 << /32 << /63 5 >> >>"), ("Off", "/5 << /32 << /57 false /63 7 >> >> /6 0")];
             let mut texts = texts_of(&sheets);
+            texts.char_sheets[1] = read(format!("/0 (Own) /5 0 /6 << {keys} >>").as_bytes()).unwrap();
             let runs = format!("/5 << /0 [ << /0 << /0 {paragraph} >> /1 1 >> ] >> /6 << /0 [ << /0 << /0 1 >> /1 1 >> ] >>");
             texts.stories = vec![read(format!("/0 << /0 (a) {runs} >>").as_bytes()).unwrap()];
             let defs = texts.character_style_defs(2.0, &scales(NORMAL_CHAR_STYLE, 1.0, 2.0), &HashMap::new(), 1.0, false, &mut vec![]);
-            assert_eq!(defs.last().and_then(|def| weight(&def.attrs)), Some(given), "over paragraph style {paragraph}");
+            assert_eq!(defs.last().and_then(|def| weight(&def.attrs)), Some(given), "{keys} over paragraph style {paragraph}");
         }
         // Type in the character style is in a paragraph that gives no weight, in one whose style does, and in one that gives a
-        // weight itself where no paragraph style does. An empty story has the style of its first run.
+        // weight itself where no paragraph style does. An empty story has the style of its first run, and
+        // the return that ends a story is no type.
         let heavy = "/5 << /32 << /63 5 >> >> /6 0";
         let (sheets, itself) = ([("Normal", ""), ("Heavy", heavy)], format!("<< {heavy} >>"));
         let (in_own, after_normal) = ("<< /0 << /0 1 >> /1 1 >>", "<< /0 << /0 0 >> /1 0 >> << /0 << /0 1 >> /1 1 >>");
@@ -5495,9 +5500,11 @@ mod tests {
             (&sheets[..], "", "0", in_own, Some(12.0)),
             (&sheets[..], "", "1", in_own, None),
             (&sheets[..], "", "1", after_normal, Some(12.0)),
+            (&sheets[..], "\\r", "1", in_own, None),
+            (&sheets[..], "a\\r", "1", "<< /0 << /0 0 >> /1 1 >> << /0 << /0 1 >> /1 1 >>", Some(12.0)),
         ] {
             let mut texts = texts_of(sheets);
-            let runs = format!("/5 << /0 [ << /0 << /0 {paragraph} >> /1 1 >> ] >> /6 << /0 [ {runs} ] >>");
+            let runs = format!("/5 << /0 [ << /0 << /0 {paragraph} >> /1 2 >> ] >> /6 << /0 [ {runs} ] >>");
             texts.stories = vec![read(format!("/0 << /0 ({text}) {runs} >>").as_bytes()).unwrap()];
             let defs = texts.character_style_defs(2.0, &scales(NORMAL_CHAR_STYLE, 1.0, 2.0), &HashMap::new(), 1.0, false, &mut vec![]);
             assert_eq!(defs.last().map(|def| weight(&def.attrs)), Some(given), "{text:?} in {runs} over {} sheets", sheets.len());
