@@ -923,7 +923,10 @@ impl Dimension {
     /// or, for a dimension of a whole path read from `doc`, the whole path ([`reach`]), so that
     /// the whole path is on one side of a line outside the span.
     fn span(&self, doc: Option<&Document>) -> (f64, f64) {
-        let n = self.normal();
+        self.span_along(self.normal(), doc)
+    }
+    /// [`Self::span`] along the unit vector `n`.
+    fn span_along(&self, n: Vec2, doc: Option<&Document>) -> (f64, f64) {
         let (a, b) = (self.a.to_vec2().dot(n), self.b.to_vec2().dot(n));
         let (low, high) = (a.min(b), a.max(b));
         match (doc, &self.source) {
@@ -1026,19 +1029,31 @@ impl Dimension {
     }
     /// Puts the line of this copied dimension, whose points were read from the copied art in `doc`, through
     /// `image`, where the copy took the handle of `old`, the dimension as it was copied. When that puts the
-    /// line of a linear dimension across the art (a quarter turn), it keeps its distance from the points.
+    /// line of a linear dimension across the art (a quarter turn), the line goes as far outside the art as
+    /// `image` is, on the side it was on.
     pub fn place_copy(&mut self, old: &Dimension, image: Point, doc: &Document) {
-        let offset = self.offset;
+        let first = self.offset;
         self.place(image);
         if self.mode != DimensionMode::Linear || old.line_between_points() {
             return;
         }
-        let line = self.a.to_vec2().dot(self.normal()) + self.offset;
-        let (low, high) = self.span(Some(doc));
-        if low < line && line < high {
-            self.offset = offset;
-            self.keep_gap(old, None);
+        let (u, n) = (self.direction(), self.normal());
+        let base = self.a.to_vec2().dot(n);
+        let (low, high) = self.span_along(n, Some(doc));
+        if !(low < base + self.offset && base + self.offset < high) {
+            return;
         }
+        let (start, end) = self.span_along(u, Some(doc));
+        let at = image.to_vec2().dot(u);
+        let gap = (start - at).max(at - end);
+        self.offset = if gap < 0.0 {
+            // The line lay across the art before too.
+            first
+        } else if first < 0.0 {
+            low - gap - base
+        } else {
+            high + gap - base
+        };
     }
     pub fn transform(&mut self, xf: Affine) {
         if self.source.is_some() {

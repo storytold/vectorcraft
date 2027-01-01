@@ -3330,7 +3330,7 @@ fn a_dimension_copied_with_its_art_keeps_its_line_beside_it() {
                     let e = run(&mut s, "shape.ellipse", json!({"x":200,"y":200,"width":100,"height":60}))["id"].as_u64().unwrap();
                     (e, json!({"kind":"extent","node":e}))
                 } else {
-                    let l = run(&mut s, "shape.line", json!({"x1":200,"y1":200,"x2":300,"y2":200}))["id"].as_u64().unwrap();
+                    let l = run(&mut s, "shape.line", json!({"x1":200,"y1":200,"x2":300,"y2":240}))["id"].as_u64().unwrap();
                     (l, json!({"kind":"segment","edge":{"node":l,"subpath":0,"segment":0}}))
                 };
                 let id = run(&mut s, "dimension.create", json!({"source":source,"orientation":orientation,"offset":-50}))["id"].as_u64().unwrap();
