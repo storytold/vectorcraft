@@ -769,8 +769,8 @@ mod tests {
     }
 
     /// The names that an export gives its files after the encoding can be hard links to the document's file:
-    /// another program's file in the place of one stays, and none of the export's files is written. The link
-    /// itself is replaced.
+    /// another program's file in the place of one stays, and none of the export's files is written. An export
+    /// in another format over the link is refused, and the document's file stays.
     #[test]
     fn a_file_put_in_the_place_of_an_artboards_hard_link_is_kept() {
         const OTHER: &str = "another program's version";
@@ -794,8 +794,10 @@ mod tests {
         assert!(!std::fs::exists(&first).unwrap(), "the first file is not written");
         std::fs::remove_file(&link).unwrap();
         std::fs::hard_link(&own, &link).unwrap();
-        s.execute("document.export", &export).unwrap();
-        assert!(std::fs::read(&link).unwrap().starts_with(b"\x89PNG"), "the link is replaced");
+        let before = std::fs::read(&own).unwrap();
+        let refused = s.execute("document.export", &export).unwrap_err().to_string();
+        assert!(refused.contains("would replace the drawing with another format"), "{refused}");
+        assert_eq!([&own, &link].map(|path| std::fs::read(path).unwrap()), [&before, &before], "the document's file stays");
         s.execute("document.save", &json!({})).unwrap();
     }
 
