@@ -1862,6 +1862,66 @@ fn changed_nodes_looks_up_only_the_nodes_that_changed() {
     assert_eq!(COUNTERPART_LOOKUPS.with(|c| c.get()), 2);
 }
 
+/// Only the nodes between the unchanged start and the unchanged end of a list of 1,000 are listed by
+/// their ids: none for a node that was added, wherever it is, the node itself for one that was taken
+/// out, and the eleven between the two places for one that moved.
+#[test]
+fn changed_nodes_lists_only_what_lies_between_the_changes() {
+    let leaf = |id| Arc::new(Node::group(NodeId(id), vec![]));
+    let before: Vec<Arc<Node>> = (0..1000).map(leaf).collect();
+    let changed = |after: &[Arc<Node>]| {
+        COUNTERPART_LOOKUPS.with(|c| c.set(0));
+        COUNTERPARTS_LISTED.with(|c| c.set(0));
+        let changed: Vec<_> = changed_nodes(&before, after).map(|(i, a, b)| (i, a.id.0, b.map(|b| b.id.0))).collect();
+        (changed, COUNTERPART_LOOKUPS.with(|c| c.get()), COUNTERPARTS_LISTED.with(|c| c.get()))
+    };
+    for at in [0, 500, 1000] {
+        let mut after = before.clone();
+        after.insert(at, leaf(5000));
+        assert_eq!(changed(&after), (vec![(at, 5000, None)], 1, 0), "a node added at {at}");
+    }
+    for (at, listed) in [(0, 1), (500, 1), (999, 0)] {
+        let mut after = before.clone();
+        after.remove(at);
+        assert_eq!(changed(&after), (vec![], listed, listed), "the node at {at} taken out");
+    }
+    let mut after = before.clone();
+    let moved = after.remove(100);
+    after.insert(110, moved);
+    assert_eq!(changed(&after), (vec![], 11, 11), "a node that moved ten places");
+    let mut after = before.clone();
+    after[500] = leaf(5000);
+    assert_eq!(changed(&after), (vec![(500, 5000, None)], 1, 1), "a node in the place of another");
+}
+
+/// The nodes that are not wanted are passed over: no counterpart is looked for when only they moved,
+/// and a wanted node that moved past them still finds its own.
+#[test]
+fn changed_nodes_where_finds_a_node_that_moved_past_unwanted_ones() {
+    let leaf = |id| Arc::new(Node::group(NodeId(id), vec![]));
+    let before: Vec<Arc<Node>> = (0..1000).map(leaf).collect();
+    let changed = |after: &[Arc<Node>]| {
+        COUNTERPART_LOOKUPS.with(|c| c.set(0));
+        COUNTERPARTS_LISTED.with(|c| c.set(0));
+        let wanted = |n: &Node| n.id == NodeId(3);
+        let changed: Vec<_> = changed_nodes_where(&before, after, wanted).map(|(i, a, b)| (i, a.id.0, b.map(|b| b.id.0))).collect();
+        (changed, COUNTERPART_LOOKUPS.with(|c| c.get()), COUNTERPARTS_LISTED.with(|c| c.get()))
+    };
+    let mut after = before.clone();
+    after[10..].rotate_left(1);
+    assert_eq!(changed(&after), (vec![], 0, 0), "an unwanted node that moved to the end");
+    let mut edited = (*before[3]).clone();
+    edited.locked = true;
+    let mut after = before.clone();
+    after.remove(3);
+    after.insert(8, Arc::new(edited));
+    assert_eq!(changed(&after), (vec![(8, 3, Some(3))], 1, 6), "a wanted node that changed and moved up");
+    let mut after = before.clone();
+    let moved = after.remove(3);
+    after.insert(8, moved);
+    assert_eq!(changed(&after), (vec![], 1, 6), "a wanted node that only moved up");
+}
+
 /// A node that moved to another place in the list is paired with itself by its id and left out
 /// when it is the same node; a changed node that moved is paired with its old node, and a node
 /// that is gone from the list gives nothing.

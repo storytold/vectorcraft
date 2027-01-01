@@ -4,6 +4,7 @@
 //! the same moment do so one after the other ([`take_turn`]). Changes of different items all stay. An item that
 //! was changed in both places keeps what the file has, and the command that would change it here is an error.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use sha2::{Digest as _, Sha256};
@@ -65,8 +66,7 @@ impl Libraries {
 
     /// This window's turn ([`take_turn`]) to delete library `id` or write its linked files, even if its file is gone.
     pub(super) fn turn(&self, id: &str) -> Result<Option<LockedFile>> {
-        let Some(path) = self.path(id) else { return Ok(None) };
-        take_turn(&path).map_err(|e| EngineError::Other(e.to_string()))
+        self.path(id).map_or(Ok(None), |path| take_turn(&path))
     }
 }
 
@@ -75,12 +75,12 @@ impl Libraries {
 /// other windows wait for the turn to end, and a wait of a second is an error. `None` in a folder that takes no lock
 /// file and on a volume without locks.
 #[cfg(not(target_arch = "wasm32"))]
-fn take_turn(path: &str) -> std::io::Result<Option<LockedFile>> {
+fn take_turn(path: &str) -> Result<Option<LockedFile>> {
     let path = crate::file_access::unconfined(|| std::fs::canonicalize(path)).unwrap_or_else(|_| path.into());
     match crate::script::files::lock_store(&path.with_file_name("libraries")) {
         Ok(turn) => Ok(Some(turn)),
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-            Err(std::io::Error::new(e.kind(), "another window is saving a library in the same folder: try again"))
+            Err(EngineError::Other("another window is saving a library in the same folder: try again".into()))
         }
         Err(_) => Ok(None),
     }
@@ -88,24 +88,27 @@ fn take_turn(path: &str) -> std::io::Result<Option<LockedFile>> {
 
 /// The web app has no library files.
 #[cfg(target_arch = "wasm32")]
-fn take_turn(_: &str) -> std::io::Result<Option<LockedFile>> {
+fn take_turn(_: &str) -> Result<Option<LockedFile>> {
     Ok(None)
 }
 
-/// This window's turn ([`take_turn`]) to put a new file at `path`, asked for right before a save does it. An error
-/// unless the file there is the `known` one, or there is none when none is known: the save would lose what another
-/// window or program put in it.
-pub(super) fn still_known(path: &str, known: Option<FileHash>) -> std::io::Result<Option<LockedFile>> {
+/// An error unless the library file at `path` is the `known` one, or there is none when none is known: a save would
+/// lose what another window or program put in it. The writer asks right before it replaces the file, and can ask more
+/// than once. This window's `turn` ([`take_turn`]) begins the first time and lasts until the save drops it.
+pub(super) fn still_known(path: &str, known: Option<FileHash>, turn: &OnceCell<Option<LockedFile>>) -> Result<()> {
     #[cfg(test)]
     if let Some(change) = super::BEFORE_FILE_CHECK.take() {
         change();
     }
-    let turn = take_turn(path)?;
+    if turn.get().is_none() {
+        // Empty until now, so it takes the value.
+        let _ = turn.set(take_turn(path)?);
+    }
     let still = match known {
         Some(known) => fileio::file_sha256(path) == Some(known),
         None => crate::file_access::unconfined(|| matches!(std::path::Path::new(path).try_exists(), Ok(false))),
     };
-    if still { Ok(turn) } else { Err(std::io::Error::other("the library's file was changed outside this window while it was saved: try again")) }
+    if still { Ok(()) } else { Err(EngineError::Other("the library's file was changed outside this window while it was saved: try again".into())) }
 }
 
 /// The hash of the file at `path` after a save from here could not write it whole: the next save replaces it,

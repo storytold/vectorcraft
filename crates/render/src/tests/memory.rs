@@ -2184,6 +2184,24 @@ fn objects_with_plugin_effects_follow_the_plugins_installed() {
     plugin_change_draws_as_new(with_art(d, vec![instance]), ID, Some(triangle(-15.0, -15.0, 10.0)), Some(triangle(0.0, 0.0, 150.0)));
 }
 
+/// A brushed line left of the view is drawn where a plug-in installed for the first time draws the brush art
+/// with its effect: in the view.
+#[test]
+fn a_brushed_line_out_of_the_view_follows_the_plugin_in_its_brush_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let _fonts = fonts_steady();
+    const ID: &str = "test.render.brushart";
+    let mut d = Document::new(200.0, 100.0);
+    let dot = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let art = filled(&mut d, dot, Paint::solid(Color::BLACK), vec![effect(&format!("plugin.{ID}"), serde_json::json!({}))]);
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let line = craft_geom::shapes::line(craft_geom::Point::new(-60.0, 20.0), craft_geom::Point::new(-60.0, 80.0));
+    let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Dots".into());
+    let line = Node::path(d.alloc_id(), line, look);
+    plugin_change_draws_as_new(with_art(d, vec![line]), ID, None, Some(triangle(0.0, 0.0, 150.0)));
+}
+
 /// Installing a plug-in between two frames leaves the path a renderer keeps for a plain square and
 /// the art it keeps for a group with a Transform effect: the second frame draws them from what was
 /// kept.

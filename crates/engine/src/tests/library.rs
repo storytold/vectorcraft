@@ -555,7 +555,8 @@ fn a_library_whose_folder_cannot_be_flushed_is_made() {
     assert!(dir.join(format!("{id}.vclibrary")).is_file());
 }
 
-/// Run `change` before the next turn on this thread to save a library file or update linked files.
+/// Another window does `change` the next time that a save on this thread asks whether it may replace a library file, or
+/// write the linked files of a graphic.
 #[cfg(not(target_arch = "wasm32"))]
 fn during_the_next_save(change: impl FnOnce() + 'static) {
     crate::cmd::library::BEFORE_FILE_CHECK.set(Some(Box::new(change)));
@@ -585,6 +586,31 @@ fn a_library_file_written_during_a_save_stays() {
     t.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
     assert_eq!(names_in(&mut t, &id, "charStyles"), ["A", "B"]);
     assert_eq!(t.libraries.get(&id).unwrap().groups.len(), 1);
+}
+
+/// Where the folder refuses the rename, the library is copied into its file in the same turn. The file is compared again
+/// right before that.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_file_overwritten_in_place_is_compared_again() {
+    let dir = vectorcraft_testkit::TempDir::new("library-in-place");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let id = import(&mut s, "Brand", json!({"charStyles": styles(&[("A", 1.0)])}));
+    let file = dir.join(format!("{id}.vclibrary"));
+    vectorcraft_format::refuse_next_rename();
+    run(&mut s, "library.createGroup", json!({"library": id, "name": "First"}));
+    let mut library: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(library["groups"][0]["name"], "First");
+
+    library["name"] = json!("Client");
+    let theirs = serde_json::to_vec(&library).unwrap();
+    let written = (file.clone(), theirs.clone());
+    vectorcraft_format::refuse_next_rename();
+    during_the_next_save(move || during_the_next_save(move || std::fs::write(written.0, written.1).unwrap()));
+    let e = s.execute("library.createGroup", &json!({"library": id, "name": "Second"})).unwrap_err().to_string();
+    assert!(e.contains("while it was saved"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), theirs);
 }
 
 /// Where no lock file can be opened, a library is saved without a turn. A file that another window writes meanwhile

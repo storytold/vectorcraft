@@ -850,14 +850,28 @@ fn save(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64, file: Option<&s
         None => allow_own_file(app, &target)?,
     }
     refuse_loss(app, &target)?;
-    // The window's Save asks before it replaces another program's version. The comparison knows the
-    // document's file by the document's own path, which the script may have written in another way.
-    let own = app.session.active().and_then(|doc| doc.path.as_deref()).filter(|own| io::save::same_file(Path::new(own), Path::new(&target)));
-    if app.saves.changed_on_disk(uid, Path::new(own.unwrap_or(&target))) {
+    // The window's Save asks before it replaces another program's version.
+    if other_version(app, uid, &target) {
         return Err(EventError::failed("Not saved: another program changed the file since VectorCraft read or wrote it. Save to another file."));
     }
     params["wait"] = json!(true);
-    send(app, ctx, "app.save", params).map(|_| ())
+    if send(app, ctx, "app.save", params)?["cancelled"] == true {
+        return Err(EventError::failed("Nothing was saved because the save was canceled."));
+    }
+    if app.ui.svg_source_editor.dirty_for(uid) {
+        return Err(EventError::failed(SAVED_WITHOUT_DRAFT));
+    }
+    Ok(())
+}
+
+/// The error of a save that wrote the file without the edit in the SVG Source panel. The edit stays there.
+const SAVED_WITHOUT_DRAFT: &str =
+    "The document was saved without the edit in the SVG Source panel, which could not be applied. The edit is still in the panel.";
+
+/// Whether `target` is the file of document `uid` and another program changed it.
+fn other_version(app: &mut VectorcraftApp, uid: u64, target: &str) -> bool {
+    io::own_file::wait_for_own_write(app, uid);
+    document(app, uid).is_ok_and(|(_, doc)| doc.own_file_at(target).is_some_and(|file| file.changed()))
 }
 
 /// Writes document `uid` to `file`; `format` names the format when the file's name does not.
@@ -865,11 +879,17 @@ fn export(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64, file: &str, f
     bring_to_write(app, ctx, uid)?;
     allow(app, file, file_access::Access::Write)?;
     refuse_loss(app, file)?;
+    if other_version(app, uid, file) {
+        return Err(EventError::failed("Not exported: another program changed the file since VectorCraft read or wrote it. Export to another file."));
+    }
     let mut params = json!({"path": file, "wait": true});
     if let Some(format) = format {
         params["format"] = json!(format);
     }
-    send(app, ctx, "app.export", params).map(|_| ())
+    if send(app, ctx, "app.export", params)?["cancelled"] == true {
+        return Err(EventError::failed("Nothing was exported because the export was canceled."));
+    }
+    Ok(())
 }
 
 /// What `close` does with unsaved changes.

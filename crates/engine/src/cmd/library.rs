@@ -504,13 +504,13 @@ impl Libraries {
         let text = file_text(lib).map_err(EngineError::Other)?;
         let known = self.known.get(id).copied();
         // Other windows wait until this one knows what its write left.
-        let turn = std::cell::RefCell::new(None);
-        let still = || outside::still_known(&path, known).map(|held| *turn.borrow_mut() = held);
+        let turn = std::cell::OnceCell::new();
+        let still = |path: &str| outside::still_known(path, known, &turn);
         let written = crate::file_access::unconfined(|| {
             if let Some(dir) = self.dir.as_deref() {
                 super::fileio::create_dir(dir)?;
             }
-            super::fileio::write_file_leaving_if(&path, text.as_bytes(), Some(&still))
+            super::fileio::write_file_leaving(&path, text.as_bytes(), Some(&still))
         });
         let now: Option<outside::FileHash> = match written.as_ref().map_or_else(|e| e.left, |()| Left::Written) {
             Left::Written => Some(Sha256::digest(&text).into()),
