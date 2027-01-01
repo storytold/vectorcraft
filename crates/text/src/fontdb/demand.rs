@@ -86,10 +86,14 @@ impl FontDb {
         new
     }
 
-    /// How many versions of `face` are loaded: the loaded faces of its family and style. When there are
-    /// more than before the app began to fetch it, the font has been added in another way.
-    pub fn loaded_versions_of(&self, face: &ServedFace) -> usize {
-        self.read_faces().iter().filter(|loaded| same_name(&loaded.family, face.family) && same_name(&loaded.style, face.style)).count()
+    /// Whether the font of `face` is loaded, from any file: a loaded face has its family and style and
+    /// the same characters. The app has no need to fetch it then.
+    pub fn has_font_of(&self, face: &ServedFace) -> bool {
+        self.loaded_faces().iter().any(|loaded| {
+            same_name(&loaded.family, face.family)
+                && same_name(&loaded.style, face.style)
+                && craft_fonts_build::coverage::of_face(loaded.data(), loaded.index).is_some_and(|characters| characters == face.coverage)
+        })
     }
 
     /// `face` is the best loaded face for the grapheme cluster `cluster`, which the font of its type does
@@ -351,18 +355,19 @@ mod tests {
         assert_eq!(asked(&db), [HEBREW]);
     }
 
-    /// The app stops fetching a font again when the count rises. A composite font of the name is another
-    /// font.
+    /// A composite font of its name, a font of its name with fewer characters and a font of another name
+    /// with the same characters are not the served font.
     #[test]
-    fn the_loaded_versions_of_a_served_face_are_counted() {
-        let db = serving("字");
-        let (face, _) = served(HEBREW, &["Hebr"], "\u{5D1}", true);
-        assert!(db.set_composite_font(&CompositeFont::new(HEBREW, LOADED, "Regular")));
-        assert_eq!(db.loaded_versions_of(&face), 0);
-        for (count, version) in [(1, "Version 1.000"), (2, "Version 2.000")] {
-            let loaded = variable_font_named(HEBREW, "DemandHebrew-Regular", version).expect("the test font builds");
-            assert!(db.add_font(loaded) > 0);
-            assert_eq!(db.loaded_versions_of(&face), count);
+    fn a_font_with_the_name_and_the_characters_of_a_served_face_is_that_font() {
+        let characters = "\u{5D1}\u{5B7}";
+        let coverage = coverage::of_face(&font(HEBREW, characters), 0).expect("the font has characters").leak();
+        let face = ServedFace { coverage, ..served(HEBREW, &["Hebr"], characters, true).0 };
+        for (family, characters, is_it) in [(HEBREW, characters, true), (HEBREW, "\u{5D1}", false), ("Demand Other", characters, false)] {
+            let db = serving("字");
+            assert!(db.set_composite_font(&CompositeFont::new(HEBREW, LOADED, "Regular")));
+            assert!(!db.has_font_of(&face), "only a composite font has the name");
+            assert_eq!(db.add_font(font(family, characters)), 1);
+            assert_eq!(db.has_font_of(&face), is_it, "{family} with {characters:?}");
         }
     }
 

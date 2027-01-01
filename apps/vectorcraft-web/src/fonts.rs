@@ -113,16 +113,14 @@ pub fn spawn_background_fonts(ctx: crate::keys::ContextSlot) {
 /// Start to fetch the `demand` faces that type has asked for since the last call. When a face
 /// registers, wake the current runner so that it lays the open documents out again.
 pub fn fetch_demand_fonts(ctx: &crate::keys::ContextSlot) {
-    let db = FontDb::global();
-    for face in db.take_demand_faces() {
-        fetch_for_documents(face, db.loaded_versions_of(&face), 0, ctx.clone());
+    for face in FontDb::global().take_demand_faces() {
+        fetch_for_documents(face, 0, ctx.clone());
     }
 }
 
 /// Fetch `face` for the documents after `failures` failed fetches, and when this one fails too, again
-/// later. That ends when more versions of the font are loaded than the `loaded` ones before the first
-/// fetch, since the font has then been added in another way.
-fn fetch_for_documents(face: ServedFace, loaded: usize, failures: u32, ctx: crate::keys::ContextSlot) {
+/// later, unless the font has been added in another way by then.
+fn fetch_for_documents(face: ServedFace, failures: u32, ctx: crate::keys::ContextSlot) {
     let arrived = move |result: Result<Vec<u8>, String>| match result {
         Ok(bytes) => {
             if register(&face.name(), bytes) {
@@ -133,8 +131,8 @@ fn fetch_for_documents(face: ServedFace, loaded: usize, failures: u32, ctx: crat
             log::warn!("web font {}: {e}", face.name());
             wasm_bindgen_futures::spawn_local(async move {
                 crate::api::sleep(font_timeout::retry_ms(failures)).await;
-                if FontDb::global().loaded_versions_of(&face) <= loaded {
-                    fetch_for_documents(face, loaded, failures.saturating_add(1), ctx);
+                if !FontDb::global().has_font_of(&face) {
+                    fetch_for_documents(face, failures.saturating_add(1), ctx);
                 }
             });
         }
