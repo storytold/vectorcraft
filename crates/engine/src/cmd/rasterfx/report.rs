@@ -32,8 +32,21 @@ pub(super) enum KeptPlates {
     Composite,
 }
 
+/// What a file keeps of the way that art mixes with the art under it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mixing {
+    /// Blend modes and opacity.
+    Kept,
+    /// The opacity of images and gradients (EMF).
+    Translucent,
+    /// Nothing: even images are written over white (WMF and PICT).
+    Opaque,
+}
+
 pub(super) struct FlattenReport {
     pub which: Which,
+    /// What the file keeps of the way that art mixes.
+    pub mixing: Mixing,
     /// Whether the writer clips art to the cells of 9-slice guides it crosses. One that can't places
     /// it in the cell of its center.
     pub clips: bool,
@@ -184,6 +197,8 @@ pub(super) struct LiveRasterBudget {
     pub placements: usize,
     /// [`FlattenReport::clips`].
     pub clips: bool,
+    /// [`FlattenReport::mixing`].
+    pub mixing: Mixing,
     /// Can the images hold ink amounts, whose transparency is an opacity mask of its own?
     pub inks: bool,
     /// Does the file have opacity masks ([`Which::writes_masks`]), whose art gets images of its own?
@@ -367,6 +382,7 @@ impl FlattenReport {
         }
         Self {
             which,
+            mixing: Mixing::Kept,
             clips: true,
             unsized_symbols: false,
             knocked_out: false,
@@ -398,6 +414,7 @@ impl FlattenReport {
                 pixels: super::super::menucmds::MAX_PIXELS as u64,
                 placements: super::effects::MAX_IMAGE_DRAWS,
                 clips: true,
+                mixing: Mixing::Kept,
                 inks: which == Which::All,
                 masks: which.writes_masks(),
             },
