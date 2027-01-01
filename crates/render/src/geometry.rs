@@ -61,3 +61,26 @@ pub fn region_pixels(region: Rect, scale: f64) -> (u32, u32) {
 pub(crate) fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
+
+/// Can an edge of the area that `path` fills lie in `r`? False only when none does: an edge that passes close to
+/// `r` can count as well, since a segment is halved at most six times to follow it.
+pub(crate) fn edge_may_meet(path: &BezPath, r: Rect) -> bool {
+    fn may_meet(segment: kurbo::PathSeg, r: Rect, halvings: u32) -> bool {
+        if !rects_overlap(crate::kept_paths::segment_controls(segment), r) {
+            return false;
+        }
+        if halvings == 0 {
+            return true;
+        }
+        let (a, b) = kurbo::ParamCurve::subdivide(&segment);
+        may_meet(a, r, halvings - 1) || may_meet(b, r, halvings - 1)
+    }
+    // A fill closes each subpath with a line from its last point to its first.
+    let els = path.elements();
+    let closed = els.iter().enumerate().flat_map(|(i, el)| {
+        let ends_another = i > 0 && matches!(el, kurbo::PathEl::MoveTo(_));
+        ends_another.then_some(kurbo::PathEl::ClosePath).into_iter().chain([*el])
+    });
+    let end = (!els.is_empty()).then_some(kurbo::PathEl::ClosePath);
+    kurbo::segments(closed.chain(end)).any(|segment| may_meet(segment, r, 6))
+}

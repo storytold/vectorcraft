@@ -130,7 +130,7 @@ fn end(el: &PathEl) -> Option<Point> {
 }
 
 /// The box of the points of segment `s`: its ends and its control points.
-fn segment_controls(s: PathSeg) -> Rect {
+pub(crate) fn segment_controls(s: PathSeg) -> Rect {
     match s {
         PathSeg::Line(l) => Rect::from_points(l.p0, l.p1),
         PathSeg::Quad(q) => Rect::from_points(q.p0, q.p2).union_pt(q.p1),

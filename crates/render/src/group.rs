@@ -69,6 +69,11 @@ pub(crate) type Content<'d> = dyn FnMut(&mut Renderer, &mut RenderContext, &Fram
 /// A clip path pushed on a context: path, rule and transform.
 pub(crate) type ClipPath = (BezPath, FillRule, Affine);
 
+/// The clip paths that [`Renderer::push_clipped_layer`] took off its context, which
+/// [`Renderer::pop_clipped_layer`] pushes again.
+#[must_use]
+pub(crate) struct TakenClips(Vec<ClipPath>);
+
 /// A pixel region of a context: origin and size.
 #[derive(Clone, Copy)]
 pub(crate) struct Region {
@@ -148,10 +153,7 @@ impl Renderer {
             return self.group_offscreen(ctx, f, Composite { isolated: true, ..c }, r, draw);
         }
         ctx.set_transform(f.view);
-        if let Some((_, rule)) = c.clip {
-            ctx.set_fill_rule(fill_rule(rule));
-        }
-        ctx.push_layer(c.clip.map(|(p, _)| p), Some(blend_mode(c.layer_blend.unwrap_or(c.blend))), Some(c.opacity), None, None);
+        let taken = self.push_clipped_layer(ctx, c.clip, blend_mode(c.layer_blend.unwrap_or(c.blend)), c.opacity);
         self.nested += 1;
         // The layer starts from transparency: no backdrop for the content.
         let backdrop = self.backdrop.take();
@@ -159,7 +161,7 @@ impl Renderer {
         self.layer_content(ctx, &layer_frame, draw);
         self.backdrop = backdrop;
         self.nested -= 1;
-        ctx.pop_layer();
+        self.pop_clipped_layer(ctx, taken);
     }
 
     /// [`Self::group`] of the art that a clipping path clips. With `knockout`, the art is the
@@ -312,12 +314,9 @@ impl Renderer {
                 content = with_alpha(content, alpha, raise);
             }
             ctx.set_transform(f.view);
-            if let Some((_, rule)) = clip {
-                ctx.set_fill_rule(fill_rule(rule));
-            }
-            ctx.push_layer(clip.map(|(p, _)| p), Some(blend_mode(c.blend)), Some(opacity), None, None);
+            let taken = self.push_clipped_layer(ctx, clip, blend_mode(c.blend), opacity);
             self.draw_picture(ctx, Arc::new(content), (f64::from(r.x), f64::from(r.y)));
-            ctx.pop_layer();
+            self.pop_clipped_layer(ctx, taken);
             self.offscreen_live = self.offscreen_live.saturating_sub(art_cost);
         } else {
             let isolated = !self.offscreen_fits(ctx, r, group_pixmaps(false, c.blend));
@@ -331,12 +330,9 @@ impl Renderer {
             (p.r, p.g, p.b, p.a) = (scale(red), scale(green), scale(blue), cover);
         }
         ctx.set_transform(f.view);
-        if let Some((_, rule)) = clip {
-            ctx.set_fill_rule(fill_rule(rule));
-        }
-        ctx.push_layer(clip.map(|(p, _)| p), Some(blend_mode(Blend::Normal)), Some(opacity), None, None);
+        let taken = self.push_clipped_layer(ctx, clip, blend_mode(Blend::Normal), opacity);
         self.draw_picture(ctx, Arc::new(painted), (f64::from(r.x), f64::from(r.y)));
-        ctx.pop_layer();
+        self.pop_clipped_layer(ctx, taken);
         self.offscreen_live = self.offscreen_live.saturating_sub(coverage_cost);
     }
 
@@ -391,12 +387,9 @@ impl Renderer {
         let made = self.made_art();
         let content = self.offscreen(r, &sub, backdrop.clone(), draw);
         let at = (r.x as f64, r.y as f64);
-        let push = |ctx: &mut RenderContext, mode: BlendMode| {
+        let push = |s: &mut Self, ctx: &mut RenderContext, mode: BlendMode| {
             ctx.set_transform(f.view);
-            if let Some((_, rule)) = clip {
-                ctx.set_fill_rule(fill_rule(rule));
-            }
-            ctx.push_layer(clip.map(|(p, _)| p), Some(mode), Some(opacity), None, None);
+            s.push_clipped_layer(ctx, clip, mode, opacity)
         };
         // The mask scales what the group draws, as a layer mask does.
         let masked = |pm: Pixmap| match &mask {
@@ -409,7 +402,7 @@ impl Renderer {
             // share of the backdrop out, then add the same share of the content.
             Some(b) if blend == Blend::Normal => {
                 drop(b);
-                push(ctx, BlendMode::new(Mix::Normal, Compose::DestOut));
+                let taken = push(self, ctx, BlendMode::new(Mix::Normal, Compose::DestOut));
                 if mask.is_some() {
                     let mut black = Pixmap::new(r.w, r.h);
                     black.data_mut().iter_mut().for_each(|p| p.a = 255);
@@ -419,29 +412,31 @@ impl Renderer {
                     ctx.set_paint(peniko::Color::BLACK);
                     ctx.fill_rect(&Rect::new(at.0, at.1, at.0 + r.w as f64, at.1 + r.h as f64));
                 }
-                ctx.pop_layer();
+                self.pop_clipped_layer(ctx, taken);
                 // The clip cuts the content before it is added. A layer that has both a clip and this mode
                 // adds the whole content, which ends at full alpha, and mixes that sum with what was
                 // there by the clip's coverage: too little alpha is left at the clip's edges.
                 ctx.set_transform(Affine::IDENTITY);
                 ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
-                push(ctx, BlendMode::new(Mix::Normal, Compose::SrcOver));
+                let taken = push(self, ctx, BlendMode::new(Mix::Normal, Compose::SrcOver));
                 self.draw_picture(ctx, Arc::new(masked(content)), at);
+                self.pop_clipped_layer(ctx, taken);
                 ctx.pop_layer();
             }
             // A blend mode applies to the group as an object of its own: take the backdrop's share
             // out of the content (it needs the content's own coverage), then blend the rest.
             Some(b) => {
                 let alone = self.drawing_again(made, |s| s.offscreen(r, &sub, None, draw));
-                push(ctx, blend_mode(blend));
+                let taken = push(self, ctx, blend_mode(blend));
                 self.draw_picture(ctx, Arc::new(masked(remove_backdrop(content, &alone, &b))), at);
+                self.pop_clipped_layer(ctx, taken);
             }
             None => {
-                push(ctx, blend_mode(blend));
+                let taken = push(self, ctx, blend_mode(blend));
                 self.draw_picture(ctx, Arc::new(masked(content)), at);
+                self.pop_clipped_layer(ctx, taken);
             }
         }
-        ctx.pop_layer();
         self.twice_drawn -= u32::from(twice);
         self.offscreen_live = self.offscreen_live.saturating_sub(cost);
     }
@@ -476,6 +471,63 @@ impl Renderer {
             ctx.set_fill_rule(fill_rule(*rule));
             ctx.push_clip_path(path);
         }
+    }
+
+    /// Open a layer composited with `mode` and `opacity` that shows its content inside `clip`, a path in the space of
+    /// `ctx`'s transform, or everywhere without one. [`Self::pop_clipped_layer`] closes it.
+    ///
+    /// The clip paths of the drawing point cut the layer's own clip, and they cut each object drawn in the layer as
+    /// well. When an edge of one may lie in the pixels of `clip`, they are all taken off `ctx` for the content, so that
+    /// what the layer shows fades once along that edge. Otherwise they stay on `ctx`: each shows all or nothing of a
+    /// pixel there, so cutting twice gives what cutting once gives.
+    pub(crate) fn push_clipped_layer(
+        &mut self,
+        ctx: &mut RenderContext,
+        clip: Option<(&BezPath, FillRule)>,
+        mode: BlendMode,
+        opacity: f32,
+    ) -> TakenClips {
+        if let Some((_, rule)) = clip {
+            ctx.set_fill_rule(fill_rule(rule));
+        }
+        ctx.push_layer(clip.map(|(path, _)| path), Some(mode), Some(opacity), None, None);
+        let mut taken = TakenClips(vec![]);
+        if let Some((path, _)) = clip
+            && !self.clip_paths.is_empty()
+            && self.clip_edge_near(ctx.transform().transform_rect_bbox(path.control_box()))
+        {
+            self.take_clip_paths(ctx, &mut taken);
+        }
+        taken
+    }
+
+    /// Whether an edge of a clip path of the drawing point may lie in a pixel that `area` (in pixels) touches.
+    pub(crate) fn clip_edge_near(&self, area: Rect) -> bool {
+        let pixels = area.inflate(1.0, 1.0);
+        self.clip_paths.iter().any(|(path, _, xf)| crate::geometry::edge_may_meet(path, xf.inverse().transform_rect_bbox(pixels)))
+    }
+
+    /// Take the clip paths that are left on `ctx` off it as well, for the content of the open layer whose clip paths
+    /// `taken` holds ([`Self::push_clipped_layer`]).
+    pub(crate) fn take_clip_paths(&mut self, ctx: &mut RenderContext, taken: &mut TakenClips) {
+        for _ in &self.clip_paths {
+            ctx.pop_clip_path();
+        }
+        taken.0.append(&mut self.clip_paths);
+    }
+
+    /// Close the layer that [`Self::push_clipped_layer`] opened and push the clip paths it took again. `ctx` keeps its
+    /// transform and its fill rule.
+    pub(crate) fn pop_clipped_layer(&mut self, ctx: &mut RenderContext, taken: TakenClips) {
+        ctx.pop_layer();
+        if taken.0.is_empty() {
+            return;
+        }
+        let (transform, rule) = (*ctx.transform(), *ctx.fill_rule());
+        self.clip_paths = taken.0;
+        self.push_clip_paths(ctx);
+        ctx.set_transform(transform);
+        ctx.set_fill_rule(rule);
     }
 
     /// Render what `ctx` holds into a pixmap of its size: over the picture [`Self::flatten`]
@@ -666,9 +718,18 @@ impl Renderer {
         if self.held.filter_layer || !self.clip_paths.is_empty() {
             return None;
         }
-        let r = region(ctx, f, Some(path.bounding_box()))?;
-        let (x, y) = (f64::from(r.x), f64::from(r.y));
-        Some(Rect::new(x, y, x + f64::from(r.w), y + f64::from(r.h)).to_path(0.1))
+        pixels_of(ctx, f, path.bounding_box())
+    }
+
+    /// The pixels that `area` (document space) covers, as the clip of a layer ([`Self::push_clipped_layer`]) whose
+    /// drawings erase parts of each other: the clip paths of the drawing point then cut what the layer shows, once.
+    /// `None` without clip paths, when `area` is off the context, and in an open filter layer, which no edge of a clip
+    /// path is near.
+    pub(crate) fn pixels_to_clip(&self, ctx: &RenderContext, f: &Frame, area: impl FnOnce() -> Rect) -> Option<BezPath> {
+        if self.held.filter_layer || self.clip_paths.is_empty() {
+            return None;
+        }
+        pixels_of(ctx, f, area())
     }
 
     /// Draw knockout element `c` in a layer composited with `compose`: as its knockout shape
@@ -921,6 +982,13 @@ fn region(ctx: &RenderContext, f: &Frame, bounds: Option<Rect>) -> Option<Region
     };
     let (x0, y0, x1, y1) = (r.x0.floor().max(0.0), r.y0.floor().max(0.0), r.x1.ceil().min(full.x1), r.y1.ceil().min(full.y1));
     (x1 > x0 && y1 > y0).then_some(Region { x: x0 as u16, y: y0 as u16, w: (x1 - x0) as u16, h: (y1 - y0) as u16 })
+}
+
+/// The outline of the pixels of `ctx` that `bounds` (document space) covers ([`region`]).
+fn pixels_of(ctx: &RenderContext, f: &Frame, bounds: Rect) -> Option<BezPath> {
+    let r = region(ctx, f, Some(bounds))?;
+    let (x, y) = (f64::from(r.x), f64::from(r.y));
+    Some(Rect::new(x, y, x + f64::from(r.w), y + f64::from(r.h)).to_path(0.1))
 }
 
 /// Does the outline `o` of a mesh-warped image's piece paint nothing outside its area: is it a path

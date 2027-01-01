@@ -543,7 +543,8 @@ pub struct Renderer {
     #[cfg(test)]
     blends_swept: usize,
     /// Clip paths pushed on the current context (path, rule, transform): starting the context
-    /// again from a picture of it pushes them again (see [`Self::group`]).
+    /// again from a picture of it pushes them again (see [`Self::group`]). Inside a layer that
+    /// has a clip, only those pushed in the layer can be left ([`Self::push_clipped_layer`]).
     clip_paths: Vec<group::ClipPath>,
     /// The picture [`Self::flatten`] started the current context again from, with 8-bit
     /// compositing: [`Self::finish`] renders the context over it.

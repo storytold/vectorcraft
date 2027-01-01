@@ -281,12 +281,16 @@ impl Node {
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let Some((clip, mut members)) = crate::split_clipping_path(children) else { return false };
                 // Crop Marks go around the frame whatever it holds.
-                let marked = self.appearance.has_crop_marks() || clip.clip_crop_marks().is_some_and(|marks| marks.visible);
-                if marked || members.any(|child| child.visible && child.shows_art_with(templates)) || self.appearance.paints_members() {
+                if self.appearance.has_crop_marks()
+                    || self.appearance.paints_members()
+                    || members.any(|child| child.visible && child.shows_art_with(templates))
+                {
                     return true;
                 }
+                // What the clipping path draws itself is made from copies of it, so it is asked last.
                 let paint = clip.clip_paint();
                 [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| part.visible)
+                    || clip.clip_crop_marks().is_some_and(|marks| marks.visible)
             }
             _ => true,
         }
@@ -574,6 +578,13 @@ mod tests {
         Node::new(crate::NodeId(3), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(hidden)], clip: true })
     }
 
+    /// An appearance that draws nothing but Crop Marks, which are hidden unless `visible`.
+    fn marks(visible: bool) -> Appearance {
+        let mut look = Appearance::default();
+        look.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible });
+        look
+    }
+
     /// A selected group of a clip that shows nothing and an object without an extent keeps the group's editing bounds,
     /// so Transform has a box for it.
     #[test]
@@ -594,11 +605,6 @@ mod tests {
     /// Crop Marks around a clipping frame are art, also when everything in the frame is hidden.
     #[test]
     fn a_clip_of_hidden_art_with_crop_marks_shows_art() {
-        let marks = |visible: bool| {
-            let mut look = Appearance::default();
-            look.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible });
-            look
-        };
         assert!(!clip_of_hidden_art(marks(false)).shows_art());
         let mut marked = clip_of_hidden_art(marks(true));
         assert!(marked.shows_art(), "marks of the clipping path");
@@ -608,6 +614,25 @@ mod tests {
         assert!(!group.shows_art());
         group.appearance = marks(true).into();
         assert!(group.shows_art(), "marks of the group");
+    }
+
+    /// The paint and the Crop Marks of a clipping path are made from copies of it, which a shown member and the
+    /// group's own paint make needless.
+    #[test]
+    fn a_shown_member_answers_before_the_clipping_path_is_copied() {
+        let copies = |group: &Node| {
+            let before = crate::node::NODES_CLONED.with(std::cell::Cell::get);
+            assert!(group.shows_art());
+            crate::node::NODES_CLONED.with(std::cell::Cell::get) - before
+        };
+        let marked = clip_of_hidden_art(marks(true));
+        assert!(copies(&marked) > 0, "only the clipping path's marks show");
+        let mut shown = marked.clone();
+        Arc::make_mut(&mut shown.children_mut().unwrap()[1]).visible = true;
+        assert_eq!(copies(&shown), 0, "a shown member");
+        let mut painted = marked.clone();
+        painted.appearance = Appearance::default_art().into();
+        assert_eq!(copies(&painted), 0, "the group's own paint");
     }
 
     #[test]

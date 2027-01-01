@@ -2085,11 +2085,12 @@ impl Renderer {
         scale_pixels(pm, fade);
     }
 
-    /// Run `draw`, which pushes source filter layers. Single-threaded contexts draw directly
-    /// when the region fits at full resolution and the source fits within any Rasterize band. In
-    /// that case `draw` applies `composite` (blend mode, opacity). Otherwise the source is drawn into
-    /// a bounded offscreen single-threaded context covering `reach` (document space) plus the
-    /// blur's spread, then composited back.
+    /// Run `draw`, which pushes source filter layers. Single-threaded contexts draw directly, and
+    /// `draw` applies `composite` (blend mode, opacity), when the region fits at full resolution, the
+    /// source fits within any Rasterize band and no edge of a clip path of the drawing point may lie
+    /// in the region: a clip path cuts the source of a filter layer and leaves the blurred result
+    /// whole. Otherwise the source is drawn into a bounded offscreen single-threaded context covering
+    /// `reach` (document space) plus the blur's spread, then composited back.
     /// Destination clips and alpha masks belong outside this call so they keep full resolution.
     /// While dragging, an offscreen context holds at most [`DRAG_PIXEL_BUDGET`] pixels.
     pub(super) fn with_filters(
@@ -2126,7 +2127,8 @@ impl Renderer {
         // A mask or group crops its source to the context, so a filter reaching beyond a
         // Rasterize band draws in the expanded region before compositing onto the band.
         let band_source = self.rasterize_band.is_some() && device_reach.union(screen) != screen;
-        if !f.mt && k == 1.0 && !band_source {
+        let spread = filter_spread(blur_pixels);
+        if !f.mt && k == 1.0 && !band_source && !self.clip_edge_near(device_reach.inflate(spread, spread)) {
             if self.take_effect_image(self.filter_effect_owner, u64::from(size.0) * u64::from(size.1)) {
                 self.inside_layer(|r| draw(r, ctx, f, composite));
             }
@@ -2168,7 +2170,6 @@ impl Renderer {
         let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
         let visible = if band_source { visible.union(f.visible) } else { visible };
         let shifted = Frame { mt: false, exact_pans: true, view, visible, px: f.px / k, ..*f };
-        let spread = filter_spread(blur_pixels);
         let side = tile_raster_side(self.tile_side, Some(spread), device_reach.inflate(spread, spread), k);
         let tile = std::mem::replace(&mut self.tile_side, side);
         let pm = self.render_apart(&mut off, Default::default(), |r, off| draw(r, off, &shifted, None));

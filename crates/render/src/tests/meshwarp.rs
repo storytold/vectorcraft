@@ -13,7 +13,7 @@ fn png(alpha: u8) -> Vec<u8> {
 }
 
 /// A square PNG of `side` pixels of color `rgba`.
-fn png_of(side: u32, rgba: [u8; 4]) -> Vec<u8> {
+pub(super) fn png_of(side: u32, rgba: [u8; 4]) -> Vec<u8> {
     let img = image::RgbaImage::from_pixel(side, side, image::Rgba(rgba));
     let mut out = vec![];
     {
