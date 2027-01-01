@@ -480,14 +480,7 @@ impl ParagraphEdit {
     /// into: at the start of a paragraph the look comes from the one before. `styles` is called only
     /// where the two are in different styles.
     pub fn inserted(&self, st: CharStyle, styles: impl FnOnce() -> TypeStyles) -> CharStyle {
-        if self.sampled == self.head {
-            return st;
-        }
-        let styles = styles();
-        if !styles.holds_chars() {
-            return st;
-        }
-        TypeChanges::new(styles.clone(), styles).follow(self.sampled.as_deref(), self.head.as_deref(), &st).unwrap_or(st)
+        follow_insertion_style(st, self.sampled.as_deref(), self.head.as_deref(), styles)
     }
 
     /// After the edit, which left the caret at `caret`: the characters before it, after it and, with
@@ -517,10 +510,37 @@ impl ParagraphEdit {
     }
 }
 
+/// `st`, the look of text in the paragraph style `from`, in the paragraph style `to`. `styles` is called
+/// only where the two differ.
+fn follow_insertion_style(st: CharStyle, from: Option<&str>, to: Option<&str>, styles: impl FnOnce() -> TypeStyles) -> CharStyle {
+    if from == to {
+        return st;
+    }
+    let styles = styles();
+    if !styles.holds_chars() {
+        return st;
+    }
+    TypeChanges::new(styles.clone(), styles).follow(from, to, &st).unwrap_or(st)
+}
+
 /// The look of text typed over `start..end` of `t`'s text: [`insertion_style`]'s, in the style of the
 /// paragraph the text goes into ([`ParagraphEdit::inserted`]).
 pub fn typed_style(t: &TextObject, start: usize, end: usize, styles: impl FnOnce() -> TypeStyles) -> CharStyle {
     ParagraphEdit::of(t, start, end).inserted(insertion_style(&t.runs, start, end), styles)
+}
+
+/// The look of text that `type.insert` adds after all of `t`'s text: the last run's, and after a last
+/// paragraph break, where the text starts an empty paragraph, in the style of that paragraph.
+pub fn appended_style(t: &TextObject, styles: impl FnOnce() -> TypeStyles) -> CharStyle {
+    let own = t.runs.last().map_or_else(CharStyle::default, |run| run.style.clone());
+    if t.paras.len() < 2 || !t.runs.iter().rev().find(|run| !run.text.is_empty()).is_some_and(|run| run.text.ends_with('\n')) {
+        return own;
+    }
+    // The last break belongs to the paragraph just before the final empty one.
+    let last = t.paragraph_count() - 1;
+    let from = t.para_at(last - 1).style_name.as_deref();
+    let to = t.para_at(last).style_name.as_deref();
+    follow_insertion_style(own, from, to, styles)
 }
 
 /// [`replace_text`] with plain text, whose characters, and those the edit moves into another

@@ -869,6 +869,172 @@ fn a_cells_corner_triangle_opens_its_alternates_and_a_pick_inserts_one() {
     assert_eq!(glyph_ids(&app, &id), [plain[0], a, u1, plain[1]], "status: {}", app.ui.status);
 }
 
+/// The text object `id`.
+fn text_object<'a>(app: &'a VectorcraftApp, id: &Value) -> &'a vectorcraft_doc::TextObject {
+    match &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind {
+        NodeKind::Text(text) => text,
+        _ => panic!("text"),
+    }
+}
+
+/// The face and glyph ids of the character at `byte` of text `id`.
+fn drawn_at(app: &VectorcraftApp, id: &Value, byte: usize) -> Option<(u32, u32)> {
+    vectorcraft_text::glyph_drawn_at(FontDb::global(), text_object(app, id), byte).map(|(font, gid, _)| (font, gid))
+}
+
+/// The variable test font's default instance, with the glyph of its `l` and the alternate `l.a`.
+fn variable_l() -> (Arc<FontFace>, u32, u32) {
+    use vectorcraft_text::test_fonts::{VARIABLE_FAMILY, variable_font};
+    FontDb::global().add_font(variable_font().expect("the test font builds"));
+    let base = FontDb::global().face(VARIABLE_FAMILY, "Regular").expect("the test face");
+    let (plain, alternate) = (base.glyph_for('l'), gid_named(&base, "l.a"));
+    assert_ne!(plain, alternate);
+    (base, plain, alternate)
+}
+
+/// Before the first character, after a character and in empty text, the panel shows the instance of a variable font that the
+/// text has, and an alternate from a cell's pop-up goes in with the axes of the text, as one undo step. So does one from the
+/// pop-up of a recent glyph of that font while the panel shows another font.
+#[test]
+fn a_pick_at_the_caret_keeps_the_variable_axes_of_the_text() {
+    use vectorcraft_text::test_fonts::VARIABLE_FAMILY as FAMILY;
+    let (base, plain, alternate) = variable_l();
+    let (cell, picked) = (GlyphCell::Char('l'), GlyphCell::Glyph(alternate));
+    for (text, caret) in [("nn", 0), ("nn", 1), ("", 0)] {
+        for recent in [false, true] {
+            let case = format!("{text:?} at {caret}, a recent glyph: {recent}");
+            let (mut app, id) = editing("nn");
+            app.run("text.setRangeStyle", json!({"id": id, "font": FAMILY, "fontAxes": {"wght": 700}})).unwrap();
+            if text.is_empty() {
+                app.run("text.editRange", json!({"id": id, "start": 0, "end": 2, "insert": ""})).unwrap();
+            }
+            select(&mut app, caret, caret);
+            let node = NodeId(id.as_u64().unwrap());
+            assert_eq!(crate::panels::character::text_editing(&app), Some((node, caret, caret)), "{case}");
+            assert_eq!(text_object(&app, &id).plain_text(), text, "{case}");
+            let instance = FontDb::global().style_face(&text_object(&app, &id).runs[0].style).expect("the variable instance").id();
+            assert_ne!(instance, base.id(), "{case}: the text has an instance of its own");
+
+            if recent {
+                app.ui.glyphs_font = Some(("Inter".into(), "Regular".into()));
+                app.ui.glyphs_panel.recent = vec![recent_of("l", FAMILY)];
+            }
+            let shown = source(&mut app);
+            assert_eq!(shown.face_in(FAMILY, "Regular").map(|face| face.id()), Some(instance), "{case}: the face of the cells");
+            let popup = shown.alternates(FAMILY, "Regular", cell);
+            assert_eq!(popup.first(), Some(&GlyphCell::Glyph(plain)), "{case}");
+            assert!(popup.contains(&picked), "{case}: {popup:?}");
+
+            let undo = undo_len(&app);
+            let font = recent.then(|| GlyphFont::new(FAMILY, "Regular"));
+            pick_alternate(&mut app, cell, picked, font.as_ref());
+            let mut with_l = text.to_string();
+            with_l.insert(caret, 'l');
+            assert_eq!(text_object(&app, &id).plain_text(), with_l, "{case}: {}", app.ui.status);
+            assert_eq!(drawn_at(&app, &id, caret), Some((instance, alternate)), "{case}");
+            let axes: Vec<_> = text_object(&app, &id).runs.iter().map(|run| run.style.font_axes.get("wght").copied()).collect();
+            assert_eq!(axes, vec![Some(700.0); axes.len()], "{case}: every run keeps the axes");
+            assert_eq!(undo_len(&app), undo + 1, "{case}: one undo step");
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(text_object(&app, &id).plain_text(), text, "{case}: undo takes the character back out");
+        }
+    }
+}
+
+/// At the start of a paragraph, typed text takes the font and the axes of that paragraph's style. The panel shows that instance
+/// of the font and a pick goes in with it, also over the paragraph's first character. Where the paragraph is in another font
+/// than the one the panel shows, the status names that font and nothing changes.
+#[test]
+fn a_pick_at_the_start_of_a_paragraph_follows_its_paragraph_style() {
+    use vectorcraft_text::test_fonts::VARIABLE_FAMILY as FAMILY;
+    let (base, _, alternate) = variable_l();
+    let (cell, picked) = (GlyphCell::Char('l'), GlyphCell::Glyph(alternate));
+    let heavy = json!({"font_family": FAMILY, "font_style": "Regular", "fontAxes": {"wght": 700}});
+    let other = json!({"font_family": "Inter", "font_style": "Regular"});
+    for (second, end, goes_in) in [(&heavy, 2, true), (&heavy, 3, true), (&other, 2, false)] {
+        let case = format!("{second}, 2..{end}");
+        let (mut app, id) = editing("n\nn");
+        let light = json!({"font_family": FAMILY, "font_style": "Regular"});
+        for (name, attrs, start, end) in [("First", &light, 0, 1), ("Second", second, 2, 3)] {
+            app.run("paraStyle.new", json!({"name": name, "attrs": {}, "charAttrs": attrs})).unwrap();
+            app.run("paraStyle.apply", json!({"name": name, "id": id, "start": start, "end": end})).unwrap();
+        }
+        let face_at = |app: &VectorcraftApp, byte: usize| {
+            let style = style_at(text_object(app, &id), byte).expect("a style");
+            FontDb::global().style_face(style).expect("a face").id()
+        };
+        let own = face_at(&app, 2);
+        assert_eq!(face_at(&app, 0), base.id(), "{case}: the first paragraph has the default instance");
+        assert_ne!(own, base.id(), "{case}: the second paragraph has another face");
+        select(&mut app, 2, end);
+        app.ui.glyphs_font = Some((FAMILY.into(), "Regular".into()));
+        let shown = source(&mut app).face_in(FAMILY, "Regular").map(|face| face.id());
+        assert_eq!(shown, Some(if goes_in { own } else { base.id() }), "{case}: the face of the cells");
+
+        let undo = undo_len(&app);
+        pick(&mut app, cell, picked);
+        if goes_in {
+            let expected = if end == 2 { "n\nln" } else { "n\nl" };
+            assert_eq!(text_object(&app, &id).plain_text(), expected, "{case}: {}", app.ui.status);
+            assert_eq!(drawn_at(&app, &id, 2), Some((own, alternate)), "{case}");
+            assert_eq!(undo_len(&app), undo + 1, "{case}: one undo step");
+        } else {
+            assert_eq!(text_object(&app, &id).plain_text(), "n\nn", "{case}");
+            assert_eq!(undo_len(&app), undo, "{case}: no undo step");
+            assert!(app.ui.status.ends_with("(Inter Regular)."), "{case}: {}", app.ui.status);
+        }
+    }
+}
+
+/// At the start of a paragraph whose style asks for a style that the variable font does not have, a recent glyph of that font
+/// is inserted in the instance its cell shows, and the paragraph's axes stay.
+#[test]
+fn a_recent_glyph_keeps_the_axes_of_a_paragraph_in_an_unavailable_style() {
+    use vectorcraft_text::test_fonts::VARIABLE_FAMILY as FAMILY;
+    let (base, plain, _) = variable_l();
+    let (mut app, id) = editing("n\nn");
+    let first = json!({"font_family": "Inter", "font_style": "Regular"});
+    let second = json!({"font_family": FAMILY, "font_style": "Missing", "fontAxes": {"wght": 700}});
+    for (name, attrs, start, end) in [("First", &first, 0, 1), ("Second", &second, 2, 3)] {
+        app.run("paraStyle.new", json!({"name": name, "attrs": {}, "charAttrs": attrs})).unwrap();
+        app.run("paraStyle.apply", json!({"name": name, "id": id, "start": start, "end": end})).unwrap();
+    }
+    select(&mut app, 2, 2);
+    let font = GlyphFont::new(FAMILY, "Missing");
+    app.ui.glyphs_panel.recent = vec![RecentGlyph::new("l", font.clone())];
+    let shown = source(&mut app).face_in(FAMILY, "Missing").expect("a face").id();
+    assert_ne!(shown, base.id(), "the axes of the paragraph");
+    super::activate(&mut app, GlyphCell::Char('l'), Some(&font));
+    assert_eq!(text_object(&app, &id).plain_text(), "n\nln", "status: {}", app.ui.status);
+    assert_eq!(drawn_at(&app, &id, 2), Some((shown, plain)));
+    let style = style_at(text_object(&app, &id), 2).expect("a style");
+    assert_eq!((style.font_style.as_str(), style.font_axes.get("wght").copied()), ("Missing", Some(700.0)));
+}
+
+/// With a type object selected and no caret, the panel shows the instance of a variable font that the end of the object has,
+/// which a double-click adds to the text, also when the object starts in another instance, or when the panel shows a style that the
+/// font does not have and draws the closest one.
+#[test]
+fn the_panel_shows_the_variable_axes_at_the_end_of_a_selected_type_object() {
+    use vectorcraft_text::test_fonts::VARIABLE_FAMILY as FAMILY;
+    let (base, plain, _) = variable_l();
+    for (heavy_from, first_style) in [(0, "Regular"), (1, "Regular"), (1, "Missing")] {
+        let case = format!("heavy from {heavy_from}, first in {first_style}");
+        let (mut app, id) = editing("nn");
+        app.run("text.setRangeStyle", json!({"id": id, "font": FAMILY, "style": "Regular"})).unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": heavy_from, "end": 2, "fontAxes": {"wght": 700}})).unwrap();
+        app.session.select_tool("select", Default::default()).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        assert_eq!(crate::panels::character::text_editing(&app), None);
+        app.ui.glyphs_font = Some((FAMILY.into(), first_style.into()));
+        let shown = source(&mut app).face_in(FAMILY, first_style).expect("a face").id();
+        assert_ne!(shown, base.id(), "{case}: the axes at the end of the text");
+        activate(&mut app, GlyphCell::Char('l'));
+        assert_eq!(text_object(&app, &id).plain_text(), "nnl", "{case}: {}", app.ui.status);
+        assert_eq!(drawn_at(&app, &id, 2), Some((shown, plain)), "{case}");
+    }
+}
+
 /// With the Type tool's selection exactly the cell's character, a pick draws that character with the glyph and keeps the text;
 /// picking the glyph it already has adds no undo step. Without the Type tool, and with text in another font, the status says
 /// why and nothing changes.

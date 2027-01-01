@@ -112,21 +112,40 @@ fn same_font(a: (&str, &str), b: (&str, &str)) -> bool {
     a.0.eq_ignore_ascii_case(b.0) && a.1.eq_ignore_ascii_case(b.1)
 }
 
-/// The face of `family` and `style`. The same family and style can have a different face id at the
-/// selection's version or axes; that instance is used when `selected`, the Type tool's selected
-/// character, is set in the font, by these names or by other names of it
-/// ([`vectorcraft_text::edit::names_font_of`]).
-fn face_of(selected: Option<&Target<'_>>, family: &str, style: &str) -> Option<Arc<FontFace>> {
+/// The style of `family` that a glyph shown in `family` and `style` goes in. It is `style` when `typed`,
+/// the style an inserted character takes ([`super::character::typed_style`]), is set in that font, by
+/// these names or by other names of it ([`vectorcraft_text::edit::names_font_of`]), or when the family
+/// has the style. A style the family lacks is else the family's closest one.
+fn fitted_style<'a>(typed: Option<&CharStyle>, family: &str, style: &'a str) -> Cow<'a, str> {
+    if typed.is_some_and(|typed| vectorcraft_text::edit::names_font_of(typed, family, style)) {
+        return Cow::Borrowed(style);
+    }
+    match FontDb::global().resolve(family, style) {
+        Some((face, FontMatch::Style)) => Cow::Owned(face.style.clone()),
+        _ => Cow::Borrowed(style),
+    }
+}
+
+/// The face that draws a glyph inserted in `family` and `style` ([`fitted_style`]). The same family and
+/// style can have a different face id at the font version or variable axes of the text. That instance
+/// is used when `typed` is set in the font.
+fn face_of(typed: Option<&CharStyle>, family: &str, style: &str) -> Option<Arc<FontFace>> {
     let db = FontDb::global();
-    selected
-        .filter(|t| vectorcraft_text::edit::names_font_of(t.style, family, style))
-        .and_then(|t| db.style_face(t.style))
+    let style = &*fitted_style(typed, family, style);
+    typed
+        .filter(|typed| vectorcraft_text::edit::names_font_of(typed, family, style))
+        .and_then(|typed| db.style_face(typed))
         .or_else(|| db.face(family, style))
 }
 
 /// The face the panel browses: the font picked in the panel, else the current text's font, else
 /// the fallback family, with that family and style.
 fn browsed_face(app: &VectorcraftApp) -> (String, String, Option<Arc<FontFace>>) {
+    browsed_face_for(app, super::character::typed_style(app).as_ref())
+}
+
+/// [`browsed_face`] with `typed`, the style an inserted character takes ([`super::character::typed_style`]).
+fn browsed_face_for(app: &VectorcraftApp, typed: Option<&CharStyle>) -> (String, String, Option<Arc<FontFace>>) {
     // The panel browses the current text's font unless another font was picked here.
     let (family, style) = app
         .ui
@@ -134,7 +153,7 @@ fn browsed_face(app: &VectorcraftApp) -> (String, String, Option<Arc<FontFace>>)
         .clone()
         .or_else(|| super::character::text_style(app).map(|(s, _)| (s.font_family, s.font_style)))
         .unwrap_or_else(|| (vectorcraft_text::FALLBACK_FAMILY.to_string(), "Regular".to_string()));
-    let face = face_of(selected_target(app).as_ref(), &family, &style);
+    let face = face_of(typed, &family, &style);
     (family, style, face)
 }
 
@@ -142,7 +161,10 @@ fn browsed_face(app: &VectorcraftApp) -> (String, String, Option<Arc<FontFace>>)
 /// is `None`.
 fn cell_font(app: &VectorcraftApp, font: Option<&GlyphFont>) -> (String, String, Option<Arc<FontFace>>) {
     match font {
-        Some(font) => (font.family.clone(), font.style.clone(), face_of(selected_target(app).as_ref(), &font.family, &font.style)),
+        Some(font) => {
+            let face = face_of(super::character::typed_style(app).as_ref(), &font.family, &font.style);
+            (font.family.clone(), font.style.clone(), face)
+        }
         None => browsed_face(app),
     }
 }
@@ -324,18 +346,12 @@ fn can_insert(app: &VectorcraftApp) -> bool {
     app.session.tool_wants_text() || super::character::text_style(app).is_some()
 }
 
-/// The family and style a cell shown in `font` is inserted in: those of [`cell_font`]. A style the
-/// family lacks is the family's closest one, whose glyphs the panel shows. A matching text font
-/// keeps its requested style so its version and variable axes survive.
+/// The family and style a cell shown in `font` is inserted in: the family of [`cell_font`] and the
+/// [`fitted_style`] of its style, whose glyphs the panel shows.
 fn inserted_font(app: &VectorcraftApp, font: Option<&GlyphFont>) -> (String, String) {
     let (family, style, _) = cell_font(app, font);
-    if super::character::text_style(app).is_some_and(|(own, _)| same_font((&own.font_family, &own.font_style), (&family, &style))) {
-        return (family, style);
-    }
-    match FontDb::global().resolve(&family, &style) {
-        Some((face, FontMatch::Style)) => (family, face.style.clone()),
-        _ => (family, style),
-    }
+    let style = fitted_style(super::character::typed_style(app).as_ref(), &family, &style).into_owned();
+    (family, style)
 }
 
 /// Insert `ch` in `font`, the font its cell is shown in ([`inserted_font`]). The character takes its
@@ -409,7 +425,8 @@ impl VcGlyphs {
     /// The source of the panel: the browsed face, or the face of the selected character's alternates
     /// in Alternates for Selection, with the fonts of the recent glyphs.
     pub(crate) fn of(app: &mut VectorcraftApp) -> Self {
-        let (family, style, face) = browsed_face(app);
+        let typed = super::character::typed_style(app);
+        let (family, style, face) = browsed_face_for(app, typed.as_ref());
         let mut source = Self::showing(family, style, face);
         if app.ui.glyphs_panel.category == ALTERNATES {
             match alternates_listing(app) {
@@ -425,7 +442,7 @@ impl VcGlyphs {
         } else {
             source.empty = Some(tl!("No fonts are available.").to_string());
         }
-        source.with_recent_fonts(app)
+        source.with_recent_fonts(app, typed.as_ref())
     }
 
     /// The source of `face` alone, which the panel names `family` and `style`.
@@ -440,9 +457,9 @@ impl VcGlyphs {
     }
 
     /// The source with the fonts of the panel's recent glyphs; one saved without a font is shown in the
-    /// panel's. Its revision changes when one of them gets another face.
-    fn with_recent_fonts(mut self, app: &VectorcraftApp) -> Self {
-        let selected = selected_target(app);
+    /// panel's. `typed` is the style an inserted character takes ([`super::character::typed_style`]). The
+    /// source's revision changes when one of the fonts gets another face.
+    fn with_recent_fonts(mut self, app: &VectorcraftApp, typed: Option<&CharStyle>) -> Self {
         let shown = GlyphFont::new(self.family.as_str(), self.style.as_str());
         let mut seen: HashSet<&GlyphFont> = HashSet::new();
         for recent in &app.ui.glyphs_panel.recent {
@@ -452,7 +469,7 @@ impl VcGlyphs {
             let held = self.listing.is_none() && same_font((&font.family, &font.style), self.font());
             if !held
                 && seen.insert(font)
-                && let Some(face) = face_of(selected.as_ref(), &font.family, &font.style)
+                && let Some(face) = face_of(typed, &font.family, &font.style)
             {
                 self.recent.push((font.clone(), face));
             }
@@ -1368,10 +1385,10 @@ fn insert_character(app: &mut VectorcraftApp, face: &FontFace, c: char, font: Op
 
 /// A pick in the pop-up of character `c`'s cell, whose glyph is `gid`. The cell's own glyph
 /// inserts the character as a double-click on the cell does ([`insert_character`]). An alternate
-/// needs the Type tool's caret or selection in text set in `face`: when the selection is exactly
-/// one `c` in one type object, that character is drawn with the glyph, and the selection follows
-/// it to the frame the text flows it to; else `c` goes in at the caret, in place of the selection
-/// (with the rest of a threaded story that Select All selected), and is drawn with it, the two as
+/// needs the Type tool's caret or selection where typed text is set in `face`
+/// ([`super::character::typed_style`]): when the selection is exactly one `c` in one type object,
+/// that character is drawn with the glyph, and the selection follows it to the frame the text flows
+/// it to; else `c` goes in at the caret, in place of the selection (with the rest of a threaded story that Select All selected), and is drawn with it, the two as
 /// one undo step. The glyph goes on as a double-click in Show › Alternates for Selection puts it
 /// ([`draw_selected_with`]). An Arabic presentation form goes in as its base letter, as a
 /// double-click on its cell puts it, drawn with the glyph where the font gives it that glyph in its
@@ -1386,7 +1403,7 @@ fn insert_alternate(app: &mut VectorcraftApp, face: &FontFace, c: char, gid: u32
         app.status("Select text or click into text with the Type tool to insert glyphs");
         return;
     };
-    let style = super::character::text_style(app).map(|(s, _)| s);
+    let style = super::character::typed_style(app);
     let text_face = style.as_ref().filter(|s| db.has_family(&s.font_family)).and_then(|s| db.style_face(s));
     if text_face.as_ref().map(|f| f.id()) != Some(face.id()) {
         let text_font = match &text_face {
