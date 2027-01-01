@@ -460,31 +460,78 @@ fn font_licences_are_respected() {
 }
 
 /// The own fill of unpainted type goes on the text when its font is embedded, and stays on the glyph
-/// outlines when the font was to be embedded and can't, or draws the type without the kerning that a
-/// subset leaves out.
+/// outlines when the font was to be embedded and can't, or draws the type without the kerning or the mark
+/// placement that a subset leaves out.
 #[test]
 fn an_own_fill_stays_on_outlines_without_its_font() {
     for (family, fs_type) in [("Banned Sans 3", 0x0002), ("Allows Sans 3", 0)] {
         vectorcraft_text::FontDb::global().add_font(licensed_font(family, fs_type));
     }
-    for (family, chars, live) in [("Banned Sans 3", "HHH", false), ("Allows Sans 3", "HHH", true), ("Allows Sans 3", "AVA", false)] {
-        let mut n = text(Point::new(20.0, 60.0), &[(chars, CharStyle { fill: Paint::None, ..style(family, "Regular") })]);
+    let checks: [fn(&vectorcraft_text::FontFace) -> bool; _] = [|_| false, |_| true];
+    // The font, the type, and whether the type is live where the file may hold no whole font and where it may.
+    for (family, chars, live) in [
+        ("Banned Sans 3", "HHH", [false, false]),
+        ("Allows Sans 3", "HHH", [true, true]),
+        ("Allows Sans 3", "AVA", [false, false]),
+        ("Allows Sans 3", "x\u{301}", [false, true]),
+    ] {
+        for (check, live) in checks.into_iter().zip(live) {
+            let mut n = text(Point::new(20.0, 60.0), &[(chars, CharStyle { fill: Paint::None, ..style(family, "Regular") })]);
+            n.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0).into();
+            let mut d = Document::new(300.0, 200.0);
+            add(&mut d, n);
+            let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(check));
+            let o = export_full(&d, &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None);
+            assert!(o.svg.contains("<text") && o.svg.contains("#ff0000"), "{family}, {chars}: {}", o.svg);
+            assert_eq!(o.svg.contains("<path"), !live, "{family}, {chars}: {:?}: {}", o.warnings, o.svg);
+        }
+    }
+}
+
+/// The bundled Source Sans 3 Regular as the Regular of `family`, with the character `H` only and without
+/// capital forms (the `case` feature).
+fn font_without_capital_forms(family: &str, postscript: &str) -> Vec<u8> {
+    let mut font = vectorcraft_text::test_fonts::limited_font(family, postscript, "H").unwrap();
+    while let Some(at) = font.windows(4).position(|w| w == b"case") {
+        font[at..at + 4].copy_from_slice(b"zzzz");
+    }
+    font
+}
+
+/// The own fill of unpainted All Caps type goes on the text when a subset of another font draws a character
+/// of it. Other type can need that font whole, for an accent on a letter that the font doesn't compose with
+/// it. The file holds one copy of the font for all type, with capital forms that the run's own font lacks,
+/// and the own fill stays on the glyph outlines.
+#[test]
+fn an_own_fill_stays_on_outlines_when_other_type_needs_a_font_whole() {
+    const FAMILY: &str = "Caseless Sans";
+    vectorcraft_text::FontDb::global().add_font(font_without_capital_forms(FAMILY, "CaselessSans-Regular"));
+    let allowed: fn(&vectorcraft_text::FontFace) -> bool = |_| true;
+    let refused: fn(&vectorcraft_text::FontFace) -> bool = |_| false;
+    // Source Sans 3 draws the `Q`, and all of the other type.
+    for (other, check, live) in [("e", allowed, true), ("e\u{301}", allowed, true), ("x\u{301}", allowed, false), ("x\u{301}", refused, true)] {
+        let st = style(FAMILY, "Regular");
+        let mut n = text(Point::new(20.0, 60.0), &[("HQ", CharStyle { fill: Paint::None, all_caps: true, ..st.clone() })]);
         n.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0).into();
         let mut d = Document::new(300.0, 200.0);
         add(&mut d, n);
-        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
-        assert!(o.svg.contains("<text") && o.svg.contains("#ff0000"), "{family}, {chars}: {}", o.svg);
-        assert_eq!(o.svg.contains("<path"), !live, "{family}, {chars}: {:?}: {}", o.warnings, o.svg);
+        add(&mut d, text(Point::new(20.0, 120.0), &[(other, st)]));
+        let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(check));
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None);
+        assert!(o.svg.contains("<text") && o.svg.contains("#ff0000"), "{other}: {}", o.svg);
+        assert_eq!(o.svg.contains("<path"), !live, "{other}: {:?}: {}", o.warnings, o.svg);
     }
 }
 
 /// The own fill of unpainted All Caps type stays on the glyph outlines when another font, embedded
 /// whole, draws a character of it with capital forms that the run's own font lacks: the file asks for
-/// the own font's features only.
+/// the own font's features only. Such type is outlined on a line with right-to-left type too, and live on
+/// a left-to-right line of its own.
 #[test]
 fn an_own_fill_stays_on_outlines_with_another_fonts_capital_forms() {
-    use vectorcraft_text::test_fonts::{PRIVATE_USE_CHAR, limited_font, private_use_font};
+    use vectorcraft_text::test_fonts::{PRIVATE_USE_CHAR, RIGHT_TO_LEFT_OPTICAL_FAMILY, limited_font, private_use_font, right_to_left_optical_font};
     let db = vectorcraft_text::FontDb::global();
+    db.add_font(right_to_left_optical_font().unwrap());
     let mut whole = private_use_font().unwrap();
     let f = skrifa::FontRef::new(&whole).unwrap();
     let os2 = f.table_directory.table_records().iter().find(|r| r.tag().to_be_bytes() == *b"OS/2").unwrap().offset() as usize;
@@ -492,11 +539,7 @@ fn an_own_fill_stays_on_outlines_with_another_fonts_capital_forms() {
     whole[os2 + 8..os2 + 10].copy_from_slice(&0x0100_u16.to_be_bytes());
     db.add_font(whole);
     db.add_font(limited_font("Casehaving Sans", "CasehavingSans-Regular", "H").unwrap());
-    let mut without = limited_font("Caselacking Sans", "CaselackingSans-Regular", "H").unwrap();
-    while let Some(at) = without.windows(4).position(|w| w == b"case") {
-        without[at..at + 4].copy_from_slice(b"zzzz");
-    }
-    db.add_font(without);
+    db.add_font(font_without_capital_forms("Caselacking Sans", "CaselackingSans-Regular"));
     for (family, all_caps, live) in [("Caselacking Sans", true, false), ("Caselacking Sans", false, true), ("Casehaving Sans", true, true)] {
         let st = CharStyle { fill: Paint::None, all_caps, ..style(family, "Regular") };
         let mut n = text(Point::new(20.0, 60.0), &[(&format!("H{PRIVATE_USE_CHAR}"), st)]);
@@ -506,6 +549,16 @@ fn an_own_fill_stays_on_outlines_with_another_fonts_capital_forms() {
         let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
         assert!(o.svg.contains("<text") && o.svg.contains("#ff0000"), "{family}, {all_caps}: {}", o.svg);
         assert_eq!(o.svg.contains("<path"), !live, "{family}, {all_caps}: {:?}", o.warnings);
+        for (between, live) in [("", live), ("\n", true)] {
+            let capitals = CharStyle { all_caps, ..style(family, "Regular") };
+            let hebrew = style(RIGHT_TO_LEFT_OPTICAL_FAMILY, "Regular");
+            let chars = format!("H{PRIVATE_USE_CHAR}{between}");
+            let mut d = Document::new(300.0, 200.0);
+            add(&mut d, text(Point::new(20.0, 60.0), &[(&chars, capitals), ("\u{5D0}\u{5D1}", hebrew)]));
+            let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+            let drawn_as = (o.svg.contains("<text"), o.svg.contains("<path"));
+            assert_eq!(drawn_as, (live, !live), "{family}, {all_caps}, {between:?}: {:?}: {}", o.warnings, o.svg);
+        }
     }
 }
 
@@ -625,31 +678,89 @@ fn two_carried_fonts_of_one_name_are_told_apart() {
     assert_eq!(families, [format!("\"{CARRIED} Regular\""), format!("\"{CARRIED}\"")], "{}", o.svg);
 }
 
-/// The font of Thai marks is embedded whole, with the layout features that place them, and a note says
-/// why. Where its whole file is refused, it is embedded as a subset, with a warning. Type without
-/// marks takes a subset either way.
+/// The font of Thai marks, or of an accent on a letter that it doesn't compose with, is embedded whole,
+/// with the layout features that place them, and a note says why. Where its whole file is refused, it is
+/// embedded as a subset, with a warning. Type without such marks takes a subset either way.
 #[test]
-fn a_font_that_places_thai_marks_is_embedded_whole() {
+fn a_font_that_places_marks_is_embedded_whole() {
     use vectorcraft_text::test_fonts::{THAI_MARK_FAMILY, thai_mark_font};
+    const ACCENTS: &str = "Accent Sans 3";
     vectorcraft_text::FontDb::global().add_font(thai_mark_font().unwrap());
+    vectorcraft_text::FontDb::global().add_font(licensed_font(ACCENTS, 0));
     let checks: [fn(&vectorcraft_text::FontFace) -> bool; _] = [|_| true, |_| false];
-    for (chars, marks) in [("ก\u{0E49}", true), ("กก", false)] {
+    for (family, chars, marks) in
+        [(THAI_MARK_FAMILY, "ก\u{0E49}", true), (THAI_MARK_FAMILY, "กก", false), (ACCENTS, "x\u{301}", true), (ACCENTS, "e\u{301}", false)]
+    {
         for (check, allowed) in checks.into_iter().zip([true, false]) {
             let mut d = Document::new(300.0, 200.0);
-            add(&mut d, text(Point::new(20.0, 60.0), &[(chars, style(THAI_MARK_FAMILY, "Regular"))]));
+            add(&mut d, text(Point::new(20.0, 60.0), &[(chars, style(family, "Regular"))]));
             let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(check));
             let o = export_full(&d, &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None);
             let fonts = embedded(&o.svg);
-            // The mark is written together with its consonant, for the reader to place.
+            // The mark is written together with its letter, for the reader to place.
             assert!(o.svg.contains(&format!(">{chars}<")) && fonts.len() == 1, "{chars}, {allowed}: {:?}: {}", o.warnings, o.svg);
             let font = skrifa::FontRef::new(&fonts[0].2).unwrap();
             let mapped = chars.chars().filter(|c| font.cmap().unwrap().map_codepoint(*c).is_some()).count();
             assert_eq!(mapped, 2, "{chars}, {allowed}");
             assert_eq!(font.gpos().is_ok(), marks && allowed, "{chars}, {allowed}");
-            let says = |notes: &[String]| notes.iter().filter(|w| w.contains(THAI_MARK_FAMILY) && w.contains("its marks")).count();
+            let says = |notes: &[String]| notes.iter().filter(|w| w.contains(family) && w.contains("its marks")).count();
             let counts = (says(&o.setting_notes), says(&o.warnings));
             assert_eq!(counts, (usize::from(marks && allowed), usize::from(marks && !allowed)), "{chars}, {allowed}: {:?}", o.warnings);
         }
+    }
+}
+
+/// An old Korean syllable in jamo keeps the font's layout features. A modern syllable takes a subset.
+#[test]
+fn a_font_that_shapes_old_korean_jamo_is_embedded_whole() {
+    use vectorcraft_text::test_fonts::one_glyph_font;
+    const FAMILY: &str = "Old Korean Jamo Test";
+    let font = one_glyph_font(FAMILY, "OldKoreanJamoTest-Regular", "\u{1112}\u{1161}\u{119E}\u{D558}").unwrap();
+    vectorcraft_text::FontDb::global().add_font(font);
+    for (chars, count, whole) in [("\u{1112}\u{119E}", 2, true), ("\u{1112}\u{1161}", 2, false), ("\u{D558}", 1, false)] {
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, text(Point::new(20.0, 60.0), &[(chars, style(FAMILY, "Regular"))]));
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        let fonts = embedded(&o.svg);
+        assert!(o.svg.contains(&format!(">{chars}<")) && fonts.len() == 1, "{chars}: {:?}: {}", o.warnings, o.svg);
+        let font = skrifa::FontRef::new(&fonts[0].2).unwrap();
+        let mapped = chars.chars().filter(|c| font.cmap().unwrap().map_codepoint(*c).is_some()).count();
+        assert_eq!(mapped, count, "{chars}");
+        assert_eq!(font.gsub().is_ok(), whole, "{chars}");
+    }
+}
+
+/// Type with marks on a line with right-to-left type is live text in a font that is embedded whole for
+/// them. It is written as outlines where the whole font is refused, and in a style of a variable font
+/// whose embedded copy can place the marks elsewhere.
+#[test]
+fn marks_beside_right_to_left_type_are_live_in_a_font_embedded_whole() {
+    use vectorcraft_text::test_fonts::{
+        RIGHT_TO_LEFT_OPTICAL_FAMILY, THAI_MARK_FAMILY, THAI_VARIABLE_FAMILY, right_to_left_optical_font, thai_mark_font, thai_variable_font,
+    };
+    const ACCENTS: &str = "Beside Sans 3";
+    let db = vectorcraft_text::FontDb::global();
+    for font in [thai_mark_font(), thai_variable_font(true), right_to_left_optical_font(), Some(licensed_font(ACCENTS, 0))] {
+        db.add_font(font.unwrap());
+    }
+    let allowed: fn(&vectorcraft_text::FontFace) -> bool = |_| true;
+    let refused: fn(&vectorcraft_text::FontFace) -> bool = |_| false;
+    for (family, font_style, chars, check, live) in [
+        (THAI_MARK_FAMILY, "Regular", "ก\u{0E49} ", allowed, true),
+        (THAI_MARK_FAMILY, "Regular", "ก\u{0E49} ", refused, false),
+        (THAI_VARIABLE_FAMILY, "Regular", "ก\u{0E49} ", allowed, true),
+        (THAI_VARIABLE_FAMILY, "Bold", "ก\u{0E49} ", allowed, false),
+        (ACCENTS, "Regular", "x\u{301} ", allowed, true),
+        (ACCENTS, "Regular", "x\u{301} ", refused, false),
+    ] {
+        let hebrew = style(RIGHT_TO_LEFT_OPTICAL_FAMILY, "Regular");
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, text(Point::new(20.0, 60.0), &[(chars, style(family, font_style)), ("\u{5D0}\u{5D1}", hebrew)]));
+        let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(check));
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None);
+        assert_eq!((o.svg.contains("<text"), o.svg.contains("<path")), (live, !live), "{family} {font_style}: {:?}: {}", o.warnings, o.svg);
+        let whole = embedded(&o.svg).iter().filter(|f| skrifa::FontRef::new(&f.2).unwrap().gpos().is_ok()).count();
+        assert_eq!(whole, usize::from(live), "{family} {font_style}: {:?}", o.setting_notes);
     }
 }
 
