@@ -2023,9 +2023,6 @@ pub(crate) struct Imported {
     pub added_patterns: BTreeSet<String>,
     /// The names of the graph designs added to the document.
     pub added_designs: BTreeSet<String>,
-    /// The names that the clipboard's art gives for images, symbols, patterns and brushes that the
-    /// clipboard has no definition of.
-    pub undefined: LackingNames,
     /// The global and spot colors that took the document's color (merged).
     merged_swatches: BTreeSet<String>,
     /// Whether a name [`SwatchChoices::reserving`] reserves changed the name a swatch or pattern
@@ -2703,6 +2700,13 @@ impl Clipboard {
         }
     }
 
+    /// The names that `nodes` and the resources of `src` they use give for images, symbols, patterns and brushes
+    /// that `src` has no definition of, when they come into `d`.
+    pub(crate) fn names_lacking_in(src: &Document, nodes: Vec<Node>, d: &Document) -> LackingNames {
+        let clip = Self::gather_resources(src, nodes);
+        clip.undefined_names(&clip.used(d))
+    }
+
     /// [`Self::import_used`], for the document the objects came from when `own_doc`: the image blobs are
     /// matched as its own, and a resource that it does not have any more gets the name it had there, both also
     /// when `same_doc` is false because the colors were converted. `in_art`: the names that art gives for
@@ -2972,7 +2976,6 @@ impl Clipboard {
             && out.relink.redefined.is_empty()
             && out.relink.template_names.is_empty()
             && used.styles.is_empty());
-        out.undefined = undefined;
         out.warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(d));
         Ok(out)
     }

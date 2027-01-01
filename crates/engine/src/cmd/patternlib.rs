@@ -15,7 +15,7 @@ use super::Result;
 use super::clipboard::Clipboard;
 use super::clipboard::resources::{Imported, SwatchChoices, same_definition};
 use super::graph::tile_fits_art;
-use super::place::adopt::NamesInArt;
+use super::place::adopt::{LackingNames, NamesInArt};
 use super::swatchlib::LibraryInfo;
 use super::textwrap::AddedWrap;
 use super::tile_fit::{fits_here, may_fit_here, same_options};
@@ -107,19 +107,18 @@ pub(crate) type SwatchNames = Vec<(String, String)>;
 /// merge instead when that reuses a pattern of `d` that keeping them would add again
 /// ([`probe_import`]). A swatch that comes in under a numbered name skips the names in
 /// `reserved`. The import's warnings go to `warnings`. The imports of one command share `wrap` and
-/// `in_art`, the names that art gives for resources `d` does not have, which the pattern's art adds
-/// its own to.
+/// `in_art`, the names that art gives for resources `d` does not have, with those of all the
+/// patterns that the command imports ([`lacking_names`]).
 pub(crate) fn import(
     d: &mut Document,
     lib: &Document,
     name: &str,
     reserved: &Reserved,
-    in_art: &mut NamesInArt,
+    in_art: &NamesInArt,
     wrap: &mut AddedWrap,
     warnings: &mut Vec<String>,
 ) -> Result<(String, SwatchNames, SwatchNames)> {
     let (mut imported, added, reused) = try_import(d, lib, name, reserved, in_art)?;
-    in_art.add(std::mem::take(&mut imported.undefined));
     imported.lay_out_added(d, wrap);
     for warning in std::mem::take(&mut imported.warnings) {
         if !warnings.contains(&warning) {
@@ -172,10 +171,21 @@ pub(crate) fn try_import(
     Ok((imported, added, reused))
 }
 
+/// An object painted with pattern `name`.
+fn painted_with(name: &str) -> Node {
+    Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::basic(pattern_paint(name), Paint::None, 0.0))
+}
+
 /// Pattern `name` of `lib` with the resources its art uses, as an object painted with it is copied.
 pub(crate) fn gather(lib: &Document, name: &str) -> Clipboard {
-    let user = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::basic(pattern_paint(name), Paint::None, 0.0));
-    Clipboard::gather(lib, vec![user])
+    Clipboard::gather(lib, vec![painted_with(name)])
+}
+
+/// The names that the art of patterns `names` of `lib`, which come into `d`, gives for images,
+/// symbols, patterns and brushes that `lib` does not have. None of the resources that come in with
+/// any of them takes such a name, whichever pattern comes in first.
+pub(crate) fn lacking_names<'a>(d: &Document, lib: &Document, names: impl Iterator<Item = &'a str>) -> LackingNames {
+    Clipboard::names_lacking_in(lib, names.map(painted_with).collect(), d)
 }
 
 /// The names in `lib` of the swatches that pattern `name` of `lib` brings with its art.

@@ -607,6 +607,83 @@ fn a_pattern_painted_with_another_pattern_is_not_matched_by_the_inner_patterns_n
     assert_eq!((&again["added"], &again["existing"]), (&json!([]), &json!(["Tiles 2"])), "{again}");
 }
 
+/// An object here is painted with a pattern that the document lacks. A library pattern of that name
+/// comes in under a numbered name with its swatch, so the object is not painted with it, and adding
+/// it again adds nothing.
+#[test]
+fn a_library_pattern_takes_no_name_that_an_object_gives_for_a_missing_one() {
+    use vectorcraft_doc::pattern::pattern_paint;
+    let mut s = session();
+    let own = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40}))["id"].as_u64().unwrap();
+    let own = vectorcraft_doc::NodeId(own);
+    s.edit("Fill", |d, _| {
+        d.node_mut(own).unwrap().appearance.set_fill(pattern_paint("Polka Dots"));
+        Ok(())
+    })
+    .unwrap();
+    let add = json!({"library": "geometric-patterns", "names": ["Polka Dots"]});
+    let r = run(&mut s, "swatch.library.add", add.clone());
+    assert_eq!((&r["added"], &r["existing"]), (&json!(["Polka Dots 2"]), &json!([])), "{r}");
+    let d = doc(&s);
+    assert_eq!(d.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Polka Dots 2"], "{r}");
+    assert_eq!(d.swatch("Polka Dots 2").map(|w| w.paint.clone()), Some(pattern_paint("Polka Dots 2")), "{r}");
+    assert_eq!(d.node(own).unwrap().appearance.fill_paint(), pattern_paint("Polka Dots"), "{r}");
+    let steps = undo_len(&s);
+    let again = run(&mut s, "swatch.library.add", add);
+    assert_eq!((&again["added"], &again["existing"], undo_len(&s)), (&json!([]), &json!(["Polka Dots 2"]), steps), "{again}");
+}
+
+/// Two library patterns come in with one call. One brings a symbol whose name the document has
+/// already, and the tile of the other shows a symbol that the library lacks, under the name that the
+/// first one would get next. It gets the number after that one, whichever pattern is picked first,
+/// and adding both again adds nothing.
+#[test]
+fn a_symbol_a_library_pattern_brings_takes_no_name_that_another_picked_pattern_lacks() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Document, Node, NodeKind, PatternDef, Symbol};
+    let fern = |d: &mut Document, width: f64| {
+        let leaf = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, width, 4.0));
+        let leaf = Node::path(d.alloc_id(), leaf, vectorcraft_doc::Appearance::default_art());
+        d.symbols.push(Symbol { dynamic: false, name: "Fern".into(), art: Arc::new(leaf) });
+    };
+    let mut s = session();
+    s.edit("Patterns", |d, _| {
+        fern(d, 2.0);
+        for (name, symbol) in [("Leafy", "Fern"), ("Lost", "Fern 2")] {
+            let shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
+            let tile = craft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
+            d.patterns.push(PatternDef { tile, ..PatternDef::new(name, vec![Arc::new(shown)]) });
+            let paint = vectorcraft_doc::pattern::pattern_paint(name);
+            d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint, global: false, spot: false });
+        }
+        Ok(())
+    })
+    .unwrap();
+    let b64 = run(&mut s, "document.serialize", json!({}))["dataBase64"].as_str().unwrap().to_string();
+    let id = run(&mut s, "swatch.library.load", json!({"dataBase64": b64, "name": "Leaves.vectorcraft"}))["library"].clone();
+    let shown = |d: &Document, pattern: &str| match &d.pattern(pattern).unwrap().art[0].kind {
+        NodeKind::SymbolInstance { symbol, .. } => symbol.clone(),
+        _ => panic!("the tile of {pattern} shows a symbol"),
+    };
+    for names in [["Leafy", "Lost"], ["Lost", "Leafy"]] {
+        run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+        s.edit("Symbol", |d, _| {
+            fern(d, 6.0);
+            Ok(())
+        })
+        .unwrap();
+        let add = json!({"library": id, "names": names});
+        let r = run(&mut s, "swatch.library.add", add.clone());
+        assert_eq!(r["added"], json!(names), "{r}");
+        let d = doc(&s);
+        assert_eq!(d.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Fern", "Fern 3"], "{names:?}");
+        assert_eq!([shown(d, "Leafy"), shown(d, "Lost")], ["Fern 3", "Fern 2"], "{names:?}");
+        let steps = undo_len(&s);
+        let again = run(&mut s, "swatch.library.add", add);
+        assert_eq!((&again["added"], &again["existing"], undo_len(&s)), (&json!([]), &json!(names), steps), "{again}");
+    }
+}
+
 /// A global color that a library pattern's art links to, added in the same call after the pattern
 /// swatch, is the swatch the pattern brought with it: it is added once, not again as a numbered
 /// copy, and goes into the library swatch's color group.

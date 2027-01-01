@@ -637,6 +637,34 @@ fn a_renamed_pattern_item_is_found_when_the_pattern_in_its_tile_got_a_number() {
     assert_eq!((r["name"].as_str(), r["existing"].as_bool()), (Some("Spots"), Some(true)));
 }
 
+/// A pattern item, and the pattern that its tile is painted with, take no name that an object here gives for a
+/// missing pattern, so that object is not painted with them. The item is used again the next time.
+#[test]
+fn a_pattern_item_takes_no_name_that_an_object_gives_for_a_missing_pattern() {
+    let mut s = session();
+    let lib = renamed_dots(&mut s, "Spots");
+    for (missing, item, in_tile) in [("Spots", "Spots 2", "Checks"), ("Checks", "Spots", "Checks 2")] {
+        run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+        let ours = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40}))["id"].clone();
+        let lacking = vectorcraft_doc::pattern::pattern_paint(missing);
+        s.edit("Fill", |d, _| {
+            d.node_mut(NodeId(ours.as_u64().unwrap())).unwrap().appearance.set_fill(lacking.clone());
+            Ok(())
+        })
+        .unwrap();
+        let painted = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 80}))["id"].clone();
+        run(&mut s, "paint.setFill", json!({"color": "#ffffff", "ids": [painted]}));
+        run(&mut s, "select.set", json!({"ids": [painted]}));
+        for time in ["first", "second"] {
+            let r = run(&mut s, "library.use", json!({"library": lib, "kind": "fillPattern", "item": "Spots"}));
+            assert_eq!(r["pattern"], item, "{missing}, {time}");
+            assert_eq!(pattern_names(&s), [in_tile, item], "{missing}, {time}");
+            assert_eq!(tile_pattern(&s, item), in_tile, "{missing}, {time}");
+            assert_eq!(paint_of(&s, &ours, false), lacking, "{missing}, {time}");
+        }
+    }
+}
+
 /// An item of a library file whose document also holds a pattern nothing paints with, under the
 /// item's name, paints with its own pattern, which comes in under a numbered name.
 #[test]

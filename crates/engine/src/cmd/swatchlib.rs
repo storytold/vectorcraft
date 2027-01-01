@@ -1766,13 +1766,15 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // name in the document and the colors of the document its art takes under other names.
     let mut present: HashMap<&str, Option<(String, patternlib::SwatchNames)>> = HashMap::new();
     // The names that art gives for resources the document does not have, looked up once for all the
-    // patterns this call imports.
+    // patterns this call imports, with those that the library does not have either.
     let mut in_art = NamesInArt::default();
     if let Some(src) = &patterns {
         for (_, w) in &picked {
             let Paint::Pattern { pattern, .. } = &w.paint else { continue };
             present.entry(pattern.as_str()).or_insert_with(|| patternlib::present_pattern(d, src, pattern, &lib_names, &in_art));
         }
+        let new = present.iter().filter(|(_, held)| held.is_none()).map(|(pattern, _)| *pattern);
+        in_art.add(patternlib::lacking_names(d, src, new));
     }
     // Whether the document's swatch `x` of the name of library swatch `w` is `w` with its colors
     // linked to swatches of the document → the library's global and spot colors to bring back,
@@ -2001,7 +2003,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     let settled = settle(d, &mut pending, &links);
                     let had = d.swatches.len();
-                    let (target, colors, took) = patternlib::import(d, src, pattern, &lib_names, &mut in_art, &mut wrap, &mut warnings)?;
+                    let (target, colors, took) = patternlib::import(d, src, pattern, &lib_names, &in_art, &mut wrap, &mut warnings)?;
                     // Those colors are the ones the library's tints of them link to, unless the
                     // document already has one for them. A name the copy gave that the import
                     // into the document did not give is replaced, and the tints linked to it are

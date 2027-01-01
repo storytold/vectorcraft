@@ -2007,7 +2007,7 @@ fn text_style_paints(d: &Document) -> impl Iterator<Item = Paint> {
 
 /// The names that art gives for resources that its document does not have, by kind, with those of the
 /// stored brushes that can't be read.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct LackingNames {
     pub images: BTreeSet<String>,
     pub symbols: BTreeSet<String>,
@@ -3715,7 +3715,7 @@ mod reference_tests {
     use serde_json::json;
     use vectorcraft_color::Color;
     use vectorcraft_doc::{
-        Appearance, CharStyle, ColumnDesign, Effect, GradientMesh, GraphKind, MeshPoint, NodeId, SeriesPaint, TextKind, TextObject,
+        Appearance, CharStyle, ColumnDesign, Effect, GradientMesh, GraphKind, MeshPoint, NodeId, SeriesPaint, TextKind, TextObject, TextStyleDef,
     };
 
     /// The swatch of a mesh point and of a graph, the brush and symbol on a type path and the
@@ -3972,6 +3972,32 @@ mod reference_tests {
                 assert_eq!(held(&target).1, symbols, "in a {place}, time {time}");
                 assert_eq!(target.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Tile 2"], "in a {place}, time {time}");
                 assert_eq!(target.images.keys().collect::<Vec<_>>(), ["texture 2"], "in a {place}, time {time}");
+            }
+        }
+    }
+
+    /// A pattern that comes in with a file takes no name that a character style, or a paragraph style for its
+    /// characters, gives for a missing pattern, and it is shared when the file is placed again.
+    #[test]
+    fn a_placed_pattern_does_not_fill_a_name_that_a_text_style_gives_for_a_missing_one() {
+        let tile = vectorcraft_doc::pattern::pattern_paint("Tile");
+        let mut source = Document::new(10.0, 10.0);
+        source.patterns.push(PatternDef::new("Tile", vec![Arc::new(square(901, Color::BLACK))]));
+        for (paint, of_paragraphs) in [("fill", false), ("stroke", true)] {
+            let attrs = serde_json::Map::from_iter([(paint.to_string(), json!(tile))]);
+            let mut target = Document::new(10.0, 10.0);
+            if of_paragraphs {
+                target.para_styles.push(TextStyleDef { char_attrs: attrs, ..TextStyleDef::new("Tiled", Default::default()) });
+            } else {
+                target.char_styles.push(TextStyleDef::new("Tiled", attrs));
+            }
+            for time in 1..=2 {
+                let mut placed = [square(6, Color::BLACK)];
+                placed[0].appearance.set_fill(tile.clone());
+                adopt(&mut target, &source, &mut placed, "file.place").unwrap();
+                let fill = placed[0].appearance.fill().map(|fill| fill.paint.clone());
+                assert_eq!(fill, Some(vectorcraft_doc::pattern::pattern_paint("Tile 2")), "{paint}, time {time}");
+                assert_eq!(target.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Tile 2"], "{paint}, time {time}");
             }
         }
     }

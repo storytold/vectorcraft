@@ -385,6 +385,7 @@ impl Clipboard {
 mod tests {
     use super::*;
     use craft_geom::{Affine, PathData, Point, SubPath};
+    use vectorcraft_brush::{Brush, BrushKind};
     use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
 
     fn copy() -> Clipboard {
@@ -410,6 +411,8 @@ mod tests {
         Clipboard {
             nodes: vec![path, image],
             images: BTreeMap::from([("img1".to_string(), ImageBlob::new("image/png", png))]),
+            brushes: vec![Brush { name: "Nib 2".into(), kind: BrushKind::Calligraphic(Default::default()) }],
+            brush_seeds: BTreeMap::from([("Nib 2".to_string(), "Nib".to_string())]),
             source_artboard: Some(Rect::new(0.0, 0.0, 100.0, 100.0)),
             source_layers: vec![Some(SourceLayer { ids: vec![NodeId(7)], names: vec!["Art".into()] }), None],
             source_doc: Some(3),
