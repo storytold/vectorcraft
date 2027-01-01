@@ -1808,11 +1808,38 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Where the editing data `data` has the name of its first `variableSets` element, which can be in a string with
+/// escapes or in hexadecimal digits.
+fn variable_sets_name(data: &[u8]) -> Option<usize> {
+    const WRITTEN: &[u8] = b"variableSets) /String (xmlnode-nodename) ,";
+    if let Some(at) = crate::import::ai::find(data, WRITTEN) {
+        return Some(at);
+    }
+    let mut lex = Lexer::new(data);
+    let mut dictionaries = Dictionaries::default();
+    // Where the string before this token starts when it has the name, and whether `/String` came after it.
+    let mut name = None;
+    loop {
+        let before = lex.offset();
+        let t = lex.next_token()?;
+        dictionaries.pass(&t.tok, &mut lex, None);
+        name = match (&t.tok, name) {
+            (Tok::Comment(_), name) => name,
+            (Tok::Str(text) | Tok::Hex(text), _) if text.ends_with(b"variableSets") => {
+                let opens = lex.slice(before, lex.offset()).iter().position(|b| matches!(b, b'(' | b'<'))?;
+                Some((before + opens, false))
+            }
+            (Tok::Name(b"String"), Some((at, false))) => Some((at, true)),
+            (Tok::Str(key) | Tok::Hex(key), Some((at, true))) if key.as_slice() == b"xmlnode-nodename" => return Some(at),
+            _ => None,
+        };
+    }
+}
+
 /// The `variableSets` XML node of the editing data `data`, from its `/XMLNode :` line to the line
 /// that closes it: found from its name back, counting the dictionaries and arrays it holds.
 fn variable_sets_node(data: &[u8]) -> Option<&[u8]> {
-    const NAME: &[u8] = b"variableSets) /String (xmlnode-nodename) ,";
-    let at = data.windows(NAME.len()).position(|w| w == NAME)?;
+    let at = variable_sets_name(data)?;
     let opens = |text: &[u8]| text.starts_with(b"/") && text.windows(2).any(|w| w == b" :");
     let closes = |text: &[u8]| text.starts_with(b";") || text.starts_with(b"/Def ;");
     let mut depth = 0usize;

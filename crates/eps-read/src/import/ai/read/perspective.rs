@@ -723,7 +723,7 @@ mod tests {
             ("keys in hexadecimal digits", digits),
             ("keys in hexadecimal digits with spaces", spaced),
             ("keys with an escape", data.replace("(PerspectiveGrid_", "(Perspectiv\\145Grid_")),
-            ("keys that go on in the next line", data.replace("(PerspectiveGrid_", "(Perspective\\\n%_Grid_")),
+            ("keys that go on in the next line", data.replace("(PerspectiveGrid_", "(Perspective\\\nGrid_")),
             ("a last entry without its comma, whose key is a name", type_last("%_2 /Int /PerspectiveGrid_Type\n")),
             ("a line break before the document colon", with(start, "%_/Document\n%_:\n%_/Dictionary :\n")),
             ("two spaces before the document colon", with(start, "%_/Document  :\n%_/Dictionary :\n")),

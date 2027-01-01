@@ -5946,8 +5946,11 @@ fn ai_variable_library_without_the_layers() {
     assert_eq!(variables(stream(&square).as_bytes()), read::VariableRead::default());
     let name = "(variableSets)";
     assert_eq!(early.matches(name).count(), 1, "{early}");
-    for written in ["(variable\\123ets)", "(variable\\\n%_Sets)", "<7661726961626c6553657473>", "<76 61726961626C65 53657473>"] {
-        assert_eq!(variables(early.replace(name, written).as_bytes()), found, "{written}");
+    for written in ["(variable\\123ets)", "(v:variable\\123ets)", "(variable\\\nSets)", "<7661726961626c6553657473>", "<76 61726961626C65 53657473>"]
+    {
+        for (data, what) in [(&early, "before the library"), (&unread, "after the library")] {
+            assert_eq!(variables(data.replace(name, written).as_bytes()), found, "{written}, when the reading stops {what}");
+        }
     }
     assert_eq!(variables(early.replace(name, "(variable\\124ets)").as_bytes()), read::VariableRead::default(), "another name");
 }
