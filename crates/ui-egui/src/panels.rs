@@ -107,7 +107,7 @@ use craft::ui::text::{NumberField, link_toggle};
 use craft_geom::shapes::CornerKind;
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{LiveCorners, LiveShape, Node, NodeId, NodeKind, StrokeLayer};
 use vectorcraft_engine::inspect::StrokeMixed;
 use vectorcraft_tools::addons::corner_tool;
@@ -1277,57 +1277,6 @@ pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeM
     }
 }
 
-/// Opacity and blend mode as the Transparency panel and Control bar show them. The masked object
-/// takes precedence during mask editing, and a selected symbol part's values come next (`None` when they differ).
-/// Type paths without
-/// an active row have no object transparency to edit. Otherwise: the Appearance
-/// panel's active item's (including a selected type path's own row), else the first picked gradient mesh point's opacity (which
-/// `transparency.set` changes then) with its object's blend mode, else the first selected object's.
-pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMode)> {
-    if app.session.active().is_some_and(|st| st.doc.mask_edit.is_some() || st.selection.symbol_part.is_some()) {
-        let info = app.session.transparency_info();
-        return info.opacity.zip(info.blend).map(|(opacity, blend)| ((opacity / 100.0) as f32, blend));
-    }
-    if let Some(values) = app.session.appearance_item_transparency() {
-        return Some(values);
-    }
-    if app.session.active().is_some_and(|st| st.doc.mask_edit.is_none() && st.selection.is_type_paths()) {
-        return None;
-    }
-    let n = first_node(app)?;
-    let picked = app.session.mesh_points_picked().and_then(|points| {
-        let (id, v) = points.first()?;
-        let d = &app.session.active()?.doc;
-        let m = match &d.node(*id)?.kind {
-            NodeKind::Mesh(m) => m,
-            _ => return None,
-        };
-        Some((m.points.get(*v.first()?)?.opacity, d.node(*id)?.blend))
-    });
-    Some(picked.unwrap_or((n.opacity, n.blend)))
-}
-
-/// [`current_transparency`] for the Control bar, which draws on every frame. A selected symbol part's values come from
-/// a copy of its symbol's art with the instance's appearance changes applied, so they are worked out again only when
-/// the document, its revision or the selected part changes.
-pub(crate) fn bar_transparency(app: &VectorcraftApp, ctx: &egui::Context) -> Option<(f32, BlendMode)> {
-    type Key = (std::sync::Weak<vectorcraft_doc::Document>, u64, NodeId, Vec<u32>);
-    let Some((st, part)) = app.session.active().filter(|st| st.doc.mask_edit.is_none()).and_then(|st| Some((st, st.selection.symbol_part.as_ref()?)))
-    else {
-        return current_transparency(app);
-    };
-    let doc = Arc::downgrade(&st.doc);
-    let fresh = |k: &Key| k.0.ptr_eq(&doc) && k.1 == st.revision && k.2 == part.instance && k.3 == part.path;
-    if let Some((key, values)) = pstate::<Option<(Key, Option<(f32, BlendMode)>)>>(ctx, "bar-part-transparency")
-        && fresh(&key)
-    {
-        return values;
-    }
-    let values = current_transparency(app);
-    set_pstate(ctx, "bar-part-transparency", Some(((doc.clone(), st.revision, part.instance, part.path.clone()), values)));
-    values
-}
-
 /// The objects a selection field edits, as a field's edit target: the document with how many times File › Revert,
 /// Undo or Redo and other rollbacks (`DocState::rollbacks`) replaced its content (after which a node id can name
 /// another object), the selected objects (or the object targeted in the Layers panel) in id order, and the selected
@@ -1346,7 +1295,7 @@ pub(crate) fn selection_target(app: &VectorcraftApp) -> SelectionTarget {
 
 /// What the Transparency panel's and the Control bar's Opacity fields edit, as their edit target: the
 /// [`SelectionTarget`], the masked object while its mask is edited, the Appearance panel's active item with the first
-/// selected object, whose stack holds it, and the picked gradient mesh points (see [`current_transparency`]).
+/// selected object, whose stack holds it, and the picked gradient mesh points (see [`transparency::shown`]).
 pub(crate) type TransparencyTarget = (SelectionTarget, Option<NodeId>, Option<(NodeId, usize)>, Option<Vec<(NodeId, Vec<usize>)>>);
 
 /// The [`TransparencyTarget`] of the active document.

@@ -64,9 +64,9 @@ fn stroke_panel_shows_the_active_rows_weight() {
 fn transparency_panel_reads_the_active_item() {
     let mut app = app_with_rect();
     run(&mut app, "transparency.set", json!({"item": 0, "opacity": 40}));
-    assert_eq!(current_transparency(&app).unwrap().0, 1.0);
+    assert_eq!(transparency::shown(&mut app).opacity, Some(100.0));
     run(&mut app, "appearance.setActiveItem", json!({"index": 0}));
-    assert!((current_transparency(&app).unwrap().0 - 0.4).abs() < 1e-6);
+    assert_eq!(transparency::shown(&mut app).opacity, Some(40.0));
     let mut panel = Panel::new(app, transparency::show);
     panel.frame();
     // PLAN: assumed the opacity field's accessible name
@@ -468,7 +468,7 @@ fn an_opacity_row_cannot_be_deleted_duplicated_or_dragged() {
     panel.key(egui::Key::Delete, egui::Modifiers::NONE);
     assert!(first_selected(&panel.app()).is_some(), "the object stays");
     assert_eq!(stack_items(&panel.app()), before);
-    assert_eq!(current_transparency(&panel.app()).unwrap().0, 1.0, "the opacity is back to Default");
+    assert_eq!(transparency::shown(&mut panel.app()).opacity, Some(100.0), "the opacity is back to Default");
 }
 
 /// Dragging a highlighted effect onto Delete removes every highlighted effect, the active one too:

@@ -505,15 +505,27 @@ pub struct TransparencyInfo {
     pub isolate: Option<bool>,
     pub knockout: Option<Knockout>,
     pub knockout_shape: Option<bool>,
+    /// Whether any object that `transparency.setOpacityMask` edits has an opacity mask.
+    pub has_mask: bool,
+    /// The Clip option of those masks. An object without a mask does not count.
+    pub clip: Option<bool>,
+    /// The Invert Mask option of the same masks.
+    pub invert: Option<bool>,
 }
 
 impl TransparencyInfo {
-    fn of(d: &Document, ids: Vec<NodeId>) -> Self {
-        let nodes = nodes_of(d, &ids);
-        fn same<T: PartialEq>(nodes: &[&Node], f: impl Fn(&Node) -> T) -> Option<T> {
-            let first = f(nodes.first()?);
-            nodes[1..].iter().all(|n| f(n) == first).then_some(first)
+    /// The values of `ids` ([`transparency_targets`]), with the mask options of `masked`
+    /// ([`mask_targets`]).
+    fn of(d: &Document, ids: Vec<NodeId>, masked: &[NodeId]) -> Self {
+        fn same<N, T: PartialEq>(items: &[&N], f: impl Fn(&N) -> T) -> Option<T> {
+            let (first, rest) = items.split_first()?;
+            let first = f(first);
+            rest.iter().all(|n| f(n) == first).then_some(first)
         }
+        let nodes = nodes_of(d, &ids);
+        // A path of a compound path has its own mask, and the compound path supplies the rest.
+        let members = (masked != ids).then(|| nodes_of(d, masked));
+        let masks: Vec<&OpacityMask> = members.as_ref().unwrap_or(&nodes).iter().filter_map(|n| n.extras().mask.as_deref()).collect();
         Self {
             // Compared in hundredths of a percent, as shown.
             opacity: same(&nodes, |n| (n.opacity as f64 * 10_000.0).round() as i64).map(|o| o as f64 / 100.0),
@@ -521,6 +533,9 @@ impl TransparencyInfo {
             isolate: same(&nodes, |n| n.isolate),
             knockout: same(&nodes, |n| n.knockout),
             knockout_shape: same(&nodes, |n| n.knockout_shape),
+            has_mask: !masks.is_empty(),
+            clip: same(&masks, |m| m.clip),
+            invert: same(&masks, |m| m.invert),
             ids,
         }
     }
@@ -567,10 +582,10 @@ impl Session {
     /// edited. An active type-path row supplies matched row values, with mixed values absent.
     /// A selected dynamic symbol part supplies its opacity and blend mode.
     pub fn transparency_info(&self) -> TransparencyInfo {
-        match (self.active(), transparency_targets(self, &Value::Null)) {
-            (Some(st), Ok(ids)) => {
+        match (self.active(), transparency_targets(self, &Value::Null), mask_targets(self, &Value::Null)) {
+            (Some(st), Ok(ids), Ok(masked)) => {
                 let points = self.mesh_points_picked();
-                let mut info = TransparencyInfo::of(&st.doc, ids).with_mesh_points(&st.doc, points);
+                let mut info = TransparencyInfo::of(&st.doc, ids, &masked).with_mesh_points(&st.doc, points);
                 if st.doc.mask_edit.is_none()
                     && let Some(part) = st.selected_symbol_part()
                 {
@@ -619,8 +634,9 @@ impl Session {
 /// The transparency values of the objects that `p` names with `ids` or `id`.
 fn named_info(s: &Session, p: &Value) -> Result<TransparencyInfo> {
     let ids = transparency_targets(s, p)?;
+    let masked = mask_targets(s, p)?;
     let points = super::paint::picked_mesh_points_of(s, &ids);
-    Ok(TransparencyInfo::of(&s.doc()?.doc, ids).with_mesh_points(&s.doc()?.doc, points))
+    Ok(TransparencyInfo::of(&s.doc()?.doc, ids, &masked).with_mesh_points(&s.doc()?.doc, points))
 }
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {

@@ -3891,6 +3891,91 @@ fn the_control_bar_opacity_shows_and_edits_a_selected_symbol_part() {
     assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("75%"), "the whole instance shows its own opacity");
 }
 
+/// The Control bar's Opacity covers every selected object. The field is blank while their opacities differ. A value typed
+/// there gives all of them that opacity in one undo step, and clearing the field gives each its own back.
+#[test]
+fn the_control_bar_opacity_is_blank_while_the_selected_objects_differ() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Key, Modifiers};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let ids = [(20, 50), (120, 25), (220, 50)].map(|(x, opacity)| {
+        let id = app.run("shape.rectangle", json!({"x": x, "y": 50, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        app.run("transparency.set", json!({"opacity": opacity})).unwrap();
+        vectorcraft_doc::NodeId(id)
+    });
+    // The opacity of each object, and how many steps can be undone.
+    let state = |bar: &Panel| {
+        let app = bar.app();
+        let st = app.session.active().unwrap();
+        (ids.map(|id| st.doc.node(id).unwrap().opacity), st.history.undo.len())
+    };
+    let shown = |bar: &Panel| bar.value_role("Opacity:", Role::SPIN_BUTTON).unwrap_or_default();
+    let type_30 = |bar: &mut Panel| {
+        bar.click_role("Opacity:", Role::SPIN_BUTTON);
+        bar.key(Key::A, Modifiers::COMMAND);
+        bar.type_text("30");
+    };
+    app.run("select.set", json!({"ids": [ids[0].0, ids[2].0]})).unwrap();
+    let mut bar = Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 300.0)).frame();
+    assert_eq!(shown(&bar), "50%", "the two objects have the same opacity");
+    bar.app().run("select.set", json!({"ids": ids.map(|id| id.0)})).unwrap();
+    bar.frame();
+    assert_eq!(shown(&bar), "");
+    assert!(bar.enabled_role("Opacity:", Role::SPIN_BUTTON));
+
+    let (_, steps) = state(&bar);
+    bar.click_role("Opacity:", Role::SPIN_BUTTON);
+    bar.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(state(&bar), ([0.5, 0.25, 0.5], steps), "the field was left blank");
+    type_30(&mut bar);
+    bar.key(Key::A, Modifiers::COMMAND);
+    bar.key(Key::Backspace, Modifiers::NONE);
+    bar.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(state(&bar), ([0.5, 0.25, 0.5], steps), "the field was cleared");
+
+    type_30(&mut bar);
+    bar.key(Key::Enter, Modifiers::NONE);
+    bar.frame();
+    assert_eq!((state(&bar), shown(&bar)), (([0.3; 3], steps + 1), "30%".to_owned()));
+    bar.app().run("edit.undo", json!({})).unwrap();
+    bar.frame();
+    assert_eq!((state(&bar), shown(&bar)), (([0.5, 0.25, 0.5], steps), String::new()));
+}
+
+/// With a layer targeted in the Layers panel, the Control bar's Opacity shows and edits the opacity of the layer, as the
+/// Transparency panel does, and leaves that of the objects in it.
+#[test]
+fn the_control_bar_opacity_shows_and_edits_a_targeted_layer() {
+    use egui::{Key, Modifiers};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 20, "y": 50, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    app.run("transparency.set", json!({"opacity": 50})).unwrap();
+    let layer = app.session.active().unwrap().doc.default_layer().unwrap();
+    app.run("layer.target", json!({"id": layer.0})).unwrap();
+    app.run("transparency.set", json!({"opacity": 80})).unwrap();
+    let opacities = |bar: &crate::tests::panel_harness::Panel| {
+        let app = bar.app();
+        let doc = &app.session.active().unwrap().doc;
+        [layer, vectorcraft_doc::NodeId(id)].map(|id| doc.node(id).unwrap().opacity)
+    };
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 300.0)).frame();
+    assert_eq!(opacities(&bar), [0.8, 0.5]);
+    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("80%"));
+    bar.click_role("Opacity:", Role::SPIN_BUTTON);
+    bar.key(Key::A, Modifiers::COMMAND);
+    bar.type_text("30");
+    bar.key(Key::Enter, Modifiers::NONE);
+    bar.frame();
+    assert_eq!(opacities(&bar), [0.3, 0.5]);
+    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("30%"));
+}
+
 /// The arrow keys step the Control bar's Opacity by one percent at every press: 51% reads back from its f32 as
 /// 50.999999%, and the next Up still goes to 52%, as 99% going Down goes to 98%.
 #[test]
