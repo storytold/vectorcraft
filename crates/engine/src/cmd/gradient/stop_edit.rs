@@ -26,14 +26,17 @@ pub(super) struct EditContext {
 
 impl EditContext {
     /// A stop for `g` at `offset`, in the color and opacity that the document shows there: neighboring stops of two spot
-    /// inks print over each other.
+    /// inks print over each other, and a CMYK document mixes the inks that the colors of the stops separate into.
     fn shown_stop(&self, g: &Gradient, offset: f32) -> GradientStop {
-        let mixed = |doc: &Document| {
-            let cmyk = doc.color_mode == ColorMode::Cmyk;
-            let sample = || shown_gradient(doc, g).map(|shown| sampled_stop(g, offset, Some(&shown), cmyk));
-            if cmyk { cms::with_active(doc_cms(doc), sample) } else { sample() }
+        let Some(doc) = self.doc.as_deref() else { return sampled_stop(g, offset, None, false) };
+        let cmyk = doc.color_mode == ColorMode::Cmyk;
+        let sample = || {
+            let spots = shown_gradient(doc, g);
+            let shown = spots.as_ref().unwrap_or(g);
+            let inked = if cmyk { shown.in_inks(Color::inks) } else { None };
+            sampled_stop(g, offset, Some(inked.as_ref().unwrap_or(shown)), cmyk)
         };
-        self.doc.as_deref().and_then(mixed).unwrap_or_else(|| sampled_stop(g, offset, None, false))
+        if cmyk { cms::with_active(doc_cms(doc), sample) } else { sample() }
     }
 }
 

@@ -17307,7 +17307,8 @@ The `action` of `stop` sets what the edit does to each gradient. A field that th
 
 - `edit`, the default, changes the given fields of stop `index`.
 - `add` adds a stop at `offset`. It also takes `color` or `swatch` with `tint`, and `opacity`. For a color or an
-  opacity that is left out, each gradient uses the one that it shows at that place.
+  opacity that is left out, each gradient uses the one that it shows at that place. In a CMYK document, that color is
+  the mix of the inks of the stops beside it.
 - `copy` adds a copy of stop `index` at `offset`.
 - `remove` removes stop `index`. A gradient with two stops keeps both.
 - `swapColors` exchanges the colors, tints and color-swatch links of stops `index` and `with`. The two stops keep

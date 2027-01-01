@@ -1064,3 +1064,30 @@ fn a_stop_added_between_two_spot_inks_has_the_color_shown_there() {
     assert_eq!(percent, [79.0, 14.0, 15.0, 0.0, 38.0], "70% of the first ink under 30% of the second, and the opacity between");
     assert_eq!(added.swatch, None);
 }
+
+/// A stop added without a color in a CMYK document has the mix of the inks beside it. RGB stops mix the inks that they
+/// separate into, which are those that the document stores without `keepModel`.
+#[test]
+fn a_stop_added_in_a_cmyk_document_mixes_the_inks_beside_it() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 400, "height": 200, "colorMode": "cmyk"}));
+    let inks = json!([{"color": {"c": 100, "m": 20, "y": 0, "k": 0}, "offset": 0}, {"color": {"c": 0, "m": 60, "y": 40, "k": 0}, "offset": 1}]);
+    let screen = json!([{"color": "#ff8000", "offset": 0}, {"color": "#0080ff", "offset": 1}]);
+    let mut ids = vec![];
+    for (i, (stops, keep)) in [(&inks, false), (&screen, false), (&screen, true)].into_iter().enumerate() {
+        let id = run(&mut s, "shape.rectangle", json!({"x": 20 + 120 * i, "y": 20, "width": 100, "height": 50}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.editGradient", json!({"ids": [id], "stroke": false, "kind": "linear", "stops": stops, "keepModel": keep}));
+        ids.push(id);
+    }
+    run(&mut s, "paint.editGradient", json!({"ids": ids, "stroke": false, "stop": {"action": "add", "offset": 0.25}}));
+    let doc = &s.doc().unwrap().doc;
+    let [from_inks, from_stored, from_rgb] = [0, 1, 2].map(|i: usize| {
+        let Paint::Gradient(g) = doc.node(NodeId(ids[i])).unwrap().appearance.fill_paint() else { panic!("the fill must be a gradient") };
+        let [first, added, _] = g.gradient.stops.as_slice() else { panic!("the gradient must have three stops: {:?}", g.gradient.stops) };
+        assert_eq!(matches!(first.color, Color::Rgb { .. }), i == 2, "only the last gradient keeps RGB stops: {:?}", first.color);
+        let Color::Cmyk { c, m, y, k } = added.color else { panic!("the stop must have inks: {:?}", added.color) };
+        [c, m, y, k].map(|v| (v * 100.0).round())
+    });
+    assert_eq!(from_inks, [75.0, 30.0, 10.0, 0.0], "75% of the first color and 25% of the second");
+    assert_eq!(from_rgb, from_stored);
+}
