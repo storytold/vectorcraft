@@ -1105,12 +1105,15 @@ pub(super) fn build_weighing(
         // paragraphs each holds: type the page's art replaced, or an empty frame left out, links no
         // paragraph style.
         let at = doc.index_paths(made.iter().map(|(_, _, id)| *id));
+        let shown = made.iter().filter_map(|(story, _, id)| {
+            let NodeKind::Text(t) = &doc.node_at(at.get(id)?)?.kind else { return None };
+            Some((*id, read.shown_text(*story, t)?))
+        });
+        let text_shown = shown.collect();
         let kept = made.iter().filter_map(|(story, frame, id)| {
             let NodeKind::Text(t) = &doc.node_at(at.get(id)?)?.kind else { return None };
             Some((*id, read.own_scale(*story, *frame)?, &**t))
         });
-        // In the frames as the document ends up with them.
-        notes.extend(left_out_text_note(&doc, &made, &read));
         // The opacity masks' type is made at the art's scale, as the layers' is.
         let in_masks = mask_type.in_masks(&doc, &read);
         let (large, as_read): (Vec<_>, Vec<_>) = kept.chain(in_masks).partition(|(id, ..)| enlarged.contains(id));
@@ -1136,6 +1139,7 @@ pub(super) fn build_weighing(
         texts.note_paints_left_out(&mut notes);
         doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, unlinked, symbols_own_size, &mut notes).into();
         tidy_scaled_styles(&mut doc, unlinked, &kept);
+        doc.text_shown = text_shown;
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
     // assets follow the live envelopes left, and their type. Other steps take objects out (a blank
@@ -1150,36 +1154,6 @@ pub(super) fn build_weighing(
     // The page may have given the artboard after the reader centered the drawing area.
     doc.recenter_canvas();
     Ok((doc, notes))
-}
-
-/// The note on the area type on the layers of `doc`, made from the text document (`made`: story, frame
-/// and id of each), whose frame no longer shows all the text that the file shows in it, such as type
-/// in a fallback font with wider letters (#6332). It names the first 20 text objects, as the warnings
-/// of Print and the exports do. Hidden type isn't counted.
-fn left_out_text_note(doc: &Document, made: &[(u32, usize, NodeId)], read: &StoryReads<'_>) -> Option<String> {
-    const NAMED: usize = 20;
-    fn find(n: &Node, leaves_out: &impl Fn(&Node) -> bool, ids: &mut Vec<NodeId>) {
-        if n.visible {
-            ids.extend(leaves_out(n).then_some(n.id));
-            n.children().into_iter().flatten().for_each(|c| find(c, leaves_out, ids));
-        }
-    }
-    let stories: HashMap<NodeId, u32> = made.iter().map(|(story, _, id)| (*id, *story)).collect();
-    let leaves_out = |n: &Node| match (&n.kind, stories.get(&n.id)) {
-        (NodeKind::Text(t), Some(story)) => read.leaves_out_shown_text(*story, t),
-        _ => false,
-    };
-    let mut ids = vec![];
-    doc.layers.iter().for_each(|l| find(l, &leaves_out, &mut ids));
-    let list = ids.iter().take(NAMED).map(|id| id.0.to_string()).collect::<Vec<_>>().join(", ");
-    Some(match (ids.len(), ids.len().saturating_sub(NAMED)) {
-        (0, _) => return None,
-        (1, _) => format!("1 text object no longer fits its frame: text that the file shows at the end of the frame is hidden (id {list})"),
-        (n, 0) => format!("{n} text objects no longer fit their frames: text that the file shows at the end of each frame is hidden (ids {list})"),
-        (n, more) => format!(
-            "{n} text objects no longer fit their frames: text that the file shows at the end of each frame is hidden (ids {list} and {more} more)"
-        ),
-    })
 }
 
 /// The scales the text styles are defined at for the type in them ([`linked_own_scales`]), type given

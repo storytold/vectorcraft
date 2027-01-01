@@ -35,8 +35,8 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{MAX_AKI, round_drawn_length};
 use vectorcraft_doc::{
     Burasagari, CharPosition, CharStyle, Composer, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap,
-    LineJoin, Mojikumi, Node, NodeId, NodeKind, OpticalSpacing, ParaDirection, ParaStyle, PathAlign, PathEffect, SingleWordJustify, TabAlign,
-    TabStop, TextKind, TextObject, TextRun, TextStyleDef,
+    LineJoin, Mojikumi, Node, NodeId, NodeKind, OpticalSpacing, ParaDirection, ParaStyle, PathAlign, PathEffect, ShownText, SingleWordJustify,
+    TabAlign, TabStop, TextKind, TextObject, TextRun, TextStyleDef,
 };
 
 use super::ai::{MAX_AI_ART_COORD, PaintRoom, TypePaint};
@@ -3389,24 +3389,15 @@ impl Story {
         true
     }
 
-    /// Does `t`, area type of one frame made from this story, leave out text that the file shows in its
-    /// frame? That is text other than spaces, up to the last character that the file's layout sets
-    /// ([`laid_out_lines`]), or, when the layout doesn't count its characters, fewer lines than it
-    /// has. Text the file itself leaves out doesn't count. The layout of a threaded story is read for
-    /// its first frame alone, whose text can move on to the next, so it isn't looked at.
-    pub(super) fn leaves_out_shown_text(&self, t: &TextObject) -> bool {
+    /// How much of its text the file shows in `t`, area type of one frame made from this story: up to
+    /// the last character that the file's layout sets ([`laid_out_lines`]), or, when the layout doesn't
+    /// count its characters, its number of lines. The layout of a threaded story is read for its first
+    /// frame alone, whose text can move on to the next: that has none.
+    pub(super) fn shown_text(&self, t: &TextObject) -> Option<ShownText> {
         if !matches!((self.frames.as_slice(), &t.kind), ([FrameKind::Area(..)], TextKind::Area { .. })) {
-            return false;
+            return None;
         }
-        let db = vectorcraft_text::FontDb::global();
-        let Some(&(chars, _)) = self.laid_out.last() else {
-            let laid = vectorcraft_text::layout(db, t);
-            return laid.overflow && laid.lines.len() < self.lines.len();
-        };
-        let text = t.plain_text();
-        let end = text.char_indices().nth(chars).map_or(text.len(), |(at, _)| at);
-        let shown = vectorcraft_text::thread::shown_bytes(db, t);
-        text.get(shown..end).is_some_and(|left_out| left_out.chars().any(|c| !c.is_whitespace()))
+        Some(self.laid_out.last().map_or(ShownText::Lines(self.lines.len()), |&(chars, _)| ShownText::Characters(chars)))
     }
 
     /// Were tab stops past [`MAX_STORY_TABS`] left out of its paragraphs (so far: making its text

@@ -169,7 +169,8 @@ private editing data. VectorCraft:
   many lines as the file sets in it, plus 0.05 pt unless that shows more lines than the file sets. When even the least
   height shows more, as a frame of columns can, the frame doesn't grow for them (#2769). Neither rule fits vertical type.
   When text that the file shows in such a frame is still hidden, as type that wraps into more lines in a wider fallback font
-  can be, the file opens with a warning that names the text objects (#6332).
+  can be, the file opens with a warning that names the text objects, and is placed or pasted with one that only counts them
+  (#6332).
   A spot or global process color that the file defines in RGB, with CMYK values beside them, takes its CMYK values in a CMYK
   document and its RGB values in an RGB one (#13740): its swatch, and the art, type, gradient stops, patterns, images and
   gradient meshes in it. One without CMYK values keeps its RGB values in both.

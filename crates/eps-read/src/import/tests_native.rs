@@ -12290,57 +12290,62 @@ fn a_painted_text_frame_too_short_for_its_type_keeps_its_size() {
     assert!(matches!(painted.as_slice(), [one] if is_at(one, at)), "{painted:?}");
 }
 
-/// The ids of the area type of `d` whose text goes past its frame, and the notes that say text is hidden.
-fn hidden_text(d: &Document, notes: &[String]) -> (Vec<u64>, Vec<String>) {
+/// The ids of the area type of `d` whose text goes past its frame, and of the type that hides text its
+/// file shows.
+fn hidden_text(d: &Document) -> (Vec<vectorcraft_doc::NodeId>, Vec<vectorcraft_doc::NodeId>) {
+    let db = vectorcraft_text::FontDb::global();
     let mut over = vec![];
     d.walk(|n| match &n.kind {
-        NodeKind::Text(t) if vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).overflow => over.push(n.id.0),
+        NodeKind::Text(t) if vectorcraft_text::layout(db, t).overflow => over.push(n.id),
         _ => {}
     });
-    (over, notes.iter().filter(|n| n.contains("is hidden")).cloned().collect())
+    (over, vectorcraft_text::thread::hiding_shown_text(db, d, d.layers.iter().map(|l| &**l)))
 }
 
 #[test]
-fn type_that_no_longer_fits_its_frame_is_noted_with_its_id() {
+fn type_that_no_longer_fits_its_frame_is_found_by_its_id() {
     // GUARDS: type that the file shows in full in one line wraps here, and only its first words show:
     // the file opened without a word about it (#6332).
     let at = [30.0, 50.0, 80.0, 62.0];
     let text = "These words take several lines in the font that shows them here";
     let document = area_document(text, at);
-    let import = |layers: &str, document: &str| {
-        let (d, notes) = crate::ai_alone(&private(&native_with_text(layers, document))).unwrap();
-        hidden_text(&d, &notes)
-    };
+    let import = |layers: &str, document: &str| hidden_text(&crate::ai_alone(&private(&native_with_text(layers, document))).unwrap().0);
     let object = framed_object(0, 0, at, RED_FILL, "f");
     let shown = layer("Art", true, &object);
-    let (over, notes) = import(&shown, &document);
-    assert_eq!((over.len(), notes.len()), (1, 1), "{notes:?}");
-    assert!(notes[0].starts_with("1 text object ") && notes[0].ends_with(&format!("(id {})", over[0])), "{notes:?}");
+    let (over, hiding) = import(&shown, &document);
+    assert_eq!((over.len(), &hiding), (1, &over));
     // The file itself shows only the first words in the frame: the rest was overset there too.
     let all = format!("/15 << /0 {} >>", text.len() + 1);
     assert_eq!(document.matches(&all).count(), 1);
-    let (over, notes) = import(&shown, &document.replace(&all, "/15 << /0 5 >>"));
-    assert_eq!((over.len(), notes), (1, vec![]));
-    // Type on a hidden layer isn't noted, and neither is type that fits.
-    let (over, notes) = import(&layer("Art", false, &object), &document);
-    assert_eq!((over.len(), notes), (1, vec![]));
+    let (over, hiding) = import(&shown, &document.replace(&all, "/15 << /0 5 >>"));
+    assert_eq!((over.len(), hiding), (1, vec![]));
+    // Type on a hidden layer isn't counted, and neither is type that fits.
+    let (over, hiding) = import(&layer("Art", false, &object), &document);
+    assert_eq!((over.len(), hiding), (1, vec![]));
     assert_eq!(import(&shown, &area_document("Short", at)), (vec![], vec![]));
 }
 
 #[test]
-fn the_note_on_hidden_text_names_twenty_text_objects_and_counts_the_rest() {
-    let at = [30.0, 50.0, 80.0, 62.0];
-    let document = area_document("These words take several lines in the font that shows them here", at);
-    let object = framed_object(0, 0, at, RED_FILL, "f");
-    for (count, more) in [(2, None), (20, None), (23, Some(3))] {
-        // One text object copied: each has the story's text in a frame of its own.
-        let (d, notes) = crate::ai_alone(&private(&native_with_text(&layer("Art", true, &object.repeat(count)), &document))).unwrap();
-        let (over, notes) = hidden_text(&d, &notes);
-        assert_eq!((over.len(), notes.len()), (count, 1), "{notes:?}");
-        let ids = over.iter().take(20).map(u64::to_string).collect::<Vec<_>>().join(", ");
-        let list = more.map_or(format!("(ids {ids})"), |more| format!("(ids {ids} and {more} more)"));
-        assert!(notes[0].starts_with(&format!("{count} text objects ")) && notes[0].ends_with(&list), "{notes:?}");
-    }
+fn a_blank_line_that_no_longer_fits_hides_no_text() {
+    // GUARDS: in a layout without character counts, a blank last line of vertical type that no longer
+    // fits counted as hidden text, although every letter shows (#6332).
+    let hidden = |last: &str| {
+        let text = format!("SS\r{last}\r");
+        let doc = vertical_text_document(&text_document(&[(&text, 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]), 0.0);
+        // A frame 20 points wide: one column of 14-point type.
+        let corners = [(8180, 8180), (8200, 8180), (8200, 8215), (8180, 8215), (8180, 8180)];
+        let segments: Vec<String> = corners.windows(2).map(|w| format!("{0} {1} {0} {1} {2} {3} {2} {3}", w[0].0, w[0].1, w[1].0, w[1].1)).collect();
+        let doc = doc
+            .replace("/0 << /0 [ 0 0 ] /2 << /1 2", &format!("/0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 /1 2", segments.join(" ")))
+            .replace(&format!(" /15 << /0 {} >>", text.len()), "");
+        assert!(doc.contains(&segments[0]) && !doc.contains("/15 <<"), "{doc}");
+        let (d, notes) = crate::ai_alone(&private(&native_with_text(&layer("Art", true, &text_object(0)), &doc))).unwrap();
+        let (over, hiding) = hidden_text(&d);
+        assert_eq!(over.len(), 1, "the second column doesn't fit: {notes:?}");
+        hiding == over
+    };
+    assert!(!hidden("   "));
+    assert!(hidden("SS"));
 }
 
 /// The notes on the type made from the text document are given once for the file, each with the count

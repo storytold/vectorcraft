@@ -153,10 +153,9 @@ impl<'a> StoryReads<'a> {
         self.read.get(&story)?.as_ref()?.own_scale(frame)
     }
 
-    /// Does `t`, made from story `story`, leave out text that the file shows
-    /// ([`Story::leaves_out_shown_text`])?
-    pub(super) fn leaves_out_shown_text(&self, story: u32, t: &vectorcraft_doc::TextObject) -> bool {
-        self.read.get(&story).and_then(Option::as_ref).is_some_and(|s| s.leaves_out_shown_text(t))
+    /// How much of its text the file shows in `t`, made from story `story` ([`Story::shown_text`]).
+    pub(super) fn shown_text(&self, story: u32, t: &vectorcraft_doc::TextObject) -> Option<vectorcraft_doc::ShownText> {
+        self.read.get(&story)?.as_ref()?.shown_text(t)
     }
 }
 

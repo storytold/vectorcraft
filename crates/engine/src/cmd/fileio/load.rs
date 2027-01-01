@@ -4390,7 +4390,10 @@ fn finish_type(
         fit_leading(&mut loaded.doc, line_heights);
     }
     redraw_dimensions(&mut loaded.doc);
-    let notes = Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded);
+    let mut notes = Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded);
+    // In the fonts the document opens with, and the frames as it ends up with them.
+    notes.extend(crate::cmd::typecmd::hidden_text_warning(&loaded.doc, loaded.doc.layers.iter().map(|l| &**l), true));
+    loaded.doc.text_shown.clear();
     add_type_notes(&mut loaded.warnings, notes);
     Ok(fonts)
 }
