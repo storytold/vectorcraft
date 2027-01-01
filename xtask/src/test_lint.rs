@@ -273,6 +273,8 @@
 //!   turn on `vectorcraft-plugins/test-steady`, so a loaded machine can end them ([`plugin_time`]). A
 //!   change to the crate's manifest that takes the feature away counts for every hit in the crate.
 //!   A change to a parent module declaration counts if the file had no hit at the base.
+//! - `plugin-api`: a plug-in manifest in a test names a key, a permission or a kind that is newer than its
+//!   `api`, so the app refuses the plug-in ([`plugin_api`]).
 //!
 //! - `unwalked-chunk`: a test looks for shapes in a frame and passes over the ones in a `Shape::PaintChunk`
 //!   ([`unwalked_chunk`]).
@@ -600,6 +602,7 @@ mod param_in_edit;
 mod path_slash;
 mod path_word;
 mod plain_appearance;
+mod plugin_api;
 mod plugin_time;
 mod private_guides;
 mod random_source;
@@ -784,6 +787,7 @@ pub enum Rule {
     SilentCut,
     SharedTest,
     PluginTime,
+    PluginApi,
     NameScanInLoop,
     RepeatScanInLoop,
     PairedSearch,
@@ -941,6 +945,7 @@ impl Rule {
         Rule::SilentCut,
         Rule::SharedTest,
         Rule::PluginTime,
+        Rule::PluginApi,
         Rule::NameScanInLoop,
         Rule::RepeatScanInLoop,
         Rule::PairedSearch,
@@ -1098,6 +1103,7 @@ impl Rule {
             Rule::SilentCut => "silent-cut",
             Rule::SharedTest => "shared-test",
             Rule::PluginTime => "plugin-time",
+            Rule::PluginApi => "plugin-api",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::RepeatScanInLoop => "repeat-scan-in-loop",
             Rule::PairedSearch => "paired-search",
@@ -1373,6 +1379,9 @@ impl Rule {
             }
             Rule::PluginTime => {
                 "add `vectorcraft-plugins = { workspace = true, features = [\"test-steady\"] }` to `[dev-dependencies]` in the Cargo.toml of the crate: 200 ms can pass while the machine compiles or runs other tests"
+            }
+            Rule::PluginApi => {
+                "give `api` the level that the message names, or leave out what needs it: the app refuses the manifest, so the plug-in can't be installed. If the test is about the refusal, check the error with `unwrap_err`, or say so in an allow comment"
             }
             Rule::NameScanInLoop => {
                 "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
@@ -1650,6 +1659,8 @@ pub struct Ctx {
     pub limits: short_limit::Limits,
     /// Where the interface's tests look for the messages that are translated.
     pub places: joined_values::Places,
+    /// The plug-in API levels that brought what a manifest can name.
+    pub levels: plugin_api::Levels,
     lints_off: loaded::LintsOff,
 }
 
@@ -1826,7 +1837,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let alternate_modules = alternate_modules(&overrides, sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
         let (helpers, limits) = (asserting_helpers(&sources), short_limit::limits(&sources));
         let manifests = undeclared_read::Manifests::of(&files, &read_work);
-        let places = joined_values::Places::read(root)?;
+        let (places, levels) = (joined_values::Places::read(root)?, plugin_api::Levels::read(root)?);
         let ctx = Ctx {
             helpers,
             ci_env,
@@ -1840,6 +1851,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             manifests,
             limits,
             places,
+            levels,
             lints_off,
         };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
@@ -1964,7 +1976,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let (helpers, lints_off) = (asserting_helpers(&beside), lints_off.clone());
     let manifests = undeclared_read::Manifests::of(files, &read_work);
     let limits = short_limit::limits(&beside);
-    let places = joined_values::Places::read(root)?;
+    let (places, levels) = (joined_values::Places::read(root)?, plugin_api::Levels::read(root)?);
     let ctx = Ctx {
         helpers,
         ci_env,
@@ -1978,6 +1990,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         manifests,
         limits,
         places,
+        levels,
         lints_off,
     };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
@@ -1996,6 +2009,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         // As they are now, so a read or a message that moved is not a new one.
         manifests: ctx.manifests.clone(),
         places: ctx.places.clone(),
+        levels: ctx.levels.clone(),
         lints_off: ctx.lints_off.clone(),
         ..Ctx::default()
     };
@@ -4566,6 +4580,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(silent_cut::hits(&file, inherited_cfgs));
     hits.extend(shared_test::hits(&file));
     hits.extend(plugin_time::hits(&file, inherited_cfgs, &ctx.short_crates));
+    hits.extend(plugin_api::hits(&file, inherited_cfgs, &ctx.levels));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
     hits.extend(repeat_scan::hits(&file, inherited_cfgs));
