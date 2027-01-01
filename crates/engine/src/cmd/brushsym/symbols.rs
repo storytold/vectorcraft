@@ -181,9 +181,9 @@ fn rename_natural_size(d: &mut Document, from: &str, to: &str) {
     }
 }
 
-/// Normalize art of `d` for a symbol definition: returns (art, natural size, center in the document). The
-/// gradients that effects fit to the shapes they make keep their look in the symbol
-/// ([`vectorcraft_render::effects::pinned_as_drawn`]).
+/// Normalise art for a symbol definition: returns (art, natural size, centre in the document).
+/// The gradients that effects fit to the shapes they make keep their look in the symbol
+/// ([`vectorcraft_render::effects::pinned_as_drawn`]). `d` is the document of the art.
 pub(crate) fn normalize(d: &Document, art: Node) -> Result<(Node, (f64, f64), Point)> {
     let b = art.geometric_bounds().ok_or_else(|| EngineError::Other("the art has no bounds".into()))?;
     let mut art = vectorcraft_render::effects::pinned_as_drawn(d, &art).unwrap_or(art);

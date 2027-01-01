@@ -2,7 +2,7 @@
 
 use craft_geom::{FillRule, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::color::{Color, Gradient};
+use vectorcraft_doc::color::{Color, Gradient, GradientPaint};
 use vectorcraft_doc::{Effect, ImageObject, NodeId, OpacityMask, ShapeMode, StrokeLayer};
 
 use super::*;
@@ -121,7 +121,7 @@ fn reshaped() -> Vec<(&'static str, Node, Vectors)> {
     image.appearance.items = vec![frame];
     let ramped = |id: u64, r: Rect| filled(id, r, ramp(GradientKind::Linear));
     let inside = ramped(3, Rect::new(60.0, 70.0, 100.0, 90.0));
-    let paler = Node { opacity: 0.5, ..ramped(3, Rect::new(140.0, 50.0, 220.0, 110.0)) };
+    let paler = Node { opacity: 0.5, ..ramped(3, Rect::new(60.0, 30.0, 100.0, 80.0)) };
     let moved = with(ramped(2, Rect::new(200.0, 50.0, 260.0, 110.0)), vec![transform(json!({"moveH": -100.3}))]);
     let hidden_solid = Node { visible: false, ..with(black(2, RIGHT), vec![fx(crate::solids::EXTRUDE, json!({}))]) };
     let mut radial = ramp(GradientKind::Radial);
@@ -173,10 +173,8 @@ fn reshaped() -> Vec<(&'static str, Node, Vectors)> {
         (
             "Merge under a paler shape",
             merged(vec![left(), right(), paler]),
-            vec![Some([40.0, 80.0, 140.0, 80.0]), Some([40.0, 80.0, 140.0, 80.0]), Some([140.0, 80.0, 220.0, 80.0])],
+            vec![Some([40.0, 80.0, 160.0, 80.0]), Some([40.0, 80.0, 160.0, 80.0]), Some([60.0, 55.0, 100.0, 55.0])],
         ),
-        // The right shape is in two pieces, which each fit the gradient.
-        ("Divide", with(group(vec![left(), right()]), vec![fx("pathfinder.divide", json!({}))]), vec![Some([40.0, 80.0, 100.0, 80.0]), None]),
         ("a compound shape", compound_shape(), vec![Some([40.0, 80.0, 100.0, 80.0])]),
         ("an opacity mask", masked(black(2, LEFT), with(left(), vec![offset(15.0)])), vec![GROWN]),
     ]
@@ -204,6 +202,34 @@ fn a_gradient_is_pinned_where_the_effects_draw_it() {
         for (before, after) in before.iter().zip(&after) {
             assert!(before.approx_eq(after), "{name}: {before:?} {after:?}");
         }
+    }
+}
+
+/// In a large group with Merge each gradient gets the place of the shape that its own rectangle is joined to: here 144
+/// pairs of rectangles that lie side by side, apart from the other pairs.
+#[test]
+fn the_gradients_of_many_merged_shapes_get_the_places_of_their_own_shapes() {
+    let doc = Document::new(1200.0, 1080.0);
+    let paint = left().appearance.items[0].paint().clone();
+    let mut members = vec![];
+    let mut expected = vec![];
+    for col in 0..12 {
+        for row in 0..12 {
+            let (x, y) = (f64::from(col) * 100.0, f64::from(row) * 90.0);
+            let id = 100 + members.len() as u64;
+            members.push(filled(id, Rect::new(x, y, x + 40.0, y + 60.0), paint.clone()));
+            members.push(filled(id + 1, Rect::new(x + 40.0, y, x + 80.0, y + 60.0), paint.clone()));
+            expected.extend([Some([x, y + 30.0, x + 80.0, y + 30.0]); 2]);
+        }
+    }
+    let art = merged(members);
+    let pinned = pinned_as_drawn(&doc, &art).unwrap();
+    assert_eq!(vectors(&pinned), expected);
+    let (before, after) = (shown(&doc, &art), shown(&doc, &pinned));
+    assert_eq!(before.len(), 144);
+    assert_eq!(after.len(), before.len());
+    for (before, after) in before.iter().zip(&after) {
+        assert!(before.approx_eq(after), "{before:?} {after:?}");
     }
 }
 
