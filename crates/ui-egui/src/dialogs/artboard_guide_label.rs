@@ -70,7 +70,7 @@ fn open(app: &mut VectorcraftApp, indices: &[usize], mut request: ColorRequest) 
     let document = (st.uid, st.reverts, st.history_restores, st.rollbacks);
     let Some(dialogs) = app.dialogs() else { return };
     request.key = "artboardGuideLabel".into();
-    let dialog = ColorPickerDialog::from_request(request).swatch_view(super::color_picker::swatch_view(app));
+    let dialog = super::color_picker::with_screen_swatches(app, ColorPickerDialog::from_request(request));
     let id = dialogs.with(|host| host.open(dialog));
     app.object_dialogs.artboard_guide_label = Some(Pick { id, document, boards });
 }

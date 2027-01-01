@@ -530,9 +530,32 @@ fn read_by(results: &[String], i: usize, input: Option<&str>) -> Option<usize> {
     }
 }
 
-/// Does a blur reach the result of filter `f`: is an `feGaussianBlur` or `feDropShadow` with a
-/// `stdDeviation` other than zero its last primitive, or one that the last reads, also through others?
-/// The result of a primitive without a size ([`without_size`]) is clear and holds no blur.
+/// The `stdDeviation` of blur or shadow `n` along x and y, as usvg reads it. Without one it is 2 for
+/// a shadow and 0 for a blur. One number is for both axes, a negative one is zero, and so are both
+/// for a list of more than two. `None` for other primitives.
+fn deviations(n: roxmltree::Node) -> Option<(f64, f64)> {
+    let default = match n.tag_name().name() {
+        "feDropShadow" => 2.0,
+        "feGaussianBlur" => 0.0,
+        _ => return None,
+    };
+    let Some(value) = n.attribute("stdDeviation") else { return Some((default, default)) };
+    let (x, y) = match numbers(value)?[..] {
+        [both] => (both, both),
+        [x, y] => (x, y),
+        _ => (0.0, 0.0),
+    };
+    Some((x.max(0.0), y.max(0.0)))
+}
+
+/// Is primitive `n` an `feGaussianBlur` or `feDropShadow` with a `stdDeviation` other than zero?
+fn blurs(n: roxmltree::Node) -> bool {
+    deviations(n).is_some_and(|(x, y)| x > 0.0 || y > 0.0)
+}
+
+/// Does a blur reach the result of filter `f`: is a primitive that blurs ([`blurs`]) its last one, or one
+/// that the last reads, also through others? The result of a primitive without a size ([`without_size`])
+/// is clear and holds no blur.
 fn blurs_result(f: roxmltree::Node) -> bool {
     let primitives = primitives_of(f);
     let results = results_of(&primitives);
@@ -544,12 +567,8 @@ fn blurs_result(f: roxmltree::Node) -> bool {
         if reached.get(i) != Some(&true) || without_size(*p) {
             continue;
         }
-        if let name @ ("feGaussianBlur" | "feDropShadow") = p.tag_name().name() {
-            // Without one a shadow is blurred by 2 and a blur does nothing.
-            let blurred = |v: &str| numbers(v).is_some_and(|v| v.iter().any(|d| *d > 0.0));
-            if p.attribute("stdDeviation").map_or(name == "feDropShadow", blurred) {
-                return true;
-            }
+        if blurs(*p) {
+            return true;
         }
         for from in inputs_of(*p).into_iter().filter_map(|input| read_by(&results, i, input)) {
             if let Some(r) = reached.get_mut(from) {
@@ -558,6 +577,31 @@ fn blurs_result(f: roxmltree::Node) -> bool {
         }
     }
     false
+}
+
+/// Does filter `f` draw the same whichever way the pixels it runs on are turned against its user
+/// space? It does when no primitive has a subregion of its own and each one works pixel by pixel, or
+/// moves the object itself or blurs it evenly. resvg cuts the results to the upright box around a
+/// turned region, so a result that is moved or blurred again, such as the blurred object that an
+/// `feDropShadow` moves, could bring in what the region cuts off.
+fn runs_any_way(f: roxmltree::Node) -> bool {
+    let primitives = primitives_of(f);
+    let results = results_of(&primitives);
+    primitives.iter().enumerate().all(|(i, n)| {
+        let own = ["x", "y", "width", "height"].iter().any(|a| n.has_attribute(*a));
+        let reads_object = || inputs_of(*n).into_iter().all(|input| read_by(&results, i, input).is_none());
+        let even = || deviations(*n).is_some_and(|(x, y)| x == y);
+        // Without a `dx` or a `dy` a shadow moves by 2.
+        let stays = || ["dx", "dy"].iter().all(|k| n.attribute(*k).and_then(numbers).is_some_and(|v| matches!(v[..], [d] if d == 0.0)));
+        let turns = match n.tag_name().name() {
+            "feBlend" | "feColorMatrix" | "feComponentTransfer" | "feComposite" | "feFlood" | "feMerge" => true,
+            "feOffset" => reads_object(),
+            "feGaussianBlur" => reads_object() && even(),
+            "feDropShadow" => reads_object() && even() && (stays() || !blurs(*n)),
+            _ => false,
+        };
+        turns && !own
+    })
 }
 
 /// Which of `primitives` has the subregion that an `feTile` repeats: the one its `in` names, or
@@ -659,10 +703,12 @@ fn hex(c: svgtypes::Color) -> String {
 
 /// The `flood-color` and `flood-opacity` of element `n` as SVG 1.1 writes them ([`svg11`]): a color
 /// as `#rrggbb` with its alpha multiplied into the opacity, and the opacity as a number. A
-/// `flood-color` that isn't a color is written as it is.
+/// `flood-color` that isn't a color is written as it is. As usvg reads it, `inherit` is the value of the
+/// element around `n`, and the default where that has none.
 fn flood_attributes(n: roxmltree::Node) -> String {
     let mut out = String::new();
-    let flood = n.attribute("flood-color");
+    let value = |name: &str| n.attribute(name).and_then(|v| if v == "inherit" { n.parent_element()?.attribute(name) } else { Some(v) });
+    let flood = value("flood-color");
     let parsed = flood.and_then(color);
     match (flood, parsed) {
         (_, Some(c)) => out.push_str(&format!(" flood-color=\"{}\"", hex(c))),
@@ -670,7 +716,7 @@ fn flood_attributes(n: roxmltree::Node) -> String {
         (None, None) => {}
     }
     let alpha = parsed.map_or(1.0, |c| f64::from(c.alpha) / 255.0);
-    let given = n.attribute("flood-opacity");
+    let given = value("flood-opacity");
     if given.is_some() || alpha < 1.0 {
         let o = given.and_then(opacity).unwrap_or(1.0);
         out.push_str(&format!(" flood-opacity=\"{}\"", decimal(alpha * o)));
@@ -745,17 +791,35 @@ fn write_svg11(n: roxmltree::Node, result: Option<&str>, inputs: &Inputs, out: &
     Some(())
 }
 
-/// `feDropShadow` `n` as its SVG 1.1 equivalent ([`svg11`]) on `input`, giving `result` when set,
-/// with `names` (unused elsewhere in the filter) for the offset shadow and the colored one.
-fn write_drop_shadow(n: roxmltree::Node, input: &str, result: Option<&str>, names: (String, String), out: &mut String) {
-    let attr = |k: &str, default: &str| escaped(n.attribute(k).unwrap_or(default));
+/// The `color-interpolation-filters` of primitive `n` as it is written on those that take its place,
+/// empty when it has none.
+fn space_attribute(n: roxmltree::Node) -> String {
+    n.attribute("color-interpolation-filters").map(|v| format!(" color-interpolation-filters=\"{}\"", escaped(v))).unwrap_or_default()
+}
+
+/// What `feDropShadow` `n` draws under its input `input`, as the SVG 1.1 primitives Filter Effects gives
+/// ([`svg11`]): the blur, its offset with the result `offset`, and the flood composited into that with
+/// the result `shadow`.
+fn write_shadow(n: roxmltree::Node, input: &str, (offset, shadow): (&str, &str), out: &mut String) {
     // An offset that isn't a number is the shadow's default 2, as usvg reads it (an `feOffset`'s is 0).
     let offset_by = |k: &str| {
         let v = n.attribute(k).filter(|v| <svgtypes::Number as std::str::FromStr>::from_str(v).is_ok()).unwrap_or("2");
         escaped(v)
     };
-    let space = n.attribute("color-interpolation-filters").map(|v| format!(" color-interpolation-filters=\"{}\"", escaped(v))).unwrap_or_default();
-    let (input, offset, shadow) = (escaped(input), escaped(&names.0), escaped(&names.1));
+    let (input, offset, shadow, space) = (escaped(input), escaped(offset), escaped(shadow), space_attribute(n));
+    out.push_str(&format!(
+        "<feGaussianBlur in=\"{input}\" stdDeviation=\"{}\"{space}/><feOffset dx=\"{}\" dy=\"{}\" result=\"{offset}\"{space}/><feFlood{}{space}/><feComposite in2=\"{offset}\" operator=\"in\" result=\"{shadow}\"{space}/>",
+        escaped(n.attribute("stdDeviation").unwrap_or("2")),
+        offset_by("dx"),
+        offset_by("dy"),
+        flood_attributes(n),
+    ));
+}
+
+/// `feDropShadow` `n` as its SVG 1.1 equivalent ([`svg11`]) on `input`, giving `result` when set,
+/// with `names` (unused elsewhere in the filter) for the offset shadow and the colored one.
+fn write_drop_shadow(n: roxmltree::Node, input: &str, result: Option<&str>, names: (String, String), out: &mut String) {
+    write_shadow(n, input, (&names.0, &names.1), out);
     let mut region = String::new();
     for k in ["x", "y", "width", "height"] {
         if let Some(v) = n.attribute(k) {
@@ -764,11 +828,10 @@ fn write_drop_shadow(n: roxmltree::Node, input: &str, result: Option<&str>, name
     }
     let result = result.map(|r| format!(" result=\"{}\"", escaped(r))).unwrap_or_default();
     out.push_str(&format!(
-        "<feGaussianBlur in=\"{input}\" stdDeviation=\"{}\"{space}/><feOffset dx=\"{}\" dy=\"{}\" result=\"{offset}\"{space}/><feFlood{}{space}/><feComposite in2=\"{offset}\" operator=\"in\" result=\"{shadow}\"{space}/><feMerge{region}{result}{space}><feMergeNode in=\"{shadow}\"/><feMergeNode in=\"{input}\"/></feMerge>",
-        attr("stdDeviation", "2"),
-        offset_by("dx"),
-        offset_by("dy"),
-        flood_attributes(n),
+        "<feMerge{region}{result}{}><feMergeNode in=\"{}\"/><feMergeNode in=\"{}\"/></feMerge>",
+        space_attribute(n),
+        escaped(&names.1),
+        escaped(input),
     ));
 }
 
@@ -1155,13 +1218,23 @@ fn names_current_color(a: &roxmltree::Attribute) -> bool {
 
 /// Does filter element `n` look different outside its document: does an element of the filter
 /// have a `class` or use `currentColor`, can the document's style sheets (`styles`, [`Styles::of`]
-/// its document) reach it, or does an ancestor set `color-interpolation-filters` or a `style`?
+/// its document) reach it, or does an ancestor set `color-interpolation-filters` or a `style` other than
+/// `display`?
 pub fn depends_on_styles(n: roxmltree::Node, styles: &Styles) -> bool {
     styles.reach_filters
         || n.descendants().filter_map(|e| e.attribute("id")).any(|id| styles.ids.contains(id))
         || n.descendants().any(|e| e.attributes().any(|a| styles.attrs.contains(a.name())))
         || n.descendants().any(|e| e.attribute("class").is_some() || e.attributes().any(|a| names_current_color(&a)))
-        || n.ancestors().skip(1).any(|a| a.attribute("color-interpolation-filters").is_some() || a.attribute("style").is_some())
+        || n.ancestors()
+            .skip(1)
+            .any(|a| a.attribute("color-interpolation-filters").is_some() || a.attribute("style").is_some_and(|style| !sets_only_display(style)))
+}
+
+/// Does `style`, the value of a `style` attribute, set nothing but `display`? A filter in an undisplayed
+/// element works as it does in another (<https://www.w3.org/TR/SVG11/filters.html#FilterElement>).
+fn sets_only_display(style: &str) -> bool {
+    let sets_display = |declaration: &str| declaration.split_once(':').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("display"));
+    style.split(';').all(|declaration| declaration.trim().is_empty() || sets_display(declaration))
 }
 
 /// The SVG filters of SVG document `doc` (read from `text`) that [`check`] takes, as (name, the
@@ -1837,21 +1910,24 @@ impl Canvas {
     }
 
     /// The `dx` and `dy` that move the input of primitive `n`, an `feOffset` or `feDropShadow`, by
-    /// the nearest whole pixels: resvg drops what is left of a pixel.
+    /// the nearest whole pixels along the canvas's rows and columns: resvg drops what is left of a
+    /// pixel, and moves it along them also when the user space is turned on the canvas.
     fn offsets(&self, n: roxmltree::Node) -> Attributes {
         let default = match n.tag_name().name() {
             "feOffset" => 0.0,
             "feDropShadow" => 2.0,
             _ => return vec![],
         };
-        // The pixels a unit is, along the rows and the columns, as resvg measures them.
+        let number = |v| <svgtypes::Number as std::str::FromStr>::from_str(v).ok();
+        let [dx, dy] = ["dx", "dy"].map(|k| n.attribute(k).and_then(number).map_or(default, |v| v.0));
         let [a, b, c, d, _, _] = self.outer.as_coeffs();
-        [("dx", a.hypot(c) * self.unit.0), ("dy", b.hypot(d) * self.unit.1)]
+        let (ux, uy) = self.unit;
+        let moved = [dx * (a * ux) + dy * (c * uy), dx * (b * ux) + dy * (d * uy)];
+        // The pixels a unit is, along the rows and the columns, as resvg measures them.
+        [("dx", moved[0], a.hypot(c) * ux), ("dy", moved[1], b.hypot(d) * uy)]
             .into_iter()
-            .filter_map(|(k, pixels)| {
-                let number = |v| <svgtypes::Number as std::str::FromStr>::from_str(v).ok();
-                let v = n.attribute(k).and_then(number).map_or(default, |v| v.0);
-                let whole = (v * pixels).round();
+            .filter_map(|(k, moved, pixels)| {
+                let whole = moved.round();
                 // A quarter of a pixel more keeps it from rounding to the pixel before.
                 let v = if whole == 0.0 { 0.0 } else { (whole + 0.25 * whole.signum()) / pixels };
                 v.is_finite().then(|| (k, v.to_string()))
@@ -1860,8 +1936,7 @@ impl Canvas {
     }
 
     /// A primitive's subregion on whole pixels of the canvas, its sides along x and along y at
-    /// `lines` ([`on_lines`]). In a turned view, where the canvas's lines don't run along them, only
-    /// sides that go `Around` are changed.
+    /// `lines` ([`on_lines`]). Sides that the canvas's lines don't run along stay as they are.
     fn subregion(&self, [x, y]: [Option<(f64, f64)>; 2], lines: [Lines; 2]) -> Attributes {
         let mut set = vec![];
         let [within_x, within_y] = lines.map(|l| if l == Lines::Size { self.region } else { self.cut });
@@ -1869,15 +1944,8 @@ impl Canvas {
             (x, "x", "width", (within_x.x0, within_x.x1), lines[0], along_axis(self.outer, 0)),
             (y, "y", "height", (within_y.y0, within_y.y1), lines[1], along_axis(self.outer, 1)),
         ] {
-            let Some(sides) = sides else { continue };
-            let (lo, hi) = match map {
-                Some(map) => on_lines(sides, within, lines, map),
-                None if lines == Lines::Around => {
-                    let room = edge_room(self.outer);
-                    (sides.0 - room, sides.1 + room)
-                }
-                None => continue,
-            };
+            let (Some(sides), Some(map)) = (sides, map) else { continue };
+            let (lo, hi) = on_lines(sides, within, lines, map);
             if spans(lo, hi - lo) {
                 set.extend([(from, lo.to_string()), (size, (hi - lo).to_string())]);
             }
@@ -2163,9 +2231,11 @@ pub struct SvgFilterFx {
     needs_input: bool,
     /// Does a blur reach its result ([`blurs_result`])?
     blurs: bool,
+    /// Does it draw the same whichever way the pixels it runs on are turned ([`runs_any_way`])?
+    any_way: bool,
     /// The edit that leaves out the object when it is drawn unchanged over the rest of the result
-    /// ([`under_source`]): on coarser pixels the filter runs without that layer, and the object
-    /// is drawn over its result at the raster's own pixels.
+    /// ([`under_source`]): on coarser pixels, or ones turned against the raster's, the filter runs
+    /// without that layer, and the object is drawn over its result at the raster's own pixels.
     under: Option<Box<Under>>,
     /// The sides, in user units, that the last primitive cuts the result to ([`cut_of`]).
     cut: [Option<(f64, f64)>; 2],
@@ -2179,18 +2249,20 @@ struct Under {
     put: String,
     /// Does the last primitive composite in linear RGB (`color-interpolation-filters`)?
     linear: bool,
-    /// How many primitives the filter has, the last one included.
+    /// How many primitives the filter has after the edit.
     primitives: usize,
 }
 
 /// The edit that removes the top layer from filter `f` of a wrapped filter ([`wrap`], `head` the
 /// length of what comes before `f`) when its result is `SourceGraphic` drawn over the rest: the
-/// last `feMergeNode` of a last `feMerge` that keeps another node, or a last `feComposite`
-/// (`over`) or `feBlend` (`normal`) whose `in` is `SourceGraphic`, replaced by its `in2`.
-/// Attribute values are matched as written, as usvg reads them. `None` for any other filter, when
-/// that last primitive has a subregion of its own (`x`, `y`, `width` or `height`), and when its
-/// `color-interpolation-filters` is neither `sRGB` nor `linearRGB` (the default).
-fn under_source(f: roxmltree::Node, head: usize) -> Option<Under> {
+/// last `feMergeNode` of a last `feMerge` that keeps another node, a last `feComposite` (`over`) or
+/// `feBlend` (`normal`) whose `in` is `SourceGraphic`, replaced by its `in2`, or a last
+/// `feDropShadow` of `SourceGraphic`, replaced by its shadow ([`write_shadow`]). Attribute values are
+/// matched as written, as usvg reads them. `None` for any other filter, when that last primitive has
+/// a subregion of its own (`x`, `y`, `width` or `height`), when its `color-interpolation-filters` is
+/// neither `sRGB` nor `linearRGB` (the default), and for a shadow in units of the object's box
+/// (`box_units`), to which usvg would cut the shadow's flood.
+fn under_source(f: roxmltree::Node, head: usize, box_units: bool) -> Option<Under> {
     let last = f.children().rfind(roxmltree::Node::is_element)?;
     if ["x", "y", "width", "height"].iter().any(|a| last.has_attribute(*a)) {
         return None;
@@ -2200,28 +2272,35 @@ fn under_source(f: roxmltree::Node, head: usize) -> Option<Under> {
         Some("sRGB") => false,
         Some(_) => return None,
     };
+    let before = f.children().filter(roxmltree::Node::is_element).skip(1).count();
     let source = |n: roxmltree::Node| n.attribute("in") == Some("SourceGraphic");
     let normal = |a: Option<&str>, default: &str, wanted: &str| a.unwrap_or(default) == wanted;
-    let (cut, put) = match last.tag_name().name() {
+    // What to put in place of what, and how many primitives there are then in place of the last one.
+    let (cut, put, instead) = match last.tag_name().name() {
         "feMerge" => {
             let nodes: Vec<_> = last.children().filter(roxmltree::Node::is_element).collect();
             let top = nodes.last().copied().filter(|n| source(*n))?;
-            (nodes.len() >= 2).then_some((top.range(), String::new()))?
+            (nodes.len() >= 2).then_some((top.range(), String::new(), 1))?
         }
-        "feComposite" if source(last) && normal(last.attribute("operator"), "over", "over") => (last.range(), kept_input(last)),
-        "feBlend" if source(last) && normal(last.attribute("mode"), "normal", "normal") => (last.range(), kept_input(last)),
+        "feComposite" if source(last) && normal(last.attribute("operator"), "over", "over") => (last.range(), kept_input(last), 1),
+        "feBlend" if source(last) && normal(last.attribute("mode"), "normal", "normal") => (last.range(), kept_input(last), 1),
+        // The first primitive reads the source without an `in` too.
+        "feDropShadow" if !box_units && (source(last) || (before == 0 && !last.has_attribute("in"))) => {
+            let mut shadow = String::new();
+            write_shadow(last, "SourceGraphic", ("vcOffset", "vcShadow"), &mut shadow);
+            (last.range(), shadow, 4)
+        }
         _ => return None,
     };
     let cut = cut.start.checked_sub(head)?..cut.end.checked_sub(head)?;
-    let primitives = f.children().filter(roxmltree::Node::is_element).count();
-    Some(Under { cut, put, linear, primitives })
+    Some(Under { cut, put, linear, primitives: before + instead })
 }
 
 /// The `in2` of a last `feComposite` or `feBlend`, as the one node of an `feMerge` that passes it
 /// on unchanged (no `in2`: the previous result, as for the node), in the primitive's own
 /// `color-interpolation-filters` when it has one.
 fn kept_input(n: roxmltree::Node) -> String {
-    let space = n.attribute("color-interpolation-filters").map_or(String::new(), |v| format!(" color-interpolation-filters=\"{}\"", escaped(v)));
+    let space = space_attribute(n);
     match n.attribute("in2") {
         Some(i) => format!("<feMerge{space}><feMergeNode in=\"{}\"/></feMerge>", escaped(i)),
         None => format!("<feMerge{space}><feMergeNode/></feMerge>"),
@@ -2397,15 +2476,16 @@ impl SvgFilterFx {
                 .map(f64::abs)
                 .fold(0.0, f64::max)
         };
-        let (window, blur) = (largest(&["radius", "kernelUnitLength"]), largest(&["stdDeviation"]));
+        let window = largest(&["radius", "kernelUnitLength"]);
+        let blur = f.children().filter_map(deviations).map(|(x, y)| x.max(y)).fold(0.0, f64::max);
         let box_units = f.attribute("primitiveUnits").is_some_and(|u| u.trim() == "objectBoundingBox");
         let boxed_shadow = box_units && f.children().any(|n| n.tag_name().name() == "feDropShadow");
         let fitted = fitted(f, user);
         let scale = scale_param(p);
-        let under = under_source(f, head).map(Box::new);
+        let under = under_source(f, head, box_units).map(Box::new);
         let cut = cut_of(f);
         let needs_input = needs_input(f);
-        let blurs = blurs_result(f);
+        let (blurs, any_way) = (blurs_result(f), runs_any_way(f));
         Some(Self {
             xml,
             scale,
@@ -2420,6 +2500,7 @@ impl SvgFilterFx {
             fitted,
             needs_input,
             blurs,
+            any_way,
             under,
             cut,
         })
@@ -2611,44 +2692,42 @@ impl SvgFilterFx {
         }
         // Art that draws no pixels still has a box: the whole raster stands for it.
         let (x0, y0, x1, y1) = drawn_box(data, w, h).unwrap_or((0, 0, w, h));
-        let user = self.to_doc();
+        let drawn = Rect::new(x0 as f64, y0 as f64, x1 as f64, y1 as f64);
+        let to_user = self.to_doc().inverse() * space.to_doc;
+        // The object's box in filter user space, when the raster shows the document turned or
+        // mirrored. With `axes` it is measured on the canvas instead.
+        let turned = (self.axes == Affine::IDENTITY && !is_upright(space.to_doc)).then(|| mapped_box(data, w, to_user, drawn));
+        // Do the canvas's rows and columns run along the raster's, and not along the user space's axes?
+        let on_raster = self.axes == Affine::IDENTITY && turned.is_none_or(|b| self.runs_turned(space, b));
         // Filter user space → the small canvas, and the small canvas → the raster's pixels.
-        let (sw, sh, outer, back) = if self.axes == Affine::IDENTITY {
-            let s = self.resolution(space, (x1 - x0).max(y1 - y0) as f64);
-            let (sw, sh) = ((w as f64 * s).ceil().max(1.0) as u32, (h as f64 * s).ceil().max(1.0) as u32);
-            (sw, sh, Affine::scale(s) * space.to_doc.inverse() * user, Affine::scale(1.0 / s))
-        } else {
-            // The canvas measures the costly lengths in its own pixels.
-            let drawn = Rect::new(x0 as f64, y0 as f64, x1 as f64, y1 as f64);
-            let Some(canvas) = self.turned_canvas(w, h, raster_resolution(space), drawn, space) else { return };
-            canvas
-        };
+        let Some((sw, sh, outer, back)) = self.canvas_on((w, h), drawn, space, on_raster) else { return };
         // On a canvas other than the raster itself, the source and the region are put on the
-        // canvas's whole pixels here: resvg would move an edge that falls inside a pixel.
-        let placed = back != Affine::IDENTITY && !self.fitted;
+        // canvas's whole pixels here: resvg would move an edge that falls inside a pixel. A region
+        // that is turned on the raster is grown past the pixels it touches ([`covering`]).
+        let placed = !self.fitted && (back != Affine::IDENTITY || !lines_up(outer));
         // The source as an image, its size, the map from its pixels to filter user space, and the
         // object's box there, which the region and a primitive's lengths in the object's box are
-        // measured against. In the document's axes that is the box of the raster's drawn pixels, also
-        // when the image is their average on the canvas's pixels, whose box can be larger. In a
-        // turned or skewed user space the source is first drawn onto the canvas's pixels, whose
-        // rows and columns run along the user space's axes, and cut to the pixels it draws there:
-        // the image then lies along those axes, and its box is the box of the art in the user space,
-        // not of the raster's box turned into it.
+        // measured against. Without `axes` that is the box of the raster's drawn pixels, also
+        // when the image is their average on the canvas's pixels, whose box can be larger. On a
+        // canvas along the user space's axes the image is cut to the art on that grid, or to the
+        // samples of those pixels for a `fitted` filter. With `axes`, and for a `fitted` filter, which
+        // usvg measures itself, the image's box is the object's box in user space.
         let on_grid = |x: usize, y: usize| outer.inverse() * Affine::translate(Vec2::new(x as f64, y as f64));
-        let source = if self.axes == Affine::IDENTITY {
-            let place = user.inverse() * space.to_doc * Affine::translate(Vec2::new(x0 as f64, y0 as f64));
-            let b = place.transform_rect_bbox(Rect::new(0.0, 0.0, (x1 - x0) as f64, (y1 - y0) as f64));
-            if placed {
-                let [across, ..] = back.as_coeffs();
-                cut_to_art(&shrunk(data, w, sw as usize, sh as usize, across), sw as usize, sh as usize)
-                    .map(|(png, cx, cy, iw, ih)| (png, iw, ih, on_grid(cx, cy), b))
-            } else {
+        let source = if on_raster {
+            let place = to_user * Affine::translate(drawn.origin().to_vec2());
+            let b = turned.unwrap_or_else(|| place.transform_rect_bbox(Rect::new(0.0, 0.0, drawn.width(), drawn.height())));
+            if back == Affine::IDENTITY || self.fitted {
                 png_of(data, w, x0, y0, x1, y1).map(|png| (png, x1 - x0, y1 - y0, place, b))
+            } else {
+                let [across, ..] = back.as_coeffs();
+                let (sw, sh) = (sw as usize, sh as usize);
+                cut_to_art(&shrunk(data, w, sw, sh, across), sw, sh, || (0, 0, sw, sh)).map(|(png, cx, cy, iw, ih)| (png, iw, ih, on_grid(cx, cy), b))
             }
         } else {
-            on_canvas(data, w, h, sw, sh, outer * user.inverse() * space.to_doc).map(|(png, cx, cy, iw, ih)| {
-                let place = on_grid(cx, cy);
-                (png, iw, ih, place, place.transform_rect_bbox(Rect::new(0.0, 0.0, iw as f64, ih as f64)))
+            on_canvas(data, w, h, (sw, sh), outer * to_user, drawn, self.fitted).map(|(png, to_canvas, iw, ih)| {
+                let place = outer.inverse() * to_canvas;
+                let own = || place.transform_rect_bbox(Rect::new(0.0, 0.0, iw as f64, ih as f64));
+                (png, iw, ih, place, turned.filter(|_| !self.fitted).unwrap_or_else(own))
             })
         };
         let Some((png, iw, ih, place, b)) = source else { return };
@@ -2662,8 +2741,10 @@ impl SvgFilterFx {
         let canvas = Canvas { outer, region, cut, cut_by_last: self.cut.map(|sides| sides.is_some()), unit, placed };
         let in_region = |xml: &str| if placed { canvas.written(xml) } else { canvas.written(&self.with_region(xml, b)?) };
         // An image on the canvas's own pixels is taken pixel for pixel: `outer` and `place` multiply
-        // to a move by whole pixels only up to rounding, and smoothing would soften it.
-        let rendering = if placed { " style=\"image-rendering:optimizeSpeed\"" } else { "" };
+        // to a move by whole pixels only up to rounding, and smoothing would soften it. A fitted
+        // filter can have finer image pixels than the canvas.
+        let on_pixels = !self.fitted || ((outer * place).as_coeffs()[0] - 1.0).abs() < 1e-9;
+        let rendering = if on_pixels { " style=\"image-rendering:optimizeSpeed\"" } else { "" };
         let encoded = base64(&png);
         let tree_of = |xml: Option<String>| -> Option<usvg::Tree> {
             let drawn = with_id(&xml?, DRAWN_ID)?;
@@ -2676,11 +2757,12 @@ impl SvgFilterFx {
             );
             usvg::Tree::from_str(&svg, &options_with(Some(png.clone()), None)).ok().filter(|t| has_filter(t.root()))
         };
-        // On coarser pixels than the raster's, a filter that ends by drawing the object unchanged
-        // over the rest runs without that layer, and the object is drawn over it afterwards inside
-        // the region usvg resolved. That holds only when usvg reads every primitive. In a turned or skewed user space the object's box is measured on the coarse canvas, so a
-        // region measured against it could cut off the object's own edge: there the whole filter
-        // runs on the canvas.
+        // On coarser pixels than the raster's, or pixels turned against them, a filter that ends by
+        // drawing the object unchanged over the rest runs without that layer, and the object is drawn
+        // over it afterwards inside the region usvg resolved. That holds only when usvg reads every
+        // primitive. With `axes` the object's box is measured on the coarse canvas, so a region
+        // measured against it could cut off the object's own edge: there the whole filter runs on
+        // the canvas.
         let Some(mut small) = tiny_skia::Pixmap::new(sw, sh) else { return };
         let draws = |pixmap: &tiny_skia::Pixmap| pixmap.pixels().iter().any(|p| p.alpha() > 0);
         let top = self.under.as_ref().filter(|_| back != Affine::IDENTITY && self.axes == Affine::IDENTITY).and_then(|under| {
@@ -2727,6 +2809,11 @@ impl SvgFilterFx {
             resvg::render(&tree, tiny_skia::Transform::identity(), &mut small.as_mut());
         }
         let out = if back == Affine::IDENTITY {
+            // resvg ran the filter on the upright box around a region that is turned on the raster.
+            if !lines_up(outer) {
+                let Some(mask) = region_mask(w as u32, h as u32, outer, cut) else { return };
+                small.apply_mask(&mask);
+            }
             small
         } else {
             let Some(mut full) = tiny_skia::Pixmap::new(w as u32, h as u32) else { return };
@@ -2752,8 +2839,32 @@ impl SvgFilterFx {
         }
     }
 
-    /// The canvas a filter whose user space is turned, skewed or scaled unevenly runs on, for a
-    /// `w` × `h` raster lying in the document as `space` says, at resolution `s`
+    /// Can the filter run along the rows and columns of a raster that shows the document turned or
+    /// mirrored, for an object whose box in filter user space is `b`? It can when it draws the same
+    /// whichever way its pixels are turned ([`runs_any_way`]), a blur is as even on them as in user
+    /// space, and its region holds all of the object: what it cuts off is then not moved or blurred.
+    fn runs_turned(&self, space: &PixelSpace, b: Rect) -> bool {
+        let r = self.region_in(b).inflate(1e-9 * b.width(), 1e-9 * b.height());
+        let holds = r.x0 <= b.x0 && r.y0 <= b.y0 && r.x1 >= b.x1 && r.y1 >= b.y1;
+        self.any_way && !self.fitted && holds && (!self.blurs || crate::reshape::is_similarity(space.to_doc))
+    }
+
+    /// The canvas the filter runs on for a `w` × `h` raster lying in the document as `space` says,
+    /// whose art draws within `drawn` (raster pixels): along the raster's rows and columns when
+    /// `on_raster`, at most as fine as they are ([`Self::resolution`]), and along the axes of the
+    /// user space otherwise ([`Self::turned_canvas`], which says what is returned).
+    fn canvas_on(&self, (w, h): (usize, usize), drawn: Rect, space: &PixelSpace, on_raster: bool) -> Option<(u32, u32, Affine, Affine)> {
+        if !on_raster {
+            // That canvas measures the costly lengths in its own pixels.
+            return self.turned_canvas(w, h, raster_resolution(space), drawn, space);
+        }
+        let s = self.resolution(space, drawn.width().max(drawn.height()));
+        let side = |n: usize| (n as f64 * s).ceil().max(1.0) as u32;
+        Some((side(w), side(h), Affine::scale(s) * space.to_doc.inverse() * self.to_doc(), Affine::scale(1.0 / s)))
+    }
+
+    /// The canvas a filter whose user space is turned, skewed or scaled unevenly against the raster
+    /// runs on, for a `w` × `h` raster lying in the document as `space` says, at resolution `s`
     /// ([`raster_resolution`]), whose art draws within `drawn` (raster pixels): its axes are the user
     /// space's, so the filter's offsets, blurs and other lengths run along them as SVG 1.1 measures
     /// them, and it covers what the raster shows. Along each of its axes its pixels are about as
@@ -2951,12 +3062,40 @@ fn drawn_box(data: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, us
     (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
 }
 
+/// Does `to_doc`, the map from a raster's pixels to the document, keep the document's axes along the
+/// rows and columns, pointing right and down? Not in a view that is turned or mirrored.
+fn is_upright(to_doc: Affine) -> bool {
+    let [a, b, c, d, _, _] = to_doc.as_coeffs();
+    a > 0.0 && d > 0.0 && b.abs() + c.abs() <= 1e-9 * (a + d)
+}
+
+/// The box that `map` takes the pixels of `data` (`w` wide) that aren't transparent to, all of them
+/// within `drawn` ([`drawn_box`]). Where `map` turns them it is smaller than the box around the turned
+/// `drawn`.
+fn mapped_box(data: &[u8], w: usize, map: Affine, drawn: Rect) -> Rect {
+    let rows = data.chunks_exact(w * 4).enumerate().filter_map(|(y, row)| {
+        let row = row.as_chunks::<4>().0;
+        let first = row.iter().position(|p| p[3] > 0)?;
+        let last = row.iter().rposition(|p| p[3] > 0)?;
+        Some(map.transform_rect_bbox(Rect::new(first as f64, y as f64, (last + 1) as f64, (y + 1) as f64)))
+    });
+    rows.reduce(|a, b| a.union(b)).unwrap_or_else(|| map.transform_rect_bbox(drawn))
+}
+
 /// The pixels of `data` (premultiplied RGBA8, `w` × `h`) drawn onto a `cw` × `ch` canvas through
-/// `to_canvas` (the raster's pixels → the canvas's), cut to the box of the canvas pixels that aren't
-/// transparent (the whole canvas when all are): a PNG of them, the box's corner on the canvas, and
-/// its size. A canvas pixel is the average of the raster's pixels under it: sampled at its middle
-/// only, an edge would move by up to half a canvas pixel.
-fn on_canvas(data: &[u8], w: usize, h: usize, cw: u32, ch: u32, to_canvas: Affine) -> Option<(Vec<u8>, usize, usize, usize, usize)> {
+/// `to_canvas` (the raster's pixels → the canvas's), cut to the box of those that aren't transparent (of
+/// those under `drawn` when all are). Each canvas pixel is the average of samples taken all over it, about
+/// as far apart as the raster's pixels; for a `fitted` filter the image has the samples as its pixels.
+/// Returns a PNG of the image, the map from its pixels to the canvas's, and its size.
+fn on_canvas(
+    data: &[u8],
+    w: usize,
+    h: usize,
+    (cw, ch): (u32, u32),
+    to_canvas: Affine,
+    drawn: Rect,
+    fitted: bool,
+) -> Option<(Vec<u8>, Affine, usize, usize)> {
     let size = tiny_skia::IntSize::from_wh(u32::try_from(w).ok()?, u32::try_from(h).ok()?)?;
     let raster = tiny_skia::Pixmap::from_vec(data.to_vec(), size)?;
     // Samples along each side of a canvas pixel, about as far apart as the raster's pixels: its
@@ -2968,15 +3107,33 @@ fn on_canvas(data: &[u8], w: usize, h: usize, cw: u32, ch: u32, to_canvas: Affin
     let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
     let [a, b, c, d, e, f] = (Affine::scale(f64::from(m)) * to_canvas).as_coeffs().map(|v| v as f32);
     fine.draw_pixmap(0, 0, raster.as_ref(), &paint, tiny_skia::Transform::from_row(a, b, c, d, e, f), None);
-    let (cw, ch) = (cw as usize, ch as usize);
-    let canvas = if m == 1 { fine.take() } else { averaged(fine.data(), cw, m as usize) };
-    cut_to_art(&canvas, cw, ch)
+    let (canvas, cw, ch, scale) = if fitted || m == 1 {
+        (fine.take(), (cw * m) as usize, (ch * m) as usize, f64::from(m))
+    } else {
+        (averaged(fine.data(), cw as usize, m as usize), cw as usize, ch as usize, 1.0)
+    };
+    cut_to_art(&canvas, cw, ch, || {
+        let b = (Affine::scale(scale) * to_canvas).transform_rect_bbox(drawn);
+        let side = |lo: f64, hi: f64, end: usize| {
+            let lo = (line_before(lo) as usize).min(end - 1);
+            let hi = (line_after(hi) as usize).clamp(lo + 1, end);
+            (lo, hi)
+        };
+        let ((x0, x1), (y0, y1)) = (side(b.x0, b.x1, cw), side(b.y0, b.y1, ch));
+        (x0, y0, x1, y1)
+    })
+    .map(|(png, x, y, iw, ih)| (png, Affine::scale(1.0 / scale) * Affine::translate((x as f64, y as f64)), iw, ih))
 }
 
 /// The `cw` × `ch` premultiplied RGBA8 pixels of `canvas` cut to the box of those that aren't
-/// transparent (all of them when none is drawn): a PNG of them, the box's corner, and its size.
-fn cut_to_art(canvas: &[u8], cw: usize, ch: usize) -> Option<(Vec<u8>, usize, usize, usize, usize)> {
-    let (x0, y0, x1, y1) = drawn_box(canvas, cw, ch).unwrap_or((0, 0, cw, ch));
+/// transparent (`empty` gives the box when none is drawn): a PNG of them, the box's corner, and its size.
+fn cut_to_art(
+    canvas: &[u8],
+    cw: usize,
+    ch: usize,
+    empty: impl FnOnce() -> (usize, usize, usize, usize),
+) -> Option<(Vec<u8>, usize, usize, usize, usize)> {
+    let (x0, y0, x1, y1) = drawn_box(canvas, cw, ch).unwrap_or_else(empty);
     Some((png_of(canvas, cw, x0, y0, x1, y1)?, x0, y0, x1 - x0, y1 - y0))
 }
 
