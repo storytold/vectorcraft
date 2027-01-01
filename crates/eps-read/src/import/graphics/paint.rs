@@ -1037,9 +1037,9 @@ impl Painted {
     }
 }
 
-/// Does the fill of `path` by `rule`, which closes its open subpaths, paint any of `area`? `count` is called for each
-/// piece of its outline that is looked at, up to the first one that goes through `area`, and an error of it ends the
-/// search. No piece is kept.
+/// Does the fill of `path` by `rule`, which closes its open subpaths, paint any of `area`? One whose outline goes
+/// through `area` counts as one that does. `count` is called for each piece of the outline that is looked at, up to the
+/// first one that goes through `area`, and an error of it ends the search. No piece is kept.
 pub(super) fn fill_reaches(path: &kurbo::BezPath, rule: FillRule, area: Rect, mut count: impl FnMut() -> Res) -> Res<bool> {
     let path = close_open_subpaths(path);
     let r = inner(area, TOUCH_TOLERANCE);

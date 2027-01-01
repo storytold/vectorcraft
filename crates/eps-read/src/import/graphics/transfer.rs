@@ -222,8 +222,9 @@ impl Interp<'_> {
         Ok(())
     }
 
-    /// Does the fill of `path` by `rule` cover any of `area`? That of a path too far away to measure counts as one
-    /// that does. Each element of the path, and each piece of its outline that is looked at, counts as an operation.
+    /// Does the fill of `path` by `rule` cover any of `area`? One whose outline goes through `area` counts as one that
+    /// does, and so does that of a path too far away to measure. Each element of the path, and each piece of its
+    /// outline that is looked at, counts as an operation.
     fn fills_any_of(&mut self, path: &BezPath, rule: FillRule, area: Rect) -> Res<bool> {
         if !sane(path.bounding_box()) {
             return Ok(true);
