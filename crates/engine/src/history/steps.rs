@@ -49,6 +49,16 @@ impl HistorySteps {
         self.0.last_mut().map(|step| &mut **step)
     }
 
+    /// The newest step, to change it, when `is` is true for it. A step for which it is false is not copied.
+    pub(crate) fn last_mut_if(&mut self, is: impl FnOnce(&HistoryEntry) -> bool) -> Option<&mut HistoryEntry> {
+        if self.last().is_some_and(is) { self.last_mut() } else { None }
+    }
+
+    /// The newest step, which the caller then shares with this list.
+    pub(crate) fn share_last(&self) -> Option<Shared<HistoryEntry>> {
+        self.0.last().cloned()
+    }
+
     /// The steps, oldest first.
     pub fn iter(&self) -> Steps<'_> {
         let step: fn(&Shared<HistoryEntry>) -> &HistoryEntry = |step| step;
@@ -72,7 +82,12 @@ impl HistorySteps {
 
     /// Adds `step` as the newest one.
     pub fn push(&mut self, step: HistoryEntry) {
-        self.0.push(Shared::new(step));
+        self.push_shared(Shared::new(step));
+    }
+
+    /// Adds `step`, which others can share, as the newest one.
+    pub(crate) fn push_shared(&mut self, step: Shared<HistoryEntry>) {
+        self.0.push(step);
     }
 
     /// Takes out the newest step.
@@ -185,7 +200,7 @@ mod tests {
         e.label = e.label.to_uppercase();
     }
 
-    /// Runs `change` on `steps`, which adds the labels of the steps it takes out to its second argument. → those
+    /// Runs `change` on `steps`, which adds the labels of the steps it gives out to its second argument. → those
     /// labels, the labels left in `steps`, and how many steps were copied.
     fn changed(steps: &mut HistorySteps, change: fn(&mut HistorySteps, &mut String)) -> (String, String, usize) {
         ENTRY_CLONES.with(|n| n.set(0));
@@ -194,7 +209,7 @@ mod tests {
         (out, labels(steps), ENTRY_CLONES.with(Cell::get))
     }
 
-    /// What is done, the change, the labels it takes out and leaves, and how many steps it copies while another
+    /// What is done, the change, the labels it gives out and leaves, and how many steps it copies while another
     /// clone holds them.
     type Case = (&'static str, fn(&mut HistorySteps, &mut String), &'static str, &'static str, usize);
 
@@ -207,6 +222,10 @@ mod tests {
             ("pop_if", |s, out| out.extend(s.pop_if(|e| e.label == "d").map(|e| e.label)), "d", "abc", 1),
             ("pop_if without a match", |s, out| out.extend(s.pop_if(|e| e.label == "c").map(|e| e.label)), "", "abcd", 0),
             ("last_mut", |s, _| upper(s.last_mut().unwrap()), "", "abcD", 1),
+            ("last_mut_if", |s, _| s.last_mut_if(|e| e.label == "d").into_iter().for_each(upper), "", "abcD", 1),
+            ("last_mut_if without a match", |s, _| s.last_mut_if(|e| e.label == "c").into_iter().for_each(upper), "", "abcd", 0),
+            ("share_last", |s, out| out.push_str(&s.share_last().unwrap().label), "d", "abcd", 0),
+            ("push_shared", |s, _| s.push_shared(steps("e").share_last().unwrap()), "", "abcde", 0),
             ("index_mut", |s, _| upper(&mut s[1]), "", "aBcd", 1),
             ("iter_mut", |s, _| s.iter_mut().rev().take(2).for_each(upper), "", "abCD", 2),
             ("change_where", |s, _| s.change_where(|e| "bd".contains(&e.label), upper), "", "aBcD", 2),
@@ -248,7 +267,8 @@ mod tests {
     fn steps_without_any_give_out_none_and_take_those_of_another_list() {
         let mut s = HistorySteps::default();
         assert_eq!((s.len(), s.is_empty(), s.iter_mut().len()), (0, true, 0));
-        assert_eq!([s.first().is_some(), s.last().is_some(), s.last_mut().is_some()], [false; 3]);
+        assert_eq!([s.first().is_some(), s.last().is_some(), s.share_last().is_some()], [false; 3]);
+        assert_eq!([s.last_mut().is_some(), s.last_mut_if(|_| true).is_some()], [false; 2]);
         assert_eq!([s.pop().is_some(), s.pop_if(|_| true).is_some()], [false; 2]);
         s.truncate(0);
         s.retain(|_| true);

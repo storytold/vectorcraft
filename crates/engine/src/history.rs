@@ -997,8 +997,9 @@ impl Default for History {
 }
 
 /// What [`History::put_back`] needs to give a history back as it was when [`History::mark`] took
-/// it: the newest undo and redo steps, where each stack stood under them, and a shared reference to
-/// the history saved for symbol editing. Taking a mark costs the same however many steps it holds.
+/// it: the newest undo and redo steps, which it shares with the history, where each stack stood under
+/// them, and a shared reference to the history saved for symbol editing. Taking a mark costs the same
+/// however many steps the history holds.
 pub(crate) struct HistoryMark {
     undo: StackMark,
     redo: StackMark,
@@ -1024,13 +1025,14 @@ struct StackMark {
     len: usize,
     /// [`HistoryEntry::serial`] of the step under the newest one, 0 for none.
     below: u64,
-    newest: Option<HistoryEntry>,
+    /// The newest step, which this shares with the stack.
+    newest: Option<Shared<HistoryEntry>>,
 }
 
 impl StackMark {
     fn of(steps: &HistorySteps) -> Self {
         let len = steps.len();
-        StackMark { len, below: len.checked_sub(2).and_then(|i| steps.get(i)).map_or(0, |e| e.serial), newest: steps.last().cloned() }
+        StackMark { len, below: len.checked_sub(2).and_then(|i| steps.get(i)).map_or(0, |e| e.serial), newest: steps.share_last() }
     }
 
     /// Puts `steps` back as they were. → `false` when a step under the newest one was removed since.
@@ -1039,7 +1041,7 @@ impl StackMark {
         let intact = steps.len() >= kept && kept.checked_sub(1).is_none_or(|i| steps.get(i).is_some_and(|e| e.serial == self.below));
         steps.truncate(kept);
         if let Some(newest) = self.newest {
-            steps.push(newest);
+            steps.push_shared(newest);
         }
         intact
     }
@@ -1837,5 +1839,53 @@ mod kept_tests {
         assert!(Shared::ptr_eq(&kept.0, &before.0), "a number that is there changes nothing");
         kept.add(2);
         assert_eq!((kept.holds(2), before.holds(2)), (true, false));
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    /// What is done to the undo steps and to the redo steps after a mark, in words and as a function.
+    type Change = (&'static str, fn(&mut HistorySteps));
+
+    fn step(label: String) -> HistoryEntry {
+        let doc = Arc::new(Document::new(10.0, 10.0));
+        HistoryEntry::kept(label, doc.clone(), Arc::default(), &doc)
+    }
+
+    fn labels(steps: &HistorySteps) -> String {
+        steps.iter().map(|e| e.label.as_str()).collect()
+    }
+
+    #[test]
+    fn a_mark_copies_no_step_and_gives_the_newest_ones_back_as_they_were() {
+        let changes: &[Change] = &[
+            ("nothing", |_| {}),
+            ("a change to the newest step", |steps| {
+                if let Some(e) = steps.last_mut() {
+                    e.label = "x".into();
+                }
+            }),
+            ("the newest step taken out", |steps| drop(steps.pop())),
+            ("a step added", |steps| steps.push(step("x".into()))),
+        ];
+        for names in ["", "a", "ab"] {
+            for &(what, change) in changes {
+                let mut h = History::default();
+                for name in names.chars() {
+                    h.undo.push(step(name.to_string()));
+                    h.redo.push(step(name.to_string()));
+                }
+                ENTRY_CLONES.with(|n| n.set(0));
+                let mark = h.mark();
+                assert_eq!(ENTRY_CLONES.with(std::cell::Cell::get), 0, "a mark of {names:?}");
+                change(&mut h.undo);
+                change(&mut h.redo);
+                let doc = Arc::new(Document::new(10.0, 10.0));
+                assert!(h.put_back(mark, Holds::new(&doc, None, None)), "{what} after {names:?}");
+                assert_eq!([labels(&h.undo), labels(&h.redo)], [names; 2], "{what} after {names:?}");
+            }
+        }
     }
 }

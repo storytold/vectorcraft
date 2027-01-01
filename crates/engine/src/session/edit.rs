@@ -1326,9 +1326,7 @@ impl Session {
         let now = Arc::as_ptr(&self.doc()?.doc);
         let v = self.edit(&step, f)?;
         if let Ok(st) = self.doc_mut()
-            && let Some(e) = st.history.undo.last_mut()
-            && Arc::as_ptr(&e.doc) == now
-            && e.label == step
+            && let Some(e) = st.history.undo.last_mut_if(|e| Arc::as_ptr(&e.doc) == now && e.label == step)
         {
             e.named = Some(named);
         }

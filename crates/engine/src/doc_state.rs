@@ -1423,6 +1423,9 @@ impl DocState {
     }
     /// Add committed identity edits to the interaction or the step that owns the edit.
     pub(crate) fn record_swatch_edits(&mut self, edits: &[crate::swatch_state::SwatchEdit]) {
+        if edits.is_empty() {
+            return;
+        }
         if let Some(it) = &mut self.interaction {
             it.swatch_edits.extend_from_slice(edits);
         } else if let Some(e) = self.history.undo.last_mut() {

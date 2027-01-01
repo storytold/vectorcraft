@@ -37,20 +37,28 @@ fn play_back_selections(mut selection: Selection, moves: &[MovedState], history:
         to.push(std::mem::replace(&mut selection, next));
     }
     for (kept, steps) in [(undo, &mut history.undo), (redo, &mut history.redo)] {
-        for (kept, step) in kept.into_iter().rev().zip(steps.iter_mut().rev().filter(|e| !e.group_redo)) {
-            step.selection = Arc::new(kept);
+        let mut places = (0..steps.len()).rev();
+        for selection in kept.into_iter().rev() {
+            let Some(i) = places.find(|&i| !steps[i].group_redo) else { break };
+            let selection = cmd::shared_selection(selection, Some(&steps[i]));
+            give_selection(steps, i, selection);
         }
     }
     selection
 }
 
 /// Gives the steps of `undo` the selections they had when `selections` was taken. The newest steps line
-/// up, as the history may have let go of its oldest ones. A step that has its selection is left alone.
+/// up, as the history may have let go of its oldest ones.
 fn put_back_selections(undo: &mut HistorySteps, selections: Vec<Arc<Selection>>) {
     for (i, selection) in (0..undo.len()).rev().zip(selections.into_iter().rev()) {
-        if !Arc::ptr_eq(&undo[i].selection, &selection) {
-            undo[i].selection = selection;
-        }
+        give_selection(undo, i, selection);
+    }
+}
+
+/// Gives step `i` of `steps` the selection `selection`. A step that has it already is not copied.
+fn give_selection(steps: &mut HistorySteps, i: usize, selection: Arc<Selection>) {
+    if !Arc::ptr_eq(&steps[i].selection, &selection) {
+        steps[i].selection = selection;
     }
 }
 
@@ -322,8 +330,8 @@ impl Session {
             // Redo of a group that changed document color mode restores the new-art colors the
             // whole group left, not the ones right after the conversion.
             if !cancel
-                && let Some(first) = &g.first
-                && let Some(e) = st.history.undo.last_mut().filter(|e| Arc::ptr_eq(&e.doc, first))
+                && group_step
+                && let Some(e) = st.history.undo.last_mut_if(|e| e.color_mode_paints.is_some())
                 && let Some((_, after)) = &mut e.color_mode_paints
             {
                 after.clone_from(&self.paint);
@@ -1090,6 +1098,44 @@ mod tests {
             assert_eq!(ENTRY_CLONES.with(std::cell::Cell::get), usize::from(changed.is_some()), "{changed:?}");
             let back: Vec<_> = undo.iter().map(|e| Arc::as_ptr(&e.selection)).collect();
             assert_eq!(back, kept.iter().map(Arc::as_ptr).collect::<Vec<_>>(), "{changed:?}");
+        }
+    }
+
+    /// The object numbered `object` selected, with the end of the path numbered `path` picked by the Pen.
+    fn picked(object: u64, path: u64) -> Selection {
+        let mut selection = Selection { objects: vec![crate::NodeId(object)], ..Selection::default() };
+        selection.pen_endpoint.0 = Some((crate::NodeId(path), (0, 0)));
+        selection
+    }
+
+    #[test]
+    fn playback_gives_each_undone_step_its_selection_and_copies_only_a_step_with_another_one() {
+        let doc = Arc::new(Document::new(10.0, 10.0));
+        // Playback undoes twice, from the selection of object 1 to that of object 2 and then to that of object 3.
+        let moves = [2, 3].map(|object| MovedState { undone: true, selection: picked(object, 0) });
+        // The selections of the two undone steps before playback, the older step first, and how many steps get another one.
+        let cases = [
+            ("the selections they get", [picked(1, 0), picked(2, 0)], 0),
+            ("another object in the older step", [picked(4, 0), picked(2, 0)], 1),
+            ("another end of a path in the newer step", [picked(1, 0), picked(2, 4)], 1),
+            ("another object in both", [picked(4, 0), picked(4, 0)], 2),
+        ];
+        for (what, [older, newer], copies) in cases {
+            let mut history = History::default();
+            // The step between them belongs to the open group, so playback skips it.
+            for (selection, group_redo) in [(older, false), (picked(5, 5), true), (newer, false)] {
+                let mut step = HistoryEntry::kept("Edit".into(), doc.clone(), Arc::new(selection), &doc);
+                step.group_redo = group_redo;
+                history.redo.push(step);
+            }
+            let _other = history.clone();
+            ENTRY_CLONES.with(|n| n.set(0));
+            let reached = play_back_selections(picked(1, 0), &moves, &mut history);
+            assert_eq!(ENTRY_CLONES.with(std::cell::Cell::get), copies, "{what}");
+            let ends = |s: &Selection| (s.objects.clone(), s.pen_endpoint.0);
+            assert_eq!(ends(&reached), ends(&picked(3, 0)), "{what}");
+            let got: Vec<_> = history.redo.iter().map(|e| ends(&e.selection)).collect();
+            assert_eq!(got, [picked(1, 0), picked(5, 5), picked(2, 0)].map(|s| ends(&s)), "{what}");
         }
     }
 }

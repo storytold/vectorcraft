@@ -75,7 +75,7 @@ fn a_command_that_can_fail_after_copying_has_the_clipboard_put_back() {
 }
 
 #[test]
-fn a_commands_savepoint_copies_the_same_number_of_undo_steps_however_long_the_runs_history() {
+fn a_commands_savepoint_copies_no_undo_step_however_long_the_runs_history() {
     let copied = |n: usize| {
         let mut s = two_docs();
         crate::history::ENTRY_CLONES.with(|c| c.set(0));
@@ -84,9 +84,8 @@ fn a_commands_savepoint_copies_the_same_number_of_undo_steps_however_long_the_ru
         assert_eq!(objects(&s, 1), n + 1);
         crate::history::ENTRY_CLONES.with(Cell::get)
     };
-    let (few, many) = (copied(20), copied(200));
-    // Each command copies at most its document's newest step, whatever the history holds.
-    assert!(many <= 200 + few, "{few} steps copied for 20 commands, {many} for 200");
+    // The savepoint shares the newest step of the run's history, and the command adds a step of its own.
+    assert_eq!([copied(20), copied(200)], [0; 2]);
 }
 
 #[test]
@@ -105,10 +104,9 @@ fn undo_redo_and_a_long_redo_stack_copy_the_same_number_of_steps_per_command() {
         assert_eq!(objects(&s, 1), n + 1);
         crate::history::ENTRY_CLONES.with(Cell::get)
     };
-    let (few, many) = (copied(20), copied(200));
-    // Ten times the commands copy about ten times the steps: each command copies its document's
-    // newest undo and redo steps, whatever the stacks hold.
-    assert!(many <= 12 * few, "{few} steps copied for 80 commands, {many} for 800");
+    // Undo and Redo copy the step they take out, which their savepoint shares. The other commands copy none,
+    // whatever the stacks hold.
+    assert_eq!([copied(20), copied(200)], [40, 400]);
 }
 
 #[test]

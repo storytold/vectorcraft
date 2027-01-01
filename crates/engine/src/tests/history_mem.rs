@@ -212,29 +212,37 @@ fn steps_of(s: &Session) -> [Vec<(u64, String, *const vectorcraft_doc::Document)
     [&h.undo, &h.redo].map(|steps| steps.iter().map(|e| (e.serial(), e.label.clone(), std::sync::Arc::as_ptr(&e.doc))).collect())
 }
 
-/// A top-level command keeps the history of every open document, to put it back after a panic.
+/// A top-level command keeps the history of every open document, to put it back after a panic. It copies a step only
+/// when it takes that step out or changes it.
 #[test]
-fn a_command_copies_at_most_one_step_however_many_there_are() {
-    let plain = |id: &'static str| (id, json!({}));
-    let moved = ("object.move", json!({"dx": 1, "dy": 0}));
+fn a_command_copies_only_the_step_it_takes_out_or_changes() {
+    let plain = |id: &'static str, copies: usize| (id, json!({}), copies);
+    let moved = |copies: usize| ("object.move", json!({"dx": 1, "dy": 0}), copies);
     let step = json!({"command": "object.move", "params": {"dx": 1, "dy": 0}});
+    let script = "for (var i = 0; i < 3; i++) vc.run('object.move', {dx: 1, dy: 0});";
     for commands in [
-        vec![plain("select.none")],
-        vec![moved.clone(), moved.clone()],
-        vec![plain("edit.undo"), plain("edit.undo"), plain("edit.redo")],
-        vec![("command.batch", json!({"commands": [step, step]}))],
+        vec![plain("select.none", 0)],
+        vec![moved(0), moved(0)],
+        vec![plain("edit.undo", 1), plain("edit.undo", 1), plain("edit.redo", 1)],
+        vec![("command.batch", json!({"commands": [step, step]}), 0)],
         // Leaving isolation mode looks in every step for text edited in it.
-        vec![plain("object.isolate"), plain("object.exitIsolation")],
-        vec![plain("edit.undoGroup.begin"), plain("edit.undo"), plain("edit.undoGroup.end")],
-        vec![plain("edit.undoGroup.begin"), moved.clone(), moved, ("edit.undoGroup.end", json!({"cancel": true}))],
-        vec![plain("edit.clearHistory")],
+        vec![plain("object.isolate", 0), plain("object.exitIsolation", 0)],
+        vec![plain("edit.undoGroup.begin", 0), plain("edit.undo", 1), plain("edit.undoGroup.end", 0)],
+        vec![plain("edit.undoGroup.begin", 0), moved(0), plain("edit.undoGroup.end", 0)],
+        // The second move joins the group's step, and the cancel takes that step out.
+        vec![plain("edit.undoGroup.begin", 0), moved(0), moved(1), ("edit.undoGroup.end", json!({"cancel": true}), 1)],
+        // A stroke of 1000 pt gets no wider, so the step up records nothing.
+        vec![("stroke.set", json!({"weight": 1000}), 0), plain("stroke.weightUp", 0)],
+        // Each command of a script keeps the newest steps of the run, to put them back when it fails.
+        vec![("script.run", json!({"source": script, "name": "t.js"}), 0)],
+        vec![plain("edit.clearHistory", 0)],
     ] {
         let mut s = session_with_steps(20);
-        for (id, params) in &commands {
+        for (id, params, copies) in &commands {
             let copied = copied_steps(|| {
                 s.execute(id, params).unwrap();
             });
-            assert!(copied <= 1, "{id} in {commands:?} copies {copied} steps");
+            assert_eq!(copied, *copies, "{id} in {commands:?}");
         }
     }
 }
@@ -252,6 +260,7 @@ fn leaving_isolation_mode_drops_the_lookup_table_of_every_step_without_copying_a
     let with_object = h.undo.iter().chain(&h.redo).filter(|e| e.doc.node(id).is_some()).count();
     assert_eq!(with_object, 5, "every step but the oldest holds the object");
     assert_eq!(tables(&s), [[true; 3]; 2], "the search made a table for each step");
+    let _other = h.clone();
     assert_eq!(copied_steps(|| crate::cmd::distortcmds::finish_edit_text(s.doc_mut().unwrap(), id)), 0);
     assert_eq!(tables(&s), [[false; 3]; 2]);
 }
@@ -264,6 +273,33 @@ fn a_step_past_the_limit_lets_the_oldest_one_go_without_copying_any() {
     assert_eq!(copied_steps(|| moves(&mut s, 3)), 0);
     assert_eq!(undo_lens(&s), [20, 20]);
     assert_eq!(s.doc().unwrap().history.undo[0].serial(), fourth);
+}
+
+/// What is done to a session, in words and as a function.
+type Change = (&'static str, fn(&mut Session));
+
+#[test]
+fn an_edit_that_records_no_step_copies_none() {
+    let edits: &[Change] = &[
+        ("an edit that changes nothing", |s| s.edit("Edit", |_, _| Ok(())).unwrap()),
+        ("a named edit that changes nothing", |s| s.edit_named("Apply {name}", "Body", false, |_, _| Ok(())).unwrap()),
+        ("a preview of a length, with every point of a rectangle picked", |s| {
+            let id = s.doc().unwrap().selection.objects[0];
+            s.select(|_, sel| {
+                sel.anchors.insert(id, (0..4).map(|anchor| (0, anchor)).collect());
+            })
+            .unwrap();
+            s.begin_interaction("Scale").unwrap();
+            s.preview("object.setLength", &json!({"length": 100})).unwrap();
+        }),
+    ];
+    for &(what, edit) in edits {
+        let mut s = session_with_steps(3);
+        let before = steps_of(&s);
+        let _other = s.doc().unwrap().history.clone();
+        assert_eq!(copied_steps(|| edit(&mut s)), 0, "{what}");
+        assert_eq!(steps_of(&s), before, "{what}");
+    }
 }
 
 /// A command can cancel an undo scope that joined an open undo group.
@@ -282,12 +318,9 @@ fn canceling_a_scope_in_an_undo_group_copies_only_the_groups_step() {
         })
         .unwrap();
     });
-    assert!(copied <= 1, "{copied} steps copied");
+    assert_eq!(copied, 1);
     assert_eq!(first_x(&s), x);
 }
-
-/// What a command does to the undo steps, and the change.
-type Change = (&'static str, fn(&mut Session));
 
 #[test]
 fn a_panic_gives_back_the_steps_a_command_added_changed_or_took_out() {

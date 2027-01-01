@@ -560,7 +560,7 @@ impl SteppedWeight {
                 slot => *slot = Some((before, w)),
             }
         } else if st.undo_group.is_none()
-            && let Some(step) = st.history.undo.last_mut().filter(|e| Some(e.serial()) != last)
+            && let Some(step) = st.history.undo.last_mut_if(|e| Some(e.serial()) != last)
         {
             step.new_art_weight = Some((before, w));
         }
