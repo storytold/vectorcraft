@@ -59,7 +59,7 @@ pub(crate) const UNRESOLVED_FILLS: &str =
     "fills that could not be united are written with every outline they are made of, and their hatches may leave the overlaps unfilled";
 /// [`UNRESOLVED_FILLS`] for a fill written without a hatch.
 pub(crate) const UNRESOLVED_OUTLINES: &str = "fills that could not be united are written with every outline they are made of";
-/// The warning for a line of an R12 fill that crosses the edge of the fill in more ways than are searched.
+/// The warning for a line of an R12 fill with more points or crossings than are searched.
 pub(crate) const UNCUT_LINES: &str = "lines too complex to cut at the edge of the fill they belong to are written or left out as a whole";
 const WIDE_LINES: &str =
     "lines wider than 2.11 mm (the widest lineweight) are written at 2.11 mm: Alter Paths for Appearance writes their true width";

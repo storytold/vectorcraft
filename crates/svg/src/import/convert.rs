@@ -550,7 +550,12 @@ fn united(shapes: &[&(BezPath, FillRule)]) -> Option<(PathData, FillRule)> {
 /// operation refuses them.
 fn cover(shapes: &[(BezPath, FillRule)], outline: &BezPath) -> bool {
     let around = kurbo::Shape::bounding_box(outline);
-    if shapes.iter().any(|(bp, _)| craft_geom::hit::polygon_covers_rect(bp, around, 0.0)) {
+    // A shape whose edge does not reach the box fills all of it or nothing of it.
+    let fills = |(bp, rule): &(BezPath, FillRule)| {
+        let edge = || PathData::new(PathData::from_bezpath(bp).subpaths.iter().map(SubPath::closed_for_fill).collect());
+        craft_geom::hit::fill_contains(bp, *rule, around.center()) && !craft_geom::hit::intersects_rect(&edge(), around)
+    };
+    if shapes.iter().any(fills) {
         return true;
     }
     let near: Vec<_> = shapes.iter().filter(|(bp, _)| clip_bounds(bp).is_some_and(|bounds| boxes_touch(bounds, around))).collect();

@@ -210,7 +210,9 @@ fn a_clip_path_on_a_use_stays_when_it_cuts_the_art_between_its_corners() {
         ("a gap between two shapes", r#"<rect width="25" height="60"/><rect x="35" width="25" height="60"/>"#, 0),
         ("two shapes side by side", r#"<rect width="30" height="60"/><rect x="30" width="30" height="60"/>"#, 1),
         ("a circle around the art", r#"<circle cx="30" cy="30" r="40"/>"#, 1),
+        ("a ring around the art", r#"<path clip-rule="evenodd" d="M-9 -9H69V69H-9Z M0 0H60V60H0Z"/>"#, 0),
         ("a path without its last side", r#"<path d="M0 0H60V60H0"/>"#, 1),
+        ("a triangle without its last side", r#"<path d="M60 0H0V60"/>"#, 0),
     ] {
         let body = format!(
             r##"<defs><symbol id="S" overflow="visible"><rect x="10" y="10" width="40" height="40" fill="#c00"/></symbol><clipPath id="c">{clip}</clipPath></defs>
