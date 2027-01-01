@@ -4041,6 +4041,44 @@ fn the_black_on_screen_reaches_the_previews() {
     assert!(!rich(), "loaded");
 }
 
+/// A request that names Appearance of Black › On Screen reaches the previews also when its session has the choice
+/// already, because another session can have made another one since. A failed batch takes it back. A request that does
+/// not name it leaves the other session's choice.
+#[test]
+fn a_named_black_on_screen_reaches_the_previews_when_the_session_has_it_already() {
+    // The choice is the whole process's: other tests draw previews with it.
+    if !crate::tests::in_own_process("tests::prefs::a_named_black_on_screen_reaches_the_previews_when_the_session_has_it_already") {
+        return;
+    }
+    let rich = vectorcraft_render::rich_black_on_screen;
+    let (mut s, mut other) = (new_doc(), new_doc());
+    let file = s.execute("prefs.export", &json!({})).unwrap()["data"].clone();
+    for (command, params) in [
+        ("prefs.set", json!({"key": "blackOnScreen", "value": "rich"})),
+        ("prefs.set", json!({"values": {"keyboardIncrement": 7, "blackOnScreen": "rich"}})),
+        ("prefs.import", json!({"data": file})),
+        ("prefs.reset", json!({"category": "Appearance of Black"})),
+        ("prefs.reset", json!({})),
+    ] {
+        set_pref(&mut other, "blackOnScreen", json!("accurate"));
+        assert!(!rich(), "the other session's choice, before {command} {params}");
+        s.execute(command, &params).unwrap();
+        assert!(rich(), "{command} {params}");
+    }
+
+    set_pref(&mut other, "blackOnScreen", json!("accurate"));
+    let named = json!({"command": "prefs.set", "params": {"key": "blackOnScreen", "value": "rich"}});
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    s.execute("command.batch", &json!({"commands": [named, fails]})).unwrap_err();
+    assert!(!rich(), "a failed batch");
+    set_pref(&mut s, "keyboardIncrement", json!(7));
+    s.execute("prefs.reset", &json!({"category": "Guides & Grid"})).unwrap();
+    let own = s.prefs.clone();
+    s.apply_prefs(own);
+    assert!(!rich(), "requests that do not name it");
+    assert_eq!(s.prefs.black_on_screen, "rich", "the session keeps its own choice");
+}
+
 /// #1274: View › Snap to Point lands the anchor a selection is grabbed by (a press within a few
 /// pixels of it) on another object's anchor, with Smart Guides on or off, not the pressed spot
 /// beside it.

@@ -1124,13 +1124,17 @@ impl Session {
     }
 
     /// Replace the preferences and push the ones with engine-side consumers into open documents
-    /// and the renderer (grid, history depth, render threads).
+    /// and the renderer (grid, history depth, render threads). The pure black that previews show is
+    /// published only when `p` has another choice than the session: a caller that changes another
+    /// preference leaves the choice that another session made.
     pub fn apply_prefs(&mut self, p: Prefs) {
-        self.apply_prefs_with_trimming(p, true);
+        self.apply_named_prefs(p, &|key| key == "trimInnerStrokeLobes");
     }
 
-    /// Apply preferences, publishing stroke trimming only when the request includes it.
-    fn apply_prefs_with_trimming(&mut self, mut p: Prefs, publish: bool) {
+    /// Apply preferences. `named` says which ones the request names, by their keys. The stroke trimming
+    /// and the pure black that previews show are the whole process's: a named one is published also when
+    /// this session has the value already, because another session can have set another one since.
+    fn apply_named_prefs(&mut self, mut p: Prefs, named: &dyn Fn(&str) -> bool) {
         // However they are set (a dialog driven by automation too), the folders stay inside the
         // automation roots in force: a refused one keeps its value.
         let (refused, allowed) = self.prefs.keep_folders(&mut p);
@@ -1138,10 +1142,11 @@ impl Session {
             log::warn!("{e}");
         }
         self.prefs.note_confined_folders(&mut p, &allowed);
-        self.install_prefs(p, publish);
+        self.install_prefs(p, named);
     }
 
-    fn install_prefs(&mut self, mut p: Prefs, publish: bool) {
+    /// [`Self::apply_named_prefs`] with folders that were checked before.
+    fn install_prefs(&mut self, mut p: Prefs, named: &dyn Fn(&str) -> bool) {
         // Tool settings and defaults saved by an earlier version are updated once.
         p.migrate_tool_settings();
         p.migrate_defaults();
@@ -1162,7 +1167,7 @@ impl Session {
             super::plugin::forget_prefs_folder(self);
         }
         let lock_guides_changed = p.lock_guides_by_default != self.prefs.lock_guides_by_default;
-        if publish {
+        if named("trimInnerStrokeLobes") {
             vectorcraft_render::effects::stroke::set_trim_inner_lobes_by(p.trim_inner_stroke_lobes, self.setter);
         } else {
             p.trim_inner_stroke_lobes = vectorcraft_render::effects::stroke::trims_inner_lobes_globally();
@@ -1184,7 +1189,7 @@ impl Session {
         }
         self.follow_prefs(&was);
         self.publish_type_prefs(&was);
-        self.publish_black_on_screen(&was);
+        self.publish_black_on_screen(&was, named("blackOnScreen"));
         vectorcraft_render::set_default_threads_by(u16::try_from(self.prefs.render_threads).ok(), self.setter);
         for st in &mut self.docs {
             if history_changed {
@@ -1259,11 +1264,12 @@ impl Session {
         }
     }
 
-    /// Hand Appearance of Black › On Screen, when it is another choice than that of `was`, to the previews
-    /// of art ([`vectorcraft_render::RenderOptions::for_preview`]), which the whole process shares.
-    fn publish_black_on_screen(&self, was: &Prefs) {
+    /// Hand Appearance of Black › On Screen to the previews of art
+    /// ([`vectorcraft_render::RenderOptions::for_preview`]), which the whole process shares, when the
+    /// request names it (`named`) or it is another choice than that of `was`.
+    fn publish_black_on_screen(&self, was: &Prefs, named: bool) {
         let rich = |prefs: &Prefs| prefs.black_on_screen == "rich";
-        if rich(&self.prefs) != rich(was) {
+        if named || rich(&self.prefs) != rich(was) {
             vectorcraft_render::set_rich_black_on_screen_by(rich(&self.prefs), self.setter);
         }
     }
@@ -1564,7 +1570,7 @@ pub(crate) fn import_for_build(s: &mut Session, p: &Value, face_embedded: bool, 
     let values = read_prefs_file(&bytes).map_err(|e| bad(C, e))?;
     let mut next = s.prefs.clone();
     next.set_values(&values).map_err(|e| bad(C, e))?;
-    s.apply_prefs_with_trimming(next, values.contains_key("trimInnerStrokeLobes"));
+    s.apply_named_prefs(next, &|key| values.contains_key(key));
     let mut out = json!({ "imported": values.len() });
     let warnings: Vec<&str> = values
         .keys()
@@ -1693,7 +1699,7 @@ pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web
     }
     s.prefs.check_folders(&values).map_err(EngineError::Other)?;
     s.prefs.note_confined_folders(&mut next, &allowed);
-    s.install_prefs(next, values.contains_key("trimInnerStrokeLobes"));
+    s.install_prefs(next, &|key| values.contains_key(key));
     // A grid set to the size the preferences already have still replaces the one a document was saved with.
     if values.contains_key("gridlineEvery") || values.contains_key("gridSubdivisions") {
         s.apply_grid_to_documents();
@@ -1722,7 +1728,7 @@ fn reset(s: &mut Session, p: &Value) -> Result<Value> {
     let category = cat.map(known).transpose()?;
     let mut next = s.prefs.clone();
     next.reset(category);
-    s.apply_prefs_with_trimming(next, category.is_none_or(|c| c == "General"));
+    s.apply_named_prefs(next, &|key| category.is_none_or(|c| spec(key).is_some_and(|sp| sp.category == c)));
     if !s.prefs_resets.contains(&category) {
         s.prefs_resets.push(category);
     }

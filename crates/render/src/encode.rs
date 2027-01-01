@@ -610,11 +610,17 @@ pub fn output_bounds_of(symbols: &SymbolBoxes, objects: &[Arc<Node>]) -> Option<
 /// canvas shows it ([`RenderOptions::for_region_preview`]). `None` when the document has
 /// no artboard and no art, or the region can't be rendered at that size ([`crate::raster_size`]).
 pub fn first_artboard(doc: &Document, max_side: u32) -> Option<Rendered> {
+    first_artboard_with(doc, max_side, RenderOptions::for_region_preview(false))
+}
+
+/// [`first_artboard`] with `opts` and the same limit on made art, for a picture that does not follow the
+/// canvas, such as the thumbnail kept with a library item.
+pub fn first_artboard_with(doc: &Document, max_side: u32, opts: RenderOptions) -> Option<Rendered> {
     let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let r = doc.artboards.first().map(|a| a.rect).or_else(|| read_output_bounds(doc))?;
     let scale = f64::from(max_side) / r.width().max(r.height());
     crate::raster_size(r, scale).ok()?;
-    let opts = RenderOptions { made_art: Some(crate::PICTURE_ART), ..RenderOptions::for_region_preview(false) };
+    let opts = RenderOptions { made_art: Some(crate::PICTURE_ART), ..opts };
     Some(Renderer::new().render_region_with(&doc.without_template_sublayers(), r, scale, &opts))
 }
 
