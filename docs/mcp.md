@@ -51,7 +51,18 @@ call and authenticates with the challenge handshake (the window proves it holds 
 itself never crosses the wire). So no port or token goes into a client's configuration, the app may be
 opened after the MCP session started, and it may quit or restart while the session goes on. When agents may
 no longer use it (*Let AI agents use this window* or Allow Agent Control off, or the launcher's switch off with the flag),
-the window stops listening and removes the file.
+the window stops listening and removes the file. A running script that an agent's request started then stops at its next
+step, as with `script.stop`: the documents go back to their state before it, and files that it has written stay. A script
+that the person started goes on.
+
+The Update available and Check for Updates dialogs do not hold back an agent's requests to open, save and close documents.
+While no other dialog or popup is open, `app.open` of a file that is open already, `file.reopenClosed`, a file that a request
+opens in the background and a save or close of a document behind the front one go ahead, and these dialogs stay open for the
+person. The question about a file's color profile, Missing Fonts, Text Import Options, and the choice between the PDF
+artwork and the editable layers of an `.ai` file open once these dialogs are closed. A file that a person picks for a
+request, or whose import options a person confirms, can wait until these dialogs are closed.
+While a file's question is pending, later tab activations and background opens can wait until the question is answered
+or canceled, and `file.reopenClosed` can return an error asking for the answer first.
 
 Every file an agent's request opens or saves in the window stays inside the agent folders: those set in
 *Edit › Preferences › AI Integrations*, or `Documents/ArtCraft/Agents/VectorCraft` when none is set (made when
@@ -1640,7 +1651,10 @@ the suite) keep the agent to the folders you give it:
   a well-known scheme (`data:`, `javascript:`): any other name before a `:` reads as a disk's, so `Disk:menu.js` is a
   path. The dialog fields `devicePath`, `searchFolder`, `texturePath`, `ppd.path`, `picks` and `chosen` and the scratch
   disk preferences (`scratchPrimary`, `scratchSecondary`) are paths in the app's own dialogs; in a plug-in's dialog a
-  parameter of such a name is text, while one with a path param's name (`path`, `file`, `fontsFolder`) stays a path. The hidden libraries' ids and paths are
+  parameter of such a name is text, while one with a path param's name (`path`, `file`, `fontsFolder`) stays a path. The same
+  two preferences are paths in `prefs.set`, as its `value` and in its `values`, and so is the file that a request selects in the
+  JavaScript Files dialog (`selected`). A path sent with spaces around it is also hidden where the reply names it without them.
+  On Windows, a path whose folders are separated by colons (`Disk:Folder:menu.js`) is shown by its last part. The hidden libraries' ids and paths are
   matched before the paths the request sent, so a sent path written over part of a hidden library's path does not
   keep that path in the reply. A relative path is not replaced where it ends a longer path (`/work/data/icon.svg`
   keeps `data/icon.svg`), and the absolute path it reads as from the app's working folder is replaced too. Encoded file data, a base64 string under `dataBase64`,
@@ -1692,7 +1706,7 @@ the suite) keep the agent to the folders you give it:
 - `svgInteractivity.info`, `svgInteractivity.addFile` and `svgInteractivity.removeFile` name a linked JavaScript
   file outside the read roots by its file name alone in `files`, as `document.json` does, and `removeFile` takes that
   name for it (see SVG interactivity). In a frame a request drives, the JavaScript Files dialog lists such a file by
-  its file name, and `ui_inspect` gives the file selected in the dialog the same way.
+  its file name, and `ui_inspect` gives the file selected in the dialog the same way, also when no document is open any more.
 - An SVG or SVGZ of a document that links a JavaScript file outside the read roots (SVG Interactivity's files: a
   path, a `file:` URL, or a relative path taken from the document's folder) is refused with "a linked JavaScript
   file is outside the read roots", which names no file or folder: `document.serialize`, `document.export` (MCP's
