@@ -3441,6 +3441,29 @@ fn a_batch_that_clips_and_releases_clears_the_clipping_of_its_path() {
     }
 }
 
+/// A path that a batch makes after an undo is not the path that the undo took out: that one's object is stale, and the new
+/// path has no `clipping` from it. A redo in the batch brings the path back with the value it had.
+#[test]
+fn a_path_made_after_an_undo_in_a_batch_is_another_path() {
+    for (last, want) in [
+        ("{command: 'shape.rectangle', params: r}", [json!([3, false]), json!("Stale page item")]),
+        ("{command: 'edit.redo'}", [json!([3, true]), json!(true)]),
+    ] {
+        let (mut s, ..) = doc();
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument, r = {{x: 10, y: 10, width: 20, height: 20}}; vc.run('shape.rectangle', r);\
+                 var p = d.pathItems[0]; p.clipping = true;\
+                 vc.run('command.batch', {{commands: [{{command: 'edit.undo'}}, {last}]}});\
+                 vc.log([d.pathItems.length, d.pathItems[0].clipping]);\
+                 try {{ vc.log(p.clipping); }} catch (e) {{ vc.log(e.message); }}"
+            ),
+        );
+        assert_eq!(out, want, "{last}");
+    }
+}
+
 /// A path directly in a blend or live trace refuses clipping and keeps its value and the document.
 #[test]
 fn paths_in_blends_and_live_traces_refuse_clipping() {

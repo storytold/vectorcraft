@@ -2174,8 +2174,11 @@ fn restore_defaults(overrides: &mut Overrides, emptied: &[String], p: craft::key
 /// copies move to the application scope. Framework edit copies keep any context the binding names
 /// outside the application scope. Copies compete within each scope, and other app commands reserve
 /// their application shortcuts. Scoped bindings always count as custom shortcuts.
-/// An existing app command entry takes precedence. Framework edits keep holds, with available
-/// defaults beside them if only holds remain. Clicks and bindings the keymap drops
+/// The custom shortcuts of a Type tool copy take the place of its app command's defaults, and an
+/// entry of the app command takes precedence. A framework edit copy had a row of its own, and the
+/// shortcuts of both rows ran the command. So its custom shortcuts, holds among them, join those
+/// of the app command: its entry, or else the defaults no other command has. A copy without a
+/// custom shortcut leaves the app command as it is. Clicks and bindings the keymap drops
 /// ([`usable_bindings`]) are skipped, as are holds on Type tool copies. Every spelling of a copy
 /// is removed. Returns whether any copy has an entry the keymap reads.
 pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Platform) -> bool {
@@ -2199,7 +2202,7 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
     let mut moved: BTreeMap<&str, Vec<Binding>> = BTreeMap::new();
     let mut seen: HashSet<(Option<Scope>, Trigger)> = HashSet::new();
     for (id, framework_edit, texts) in &copies {
-        if given.contains(*id) {
+        if given.contains(*id) && !*framework_edit {
             continue;
         }
         let mut bindings: Vec<_> = usable_bindings(texts, p).collect();
@@ -2210,6 +2213,9 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
         }
         bindings
             .retain(|b| (*framework_edit || !b.trigger.is_hold()) && !b.trigger.is_click() && seen.insert((b.scope.clone(), b.trigger.effective(p))));
+        if *framework_edit {
+            bindings.retain(|b| !is_default(id, b));
+        }
         if bindings.iter().any(|b| !is_default(id, b)) {
             moved.insert(*id, bindings);
         }
@@ -2235,17 +2241,24 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
         bindings.iter().all(|b| is_default(id, b)).then_some(*id)
     }) {
         moved.remove(id);
-        taken.extend(defaults.get(id).into_iter().flat_map(|own| own.iter().map(|b| b.trigger.effective(p))));
+        if !replaced.contains(id) {
+            taken.extend(defaults.get(id).into_iter().flat_map(|own| own.iter().map(|b| b.trigger.effective(p))));
+        }
     }
     taken.extend(moved.values().flatten().filter(|b| b.scope.is_none()).map(|b| b.trigger.effective(p)));
     for (id, bindings) in moved {
-        let mut texts = Vec::new();
-        if bindings.iter().all(|b| b.trigger.is_hold()) {
+        // The app command's own shortcuts come first. More than an entry can hold are left out at its end.
+        let mut texts: Vec<String> = Vec::new();
+        if replaced.contains(id) {
+            let entry = read_entries(overrides).find(|(command, _)| command.key() == id);
+            texts.extend(entry.into_iter().flat_map(|(_, own)| own.iter().cloned()));
+        } else if copies.iter().any(|(copied, framework_edit, _)| *framework_edit && *copied == id) {
             let own = defaults.get(id).copied().unwrap_or_default();
-            let free = own.iter().filter(|b| !taken.contains(&b.trigger.effective(p)));
-            texts.extend(free.take(craft::keymap::MAX_BINDINGS.saturating_sub(bindings.len())).map(Binding::to_string));
+            texts.extend(own.iter().filter(|b| !taken.contains(&b.trigger.effective(p))).map(Binding::to_string));
         }
-        texts.extend(bindings.iter().map(Binding::to_string));
+        let own: HashSet<Binding> = texts.iter().filter_map(|text| Binding::parse(text).ok()).collect();
+        texts.extend(bindings.iter().filter(|b| !own.contains(b)).map(Binding::to_string));
+        texts.truncate(craft::keymap::MAX_BINDINGS);
         let _ = overrides.insert(id, texts);
     }
     true
@@ -3006,16 +3019,33 @@ mod tests {
         }
     }
 
-    /// A set saved by an earlier version can hold a shortcut for the framework's copy of Select All or Clear: it goes to
-    /// the app's command, unless the set has one for that command already. A copy saved with none leaves its command the
-    /// default.
+    /// The default shortcuts of app command `id` and then `more`, as texts of a set.
+    fn with_defaults(id: &str, more: &[String]) -> Vec<String> {
+        let defs = crate::keymap::catalog_defs(crate::keymap::platform(), &snapshot());
+        let command = command_of(id);
+        let own = defs.iter().find(|d| d.scope.is_app() && d.command == command).unwrap();
+        own.defaults.iter().map(Binding::to_string).chain(more.iter().cloned()).collect()
+    }
+
+    /// A set saved by an earlier version can hold shortcuts for the framework's copy of Select All or Clear, which had a
+    /// row beside the command's own. They join the command's: its entry in the set, or else its defaults. A copy saved
+    /// with none or with only some of the defaults leaves the command as it is, since the command's own row ran it too.
     #[test]
     fn a_saved_shortcut_of_a_framework_copy_goes_to_its_app_command() {
         let (f10, f11) = ("Cmd+Alt+Shift+F10", "Cmd+Alt+Shift+F11");
         let set = moved(&[("edit.select_all", &[f10]), ("edit.delete", &[])]);
-        assert_eq!(set.iter().collect::<Vec<_>>(), [("select.all", &[spelled(f10)][..])]);
-        let set = moved(&[("edit.delete", &[f10]), ("edit.clear", &[f11])]);
-        assert_eq!(set.iter().collect::<Vec<_>>(), [("edit.clear", &[spelled(f11)][..])]);
+        assert_eq!(set.iter().collect::<Vec<_>>(), [("select.all", with_defaults("select.all", &[spelled(f10)]).as_slice())]);
+        assert!(with_defaults("edit.clear", &[]).len() > 1);
+        let set = moved(&[("edit.delete", &["Backspace"])]);
+        assert!(set.iter().next().is_none(), "one of the defaults");
+        let set = moved(&[("edit.delete", &["Backspace", f10]), ("edit.clear", &[f11, f10])]);
+        assert_eq!(set.iter().collect::<Vec<_>>(), [("edit.clear", &[spelled(f11), spelled(f10)][..])]);
+        let set = moved(&[("edit.delete", &[f10]), ("edit.clear", &[])]);
+        assert_eq!(set.iter().collect::<Vec<_>>(), [("edit.clear", &[spelled(f10)][..])], "the command's own row had none");
+        let mut set = Overrides::new();
+        assert!(set.insert("edit.delete", vec![spelled(f10)]) && set.insert("edit.clear", vec!["no shortcut".to_string()]));
+        assert!(move_type_copies(&mut set, crate::keymap::platform()));
+        assert_eq!(set.get("edit.clear"), Some(with_defaults("edit.clear", &[spelled(f10)]).as_slice()), "an entry without a shortcut");
     }
 
     /// A shortcut saved for the framework's Delete in one context goes to Clear for that context only, beside one for the
@@ -3035,18 +3065,21 @@ mod tests {
             set
         };
         let set = move_delete(&[scoped, global], None);
-        assert_eq!(set.get("edit.clear"), Some(&[scoped_text.clone(), spelled(global)][..]));
+        assert_eq!(set.get("edit.clear"), Some(with_defaults("edit.clear", &[scoped_text.clone(), spelled(global)]).as_slice()));
 
         let set = move_delete(&[scoped], None);
-        assert_eq!(set.get("edit.clear"), Some(std::slice::from_ref(&scoped_text)));
+        let beside_defaults = with_defaults("edit.clear", &[scoped_text]);
+        assert_eq!(set.get("edit.clear"), Some(beside_defaults.as_slice()));
 
+        // Backspace for the whole app is another command's.
+        let without: Vec<String> = beside_defaults.into_iter().filter(|text| *text != spelled("Backspace")).collect();
         let set = move_delete(&[scoped], Some("edit.undo"));
-        assert_eq!(set.get("edit.clear"), Some(std::slice::from_ref(&scoped_text)));
+        assert_eq!(set.get("edit.clear"), Some(without.as_slice()));
         assert_eq!(set.get("edit.undo"), Some(&[spelled("Backspace")][..]));
 
         let set = move_delete(&[scoped], Some("edit.select_all"));
-        assert_eq!(set.get("edit.clear"), Some(std::slice::from_ref(&scoped_text)));
-        assert_eq!(set.get("select.all"), Some(&[spelled("Backspace")][..]));
+        assert_eq!(set.get("edit.clear"), Some(without.as_slice()));
+        assert_eq!(set.get("select.all"), Some(with_defaults("select.all", &[spelled("Backspace")]).as_slice()));
     }
 
     /// Framework edit holds keep their scope and available defaults, and Type tool copies drop holds.
@@ -3068,20 +3101,20 @@ mod tests {
         let chord = Binding::parse("Cmd+Alt+Shift+F10").unwrap().to_string();
         let clear = command_of("edit.clear");
         let clear = defs.iter().find(|d| d.scope.is_app() && d.command == clear).unwrap();
-        let with_defaults = |hold: &str| clear.defaults.iter().map(Binding::to_string).chain(std::iter::once(hold.to_string())).collect::<Vec<_>>();
+        let clear_with = |hold: &String| with_defaults("edit.clear", std::slice::from_ref(hold));
 
         let type_hold = Binding::new(Trigger::hold(parse_chord("U").unwrap())).to_string();
         let set = migrate(&[("edit.select_all", &[&chord, &hold]), ("typeEditor.underline", &[&type_hold])]);
-        assert_eq!(set.iter().collect::<Vec<_>>(), [("select.all", &[chord, hold.clone()][..])]);
+        assert_eq!(set.iter().collect::<Vec<_>>(), [("select.all", with_defaults("select.all", &[chord, hold.clone()]).as_slice())]);
 
         let set = migrate(&[("edit.delete", &[&hold]), ("edit.select_all", &[&hold])]);
-        assert_eq!(set.iter().collect::<Vec<_>>(), [("edit.clear", with_defaults(&hold).as_slice())]);
+        assert_eq!(set.iter().collect::<Vec<_>>(), [("edit.clear", clear_with(&hold).as_slice())]);
 
         let set = migrate(&[("edit.delete", &[&hold]), ("edit.undo", &[&hold])]);
         assert_eq!(set.iter().collect::<Vec<_>>(), [("edit.undo", std::slice::from_ref(&hold))]);
 
         let set = migrate(&[("edit.delete", &[&scoped]), ("edit.undo", &[&hold])]);
-        assert_eq!(set.get("edit.clear"), Some(with_defaults(&scoped).as_slice()));
+        assert_eq!(set.get("edit.clear"), Some(clear_with(&scoped).as_slice()));
 
         let taken = &clear.defaults[0].to_string();
         let set = migrate(&[("edit.delete", &[&hold]), ("edit.undo", &[taken])]);

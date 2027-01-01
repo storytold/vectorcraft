@@ -906,6 +906,7 @@ fn run_steps(
         if id == "prefs.import" {
             return Err(bad("command.batch", "`prefs.import` runs on its own, not as a batch step"));
         }
+        crate::script::keep_batch_ids(s);
         if s.active().is_some() {
             s.begin_interaction(label)?;
         }

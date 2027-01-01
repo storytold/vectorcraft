@@ -1190,6 +1190,16 @@ pub(crate) fn note_selecting_step(s: &mut Session, id: &str, params: &Value, rep
     s.script_style_trail.ends_text_selection = st.is_none_or(|st| st.selection != *objects);
 }
 
+/// Before a step of a batch that a script runs: gives no id a second time, as before each command of the script
+/// ([`raise_ids`]). A step that goes back in the history frees the ids of the art it takes out, and the script's objects
+/// and clipping marks for that art would otherwise stand for the art that a later step makes. A preview is canceled.
+pub(crate) fn keep_batch_ids(s: &mut Session) {
+    if s.script_in_run && !s.previewing {
+        note_ids(s);
+        raise_ids(s);
+    }
+}
+
 /// After a step of a batch: drops the clipping marks of the paths the step gave a group or layer to
 /// clip, as the same command on its own does, also when a later step releases the mask
 /// ([`dom::after_kept_command`]). The steps of a preview, which is canceled, drop none.
