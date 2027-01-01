@@ -176,10 +176,11 @@ fn wrap(r: Result<Value, String>) -> Reply {
     Reply::from_result(r)
 }
 
-/// The hosted dialogs open on `host` as a reply lists them (`ui.inspect`, `ui.dialog.set`), without the whole paths of
-/// files the request may not see.
+/// The hosted dialogs open on `host` as a reply lists them (`ui.inspect`, `ui.dialog.set`, `ui.dialogReset`), with the
+/// `action` of Find and Replace and without the whole paths of files the request may not see.
 fn shown_dialogs(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost) -> Value {
     let mut open = craft::automation::dialogs::inspect(host);
+    crate::dialogs::find_replace::show_action(app, host, &mut open);
     crate::dialogs::javascript_files::show_selected(app, &mut open);
     crate::dialogs::save_for_web::output_settings::show_background(&mut open);
     show_export_folder(&mut open);
@@ -244,7 +245,6 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         leave_out_unreadable_paths(fields);
     }
     let mut dialogs = app.dialogs().map_or_else(|| json!([]), |dialogs| dialogs.with(|host| shown_dialogs(app, host)));
-    crate::dialogs::find_replace::show_action(app, &mut dialogs);
     // The Simplify or Smooth slider over the canvas, listed first: `"top"` names a hosted dialog open with it.
     if let (Some(open), Some(strip)) = (dialogs.as_array_mut(), crate::dialogs::simplify_slider::inspected(app)) {
         open.insert(0, strip);

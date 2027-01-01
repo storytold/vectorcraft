@@ -317,17 +317,8 @@ struct Filed {
 fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) -> bool {
     let Some(dialogs) = app.dialogs() else { return false };
     let id = open.id;
-    let events = dialogs.with(|host| host.get_mut_by_id::<HostedPdfExport>(id).map(HostedPdfExport::take_preset_events));
-    for event in events.into_iter().flatten() {
-        if let Err(e) = preset_event(app, event) {
-            app.status(e);
-            dialogs.with(|host| {
-                if let Some(dialog) = host.get_mut_by_id::<HostedPdfExport>(id) {
-                    choose_previous(open, dialog);
-                }
-            });
-        }
-    }
+    // A refused change puts the chosen preset back before the fields are read, so it does not cancel a waiting Save Summary….
+    preset_events(app, open);
     let filed = dialogs.with(|host| {
         host.get_mut_by_id::<HostedPdfExport>(id).map(|d| {
             let mut fields = d.json_fields().unwrap_or_default();
@@ -778,6 +769,27 @@ fn with_custom(open: &SavePdfOpen, mut settings: Value) -> Value {
     settings
 }
 
+/// Carry out the changes that the dialog of `open` made to the saved presets since the last frame. After a refused one the
+/// status says why, and the dialog has the preset again that was chosen before. When the change was to delete a preset
+/// that is already gone, no preset stays chosen.
+fn preset_events(app: &mut VectorcraftApp, open: &SavePdfOpen) {
+    let Some(dialogs) = app.dialogs() else { return };
+    let events = dialogs.with(|host| host.get_mut_by_id::<HostedPdfExport>(open.id).map(HostedPdfExport::take_preset_events));
+    for event in events.into_iter().flatten() {
+        let deleted = if let PdfPresetEvent::Deleted(name) = &event { Some(name.clone()) } else { None };
+        let Err(e) = preset_event(app, event) else { continue };
+        app.status(e);
+        if deleted.is_some_and(|name| !pdf::presets(&app.session).contains(&name)) {
+            continue;
+        }
+        dialogs.with(|host| {
+            if let Some(dialog) = host.get_mut_by_id::<HostedPdfExport>(open.id) {
+                choose_previous(open, dialog);
+            }
+        });
+    }
+}
+
 /// Carry out a change the dialog made to the saved presets.
 fn preset_event(app: &mut VectorcraftApp, event: PdfPresetEvent) -> Result<(), String> {
     let (command, params) = match event {
@@ -800,8 +812,8 @@ fn preset_event(app: &mut VectorcraftApp, event: PdfPresetEvent) -> Result<(), S
     app.run(command, params).map(|_| ())
 }
 
-/// Choose the preset again that the `dialog` had at the last look, also one that is deleted by now: [`preset_event`] was
-/// refused, and the dialog already has the refused name as its chosen preset. The options and the passwords stay.
+/// Choose the preset again that the `dialog` had at the last look, also one that is deleted by now. The dialog chooses the
+/// new name, or none after a Delete, before [`preset_event`] runs. The options and the passwords stay.
 fn choose_previous(open: &SavePdfOpen, dialog: &mut HostedPdfExport) {
     let Some(previous) = open.options["preset"].as_str() else { return };
     // `HostedPdfExport::preset` sets only the name, and takes the dialog by value.
