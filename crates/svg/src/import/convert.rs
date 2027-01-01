@@ -566,10 +566,9 @@ fn cover(shapes: &[(BezPath, FillRule)], outline: &BezPath) -> bool {
     })
 }
 
-/// Does clip path `cp` (on an element whose user space `ts` maps to the document) leave `art`,
-/// placed by `xf`, whole? Only its bounds are checked: the clip's shapes must [`cover`] the box.
-pub(super) fn uncut(cp: &usvg::ClipPath, ts: Affine, art: &Node, xf: Affine, text: ClipText, clips: &dyn Fn(&usvg::ClipPath) -> bool) -> bool {
-    let Some(b) = art.visual_bounds() else { return false };
+/// Does clip path `cp` (on an element whose user space `ts` maps to the document) leave art that paints in
+/// the box `b`, placed by `xf`, whole? The clip's shapes must [`cover`] the box.
+pub(super) fn uncut(cp: &usvg::ClipPath, ts: Affine, b: Rect, xf: Affine, text: ClipText, clips: &dyn Fn(&usvg::ClipPath) -> bool) -> bool {
     if cp.clip_path().is_some() {
         return false;
     }

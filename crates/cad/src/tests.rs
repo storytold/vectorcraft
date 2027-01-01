@@ -1252,6 +1252,7 @@ fn r12_cuts_a_thin_subpath_where_it_crosses_the_united_fill() {
     // Lines beside a square from 10 to 60, and the x of the points of each part. A closed line goes out and back.
     let level = |from: f64, to: f64| vec![(from, 30.0), (to, 30.0)];
     let bridge = vec![(30.0, 30.0), (30.0, 0.0), (50.0, 0.0), (50.0, 30.0), (50.0, 0.0), (30.0, 0.0)];
+    let along = vec![(20.0, 50.0), (20.0, 60.0), (40.0, 60.0), (40.0, 90.0), (40.0, 60.0), (20.0, 60.0)];
     for (case, points, closed, outside) in [
         ("through the square", level(0.0, 100.0), false, vec![vec![0.0, 10.0], vec![60.0, 100.0]]),
         ("from inside", level(30.0, 100.0), false, vec![vec![60.0, 100.0]]),
@@ -1260,6 +1261,9 @@ fn r12_cuts_a_thin_subpath_where_it_crosses_the_united_fill() {
         ("up to the square", level(0.0, 10.0), false, vec![vec![0.0, 10.0]]),
         ("closed", level(30.0, 100.0), true, vec![vec![60.0, 100.0, 60.0]]),
         ("out and in at another place", bridge, true, vec![vec![50.0, 50.0, 30.0, 30.0], vec![30.0, 30.0, 50.0, 50.0]]),
+        ("along the edge and out", along, true, vec![vec![40.0, 40.0, 40.0]]),
+        ("on the edge", vec![(20.0, 60.0), (40.0, 60.0)], false, vec![]),
+        ("on the edge and past the corner", vec![(20.0, 60.0), (100.0, 60.0)], false, vec![vec![60.0, 100.0]]),
     ] {
         let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
         bp.extend(PathData::single(SubPath::polyline(&points.iter().map(|&p| p.into()).collect::<Vec<_>>(), closed)).to_bezpath());
@@ -1277,18 +1281,19 @@ fn r12_cuts_a_thin_subpath_where_it_crosses_the_united_fill() {
     }
 }
 
-/// A line with more points than the search for its crossings takes is not cut, and a warning says so.
+/// A line with more points than the search for its crossings takes is not cut, and a warning says so. A line
+/// apart from the square needs no cut.
 #[test]
 fn r12_reports_a_thin_subpath_that_is_too_complex_to_cut() {
     let most = craft_pathops::addons::pathtools::MAX_CROSSING_SEGMENTS as u32;
-    for (segments, parts, warned) in [(200, 2, false), (most + 1, 1, true)] {
+    for (segments, y, parts, warned) in [(200, 30.0, 2, false), (most + 1, 30.0, 1, true), (most + 1, 80.0, 1, false)] {
         let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
-        bp.move_to((0.0, 30.0));
-        (1..=segments).for_each(|i| bp.line_to((100.0 * f64::from(i) / f64::from(segments), 30.0)));
+        bp.move_to((0.0, y));
+        (1..=segments).for_each(|i| bp.line_to((100.0 * f64::from(i) / f64::from(segments), y)));
         let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
         let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
-        assert_eq!(kinds(&out).iter().filter(|k| *k == "POLYLINE").count(), 1 + parts, "{segments}");
-        assert_eq!(art_warnings(&out).contains(&crate::scene::UNCUT_LINES), warned, "{segments}");
+        assert_eq!(kinds(&out).iter().filter(|k| *k == "POLYLINE").count(), 1 + parts, "{segments} at {y}");
+        assert_eq!(art_warnings(&out).contains(&crate::scene::UNCUT_LINES), warned, "{segments} at {y}");
     }
 }
 

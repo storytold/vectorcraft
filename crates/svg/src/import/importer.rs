@@ -12,6 +12,7 @@ use crate::export::KnockoutMark;
 use crate::{SvgError, chunks};
 use craft_svg::tree::usvg;
 use kurbo::BezPath;
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use vectorcraft_color::GradientSpread;
 use vectorcraft_doc::SymbolBoxes;
@@ -36,11 +37,13 @@ pub(crate) const PT_PER_IN: f64 = 72.0;
 pub(super) const CSS_PX_PER_IN: f64 = 96.0;
 
 /// A `<symbol>` made a symbol: its name, its art with no object ids (what each `<use>` has to show
-/// to be an instance of it), the instance transforms the art can stand for and whether the filters of its
-/// objects fitted ([`super::filter_budget`]).
+/// to be an instance of it), the box that the art paints in once a `<use>` with a clip asked for it, the
+/// instance transforms the art can stand for and whether the filters of its objects fitted
+/// ([`super::filter_budget`]).
 pub(super) struct SymbolMade {
     name: String,
     art: Node,
+    painted: OnceCell<Option<Rect>>,
     reuse: Reuse,
     filters: Outcomes,
 }
@@ -103,11 +106,14 @@ fn can_whiten(n: &Node) -> bool {
         && n.appearance.items.iter().all(|i| !matches!(i.paint(), Paint::Pattern { .. }))
 }
 
-/// Does an object in group `n` have effects of its own? They can paint past its visual box. The search stops at
-/// clip groups, which cut off what the objects in them paint.
-fn holds_effects(n: &Node) -> bool {
-    let NodeKind::Group { children, clip: false } = &n.kind else { return false };
-    children.iter().any(|c| !c.appearance.effects.is_empty() || holds_effects(c))
+/// Does an object in group `n`, or in the art of the symbol that `n` shows, have effects of its own? They can paint
+/// past its visual box. The search stops at clip groups, which cut off what the objects in them paint.
+fn holds_effects(n: &Node, symbols: &SymbolBoxes) -> bool {
+    match &n.kind {
+        NodeKind::Group { children, clip: false } => children.iter().any(|c| !c.appearance.effects.is_empty() || holds_effects(c, symbols)),
+        NodeKind::SymbolInstance { symbol, .. } => symbols.has_effects(symbol),
+        _ => false,
+    }
 }
 
 /// Is `cp` one of the file's clip paths, rather than one that usvg made to cut art off at a viewport or at
@@ -139,14 +145,21 @@ fn fits_region(painted: Rect, region: usvg::NonZeroRect, ts: Affine) -> bool {
     })
 }
 
-/// Bounds for a filter or mask region check. With `include_descendants`, the paint of the objects in a
-/// group grows by the reach of their own effects before the effects of the group apply to it.
+/// Bounds for a check against a clip path or the region of a filter or mask. With `include_descendants`, the paint
+/// of the objects in a group, or in the art of a symbol that `n` shows, grows by the reach of their own effects
+/// before the effects of `n` apply to it.
 fn region_painted_bounds(n: &Node, symbols: &SymbolBoxes, glow_grow: f64, include_descendants: bool) -> Option<Rect> {
-    let bounds = if include_descendants && matches!(n.kind, NodeKind::Group { clip: false, .. }) {
-        let members = n.editing_children().iter().map(|c| (c.as_ref(), region_painted_bounds(c, symbols, glow_grow, true)));
-        n.visual_of_measured_members(members, Some(symbols))
-    } else {
-        n.visual_bounds_with(symbols)
+    let bounds = match &n.kind {
+        NodeKind::Group { clip: false, .. } if include_descendants => {
+            let members = n.editing_children().iter().map(|c| (c.as_ref(), region_painted_bounds(c, symbols, glow_grow, true)));
+            n.visual_of_measured_members(members, Some(symbols))
+        }
+        NodeKind::SymbolInstance { symbol, xf } if include_descendants && symbols.has_effects(symbol) => {
+            let paint = || symbols.measure_art(symbol, |art| region_painted_bounds(art, symbols, glow_grow, true)).flatten();
+            let painted = symbols.kept("SVG paint", symbol, paint).map(|art| xf.transform_rect_bbox(art));
+            n.visual_bounds_with(symbols).map(|b| painted.map_or(b, |painted| b.union(painted)))
+        }
+        _ => n.visual_bounds_with(symbols),
     }?;
     Some(effects_painted_bounds(&n.appearance.effects, bounds, glow_grow))
 }
@@ -819,12 +832,18 @@ impl Importer {
             1 => Arc::unwrap_or_clone(kids.pop()?),
             _ => self.named("", NodeKind::Group { children: kids, clip: false })?,
         };
-        // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts the art.
-        let whole = self.clip(g).is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m), &|cp| self.clips(cp)));
+        // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts what the art paints.
+        let whole = |art: &Node, painted: &OnceCell<Option<Rect>>| {
+            let measure = || region_painted_bounds(art, &self.doc.symbol_boxes(), self.glow_grow(), true);
+            let holds = |cp: &usvg::ClipPath, b: Rect| uncut(cp, ts, b, xf, &|p, m| self.clip_text(p, m), &|cp| self.clips(cp));
+            self.clip(g).is_none_or(|cp| painted.get_or_init(measure).is_some_and(|b| holds(cp, b)))
+        };
         let name = match self.symbols.get(sym) {
-            Some(made) if whole && made.art == without_ids(&art) && made.reuse.allows(xf) => made.name.clone(),
+            Some(made) if whole(&made.art, &made.painted) && made.art == without_ids(&art) && made.reuse.allows(xf) => made.name.clone(),
             Some(_) => return None,
             None => {
+                let painted = OnceCell::new();
+                let whole = whole(&art, &painted);
                 let base = self.name_of(sym).to_string();
                 let names = &self.symbol_names;
                 let name = unique_name(&base, &mut self.symbol_suffixes, |n| names.contains_key(n));
@@ -832,7 +851,7 @@ impl Importer {
                 let find = |n: &str| names.get(n).and_then(|&i| doc.symbols.get(i)).filter(|s| s.name == n);
                 let reuse = Reuse::of(doc, &find, &art);
                 self.symbol_names.insert(name.clone(), self.doc.symbols.len());
-                let made = SymbolMade { name: name.clone(), art: without_ids(&art), reuse, filters: count.outcomes() };
+                let made = SymbolMade { name: name.clone(), art: without_ids(&art), painted, reuse, filters: count.outcomes() };
                 self.doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
                 self.symbols.insert(sym.to_string(), made);
                 if !whole || !reuse.allows(xf) {
@@ -1243,7 +1262,10 @@ impl Importer {
     /// the document), unless all it paints (its visual bounds, grown by the reach of its effects)
     /// lies inside the region. `None` only past the object limit.
     fn region_clipped(&mut self, n: Node, region: usvg::NonZeroRect, ts: Affine) -> Option<Node> {
-        let painted = region_painted_bounds(&n, &self.doc.symbol_boxes(), self.glow_grow(), holds_effects(&n));
+        let painted = {
+            let symbols = self.doc.symbol_boxes();
+            region_painted_bounds(&n, &symbols, self.glow_grow(), holds_effects(&n, &symbols))
+        };
         if painted.is_none_or(|b| fits_region(b, region, ts)) {
             return Some(n);
         }

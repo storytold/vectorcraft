@@ -226,6 +226,35 @@ fn a_clip_path_on_a_use_stays_when_it_cuts_the_art_between_its_corners() {
     }
 }
 
+/// A clip path on a `<use>` that cuts only the shadow of an object in the symbol's art stays, also when that
+/// object is in a symbol that the art shows. One that leaves the shadow whole is left out.
+#[test]
+fn a_clip_path_on_a_use_stays_when_it_cuts_a_shadow_in_the_art() {
+    let shadowed = r##"<rect x="10" y="10" width="40" height="40" fill="#c00" filter="url(#f)"/>"##;
+    let own = format!(r#"<symbol id="S" overflow="visible">{shadowed}</symbol>"#);
+    let nested = format!(
+        r##"<symbol id="Inner" overflow="visible">{shadowed}</symbol><symbol id="S" overflow="visible"><use href="#Inner" x="5"/></symbol>"##
+    );
+    for (case, symbols, width, instances) in [
+        ("the shadow of the art", &own, 60, 0),
+        ("room for the shadow of the art", &own, 120, 1),
+        ("the shadow of a symbol in the art", &nested, 60, 0),
+        ("room for the shadow of a symbol in the art", &nested, 120, 1),
+    ] {
+        let (d, w) = open(&format!(
+            r##"<defs><filter id="f" filterUnits="userSpaceOnUse" x="-50" y="-50" width="300" height="300">
+              <feDropShadow dx="40" dy="0" stdDeviation="2" flood-color="blue"/>
+            </filter>{symbols}<clipPath id="c"><rect width="{width}" height="60"/></clipPath></defs>
+            <use href="#S" clip-path="url(#c)"/>"##
+        ));
+        assert!(w.is_empty(), "{case}: {w:?}");
+        let made = art(&d).into_iter().filter(|n| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "S")).count();
+        assert_eq!(made, instances, "{case}: {:?}", art(&d));
+        let shown = render_artboard(&d).over_white(75, 30) != [255, 255, 255];
+        assert_eq!(shown, instances == 1, "{case}: the shadow past x = 60");
+    }
+}
+
 /// #14053: symbols no `<use>` shows are counted in a warning, in a file with nothing else (an icon
 /// sprite) and in one that also draws.
 #[test]
@@ -3584,13 +3613,14 @@ fn an_outer_filter_region_clips_effects_inside_its_translucent_child() {
 }
 
 /// The region of a filter cuts the shadow of an opaque object that the filter stays around, and that of one
-/// of several objects.
+/// of several objects or of an object in a symbol.
 #[test]
 fn an_outer_filter_region_clips_the_shadows_of_opaque_objects() {
     let shadowed = r##"<rect x="40" y="40" width="20" height="20" filter="url(#inner)"/>"##;
     for (case, marker, objects) in [
         ("one object", r#"data-vc-from-outline="true""#, shadowed.to_string()),
         ("two objects", "", format!(r#"{shadowed}<rect x="20" y="5" width="10" height="10"/>"#)),
+        ("an object in a symbol", "", format!(r##"<symbol id="S" overflow="visible">{shadowed}</symbol><use href="#S"/>"##)),
     ] {
         let (doc, warnings) = open(&format!(
             r##"<defs>
