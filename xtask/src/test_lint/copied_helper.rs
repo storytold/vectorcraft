@@ -379,14 +379,19 @@ fn form(code: Code, function: &Function) -> Option<Form> {
     if own.len() < MIN_NAMES {
         return None;
     }
+    Some(Form { text: format!("{} {{ {} }}", signature.join(" "), body_words.join(" ")), free: free_names(&body, &bound) })
+}
+
+/// The names among `words` that a file can give a meaning, in their order: no member, and none of `bound`.
+fn free_names(words: &[String], bound: &HashSet<String>) -> Vec<String> {
     let mut free: Vec<String> = vec![];
-    for (i, word) in body.iter().enumerate() {
-        let member = i > 0 && matches!(body[i - 1].as_str(), "." | "::");
+    for (i, word) in words.iter().enumerate() {
+        let member = i > 0 && matches!(words[i - 1].as_str(), "." | "::");
         if is_name(word) && !member && !bound.contains(word) && !PRIMITIVES.contains(&word.as_str()) && !free.contains(word) {
             free.push(word.clone());
         }
     }
-    Some(Form { text: format!("{} {{ {} }}", signature.join(" "), body_words.join(" ")), free })
+    free
 }
 
 /// The words of a signature without its lifetimes, the `mut` in front of a parameter, and the `&` and `mut` in
@@ -471,9 +476,15 @@ fn is_type(name: &str) -> bool {
     name.starts_with(|c: char| c.is_uppercase()) && name.contains(|c: char| c.is_lowercase())
 }
 
-/// The item that a file declares under `name`, and the free names of a function.
+/// The item that a file declares under `name`, and the free names in it.
 fn declared(code: Code, name: &str) -> Option<(String, Vec<String>)> {
     let m = code.m;
+    let whole = |span: Span| {
+        let words = code_words(code, span);
+        let mut bound = bound_names(&words);
+        bound.extend(parameters(&words));
+        (words.join(" "), free_names(&words, &bound))
+    };
     for at in words(m, name.as_bytes(), 0, m.len()) {
         let before = m[..at].trim_ascii_end();
         let keyword = ["fn", "const", "static", "struct", "enum", "union", "type", "trait"].into_iter().find(|word| {
@@ -487,11 +498,11 @@ fn declared(code: Code, name: &str) -> Option<(String, Vec<String>)> {
             };
             return Some(match form(code, &function) {
                 Some(form) => (form.text, form.free),
-                None => (code_words(code, (function.signature.0, function.body.1)).join(" "), vec![]),
+                None => whole((function.signature.0, function.body.1)),
             });
         }
         let ends_in_block = matches!(keyword, "struct" | "enum" | "union" | "trait");
-        return Some((code_words(code, (at, item_end(m, at, ends_in_block))).join(" "), vec![]));
+        return Some(whole((at, item_end(m, at, ends_in_block))));
     }
     None
 }
@@ -930,6 +941,14 @@ mod tests {
         let copy = shared.replace("pub fn page", "fn blank");
         assert_eq!(notes(CALLS, shared, UNIT, &copy).len(), 1);
         assert_eq!(notes(CALLS, shared, UNIT, &copy.replace("100", "200")), [""; 0], "another size");
+        for size in ["const SIZE: u32 = BASE;", "const SIZE: u32 = base();\n\nconst fn base() -> u32 {\n    BASE\n}"] {
+            let based = |src: &str, base: u32| src.replace("const SIZE: u32 = 100;", &format!("const BASE: u32 = {base};\n{size}"));
+            assert_eq!(notes(CALLS, &based(shared, 100), UNIT, &based(&copy, 100)).len(), 1, "{size}");
+            assert_eq!(notes(CALLS, &based(shared, 100), UNIT, &based(&copy, 200)), [""; 0], "{size}, and another base");
+        }
+        let local = |src: &str| src.replace("= 100;", "= {\n    let width = 10;\n    width * 2\n};");
+        let unrelated = format!("{}\nfn width() {{}}\n", local(&copy));
+        assert_eq!(notes(CALLS, &local(shared), UNIT, &unrelated).len(), 1, "a local with the name of a function");
         assert_eq!(notes(CALLS, shared, UNIT, &copy.replace("const SIZE: u32 = 100;", "use super::SIZE;")), [""; 0], "a size from elsewhere");
         let import = |path: &str| shared.replace("const SIZE: u32 = 100;", &format!("use {path};"));
         for (ours, theirs, same) in [
