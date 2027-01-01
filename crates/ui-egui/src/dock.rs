@@ -1694,12 +1694,15 @@ pub(crate) mod tests {
         assert_eq!(panel.texts(), texts, "the line moves nothing");
         panel.frame_with(vec![egui::Event::PointerGone]);
         assert_eq!(lines(&mut panel), all(false), "the line goes with the pointer");
+        set(&mut panel, true);
+
+        // The keyboard focus comes last: a focused label shows its tip, which adds a text to the panel.
+        set(&mut panel, false);
         for (at, label) in ["Stroke:", "Fill:", "Opacity:"].into_iter().enumerate() {
             panel.focus_role(label, craft::ui::contract::Role::LINK);
             let focused: [Vec<bool>; 3] = std::array::from_fn(|k| vec![k == at]);
             assert_eq!(lines(&mut panel), focused, "only {label}, with the keyboard focus, has its line");
         }
-        set(&mut panel, true);
     }
 
     /// The texts of the body shown in the last frame, in the order they are drawn.
