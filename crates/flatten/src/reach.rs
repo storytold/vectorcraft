@@ -62,6 +62,12 @@ const FEW: usize = 64;
 /// for each of the two, which is enough where they are not looked up in [`Cells`].
 const CONTOUR_LOOKS: usize = 16;
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`Outline::roomy`] has looked for room around a contour on this thread.
+    static ROOM_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The bounds of areas in columns or rows of the area they take up, each listed in every column it
 /// reaches, to find those near a place without comparing all of them.
 struct Columns {
@@ -633,6 +639,8 @@ impl Outline {
         const BEND: f64 = 0.99;
         /// How far rounding can move a place, in points.
         const TOUCH: f64 = 1e-6;
+        #[cfg(test)]
+        ROOM_CHECKS.set(ROOM_CHECKS.get() + 1);
         let lines = self.lines_of(contour);
         if lines.len() < 3 || !spend(work, lines.len()) {
             return false;
@@ -2046,16 +2054,18 @@ mod tests {
         assert_eq!(work, given);
     }
 
+    /// A closed outline with straight sides between `corners`.
+    fn polygon(corners: &[(f64, f64)]) -> PathData {
+        let corners: Vec<_> = corners.iter().copied().map(Point::from).collect();
+        PathData::single(SubPath::polyline(&corners, true))
+    }
+
     /// A contour with room around it has nothing near that limits how far its edges go: they gain the same
     /// with a look at what is near and without one. Each shape is also turned, and runs the other way.
     #[test]
     fn edges_of_a_contour_with_room_gain_the_same_without_a_look_at_what_is_near() {
         let dot = |x: f64, rx: f64, ry: f64| shapes::ellipse(Rect::new(x - rx, -ry, x + rx, ry));
         let square = |half: f64| shapes::rectangle(Rect::new(-half, -half, half, half));
-        let polygon = |corners: &[(f64, f64)]| {
-            let corners: Vec<_> = corners.iter().copied().map(Point::from).collect();
-            PathData::single(SubPath::polyline(&corners, true))
-        };
         let hole = |mut path: PathData| {
             path.reverse();
             path
@@ -2140,6 +2150,40 @@ mod tests {
         assert!(!Outline::new(&around, MAX_LINES).unwrap().roomy(1, &walls, &mut work));
         // One more than the looks are given shows that they need more.
         assert!(given - work <= lines * (1 + CONTOUR_LOOKS) + 1, "{} comparisons for {lines} lines", given - work);
+    }
+
+    /// Room around a contour is of use when areas cover all of its edges and one of them takes up its whole
+    /// line. Other contours are extended without a check for room, which takes comparisons from the limit.
+    #[test]
+    fn room_is_looked_for_only_where_an_edge_can_use_it() {
+        let square = shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0));
+        let mut hole = square.clone();
+        hole.reverse();
+        let mut frame = shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0));
+        frame.subpaths.extend(hole.subpaths);
+        // The frame with one side left out, a half of the frame, and a quarter of it.
+        let open = [(-10.0, 5.0), (-10.0, -10.0), (10.0, -10.0), (10.0, 5.0), (5.0, 5.0), (5.0, -5.0), (-5.0, -5.0), (-5.0, 5.0)];
+        let half = |x: f64| {
+            let inner = [(0.0, 5.0), (5.0 * x, 5.0), (5.0 * x, -5.0), (0.0, -5.0)];
+            polygon(&[[(0.0, -10.0), (10.0 * x, -10.0), (10.0 * x, 10.0), (0.0, 10.0)], inner].concat())
+        };
+        let quarter = |x: f64, y: f64| {
+            let inner = [(5.0 * x, 0.0), (5.0 * x, 5.0 * y), (0.0, 5.0 * y)];
+            polygon(&[[(0.0, 10.0 * y), (10.0 * x, 10.0 * y), (10.0 * x, 0.0)], inner].concat())
+        };
+        let quarters = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)].map(|(x, y)| quarter(x, y));
+        for (what, over, checks) in [
+            ("one area around it", vec![frame], 1),
+            ("a side that no area covers", vec![polygon(&open)], 0),
+            ("two sides with one area on each", vec![half(1.0), half(-1.0)], 1),
+            ("two areas on each side", quarters.to_vec(), 0),
+        ] {
+            let mut areas = Areas::new([&square].into_iter().chain(&over).map(|path| (path, 0)), 1, 0.25);
+            ROOM_CHECKS.set(0);
+            let wide = areas.extended(0, &square, &mut { usize::MAX }).unwrap();
+            assert_eq!(ROOM_CHECKS.take(), checks, "{what}");
+            assert!(wide.to_bezpath().contains(Point::new(5.5, 2.0)), "{what}");
+        }
     }
 
     /// The ground under small dots is extended with less than a quarter of the comparisons where the dots
