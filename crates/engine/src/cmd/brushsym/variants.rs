@@ -440,14 +440,12 @@ pub(super) fn rename_variants(d: &mut Document, renamed: &str) {
             continue;
         }
         let new = d.unique_symbol_name(&name);
-        SymbolOptions::of(d, &old).give(d, &new);
+        d.rename_symbol_settings(&old, &new);
         if let Some(sym) = d.symbols.iter_mut().find(|s| s.name == old) {
             sym.name.clone_from(&new);
         }
         // Another symbol of the old name goes with it.
         d.symbols.retain(|s| s.name != old);
-        forget_settings(d, &old);
-        d.set_symbol_variant(&new, Some(&v));
         names.push((old, new));
     }
     if !names.is_empty() {

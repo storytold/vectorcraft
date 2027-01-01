@@ -642,7 +642,7 @@ pub(crate) fn editing_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Documen
     if !d.mounted_art.is_empty() {
         return f(d);
     }
-    let art = StoredArt::read(d);
+    let mut art = StoredArt::read(d);
     if art.is_empty() {
         return f(d);
     }

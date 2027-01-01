@@ -1007,7 +1007,8 @@ impl<'a> CharacterOutlines<'a> {
                 type_use,
             };
             self.outline(node, depth, 0, &effects::InstanceRowEffects::default())?;
-            darken_overprints(node, &self.white, &placed.images);
+            // Only the outlines of characters overprint here, which take no brush.
+            darken_overprints(node, &self.white, &placed.images, &|_, _| false);
             clear_overprints(node);
             if matches!(node.kind, NodeKind::Text(_)) {
                 // It stays the object it is, with its id and effects ([`Self::stays_type`]).
