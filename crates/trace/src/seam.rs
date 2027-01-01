@@ -55,10 +55,10 @@ fn key(a: &Anchor, b: &Anchor) -> Key {
     (u128::from(hash(0)) << 64) | u128::from(hash(1))
 }
 
-/// Whether a trace made with `params` has seam fills where its filled paths share edges: Abutting
-/// with Fills, not Flat Logo.
-pub fn makes_seam_fills(params: &TraceParams) -> bool {
-    params.method == Method::Abutting && params.fills && params.mode != Mode::Logo
+/// Whether `params` enable seam fills and at least two paths are filled and use their traced
+/// outlines. This does not check whether the paths share an edge.
+pub fn can_have_seam_fills(paths: &[TracedPath], params: &TraceParams) -> bool {
+    params.method == Method::Abutting && params.fills && params.mode != Mode::Logo && paths.iter().filter(|p| filled(p)).nth(1).is_some()
 }
 
 /// The seam fills of a trace of a `size` (width, height in pixels) image made with `params`, for
@@ -69,7 +69,7 @@ pub fn makes_seam_fills(params: &TraceParams) -> bool {
 /// bytes for each segment of `paths` while it runs. `None` for any other trace, or when no filled
 /// paths share an edge.
 pub fn seam_fills(paths: &[TracedPath], params: &TraceParams, size: (u32, u32)) -> Option<SeamFills> {
-    if !makes_seam_fills(params) {
+    if !can_have_seam_fills(paths, params) {
         return None;
     }
     fills(paths, size)

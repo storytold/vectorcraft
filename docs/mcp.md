@@ -12789,7 +12789,7 @@ already walks Image Trace. Short agent entry points:
   became live shapes (`shapes`) take no part. The traced paths and their shared edges are the same with or without
   the group. A trace whose paths have more than about half of the trace's anchor limit (8,000,000,
   2,000,000 on the web) has no seam fills, and neither has the trace of an image that is itself nested 31 deep (see
-  `autoGrouping` below); `warnings` tells of both cases. Both Expand commands keep the group, and
+  `autoGrouping` below); `warnings` says so when the trace could have had some. Both Expand commands keep the group, and
   `byColor` leaves it under every color's group; `byColor` refuses a trace whose seam fills' group was moved above a
   path. The strokes are separate objects, in a trace and after Expand: recoloring, moving or deleting a traced path
   leaves them as they are, and deleting the group removes them. The reply's `paths` and `anchors` count the traced
@@ -12798,7 +12798,8 @@ already walks Image Trace. Short agent entry points:
   nested more than 32 deep, counted from the top-level layer, so an image directly in a layer leaves 30 levels for the
   paths and their groups. A path on the last level gets no group of its own: the paths inside it join the group around
   it, in the order they are stacked, and `warnings` says that objects were merged into the group around them. In the art
-  of an opacity mask that is being edited, the levels are counted in the masked object where that is deeper.
+  of an opacity mask that is being edited, the levels are counted in the masked object where that is deeper. An image
+  that is itself nested 31 deep leaves one level, for the paths alone, so `byColor` is refused for it.
   With `keepColors` in `params`, the reply's `warnings` name each listed color that no traced color matches, and say
   when nothing was traced.
   `noise` (Color, Grayscale and Black and White, not Flat Logo) merges areas smaller than that many pixels into a

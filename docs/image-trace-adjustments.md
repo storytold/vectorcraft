@@ -199,8 +199,9 @@ deep, the layer counted, so an image directly in a layer leaves 30 levels for th
 groups. An image with more regions inside each other than that, such as a target of 40 rings, is
 traced with as many levels of groups as fit: the paths nested deeper join the group around them, in
 the order they are stacked, and a warning says so. An image that is itself inside groups leaves fewer
-levels. At 31 deep its paths are not grouped and have no seam fills, with a warning for each. An image
-32 deep has no room for paths, and its trace is refused. These rules are VectorCraft's own.
+levels. At 31 deep its paths get no groups and no seam fills, with a warning when the trace would have
+had them. An image 32 deep has no room for paths, and its trace is refused. These rules are
+VectorCraft's own.
 
 **Large images.** An image of more than 1500 pixels on a side is traced as any other, only more
 slowly, and the trace says so: `imageTrace.make` returns the note in `warnings` and the status bar

@@ -41,9 +41,8 @@ const SEAM_FILLS_NAME: &str = "Seam Fills";
 const SEAMS_TOO_DEEP: &str =
     "The image is nested too deep for its tracing to have seam fills, so thin lines of the background can show where two colors meet.";
 
-/// The warning for a trace whose anchor limit leaves out seam fills ([`seams_within`]). The trace
-/// gets this warning whether or not two paths share an edge, because checking for shared edges
-/// takes as much memory as making the seam fills.
+/// The warning when the anchor limit prevents making seam fills ([`seams_within`]). When the
+/// budget prevents checking for shared edges, two eligible paths are enough to warn.
 const SEAMS_OVER_LIMIT: &str =
     "The tracing has too many anchor points for seam fills. If colors in it touch, thin lines of the background can show between them.";
 
@@ -1712,7 +1711,7 @@ fn seam_unit(img_xf: craft_geom::Affine, xf: craft_geom::Affine) -> Option<f64> 
 /// have more than half of `max` less four gets none. Outlines, which have more anchors, are
 /// counted as each is made, and none is made when [`SEAM_OUTLINE_ANCHORS`] times the strokes'
 /// anchors would not fit, or once those made so far no longer fit. Returns [`SEAMS_OVER_LIMIT`]
-/// when the settings allow seam fills and the anchor budget stops the function from making them.
+/// when the budget prevents checking for seams between eligible paths or making their outlines.
 /// Returns [`EngineError::Cancelled`] when `steps` returns `false`.
 fn seams_within(
     res: &tr::TraceResult,
@@ -1723,7 +1722,7 @@ fn seams_within(
     steps: &(dyn Fn(u64, u64) -> bool + Sync),
 ) -> Result<(Option<tr::SeamFills>, Option<&'static str>)> {
     if res.anchor_count().saturating_mul(2).saturating_add(SEAM_CLIP_ANCHORS) > max {
-        return Ok((None, tr::makes_seam_fills(params).then_some(SEAMS_OVER_LIMIT)));
+        return Ok((None, tr::can_have_seam_fills(&res.paths, params).then_some(SEAMS_OVER_LIMIT)));
     }
     let Some(mut seams) = tr::seam_fills(&res.paths, params, size) else { return Ok((None, None)) };
     if outlined {
@@ -2646,6 +2645,13 @@ mod trace_limit_tests {
         // Overlapping makes no seam fills, so the limit leaves none out.
         let overlapping = tr::TraceParams { method: tr::Method::Overlapping, ..params.clone() };
         assert_eq!(seams_within(&res, &overlapping, (24, 16), short, false, &go).unwrap(), (None, None));
+        let single = tr::TraceResult { paths: res.paths.iter().take(1).cloned().collect(), ..res.clone() };
+        let stroked =
+            tr::TraceResult { paths: res.paths.iter().cloned().map(|p| tr::TracedPath { stroke: Some(1.0), ..p }).collect(), ..res.clone() };
+        for without_seams in [single, stroked] {
+            let short = 2 * without_seams.anchor_count() + SEAM_CLIP_ANCHORS - 1;
+            assert_eq!(seams_within(&without_seams, &params, (24, 16), short, false, &go).unwrap(), (None, None));
+        }
         // Outlined, the seam fills are filled paths, within SEAM_OUTLINE_ANCHORS of the strokes'
         // anchors each.
         let strokes = |f: &tr::SeamFills| f.strokes.iter().map(|tp| tp.path.anchor_count()).sum::<usize>();
