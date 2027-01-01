@@ -333,6 +333,7 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
             let after = std::fs::metadata(&path).unwrap();
             assert_eq!(access(&path), own, "{content}");
+            assert!(protected(&path), "{content}");
             assert_eq!(after.file_attributes() & HIDDEN, HIDDEN, "{content}");
             assert_eq!(after.creation_time(), before.creation_time(), "{content}");
             assert_eq!(std::fs::read(zone_mark(&path)).unwrap(), ZONE, "{content}");
