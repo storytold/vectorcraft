@@ -41,7 +41,7 @@ fn a_variable_of_type_that_is_left_out_names_no_element() {
     for (name, text) in [("Empty", ""), ("Full", "Alice")] {
         let style = CharStyle { font_family: "Source Sans 3".into(), fill: Paint::None, ..CharStyle::default() };
         let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 120.0), text, style))));
-        n.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::BLACK), 2.0);
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::BLACK), 2.0).into();
         let id = d.insert(Some(layer), usize::MAX, n).unwrap();
         d.variables.variables.push(Variable { name: name.into(), kind: VariableKind::Text });
         assert!(d.variables.bind(id, name));
