@@ -8,6 +8,8 @@ use vectorcraft_doc::Document;
 use vectorcraft_engine::{ProcessInputs, Session};
 pub use vectorcraft_testkit_core::invariants::*;
 
+use crate::fixtures::StartDocument;
+
 /// Session invariants for the active document: document invariants, every selected id exists,
 /// the key object (if any) exists, no interaction left open, history snapshots valid.
 pub fn check_session(s: &Session) -> Result<(), String> {
@@ -62,11 +64,12 @@ fn check_formats(doc: &Document) -> Result<(), String> {
     Ok(())
 }
 
-/// [`check_all`] for many calls that start with the same document: the round trips of that very
+/// [`check_all`] for many calls that start with copies of the same document: the round trips of that
 /// document run once, and again only when something outside it that they depend on has changed
 /// ([`ProcessInputs`]). Every other document makes its round trips each time.
 #[derive(Default)]
 pub struct StartChecked {
+    /// The fixture's document whose copy passed.
     passed: Option<(Arc<Document>, ProcessInputs)>,
     checks: usize,
 }
@@ -78,7 +81,7 @@ impl StartChecked {
     }
 
     /// [`check_all`] of `s`, which started a call with the document `start`.
-    pub fn check_all(&mut self, s: &mut Session, start: Option<&Arc<Document>>) -> Result<(), String> {
+    pub fn check_all(&mut self, s: &mut Session, start: Option<&StartDocument>) -> Result<(), String> {
         check_session(s)?;
         check_inspect(s)?;
         s.active().map_or(Ok(()), |st| self.check(&st.doc, start, ProcessInputs::now(), check_formats))
@@ -88,18 +91,18 @@ impl StartChecked {
     fn check(
         &mut self,
         doc: &Arc<Document>,
-        start: Option<&Arc<Document>>,
+        start: Option<&StartDocument>,
         inputs: ProcessInputs,
         check: impl FnOnce(&Document) -> Result<(), String>,
     ) -> Result<(), String> {
-        let is_start = start.is_some_and(|start| Arc::ptr_eq(start, doc));
-        if is_start && self.passed.as_ref().is_some_and(|(passed, at)| Arc::ptr_eq(passed, doc) && *at == inputs) {
+        let fixture = start.filter(|start| Arc::ptr_eq(&start.own, doc)).map(|start| &start.fixture);
+        if fixture.is_some_and(|fixture| self.passed.as_ref().is_some_and(|(passed, at)| Arc::ptr_eq(passed, fixture) && *at == inputs)) {
             return Ok(());
         }
         self.checks += 1;
         check(doc)?;
-        if is_start {
-            self.passed = Some((doc.clone(), inputs));
+        if let Some(fixture) = fixture {
+            self.passed = Some((fixture.clone(), inputs));
         }
         Ok(())
     }
@@ -126,23 +129,29 @@ pub fn redo_all(s: &mut Session) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{Fixture, rect};
+    use crate::fixtures::{Fixture, FixtureStart, rect};
+
+    /// `own` as the document that a call starts with, a copy of `fixture`.
+    fn start_document(own: &Arc<Document>, fixture: &Arc<Document>) -> StartDocument {
+        StartDocument { own: own.clone(), fixture: fixture.clone() }
+    }
 
     /// Calls that leave the start document in place have it checked once. An edited document is
     /// checked each time, and the start document is not checked again after it.
     #[test]
     fn the_start_document_makes_its_round_trips_once() {
-        let start = Fixture::Single.session();
+        let mut start = FixtureStart::new(Fixture::Single);
         let mut checked = StartChecked::default();
         let inputs = ProcessInputs::now();
         let mut ran = vec![];
         for edits in [false, false, true, true, false] {
-            let mut s = start.fork().unwrap();
+            let mut s = start.session_at(inputs.clone());
+            let document = start.document(&s);
             if edits {
                 rect(&mut s, 1.0, 2.0, 3.0, 4.0);
             }
             let before = checked.checks();
-            checked.check(&s.active().unwrap().doc, Some(&start.active().unwrap().doc), inputs.clone(), check_formats).unwrap();
+            checked.check(&s.active().unwrap().doc, document.as_ref(), inputs.clone(), check_formats).unwrap();
             ran.push(checked.checks() > before);
         }
         assert_eq!(ran, [true, false, true, true, false]);
@@ -168,23 +177,25 @@ mod tests {
             (&now, Err("not run".to_string())),
             (&other, Err("changed".to_string())),
         ] {
-            results.push(checked.check(doc, Some(doc), inputs.clone(), |_| result));
+            results.push(checked.check(doc, Some(&start_document(doc, doc)), inputs.clone(), |_| result));
         }
         assert_eq!(results, [Err("broken".into()), Err("broken".into()), Ok(()), Ok(()), Err("changed".into())]);
     }
 
     /// A document that passed as the start of one call is checked in a call that started with another
-    /// document, or with none.
+    /// document, with none, or with a copy of a fixture that was built again.
     #[test]
     fn a_pass_counts_only_for_calls_that_start_with_that_document() {
         let (s, other) = (Fixture::Single.session(), Fixture::Single.session());
         let (doc, other) = (&s.active().unwrap().doc, &other.active().unwrap().doc);
+        let inputs = ProcessInputs::now();
         let mut checked = StartChecked::default();
         let mut counts = vec![];
-        for start in [Some(doc), Some(doc), None, Some(other)] {
-            checked.check(doc, start, ProcessInputs::now(), |_| Ok(())).unwrap();
+        for start in [Some((doc, doc)), Some((doc, doc)), None, Some((other, doc)), Some((doc, other)), Some((doc, other))] {
+            let start = start.map(|(own, fixture)| start_document(own, fixture));
+            checked.check(doc, start.as_ref(), inputs.clone(), |_| Ok(())).unwrap();
             counts.push(checked.checks());
         }
-        assert_eq!(counts, [1, 1, 2, 3]);
+        assert_eq!(counts, [1, 1, 2, 3, 4, 4]);
     }
 }

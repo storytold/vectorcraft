@@ -1484,9 +1484,11 @@ fn fuzzed_calls_keep_documents_serializable() {
     for c in command_specs() {
         for p in serializable_cases(c, &path) {
             let mut s = start.session();
+            let document = start.document(&s);
             let ok = catch_quiet(|| s.execute(c.id, &p)).map(|r| r.is_ok()).unwrap_or(false);
             passed += usize::from(ok);
-            if ok && let Err(e) = catch_quiet(|| checked.check_all(&mut s, start.document())).unwrap_or_else(|m| Err(format!("panic in checks: {m}")))
+            if ok
+                && let Err(e) = catch_quiet(|| checked.check_all(&mut s, document.as_ref())).unwrap_or_else(|m| Err(format!("panic in checks: {m}")))
             {
                 failures.push(format!("{} {p}: {e}", c.id));
             }

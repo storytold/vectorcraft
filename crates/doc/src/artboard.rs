@@ -313,6 +313,14 @@ impl RetiredArtboardId {
     pub fn raise(&self, id: u32) {
         self.0.fetch_max(id, std::sync::atomic::Ordering::Relaxed);
     }
+    /// The same value, which this one no longer shares, for a copy that is a document of its own.
+    pub fn detached(&self) -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU32::new(self.get())))
+    }
+    /// Whether raising one of the two raises the other.
+    pub fn is_shared_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl PartialEq for RetiredArtboardId {
