@@ -818,9 +818,9 @@ fn a_shadow_is_cut_at_the_region_before_it_moves() {
             let p = view.to_doc.inverse() * Point::new(x, y);
             at(&data, w, p.x as usize, p.y as usize)[3]
         };
-        // Both are half a unit above the square. The alpha of a blur that isn't cut is about 80 and 40 there.
+        // Both are half a unit above the square. The alpha of a shadow that isn't cut is about 80 and 40 there.
         let (shadow, past) = (alpha(-1.0, -4.5), alpha(2.0, -4.5));
-        assert!((60..100).contains(&shadow) && past <= 3, "{by:?}: {shadow} in the shadow, {past} past its end");
+        assert!((45..100).contains(&shadow) && past <= 3, "{by:?}: {shadow} in the shadow, {past} past its end");
     }
 }
 

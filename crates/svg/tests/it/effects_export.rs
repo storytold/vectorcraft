@@ -203,7 +203,7 @@ fn a_filter_region_holds_the_brush_art_of_type() {
     }
 
     // Letters much smaller than the brush: they give the region room past the path too.
-    let mut on_path = typed("On a path", 8.0);
+    let mut on_path = TextObject::point(Point::ZERO, "On a path", CharStyle { size: 8.0, ..Default::default() });
     let arch = craft_geom::BezPath::from_svg("M80 150C80 70 220 70 220 150").unwrap();
     on_path.kind = vectorcraft_doc::TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&arch), start: 0.0, end: None };
     on_path.type_path_paint = Some(Box::new(look()));
@@ -230,7 +230,8 @@ fn a_filter_region_holds_the_brush_art_of_type() {
 fn a_filter_region_holds_the_brush_art_of_hidden_type_that_the_file_keeps() {
     let width = |hidden_layers: bool| {
         let mut d = Document::new(300.0, 200.0);
-        let nib = vectorcraft_brush::Calligraphic { size: 48.0, ..Default::default() };
+        // Hidden type gets the room that plain type needs also where the file leaves it out. The nib reaches past it.
+        let nib = vectorcraft_brush::Calligraphic { size: 96.0, ..Default::default() };
         let nib = vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) };
         vectorcraft_brush::store(&mut d, std::slice::from_ref(&nib));
         let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
@@ -249,7 +250,7 @@ fn a_filter_region_holds_the_brush_art_of_hidden_type_that_the_file_keeps() {
         filter.and_then(|f| f.attribute("width")).and_then(|w| w.parse::<f64>().ok()).unwrap_or_else(|| panic!("no region in {svg}"))
     };
     let (left_out, kept) = (width(false), width(true));
-    assert!(kept > left_out + 10.0, "the brush reaches 24 pt past the letters: {kept} {left_out}");
+    assert!(kept > left_out + 10.0, "the brush reaches 48 pt past the letters: {kept} {left_out}");
 }
 
 /// The region of a filter doesn't grow by brush art that a clip hides, wherever the clipping path is
