@@ -1815,6 +1815,8 @@ fn jobs_skipping(
     let mut taken: Vec<String> =
         copies_in(&store.list_area(&area).map_err(EngineError::Other)?).into_iter().filter(|(a, _)| *a == area).map(|(_, f)| f).collect();
     taken.extend(s.documents().iter().filter_map(|d| d.recovery.as_ref()).map(|c| c.file.clone()));
+    // A flush removes the copies kept for saves by their names, also when their files are gone by now.
+    taken.extend(kept::kept_in(s, store.as_ref(), &area));
     let location = store.location();
     s.recovery.slots.retain(|slot| slot.strong_count() > 0);
     // The copies the jobs not done yet write to this area.
