@@ -568,6 +568,23 @@ fn shown_photometric(bytes: &[u8]) -> Option<u16> {
     u16::try_from(value).ok()
 }
 
+/// The ColorSpace tag in the Exif directory of the page TIFF or BigTIFF `bytes` are shown as. `None` for
+/// other bytes, when the page has no such directory, or one that is cut short or lacks the tag, and when
+/// the tag has more than one value or one of another field type. Reads only the file's tags.
+pub(crate) fn tiff_exif_color_space(bytes: &[u8]) -> Option<u16> {
+    let only = |directory: &ShownEntries<'_>, tag, types: &[u16]| {
+        let entry = directory.iter().find(|e| e.tag == tag)?;
+        (entry.count == 1 && types.contains(&entry.ty)).then(|| directory.first_uint(bytes, tag))?
+    };
+    let directory = ShownEntries::new(bytes)?;
+    // LONG, IFD, and in a BigTIFF LONG8 and IFD8.
+    let pointers: &[u16] = if directory.word() == 8 { &[4, 13, 16, 18] } else { &[4, 13] };
+    let exif = only(&directory, 34665, pointers)?;
+    // SHORT and LONG.
+    let value = only(&ShownEntries::at(bytes, usize::try_from(exif).ok()?)?, 40961, &[3, 4])?;
+    u16::try_from(value).ok()
+}
+
 /// How many channels of the image TIFF or BigTIFF `bytes` are shown as its readers leave out: the
 /// samples of a pixel that are neither its color nor the alpha the image is shown with, such as a
 /// spot color or a second alpha. 0 for other images. Reads only its tags.
