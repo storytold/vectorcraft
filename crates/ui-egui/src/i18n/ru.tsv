@@ -9532,7 +9532,7 @@ unread-kind	whole blends and masked objects with symbols that are left out	це�
 @msg	{family} {style} isn't one of the similar fonts listed	{family} {style} нет среди перечисленных похожих шрифтов
 @msg	{field} takes text	{field} принимает текст
 @msg	{field}: expected a string	{field}: ожидалась строка
-@msg	{file} can't be a file name on every system: leave out / \ : * ? " < > | and device names	{file} не может быть именем файла во всех системах: не используйте / \ : * ? " < > | и имена устройств
+@msg	{file} can't be a file name on every system: leave out / \\ : * ? " < > | and device names	{file} не может быть именем файла во всех системах: не используйте / \\ : * ? " < > | и имена устройств
 @msg	{file} is not a plug-in that failed to load (see plugin.list's failed)	{file} не является модулем, который не удалось загрузить (см. failed в plugin.list)
 	{file}, line {line}	{file}, строка {line}
 	Compiled script: ask its author for the .jsx file	Скомпилированный сценарий: попросите у автора файл .jsx
