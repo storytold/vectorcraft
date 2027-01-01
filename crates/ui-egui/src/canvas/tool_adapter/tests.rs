@@ -95,6 +95,38 @@ fn space_let_go_while_the_canvas_is_away_ends_the_momentary_hand() {
     }
 }
 
+/// The pointer is a closed hand from the press of a drag that pans to its release, with the Hand tool, with Space held
+/// and with the middle button. Before and after, the Hand is open and another tool has its own cursor.
+#[test]
+fn the_hand_is_closed_while_a_drag_pans() {
+    use craft::behavior::{Cursor, PaintedCursor};
+    use egui::PointerButton::{Middle, Primary};
+    let (open, closed) = (Some(Cursor::Painted(PaintedCursor::Hand)), Some(Cursor::Painted(PaintedCursor::Grabbing)));
+    for (tool, space, button) in [("hand", false, Primary), ("rectangle", true, Primary), ("rectangle", false, Middle)] {
+        let case = format!("{tool}, Space {space}, {button:?}");
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool(tool);
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let (start, end) = (view.to_screen(Point::new(150.0, 100.0)), view.to_screen(Point::new(250.0, 200.0)));
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+        let mut shown = |events: Vec<egui::Event>| {
+            frame(&mut app, &ctx, events);
+            frame(&mut app, &ctx, vec![]);
+            craft::ui::runtime::cursor::current(&ctx)
+        };
+        shown(vec![egui::Event::PointerMoved(start)]);
+        let before = shown(if space { vec![space_key(true)] } else { vec![] });
+        assert_eq!(before == open, button == Primary, "{case}: {before:?} before the press");
+        assert_eq!(shown(vec![press(start, true)]), closed, "{case}: pressed");
+        assert_eq!(shown(vec![egui::Event::PointerMoved(end)]), closed, "{case}: dragged");
+        assert_eq!(shown(vec![press(end, false)]), before, "{case}: released");
+        assert_ne!(app.canvas_view().unwrap().center, view.center, "{case}: the drag pans");
+    }
+}
+
 /// When Space auto-repeats while the momentary Hand's press is down.
 #[derive(Clone, Copy, Debug)]
 enum SpaceRepeat {

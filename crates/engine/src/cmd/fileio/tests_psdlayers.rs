@@ -129,6 +129,7 @@ fn pixels_of(s: &Session, c: &Node) -> ((f64, f64), image::RgbaImage) {
 fn layers_open_as_layers_with_their_names_visibility_opacity_and_blend_modes() {
     let (s, r) = open(&file(8, 8, &stack(), 8, false, false), json!({}));
     assert_eq!((&r["format"], &r["warnings"]), (&json!("psd"), &json!([HIDDEN_1])), "{r}");
+    assert!(super::load::is_loss_of("psd", HIDDEN_1));
     let d = &s.doc().unwrap().doc;
     assert!((d.artboards[0].rect.width() - 8.0).abs() < 1e-9 && (d.artboards[0].rect.height() - 8.0).abs() < 1e-9);
     let names: Vec<&str> = d.layers.iter().map(|l| name(l)).collect();
@@ -810,6 +811,7 @@ fn an_adjustment_layer_takes_its_opacity_mask_and_blend_mode() {
     assert_eq!(row_of(&s, &s.doc().unwrap().doc.layers[0]), [[255, 255, 255, 255]], "{r}");
     let merged = "layers in blend modes VectorCraft doesn't have (Linear Dodge) were merged with the layers below them";
     assert_eq!(r["warnings"], json!([merged]));
+    assert!(super::load::is_loss_of("psd", merged));
 }
 
 /// Clipped to a layer, an adjustment layer changes only that layer and the layers clipped to it.
@@ -2390,6 +2392,7 @@ fn the_merged_image_in_place_of_the_layers_gives_the_profile_warning_once() {
         let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert_eq!(warnings.len(), 2, "{what}: {warnings:?}");
         assert!(warnings[0].starts_with(first) && warnings[1].starts_with(profile), "{what}: {warnings:?}");
+        assert!(super::load::is_loss_of("psd", warnings[0]), "{what}: {warnings:?}");
     }
 }
 
@@ -2964,6 +2967,21 @@ fn placed(s: &Session, r: &Value) -> Node {
 }
 
 #[test]
+fn placing_layers_reports_a_cut_in_the_merged_image() {
+    let file = file(2, 2, &[layer("Red", [0, 0, 2, 2], [255, 0, 0, 255])], 8, false, false);
+    for (bytes, warnings) in [(file.as_slice(), json!([])), (&file[..file.len() - 1], json!([super::psdread::MERGED_CUT_SHORT]))] {
+        let (s, result) = place(bytes, json!({"layers": true}));
+        let reply = result.unwrap();
+        assert_eq!(reply["warnings"], warnings);
+        let group = placed(&s, &reply);
+        assert!(matches!(group.kind, NodeKind::Group { .. }));
+        let children = group.children().unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(pixels_of(&s, &children[0]).1.get_pixel(1, 1).0, [255, 0, 0, 255]);
+    }
+}
+
+#[test]
 fn placing_with_layers_embeds_the_layers_as_one_group() {
     let f = file(8, 8, &stack(), 8, false, false);
     let (mut s, r) = place(&f, json!({"layers": true}));
@@ -3292,6 +3310,7 @@ fn layer_comps_that_show_nothing_or_cant_be_read_are_said() {
     let f = file_in(4, 4, &[cut, layer("Fine", [2, 2, 4, 4], [1, 2, 3, 255])], 8, (false, false), 3, &comps_resource(&[(1, "Any", "", 7)]));
     let (s, r) = open(&f, json!({"layerComp": "Any"}));
     assert_eq!(r["warnings"], json!(["1 layer's settings for the layer comp can't be read: it came in as the file stores it"]));
+    assert!(super::load::is_loss_of("psd", r["warnings"][0].as_str().unwrap()));
     assert_eq!(s.doc().unwrap().doc.layers.len(), 2);
     let (_, r) = open(&f, json!({}));
     assert_eq!(r["warnings"], json!([]));
@@ -3465,6 +3484,7 @@ fn a_layer_comp_warns_when_it_picks_internal_comps_for_placed_layers() {
         let f = file_in(4, 4, &layers[..=i], 8, (false, false), 3, &resources);
         let (_, r) = open(&f, json!({"layerComp": 1}));
         assert_eq!(r["warnings"], json!([warning]));
+        assert!(super::load::is_loss_of("psd", warning));
         let (_, r) = open(&f, json!({"layerComp": 2}));
         assert_eq!(r["warnings"], json!([]));
     }

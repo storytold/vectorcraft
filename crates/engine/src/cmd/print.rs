@@ -26,7 +26,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 use vectorcraft_text::FontDb;
 
 use super::fileio::pdf::{merge, pdf_error};
-use super::fileio::{extension, write_or_return};
+use super::fileio::{extension, write_kept_or_return};
 use super::flatten::{FlattenOptions, live_instance_warning};
 use super::fonts::{PrintedImage, PrintedObjects};
 use super::printadvanced::JobFormat;
@@ -908,7 +908,11 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     }
     let ComposedPrint { bytes, reply } = compose(request)?;
     match bytes {
-        Some(bytes) => write_or_return(path, &bytes, reply),
+        Some(bytes) => {
+            let written = if reply["format"] == "postscript" { "ps" } else { "pdf" };
+            let lossy = super::fileio::lossy_source(s.doc()?, p).map(|source| source.writing(Some(written)));
+            write_kept_or_return(path, &bytes, reply, lossy.as_ref(), PRINT)
+        }
         None => Ok(reply),
     }
 }
@@ -1107,6 +1111,7 @@ fn pages_by_artboards(doc: &Document, set: &PrintSettings) -> Result<Option<usiz
 /// Prepare the document of `request` and make its PDF or PostScript job.
 fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let PrintRequest {
         source,
         link_paths,

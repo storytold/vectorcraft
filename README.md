@@ -243,18 +243,18 @@ VectorCraft is under active development. [**ROADMAP.md**](ROADMAP.md) has the st
 and what's next; [`docs/target-app-parity.md`](docs/target-app-parity.md) the full parity assessment and
 [`docs/gaps.md`](docs/gaps.md) the ranked list of what's missing.
 
-**Current main status (2026-12-22 UTC):** recent merged work includes the standalone
+**Current main status (2026-12-31 UTC):** recent merged work includes the standalone
 Quick Actions panel, Expand in the canvas context menu, timed Hold shortcuts,
 smart connectors, SVG Source editing for selected attributes, and Retype font
-ranking for readable raster lettering. Of nine tracked feature requests, seven
-are closed and two have partial implementations. See the
-[current feature review](docs/target-app-parity.md#current-status-review-2026-12-28)
+ranking for readable raster lettering. Of nine tracked feature requests, eight
+are closed and one has a partial implementation. See the
+[current feature review](docs/target-app-parity.md#current-status-review-2026-12-31)
 and [open pull requests](docs/roadmap.md#open-work-snapshot-2026-12-22-utc).
 These describe the source on main and work in review; check the release notes
 for the features in a distributed build.
 
-**Last scored assessment (2026-12-28): alpha.** About 99% of core menu items, tools, effects and formats exist
-(every menu item does something), feature depth is ~98%, and we estimate ~75% ready for real work for a mainstream illustrator (also ~75% for full Illustrator use, including hardware, stability, and localization): everyday
+**Last scored assessment (2026-12-31): alpha.** About 99% of core menu items, tools, effects and formats exist
+(every menu item does something), feature depth is ~98%, and we estimate ~75% ready for real work for a mainstream illustrator (~77% for full Illustrator use, including hardware, stability, and localization): everyday
 vector illustration is close to usable: drawing and path tools,
 Pathfinder and Shape Builder, paint, gradients, appearance and transparency, type with styles, threading and Hebrew/Arabic bidirectional layout, and
 files (SVG, PDF and PDF-compatible `.ai` with PDF/X, legacy version 7 `.ai` keeping layers, groups and type, EPS, DXF, EMF/WMF, raster formats, PSD out, PSD/PSB opened with their layers and placed as their merged image, JPEG XL in and out, Print, Package).
@@ -270,7 +270,7 @@ The interface
 is available in languages such as English, German, Japanese, Korean, Vietnamese, Traditional and Simplified Chinese, Spanish, French, Hungarian, Italian, Polish, Brazilian Portuguese, Russian, Swedish, Ukrainian, Finnish, Bulgarian, Greek, Czech, Georgian and Catalan;
 [localization-parity.md](docs/localization-parity.md) has the details.
 The scores are self-assessed from our code against public documentation. The scores and lists count a feature as finished when its code is
-written, also while its pull request is open. The scores also count what is being built for 0.28.0. A build can therefore lack some of it;
+written, also while its pull request is open. The scores also count what is being built for 0.28.0. Generative AI counts as 50% done: tools that use AI models are being built on the shared craft-libs crates. VectorCraft has none of them yet. A build can therefore lack some of it;
 [target-app-parity.md](docs/target-app-parity.md#how-this-was-measured-2026-10-10) explains how far to trust them.
 
 All 57 approximated Photoshop-style raster filters are available. The Effect Gallery includes filter thumbnails and an in-dialog preview.

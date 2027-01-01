@@ -861,7 +861,8 @@ fn dash_read_back(s: &StrokeLayer) -> bool {
 /// paths of clipping groups are compared with each other and the other art with the other art: a
 /// clipping path blends only with a clipping path, as a clipping group blends member by member only
 /// with a clipping group of as many members. A blend among the keys isn't looked into: its steps are
-/// copied whole, and its own key objects are compared when it is planned.
+/// copied whole, and its own key objects are compared when it is planned. Neither is a compound path,
+/// whose members' own fills and strokes don't draw.
 fn left_out_against_drawn(keys: &[Arc<Node>]) -> bool {
     /// Fills and strokes: is one left out somewhere, is one written somewhere.
     type Seen = [[bool; 2]; 2];
@@ -875,7 +876,7 @@ fn left_out_against_drawn(keys: &[Arc<Node>]) -> bool {
             seen[kind][usize::from(!out)] = true;
         }
         let clip = n.clipping_path_index();
-        let members = n.children().filter(|_| !matches!(n.kind, NodeKind::Blend { .. }));
+        let members = n.children().filter(|_| !matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Compound { .. }));
         for (i, c) in members.into_iter().flatten().enumerate() {
             tally(c, clipping || clip == Some(i), art, clips);
         }
@@ -895,10 +896,12 @@ fn left_out_against_drawn(keys: &[Arc<Node>]) -> bool {
 /// or none, or the fill of a key that is itself a path or compound path in a gradient the data holds
 /// ([`plain_gradient`]; the reader compares those of a group's members by their outlines alone),
 /// opaque in the normal blending mode? (A group's own fills and strokes are baked into art of their
-/// own, and such blends aren't [`unbaked_blends`].)
+/// own, and such blends aren't [`unbaked_blends`]. Those of a compound path's members don't draw, so
+/// they can be any.)
 fn plain_key(k: &Node) -> bool {
-    let mut plain = true;
-    k.walk(&mut |n| {
+    /// [`plain_key`] of `n`: the key itself (`own`) or an object in it, whose fills and strokes draw
+    /// (`painted`) unless a compound path paints it.
+    fn plain(n: &Node, own: bool, painted: bool) -> bool {
         let kind = match &n.kind {
             // The writer leaves out a path with nothing to draw and subpaths without anchors, and
             // writes a path of several subpaths as a compound path.
@@ -915,12 +918,11 @@ fn plain_key(k: &Node) -> bool {
             NodeKind::Group { clip: true, .. } => n.clipping_path().is_some_and(|c| c.visible && clip_path(c).is_some()),
             _ => false,
         };
-        let items = &n.appearance.items;
+        let items: &[AppearanceItem] = if painted { &n.appearance.items } else { &[] };
         let fills = items.iter().filter(|i| matches!(i, AppearanceItem::Fill(_))).count();
         let strokes = items.iter().filter(|i| matches!(i, AppearanceItem::Stroke(_))).count();
-        let order = !matches!(items.as_slice(), [AppearanceItem::Stroke(_), AppearanceItem::Fill(_)]);
-        let own = std::ptr::eq(n, k) && is_shape(n);
-        let graded = |i: &AppearanceItem| own && fill_gradient(i).is_some_and(plain_gradient);
+        let order = !matches!(items, [AppearanceItem::Stroke(_), AppearanceItem::Fill(_)]);
+        let graded = |i: &AppearanceItem| own && is_shape(n) && fill_gradient(i).is_some_and(plain_gradient);
         let quiet = items.iter().all(|i| {
             i.visible()
                 && (matches!(i.paint(), Paint::Solid { .. } | Paint::None) || graded(i))
@@ -932,9 +934,16 @@ fn plain_key(k: &Node) -> bool {
                 && i.blend() == BlendMode::Normal
                 && !matches!(i, AppearanceItem::Stroke(s) if !crate::ai_ops::plain_stroke(s) || !dash_read_back(s))
         });
-        plain &= kind && fills <= 1 && strokes <= 1 && order && quiet && n.appearance.effects.is_empty() && n.extras().mask.is_none();
-    });
-    plain
+        let members_painted = !matches!(n.kind, NodeKind::Compound { .. });
+        kind && fills <= 1
+            && strokes <= 1
+            && order
+            && quiet
+            && n.appearance.effects.is_empty()
+            && n.extras().mask.is_none()
+            && n.children().into_iter().flatten().all(|c| plain(c, false, members_painted))
+    }
+    plain(k, true, true)
 }
 
 /// The most stops a gradient of a key object has in a blend written live. A step between two
@@ -1047,6 +1056,7 @@ fn same_places(a: &[f64], b: &[f64]) -> bool {
 #[cfg(test)]
 mod tests {
     use craft_geom::{Affine, Point, Rect, SubPath, shapes};
+    use vectorcraft_color::{Gradient, GradientSpread};
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET};
     use vectorcraft_doc::{Appearance, CharStyle, InlineArt, MAX_SYMBOL_NODES, OpacityMask, RepeatSpec, Symbol, TextRun};
 
@@ -1112,6 +1122,35 @@ mod tests {
         // Neither the strokes, which are all left out, nor the fills differ among the clipping paths or the art.
         assert!(!left_out_against_drawn(&[group(false), group(true)]));
         assert!(left_out_against_drawn(&[group(false), Arc::new(square(4, Paint::None))]), "art without a fill beside art with one");
+    }
+
+    /// A compound path can be a key object of a live blend whatever fills its members have, since those don't
+    /// draw: here one member has none and the other a gradient that repeats, which the compound path itself
+    /// or a path in a group can't have.
+    #[test]
+    fn the_fills_of_a_compound_paths_members_do_not_count_in_a_key_object() {
+        let repeating = || {
+            let stops = [(0.0, Color::BLACK), (1.0, Color::rgb(1.0, 0.0, 0.0))].map(|(at, color)| GradientStop::new(at, color));
+            let mut g = Gradient::new(GradientKind::Linear, stops.into());
+            (g.spread, g.repeats) = (GradientSpread::Repeat, 3);
+            Paint::Gradient(Box::new(GradientPaint::new(g)))
+        };
+        let black = || Paint::solid(Color::BLACK);
+        let look = |fill: Paint| Appearance::basic(fill, Paint::None, 0.0);
+        let square = |id: u64, fill: Paint| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look(fill)));
+        let compound = |fill: Paint, members: [Paint; 2]| {
+            let children = members.into_iter().zip(1..).map(|(fill, id)| square(id, fill)).collect();
+            let mut n = Node::new(NodeId(3), NodeKind::Compound { children, rule: FillRule::EvenOdd });
+            n.appearance = look(fill).into();
+            Arc::new(n)
+        };
+        let key = compound(black(), [Paint::None, repeating()]);
+        assert!(plain_key(&key));
+        assert!(!left_out_against_drawn(&[key, square(4, black())]));
+        // The compound path's own fill counts, and so does that of a group's member.
+        assert!(!plain_key(&compound(repeating(), [black(), black()])));
+        assert!(!plain_key(&Node::group(NodeId(5), vec![square(6, repeating())])));
+        assert!(left_out_against_drawn(&[compound(Paint::None, [black(), black()]), square(4, black())]));
     }
 
     /// The steps of the blends in each step count by what is in them, as the reader counts them, before

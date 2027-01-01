@@ -23,13 +23,14 @@ use vectorcraft_import::load::{raster_image_from, raster_image_shared};
 use vectorcraft_import::psdsource::PsdSource;
 pub(crate) const PSD_KEEP_SPOTS: &str = "PSD layers were merged to keep the spot channels";
 pub(crate) const PSD_MERGED_AFTER_SPOT_DAMAGE: &str = "the PSD was read as its merged image because its spot data is damaged";
+pub(crate) const PSD_LAYERS_UNREAD: &str = "the layers can't be read";
 #[cfg(test)]
 pub(crate) use vectorcraft_import::test_access::load::too_large_note;
 use vectorcraft_text::{FontDb, FontFace, FontWait, GlyphNeeds};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
-use super::imagepolicy::{ImageAnswer, ImageProfile, keep_policy_note};
+use super::imagepolicy::{ImageAnswer, ImageProfile, keep_policy_note, note_untagged};
 use super::losses::{LossySource, document_losses};
 use super::pdfimport::LoadOptions;
 use super::reader::{self, FileInput, Reader, Reading, Source as FileSource};
@@ -1690,12 +1691,30 @@ impl<'a> FileBytes<'a> {
         }
     }
 
-    /// The file read as a raster image.
+    /// The file read as a raster image, which tells whether its RGB numbers have a profile
+    /// ([`RasterImage::untagged`]).
     pub(crate) fn raster_image(self) -> Result<RasterImage> {
-        match self {
+        let bytes = self.bytes();
+        if super::pcraftread::is_pcraft(bytes) {
+            let (mut img, stores_rgb) = super::pcraftread::image_of(self.into())?;
+            note_untagged(&mut img, "pcraft", self.into(), Some(stores_rgb))?;
+            return Ok(img);
+        }
+        let mut img = match self {
             Self::Borrowed(bytes) => raster_image(bytes),
             Self::Shared(bytes) => raster_image_shared(bytes),
-        }
+        }?;
+        let format = detect("", bytes).map_or("", |format| format.id);
+        let stores_rgb = match format {
+            "tiff" => Some(vectorcraft_doc::cmyk::tiff_is_rgb(bytes)),
+            "psd" | "psb" => Some(psdread::untagged_rgb(bytes)),
+            // A Targa file has no signature. Its palette counts as RGB.
+            "" if super::tgaread::is_targa(bytes) => Some(!super::tgaread::is_gray(bytes)),
+            "" => Some(!super::freehand::is_gray(bytes)),
+            _ => None,
+        };
+        note_untagged(&mut img, format, self.into(), stores_rgb)?;
+        Ok(img)
     }
 
     /// The file to read so that what holds it doesn't hold much spare room: a shared buffer with more
@@ -1972,9 +1991,13 @@ fn reading_to_place<T>(name: &str, options: &LoadOptions, read: impl FnOnce(&Rea
 }
 
 /// The image of the raster image file `name` (`source`) for File › Place, read by the reader of `format`
-/// that File › Open uses.
+/// that File › Open uses. It tells whether its RGB numbers have a profile ([`RasterImage::untagged`]).
 pub(crate) fn image_to_place(name: &str, format: &Format, source: FileSource<'_>, options: &LoadOptions) -> Result<RasterImage> {
-    reading_to_place(name, options, |reading| image_of(format, source, reading))
+    reading_to_place(name, options, |reading| {
+        let mut img = image_of(format, source, reading)?;
+        note_untagged(&mut img, format.id, source, reading.stores_rgb.get())?;
+        Ok(img)
+    })
 }
 
 /// The parts of the file `name` (`source`) of `format` that File › Place of its page `page` (1-based) reads,
@@ -4227,9 +4250,12 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
         && !file.loaded.is_template()
         && file.opts.embedded_fonts == s.prefs.pdf_import_embedded_fonts
         && file.opts.load_document_fonts == s.prefs.load_document_fonts;
+    // Import options leave no source file: the document may hold only a part of the file.
+    let links_format = (file.as_template || file.source_file.is_some()).then_some(file.loaded.format.id);
     let source_file = file.source_file.take().filter(|_| as_file_open);
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, file.as_template, file.policy_changed)?;
     let st = s.doc_mut()?;
+    st.links_format = links_format;
     // A document that Save writes back to its file has that file as its own.
     if st.path.is_none() {
         st.source_file = source_file;
@@ -4690,6 +4716,9 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
                 notes.push(format!("the merged image can't be read ({e}): the file opened as its layers"));
             }
             notes.extend(warnings);
+            if psdread::merged_cut_short(file)? {
+                notes.push(psdread::MERGED_CUT_SHORT.into());
+            }
             return Ok((doc, notes));
         }
         // The merged image shows the layers as the file stores them, not as the comp does.
@@ -4698,7 +4727,7 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
         Err(e) if comp.is_some() => return Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
         Err(e) => {
             reading.layers_unread.set(true);
-            notes.push(format!("the layers can't be read ({e}): the file opened as its merged image"));
+            notes.push(format!("{PSD_LAYERS_UNREAD} ({e}): the file opened as its merged image"));
         }
     }
     let mut img = psd_composite(file)?;
@@ -4707,33 +4736,43 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
 }
 
 fn is_loss(note: &str) -> bool {
-    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE
-        || note == PSD_KEEP_SPOTS
+    matches!(note, PSD_KEEP_SPOTS | PSD_MERGED_AFTER_SPOT_DAMAGE)
+        || note.starts_with(PSD_LAYERS_UNREAD)
         || note.starts_with(PSD_SPOTS_LEFT_OUT)
         || note.starts_with(PSD_CLIP_LEFT_OUT)
         || note == psdread::PSD_UNKNOWN_CHANNELS
         || note == psdread::MULTICHANNEL_NOTE
-        || vectorcraft_pdf::is_layer_order_note(note)
+        || vectorcraft_import::load::is_loss(note)
+        || vectorcraft_pdf::is_loss(note)
         || vectorcraft_eps::is_loss(note)
         || vectorcraft_doc::lost::is_note(note)
 }
 
 /// [`is_loss`] for a note of a file of format `format`. EPS now has an ordinary Save path: its
 /// preview, partial-program and damaged-editing fallbacks must ask before overwriting the richer
-/// source they could not fully read. Every warning of a `.cdr` drawing or a `.cmx` file names
-/// content the import left out or changed. SVG import tells which of its warnings do.
+/// source they could not fully read, and so must those of a `.ai` file. Every warning of a `.cdr`
+/// drawing or a `.cmx` file names content the import left out or changed. SVG, CAD and metafile
+/// import tell which of their warnings do. Art of a PDF or `.ai` file nested too deep was merged or
+/// left out.
 pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
+    let program_cut = || {
+        matches!(note, EDITING_DAMAGED | EDITING_STALE)
+            || note.starts_with("this file's PostScript couldn't be read")
+            || note.starts_with("the file was read up to an error")
+    };
+    let too_deep = || note == vectorcraft_doc::depth::merged_note() || note == vectorcraft_doc::depth::symbols_note();
     is_loss(note)
         || match format {
             "cdr" | "cdt" | "cmx" => true,
-            "eps" => {
-                matches!(note, EDITING_DAMAGED | EDITING_STALE)
-                    || note.starts_with("this file's PostScript couldn't be read")
-                    || note.starts_with("the file was read up to an error")
-            }
+            "psd" | "psb" => super::psdlayers::is_loss(note),
+            "pdf" => too_deep(),
+            "ai" | "ait" => too_deep() || program_cut(),
+            "eps" => program_cut(),
             "svg" | "svgz" => {
                 matches!(note, EDITING_DAMAGED | EDITING_STALE) || note.starts_with(VARIABLE_DATA_UNREAD) || vectorcraft_svg::is_loss(note)
             }
+            "dxf" | "dwg" | "hpgl" => vectorcraft_cad::is_loss(note),
+            "emf" | "wmf" | "pict" => vectorcraft_metafile::is_loss(note),
             _ => false,
         }
 }
@@ -4742,8 +4781,7 @@ pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
 /// it left something out (hidden text, art or layers), unless `p` has `acknowledgeLoss: true`.
 /// Another name keeps the original file, with all it has.
 pub(crate) fn check_not_lossy_overwrite(st: &crate::DocState, target: &str, p: &Value, cmd: &str) -> Result<()> {
-    let Some(losses) = overwrite_losses(st, target, p) else { return Ok(()) };
-    Err(lossy_overwrite(target, losses, cmd))
+    lossy_source(st, p).map_or(Ok(()), |source| check_losses_kept(&source, [target], cmd))
 }
 
 /// The refusal to write `target`, a file the document was read from, when reading it left out `losses`.
@@ -4764,10 +4802,11 @@ fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
     }
 }
 
-/// The files the document was read from and what reading each left out, when a write to one of them
-/// needs `acknowledgeLoss` and `p` does not have it as `true` ([`overwrite_losses`]).
+/// The document's own file ([`LossySource::check_drawing`]) and any source losses that still need
+/// acknowledgment under `p` ([`overwrite_losses`]).
 pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<LossySource> {
-    if bool_or(p, "acknowledgeLoss", false) { None } else { LossySource::of(st, p) }
+    // test-lint: allow ignored-type the command checked it with `check_acknowledge_loss`
+    LossySource::of(st, p, bool_or(p, "acknowledgeLoss", false))
 }
 
 /// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: the
@@ -4777,13 +4816,34 @@ pub fn source_overwrite_losses<'a>(source: &'a LossySource, target: &str) -> Opt
     source.losses(target)
 }
 
-/// None of the files `targets` (every file a save writes, before any is written) is one of the
-/// `source` files that reading left something out of ([`lossy_source`]).
+/// None of the files `targets` (every file an export writes, before any is written) is one of the
+/// `source` files that reading left something out of ([`lossy_source`]), or replaces the document's
+/// own file with another format ([`check_drawing_kept`]).
 pub(crate) fn check_files_not_lossy_overwrite<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
+    targets.into_iter().try_for_each(|target| {
+        check_losses_kept(source, [target], cmd)?;
+        check_drawing_kept(source, [target], cmd)
+    })
+}
+
+/// The part of [`check_files_not_lossy_overwrite`] about the files that reading left something out of.
+pub(super) fn check_losses_kept<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
     match targets.into_iter().find_map(|t| Some((t, source.losses(t)?))) {
         Some((target, losses)) => Err(lossy_overwrite(target, losses, cmd)),
         None => Ok(()),
     }
+}
+
+/// None of the files `targets` is a link to the document's own file under a name of another format
+/// ([`LossySource::check_drawing`]). A target the file access in force does not let the command write
+/// gets that refusal.
+pub(super) fn check_drawing_kept<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
+    targets.into_iter().try_for_each(|target| {
+        let Err(refusal) = source.check_drawing(target) else { return Ok(()) };
+        #[cfg(not(target_arch = "wasm32"))]
+        super::may_write(target)?;
+        Err(bad(cmd, refusal))
+    })
 }
 
 /// What writing the file `target` for document `st` would lose for good: the notes of what reading
@@ -5000,7 +5060,7 @@ fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
 }
 
 /// The [`file_id`] of the file at `path` and how many names it has.
-fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
+pub(super) fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -5029,6 +5089,18 @@ fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
 mod document_font_tests {
     use super::*;
     use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    /// Art nested too deep that a PDF or `.ai` import merged or left out counts as a loss. A note on art
+    /// that came in whole doesn't.
+    #[test]
+    fn art_merged_or_left_out_for_its_depth_is_a_loss_of_a_pdf() {
+        use vectorcraft_doc::depth::{merged_note, symbols_note};
+        for format in ["pdf", "ai", "ait"] {
+            assert!(is_loss_of(format, &merged_note()), "{format}");
+            assert!(is_loss_of(format, &symbols_note()), "{format}");
+            assert!(!is_loss_of(format, vectorcraft_pdf::OUTLINED_TEXT_NOTE), "{format}");
+        }
+    }
 
     #[test]
     fn shapes_in_the_text_of_layers_and_patterns_go_back_on_the_baseline() {

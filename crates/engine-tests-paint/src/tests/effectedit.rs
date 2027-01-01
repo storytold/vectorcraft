@@ -211,6 +211,13 @@ fn effect_on_art_is_the_option_every_target_takes() {
     assert_eq!(s.effect_on_art("path.outlineStroke", &json!({"ids": [path.0], "item": null}), Some(0)), None);
     let bare = run(&mut s, "shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20}))["id"].clone();
     assert_eq!(s.effect_on_art(effect, &json!({"ids": [path.0, bare], "item": null}), Some(0)), Some(true));
+
+    // A file can store the switch as a number, which draws as on unless it is 0.
+    for (stored, on) in [(1, true), (0, false)] {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(path).unwrap().appearance.effects[0].params["onArt"] = json!(stored);
+        assert_eq!(applied(&s, json!([path.0])), Some(on));
+    }
 }
 
 /// A compound clipping path without its mark, as read from a file, can't have `onArt` on: it is the first member

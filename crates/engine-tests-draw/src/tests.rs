@@ -30,6 +30,7 @@ mod draw_from_path_ends;
 mod ease_arc_ends;
 mod fill_area;
 mod guide_clipboard;
+mod guide_grid;
 mod interpolate_handles;
 mod intertwine;
 mod keep_handle_angles;

@@ -28,7 +28,8 @@ use super::naming::{self, NameParts};
 use super::screens_last::first_folders;
 use super::{
     ARTBOARD_PARAMS, ArtboardPick, Format, LossySource, Note, ReplaceCheck, artboard_file_names_keeping_dots, check_files_not_lossy_overwrite,
-    create_dir, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, writable, write_file,
+    create_dir, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, writable,
+    write_data_file,
 };
 
 mod covered;
@@ -1698,9 +1699,9 @@ pub(super) fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
     if text.len() > MAX_PRESET_FILE_BYTES {
         return Err(bad(EXPORT, format!("export presets file is larger than {MAX_PRESET_FILE_BYTES} bytes")));
     }
-    match str_param(p, "path") {
+    match crate::cmd::text_or_null(p, "path", EXPORT)? {
         Some(path) => {
-            write_file(path, text.as_bytes())?;
+            write_data_file(s, path, text.as_bytes(), EXPORT)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),
@@ -2285,9 +2286,10 @@ impl ScreenExport {
     }
     /// Let [`ScreenExport::write`] make the file the document was read from too, although reading it
     /// left things out: its writer keeps the files, and the caller asks about that one before it
-    /// writes them ([`source_overwrite_losses`](super::source_overwrite_losses)).
+    /// writes them ([`source_overwrite_losses`](super::source_overwrite_losses)). A link to the
+    /// document's own file under a name of another format is still refused.
     pub fn keep_for_caller(&mut self) {
-        self.lossy = None;
+        self.lossy = self.lossy.take().and_then(LossySource::without_losses);
     }
 
     /// The files [`ScreenExport::write`] writes into the export folder that `check` says to ask
@@ -2365,6 +2367,7 @@ fn zip_name(naming: &Naming) -> String {
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let ScreenExport {
         o,
         mut rows,

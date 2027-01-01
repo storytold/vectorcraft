@@ -1519,7 +1519,9 @@ fn a_selection_that_starts_with_a_placeholder_is_replaced_by_its_glyph() {
 #[test]
 fn a_selected_story_that_starts_with_a_placeholder_is_replaced_by_its_glyph() {
     let (_, _, face) = typed_ligatures("a", &[]);
-    let (mut app, ids) = threaded("中中中", json!({"width": 16, "height": 16}), &[json!([200, 10, 150, 60])]);
+    // An ideograph is 12 wide in a font that has it, and 7.8 as the test font's missing glyph. The first frame fits one of
+    // either, but not the picked S (6.4) and one more.
+    let (mut app, ids) = threaded("中中中", json!({"width": 13, "height": 16}), &[json!([200, 10, 150, 60])]);
     let (a, b) = (ids[0], ids[1]);
     for id in ids {
         app.run("text.setRangeStyle", json!({"id": id, "font": face.family})).unwrap();

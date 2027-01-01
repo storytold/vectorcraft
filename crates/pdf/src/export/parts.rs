@@ -857,7 +857,7 @@ mod tests {
     fn markers_and_break_hyphens_are_separate_text_pieces() {
         let d = Document::new(100.0, 100.0);
         let t = TextObject::point(Point::ORIGIN, "A-", CharStyle::default());
-        let (_, mut layout) = super::super::text_layout(&d, &t);
+        let mut layout = Arc::unwrap_or_clone(super::super::text_layout(&d, &t).1);
         assert_eq!(layout.glyphs.len(), 2);
         let letter = layout.glyphs[0].clone();
         assert!(!letter.outline.elements().is_empty());

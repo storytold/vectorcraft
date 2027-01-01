@@ -161,6 +161,21 @@ fn printed_patterns<'a>(n: &'a Node, runs: &[&'a TextRun]) -> Vec<&'a str> {
     out
 }
 
+/// Whether `n` is a path, compound path, image or mesh without type in it or in anything it draws with:
+/// an opacity mask, a brush, a pattern, or a symbol on a 3D effect.
+fn draws_shapes_alone(n: &Node) -> bool {
+    let children = match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Image(_) | NodeKind::Mesh(_) => &[],
+        NodeKind::Compound { children, .. } => children.as_slice(),
+        _ => return false,
+    };
+    n.extras().mask.is_none()
+        && !vectorcraft_brush::has_brush(n)
+        && printed_patterns(n, &[]).is_empty()
+        && vectorcraft_render::effects::graphic_symbols(n).is_empty()
+        && children.iter().all(|c| draws_shapes_alone(c))
+}
+
 /// The patterns that paint the frame or path of type `n` when it prints.
 fn type_path_patterns(n: &Node) -> Vec<&str> {
     drawn_type_path_appearance(n).into_iter().flat_map(|a| a.items.iter()).filter(|i| paints(i)).filter_map(|i| pattern_name(i.paint())).collect()
@@ -201,7 +216,7 @@ fn ruby_runs(t: &TextObject) -> HashSet<*const TextRun> {
     if t.ruby.is_empty() || !t.runs.iter().any(patterned) {
         return HashSet::new();
     }
-    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let lay = vectorcraft_text::laid_out(t);
     lay.ruby.iter().filter_map(|g| t.runs.get(g.run)).filter(|r| draws_inline(r)).map(std::ptr::from_ref).collect()
 }
 
@@ -1646,6 +1661,17 @@ impl<'a> Printed<'a> {
         )
     }
 
+    /// Whether the walk collects only what type and the brushes, patterns and symbols that can hold type
+    /// add: neither images nor what a preflight reports, and not in a clipping region.
+    fn looks_for_type_alone(&self) -> bool {
+        self.fallbacks.is_none()
+            && self.images.is_none()
+            && self.preflight.is_none()
+            && self.raster_inputs.is_none()
+            && self.raster_depth.is_none()
+            && !self.region_only
+    }
+
     /// Whether the output draws `n` into an image with its raster effects ([`Printed::makes_image`]).
     fn drawn_as_image(&self, n: &Node) -> bool {
         self.images.is_some() && self.makes_image.map_or_else(|| !super::rasterfx::raster_fx(n).is_empty(), |makes| makes(n))
@@ -1710,6 +1736,9 @@ impl<'a> Printed<'a> {
         }
         let in_image = self.in_effect && !self.own;
         if self.omit_non_printing && !in_image && matches!(n.kind, NodeKind::Layer { printable: false, .. }) {
+            return;
+        }
+        if self.looks_for_type_alone() && draws_shapes_alone(n) {
             return;
         }
         let painting = self.painting;
@@ -1813,7 +1842,7 @@ impl<'a> Printed<'a> {
         if !n.geometric_bounds().is_some_and(|bounds| area.meets(bounds)) {
             return;
         }
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let layout = vectorcraft_text::laid_out(t);
         if let (Some(report), Some(owner)) = (&mut self.preflight, self.owner) {
             if layout.overflow {
                 report.overflow.insert(owner);
@@ -1899,7 +1928,7 @@ impl<'a> Printed<'a> {
                 n,
                 mask.map(|m| &*m.art),
                 (&paint, &frame),
-                drawn.layout.as_ref(),
+                drawn.layout.as_deref(),
                 clipped.as_ref().or(areas),
                 reshaped_brushes.as_ref().map(|brushes| (brushes.room.as_deref(), placed)),
             );
@@ -2226,7 +2255,9 @@ impl<'a> Printed<'a> {
             return;
         }
         // A file is read, and art made, only where it shows.
-        if !self.written_bounds(n).is_some_and(|bounds| areas.meets(bounds)) || !vectorcraft_render::can_hold_brush(&self.boxes.unmeasured(), n) {
+        let brushed = || vectorcraft_render::can_hold_brush(&self.boxes.unmeasured(), n);
+        let shape = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_));
+        if (shape && !brushed()) || !self.written_bounds(n).is_some_and(|bounds| areas.meets(bounds)) || (!shape && !brushed()) {
             return;
         }
         if let Some(p) = file {
@@ -3242,6 +3273,8 @@ impl<'a> Printed<'a> {
     fn bounds_painted_in(&self, painted: bool, n: &Node) -> Option<Rect> {
         use vectorcraft_render::painted_bounds_within_limit;
 
+        #[cfg(test)]
+        MEASURED.with(|count| count.set(count.get() + 1));
         let Some(fits) = self.without_clip_copies() else { return painted_bounds_within_limit(&self.boxes.unmeasured(), n) };
         let changed = fits.clips.art(painted, n);
         painted_bounds_within_limit(&fits.d.symbol_boxes_by(&fits.symbols), changed.as_ref().unwrap_or(n))
@@ -3265,7 +3298,10 @@ impl<'a> Printed<'a> {
         if self.hidden != HiddenArtwork::Omitted && self.with_written_art_visible(n).is_some() {
             return false;
         }
-        // These boxes hold all the brush art of the symbols that `n` shows.
+        if vectorcraft_render::effects::draws_live_brush_art(&symbols, &Default::default(), n) {
+            return false;
+        }
+        // These boxes hold all the brush art of the symbols that `n` shows, which has no live effects.
         let brushed = self.boxes.unmeasured().with_brush_art(vectorcraft_brush::instance_reach);
         let visual = n.visual_bounds_with(&brushed);
         if visual.is_some_and(|b| areas.meets(b)) {
@@ -3313,6 +3349,8 @@ fn is_plain_stroke(n: &Node, drawn: &StrokeLayer) -> bool {
 
 #[cfg(test)]
 thread_local! {
+    /// The objects that [`Printed::bounds_painted_in`] measured on this thread.
+    pub(crate) static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The type objects whose outlines [`Printed::runs_over_a_page`] built on this thread.
     pub(crate) static EDGE_OUTLINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The clipping outlines [`Clip::outline`] made on this thread, and the boxes [`Clip::shown`]
@@ -3708,7 +3746,7 @@ struct DrawnRuns<'a> {
     places: Vec<usize>,
     /// Whether the text of area type or type on a path doesn't fit.
     overflows: bool,
-    layout: Option<TextLayout>,
+    layout: Option<Arc<TextLayout>>,
 }
 
 impl DrawnRuns<'_> {
@@ -3751,7 +3789,7 @@ fn laid_out_runs(t: &vectorcraft_doc::TextObject, check_ruby: bool) -> DrawnRuns
     if matches!(t.kind, TextKind::Point) && !check_ruby && !inline_ruby {
         return DrawnRuns { runs: t.runs.iter().collect(), places: (0..t.runs.len()).collect(), ..Default::default() };
     }
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let layout = vectorcraft_text::laid_out(t);
     let drawn: Option<BTreeSet<usize>> = (!matches!(t.kind, TextKind::Point) && layout.overflow)
         .then(|| layout.glyphs.iter().map(|g| g.run).chain(layout.inlines.iter().map(|i| i.run)).collect());
     let (places, runs) = t.runs.iter().enumerate().filter(|(i, _)| drawn.as_ref().is_none_or(|d| d.contains(i))).unzip();

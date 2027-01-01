@@ -16,7 +16,7 @@ use vectorcraft_doc::{CharClass, CompositeFont, CompositePart, CompositeParts, C
 pub(super) use vectorcraft_flatten::families::{CompositeImport, node_families, plan_import};
 use vectorcraft_text::FontDb;
 
-use super::fileio::{read_file_head, write_file};
+use super::fileio::{read_file_head, write_data_file};
 use super::textstyles::each_text_mut;
 use super::typecmd::refresh_bounds;
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param};
@@ -366,7 +366,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let bytes = file_bytes(&fonts)?;
     match path {
         Some(path) => {
-            write_file(path, &bytes)?;
+            write_data_file(s, path, &bytes, C)?;
             Ok(json!({ "path": path, "count": fonts.len() }))
         }
         // The bytes are UTF-8 JSON text, so the lossy conversion changes nothing.

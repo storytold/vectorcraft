@@ -580,7 +580,7 @@ pub fn letter_boxes(t: &vectorcraft_doc::TextObject) -> Vec<Rect> {
         return boxes;
     }
     let db = vectorcraft_text::FontDb::global();
-    let layout = vectorcraft_text::shared_layout(t).unwrap_or_else(|| Arc::new(vectorcraft_text::layout(db, t)));
+    let layout = vectorcraft_text::shared_layout(t).unwrap_or_else(|| vectorcraft_text::laid_out(t));
     let paint = |run: usize| t.runs.get(run).map_or(0.0, |r| r.style.stroke_outset().max(r.style.fill.contour_outset()));
     let mut boxes = layout.ink_boxes(paint);
     let bars = vectorcraft_text::decorations(&layout, db, t);

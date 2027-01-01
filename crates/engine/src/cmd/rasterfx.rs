@@ -339,6 +339,8 @@ pub(crate) struct LeftOut {
     art: u64,
     /// [`effects::incomplete_bakes`].
     incomplete: u64,
+    /// [`effects::incomplete_brush_art`].
+    incomplete_brush_art: u64,
 }
 
 impl LeftOut {
@@ -349,10 +351,11 @@ impl LeftOut {
             files: effects::files_shown_unbaked(),
             art: effects::art_left_out(),
             incomplete: effects::incomplete_bakes(),
+            incomplete_brush_art: effects::incomplete_brush_art(),
         }
     }
 
-    /// Whether baking has left an effect incomplete since then.
+    /// Whether [`effects::incomplete_bakes`] has changed since then.
     pub(crate) fn left_incomplete(self) -> bool {
         effects::incomplete_bakes() != self.incomplete
     }
@@ -372,7 +375,8 @@ impl LeftOut {
         self.without_incomplete_effects()
     }
 
-    /// `self`, with the effects left incomplete so far forgotten.
+    /// Forget incomplete effects so far while keeping the brush art count. A writer bakes only
+    /// the brush art it writes.
     pub(crate) fn without_incomplete_effects(self) -> Self {
         Self { incomplete: effects::incomplete_bakes(), ..self }
     }
@@ -409,7 +413,7 @@ pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item =
     let now = LeftOut::so_far();
     let (mut undistorted, mut group_effects) = (now.files != before.files, now.group_effects != before.group_effects);
     let (mut blend_steps, mut art) = (now.blend_steps != before.blend_steps, now.art != before.art);
-    let mut incomplete = now.incomplete != before.incomplete;
+    let mut incomplete = now.incomplete != before.incomplete || now.incomplete_brush_art != before.incomplete_brush_art;
     for w in given {
         undistorted &= w != effects::REPEATER_UNDISTORTED;
         group_effects &= w != effects::REPEATER_UNDISTORTED && w != effects::GROUP_EFFECTS_LEFT_OUT;
@@ -498,6 +502,7 @@ pub fn with_png_export_warnings<R>(
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let (full, linked) = super::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
     let art = full.without_edit_modes();
@@ -4130,6 +4135,7 @@ pub(super) fn export_pdf_noting(
     doc: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     // Flattening and the writer both mount the placed files.
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let _written = WrittenHidden::enter(pdf_hidden_artwork(doc, opts)?);
@@ -4149,8 +4155,8 @@ pub(super) fn export_pdf_noting(
     if fallback && !exported.warnings.iter().any(|w| w == warning) {
         exported.warnings.push(warning.into());
     }
-    // The caller tells of blends and incomplete effects, as it knows which of them the pages show.
-    let left_out = LeftOut { blend_steps: effects::blend_steps_left_out(), incomplete: effects::incomplete_bakes(), ..left_out };
+    // The caller checks which blends and document effects the pages show.
+    let left_out = LeftOut { blend_steps: effects::blend_steps_left_out(), ..left_out.without_incomplete_effects() };
     note_left_out(left_out, &mut exported.warnings);
     Ok((exported, lost))
 }

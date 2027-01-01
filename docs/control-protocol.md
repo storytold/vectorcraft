@@ -761,11 +761,11 @@ panel without them. A toolbar shown with its item or made with New Toolbar after
 toolbars Tab hid are turned off. A toolbar's ••• button
 (`window.editToolbar {toolbar}`) opens the All Tools drawer beside it, and the drawer's drags and
 `toolbar.addTool`, `toolbar.removeTool` and `toolbar.reset` with `toolbar` edit it. The + button above the •••
-button (Add Tool…) opens a menu of every tool under the drawer's headings: a click on a tool runs `toolbar.addTool
-{tool, toolbar}`, which puts it at the end, and the tools under its Remove Tool heading run `toolbar.removeTool
-{tool, toolbar}`; the tools already in the toolbar are dimmed under their headings. The menu opens beside the
-toolbar, level with the + button, or under or over the + button's row when it fits on neither side. Turning on
-`addToolSubmenus` places the tools and their headings in the Add Tool submenu. The drawer has no Show section
+button (Add Tool…) opens a menu whose Add Tool submenu has every tool, in a submenu for each of the drawer's headings: a
+click on a tool runs `toolbar.addTool {tool, toolbar}`, which puts it at the end, and the tools under its Remove Tool
+heading run `toolbar.removeTool {tool, toolbar}`; the tools already in the toolbar are dimmed under their headings. The menu opens beside the
+toolbar, level with the + button, or under or over the + button's row when it fits on neither side. With
+`addToolSubmenus` off, the menu lists the tools and their headings itself. The drawer has no Show section
 there. The same menu's Add Command submenu searches the Command Palette's results other than tools, and a pick runs
 `toolbar.addCommand {command, toolbar}`, which puts a command button at the end of the toolbar, after its tools;
 `toolbar.addCommand {command, toolbar, at}` moves one to place `at` among the command buttons (Move Up and Move Down

@@ -51,6 +51,14 @@ pub(super) fn open_menu_dialog(app: &mut VectorcraftApp, id: &str) -> Option<Res
     if crate::dialogs::object_dialogs::open_from_menu(app, id) {
         return Some(Ok(Value::Null));
     }
+    if id == crate::dialogs::guide_grid::CMD {
+        crate::shortcuts::switches::end_views(app, &["view.guides", "view.trimView"]);
+        if app.ui.view.trim_view {
+            return Some(Err(super::TRIM_VIEW_HIDES.into()));
+        }
+        crate::io::remember_active_artboard(app);
+        return Some(crate::dialogs::guide_grid::open(app));
+    }
     if let Some(opened) = crate::addons::dialogs::open_from_menu(app, id) {
         return Some(opened);
     }

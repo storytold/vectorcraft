@@ -2936,7 +2936,7 @@ fn inline_image_bounds(symbols: &SymbolBoxes, n: &Node, t: &vectorcraft_doc::Tex
     }
     let doc = symbols.document();
     let resolved = doc.inline_resolved(t);
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &resolved);
+    let layout = vectorcraft_text::laid_out(&resolved);
     let mut bounds = None;
     for placed in &layout.inlines {
         let Some(name) = resolved.runs.get(placed.run).and_then(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()) else { continue };

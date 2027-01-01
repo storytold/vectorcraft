@@ -5926,6 +5926,7 @@ fn link_weight(link: &crate::LinkInfo) -> usize {
         link.hash.as_ref().map_or(0, String::len),
         link.plate_names.iter().map(|(k, v)| k.len().saturating_add(v.len())).fold(link.plate_names.len(), usize::saturating_add),
         link.absent_plates.iter().map(String::len).fold(link.absent_plates.len(), usize::saturating_add),
+        link.pixels.profile().map_or(0, str::len),
     ]
     .into_iter()
     .fold(0, usize::saturating_add)
