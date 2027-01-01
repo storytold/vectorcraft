@@ -1383,6 +1383,12 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   build once for all of them; `cargo xtask layers` fails when a package that both link has others in
   the Linux or the macOS build. After a change to the engine, run its own tests and those of the four crates;
   `cargo nextest run -p vectorcraft-engine-tests-draw` runs one of them.
+- The tests in `crates/engine-tests-session/src/tests/commands_twice.rs` run every command twice on one
+  small document, with the values that its params text describes
+  (`vectorcraft_testkit::examples::described_params`). They fail when a run that changes nothing records
+  an undo step or takes the step to redo away, and when the second run moves numbers by less than
+  0.00001. A new command is part of them without a change there. A command that needs a file, the
+  network or another program goes into the list `LEFT_OUT` with the reason.
 - `crates/eps-read` reads EPS, PostScript and `.ai` editing data, and `crates/eps` writes them.
   `vectorcraft-eps` depends on the reader and exports its functions, so other crates use
   `vectorcraft-eps` alone. A test that writes a file and reads it back goes in `crates/eps`; one that

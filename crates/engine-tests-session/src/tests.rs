@@ -13,6 +13,7 @@ use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
 
 mod actionset;
 mod cmdsplit;
+mod commands_twice;
 mod containers;
 mod escape_during_drag;
 mod globaledit;
