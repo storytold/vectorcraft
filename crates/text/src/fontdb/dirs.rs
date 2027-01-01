@@ -564,7 +564,7 @@ pub fn set_saved_font_list_dir(dir: PathBuf) {
 }
 
 /// The environment variable with the folder for the saved font lists of test programs, an absolute path. Only
-/// builds with the `test-fonts` feature and this crate's own tests read it.
+/// builds with the `test-fonts` feature and this crate's unit tests read it.
 #[cfg(all(any(test, feature = "test-fonts"), not(target_arch = "wasm32")))]
 const TEST_FONT_LISTS_VAR: &str = "VECTORCRAFT_TEST_FONT_LISTS";
 

@@ -1557,7 +1557,7 @@ test program saves its list of the installed fonts in a folder of its own there.
 still look for fonts in every font folder, but read only the files that are new or changed. On
 Windows, each process also asks DirectWrite for the installed fonts, which opens every one of them.
 The Windows test jobs set the variable. Only builds with the `test-fonts` feature of `vectorcraft-text`
-and that crate's own tests read it, and a folder that the program sets with
+and that crate's unit tests read it, and a folder that the program sets with
 `vectorcraft_text::set_saved_font_list_dir` comes first. A test that checks a first scan, or that adds
 or removes font files, sets a new folder there before the first lookup, so its scan reads every file.
 
