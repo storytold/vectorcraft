@@ -14,7 +14,7 @@ mod undone;
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::kurbo::PathEl;
@@ -1829,21 +1829,35 @@ struct FillEffects {
     /// The paths that keep their strokes because the own paint of a group around them stays. When the fills of one
     /// expand, the copies of it that have its strokes take its place ([`Self::follow_strokes`]).
     left_stroked: Vec<NodeId>,
+    /// The copies with strokes of each path whose fills the present step expanded.
+    stroke_copies: HashMap<NodeId, Vec<NodeId>>,
 }
 
 impl FillEffects {
     fn new() -> Self {
-        Self { objects: EffectObjects::new(), left: false, faces: KeptFaces::default(), patterns: PatternsKept::default(), left_stroked: vec![] }
+        Self {
+            objects: EffectObjects::new(),
+            left: false,
+            faces: KeptFaces::default(),
+            patterns: PatternsKept::default(),
+            left_stroked: vec![],
+            stroke_copies: HashMap::new(),
+        }
     }
 
-    /// Put the paths with strokes in `art`, which the fills of path `l` became, in the place of `l` among
-    /// [`Self::left_stroked`].
-    fn follow_strokes(&mut self, l: &Node, art: &Node) {
-        if let Some(at) = self.left_stroked.iter().position(|id| *id == l.id) {
+    /// Note the paths with strokes in `art`, which the fills of path `l` became.
+    fn note_strokes(&mut self, l: &Node, art: &Node) {
+        if !self.left_stroked.is_empty() {
             let mut stroked = vec![];
             stroked_copies(art, &mut stroked);
-            self.left_stroked.splice(at..=at, stroked);
+            self.stroke_copies.insert(l.id, stroked);
         }
+    }
+
+    /// Put the copies that [`Self::note_strokes`] noted in the place of their paths among [`Self::left_stroked`].
+    fn follow_strokes(&mut self) {
+        let (mut copies, left) = (std::mem::take(&mut self.stroke_copies), std::mem::take(&mut self.left_stroked));
+        self.left_stroked = left.into_iter().flat_map(|id| copies.remove(&id).unwrap_or_else(|| vec![id])).collect();
     }
 
     /// Does path `l` keep its fills because Expand Appearance left it to keep 3D faces, because it is in a
@@ -1999,7 +2013,7 @@ fn expand_gradient_fills(s: &mut Session, to: GradientTo, effects: &mut FillEffe
                 // A path that keeps its fills keeps their inks.
                 if let Some(art) = &art {
                     note_inks(inks);
-                    effects.follow_strokes(l, art);
+                    effects.note_strokes(l, art);
                 }
                 Ok(art)
             })?;
@@ -2401,7 +2415,7 @@ fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()
                 effects.left |= left;
                 if let Some(art) = &art {
                     note_inks(inks);
-                    effects.follow_strokes(l, art);
+                    effects.note_strokes(l, art);
                 } else {
                     definitions.restore(d);
                 }

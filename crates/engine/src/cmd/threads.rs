@@ -1117,9 +1117,13 @@ fn rejoin(d: &mut Document, now: &Document, before: &Document, (at, thread): (us
     let stayed: Vec<Option<NodeId>> = frames.iter().map(|(id, _)| kept_type(now, *id)).collect();
     let live: Vec<Option<NodeId>> = frames.iter().map(|(id, _)| kept_type(d, *id)).collect();
     let held: Vec<Option<&TextObject>> = stayed.iter().map(|kept| text_of(now, (*kept)?)).collect();
-    let story: Vec<&TextObject> = held.iter().flatten().copied().collect();
-    let own: Vec<&TextObject> = frames.iter().zip(&held).filter(|(_, held)| held.is_some()).map(|((_, was), _)| *was).collect();
-    let [holds, own] = [&story, &own].map(|frames| frames.iter().map(|t| t.plain_text()).collect::<String>());
+    let mut holds = String::new();
+    let mut story = vec![];
+    for t in held.iter().flatten() {
+        story.push((holds.len(), *t));
+        holds.push_str(&t.plain_text());
+    }
+    let own: String = frames.iter().zip(&held).filter(|(_, held)| held.is_some()).map(|((_, was), _)| was.plain_text()).collect();
     let (end, passed_on) = match (frames.last(), held.last()) {
         (Some((_, last)), Some(None)) => passed_on_text(&story, &holds, own.len(), last),
         _ => (holds.len(), vec![]),
@@ -1164,11 +1168,11 @@ fn rejoin(d: &mut Document, now: &Document, before: &Document, (at, thread): (us
     d.text_threads.insert(at.min(d.text_threads.len()), live.into_iter().flatten().collect());
 }
 
-/// The text that `last` had no room for when it left its thread, and where it begins in `text`, the text that
-/// the frames `story` hold. At least `own` bytes of that are before it. It is without its first words when
-/// another frame that left later showed them. With no frames in `story`, which then did not get it, it is
-/// taken from `last`.
-fn passed_on_text(story: &[&TextObject], text: &str, own: usize, last: &TextObject) -> (usize, Vec<TextObject>) {
+/// The text that `last` had no room for when it left its thread, and where it begins in `text`, that of the
+/// frames in `story` ([`story_between`]). At least `own` bytes of that are before it. It is without its first
+/// words when another frame that left later showed them. With no frames in `story`, which then did not get it,
+/// it is taken from `last`.
+fn passed_on_text(story: &[(usize, &TextObject)], text: &str, own: usize, last: &TextObject) -> (usize, Vec<TextObject>) {
     let shown = vectorcraft_text::thread::shown_bytes(vectorcraft_text::FontDb::global(), last);
     if story.is_empty() {
         return (0, vec![text_between(last, shown, usize::MAX)]);
@@ -1180,17 +1184,16 @@ fn passed_on_text(story: &[&TextObject], text: &str, own: usize, last: &TextObje
     (start, story_between(story, start..usize::MAX))
 }
 
-/// The text between the bytes `range` of `parts`, frames in order: a piece for each frame that holds some of it.
-fn story_between(parts: &[&TextObject], range: std::ops::Range<usize>) -> Vec<TextObject> {
-    let mut start = 0;
+/// The text between the bytes `range` of `story`, frames in order, each with where its text begins: a piece
+/// for each frame that holds some of it.
+fn story_between(story: &[(usize, &TextObject)], range: std::ops::Range<usize>) -> Vec<TextObject> {
+    let first = story.partition_point(|(start, _)| *start <= range.start).saturating_sub(1);
     let mut pieces = vec![];
-    for part in parts {
-        let end = start + vectorcraft_text::edit::runs_len(&part.runs);
-        let (from, to) = (range.start.max(start), range.end.min(end));
+    for (start, t) in story[first..].iter().take_while(|(start, _)| *start < range.end) {
+        let (from, to) = (range.start.max(*start), range.end.min(start + vectorcraft_text::edit::runs_len(&t.runs)));
         if from < to {
-            pieces.push(text_between(part, from - start, to - start));
+            pieces.push(text_between(t, from - start, to - start));
         }
-        start = end;
     }
     pieces
 }
