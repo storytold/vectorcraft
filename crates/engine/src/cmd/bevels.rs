@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Bevels",
             [],
             None,
-            "{} open the bevels file (a native document next to the preferences; created first with one example bevel when it is missing). Each symbol in it whose art is one open path is one custom bevel named after the symbol: the path runs from its first anchor at the cap's edge to its last at the side wall, across the page across the bevel's width and down the page along its height. Saving the file reloads the bevels, and the `warnings` of the save name the symbols that are no bevels → {path, created: whether the file was made now}",
+            "{} open the bevels file (a native document next to the preferences; created first with one example bevel when it is missing). Each symbol in it whose art is one open path is one custom bevel named after the symbol: the path runs from its first anchor at the cap's edge to its last at the side wall, across the page across the bevel's width and down the page along its height. Saving the file reloads the bevels, and the `warnings` of a finished save name the symbols that are no bevels (a save that replies before the file is written does not list them) → {path, created: whether the file was made now}",
             has_file,
             edit
         ),

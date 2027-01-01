@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Arrowheads",
             [],
             None,
-            "{} open the arrowheads file (a native document next to the preferences; created first with one example head when it is missing). Each symbol in it is one custom arrowhead named after the symbol: it points right, its registration point is the tip, and its height is drawn as wide as the built-in heads, with its length in proportion; its visible fills and outlined strokes make the head. Saving the file reloads the heads, and the `warnings` of the save name the symbols that make no head. Under automation read roots, a file outside them is an error, and nothing is made or opened → {path, created: whether the file was made now}",
+            "{} open the arrowheads file (a native document next to the preferences; created first with one example head when it is missing). Each symbol in it is one custom arrowhead named after the symbol: it points right, its registration point is the tip, and its height is drawn as wide as the built-in heads, with its length in proportion; its visible fills and outlined strokes make the head. Saving the file reloads the heads, and the `warnings` of a finished save name the symbols that make no head (a save that replies before the file is written does not list them). Under automation read roots, a file outside them is an error, and nothing is made or opened → {path, created: whether the file was made now}",
             has_file,
             edit
         ),
