@@ -4,15 +4,21 @@
 //! stroke covers a strip of the faces beside it, and the art on that strip when its face was drawn
 //! before. The art on a face is cut past each edge it shares with another on the page, so that the
 //! later one's covers the strip again, whichever of the two that is. Only an edge between two faces
-//! is moved, so the art still ends where the surfaces do.
+//! is moved, so the art still ends where the surfaces do. Beside a face seen at another scale, and
+//! beside a cut, the strip takes its art through the maps of the faces it lies on ([`Patch`]).
 
 use std::collections::HashMap;
-use std::ops::Range;
 
 use craft_geom::kurbo::{Cap, Circle, Join, Line, ParamCurve, ParamCurveNearest, PathEl, Shape, Stroke, flatten};
 use craft_geom::{BezPath, CubicBez, FillRule, PathData, Point, Vec2};
 
 use super::{MAX_SURFACE_CUTS, SURFACE_TOLERANCE};
+
+#[path = "patch.rs"]
+mod patch;
+
+use patch::Mapped;
+pub(super) use patch::{Laps, Part, Patch, PatchWork, Place, Shown, Strips, patched};
 
 /// How far past the strip that a face's seam covers its art reaches, in points: about half a pixel
 /// at 100%, where the antialiased edges of the two would otherwise show the face between them.
@@ -74,9 +80,9 @@ const MAX_ROOM_STEPS: usize = 64;
 
 /// What lies along one side of an edge.
 struct Beside {
+    /// The index of the face in `Edges::faces`.
+    face: usize,
     surface: usize,
-    /// The range of the face's edges in `Edges::boundary`.
-    boundary: Range<usize>,
     /// Which side of the edge the face lies on, on the page.
     side: bool,
     /// The sorted corners of the edge on the unrolled surface.
@@ -109,6 +115,8 @@ pub(super) struct Edges {
     edges: HashMap<Edge, Vec<Beside>>,
     corners: HashMap<Corner, Around>,
     boundary: Vec<Edge>,
+    /// The faces, in the order they were added.
+    faces: Vec<Mapped>,
 }
 
 impl Edges {
@@ -169,7 +177,7 @@ impl Edges {
             None if n == 4 => (across.min(far[0]).min(far[1]), across.min((far[0] + far[1]) / 4.0)),
             _ => (across, across / 2.0),
         };
-        Some((edge, Beside { surface: face.surface, boundary: 0..0, side, uv, spans, curve, across, depth, half, ends }))
+        Some((edge, Beside { face: 0, surface: face.surface, side, uv, spans, curve, across, depth, half, ends }))
     }
 
     /// Add the edges and corner angles of `face`.
@@ -178,9 +186,10 @@ impl Edges {
         let winding = turn(face.page);
         let start = self.boundary.len();
         self.boundary.extend(face.page.iter().zip(face.page.iter().cycle().skip(1)).filter_map(|(&a, &b)| edge_key(a, b)));
-        let boundary = start..self.boundary.len();
+        let id = self.faces.len();
+        self.faces.push(Mapped::new(face.surface, start..self.boundary.len()));
         for (edge, mut beside) in (0..face.page.len()).filter_map(|k| Self::of(face, k, across, winding)) {
-            beside.boundary = boundary.clone();
+            beside.face = id;
             let faces = self.edges.entry(edge).or_default();
             if faces.iter().filter(|face| face.side == beside.side).count() < MAX_FACES_PER_SIDE {
                 faces.push(beside);
@@ -207,6 +216,14 @@ impl Edges {
         }
     }
 
+    /// What face `id` is to `edge`, and the faces on the other side of it that share a part of it.
+    fn across(&self, edge: Edge, id: usize) -> Option<(&Beside, impl Iterator<Item = &Beside>)> {
+        let faces = self.edges.get(&edge)?;
+        let own = faces.iter().find(|own| own.face == id)?;
+        let shares = move |next: &&Beside| own.side != next.side && same_run(&own.curve, &next.curve) && overlap(&own.spans, &next.spans);
+        Some((own, faces.iter().filter(shares)))
+    }
+
     /// How much of `limit` fits through `face` and the faces beyond it, away from `edge`: with
     /// `whole` along all of the edge, and otherwise by how thick the faces are.
     fn room(&self, edge: Edge, face: &Beside, limit: f64, whole: bool) -> f64 {
@@ -216,7 +233,7 @@ impl Edges {
 
     /// [`Self::room`] past the faces in `path`, in at most `steps` more steps.
     fn room_past(&self, (a, b): Edge, face: &Beside, limit: f64, whole: bool, path: &mut Vec<usize>, steps: &mut usize) -> f64 {
-        let id = face.boundary.start;
+        let id = face.face;
         let across = if whole { face.depth } else { face.across };
         if across >= limit || path.contains(&id) {
             return limit;
@@ -228,16 +245,12 @@ impl Edges {
         *steps -= 1;
         path.push(id);
         let mut room = limit;
-        for &(c, d) in self.boundary.get(face.boundary.clone()).into_iter().flatten() {
+        for &(c, d) in self.faces.get(id).and_then(|face| self.boundary.get(face.boundary.clone())).into_iter().flatten() {
             if c == a || c == b || d == a || d == b {
                 continue;
             }
-            let faces = self.edges.get(&(c, d)).map_or(&[][..], Vec::as_slice);
-            let own = faces.iter().find(|own| own.boundary.start == id);
-            let beyond: Vec<&Beside> = own.map_or_else(Vec::new, |own| {
-                let shares = |next: &&Beside| own.side != next.side && same_run(&own.curve, &next.curve) && overlap(&own.spans, &next.spans);
-                faces.iter().filter(shares).collect()
-            });
+            let (own, beyond): (Option<&Beside>, Vec<&Beside>) =
+                self.across((c, d), id).map_or((None, vec![]), |(own, beyond)| (Some(own), beyond.collect()));
             let covered = || {
                 own.is_some_and(|own| covers(own.spans.clone(), &[WHOLE]))
                     && covers(beyond.iter().flat_map(|next| next.spans.iter().copied()).collect(), &[WHOLE])
@@ -364,7 +377,7 @@ impl Edges {
             // The cut along a partial span needs the grown polygon: without it the edge stays.
             let stays = |spans: &[Span]| page.is_none() && !spans.is_empty();
             let past = past.into_iter().zip(&partial).map(|(p, spans)| if stays(spans) { Past { lap: 0.0, ..p } } else { p }).collect();
-            Reach { page, past, partial: partial.clone(), curves, diagonal }
+            Reach { page, past, partial: partial.clone(), curves, diagonal, patch: None }
         })
     }
 }
@@ -407,6 +420,8 @@ pub(super) struct Reach {
     pub(super) curves: Vec<(BezPath, Past)>,
     /// How far the parts of the face's two triangles reach over each other.
     pub(super) diagonal: f64,
+    /// What the art goes through instead, where moving the edges out would put it off its place.
+    pub(super) patch: Option<Patch>,
 }
 
 impl Reach {
@@ -599,6 +614,11 @@ fn leaving(outline: &PathData, p: Point, along: Vec2) -> Option<Vec2> {
 
 /// The spans of the edge from `a` to `b` that straight segments of `outline` follow.
 fn edge_spans(outline: &PathData, a: Point, b: Point) -> Vec<Span> {
+    spans_within(outline, (a, b), EDGE_TOLERANCE)
+}
+
+/// The spans of the edge from `a` to `b` that straight segments of `outline` follow within `tolerance`.
+fn spans_within(outline: &PathData, (a, b): (Point, Point), tolerance: f64) -> Vec<Span> {
     let length = a.distance(b);
     if length <= EDGE_TOLERANCE || !length.is_finite() {
         return vec![];
@@ -609,7 +629,7 @@ fn edge_spans(outline: &PathData, a: Point, b: Point) -> Vec<Span> {
         for i in (0..sp.segment_count()).filter(|&i| sp.segment_is_line(i)) {
             let s = sp.segment(i);
             let (p, q) = (s.p0 - a, s.p3 - a);
-            if along.cross(p).abs() <= EDGE_TOLERANCE && along.cross(q).abs() <= EDGE_TOLERANCE {
+            if along.cross(p).abs() <= tolerance && along.cross(q).abs() <= tolerance {
                 let (p, q) = (along.dot(p), along.dot(q));
                 let (start, end) = (p.min(q).max(0.0), p.max(q).min(length));
                 if end - start > EDGE_TOLERANCE {
@@ -1090,10 +1110,16 @@ fn clear_within_budget(path: BezPath, rule: FillRule, points: usize, work: &mut 
 /// `path`, filled under `rule`, without the edges that have no area beside them ([`bridged`]), with
 /// the rule to fill it under. The path as it is where its area cannot be worked out.
 pub(super) fn cleared(path: BezPath, rule: FillRule) -> (BezPath, FillRule) {
-    match craft_pathops::try_normalize(&PathData::from_bezpath(&path), rule) {
-        Ok(clear) => (without_spurs(&clear), FillRule::NonZero),
-        Err(_) => (path, rule),
+    match normalized(&path, rule) {
+        Some(clear) => (clear, FillRule::NonZero),
+        None => (path, rule),
     }
+}
+
+/// The area of `path`, filled under `rule`, as contours that do not cross, all outer ones wound the
+/// same way, to fill under Non-zero. `None` where it cannot be worked out.
+fn normalized(path: &BezPath, rule: FillRule) -> Option<BezPath> {
+    craft_pathops::try_normalize(&PathData::from_bezpath(path), rule).ok().map(|clear| without_spurs(&clear))
 }
 
 /// The part of `path`, filled under `rule`, inside `area`, filled under Non-zero: a path to fill

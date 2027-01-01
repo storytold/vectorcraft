@@ -10,8 +10,8 @@ use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OpacityMask, cancel};
 use vectorcraft_three_d::{
-    Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, FaceMap, Facet, Inflate, MAX_OBJECT_FACES, Mesh, MeshPart, MeshedSolid, PlanarFace,
-    SolidFaces, SolidSurface, View, spend_boolean_work, spend_face_work, spend_geometry_work,
+    Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, FaceMap, Facet, FacetCut, Inflate, MAX_OBJECT_FACES, Mesh, MeshPart, MeshedSolid,
+    PlanarFace, SolidFaces, SolidSurface, View, spend_boolean_work, spend_face_work, spend_geometry_work,
 };
 
 #[cfg(test)]
@@ -1711,12 +1711,14 @@ fn cut(s: &Facet, c: &[Point], wall: &Facet, outline: &[Point], turn: f64) -> Op
         }
         _ => c.iter().map(|p| ahead(*p)).collect::<Option<_>>()?,
     };
+    let cuts: Vec<FacetCut> = s.cuts.iter().copied().chain(facet_cut(c, s.outline.as_ref(), &values, (outline, turn))).collect();
     let piece = |sign: f64| {
         let points = half(c, &values, sign);
         let mid = centroid(&points)?;
         let mut f = s.clone();
         f.depth = s.depth_at(mid).unwrap_or(s.depth);
         f.contours = vec![points];
+        f.cuts.clone_from(&cuts);
         f.outline = s.outline.as_ref().and_then(|o| clip_to_side(o, c, &values, sign));
         // A piece keeps where the whole face lies on the side: the parts of the side's graphics
         // drawn on it are cut to its own outline ([`graphics::SurfaceFace::curved`]).
@@ -1725,21 +1727,67 @@ fn cut(s: &Facet, c: &[Point], wall: &Facet, outline: &[Point], turn: f64) -> Op
     Some((piece(1.0)?, piece(-1.0)?))
 }
 
+/// The points where the line on which `values` (one per point of polygon `c`, varying linearly along
+/// each edge) is 0 crosses the edges of `c`, each with the edge it lies on.
+fn crossings(c: &[Point], values: &[f64]) -> Vec<(Point, [Point; 2])> {
+    let mut out = vec![];
+    for (j, (&a, &va)) in c.iter().zip(values).enumerate() {
+        let k = (j + 1) % c.len();
+        let (Some(&b), Some(&vb)) = (c.get(k), values.get(k)) else { continue };
+        if (va >= 0.0) != (vb >= 0.0) {
+            out.push((a.lerp(b, va / (va - vb)), [a, b]));
+        }
+    }
+    out
+}
+
+/// The cut along the line across polygon `c` on which `values` ([`crossings`]) is 0, where the face
+/// passes through the one with the convex polygon `wall`, which turns with sign `turn`. `None` when the
+/// line does not meet the wall. For a face with the curved outline `curved`, which may go on past its
+/// polygon, the line goes on to the ends of its bounds.
+fn facet_cut(c: &[Point], curved: Option<&PathData>, values: &[f64], (wall, turn): (&[Point], f64)) -> Option<FacetCut> {
+    let crossings = crossings(c, values);
+    let &[(from, first), (to, last)] = crossings.as_slice() else { return None };
+    let length = from.distance(to);
+    if length.is_nan() || length <= 1e-9 {
+        return None;
+    }
+    let (mut line, mut ends) = ([from, to], [first, last]);
+    if let Some(bounds) = curved.and_then(PathData::bounds) {
+        let along = (to - from) / length;
+        let reach = rect_corners(bounds).map(|p| along.dot(p - from));
+        line = [reach.into_iter().fold(0.0, f64::min), reach.into_iter().fold(length, f64::max)].map(|t| from + along * t);
+        ends = line.map(|p| [p, p + Vec2::new(-along.y, along.x)]);
+    }
+    // How far along the line the wall starts and ends.
+    let ([from, to], [mut start, mut end]) = (line, [0.0, 1.0]);
+    for (&a, &b) in wall.iter().zip(wall.iter().cycle().skip(1)) {
+        let inside = |p: Point| (b - a).cross(p - a) * turn;
+        let (at_from, at_to) = (inside(from), inside(to));
+        if at_from < 0.0 && at_to < 0.0 {
+            return None;
+        }
+        if (at_from < 0.0) == (at_to < 0.0) {
+            continue;
+        }
+        let t = at_from / (at_from - at_to);
+        if at_from < 0.0 && t > start {
+            (start, ends[0]) = (t, [a, b]);
+        } else if at_to < 0.0 && t < end {
+            (end, ends[1]) = (t, [a, b]);
+        }
+    }
+    (start < end).then(|| FacetCut { line, wall: [start, end].map(|t| from.lerp(to, t)), ends })
+}
+
 /// Curved outline `outline` of a face with polygon `c`, cut along the line where `values` (one per
 /// point of `c`, varying linearly along each edge) is 0, keeping the side where `sign` times them is
 /// at least 0. `None` when the line does not cross `c` at two points, nothing is left, the outline is
 /// too complex to cut, or the cut takes more steps than are left for 3D geometry
 /// ([`spend_boolean_work`]).
 fn clip_to_side(outline: &PathData, c: &[Point], values: &[f64], sign: f64) -> Option<PathData> {
-    let mut crossings = vec![];
-    for (j, (&a, &va)) in c.iter().zip(values).enumerate() {
-        let k = (j + 1) % c.len();
-        let (Some(&b), Some(&vb)) = (c.get(k), values.get(k)) else { continue };
-        if (va >= 0.0) != (vb >= 0.0) {
-            crossings.push(a.lerp(b, va / (va - vb)));
-        }
-    }
-    let &[q0, q1] = crossings.as_slice() else { return None };
+    let crossings = crossings(c, values);
+    let &[(q0, _), (q1, _)] = crossings.as_slice() else { return None };
     let along = q1 - q0;
     let length = along.hypot();
     if length.is_nan() || length <= 1e-9 {
