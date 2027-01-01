@@ -538,7 +538,8 @@ fn copied(s: &mut Session) -> Option<String> {
 }
 
 /// Save a Copy can give the file of an opened template another format. The copy is then written again, so
-/// the restored document still refuses to replace that file through a link.
+/// the restored document still refuses to replace that file through a link. The web build has no links.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_restored_copy_protects_the_format_a_save_a_copy_gave_the_opened_template() {
     use super::lossy_exports::REPLACES_DRAWING;
