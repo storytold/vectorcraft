@@ -201,7 +201,8 @@ fn adjustments_survive_the_native_file() {
 /// A Vector Halftone with a screen too fine to make dots of the object leaves the object as it is, with its color
 /// adjustments: on the canvas as in the SVG and PDF exports, with and without an effect that builds faces. So does
 /// Expand Appearance, where it expands the object. Shaded faces are recolored after they are shaded, as without the
-/// halftone: an inverting curve tells the two orders apart.
+/// halftone: an inverting curve tells the two orders apart. So are the paths that an
+/// effect makes of type with an inline graphic, which the adjustment does not reach before.
 #[test]
 fn an_adjustment_shows_beside_a_halftone_too_fine_to_draw() {
     let drawn = |d: &vectorcraft_doc::Document| {
@@ -210,6 +211,7 @@ fn an_adjustment_shows_beside_a_halftone_too_fine_to_draw() {
     let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 8).count();
     let (hue, invert) = (("adjust.hueSaturation", json!({"hue": 120})), ("adjust.curves", json!({"points": "0,255 255,0"})));
     let (solid, bevel) = (("threeD.extrude", json!({"depth": 30.0})), (effects::VECTOR_BEVEL, json!({})));
+    let offset = ("path.offsetPath", json!({"offset": 2}));
     for (what, faces, (adjustment, params)) in [
         ("path", None, &hue),
         ("group", None, &hue),
@@ -217,6 +219,7 @@ fn an_adjustment_shows_beside_a_halftone_too_fine_to_draw() {
         ("path", Some(&solid), &invert),
         ("path", Some(&bevel), &hue),
         ("path", Some(&bevel), &invert),
+        ("type", Some(&offset), &invert),
     ] {
         let case = format!("{what}, {:?}, {adjustment}", faces.map(|(id, _)| id));
         let build = |adjusted: bool| {
@@ -225,6 +228,13 @@ fn an_adjustment_shows_beside_a_halftone_too_fine_to_draw() {
             s.execute("object.setBounds", &json!({"x": 20, "y": 20, "width": 140, "height": 140})).unwrap();
             if what == "group" {
                 s.execute("object.group", &json!({})).unwrap();
+            }
+            if what == "type" {
+                s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+                s.execute("edit.clear", &json!({})).unwrap();
+                let id = s.execute("text.create", &json!({"x": 20, "y": 150, "text": "I", "size": 120})).unwrap()["id"].clone();
+                s.execute("text.insertInline", &json!({"id": id, "at": 1, "symbol": "Mark"})).unwrap();
+                s.execute("select.set", &json!({"ids": [id]})).unwrap();
             }
             let mut apply = |effect: &str, params: serde_json::Value| {
                 s.execute("effect.apply", &json!({"effect": effect, "item": null, "params": params})).unwrap();

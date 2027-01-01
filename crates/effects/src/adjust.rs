@@ -853,13 +853,16 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
             && !(crate::marks::has_carried_crop_marks(n) && crate::bake::may_keep_moved_type(n))
             && (holds_reshaped(doc, n, Spread::ONE, &mut solids) || (solids.shaded && !solids.rendered))
     };
-    if !has_adjustment(n) || crate::addons::halftone::dots_take_the_place(doc, n) {
+    if !has_adjustment(n) {
         return false;
     }
-    if crate::has_solid(n) || crate::has_revolve(n) || crate::has_vector_bevel(n) {
-        return adjusts_shaded_paths(doc, n);
-    }
-    reshapes(n) || moves_reshaped() || outlines_unrecolored(n)
+    let evaluated = if crate::has_solid(n) || crate::has_revolve(n) || crate::has_vector_bevel(n) {
+        adjusts_shaded_paths(doc, n)
+    } else {
+        reshapes(n) || moves_reshaped() || outlines_unrecolored(n)
+    };
+    // Last, as it can sample the object.
+    evaluated && !crate::addons::halftone::dots_take_the_place(doc, n)
 }
 
 /// Does group or layer `n` move symbol instances whose Transform effects place their Rasterize images
