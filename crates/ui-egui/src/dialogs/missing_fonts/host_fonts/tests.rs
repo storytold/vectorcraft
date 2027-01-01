@@ -369,6 +369,23 @@ fn the_line_follows_fonts_during_an_edit() {
     assert_eq!(app.ui.status, "");
 }
 
+/// Try Again counts for the font, by whatever spelling the document names it when it fails.
+#[test]
+fn try_again_counts_for_another_spelling_of_the_font() {
+    if !in_own_process("dialogs::missing_fonts::host_fonts::tests::try_again_counts_for_another_spelling_of_the_font") {
+        return;
+    }
+    give_index();
+    let mut app = app_for(&folder("host-spelling"));
+    let uid = document(&mut app, &FAMILY.to_lowercase(), "Regular");
+    let face = take().remove(0);
+    app.ui.pending_fonts.clear();
+    app.host_font_failures.dismissed.insert(uid);
+    app.host_font_failures.retried.insert((uid, FAMILY.into(), "Regular".into()));
+    fail(&mut app, &face);
+    assert_eq!(app.ui.pending_fonts, [uid]);
+}
+
 /// A font that fails while a preview hides its type still brings its document's dialog.
 #[test]
 fn a_font_that_fails_during_a_preview_brings_the_dialog() {

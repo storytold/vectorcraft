@@ -241,8 +241,9 @@ impl VectorcraftApp {
             .iter()
             .filter(|(_, fonts)| refused.iter().any(|(face, _)| set_in(fonts, face)))
             .map(|(uid, fonts)| {
-                let asked_for = |f: &MissingFont| retried.iter().any(|(doc, family, style)| doc == uid && *family == f.family && *style == f.style);
-                (*uid, fonts.iter().any(asked_for))
+                let here =
+                    |face: &FaceRequest| retried.iter().any(|(doc, family, style)| doc == uid && FontDb::global().is_host_face(face, family, style));
+                (*uid, refused.iter().any(|(face, _)| set_in(fonts, face) && here(face)))
             })
             .collect();
         let open = self.dialogs().and_then(|d| d.with(|h| h.get::<MissingFontsDialog>().map(|d| d.state.uid)));
