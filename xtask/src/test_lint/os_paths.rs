@@ -838,11 +838,11 @@ impl Source<'_> {
     fn add_element(&self, element: &Element, body: (usize, usize), locals: &mut Vec<Local>) {
         let (from, to) = element.list;
         // The list of a closure can follow `let name =` or `return`.
-        let starts = (from..to).filter(|&i| {
+        let mut starts = (from..to).filter(|&i| {
             let first = is_ident(self.m[i]) || self.m[i] >= 0x80;
             matches!(self.m[i], b'[' | b'(' | b'"') || first && !i.checked_sub(1).is_some_and(|j| is_ident(self.m[j]) || self.m[j] >= 0x80)
         });
-        let Some((start, list)) = starts.into_iter().find_map(|start| Some((start, self.whole(start, to, locals)?))) else { return };
+        let Some((start, list)) = starts.find_map(|start| Some((start, self.whole(start, to, locals)?))) else { return };
         for (name, place) in &element.names {
             let mut value = match place {
                 Some(place) if !list.plain && !list.given => self.column(start, to, *place, locals),
