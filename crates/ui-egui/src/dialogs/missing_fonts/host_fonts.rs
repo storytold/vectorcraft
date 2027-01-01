@@ -80,20 +80,18 @@ pub(super) fn row(ui: &mut Ui, f: &Value) -> bool {
     clicked(&Button::new(tl!("Try Again")).id_salt(("retry", &name)).tooltip(name.clone()).show(ui))
 }
 
-/// Try Again on the row `f` of the dialog `state`: ask for its font again, and list the fonts as they
-/// are now → whether some are missing. A font that arrived since the click has nothing to retry.
+/// Try Again on the row `f` of the dialog `state`: ask for its font again if it is still failed, and
+/// list the fonts as they are now → whether some are missing. A font that arrived since the click has
+/// nothing to retry.
 pub(super) fn retry(app: &mut VectorcraftApp, state: &mut State, f: &Value) -> Result<bool, String> {
-    let asked = app.run("text.retryHostFont", json!({ "family": f["family"], "style": f["style"] }));
-    if asked.is_ok() {
+    let fonts = missing_rows(app, state.uid).unwrap_or_default();
+    if fonts.iter().any(|row| font_key(row) == font_key(f) && row["hostFont"] == HostFaceState::Failed.as_str()) {
+        app.run("text.retryHostFont", json!({ "family": f["family"], "style": f["style"] }))?;
         let name = |key: &str| f[key].as_str().unwrap_or_default().to_string();
         app.host_font_failures.retried.insert((state.uid, name("family"), name("style")));
     }
     let fonts = missing_rows(app, state.uid).map(<[Value]>::to_vec).unwrap_or_default();
-    let still_failed = fonts.iter().any(|row| font_key(row) == font_key(f) && row["hostFont"] == HostFaceState::Failed.as_str());
     download::set_fonts(state, fonts);
-    if still_failed {
-        asked?;
-    }
     Ok(!state.fonts.is_empty())
 }
 
@@ -159,12 +157,9 @@ impl VectorcraftApp {
         let failures = &mut self.host_font_failures;
         let retried: HashSet<u64> =
             failures.retried.extract_if(|(_, family, style)| db.is_host_face(face, family, style)).map(|(uid, ..)| uid).collect();
-        for uid in uids {
-            let asks = !failures.dismissed.contains(&uid) || retried.contains(&uid);
-            if asks && open != Some(uid) && !self.ui.pending_fonts.contains(&uid) {
-                self.ui.pending_fonts.push(uid);
-            }
-        }
+        let mut asked: HashSet<u64> = self.ui.pending_fonts.iter().copied().chain(open).collect();
+        let asks = |uid: &u64| !failures.dismissed.contains(uid) || retried.contains(uid);
+        self.ui.pending_fonts.extend(uids.into_iter().filter(|uid| asks(uid) && asked.insert(*uid)));
         if let Some(ctx) = &self.ui_ctx {
             ctx.request_repaint();
         }

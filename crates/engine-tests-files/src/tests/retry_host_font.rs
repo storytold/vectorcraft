@@ -52,12 +52,12 @@ fn a_host_font_that_could_not_be_loaded_is_asked_for_again() {
     assert!(matches!(db.settle(&face, Err("HTTP 503".into())), Settled::Refused(_)));
     assert_eq!(host_font(&mut s, FAMILY), "failed");
     assert!(db.take_face_requests(usize::MAX).is_empty());
-    let (steps, doc) = (s.execute("edit.history", &json!({})).ok(), std::sync::Arc::clone(&s.active().unwrap().doc));
+    let (steps, doc) = (crate::tests::history(&s), std::sync::Arc::clone(&s.active().unwrap().doc));
     let journaled = s.journal.len();
     retry(&mut s, FAMILY).unwrap();
     assert_eq!(s.journal.len(), journaled, "not journaled, so no action records it");
     assert!(!vectorcraft_engine::waits_for_tool_edit("text.retryHostFont"), "the active tool's edit goes on");
-    assert_eq!(s.execute("edit.history", &json!({})).ok(), steps, "no undo step");
+    assert_eq!(crate::tests::history(&s), steps, "no undo step");
     assert!(std::sync::Arc::ptr_eq(&doc, &s.active().unwrap().doc), "no edit");
     assert_eq!(host_font(&mut s, FAMILY), "pending");
     assert_eq!(db.take_face_requests(usize::MAX).len(), 1, "the host is asked for it once more");

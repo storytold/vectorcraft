@@ -118,6 +118,8 @@ fn try_again_on_a_font_that_arrived_meanwhile_leaves_no_empty_dialog() {
     assert_eq!(FontDb::global().settle(&take()[0], Ok(regular)), Settled::Added(1));
     try_again(&mut app);
     assert!(!is_open::<MissingFontsDialog>(&app));
+    pump(&mut app);
+    assert_eq!(app.ui.status, "", "nothing failed");
 }
 
 #[test]
