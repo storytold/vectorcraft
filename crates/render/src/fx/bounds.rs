@@ -2454,7 +2454,7 @@ fn brush_art_is_plain(symbols: &SymbolBoxes, n: &Node) -> bool {
         let Some(name) = stroke.brush.as_deref() else { return true };
         let look = || {
             // One lookup for all brushes, as it reads the document's whole brush library.
-            let brushes = symbols.kept("brush lookup", "", vectorcraft_brush::BrushLookup::default);
+            let brushes = vectorcraft_brush::BrushLookup::of(symbols);
             brushes.stroke(symbols.document(), stroke).is_none_or(|brush| !brush.art().into_iter().any(holds_other))
         };
         stroke.brush_placement.is_none() && *symbols.kept("plain brush art", name, look)

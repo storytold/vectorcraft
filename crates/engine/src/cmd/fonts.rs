@@ -1554,13 +1554,14 @@ impl<'a> Printed<'a> {
     /// A walk of `layers` using the resources of `d`.
     fn for_layers(d: &'a Document, layers: &'a [Arc<Node>]) -> Self {
         let boxes = d.symbol_boxes();
+        let brushes = vectorcraft_brush::BrushLookup::of(&boxes);
         Self {
             d,
             layers,
             boxes,
             measured: std::cell::OnceCell::new(),
             paints_around: false,
-            brushes: Rc::default(),
+            brushes,
             own: true,
             fonts: BTreeSet::new(),
             overflow: BTreeSet::new(),

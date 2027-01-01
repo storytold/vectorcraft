@@ -1345,6 +1345,12 @@ pub struct BrushLookup {
 type MountedBrushes = HashMap<String, Option<(Arc<Brush>, bool)>>;
 
 impl BrushLookup {
+    /// The lookup that `symbols` and the boxes made from them share, which reads the brush library of their
+    /// document once.
+    pub fn of(symbols: &SymbolBoxes) -> std::rc::Rc<Self> {
+        symbols.kept("brush lookup", "", Self::default)
+    }
+
     /// Look up a brush in the document's own library.
     pub fn get(&self, doc: &Document, name: &str) -> Option<Arc<Brush>> {
         let local = self.local.get_or_init(|| stored_library(doc).into_iter().map(Arc::new).collect());

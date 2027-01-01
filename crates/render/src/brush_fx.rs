@@ -456,10 +456,9 @@ fn room_inside(symbols: &SymbolBoxes, n: &Node, around: Reshaping) -> (f64, bool
 fn live_art_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
     use crate::effects::addons::halftone::{has_halftone, split};
 
-    let kept = symbols.kept("brushes and the effects in them", "", <(vectorcraft_brush::BrushLookup, BrushArtBaker)>::default);
-    let (brushes, baker) = &*kept;
+    let (brushes, baker) = (vectorcraft_brush::BrushLookup::of(symbols), symbols.kept("effects in brushes", "", BrushArtBaker::default));
     let sampled = has_halftone(n).then(|| split(n).0);
-    baker.reach_past_paths(symbols, brushes, sampled.as_ref().unwrap_or(n))
+    baker.reach_past_paths(symbols, &brushes, sampled.as_ref().unwrap_or(n))
 }
 
 /// Does `n` or the art of the symbol that it is an instance of draw a brushed stroke? One in the inline
