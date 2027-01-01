@@ -14823,21 +14823,23 @@ has:
 
 - An item changed or deleted in the library's file is an error for `library.renameItem`, `library.moveItem`,
   `library.moveItems`, `library.createGroup` and `library.removeItem`. An item's group and place are not part of it.
-- `library.rename` is an error when the library has another name there.
+- `library.rename` is an error when the library has another name there, unless that is the new name too.
 - `library.delete` is an error when the file has any change that this window does not show yet.
   A new linked file for a graphic does not count as a change.
-- A command is an error when an item that is open for editing was changed or deleted there, except for a
+- A command is an error when an item that is open for editing has other art there or was deleted, except for a
   `document.save` of another item, which has a warning. The item's document counts as one that was never saved.
+  A graphic that only has another name there keeps its document.
 
 After such an error the library shows what its file has, and the next try works on that. A library file that is there
 but can't be read is not written over: a command that changes the library is an error that names the file, and only
 `library.delete` deletes it. When a save was cut short while it overwrote the file, the next change writes the file
 again. A file that another window or program replaces while this one prepares its save also stays, with an error that
-asks to try again. Windows take turns to replace and delete library files. Each locks `libraries.lock` in the folder
-that contains the library file. If a symbolic link points to another folder, the lock is in that folder. If the lock
-file can't be opened or the volume does not support locks, a window saves without a turn. After a second of waiting,
-the window gives an error that asks to try again. Another program does not wait, so what it writes between the last
-comparison and the replacement is lost.
+asks to try again. Windows take turns to replace and delete library files, and to write the linked files of their
+graphics. Each locks `libraries.lock` in the folder that contains the library file. If a symbolic link points to
+another folder, the lock is in that folder. If the lock file can't be opened or the volume does not support locks, a
+window saves without a turn. After a second of waiting, the window gives an error that asks to try again. When only
+the linked files of a saved graphic are left to write, `document.save` has a warning instead, and the next save writes
+them. Another program does not wait, so what it writes between the last comparison and the replacement is lost.
 
 `library.add {library?, kind, ids?, name?, color?, swatch?, group?, before? | after?}` adds from the selection:
 `graphic` (a copy of the objects, stacked as in the document whatever the order of `ids`, with the images, symbols,

@@ -73,10 +73,13 @@ impl Libraries {
 /// This window's turn to replace or delete the library file at `path`: a lock on `libraries.lock` in the folder of
 /// that file, until the result is dropped. Where `path` is a link, that is the folder of the file it leads to. The
 /// other windows wait for the turn to end, and a wait of a second is an error. `None` in a folder that takes no lock
-/// file and on a volume without locks.
+/// file, on a volume without locks, and where the folder is missing, since a lock file would make it again.
 #[cfg(not(target_arch = "wasm32"))]
 fn take_turn(path: &str) -> Result<Option<LockedFile>> {
     let path = crate::file_access::unconfined(|| std::fs::canonicalize(path)).unwrap_or_else(|_| path.into());
+    if !path.parent().is_some_and(std::path::Path::is_dir) {
+        return Ok(None);
+    }
     match crate::script::files::lock_store(&path.with_file_name("libraries")) {
         Ok(turn) => Ok(Some(turn)),
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {

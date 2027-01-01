@@ -31,6 +31,7 @@ use super::{
     item_param, library_paths, place_center, read_library, remove_file, stem_of,
 };
 use crate::SourceStamp;
+use crate::store::LockedFile;
 
 /// The folder of the linked graphics' files, in the library folder.
 const LINKED_DIR: &str = "Linked Graphics";
@@ -368,15 +369,20 @@ impl Libraries {
         }
     }
 
-    /// Write the art `data` (base64) to the linked graphic's file `file`, unless it has it already.
+    /// Write the art `data` (base64) to the linked graphic's file `file`, unless it has it already. `turn` began
+    /// before that art was compared with the library's file ([`Libraries::turn`]). When it is an error, another
+    /// window may be writing newer art, and the file stays as it is.
     /// The folder is the app's own: automation roots don't apply, as for the library files. A file that was
     /// written whole, though its folder could not be flushed, is written, as a library's is.
-    fn write_linked(&self, file: &str, data: &str) -> std::result::Result<(), WriteFailed> {
+    fn write_linked(&self, file: &str, data: &str, turn: &Result<Option<LockedFile>>) -> std::result::Result<(), WriteFailed> {
         let Some(path) = self.linked_path(file) else { return Ok(()) };
         let bytes = art_bytes(data).ok_or_else(|| EngineError::Other("the graphic's data is damaged".into()))?;
         crate::file_access::unconfined(|| {
             if fileio::read_file(&path).is_ok_and(|now| now == bytes) {
                 return Ok(());
+            }
+            if let Err(e) = turn {
+                return Err(EngineError::Other(e.to_string()).into());
             }
             if let Some(dir) = std::path::Path::new(&path).parent() {
                 fileio::create_dir(&dir.to_string_lossy())?;
@@ -419,10 +425,10 @@ impl Libraries {
     }
 
     /// Write the linked files of graphic `at` that don't have its art, after a save of it. They are written only
-    /// while the library's file has the same art as here, since another window may have saved newer art, and in a
-    /// turn of this window ([`Libraries::turn`]), or without one when it can't be had. A save that `changed` the
-    /// graphic has taken over the files it has in the library's file by then. → a warning for each file that was not
-    /// written: the library has the art, and the next save tries again.
+    /// while the library's file has the same art as here, since another window may have saved newer art. A graphic
+    /// that only has another name there has the same. A save that `changed` the graphic has taken over the files it
+    /// has in the library's file by then. → a warning for each file that was not written: the library has the art,
+    /// and the next save tries again.
     pub(super) fn write_links_of(&mut self, at: &EditedItem, changed: bool) -> Vec<String> {
         if at.item.kind != ItemKind::Graphic {
             return vec![];
@@ -435,12 +441,13 @@ impl Libraries {
         if let Some(change) = super::BEFORE_FILE_CHECK.take() {
             change();
         }
-        let _turn = self.turn(&at.library).ok();
-        if self.read_again(&at.library).is_none_or(|file| file.stored(&at.item) != self.stored(at)) {
+        let turn = self.turn(&at.library);
+        let Some(lib) = self.read_again(&at.library) else { return vec![] };
+        let Some(g) = self.get(&at.library).and_then(|lib| lib.graphics.iter().find(matches)) else { return vec![] };
+        if lib.graphics.iter().find(matches).is_none_or(|there| there.data != g.data) {
             return vec![];
         }
-        let Some(g) = self.get(&at.library).and_then(|lib| lib.graphics.iter().find(matches)) else { return vec![] };
-        let failed = g.linked_files.iter().filter_map(|file| self.write_linked(file, &g.data).err());
+        let failed = g.linked_files.iter().filter_map(|file| self.write_linked(file, &g.data, &turn).err());
         failed
             .map(|WriteFailed { left, error }| match left {
                 fileio::Left::Damaged => format!("the graphic was saved, but its linked file is damaged until the next save writes it: {error}"),
@@ -666,6 +673,8 @@ fn linked_file(s: &mut Session, p: &Value, cmd: &str) -> Result<(String, String,
         let why = "a graphic can be placed linked only where libraries are kept in a folder: the web app and sessions without a window have none";
         return Err(bad(cmd, why));
     }
+    // It ends before the library is saved with a new file, which takes one of its own.
+    let turn = s.libraries.turn(&at.library);
     read_library_of(s, &at, cmd)?;
     let g = s.libraries.get(&at.library).and_then(|lib| lib.graphics.iter().find(|g| g.id == at.item.item));
     let g = g.ok_or_else(|| bad(cmd, format!("the library has no item `{item}`")))?;
@@ -682,7 +691,7 @@ fn linked_file(s: &mut Session, p: &Value, cmd: &str) -> Result<(String, String,
     let path = s.libraries.linked_path(&file).ok_or_else(|| bad(cmd, "the library folder is gone"))?;
     // Nothing is written for a caller that may not read the file it would place.
     crate::file_access::check_read(&path).map_err(|e| bad(cmd, e))?;
-    if let Err(e) = s.libraries.write_linked(&file, &data) {
+    if let Err(e) = s.libraries.write_linked(&file, &data, &turn) {
         // One cut short would stay with no library that names it.
         let left = if is_new { s.libraries.remove_new(file, false) } else { vec![] };
         return Err(with_reasons(e.error, &left));

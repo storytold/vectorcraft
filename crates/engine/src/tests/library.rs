@@ -418,6 +418,10 @@ fn a_linked_graphic_does_not_move_while_the_library_folder_is_missing() {
     let away = parent.join("away");
     std::fs::rename(&*dir, &away).unwrap();
 
+    run(&mut s, "document.save", json!({}));
+    let placing = json!({"library": "Zulu", "kind": "graphic", "item": g, "place": "linked"});
+    let error = s.execute("library.use", &placing).unwrap_err().to_string();
+    assert!(error.contains("the library's file is gone"), "{error}");
     let moving = json!({"library": "Zulu", "items": [{"kind": "graphic", "item": g}], "to": "Alpha"});
     let error = s.execute("library.moveItems", &moving).unwrap_err().to_string();
     assert!(error.contains(&format!("while `{}` can't be read", dir.to_string_lossy())), "{error}");
@@ -452,6 +456,20 @@ fn a_linked_file_damaged_by_a_save_is_written_by_the_next_one() {
     assert_eq!(std::fs::read(&file).unwrap(), art);
 }
 
+/// Another window with the libraries in `dir` does `change` between the next save of a graphic on this thread and the
+/// look at its linked files.
+#[cfg(not(target_arch = "wasm32"))]
+fn before_the_linked_files(dir: &vectorcraft_testkit::TempDir, change: impl FnOnce(&mut Session) + 'static) {
+    let folder = dir.to_string_lossy().to_string();
+    during_the_next_save(move || {
+        during_the_next_save(move || {
+            let mut t = session();
+            t.libraries.set_dir(Some(folder));
+            change(&mut t);
+        });
+    });
+}
+
 /// A linked file keeps the newer art that another window saves between this window's save of the graphic and its look at
 /// the linked files.
 #[cfg(not(target_arch = "wasm32"))]
@@ -464,26 +482,79 @@ fn a_linked_file_keeps_the_art_saved_by_the_next_window() {
     let before = std::fs::read(&file).unwrap();
     run(&mut s, "shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20}));
 
-    let folder = dir.to_string_lossy().into_owned();
     let linked = file.clone();
     let newer = Rc::new(Cell::new(Vec::new()));
     let noted = Rc::clone(&newer);
-    during_the_next_save(move || {
-        during_the_next_save(move || {
-            let mut t = session();
-            t.libraries.set_dir(Some(folder));
-            run(&mut t, "library.editGraphic", json!({"library": "Zulu", "item": g}));
-            run(&mut t, "shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20}));
-            assert_eq!(run(&mut t, "document.save", json!({}))["warnings"], json!([]));
-            let bytes = std::fs::read(linked).unwrap();
-            assert_eq!(bytes, vectorcraft_format::base64_decode(&graphic(&t, "Zulu").data).unwrap());
-            noted.set(bytes);
-        });
+    before_the_linked_files(&dir, move |t| {
+        run(t, "library.editGraphic", json!({"library": "Zulu", "item": g}));
+        run(t, "shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20}));
+        assert_eq!(run(t, "document.save", json!({}))["warnings"], json!([]));
+        let bytes = std::fs::read(linked).unwrap();
+        assert_eq!(bytes, vectorcraft_format::base64_decode(&graphic(t, "Zulu").data).unwrap());
+        noted.set(bytes);
     });
     run(&mut s, "document.save", json!({}));
     let newer = newer.take();
     assert_ne!(newer, before);
     assert_eq!(std::fs::read(&file).unwrap(), newer);
+}
+
+/// A linked file gets the new art of its graphic, also when another window gave the graphic another name between the
+/// save and the look at the linked files.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_graphic_renamed_by_the_next_window_has_its_new_art_in_the_linked_file() {
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-renamed");
+    let (mut s, g, file) = linked_in_zulu(&dir);
+    let before = std::fs::read(&file).unwrap();
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20}));
+    before_the_linked_files(&dir, move |t| {
+        run(t, "library.renameItem", json!({"library": "Zulu", "kind": "graphic", "item": g, "name": "Mark"}));
+    });
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
+
+    let mut t = session();
+    t.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let saved = graphic(&t, "Zulu");
+    assert_eq!(saved.name, "Mark");
+    let art = vectorcraft_format::base64_decode(&saved.data).unwrap();
+    assert_ne!(art, before);
+    assert_eq!(std::fs::read(&file).unwrap(), art);
+}
+
+/// While another window has its turn, a linked file without the art of its graphic stays as it is: saving the graphic
+/// has a warning, and placing it linked is an error. A linked file that has the art is placed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_linked_file_is_written_only_in_a_turn() {
+    use crate::script::files::{WHILE_GRANTS_LOCKED, lock_store};
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-turn");
+    let (mut s, g, file) = linked_in_zulu(&dir);
+    let art = std::fs::read(&file).unwrap();
+    let placing = json!({"library": "Zulu", "kind": "graphic", "item": g, "place": "linked"});
+    let mut t = session();
+    t.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+
+    let turn = lock_store(&dir.join("libraries")).unwrap();
+    WHILE_GRANTS_LOCKED.set(Some(Box::new(|| {})));
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
+    run(&mut t, "library.use", placing.clone());
+    std::fs::write(&file, "other art").unwrap();
+    let saved = run(&mut s, "document.save", json!({}));
+    let warnings = saved["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{saved}");
+    assert!(warnings[0].as_str().unwrap().contains("another window is saving"), "{saved}");
+    let e = t.execute("library.use", &placing).unwrap_err().to_string();
+    assert!(e.contains("another window is saving"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"other art");
+
+    drop(turn);
+    WHILE_GRANTS_LOCKED.set(None);
+    run(&mut t, "library.use", placing);
+    assert_eq!(std::fs::read(&file).unwrap(), art);
+    std::fs::write(&file, "other art").unwrap();
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
+    assert_eq!(std::fs::read(&file).unwrap(), art);
 }
 
 /// A move that added nothing to the other library, and whose items can't leave theirs, does not write
