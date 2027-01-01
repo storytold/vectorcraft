@@ -210,20 +210,38 @@ pub fn shading_shows_as(stored: &str, rgb: [f32; 3]) -> bool {
 /// The custom shading color: a swatch button over the host's color picker. The swatch draws the rows' drawn color.
 fn shading_custom() -> Param {
     Param::custom(SHADING_CUSTOM, tl!("Color"), |ui, fields, cx: &mut CustomContext| {
-        // The picker answers with a display color, and automation can set one under the row's own key.
-        let picked = row_color::take_picked(fields, SHADING_CUSTOM).or_else(|| fields.color(SHADING_CUSTOM));
+        let picked = row_color::take_picked(fields, SHADING_CUSTOM);
         if let Some(rgb) = picked.filter(|rgb| fields.text(SHADING_CUSTOM).is_none_or(|stored| !shading_shows_as(stored, *rgb))) {
             fields.set(SHADING_CUSTOM, row_color::stored_text(rgb));
         }
-        let color = shown_shading_color(fields.text(SHADING_CUSTOM));
+        let stored = fields.text(SHADING_CUSTOM);
+        let color = shown_shading_color(stored);
         let fill = if fields.is_mixed(SHADING_CUSTOM) { Mixed::Mixed } else { Mixed::Same(color) };
         let swatch = Swatch::new(tl!("Color"), fill).drawn(cx.drawn_color(color)).show(ui);
         if swatch.clicked {
-            cx.pick_color(&row_color::ask_key(SHADING_CUSTOM), color);
+            let held = stored.and_then(parse_rgb_hex).map(|_| color.to_rgb_array());
+            cx.pick_color(&row_color::ask_key(SHADING_CUSTOM, held), color);
         }
         swatch.response
     })
     .opens_with("#000000")
+    .on_set(set_shading_custom)
+}
+
+/// Sets the custom shading color from outside its swatch, on every page: `#rrggbb` text in the working RGB space, or a
+/// display color as three numbers from 0 to 1.
+pub(crate) fn set_shading_custom(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if let Some(text) = value.as_str().filter(|text| parse_rgb_hex(text).is_some()) {
+        fields.set(key, text);
+        return Ok(());
+    }
+    if let Some([r, g, b]) = value.as_array().map(Vec::as_slice)
+        && let [Some(r), Some(g), Some(b)] = [r, g, b].map(|v| v.as_f64().filter(|n| (0.0..=1.0).contains(n)))
+    {
+        fields.set(key, row_color::stored_text([r as f32, g as f32, b as f32]));
+        return Ok(());
+    }
+    Err(format!("{}: it takes #rrggbb or three display sRGB numbers from 0 to 1", FieldRefusal::Rejects(&value).message(key)))
 }
 
 /// The dialog's maps, read as the effect reads them.

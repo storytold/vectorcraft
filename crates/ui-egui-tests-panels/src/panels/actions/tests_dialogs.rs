@@ -158,6 +158,44 @@ fn a_color_recorded_as_text_shows_and_changes_as_the_step_paints_it() {
     assert!(apart <= 2, "the step paints {r}, {g}, {b}");
 }
 
+/// A recorded RGB background opens as a display color and keeps single-channel edits that share a working RGB hex code.
+#[test]
+fn a_background_recorded_as_components_keeps_a_one_step_pick() {
+    use craft::ui::patterns::form_dialogs::encode;
+    use vectorcraft_color::{Color, cms, css::hex_of};
+
+    if !crate::testing::in_own_process("panels::actions::tests_dialogs::a_background_recorded_as_components_keeps_a_one_step_pick") {
+        return;
+    }
+    let (mut app, _) = app_with_three_moves();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    let components = |rgb| Color::from_display_rgb(rgb).to_rgb_uncalibrated();
+    let display = |r| [r, 0x66, 0x99].map(|v| f32::from(v) / 255.0);
+    let (shown, picked) = (32_u8..224)
+        .find_map(|r| {
+            let (shown, picked) = (display(r), display(r + 1));
+            (hex_of(components(shown)) == hex_of(components(picked))).then_some((shown, picked))
+        })
+        .expect("adjacent display colors share a working RGB hex code");
+
+    let dir = vectorcraft_testkit::TempDir::new("action-background-color");
+    let path = dir.join("Background.png");
+    let export = json!({
+        "path": path, "format": "png", "ppi": 72, "includeArtboardFill": false, "background": components(shown)
+    });
+    app.ui.actions = ActionList::new();
+    push_set(&mut app, "Set", vec![action("A", &[("document.export", export)])]);
+    step_dialog(&mut app, 0, true);
+    play_first(&mut app);
+    let row = app.dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().and_then(|dialog| dialog.fields().color("background")));
+    assert_eq!(row, Some(shown));
+    set_dialog::<HostedParamDialog>(&mut app, "background", json!(picked));
+    confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+
+    let image = image::open(path).unwrap().to_rgb8();
+    assert_eq!(image.get_pixel(0, 0).0, picked.map(encode));
+}
+
 /// A count takes whole numbers only, so OK runs the step with the count that the dialog shows. Blend Options' `value` is
 /// a count of steps or, with the distance spacing, a distance.
 #[test]

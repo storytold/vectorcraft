@@ -79,7 +79,7 @@ pub(crate) struct WebExport {
     table: Value,
     /// The matte of the settings that the dialog last took: those it opened with, a picked preset's or those of Optimize
     /// to File Size.
-    matte: Option<Matte>,
+    matte: Option<String>,
     /// The presets the dialog lists, as they were when it got the list.
     presets: Vec<ListedPreset>,
     /// The art ([`art_key`]) at the last pass.
@@ -92,24 +92,7 @@ pub(crate) struct WebExport {
 struct ListedPreset {
     name: String,
     table: Value,
-    matte: Matte,
-}
-
-/// The matte text of the engine's settings, with the display color that the dialog shows for it.
-#[derive(Clone)]
-struct Matte {
-    text: String,
-    shown: [u8; 3],
-}
-
-impl Matte {
-    /// The matte of `settings`; white for no matte, which the dialog lacks.
-    fn of(settings: &WebSettings) -> Self {
-        match settings.matte_rgb() {
-            Ok(Some(shown)) => Self { text: settings.matte.clone(), shown },
-            _ => Self { text: "#ffffff".into(), shown: [255; 3] },
-        }
-    }
+    matte: String,
 }
 
 /// What an image's pixels depend on besides the document and the export settings.
@@ -205,18 +188,21 @@ pub(super) fn options_of(s: &WebSettings, natural: Option<PixelSize>) -> SaveFor
     serde_json::from_value(v).unwrap_or_default()
 }
 
-/// The engine's matte text for the display color `rgb` of the dialog: that of `matte` while it shows as `rgb`, else
+/// The engine's matte text for the display color `rgb` of the dialog: `matte` while it gives the files that color, else
 /// `#rrggbb` in the working RGB space.
-fn matte_text(matte: Option<&Matte>, rgb: [u8; 3]) -> String {
-    match matte {
-        Some(matte) if matte.shown == rgb => matte.text.clone(),
-        _ => stored_text(rgb.map(|v| f32::from(v) / 255.0)),
+fn matte_text(matte: Option<&str>, rgb: [u8; 3]) -> String {
+    if let Some(matte) = matte {
+        let settings = WebSettings { matte: matte.to_owned(), ..WebSettings::default() };
+        if settings.matte_rgb() == Ok(Some(rgb)) {
+            return settings.matte;
+        }
     }
+    stored_text(rgb.map(|v| f32::from(v) / 255.0))
 }
 
 /// The engine's settings JSON for the dialog's `options`, the `matte` of the settings they came from, the edited colour
 /// `table` and an optional `path`: what `webExport.settings`, `document.exportForWeb` and `file.saveForWeb` read.
-fn settings_of(matte: Option<&Matte>, options: &SaveForWebOptions, table: &Value, path: Option<&str>) -> Value {
+fn settings_of(matte: Option<&str>, options: &SaveForWebOptions, table: &Value, path: Option<&str>) -> Value {
     let mut v = serde_json::to_value(options).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
         o.insert("matte".into(), json!(matte_text(matte, options.matte)));
@@ -251,7 +237,7 @@ fn settings_of(matte: Option<&Matte>, options: &SaveForWebOptions, table: &Value
 /// The settings of the open dialog ([`settings_of`]) for what writes, measures or shows the files
 /// ([`with_output_settings`]).
 fn export_of(app: &VectorcraftApp, options: &SaveForWebOptions, table: &Value) -> Value {
-    with_output_settings(app, settings_of(app.web_export.matte.as_ref(), options, table, None))
+    with_output_settings(app, settings_of(app.web_export.matte.as_deref(), options, table, None))
 }
 
 /// The engine's settings JSON `settings` with the output settings that Output Settings… remembers.
@@ -310,7 +296,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         document: Some(document),
         look: Look::of(app),
         table: serde_json::to_value(&s.color_table).unwrap_or_default(),
-        matte: Some(Matte::of(&s)),
+        matte: Some(s.matte.clone()),
         ..WebExport::default()
     };
     let (name, artboards) = {
@@ -390,7 +376,7 @@ fn dialog_presets(app: &mut VectorcraftApp) -> Vec<WebPreset> {
     let listed = |p: &webexport::WebPreset| ListedPreset {
         name: p.name.clone(),
         table: serde_json::to_value(&p.settings.color_table).unwrap_or_default(),
-        matte: Matte::of(&p.settings),
+        matte: p.settings.matte.clone(),
     };
     app.web_export.presets = all.iter().map(listed).collect();
     let built_in = all.len().saturating_sub(app.session.prefs.web_export_presets.len());
@@ -1066,7 +1052,7 @@ fn run_optimize(app: &mut VectorcraftApp, req: &OptimizeRequest) -> Result<Optim
     let r = app.run("webExport.optimizeToFileSize", p)?;
     let found = app.session.web_settings(&r["settings"])?;
     app.web_export.table = serde_json::to_value(&found.color_table).unwrap_or_default();
-    app.web_export.matte = Some(Matte::of(&found));
+    app.web_export.matte = Some(found.matte.clone());
     app.web_export.optimized = Some(
         json!({ "settings": r["settings"], "bytes": r["bytes"], "targetBytes": r["targetBytes"], "achieved": r["achieved"], "art": art_key(app) }),
     );
@@ -1090,7 +1076,7 @@ fn ask_path(app: &mut VectorcraftApp, host: &craft::ui::shell::WindowDialogs, id
     // An automation confirm that asks for the path has set its own.
     app.web_export.scope.get_or_insert_with(ScopeHandle::capture);
     let WebExport { table, matte, .. } = &app.web_export;
-    let settings = match app.session.web_settings(&settings_of(matte.as_ref(), options, table, None)) {
+    let settings = match app.session.web_settings(&settings_of(matte.as_deref(), options, table, None)) {
         Ok(s) => s,
         Err(e) => {
             on_dialog(host, HostedSaveForWeb::cancel_requests);
@@ -1171,7 +1157,7 @@ fn finish_in_scope(app: &mut VectorcraftApp, result: SaveForWebResult) {
         return app.status(reason);
     }
     // The remembered output settings stay as they are: a request may not see their background image.
-    let settings = settings_of(matte.as_ref(), &result.options, &table, None);
+    let settings = settings_of(matte.as_deref(), &result.options, &table, None);
     if let Err(e) = app.run("webExport.settings", settings.clone()) {
         return app.status(e);
     }

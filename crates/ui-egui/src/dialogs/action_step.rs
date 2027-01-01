@@ -15,6 +15,7 @@ use super::color_context::OwnerProfiles;
 use super::command::{self, Setting};
 use super::effect_params::{EffectCx, effect_params, heading, loads_texture};
 use super::host::{HeldOptions, open_held_with};
+use super::row_color::same_color;
 use super::{effect, form};
 use crate::VectorcraftApp;
 
@@ -103,17 +104,23 @@ impl Rows {
         }
     }
 
-    /// `step` with the values of `fields` that differ from `opened`; every other param stays as it was recorded.
-    fn edited(&self, step: &ActionStep, opened: &Map<String, Value>, fields: &DialogFields) -> ActionStep {
-        let mut changed = self.values(fields);
-        changed.retain(|key, value| opened.get(key) != Some(value));
+    /// `step` with the values of `fields` that differ from those of `opened`; every other param stays as it was recorded.
+    /// Colors compare as the rows show them, since two of them can have the same `#rrggbb` in the working RGB space.
+    fn edited(&self, step: &ActionStep, opened: &DialogFields, fields: &DialogFields) -> ActionStep {
+        let (before, mut changed) = (self.values(opened), self.values(fields));
+        changed.retain(|key, value| match (opened.color(key), fields.color(key)) {
+            (Some(opened), Some(shown)) => !same_color(opened, shown),
+            _ => before.get(key) != Some(value),
+        });
         let mut params = step.params.as_object().cloned().unwrap_or_default();
         match self {
             Self::Command { .. } => {
-                if let (Some(recorded), Some(picked), Some(written)) = (params.get("color"), fields.color("color"), changed.get_mut("color"))
-                    && let Some(color) = command::in_recorded_model(recorded, picked)
-                {
-                    *written = color;
+                for (key, written) in &mut changed {
+                    if let (Some(recorded), Some(picked)) = (params.get(key), fields.color(key))
+                        && let Some(color) = command::in_recorded_model(recorded, picked)
+                    {
+                        *written = color;
+                    }
                 }
                 params.extend(changed);
             }
@@ -199,7 +206,7 @@ pub(crate) fn open(
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let rows = Rows::of(app, &step, plays).ok_or("the step has no dialog")?;
     let fields = rows.opening(app, &step);
-    let opened = rows.values(&fields);
+    let opened = fields.clone();
     let (shown, title) = (rows.clone(), rows.title());
     let dialog = HostedParamDialog::new(&ctx, KEY, fields, move |fields| {
         let (params, tabs) = shown.layout(fields);
@@ -207,7 +214,7 @@ pub(crate) fn open(
         ParamDialog::new(KEY, title.clone(), params).tabs(tabs).collection_body(false).values(Bind::bound(fields))
     });
     let options = HeldOptions { cancel: Some(Box::new(cancel)), ..Default::default() };
-    // The colors of `opened` are numbers in the working space of the drawing that is in front now.
+    // OK reads both sets of fields under the opening document's profiles.
     let profiles = OwnerProfiles::of_active(app);
     let confirm = move |app: &mut VectorcraftApp, answer: &ParamResult| ok(app, profiles.scoped(|| rows.edited(&step, &opened, &answer.fields)));
     open_held_with(app, dialog, confirm, options).ok_or_else(|| "no window".into())

@@ -181,7 +181,8 @@ pub fn color_choice(
         let at = ids.iter().position(|v| current.as_str().is_some_and(|text| text.eq_ignore_ascii_case(v))).unwrap_or(ids.len());
         let start = first(fields);
         let entries: Vec<Entry<usize>> = labels.iter().enumerate().skip(start).map(|(i, l)| Entry::new(i, tl!(*l))).collect();
-        let color = (at == ids.len()).then(|| Srgba::from_rgb_array(colors.shown(&current).unwrap_or(MID_GRAY)));
+        let held = colors.shown(&current);
+        let color = (at == ids.len()).then(|| Srgba::from_rgb_array(held.unwrap_or(MID_GRAY)));
         let (mut picked, mut pick_color) = (None, false);
         let shown = Row::new().show(ui, |ui, _| {
             picked = Select::new(tl!(label), Bind::given(at.max(start)), &entries).show(ui).events.committed().copied();
@@ -193,7 +194,7 @@ pub fn color_choice(
             fields.set(key, ids.get(i).copied().unwrap_or(OTHER_COLOR));
         }
         if let Some(color) = color.filter(|_| pick_color) {
-            cx.pick_color(&ask_key(key), color);
+            cx.pick_color(&ask_key(key, held), color);
         }
         shown.output
     })

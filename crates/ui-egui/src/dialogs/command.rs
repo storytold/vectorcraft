@@ -1010,7 +1010,9 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
         Value::String(s) if s.contains('\n') => Param::new(key, label, ParamKind::text(s.clone())).multiline(4),
         Value::String(s) => Param::new(key, label, ParamKind::text(s.clone())),
         // A color as its components.
-        Value::Array(_) | Value::Object(_) if key == "color" => Param::new(key, label, ParamKind::color(Some(color_form(command).shown(value)?))),
+        Value::Array(_) | Value::Object(_) if matches!(key, "color" | "background") => {
+            Param::new(key, label, ParamKind::color(Some(color_form(command).shown(value)?)))
+        }
         _ => return None,
     })
 }

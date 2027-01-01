@@ -38,7 +38,7 @@ use super::{Live, live_run};
 use crate::VectorcraftApp;
 use crate::dialogs::form;
 use crate::dialogs::revolve::{self, Place};
-use crate::dialogs::row_color::{asking_row, same_color, stored_text};
+use crate::dialogs::row_color::{asked, same_color, stored_text};
 use crate::dialogs::three_d as host;
 use crate::dialogs::three_d_classic::{SHADING_CUSTOM, parse_shading_color, shading_shows_as, shown_shading_color};
 use crate::dialogs::three_d_materials as materials;
@@ -524,7 +524,7 @@ fn light_color(t: &Target, index: usize) -> Srgba {
 fn pick_color(app: &mut VectorcraftApp, mut request: ColorRequest) {
     // The settings as the pass's own edits left them.
     finish(app);
-    request.key = asking_row(&request.key).to_owned();
+    request.key = asked(&request.key).0.to_owned();
     let mut targets: Vec<(u64, Target)> = subjects(app).filter_map(|n| Some((n.id.0, find(n)?))).collect();
     let Some(first) = targets.first().map(|(_, t)| t.clone()) else { return };
     let row = if let Some(index) = revolve::LIGHT_PICKS.iter().position(|key| request.key == *key) {

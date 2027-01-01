@@ -285,6 +285,30 @@ fn the_file_gets_the_matte_that_the_dialog_shows() {
     let (_, [r, g, b], text) = saved(Some([0x33, 0x66, 0x99]));
     let apart = r.abs_diff(0x33).max(g.abs_diff(0x66)).max(b.abs_diff(0x99));
     assert!(apart <= 2, "the file has {r}, {g}, {b} for {text}");
+
+    app.run("webExport.settings", json!({"matte": "#2a7b9d"})).unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "optimizeOpen", json!(true));
+    settle(&mut app);
+    set(&mut app, "optimizeStart", json!("auto"));
+    set(&mut app, "optimizeK", json!(64));
+    set(&mut app, "optimizeGo", json!(true));
+    settle(&mut app);
+    let optimized = fields(&app);
+    assert!(optimized.get("optimizeK").is_none(), "the optimizer closed");
+    assert_ne!(optimized["format"], "png24", "the dialog took the settings found");
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert_eq!(app.session.last_web_settings().matte, "#2a7b9d");
+
+    app.run("webExport.settings", json!({"format": "png24", "transparency": false})).unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    app.run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    let shown = fields(&app)["matte"].clone();
+    assert_ne!(shown, json!([0x2a, 0x7b, 0x9d]));
+    save(&mut app);
+    let [r, g, b, _] = pixels(dir.join("Untitled-1.png")).get_pixel(0, 0).0;
+    assert_eq!(json!([r, g, b]), shown);
 }
 
 /// Done remembers the matte of the picked preset, also when the matte that the dialog had before looks the same on

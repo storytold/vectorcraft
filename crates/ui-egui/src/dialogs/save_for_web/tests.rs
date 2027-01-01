@@ -705,7 +705,7 @@ fn optimize_to_file_size_takes_the_settings_that_fit() {
     assert_eq!(found["achieved"], json!(true), "{found}");
     let quality = fields(&app)["quality"].as_u64().unwrap();
     assert!(quality < 100, "{found}");
-    assert_eq!(app.web_export.matte.as_ref().map(|matte| matte.text.as_str()), Some("#123456"), "the matte of the settings found");
+    assert_eq!(app.web_export.matte.as_deref(), Some("#123456"), "the matte of the settings found");
     assert!(fields(&app).get("optimizeK").is_none(), "the rows closed");
     assert!(optimized_result(&app.web_export.optimized, &art_key(&app)).is_some());
     // Save writes the size found.

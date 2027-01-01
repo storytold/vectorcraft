@@ -128,17 +128,28 @@ fn the_params_of_a_plug_in_effect_hold_display_colors() {
     assert_eq!(keys.map(|key| forms[1].of_param(key)), [ColorForm::DisplayText; 3]);
 }
 
-/// A row that draws itself takes an answer once, and another row's answer stays for that row.
+/// A row that draws itself takes the answer to its own request once, and keeps its value when the answer is the color
+/// that it showed as it asked.
 #[test]
 fn a_picked_color_is_taken_once_by_the_row_that_asked() {
-    let (matte, background) = ([0.25, 0.5, 0.75], [1.0, 0.0, 0.0]);
+    let held = [0.0, 1.0, 0.0];
+    let picked = [1.0, 0.0, 0.0];
+    let matte = ask_key("matte", Some(held));
+    let background = ask_key("background", None);
     let mut fields = DialogFields::from_pairs([
-        (ask_key("matte"), FieldValue::Color(matte)),
-        (ask_key("background"), FieldValue::Color(background)),
-        ("matte".to_owned(), FieldValue::Text("white".into())),
+        (matte.clone(), FieldValue::Color(held)),
+        (background.clone(), FieldValue::Color(picked)),
+        ("matte".to_owned(), FieldValue::Text("#00ff00".into())),
     ]);
-    assert_eq!(take_picked(&mut fields, "matte"), Some(matte));
+    assert_eq!(matte, "__mattePicked#00ff00");
+    assert_eq!(asked(&matte), ("matte", Some(held)));
+    assert_eq!(asked(&background), ("background", None));
+    assert_eq!(asked("color"), ("color", None));
+    assert_eq!(asked("__otherPpi"), ("__otherPpi", None));
+
     assert_eq!(take_picked(&mut fields, "matte"), None);
-    assert_eq!((fields.text("matte"), fields.color(&ask_key("background"))), (Some("white"), Some(background)));
-    assert_eq!([asking_row(&ask_key("matte")), asking_row("color"), asking_row("__otherPpi")], ["matte", "color", "__otherPpi"]);
+    assert_eq!(fields.color(&matte), None);
+    assert_eq!(fields.text("matte"), Some("#00ff00"));
+    assert_eq!(take_picked(&mut fields, "background"), Some(picked));
+    assert_eq!(take_picked(&mut fields, "background"), None);
 }

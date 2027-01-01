@@ -11,6 +11,8 @@ use vectorcraft_color::Color;
 use vectorcraft_color::css::hex_of;
 use vectorcraft_color::value::{color_value, stored_color_value};
 
+use super::revolve::parse_rgb_hex;
+
 /// The form in which parameters hold the colors of a dialog's rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorForm {
@@ -129,23 +131,30 @@ pub fn stored_text(rgb: [f32; 3]) -> String {
     hex_of(working(rgb))
 }
 
-/// The key under which the row `row` that draws itself asks for a color. A dialog writes the color picker's answer
+/// The key under which the row `row` that draws itself asks for a color. It ends with `held`, the display color that the
+/// row shows for its value, and with nothing for a value that is no color. A dialog writes the color picker's answer
 /// under a key without a row, and not under the row's own key.
-pub fn ask_key(row: &str) -> String {
-    format!("__{row}Picked")
+pub fn ask_key(row: &str, held: Option<[f32; 3]>) -> String {
+    format!("__{row}Picked{}", held.map(hex_of).unwrap_or_default())
 }
 
-/// The row that asked for a color under `key` ([`ask_key`]); `key` itself for a color row, which asks under its own.
-pub fn asking_row(key: &str) -> &str {
-    key.strip_prefix("__").and_then(|key| key.strip_suffix("Picked")).unwrap_or(key)
+/// The row that asked for a color under `key`, and the display color that it showed for its value ([`ask_key`]). A color
+/// row asks under its own key, which names no color.
+pub fn asked(key: &str) -> (&str, Option<[f32; 3]>) {
+    let Some((row, held)) = key.strip_prefix("__").and_then(|key| key.rsplit_once("Picked")) else { return (key, None) };
+    (row, parse_rgb_hex(held).map(|color| color.to_rgb_array()))
 }
 
-/// Takes the display color that the color picker answered the row `row` with ([`ask_key`]) out of `fields`.
+/// Takes the display color that the color picker answered the row `row` with ([`ask_key`]) out of `fields`. `None` also
+/// for the color that the row showed as it asked, which keeps the row's value under another RGB profile too.
 pub fn take_picked(fields: &mut DialogFields, row: &str) -> Option<[f32; 3]> {
-    let key = ask_key(row);
+    let (key, held) = fields.iter().find_map(|(key, _)| {
+        let (name, held) = asked(key);
+        (key != row && name == row).then(|| (key.to_owned(), held))
+    })?;
     let picked = fields.color(&key)?;
     fields.remove(&key);
-    Some(picked)
+    held.is_none_or(|held| !same_color(held, picked)).then_some(picked)
 }
 
 #[cfg(test)]

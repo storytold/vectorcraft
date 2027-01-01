@@ -38,7 +38,7 @@ use vectorcraft_engine::cmd::fileio::{self, ScreenSize};
 use vectorcraft_engine::cmd::params::screen_formats;
 
 use super::export_for_screens::{NAMING_KEYS, drop_unread_screen_settings, editable_row, folders};
-use super::row_color::{ColorForm, asking_row};
+use super::row_color::{ColorForm, asked, same_color};
 use super::{drawing_options, form, png_options, svg_options};
 use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
@@ -738,7 +738,8 @@ pub(crate) fn settings(
 }
 
 /// Writes the color picked for the row that asked under `key` ([`settings`]) into the settings of `format`, as the
-/// export reads it ([`ColorForm::picked`]). A format without settings gets them, as an edit of its rows gives it.
+/// export reads it ([`ColorForm::picked`]). The color that the row showed as it asked changes nothing. A format without
+/// settings gets them, as an edit of its rows gives it.
 pub(crate) fn answer_color(fields: &mut Map<String, Value>, format: &str, key: &str, color: Srgba) {
     /// The map in `value`, an empty one in place of anything else (a preset can hold `null`).
     fn map_in(value: &mut Value) -> Option<&mut Map<String, Value>> {
@@ -747,10 +748,13 @@ pub(crate) fn answer_color(fields: &mut Map<String, Value>, format: &str, key: &
         }
         value.as_object_mut()
     }
+    let ((row, held), rgb) = (asked(key), color.to_rgb_array());
+    if held.is_some_and(|held| same_color(held, rgb)) {
+        return;
+    }
     let options = map_in(fields.entry("settings").or_insert(Value::Null)).and_then(|all| map_in(all.entry(format).or_insert(Value::Null)));
     if let Some(options) = options {
-        let row = asking_row(key);
-        let picked = ColorForm::Command.picked(options.get(row).unwrap_or(&Value::Null), color.to_rgb_array());
+        let picked = ColorForm::Command.picked(options.get(row).unwrap_or(&Value::Null), rgb);
         options.insert(row.into(), picked);
     }
 }
