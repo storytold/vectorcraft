@@ -8,14 +8,15 @@
 //! command of `cargo xtask`. It reports the message when no file in `.github/workflows` runs that command
 //! with the flags that the message writes right after it, and the code passes over its checks there. It does
 //! so when the block of the message goes on with a `return`, a `continue`, a `break` or a `None`, or when the
-//! function prints the message instead of running a check. A message does not count when the code after it in
-//! its block fails the test: an assertion, a `panic!` or an `Err`. The rule also leaves out a test that is
-//! ignored with a reason, because a person or a command starts it.
+//! function prints the message instead of running a check. An assertion after the loop of a `continue` or a
+//! `break` does not change this, because a count of failures is 0 without the files too. A message does not
+//! count when the code after it in its block fails the test: an assertion, a `panic!` or an `Err`. The rule also
+//! leaves out a test that is ignored with a reason, because a person or a command starts it.
 //!
 //! `cargo xtask test-lint` reads all tests and all workflows on every run ([`all`]), so a change that takes
 //! the command out of a workflow is reported at the test that needs it. The rule does not read the commands
-//! that a script or `cargo xtask ci` runs inside itself, and it does not read a message that a constant holds.
-//! It takes each line of a here-document for a command.
+//! that a script or `cargo xtask ci` runs inside itself, a step in the form `{ run: … }` or a message that a
+//! constant holds. It takes each line of a here-document for a command.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -23,7 +24,7 @@ use std::path::Path;
 use super::flow::{Callable, callables, called, holder, is_declared};
 use super::unseeded_random::is_workflow;
 use super::{
-    File, Hit, MAX_FILE, Rule, allows, block_marks, calls_at, checks_itself, command_word, deeper_lines, enclosing_open, fold_block, git_search,
+    File, Hit, MAX_FILE, Rule, allows, block_marks, calls_at, checks_itself, deeper_lines, enclosing_open, fold_block, git_search,
     ignored_with_reason, in_regions, is_allowed, is_assert_macro, is_helper_call, is_ident, is_scanned, literals_in, macro_args, macro_calls,
     matching, open_quote, parallel, quoted_scalar, read_small, runs_instead, shell_code, shell_separators, shell_words, skip_ws, unescape, words,
     workflow_code,
@@ -160,12 +161,7 @@ fn scripts(text: &str) -> Vec<String> {
         let start = code.trim_start().trim_start_matches("- ").trim_start();
         // `start` is a suffix of `code`, so this is the key's column.
         let key = code.len() - start.len();
-        let Some((name, value)) = start.split_once(':') else { continue };
-        let name = name.trim_end();
-        if name.starts_with(['\'', '"']) || (!value.is_empty() && !value.starts_with(char::is_whitespace)) {
-            continue;
-        }
-        let value = value.trim_start();
+        let Some((name, value)) = key_value(start) else { continue };
         // `steps: &steps` names the keys under it.
         if (value.is_empty() || value.starts_with('&')) && name != "run" {
             continue;
@@ -185,6 +181,17 @@ fn scripts(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The key and the value in a line of a YAML mapping. A key in quotes is given without them. `None` for a line that has
+/// no key, such as a text in a list.
+fn key_value(line: &str) -> Option<(&str, &str)> {
+    let (name, rest) = match line.chars().next()? {
+        quote @ ('\'' | '"') => line[1..].split_once(quote)?,
+        _ => line.split_at(line.find(':')?),
+    };
+    let value = rest.trim_start().strip_prefix(':')?;
+    (value.is_empty() || value.starts_with(char::is_whitespace)).then(|| (name.trim_end(), value.trim_start()))
 }
 
 /// The commands of `cargo xtask` that the workflow `text` runs.
@@ -221,18 +228,17 @@ fn runs_in(script: &str) -> Vec<Run> {
 }
 
 /// Adds the `cargo xtask` commands that one command of a pipeline runs to `runs`. A program such as `timeout` runs the
-/// command in its arguments, and `echo` and `printf` only print theirs.
+/// command in its arguments, so the first of `cargo`, a shell, `echo` and `printf` in the command decides. The last two
+/// only print their arguments.
 fn read_command(command: &str, runs: &mut Vec<Run>) {
-    if matches!(command_word(command).map(name_of), Some("echo" | "printf")) {
-        return;
-    }
     let words = shell_words(command);
-    let Some(at) = words.iter().position(|word| name_of(word) == "cargo" || runs_scripts(name_of(word))) else { return };
+    let decides = |name: &str| matches!(name, "cargo" | "echo" | "printf") || runs_scripts(name);
+    let Some(at) = words.iter().position(|word| decides(name_of(word))) else { return };
     let (program, args) = (name_of(words[at]), without_redirects(&words[at + 1..]));
-    if program == "cargo" {
-        runs.extend(xtask_run(&args));
-    } else if let Some(script) = script_argument(program, &args) {
-        runs.extend(runs_in(&script));
+    match program {
+        "echo" | "printf" => {}
+        "cargo" => runs.extend(xtask_run(&args)),
+        _ => runs.extend(script_argument(program, &args).map_or(vec![], |script| runs_in(&script))),
     }
 }
 
@@ -428,6 +434,8 @@ mod tests {
     fn the_commands_that_a_workflow_runs_are_read() {
         for text in [
             "      - run: cargo xtask corpus --affinity",
+            "      - \"run\": cargo xtask corpus --affinity",
+            "        'run' : |\n          cargo xtask corpus --affinity\n",
             "          command: cargo xtask corpus --affinity",
             "          command: 'cargo xtask corpus --affinity'",
             "      lint-command: cargo xtask corpus --affinity",
@@ -501,9 +509,13 @@ mod tests {
             "        env:\n          FETCH_HINT: >-\n            cargo xtask\n            test262\n",
             "        env:\n          FETCH_HINT: cargo xtask\n            test262\n",
             "        env:\n          FETCH_COMMAND: cargo xtask test262",
+            "        env:\n          \"FETCH_HINT\": |\n            run: cargo xtask test262\n",
+            "      - \"run: cargo xtask test262\"",
             "      command:\n        description: What fetches the files, such as cargo xtask test262\n        required: true\n",
             "        run: echo \"::error::run cargo xtask test262 first\"",
             "        run: printf 'cargo xtask test262\\n'",
+            "        run: env LC_ALL=C printf '%s\\n' cargo xtask test262",
+            "        run: timeout 5 echo cargo xtask test262",
             "        run: grep 'cargo xtask test262' README.md",
             "        run: gh issue comment 1 --body \"run cargo xtask test262\"",
             "        run: |\n          gh issue comment 1 --body \"Please\n          run cargo xtask test262\"",
@@ -565,6 +577,11 @@ mod tests {
             "'roots: for root in roots() {\n    for folder in folders(&root) {\n        if folder.exists() {\n            \
              assert_eq!(failures(&folder), 0);\n            continue 'roots;\n        }\n    }\n    \
              println!(\"run cargo xtask test262\");\n}",
+            // The count is 0 without the files too.
+            "let mut failed = 0;\nfor root in roots() {\n    if !root.exists() {\n        println!(\"run cargo xtask test262\");\n        \
+             break;\n    }\n    failed += failures(&root);\n}\nassert_eq!(failed, 0);",
+            "let mut failed = 0;\nfor root in roots() {\n    if !root.exists() {\n        println!(\"run cargo xtask test262\");\n        \
+             continue;\n    }\n    failed += failures(&root);\n}\nassert_eq!(failed, 0);",
         ] {
             assert_eq!(in_test(body, &["ci checks", "test26", "corpus --affinity test262"]), ["cargo xtask test262"], "{body}");
             assert_eq!(in_test(body, &["ci checks", "test262"]), [""; 0], "{body}");
