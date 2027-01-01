@@ -281,7 +281,7 @@ pub(crate) fn separation_source(doc: &Document, set: &PrintSettings, preset: &Fl
     effects::settle_document_pieces(&mut out);
     if !preset.preserve_overprints {
         let symbols = out.symbols.iter_mut().map(|s| &mut s.art);
-        let tiles = out.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
+        let tiles = out.patterns.iter_mut().flat_map(|p| p.color_roots_mut());
         out.layers.iter_mut().chain(symbols).chain(tiles).for_each(clear_overprints);
         clear_brush_overprints(&mut out);
     }

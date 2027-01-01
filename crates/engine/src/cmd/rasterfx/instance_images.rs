@@ -13,7 +13,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Knockout, Node, NodeExtras, NodeId, NodeKind};
 
-use super::report::FlattenReport;
+use super::report::{FlattenReport, KeptPlates};
 use super::{LeftOut, RasterFx, effects};
 
 /// The most raster effects whose images are kept.
@@ -40,7 +40,7 @@ struct Key {
 struct Context {
     knocked_out: bool,
     keeps_live: bool,
-    separates: bool,
+    plates: KeptPlates,
 }
 
 impl Key {
@@ -163,7 +163,7 @@ fn part_of_pixel(v: f64, pixel: f64) -> Option<f64> {
 /// Symbol instance `n` as the group [`super::placed_symbol`] makes of it, with its raster effects as
 /// images that equal instances can share. `None` for other objects.
 pub(super) fn prepared(d: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
-    let context = Context { knocked_out: report.knocked_out, keeps_live: report.keeps_live, separates: !report.spot_plates.is_empty() };
+    let context = Context { knocked_out: report.knocked_out, keeps_live: report.keeps_live, plates: report.kept_plates() };
     let placement = report.instance_images.placement(d, n, context);
     let near_origin = placement.as_ref().map(|placement| Node { kind: placement.key.look.kind.clone(), ..n.clone() });
     let shift = placement.as_ref().map_or(Vec2::ZERO, |placement| placement.shift);

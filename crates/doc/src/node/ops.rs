@@ -1613,16 +1613,29 @@ impl Node {
     }
 
     /// [`Self::count`], with the art of the opacity masks in the subtree (and theirs): what copying
-    /// and transforming the subtree makes, as [`Self::walk`] doesn't go into masks.
+    /// and transforming the subtree makes, as [`Self::walk`] doesn't go into masks. The art of a mask
+    /// counts for each object that has the mask, and is walked once. At most [`usize::MAX`].
     pub fn count_with_masks(&self) -> usize {
-        let mut n = 0;
-        self.walk(&mut |c| {
-            n += usize::from(!c.is_ruler_guide());
-            if let Some(m) = &c.extras().mask {
-                n += m.art.count_with_masks();
-            }
-        });
-        n
+        fn count(art: &Node, masks: &mut HashMap<*const Node, usize>) -> usize {
+            let mut total = 0usize;
+            art.walk(&mut |node| {
+                total = total.saturating_add(usize::from(!node.is_ruler_guide()));
+                if let Some(mask) = &node.extras().mask {
+                    let key = Arc::as_ptr(&mask.art);
+                    let nodes = if let Some(&nodes) = masks.get(&key) {
+                        nodes
+                    } else {
+                        let nodes = count(&mask.art, masks);
+                        masks.insert(key, nodes);
+                        nodes
+                    };
+                    total = total.saturating_add(nodes);
+                }
+            });
+            total
+        }
+
+        count(self, &mut HashMap::new())
     }
 
     /// Fix this node's unplaced gradients to their fit on its current bounds (before a transform

@@ -545,7 +545,7 @@ fn darkened_nodes(plate: &Document, nodes: Vec<Node>) -> Vec<Node> {
 fn darkened_plate(plate: &Document) -> Document {
     let mut out = plate.clone();
     let symbols = out.symbols.iter_mut().map(|s| &mut s.art);
-    let tiles = out.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
+    let tiles = out.patterns.iter_mut().flat_map(|p| p.color_roots_mut());
     darken_plate_nodes(plate, out.layers.iter_mut().chain(symbols).chain(tiles));
     out
 }
@@ -5151,10 +5151,8 @@ pub fn coverage_document(doc: &Document, art: &[Node]) -> (Document, bool) {
     for n in &mut cover {
         opaque(n);
     }
-    for p in &mut coverage_doc.patterns {
-        for n in &mut p.art {
-            opaque(Arc::make_mut(n));
-        }
+    for n in coverage_doc.patterns.iter_mut().flat_map(|p| p.color_roots_mut()) {
+        opaque(Arc::make_mut(n));
     }
     (isolated_doc(&coverage_doc, cover), false)
 }
