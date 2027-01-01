@@ -1308,7 +1308,7 @@ crate counts as changed when it owns a changed file, or reads one that `[package
 - A head that conflicts with the base is tested alone when the tests are started by hand, and the status says so.
 - A change of the documentation, the workflows or the assets runs no test and passes, unless a crate reads the file.
 - The tests that the pull request adds or edits run before the others. A test also counts as edited when a helper that
-  it uses changes in its file.
+  it uses changes in its file, or the line or a `cfg` of a module around it.
 - When the job has no time for all tests of the changed crates, it runs the ones that fit. All tests of the small crates
   come first, then the added and edited tests of the large crates, and then all tests of the large crates. Crates that
   only read a changed file come last. The result says how many added and edited tests passed in large crates whose other
