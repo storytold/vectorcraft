@@ -1016,8 +1016,9 @@ fn same_colors(a: &LibraryTheme, b: &LibraryTheme) -> bool {
 fn library_shape(g: &GradientPaint) -> Option<GradientGeom> {
     let mut shape = g.own_shape().filter(|shape| shape.aspect.is_finite())?;
     let unit = GradientGeom::fit(g.gradient.kind, GraphicStyle::UNIT_BOX, 0.0);
-    let inside = |focal: craft_geom::Point| shape.unit_frame().is_some_and(|frame| (frame.inverse() * focal).to_vec2().hypot() <= 1.0);
-    let in_range = GradientGeom::ASPECT_RANGE.contains(&shape.aspect.abs()) && shape.focal.is_none_or(inside);
+    let mut drawn = shape;
+    drawn.set_focal(shape.focal);
+    let in_range = GradientGeom::ASPECT_RANGE.contains(&shape.aspect.abs()) && drawn.focal == shape.focal;
     if !in_range || (shape.start, shape.end) != (unit.start, unit.end) {
         let mut placed = GradientGeom { aspect: GradientGeom::clamp_aspect(shape.aspect), ..shape };
         placed.keep_focal_from(&shape);
