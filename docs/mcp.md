@@ -16389,8 +16389,9 @@ Lab stops without a spot swatch, or that is Perceptual or mixed around the hue w
 objects below the one they lie on. A command that makes no trap fails and leaves the document as it was. The error is "no
 edges of different colours meet" when they don't. When they do, or are too many or too complex to find out, it says that a trap is not
 needed there, is too thin (less than 0.01 pt) or is not known to add ink, or that one of the fills has Registration or is a
-freeform or contour gradient. With a `tintReduction` of 0 it says instead that a trap adds no ink. When fewer than two of the
-selected objects have a fill that makes traps, the error asks for two or more and names the fills that do not count.
+freeform or contour gradient. With a `tintReduction` of 0 it says instead that a trap adds no ink. The command counts the
+shapes that can get a trap between them, also those inside a selected group. When fewer than two of them have a fill that
+makes traps, the error asks for two or more objects and names the fills that do not count.
 
 Some groups get no traps inside them, because the group would draw a trap wrongly, lose it at the next redraw or change
 its own shape: compound shapes, graphs and other live or generated art, and groups that are locked, have Knockout on,
