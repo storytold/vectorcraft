@@ -212,6 +212,25 @@ fn a_renamed_library_brush_keeps_its_random_variation() {
     assert_eq!((undo_len(&target), brush(&target, "Nib 3")), (steps, None));
 }
 
+/// Where several brushes of the document match a library brush, a style uses one with the same random variation.
+#[test]
+fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    for name in ["Pen", "Quill", "Marker"] {
+        nib(&mut target, name, 28.0);
+    }
+    vectorcraft_brush::set_seed_name(Arc::make_mut(&mut target.doc_mut().unwrap().doc), "Quill", "Nib");
+    let library = loaded(&mut target, &data);
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Quill"));
+    assert_eq!(brush(&target, "Nib"), None);
+}
+
 /// The number a library brush gets skips the names of missing brushes, so a style that uses one
 /// keeps its warning and isn't drawn with the brush that came in.
 #[test]

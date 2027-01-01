@@ -5,14 +5,17 @@ use std::sync::Arc;
 
 use vectorcraft_doc::pattern::RepeatKind;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, pattern};
+use vectorcraft_doc::{ChangedMasks, Document, Node, NodeId, NodeKind, pattern};
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::{builds_faces, in_faces};
 
 use crate::own_paint::{PaintScope, before_samples, linked_in_envelopes, repeats_sampled};
 use crate::symbols::InstanceClip;
 
-fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>, tracked: &mut HashMap<NodeId, Vec<NodeId>>) {
+/// Gives `n` and everything in it new ids, and notes the new ids of the sampled Repeaters in `placed` and
+/// those of the sources in `tracked`. `masks` is for all the copies: objects that share an opacity mask go
+/// on sharing it, with one set of new ids.
+fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>, tracked: &mut HashMap<NodeId, Vec<NodeId>>, masks: &mut ChangedMasks) {
     let original = n.id;
     d.set_fresh_id(n);
     if let Some(copies) = tracked.get_mut(&original) {
@@ -21,11 +24,17 @@ fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>, tracked
     mark_placed_sample(n, placed);
     n.remap_blend_child_ids(|n| {
         for c in n.children_mut().into_iter().flatten() {
-            fix_ids(d, Arc::make_mut(c), placed, tracked);
+            fix_ids(d, Arc::make_mut(c), placed, tracked, masks);
         }
     });
-    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-        d.with_connectors_kept(Arc::make_mut(&mut mask.art), |d, art| fix_ids(d, art, placed, tracked));
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut())
+        && let Some(art) = masks.changed(&mask.art, |art, masks| {
+            let mut art = Node::clone(art);
+            d.with_connectors_kept(&mut art, |d, art| fix_ids(d, art, placed, tracked, masks));
+            Some(Arc::new(art))
+        })
+    {
+        mask.art = art;
     }
 }
 
@@ -209,9 +218,10 @@ impl<'a> RepeatExpansion<'a> {
         crate::envelope::keep_own_look(d, n, &mut group, false, false);
         let placed = &mut *self.placed;
         let mut group = d.reid_placed_copies(n, group, |d, mut group| {
+            let mut masks = ChangedMasks::default();
             d.with_connectors_kept(&mut group, |d, group| {
                 for child in group.children_mut().into_iter().flatten() {
-                    fix_ids(d, Arc::make_mut(child), placed, tracked);
+                    fix_ids(d, Arc::make_mut(child), placed, tracked, &mut masks);
                 }
             });
             group

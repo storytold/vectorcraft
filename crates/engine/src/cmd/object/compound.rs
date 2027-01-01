@@ -1766,10 +1766,11 @@ mod tests {
             ("layer.duplicate", json!({"ids": ids}), [252, 253]),
             ("layer.move", json!({"ids": ids, "target": layer.0, "place": "inside", "copy": true}), [252, 253]),
             ("addon.contour.set", json!({"offset": 5}), [252, 253]),
+            ("object.path.offsetPath", json!({"offset": 5}), [252, 253]),
             // The compound path is on the artboard too.
             ("artboard.duplicate", json!({"index": 0, "art": true}), [253, 253]),
         ] {
-            // A Contour is made of the selection.
+            // Contour and Offset Path work on the selection.
             s.execute("select.set", &json!({"ids": ids})).unwrap();
             s.execute(command, &p).unwrap();
             assert_eq!(mask_uses(&s), expected, "{command}");

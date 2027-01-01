@@ -3333,8 +3333,9 @@ impl Clipboard {
             });
             let p = found.unwrap_or_else(|| {
                 let missing = named_in_art([&in_art.of_document(d).images, &undefined.images], key, same_doc);
-                // A key made from the bytes of the image names the same image in every document.
-                let k = unique_name(key, |n| d.images.contains_key(n) || missing(n) && blob.content_key() != n);
+                // A key made from the bytes of the image names the same image in every document. A name with a
+                // number added is not such a key.
+                let k = unique_name(key, |n| d.images.contains_key(n) || missing(n) && (n != key || blob.content_key() != n));
                 d.images.insert(k.clone(), blob.clone());
                 Placed::added(key, k)
             });

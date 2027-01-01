@@ -2,10 +2,12 @@
 //! circles, or three or more each joined the same way to the others within reach and united where
 //! the bridges connect, replacing the circles or added above them.
 
+use std::sync::Arc;
+
 use craft_geom::PathData;
 use craft_pathops::addons::pathtools as pt;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{ChangedMasks, Document, Node, NodeId, NodeKind};
 
 use super::super::super::pathops::{Beside, remove_each};
 use super::super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_selection, switch_or};
@@ -109,12 +111,14 @@ pub(super) fn bridge(s: &mut Session, p: &Value) -> Result<Value> {
         if keep {
             // A copy of each shape's topmost circle (its appearance) with the outline as its path,
             // right above it; the circles stay as they are, live shapes included. Fresh ids
-            // throughout, an opacity mask's art included.
+            // throughout, an opacity mask's art included. The outlines of circles that share a mask
+            // share one copy of it.
             let tops: Vec<NodeId> = shapes.iter().filter_map(|(members, _)| members.last().copied()).collect();
-            let mut beside = Beside::above(d, &tops);
+            let (mut beside, mut masks) = (Beside::above(d, &tops), ChangedMasks::default());
             for ((_, outline), top) in shapes.into_iter().zip(tops) {
-                let upper = d.node(top).cloned().ok_or(EngineError::NoNode(top))?;
-                let mut n = d.reid(&upper);
+                let upper = d.node(top).cloned().map(Arc::new).ok_or(EngineError::NoNode(top))?;
+                let copy = d.reid_connector_parts_with(std::slice::from_ref(&upper), &mut masks).pop();
+                let mut n = copy.ok_or(EngineError::NoNode(top))?;
                 if let NodeKind::Path { path, live, .. } = &mut n.kind {
                     *path = outline;
                     *live = None;

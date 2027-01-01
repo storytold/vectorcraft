@@ -14735,12 +14735,13 @@ under `existing`, a name another look has gets a number, and
 the patterns and brushes the styles paint with come along, including the brushes the strokes in those patterns' tiles
 use (a tile that comes in names each brush as the document does). If a matching style names a missing brush that the library
 supplies under that name, the style is reused and the brush is restored in the same undo step. Otherwise, a brush the
-document already has under any name is used as it is. An incoming brush gets a number when its name belongs to a different
-brush or is referenced by a document stroke whose brush is missing. That reservation includes type paths, opacity masks,
-Shaper edits, graphic styles and the art of every stored brush, even unused ones. A scatter, calligraphic or bristle
-brush that gets a number keeps the random placement it has in the library. An incoming pattern gets a number when its
-name belongs to a different pattern or to a swatch, or when art, a swatch or a style of the document, or a style of the
-library, paints with a missing pattern of that name. When a brush is in neither the library nor the document (a
+document already has under any name is used as it is, with the random placement it has in the document. An incoming brush
+gets a number when its name belongs to a different brush or is referenced by a document stroke whose brush is missing.
+That reservation includes type paths, opacity masks, Shaper edits, graphic styles and the art of every stored brush, even
+unused ones. A scatter, calligraphic or bristle brush that gets a number keeps the random placement it has in the library.
+An incoming pattern gets a number when its name belongs to a different pattern or to a swatch, or when art, a swatch or a
+style of the document, or a style of the library, paints with a missing pattern of that name. When a brush is in neither
+the library nor the document (a
 library file saved before libraries held brushes, for example), the style is added, its strokes are drawn without the
 brush, and the result names the brush in `warning` and `warningDetails`. `apply: true` also applies the first one to `ids` or the selection
 (`add: true` adds its appearance on top instead), in the same undo step, and returns its name in the document as
@@ -23280,9 +23281,11 @@ uses its resources as they are now and raises no conflict.
 Objects can share an opacity mask, as paths copied out of a compound path and the pieces of a cut path do. Their copies
 share one copy of the mask: those of a paste on one artboard, and those that `edit.duplicate`, `layer.duplicate`,
 `artboard.duplicate`, `addon.contour.set`, `addon.pathtools.shape.duplicateReverseSlice`, and `object.transform`,
-`layer.move` and `artboard.move` with `copy: true` make in one command. Random effects in the mask then look the same for
-all of them. Each object gets a mask of its own when the paste converts the colors, when another VectorCraft window made
-the copy, and when the copy holds type and the fonts changed after it.
+`layer.move` and `artboard.move` with `copy: true` make in one command. So do the objects that `object.path.offsetPath`
+makes of them, the outlines that `addon.pathtools.bridge` adds with `keepOriginals: true`, and the objects of each copy
+that `object.repeat.expand` or `object.expand` makes of the objects in a repeat. Random effects in the mask then look the
+same for all of them. Each object gets a mask of its own when the paste converts the colors, when another VectorCraft
+window made the copy, and when the copy holds type and the fonts changed after it.
 
 A file holds the mask once for each object, and so do a library, a brush and the clipboard formats for other apps. When
 the file is opened, each object has a mask of its own, whose objects have ids of their own. In the masks after the first

@@ -1445,6 +1445,54 @@ fn a_copied_opacity_mask_keeps_densities_and_continued_paragraphs() {
     assert!(matches!(&art.children().unwrap()[0].kind, NodeKind::Text(t) if t.first_para_continues));
 }
 
+/// `objects` of `d`, each with the opacity mask `mask`.
+fn with_shared_mask(d: &Document, objects: [NodeId; 2], mask: &OpacityMask) -> [Arc<Node>; 2] {
+    objects.map(|id| Arc::new(d.node(id).cloned().unwrap().with_mask(Some(Box::new(mask.clone())))))
+}
+
+/// Objects that share an opacity mask have copies that share one copy of it: objects copied together, objects in a
+/// group, and objects copied one after the other with one record of the copied masks.
+#[test]
+fn copies_of_objects_that_share_an_opacity_mask_share_one_copy_of_it() {
+    let (mut d, a, b) = doc_with_rects();
+    let mask = OpacityMask::new(Node::group(d.alloc_id(), vec![]), true);
+    let parts = with_shared_mask(&d, [a, b], &mask);
+    let group = Node::group(d.alloc_id(), parts.to_vec());
+
+    let together = d.reid_connector_parts(&parts);
+    let grouped: Vec<Node> = d.reid(&group).children().unwrap().iter().map(|n| (**n).clone()).collect();
+    let mut masks = ChangedMasks::default();
+    let in_turn: Vec<Node> = parts.iter().flat_map(|part| d.reid_connector_parts_with(std::slice::from_ref(part), &mut masks)).collect();
+
+    let mut ids = vec![mask.art.id];
+    for copies in [together, grouped, in_turn] {
+        let [first, second] = [0, 1].map(|i| &copies[i].extras().mask.as_deref().unwrap().art);
+        assert!(Arc::ptr_eq(first, second));
+        ids.push(first.id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 4, "each set of copies has a mask of its own");
+}
+
+/// Opacity masks in the art of opacity masks are copied once each, when two objects share the mask of every level.
+#[test]
+fn nested_opacity_masks_that_objects_share_are_copied_once_each() {
+    const LEVELS: u64 = 12;
+    let (mut d, a, b) = doc_with_rects();
+    let mut mask = OpacityMask::new(Node::group(d.alloc_id(), vec![]), true);
+    for _ in 0..LEVELS {
+        let members = [d.alloc_id(), d.alloc_id()].map(|id| Arc::new(Node::group(id, vec![]).with_mask(Some(Box::new(mask.clone())))));
+        mask = OpacityMask::new(Node::group(d.alloc_id(), members.to_vec()), true);
+    }
+    let parts = with_shared_mask(&d, [a, b], &mask);
+
+    let first = d.peek_next_id();
+    d.reid_connector_parts(&parts);
+    // The two objects, a group and its two members at each level, and the art of the innermost mask.
+    assert_eq!(d.peek_next_id() - first, 2 + 3 * LEVELS + 1);
+}
+
 /// A pasted copy and its descendants take the densities recorded at Copy, and none where Copy
 /// recorded none, whatever [`Document::reid`] found for an identical node in the document.
 #[test]

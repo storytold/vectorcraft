@@ -123,8 +123,9 @@ pub(super) struct Brushes {
     ours: Vec<Brush>,
     /// How many of `ours` the document had.
     had: usize,
-    /// The library's name of each brush that came along, in the order of `ours`.
-    came_as: Vec<String>,
+    /// The name that the random variation of each of `ours` starts from ([`brush::seed_name`]): for a brush
+    /// that came along, its name in the library.
+    seeds: Vec<String>,
     /// The names of the document's stored brushes, those that can't be read included
     /// ([`brush::stored_names`]).
     stored: HashSet<String>,
@@ -144,12 +145,13 @@ impl Brushes {
     pub(super) fn new(d: &Document, lib: &StyleLibrary) -> Self {
         let theirs = if lib.brushes.is_empty() { vec![] } else { read(lib) };
         let ours = if theirs.is_empty() { vec![] } else { brush::library(d) };
+        let seeds = ours.iter().map(|b| brush::seed_name(d, &b.name).to_string()).collect();
         let plain = ours.iter().map(|b| standalone(b, Some(d))).collect();
         let had = ours.len();
         let stored = brush::stored_names(d).map(str::to_string).collect();
         let lib_used = used(lib).into_iter().map(str::to_string).collect();
         let doc_used = if theirs.is_empty() { HashSet::new() } else { referenced_brush_names(d, &ours).collect() };
-        Self { theirs, ours, had, came_as: vec![], stored, plain, names: HashMap::new(), lib_used, doc_used }
+        Self { theirs, ours, had, seeds, stored, plain, names: HashMap::new(), lib_used, doc_used }
     }
 
     /// Whether the document has a brush called `name`, one that can't be read or that came along included.
@@ -213,12 +215,14 @@ impl Brushes {
     }
 
     /// The name of the document's brush that library brush `def` matches: the one of the same name
-    /// when that matches, else the first that does.
+    /// when that matches, else the first that does. Of these, one whose random variation starts from the
+    /// name of `def` comes before the others.
     fn ours_for(&self, def: &Brush) -> Option<String> {
         if self.ours.iter().position(|b| b.name == def.name).is_some_and(|i| self.is_at(i, def)) {
             return Some(def.name.clone());
         }
-        (0..self.ours.len()).find(|&i| self.is_at(i, def)).map(|i| self.ours[i].name.clone())
+        let matching = (0..self.ours.len()).filter(|&i| self.is_at(i, def));
+        matching.min_by_key(|&i| self.seeds[i] != def.name).map(|i| self.ours[i].name.clone())
     }
 
     /// Restore the missing brushes the strokes of a reused style use, under the names they reference.
@@ -250,7 +254,7 @@ impl Brushes {
     fn add(&mut self, new: Brush, theirs: &str) {
         self.plain.push(Some(new.clone()));
         self.ours.push(new);
-        self.came_as.push(theirs.to_string());
+        self.seeds.push(theirs.to_string());
     }
 
     /// Bring along the brushes of library style `g`, naming them as the document does: its own
@@ -315,8 +319,8 @@ impl Brushes {
     pub(super) fn store(&self, d: &mut Document) {
         let added = &self.ours[self.had..];
         brush::append(d, added);
-        for (b, theirs) in added.iter().zip(&self.came_as) {
-            brush::set_seed_name(d, &b.name, theirs);
+        for (b, seed) in added.iter().zip(&self.seeds[self.had..]) {
+            brush::set_seed_name(d, &b.name, seed);
         }
     }
 }

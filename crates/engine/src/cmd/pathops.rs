@@ -14,7 +14,7 @@ use vectorcraft_color::{BlendMode, GradientKind, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::path_outline::{self, subpath_control_bounds as unite_control_bounds};
 use vectorcraft_doc::{
-    AnchorRef, Appearance, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
+    AnchorRef, Appearance, ChangedMasks, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
 };
 use vectorcraft_flatten::gradient_inks::{note_inks, noting_inks};
 #[cfg(test)]
@@ -2746,11 +2746,14 @@ impl OffsetTransparency {
         OffsetTransparency { isolate: n.isolate, knockout: n.knockout, knockout_shape: n.knockout_shape, mask: n.extras().mask.clone() }
     }
 
-    /// Gives `n` these settings, with a copy of the opacity mask's art that has ids of its own.
-    fn apply(self, d: &mut Document, n: &mut Node) {
+    /// Gives `n` these settings, with a copy of the opacity mask's art that has ids of its own. `masks` holds
+    /// the masks copied so far, so new objects share a mask when the ones they stand for share theirs.
+    fn apply(self, d: &mut Document, n: &mut Node, masks: &mut ChangedMasks) {
         (n.isolate, n.knockout, n.knockout_shape) = (self.isolate, self.knockout, self.knockout_shape);
         if let Some(mut mask) = self.mask {
-            mask.art = Arc::new(d.reid_stored(&mask.art));
+            if let Some(art) = masks.changed(&mask.art, |art, _| Some(Arc::new(d.reid_stored(art)))) {
+                mask.art = art;
+            }
             n.extras_mut().mask = Some(mask);
         }
     }
@@ -2882,14 +2885,14 @@ impl OffsetPlan {
     }
 
     /// Makes the object from `offsets`, the results for its paths in order; `None` when the offset
-    /// leaves nothing of them.
-    fn make(self, d: &mut Document, offsets: &mut impl Iterator<Item = Option<OffsetResult>>) -> Result<Option<Node>> {
+    /// leaves nothing of them. `masks` is for all the objects that the command makes ([`OffsetTransparency::apply`]).
+    fn make(self, d: &mut Document, offsets: &mut impl Iterator<Item = Option<OffsetResult>>, masks: &mut ChangedMasks) -> Result<Option<Node>> {
         let (group, members) = match self {
             OffsetPlan::Path(style, transparency) => {
                 return match offsets.next().flatten() {
                     Some(Ok(Some(off))) if !off.is_empty() => {
                         let mut new = shape_node_styled(d, off, &style);
-                        transparency.apply(d, &mut new);
+                        transparency.apply(d, &mut new, masks);
                         Ok(Some(new))
                     }
                     Some(Err(po::PathOpsError::TooComplex)) => Err(EngineError::Other("Offset Path: the path is too complex to offset".into())),
@@ -2901,14 +2904,14 @@ impl OffsetPlan {
         };
         let mut made = vec![];
         for plan in members {
-            made.extend(plan.make(d, offsets)?.map(Arc::new));
+            made.extend(plan.make(d, offsets, masks)?.map(Arc::new));
         }
         if made.is_empty() {
             return Ok(None);
         }
         let mut g = Node::group(d.alloc_id(), made);
         (g.opacity, g.blend) = (group.opacity, group.blend);
-        group.transparency.apply(d, &mut g);
+        group.transparency.apply(d, &mut g, masks);
         if let Some(clip) = group.clip
             && let NodeKind::Group { children, clip: clips } = &mut g.kind
         {
@@ -3018,9 +3021,9 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
         // the ids, the stacking and the first error are those of one path after another.
         let (offsets, _) = ordered_map(&sources, offset_threads(), offset, std::result::Result::is_err);
         let mut offsets = offsets.into_iter();
-        let (mut out, mut above) = (vec![], vec![]);
+        let (mut out, mut above, mut masks) = (vec![], vec![], ChangedMasks::default());
         for (target, plan) in plans {
-            let Some(new) = plan.make(d, &mut offsets)? else { continue };
+            let Some(new) = plan.make(d, &mut offsets, &mut masks)? else { continue };
             out.push(new.id);
             above.push((target, vec![new]));
         }
