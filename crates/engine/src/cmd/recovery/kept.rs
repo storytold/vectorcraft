@@ -61,7 +61,7 @@ impl FileVersion {
     #[cfg(not(target_arch = "wasm32"))]
     fn start_flush(&self) -> Vec<Unflushed> {
         let path = std::path::Path::new(&self.path);
-        // A flush that fails is one of those noted. The next launch tries again.
+        // A flush that fails is one of those noted.
         let (_, writes) = vectorcraft_format::noting_unflushed(|| vectorcraft_format::start_parent_flush(path));
         writes
     }
@@ -638,7 +638,7 @@ mod tests {
     }
 
     /// A document saved into a library keeps its copy until the folder of the library has been flushed. A
-    /// flush that fails does not fail that save.
+    /// flush that fails does not fail that save, and the copy goes once a later flush of the folder has worked.
     #[test]
     fn a_copy_stays_until_the_folder_of_the_library_has_been_flushed() {
         for fails in [false, true] {
@@ -655,7 +655,12 @@ mod tests {
             assert_eq!((copies(&recovery), copy.len()), (copy.clone(), 1), "fails: {fails}");
             folder.answer(true);
             heartbeat(&mut s);
-            assert_eq!(copies(&recovery), if fails { copy } else { vec![] }, "fails: {fails}");
+            assert_eq!(copies(&recovery), if fails { copy.clone() } else { vec![] }, "fails: {fails}");
+            if fails {
+                vectorcraft_format::write_atomic(&libraries.join("later.txt"), b"later").unwrap();
+                heartbeat(&mut s);
+                assert_eq!(copies(&recovery), Vec::<String>::new(), "a later flush of the folder worked");
+            }
         }
     }
 

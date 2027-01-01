@@ -1185,7 +1185,8 @@ fn sync_written_parent(path: &Path) -> io::Result<()> {
 /// A directory that has not answered by then is `Ok`, as is every further call for it until a flush
 /// of it answers: the files in it are whole, but a power failure or system crash can still undo a
 /// rename or creation that the directory has not stored, and an error that comes later is not reported.
-/// [`crate::noting_unflushed`] tells which writes went without an answer, and when it has come.
+/// [`crate::noting_unflushed`] tells which writes returned before their directory was known to be
+/// flushed, and when it has been flushed since.
 /// Where the system starts no thread for the flush, this waits for as long as the flush takes.
 #[cfg(unix)]
 pub fn sync_parent(path: &Path) -> io::Result<()> {
@@ -1208,6 +1209,7 @@ pub fn parent_flushed(_: &Path) -> io::Result<bool> {
 
 /// This function starts the flush of [`parent_flushed`] and does not wait for its answer: it returns
 /// `false` unless the directory has answered already. [`crate::noting_unflushed`] tells when it has.
+/// Where the system starts no thread for the flush, this waits for as long as the flush takes.
 #[cfg(unix)]
 pub fn start_parent_flush(path: &Path) -> io::Result<bool> {
     flush_target_parent(path, std::time::Duration::ZERO)

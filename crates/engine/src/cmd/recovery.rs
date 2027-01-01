@@ -1929,7 +1929,8 @@ fn retire_own(s: &mut Session, uid: u64) {
     }
 }
 
-/// Closed document `st`'s recovery copy goes.
+/// Closed document `st`'s recovery copy goes, unless it is kept for a save whose folder is not known to be
+/// flushed ([`kept::retire`]).
 pub(crate) fn forget_closed(s: &mut Session, st: &crate::DocState) {
     if let Some(copy) = &st.recovery {
         retire_in_own(s, st.uid, &copy.file);

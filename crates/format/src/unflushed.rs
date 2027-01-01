@@ -11,9 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Unflushed(Arc<AtomicBool>);
 
 impl Unflushed {
-    /// Whether a flush of the folder that started after the write has worked. That can be the one of a later
-    /// write, which waited behind a flush that did not answer. Without such a flush it stays `false` once the
-    /// write's own has failed.
+    /// Whether a flush of the folder that started after the write has worked: its own or the one of a later
+    /// write.
     pub fn flushed(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
@@ -63,8 +62,8 @@ pub(crate) fn note(write: Unflushed) {
     });
 }
 
-/// Notes a write after which the folder was not found or could not be opened, so that no flush of it started.
-/// It is for the [`Result::inspect_err`] of those steps.
+/// Notes a write whose folder was not found when it was to be flushed. It never counts as flushed. This is
+/// for the [`Result::inspect_err`] of the steps that look for the folder.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub(crate) fn note_without_flush(_: &std::io::Error) {
     note(Unflushed::default());
