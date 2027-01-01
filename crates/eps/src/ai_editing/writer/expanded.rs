@@ -129,7 +129,7 @@ fn note_reshaped_instances(n: &Node, inside: bool, out: &mut HashSet<NodeId>) {
     members.for_each(|c| note_reshaped_instances(c, inside, out));
 }
 
-/// Counts the objects of type with visible characters that art shows.
+/// Counts the objects of type that draw something ([`texts::draws`]) that art shows.
 struct ShownType<'a> {
     /// The art of the document's symbols, by name.
     art: HashMap<&'a str, &'a Node>,
@@ -165,7 +165,7 @@ impl<'a> ShownType<'a> {
             return 1;
         }
         match &n.kind {
-            NodeKind::Text(t) => usize::from(!t.plain_text().trim().is_empty()),
+            NodeKind::Text(t) => usize::from(texts::draws(n, t)),
             NodeKind::SymbolInstance { symbol, .. } => self.in_symbol(symbol, nest),
             _ => {
                 let blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);

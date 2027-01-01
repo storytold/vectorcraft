@@ -15,7 +15,7 @@ use super::{TextDoc, V, clone_v, dict, held_char, link_key, open_type_entries, w
 use crate::import::{NORMAL_CHAR_STYLE, OpenType};
 
 /// What the text document leaves out of the document's character styles.
-pub(in crate::ai_editing) const CHARACTER_STYLES: &str = "attributes of character styles other than font, size, leading, horizontal and vertical scale, tracking, baseline shift, rotation, kerning of 0 or Optical, languages the editing data has a number for, All Caps, Small Caps, Superscript and Subscript at the proportions of Document Setup, Standard Vertical Roman Alignment (except in the Normal style), Tate-chu-yoko, Insert Aki, underline, strikethrough, ligatures, contextual and stylistic alternates, swashes, titling alternates, ordinals, fractions, figure styles, solid fill, solid stroke with its weight, cap, join, miter limit and overprint, swatch links of their colors other than to spot colors, global process colors and Registration, and character styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps";
+pub(in crate::ai_editing) const CHARACTER_STYLES: &str = "attributes of character styles other than font, size, leading, horizontal and vertical scale, tracking, baseline shift, rotation, kerning of 0 or Optical, languages the editing data has a number for, All Caps, Small Caps, Superscript and Subscript at the proportions of Document Setup, Standard Vertical Roman Alignment (except in the Normal style), Tate-chu-yoko, Insert Aki, underline, strikethrough, ligatures, contextual and stylistic alternates, swashes, titling alternates, ordinals, fractions, figure styles, solid fill and its overprint, solid stroke with its weight, cap, join, miter limit and overprint, swatch links of their colors other than to spot colors, global process colors and Registration, and character styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps";
 
 /// The key of a character style's attributes in its sheet.
 const ATTRIBUTES: u32 = 6;
@@ -339,11 +339,11 @@ fn weight<'a>(value: impl Fn(u32) -> Option<&'a V>) -> Option<V> {
 /// leaves out of them, at the values type without their keys has: upright (10), the font's own
 /// kerning with proportional widths for East Asian type (11), Strikethrough and Underline off (15,
 /// 16), the default OpenType settings (18 to 30), the default language, English: USA (38), no aki
-/// added (49, 50) and Overprint Stroke off (60).
+/// added (49, 50) and Overprint Fill and Overprint Stroke off (59, 60).
 pub(super) fn unset(features: &[(u32, V)]) -> Attributes {
     [(10, V::Small(0.0)), (11, V::Int(1)), (15, V::Int(0)), (16, V::Int(0)), (38, V::Int(0)), (49, V::Small(0.0)), (50, V::Small(0.0))]
         .into_iter()
-        .chain([(60, V::Bool(false))])
+        .chain([(59, V::Bool(false)), (60, V::Bool(false))])
         .chain(open_type_entries(OpenType::default()))
         .filter(|(k, _)| !features.iter().any(|(f, _)| f == k))
         .collect()
@@ -441,6 +441,7 @@ fn sets(attrs: &Map<String, Value>, key: u32) -> bool {
         50 => &["akiRight"],
         53 | 56 => &["fill"],
         54 | 57 => &["stroke"],
+        59 => &["overprint_fill"],
         60 => &["overprint_stroke"],
         61 => &["stroke_cap"],
         62 => &["stroke_join"],
