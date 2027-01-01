@@ -702,18 +702,22 @@ mod tests {
         };
         // A placed file whose document has the other grid.
         let placed = format!("%%BeginDocument: a\n{start}{other}{end}%%EndDocument\n");
-        let (mut names, mut digits) = (data.clone(), data.clone());
+        let (mut names, mut digits, mut spaced) = (data.clone(), data.clone(), data.clone());
         for (key, _) in ai::two_point_grid() {
             let (name, text) = (format!("PerspectiveGrid_{key}"), format!("(PerspectiveGrid_{key})"));
-            let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+            let hex: Vec<String> = name.bytes().map(|b| format!("{b:02x}")).collect();
             names = names.replace(&text, &format!("/{name}"));
-            digits = digits.replace(&text, &format!("<{hex}>"));
+            digits = digits.replace(&text, &format!("<{}>", hex.concat()));
+            spaced = spaced.replace(&text, &format!("<{}>", hex.join(" ")));
         }
         // The grid with its type as `entry`, after all its other entries.
         let type_last = |entry: &str| with("%_2 /Int\n%_ (PerspectiveGrid_Type) ,\n", "").replacen(end, &format!("{entry}{end}"), 1);
         let same = [
             ("keys as names", names),
             ("keys in hexadecimal digits", digits),
+            ("keys in hexadecimal digits with spaces", spaced),
+            ("keys with an escape", data.replace("(PerspectiveGrid_", "(Perspectiv\\145Grid_")),
+            ("keys that go on in the next line", data.replace("(PerspectiveGrid_", "(Perspective\\\n%_Grid_")),
             ("a last entry without its comma, whose key is a name", type_last("%_2 /Int /PerspectiveGrid_Type\n")),
             ("a line break before the document colon", with(start, "%_/Document\n%_:\n%_/Dictionary :\n")),
             ("two spaces before the document colon", with(start, "%_/Document  :\n%_/Dictionary :\n")),

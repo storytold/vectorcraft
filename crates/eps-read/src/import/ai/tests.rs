@@ -5925,7 +5925,8 @@ fn an_empty_variable_library_gives_no_note() {
 }
 
 /// When the layers can't be read, or reading stops before the library, [`variables`] still reads
-/// it, for the file read from its PDF part.
+/// it, for the file read from its PDF part, also when its name is written with an escape or in
+/// hexadecimal digits.
 #[test]
 fn ai_variable_library_without_the_layers() {
     use vectorcraft_testkit::ai::{sample_variable_sets, variable_library_data};
@@ -5943,6 +5944,12 @@ fn ai_variable_library_without_the_layers() {
     assert!(read(early.as_bytes()).is_err());
     assert_eq!(variables(early.as_bytes()), found);
     assert_eq!(variables(stream(&square).as_bytes()), read::VariableRead::default());
+    let name = "(variableSets)";
+    assert_eq!(early.matches(name).count(), 1, "{early}");
+    for written in ["(variable\\123ets)", "(variable\\\n%_Sets)", "<7661726961626c6553657473>", "<76 61726961626C65 53657473>"] {
+        assert_eq!(variables(early.replace(name, written).as_bytes()), found, "{written}");
+    }
+    assert_eq!(variables(early.replace(name, "(variable\\124ets)").as_bytes()), read::VariableRead::default(), "another name");
 }
 
 /// A library whose `variableSets` node writes its children and attributes before its name is

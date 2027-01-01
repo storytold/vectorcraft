@@ -63,7 +63,7 @@ use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
 use vectorcraft_engine::cmd::fileio::check_data_file;
-use vectorcraft_engine::cmd::links::{LinkBase, script_hidden};
+use vectorcraft_engine::cmd::links::{LinkBase, LinkPaths, script_hidden};
 use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
 pub(crate) use vectorcraft_engine::file_access::{ANY_FILE_METHOD, ANY_FILE_OFF};
 use vectorcraft_tools::{PointerEvent, PointerKind};
@@ -419,9 +419,9 @@ pub(crate) struct Hiding {
     folders: Vec<String>,
     /// How the names of the dialog fields that the request sets are read ([`field_names`]).
     field_names: FieldNames,
-    /// The files of the documents that were active before the request and after it ([`active_file`]): the relative path
-    /// of a linked JavaScript file that the request sent is taken from their folders ([`SentLinks`]).
-    documents: Vec<String>,
+    /// The files of the documents that were active before the request and after it ([`active_document`]): the relative
+    /// path of a linked JavaScript file that the request sent is taken from their folders ([`SentLinks`]).
+    documents: Vec<LinkPaths>,
 }
 
 /// How a `ui.dialog.set`'s field names are read, for the paths in it that its reply hides.
@@ -484,9 +484,9 @@ impl Hiding {
         if other.field_names != FieldNames::Own {
             self.field_names = other.field_names;
         }
-        for file in other.documents {
-            if !self.documents.contains(&file) {
-                self.documents.push(file);
+        for document in other.documents {
+            if !self.documents.contains(&document) {
+                self.documents.push(document);
             }
         }
     }
@@ -556,7 +556,7 @@ enum Names {
 #[derive(Clone, Copy, Default)]
 struct SentLinks<'a> {
     /// The files of the documents whose folders a linked file's relative path is taken from ([`Hiding::documents`]).
-    documents: &'a [String],
+    documents: &'a [LinkPaths],
     /// The request sets fields of the JavaScript Files dialog.
     in_dialog: bool,
 }
@@ -570,16 +570,18 @@ impl SentLinks<'_> {
     }
 
     /// Does a reply name the linked file `f` by its file name alone, as `svgInteractivity.info` does for a link of each
-    /// of the documents ([`script_hidden`])?
+    /// of the documents ([`script_hidden`])? Without a document, its relative path is taken from the working folder.
     fn hide(self, f: &str) -> bool {
-        self.documents.iter().map(|doc| Some(doc.as_str())).chain([None]).all(|doc| script_hidden(f, doc))
+        match self.documents {
+            [] => script_hidden(f, None),
+            documents => documents.iter().all(|document| script_hidden(f, document.base().doc)),
+        }
     }
 }
 
-/// The file of the active document, or the one it was read from: a relative path of a linked JavaScript file is taken
-/// from its folder ([`LinkBase`]).
-fn active_file(app: &VectorcraftApp) -> Option<String> {
-    app.session.active().and_then(|st| LinkBase::of(st).doc).map(str::to_owned)
+/// The files that the links of the active document are looked for from.
+fn active_document(app: &VectorcraftApp) -> Option<LinkPaths> {
+    app.session.active().map(LinkPaths::of)
 }
 
 /// How the field names of a `ui.dialog.set` with `params` are read. A plug-in's params are the fields of its own dialog
@@ -1292,7 +1294,7 @@ fn handle_observed(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlR
     // it ran are the ones hidden before, so frequent input does not read the UI state twice.
     let mut before = if INPUT_METHODS.contains(&method) { Hiding::default() } else { unreadable_library_ids(app) };
     // The request may open, save or close a document.
-    before.documents.extend(active_file(app));
+    before.documents.extend(active_document(app));
     // Read before the request runs: its `action` may close the dialog it sets.
     if method == "ui.dialog.set" {
         before.field_names = field_names(app, &req.params);
@@ -1399,7 +1401,7 @@ fn hide_in_reply(app: &VectorcraftApp, reply: &mut Value, sent: &Value, before: 
 /// ([`Hiding::hide_error`]).
 pub(crate) fn deferred_hiding(app: &VectorcraftApp) -> Hiding {
     let mut hiding = unreadable_library_ids(app);
-    hiding.documents.extend(active_file(app));
+    hiding.documents.extend(active_document(app));
     // The status text of a recovery copy that failed names the recovery folder it went to, or the
     // first folder on the way to it that is a file or is missing.
     let current = vectorcraft_engine::cmd::recovery::folder(&app.session).map(|(f, _)| f);

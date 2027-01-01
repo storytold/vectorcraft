@@ -4130,14 +4130,16 @@ mod tests {
     }
 
     /// Point type of white space is made where it draws something: an underline or a strikethrough on a
-    /// space or a tab, or a tab in a paragraph that has a tab stop with a leader. The ends of lines and
+    /// space or a tab, or a tab that moves the text to a tab stop with a leader. The ends of lines and
     /// paragraphs have no line.
     #[test]
     fn white_space_with_a_line_or_a_tab_leader_draws_something() {
-        let led = |leader: &str| {
-            let stop = TabStop { position: 50.0, align: TabAlign::Left, leader: leader.into(), align_on: '.' };
-            Para { tabs: vec![stop], ..Para::default() }
+        let stops = |stops: &[(f64, &str)]| {
+            let stop = |&(position, leader): &(f64, &str)| TabStop { position, align: TabAlign::Left, leader: leader.into(), align_on: '.' };
+            Para { tabs: stops.iter().map(stop).collect(), ..Para::default() }
         };
+        let led = |leader: &str| stops(&[(50.0, leader)]);
+        let second_led = stops(&[(30.0, ""), (60.0, ".")]);
         for (text, underline, strikethrough, para, draws) in [
             ("  \r", false, false, Para::default(), false),
             ("  \r", true, false, Para::default(), true),
@@ -4151,6 +4153,12 @@ mod tests {
             ("\t\r", false, false, led(" "), false),
             ("\t\r", false, false, led(""), false),
             ("  \r", false, false, led("."), false),
+            ("\t\r", false, false, second_led.clone(), false),
+            ("\t\t\r", false, false, second_led.clone(), true),
+            // A new line, and one after a line break in its paragraph, start before the first stop again.
+            ("\t\r\t\r", false, false, second_led.clone(), false),
+            ("\t\x03\t\r", false, false, second_led.clone(), false),
+            ("\t\x03\t\t\r", false, false, second_led.clone(), true),
         ] {
             let what = format!("{text:?}, underline {underline}, strikethrough {strikethrough}, {:?}", para.tabs);
             let mut s = story(text, &[0.0], &para);
@@ -4161,7 +4169,8 @@ mod tests {
                 let NodeKind::Text(t) = node.kind else { panic!("type: {what}") };
                 (t.plain_text(), t.runs[0].style.underline, t.runs[0].style.strikethrough)
             });
-            assert_eq!(made, draws.then(|| (text.trim_end_matches('\r').to_string(), underline, strikethrough)), "{what}");
+            let shown = text.trim_end_matches('\r').replace('\x03', "\u{2028}");
+            assert_eq!(made, draws.then_some((shown, underline, strikethrough)), "{what}");
         }
 
         // The style of the second run has an underline: it is on the end of the story alone, then on a space.
@@ -4200,6 +4209,29 @@ mod tests {
         s.paras[0].0 = 2;
         s.paras.push((2, led(".")));
         assert!(!s.draws_nothing(), "the leader after a line feed");
+        // A tab in an area frame moves to a stop as one in point type does. Where the layout of one frame doesn't tell the
+        // stop of a tab, it counts as one with a leader when its paragraph has such a stop: on a path, in threaded type, and
+        // in a frame too low for its line.
+        let area = |height: f64| {
+            let low = |s: [f64; 8]| std::array::from_fn(|i| if i % 2 == 1 { s[i].min(20.0 + height) } else { s[i] });
+            FrameKind::Area(area_segments().into_iter().map(low).collect(), AreaFrame::default(), NO_MATRIX)
+        };
+        let path = vec![[0.0, 0.0, 0.0, 0.0, 300.0, 0.0, 300.0, 0.0]];
+        let on_path = FrameKind::OnPath { segments: path, start: 0.0, end: 1.0, options: PathFrame::default(), matrix: NO_MATRIX };
+        for (what, text, frames, draws) in [
+            ("one tab in an area frame", "\t\r", vec![area(100.0)], false),
+            ("two tabs in an area frame", "\t\t\r", vec![area(100.0)], true),
+            ("a low area frame", "\t\r", vec![area(2.0)], true),
+            ("threaded type", "\t\r", vec![area(100.0); 2], true),
+            ("a path", "\t\r", vec![on_path], true),
+        ] {
+            let mut s = story(text, &[0.0], &second_led);
+            s.frames = frames;
+            assert_eq!(s.draws_nothing(), !draws, "{what}");
+            let made = s.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).is_some();
+            let blank = s.blank_frame_node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).is_some();
+            assert_eq!((made, blank), (draws, !draws), "{what}");
+        }
     }
 
     /// Where type comes in as outlines, VectorCraft's own white space has some on the page only for the

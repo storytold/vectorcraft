@@ -922,8 +922,9 @@ fn a_frame_saves_its_continued_paragraph_only_when_set() {
 
 /// A numbered paragraph given a number shows it, and the numbered paragraphs after it at its level
 /// count on from it; deeper levels still count from 1 after it, a bulleted or empty paragraph does
-/// not use the number, and a paragraph in no list still starts the count again. The file saves the
-/// number only when it is set, and a saved number outside 1 to 999999999 reads as the nearest one.
+/// not use the number, and a paragraph in no list still starts the count again. The number can be larger
+/// than a command gives. The file saves the number only when it is set, and a saved number outside 1 to
+/// 4294967295 reads as the nearest one.
 #[test]
 fn a_numbered_paragraph_given_a_number_starts_its_level_count_there() {
     let num = |level, start| Some(ParaList::numbered(NumberStyle::Arabic).at_level(level).starting_at(start));
@@ -952,6 +953,8 @@ fn a_numbered_paragraph_given_a_number_starts_its_level_count_there() {
     let mut counts = ListCounts::default();
     let roman = Some(ParaList::numbered(NumberStyle::UpperRoman).starting_at(Some(MAX_LIST_START)));
     assert_eq!(ParaList::next_marker(roman, false, &mut counts).as_deref(), Some("999999999."));
+    let past = [Some(MAX_LIST_START + 1), None, Some(u32::MAX), None].map(|start| ParaList::next_marker(num(1, start), false, &mut counts));
+    assert_eq!(past.each_ref().map(Option::as_deref), ["1000000000.", "1000000001.", "4294967295.", "4294967295."].map(Some));
     let zero = Some(ParaList::numbered(NumberStyle::Arabic).starting_at(Some(0)));
     assert_eq!(ParaList::next_marker(zero, false, &mut counts).as_deref(), Some("1."), "a number below 1 counts as 1");
     assert_eq!(serde_json::to_value(num(1, None)).unwrap(), serde_json::json!({"bullet": "dot", "number": "arabic"}));
@@ -960,12 +963,15 @@ fn a_numbered_paragraph_given_a_number_starts_its_level_count_there() {
     assert_eq!(read(serde_json::json!({"number": "arabic", "start": 5})), Some(5));
     assert_eq!(read(serde_json::json!({"number": "arabic"})), None);
     assert_eq!(read(serde_json::json!({"number": "arabic", "start": null})), None);
-    let starts = [serde_json::json!(0), serde_json::json!(-3), serde_json::json!(5_000_000_000_u64), serde_json::json!(u64::MAX)];
-    assert_eq!(
-        starts.map(|s| read(serde_json::json!({ "number": "arabic", "start": s }))),
-        [Some(1), Some(1), Some(MAX_LIST_START), Some(MAX_LIST_START)],
-        "a saved number outside 1 to 999999999 reads as the nearest one"
-    );
+    for (saved, start) in [
+        (serde_json::json!(0), 1),
+        (serde_json::json!(-3), 1),
+        (serde_json::json!(1_000_000_000), 1_000_000_000),
+        (serde_json::json!(5_000_000_000_u64), u32::MAX),
+        (serde_json::json!(u64::MAX), u32::MAX),
+    ] {
+        assert_eq!(read(serde_json::json!({ "number": "arabic", "start": saved })), Some(start), "{saved}");
+    }
     for bad in [serde_json::json!(2.5), serde_json::json!("5"), serde_json::json!(true)] {
         assert!(serde_json::from_value::<ParaList>(serde_json::json!({ "start": bad })).is_err(), "{bad}");
     }

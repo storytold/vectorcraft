@@ -701,19 +701,29 @@ mod tests {
         }
     }
 
-    /// Without comparisons left, a link is not known to repeat another one, and no object is known to be under it.
+    /// Without comparisons left, a link is not known to repeat another one. When the boxes of the objects take more
+    /// comparisons than there are, no link has an object, as one that isn't compared yet can fit better.
     #[test]
     fn links_are_compared_as_often_as_the_limit_allows() {
         let shown = Rect::new(10.0, 10.0, 39.0, 30.0);
         let square = Node::path(NodeId(2), craft_geom::shapes::rectangle(shown), Appearance::default());
         let mut layer = Node::layer(NodeId(1), "Art", LayerColor::Preset(0));
         layer.children_mut().unwrap().push(Arc::new(square));
+        let mut better = layer.clone();
         let layers = [Arc::new(layer)];
         let links = read(&[link("10 10 40 30"), link("10 10 40 30")].concat(), enough()).found;
         let object = Some(FittedObject { id: NodeId(2), trail: vec![0, 0], shown });
-        for (mut comparisons, objects) in [(2, vec![object.clone(); 2]), (1, vec![object.clone(), None]), (0, vec![None; 2])] {
+        for (mut comparisons, objects) in [(2, vec![object.clone(); 2]), (1, vec![None; 2]), (0, vec![None; 2])] {
             assert_eq!(covered(&links, &layers, &ArtPages::default(), &mut comparisons), objects);
             assert_eq!(comparisons, 0);
+        }
+        // The second object fits the link better than the first one.
+        let whole = Rect::new(10.0, 10.0, 40.0, 30.0);
+        better.children_mut().unwrap().push(Arc::new(Node::path(NodeId(3), craft_geom::shapes::rectangle(whole), Appearance::default())));
+        let fitting = Some(FittedObject { id: NodeId(3), trail: vec![0, 1], shown: whole });
+        for (mut comparisons, left, object) in [(3, 1, fitting.clone()), (2, 0, fitting), (1, 0, None)] {
+            assert_eq!(covered(&links[..1], &[Arc::new(better.clone())], &ArtPages::default(), &mut comparisons), [object]);
+            assert_eq!(comparisons, left);
         }
         for (comparisons, rectangles) in [(1, 1), (0, 2)] {
             let (_, others) = give(links.clone(), vec![None; 2], comparisons);

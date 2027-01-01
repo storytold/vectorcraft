@@ -158,6 +158,22 @@ mod tests {
         assert!(!edited(|t| t.vertical = true));
     }
 
+    /// A character in place of one or more has the kerning after the last of them, known or not. The characters
+    /// before and after them keep theirs, at the bytes they have then.
+    #[test]
+    fn a_character_in_place_of_others_keeps_the_kerning_after_them() {
+        let spacing = |spaces: &[(usize, f64)], unknown: &[usize]| OpticalSpacing { spaces: spaces.to_vec(), unknown: unknown.to_vec() };
+        let kept = spacing(&[(0, 1.0), (3, 2.0), (6, 3.0), (12, 4.0)], &[9, 15]);
+        for (replaced, last, len, want) in [
+            (3..9, 6, 3, spacing(&[(0, 1.0), (3, 3.0), (9, 4.0)], &[6, 12])),
+            (3..6, 3, 4, spacing(&[(0, 1.0), (3, 2.0), (7, 3.0), (13, 4.0)], &[10, 16])),
+            (6..12, 9, 1, spacing(&[(0, 1.0), (3, 2.0), (7, 4.0)], &[6, 10])),
+            (0..3, 0, 3, kept.clone()),
+        ] {
+            assert_eq!(kept.with_one_character(&replaced, last, len), want, "{len} bytes in place of {replaced:?}");
+        }
+    }
+
     #[test]
     fn a_saved_document_keeps_the_spacing_and_other_type_writes_none() {
         let t = kept();
