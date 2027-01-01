@@ -520,6 +520,7 @@ mod tests {
 
     #[test]
     fn print_preview_paints_and_drags_art_with_every_marked_copy() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, open) = app();
         app.print_dialog.open = Some(open);
         let shape = app.run("shape.rectangle", json!({"x": 35, "y": 35, "width": 30, "height": 30})).unwrap();
@@ -609,6 +610,7 @@ mod tests {
 
     #[test]
     fn marked_preview_inverts_paper_art_and_marks_for_negative_output() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, open) = app();
         app.print_dialog.open = Some(open);
         let rectangle = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
@@ -840,6 +842,7 @@ mod tests {
 
     #[test]
     fn marked_preview_drag_starts_on_artwork_and_can_reveal_marks_past_the_artwork_edge() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, open) = app();
         app.print_dialog.open = Some(open);
         let dir = vectorcraft_testkit::TempDir::new("marks-drag-ppd");
@@ -903,6 +906,7 @@ mod tests {
 
     #[test]
     fn marked_preview_cached_failure_rearms_the_remaining_delay() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, mut open) = app();
         let ctx = app.ui_ctx.as_ref().unwrap();
         let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -961,6 +965,7 @@ mod tests {
     fn marked_preview_announces_only_when_fallback_begins() {
         use egui::accesskit::{Live, Role};
 
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, mut open) = app();
         let ctx = app.ui_ctx.clone().unwrap();
         let settings = json!({"marks": {"trim": true}});

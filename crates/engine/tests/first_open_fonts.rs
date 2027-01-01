@@ -14,7 +14,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::cancel::{self, CancelToken};
 use vectorcraft_doc::dimension::{Dimension, DimensionMode, DimensionOptions};
 use vectorcraft_doc::{
-    CharStyle, ColorMode, CompositeFont, CompositePart, CompositeParts, Document, LinkInfo, Node, NodeKind, PlacedDocument, TextObject,
+    CharStyle, ColorMode, CompositeFont, CompositePart, CompositeParts, Document, ImageBlob, LinkInfo, Node, NodeKind, PlacedDocument, TextObject,
     placed_document,
 };
 use vectorcraft_engine::cmd::{clipboard, fileio};
@@ -36,6 +36,29 @@ fn type_file() -> Vec<u8> {
     t.xf = Affine::translate((20.0, 60.0));
     let id = doc.alloc_id();
     doc.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    vectorcraft_format::save_file(&doc)
+}
+
+fn placed_type(key: &str) -> PlacedDocument {
+    PlacedDocument {
+        link: LinkInfo::new("/art/placed.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 300.0,
+        height: 200.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    }
+}
+
+/// A native file with type only in its placed document.
+fn placed_type_file() -> Vec<u8> {
+    let mut doc = Document::new(300.0, 200.0);
+    let placed = placed_type("first-open-hosted-type");
+    doc.images.insert(placed.key.clone(), ImageBlob::new("application/json", type_file()));
+    let id = doc.alloc_id();
+    doc.insert(Some(doc.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
     vectorcraft_format::save_file(&doc)
 }
 
@@ -85,16 +108,7 @@ fn settled_by_the_installed_fonts(folder: &std::path::Path) -> Vec<(&'static str
     std::fs::create_dir_all(packaged.join("Fonts")).unwrap();
     let packaged = packaged.join("type.vectorcraft");
     std::fs::write(&packaged, type_file()).unwrap();
-    let placed = PlacedDocument {
-        link: LinkInfo::new("/art/placed.vectorcraft"),
-        key: "first-open-placed".into(),
-        bounding: false,
-        page_box: Default::default(),
-        width: 300.0,
-        height: 200.0,
-        xf: Affine::IDENTITY,
-        placement: Default::default(),
-    };
+    let placed = placed_type("first-open-placed");
     vec![
         (
             "a composite font",
@@ -215,6 +229,7 @@ fn a_file_opened_during_the_font_scan_is_laid_out_again_when_the_scan_ends() {
     let loading = Arc::new(AtomicBool::new(false));
     let _window = FontWait::default().not_waiting().noting(loading.clone()).enter();
     let native = open(&mut s, "type.vectorcraft", &type_file());
+    open(&mut s, "host.vectorcraft", &placed_type_file());
     let freehand = open(&mut s, "type.fh8", &vectorcraft_freehand::synth::repeated_paragraph("Two lines", 1));
     let closed = open(&mut s, "closed.vectorcraft", &type_file());
     s.execute("file.close", &json!({})).unwrap();

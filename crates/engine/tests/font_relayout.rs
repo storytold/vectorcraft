@@ -1680,7 +1680,9 @@ fn a_waiting_filter_on_a_graph_takes_its_redrawn_art() {
     let mut selected = WaitingRun::new(&s, json!({"id": FILTER})).unwrap();
     let before = selected.run().inputs().to_vec();
     assert!(!before.is_empty());
-    let ids = before.iter().map(|id| id.0).collect::<Vec<_>>();
+    let next = s.doc().unwrap().doc.peek_next_id();
+    let future = next..next + 1000;
+    let ids = before.iter().map(|id| id.0).chain(future.clone()).collect::<Vec<_>>();
     let mut explicit = WaitingRun::new(&s, json!({"id": FILTER, "ids": ids})).unwrap();
 
     install(&mut Session::new(), FAMILY);
@@ -1691,6 +1693,7 @@ fn a_waiting_filter_on_a_graph_takes_its_redrawn_art() {
     let inputs = selected.run().inputs();
     assert_eq!(inputs.len(), before.len());
     assert!(inputs.iter().all(|id| s.doc().unwrap().doc.node(*id).is_some()));
+    assert!(inputs.iter().any(|id| future.contains(&id.0)), "the redraw uses some of the requested future IDs");
     assert_eq!(explicit.prepare(&mut s).unwrap(), Ready::Never);
     assert!(vectorcraft_plugins::registry::remove(FILTER));
 }
