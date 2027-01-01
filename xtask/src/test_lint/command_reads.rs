@@ -537,8 +537,9 @@ impl Engine {
                     its_code == new.code && in_scope && self.is_visible(i, alone.then_some((code, at)))
                 })
             };
-            // `use super::size as put; put::set(p);` gives no function.
-            let is_function = || !alone || gives_first(&self.codes[new.code].m, &new.import, path);
+            // `use super::size as put; put::set(p);` gives no function. A function can have the name of a module next to it.
+            let names_one = || self.functions_of(&new.path).any(|i| self.is_module_of(&new.path, new.code, self.functions[i].code));
+            let is_function = || !alone || gives_first(&self.codes[new.code].m, &new.import, path) || names_one();
             reaches && !own() && self.is_of_engine(path, (new.code, new.at), (code, at)) && is_function()
         };
         let mut found: Vec<&Renamed> = self.renames_of(path).iter().filter(gives).collect();
@@ -577,7 +578,8 @@ impl Engine {
 
     /// Whether the import that `path` at `at` in `code` gets its first name from leads to the file of `its_code`: to
     /// `size.rs` for `fit` after `use super::size::*;`, and for `dims::fit` after `use super::size as dims;`. An import in
-    /// a block comes before those around it, and one that gives the name before one of all items.
+    /// a block comes before those around it, and one that gives the name before one of all items. One of all items counts
+    /// when its module has the function, or imports another one with the name.
     fn is_imported_from(&self, path: &str, (code, at): (usize, usize), its_code: usize) -> bool {
         let Some((m, imports)) = self.imports_of(code) else { return false };
         let place = self.place(code, at);
@@ -593,10 +595,22 @@ impl Engine {
                 }
             }
         }
-        let nearest = found.iter().map(|(rank, _)| *rank).max();
-        let mut leads = found.iter().filter(|(rank, _)| Some(*rank) == nearest).map(|(_, full)| self.is_module_of(full, code, its_code));
-        // Two imports can give a name in different builds. Of several imports of all items, one has the function.
-        if nearest.is_some_and(|(_, gives_name)| gives_name) { leads.all(|leads| leads) } else { leads.any(|leads| leads) }
+        found.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+        for level in found.chunk_by(|one, next| one.0 == next.0) {
+            let leading = |its_code: usize| level.iter().filter(|(_, full)| self.is_module_of(full, code, its_code)).count();
+            let ((_, gives_name), _) = level[0];
+            if gives_name {
+                // Two imports can give the name in different builds.
+                return leading(its_code) == level.len();
+            }
+            if leading(its_code) > 0 {
+                return true;
+            }
+            if self.renames_of(path).iter().any(|new| new.import.scope.0 == 0 && leading(new.code) > 0) {
+                return false;
+            }
+        }
+        false
     }
 
     /// The functions with the last name of `path`.
@@ -1485,6 +1499,8 @@ mod tests {
             // The call is not in the block of the import, and the import gives a module.
             (format!("{put}fn run(p: &Value) {{ {{ use super::size::set as put; }} put(p); }}"), "depth"),
             (format!("{put}fn run(p: &Value) {{ use super::size as put; put::draw(); put(p); }}"), "depth"),
+            // The import gives a function, and a module has the same name.
+            ("use super::size::set as put;\nmod put { pub fn draw() {} }\nfn run(p: &Value) { put::draw(); put(p); }".to_owned(), "height"),
         ] {
             assert_eq!(keys_of_run(&code, &[]), [read], "{code}");
         }
@@ -1558,6 +1574,8 @@ mod tests {
         for (code, read) in [
             ("use super::size::*;\nfn run(p: &Value) { fit(p); }", &["height"][..]),
             ("use super::color::*;\nuse super::size::*;\nfn run(p: &Value) { fit(p); }", &["height"]),
+            ("use super::size::*;\nfn run(p: &Value) { use super::color::*; fit(p); }", &["height"]),
+            ("use super::size::*;\nfn run(p: &Value) { use super::b::*; fit(p); }", &[]),
             ("use super::size as dims;\nfn run(p: &Value) { dims::fit(p); }", &["height"]),
             ("use super::b as dims;\nfn run(p: &Value) { use super::size as dims; dims::fit(p); }", &["height"]),
             ("use super::size as dims;\nfn run(p: &Value) { use super::b as dims; dims::fit(p); }", &[]),
