@@ -390,6 +390,12 @@ pub(crate) fn read_limit() -> Option<usize> {
     READ_LIMIT.with(std::cell::Cell::get)
 }
 
+/// Sets the limit that [`read_limit`] gives on the calling thread, for the work of an export that another
+/// thread does for it.
+pub(crate) fn set_read_limit(limit: Option<usize>) {
+    READ_LIMIT.with(|current| current.set(limit));
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 thread_local! {
     /// The paths [`read_file`] has read on this thread, in order.

@@ -3809,7 +3809,7 @@ pub fn flatten_raster_effects_for_print(doc: &Document, set: &vectorcraft_pdf::P
 pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vectorcraft_pdf::PrintSettings>) -> (Option<Document>, LostImages) {
     #[cfg(test)]
     FLATTENED.with(|n| n.set(n.get() + 1));
-    on_deep_stack(|| flatten_raster_effects_here(doc, print))
+    on_deep_stack(doc, || flatten_raster_effects_here(doc, print))
 }
 
 /// [`flatten_raster_effects_noting`] on this thread ([`on_deep_stack`]).
@@ -3854,7 +3854,7 @@ pub(super) fn flatten_raster_effects_in_rgb_unclipped(doc: &Document) -> (Option
 }
 
 fn flatten_in_rgb(doc: &Document, clips: bool) -> (Option<Document>, LostImages) {
-    on_deep_stack(|| {
+    on_deep_stack(doc, || {
         let mut report = FlattenReport::new(Which::All, doc);
         (report.stored.inks, report.live_raster.inks) = (false, false);
         (report.clips, report.live_raster.clips) = (clips, clips);
@@ -3871,6 +3871,7 @@ struct Carried {
     brush: vectorcraft_brush::Carried,
     held: super::fileio::HiddenArtwork,
     output_files: Option<super::links::OutputFiles>,
+    read_limit: Option<usize>,
 }
 
 impl Carried {
@@ -3882,6 +3883,7 @@ impl Carried {
             brush: vectorcraft_brush::carried(),
             held: hidden::held_artwork(),
             output_files: super::links::captured_output_files(),
+            read_limit: super::fileio::read_limit(),
         }
     }
 
@@ -3892,17 +3894,51 @@ impl Carried {
         self.brush.set();
         hidden::set_held_artwork(self.held);
         super::links::set_captured_output_files(self.output_files.clone());
+        super::fileio::set_read_limit(self.read_limit);
     }
 }
 
-/// [`vectorcraft_doc::depth::with_deep_stack`] for the work of an export, whose recursion needs the room of
-/// that thread. The counts and scopes of this thread that the work reads or notes (the engine's and those of
-/// the crates below it, and the document's own, which `with_deep_stack` carries) are put on that thread, and
-/// what the work leaves on it is put back here when it ends, so the warnings the export gives are the same.
-fn on_deep_stack<T: Send>(work: impl Fn() -> T + Sync) -> T {
+thread_local! {
+    /// Whether this thread is doing the work of an export on a deep stack ([`on_deep_stack_if`]), where an
+    /// export that the work starts runs where it is.
+    static ON_DEEP_STACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks this thread as doing the work of an export on a deep stack, while it lives.
+struct OnDeepStack(bool);
+
+impl OnDeepStack {
+    fn enter() -> Self {
+        Self(ON_DEEP_STACK.replace(true))
+    }
+}
+
+impl Drop for OnDeepStack {
+    fn drop(&mut self) {
+        ON_DEEP_STACK.set(self.0);
+    }
+}
+
+/// Runs the work of an export of `doc` on a deep stack when `doc` draws deeper than a small stack is
+/// sized for ([`vectorcraft_doc::depth::draws_past_max_depth`]): the recursion of such a document needs the
+/// room of a thread of its own. Any other document runs where it is asked for, as it always has.
+fn on_deep_stack<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
+    let deep = !ON_DEEP_STACK.get() && vectorcraft_doc::depth::draws_past_max_depth(doc);
+    on_deep_stack_if(deep, work)
+}
+
+/// [`on_deep_stack`] for work that is deep when `deep` is set, and that does not run on a deep stack already.
+/// The counts and scopes of this thread that the work reads or notes (the engine's, those of the crates below
+/// it, the document's own and the text crate's) are put on that thread, and what the work leaves on it is put
+/// back here when it ends, so the warnings the export gives are the same.
+fn on_deep_stack_if<T: Send>(deep: bool, work: impl Fn() -> T + Sync) -> T {
+    if !deep || ON_DEEP_STACK.get() {
+        return work();
+    }
     let inherited = Carried::here();
-    let (done, ended) = vectorcraft_doc::depth::with_deep_stack(|| {
+    let (done, ended) = vectorcraft_text::with_deep_stack(|| {
         inherited.set();
+        let _deep = OnDeepStack::enter();
         (work(), Carried::here())
     });
     ended.set();
@@ -3938,7 +3974,7 @@ pub(in crate::cmd) type BlendLosses = std::collections::BTreeMap<String, Arc<Vec
 /// them an SVG filter (Effect › SVG Filters) also makes its object an image. Reports the images that
 /// failed to decode in the effects, and those that lose a blend mode.
 pub(in crate::cmd) fn flatten_pixel_effects_for(doc: &Document, filters: bool) -> (Option<Document>, LostImages, BlendLosses) {
-    on_deep_stack(|| {
+    on_deep_stack(doc, || {
         let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
         let (flat, lost) = flatten_noting(doc, &mut report);
         (flat, lost, report.blends_lost)
@@ -3952,7 +3988,7 @@ pub(super) type FlattenedLinks = (Option<Document>, Option<report::SvgPreviews>,
 /// [`flatten_pixel_effects_for`] for SVG Images: Link, which still uses saved pixels when effects
 /// turn artwork into generated images: with those previews.
 pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> FlattenedLinks {
-    on_deep_stack(|| {
+    on_deep_stack(doc, || {
         let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
         report.track_svg_previews(doc);
         let (flat, lost) = flatten_noting(doc, &mut report);
@@ -4107,7 +4143,7 @@ pub fn export_pdf_with_report(
 ) -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
     use super::fileio::HiddenArtwork;
 
-    on_deep_stack(|| -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
+    on_deep_stack(doc, || -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
         let (mut r, lost) = export_pdf_noting_here(doc, opts)?;
         let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
         lost.note_unturned(doc, Some(&vectorcraft_pdf::page_art_areas(doc, opts)?), hidden, false, &mut r.warnings);
@@ -4204,7 +4240,7 @@ pub(super) fn export_pdf_noting(
     doc: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
-    on_deep_stack(|| export_pdf_noting_here(doc, opts))
+    on_deep_stack(doc, || export_pdf_noting_here(doc, opts))
 }
 
 /// [`export_pdf_noting`] on this thread ([`on_deep_stack`]).
@@ -4257,11 +4293,61 @@ mod tests {
         use vectorcraft_brush::{restore_strokes_cut, strokes_cut};
 
         restore_strokes_cut(3);
-        super::on_deep_stack(|| {
+        super::on_deep_stack_if(true, || {
             assert_eq!(strokes_cut(), 3, "the work starts with the count of the thread that asked for it");
             restore_strokes_cut(4);
         });
         assert_eq!(strokes_cut(), 4);
+    }
+
+    /// A document nested `levels` groups deep in its first layer, built without the checks of an edit.
+    fn nested_document(levels: usize) -> vectorcraft_doc::Document {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Document, Node};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let mut inner = Node::path(doc.alloc_id(), Default::default(), Appearance::default());
+        for _ in 0..levels {
+            inner = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+        }
+        if let Some(children) = Arc::make_mut(&mut doc.layers[0]).children_mut() {
+            children.push(Arc::new(inner));
+        }
+        doc
+    }
+
+    /// A document that draws no deeper than a small stack is sized for stays on the thread that exports it.
+    #[test]
+    fn a_shallow_export_stays_on_its_thread() {
+        let shallow = vectorcraft_doc::Document::new(100.0, 100.0);
+        let here = std::thread::current().id();
+        assert_eq!(super::on_deep_stack(&shallow, || std::thread::current().id()), here);
+    }
+
+    /// A document that draws past the depth cap is exported on a thread of its own.
+    #[test]
+    fn a_deep_export_runs_on_a_thread_of_its_own() {
+        let deep = nested_document(vectorcraft_doc::depth::MAX_DEPTH);
+        let here = std::thread::current().id();
+        assert_ne!(super::on_deep_stack(&deep, || std::thread::current().id()), here);
+    }
+
+    /// Blends between spot colors stay live in a separation that is made on a deep stack, as they do on the
+    /// thread that asks for it.
+    #[test]
+    fn keeping_spot_blends_survives_the_deep_stack() {
+        let kept = vectorcraft_render::effects::keeping_spot_blends(|| {
+            super::on_deep_stack_if(true, vectorcraft_render::effects::keeps_spot_blends_in_scope)
+        });
+        assert!(kept);
+    }
+
+    /// The placed reads that an output prepares are used by the export of a deep document on its deep stack.
+    #[test]
+    fn prepared_placed_reads_are_used_by_a_deep_export() {
+        let deep = nested_document(vectorcraft_doc::depth::MAX_DEPTH);
+        let _reads = deep.use_prepared_placed_reads();
+        assert!(super::on_deep_stack(&deep, vectorcraft_doc::placed_document::prepared_placed_reads_in_scope));
     }
 
     #[test]

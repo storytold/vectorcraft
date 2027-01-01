@@ -68,6 +68,7 @@ struct Carried {
     marked_frames_left_out: bool,
     output: Option<crate::placed_document::OutputTries>,
     coord_limit: f64,
+    reads: crate::placed_document::ReadScopes,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -80,6 +81,7 @@ impl Carried {
             marked_frames_left_out: crate::marks::marked_frames_left_out(),
             output: crate::placed_document::output_tries(),
             coord_limit: crate::canvas::coord_limit(),
+            reads: crate::placed_document::read_scopes(),
         }
     }
 
@@ -90,7 +92,22 @@ impl Carried {
         crate::marks::set_marked_frames_left_out(self.marked_frames_left_out);
         crate::placed_document::set_output_tries(self.output.clone());
         crate::canvas::set_coord_limit(self.coord_limit);
+        crate::placed_document::set_read_scopes(&self.reads);
     }
+}
+
+/// Does `doc` draw deeper than [`MAX_DEPTH`] anywhere: in its layers, in its graph designs or in the
+/// original of the pattern being edited, or through the symbols and patterns those use? Such a document
+/// recurses as deep as [`MAX_DRAWN_DEPTH`] allows, which a small stack may not hold, so its exports run on
+/// [`with_deep_stack`]. Any other document stays on the thread that asks, as it did before.
+pub fn draws_past_max_depth(doc: &Document) -> bool {
+    let heights = DrawnHeights::of(doc);
+    let past = |h: &usize| *h > MAX_DEPTH;
+    heights.symbols.values().any(past)
+        || heights.patterns.values().any(past)
+        || doc.layers.iter().any(|n| heights.deepest(n, 1) > MAX_DEPTH)
+        || doc.graph_designs.iter().any(|g| heights.deepest(&g.art, 1) > MAX_DEPTH)
+        || doc.pattern_edit.as_ref().and_then(|e| e.original.as_ref()).is_some_and(|p| p.art.iter().any(|n| heights.deepest(n, 1) > MAX_DEPTH))
 }
 
 /// Run `f` where recursion has room: on a thread of its own with a 16 MB stack (the main thread
@@ -100,9 +117,10 @@ impl Carried {
 /// the sink in effect here ([`crate::cancel::scope`]). So are the color settings in effect here
 /// ([`vectorcraft_color::cms::with_active`]), and the inks `f` turns into RGB there are noted here
 /// ([`crate::source_icc::watch_inks`]). The files `f` may read there are those that may be read here
-/// ([`crate::placed_document::capture_scope`]). The outlining, counting and output state of this crate
-/// in effect here is too (what `f` counts or notes there is counted or noted here when it ends). State
-/// of the crates above this one is carried by the callers that own it.
+/// ([`crate::placed_document::capture_scope`]). The outlining, counting, output and read state of this
+/// crate in effect here is too (what `f` counts or notes there is counted or noted here when it ends; the
+/// prepared reads and the kept reads come back the same way). State of the crates above this one is carried
+/// by the callers that own it.
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
     // The memory a test leaves for images on this thread is left on that one too.
     #[cfg(any(test, feature = "image-room"))]
@@ -799,6 +817,24 @@ mod tests {
             with_deep_stack(|| crate::lost::count(|l| l.mockups += 1));
         });
         assert_eq!((lost.mockups, lost.blends), (1, 1));
+    }
+
+    /// The placed reads that an output prepares are in scope on a deep stack, as they are on the thread that
+    /// prepared them.
+    #[test]
+    fn prepared_placed_reads_are_in_scope_on_a_deep_stack() {
+        let d = doc(nested(0));
+        let _reads = d.use_prepared_placed_reads();
+        assert!(crate::placed_document::prepared_placed_reads_in_scope());
+        assert!(with_deep_stack(crate::placed_document::prepared_placed_reads_in_scope));
+    }
+
+    /// Only a document that draws past [`MAX_DEPTH`] is deep, so that the exports of the others stay where
+    /// they are asked.
+    #[test]
+    fn only_a_document_drawing_past_max_depth_is_deep() {
+        assert!(!draws_past_max_depth(&doc(nested(MAX_DEPTH - 2))));
+        assert!(draws_past_max_depth(&doc(nested(MAX_DEPTH))));
     }
 
     /// A fallback that the work of a deep stack reports is reported to the outline scope that asked for it.
