@@ -96,8 +96,11 @@ impl VectorcraftApp {
     /// `file.close`, also several of them in one recording or batch, #5663): the views are matched
     /// to the documents by the uid each was synced with, a closed document's view is dropped and a
     /// new document gets its saved view.
+    ///
+    /// The fonts a live edit set become recent fonts here once it has ended ([`Self::settle_live_fonts`]).
     pub fn sync_views(&mut self) {
         panels::gradient::settle_ended_location_scrub(self);
+        self.settle_live_fonts();
         let docs = self.session.documents();
         let documents_changed = docs.iter().map(|d| d.uid).ne(self.view_uids.iter().copied());
         if documents_changed && self.view_uids.len() == self.views.len() {

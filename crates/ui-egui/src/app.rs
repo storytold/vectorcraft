@@ -331,6 +331,7 @@ impl VectorcraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             scan_retry: Default::default(),
             font_preview_owner: None,
+            live_fonts: Default::default(),
             background: Default::default(),
             opening: Default::default(),
             plugin_runs: Default::default(),
