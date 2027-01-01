@@ -402,16 +402,17 @@ fn edit_paint<R>(
 /// Run `f` on the freeform gradient behind the proxy of each target (the selection, or `ids`),
 /// as one undo step; returns what it returned for the first. An unplaced gradient gets the
 /// automatic points it shows first, and the stops follow the points' colours.
-fn edit<R>(s: &mut Session, p: &Value, cmd: &str, f: impl FnMut(&mut Freeform, Space) -> std::result::Result<R, String>) -> Result<R> {
-    edit_tracked(s, p, cmd, f).map(|(result, _)| result)
+fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freeform, Space) -> std::result::Result<R, String>) -> Result<R> {
+    edit_tracked(s, p, cmd, |ff, sp, _| f(ff, sp)).map(|(result, _)| result)
 }
 
-/// [`edit`], and whether it changes the paint the selection shows for its kind.
+/// [`edit`], and whether it changes the paint the selection shows for its kind. `f`'s third
+/// argument is true when the gradient it edits is the one the selection shows for that kind.
 fn edit_tracked<R>(
     s: &mut Session,
     p: &Value,
     cmd: &str,
-    mut f: impl FnMut(&mut Freeform, Space) -> std::result::Result<R, String>,
+    mut f: impl FnMut(&mut Freeform, Space, bool) -> std::result::Result<R, String>,
 ) -> Result<(R, bool)> {
     // While the active tool paints with the chosen colors (the Live Paint Bucket's, the Shape
     // Builder's fill), the proxy shows them, and they have no freeform points (paint.freeform.get
@@ -449,21 +450,27 @@ fn edit_tracked<R>(
     if ids.is_empty() && !on_characters {
         return Err(bad(cmd, "select an object with a freeform gradient"));
     }
-    let shows_edited = on_characters || s.proxy_source_id(stroke).is_some_and(|(id, _)| ids.contains(&id));
+    let shown_source = s.proxy_source_id(stroke);
+    let shows_edited = on_characters || shown_source.is_some_and(|(id, _)| ids.contains(&id));
     let mut first = None;
-    let mut apply = |paint: &mut Paint, b: Rect, to_doc: Affine, record: bool| -> Result<()> {
-        let result = edit_paint(paint, b, to_doc, cmd, &mut f)?;
+    let mut apply = |paint: &mut Paint, b: Rect, to_doc: Affine, record: bool, shown: bool| -> Result<()> {
+        let result = edit_paint(paint, b, to_doc, cmd, |ff, sp| f(ff, sp, shown))?;
         if record {
             first.get_or_insert(result);
         }
         Ok(())
     };
     if on_characters {
+        let mut char_shown = false;
         super::gradient::edit_characters(s, stroke, false, |paint, b, xf, record| {
             if xf.determinant().abs() < 1e-12 {
                 return Err(bad(cmd, "the type object is flattened to nothing"));
             }
-            apply(paint, b, xf, record).map(|()| true)
+            let shown = record && !char_shown;
+            if record {
+                char_shown = true;
+            }
+            apply(paint, b, xf, record, shown).map(|()| true)
         })?;
         let result = first.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
         super::gradient::remember_character_paint(s, stroke);
@@ -480,7 +487,8 @@ fn edit_tracked<R>(
             let bounds =
                 if stroke { ap.stroke_at(index).map(|st| st.paint_bounds(bounds)) } else { Some(bounds) }.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
             let paint = if stroke { ap.stroke_at_mut(index).map(|st| &mut st.paint) } else { ap.fill_at_mut(index).map(|f| &mut f.paint) };
-            apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, bounds, Affine::IDENTITY, true)
+            let shown = shown_source.is_some_and(|(sid, _)| sid == id);
+            apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, bounds, Affine::IDENTITY, true, shown)
         })?;
         let result = first.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
         if let Some(paint) = super::typepath::first_paint(s, &type_paths, stroke, first_index) {
@@ -498,16 +506,18 @@ fn edit_tracked<R>(
             if xf.determinant().abs() < 1e-12 {
                 return Err(bad(cmd, "the type object is flattened to nothing"));
             }
+            let shown = shown_source.is_some_and(|(sid, _)| sid == n.id);
             for r in t.proxy_runs_mut() {
                 let (paint, b) = run_paint_mut(r, stroke, lb);
-                apply(paint, b, xf, true)?;
+                apply(paint, b, xf, true, shown)?;
             }
             return Ok(());
         }
         let b = item_paint_bounds(n, index, !stroke).ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
         let paint =
             if stroke { n.appearance.stroke_at_mut(index).map(|l| &mut l.paint) } else { n.appearance.fill_at_mut(index).map(|l| &mut l.paint) };
-        apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, b, Affine::IDENTITY, true)
+        let shown = shown_source.is_some_and(|(sid, _)| sid == n.id);
+        apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, b, Affine::IDENTITY, true, shown)
     })?;
     let r = first.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
     // The edited gradient is the last one used (`paint.lastGradient`).
@@ -857,7 +867,8 @@ fn connect_points(s: &mut Session, p: &Value) -> Result<Value> {
     let mut matched = false;
     let mut changed_any: Option<(usize, usize)> = None;
     let mut matched_any: Option<(usize, usize)> = None;
-    let (_first, shown) = edit_tracked(s, p, C, |f, sp| {
+    let mut changed_shown: Option<(usize, usize)> = None;
+    let (_first, _shown) = edit_tracked(s, p, C, |f, sp, shown| {
         // The tool names its endpoints in document coordinates too, since each gradient a point
         // was added to can have it at another index: find the points of this gradient there,
         // preferring the given index when points share the place. A gradient that lacks one of
@@ -890,14 +901,17 @@ fn connect_points(s: &mut Session, p: &Value) -> Result<Value> {
         matched_any.get_or_insert((line, to));
         if f.lines != before {
             changed_any.get_or_insert((line, to));
+            if shown {
+                changed_shown.get_or_insert((line, to));
+            }
         }
         Ok((line, to))
     })?;
     if !matched {
         return Err(bad(C, "no edited gradient has both `fromAt` and `toAt`"));
     }
-    let (line, selected) = changed_any.or(matched_any).ok_or_else(|| bad(C, "no edited gradient has both `fromAt` and `toAt`"))?;
-    if shown {
+    let (line, selected) = changed_shown.or(changed_any).or(matched_any).ok_or_else(|| bad(C, "no edited gradient has both `fromAt` and `toAt`"))?;
+    if changed_shown.is_some() {
         s.select_freeform_point(Some(selected), owner);
     }
     Ok(json!({ "line": line }))

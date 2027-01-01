@@ -3,7 +3,7 @@
 
 use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Freeform, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{Color, Freeform, FreeformMode, FreeformPoint, GradientKind, GradientPaint, Paint};
 
 use crate::*;
 
@@ -882,6 +882,202 @@ fn the_gradient_tool_draws_lines_through_points_added_to_each_run_of_type() {
             after[i].lines
         );
     }
+    // Click a point both runs have, then the first run's point 0, which the second run lacks:
+    // the first run joins them, the second stays as it was, and the clicked point is selected.
+    let b = node(&s, id).geometric_bounds().unwrap();
+    click_at(&mut s, Point::new(b.x0 - 40.0, b.y0 - 40.0));
+    let shown = node(&s, id).proxy_freeform(false, None).unwrap().0;
+    click_at(&mut s, shown.points[1].at);
+    let before_click = ramps(&s);
+    click_at(&mut s, shown.points[0].at);
+    let after = ramps(&s);
+    assert_eq!(after[0].lines, [before_click[0].lines.clone(), vec![vec![1, 0]]].concat(), "the first run joins its own points");
+    assert_eq!(after[1], before_click[1], "the second run, which lacks the clicked point, stays as it was");
+    assert_eq!(s.selected_freeform_point(), Some(0), "the clicked point is selected");
+}
+
+/// Lines mode clicks recorded on a square with four automatic points play on a rectangle that has
+/// six: the recorded steps leave out `from` and `lineIndex`, so each object draws its own line.
+#[test]
+fn recorded_lines_mode_clicks_play_on_an_object_with_another_number_of_points() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    assert_eq!(points(&s, id).points.len(), 4, "the square has four automatic points");
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let b = node(&s, id).geometric_bounds().unwrap();
+    let shown = points(&s, id);
+    let mut clicks = Vec::new();
+    'search: for j in 0..15 {
+        for i in 0..15 {
+            let p = Point::new(b.x0 + b.width() * (0.05 + 0.9 * i as f64 / 14.0), b.y0 + b.height() * (0.05 + 0.9 * j as f64 / 14.0));
+            if shown.points.iter().any(|pt| pt.at.distance(p) <= 12.0) || clicks.iter().any(|q: &Point| q.distance(p) <= 24.0) {
+                continue;
+            }
+            if clicks.len() == 2 {
+                let (a, c) = (clicks[0], clicks[1]);
+                let d = c - a;
+                let off = ((p.x - a.x) * d.y - (p.y - a.y) * d.x).abs() / d.length().max(1e-9);
+                if off <= 10.0 {
+                    continue;
+                }
+            }
+            clicks.push(p);
+            if clicks.len() == 3 {
+                break 'search;
+            }
+        }
+    }
+    assert_eq!(clicks.len(), 3, "found three art clicks");
+    let click = |s: &mut Session, at: Point| {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, at.x, at.y), v).unwrap();
+        }
+    };
+    let start = s.journal.len();
+    for at in &clicks {
+        click(&mut s, *at);
+    }
+    let recorded = s.journal_for_action(start);
+    assert_eq!(recorded.len(), 3, "three clicks record three steps: {recorded:?}");
+    for (i, (cmd, params)) in recorded.iter().enumerate() {
+        assert_eq!(cmd, "paint.freeform.addPoint");
+        assert!(params.get("from").is_none() && params.get("lineIndex").is_none(), "step {i} leaves the defaults out: {params}");
+        assert_eq!(params["line"], json!(i > 0), "step {i}: {params}");
+    }
+    let mut target = session();
+    let tid = shape(&mut target, "shape.rectangle", 100.0, 100.0, 150.0, 100.0);
+    run(&mut target, "paint.editGradient", json!({"kind": "freeform"}));
+    run(&mut target, "paint.editGradient", json!({"mode": "lines"}));
+    assert_eq!(points(&target, tid).points.len(), 6, "the 1.5:1 rectangle has six automatic points");
+    for (cmd, params) in &recorded {
+        target.replay(cmd, params).unwrap();
+    }
+    assert_eq!(points(&target, tid).lines, vec![vec![6, 7, 8]], "the clicks draw one line through the rectangle's own new points");
+}
+
+/// On a type object with two runs, a line drawn through a shared point extends the active line in
+/// each run instead of the older line at that point.
+#[test]
+fn lines_mode_extends_the_active_line_in_each_run_through_a_shared_point() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut s = session();
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "Free", "size": 40}))["id"].as_u64().unwrap());
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    let b = node(&s, id).geometric_bounds().unwrap();
+    let ats: Vec<Point> = [(0.25, 0.3), (0.75, 0.3), (0.25, 0.7), (0.75, 0.7)]
+        .into_iter()
+        .map(|(fx, fy)| Point::new(b.x0 + b.width() * fx, b.y0 + b.height() * fy))
+        .collect();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("the object is type") };
+    let xf = t.xf;
+    let mut other = t.runs[0].clone();
+    other.text = "form".into();
+    t.runs.push(other);
+    for run in &mut t.runs {
+        let Paint::Gradient(g) = &mut run.style.fill else { panic!("the type has a gradient") };
+        let points =
+            ats.iter().map(|at| FreeformPoint { spread: 0.2, ..FreeformPoint::new(xf.inverse() * *at, Color::rgb(1.0, 0.0, 0.0)) }).collect();
+        g.freeform = Some(Freeform { points, lines: vec![vec![0, 1]], mode: FreeformMode::Lines, ..Default::default() });
+    }
+    let ramps = |s: &Session| {
+        let NodeKind::Text(t) = &node(s, id).kind else { panic!("the object is type") };
+        [0, 1].map(|i| {
+            let Paint::Gradient(g) = &t.runs[i].style.fill else { panic!("run {i} has a gradient") };
+            g.freeform.clone().expect("freeform points")
+        })
+    };
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let click_at = |s: &mut Session, p: Point| {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
+        }
+    };
+    let shown = node(&s, id).proxy_freeform(false, None).unwrap().0;
+    for i in [2, 1, 3] {
+        click_at(&mut s, shown.points[i].at);
+    }
+    for (i, f) in ramps(&s).iter().enumerate() {
+        assert_eq!(f.lines, vec![vec![0, 1], vec![2, 1, 3]], "run {i} extends the new active line through the shared point: {:?}", f.lines);
+    }
+    let shown = node(&s, id).proxy_freeform(false, None).unwrap().0;
+    let mut art = None;
+    'search: for j in 0..15 {
+        for i in 0..15 {
+            let p = Point::new(b.x0 + b.width() * (0.04 + 0.92 * i as f64 / 14.0), b.y0 + b.height() * (0.04 + 0.92 * j as f64 / 14.0));
+            if shown.points.iter().any(|pt| pt.at.distance(p) <= 10.0) || shown.nearest_on_lines(p).is_some_and(|h| h.distance <= 10.0) {
+                continue;
+            }
+            art = Some(p);
+            break 'search;
+        }
+    }
+    click_at(&mut s, art.expect("found an art click away from the points and lines"));
+    for (i, f) in ramps(&s).iter().enumerate() {
+        assert_eq!(f.lines, vec![vec![0, 1], vec![2, 1, 3, 4]], "run {i} extends the active line after the shared point: {:?}", f.lines);
+    }
+}
+
+/// On a type object with two runs, clicking two points at the same place starts a line from the
+/// top point in each run, not the lower one at that place.
+#[test]
+fn lines_mode_starts_from_the_top_point_at_a_shared_place_in_each_run() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut s = session();
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "Free", "size": 40}))["id"].as_u64().unwrap());
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    let b = node(&s, id).geometric_bounds().unwrap();
+    let shared = Point::new(b.x0 + b.width() * 0.5, b.y0 + b.height() * 0.5);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("the object is type") };
+    let xf = t.xf;
+    let mut other = t.runs[0].clone();
+    other.text = "form".into();
+    t.runs.push(other);
+    for run in &mut t.runs {
+        let Paint::Gradient(g) = &mut run.style.fill else { panic!("the type has a gradient") };
+        let local = xf.inverse() * shared;
+        let low = FreeformPoint { spread: 0.2, ..FreeformPoint::new(local, Color::rgb(1.0, 0.0, 0.0)) };
+        let top = FreeformPoint { spread: 0.2, ..FreeformPoint::new(local, Color::rgb(0.0, 0.0, 1.0)) };
+        g.freeform = Some(Freeform { points: vec![low, top], lines: vec![], mode: FreeformMode::Lines, ..Default::default() });
+    }
+    let ramps = |s: &Session| {
+        let NodeKind::Text(t) = &node(s, id).kind else { panic!("the object is type") };
+        [0, 1].map(|i| {
+            let Paint::Gradient(g) = &t.runs[i].style.fill else { panic!("run {i} has a gradient") };
+            g.freeform.clone().expect("freeform points")
+        })
+    };
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let click_at = |s: &mut Session, p: Point| {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
+        }
+    };
+    click_at(&mut s, shared);
+    assert_eq!(s.selected_freeform_point(), Some(1), "the top point is selected");
+    let shown = node(&s, id).proxy_freeform(false, None).unwrap().0;
+    let mut art = None;
+    'search: for j in 0..15 {
+        for i in 0..15 {
+            let p = Point::new(b.x0 + b.width() * (0.04 + 0.92 * i as f64 / 14.0), b.y0 + b.height() * (0.04 + 0.92 * j as f64 / 14.0));
+            if shown.points.iter().any(|pt| pt.at.distance(p) <= 10.0) || shown.nearest_on_lines(p).is_some_and(|h| h.distance <= 10.0) {
+                continue;
+            }
+            art = Some(p);
+            break 'search;
+        }
+    }
+    click_at(&mut s, art.expect("found an art click away from the points"));
+    for (i, f) in ramps(&s).iter().enumerate() {
+        assert_eq!(f.lines, vec![vec![1, 2]], "run {i} starts the line at the top point, not the lower point at the same place: {:?}", f.lines);
+    }
 }
 
 /// The Eyedropper samples into a point added to each gradient of a group, also where the point has another index in
@@ -1200,6 +1396,33 @@ fn connect_points_line_keeps_the_active_line_through_a_shared_point() {
     assert!(error.contains("no point 5"), "{error}");
     assert_eq!((points(&s, id), points(&s, other)), (before_first, before_other));
     assert_eq!(s.selected_freeform_point(), Some(5));
+}
+
+/// `connectPoints` with several `ids` returns the line and selects the point of the gradient the
+/// selection shows when it changed, not the first edited gradient's.
+#[test]
+fn connect_points_takes_the_shown_gradients_line_and_point() {
+    let (mut s, a) = freeform_rect();
+    let b = shape(&mut s, "shape.rectangle", 100.0, 100.0, 100.0, 100.0);
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    // B is at the same place and loses its point 0, so A's points 1 and 2 are B's 0 and 1.
+    run(&mut s, "paint.freeform.deletePoint", json!({"ids": [b.0], "index": 0}));
+    // A's existing line leaves the new connection at line 1; B's new connection is line 0.
+    run(&mut s, "paint.freeform.addLine", json!({"ids": [a.0], "points": [0, 3]}));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let f = points(&s, a);
+    let (from_at, to_at) = (f.points[1].at, f.points[2].at);
+    let p = json!({
+        "ids": [b.0, a.0],
+        "from": 1,
+        "to": 2,
+        "fromAt": [from_at.x, from_at.y],
+        "toAt": [to_at.x, to_at.y]
+    });
+    assert_eq!(run(&mut s, "paint.freeform.connectPoints", p)["line"], json!(1), "the shown gradient's new line");
+    assert_eq!(s.selected_freeform_point(), Some(2), "the shown gradient's point index is selected");
+    assert_eq!(points(&s, a).lines, vec![vec![0, 3], vec![1, 2]]);
+    assert_eq!(points(&s, b).lines, vec![vec![0, 1]], "the other edited gradient is connected too");
 }
 
 /// Undoing a connection made by clicking a point selects the point the line started from, so the
