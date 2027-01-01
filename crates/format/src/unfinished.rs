@@ -497,42 +497,47 @@ mod tests {
         assert_eq!(found, if one_letter { vec![copy] } else { vec![] });
     }
 
-    /// A name can have its accents in their letters or as characters of their own, and some file systems take the two
-    /// for one file. Each finds the copies of both there, and only its own copy elsewhere. A file that has the name
-    /// of a stem finds none.
+    /// Two names can differ only in how their accents are stored, and some file systems take them for one file. Each
+    /// finds the copies of both there, and only its own copy elsewhere. A file that has the name of a stem finds none.
     #[test]
     fn copies_of_a_long_name_are_found_however_its_accents_are_stored() {
         use unicode_normalization::UnicodeNormalization as _;
 
-        let dir = vectorcraft_testkit::TempDir::new("copies-of-accents");
-        // Sorted by name, since the copies come in the order of their times.
-        let found = |name: &str| {
-            let mut copies = copies_left_by_a_save(&dir.join(name), |file| file.starts_with(&*dir));
-            copies.sort();
-            copies
-        };
-        std::fs::write(dir.join("\u{e9}"), b"").unwrap();
-        let one_file = dir.join("e\u{301}").exists();
         let long = "-long".repeat(40);
-        // An accent after the part of the name that its stem has, one in that part, a letter whose capital is three
-        // characters, and syllables that are too long only when they are taken apart.
-        let names = [format!("{long}\u{e9}"), format!("\u{e9}{long}"), format!("{long}\u{390}"), "\u{d55c}".repeat(25)];
-        for name in names {
-            let apart: String = name.nfd().collect();
-            let both = [name.as_str(), apart.as_str()];
-            let stems = both.map(|name| temp_stem(&dir.join(name)).unwrap());
+        let pairs = [
+            // After the part of the name that its stem has, and in that part.
+            [format!("{long}\u{e9}"), format!("{long}e\u{301}")],
+            [format!("\u{e9}{long}"), format!("e\u{301}{long}")],
+            // One letter as three characters, and as two different ones. All of them have the same capitals.
+            [format!("{long}\u{390}"), format!("{long}\u{3b9}\u{308}\u{301}")],
+            [format!("{long}\u{390}"), format!("{long}\u{1fd3}")],
+            // Syllables that are too long only when they are taken apart.
+            ["\u{d55c}".repeat(25), "\u{1112}\u{1161}\u{11ab}".repeat(25)],
+        ];
+        for names in pairs {
+            let dir = vectorcraft_testkit::TempDir::new("copies-of-accents");
+            std::fs::write(dir.join("\u{e9}"), b"").unwrap();
+            let one_file = dir.join("e\u{301}").exists();
+            // Sorted by name, since the copies come in the order of their times.
+            let found = |name: &String| {
+                let mut copies = copies_left_by_a_save(&dir.join(name), |file| file.starts_with(&*dir));
+                copies.sort();
+                copies
+            };
+            let stems = names.each_ref().map(|name| temp_stem(&dir.join(name)).unwrap());
             assert_ne!(stems[0], stems[1], "a file system that minds how accents are stored tells them apart");
             let composed = stems.each_ref().map(|stem| stem.nfc().collect::<String>());
             assert_eq!(composed[0], composed[1], "another one takes them for one name");
-            let own = both.map(|name| {
+            let own = names.each_ref().map(|name| {
                 let copy = crate::atomic::temp_path(&dir.join(name)).unwrap().with_extension("old");
                 std::fs::write(&copy, b"old").unwrap();
                 vec![copy]
             });
             let mut all = own.concat();
             all.sort();
-            assert_eq!(both.map(found), if one_file { [all.clone(), all] } else { own }, "{name}");
-            assert_eq!(found(&stems[0]), Vec::<PathBuf>::new(), "{name}");
+            let expected = if one_file { [all.clone(), all] } else { own };
+            assert_eq!(names.each_ref().map(found), expected, "{names:?}");
+            assert_eq!(found(&stems[0]), Vec::<PathBuf>::new(), "{names:?}");
         }
     }
 

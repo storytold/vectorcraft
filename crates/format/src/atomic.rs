@@ -1682,27 +1682,30 @@ pub(crate) fn temp_stem(target: &Path) -> Option<String> {
     let name = exact.to_string_lossy();
     let folded = fold(&name);
     let composed: String = folded.nfc().collect();
-    if name.len().max(folded.len()) <= MAX_STEM_NAME && composed != GENERIC_STEM && !ends_in_letters(&composed) {
-        return Some(name.into_owned());
-    }
-    let letters = name_letters(exact, &folded);
-    // More than sixteen letters leave less room for the start.
-    let start = composed.floor_char_boundary(MAX_STEM_NAME + 16 - letters.len());
-    Some(format!("{}~{letters}", &composed[..start]))
+    let alone = name.len().max(folded.len()) <= MAX_STEM_NAME && composed != GENERIC_STEM && !ends_in_letters(&composed);
+    Some(if alone { name.into_owned() } else { stem_with_letters(exact) })
 }
 
-/// The stems that the files of a save of `target` can have: the one of [`temp_stem`], and the name alone when it
-/// is short and has letters there, which earlier versions left out. A name that is the stem of another file too
-/// does not say whose the files are.
+/// The start of the name `exact`, in lower case with each accent in its letter, and the [`name_letters`] of it.
+fn stem_with_letters(exact: &std::ffi::OsStr) -> String {
+    let folded = fold(&exact.to_string_lossy());
+    let letters = name_letters(exact, &folded);
+    let composed: String = folded.nfc().collect();
+    // More than sixteen letters leave less room for the start.
+    let start = composed.floor_char_boundary(MAX_STEM_NAME + 16 - letters.len());
+    format!("{}~{letters}", &composed[..start])
+}
+
+/// The stems that the files of a save of `target` can have: the one with letters, and the name alone when it is
+/// short. A short name can have both: earlier versions gave it no letters, and the file system can take a name that
+/// is too long for the same one, such as the one with a Kelvin sign for its K. A name that is the stem of another
+/// file too does not say whose the files are.
 pub(crate) fn stems_of(target: &Path) -> Vec<String> {
-    let Some(stem) = temp_stem(target) else { return Vec::new() };
-    let name = target.file_name().unwrap_or_default().to_string_lossy();
-    let of_another = || {
-        let other = name.rsplit_once('~').and_then(|(start, _)| temp_stem(Path::new(start)));
-        other.is_some_and(|other| fold(&other) == fold(&name))
-    };
-    let earlier = (stem != name && name.len() <= MAX_STEM_NAME && !of_another()).then(|| name.to_string());
-    [stem].into_iter().chain(earlier).collect()
+    let Some(exact) = target.file_name() else { return Vec::new() };
+    let (name, folded) = (exact.to_string_lossy(), fold(&exact.to_string_lossy()));
+    let of_another = || name.rsplit_once('~').is_some_and(|(start, _)| fold(&stem_with_letters(start.as_ref())) == folded);
+    let alone = name.len().min(folded.len()) <= MAX_STEM_NAME && !of_another();
+    [stem_with_letters(exact)].into_iter().chain(alone.then(|| name.to_string())).collect()
 }
 
 /// `name` in lower case, with each accent as a character after its letter.
@@ -1710,6 +1713,16 @@ fn fold(name: &str) -> String {
     // Each character on its own, as a file system compares names: in a text, a Σ at the end of a word becomes ς
     // and not σ.
     name.nfd().flat_map(char::to_lowercase).collect()
+}
+
+/// The capital of `c`, or its small letter when the capital is several characters. The capital of ΐ is the one of an
+/// iota with two accents after it, which is another way to store the letter.
+fn capital(c: char) -> char {
+    let mut capitals = c.to_uppercase();
+    match (capitals.next(), capitals.next()) {
+        (Some(capital), None) => capital,
+        _ => c.to_lowercase().next().unwrap_or(c),
+    }
 }
 
 /// Whether `composed`, a name in lower case with each accent in its letter, ends in a `~` and letters as
@@ -1744,9 +1757,8 @@ fn name_letters(exact: &std::ffi::OsStr, folded: &str) -> String {
     };
     let mut letters = String::new();
     if beyond_ascii {
-        // In capitals, so that case makes no difference. The slash after each character tells one such as ΐ, whose
-        // capital is three characters, from a letter with two accents after it.
-        let stored: String = exact.to_string_lossy().chars().flat_map(|c| c.to_uppercase().chain(['/'])).collect();
+        // In capitals, so that case makes no difference.
+        let stored: String = exact.to_string_lossy().chars().map(capital).collect();
         let stored = hash(stored.as_bytes());
         letters.extend((0..16).map(|at: u32| DOTTED[usize::from((stored >> at) & 1 == 1)]));
     }
@@ -1874,11 +1886,24 @@ mod tests {
         let stem = temp_stem(&path).unwrap();
         assert_eq!(stem, format!("{}~LKkPaDiEaAjFJDGF", "a".repeat(180)));
         let accents = temp_stem(Path::new(&"\u{e9}".repeat(127))).unwrap();
-        let dotted = "0001000110111110".replace('0', DOTTED[0]).replace('1', DOTTED[1]);
+        let dotted = "1001110101110101".replace('0', DOTTED[0]).replace('1', DOTTED[1]);
         assert_eq!(accents, format!("{}~{dotted}PlkGPbgbKpNJGaGP", "\u{e9}".repeat(66)));
         for stem in [stem, accents] {
             let longest = format!(".{stem}.{}-{}w{}.{UNFINISHED_MARK}", u32::MAX, u64::MAX, host_hash());
             assert_eq!(longest.len(), 250, "{stem}");
+        }
+    }
+
+    /// Some file systems take the Kelvin sign for a K, which has fewer bytes. So a name can be too long for the files
+    /// of a save while the same name with the K is not. Each of the two looks for the stem of the other too.
+    #[test]
+    fn a_name_that_is_too_long_in_one_spelling_looks_for_the_stem_of_the_other() {
+        let [short, long] = ["K", "\u{212a}"].map(|sign| PathBuf::from(format!("{}{sign}.svg", "a".repeat(175))));
+        let [alone, lettered] = [&short, &long].map(|path| temp_stem(path).unwrap());
+        assert_eq!([alone.len(), lettered.len()], [180, 197]);
+        for (path, other) in [(&short, &lettered), (&long, &alone)] {
+            let stems = stems_of(path);
+            assert!(stems.iter().any(|stem| fold(stem) == fold(other)), "{other} is not one of {stems:?}");
         }
     }
 
