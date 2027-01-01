@@ -129,6 +129,14 @@ impl Pen {
     }
 }
 
+/// The outline to invert in place of a stroke that is too thin to show as an inversion ([`Scene::widened`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Wide {
+    path: BezPath,
+    /// Whether the outline keeps lobes that are normally cut away ([`stroke::with_lobe_fallback`]).
+    lobes: bool,
+}
+
 /// One drawing operation, in document space.
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
@@ -138,9 +146,7 @@ pub(crate) enum Op {
         rgb: [u8; 3],
         /// The solid paint `rgb` comes from (`None`: a gradient's or pattern's one colour).
         paint: Option<Paint>,
-        /// The outline to invert in place of `path`, for a stroke that is too thin to show as an inversion
-        /// ([`Scene::widened`]).
-        wide: Option<BezPath>,
+        wide: Option<Wide>,
     },
     Stroke {
         path: BezPath,
@@ -188,7 +194,12 @@ impl Op {
     /// Place this operation, drawn in the space of a pattern's tile, by the tile's placement `m`.
     fn place(&mut self, m: Affine) {
         match self {
-            Op::Fill { path, wide, .. } => std::iter::once(path).chain(wide).for_each(|path| path.apply_affine(m)),
+            Op::Fill { path, wide, .. } => {
+                path.apply_affine(m);
+                if let Some(wide) = wide {
+                    wide.path.apply_affine(m);
+                }
+            }
             Op::Invert { path, .. } | Op::Clip { path, .. } | Op::Unpainted { path } => path.apply_affine(m),
             Op::Stroke { path, pen } => {
                 path.apply_affine(m);
@@ -216,10 +227,17 @@ fn white_inverts(mode: BlendMode) -> bool {
 }
 
 /// The area that `op` paints white, and its fill rule. A stroke is at least [`LEAST_INVERTED`] device units of
-/// `unit` points wide. `None` for an operation that paints another color or no area.
+/// `unit` points wide. Lobes that the area keeps are noted ([`stroke::note_lobe_fallback`]). `None` for an operation
+/// that paints another color or no area.
 fn white_area(op: &Op, unit: f64) -> Option<(BezPath, FillRule)> {
     match op {
-        Op::Fill { path, rule, rgb: WHITE, wide, .. } => Some((wide.as_ref().unwrap_or(path).clone(), *rule)),
+        Op::Fill { rule, rgb: WHITE, wide: Some(wide), .. } => {
+            if wide.lobes {
+                stroke::note_lobe_fallback();
+            }
+            Some((wide.path.clone(), *rule))
+        }
+        Op::Fill { path, rule, rgb: WHITE, wide: None, .. } => Some((path.clone(), *rule)),
         Op::Stroke { path, pen } if pen.rgb == WHITE && pen.width > 0.0 => {
             let width = pen.width.max(LEAST_INVERTED * unit);
             // As fine as the outline of a stroke that a PICT paints.
@@ -364,11 +382,12 @@ pub(crate) struct Scene<'a> {
     /// Whether the current object is an element of a knockout group: it does not mix with the elements
     /// below it.
     knockout: bool,
-    /// Whether the current object or one around it has a blending mode in which white inverts ([`white_inverts`]).
+    /// Whether the current fill or stroke, its object or an object around that has a blending mode in which white
+    /// inverts ([`white_inverts`]).
     inverting: bool,
     warnings: Vec<String>,
     /// Counts each warning about a change in appearance, each object that [`fades`] and each stroke that is too thin
-    /// to invert ([`Self::outlined`]). It counts repeated warnings and excludes clipping warnings. Clip operations
+    /// to invert ([`Self::widened`]). It counts repeated warnings and excludes clipping warnings. Clip operations
     /// record the clipping.
     changes: usize,
     /// Decoded images by key, the color they are written in ([`ImageColor::key`]), if a fill gives
@@ -1009,33 +1028,29 @@ impl<'a> Scene<'a> {
             self.ops.push(Op::Unpainted { path: bp.clone() });
         }
         let bounds = bp.bounding_box();
+        let inverting = self.inverting;
         for item in &n.appearance.items {
+            self.inverting = inverting || white_inverts(item.blend());
             let (first, painted, changes) = (self.ops.len(), self.painted, self.changes);
-            let blend = match item {
+            match item {
                 i if i.paint().is_none() || self.is_clear(i.opacity()) => continue,
                 AppearanceItem::Stroke(st) if off && st.visible && st.width > 0.0 && st.width.is_finite() => {
                     self.brush_stroke(bp, st);
-                    st.blend
                 }
                 _ if off => continue,
-                AppearanceItem::Fill(f) if f.visible => {
-                    self.fill(bp, rule, &f.paint, f.opacity, bounds);
-                    f.blend
-                }
-                AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 && st.width.is_finite() => {
-                    self.stroke(bp, rule, st, bounds);
-                    st.blend
-                }
+                AppearanceItem::Fill(f) if f.visible => self.fill(bp, rule, &f.paint, f.opacity, bounds),
+                AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 && st.width.is_finite() => self.stroke(bp, rule, st, bounds),
                 _ => continue,
-            };
+            }
             let changed = self.changes > changes;
             if self.painted > painted {
-                self.blend(blend, first, changes);
+                self.blend(item.blend(), first, changes);
             }
             if changed || matches!(item.paint(), Paint::Pattern { .. }) {
                 self.doubt(first);
             }
         }
+        self.inverting = inverting;
     }
 
     /// Fill `bp` with `paint` at `opacity`; `bounds` places a gradient that isn't placed.
@@ -1334,8 +1349,7 @@ impl<'a> Scene<'a> {
     /// inverted is at least [`LEAST_INVERTED`] device units wide at its widest point. In a tile that is stretched or
     /// slanted, a thinner one has no one width on the page. It counts as a change, so it is not inverted.
     fn widened(&mut self, st: &StrokeLayer) -> Option<StrokeLayer> {
-        let inverting = self.inverting || white_inverts(st.blend);
-        let device = self.inverts.filter(|_| inverting && matches!(st.paint, Paint::Solid { .. }))?;
+        let device = self.inverts.filter(|_| self.inverting && matches!(st.paint, Paint::Solid { .. }))?;
         let least = LEAST_INVERTED * device.unit;
         let widest = st.profile.as_ref().map_or(1.0, widest_point);
         // The least that the tile widens a stroke in any direction.
@@ -1373,7 +1387,8 @@ impl<'a> Scene<'a> {
                 if let Some(widened) = self.widened(st)
                     && let Some(Op::Fill { wide, .. }) = self.ops.get_mut(at)
                 {
-                    *wide = Some(stroke::without_lobe_fallback(|| outline(&widened)));
+                    let (path, lobes) = stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(|| outline(&widened)));
+                    *wide = Some(Wide { path, lobes });
                 }
                 return;
             }
@@ -1590,7 +1605,9 @@ fn painted_bounds(n: &Node) -> Option<Rect> {
 /// end) with fewer shapes, when every tile drew the same plain fills: each tile's clip is left out
 /// where what it clips lies inside it already, then the n-th fill of every tile becomes one path.
 /// The tiles don't overlap ([`tiles_apart`]), so the picture is the same. The outline of each tile is
-/// dropped once it is in its merged path. → whether they merged; `ops` is unchanged when they did not.
+/// dropped once it is in its merged path. The outlines to invert ([`Wide`]) are merged the same way, and
+/// one can reach past the clip by about a device unit. → whether they merged; `ops` is unchanged when they
+/// did not.
 fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
     let Some(&first) = starts.first() else { return false };
     let ends = starts.iter().skip(1).copied().chain([ops.len()]);
@@ -1603,7 +1620,7 @@ fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
         }
     }
     let look = |at: usize| match ops.get(at) {
-        Some(Op::Fill { rule, rgb, .. }) => Some((*rule, *rgb)),
+        Some(Op::Fill { rule, rgb, wide, .. }) => Some((*rule, *rgb, wide.is_some())),
         _ => None,
     };
     let Some((shape, rest)) = tiles.split_first() else { return false };
@@ -1614,11 +1631,17 @@ fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
     let mut merged: Vec<Op> = Vec::with_capacity(shape.len());
     for tile in tiles {
         for (k, op) in ops.get_mut(tile).into_iter().flatten().enumerate() {
-            let Op::Fill { path, rule, rgb, .. } = op else { continue };
-            let path = std::mem::take(path);
+            let Op::Fill { path, rule, rgb, wide, .. } = op else { continue };
+            let (path, wide) = (std::mem::take(path), wide.take());
             match merged.get_mut(k) {
-                Some(Op::Fill { path: all, .. }) => all.extend(path),
-                _ => merged.push(Op::Fill { path, rule: *rule, rgb: *rgb, paint: None, wide: None }),
+                Some(Op::Fill { path: all, wide: all_wide, .. }) => {
+                    all.extend(path);
+                    if let (Some(all), Some(wide)) = (all_wide, wide) {
+                        all.path.extend(wide.path);
+                        all.lobes |= wide.lobes;
+                    }
+                }
+                _ => merged.push(Op::Fill { path, rule: *rule, rgb: *rgb, paint: None, wide }),
             }
         }
     }
@@ -1853,6 +1876,46 @@ mod merge_tests {
             let before = paths(&mixed);
             assert!(!merge_tiles(&mut mixed, &[0, 1]));
             assert_eq!(paths(&mixed), before);
+        }
+    }
+
+    /// The outlines to invert of tiles that merge are merged too, and one that kept its lobes counts for all.
+    /// A tile with such an outline and one without do not merge.
+    #[test]
+    fn tiles_merge_with_their_outlines_to_invert() {
+        let square = |x: f64, side: f64| poly(&[(x, 0.0), (x + side, 0.0), (x + side, side), (x, side)]);
+        let thin = |x: f64, lobes: Option<bool>| {
+            let wide = lobes.map(|lobes| Wide { path: square(x, 2.0), lobes });
+            Op::Fill { path: square(x, 1.0), rule: FillRule::NonZero, rgb: WHITE, paint: None, wide }
+        };
+        for lobes in [[false, false], [false, true], [true, false]] {
+            let mut ops = vec![thin(0.0, Some(lobes[0])), thin(20.0, Some(lobes[1]))];
+            assert!(merge_tiles(&mut ops, &[0, 1]));
+            let [Op::Fill { path, wide: Some(wide), .. }] = ops.as_slice() else { panic!("{ops:?}") };
+            let both = |side: f64| -> BezPath { square(0.0, side).into_iter().chain(square(20.0, side)).collect() };
+            assert_eq!((path, &wide.path, wide.lobes), (&both(1.0), &both(2.0), lobes.contains(&true)));
+        }
+        let mut mixed = vec![thin(0.0, Some(false)), thin(20.0, None)];
+        assert!(!merge_tiles(&mut mixed, &[0, 1]) && mixed.len() == 2, "{mixed:?}");
+    }
+
+    /// An inversion by an outline that kept its lobes reports them. A stroke that stays white is not drawn by that
+    /// outline.
+    #[test]
+    fn the_lobes_of_an_outline_to_invert_are_reported_with_its_inversion() {
+        let doc = Document::new_with_mode(100.0, 100.0, ColorMode::Rgb);
+        let square = |from: f64, side: f64| poly(&[(from, from), (from + side, from), (from + side, from + side), (from, from + side)]);
+        for (below, lobes) in [(true, true), (true, false), (false, true)] {
+            let mut scene = Scene::new(&doc, doc.artboards[0].rect, true).with_inversions(16.0, f64::INFINITY);
+            if below {
+                scene.ops.push(Op::Fill { path: square(0.0, 100.0), rule: FillRule::NonZero, rgb: [255, 0, 0], paint: None, wide: None });
+            }
+            let first = scene.ops.len();
+            let wide = Some(Wide { path: square(40.0, 2.0), lobes });
+            scene.ops.push(Op::Fill { path: square(40.0, 1.0), rule: FillRule::NonZero, rgb: WHITE, paint: None, wide });
+            let ((), reported) = stroke::with_lobe_fallback(|| scene.blend(BlendMode::Difference, first, 0));
+            let inverted = matches!(scene.ops.last(), Some(Op::Invert { path, .. }) if *path == square(40.0, 2.0));
+            assert_eq!((inverted, reported), (below, below && lobes), "{below}, {lobes}: {:?}", scene.ops);
         }
     }
 }

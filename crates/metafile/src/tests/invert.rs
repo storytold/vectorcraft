@@ -318,6 +318,37 @@ fn a_thin_stroke_on_one_side_of_its_path_in_a_tile_is_inverted_wide_enough_or_st
     }
 }
 
+/// The tiles of a fill that inverts as a whole are one path. The fill, its object or a group around it can have the
+/// blending mode. Each tile has a frame inside of a square that starts at 3 points, its stroke 0.05 points wide.
+#[test]
+fn a_thin_stroke_in_the_tiles_of_an_inverted_fill_is_inverted_wide_enough_or_stays_white() {
+    let frame = framed(Rect::new(3.0, 3.0, 9.0, 9.0), 0.05, StrokeAlign::Inside);
+    for (xf, inverts) in [(Affine::IDENTITY, true), (Affine::scale_non_uniform(1.0, 0.5), false)] {
+        let filled = || rect(SHAPE, Paint::Pattern { pattern: "tile".into(), xf });
+        let mut own = filled();
+        own.appearance.fill_mut().unwrap().blend = BlendMode::Difference;
+        for (name, art) in [("the fill's", own), ("the object's", difference(filled())), ("a group's", difference(group(vec![filled()])))] {
+            let mut def = PatternDef::new("tile", vec![Arc::new(frame.clone())]);
+            def.tile = Rect::new(0.0, 0.0, 12.0, 12.0);
+            let mut d = page(vec![ground(), art]);
+            d.patterns.push(def);
+            let (ops, warnings) = written(&d, true);
+            let paths: Vec<&BezPath> = ops.iter().filter_map(|op| if let Op::Invert { path, .. } = op { Some(path) } else { None }).collect();
+            if inverts {
+                // The least width is 0.088 points, in each of two tiles.
+                let [path] = paths[..] else { panic!("{name}: {ops:?}") };
+                let inside = |x: f64| path.winding(Point::new(x, 42.0)) != 0;
+                for left in [39.0, 51.0] {
+                    assert!(inside(left + 0.02) && inside(left + 0.08) && !inside(left + 0.1), "{name}, {left}: {path:?}");
+                }
+                assert!(warnings.is_empty(), "{name}: {warnings:?}");
+            } else {
+                assert!(paths.is_empty() && warnings == [BLENDING], "{name}: {ops:?}, {warnings:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn white_art_inverts_where_a_shape_lies_under_all_of_it() {
     let oval = || path(shapes::ellipse(SHAPE), white(), Paint::None, 0.0);
