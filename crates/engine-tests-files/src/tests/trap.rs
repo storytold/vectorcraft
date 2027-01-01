@@ -42,6 +42,11 @@ fn near(a: f64, b: f64) -> bool {
     (a - b).abs() < 0.02
 }
 
+/// The box of the letters of `text` as they are laid out, which a gradient without a place fits.
+fn laid_out(text: &TextObject) -> Rect {
+    vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text).bounds
+}
+
 /// The traps of the trap group the command made.
 fn traps(s: &Session, v: &Value) -> Vec<Node> {
     let g = node(s, ids(v)[0]);
@@ -418,7 +423,7 @@ fn a_gradient_on_type_goes_on_where_the_type_shows_it() {
     assert_eq!(t.len(), 1);
     let NodeKind::Text(text) = node(&s, id).kind else { panic!("type stays type") };
     let mut want = ramp;
-    want.pin(text.local_bounds());
+    want.pin(laid_out(&text));
     want.transform(text.xf);
     assert_eq!(t[0].appearance.fill_paint(), Paint::Gradient(Box::new(want)), "placed in the document, not in the type's own space");
 }
@@ -433,7 +438,7 @@ fn a_gradient_on_type_in_a_moved_group_goes_on_where_the_effect_shows_it() {
     let mut text = TextObject::point(Point::new(65.0, 25.0), "H", style);
     text.xf = Affine::rotate_about(0.4, Point::new(70.0, 20.0)) * text.xf;
     let mut want = ramp;
-    want.pin(text.local_bounds());
+    want.pin(laid_out(&text));
     want.transform(Affine::translate((5.0, 0.0)) * text.xf);
     let g = s
         .edit("type", |d, _| {
