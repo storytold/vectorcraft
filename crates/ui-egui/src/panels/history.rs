@@ -246,8 +246,9 @@ impl ThumbSource<BookmarkThumb> for BookmarkThumbs {
         self.state(key).map(|state| Arc::new(state.clone()) as Arc<dyn std::any::Any + Send + Sync>)
     }
 
-    /// The state's identity (a bookmark that follows its state to a new document draws again), the
-    /// state's color settings with the installed plug-ins, stroke trimming and the text layout inputs.
+    /// The state's identity (a bookmark that follows its state to a new document draws again), what
+    /// pictures in the state's color settings show besides it ([`super::picture_key_of`]), stroke
+    /// trimming and the text layout inputs.
     fn revision(&self, key: &BookmarkThumb, _request: &ThumbRequest) -> Revision {
         let state = self.state(key);
         let at = state.map_or(0, |state| state.as_ptr() as usize);
@@ -259,12 +260,14 @@ impl ThumbSource<BookmarkThumb> for BookmarkThumbs {
         let Some(doc) = self.state(key).and_then(Weak::upgrade) else { return ThumbRender::Blank };
         let (side, cms) = (request.side, state_colors(&doc));
         let trim = self.trim & 1 != 0;
+        // The job shows pure black as the canvas did when the picture was asked for.
+        let options = picture_options();
         ThumbRender::Later(Box::new(move |cancel| {
             if cancel.is_cancelled() {
                 return Err(craft::ui::primitives::LoadFailure::Message("cancelled".to_owned()));
             }
             let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
-            let picture = vectorcraft_color::cms::with_active(cms, || with_trim_inner_lobes(trim, || render_state(&doc, side)));
+            let picture = vectorcraft_color::cms::with_active(cms, || with_trim_inner_lobes(trim, || render_state(&doc, side, &options)));
             Ok(LoadedPicture::Image(crate::canvas::color_image_owned(picture)))
         }))
     }
@@ -282,17 +285,23 @@ fn picture_region(doc: &Document) -> DRect {
     artboards.or_else(|| doc.art_bounds_without_template_layers()).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0))
 }
 
-/// The picture of `doc` with its longest side `side` pixels: the artboards and the art inside
-/// them, as exported (template layers and guides left out).
-fn render_state(doc: &Document, side: u32) -> vectorcraft_render::Rendered<Vec<u32>> {
+/// How a bookmark's picture asked for now is drawn: the artboards and the art inside them, as
+/// exported (template layers and guides left out), but with pure CMYK black as the canvas shows it.
+fn picture_options() -> vectorcraft_render::RenderOptions {
+    let preview = vectorcraft_render::RenderOptions::for_preview();
+    vectorcraft_render::RenderOptions { skip_templates: true, image_mips: true, trim: true, ..preview }
+}
+
+/// The picture of `doc` with its longest side `side` pixels, drawn with `options`
+/// ([`picture_options`]).
+fn render_state(doc: &Document, side: u32, options: &vectorcraft_render::RenderOptions) -> vectorcraft_render::Rendered<Vec<u32>> {
     thread_local! {
         static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
     }
     let region = picture_region(doc);
     let scale = f64::from(side) / region.width().max(region.height()).max(f64::EPSILON);
-    let options = vectorcraft_render::RenderOptions { skip_templates: true, image_mips: true, trim: true, ..Default::default() };
     let doc = doc.without_template_sublayers();
-    RENDERER.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options))
+    RENDERER.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, options))
 }
 
 /// The name of the store of the [`bookmark_thumbnails`].
@@ -731,6 +740,11 @@ mod tests {
     use craft::ui::contract::Role;
 
     include!("../tests/support/panels/history/tests.rs");
+
+    /// The picture a bookmark of `doc` gets now, its longest side `side` pixels.
+    fn drawn(doc: &Document, side: u32) -> vectorcraft_render::Rendered<Vec<u32>> {
+        render_state(doc, side, &picture_options())
+    }
 
     /// A step named after a style lists the template's translation with the style's name in it as
     /// the document holds it, also when the name looks like a template, like a step with a row of
@@ -1348,8 +1362,8 @@ mod tests {
         let request = ThumbRequest::for_cell(32.0, 1.0);
         let ThumbRender::Later(job) = source.render(&key, &request) else { panic!("expected a deferred picture") };
         let Ok(LoadedPicture::Image(image)) = job(&craft::host::queue::Cancel::new()) else { panic!("expected the picture") };
-        let expected = crate::canvas::color_image_owned(render_state(&st.history.undo[1].doc, request.side));
-        let current = crate::canvas::color_image_owned(render_state(&st.doc, request.side));
+        let expected = crate::canvas::color_image_owned(drawn(&st.history.undo[1].doc, request.side));
+        let current = crate::canvas::color_image_owned(drawn(&st.doc, request.side));
         assert_ne!(expected.pixels, current.pixels);
         assert_eq!(image.pixels, expected.pixels);
     }
@@ -1377,7 +1391,7 @@ mod tests {
         let ThumbRender::Later(job) = source.render(&key, &request) else { panic!("expected a deferred picture") };
         let draw = |doc: &Document| {
             vectorcraft_color::cms::with_active(state_colors(doc), || {
-                with_trim_inner_lobes(source.trim & 1 != 0, || crate::canvas::color_image_owned(render_state(doc, request.side)))
+                with_trim_inner_lobes(source.trim & 1 != 0, || crate::canvas::color_image_owned(drawn(doc, request.side)))
             })
         };
         let expected = {
@@ -1559,14 +1573,29 @@ mod tests {
         assert_eq!(changed, source.revision(&key, &request));
     }
 
+    /// A bookmark's picture shows pure CMYK black as the canvas does.
+    #[test]
+    fn a_bookmarks_picture_follows_the_black_on_screen() {
+        use crate::testing::black_on_screen;
+        if !crate::testing::in_own_process("panels::history::tests::a_bookmarks_picture_follows_the_black_on_screen") {
+            return;
+        }
+        let doc = Arc::new(black_on_screen::page());
+        let (key, request) = (BookmarkThumb { uid: 1, id: 1 }, ThumbRequest::for_cell(20.0, 1.0));
+        black_on_screen::assert_followed(|| {
+            let source = BookmarkThumbs { states: vec![(key.id, Arc::downgrade(&doc))], trim: 0, layout_inputs: 0 };
+            (source.revision(&key, &request), source.render(&key, &request))
+        });
+    }
+
     /// A bookmark's picture leaves template sublayers out of a layer's own fill, as an export does.
     #[test]
     fn a_bookmarks_picture_leaves_template_sublayers_out_of_a_layers_fill() {
         let ink = |template| {
-            let picture = render_state(&crate::testing::filled_layer_with_sublayer(template), 64);
+            let picture = drawn(&crate::testing::filled_layer_with_sublayer(template), 64);
             picture.pixels.iter().filter(|p| **p >> 24 != 0).count()
         };
-        let blank = render_state(&Document::new(100.0, 100.0), 64).pixels.iter().filter(|p| **p >> 24 != 0).count();
+        let blank = drawn(&Document::new(100.0, 100.0), 64).pixels.iter().filter(|p| **p >> 24 != 0).count();
         assert_eq!(ink(true), blank);
         assert!(ink(false) > blank, "an ordinary sublayer is drawn");
     }
@@ -1578,7 +1607,7 @@ mod tests {
     fn a_bookmarks_picture_without_artboards_is_measured_without_template_layers() {
         let picture = |mut doc: Document| {
             doc.artboards.clear();
-            render_state(&doc, 64)
+            drawn(&doc, 64)
         };
         let filled = |template| {
             let picture = picture(crate::testing::art_with_far_layers(template));
@@ -1609,10 +1638,10 @@ mod tests {
         let key = |id| BookmarkThumb { uid: st.uid, id };
         let request = ThumbRequest::for_cell(32.0, 1.0);
         assert_ne!(source.revision(&key(ids[0]), &request), source.revision(&key(ids[1]), &request));
-        let ink = |doc: &Document| render_state(doc, 64).pixels.iter().filter(|p| **p >> 24 != 0).count();
+        let ink = |doc: &Document| drawn(doc, 64).pixels.iter().filter(|p| **p >> 24 != 0).count();
         let (empty, two) = (ink(&st.history.undo[0].doc), ink(&st.doc));
         assert!(two > empty, "the state with the art draws more ({two} against {empty})");
-        let picture = render_state(&st.doc, 64);
+        let picture = drawn(&st.doc, 64);
         assert_eq!(picture.width.max(picture.height), 64);
         let gone = BookmarkThumbs { states: vec![(ids[0], Weak::new())], trim: 0, layout_inputs: source.layout_inputs };
         assert!(matches!(gone.render(&key(ids[0]), &request), ThumbRender::Blank));

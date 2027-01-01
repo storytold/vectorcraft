@@ -34,6 +34,7 @@ pub mod dwg;
 mod expansion_test;
 pub mod hpgl;
 pub mod import;
+mod note_kind;
 mod rendition;
 mod scene;
 
@@ -47,6 +48,7 @@ pub use import::{
     DxfInfo, ImportOptions, Imported, MAX_XREF_BYTES, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefData, XrefFile, Xrefs, import, import_from,
     import_or_fitted, import_with, info, info_of, is_dxf, xref_lookups,
 };
+pub use note_kind::is_loss;
 
 /// How deep symbols, blocks and brush art may nest in one another (deeper art is left out).
 const MAX_NEST: u32 = 8;

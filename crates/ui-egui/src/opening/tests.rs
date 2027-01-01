@@ -441,6 +441,64 @@ fn a_file_asked_for_again_while_it_is_read_opens_once() {
     assert_eq!(app.session.documents().len(), 1);
 }
 
+/// A document saved to a file while that file is read to open: the read one does not open as a second document of the
+/// file, and the saved one comes to the front.
+#[test]
+fn a_file_saved_to_while_it_is_read_opens_as_the_saved_document() {
+    let dir = crate::tests_folder::Folder::new("ui-opening-saved-meanwhile");
+    let read = bytes("Read");
+    let file = dir.file("Poster.vectorcraft", &read);
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("file.new", json!({"width": 30, "height": 30})).unwrap();
+    app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    let front = app.session.active().unwrap().uid;
+    start(&mut app, &file, read);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let saved = app.session.active().unwrap().uid;
+    app.run("document.save", json!({"path": file})).unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    open_ready(&mut app);
+    let documents: Vec<_> = app.session.documents().iter().map(|st| (st.uid, st.path.clone())).collect();
+    assert_eq!(documents, [(saved, Some(file)), (front, None)]);
+    assert_eq!(app.session.active().unwrap().uid, saved);
+}
+
+/// A read opens the original file when the save to that path fails.
+#[test]
+fn a_file_read_while_a_save_to_it_is_running_opens_when_the_save_fails() {
+    let dir = crate::tests_folder::Folder::new("ui-opening-failed-save");
+    let read = bytes("Original");
+    let file = dir.file("Poster.vectorcraft", &read);
+    let services = Services { write_shared: Some(Arc::new(|_, _| Err("write failed".into()))), ..Services::default() };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    crate::testing::background::with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
+    app.run("file.new", json!({"width": 30, "height": 30})).unwrap();
+    assert_eq!(app.run("file.saveAs", json!({"path": file})).unwrap()["background"], true);
+    start(&mut app, &file, read);
+    open_ready(&mut app);
+
+    assert!(app.background.own_files().next().is_none());
+    assert_eq!(app.session.documents().len(), 2);
+    assert!(app.session.documents()[0].path.is_none());
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some(file.as_str()));
+}
+
+/// A page of a PDF opens as an untitled document, also when another document was saved to the PDF while it was read.
+#[test]
+fn a_page_of_a_pdf_saved_to_while_it_is_read_opens() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+    let read = pdf_with(&[PdfPage::new(100.0, 100.0, "0 0 10 10 re f")], &[], None);
+    let dir = crate::tests_folder::Folder::new("ui-opening-page-saved-meanwhile");
+    let file = dir.file("Pages.pdf", &read);
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("file.new", json!({"width": 30, "height": 30})).unwrap();
+    start_with(&mut app, &file, read, json!({"page": 1}));
+    app.run("document.save", json!({"path": file})).unwrap();
+    open_ready(&mut app);
+    let files: Vec<_> = app.session.documents().iter().map(|st| st.path.clone()).collect();
+    assert_eq!(files, [Some(file), None]);
+}
+
 /// The steps the open documents have to undo.
 fn undo_steps(app: &VectorcraftApp) -> Vec<usize> {
     app.session.documents().iter().map(|d| d.history.undo.len()).collect()

@@ -212,10 +212,11 @@ fn find(app: &VectorcraftApp, uid: u64) -> Option<&ClosedDocument> {
     app.session.closed_documents().iter().find(|c| c.uid() == uid)
 }
 
-/// Brings the tab that has the file `path` open to the front, when there is one. The closed
-/// document stays on the list while what is kept of it is not what the file holds: it has unsaved
+/// Brings the tab that has the file `path` open to the front, when there is one, after a running save to that file. The
+/// closed document stays on the list while what is kept of it is not what the file holds: it has unsaved
 /// changes, or the file has changed. On the web `path` is only a name, which two files can share.
 fn show_open(app: &mut VectorcraftApp, uid: u64, path: &str) -> Result<Option<Value>, String> {
+    io::wait_for_save_of(app, path)?;
     let canonical = std::fs::canonicalize(path).ok();
     let Some(index) = io::document_index_for_path(app, path, canonical.as_deref(), &Value::Null) else { return Ok(None) };
     let Some(r) = app.session.activated_reply(index) else { return Ok(None) };

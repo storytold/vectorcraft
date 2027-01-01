@@ -2853,6 +2853,7 @@ impl Writer<'_> {
         };
         let items = n.appearance.items.iter().map(|i| reach(i.effects())).fold(0.0, f64::max);
         let effects = reach(&n.appearance.effects) + items;
+        // test-lint: allow brush-reach `paint_box` adds the live effects in the brush art of the whole object
         let own = PaintReach { all: effects + vectorcraft_brush::reach(symbols, n), effects };
         if vectorcraft_doc::live::is_live(n) {
             if depth >= MAX_REACH_DEPTH {
@@ -6268,7 +6269,7 @@ mod placed_art_tests {
     #[test]
     fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
         let written = |d: &Document, room| {
-            let write = || super::super::write(d, d, &Default::default(), None, "", None, None).0;
+            let write = || super::super::write(d, d, &Default::default(), None, "", (None, None), None).0;
             let out = vectorcraft_doc::live::with_generation_budget(room, write);
             let warned = out.warnings.iter().any(|w| w == REPEATER_UNDISTORTED);
             (out.svg, warned)

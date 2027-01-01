@@ -1606,7 +1606,9 @@ pub(crate) struct ShortcutsDialogState {
 pub(crate) fn open(app: &mut VectorcraftApp) {
     let (min, max) = vectorcraft_engine::KEY_HOLD_DELAY_RANGE;
     let prefs = &app.session.prefs;
-    let hold = HoldSetting::new(prefs.hold_shortcuts, prefs.key_hold_delay(), min..=max);
+    // The first pass has a range of delays that ends a rounding step above that of the later ones, by which `show` finds
+    // that Cancel put this setting back.
+    let hold = HoldSetting::new(prefs.hold_shortcuts, prefs.key_hold_delay(), min..=max.next_up());
     app.shortcuts_dialog = Some(Box::new(ShortcutsDialogState {
         state: DialogState::new(),
         keymap: None,
@@ -1721,16 +1723,11 @@ fn leave_deleted_set(keymap: &mut Keymap, sets: &mut Profiles, shared: &mut Stri
     keymap.set_overrides(sets.active_overrides(&BUILTINS).clone());
 }
 
-/// The sets that Cancel would bring back now, those of the last Save or of the start, or `None` once Cancel has closed
-/// the dialog. Cancel after a Save reports [`Outcome::Ok`] as OK does, so this runs Cancel on a copy: only a dialog that
-/// Cancel has not closed still has a hold setting to put back.
-fn sets_on_cancel(ui: &egui::Ui, keymap: &Keymap, sets: &Profiles, state: &DialogState, options: &Options) -> Option<Profiles> {
-    let (mut keymap, mut sets, mut state) = (keymap.clone(), sets.clone(), state.clone());
-    // No dialog opens with this delay range.
-    let unset = HoldSetting::new(false, 0.0, 0.0..=0.0);
-    let mut hold = unset.clone();
+/// The sets that Cancel would bring back now, those of the last Save or of the start: runs Cancel on a copy.
+fn sets_on_cancel(ui: &egui::Ui, keymap: &Keymap, sets: &Profiles, state: &DialogState, hold: &HoldSetting, options: &Options) -> Profiles {
+    let (mut keymap, mut sets, mut state, mut hold) = (keymap.clone(), sets.clone(), state.clone(), hold.clone());
     dialog(&mut keymap, &mut sets, &mut hold, options).cancel(ui, &mut state);
-    (hold != unset).then_some(sets)
+    sets
 }
 
 /// Keyboard Shortcuts for this pass, while it is open: the review or the set waiting for it, the
@@ -1796,11 +1793,15 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         )))
     });
     read_keyed_value_commands(keymap);
+    let delays = hold.range.clone();
     let outcome = with_env(ui, |env| env.words = words, |ui| dialog(keymap, sets, hold, &options).show(ui, state)).outcome;
-    let closed = matches!(outcome, Some(Outcome::Ok | Outcome::Cancel));
-    let asks_cancel = closed || (outcome.is_some() && cancel_point.sets_changed(sets));
-    let on_cancel = if asks_cancel { sets_on_cancel(ui, keymap, sets, state, &options) } else { None };
-    let cancelled = closed && on_cancel.is_none();
+    // Cancel after a Save reports `Outcome::Ok` as OK does. Only Cancel puts back the whole hold setting that the dialog
+    // opened with, and with it the range of delays from `open`.
+    let cancelled = matches!(outcome, Some(Outcome::Cancel)) || hold.range != delays;
+    let (min, max) = vectorcraft_engine::KEY_HOLD_DELAY_RANGE;
+    hold.range = min..=max;
+    let asks_cancel = !cancelled && (matches!(outcome, Some(Outcome::Ok)) || (outcome.is_some() && cancel_point.sets_changed(sets)));
+    let on_cancel = asks_cancel.then(|| sets_on_cancel(ui, keymap, sets, state, hold, &options));
     let mut selected_another = false;
     if sets.active_name(&BUILTINS) != before_show {
         selected_another = sets.get(&before_show, &BUILTINS).is_some();

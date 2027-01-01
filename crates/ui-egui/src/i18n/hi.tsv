@@ -274,9 +274,9 @@
 	Advanced Options	उन्नत ऑप्शन्स
 	After First:	शुरू के बाद:
 	Align	संरेखित करें
-	Align Bottom	नीचे संरेखित करें
+	Align Text to Bottom	नीचे संरेखित करें
 	Align center	केंद्र में संरेखित करें
-	Align Center	केंद्र में संरेखित करें
+	Center Text Vertically	वर्टिकल दिशा में केंद्र में संरेखित करें
 	Align left	बाएँ संरेखित करें
 	Align Objects:	ऑब्जेक्ट संरेखित करें:
 	Align On:	इस पर संरेखित करें:
@@ -294,7 +294,7 @@
 	Align to Path	पाथ पर संरेखित करें
 	Align to Selection	सिलेक्शन पर संरेखित करें
 	Align To:	इससे संरेखित करें:
-	Align Top	ऊपर संरेखित करें
+	Align Text to Top	ऊपर संरेखित करें
 	Align:	संरेखित करें:
 	Alignment Guides	संरेखण गाइड्स
 	Alignment:	संरेखण:
@@ -1174,7 +1174,7 @@ arrowhead	Feather	पंख
 	Close Path	बंद पाथ
 	Close Path:	बंद पाथ:
 	Close Path…	बंद पाथ…
-	Close paths when ends are within:	जब समाप्त होता है तो बंद पाथ भीतर होते हैं:
+	Close paths when ends are within	सिरे इस दूरी के भीतर होने पर पाथ बंद करें
 	Close the circular ends of open profiles. Partial sweeps also close their cut sides.	खुली प्रोफ़ाइल के गोल सिरे बंद करें। आंशिक स्वीप की कटी हुई साइड भी बंद होती हैं।
 	Closed	बंद
 	Closing bracket with no opening one	बंद करने वाला ब्रैकेट, जिसका कोई खोलने वाला ब्रैकेट नहीं है
@@ -2009,7 +2009,9 @@ page-box	Trim	ट्रिम
 	Edit PDF Preset	PDF प्रीसेट एडिट करें
 	Edit Perspective Grid	पर्सपेक्टिव ग्रिड एडिट करें
 	Edit Print Preset	प्रिंट प्रीसेट एडिट करें
-	Edit selected paths within:	भीतर सिलेक्टेड पाथ संपादित करें:
+	Edit selected paths	सिलेक्टेड पाथ संपादित करें
+	Edit selected paths within	इस दूरी के भीतर सिलेक्टेड पाथ संपादित करें
+	Within:	इस दूरी के भीतर:
 	Edit Selection	सिलेक्शन एडिट करें
 	Edit Selection…	सिलेक्शन एडिट करें…
 	Edit Symbol	सिंबल एडिट करें
@@ -3168,7 +3170,7 @@ page-box	Trim	ट्रिम
 	Justification…	जस्टिफ़िकेशन…
 	Justify	जस्टिफ़ाई करें
 	Justify all lines	सभी लाइनें जस्टिफ़ाई करें
-	Justify Vertically	वर्टिकल दिशा में जस्टिफ़ाई करें
+	Justify Text Vertically	वर्टिकल दिशा में जस्टिफ़ाई करें
 	Justify with last line aligned center	आखिरी लाइन बीच में अलाइन करके जस्टिफ़ाई करें
 	Justify with last line aligned left	आखिरी लाइन बाएँ अलाइन करके जस्टिफ़ाई करें
 	Justify with last line aligned right	आखिरी लाइन दाएँ अलाइन करके जस्टिफ़ाई करें

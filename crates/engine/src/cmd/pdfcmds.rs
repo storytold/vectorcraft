@@ -25,6 +25,14 @@ pub(crate) struct PresetFile {
     pub(crate) presets: Vec<PdfPreset>,
 }
 
+/// The presets of saved preferences, without `tagged` ([`untagged_presets`]) and with their names trimmed
+/// ([`crate::prefs::trim_preset_names`]).
+pub(crate) fn saved_presets<'de, D: serde::Deserializer<'de>>(saved: D) -> std::result::Result<Vec<PdfPreset>, D::Error> {
+    let mut presets = untagged_presets::deserialize(saved)?;
+    crate::prefs::trim_preset_names(presets.iter_mut().map(|preset| &mut preset.name));
+    Ok(presets)
+}
+
 /// The presets of a presets file or of saved preferences without `tagged`, which no preset keeps: it is
 /// not written, and is ignored whatever its value when read.
 pub(crate) mod untagged_presets {

@@ -387,8 +387,6 @@
 	Agents Can Use All Your Files	Агентам доступны все ваши файлы
 	Agents can't change the agent settings: the person sets them in Preferences › AI Integrations.	Агенты не могут изменять настройки агентов: их задаёт пользователь в разделе «Настройки › Интеграции с ИИ».
 @msg	Agents can't open or save files: {e}	Агенты не могут открывать и сохранять файлы: {e}
-	Align Text to Bottom	Выровнять текст по нижнему краю
-	Align Text to Top	Выровнять текст по верхнему краю
 	Align To	Выровнять по
 	Align by Optical Center	Выравнивать по оптическому центру
 	Align dashes	Выровнять штрихи
@@ -695,7 +693,6 @@
 	Capture a shape from the selection first	Сначала возьмите фигуру из выделения
 	Capture the selected shape to fit into each match	Взять выделенную фигуру, чтобы вписать её в каждый найденный объект
 	Cell Value	Значение ячейки
-	Center Text Vertically	Центрировать текст по вертикали
 	Centerline…	Осевая линия…
 	Change Color…	Изменить цвет…
 	Change To:	Изменить на:
@@ -868,7 +865,6 @@
 @msg	Close Create Font Sheet before deleting its opening artboard.	Закройте «Создать лист шрифтов», прежде чем удалять его начальную монтажную область.
 @msg	Close all paths on this artboard.	Замкните все контуры на этой монтажной области.
 @msg	Close every contour of this glyph in the font source.	Замкните все части контура этого глифа в источнике шрифта.
-	Close paths when ends are within	Замыкать контуры, если концы ближе
 	Closed Document	Закрытый документ
 	Closed Paths: {count}	Замкнутые контуры: {count}
 @msg	Closed a tool strip whose group is no longer in the toolbar.	Закрыта полоса инструментов, группы которой больше нет на панели инструментов.
@@ -1320,8 +1316,6 @@ key	Delete	Delete
 	Edit class	Изменить класс
 	Edit kerning pairs	Изменить кернинговые пары
 	Edit master	Изменить мастер
-	Edit selected paths	Редактировать выбранные контуры
-	Edit selected paths within	Редактировать выбранные контуры в пределах
 	Edit with Plug-in Tool	Изменить инструментом модуля
 	Edit › Edit Colors › Recolor Artwork	Редактирование › Редактировать цвета › Перекрасить рисунок
 	Editable EPS	Редактируемый EPS
@@ -1618,7 +1612,7 @@ file-filter	Font Collection	Коллекция шрифтов
 @msg	Font downloads are written into the font store the Craft apps share, outside the automation roots	Загруженные шрифты записываются в общее хранилище шрифтов приложений Craft за пределами корневых папок автоматизации
 	Font family	Семейство шрифтов
 file-filter	Font files	Файлы шрифтов
-	Font files kept in this browser: {count}	Файлов шрифтов в этом браузере: {count}
+@msg	Font files kept in this browser: {count}	Файлов шрифтов в этом браузере: {count}
 	Font files you add are kept in this browser and are not sent anywhere.	Добавленные вами файлы шрифтов хранятся в этом браузере и никуда не отправляются.
 	Font height reference	Опорная высота шрифта
 	Font information updated.	Информация о шрифте обновлена.
@@ -1635,8 +1629,8 @@ file-filter	Font files	Файлы шрифтов
 @msg	Fonts can't be downloaded here: there is no font store folder for this user	Здесь нельзя загружать шрифты: у этого пользователя нет папки для хранения шрифтов
 @msg	Fonts can't be downloaded on the web	Шрифты нельзя загружать в веб-версии
 @msg	Fonts can't be installed here: there is no font store folder for this user.	Здесь нельзя установить шрифты: для этого пользователя нет папки хранилища шрифтов.
-	Fonts not kept for the next visit: {count}. {name}: {e}	Не сохранено шрифтов до следующего посещения: {count}. {name}: {e}
-	Fonts removed from this browser.	Шрифты удалены из этого браузера.
+@msg	Fonts not kept for the next visit: {count}. {name}: {e}	Не сохранено шрифтов до следующего посещения: {count}. {name}: {e}
+@msg	Fonts removed from this browser.	Шрифты удалены из этого браузера.
 	For Fractions	Для дробной части
 	Force (g):	Усилие (г):
 	Force Snap to Grid	Принудительная привязка к сетке
@@ -1716,7 +1710,7 @@ file-filter	Font files	Файлы шрифтов
 	Gradient preview	Просмотр градиента
 	Gradient shapes	Формы градиентов
 	Gradient spread	Разворот градиента
-	Gradient stop	Точка перехода градиента
+	Gradient stop	Градиент: точка перехода
 @msg	Gradient.type must be GradientType.LINEAR or GradientType.RADIAL	Gradient.type должен быть GradientType.LINEAR или GradientType.RADIAL
 @msg	GradientColor.gradient is null; give it a Gradient of the document	GradientColor.gradient равно null; задайте ему Gradient из документа
 @msg	GradientColor.gradient must be a Gradient	GradientColor.gradient должно быть Gradient
@@ -1953,7 +1947,6 @@ file-filter	ICC Profiles	Профили ICC
 @msg	JavaScript files with empty names or invalid XML characters were left out of SVG	Файлы JavaScript с пустыми именами или недопустимыми для XML символами не включены в SVG
 	Job name	Имя задания
 	Join to Open Path Ends	Присоединять к концам открытых контуров
-	Justify Text Vertically	Выключка текста по вертикали
 	Kashmiri: Arabic	Кашмири: арабское письмо
 	Kashmiri: Devanagari	Кашмири: деванагари
 	Katakana	Катакана
@@ -1973,7 +1966,7 @@ file-filter	ICC Profiles	Профили ICC
 	Keep pairs set by hand	Сохранить пары, заданные вручную
 	Keep the buttons for what you have selected in a panel of their own.	Держите кнопки для выделенных объектов на отдельной панели.
 	Keep this font	Оставить этот шрифт
-	Kept fonts not loaded: {count}. {name}: {e}	Не загружено сохранённых шрифтов: {count}. {name}: {e}
+@msg	Kept fonts not loaded: {count}. {name}: {e}	Не загружено сохранённых шрифтов: {count}. {name}: {e}
 @msg	Kern classes that the font has.	Задавайте кернинг для классов, которые есть в шрифте.
 	Kerning (AV -60, To -30)	Кернинг (AV -60, To -30)
 	Kerning adjustment in font units	Поправка кернинга в единицах шрифта
@@ -2597,6 +2590,7 @@ file-filter	Libraries	Библиотеки
 	Other Shift Step While Rotating…	Другой шаг поворота с Shift…
 	Other programs have an earlier copy	У других программ есть более ранняя копия
 	Other row height	Высота остальных строк
+	In	Вход
 	Out	Выход
 	Outgoing handle	Исходящий маркер
 @msg	Outline Stroke: a geometry effect could not be applied in full	Обвести обводку: эффект геометрии не удалось применить полностью
@@ -2979,7 +2973,7 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Remove {count} Assets	Удалить ресурсы ({count})
 	Remove {name}	Удалить {name}
 	Removed SVG event {event}	Удалено событие SVG {event}
-	Removing fonts from this browser…	Удаление шрифтов из этого браузера…
+@msg	Removing fonts from this browser…	Удаление шрифтов из этого браузера…
 	Removing {font}…	Удаление {font}…
 	Rename Action Studio Entry	Переименовать запись «Студии действий»
 	Rename Button	Переименовать кнопку
@@ -3251,7 +3245,7 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Scan for Words and Matching Fonts	Поиск слов и подходящих шрифтов
 @msg	Scatter and Art brushes came in without their colorization, which VectorCraft can't read yet ({n})	Кисти-распыления и художественные кисти импортированы без настройки перекрашивания, которую VectorCraft пока не умеет читать ({n})
 @msg	Scatter brushes came in without the settings VectorCraft can't read yet ({n})	Кисти-распыления импортированы без настроек, которые VectorCraft пока не умеет читать ({n})
-	Scattered	Разброс
+	Scattered	Стохастический
 	Scissors Tool: Show Nearest Cut Point	Инструмент «Ножницы»: показывать ближайшую точку разреза
 	Scope	Область действия
 @msg	Scoped input cannot read isolated compound path members	Ограниченный по области ввод не может читать элементы изолированного составного контура
@@ -4054,7 +4048,7 @@ file-filter	Text	Текст
 	The font's name or style changed, so it was not removed.	Название или начертание шрифта изменилось, поэтому он не был удалён.
 @msg	The fonts are available now, so nothing was downloaded	Шрифты теперь доступны, поэтому ничего не загружено
 	The fonts are larger than 256 MiB together. Remove one and add this one again.	Общий размер шрифтов превышает 256 MiB. Удалите один и добавьте этот снова.
-	The fonts were not removed from this browser: {e}	Шрифты не удалены из этого браузера: {e}
+@msg	The fonts were not removed from this browser: {e}	Шрифты не удалены из этого браузера: {e}
 @msg	The format that the Craft apps share can't show one of the objects: the other Craft apps paste a different format of the art	Общий формат приложений Craft не может показать один из объектов: другие приложения Craft вставляют другой формат графики
 @msg	The glTF binary chunk has no buffer declaration	В двоичном блоке glTF нет объявления буфера
 @msg	The glTF file has no material	В файле glTF нет материала
@@ -4853,7 +4847,6 @@ key	Type	Введите
 	With the Selection, Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools, objects selected whole show their outline and bounding box without anchor points; anchors picked with the Direct Selection tool and single points still show.	С инструментами «Выделение», «Прямоугольник», «Скруглённый прямоугольник», «Эллипс», «Многоугольник» и «Звезда» у целиком выделенных объектов показаны контур и ограничивающая рамка без опорных точек; точки, выбранные инструментом «Прямое выделение», и одиночные точки по-прежнему видны.
 	With the Width tool, shows an arrow beside a selected or hovered closed path whose stroke has a width profile; drag it to move where the profile starts.	При работе инструментом «Ширина» показывает стрелку рядом с выделенным или находящимся под указателем замкнутым контуром, у обводки которого есть профиль ширины; перетащите её, чтобы сместить начало профиля.
 	With the rectangle still selected, click a color in the Swatches panel to fill it.	Не снимая выделения с прямоугольника, щёлкните по цвету на панели «Образцы», чтобы залить его.
-	Within:	В пределах:
 @msg	Without the preview, the selected characters are not in one frame this input can edit. Select them again.	Без предварительного просмотра выделенные символы не находятся в одном фрейме, доступном для этой правки. Выделите их ещё раз.
 	Word Space	Межсловный пробел
 	Word Spacing	Интервал между словами
@@ -5164,6 +5157,7 @@ file-filter	ZIP Archive	Архив ZIP
 @msg	`midpoints` must be straight or smooth	`midpoints` должно быть straight или smooth
 @msg	`min` and `max` go with scheme tint or gray	`min` и `max` используются со scheme tint или gray
 @msg	`miterLimit` must be from {_1} to {_2}	`miterLimit` должно быть от {_1} до {_2}
+@msg	`miterLimit` must be from {_1} to {_2}, not {v}	`miterLimit` должно быть от {_1} до {_2}, а не {v}
 @msg	`mode` must be a blend mode, such as "multiply" or "screen"	`mode` должен быть режимом наложения, например "multiply" или "screen"
 @msg	`mojikumi_set`: the document has no Mojikumi set named `{_1}`	`mojikumi_set`: в документе нет набора Mojikumi с именем `{_1}`
 @msg	`mojikumi` must name a built-in preset or a custom set in this document	`mojikumi` должно указывать встроенный набор или пользовательский набор этого документа
@@ -5360,6 +5354,7 @@ file-filter	ZIP Archive	Архив ZIP
 @msg	`toggle` must be true or false	`toggle` должно быть true или false
 @msg	`tolerance` must be 0 or more	`tolerance` должен быть не меньше 0
 @msg	`tolerance` must be from 0 to {max_tol}	`tolerance` должно быть от 0 до {max_tol}
+@msg	`tolerance` must be from 0 to {max_tol}, not {v}	`tolerance` должно быть от 0 до {max_tol}, а не {v}
 @msg	`tool` must be a string	`tool` должно быть строкой
 @msg	`tool` must be one of {_1}, not {id}	`tool` должно быть одним из: {_1}, а не {id}
 @msg	`transform` needs plug-in API level {TRANSFORM_API}: give `api` {TRANSFORM_API}	для `transform` нужен уровень API модулей {TRANSFORM_API}: укажите `api` {TRANSFORM_API}
@@ -6552,7 +6547,61 @@ text-item-loss	flow around wrap objects	огибание объектов обт
 @msg	font styles that aren't available are drawn in the closest style: {_1} (pick a style the family has)	недоступные начертания шрифтов нарисованы в ближайшем начертании: {_1} (выберите начертание, которое есть в семействе)
 @msg	font styles that aren't available show as the file draws them, in the fonts it carries, until their text is edited (then in the closest style of their family)	недоступные начертания шрифтов отображаются так, как их рисует файл, шрифтами, которые в нём есть, пока их текст не будет изменён (затем в ближайшем начертании своего семейства)
 @msg	font styles that aren't available show in the closest style of their family until they are	недоступные начертания шрифтов отображаются в ближайшем начертании своего семейства, пока не станут доступны
-@msg	font styles that aren't available {written} in the closest style: {_1} (pick a style the family has)	недоступные начертания шрифтов {written} в ближайшем начертании: {_1} (выберите начертание, которое есть в семействе)
+@msg	font styles that aren't available were written in the closest style: {_1} (pick a style the family has)	недоступные начертания шрифтов записаны в ближайшем начертании: {_1} (выберите начертание, которое есть в семействе)
+@msg	Cannot edit page item {_1}: it, or a layer or group it is in, is hidden or locked	Нельзя изменить элемент страницы {_1}: сам объект, его слой или его группа скрыты или заблокированы
+@msg	Cannot move PathItem {_1}: it is hidden or locked	Нельзя переместить PathItem {_1}: объект скрыт или заблокирован
+@msg	Cannot move {class} {_1}: it is hidden or locked	Нельзя переместить {class} {_1}: объект скрыт или заблокирован
+@msg	Printing from a script…	Печать из скрипта…
+@msg	{_1} files can't be written in this build; save as DXF	в этой сборке нельзя записывать файлы {_1}; сохраните в DXF
+@msg	{what}: each number of the color must be from 0 to 1	{what}: каждое число цвета должно быть от 0 до 1
+@msg	The path of type in perspective is not available yet	Контур текста в перспективе пока недоступен
+@msg	`{key}` must be a number above 0 and at most {hi}	`{key}` должно быть числом больше 0 и не больше {hi}
+@msg	`active` must be an artboard index: a whole number from 0	`active` должно быть индексом монтажной области: целое число от 0
+@msg	`archiveHash` must be the SHA-256 of the .zip archive `path` gives	`archiveHash` должно быть суммой SHA-256 архива .zip, указанного в `path`
+@msg	`cornerRadii` must be four numbers from 0 to {max_radius}	`cornerRadii` должно состоять из четырёх чисел от 0 до {max_radius}
+@msg	`current` must be the index of a queued file, from 0 to {_1}	`current` должно быть индексом файла в очереди, от 0 до {_1}
+@msg	`entry` must be the name of a .wasm or .vcplugin file in the .zip archive `path` gives	`entry` должно быть именем файла .wasm или .vcplugin в архиве .zip, указанном в `path`
+@msg	`events` must be a list of event names, such as selection.changed	`events` должно быть списком имён событий, например selection.changed
+@msg	`fontAxes`: the setting of axis `{tag}` must be a number	`fontAxes`: значение оси `{tag}` должно быть числом
+@msg	`inputs` must be a list of object kinds: type, image or symbolInstance	`inputs` должно быть списком видов объектов: type, image или symbolInstance
+@msg	`outputKinds` must be a list of kinds: type, image, layer or artboard	`outputKinds` должно быть списком видов: type, image, layer или artboard
+@msg	`leading` must be from {lo} to {hi}, or null for Auto	`leading` должно быть от {lo} до {hi} или null для «Авто»
+@msg	`mods` must be an object of true or false values	`mods` должно быть объектом со значениями true или false
+@msg	`origin` must be [x, y] with finite numbers, or null	`origin` должно быть [x, y] с конечными числами или null
+@msg	`ppi` must be a number from 1 to 2400 or null, not {v}	`ppi` должно быть числом от 1 до 2400 или null, а не {v}
+@msg	`reference` must be a whole number from 0 to 8, not {v}	`reference` должно быть целым числом от 0 до 8, а не {v}
+@msg	`selected` must be a list of artboard indexes, the active one first	`selected` должно быть списком индексов монтажных областей, активная первой
+@msg	a visible layer's opacity is out of range	непрозрачность видимого слоя вне допустимого диапазона
+@msg	add: a list box that selects several items is not available yet	add: список с выбором нескольких элементов пока недоступен
+@msg	add: the control type {ty} is not available yet	add: элемент управления типа {ty} пока недоступен
+@msg	bad reply from the window: {e}	недопустимый ответ окна: {e}
+@msg	graphics of {_1}: text in the font {name} is drawn in the interface's face, at the font's size and style	graphics для {_1}: текст со шрифтом {name} рисуется шрифтом интерфейса с тем же кеглем и начертанием
+@msg	internal error: a message between the page and the plug-in worker came out of turn (please report this bug)	внутренняя ошибка: сообщение между страницей и потоком модуля пришло не в свою очередь (пожалуйста, сообщите об этой ошибке)
+@msg	internal error: its thread stopped (please report this bug)	внутренняя ошибка: поток остановился (пожалуйста, сообщите об этой ошибке)
+@msg	it is not a folder	это не папка
+@msg	its {event} handler failed: {error}	ошибка обработчика {event}: {error}
+@msg	line {i}: the width must be 0 to {MAX_STROKE_WIDTH} pt	строка {i}: толщина должна быть от 0 до {MAX_STROKE_WIDTH} pt
+@msg	missing catch or finally after try	после try нет catch или finally
+@msg	module specifier '{specifier}' is not valid text: it has an unpaired surrogate	спецификатор модуля «{specifier}» не является допустимым текстом: в нём непарный суррогат
+@msg	newPen: the line width must be a finite number of 0 or more	newPen: толщина линии должна быть конечным числом не меньше 0
+@msg	no layer is known as the {what} layer: give its id in `{_1}`	слой {what} не найден: укажите его id в `{_1}`
+@msg	several layers can be the {what} layer: give the id of one in `{_1}`	слоем {what} могут быть несколько слоёв: укажите id одного из них в `{_1}`
+@msg	no saved preset named `{name}`: give the settings of a new one	нет сохранённого набора с именем `{name}`: укажите параметры нового
+@msg	object out of range	объект вне допустимого диапазона
+@msg	show: an edit field that hides its text (noecho) is not available yet	show: поле ввода, скрывающее текст (noecho), пока недоступно
+@msg	the Pixel Snapping options must be an object	параметры привязки к пикселям должны быть объектом
+@msg	the Snap to Glyph options must be an object	параметры привязки к глифу должны быть объектом
+@msg	the {_1} reply is incomplete: missing LF	ответ {_1} неполный: нет LF
+@msg	the Word document's package has too many files	в пакете документа Word слишком много файлов
+@msg	the permission `ui.hover` needs plug-in API level {HOVER_API}: give `api` {_1}	для разрешения `ui.hover` нужен уровень API модулей {HOVER_API}: укажите `api` {_1}
+@msg	the position must be from -100,000 to 100,000 mm on each axis	положение должно быть от -100 000 до 100 000 мм по каждой оси
+@msg	the rotation must be from -360 to 360 degrees	поворот должен быть от -360 до 360 градусов
+@msg	the scale must be from 0.01 to 100	масштаб должен быть от 0,01 до 100
+@msg	the spacing must be from 0 to 10,000 mm	интервал должен быть от 0 до 10 000 мм
+@msg	there is no script engine named {name}; a script with `#targetengine {_1}` makes it	нет движка скриптов с именем {name}; его создаёт скрипт с `#targetengine {_1}`
+@msg	these objects show no linked files	эти объекты не показывают связанных файлов
+@msg	{asked} is drawn in {used}	{asked} заменяется на {used}
+@msg	{asked} was drawn in {used}	{asked} заменено на {used}
 @msg	fonts installed only as Type 1 files (.pfb, .pfa, .t1), which can't be read yet	шрифты, установленные только в виде файлов Type 1 (.pfb, .pfa, .t1), которые пока нельзя прочитать
 @msg	fonts must be a list of family names	fonts должен быть списком имён семейств
 @msg	fonts past the first 256 of the font list were not read: their text uses the default font	шрифты после первых 256 в списке шрифтов не прочитаны: их текст использует шрифт по умолчанию
@@ -6560,7 +6609,8 @@ text-item-loss	flow around wrap objects	огибание объектов обт
 @msg	fonts that aren't available show as the file draws them, in the fonts it carries, until their text is edited (then in the fallback font)	недоступные шрифты отображаются так, как их рисует файл, шрифтами, которые в нём есть, пока их текст не будет изменён (затем запасным шрифтом)
 @msg	fonts that aren't available show in an installed font of a similar name until their font is changed	недоступные шрифты отображаются установленным шрифтом с похожим именем, пока их шрифт не будет изменён
 @msg	fonts that aren't available show in the fallback font until they are	недоступные шрифты отображаются запасным шрифтом, пока не станут доступны
-@msg	fonts that aren't available {written} in the fallback font, {family} {style}: {_1} (install them, or replace them with Find Font)	недоступные шрифты {written} запасным шрифтом, {family} {style}: {_1} (установите их или замените через «Найти шрифт»)
+@msg	fonts that aren't available are drawn in the fallback font, {family} {style}: {_1} (install them, or replace them with Find Font)	недоступные шрифты заменены при отрисовке запасным шрифтом, {family} {style}: {_1} (установите их или замените через «Найти шрифт»)
+@msg	fonts that aren't available were written in the fallback font, {family} {style}: {_1} (install them, or replace them with Find Font)	недоступные шрифты заменены при записи запасным шрифтом, {family} {style}: {_1} (установите их или замените через «Найти шрифт»)
 @msg	fonts that aren't available{replacement}: {_1} (install them, or replace them with Find Font)	недоступные шрифты{replacement}: {_1} (установите их или замените через «Найти шрифт»)
 @msg	fonts, kerning, dashes, patterns and swatch links of type past VectorCraft's limits were left out	шрифты, кернинг, штрихи, узоры и связи с образцами в тексте сверх пределов VectorCraft пропущены
 @msg	force {f} g is outside {_1} to {_2} g	усилие {f} g выходит за пределы от {_1} до {_2} g
@@ -7138,6 +7188,9 @@ font-technology	Variable	Вариативные
 @msg	linked files couldn't be read again, so the document shows them as they were first read	связанные файлы не удалось прочитать заново, поэтому документ показывает их такими, какими прочитал впервые
 @msg	linked files with more than 4 million objects are not plotted	связанные файлы более чем с 4 миллионами объектов не выводятся на плоттер
 @msg	linked image '{h}' {why}: a placeholder keeps its place until it is relinked	связанное изображение '{h}' {why}: его место занимает заполнитель, пока связь не восстановлена
+@msg	leads back to an SVG file that shows it	ведёт обратно к файлу SVG, в котором оно показано
+@msg	is too large to read	слишком велико для чтения
+@msg	is too large for the available memory	слишком велико для доступной памяти
 @msg	linked image '{name}' wasn't found: a placeholder keeps its place until it is relinked	связанное изображение '{name}' не найдено: его место занимает заполнитель, пока связь не восстановлена
 @msg	linked images are written as embedded images in the editing data for other apps in the form of versions 14 to 16	в данных редактирования для других приложений в форме версий с 14 по 16 связанные изображения записываются как внедрённые
 @msg	linked images in opacity masks, pattern tiles and symbols are written as embedded images in the editing data for other apps	в данных редактирования для других приложений связанные изображения в непрозрачных масках, плитках узоров и символах записываются как внедрённые
@@ -7607,7 +7660,7 @@ text-item-loss	perspective	перспектива
 @msg	perspective grid presets	наборы сетки перспективы
 @msg	perspectivePreset must be a string	perspectivePreset должно быть строкой
 @msg	picked files (at most {MAX_FILES} per run)	выбранные файлы (не более {MAX_FILES} за запуск)
-@msg	picture bullets in the Word document were placed as characters: the first of them is {_1}	графические маркеры списка в документе Word помещены как символы: первый из них {_1}
+@msg	picture bullets in the Word document were placed as characters: the first of them is {_1}	графические маркеры списка в документе Word помещены как символы; причина для первого из них: {_1}
 @msg	picture is too large for a Data record	картинка слишком велика для записи Data
 @msg	pieces of warped images with too many overlapping neighbors to mask can show the pieces below them	фрагменты деформированных изображений со слишком большим числом перекрывающихся соседей для маскирования могут показывать фрагменты под ними
 @msg	pixel layers beyond the pixels one document may hold	пиксельные слои сверх числа пикселей, которое может содержать один документ
@@ -7835,7 +7888,8 @@ text-item-loss	slice options	параметры фрагментов
 @msg	small katakana takes the spacing of hiragana	малая катакана получает интервалы хираганы
 @msg	soft masks nested too deeply were left out (content drawn unmasked)	мягкие маски со слишком глубокой вложенностью пропущены (содержимое нарисовано без маски)
 @msg	some area type in symbols or opacity masks isn't wrapped around the objects above it: there is too much to wrap in the file	часть текста в области в символах или непрозрачных масках не обтекает объекты над ним: в файле слишком много обтекаемого
-@msg	some art couldn't be told apart by layer and went to {went}	часть графики не удалось различить по слоям, и она попала в {went}
+@msg	some art couldn't be told apart by layer and went to a hidden, non-printing layer of its page	часть графики не удалось различить по слоям, и она попала в скрытый непечатаемый слой своей страницы
+@msg	some art couldn't be told apart by layer and went to its page's layer	часть графики не удалось различить по слоям, и она попала в слой своей страницы
 @msg	some art of a hidden layer is in one group with other art, so it went to that art's layer as a hidden object	часть графики скрытого слоя находится в одной группе с другой графикой, поэтому попала на слой той графики как скрытый объект
 @msg	some art on a layer that doesn't print is in one group with other art, so the whole group went to that art's layer, which prints	часть графики на непечатаемом слое находится в одной группе с другой графикой, поэтому вся группа попала на слой той графики, который печатается
 @msg	some brush artwork was left out because it exceeded an export limit	часть графики кистей пропущена, так как превышает ограничение экспорта
@@ -8125,10 +8179,15 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the RTF file's list numbers and bullets are too much text to place as type (at most {most} MB)	номера и маркеры списков файла RTF занимают слишком много текста, чтобы поместить их как текст (не более {most} МБ)
 @msg	the RTF file's notes in hidden or deleted text were left out	сноски файла RTF в скрытом или удалённом тексте пропущены
 @msg	the RTF file's notes in other notes or in groups nested more than {MAX_GROUPS} deep were left out	сноски файла RTF внутри других сносок или в группах с вложенностью глубже {MAX_GROUPS} пропущены
-@msg	the RTF file's own numbering of its {name} was left out: they are numbered from {_1}	собственная нумерация в файле RTF пропущена ({name}): нумерация начинается с {_1}
+@msg	the RTF file's own numbering of its {notes} was left out: they are numbered from {_1}	собственная нумерация в файле RTF пропущена ({notes}): нумерация начинается с {_1}
 @msg	the RTF file's picture bullets were left out, and the characters it has for them were placed	графические маркеры списка файла RTF пропущены, вместо них помещены символы, заданные для них в файле
 @msg	the RTF file's tracked changes were accepted: deleted text was left out and inserted text kept	отслеживаемые изменения файла RTF приняты: удалённый текст пропущен, вставленный сохранён
-@msg	the RTF file's {warning}	в файле RTF {warning}
+@msg	the RTF file's headers and footers were placed after its text, each one once	верхние и нижние колонтитулы файла RTF помещены после его текста, каждый по одному разу
+@msg	the RTF file's headers and footers for first or even pages that no section uses were left out	верхние и нижние колонтитулы файла RTF для первых или чётных страниц, которые не использует ни один раздел, пропущены
+@msg	the RTF file's headers and footers in place of which another one of the same section shows were left out	верхние и нижние колонтитулы файла RTF, вместо которых показан другой колонтитул того же раздела, пропущены
+@msg	the RTF file's headers and footers in its notes or in other headers and footers were left out	верхние и нижние колонтитулы файла RTF в сносках или в других колонтитулах пропущены
+@msg	the RTF file's page numbers, section numbers, dates and times without a stored result were left out	номера страниц и разделов, даты и время в файле RTF без сохранённого результата пропущены
+@msg	the RTF file's fields without a result were left out	поля файла RTF без результата пропущены
 @msg	the Recolor with Preset target is missing	отсутствует цель перекрашивания по набору
 @msg	the Registration Marks layer does not print: make it printable and not a template, or hide it to cut without marks	слой «Метки совмещения» не печатается: сделайте его печатаемым и не шаблоном или скройте, чтобы резать без меток
 @msg	the Registration Marks layer has a clipping mask, which changes the printed marks	на слое «Метки совмещения» есть маска обрезки, которая меняет напечатанные метки
@@ -8170,7 +8229,7 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the Word document's page background was left out	фон страницы документа Word пропущен
 @msg	the Word document's paragraphs whose formatting can't be read were placed in its default paragraph style	абзацы документа Word, форматирование которых нельзя прочитать, помещены в его стиле абзаца по умолчанию
 @msg	the Word document's picture bullets were left out, and the characters it has for them were placed	графические маркеры списка документа Word пропущены, вместо них помещены символы, заданные для них в документе
-@msg	the Word document's settings for the numbers of its {name} can't all be read, so its own numbers may be others	не все параметры нумерации в документе Word можно прочитать ({name}), поэтому собственные номера могут быть другими
+@msg	the Word document's settings for the numbers of its {notes} can't all be read, so its own numbers may be others	не все параметры нумерации в документе Word можно прочитать ({notes}), поэтому собственные номера могут быть другими
 @msg	the Word document's settings for the numbers of its {notes} can't be read, so its own numbers may be others: {why}	параметры нумерации в документе Word прочитать нельзя ({notes}), поэтому собственные номера могут быть другими: {why}
 @msg	the Word document's symbols whose font or character can't be read were left out	символы документа Word, шрифт или код которых нельзя прочитать, пропущены
 @msg	the Word document's tables were placed as paragraphs with their cells separated by tabs	таблицы документа Word помещены как абзацы, ячейки которых разделены знаками табуляции
@@ -8180,15 +8239,20 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the Word document's text that names a symbol but isn't marked as one was placed as it is	текст из документа Word, называющий символ, но не отмеченный как символ, помещён как есть
 @msg	the Word document's tracked changes were accepted: deleted text was left out and inserted text kept	исправления документа Word приняты: удалённый текст пропущен, а вставленный сохранён
 @msg	the Word document's {lists} were left out: {_1}	из документа Word пропущено: {lists} ({_1})
-@msg	the Word document's {list} were left out	из документа Word пропущено: {list}
-@msg	the Word document's {name} in a number format VectorCraft doesn't have were numbered {numbers}	{name} из документа Word в формате номеров, которого нет в VectorCraft, пронумерованы так: {numbers}
-@msg	the Word document's {name} referred to in hidden or deleted text or in a field's instructions were left out	из документа Word пропущено: {name}, на которые есть ссылки в скрытом или удалённом тексте или в инструкциях поля
-@msg	the Word document's {name} that restart their numbers on each page were numbered through each section instead	{name} из документа Word с нумерацией, начинающейся заново на каждой странице, пронумерованы заново в каждом разделе
-@msg	the Word document's {name} were placed after its text{numbered}	{name} из документа Word помещены после его текста{numbered}
+@msg	the Word document's footnotes were left out	сноски документа Word пропущены
+@msg	the Word document's headers and footers were left out	верхние и нижние колонтитулы документа Word пропущены
+@msg	the Word document's comments were left out	комментарии документа Word пропущены
+@msg	the Word document's endnotes were left out	концевые сноски документа Word пропущены
+@msg	the Word document's text boxes were left out	текстовые блоки документа Word пропущены
+@msg	the Word document's text boxes in headers and footers were left out	текстовые блоки в колонтитулах документа Word пропущены
+@msg	the Word document's {notes} referred to in hidden or deleted text or in a field's instructions were left out	из документа Word пропущено: {notes}, на которые есть ссылки в скрытом или удалённом тексте или в инструкциях поля
 @msg	the Word document's {notes} in a number format VectorCraft doesn't have were numbered {numbers}	{notes} из документа Word в формате номеров, которого нет в VectorCraft, пронумерованы так: {numbers}
 @msg	the Word document's {notes} that restart their numbers on each page were numbered through each section instead	{notes} из документа Word с нумерацией, начинающейся заново на каждой странице, пронумерованы заново в каждом разделе
 @msg	the Word document's {notes} were left out: {why}	из документа Word пропущено: {notes} ({why})
 @msg	the Word document's {notes} were placed after its text{numbered}	{notes} из документа Word помещены после его текста{numbered}
+@msg	footnotes	сноски
+@msg	endnotes	концевые сноски
+@msg	, numbered from {first}	, нумерация с {first}
 @msg	the Word document's {what} were left out: its package has no `{_1}`	из документа Word пропущено: {what}; в его пакете нет `{_1}`
 @msg	the XMP packet is too long for JPEG (at most {MAX_XMP} bytes)	пакет XMP слишком длинный для JPEG (байт не более {MAX_XMP})
 @msg	the XMP packet needs a JPEG file	для пакета XMP нужен файл JPEG
@@ -9136,7 +9200,13 @@ text-item-loss	text wrap	обтекание текстом
 @msg	there isn't enough memory to read the file	недостаточно памяти, чтобы прочитать файл
 @msg	these PSD spot channels require an opaque 8-bit RGB, CMYK, grayscale or Multichannel image	этим плашечным каналам PSD нужно непрозрачное 8-битное изображение RGB, CMYK, в оттенках серого или многоканальное
 @msg	they hold the art of its PDF part	в них графика его части PDF
-@msg	this CMYK document has {_1}	в этом документе CMYK есть {_1}
+@msgplural	{n} RGB colour|{n} RGB colours	{n} цвет RGB|{n} цвета RGB|{n} цветов RGB
+@msgplural	{n} RGB image|{n} RGB images	{n} изображение RGB|{n} изображения RGB|{n} изображений RGB
+@msg	this CMYK document has {converted}; and {kept}	в этом документе CMYK есть {converted}; кроме того, в нём есть {kept}
+@msg	this CMYK document has {contents}	в этом документе CMYK есть {contents}
+@msg	{colours} and {images}: they are converted to CMYK through the colour settings, so dark ones can come out as rich blacks on several plates; paint them with CMYK colours (Edit › Edit Colors › Convert to CMYK) for pure black ink	{colours} и {images}: они преобразуются в CMYK по настройкам цвета, поэтому тёмные могут стать составным чёрным на нескольких пластинах; чтобы печатать их только чёрной краской, задайте для них цвета CMYK («Редактирование» › «Редактировать цвета» › «Преобразовать в CMYK»)
+@msg	{source}: they are converted to CMYK through the colour settings, so dark ones can come out as rich blacks on several plates; paint them with CMYK colours (Edit › Edit Colors › Convert to CMYK) for pure black ink	{source}: такие цвета преобразуются в CMYK по настройкам цвета, поэтому тёмные могут стать составным чёрным на нескольких пластинах; чтобы печатать их только чёрной краской, задайте для них цвета CMYK («Редактирование» › «Редактировать цвета» › «Преобразовать в CMYK»)
+@msgplural	{n} RGB image that is written in RGB, not CMYK: to write it in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset|{n} RGB images that are written in RGB, not CMYK: to write them in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset	{n} изображение RGB, которое записывается в RGB, а не в CMYK: чтобы записать его в CMYK, выберите «Вывод › Преобразование цветов › Преобразовать в целевой» с целевым профилем CMYK или набор PDF/X-1a:2001|{n} изображения RGB, которые записываются в RGB, а не в CMYK: чтобы записать их в CMYK, выберите «Вывод › Преобразование цветов › Преобразовать в целевой» с целевым профилем CMYK или набор PDF/X-1a:2001|{n} изображений RGB, которые записываются в RGB, а не в CMYK: чтобы записать их в CMYK, выберите «Вывод › Преобразование цветов › Преобразовать в целевой» с целевым профилем CMYK или набор PDF/X-1a:2001
 @msg	this TIFF image is too large to read transparency from its layers	это изображение TIFF слишком велико, чтобы читать прозрачность из его слоёв
 @msg	this `ratio` changes the star's anchors, so it can't be set with `radius` or `kind`: set the corners in a call of their own	этот `ratio` меняет опорные точки звезды, поэтому его нельзя задать вместе с `radius` или `kind`: задайте углы отдельным вызовом
 @msg	this brush does not take width profiles	эта кисть не поддерживает профили ширины
@@ -9489,7 +9559,6 @@ unread-kind	whole blends and masked objects with symbols that are left out	це�
 @msg	{_1}: the priorities after the ninth are written as one	{_1}: приоритеты после девятого записываются как один
 @msg	{_1}: the priorities are renumbered, so the spacing of the set's base is written as rules	{_1}: приоритеты перенумерованы, поэтому интервалы базы набора записываются как правила
 @msg	{_1}: the {_2} data does not give a press model	{_1}: по данным {_2} нельзя построить модель печатной машины
-@msg	{_1}: they are converted to CMYK through the colour settings, so dark ones can come out as rich blacks on several plates; paint them with CMYK colours (Edit › Edit Colors › Convert to CMYK) for pure black ink	{_1}: преобразуются в CMYK по настройкам цвета, поэтому тёмные могут стать составным чёрным на нескольких пластинах; чтобы печатать их только чёрной краской, задайте для них цвета CMYK («Редактирование» › «Редактировать цвета» › «Преобразовать в CMYK»)
 @msg	{_1}: too many links	{_1}: слишком много ссылок
 @msg	{_1}: unknown format `{_2}`	{_1}: неизвестный формат `{_2}`
 	{area} (incomplete)	{area} (неполная)
@@ -9592,7 +9661,7 @@ unread-kind	whole blends and masked objects with symbols that are left out	це�
 	Close All	Закрыть всё
 	Close Library	Закрыть библиотеку
 	Close Path	Замкнуть контур
-	Close paths when ends are within:	Замыкать контуры, если концы ближе:
+	Close paths when ends are within	Замыкать контуры, если концы ближе
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	Цвет CMYK
@@ -9662,7 +9731,6 @@ unread-kind	whole blends and masked objects with symbols that are left out	це�
 @msg	{id} is not available	{id} недоступно
 @msg	{id} is not available now	{id} сейчас недоступно
 @msg	{id} takes no parameters	{id} не принимает параметров
-@msg	{kept_in_rgb}, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset	{kept_in_rgb}, выберите «Вывод › Преобразование цветов › Преобразовать в целевой» с целевым профилем CMYK или набор PDF/X-1a:2001
 @msg	{key} end must be "start" or "end"	конец {key} должен быть "start" или "end"
 	{key} is already assigned to action {name}	{key} уже назначено действию {name}
 	{key} is already assigned to {name}	{key} уже назначено: {name}
@@ -9707,8 +9775,6 @@ unread-kind	whole blends and masked objects with symbols that are left out	це�
 @msg	{key}[{i}]: object {id} is not a path	{key}[{i}]: объект {id} не является контуром
 @msg	{kind} options: {e}	параметры {kind}: {e}
 @msg	{kind} scale must be a positive number up to {_1}, not {scale}	масштаб {kind} должен быть положительным числом не больше {_1}, а не {scale}
-@msg	{k} RGB image that is written in RGB, not CMYK: to write it in CMYK	изображений RGB, записываемых в RGB, а не в CMYK: {k}; чтобы записать их в CMYK
-@msg	{k} RGB images that are written in RGB, not CMYK: to write them in CMYK	изображений RGB, записываемых в RGB, а не в CMYK: {k}; чтобы записать их в CMYK
 @msg	{k} drawing element cut short or describing no shape was left out	пропущено элементов рисования, обрезанных или не описывающих фигуру: {k}
 @msg	{k} drawing elements cut short or describing no shape were left out	пропущено элементов рисования, обрезанных или не описывающих фигуру: {k}
 @msg	{label} can't build a solid from the placed document "{file}": its file isn't read. Relink or update it in the Links panel, or place fewer files inside one another.	{label} не может построить тело из помещённого документа «{file}»: его файл не прочитан. Восстановите связь или обновите его на панели «Связи» либо уменьшите вложенность файлов друг в друга.
@@ -10230,7 +10296,9 @@ page-box	Trim	Обрезной формат
 	Edit Pattern	Редактировать узор
 	Edit PDF Preset	Редактировать набор PDF
 	Edit Print Preset	Редактировать набор печати
-	Edit selected paths within:	Редактировать выбранные контуры в пределах:
+	Edit selected paths	Редактировать выбранные контуры
+	Edit selected paths within	Редактировать выбранные контуры в пределах
+	Within:	В пределах:
 	Edit Selection	Редактировать выделение
 	Edit Selection…	Редактировать выделение…
 	Edit Symbol	Редактировать символ
@@ -10498,7 +10566,14 @@ page-box	Trim	Обрезной формат
 @msg	{n} unnamed objects left out: name them, or turn on Unnamed Objects in the panel menu.	Пропущено объектов без имени: {n}. Задайте им имена или включите «Объекты без имени» в меню панели.
 @msg	{n} unused symbols were left out	пропущено неиспользуемых символов: {n}
 @msg	{n} use elements were left out: the art they link to in another file wasn't read	пропущено элементов use: {n}; графика в другом файле, на которую они ссылаются, не прочитана
-@msg	{n} {pictures} in the Word document {were} left out: {_1}	пропущено из документа Word ({pictures}): {n}; {were}: {_1}
+@msgplural	{n} picture in the Word document was left out: {_1}|{n} pictures in the Word document were left out: {_1}	пропущен {n} рисунок документа Word; причина: {_1}|пропущено {n} рисунка документа Word; причина: {_1}|пропущено {n} рисунков документа Word; причина: {_1}
+@msg	linked to a file outside the document	связь с файлом вне документа
+@msg	in a format that isn't placed from a Word document	формат, который не помещается из документов Word
+@msg	repeated as tiles to fill a shape	заполнение фигуры повторяющимися плитками
+@msg	filling a shape in a way that isn't placed, such as without turning with it	заполнение фигуры неподдерживаемым способом, например без поворота вместе с ней
+@msg	missing from the document or damaged	файл отсутствует в документе или повреждён
+@msg	past the limits for a Word document (at most {_1} pictures, {_2} MB in a picture's file and {_3} MB in all of them unpacked)	превышены ограничения для документа Word (рисунков не более {_1}, в файле рисунка не более {_2} МБ, во всех распакованных не более {_3} МБ)
+@msg	too large for the free memory	не хватает свободной памяти
 @msg	{path} already exists: choose another name, suffix or folder	{path} уже существует: выберите другое имя, суффикс или папку
 @msg	{path} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead	{path}: это файл, из которого прочитан документ, и при чтении часть содержимого пропущена ({what}): запись поверх него уничтожила бы её безвозвратно. Запишите в другой файл
 @msg	{path}: The file was written. Its folder could not be flushed: it did not answer in time	{path}: файл записан. Его папку не удалось сбросить на диск: она не ответила вовремя
@@ -10525,7 +10600,11 @@ page-box	Trim	Обрезной формат
 @msg	{shown}: nesting limit reached; copied unchanged without collecting its own links	{shown}: достигнут предел вложенности; скопирован без изменений, без сбора его собственных связей
 @msg	{shown}: not a JSON object	{shown}: это не объект JSON
 @msg	{shown}: unreadable linked document ({e}); copied unchanged, its own links were not collected	{shown}: связанный документ не читается ({e}); скопирован без изменений, его собственные связи не собраны
-@msg	{some}the Word document's headers and footers were left out: {why}	{some}колонтитулы документа Word пропущены: {why}
+@msg	some of the Word document's headers and footers were left out: {why}	часть колонтитулов документа Word пропущена: {why}
+@msg	the Word document's headers and footers were left out: {why}	колонтитулы документа Word пропущены: {why}
+@msg	it refers to more than {most}	в нём ссылок больше, чем {most}
+@msg	its package names no part for one	для одного из них в пакете не указана часть
+@msg	a section refers to two for the same pages	раздел ссылается на два колонтитула для одних и тех же страниц
 @msg	{source} is not a gradient	{source} не является градиентом
 	{step} {kind}	{step}: {kind}
 @plural	{step} {n} Object|{step} {n} Objects	{step}: {n} объект|{step}: {n} объекта|{step}: {n} объектов
@@ -10880,6 +10959,7 @@ file-filter	Templates	Шаблоны
 @msg	{what} must be a whole number from {lo} to {hi}	{what} должно быть целым числом от {lo} до {hi}
 @msg	{what} must be a whole number from {min} to {max}	{what} должно быть целым числом от {min} до {max}
 @msg	{what} must be a {c}	{what} должно быть объектом {c}
+@msg	{what}: must be a list of {n} numbers	{what}: нужен список из чисел, всего {n}
 @msg	{what} must be a {enumeration} value	{what} должно быть значением {enumeration}
 @msg	{what} must be a {e} value	{what} должно быть значением {e}
 @msg	{what} must be an RGBColor	{what} должно быть объектом RGBColor
@@ -10924,6 +11004,7 @@ file-filter	Templates	Шаблоны
 @msg	{what}: give a theme color by its name	{what}: укажите цвет темы по имени
 @msg	{what}: give the color as an array of three or four numbers	{what}: укажите цвет массивом из трёх или четырёх чисел
 @msg	{what}: give {_1}	{what}: укажите {_1}
+@msg	notify: give onClick, onChange or onChanging	notify: укажите onClick, onChange или onChanging
 @msg	{what}: itemIndex is not a number	{what}: itemIndex не является числом
 @msg	{what}: options is not a number	{what}: options не является числом
 @msg	{what}: padding needs a packet wrapper	{what}: для padding нужна обёртка пакета
@@ -11628,10 +11709,10 @@ file-filter	Templates	Шаблоны
 	Join Tool	Инструмент «Соединение»
 	Justification…	Выключка…
 	Justify all lines	Выключить все строки
-	Align Top	Выровнять по верху
-	Align Center	Выровнять по середине
-	Align Bottom	Выровнять по низу
-	Justify Vertically	Выключка по вертикали
+	Align Text to Top	Выровнять по верху
+	Center Text Vertically	Выровнять по середине
+	Align Text to Bottom	Выровнять по низу
+	Justify Text Vertically	Выключка по вертикали
 	Justify with last line aligned center	Выключить с последней строкой по центру
 	Justify with last line aligned left	Выключить с последней строкой по левому краю
 	Justify with last line aligned right	Выключить с последней строкой по правому краю

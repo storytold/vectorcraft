@@ -1,7 +1,11 @@
+use std::collections::{HashMap, HashSet};
+
 use vectorcraft_doc::{DocSetup, GridSize, setup::GRID_COLOR_PRESETS};
+use vectorcraft_tools::distort::perspective::define::folded_name;
 use vectorcraft_tools::rotation_step;
 
 use super::{Color, EyedropperOptions, PathfinderOptions, Value, cmd};
+use crate::cmd::unique_name_from;
 
 /// Where new art goes (Illustrator's drawing modes, Shift+D cycles).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -32,6 +36,37 @@ fn language_tag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<S
     let saved = <String as serde::Deserialize>::deserialize(d)?;
     let tag = vectorcraft_doc::setup::char_language(&saved).ok().flatten();
     Ok(tag.or_else(|| vectorcraft_doc::setup::LANGUAGES.first().map(|(_, t, _)| *t)).unwrap_or_default().to_string())
+}
+
+/// Takes the spaces off both ends of `names`, the names of saved presets: the preset commands look a
+/// name up without them. Such a name gets a number when another preset has it already, in any case.
+pub(crate) fn trim_preset_names<'a>(names: impl Iterator<Item = &'a mut String>) {
+    let names: Vec<&mut String> = names.collect();
+    let mut taken: HashSet<String> = names.iter().map(|name| name.as_str()).filter(|name| name.trim() == *name).map(folded_name).collect();
+    let mut next = HashMap::new();
+    for name in names {
+        let trimmed = name.trim();
+        if trimmed == name.as_str() {
+            continue;
+        }
+        // A name of spaces only stays empty, which is no name.
+        *name = unique_name_from(trimmed, &mut next, folded_name, |n| !n.is_empty() && taken.contains(&folded_name(n)));
+        taken.insert(folded_name(name));
+    }
+}
+
+/// The saved presets of a library, with their names trimmed ([`trim_preset_names`]).
+fn named_presets<'de, D, T>(saved: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let mut presets = <Vec<Value> as serde::Deserialize>::deserialize(saved)?;
+    trim_preset_names(presets.iter_mut().filter_map(|preset| match preset.get_mut("name") {
+        Some(Value::String(name)) => Some(name),
+        _ => None,
+    }));
+    presets.into_iter().map(|preset| serde_json::from_value(preset).map_err(serde::de::Error::custom)).collect()
 }
 
 /// Application preferences (Edit → Preferences). Fields exposed through `prefs.get` and
@@ -738,17 +773,17 @@ pub struct Prefs {
     /// Edit → Transparency Flattener Presets: the user's presets (the built-in ones aren't stored).
     /// Not a `prefs.set` key or group (resetting the preferences keeps them): `flattener.presets.*`
     /// edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "named_presets")]
     pub flattener_presets: Vec<cmd::FlattenerPreset>,
     /// Image Trace panel › Manage Presets: the user's tracing presets (the built-in ones aren't
     /// stored). Not a `prefs.set` key or group (resetting the preferences keeps them):
     /// `imageTrace.presets.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "named_presets")]
     pub trace_presets: Vec<cmd::TracePreset>,
     /// Gradient panel › Presets: the user's saved gradients (the built-in presets aren't stored).
     /// A local library, not a Preferences dialog field: resetting the preferences keeps it;
     /// `gradient.presets.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "named_presets")]
     pub gradient_presets: Vec<cmd::GradientPreset>,
     /// Width profiles saved to the Stroke panel's Profile list (`stroke.widthProfile.*`). Not a
     /// Preferences dialog field, so it has no [`cmd::prefscmds::PREF_SPECS`] row.
@@ -777,7 +812,11 @@ pub struct Prefs {
     pub recent_new_docs: Vec<cmd::newdoc::DocSettings>,
     /// Edit → PDF Presets: the user's presets (the built-in ones aren't stored). A local library,
     /// not a Preferences dialog field: resetting the preferences keeps it; `pdf.preset.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty", with = "crate::cmd::pdfcmds::untagged_presets")]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::cmd::pdfcmds::untagged_presets::serialize",
+        deserialize_with = "crate::cmd::pdfcmds::saved_presets"
+    )]
     pub pdf_presets: Vec<vectorcraft_pdf::PdfPreset>,
     /// File → Export for Screens: the user's batch export presets (`document.exportPresets.*`;
     /// the built-in ones aren't stored). A local library, not a Preferences dialog field.
@@ -806,7 +845,7 @@ pub struct Prefs {
     pub host_save_in_place: bool,
     /// Save for Web: the user's presets (the built-in ones aren't stored). A local library, not a
     /// Preferences dialog field: resetting the preferences keeps it; `webExport.presets.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "named_presets")]
     pub web_export_presets: Vec<cmd::webexport::WebPreset>,
     /// The VectorCraft Options a native Save or Save As used last (Preview, Embed ICC Profiles,
     /// Create PDF-Compatible File…; not the artboards it picked, nor Use Compression, which its
@@ -819,7 +858,7 @@ pub struct Prefs {
     pub web_export_settings: Option<cmd::webexport::WebSettings>,
     /// Edit → Print Presets: the user's presets ([Default] isn't stored). A local library, not a
     /// Preferences dialog field: resetting the preferences keeps it; `print.presets.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "named_presets")]
     pub print_presets: Vec<cmd::printpresets::PrintPreset>,
     /// Repeater Geometry presets available to every drawing.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -876,8 +915,13 @@ pub struct Prefs {
     /// View → Perspective Grid presets: the user's (the built-in ones aren't stored). A local
     /// library, not a Preferences dialog field: resetting the preferences keeps it;
     /// `perspective.presets.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "named_presets")]
     pub perspective_presets: Vec<vectorcraft_tools::distort::perspective::GridDefinition>,
+    /// View › Guides › Guide Grid presets: the user's (the built-in ones aren't stored). A local
+    /// library, not a Preferences dialog field: resetting the preferences keeps it;
+    /// `guide.gridPresets.*` edit it.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "named_presets")]
+    pub guide_grid_presets: Vec<crate::cmd::guide_grid::GuideGridPreset>,
     /// Blend Options set with no blend selected: what new blends start with
     /// (`object.blend.options`; none: Smooth Color, Align to Page). A tool setting, not a
     /// Preferences dialog field: it has no [`cmd::prefscmds::PREF_SPECS`] row and resetting the
@@ -1563,6 +1607,7 @@ impl Default for Prefs {
             tool_settings_version: 0,
             defaults_version: DEFAULTS_VERSION,
             perspective_presets: vec![],
+            guide_grid_presets: vec![],
             blend_options: None,
             perspective_widget: Default::default(),
             import_matches: vec![],

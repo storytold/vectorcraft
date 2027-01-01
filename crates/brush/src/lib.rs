@@ -20,7 +20,8 @@ pub mod track;
 mod type_boxes;
 mod warp;
 pub use reach::{
-    Room, draws_with_brush, edge_reach, instance_edge_reach, instance_reach, largest_copy, reach, reach_inside, reach_within, room, room_along,
+    Room, draws_with_brush, edge_reach, instance_edge_reach, instance_reach, largest_copy, reach, reach_and_effects, reach_inside, reach_within,
+    room, room_along,
 };
 pub use type_boxes::{is_sized_by_type, with_laid_out_type};
 pub use warp::{
@@ -1344,6 +1345,12 @@ pub struct BrushLookup {
 type MountedBrushes = HashMap<String, Option<(Arc<Brush>, bool)>>;
 
 impl BrushLookup {
+    /// The lookup that `symbols` and the boxes made from them share, which reads the brush library of their
+    /// document once.
+    pub fn of(symbols: &SymbolBoxes) -> std::rc::Rc<Self> {
+        symbols.kept("brush lookup", "", Self::default)
+    }
+
     /// Look up a brush in the document's own library.
     pub fn get(&self, doc: &Document, name: &str) -> Option<Arc<Brush>> {
         let local = self.local.get_or_init(|| stored_library(doc).into_iter().map(Arc::new).collect());
@@ -2078,6 +2085,40 @@ pub fn unique_name(lib: &[Brush], base: &str) -> String {
 
 thread_local! {
     static PLACEMENT_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+    static STROKES_CUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The warning for brush art cut at the stroke limit ([`strokes_cut`]).
+pub const STROKE_CUT: &str = "a brush stroke is missing art on part of its path because it reached the limit of 2,000,000 anchors or objects";
+
+/// The count on this thread increases each time the stroke limit refuses a piece of brush art.
+/// Compare the count before and after drawing to detect a cut ([`STROKE_CUT`]).
+/// Art refused at a caller's own limit ([`stroke_pieces_within`]) does not count.
+pub fn strokes_cut() -> u64 {
+    STROKES_CUT.get()
+}
+
+/// Puts [`strokes_cut`] back to an earlier `count`, for art that is only measured.
+pub fn restore_strokes_cut(count: u64) {
+    STROKES_CUT.set(count);
+}
+
+/// What `make` returns, with [`strokes_cut`] left as it was: for brush art that is measured or searched
+/// and may not be shown. Drawing the art counts its cuts.
+pub fn without_counting_cuts<R>(make: impl FnOnce() -> R) -> R {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            restore_strokes_cut(self.0);
+        }
+    }
+    let _restore = Restore(strokes_cut());
+    make()
+}
+
+/// Records a piece refused at the stroke limit ([`strokes_cut`]).
+fn note_cut_stroke() {
+    STROKES_CUT.set(STROKES_CUT.get().wrapping_add(1));
 }
 
 /// Maximum magnification used to refine brush geometry.
@@ -2225,6 +2266,13 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
 /// they are made, and none is made once it is 0. The last piece can hold more than was left.
 pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
     pieces_in_room(doc, brush, bp, stroke, warp::Room::Size(left))
+}
+
+/// The objects, anchors and bytes of type that `piece` takes off the count in [`stroke_pieces_within`].
+pub fn piece_size(piece: &Node) -> usize {
+    let mut left = usize::MAX;
+    warp::Room::Size(&mut left).charge(piece, || warp::anchors_of(piece));
+    usize::MAX - left
 }
 
 /// [`stroke_pieces_within`] for a caller that counts the lines placing the gradients of the pieces too
@@ -2569,9 +2617,12 @@ fn pieces_along(
         })
     };
     let mut out = match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed(), PLACEMENT_SCALE.get()),
-        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), PLACEMENT_SCALE.get()),
-        BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, room),
+        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed(), PLACEMENT_SCALE.get(), anchors),
+        BrushKind::Bristle(b) => {
+            let rng = rng.get_or_insert_with(|| track::Rng::new(stroke_seed()));
+            calli::bristle(b, bp, w, stroke, rng, PLACEMENT_SCALE.get(), anchors)
+        }
+        BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, anchors, room),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), anchors, room),
         BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin, anchors, room),
     };

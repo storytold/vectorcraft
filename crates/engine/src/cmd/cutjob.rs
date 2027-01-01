@@ -201,7 +201,7 @@ fn marks_layer(d: &Document, cmd: &str) -> Result<Option<NodeId>> {
 
 /// The index of the view's active artboard: when the document no longer has it, the artboard the
 /// document opened on, else the first.
-fn active_artboard(st: &crate::DocState) -> usize {
+pub(super) fn active_artboard(st: &crate::DocState) -> usize {
     let d = &st.doc;
     let at = |id: Option<u32>| id.and_then(|id| d.artboards.iter().position(|a| a.id == id));
     at(st.active_artboard).or_else(|| at(d.opened_artboard)).unwrap_or(0)
