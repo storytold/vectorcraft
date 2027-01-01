@@ -1273,7 +1273,7 @@ impl Rule {
                 "give each test a key of its own: the cache of placed files is the whole process's, and `cargo test` runs the tests of a crate in one"
             }
             Rule::InheritedAccess => {
-                "protect the file first (`icacls <file> /inheritance:r /grant:r <user>:(F)`, or `D:P` in SDDL), or compare only the entries that the test sets: the other entries come from the folder and differ between computers"
+                "protect the file first (`icacls <file> /inheritance:r /grant:r \"<user>:(F)\"`, or `D:P` in SDDL), or compare only the entries that the test sets: the other entries come from the folder and differ between computers"
             }
             Rule::UnlistedParam => {
                 "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"

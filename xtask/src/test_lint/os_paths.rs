@@ -5,12 +5,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use super::{
-    BindingFlow, File, Hit, Rule, Target, WINDOWS_TARGET, after_let, angle_end, assignment_reaches, async_move_copy_end, blank, block_close,
-    block_tail, calls_at, cfg_spans_of, cfg_value_in_build, cfgs_at, closure_body_end, closure_body_start, closure_call_sites, closure_params_end,
-    conditional_body, contains, enclosing_open, exits_before, expression_call, find, guard_arg_count, ident_char, in_regions, inner_binding,
-    is_assert_macro, is_assignment, is_ident, is_test_file, item_at, let_binding_for, macro_calls, matching, move_closure_copy_end, name_at,
-    norm_words, parenthesized_closure_binding_head, pattern_names, runs_with_assertion_within, skip_turbofish, skip_ws, split_args, statement_end,
-    strip_closure_keywords, tuple_elements, unescape, value_bindings_for, words,
+    BindingFlow, File, Hit, Rule, Target, WINDOWS_TARGET, after_let, angle_end, annotation_start, assignment_reaches, async_move_copy_end, blank,
+    block_close, block_tail, calls_at, cfg_spans_of, cfg_value_in_build, cfgs_at, closure_body_end, closure_body_start, closure_call_sites,
+    closure_params_end, conditional_body, contains, enclosing_open, exits_before, expression_call, find, guard_arg_count, ident_char, in_regions,
+    inner_binding, is_assert_macro, is_assignment, is_ident, is_test_file, item_at, let_binding_for, let_pattern_end, macro_calls, matching,
+    move_closure_copy_end, name_at, norm, norm_words, parenthesized_closure_binding_head, pattern_names, runs_with_assertion_within, skip_turbofish,
+    skip_ws, split_args, statement_end, strip_closure_keywords, tuple_elements, unescape, value_bindings_for, words,
 };
 
 /// The engine's and the app's code that reads, writes and grants access to files. The
@@ -1153,7 +1153,7 @@ impl Source<'_> {
         let seen = |at: usize| locals.iter().rposition(|own| own.name == push.name && own.from <= at && at < own.to);
         let (Some(pushed), Some(own)) = (seen(push.span.0), seen(push.call)) else { return };
         // At the call of a closure, the name can be that of another local.
-        if locals[pushed].decl != locals[own].decl {
+        if locals[pushed].decl != locals[own].decl || self.makes_os_string(locals[own].decl) {
             return;
         }
         let (mut value, own) = (locals[pushed].value.clone(), locals[own].clone());
@@ -1169,11 +1169,30 @@ impl Source<'_> {
                 return;
             }
         }
-        value.plain = false;
+        (value.plain, value.name) = (false, false);
         value.bound.push(push.span);
         value.bound.extend(self.branch_gates(push.span.0));
         value.bound.extend(&push.calls);
         locals.push(Local { from: push.done, to: own.to.min(push.scope), value, ..own });
+    }
+
+    /// Whether the `let` at `decl` makes an `OsString`: its `push` adds the text as it is, without a separator.
+    fn makes_os_string(&self, decl: usize) -> bool {
+        let m = &self.m;
+        // A parameter has the `{` of the body, and is a path.
+        if !m[decl..].starts_with(b"let") {
+            return false;
+        }
+        let pattern = decl + "let".len();
+        let end = statement_end(m, decl);
+        let eq = let_pattern_end(m, pattern).min(end);
+        let annotation = annotation_start(m, pattern, eq);
+        if annotation < eq {
+            return norm(&m[annotation..eq]).ends_with("OsString");
+        }
+        let made = norm(&m[(eq + 1).min(end)..end]);
+        made.split('(').next().is_some_and(|call| call.contains("OsString::"))
+            || ["into_os_string()", "to_os_string()", "as_os_str().to_owned()"].iter().any(|call| made.ends_with(call))
     }
 
     /// The innermost function that holds `at`.
@@ -1679,6 +1698,31 @@ mod tests {
         let inner = "let p = root.clone();\n    {\n        let mut p = root.clone();\n        p.push(\"main/b.png\");\n    }\n    ";
         assert_eq!(in_test(&format!("{inner}{text}")), [], "another path of that name");
         assert_eq!(in_test("let mut names = vec![];\n    names.push(\"main/b.png\");\n    assert_eq!(names, [\"main/b.png\"]);"), [], "a list");
+    }
+
+    /// The `push` of an `OsString` adds the text as it is, with the same slash on every system.
+    #[test]
+    fn path_text_leaves_out_a_push_to_an_os_string() {
+        let pushed = |made: &str| in_test(&format!("let mut p{made};\n    p.push(\"main/b.png\");\n    assert_eq!(link(&s), p.to_string_lossy());"));
+        for made in [
+            " = OsString::new()",
+            " = std::ffi::OsString::from(\"card\")",
+            ": OsString = start()",
+            " = root.clone().into_os_string()",
+            " = name.to_os_string()",
+            " = root.as_os_str().to_owned()",
+        ] {
+            assert_eq!(pushed(made), [], "{made}");
+        }
+        for made in [
+            " = PathBuf::from(OsString::from(\"card\"))",
+            ": PathBuf = start()",
+            ": PathBuf = \"card\".into()",
+            ": PathBuf = OsString::from(\"card\").into()",
+            " = root.join(name.to_os_string())",
+        ] {
+            assert_eq!(pushed(made), [(5, "path-text")], "{made}");
+        }
     }
 
     #[test]

@@ -12,20 +12,21 @@
 //! - The comment is `// Not carried: <reason>`, directly above the `static`, or directly above the
 //!   `thread_local!` for all of its statics. A comment that no static needs is reported too.
 //!
-//! The check follows the path of a call to functions in files that have a `thread_local!`. It does not follow
-//! methods, so a carrier whose setter is a method has a row with that method. It does not know whether the
-//! reason of a comment is true, and a static that is added to a `thread_local!` with a comment of its own gets
-//! that reason too.
+//! The check follows the path of a call to functions in files that have a `thread_local!`. It does not look up
+//! imports: where the module of a call has no function with that name, every function of the file or the crate
+//! with the name counts. It does not follow methods, so a carrier whose setter is a method has a row with that
+//! method. It does not know whether the reason of a comment is true, and a static that is added to a
+//! `thread_local!` with a comment of its own gets that reason too.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use super::counted_rows::impl_head;
+use super::counted_rows::{file_modules, impl_head, leads_to};
 use super::flow::{Span, callables, path_start, type_path};
 use super::loops::shipped;
 use super::{
-    File, MAX_FILE, blank, calls_at, cfg_expr_value, cfg_spans_of, crate_of, discover_path_overrides, enclosing_open, is_ident, is_test_file,
-    matching, module_cfgs, parallel, read_small, skip_ws, with_root_routes, words,
+    File, MAX_FILE, blank, calls_at, cfg_expr_value, cfg_spans_of, crate_of, discover_path_overrides, enclosing_open, inline_modules, is_ident,
+    is_test_file, matching, module_cfgs, parallel, read_small, skip_ws, with_root_routes, words,
 };
 
 /// The file with [`CARRIERS`].
@@ -116,6 +117,10 @@ struct Function {
     /// Its name, after the type of its `impl`: `Carried::set`.
     name: String,
     body: Span,
+    /// The module or the function that it is declared in, or the whole file.
+    scope: Span,
+    /// The modules that it is in, from the root of its crate.
+    modules: Vec<String>,
 }
 
 struct Static {
@@ -125,10 +130,22 @@ struct Static {
     note: Option<usize>,
     /// The module or the function that it is declared in, or the whole file.
     scope: Span,
+    /// Where a path with modules names it: `inner::FLAGS`.
+    by_path: Vec<usize>,
 }
 
 /// A function or a static: the index of its file and its index there.
 type Place = (usize, usize);
+
+/// Whether the code `inner` is in the code `outer`.
+fn holds(outer: Span, inner: Span) -> bool {
+    outer.0 <= inner.0 && inner.1 <= outer.1
+}
+
+/// The innermost block around the code at `at`, or the whole file.
+fn scope_at(m: &[u8], at: usize) -> Span {
+    enclosing_open(m, at).and_then(|open| Some((open, matching(m, open)?))).unwrap_or((0, m.len()))
+}
 
 impl<'a> Source<'a> {
     fn of(path: &'a str, text: &str) -> Source<'a> {
@@ -147,38 +164,48 @@ impl<'a> Source<'a> {
         let functions = callables(&m).into_iter().filter(|own| own.scope.is_none());
         let functions = functions.map(|own| {
             let of_type = impl_head(&m, own.span.0).map(|head| format!("{}::", type_path(&m, head)));
-            Function { name: of_type.unwrap_or_default() + &own.name, body: own.body }
+            let modules = file_modules(path, &inline_modules(&m, own.span.0));
+            Function { name: of_type.unwrap_or_default() + &own.name, body: own.body, scope: scope_at(&m, own.span.0), modules }
         });
         let functions = functions.collect();
         let mut statics = vec![];
         for (block, open, close) in blocks(&m) {
             let above_block = note_above(&lines, &notes, file.lines.of(block));
-            let scope = enclosing_open(&m, block).and_then(|open| Some((open, matching(&m, open)?))).unwrap_or((0, m.len()));
+            let scope = scope_at(&m, block);
             for at in words(&m, b"static", open, close).into_iter().filter(|&at| m[at - 1] != b'\'') {
                 let from = skip_ws(&m, at + "static".len());
                 let name = m[from..close].iter().take_while(|&&c| is_ident(c)).count();
                 let line = file.lines.of(at);
                 let note = note_above(&lines, &notes, line).or(above_block);
-                statics.push(Static { name: String::from_utf8_lossy(&m[from..from + name]).into_owned(), line, note, scope });
+                let name = String::from_utf8_lossy(&m[from..from + name]).into_owned();
+                let by_path = words(&m, name.as_bytes(), 0, m.len()).into_iter().filter(|&at| {
+                    let path = String::from_utf8_lossy(&m[path_start(&m, at)..at]);
+                    path.strip_suffix("::").is_some_and(|path| leads_to(&file, path, block, at))
+                });
+                let by_path = by_path.collect();
+                statics.push(Static { name, line, note, scope, by_path });
             }
         }
         Source { path, functions, statics, empty_notes: noted(false), notes, m }
     }
 
-    /// The statics that the function with the body `body` names. Of two with one name, it is the one that is
-    /// declared nearest to the function.
+    /// The statics that the function with the body `body` names. A path such as `inner::FLAGS` names the one of
+    /// the module `inner`. A name without a module is the static that is declared nearest to the function.
     fn named_in(&self, body: Span) -> impl Iterator<Item = usize> + '_ {
-        let holds = |outer: Span, inner: Span| outer.0 <= inner.0 && inner.1 <= outer.1;
         let sees = move |own: &Static| holds(own.scope, body) || holds(body, own.scope);
         let nearer = move |other: &Static, own: &Static| other.name == own.name && other.scope != own.scope && holds(own.scope, other.scope);
-        let named =
-            self.statics.iter().enumerate().filter(move |(_, own)| sees(own) && !words(&self.m, own.name.as_bytes(), body.0, body.1).is_empty());
-        named.filter(move |(_, own)| !self.statics.iter().any(|other| sees(other) && nearer(other, own))).map(|(at, _)| at)
+        let nearest = move |own: &Static| sees(own) && !self.statics.iter().any(|other| sees(other) && nearer(other, own));
+        let alone = move |own: &Static| {
+            let mut uses = words(&self.m, own.name.as_bytes(), body.0, body.1).into_iter();
+            uses.any(|at| !self.m[..at].ends_with(b"::")) && nearest(own)
+        };
+        let named = move |own: &Static| own.by_path.iter().any(|&at| body.0 <= at && at < body.1) || alone(own);
+        self.statics.iter().enumerate().filter(move |(_, own)| named(own)).map(|(at, _)| at)
     }
 
-    /// The module with the name `name`: the file `name.rs`, or one in the folder `name`.
+    /// Whether the file has a function in a module with the name `name`, or in one below it.
     fn is_in(&self, name: &str) -> bool {
-        self.path.ends_with(&format!("/{name}.rs")) || self.path.contains(&format!("/{name}/"))
+        self.functions.iter().any(|own| own.modules.iter().any(|module| module == name))
     }
 }
 
@@ -231,10 +258,18 @@ fn by_name<'a>(sources: &'a [Source]) -> HashMap<&'a str, Vec<Place>> {
 }
 
 /// The functions that a call with the path `path` in the function `from` can name. The same file comes before
-/// the other files of its crate, and those before the other crates.
+/// the other files of its crate, and those before the other crates. Among these it is the function declared
+/// nearest around a call without a path, and the one in the module that a path names. An import can bring a
+/// function from elsewhere, so without such a one it is each of them.
 fn called(sources: &[Source], named: &HashMap<&str, Vec<Place>>, from: Place, path: &str) -> Vec<Place> {
     let (owner, name) = path.rsplit_once("::").unwrap_or(("", path));
     let own = &sources[from.0];
+    let caller = &own.functions[from.1];
+    let function = |&(file, at): &Place| &sources[file].functions[at];
+    let first = |found: Vec<Place>, is: &dyn Fn(&Function) -> bool| {
+        let those: Vec<Place> = found.iter().copied().filter(|place| is(function(place))).collect();
+        if those.is_empty() { found } else { those }
+    };
     let in_files = |is: &dyn Fn(&Source) -> bool, name: &str| -> Vec<Place> {
         named.get(name).into_iter().flatten().copied().filter(|&(file, _)| is(&sources[file])).collect()
     };
@@ -247,17 +282,25 @@ fn called(sources: &[Source], named: &HashMap<&str, Vec<Place>>, from: Place, pa
     match owner {
         "" => {
             let here = in_files(&|source| source.path == own.path, name);
-            if here.is_empty() { in_files(&same, name) } else { here }
+            let around = here.iter().map(|place| function(place).scope).filter(|&scope| holds(scope, caller.body)).max_by_key(|scope| scope.0);
+            if here.is_empty() { in_files(&same, name) } else { first(here, &|other| Some(other.scope) == around) }
         }
         "Self" => {
-            let of_type = own.functions[from.1].name.rsplit_once("::").map_or("", |(of_type, _)| of_type);
+            let of_type = caller.name.rsplit_once("::").map_or("", |(of_type, _)| of_type);
             in_files(&|source| source.path == own.path, &format!("{of_type}::{name}"))
         }
-        "self" | "super" | "crate" => in_files(&same, name),
+        "self" | "super" => {
+            let module = &caller.modules[..caller.modules.len().saturating_sub(path.matches("super::").count())];
+            first(in_files(&same, name), &|other| other.modules == module)
+        }
+        "crate" => first(in_files(&same, name), &|other| other.modules.is_empty()),
         _ if owner.starts_with(|c: char| c.is_ascii_uppercase()) => nearest(&|_| true, &format!("{owner}::{name}")),
         _ => match owner.strip_prefix("vectorcraft_") {
-            Some(other) => in_files(&|source| crate_of(source.path) == format!("crates/{}", other.replace('_', "-")), name),
-            None => nearest(&|source| source.is_in(owner), name),
+            Some(other) => {
+                let there = in_files(&|source| crate_of(source.path) == format!("crates/{}", other.replace('_', "-")), name);
+                first(there, &|other| other.modules.is_empty())
+            }
+            None => first(nearest(&|source| source.is_in(owner), name), &|other| other.modules.last().is_some_and(|last| last == owner)),
         },
     }
 }
@@ -430,6 +473,53 @@ mod tests {
         }
     }
 
+    /// Two sets of helpers have the same names. The carrier calls one of them, and the state of the other stays
+    /// behind.
+    #[test]
+    fn a_call_goes_to_the_function_that_it_names() {
+        const FILE: &str = "crates/doc/src/depth.rs";
+        let state = |flag: &str| format!("thread_local!(static {flag}: Cell<u8> = const {{ Cell::new(0) }});\n");
+        let helpers = |flag: &str| state(flag) + &format!("fn read() -> u8 {{ {flag}.get() }}\nfn write(n: u8) {{ {flag}.set(n) }}\n");
+        let (kept, missed) = (helpers("KEPT"), helpers("MISSED"));
+        let module = |name: &str, text: &str| format!("mod {name} {{\n{text}}}\n");
+        let calls = |read: &str, write: &str| {
+            let here = DEPTH.replace("fn here() -> Self {\n", &format!("fn here() -> Self {{\n        {read}read();\n"));
+            here.replace("fn set(&self) {\n", &format!("fn set(&self) {{\n        {write}write(1);\n"))
+        };
+        let other = module("other", &missed);
+        let cases = [
+            vec![(FILE, calls("", "") + &kept + &other)],
+            vec![(FILE, calls("self::", "crate::depth::") + &kept + &other)],
+            vec![(FILE, module("inner", &calls("super::", "super::")) + &kept + &other)],
+            vec![(FILE, module("inner", &module("deep", &calls("super::super::", "super::super::"))) + &kept + &other)],
+            vec![(FILE, calls("inner::", "self::inner::") + &module("inner", &kept) + &other)],
+            vec![(FILE, calls("fn read() -> u8 { KEPT.get() } ", "fn write(n: u8) { KEPT.set(n) } ") + &state("KEPT") + &missed)],
+            vec![(FILE, calls("crate::", "crate::")), ("crates/doc/src/lib.rs", kept.clone()), ("crates/doc/src/other.rs", missed.clone())],
+            vec![
+                (FILE, calls("vectorcraft_color::", "vectorcraft_color::")),
+                ("crates/color/src/lib.rs", kept.clone()),
+                ("crates/color/src/other.rs", missed.clone()),
+            ],
+        ];
+        for files in cases {
+            let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, text.as_str())).collect();
+            let all = found(&files);
+            assert_eq!(all.len(), 2, "{all:?}\n{}", files[0].1);
+            assert!(all[0].contains("`MISSED` stays behind"), "{all:?}\n{}", files[0].1);
+        }
+    }
+
+    /// An import brings the helpers of another module, which the check does not look up: it follows each
+    /// function with the name.
+    #[test]
+    fn a_call_to_an_imported_function_is_followed() {
+        let here = DEPTH.replace("fn here() -> Self {\n", "fn here() -> Self {\n        read();\n");
+        let depth = here.replace("fn set(&self) {\n", "fn set(&self) {\n        write(1);\n");
+        let inner = "mod inner {\n    thread_local!(static KEPT: Cell<u8> = const { Cell::new(0) });\n    pub fn read() -> u8 { KEPT.get() }\n    \
+                     pub fn write(n: u8) { KEPT.set(n) }\n}\n";
+        assert_eq!(found(&[("crates/doc/src/depth.rs", &format!("use inner::{{read, write}};\n{depth}{inner}"))]), Vec::<String>::new());
+    }
+
     /// A static in a module of the file has the name of the one that is carried.
     #[test]
     fn a_static_of_another_module_in_the_file_is_reported() {
@@ -438,6 +528,26 @@ mod tests {
         let line = LOST.lines().count() + 3;
         assert_eq!(all.len(), 2, "{all:?}");
         assert!(all[0].starts_with(&format!("crates/doc/src/lost.rs:{line}: [carried-state] `LOST` stays behind")), "{all:?}");
+    }
+
+    /// The path of a static names the module that it is declared in.
+    #[test]
+    fn a_path_names_the_static_of_its_module() {
+        let inner = "mod inner {\n    thread_local! {\n        pub static DEEP: Cell<u8> = const { Cell::new(0) };\n    }\n}\n";
+        let here = DEPTH.replace("fn here() -> Self {\n", "fn here() -> Self {\n        inner::DEEP.get();\n");
+        let depth = here.replace("fn set(&self) {\n", "fn set(&self) {\n        self::inner::DEEP.set(1);\n");
+        assert_eq!(found(&[("crates/doc/src/depth.rs", &format!("{depth}{inner}"))]), Vec::<String>::new());
+        // A static of the file with that name is another one.
+        let own = "thread_local!(static DEEP: Cell<u8> = const { Cell::new(0) });\n";
+        let all = found(&[("crates/doc/src/depth.rs", &format!("{own}{depth}{inner}"))]);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[0].starts_with("crates/doc/src/depth.rs:1: [carried-state] `DEEP` stays behind"), "{all:?}");
+        // So is one in a module of that name in another module.
+        let left = depth.replace("inner::DEEP", "left::inner::DEEP").replace("self::left", "left");
+        let all = found(&[("crates/doc/src/depth.rs", &format!("{left}mod left {{\n{inner}}}\nmod right {{\n{inner}}}\n"))]);
+        assert_eq!(all.len(), 2, "{all:?}");
+        let line = left.lines().count() + 1 + inner.lines().count() + 2 + 3;
+        assert!(all[0].starts_with(&format!("crates/doc/src/depth.rs:{line}: [carried-state] `DEEP` stays behind")), "{all:?}");
     }
 
     #[test]
