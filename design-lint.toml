@@ -5,3 +5,49 @@
 paths = ["crates/ui-egui/src", "crates/ui-dialogs/src", "apps/vectorcraft-web/src"]
 include-tests = false
 deny-unused = true
+
+# Test code in files the checker does not take for tests: it knows `tests.rs`, `*_tests.rs` and a `tests` folder, and
+# reads a `testing` folder and a `tests_*.rs` file like shipped code.
+[[exempt]]
+path = "crates/ui-egui/src/testing"
+reason = "the test kit behind the `testing` feature"
+
+[[exempt]]
+path = "crates/ui-egui/src/canvas/tests_ui_scaling.rs"
+reason = "a test module, under `#[cfg(test)]` where it is declared"
+
+[[exempt]]
+path = "crates/ui-egui/src/dialogs/tests_import_pdf.rs"
+reason = "a test module, under `#[cfg(test)]` where it is declared"
+
+[[exempt]]
+path = "crates/ui-egui/src/dialogs/tests_tool_reset.rs"
+reason = "a test module, under `#[cfg(test)]` where it is declared"
+
+[[exempt]]
+path = "crates/ui-egui/src/panels/tests_access_names.rs"
+reason = "a test module, under `#[cfg(test)]` where it is declared"
+
+[[exempt]]
+path = "crates/ui-egui/src/panels/tests_asset_export.rs"
+reason = "a test module, under `#[cfg(test)]` where it is declared"
+
+[[exempt]]
+path = "crates/ui-egui/src/panels/tests_brush_libraries.rs"
+reason = "a test module, under `#[cfg(test)]` where it is declared"
+
+[[exempt]]
+path = "crates/ui-egui/src/panels/tests_menu_names.rs"
+reason = "a test module, under `#[cfg(test)]` where it is declared"
+
+[[exempt]]
+path = "crates/ui-egui/src/panels/tests_style_libraries.rs"
+reason = "a test module, under `#[cfg(test)]` where it is declared"
+
+[[exempt]]
+path = "crates/ui-egui/src/panels/tests_symbol_libraries.rs"
+reason = "a test module, under `#[cfg(test)]` where it is declared"
+
+[[exempt]]
+path = "crates/ui-egui/src/panels/tests_three_d.rs"
+reason = "a test module, under `#[cfg(test)]` where it is declared"

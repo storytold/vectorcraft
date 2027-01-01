@@ -92,9 +92,6 @@
 ["crates/ui-egui/src/canvas/selection_widgets.rs"]
 "literal-size/corner-radius" = 1
 
-["crates/ui-egui/src/canvas/tests_ui_scaling.rs"]
-style-mutation = 1
-
 ["crates/ui-egui/src/dialogs/brush_art_options.rs"]
 "raw-colour/const" = 2
 
@@ -116,12 +113,6 @@ style-mutation = 1
 ["crates/ui-egui/src/dialogs/shapes.rs"]
 "literal-size/vec2" = 1
 "raw-colour/const" = 4
-
-["crates/ui-egui/src/dialogs/tests_import_pdf.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/dialogs/tests_tool_reset.rs"]
-"literal-size/vec2" = 1
 
 ["crates/ui-egui/src/doc_windows.rs"]
 "literal-size/vec2" = 1
@@ -197,27 +188,6 @@ style-mutation = 1
 "literal-size/stroke" = 1
 "raw-colour/const" = 6
 
-["crates/ui-egui/src/panels/tests_access_names.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/panels/tests_asset_export.rs"]
-"literal-size/vec2" = 2
-
-["crates/ui-egui/src/panels/tests_brush_libraries.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/panels/tests_menu_names.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/panels/tests_style_libraries.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/panels/tests_symbol_libraries.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/panels/tests_three_d.rs"]
-"literal-size/vec2" = 4
-
 ["crates/ui-egui/src/panels/three_d/material_library.rs"]
 "literal-size/corner-radius" = 1
 
@@ -237,13 +207,4 @@ style-mutation = 1
 "raw-colour/const" = 1
 
 ["crates/ui-egui/src/shortcut_editor.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/testing/control_bar.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/testing/panel_harness.rs"]
-"literal-size/vec2" = 1
-
-["crates/ui-egui/src/testing/synthetic.rs"]
 "literal-size/vec2" = 1
