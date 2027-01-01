@@ -12,7 +12,7 @@
 //! `reduce` or `fold` that makes the union of boxes. A box that gets room (`inflate`) or another value,
 //! one that is made of numbers and a containment that the condition denies are not reported.
 
-use super::flow::{Callable, Span, arguments, binding, callables, called, is_method, locals, path_start, plain_closure, receiver, unborrowed};
+use super::flow::{Callable, Span, arguments, binding, callables, called, closure_body, is_method, locals, path_start, receiver, unborrowed};
 use super::{
     File, Hit, Rule, calls_at, closure_body_start, contains, enclosing_open, is_assert_macro, is_assignment, is_ident, let_pattern_end, macro_calls,
     matching, norm, skip_ws, split_args, statement_end, words,
@@ -243,7 +243,7 @@ impl Art<'_> {
         }
         if RUNS.contains(&name.as_str()) {
             let step = *arguments(m, at).first()?;
-            return self.measured(last_of(m, (plain_closure(m, step)?, step.1)), steps + 1, index);
+            return self.measured(last_of(m, (closure_body(m, step)?, step.1)), steps + 1, index);
         }
         let own = called(self.file, &self.all, &name, at);
         let [only] = own.as_slice() else { return None };

@@ -16,7 +16,7 @@
 
 use std::cell::LazyCell;
 
-use super::flow::{Callable, Source, Span, callables, called, is_some, locals, plain_closure, receiver, source, unborrowed, value_of, whole_call};
+use super::flow::{Callable, Source, Span, callables, called, closure_body, is_some, locals, receiver, source, unborrowed, value_of, whole_call};
 use super::{File, Hit, Rule, block_tail, calls_at, enclosing_open, macro_calls, matching, norm, skip_turbofish, skip_ws, split_args, words};
 
 /// The functions whose value holds the generation of the shared font database.
@@ -118,12 +118,12 @@ fn optional(m: &[u8], span: Span) -> Option<Span> {
     Some(receiver(m, at)).filter(|value| value.0 == from)
 }
 
-/// The body of the closure without parameters that the call in `span` ends with: `in_language(lang, || version(app))`.
+/// The body of the closure that the call in `span` ends with: `in_language(lang, || version(app))`.
 fn callback(m: &[u8], span: Span) -> Option<Span> {
     let (_, to) = unborrowed(m, span);
     let open = enclosing_open(m, to - 1)?;
     let last = split_args(m, open + 1, to - 1).into_iter().rfind(|&(from, end)| !m[from..end].trim_ascii().is_empty())?;
-    Some((plain_closure(m, last)?, last.1))
+    Some((closure_body(m, last)?, last.1))
 }
 
 /// Whether the code in `span`, or a function of the file that it calls, calls one of [`HOLDS`].

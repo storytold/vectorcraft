@@ -587,12 +587,13 @@ pub(super) fn is_some(path: &str) -> bool {
     matches!(path.strip_prefix("::").unwrap_or(path), "Some" | "Option::Some" | "std::option::Option::Some" | "core::option::Option::Some")
 }
 
-/// Where the body of the closure in `span` starts when it takes no parameters: after the `||` of `|| read()` and of
-/// `move || read()`. `None` for everything else.
-pub(super) fn plain_closure(m: &[u8], (from, to): Span) -> Option<usize> {
+/// Where the body of the closure in `span` starts: `read()` in `|| read()` and in `move |from| read()`. `None` for
+/// everything else.
+pub(super) fn closure_body(m: &[u8], (from, to): Span) -> Option<usize> {
     let from = skip_ws(m, from);
-    let pipes = if is_word(m, from, b"move") { skip_ws(m, from + "move".len()) } else { from };
-    (pipes < to && m[pipes..to].starts_with(b"||")).then(|| closure_body_start(m, pipes + 1, to))
+    let pipe = if is_word(m, from, b"move") { skip_ws(m, from + "move".len()) } else { from };
+    let end = closure_params_end(m, pipe, to).filter(|_| m[pipe] == b'|')?;
+    Some(closure_body_start(m, end, to))
 }
 
 /// The `=>` of the `match` arm whose body has `at`, when it comes after `from`. One in brackets that close before `at`
@@ -638,10 +639,24 @@ fn braced_start(m: &[u8], open: usize) -> usize {
     }
     // `kit::Kit { … }`, `json! { … }`
     let head = m[..open].trim_ascii_end();
-    let head = head.strip_suffix(b"!").unwrap_or(head);
+    name_before(head.strip_suffix(b"!").unwrap_or(head)).map_or(open, |name| path_start(m, name))
+}
+
+/// Where the name that `head` ends with starts. `None` for a keyword.
+pub(super) fn name_before(head: &[u8]) -> Option<usize> {
     let name = head.len() - head.iter().rev().take_while(|&&c| name_byte(c)).count();
-    let is_name = name < head.len() && !KEYWORDS.iter().any(|word| word.as_bytes() == &head[name..]);
-    if is_name { path_start(m, name) } else { open }
+    (name < head.len() && !KEYWORDS.iter().any(|word| word.as_bytes() == &head[name..])).then_some(name)
+}
+
+/// The whole expression that has the block or the braces from `open`, with all the blocks of an `if`.
+pub(super) fn block_expression(m: &[u8], open: usize) -> Option<Span> {
+    let close = matching(m, open)?;
+    let next = skip_ws(m, close + 1);
+    if !is_word(m, next, b"else") {
+        return Some((braced_start(m, open), close + 1));
+    }
+    let close = block_like_close(m, skip_ws(m, next + "else".len()))?;
+    Some((braced_start(m, enclosing_open(m, close)?), close + 1))
 }
 
 /// The expression that the method at `at` is called on: `app.panels[0].rows()` in `app.panels[0].rows().len()`, and
