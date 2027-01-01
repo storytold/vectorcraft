@@ -1446,8 +1446,8 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
 }
 
 /// Export As PNG without a `path`: asks for the file, then opens PNG Options with the options `p`. A wrong value of
-/// `exportSelection`, `ppi` or `scale` is an error, and no file is asked for. In a saved step that plays, a wrong `ppi` or
-/// `scale` is no error.
+/// `exportSelection`, `ppi` or `scale` is an error, and no file is asked for. In a saved step that plays, PNG Options opens
+/// with a wrong `ppi` or `scale` too: the `scale` counts as left out, and the export refuses the `ppi` once it is confirmed.
 fn pick_png_export(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let selection = opt_bool(p, io::EXPORT_SELECTION)? == Some(true);
     if !app.session.replaying() {
@@ -1477,14 +1477,18 @@ fn pick_png_export(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
     })
 }
 
-/// The `ppi` and the `scale` of `p` are numbers above 0 when they are given.
+/// The `ppi` and the `scale` of `p` are numbers above 0 when they are given, and a `scale` without a `ppi` sets a resolution
+/// ([`scale_ppi`](crate::dialogs::scale_ppi)).
 fn check_png_resolution(p: &Value) -> Result<(), String> {
     for key in ["ppi", "scale"] {
         if let Some(value) = opt_number(p, key)?.filter(|value| *value <= 0.0) {
             return Err(format!("{key} must be a positive number, not {value}"));
         }
     }
-    Ok(())
+    match (opt_number(p, "ppi")?, opt_number(p, "scale")?) {
+        (None, Some(scale)) if crate::dialogs::scale_ppi(scale).is_none() => Err(format!("scale is too large for a resolution: {scale:e}")),
+        _ => Ok(()),
+    }
 }
 
 /// Opens the options dialog `open` of the export formats `ids` on the active document with the params `p`. A `format` in

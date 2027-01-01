@@ -1897,7 +1897,64 @@ fn a_batch_that_ends_an_undo_group_leaves_its_selection_in_another_step() {
     assert!(selects(&s), "the journal holds the batch's selection");
     s.end_undo_scope(dragged, true);
     assert!(!selects(&s), "the selection leaves the journal with the step");
-    assert_eq!(documents(&replayed(&s)), documents(&s));
+    let replay = replayed(&s);
+    assert_eq!(undo_groups(&replay), (None, vec![false, false]), "the replay ends the group too");
+    assert_eq!(documents(&replay), documents(&s));
+}
+
+/// The owner of the undo group that `edit.undoGroup.begin` began in `s`, and for each document whether an undo group is open
+/// in it.
+fn undo_groups(s: &Session) -> (Option<&str>, Vec<bool>) {
+    (s.undo_group_owner(), s.documents().iter().map(|d| d.undo_group.is_some()).collect())
+}
+
+/// A cancel of the step that something else makes in the active document, such as a number that the user drags, keeps the
+/// end of an undo group in the journal, also the end in a batch. The replay then ends the group as the session did.
+#[test]
+fn canceling_a_step_keeps_the_end_of_an_undo_group_in_the_journal() {
+    fn run(s: &mut Session, steps: &Value) {
+        for step in steps.as_array().unwrap() {
+            s.execute(step["command"].as_str().unwrap(), &step["params"]).unwrap();
+        }
+    }
+    let activate = |index: usize| json!({"command": "document.activate", "params": {"index": index}});
+    let batch = |steps: Value| json!({"command": "command.batch", "params": {"commands": steps}});
+    let begin = json!({"command": "edit.undoGroup.begin", "params": {"owner": "a"}});
+    let end = json!({"command": "edit.undoGroup.end", "params": {"owner": "a"}});
+    let cancel = json!({"command": "edit.undoGroup.end", "params": {"owner": "a", "cancel": true}});
+    // What runs before the step that is canceled, and what runs in it.
+    let rows = [
+        ("an end", json!([begin, rect_step(10), activate(0)]), json!([rect_step(30), end])),
+        ("the cancel of a group without edits", json!([begin, activate(0)]), json!([rect_step(30), cancel])),
+        ("an end in a batch", json!([begin, rect_step(10), activate(0)]), json!([batch(json!([rect_step(30), end]))])),
+        (
+            "a whole group in a batch",
+            json!([activate(0)]),
+            json!([rect_step(30), batch(json!([activate(1), begin, rect_step(10), activate(0), end]))]),
+        ),
+    ];
+    for (name, before, during) in &rows {
+        for joined in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"created": null})).unwrap();
+            s.execute("file.new", &json!({"created": null})).unwrap();
+            run(&mut s, before);
+            let outer = if joined { s.begin_undo_scope() } else { None };
+            if joined {
+                run(&mut s, &json!([rect_step(50)]));
+            }
+            let canceled = s.begin_undo_scope().unwrap();
+            run(&mut s, during);
+            s.end_undo_scope(canceled, true);
+            if let Some(outer) = outer {
+                s.end_undo_scope(outer, false);
+            }
+            let replay = replayed(&s);
+            assert_eq!(undo_groups(&s), (None, vec![false, false]), "{name}, joined: {joined}");
+            assert_eq!(undo_groups(&replay), (None, vec![false, false]), "{name}, joined: {joined}, replayed");
+            assert_eq!(documents(&replay), documents(&s), "{name}, joined: {joined}");
+        }
+    }
 }
 
 /// The owner of an undo group is a text of 1 to 200 characters. Another value is an error that neither begins nor ends a
@@ -2267,6 +2324,75 @@ fn paint_scope_replay_keeps_other_document_entries() {
         assert!(!s.replay_paint_scope(scope.clone(), &entries, |_, _, _| true), "joined: {joined}, replay: {replay}");
         assert_eq!(s.documents().iter().map(|st| st.doc.clone()).collect::<Vec<_>>(), docs, "both documents retain their own edits");
         assert_eq!(s.journal, journal, "both original entries survive");
+        s.end_undo_scope(scope, false);
+    }
+}
+
+/// Two documents with a selected rectangle each, the first one active, and an undo group of the owner `a` begun in the
+/// second one.
+fn undo_group_in_another_document() -> Session {
+    let mut s = Session::new();
+    for _ in 0..2 {
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    }
+    s.execute("edit.undoGroup.begin", &json!({"owner": "a"})).unwrap();
+    s.set_active(0);
+    s
+}
+
+/// A scope in which an undo group of another document ended can be taken back. That end stays in the journal, before the
+/// commands that run again.
+#[test]
+fn paint_scope_replay_keeps_the_end_of_another_undo_group() {
+    let end = json!({"owner": "a"});
+    let batch = json!({"commands": [{"command": "edit.undoGroup.end", "params": end}]});
+    for (command, params) in [("edit.undoGroup.end", end), ("command.batch", batch)] {
+        for (joined, replay) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut s = undo_group_in_another_document();
+            if joined {
+                s.begin_undo_group();
+            }
+            let original = s.doc().unwrap().doc.clone();
+            let scope = s.begin_undo_scope().unwrap();
+            let start = s.journal.len();
+            s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+            assert_ne!(s.doc().unwrap().doc, original, "the scope has an edit to take back");
+            s.execute(command, &params).unwrap();
+            assert_eq!(s.undo_group_owner(), None, "{command} ends the group");
+            let (mut entries, mut expected) = (vec![], vec![command]);
+            if replay {
+                s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+                entries.push(s.journal.last().unwrap().clone());
+                expected.push("paint.setFill");
+            }
+            let taken_back = s.replay_paint_scope(scope, &entries, |_, before, _| *before == *original);
+            assert!(taken_back, "{command}, joined: {joined}, replay: {replay}");
+            let journal: Vec<_> = s.journal.since(start).iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(journal, expected, "joined: {joined}, replay: {replay}");
+            assert_eq!(s.doc().unwrap().doc == original, !replay, "{command}, joined: {joined}, replay: {replay}");
+        }
+    }
+}
+
+/// A scope is not taken back when a command that would run again ran before the end of another document's undo group. Its
+/// edits and the journal stay as they are.
+#[test]
+fn paint_scope_replay_refuses_a_command_from_before_the_end_of_another_undo_group() {
+    for joined in [false, true] {
+        let mut s = undo_group_in_another_document();
+        if joined {
+            s.begin_undo_group();
+        }
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let entry = s.journal.last().unwrap().clone();
+        s.execute("edit.undoGroup.end", &json!({"owner": "a"})).unwrap();
+        let (doc, journal) = (s.doc().unwrap().doc.clone(), s.journal.clone());
+        assert!(!s.replay_paint_scope(scope.clone(), &[entry], |_, _, _| true), "joined: {joined}");
+        assert_eq!(s.doc().unwrap().doc, doc, "joined: {joined}");
+        assert_eq!(s.journal, journal, "joined: {joined}");
         s.end_undo_scope(scope, false);
     }
 }

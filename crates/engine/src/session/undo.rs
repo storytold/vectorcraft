@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use crate::command_sets::ends_undo_group;
 use crate::history::RepeatBaseline;
 use crate::interaction::{BatchUndoStep, ExplicitUndoGroup, HistoryMove, JoinedScope, MovedState, NewTypeStart, RememberedPaints};
 use crate::{BatchStepGroups, History, HistoryEntry, swatch_state::Delivery};
@@ -163,12 +164,14 @@ impl Session {
     /// when they started in it and it is still the active one. A cancel drops them. The last entry of a command that changed the
     /// active document keeps the index of the document it left active. A `command.batch` entry also
     /// keeps, in each group, the steps that belong to it ([`Session::batch_steps`]), including
-    /// selections in documents the batch left.
+    /// selections in documents the batch left. The end of an undo group belongs to no group
+    /// ([`ends_undo_group`]).
     pub(super) fn journal_in_undo_groups(&mut self, doc: Option<u64>, grouped: &[(u64, *const Document)], from: usize) {
         let to = self.journal.len();
         let active = self.active().map(|d| d.uid);
         let switched = if active == doc { None } else { self.active };
         let last = self.journal.since(from).last();
+        let ends_group = last.is_some_and(|(id, _)| ends_undo_group(id));
         let batch = self.batch_steps.take().filter(|_| last.is_some_and(|(id, _)| id == "command.batch"));
         for st in &mut self.docs {
             let Some(g) = &mut st.undo_group else { continue };
@@ -199,7 +202,7 @@ impl Session {
                 let noted = g.journal.partition_point(|&(n, _)| n < from);
                 g.journal.truncate(noted);
                 let keep_last = started && last.is_some_and(|(id, _)| g.keeps_history_move(id, &st.history));
-                let end = if keep_last { to - 1 } else { to };
+                let end = if keep_last || ends_group { to - 1 } else { to };
                 g.journal.extend((from..end).map(|n| (n, switched.filter(|_| n + 1 == to))));
                 g.steps.retain(|&(n, _)| n < from);
                 if let Some(steps) = own_steps {
@@ -742,6 +745,8 @@ impl Session {
     /// Other command kinds are refused because they may have effects outside this checkpoint.
     /// With entries to replay, the scope's document must still be active. A joined scope refuses
     /// rollback when its journal tail contains steps outside its enclosing group or switches tabs.
+    /// The end of another undo group in the scope stays in the journal, before the replayed commands.
+    /// Rollback is refused when one of `entries` ran before such an end.
     /// Returns true after every replay is accepted; false leaves the original scope open.
     pub fn replay_paint_scope(
         &mut self,
@@ -783,6 +788,12 @@ impl Session {
         if self.active().is_none_or(|st| st.uid != scope.uid) {
             return false;
         }
+        // The end of an undo group keeps the paint it finds for Redo, so a command that ran before it cannot run after it.
+        let tail = self.journal.since(scope.journal);
+        let first = tail.iter().position(|ran| *ran == entries[0]).unwrap_or(tail.len());
+        if tail[first..].iter().any(|ran| command_ids(ran).into_iter().any(ends_undo_group)) {
+            return false;
+        }
         let docs = self.docs.clone();
         let journal = self.journal.clone();
         let paint = self.paint.clone();
@@ -799,7 +810,8 @@ impl Session {
         self.paint.stroke_width = weight;
         // Entries left after rollback belong to other documents, or rollback could not take
         // the scope back. Matching command text cannot establish which edits were removed.
-        let success = self.journal.since(start).is_empty()
+        // Only the ends of other undo groups, which edit nothing in the scope's document, may stay.
+        let success = self.journal.since(start).iter().all(|ran| command_ids(ran).into_iter().all(ends_undo_group))
             && entries.iter().enumerate().all(|(i, (command, params))| {
                 let Some(before) = self.active().map(|st| st.doc.clone()) else { return false };
                 self.replay(command, params).is_ok() && self.active().is_some_and(|st| accept(i, &before, &st.doc))
@@ -820,11 +832,17 @@ impl Session {
         success
     }
 
+    /// Whether `group` owns each journal entry from number `start` on, and in a batch each step. The ends of other undo
+    /// groups, which belong to none, do not count.
     fn undo_group_owns_tail(&self, group: &UndoGroup, start: usize) -> bool {
         if start < self.journal.first_kept() {
             return false;
         }
-        self.journal.since(start).iter().enumerate().all(|(offset, (command, params))| {
+        self.journal.since(start).iter().enumerate().all(|(offset, ran)| {
+            let command = &ran.0;
+            if ends_undo_group(command) {
+                return true;
+            }
             let entry = start + offset;
             let Ok(index) = group.journal.binary_search_by_key(&entry, |(n, _)| *n) else { return false };
             if group.journal[index].1.is_some() {
@@ -836,7 +854,7 @@ impl Session {
             // A committed preview can package single-document edits into a batch without step groups.
             let Ok(index) = group.steps.binary_search_by_key(&entry, |(n, _)| *n) else { return true };
             let steps = &group.steps[index].1;
-            params["commands"].as_array().is_some_and(|commands| commands.len() == steps.len())
+            command_ids(ran).into_iter().filter(|id| !ends_undo_group(id)).count() == steps.len()
                 && steps.iter().all(|(_, step)| !matches!(step, BatchUndoStep::Command(Some(_))))
         })
     }
@@ -1071,6 +1089,14 @@ impl Session {
         self.remove_undo_group_journal(journal, &steps, held_first);
         // A canceled scope's Assign Profile is undone with it.
         self.sync_front_profiles();
+    }
+}
+
+/// The ids of the commands that a journal entry ran: its own, or those of the steps of a batch.
+fn command_ids((command, params): &crate::journal::JournalEntry) -> Vec<&str> {
+    match params["commands"].as_array() {
+        Some(steps) if command == "command.batch" => steps.iter().filter_map(|step| step["command"].as_str()).collect(),
+        _ => vec![command.as_str()],
     }
 }
 

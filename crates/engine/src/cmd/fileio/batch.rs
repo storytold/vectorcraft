@@ -918,7 +918,7 @@ fn run_steps(
         let restores = restores_selection(&id);
         let selection_group = s.active().filter(|st| st.undo_group.is_some()).map(|st| st.uid);
         let held: Vec<(u64, Arc<Document>)> = s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.doc.clone())).collect();
-        let ending_groups: Vec<_> = if id == "edit.undoGroup.end" {
+        let ending_groups: Vec<_> = if crate::command_sets::ends_undo_group(&id) {
             s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.history_restores)).collect()
         } else {
             Vec::new()
@@ -1141,8 +1141,12 @@ pub(crate) fn save_without_file(id: &str, reply: &Value) -> Option<&'static str>
 /// changed, each group it opened and edited, and the group of the document with [`DocState::uid`]
 /// `start` when it started there and ended there. With the index of the document it left active
 /// when it changed the active document. An Undo or Redo of a step outside the active document's
-/// group belongs to no group, and names that document instead.
+/// group belongs to no group, and names that document instead. The end of an undo group belongs to
+/// no group ([`crate::command_sets::ends_undo_group`]).
 fn step_groups(s: &Session, id: &str, start: Option<u64>, held: &[(u64, Arc<Document>)]) -> BatchStepGroups {
+    if crate::command_sets::ends_undo_group(id) {
+        return BatchStepGroups::Command { documents: vec![], switched: None, history_move: None };
+    }
     let end = s.active().map(|d| d.uid);
     let history_move = s
         .active()

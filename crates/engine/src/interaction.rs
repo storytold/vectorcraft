@@ -616,11 +616,13 @@ pub struct UndoGroup {
     pub(crate) reselect_changed: bool,
     /// The numbers of the journal entries made in the group's document while it was open: a canceled
     /// group drops them. An entry that changed the active document has the index of the document it
-    /// left active, and a canceled group turns it into that change.
+    /// left active, and a canceled group turns it into that change. An `edit.undoGroup.end` that left
+    /// this group open is not among them.
     pub(crate) journal: Vec<(usize, Option<usize>)>,
     /// For each `command.batch` entry in `journal`, the steps of its `commands` that belong to the
     /// group (by number), each with the index of the document it left active when it changed the
-    /// active document: a canceled group drops those steps and keeps the batch's other ones.
+    /// active document: a canceled group drops those steps and keeps the batch's other ones, an
+    /// `edit.undoGroup.end` that left this group open included.
     pub(crate) steps: Vec<BatchSteps>,
     /// The journal entries and batch steps in which Undo or Redo moved through steps outside the group,
     /// by entry number. A canceled group keeps them. A canceled scope that puts back the document of

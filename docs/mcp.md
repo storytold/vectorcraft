@@ -3926,8 +3926,10 @@ Draw, look, export:
 The desktop command `file.export.png` accepts `document.export` options. Without `path`, it asks for a destination
 and opens PNG Options with supplied values such as `ppi`, `background`, `antiAlias`, and `interlaced` retained.
 A `scale` without `ppi` sets the resolution, 72 ppi times `scale`. Omitted options use the dialog defaults. An
-`exportSelection` that is not true or false and a `scale` that is not a number are errors before the app asks for the
-destination. Nonpositive resolutions are rejected when the export is confirmed.
+`exportSelection` that is not true or false, a `ppi` or `scale` that is not a number above 0, and a `scale` without
+`ppi` for which 72 times `scale` is not a finite number are errors before the app asks for the destination. When a
+saved action plays the command, such a `scale` counts as left out, and such a `ppi` is refused when the export is
+confirmed.
 
 Export As goes through `options` too: for PNG, JPEG and WebP `useArtboards: true` writes one file per artboard (all,
 or `range`), named `<file>-<artboard>.<ext>`, and returns `{path, files}` (a PDF keeps them as pages of one file; an

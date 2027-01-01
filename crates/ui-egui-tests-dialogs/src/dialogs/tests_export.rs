@@ -22,6 +22,8 @@ fn export_as_png_picks_the_file_then_shows_png_options() {
         (json!({"scale": "2"}), "`scale` must be a number"),
         (json!({"scale": -1, "ppi": 72}), "scale must be a positive number, not -1"),
         (json!({"ppi": 0}), "ppi must be a positive number, not 0"),
+        // 72 times this scale is not a finite number.
+        (json!({"scale": 3e306}), "scale is too large for a resolution: 3e306"),
     ] {
         assert_eq!(app.run("file.export.png", params), Err(error.into()));
         answer_saves(&mut app);
