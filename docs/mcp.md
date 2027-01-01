@@ -25113,7 +25113,7 @@ never reshaped or taken away: one that already clips to the same rectangle is us
 `{ids, placement, applied, embedded?, previewing?, waiting?, distorted?}`: `applied` holds the ids that moved, changed size, or were clipped or
 let out of their clip, and `previewing` the linked images `fileDimensions` left in place because only their preview is
 loaded, which doesn't keep the file's resolution. `waiting` holds the linked objects outside the layers, and
-`distorted` the distorted linked images. `warning` tells of each, and that embedded images only keep their options
+`distorted` the distorted linked images, in the layers or not (these aren't in `waiting`). `warning` tells of each, and that embedded images only keep their options
 for when they are relinked. Without options it returns `{ids, placement, mixed?}`: the first
 image's options, and in `mixed` the names of the options that differ between the images.
 MCP clients must reopen the Placement Options dialog (`ui.placementOptionsDialog`) before confirming again after

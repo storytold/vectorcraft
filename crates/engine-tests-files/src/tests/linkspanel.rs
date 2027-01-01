@@ -1799,29 +1799,44 @@ fn a_relink_lets_a_placed_document_in_a_symbol_out_of_a_clip_turned_off() {
 /// slanted one. Turning Clip off lets the picture out of both, in the layers and in a symbol.
 #[test]
 fn clip_off_lets_go_of_every_clip_around_a_sheared_picture() {
-    for preserve in ["fill", "fileDimensions"] {
-        for nested in [false, true] {
-            let case = format!("{preserve}, nested {nested}");
-            let (mut s, id, d) = squeezed("sheared-clips-off");
-            write(&d.file("wide.png"), &png(900, 300, BLUE));
-            apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
-            let group = clip_group_of(&s, id);
-            run(&mut s, "select.set", json!({"ids": [group.0]}));
-            run(&mut s, "object.scale", json!({"sx": 50, "sy": 50}));
-            run(&mut s, "object.shear", json!({"angle": 20}));
-            apply(&mut s, id, json!({"preserve": preserve}));
-            assert_eq!(clips_around(&s, id).2, 2, "{case}");
-            if nested {
-                run(&mut s, "symbol.new", json!({"name": "Sheared", "ids": [group.0]}));
-                let inner = linked_in_symbol(&s);
-                run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "clip": false}));
-                run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file("wide.png")}));
-                assert_eq!(symbol_clips(&s, "Sheared", inner).len(), 0, "{case}");
-            } else {
-                apply(&mut s, id, json!({"clip": false}));
-                let doc = &s.doc().unwrap().doc;
-                assert!(matches!(doc.node(doc.parent_of(id).unwrap()).unwrap().kind, NodeKind::Layer { .. }), "{case}: unclipped");
+    for (preserve, nested, grouped) in [
+        ("fill", false, false),
+        ("fill", true, false),
+        ("fill", false, true),
+        ("fill", true, true),
+        ("fileDimensions", false, false),
+        ("fileDimensions", true, false),
+    ] {
+        let case = format!("{preserve}, nested {nested}, grouped {grouped}");
+        let (mut s, id, d) = squeezed("sheared-clips-off");
+        write(&d.file("wide.png"), &png(900, 300, BLUE));
+        apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+        let group = clip_group_of(&s, id);
+        run(&mut s, "select.set", json!({"ids": [group.0]}));
+        run(&mut s, "object.scale", json!({"sx": 50, "sy": 50}));
+        run(&mut s, "object.shear", json!({"angle": 20}));
+        apply(&mut s, id, json!({"preserve": preserve}));
+        if grouped {
+            let inner = clip_group_of(&s, id);
+            run(&mut s, "select.set", json!({"ids": [inner.0]}));
+            run(&mut s, "object.group", json!({}));
+        }
+        assert_eq!(clips_around(&s, id).2, 2, "{case}");
+        if nested {
+            run(&mut s, "symbol.new", json!({"name": "Sheared", "ids": [group.0]}));
+            let inner = linked_in_symbol(&s);
+            run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "clip": false}));
+            run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file("wide.png")}));
+            assert_eq!(symbol_clips(&s, "Sheared", inner).len(), 0, "{case}");
+        } else {
+            apply(&mut s, id, json!({"clip": false}));
+            let doc = &s.doc().unwrap().doc;
+            let mut around = doc.node(doc.parent_of(id).unwrap()).unwrap();
+            if grouped {
+                assert!(matches!(around.kind, NodeKind::Group { clip: false, .. }), "{case}: the user's group stays");
+                around = doc.node(doc.parent_of(around.id).unwrap()).unwrap();
             }
+            assert!(matches!(around.kind, NodeKind::Layer { .. }), "{case}: unclipped");
         }
     }
 }

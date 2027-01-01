@@ -3148,6 +3148,13 @@ fn rectangle_of(n: &Node) -> Option<PathData> {
     n.path_data().filter(|path| rect_frame(path, Affine::IDENTITY).is_some()).cloned()
 }
 
+/// Whether `n` is a clip group of Clip to Bounding Box's own, its rectangle slanted or not.
+fn is_placement_clip(n: &Node) -> bool {
+    n.extras().placement_clip
+        && matches!(n.kind, NodeKind::Group { clip: true, .. })
+        && n.children().and_then(|c| lone_clip(c)).is_some_and(|(_, p, _)| p.path_data().is_some_and(slanted_rectangle))
+}
+
 impl Nested<'_> {
     /// Every root of `d`: the layers (whose own objects are left alone), then the art of symbols,
     /// graph designs and patterns, then [`Document::mounted_art`].
@@ -3249,7 +3256,7 @@ impl Nested<'_> {
             let own = clip_path.filter(|_| n.extras().placement_clip).and_then(|(_, p)| rectangle_of(p));
             let ours = own.is_some();
             // That clip group, also once it was sheared: what lets the art go with Clip off.
-            let loose = n.extras().placement_clip && clip_path.is_some_and(|(_, p)| p.path_data().is_some_and(slanted_rectangle));
+            let loose = is_placement_clip(n);
             // Whether the clip group around `n` lets go what `n` holds.
             let outer = held_n && (plain || clip_path.is_some());
             let frame = own.clone().or_else(|| around_n.filter(|_| plain || clip_path.is_some()));
@@ -3258,7 +3265,8 @@ impl Nested<'_> {
                 if !(nested && (self.pick)(c)) {
                     let mut new = Arc::clone(c);
                     self.frame = own.clone().filter(|_| art);
-                    self.held = loose && art;
+                    // Through a plain group too, to such a clip group in it, as [`placement_clip_shaped`] has it.
+                    self.held = art && (loose || outer && is_placement_clip(c));
                     let around = self.update(&mut new, nested);
                     self.held = false;
                     let asked = std::mem::take(&mut self.let_go);
