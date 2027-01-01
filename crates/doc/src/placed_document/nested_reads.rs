@@ -21,13 +21,24 @@ thread_local! {
 
 /// A document whose links are being resolved, as long as this lives.
 #[must_use]
-pub struct Resolving(PhantomData<Rc<()>>);
+pub struct Resolving {
+    hash: String,
+    /// It counts on the thread that made it.
+    _thread: PhantomData<Rc<()>>,
+}
 
 impl Resolving {
     /// `None` when the links of the document whose bytes have the hash `hash` are being resolved already, or
     /// those of [`MAX_NESTED_READS`] documents are.
     pub fn enter(hash: String) -> Option<Self> {
-        RESOLVING.with_borrow_mut(|r| (r.len() < MAX_NESTED_READS && !r.contains(&hash)).then(|| r.push(hash))).map(|()| Self(PhantomData))
+        let enters = RESOLVING.with_borrow_mut(|r| {
+            let enters = r.len() < MAX_NESTED_READS && !r.contains(&hash);
+            if enters {
+                r.push(hash.clone());
+            }
+            enters
+        });
+        enters.then(|| Self { hash, _thread: PhantomData })
     }
 
     /// Whether the links of a document are being resolved.
@@ -38,9 +49,7 @@ impl Resolving {
 
 impl Drop for Resolving {
     fn drop(&mut self) {
-        RESOLVING.with_borrow_mut(|r| {
-            r.pop();
-        });
+        RESOLVING.with_borrow_mut(|r| r.retain(|hash| *hash != self.hash));
     }
 }
 
@@ -85,12 +94,26 @@ mod tests {
     use super::*;
     use crate::depth::with_deep_stack;
 
+    /// Whether the document with the hash `hash` can be entered now. It is left again.
+    fn enters(hash: &str) -> bool {
+        Resolving::enter(hash.into()).is_some()
+    }
+
     #[test]
     fn a_document_being_read_is_not_read_again_on_the_thread_its_work_moves_to() {
         let _outer = Resolving::enter("outer".into()).unwrap();
-        let entered = |hash: &str| Resolving::enter(hash.into()).is_some();
-        assert_eq!(with_deep_stack(|| (Resolving::is_under_way(), entered("outer"), entered("other"))), (true, false, true));
-        assert_eq!((entered("outer"), entered("other")), (false, true), "what the work entered has left");
+        assert_eq!(with_deep_stack(|| (Resolving::is_under_way(), enters("outer"), enters("other"))), (true, false, true));
+        assert_eq!((enters("outer"), enters("other")), (false, true), "what the work entered has left");
+    }
+
+    #[test]
+    fn a_document_is_left_when_its_own_guard_is_dropped() {
+        let first = Resolving::enter("first".into()).unwrap();
+        let second = Resolving::enter("second".into()).unwrap();
+        drop(first);
+        assert_eq!((enters("first"), enters("second")), (true, false));
+        drop(second);
+        assert!(!Resolving::is_under_way());
     }
 
     #[test]

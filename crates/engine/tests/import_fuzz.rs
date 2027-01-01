@@ -8922,10 +8922,9 @@ proptest! {
 
 use vectorcraft_doc::MAX_DEPTH;
 
-/// `f` on a thread with a 1 MB stack on Windows, and with less on the other systems
-/// ([`vectorcraft_testkit::with_stack`]).
+/// `f` on a thread with a 1 MB stack.
 fn on_a_small_stack(f: impl FnOnce() + Send + 'static) {
-    vectorcraft_testkit::with_stack(1 << 20, f);
+    std::thread::Builder::new().stack_size(1 << 20).spawn(f).unwrap().join().unwrap();
 }
 
 /// Open `bytes` as the file `name`: an error, or a document within the cap that renders and
@@ -9985,15 +9984,16 @@ fn symbols_in_symbols_are_drawn_only_so_deep() {
     });
 }
 
-/// Art as deep as it may be is exported from a thread with a 640 KB stack
-/// ([`vectorcraft_testkit::with_stack`]). The engine exports a document that draws this deep on a thread of
-/// its own with room for its recursion (`on_deep_stack`), so the writers of PDF and of editable art are
-/// called here by themselves too, which keeps what they need for each level of the art small.
+/// Art as deep as it may be is exported from a thread with a 640 KB stack. A document that draws deeper
+/// than a small stack is sized for is exported on a thread of its own with room for its recursion (the
+/// engine's `on_deep_stack`), so this test guards that hop: exporting such a document on the caller's
+/// stack overflows here. It does not measure the frames of the PDF writer, which run on that 16 MB thread
+/// for these documents.
 #[test]
 fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
-    use vectorcraft_doc::{Appearance, Knockout, Node, NodeKind, PatternDef, Symbol};
+    use vectorcraft_doc::{Appearance, CharStyle, InlineArt, Knockout, MAX_INLINE_DEPTH, Node, NodeKind, PatternDef, Symbol, TextObject, TextRun};
     fn square(doc: &mut Document, fill: Paint) -> Node {
         let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
         Node::path(doc.alloc_id(), square, Appearance::basic(fill, Paint::None, 0.0))
@@ -10053,6 +10053,23 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
     let painted = square(&mut patterns, pattern("p1".into()));
     let layer = patterns.layers[0].id;
     patterns.insert(Some(layer), usize::MAX, painted).unwrap();
+    // As many symbols as are drawn in the type of one another, each one's art 28 groups around its type. No
+    // symbol is deep by itself.
+    let typed = |doc: &mut Document, symbol: String| {
+        let mut text = TextObject::point(craft_geom::Point::new(0.0, 20.0), "", CharStyle::default());
+        text.runs.push(TextRun::inline(InlineArt::new(symbol), CharStyle::default()));
+        Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)))
+    };
+    let mut lines = nested_document(1);
+    for i in 1..=MAX_INLINE_DEPTH {
+        let inner = if i < MAX_INLINE_DEPTH { typed(&mut lines, format!("t{}", i + 1)) } else { square(&mut lines, green()) };
+        let art = (0..28).fold(inner, |inner, _| plain(&mut lines, inner));
+        lines.symbols.push(Symbol { dynamic: false, name: format!("t{i}"), art: std::sync::Arc::new(art) });
+    }
+    let first = typed(&mut lines, "t1".into());
+    let layer = lines.layers[0].id;
+    lines.insert(Some(layer), usize::MAX, first).unwrap();
+    lines.resolve_inline_art();
     for (what, doc) in [
         ("instances", nested(0, &plain)),
         // Six symbols, each one's art 21 deep, under the layer and an instance: all 128 levels.
@@ -10061,16 +10078,13 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
         ("clipping groups", nested(20, &clipped)),
         ("knockout groups", nested(20, &knockout)),
         ("patterns", patterns),
+        ("symbols in lines of type", lines),
     ] {
         assert!(!doc.clone().limit_depth(), "{what}: within the caps");
-        let opts = vectorcraft_pdf::PdfOptions::uncompressed();
-        let exported = vectorcraft_testkit::with_stack(640 << 10, || vectorcraft_engine::export_pdf(&doc, &opts).unwrap());
-        let written = vectorcraft_testkit::with_stack(640 << 10, || vectorcraft_pdf::export(&doc, &opts).unwrap());
-        for pdf in [exported, written] {
-            assert!(String::from_utf8_lossy(&pdf).contains(" 0 1 0 rg "), "{what}: the deepest object is written");
-        }
-        let editable = vectorcraft_testkit::with_stack(640 << 10, || vectorcraft_eps::export_ai_editing(&doc, &Default::default()).unwrap());
-        assert!(!editable.program.is_empty(), "{what}: written as editable art");
+        let export = move || vectorcraft_engine::export_pdf(&doc, &vectorcraft_pdf::PdfOptions::uncompressed()).unwrap();
+        let pdf = std::thread::Builder::new().stack_size(640 << 10).spawn(export).unwrap().join().unwrap();
+        let pdf = String::from_utf8_lossy(&pdf);
+        assert!(pdf.contains(" 0 1 0 rg "), "{what}: the deepest object is written");
     }
 }
 

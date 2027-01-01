@@ -97,17 +97,29 @@ impl Carried {
 }
 
 /// Does `doc` draw deeper than [`MAX_DEPTH`] anywhere: in its layers, in its graph designs or in the
-/// original of the pattern being edited, or through the symbols and patterns those use? Such a document
-/// recurses as deep as [`MAX_DRAWN_DEPTH`] allows, which a small stack may not hold, so its exports run on
-/// [`with_deep_stack`]. Any other document stays on the thread that asks, as it did before.
+/// original of the pattern being edited, or through the symbols and patterns those use, the symbols that
+/// type draws in its lines included? Such a document recurses as deep as [`MAX_DRAWN_DEPTH`] allows, and
+/// again for each symbol in a line of type ([`crate::MAX_INLINE_DEPTH`]), which a small stack may not hold,
+/// so its exports run on [`with_deep_stack`]. Any other document stays on the thread that asks, as it did
+/// before.
 pub fn draws_past_max_depth(doc: &Document) -> bool {
-    let heights = DrawnHeights::of(doc);
-    let past = |h: &usize| *h > MAX_DEPTH;
-    heights.symbols.values().any(past)
-        || heights.patterns.values().any(past)
-        || doc.layers.iter().any(|n| heights.deepest(n, 1) > MAX_DEPTH)
-        || doc.graph_designs.iter().any(|g| heights.deepest(&g.art, 1) > MAX_DEPTH)
-        || doc.pattern_edit.as_ref().and_then(|e| e.original.as_ref()).is_some_and(|p| p.art.iter().any(|n| heights.deepest(n, 1) > MAX_DEPTH))
+    let heights = heights_by(&doc.symbols, &doc.patterns, uses_with_lines);
+    // One without a height draws itself, or draws deeper than [`MAX_DRAWN_DEPTH`].
+    if heights.values().any(|h| h.is_none_or(|h| h > MAX_DEPTH)) {
+        return true;
+    }
+    let original = doc.pattern_edit.as_ref().and_then(|e| e.original.as_ref());
+    let art = doc.layers.iter().chain(doc.graph_designs.iter().map(|g| &g.art)).chain(original.iter().flat_map(|p| &p.art));
+    // Without recursion, as the document may be drawn too deep for it here.
+    let mut stack: Vec<(&Node, usize)> = art.map(|n| (&**n, 1)).collect();
+    while let Some((n, d)) = stack.pop() {
+        let used = uses_with_lines(n).filter_map(|used| heights.get(&used).copied().flatten()).max();
+        if d + used.unwrap_or(0) > MAX_DEPTH {
+            return true;
+        }
+        stack.extend(held(n).map(|c| (c, d + 1)));
+    }
+    false
 }
 
 /// Run `f` where recursion has room: on a thread of its own with a 16 MB stack (the main thread
@@ -469,9 +481,29 @@ pub(crate) fn pattern_used(p: &Paint) -> Option<Def<'_>> {
     }
 }
 
-/// [`Heights`] of a document's `symbols` and `patterns`. Without recursion: they may use one
-/// another in a chain of any length. Their own art is within [`MAX_DEPTH`].
+/// [`uses`], and the symbols that `n` draws in its lines of type.
+fn uses_with_lines(n: &Node) -> impl Iterator<Item = Def<'_>> {
+    let runs = match &n.kind {
+        NodeKind::Text(t) => t.runs.as_slice(),
+        _ => &[],
+    };
+    uses(n).chain(runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| (false, art.symbol.as_str())))
+}
+
+/// The objects one deeper than `n`: what it holds, and the art of its opacity mask.
+fn held(n: &Node) -> impl Iterator<Item = &Node> {
+    n.children().into_iter().flatten().chain(n.extras().mask.as_ref().map(|m| &m.art)).map(|c| &**c)
+}
+
+/// [`Heights`] of a document's `symbols` and `patterns`, with what an object [`uses`].
 fn heights<'a>(symbols: &'a [Symbol], patterns: &'a [PatternDef]) -> Heights<'a> {
+    heights_by(symbols, patterns, uses)
+}
+
+/// [`Heights`] of a document's `symbols` and `patterns`, where an object draws what `uses` gives for it.
+/// Without recursion: they may use one another in a chain of any length. Their own art is within
+/// [`MAX_DEPTH`].
+fn heights_by<'a, U: Iterator<Item = Def<'a>>>(symbols: &'a [Symbol], patterns: &'a [PatternDef], uses: impl Fn(&'a Node) -> U) -> Heights<'a> {
     // Each one's own depth, and what its art uses with the deepest use of each.
     type Own<'a> = (usize, Vec<(Def<'a>, usize)>);
     let arts = (symbols.iter().map(|s| ((false, s.name.as_str()), std::slice::from_ref(&s.art))))
@@ -486,7 +518,7 @@ fn heights<'a>(symbols: &'a [Symbol], patterns: &'a [PatternDef]) -> Heights<'a>
                 let at = used.entry(u).or_default();
                 *at = (*at).max(d);
             }
-            stack.extend(n.children().into_iter().flatten().chain(n.extras().mask.as_ref().map(|m| &m.art)).map(|c| (&**c, d + 1)));
+            stack.extend(held(n).map(|c| (c, d + 1)));
         }
         // (The first of two of one name is the one drawn.)
         own.entry(def).or_insert((deepest, used.into_iter().collect()));
@@ -572,7 +604,7 @@ impl DrawnHeights {
         while let Some((n, d)) = stack.pop() {
             let used = uses(n).filter_map(|(pattern, name)| if pattern { self.patterns.get(name) } else { self.symbols.get(name) }).max();
             out = out.max(d + used.copied().unwrap_or(0));
-            stack.extend(n.children().into_iter().flatten().chain(n.extras().mask.as_ref().map(|m| &m.art)).map(|c| (&**c, d + 1)));
+            stack.extend(held(n).map(|c| (c, d + 1)));
         }
         out
     }
@@ -835,6 +867,32 @@ mod tests {
     fn only_a_document_drawing_past_max_depth_is_deep() {
         assert!(!draws_past_max_depth(&doc(nested(MAX_DEPTH - 2))));
         assert!(draws_past_max_depth(&doc(nested(MAX_DEPTH))));
+    }
+
+    /// A symbol in a line of type is drawn under the type, and so is one in the type of that symbol.
+    #[test]
+    fn symbols_in_lines_of_type_count_toward_a_deep_document() {
+        // `levels` groups around type that draws the symbol `name`.
+        let typed = |levels: usize, name: &str| {
+            let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+            t.runs.push(TextRun::inline(InlineArt::new(name), CharStyle::default()));
+            let text = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(t))));
+            (0..levels).fold(text, |inner, _| Arc::new(Node::group(NodeId(2), vec![inner])))
+        };
+        let deep = |art: Arc<Node>, symbols: [Arc<Node>; 2]| {
+            let mut d = doc(art);
+            d.symbols.extend(["a", "b"].into_iter().zip(symbols).map(|(name, art)| Symbol { dynamic: false, name: name.into(), art }));
+            draws_past_max_depth(&d)
+        };
+        // The layer, 14 groups and the type are 16 deep.
+        for (levels, past) in [(15, false), (16, true)] {
+            assert_eq!(deep(typed(14, "a"), [nested(levels), nested(0)]), past, "one symbol, {levels} groups");
+        }
+        // The type is 2 deep, and the type in the first symbol is 12 deep.
+        for (levels, past) in [(19, false), (20, true)] {
+            assert_eq!(deep(typed(0, "a"), [typed(9, "b"), nested(levels)]), past, "a symbol in the type of a symbol, {levels} groups");
+        }
+        assert!(deep(nested(0), [typed(0, "a"), nested(0)]), "type that draws its own symbol");
     }
 
     /// A fallback that the work of a deep stack reports is reported to the outline scope that asked for it.

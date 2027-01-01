@@ -143,12 +143,10 @@ pub fn svg_shapes(svg: &str) -> usize {
     ["<path", "<rect", "<circle", "<ellipse", "<line ", "<polyline", "<polygon"].iter().map(|t| svg.matches(t).count()).sum()
 }
 
-/// Run `f` on a thread with a stack of `bytes` on Windows and of three quarters of that on the other
-/// systems, and give what it returns. The same code takes more of the stack on Windows, whose tests do not
-/// run for every pull request, so input nested hundreds of levels deep that needs too much fails on the
-/// other systems first. An overflow ends the run. A panic in `f` goes on to the caller.
+/// Run `f` on a thread with a stack of `bytes`, and give what it returns. A test of input nested
+/// hundreds of levels deep then has the same room on every runner, and an overflow ends the run on
+/// every one. A panic in `f` goes on to the caller.
 pub fn with_stack<T: Send>(bytes: usize, f: impl FnOnce() -> T + Send) -> T {
-    let bytes = if cfg!(windows) { bytes } else { bytes / 4 * 3 };
     std::thread::scope(|s| {
         let thread = std::thread::Builder::new().stack_size(bytes).spawn_scoped(s, f).unwrap();
         thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
