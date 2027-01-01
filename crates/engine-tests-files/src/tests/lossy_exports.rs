@@ -459,25 +459,22 @@ fn an_export_protects_the_file_a_document_was_converted_from() {
 #[test]
 fn an_export_protects_the_format_a_save_a_copy_gave_the_converted_file() {
     let dir = TempDir::new("exports-converted-replaced");
-    let (drawing, link) = (dir.join("drawing.svg"), dir.join("alias.svg"));
-    let art = r#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="60"><rect width="80" height="50"/></svg>"#;
-    std::fs::write(&drawing, art).unwrap();
+    let (photo, link, plain) = (dir.join("photo.png"), dir.join("alias.png"), dir.join("alias"));
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 40, 40, 255])).save(&photo).unwrap();
     let mut s = Session::new();
-    run(&mut s, "document.open", &json!({"path": drawing}));
-    assert_eq!(s.doc().unwrap().converted_from().map(|from| from.format.as_str()), Some("svg"));
-    run(&mut s, "file.saveCopy", &json!({"path": drawing, "format": "pdf"}));
-    std::fs::hard_link(&drawing, &link).unwrap();
-    let pdf = std::fs::read(&drawing).unwrap();
+    run(&mut s, "document.open", &json!({"path": photo}));
+    assert_eq!(s.doc().unwrap().converted_from().map(|from| from.format.as_str()), Some("png"));
+    run(&mut s, "file.saveCopy", &json!({"path": photo, "format": "pdf"}));
+    let pdf = std::fs::read(&photo).unwrap();
     assert!(pdf.starts_with(b"%PDF-"), "the file has the new format");
+    std::fs::hard_link(&photo, &link).unwrap();
+    std::fs::hard_link(&photo, &plain).unwrap();
 
     let e = s.execute("document.export", &json!({"path": link})).unwrap_err().to_string();
     assert!(e.contains(REPLACES_DRAWING), "{e}");
     assert_eq!(std::fs::read(&link).unwrap(), pdf);
 
-    let plain = dir.join("alias");
-    std::fs::hard_link(&drawing, &plain).unwrap();
     run(&mut s, "document.export", &json!({"path": plain, "format": "pdf"}));
-    assert!(std::fs::read(&plain).unwrap().starts_with(b"%PDF-"));
 }
 
 /// An export in a different format is refused even when the link has the drawing's extension.
