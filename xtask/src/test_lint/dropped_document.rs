@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::command_params::after;
 use super::flow::{Callable, Source, Span, arguments, binding, callables, called, calls_of, is_declared, path_start, plain_let, unborrowed};
+use super::reach::param_spans;
+use super::thread_spawn::parameter_list;
 use super::{File, Hit, Rule, calls_at, contains, in_regions, is_ident, skip_ws, statement_end, words};
 
 /// The functions of the text crate that lay out a text object.
@@ -92,7 +94,7 @@ fn hit(file: &File, start: usize, lines: Vec<usize>) -> Option<Hit> {
 }
 
 /// Where the type that the argument `arg` holds comes from. `None` when the code does not show it, or when the
-/// document is still there. It adds the lines of the locals on the way to `lines`.
+/// document is still there. It adds the lines of the locals and of the parameter on the way to `lines`.
 fn origin(file: &File, all: &[Callable], mut arg: Span, lines: &mut Vec<usize>) -> Option<Origin> {
     let m = &file.m;
     for _ in 0..STEPS {
@@ -103,7 +105,13 @@ fn origin(file: &File, all: &[Callable], mut arg: Span, lines: &mut Vec<usize>) 
             lines.extend(file.lines.of(start)..=file.lines.of(statement_end(m, start)));
         }
         arg = match source {
-            Source::Param(own, index) => return Some(Origin::Param(own, index)),
+            Source::Param(own, index) => {
+                let param = parameter_list(m, &all[own]).and_then(|list| param_spans(m, list).get(index).copied());
+                if let Some((from, to)) = param {
+                    lines.extend(file.lines.of(skip_ws(m, from))..=file.lines.of(from + m[from..to].trim_ascii_end().len()));
+                }
+                return Some(Origin::Param(own, index));
+            }
             // The local is a document itself.
             Source::Let(value) if in_document(file, all, unborrowed(m, value)).is_some_and(<[u8]>::is_empty) => return None,
             Source::Let(value) if borrows_temporary(file, all, value) => return Some(Origin::Dropped(start)),
@@ -162,11 +170,23 @@ fn gives(file: &File, all: &[Callable], (at, name): (usize, &str), part: bool) -
     let head = &m[own.span.0..own.body.0];
     let given = head.windows(2).rposition(|pair| pair == b"->").map_or(&b""[..], |arrow| head[arrow + 2..].trim_ascii_start());
     if part {
-        return !given.starts_with(b"&");
+        let mut given = given;
+        while matches!(type_name(given), b"Option" | b"Result") {
+            let open = given.iter().position(|&c| c == b'<').map_or(given.len(), |open| open + 1);
+            given = given[open..].trim_ascii_start();
+        }
+        // Something else can keep the document in a `&State` or an `Arc<State>`.
+        return !given.starts_with(b"&") && !matches!(type_name(given), b"Arc" | b"Rc" | b"Ref" | b"RefMut" | b"MutexGuard");
     }
     // Something else can keep the document of a `&Document` or an `Arc<Document>`.
     let before = words(given, b"Document", 0, given.len()).first().map(|&at| &given[..path_start(given, at)]);
     before.is_some_and(|before| !before.contains(&b'&') && !before.ends_with(b"Arc<") && !before.ends_with(b"Rc<"))
+}
+
+/// The name of a type without its path and its arguments: `Arc` for `std::sync::Arc<State>`.
+fn type_name(given: &[u8]) -> &[u8] {
+    let len = given.iter().take_while(|&&c| is_ident(c) || c == b':').count();
+    given[..len].rsplit(|&c| c == b':').next().unwrap_or_default()
 }
 
 /// Whether the call of `name` at `at`, a function of another file, gives a document: it has a name of [`MAKERS`], and the
@@ -217,6 +237,8 @@ mod tests {
         fn found(all: &[Document]) -> Option<&Document> {\n    all.first()\n}\n\
         fn shared(text: &str) -> Arc<Document> {\n    cached(text)\n}\n\
         fn state(app: &App) -> &State {\n    &app.state\n}\n\
+        fn active(app: &App) -> Option<&State> {\n    app.states.last()\n}\n\
+        fn held(app: &App) -> std::io::Result<Option<std::sync::Arc<State>>> {\n    app.held()\n}\n\
         fn read(bytes: &[u8]) -> Result<Imported, Error> {\n    parse(bytes)\n}\n\
         fn shown(what: &str, t: &TextObject) -> Vec<Glyph> {\n    check(what);\n    layout(db(), t).glyphs\n}\n\
         fn all_shown(all: &[TextObject]) -> usize {\n    shown(\"all\", &all[0]).len()\n}\n";
@@ -296,6 +318,8 @@ mod tests {
             "let t = texts(&found(&all).unwrap());\nlayout(db, &t[0]);",
             "let t = texts(&shared(\"a\"));\nlayout(db, &t[0]);",
             "let t = texts(&state(&app).doc);\nlayout(db, &t[0]);",
+            "let t = texts(&active(&app).unwrap().doc);\nlayout(db, &t[0]);",
+            "let t = texts(&held(&app)?.unwrap().document);\nlayout(db, &t[0]);",
             "let t = texts(&app.document());\nlayout(db, &t[0]);",
             "let t = pick_text(&kept, count_texts(&open(&bytes)));\nlayout(db, &t);",
             "let t = kept.texts[count_texts(&open(&bytes))].clone();\nlayout(db, &t);",
@@ -353,10 +377,12 @@ mod tests {
         let found = hits(src);
         let shown: Vec<_> = found.iter().map(|h| (h.line, h.test.as_str(), h.note.as_str())).collect();
         assert_eq!(shown, [(3, "t", "`t` comes from a document that this statement drops, and the test lays it out")]);
-        for (line, what) in [(3, "the local"), (5, "the end of its statement"), (7, "the call of the function"), (10, "the layout")] {
+        for (line, what) in
+            [(3, "the local"), (5, "the end of its statement"), (7, "the call of the function"), (9, "its parameter"), (10, "the layout")]
+        {
             assert!(touches(&found[0], Some(&[line].into())), "{what}");
         }
-        for line in [2, 6, 9] {
+        for line in [2, 6, 8] {
             assert!(!touches(&found[0], Some(&[line].into())), "line {line}");
         }
         let failed = finish(&found, 0, 1, "main").unwrap_err();
@@ -377,6 +403,12 @@ mod tests {
         let found = hits(src);
         assert_eq!(found.len(), 1);
         let touched: Vec<usize> = (1..=15).filter(|&line| touches(&found[0], Some(&[line].into()))).collect();
-        assert_eq!(touched, [3, 4, 7, 8, 10, 11, 14], "the local, the layouts and the calls that lead to them");
+        assert_eq!(touched, [3, 4, 6, 7, 8, 10, 11, 13, 14], "the local, the layouts, and the parameters and calls that lead to them");
+        // Only the line of the parameter counts, not the ones of the others.
+        let long = src.replace("fn rows(t: &TextObject) -> usize {", "fn rows(\n    t: &TextObject,\n    (_, _): (usize, usize),\n) -> usize {");
+        assert_ne!(long, src);
+        let found = hits(&long);
+        let touched: Vec<usize> = (12..=18).filter(|&line| touches(&found[0], Some(&[line].into()))).collect();
+        assert_eq!(touched, [14, 17]);
     }
 }

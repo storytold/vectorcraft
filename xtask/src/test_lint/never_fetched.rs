@@ -15,11 +15,12 @@
 //! test that is ignored with a reason, because a person or a command starts it.
 //!
 //! `cargo xtask test-lint` reads all tests and all workflows on every run ([`all`]), so a change that takes
-//! the command out of a workflow is reported at the test that needs it. The rule does not read the commands
-//! that a script or `cargo xtask ci` runs inside itself, a step in the form `{ run: … }` or a message that a
-//! constant holds. It takes each line of a here-document for a command.
+//! the command out of a workflow is reported at the test that needs it. The commands in a shell function count
+//! when the script calls the function. The rule does not read the commands that a script or `cargo xtask ci`
+//! runs inside itself, a step in the form `{ run: … }` or a message that a constant holds. It takes each line
+//! of a here-document for a command.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
 use super::command_params::after;
@@ -38,8 +39,18 @@ const XTASK: &str = "cargo xtask";
 /// The macros that a test writes a message with.
 const PRINTS: &[&str] = &["print", "println", "eprint", "eprintln"];
 
-/// The programs that run the command in their arguments, each with the letters of its options that take the next word.
-const RUNNERS: &[(&str, &str)] = &[("env", "Cu"), ("nice", "n"), ("nohup", ""), ("sudo", "CDRTUghprtu"), ("timeout", "ks"), ("xvfb-run", "efnpsw")];
+/// The options of a program that take the next word: the letters of the short ones, and the names of the long ones.
+type Taking = (&'static str, &'static [&'static str]);
+
+/// The programs that run the command in their arguments.
+const RUNNERS: &[(&str, Taking)] = &[
+    ("env", ("Cu", &["chdir", "unset"])),
+    ("nice", ("n", &["adjustment"])),
+    ("nohup", ("", &[])),
+    ("sudo", ("CDRTUghprtu", &["chdir", "chroot", "close-from", "command-timeout", "group", "host", "other-user", "prompt", "role", "type", "user"])),
+    ("timeout", ("ks", &["kill-after", "signal"])),
+    ("xvfb-run", ("efnpsw", &["auth-file", "error-file", "server-args", "server-num", "wait", "xauth-protocol"])),
+];
 
 /// A command of `cargo xtask` with what comes after it: `["corpus", "--affinity"]`.
 type Run = Vec<String>;
@@ -237,63 +248,136 @@ fn without_expressions(mut script: &str) -> String {
     code
 }
 
-/// The `cargo xtask` commands in a script, including commands in `$(…)`, `eval` and a shell's `-c` argument.
+/// The `cargo xtask` commands that a script runs, also in `$(…)`, `eval`, a shell's `-c` argument and the functions that a
+/// command calls.
 fn runs_in(script: &str) -> Vec<Run> {
-    let script = shell_code(script);
-    let (code, inner) = without_substitutions(&script);
-    let mut runs: Vec<Run> = inner.into_iter().flat_map(runs_in).collect();
-    let mut from = 0;
-    for separator in shell_separators(&code) {
-        let command = code[from..separator.end].trim_end_matches(['|', '&', ';', '\n']);
-        read_command(command, &mut runs);
-        from = separator.end;
+    let (mut runs, mut functions, mut scripts) = (vec![], vec![], VecDeque::from([script.to_owned()]));
+    while let Some(script) = scripts.pop_front() {
+        let (script, own) = without_functions(&shell_code(&script));
+        functions.extend(own);
+        let (code, inner) = without_substitutions(&script);
+        scripts.extend(inner.into_iter().map(str::to_owned));
+        let mut from = 0;
+        for end in shell_separators(&code).iter().map(|separator| separator.end).chain([code.len()]) {
+            let words = without_redirects(&shell_words(code[from..end].trim_end_matches(['|', '&', ';', '\n'])));
+            from = end;
+            if let Some(at) = program_at(&words, &|name| name == "cargo" || runs_scripts(name)) {
+                let (program, args) = (name_of(words[at]), &words[at + 1..]);
+                if program == "cargo" {
+                    runs.extend(xtask_run(args));
+                } else {
+                    scripts.extend(script_argument(program, args));
+                }
+            }
+            // A `)` after the name ends a `( … )` around the call.
+            functions.retain(|(function, body)| {
+                let is_called = program_at(&words, &|name| name.trim_end_matches(')') == function).is_some();
+                if is_called {
+                    scripts.push_back(body.clone());
+                }
+                !is_called
+            });
+        }
     }
-    read_command(&code[from..], &mut runs);
     runs
 }
 
-/// Adds the `cargo xtask` commands that one command of a pipeline runs to `runs`.
-fn read_command(command: &str, runs: &mut Vec<Run>) {
-    let words = without_redirects(&shell_words(command));
-    let Some(at) = program_at(&words) else { return };
-    let (program, args) = (name_of(words[at]), &words[at + 1..]);
-    if program == "cargo" {
-        runs.extend(xtask_run(args));
-    } else {
-        runs.extend(script_argument(program, args).map_or(vec![], |script| runs_in(&script)));
+/// The shell code without the functions that it defines, and the name and the body of each one. The functions in a body
+/// stay in it.
+fn without_functions(script: &str) -> (String, Vec<(String, String)>) {
+    let mut at = 0;
+    let place = |word: &str| {
+        // Only spaces come before the next word.
+        let start = at + script[at..].find(word).unwrap_or_default();
+        at = start + word.len();
+        (start, at)
+    };
+    let words: Vec<(usize, usize)> = shell_words(script).into_iter().map(place).collect();
+    let (mut code, mut functions, mut from) = (String::new(), vec![], 0);
+    for &(start, _) in &words {
+        if start >= from
+            && let Some((name, body, end)) = function_at(script, &words, start)
+        {
+            code.push_str(&script[from..start]);
+            functions.push((name.to_owned(), body.to_owned()));
+            from = end;
+        }
     }
+    code.push_str(&script[from..]);
+    (code, functions)
 }
 
-/// Where the program that a command runs is among its words, when it is `cargo` or a shell. A keyword, an assignment, a
+/// The name and the body of the function that the shell code defines at `at`, and where the definition ends. `words` has the
+/// start and the end of each word of the code.
+fn function_at<'a>(script: &'a str, words: &[(usize, usize)], at: usize) -> Option<(&'a str, &'a str, usize)> {
+    let head = script[at..].strip_prefix("function ");
+    let named = head.unwrap_or(&script[at..]).trim_start();
+    let name = &named[..named.find(|c: char| !is_word(c)).unwrap_or(named.len())];
+    let after = named[name.len()..].trim_start();
+    let body = match after.strip_prefix('(').and_then(|list| list.trim_start().strip_prefix(')')) {
+        Some(body) => body.trim_start(),
+        // `function fetch {` has no `()`.
+        None => head.and(Some(after))?,
+    };
+    let open = script.len() - body.len();
+    let close = match body.strip_prefix(['{', '('])? {
+        group if body.starts_with('(') => open + 1 + closing(group)?,
+        group if group.starts_with(char::is_whitespace) => group_close(script, words, open)?,
+        _ => return None,
+    };
+    (!name.is_empty()).then_some((name, &script[open + 1..close], close + 1))
+}
+
+/// The `}` of the `{ … }` group that opens at `open`.
+fn group_close(script: &str, words: &[(usize, usize)], open: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    for &(start, end) in words.iter().filter(|&&(start, _)| start > open) {
+        let word = &script[start..end];
+        if word == "{" || word.ends_with("){") {
+            depth += 1;
+        } else if word.starts_with('}') {
+            depth -= 1;
+        }
+        if depth == 0 {
+            return Some(start);
+        }
+    }
+    None
+}
+
+/// Where the program that a command runs is among its words, when `is_program` takes its name. A keyword, an assignment, a
 /// variable, an option and a program of [`RUNNERS`] with what it gets can come before it. Every other program only gets
 /// the words after it as arguments.
-fn program_at(words: &[&str]) -> Option<usize> {
+fn program_at(words: &[&str], is_program: &dyn Fn(&str) -> bool) -> Option<usize> {
     let (mut at, mut takes) = (0, None);
     while let Some(&word) = words.get(at) {
         let name = name_of(word);
-        if name == "cargo" || runs_scripts(name) {
+        if is_program(name) {
             return Some(at);
         }
         let runner = RUNNERS.iter().find(|(runner, _)| *runner == name);
-        takes = runner.map(|&(_, letters)| letters).or(takes);
+        takes = runner.map(|&(_, taking)| taking).or(takes);
         // What a runner can get before the command: a duration, or an assignment in quotes.
         let is_given = takes.is_some() && (word.starts_with(|c: char| c.is_ascii_digit()) || shell_assignment(word.trim_start_matches(['"', '\''])));
         at += if word.starts_with('-') {
-            1 + usize::from(takes.is_some_and(|letters| takes_next(word, letters)))
+            1 + usize::from(takes.is_some_and(|taking| takes_next(word, taking)))
         } else if runner.is_some() || is_given || name.starts_with('$') || command_word(word).is_none() {
             1
         } else {
-            // The commands of a function start after its `{`, and those of a `case` after a label.
-            words[at..].iter().position(|word| *word == "{" || word.ends_with(')'))? + 1
+            // The commands of a `case` start after a label.
+            words[at..].iter().position(|word| word.ends_with(')'))? + 1
         };
     }
     None
 }
 
-/// Whether the option `word` takes the next word as its value. `letters` are those of the options with a value, so `-u`
-/// and `-Eu` of `sudo` take the next word, and `-uroot` does not.
-fn takes_next(word: &str, letters: &str) -> bool {
-    !word.starts_with("--") && word.find(|c: char| letters.contains(c)).is_some_and(|at| at + 1 == word.len())
+/// Whether the option `word` takes the next word as its value. `-u`, `-Eu` and `--user` of `sudo` do. `-uroot` and
+/// `--user=root` have theirs already.
+fn takes_next(word: &str, (letters, names): Taking) -> bool {
+    match word.strip_prefix("--") {
+        Some(name) => names.contains(&name),
+        None => word.find(|c: char| letters.contains(c)).is_some_and(|at| at + 1 == word.len()),
+    }
 }
 
 /// The arguments of a command without its redirections and their targets.
@@ -509,9 +593,19 @@ mod tests {
             "        run: sudo -E cargo xtask corpus --affinity",
             "        run: sudo -u runner cargo xtask corpus --affinity",
             "        run: sudo -urunner cargo xtask corpus --affinity",
+            "        run: sudo --user runner --preserve-env cargo xtask corpus --affinity",
+            "        run: timeout --signal TERM 30s cargo xtask corpus --affinity",
+            "        run: timeout --signal=TERM --kill-after 10s 30m cargo xtask corpus --affinity",
+            "        run: xvfb-run --server-args \"-screen 0 640x480x24\" cargo xtask corpus --affinity",
             "        run: time -p cargo xtask corpus --affinity",
             "        run: if ! cargo xtask corpus --affinity; then exit 1; fi",
             "        run: |\n          fetch() { cargo xtask corpus --affinity; }\n          fetch\n",
+            "        run: fetch(){ cargo xtask corpus --affinity; }; fetch",
+            "        run: |\n          function fetch {\n            if $ALL; then { cargo xtask corpus --affinity; } fi\n          }\n          \
+                if ! fetch; then exit 1; fi\n",
+            "        run: |\n          fetch() ( cargo xtask corpus --affinity )\n          list=$(fetch)\n",
+            "        run: |\n          all()\n          {\n            fetch\n          }\n          fetch() {\n            \
+                cargo xtask corpus --affinity\n          }\n          SUITE=all all\n",
             "        run: case $SUITE in affinity) cargo xtask corpus --affinity ;; esac",
             "        run: |\n          case $SUITE in\n            affinity) cargo xtask corpus --affinity ;;\n          esac\n",
             "        run: |\n          set -e\n          cargo xtask corpus --affinity\n          cargo test -p affinity",
@@ -596,6 +690,11 @@ mod tests {
             "        run: cargo test -p xtask -- test262",
             "        run: cargo run -p fetch -- xtask test262",
             "        run: cargo test -p js --test test262",
+            "        run: timeout --signal cargo xtask test262",
+            // Nothing calls these functions.
+            "        run: |\n          fetch() { cargo xtask test262; }\n          cargo build\n",
+            "        run: |\n          fetch() {\n            cargo xtask test262\n          }\n          git fetch\n",
+            "        run: |\n          fetch() { cargo xtask test262; }\n          function all { fetch; }\n",
         ] {
             assert_eq!(ran(text), [""; 0], "{text}");
         }

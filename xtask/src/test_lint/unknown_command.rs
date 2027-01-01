@@ -22,7 +22,9 @@ use std::collections::HashSet;
 
 use super::command_params::after;
 use super::counted_rows::is_there;
-use super::flow::{Callable, binding, closure_around, path_start, plain_let, receiver, std_drop};
+use super::flow::{Callable, binding, holder, path_start, plain_let, receiver, std_drop, unnamed};
+use super::loops::{left_by, loops};
+use super::types::after_attributes;
 use super::unheld_answer::needs_none;
 use super::{File, block_close, command_specs, contains, dropped_frame, is_ident, literals_in, mask, matching, skip_ws, words};
 use crate::ui_commands::MIRROR;
@@ -126,7 +128,7 @@ pub(super) fn gives_none(m: &[u8], at: usize) -> bool {
 pub(super) fn expects_none(file: &File, all: &[Callable], at: usize) -> bool {
     let m = &file.m;
     let Some(next) = after(m, at) else { return false };
-    let (value, start) = ((receiver(m, at).0, next), statement(m, at));
+    let (value, start) = ((receiver(m, at).0, next), after_attributes(m, statement(m, at), at));
     let local = m[start..].starts_with(b"let ").then(|| plain_let(m, start)).flatten().filter(|&(_, given)| given == value);
     needs_none(m, value)
         || local.is_some_and(|(name, _)| {
@@ -141,14 +143,21 @@ pub(super) fn expects_none(file: &File, all: &[Callable], at: usize) -> bool {
 }
 
 /// Whether the code at `at` runs whenever the call that ends at `from` before it does: both are in the same block and the
-/// same closure, no `cfg` covers only the code at `at`, and no `return`, `break`, `continue` or `?` is between them.
+/// same closure, no `cfg` covers only the code at `at`, and nothing between them skips it. A `return` or `?` of an inner
+/// function or closure does not skip it, and neither does a `break` or `continue` of an inner loop.
 fn runs_with(file: &File, all: &[Callable], from: usize, at: usize) -> bool {
     let m = &file.m;
+    // The function and the closure that a `return` at `at` can leave.
+    let place = |at: usize| (holder(all, at), unnamed(m, all, at));
+    let own = place(from);
+    let mut returns = (from..at).filter(|&i| m[i] == b'?').chain(words(m, b"return", from, at));
+    let breaks = [words(m, b"break", from, at), words(m, b"continue", from, at)].concat();
+    let loops = if breaks.is_empty() { vec![] } else { loops(m) };
     block_close(m, from) == block_close(m, at)
-        && closure_around(m, all, from) == closure_around(m, all, at)
+        && place(at) == own
         && is_there(file, at, from)
-        && !m[from..at].contains(&b'?')
-        && [b"return".as_slice(), b"break", b"continue"].iter().all(|word| words(m, word, from, at).is_empty())
+        && returns.all(|at| place(at) != own)
+        && breaks.into_iter().all(|at| left_by(m, at, &loops).is_some_and(|left| left.start > from))
 }
 
 /// Where the code has the answer of the run at `at`: that call, or the outermost call of a function in
@@ -347,7 +356,11 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
             "let id = close(&mut s);\nlet check = || assert!(id.is_none());",
             "let id = close(&mut s);\nother(&mut s)?;\nassert!(id.is_none());",
             "let id = close(&mut s);\n#[cfg(unix)]\nassert!(id.is_none());",
+            "#[cfg(unix)]\nlet id = close(&mut s);\n#[cfg(windows)]\nlet id = None::<u64>;\n#[cfg(windows)]\nassert!(id.is_none());",
             "let mut id = close(&mut s);\nif open {\n    assert!(id.is_none());\n}\nid = Some(3);",
+            "for row in rows {\n    let id = close(&mut s);\n    if row.open {\n        continue;\n    }\n    assert!(id.is_none());\n}",
+            "'all: for row in rows {\n    let id = close(&mut s);\n    for cell in row {\n        if cell.open {\n            break 'all;\n        }\n    }\n    \
+                assert!(id.is_none());\n}",
         ] {
             assert_eq!(notes(&format!("{close}{dropped}")), [DROPPED], "{dropped}");
         }
@@ -365,6 +378,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
             "let mut id = close(&mut s);\nassert!(id.is_none());\nid = Some(3);",
             "let id = close(&mut s);\nif open {\n    check(&s);\n}\nassert!(id.is_none());",
             "if open {\n    let id = close(&mut s);\n    assert!(id.is_none());\n}",
+            "#[cfg(unix)]\nlet id = close(&mut s);\n#[cfg(unix)]\nassert!(id.is_none());",
+            // What leaves an inner loop or closure goes on at the assertion.
+            "let id = close(&mut s);\nfor row in &rows {\n    if row.open {\n        continue;\n    }\n    check(row);\n    break;\n}\nassert!(id.is_none());",
+            "let id = close(&mut s);\n'all: for row in &rows {\n    for cell in row {\n        break 'all;\n    }\n}\nassert!(id.is_none());",
+            "let id = close(&mut s);\nlet first = || {\n    if rows.is_empty() {\n        return None;\n    }\n    rows.first()?.cell()\n};\n\
+                assert!(id.is_none());",
         ] {
             assert_eq!(notes(&format!("{close}{expected}")), [""; 0], "{expected}");
         }
