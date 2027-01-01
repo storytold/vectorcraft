@@ -478,11 +478,11 @@ fn own_media_of(p: &Paper) -> Option<Media> {
     Media::ALL.iter().copied().find(|m| m.size().is_some_and(|(mw, mh)| (mw.min(mh) - w).abs() <= 0.5 && (mw.max(mh) - h).abs() <= 0.5))
 }
 
-/// [`own_media_of`] `p`, unless another of `papers` with a different size matches the same size: both then stay
-/// the printer's own papers.
+/// [`own_media_of`] `p`, unless another of `papers` with a different size ([`Paper::one_size_with`]) matches the same
+/// size: both then stay the printer's own papers.
 fn own_media_choice(p: &Paper, papers: &[Paper]) -> Option<Media> {
     let own = own_media_of(p)?;
-    (!papers.iter().any(|q| own_media_of(q) == Some(own) && (q.width, q.height) != (p.width, p.height))).then_some(own)
+    (!papers.iter().any(|q| own_media_of(q) == Some(own) && !q.one_size_with(p))).then_some(own)
 }
 
 /// The Size choice for `p`, one of the printer's `papers`, that prints it the same way up: `printer:<keyword>`, or the
@@ -490,26 +490,36 @@ fn own_media_choice(p: &Paper, papers: &[Paper]) -> Option<Media> {
 fn upright_choice(p: &Paper, papers: &[Paper]) -> Option<String> {
     match own_media_choice(p, papers) {
         None => Some(format!("{PRINTER_PAPER}{}", p.key)),
-        Some(own) => own_media_upright(own, (p.width, p.height)).then(|| own.id().to_string()),
+        Some(own) => own_media_upright(own, (p.width, p.height), 0.5).then(|| own.id().to_string()),
     }
 }
 
-/// Whether `own` has this width and height, to within half a point.
-fn own_media_upright(own: Media, (width, height): (f64, f64)) -> bool {
-    own.size().is_some_and(|(w, h)| (w - width).abs() <= 0.5 && (h - height).abs() <= 0.5)
+/// Whether `own` has this width and height, each to within `within` points.
+fn own_media_upright(own: Media, (width, height): (f64, f64), within: f64) -> bool {
+    own.size().is_some_and(|(w, h)| (w - width).abs() <= within && (h - height).abs() <= within)
 }
 
+/// The most points a side of a custom paper in a Windows driver's settings differs from the size entered: the settings
+/// round it to a tenth of a millimeter, and a listed paper's side is rounded to a hundredth of a point.
+const CUSTOM_SHEET_ROUNDING: f64 = 0.15;
+
 /// The Size choice for a paper of `size` points: the nearest of the printer's `papers` within half a point on each side
-/// (Windows' listed sizes are rounded to hundredths of an inch), else the dialog's own paper of that size, else Custom.
-fn choice_of_size(papers: &[Paper], size: (f64, f64)) -> String {
+/// (a Windows driver's settings round a side to tenths of a millimeter or hundredths of an inch), else the dialog's own
+/// paper of that size, else Custom. A `custom` size takes a paper only within [`CUSTOM_SHEET_ROUNDING`], since a custom
+/// size can be a tenth of a millimeter off a standard paper.
+fn choice_of_size(papers: &[Paper], size: (f64, f64), custom: bool) -> String {
+    let within = if custom { CUSTOM_SHEET_ROUNDING } else { 0.5 };
     let off = |p: &Paper| (p.width - size.0).abs().max((p.height - size.1).abs());
+    // The dialog's own paper that stands for a listed one prints at its own size.
+    let own_fits = |choice: &str| !custom || Media::from_name(choice).is_none_or(|own| own_media_upright(own, size, within));
     papers
         .iter()
-        .filter(|p| off(p) <= 0.5)
+        .filter(|p| off(p) <= within)
         .filter_map(|p| Some((off(p), upright_choice(p, papers)?)))
+        .filter(|(_, choice)| own_fits(choice))
         .min_by(|(a, _), (b, _)| a.total_cmp(b))
         .map(|(_, choice)| choice)
-        .or_else(|| Media::ALL.iter().copied().find(|m| own_media_upright(*m, size)).map(|m| m.id().to_string()))
+        .or_else(|| Media::ALL.iter().copied().find(|m| own_media_upright(*m, size, within)).map(|m| m.id().to_string()))
         .unwrap_or_else(|| Media::Custom.id().to_string())
 }
 
@@ -519,7 +529,7 @@ fn choice_of_size(papers: &[Paper], size: (f64, f64)) -> String {
 /// off, and one the rows already have stays, flipped or not.
 fn set_sheet(fields: &mut DialogFields, papers: &[Paper], ppd: bool, sheet: &Value) {
     if !ppd && let Some(size) = sheet["width"].as_f64().zip(sheet["height"].as_f64()) {
-        let choice = choice_of_size(papers, size);
+        let choice = choice_of_size(papers, size, sheet["custom"].as_bool().unwrap_or(false));
         let custom = choice == Media::Custom.id();
         let sides = vectorcraft_pdf::MIN_PAPER_SIDE..=vectorcraft_pdf::MAX_PAPER_SIDE;
         if !custom || (sides.contains(&size.0) && sides.contains(&size.1)) {
@@ -635,12 +645,17 @@ fn same_size(a: &Paper, b: &Paper) -> bool {
     (a.width - b.width).abs() <= 0.5 && (a.height - b.height).abs() <= 0.5
 }
 
-/// The paper of `papers` with the name and size of `old`. A Windows paper's key is its name, or its name and size when
-/// the printer lists that name at more than one size, so one printer's key can differ from another's for the same paper.
-/// A size saved in macOS has the same key on every printer.
+/// The paper of `papers` with the name of `old` and the size nearest to its own ([`same_size`]), the one with its key
+/// when two are as near. A Windows paper's key is its name, or its name and size when the printer lists that name at more
+/// than one size, so one printer's key can differ from another's for the same paper. A size saved in
+/// macOS has the same key on every printer.
 fn same_paper<'a>(old: &Paper, papers: &'a [Paper]) -> Option<&'a Paper> {
     let name = |p: &Paper| p.key.split('\t').next().unwrap_or_default().to_string();
-    papers.iter().find(|p| if old.saved || p.saved { *p == old } else { name(p) == name(old) && same_size(old, p) })
+    let off = |p: &Paper| (p.width - old.width).abs().max((p.height - old.height).abs());
+    papers
+        .iter()
+        .filter(|p| if old.saved || p.saved { *p == old } else { name(p) == name(old) && same_size(old, p) })
+        .min_by(|a, b| off(a).total_cmp(&off(b)).then_with(|| (a.key != old.key).cmp(&(b.key != old.key))))
 }
 
 /// The print settings of `fields`, with Width and Height at the size of the printer's paper the Size row names.
@@ -678,9 +693,9 @@ fn printer_of(destination: &Destination) -> String {
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document")?;
     // The settings saved with the document, every field filled in (if never set up: the defaults on the paper printed
-    // or kept last, else on the region's).
+    // or kept last, else on the region's). Settings that can't be read are the defaults on the region's paper.
     let saved: PrintSettings = match &st.doc.print_setup {
-        Some(v) => serde_json::from_value(v.clone()).unwrap_or_default(),
+        Some(v) => serde_json::from_value(v.clone()).unwrap_or_else(|_| app.session.default_print_settings()),
         None => app.session.first_print_settings(),
     };
     // The saved preset these settings are, if any (else [Default], shown as [Custom] if they differ).
@@ -1078,10 +1093,10 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     let chosen = on(dialogs, |p| printer_paper(p.fields(), &open.papers.1).cloned()).flatten();
     if printer_changed || open.papers_pending {
         let (papers, pending) = papers_of(app, open.mode, &d.printer, printer_changed);
-        // The held answer still names a paper from the previous list.
+        // The held answer still names a paper from the previous list. It keeps the key only where the Size row can.
         if let Some(answer) = &mut d.ok
             && let Some(paper) = printer_paper(&answer.fields, &open.papers.1)
-            && (pending || !printer_paper(&answer.fields, &papers).is_some_and(|new| same_size(paper, new)))
+            && (pending || same_paper(paper, &papers).is_none_or(|new| new.key != paper.key || upright_choice(new, &papers).is_none()))
         {
             answer.fields.set("width", paper.width);
             answer.fields.set("height", paper.height);
@@ -1100,28 +1115,25 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         ctx.request_repaint();
     }
     // A paper the new printer doesn't list, or lists under the same keyword at another size, becomes a custom size of
-    // the same Width and Height. One the new printer lists by the same name and size under another key keeps that
-    // paper. One the new printer lists at the size of one of the dialog's own papers becomes that
+    // the same Width and Height. One the new printer lists by the same name and size stays chosen, under the key the
+    // new list has for it. One the new printer lists at the size of one of the dialog's own papers becomes that
     // paper, the choice the new list offers for it.
     if papers_changed
         && media.starts_with(PRINTER_PAPER)
         && let Some((id, s)) = on(dialogs, |p| {
             let fields = p.fields_mut();
-            if let Some(new) = printer_paper(fields, &open.papers.1)
-                && chosen.as_ref().is_none_or(|old| same_size(old, new))
+            // The nearest size of that name, since a paper under the same key can be farther off than another.
+            let new = match &chosen {
+                Some(old) => same_paper(old, &open.papers.1),
+                None => printer_paper(fields, &open.papers.1),
+            };
+            // A built-in paper takes its place only the same way up, since the built-in paper prints at its own size.
+            if let Some(new) = new
                 && let Some(id) = upright_choice(new, &open.papers.1)
             {
                 if fields.text("media") == Some(id.as_str()) {
                     return None;
                 }
-                fields.set("media", id.as_str());
-                return Some((id, settings(fields)));
-            }
-            // The new printer lists the same paper under another key: it stays chosen.
-            // A built-in paper takes its place only the same way up, since the built-in paper prints at its own size.
-            if let Some(new) = chosen.as_ref().and_then(|old| same_paper(old, &open.papers.1))
-                && let Some(id) = upright_choice(new, &open.papers.1)
-            {
                 fields.set("media", id.as_str());
                 return Some((id, settings(fields)));
             }
@@ -1899,15 +1911,14 @@ fn with_dropped_cleared(app: &VectorcraftApp, open: &Open, mut settings: Value) 
     clear_dropped(&mut settings, saved);
     // The preset editor's preview goes over the document's settings as well.
     if let Some(saved) = app.session.active().and_then(|d| d.doc.print_setup.as_ref()) {
-        replace_unreadable_size(&mut settings, saved);
+        replace_unreadable_size(&mut settings, saved, &app.session.default_print_settings());
     }
     settings
 }
 
-/// Gives `settings` the default Width or Height for one it leaves out that is not a number in `saved`, the document's
-/// settings: they go over those, which would be refused.
-fn replace_unreadable_size(settings: &mut Value, saved: &Value) {
-    let default = PrintSettings::default();
+/// Gives `settings` the Width or Height of `default` for one it leaves out that is not a number in `saved`, the
+/// document's settings: they go over those, which would be refused.
+fn replace_unreadable_size(settings: &mut Value, saved: &Value, default: &PrintSettings) {
     for (key, side) in [("width", default.width), ("height", default.height)] {
         if settings.get(key).is_none() && saved.get(key).is_some_and(|v| !v.is_number()) {
             settings[key] = json!(side);
@@ -2858,13 +2869,58 @@ mod plate_cache_tests {
         for side in [2.0, 14_500.0] {
             let sheet = json!({"width": 300.0, "height": side});
             assert_eq!(shown(false, sheet), own(Media::A5, Orientation::LandscapeFlipped), "Custom can't be {side} pt high");
+            let turned = json!({"width": 300.0, "height": side, "custom": true, "landscape": false});
+            assert_eq!(shown(false, turned), own(Media::A5, Orientation::Portrait), "the orientation is taken without the size");
         }
         let mut turning = fields_of(&PrintSettings { auto_rotate: true, ..kept.clone() }).unwrap();
         set_sheet(&mut turning, &[], false, &json!({"landscape": true}));
         assert_eq!((turning.bool("autoRotate"), turning.text("orientation")), (Some(false), Some(Orientation::LandscapeFlipped.id())));
         // 0.3 mm wider than A4 is not the A4 that the driver lists.
-        let listed = Paper { key: "A4".into(), label: "A4".into(), width: 595.44, height: 841.68, saved: false };
-        assert_eq!(choice_of_size(&[listed], (210.3 * 72.0 / 25.4, 297.0 * 72.0 / 25.4)), Media::Custom.id());
+        let listed = Paper { key: "A4".into(), label: "A4".into(), width: 595.44, height: 841.68, hundredths: None, saved: false };
+        assert_eq!(choice_of_size(&[listed], (210.3 * 72.0 / 25.4, 297.0 * 72.0 / 25.4), false), Media::Custom.id());
+    }
+
+    #[test]
+    fn a_custom_size_from_setup_takes_only_a_paper_of_that_size() {
+        let paper = |key: &str, width: f64, height: f64| Paper { key: key.into(), label: key.into(), width, height, hundredths: None, saved: false };
+        let mm = |width: f64, height: f64| (width * 72.0 / 25.4, height * 72.0 / 25.4);
+        let (wide, a4) = (mm(210.1, 297.0), mm(210.0, 297.0));
+        // The driver lists its A4 with the side rounded up to 210.1 mm, and the dialog's A4 that stands for it is 210 mm wide.
+        let rounded = [paper("A4", 595.56, 841.89)];
+        assert_eq!(choice_of_size(&rounded, wide, false), Media::A4.id());
+        assert_eq!(choice_of_size(&rounded, wide, true), Media::Custom.id());
+        // The same with the height rounded up to 297.1 mm.
+        let (tall, rounded) = (mm(210.0, 297.1), [paper("A4", 595.28, 842.17)]);
+        assert_eq!(choice_of_size(&rounded, tall, false), Media::A4.id());
+        assert_eq!(choice_of_size(&rounded, tall, true), Media::Custom.id());
+        // Without a list, the dialog's own A4.
+        assert_eq!(choice_of_size(&[], wide, false), Media::A4.id());
+        assert_eq!(choice_of_size(&[], wide, true), Media::Custom.id());
+        assert_eq!(choice_of_size(&[], a4, true), Media::A4.id());
+        // The settings hold a 104.775 x 241.3 mm envelope as 104.8 x 241.3 mm.
+        let envelope = [paper("Envelope", 297.0, 684.0)];
+        assert_eq!(choice_of_size(&envelope, mm(104.8, 241.3), true), "printer:Envelope");
+        assert_eq!(choice_of_size(&envelope, mm(104.9, 241.3), true), Media::Custom.id());
+        assert_eq!(choice_of_size(&envelope, mm(104.9, 241.3), false), "printer:Envelope");
+    }
+
+    #[test]
+    fn a_paper_of_another_printer_is_the_nearest_of_its_name() {
+        let size = |width: u32| {
+            let mut size = craft::print::WindowsPaperSize::default();
+            size.name = "Envelope".into();
+            size.width = width;
+            size.height = 241_300;
+            size
+        };
+        let old = crate::print::windows_papers(&[size(104_775)]);
+        // Both are within half a point of the paper chosen.
+        let papers = crate::print::windows_papers(&[size(104_900), size(104_775)]);
+        assert_eq!(same_paper(&old[0], &papers).map(|p| p.key.as_str()), Some("Envelope\t412x950"));
+        // Both are 297.07 pt wide, so the one with the key of the paper chosen is kept.
+        let old = crate::print::windows_papers(&[size(104_799), size(200_000)]);
+        let papers = crate::print::windows_papers(&[size(104_800), size(104_799)]);
+        assert_eq!(same_paper(&old[0], &papers).map(|p| p.key.as_str()), Some("Envelope\t412x950"));
     }
 
     /// Done checks the settings without decoding the images that nothing has tried to decode.
@@ -2978,6 +3034,7 @@ mod plate_cache_tests {
 
     #[test]
     fn print_dialog_rebuilds_sheet_textures_after_save_as() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let dir = vectorcraft_testkit::TempDir::new("print-dialog-save-as");
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
         let (source, saved) = super::super::tests_print::linked_print_document(&mut app, &dir);
@@ -3284,6 +3341,7 @@ mod plate_cache_tests {
 
     #[test]
     fn print_dialog_refreshes_when_linked_art_changes() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let dir = vectorcraft_testkit::TempDir::new("print-dialog-link-refresh");
         let (mut app, mut open, alternate, bytes) = linked_print_preview_fixture(&dir);
         let st = app.session.active().unwrap();

@@ -41,7 +41,7 @@ pub fn layer_thumbnails(ctx: &egui::Context, uid: u64) -> Thumbnails<LayerThumb<
 /// The name of the store of the [`link_thumbnails`].
 pub const LINK_THUMBS: &str = "vc-link-thumbs";
 
-/// The thumbnails of the Links panel's rows, for every document.
+/// The shared thumbnail store for the Links panel, the Repeater panel's sources, and Font Studio's Add Art dialog.
 pub fn link_thumbnails(ctx: &egui::Context) -> Thumbnails<NodeThumb> {
     Thumbnails::in_context(ctx, LINK_THUMBS, ThumbnailOptions::new())
 }
@@ -51,7 +51,8 @@ pub fn forget(ctx: &egui::Context, uid: u64) {
     Thumbnails::<LayerThumb<RowId>>::remove(ctx, layer_store(uid));
 }
 
-/// Keep the Links panel's thumbnails of the documents in `uids`, the open ones.
+/// Keeps thumbnails of the open documents in `uids` for the Links panel, the Repeater panel's sources, and Font Studio's
+/// Add Art dialog.
 pub fn retain_open(ctx: &egui::Context, uids: &[u64]) {
     link_thumbnails(ctx).retain(ctx, |key| uids.contains(&key.uid));
 }
@@ -59,8 +60,8 @@ pub fn retain_open(ctx: &egui::Context, uids: &[u64]) {
 /// The version of `node`'s picture in `doc`: the node's version
 /// ([`crate::panels::node_version`]), the paper it is drawn on, and whether `doc` is a
 /// CMYK document, whose nodes are drawn through ink planes, plus what the node draws by name
-/// ([`Drawing`]), the active color settings, profiles, plug-ins and stroke trimming, and
-/// Document Setup › Don't Fill Open Paths.
+/// ([`Drawing`]), what pictures show besides the document ([`crate::panels::picture_key`]), stroke
+/// trimming, and Document Setup › Don't Fill Open Paths.
 fn node_revision(doc: &Document, node: &Arc<Node>, request: &ThumbRequest, paper: Option<[u8; 4]>, drawing: &Drawing) -> Revision {
     let drawn = (doc.color_mode == ColorMode::Cmyk, doc.setup.dont_fill_open_paths);
     let by_name = (drawing.definitions, crate::panels::picture_key());
@@ -213,14 +214,14 @@ impl<F: Fn(NodeId) -> Option<Arc<Node>>> ThumbSource<NodeThumb> for NodeThumbs<'
 /// The thumbnail of `node` (of `doc`) for `request`: made here and now when `light`, else as a job
 /// for a lane that stops when cancelled, over solid color `paper` when given. A node that draws
 /// nothing is `Blank`. Both use the source's stroke trimming setting. Deferred jobs also retain
-/// the requesting frame's color settings.
+/// the requesting frame's color settings and pure black.
 pub(crate) fn render(node: Arc<Node>, doc: Arc<Document>, request: &ThumbRequest, light: bool, paper: Option<[u8; 4]>, trim: bool) -> ThumbRender {
-    let side = request.side;
+    let (side, opts) = (request.side, thumb_options());
     if light {
         thread_local! {
             static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
         }
-        return match with_trim_inner_lobes(trim, || RENDERER.with(|r| render_thumb(&mut r.borrow_mut(), &doc, &node, side, paper))) {
+        return match with_trim_inner_lobes(trim, || RENDERER.with(|r| render_thumb(&mut r.borrow_mut(), &doc, &node, side, paper, &opts))) {
             Some(img) => ThumbRender::Ready(crate::canvas::color_image_owned(img)),
             None => ThumbRender::Blank,
         };
@@ -232,7 +233,7 @@ pub(crate) fn render(node: Arc<Node>, doc: Arc<Document>, request: &ThumbRequest
             return Err(cancelled());
         }
         let img = with_trim_inner_lobes(trim, || {
-            vectorcraft_color::cms::with_active(cms, || render_thumb(&mut vectorcraft_render::Renderer::new(), &doc, &node, side, paper))
+            vectorcraft_color::cms::with_active(cms, || render_thumb(&mut vectorcraft_render::Renderer::new(), &doc, &node, side, paper, &opts))
         });
         if cancel.is_cancelled() {
             return Err(cancelled());
@@ -269,9 +270,10 @@ const MAX_THUMB_NESTING: usize = 8;
 /// needs more has its thumbnail made on a lane.
 const THUMB_COUNT_STEPS: usize = 20_000;
 
-/// How row thumbnails render: images far smaller than they are sample their mip levels.
+/// How row thumbnails asked for now render: images far smaller than they are sample their mip levels, and pure CMYK
+/// black is as the canvas shows it.
 pub fn thumb_options() -> vectorcraft_render::RenderOptions {
-    vectorcraft_render::RenderOptions { image_mips: true, ..Default::default() }
+    vectorcraft_render::RenderOptions { image_mips: true, ..vectorcraft_render::RenderOptions::for_preview() }
 }
 
 /// Has `n` at most `nodes` objects inside it, and at most `anchors` anchors in its paths and the
@@ -405,15 +407,16 @@ fn light_row(n: &Node, quick: Option<bool>, doc: &Document) -> bool {
 }
 
 /// The thumbnail of `n` (`px` pixels square, over solid color `paper` when given) as `r` renders
-/// it, on the UI thread or a lane.
+/// it with `opts` ([`thumb_options`]), on the UI thread or a lane.
 fn render_thumb(
     r: &mut vectorcraft_render::Renderer,
     doc: &Document,
     n: &Node,
     px: u32,
     paper: Option<[u8; 4]>,
+    opts: &vectorcraft_render::RenderOptions,
 ) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
-    r.render_node_thumbnail_words_with(doc, n, px, paper, &thumb_options())
+    r.render_node_thumbnail_words_with(doc, n, px, paper, opts)
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ pub(super) fn curvature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let closed = switch_or(p, "closed", false, C)?;
     let on_canvas = switch_or(p, "drawn", false, C)?;
+    let corner_toggled = switch_or(p, "cornerToggled", false, C)?;
     if let Some(id) = crate::cmd::object_param(p, "id", C)? {
         if on_canvas {
             let back = drawn_transform(&s.doc()?.doc, id).inverse();
@@ -35,6 +36,10 @@ pub(super) fn curvature(s: &mut Session, p: &Value) -> Result<Value> {
                 Ok(())
             })
         })?;
+        if corner_toggled {
+            // The point's kind shapes the curve through the next point, and the tool reads it back from this step.
+            s.doc_mut()?.record_unchanged_step();
+        }
         return Ok(json!({ "id": id.0 }));
     }
     let sp = vectorcraft_tools::draw2::curvature_spline(&pts, closed);

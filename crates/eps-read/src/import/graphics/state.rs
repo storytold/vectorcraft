@@ -3,8 +3,9 @@ use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, Counted, DefaultHasher, DictRef, Document, Drawn, ELEMENT_MEMORY,
     FAR_AWAY, FillLayer, FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST,
     MAX_NODES, MISSING_CID_FONT, NEAR_CMAP, NO_MEMORY_FOR_ART, NO_NOTDEF, NODE_MEMORY, Node, NodeId, NodeKind, OTHER_OUTLINES, Obj, Paint, PathData,
-    PatternDef, Point, Range, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, UNMAPPED_CMAP, UNREAD_CMAP, Unsure, Vec2, coarse,
+    PatternDef, Point, Range, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, UNMAPPED_CMAP, UNREAD_CMAP, Unsure,
 };
+use vectorcraft_doc::coarse_images::SampleSizes;
 use vectorcraft_doc::source::{Chunks, Room};
 use vectorcraft_doc::stroke_geometry::stretched::{MEAN_WEIGHTS, MEAN_WEIGHTS_MEMORY};
 
@@ -370,38 +371,17 @@ pub(super) struct Tiling {
 
 impl Tiling {
     /// Would the cell placed by `cell` draw the same images with hard pixels as this swatch does?
-    /// With images of more sizes than are listed, only a cell of the same size and shape (moved,
-    /// turned or reflected) surely does.
     pub fn same_pixels(&self, cell: Affine) -> bool {
-        if self.images.more {
-            return same_lengths(self.cell, cell);
-        }
-        self.images.sizes.iter().all(|samples| coarse(self.cell * *samples) == coarse(cell * *samples))
+        self.images.sizes.same_pixels(self.cell, cell)
     }
 }
-
-/// Do `a` and `b` map every line to one of the same length, but for rounding? They do when what
-/// takes `b`'s lines to `a`'s only turns or reflects them: its axes are 1 long and square to each
-/// other. That compares the short lines of a stretched cell as closely as its long ones. `false`
-/// for two that flatten the plane, unless they are the same.
-fn same_lengths(a: Affine, b: Affine) -> bool {
-    let [a, b] = [a, b].map(|xf| xf.with_translation(Vec2::ZERO));
-    let [p, q, r, s, ..] = (a * b.inverse()).as_coeffs();
-    a == b || [p * p + q * q - 1.0, p * r + q * s, r * r + s * s - 1.0].iter().all(|v| v.abs() <= 1e-9)
-}
-
-/// Most sizes of images listed for one space ([`Images::sizes`]).
-const MAX_SIZES: usize = 64;
 
 /// The images drawn in one space (a pattern's cell, or the document), with those of the patterns
 /// painted there.
 #[derive(Clone, Default)]
 pub(super) struct Images {
-    /// The sizes of those whose size tells whether they are coarse ([`coarse`]): what maps their
-    /// samples into the space, without its translation, each once.
-    pub sizes: Vec<Affine>,
-    /// Are there more sizes than [`MAX_SIZES`]?
-    more: bool,
+    /// The sizes of those whose size tells whether they are coarse.
+    pub sizes: SampleSizes,
     /// Did a source not have all the data its image reads (zeros stand for the rest), or was an
     /// image left out, too large to read?
     short: bool,
@@ -419,22 +399,9 @@ const MAX_READS: usize = 64;
 const LEFT_OUT: usize = usize::MAX;
 
 impl Images {
-    fn measure(&mut self, samples: Affine) {
-        let samples = samples.with_translation(Vec2::ZERO);
-        if self.sizes.contains(&samples) {
-            return;
-        }
-        if self.sizes.len() < MAX_SIZES {
-            self.sizes.push(samples);
-        } else {
-            self.more = true;
-        }
-    }
-
     /// Add the images of a pattern's cell, which `m` maps into this space.
     pub fn add(&mut self, cell: &Self, m: Affine) {
-        cell.sizes.iter().for_each(|samples| self.measure(m * *samples));
-        self.more |= cell.more;
+        self.sizes.add(&cell.sizes, m);
         self.short |= cell.short;
         cell.reads.iter().for_each(|lacked| self.note(*lacked));
         if cell.more_reads != 0 {
@@ -656,7 +623,7 @@ impl Out {
     /// Note an image that is coarse or not by its size, whose samples `samples` maps into the space
     /// art is drawn in.
     pub fn measure(&mut self, samples: Affine) {
-        self.images.measure(samples);
+        self.images.sizes.note(samples);
     }
 
     /// Note a read of image data whose source was `bytes` short (0 when it had them all).
@@ -697,6 +664,9 @@ impl Out {
         }
         if unsure.no_glyph {
             self.warn(NO_NOTDEF);
+        }
+        if unsure.unread_name {
+            self.warn(super::super::text::UNREAD_NAMES);
         }
     }
 

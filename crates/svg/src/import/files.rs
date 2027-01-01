@@ -31,6 +31,7 @@
 //! are in, one for all of them. A linked SVG counts once by file identity, using its largest count
 //! if it is shown in several places. The imported SVG and SVG data URLs count once per text hash.
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -45,7 +46,7 @@ use vectorcraft_doc::links::missing_placeholder;
 use vectorcraft_doc::{LinkInfo, SvgFilter};
 
 use super::circles::{Images, Usage};
-use super::convert::clip_path_ids;
+use super::gradients::Gradients;
 use super::prepass::mixing_in_image;
 use super::{Edits, budget, circles, colors, depth, href, links, variables};
 use crate::chunks::{self, FileCredit, Past, Room};
@@ -206,9 +207,8 @@ pub(in crate::import) struct Files {
     /// Why an SVG image refused the whole SVG: what usvg would make of it is past [`budget`]'s
     /// limits. The first one.
     refused: Mutex<Option<SvgError>>,
-    /// What the import has to know of each SVG image shown, by where its tree keeps the root's children:
-    /// the tree itself moves, into the tree of the SVG around it.
-    groups: Mutex<HashMap<usize, Groups>>,
+    /// What the import has to know of each SVG image read.
+    known: Mutex<Known>,
     /// The colors of SVG images that can't be read, where there is no other.
     unread_colors: Mutex<colors::Unread>,
     /// The warnings about changes to SVG images.
@@ -1733,7 +1733,15 @@ impl Files {
 
     /// The groups of SVG image `tree`.
     pub(in crate::import) fn groups(&self, tree: &usvg::Tree) -> Groups {
-        self.groups.lock().ok().and_then(|all| all.get(&children_at(tree)).cloned()).unwrap_or_default()
+        self.known.lock().ok().and_then(|known| known.groups(tree).cloned()).unwrap_or_default()
+    }
+
+    /// What `xml` says about the gradients in `tree`, which usvg made of it and of the SVG images read
+    /// before.
+    pub(in crate::import) fn gradients(&self, xml: &roxmltree::Document, tree: &usvg::Tree) -> Arc<Gradients> {
+        let known = self.known.lock();
+        let of_image = |at: usize| known.as_ref().is_ok_and(|known| known.parts.contains_key(&at));
+        Arc::new(Gradients::new(xml, tree, of_image))
     }
 
     /// What was spent before SVG image `xml`, nested up to `left` deep, and what usvg would make of
@@ -1930,30 +1938,26 @@ impl Files {
             None => cost,
         };
         let read = edited.as_ref().unwrap_or(&xml);
-        let groups = Groups {
-            mixing,
-            clip_paths: clip_path_ids(&xml),
-            filters: Arc::new(super::fx::filter_metadata(read, text)),
-            filter_sources: super::fx::outlined_sources(read, &kept),
-        };
+        let filters = Arc::new(super::fx::filter_metadata(read, text));
+        let filter_sources = super::fx::outlined_sources(read, &kept);
         let reuse = circles::measure(read);
         // As in the SVG holding it (`import`): found in the text usvg gets, whose rules decide what is drawn.
         let mut circles_opened = Edits::default();
         let opens = reuse.as_ref().is_err_and(|lost| links::open_circles(&keyed, read, lost, &mut circles_opened));
         let (opened, repeated) = circles_opened.apply_counting(&keyed);
         self.count_text(&keyed, opened.len().saturating_add(repeated))?;
-        let (cost, reuse) = if opens {
-            let xml = self.edited_xml(&opened)?;
-            (cost_of(&xml, cost)?, circles::measure(&xml))
-        } else {
-            (cost, reuse)
+        let opened_xml = if opens { Some(self.edited_xml(&opened)?) } else { None };
+        let (cost, reuse, read) = match &opened_xml {
+            Some(xml) => (cost_of(xml, cost)?, circles::measure(xml), xml),
+            None => (cost, reuse, read),
         };
         let Ok(reuse) = reuse else { return leave_out(&self.endless, true) };
         let outside = reuse.outside;
         // In a `style`, the edits can write links that the image has in text usvg doesn't read.
+        let height = super::height_as_read(read, opens || matches!(keyed, Cow::Owned(_)), height, left);
+        drop(opened_xml);
         // usvg reads the text into an XML tree of its own beside the one here, as in the SVG holding it.
-        let room = chunks::need_tree(&opened);
-        let height = match room.and_then(|()| super::height_as_read(&opened, opens || matches!(keyed, Cow::Owned(_)), height, left)) {
+        let height = match height.and_then(|height| chunks::need_tree(&opened).map(|()| height)) {
             Ok(height) => height,
             Err(e) => {
                 // It isn't shown: only its text and selector tests stay counted.
@@ -2021,8 +2025,9 @@ impl Files {
         };
         self.note_text(text);
         self.note_outside(&keyed, file_id, outside);
-        if let Ok(mut all) = self.groups.lock() {
-            all.insert(children_at(&tree), groups);
+        let gradients = self.gradients(&xml, &tree);
+        if let Ok(mut known) = self.known.lock() {
+            known.add(&tree, Groups { mixing, gradients, filters, filter_sources });
         }
         Some(ImageKind::SVG(tree))
     }
@@ -2053,23 +2058,63 @@ impl Files {
     }
 }
 
-/// Which groups of an SVG image SVG isolates ([`Importer::isolates`](super::Importer::isolates)), and what
-/// its filters record.
+/// Which groups of an SVG image SVG doesn't isolate ([`Importer::isolates`](super::Importer::isolates)), and
+/// what its gradients and filters record.
 #[derive(Clone, Default)]
 pub(in crate::import) struct Groups {
     /// The ids of the clip paths of those export marked as not isolated.
     pub(in crate::import) mixing: HashSet<String>,
-    /// The ids of its own clip paths.
-    pub(in crate::import) clip_paths: HashSet<String>,
+    /// What it says about its gradients.
+    pub(in crate::import) gradients: Arc<Gradients>,
     /// What export recorded on its filters.
     pub(in crate::import) filters: Arc<super::fx::RecordedFilters>,
     /// The filters needed by outlined effects that stay as SVG artwork.
     pub(in crate::import) filter_sources: HashMap<String, super::fx::Source>,
 }
 
-/// Where the children of the root of `tree` are.
-fn children_at(tree: &usvg::Tree) -> usize {
-    tree.root().children().as_ptr() as usize
+/// The [`Groups`] of the SVG images read so far, found by the clip paths, filters and gradients in the
+/// tree of each. usvg moves the tree into that of the SVG around it, and copies it with a pattern that
+/// holds the image, but all the copies share these.
+#[derive(Default)]
+struct Known {
+    groups: Vec<Groups>,
+    /// The index in `groups` of the image that each of them is of, by address. Held here, so that nothing
+    /// made later gets the address of one.
+    parts: HashMap<usize, (usize, Part)>,
+}
+
+/// A clip path, filter or gradient of a tree.
+type Part = Arc<dyn Any + Send + Sync>;
+
+impl Known {
+    /// Adds `groups`, those of the image that usvg made `tree` of.
+    fn add(&mut self, tree: &usvg::Tree, groups: Groups) {
+        for part in parts(tree) {
+            // Those of the images inside it are known already.
+            self.parts.entry(address(&part)).or_insert((self.groups.len(), part));
+        }
+        self.groups.push(groups);
+    }
+
+    /// Those of `tree`: of the images its parts are of, it is the last one read. One without any part of
+    /// its own needs none.
+    fn groups(&self, tree: &usvg::Tree) -> Option<&Groups> {
+        let image = parts(tree).filter_map(|part| self.parts.get(&address(&part))).map(|(image, _)| *image).max()?;
+        self.groups.get(image)
+    }
+}
+
+/// The clip paths, filters and gradients in `tree`, those of the images inside it included.
+fn parts(tree: &usvg::Tree) -> impl Iterator<Item = Part> {
+    let clips = tree.clip_paths().iter().map(|part| part.clone() as Part);
+    let filters = tree.filters().iter().map(|part| part.clone() as Part);
+    let linear = tree.linear_gradients().iter().map(|part| part.clone() as Part);
+    let radial = tree.radial_gradients().iter().map(|part| part.clone() as Part);
+    clips.chain(filters).chain(linear).chain(radial)
+}
+
+fn address(part: &Part) -> usize {
+    Arc::as_ptr(part).cast::<()>() as usize
 }
 
 /// How usvg holds a raster of `format`, for the formats it reads.

@@ -3,19 +3,20 @@
 //! Clean Up and Divide Objects Below.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use craft_geom::{Affine, BezPath, FillRule, Line, PathData, Rect, Shape as _, SubPath};
 use craft_pathops as po;
 use craft_pathops::{BoolOp, PathfinderOp};
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_color::{BlendMode, GradientKind, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::path_outline::{self, subpath_control_bounds as unite_control_bounds};
 use vectorcraft_doc::{
     AnchorRef, Appearance, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
 };
+use vectorcraft_flatten::gradient_inks::{note_inks, noting_inks};
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::outline::OUTLINE_TOO_COMPLEX;
 pub(super) use vectorcraft_flatten::outline::try_outline_strokes_with_retry;
@@ -27,7 +28,9 @@ pub(crate) use vectorcraft_flatten::outline::{
 use vectorcraft_flatten::own_paint::{PaintScope, before_leaving};
 use vectorcraft_render::effects::open_operands::{close_filled, fills_nothing, subpath_without_area};
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
-use vectorcraft_render::effects::{SymbolArtBudget, close_gaps, close_shape_gaps, joining_precision, note_incomplete_effect, offset_filled};
+use vectorcraft_render::effects::{
+    ShownGradients, SymbolArtBudget, close_gaps, close_shape_gaps, joining_precision, keeps_fit, note_incomplete_effect, offset_filled, piece_look,
+};
 
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
 use super::expand::{LEFT_AS_THEY_ARE, report_left_because};
@@ -90,7 +93,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Divide",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front; a group, layer or compound shape with a live Pathfinder effect or a geometry effect such as a warp takes part as the shapes its effects leave; hidden objects take no part: a hidden member goes with the group it is in, and a selected object that is hidden or shows nothing because all its members are hidden stays as it is). When open paths are among them, the command stops with an error and leaves the art unchanged if the paths are too many or too complex to map. This happens when the paths it maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. → {ids, warning?: a stroke outline was too complex to trim, art with open paths was too complex to cut by the areas where members of an expanded Intertwine are raised, so these may not be in front, or the result lost text wrap options because wrapping text around it would take too much work, warningDetails?: with lost options, the same warnings as separate strings}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front; a group, layer or compound shape with a live Pathfinder effect or a geometry effect such as a warp takes part as the shapes its effects leave; hidden objects take no part: a hidden member goes with the group it is in, and a selected object that is hidden or shows nothing because all its members are hidden stays as it is). When open paths are among them, the command stops with an error and leaves the art unchanged if the paths are too many or too complex to map. This happens when the paths it maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. → {ids, warning?: a stroke outline was too complex to trim, art with open paths was too complex to cut by the areas where members of an expanded Intertwine are raised, so these may not be in front, or the result lost text wrap options because wrapping text around it would take too much work, warningDetails?: with lost options, the same warnings as separate strings}; a piece shows a gradient at the place it has on the whole shape",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Divide)
         ),
@@ -99,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trim",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front; a group, layer or compound shape with a live Pathfinder effect or a geometry effect such as a warp takes part as the shapes its effects leave; hidden objects take no part: a hidden member goes with the group it is in, and a selected object that is hidden or shows nothing because all its members are hidden stays as it is) → {ids, warning?: a stroke outline was too complex to trim, or the result lost text wrap options because wrapping text around it would take too much work, warningDetails?: with lost options, the same warnings as separate strings}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front; a group, layer or compound shape with a live Pathfinder effect or a geometry effect such as a warp takes part as the shapes its effects leave; hidden objects take no part: a hidden member goes with the group it is in, and a selected object that is hidden or shows nothing because all its members are hidden stays as it is) → {ids, warning?: a stroke outline was too complex to trim, or the result lost text wrap options because wrapping text around it would take too much work, warningDetails?: with lost options, the same warnings as separate strings}; a piece shows a gradient at the place it has on the whole shape",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Trim)
         ),
@@ -108,7 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front; a group, layer or compound shape with a live Pathfinder effect or a geometry effect such as a warp takes part as the shapes its effects leave; hidden objects take no part: a hidden member goes with the group it is in, and a selected object that is hidden or shows nothing because all its members are hidden stays as it is) → {ids, warning?: a stroke outline was too complex to trim, or the result lost text wrap options because wrapping text around it would take too much work, warningDetails?: with lost options, the same warnings as separate strings}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front; a group, layer or compound shape with a live Pathfinder effect or a geometry effect such as a warp takes part as the shapes its effects leave; hidden objects take no part: a hidden member goes with the group it is in, and a selected object that is hidden or shows nothing because all its members are hidden stays as it is) → {ids, warning?: a stroke outline was too complex to trim, or the result lost text wrap options because wrapping text around it would take too much work, or the shapes are too complex to keep their gradients in place, warningDetails?: with lost options, the same warnings as separate strings}; a piece shows a gradient at the place it has on the whole shape, or across the shapes that Merge joins in it",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Merge)
         ),
@@ -117,7 +120,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front; a group, layer or compound shape with a live Pathfinder effect or a geometry effect such as a warp takes part as the shapes its effects leave; hidden objects take no part: a hidden member goes with the group it is in, and a selected object that is hidden or shows nothing because all its members are hidden stays as it is) → {ids, warning?: a stroke outline was too complex to trim, or the result lost text wrap options because wrapping text around it would take too much work, warningDetails?: with lost options, the same warnings as separate strings}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front; a group, layer or compound shape with a live Pathfinder effect or a geometry effect such as a warp takes part as the shapes its effects leave; hidden objects take no part: a hidden member goes with the group it is in, and a selected object that is hidden or shows nothing because all its members are hidden stays as it is) → {ids, warning?: a stroke outline was too complex to trim, or the result lost text wrap options because wrapping text around it would take too much work, warningDetails?: with lost options, the same warnings as separate strings}; a piece shows a gradient at the place it has on the whole shape",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Crop)
         ),
@@ -126,7 +129,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Outline",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front; a group, layer or compound shape with a live Pathfinder effect or a geometry effect such as a warp takes part as the shapes its effects leave; hidden objects take no part: a hidden member goes with the group it is in, and a selected object that is hidden or shows nothing because all its members are hidden stays as it is) → {ids, warning?: a stroke outline was too complex to trim, or the result lost text wrap options because wrapping text around it would take too much work, warningDetails?: with lost options, the same warnings as separate strings}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front; a group, layer or compound shape with a live Pathfinder effect or a geometry effect such as a warp takes part as the shapes its effects leave; hidden objects take no part: a hidden member goes with the group it is in, and a selected object that is hidden or shows nothing because all its members are hidden stays as it is) → {ids, warning?: a stroke outline was too complex to trim, or the result lost text wrap options because wrapping text around it would take too much work, warningDetails?: with lost options, the same warnings as separate strings}; an edge shows a gradient at the place it has on the whole shape",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Outline)
         ),
@@ -144,7 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trap…",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), thickness?: pt 0.01..5000 (0.25; how far the lighter colour reaches into the darker one across vertical edges), heightWidth?: % 1..1000 (100; the reach across horizontal edges as a percentage of the vertical one), tintReduction?: % 0..100 (40; the trap paints the lighter colour at this percentage of its tint), trapsWithProcessColor?: bool (false; a swatch (spot) colour's trap is painted with its CMYK process equivalent), reverseTraps?: bool (false; the darker colour spreads into the lighter one, except a rich black), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} adds overprinting traps where the selected objects' visible areas of different fills meet (solid colours, gradients, which count as their average color along the shared edge, and patterns, which without reverseTraps spread into the color or gradient next to them; not freeform or contour gradients; a compound shape as its area; a group, layer or compound shape with a live Pathfinder effect as the shapes the effect leaves; a clip group's members as its clipping path shows them), grouped directly above the topmost selected object and selected; traps between members of a group or layer that clips, or that has opacity, a blend mode, an opacity mask, isolated blending, raster effects or a Transform effect, go in one group inside it, above the topmost selected art there; the objects stay as they are → {ids: the new groups, warning?: a stroke outline was too complex to trim}",
+            "{ids?: [id…] (selected first; default: the selection), thickness?: pt 0.01..5000 (0.25; how far the lighter colour reaches into the darker one across vertical edges), heightWidth?: % 1..1000 (100; the reach across horizontal edges as a percentage of the vertical one), tintReduction?: % 0..100 (40; the trap paints the lighter colour at this percentage of its tint), trapsWithProcessColor?: bool (false; a swatch (spot) colour's trap is painted with its CMYK process equivalent), reverseTraps?: bool (false; the darker colour spreads into the lighter one, except a rich black), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} adds overprinting traps where the selected objects' visible areas of different fills meet (solid colours, gradients, which count as their average color along the shared edge, and patterns, which without reverseTraps spread into the color or gradient next to them; not freeform or contour gradients; a compound shape as its area; a group, layer or compound shape with a live Pathfinder effect as the shapes the effect leaves; a clip group's members as its clipping path shows them), each at the opacity of the shape whose fill it spreads, grouped directly above the topmost selected object and selected; traps between members of a group or layer that clips, or that has opacity, a blend mode, an opacity mask, isolated blending, raster effects or a Transform effect, go in one group inside it, above the topmost selected art there; the objects stay as they are → {ids: the new groups, warning?: a stroke outline was too complex to trim}",
             has_selection,
             trap
         ),
@@ -199,7 +202,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Divide Objects Below",
             ["Object", "Path"],
             None,
-            "{} cut the objects below with the selected path, which is removed, or stays with an error when it cuts none; an open path cuts along the line that is drawn, without closing it; a key of a blend stays one path, with the pieces as its subpaths → {ids, warning?: an object could not be cut}",
+            "{} cut the objects below with the selected path, which is removed, or stays with an error when it cuts none; an open path cuts along the line that is drawn, without closing it; a key of a blend stays one path, with the pieces as its subpaths; a piece shows a gradient at the place it has on the whole object → {ids, warning?: an object could not be cut}",
             has_selected_path,
             divide_objects_below
         ),
@@ -306,20 +309,52 @@ fn has_open_subpath_without_area(path: &PathData, rule: FillRule) -> bool {
     path.subpaths.iter().any(|sp| !sp.closed && subpath_without_area(sp, rule))
 }
 
-/// The paint of `n`: that of its first character for type, or the type's own fills and strokes when
-/// that character has none.
+/// The paint of `n` in the document: that of its first character for type, or the type's own fills and strokes
+/// when that character has none. A gradient without a place has none here either, and fits what it paints.
 pub(crate) fn style_of(n: &Node) -> Style {
-    let paints = |a: &Appearance| a.items.iter().any(|i| i.visible() && !i.paint().is_none());
-    match &n.kind {
-        NodeKind::Text(t) => {
-            let mut appearance = t.first_style().appearance();
-            if !paints(&appearance) && paints(&n.appearance) {
-                appearance.items = n.appearance.items.clone();
-            }
-            Style { appearance, opacity: n.opacity, blend: n.blend }
-        }
-        _ => Style::of(n),
+    if let NodeKind::Text(t) = &n.kind { type_style(n, t, None) } else { Style::of(n) }
+}
+
+/// [`style_of`] with every gradient fixed to its place on `n`.
+fn placed_style_of(d: &Document, n: &Node) -> Style {
+    if let NodeKind::Text(t) = &n.kind {
+        return type_style(n, t, Some(d));
     }
+    let style = Style::of(n);
+    match ShownGradients::of(Some(d), n) {
+        Some(shown) => Style { appearance: shown.placed, ..style },
+        None => style,
+    }
+}
+
+/// [`style_of`] for type `n`. With a document, fitted character gradients use the resolved layout bounds,
+/// and fitted gradients of the type object's own fills and strokes use its geometric bounds.
+fn type_style(n: &Node, t: &TextObject, doc: Option<&Document>) -> Style {
+    let paints = |a: &Appearance| a.items.iter().any(|i| i.visible() && !i.paint().is_none());
+    let mut appearance = t.first_style().appearance();
+    if !paints(&appearance) && paints(&n.appearance) {
+        appearance.items = n.appearance.items.clone();
+        if doc.is_some()
+            && let Some(bounds) = n.geometric_bounds()
+        {
+            appearance.pin_gradients(bounds);
+        }
+    } else {
+        if let Some(d) = doc
+            && appearance.has_unplaced_gradient()
+        {
+            let bounds = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &d.inline_resolved(t)).bounds;
+            appearance.pin_gradients(bounds);
+        }
+        // The characters have the places of their gradients and patterns in the space of the type.
+        appearance.transform_gradients(t.xf);
+        for item in &mut appearance.items {
+            if let Paint::Pattern { xf, .. } = item.paint_mut() {
+                *xf = vectorcraft_doc::pattern::moved_placement(t.xf, *xf);
+            }
+        }
+    }
+    Style { appearance, opacity: n.opacity, blend: n.blend }
 }
 
 /// The members of `n`, a group or layer, that it draws: all but the original shapes a Shaper group
@@ -417,6 +452,49 @@ static ASIDE: LazyLock<String> = LazyLock::new(aside_mark);
 fn aside_mark() -> String {
     use std::hash::{BuildHasher, Hasher, RandomState};
     format!("_aside{:016x}", RandomState::new().build_hasher().finish())
+}
+
+/// The id of the hidden effect by which [`mark_fitted`] marks a fill or stroke. It has the random part of
+/// [`ASIDE`].
+static FITTED: LazyLock<String> = LazyLock::new(|| format!("_fitted{}", *ASIDE));
+
+/// Marks the fills and strokes of the letter outlines in `m` whose gradients fit the text in `style`. Each mark
+/// holds the fitted gradient and its placement before the geometry effects.
+fn mark_fitted(m: &mut Node, style: &Style) {
+    let fits = |i: &AppearanceItem| matches!(i.paint(), Paint::Gradient(g) if !g.is_placed());
+    for (item, own) in m.appearance.items.iter_mut().zip(&style.appearance.items) {
+        if fits(own) && matches!(item.paint(), Paint::Gradient(g) if g.is_placed()) {
+            let params = json!({"paint": own.paint(), "placed": item.paint()});
+            item.effects_mut().push(Effect { id: FITTED.clone(), params, visible: false });
+        }
+    }
+}
+
+/// Restores a marked gradient's fitted style when its placement has only moved or scaled uniformly. Explicit
+/// freeform points keep their evaluated positions. Returns the appearance with the evaluated placements, or
+/// `None` if there are no marks.
+fn take_fitted(style: &mut Style) -> Option<Appearance> {
+    let mark = |i: &AppearanceItem| i.effects().iter().position(|e| e.id == *FITTED);
+    if !style.appearance.items.iter().any(|i| mark(i).is_some()) {
+        return None;
+    }
+    let mut placed = style.appearance.clone();
+    for (item, shown) in style.appearance.items.iter_mut().zip(&mut placed.items) {
+        let Some(at) = mark(item) else { continue };
+        shown.effects_mut().remove(at);
+        let mut held = item.effects_mut().remove(at);
+        let Ok(Paint::Gradient(before)) = serde_json::from_value(held.params["placed"].take()) else { continue };
+        let Paint::Gradient(evaluated) = item.paint() else { continue };
+        if !keeps_fit(&before, evaluated) {
+            continue;
+        }
+        let Ok(Paint::Gradient(mut fitted)) = serde_json::from_value(held.params["paint"].take()) else { continue };
+        if fitted.gradient.kind == GradientKind::Freeform && fitted.has_freeform_points() {
+            fitted.freeform.clone_from(&evaluated.freeform);
+        }
+        *item.paint_mut() = Paint::Gradient(fitted);
+    }
+    Some(placed)
 }
 
 /// [`reshaped_art`] before the effects of the fills and strokes that are set aside show again.
@@ -520,10 +598,12 @@ fn type_member(d: &Document, n: &Node, t: &TextObject, graphics: Graphics) -> Op
     }
     // [`Operands::take`] reports graphics past a limit.
     let drawn = if graphics.includes_inline() && n.visible { operands::inline_graphics(d, n, true).unwrap_or_default() } else { vec![] };
-    let mut m = type_operand(d, n, t);
-    if !graphics.includes_inline() {
-        // Trap mixes its colors with those that a gradient of the type has along an edge.
-        m.appearance.items.iter_mut().for_each(|i| trap::place_type_paint(t, i.paint_mut()));
+    // The one shape of a shape mode is painted anew. Trap and the pieces of the other operations take the gradients
+    // where the type shows them.
+    let style = if graphics == Graphics::Joined { style_of(n) } else { placed_style_of(d, n) };
+    let mut m = type_operand(d, n, t, style);
+    if graphics == Graphics::Apart {
+        mark_fitted(&mut m, &style_of(n));
     }
     let emptied_letters = || shows_emptied_letters(d, n, t);
     if drawn.is_empty() {
@@ -603,12 +683,12 @@ fn reshaped_letters(d: &Document, letters: &Node) -> Option<Node> {
     effects::reshape(Some(d), letters, None).or_else(|| effects::shape_art(Some(d), letters, None))
 }
 
-/// Type `n` as one path of its letters, with its first style and its own geometry effects.
-fn type_operand(d: &Document, n: &Node, t: &TextObject) -> Node {
+/// Type `n` as one path of its letters, with the fills and strokes of `style` and its own geometry effects.
+fn type_operand(d: &Document, n: &Node, t: &TextObject, style: Style) -> Node {
     let mut m = n.clone();
     let path = vectorcraft_render::effects::combined_type_outline(Some(d), n).unwrap_or_else(|| text_outline(&d.inline_resolved(t)));
     m.kind = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false };
-    m.appearance.items = style_of(n).appearance.items;
+    m.appearance.items = style.appearance.items;
     m.appearance.effects.retain(|e| vectorcraft_render::effects::is_geometry(&e.id));
     set_rows_aside(&mut m);
     m
@@ -1326,12 +1406,12 @@ pub const TRIM_PARAM_COMMANDS: &[&str] = &[
 pub const LOBE_FALLBACK_WARNING: &str = "A stroke outline was too complex to trim, so it kept its inner lobes.";
 
 /// Journal the trimming override or effective preference, run the command with that setting,
-/// and report any outline fallback in its result.
+/// and report any outline fallback and any brush stroke cut at its limit in its result.
 pub(super) fn with_trim_param(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
     debug_assert!(TRIM_PARAM_COMMANDS.contains(&cmd), "{cmd} journals trimInnerStrokeLobes");
     let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), cmd)?;
     s.note_journal("trimInnerStrokeLobes", json!(trim));
-    with_lobe_warning(trim, WARNING_DETAIL_COMMANDS.contains(&cmd), || run(s))
+    with_stroke_warnings(trim, WARNING_DETAIL_COMMANDS.contains(&cmd), || run(s))
 }
 
 /// Commands whose results list each warning in `warningDetails` as well as joining them in `warning`.
@@ -1351,38 +1431,69 @@ const WARNING_DETAIL_COMMANDS: &[&str] = &[
     "object.rasterize",
 ];
 
-/// Run with the requested trimming setting and add any outline fallback to the reply.
+/// Run with the requested trimming setting and add any outline fallback and any brush stroke cut at its
+/// limit to the reply.
 pub(super) fn with_trim_warning(trim: bool, run: impl FnOnce() -> Result<Value>) -> Result<Value> {
-    with_lobe_warning(trim, false, run)
+    with_stroke_warnings(trim, false, run)
 }
 
-/// Run with the requested trimming setting and add any outline fallback to the reply's `warning`,
-/// and to its `warningDetails` when the reply has them or `details` asks for them.
-fn with_lobe_warning(trim: bool, details: bool, run: impl FnOnce() -> Result<Value>) -> Result<Value> {
-    if !trim {
-        return with_trim_inner_lobes(false, run);
-    }
-    let (result, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(true, run));
+/// Run with the requested trimming setting and add any outline fallback and any brush stroke cut at its
+/// limit to the reply's `warning`, and to its `warningDetails` when the reply has them or `details` asks
+/// for them.
+fn with_stroke_warnings(trim: bool, details: bool, run: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    let cut_before = vectorcraft_brush::strokes_cut();
+    let (result, fallback) = if trim { with_lobe_fallback(|| with_trim_inner_lobes(true, run)) } else { (with_trim_inner_lobes(false, run), false) };
     let mut result = result?;
-    if fallback && let Some(fields) = result.as_object_mut() {
-        // A nested command's reply that the enclosing one passes on can already carry it.
-        let warning = match fields.get("warning").and_then(Value::as_str) {
-            Some(warning) if warning.contains(LOBE_FALLBACK_WARNING) => None,
-            Some(warning) if !warning.is_empty() => Some(format!("{warning}; {LOBE_FALLBACK_WARNING}")),
-            _ => Some(LOBE_FALLBACK_WARNING.to_string()),
-        };
-        if let Some(warning) = warning {
-            fields.insert("warning".into(), json!(warning));
-            match fields.get_mut("warningDetails").and_then(Value::as_array_mut) {
-                Some(list) => list.push(json!(LOBE_FALLBACK_WARNING)),
-                None if details => {
-                    fields.insert("warningDetails".into(), json!([LOBE_FALLBACK_WARNING]));
-                }
-                None => {}
-            }
+    if let Some(fields) = result.as_object_mut() {
+        for warning in fallback.then_some(LOBE_FALLBACK_WARNING).into_iter().chain(super::rasterfx::cut_brush_warning(cut_before)) {
+            add_warning(fields, warning, details);
         }
     }
     Ok(result)
+}
+
+/// Add `warning` to the `warning` of a reply's `fields` unless it is there already, and to the
+/// `warningDetails` when there are any or `details` asks for them.
+fn add_warning(fields: &mut serde_json::Map<String, Value>, warning: &str, details: bool) {
+    let joined = match fields.get("warning").and_then(Value::as_str) {
+        // A nested command's reply that the enclosing one passes on can already carry it.
+        Some(given) if given.contains(warning) => return,
+        Some(given) if !given.is_empty() => format!("{given}; {warning}"),
+        _ => warning.to_string(),
+    };
+    fields.insert("warning".into(), json!(joined));
+    match fields.get_mut("warningDetails").and_then(Value::as_array_mut) {
+        Some(list) => list.push(json!(warning)),
+        None if details => {
+            fields.insert("warningDetails".into(), json!([warning]));
+        }
+        None => {}
+    }
+}
+
+/// A brush stroke cut at its limit is in the reply once, with the trimming of inner lobes on or off, and
+/// in `warningDetails` only for the commands that have them.
+#[cfg(test)]
+#[test]
+fn commands_that_outline_strokes_report_a_cut_brush_stroke() {
+    use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut, strokes_cut};
+
+    let mut s = Session::new();
+    for trim in [true, false] {
+        let params = json!({"trimInnerStrokeLobes": trim});
+        for (cmd, details) in [("object.path.outlineStroke", Value::Null), ("effect.expandAppearance", json!([STROKE_CUT]))] {
+            let cut = with_trim_param(&mut s, &params, cmd, |s| {
+                with_trim_param(s, &params, cmd, |_| {
+                    restore_strokes_cut(strokes_cut() + 1);
+                    Ok(json!({}))
+                })
+            })
+            .unwrap();
+            assert_eq!((&cut["warning"], &cut["warningDetails"]), (&json!(STROKE_CUT), &details), "{cmd}, trim: {trim}");
+            let whole = with_trim_param(&mut s, &params, cmd, |_| Ok(json!({}))).unwrap();
+            assert_eq!(whole, json!({}), "{cmd}, trim: {trim}");
+        }
+    }
 }
 
 /// Pathfinder, Rasterize, Flatten Transparency and Expand Appearance list an outline fallback in
@@ -1905,6 +2016,10 @@ const THIN_GAPS_LEFT_WARNING: &str = "the shapes have too many edges to close th
 /// The warning when an edit uses geometry from an incomplete effect.
 pub const INCOMPLETE_EFFECT_WARNING: &str = "a geometry effect could not be applied in full";
 
+/// The warning of Merge when it cannot tell which of the shapes each new shape shows ([`operands::merged_from`]).
+const GRADIENTS_MOVED_WARNING: &str =
+    "the shapes are too complex to keep their gradients in place, so these fit the merged shapes; merge fewer objects to keep them in place";
+
 /// Take the shapes of `n` as the canvas shows them, and report whether an effect was left incomplete.
 fn take_pf_operand(operands: &mut Operands<'_>, n: &Node) -> Result<bool> {
     let (taken, incomplete) = operands.take_as_drawn(n);
@@ -1922,6 +2037,174 @@ fn with_moved<'a>(mut paths: Vec<(&'a PathData, FillRule)>, moved: &'a [(usize, 
         }
     }
     paths
+}
+
+/// What a shape gives the pieces that an operation of the panel leaves of it.
+#[derive(Clone, PartialEq)]
+struct Look {
+    style: Style,
+    /// Where the shape shows the gradients of `style` that have no place. `None` without such gradients, and in
+    /// a shape mode, which makes one new shape for them to fit.
+    shown: Option<ShownGradients>,
+}
+
+impl Look {
+    /// That of shape `source`, which takes part in `op` as `path`. Trim, Merge and Crop remove any strokes (and
+    /// Merge then merges by fill alone), as the public Pathfinder documentation describes.
+    fn of(d: &Document, source: &Node, path: &PathData, op: PathfinderOp, shape_mode: bool) -> Self {
+        let keep = |items: &mut Vec<AppearanceItem>| {
+            if matches!(op, PathfinderOp::Trim | PathfinderOp::Merge | PathfinderOp::Crop) {
+                items.retain(|i| !matches!(i, AppearanceItem::Stroke(_)));
+            }
+        };
+        let mut style = style_of(source);
+        keep(&mut style.appearance.items);
+        let of_type = take_fitted(&mut style);
+        if shape_mode || !style.appearance.has_unplaced_gradient() {
+            return Look { style, shown: None };
+        }
+        let fit_bounds = of_type.is_none() && !matches!(source.kind, NodeKind::Text(_));
+        let mut placed = of_type.unwrap_or_else(|| placed_style_of(d, source).appearance);
+        keep(&mut placed.items);
+        let shown = path.bounds().map(|bounds| ShownGradients { bounds, placed, fit_bounds });
+        Look { style, shown }
+    }
+
+    /// Where the shape shows its gradients, as the bits of four numbers: the box of a shape with [`Self::shown`], or
+    /// the start and end of the first gradient that has a place. `None` without either. The box does not count for
+    /// Merge (`merges`), which goes by the style alone. This is the same for all looks of one key.
+    fn gradient_place(&self, merges: bool) -> Option<[u64; 4]> {
+        let ends = |i: &AppearanceItem| match i.paint() {
+            Paint::Gradient(g) => g.geom.map(|g| [g.start.x, g.start.y, g.end.x, g.end.y]),
+            _ => None,
+        };
+        let fitted = self.shown.as_ref().filter(|_| !merges).map(|s| [s.bounds.x0, s.bounds.y0, s.bounds.x1, s.bounds.y1]);
+        let place = fitted.or_else(|| self.style.appearance.items.iter().find_map(ends))?;
+        // Adding 0 makes a negative zero positive.
+        Some(place.map(|v| (v + 0.0).to_bits()))
+    }
+}
+
+/// The looks of the shapes that take part in an operation of the panel, and the keys of these shapes.
+#[derive(Default)]
+struct Looks {
+    /// The key of a shape is the place of its look here.
+    all: Vec<Look>,
+    /// The places in `all` that are the key of a shape, by the [`Look::gradient_place`] of the look there.
+    keys: HashMap<Option<[u64; 4]>, Vec<usize>>,
+}
+
+impl Looks {
+    /// Adds a shape with `look` and gives its key, which is that of the first shape with the same look. Merge
+    /// (`merges`) joins the shapes of one key. For it, the same style is enough, and each shape has its own look at
+    /// its own place in `all`.
+    fn add(&mut self, look: Look, merges: bool) -> usize {
+        let keys = self.keys.entry(look.gradient_place(merges)).or_default();
+        let alike = |key: &usize| self.all.get(*key).is_some_and(|x| x.style == look.style && (merges || x.shown == look.shown));
+        let found = keys.iter().copied().find(alike);
+        let key = found.unwrap_or(self.all.len());
+        if found.is_none() {
+            keys.push(key);
+        }
+        if merges || found.is_none() {
+            self.all.push(look);
+        }
+        key
+    }
+}
+
+/// A look is compared only with those that show a gradient in the same place. Shapes with one gradient in one place
+/// have one key, and for Merge so do all shapes that one gradient fits.
+#[cfg(test)]
+#[test]
+fn looks_with_a_gradient_in_different_places_are_not_compared() {
+    use vectorcraft_color::GradientPaint;
+
+    let d = Document::new(200.0, 200.0);
+    // The keys of five shapes, the last two where others are, and the most looks that one of them is compared with.
+    let keys = |op: PathfinderOp, placed: bool| {
+        let mut looks = Looks::default();
+        let key = |x: f64| {
+            let place = Rect::new(x, 0.0, x + 10.0, 10.0);
+            let mut gradient = GradientPaint::new(Default::default());
+            if placed {
+                gradient.pin(place);
+            }
+            let path = craft_geom::shapes::rectangle(place);
+            let source = Node::path(NodeId(1), path.clone(), Appearance::basic(Paint::Gradient(Box::new(gradient)), Paint::None, 0.0));
+            looks.add(Look::of(&d, &source, &path, op, false), op == PathfinderOp::Merge)
+        };
+        let keys = [0.0, 20.0, 40.0, 20.0, -0.0].map(key);
+        (keys, looks.keys.values().map(Vec::len).max())
+    };
+    let apart = ([0, 1, 2, 1, 0], Some(1));
+    assert_eq!(keys(PathfinderOp::Divide, false), apart);
+    assert_eq!(keys(PathfinderOp::Divide, true), apart);
+    assert_eq!(keys(PathfinderOp::Merge, true), apart);
+    assert_eq!(keys(PathfinderOp::Merge, false), ([0; 5], Some(1)));
+}
+
+/// The objects for `results`, what `op` with `precision` leaves of the shapes with `looks`, the key of each being the
+/// place of its look there. `joined` has the keys that several shapes share, and `merged` the places of the shapes
+/// that show in each result, which is left empty when none of these has a gradient that fits it. Without these places
+/// the gradients fit the results, and [`GRADIENTS_MOVED_WARNING`] says so.
+fn piece_nodes(
+    d: &mut Document,
+    op: PathfinderOp,
+    results: Vec<po::Shape>,
+    looks: &[Look],
+    (joined, merged): (&HashSet<u64>, std::result::Result<Vec<Vec<usize>>, po::PathOpsError>),
+    precision: f64,
+) -> (Vec<Arc<Node>>, Option<&'static str>) {
+    let warning = merged.is_err().then_some(GRADIENTS_MOVED_WARNING);
+    let merged = merged.unwrap_or_default();
+    let mut nodes = vec![];
+    for (at, r) in results.into_iter().enumerate() {
+        let Some(look) = looks.get(r.key as usize).filter(|_| !r.path.is_empty()) else { continue };
+        let edge = op == PathfinderOp::Outline;
+        let shown: Vec<&ShownGradients> = if joined.contains(&r.key) {
+            merged.get(at).into_iter().flatten().filter_map(|i| looks.get(*i)?.shown.as_ref()).collect()
+        } else {
+            look.shown.iter().collect()
+        };
+        let appearance = piece_look(Some(&*d), &look.style.appearance, &shown, &r.path, edge, precision).into_owned();
+        let style = Style { appearance, opacity: look.style.opacity, blend: look.style.blend };
+        let mut n = shape_node_styled(d, r.path, &style);
+        if edge {
+            // Outline: open edges stroked with the face's former fill.
+            let fill = style.appearance.fill_paint();
+            let paint = if fill.is_none() { style.appearance.stroke_paint() } else { fill };
+            n.appearance = Appearance { items: vec![AppearanceItem::Stroke(StrokeLayer::new(paint, 1.0))], ..Default::default() }.into();
+        }
+        nodes.push(Arc::new(n));
+    }
+    (nodes, warning)
+}
+
+/// A piece of two shapes shows their gradient across both. When the shapes that show in it are not known, the
+/// gradient fits the piece, and a warning says so.
+#[cfg(test)]
+#[test]
+fn a_piece_of_unknown_shapes_has_a_gradient_that_fits_it() {
+    use vectorcraft_color::GradientPaint;
+
+    let gradient = GradientPaint::new(Default::default());
+    let mut across = gradient.clone();
+    across.pin(Rect::new(0.0, 0.0, 100.0, 60.0));
+    let [gradient, across] = [gradient, across].map(|g| Paint::Gradient(Box::new(g)));
+    let mut d = Document::new(200.0, 200.0);
+    let looks = [0.0, 50.0].map(|x| {
+        let path = craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 60.0));
+        let source = Node::path(NodeId(1), path.clone(), Appearance::basic(gradient.clone(), Paint::None, 0.0));
+        Look::of(&d, &source, &path, PathfinderOp::Merge, false)
+    });
+    let piece = po::Shape::new(craft_geom::shapes::rectangle(Rect::new(20.0, 0.0, 100.0, 60.0)), FillRule::NonZero, 0);
+    let mut made = |merged| {
+        let (nodes, warning) = piece_nodes(&mut d, PathfinderOp::Merge, vec![piece.clone()], &looks, (&HashSet::from([0]), merged), 0.01);
+        (nodes.iter().map(|n| n.appearance.fill_paint()).collect::<Vec<_>>(), warning)
+    };
+    assert_eq!(made(Ok(vec![vec![0, 1]])), (vec![across], None));
+    assert_eq!(made(Err(po::PathOpsError::TooComplex)), (vec![gradient], Some(GRADIENTS_MOVED_WARNING)));
 }
 
 fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
@@ -1942,7 +2225,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     let options = pf_options(s, p, &format!("object.pathfinder.{}", pf_id(op)))?;
     // Preserve thin pieces through clipping and group unions so they can join before Unite's final refit.
     let operand_precision = if op == PathfinderOp::Unite { UNITE_RUN_PRECISION } else { options.precision };
-    let combine = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<(Vec<NodeId>, [Option<&'static str>; 3])> {
+    let combine = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<(Vec<NodeId>, [Option<&'static str>; 4])> {
         let before = d.clone();
         let into_compound = shape_mode && shape_mode_into_compound(d, &roots, label)?;
         let mut operands = Operands::new(d, op, operand_precision, shape_mode);
@@ -1965,7 +2248,9 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         // Build the stack (back → front); names are separate from paint/style identity.
         let mut no_area = false;
         let mut gaps_left = false;
-        let mut styles: Vec<Style> = vec![];
+        let mut gradients_moved = None;
+        let mut looks = Looks::default();
+        let merges = op == PathfinderOp::Merge;
         let mut shapes: Vec<po::Shape> = vec![];
         let mut names = vec![];
         let mut woven = vec![];
@@ -1990,13 +2275,9 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 empty_line_groups.push(empty_line_group);
                 return Ok(());
             }
-            let mut st = style_of(source);
-            // Trim, Merge and Crop remove any strokes (and Merge then merges by fill alone), as the
-            // public Pathfinder documentation describes.
-            if matches!(op, PathfinderOp::Trim | PathfinderOp::Merge | PathfinderOp::Crop) {
-                st.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(_)));
-            }
-            if op == PathfinderOp::Divide && st.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if !f.paint.is_none())) {
+            let look = Look::of(d, source, &path, op, shape_mode);
+            let items = &look.style.appearance.items;
+            if op == PathfinderOp::Divide && items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if !f.paint.is_none())) {
                 close_filled(&mut path, rule);
             }
             if let Some(clip) = clip {
@@ -2005,14 +2286,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                     return Ok(());
                 }
             }
-            let key = match styles.iter().position(|x| *x == st) {
-                Some(k) => k,
-                None => {
-                    styles.push(st);
-                    styles.len() - 1
-                }
-            };
-            shapes.push(po::Shape::new(path, rule, key as u64));
+            shapes.push(po::Shape::new(path, rule, looks.add(look, merges) as u64));
             names.push(name);
             woven.push(source.extras().woven.clone());
             empty_line_groups.push(empty_line_group);
@@ -2084,6 +2358,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 }
             }
         }
+        let looks = looks.all;
         let leaves = || prepared.iter().flat_map(|(_, lv)| lv);
         if shapes.is_empty() || leaves().all(|(l, _)| is_empty_operand(l)) {
             return Err(no_shapes_error(label, leaves()));
@@ -2102,8 +2377,9 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         if options.remove_unpainted && matches!(op, PathfinderOp::Divide | PathfinderOp::Outline) {
             // Pathfinder Options › Divide and Outline Will Remove Unpainted Artwork: the pieces
             // of objects with no fill (or only hidden ones) go.
-            let filled = |st: &Style| st.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none()));
-            results.retain(|r| styles.get(r.key as usize).is_some_and(filled));
+            let filled =
+                |look: &Look| look.style.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none()));
+            results.retain(|r| looks.get(r.key as usize).is_some_and(filled));
         }
         if options.remove_redundant_points {
             for r in &mut results {
@@ -2170,9 +2446,9 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         } else if shape_mode {
             let r =
                 results.into_iter().find(|r| !r.path.is_empty()).ok_or_else(|| EngineError::Other(format!("{label} produced an empty result")))?;
-            let style = styles.get(r.key as usize).ok_or_else(|| EngineError::Other(format!("{label}: lost track of a shape's style")))?;
+            let look = looks.get(r.key as usize).ok_or_else(|| EngineError::Other(format!("{label}: lost track of a shape's style")))?;
             let mut n = shape_mode_node(d, r.path, into_compound);
-            style.apply(&mut n);
+            look.style.apply(&mut n);
             n.name = match op {
                 // A subtraction keeps its surviving source's identity, even when unnamed.
                 PathfinderOp::MinusFront => names.into_iter().next().flatten(),
@@ -2181,21 +2457,15 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             };
             n
         } else {
-            let mut children = vec![];
-            for r in results {
-                if r.path.is_empty() {
-                    continue;
-                }
-                let st = &styles[r.key as usize];
-                let mut n = shape_node_styled(d, r.path, st);
-                if op == PathfinderOp::Outline {
-                    // Outline: open edges stroked with the face's former fill.
-                    let fill = st.appearance.fill_paint();
-                    let paint = if fill.is_none() { st.appearance.stroke_paint() } else { fill };
-                    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(StrokeLayer::new(paint, 1.0))], ..Default::default() }.into();
-                }
-                children.push(Arc::new(n));
-            }
+            let shares = |(s, own): (&po::Shape, u64)| (merges && s.key != own).then_some(s.key);
+            let joined: HashSet<u64> = shapes.iter().zip(0..).filter_map(shares).collect();
+            let merged = if joined.iter().any(|key| looks.get(*key as usize).is_some_and(|look| look.shown.is_some())) {
+                operands::merged_from(&shapes, &woven, &raised, options.precision, &results)
+            } else {
+                Ok(vec![])
+            };
+            let (children, moved) = piece_nodes(d, op, results, &looks, (&joined, merged), options.precision);
+            gradients_moved = moved;
             let gid = d.alloc_id();
             Node::group(gid, children)
         };
@@ -2208,6 +2478,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             warning.or(no_area.then_some(SHAPE_MODE_OPEN_PATH_NO_AREA)),
             gaps_left.then_some(THIN_GAPS_LEFT_WARNING),
             incomplete_effects.then_some(INCOMPLETE_EFFECT_WARNING),
+            gradients_moved,
         ];
         Ok((vec![nid], warnings))
     };
@@ -2279,6 +2550,7 @@ fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
                     vectorcraft_render::effects::trap::MAX_NEAR_PAIRS
                 ),
                 TrapFailure::NoAreas => "Trap: the visible areas of the shapes can't be found; trap fewer or simpler objects at a time".into(),
+                TrapFailure::Refused(e) => format!("Trap: {e}; trap fewer or simpler objects at a time"),
                 TrapFailure::TooManyStops => "Trap: a repeating gradient has too many color stops along the edge; use fewer stops or repeats".into(),
             })
         })?;
@@ -2978,10 +3250,16 @@ pub(super) fn outline_stroke_except(s: &mut Session, p: &Value, stays: StaysStro
 /// [`outline_stroke_except`].
 fn outline_selection(s: &mut Session, stays: StaysStroked, left: &mut Vec<NodeId>) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let (ids, wrap_dropped) = with_dropped(|| outline_roots(s, &roots, stays, left))?;
+    let (outlined, inks) = noting_inks(|| with_dropped(|| outline_roots(s, &roots, stays, left)));
+    let (ids, wrap_dropped) = outlined?;
+    // Expand gives the warnings of its strokes with those of its fills.
+    note_inks(inks);
     let mut reply = ids_json(&ids);
     report_left_because(&mut reply, left, LEFT_AS_THEY_ARE);
     warn_dropped(&mut reply, wrap_dropped);
+    for note in inks.warnings() {
+        append_warning(&mut reply, note);
+    }
     Ok(reply)
 }
 
@@ -3811,7 +4089,13 @@ fn divide_objects_below(s: &mut Session, _: &Value) -> Result<Value> {
             };
             let mut role = n.clone();
             super::object::mark_replacement(d, &[t], &mut role);
-            let pieces: Vec<Node> = pieces.into_iter().map(|piece| shape_node(d, piece, Some(&n))).collect();
+            // The pieces keep the gradients where the whole object has them. Those of a key of a blend stay one path,
+            // which the gradients still fit.
+            let mut look = n;
+            if !is_blend_key(d, t) {
+                look.appearance = placed_style_of(d, &look).appearance.into();
+            }
+            let pieces: Vec<Node> = pieces.into_iter().map(|piece| shape_node(d, piece, Some(&look))).collect();
             let pieces = if role.is_clipping_path() {
                 // All pieces together replace the clipping path, which keeps its whole region.
                 let mut group = Node::group(d.alloc_id(), pieces.into_iter().map(Arc::new).collect());

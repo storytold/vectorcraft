@@ -28,6 +28,8 @@ pub fn poll(app: &mut VectorcraftApp) {
     if !app.session.script_running() && !crate::script_palettes::start_next(app) {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::agents::stop_refused_script(app);
     script_run::settle_close(app);
     if ask(app) {
         return;
@@ -52,7 +54,7 @@ pub fn poll(app: &mut VectorcraftApp) {
     if app.session.script_name().is_none() {
         crate::panels::swatches::remember_selection(app);
         app.session.script_printers = app.queued_script_printers.clone();
-        app.session.script_workspaces = Some(crate::workspaces::for_script(&app.ui));
+        app.session.script_workspaces = Some(crate::workspaces::for_script(app));
     }
     // A slice that changes the document the Home screen covers shows the document again.
     let covered = crate::menus::covered_document(app);

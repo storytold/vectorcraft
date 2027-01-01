@@ -267,6 +267,7 @@ fn library(ui: &mut Ui, data: &Data, apply: bool, picked: &mut Option<String>) -
                     crate::panels::symbols::paint_symbol(painter, rect, &doc, &keys, &name);
                 })
             });
+            crate::graphics::note_drawing(ui.ctx(), grid.response.response.id);
             if graphics.is_empty() {
                 Text::new(tl!("Add art with Add as Single Graphic, or drop art here.")).shade(Shade::Faint).show(ui);
             }

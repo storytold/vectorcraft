@@ -74,6 +74,64 @@ fn a_numbered_brush_with_random_values_is_warned_about() {
     }
 }
 
+/// The notes in the art of a placed file's brush are left out with the warning that the document's own give.
+#[test]
+fn the_data_in_the_art_of_a_placed_files_brush_is_warned_about() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_brush::{ArtBrush, Brush};
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+
+    for noted in [false, true] {
+        let mut tip = Node::path(NodeId(20), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        if noted {
+            tip.edit_attrs(|a| a.note = "Tip".into());
+        }
+        let mut source = with_nibs(&[]);
+        let ribbon = Brush { name: "Ribbon".into(), kind: BrushKind::Art(ArtBrush { art: tip, ..ArtBrush::default() }) };
+        vectorcraft_brush::store(&mut source, &[ribbon]);
+        let art = vec![brushed(&mut source, "Ribbon", 100.0)];
+        let mut doc = with_nibs(&[("Nib", 24.0)]);
+        place(&mut doc, source, art, &format!("ai-editing-noted-brush-{noted}"));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let warned = out.warnings.iter().any(|w| w == crate::object_data::NOT_IN_EDITING_DATA);
+        assert_eq!(warned, noted, "with a note: {noted}, {:?}", out.warnings);
+    }
+}
+
+/// So are the notes in the art of a placed file, on a layer and in the art of a symbol or of a brush.
+#[test]
+fn the_data_in_the_art_of_a_placed_file_is_warned_about() {
+    use std::sync::Arc;
+
+    use vectorcraft_brush::{ArtBrush, Brush};
+    use vectorcraft_doc::Symbol;
+
+    for (at, noted) in [("layer", false), ("layer", true), ("symbol", true), ("brush", false), ("brush", true)] {
+        let mut source = with_nibs(&[("Nib", 8.0)]);
+        let mut frame = brushed(&mut source, "Nib", 20.0);
+        if noted {
+            frame.edit_attrs(|a| a.note = "Cut twice".into());
+        }
+        let mut doc = with_nibs(&[]);
+        let file = crate::brush_samples::placed(&mut doc, source, vec![frame], &format!("ai-editing-noted-file-{at}-{noted}"));
+        match at {
+            "layer" => put(&mut doc, file),
+            "symbol" => doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(file) }),
+            _ => {
+                let ribbon = Brush { name: "Ribbon".into(), kind: BrushKind::Art(ArtBrush { art: file, ..ArtBrush::default() }) };
+                vectorcraft_brush::store(&mut doc, &[ribbon]);
+            }
+        }
+        let found = crate::object_data::has_object_data(&doc);
+        assert_eq!(found, noted, "{at}, with a note: {noted}");
+        if at == "layer" {
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            let warned = out.warnings.iter().any(|w| w == crate::object_data::NOT_IN_EDITING_DATA);
+            assert_eq!(warned, noted, "{at}, with a note: {noted}, {:?}", out.warnings);
+        }
+    }
+}
+
 /// The editing copy that an EPS carries keeps them too.
 #[test]
 fn an_eps_editing_copy_keeps_the_brushes_of_placed_files() {

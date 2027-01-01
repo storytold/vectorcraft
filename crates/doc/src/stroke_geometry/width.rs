@@ -1292,7 +1292,7 @@ impl<'a> Ctx<'a> {
     /// The offset points at `v` on one side (`side` 1: left, −1: right), `w` from the path. A
     /// smooth point follows the vertex normal, the offset of the curve itself; a corner takes the
     /// join on its outer side and the inner miter point (or a detour through the vertex when that
-    /// would overshoot a segment) on its inner side.
+    /// would overshoot a segment, or where the width steps) on its inner side.
     ///
     /// Each point says whether the outline is sharp there: a path corner, a miter tip, a width
     /// step or a butt cap end. Only those break the smooth fitting; a rapid width change makes
@@ -1349,6 +1349,15 @@ impl<'a> Ctx<'a> {
             // A smooth point's inner offset follows its normal too. Where that runs backward,
             // `Side::finish` cuts it at the centers the path turns around.
             pts.push((smooth, step));
+        } else if step {
+            // Where the width steps, each segment keeps its own width up to the vertex, and the side
+            // turns there. The two miter points lie apart, and whether the segments are long enough
+            // for them depends on the tolerance.
+            if at_step == Step::Before {
+                pts.extend([(v.p + na * w, true), (v.p, true)]);
+            } else {
+                pts.push((v.p + nb * w, true));
+            }
         } else if w * (1.0 - c * c).sqrt() * (1.0 / c).max(2.0 * c) <= v.la.min(v.lb) {
             // A corner's inner offset is its miter while each segment is long enough to cover what
             // that cuts off the other: the miter point and the end of the other's own offset.
@@ -2151,6 +2160,29 @@ mod tests {
                 // 1.8 pt past the line between the tips, beside the end that is 3.6 pt wide.
                 assert!(!o.contains(Point::new(4.371, 5.608)), "{way}, tolerance {tol}: painted past the step");
                 assert!(o.contains(Point::new(6.0, 4.0)), "{way}, tolerance {tol}: the miter of the wide end is painted");
+            }
+        }
+    }
+
+    /// Where the width steps at a corner, the inner side paints alike however finely the path is sampled:
+    /// each end keeps its own width up to the corner. At the corner of a loop, the 8 pt end covers a point
+    /// past the line halving the corner. So does the 20 pt end of a square, whose other end is 4 pt wide
+    /// and whose width follows a curve of its own.
+    #[test]
+    fn the_inner_side_of_a_stepped_corner_paints_alike_at_each_tolerance() {
+        let loop_ = BezPath::from_svg("M0 0 C160 -120 160 120 0 0 Z").unwrap();
+        let taper = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.1, 0.1)] };
+        let square = BezPath::from_svg("M0 0 L100 0 L100 100 L0 100 Z").unwrap();
+        let wavy = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 0.3, 0.3), (1.0, 0.2, 0.2)] };
+        let st = capped(LineCap::Butt);
+        for trim in [false, true] {
+            for tol in [0.0001, 0.001, OUTLINE_TOL, 0.1, 0.25] {
+                let what = format!("trimmed {trim}, tolerance {tol}");
+                let looped = super::width_outline(&loop_, 16.0, &taper, &st, tol, trim).0;
+                assert!(looped.contains(Point::new(5.0, 1.5)), "loop, {what}");
+                let squared = super::width_outline(&square, 40.0, &wavy, &st, tol, trim).0;
+                let painted = [(10.0, 15.0), (2.0, 30.0), (10.0, 25.0)].map(|(x, y)| squared.contains(Point::new(x, y)));
+                assert_eq!(painted, [true, true, false], "square, {what}");
             }
         }
     }

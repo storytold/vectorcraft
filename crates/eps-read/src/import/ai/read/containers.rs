@@ -41,10 +41,11 @@ struct NestedPathEffect {
 }
 
 /// The note for a group with clipping paths in a compound path that an effect keeps whole ([`Reader::holds_grouped_clip`]).
-const GROUP_NOT_CLIPPED: &str = "some groups with clipping paths in a compound path don't clip, because an effect applies to the whole group";
+pub(super) const GROUP_NOT_CLIPPED: &str =
+    "some groups with clipping paths in a compound path don't clip, because an effect applies to the whole group";
 
 /// The note for one whose effects would have too many copies ([`Reader::take_grouped_clips`]).
-const GROUP_EFFECTS_NOT_COPIED: &str =
+pub(super) const GROUP_EFFECTS_NOT_COPIED: &str =
     "some groups with clipping paths in a compound path don't clip, because their effects on each object are more than can be read";
 
 /// The note for one that several clipping paths clip where they can't be read as one path ([`Reader::joined_stack`]).
@@ -83,10 +84,10 @@ pub(super) const FRAME_TRANSPARENCY: &str =
     "the frame of some type has a transparency of its own that its fill and stroke can't keep beside the type's: it shows differently";
 
 /// The note for a text frame in a symbol painted with a pattern whose place in the symbol isn't known.
-const SYMBOL_FRAME_PATTERN: &str = "the pattern on the frame of some type in a symbol is left out";
+pub(super) const SYMBOL_FRAME_PATTERN: &str = "the pattern on the frame of some type in a symbol is left out";
 
 /// The note for type that ends a clipping group in groups whose place it can't take ([`Reader::ungrouped_type`]).
-const TYPE_UNCLIPPED: &str =
+pub(super) const TYPE_UNCLIPPED: &str =
     "some type in a group that has a style, or an opacity mask beside another, doesn't clip the art it is a clipping mask of";
 
 /// The note for type that takes the place of its group when both have a blending mode.
@@ -4195,6 +4196,9 @@ impl<'a> Reader<'a> {
             let look = self.copy_of(&look);
             if fits {
                 self.masked_looks.insert(to, look);
+                if self.shadows_in_look.contains(&from) {
+                    self.shadows_in_look.insert(to);
+                }
             } else {
                 drawn.insert(to, look);
             }
@@ -4888,7 +4892,7 @@ impl<'a> Reader<'a> {
     /// Check the symbols read for instances in their art of symbols the file doesn't have, before
     /// the first layer: a symbol with one isn't kept, and so on for the symbols holding its
     /// instances. The instances in the art kept, and in the drawn steps of its blends, then name the
-    /// symbols as the document does.
+    /// symbols as the document does, and the notes on that art are added.
     pub(super) fn check_symbols(&mut self) {
         if std::mem::replace(&mut self.symbols_checked, true) {
             return;
@@ -4974,6 +4978,7 @@ impl<'a> Reader<'a> {
             rename_uses(Arc::make_mut(step), &names, 0);
         }
         self.keep_variants(&names);
+        self.note_kept_symbols();
     }
 
     /// Make the symbols the file marks as variants of another ones, when their base symbol was read as a
@@ -5360,6 +5365,7 @@ impl<'a> Reader<'a> {
             self.keep_envelope_type(p.siblings);
         }
         let scale = self.space_scale();
+        let symbol_scale = self.symbol_scale();
         let pages = self.pages_in_doc();
         let drawn = self.frames.last_mut().and_then(|f| {
             let at = only_kept(&f.children, p.siblings, &self.legacy_left_out)?;
@@ -5413,8 +5419,6 @@ impl<'a> Reader<'a> {
         envelope.kind = kind.clone();
         super::perspective::take_plane(&mut envelope, drawn);
         let (layer, mark) = (self.doc.alloc_id(), self.doc.alloc_id());
-        let patterns = marked_typed_tiles(&self.doc.patterns, mark);
-        let shared = crate::import::ai::envelope::Shared { patterns: &patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
         let mut shown = envelope.clone();
         (shown.visible, shown.opacity) = (true, 1.0);
         let mut plain = drawn.clone();
@@ -5424,16 +5428,38 @@ impl<'a> Reader<'a> {
         if drawn.extras().mask.as_ref().is_some_and(|m| holds_text_slot(&m.art, 0) || masks_with_text_slot(&m.art, 0)) {
             (shown.extras_mut().mask, plain.extras_mut().mask) = (None, None);
         }
+        // The type of symbols isn't made yet either: an instance of one with type draws nothing here.
+        let unmade = |art: &Node| holds_text_slot(art, 0) || masks_with_text_slot(art, 0);
+        let both = [&shown, &plain];
+        let scaled = symbol_scale.is_some();
+        let symbols = crate::import::ai::envelope_symbols::Shown::of(both, &self.doc, &self.symbol_guides, scaled, &unmade);
+        // [`Self::finish`] draws the art of a Large Canvas file's symbols larger, and places the instances
+        // by that. The two looks are compared as they are then; the instances kept here wait for it.
+        let symbols = symbols.and_then(|symbols| symbols.at_scale(symbol_scale, both, &mut self.doc, &self.drawn_steps, &unmade));
+        // An instance that cannot be drawn prevents comparison of the two looks. Finding that out can
+        // expand the blends and repeats of its symbol, so it takes a check.
+        if symbols.is_none() && both.into_iter().any(crate::import::ai::envelope_symbols::holds_instance) {
+            self.envelope_checks -= 1;
+            self.warn(crate::import::ai::envelope::DRAWN);
+            return;
+        }
+        let patterns = marked_typed_tiles(&self.doc.patterns, mark);
+        let shared = crate::import::ai::envelope::Shared { patterns: &patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
         // Each way to draw it takes a check, until one draws alike or its effects need more than is left
-        // for them: as its data gives it, with the strokes of its paths at their own weight, then both on
-        // the grid the file saves for a warp, which a warp that was scaled may need, since its data keeps
-        // its contents at another size.
+        // for them: as its data gives it, mapped from the box of the symbols' art where it holds instances
+        // and then from the box the document measures them by, each with the strokes of its paths at their
+        // own weight too, then all on the grid the file saves for a warp, which a warp that was scaled may
+        // need, since its data keeps its contents at another size.
         let mut ways = std::collections::VecDeque::new();
         for kind in std::iter::once(kind).chain(on_grid) {
-            let unbent = crate::import::ai::envelope::unbent_strokes(&kind);
-            ways.push_back((kind, true));
-            ways.extend(unbent.map(|kind| (kind, true)));
+            let from_art = symbols.as_ref().and_then(|symbols| symbols.mapped_from_art(&p.obj, &kind, scale));
+            for kind in from_art.into_iter().chain([kind]) {
+                let unbent = crate::import::ai::envelope::unbent_strokes(&kind);
+                ways.push_back((kind, true));
+                ways.extend(unbent.map(|kind| (kind, true)));
+            }
         }
+        let on_layer = (layer, symbols.as_ref());
         let (mut alike, mut nearest) = (false, crate::import::ai::envelope::Nearest::default());
         while !alike
             && self.envelope_checks > 0
@@ -5442,7 +5468,7 @@ impl<'a> Reader<'a> {
             self.envelope_checks -= 1;
             (envelope.kind, shown.kind) = (kind.clone(), kind);
             let most = crate::import::ai::envelope::MAX_ANY;
-            match crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, pages, &mut self.envelope_spent, most) {
+            match crate::import::ai::envelope::drawn_alike_with(&shown, &plain, on_layer, &shared, pages, &mut self.envelope_spent, most) {
                 Ok(()) => alike = true,
                 Err(_) if self.envelope_spent.refused => {
                     nearest = Default::default();
@@ -5465,7 +5491,7 @@ impl<'a> Reader<'a> {
         {
             self.envelope_checks -= 1;
             (envelope.kind, shown.kind) = (kind.clone(), kind);
-            alike = crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, pages, &mut self.envelope_spent, any).is_ok();
+            alike = crate::import::ai::envelope::drawn_alike_with(&shown, &plain, on_layer, &shared, pages, &mut self.envelope_spent, any).is_ok();
         }
         if !alike {
             self.warn(crate::import::ai::envelope::DRAWN);
@@ -6639,7 +6665,7 @@ pub(super) const CLIPS_COMBINED: &str =
     "clipping masks with more clipping paths than objects can be nested were each read as one clipping path, the area the paths all cover";
 
 /// The note for paths of [`Reader::spare_clips`] that don't clip.
-const PATHS_NOT_CLIPPED: &str =
+pub(super) const PATHS_NOT_CLIPPED: &str =
     "some clipping paths beside type in a compound path, or in wraparound text, don't clip all they should: there are too many to nest";
 
 /// The error for clipping paths too many to nest that can't be read as one.
@@ -9222,13 +9248,15 @@ mod tests {
     }
 
     /// In a copy of two objects that share the art of an opacity mask, the object in each copy of the art has a copy of
-    /// the look kept for it, and type with dashes aligned to corners is over the look in the same copy.
+    /// the look kept for it, noted as one that holds the object's shadows like that look, and type with dashes aligned to
+    /// corners is over the look in the same copy.
     #[test]
     fn copies_of_mask_art_that_objects_share_each_keep_the_looks_of_their_objects() {
         let mut reader = Reader::new(&[]);
         let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
         let leaf = Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
         reader.masked_looks.insert(leaf.id, Node::path(reader.doc.alloc_id(), square.clone(), Default::default()));
+        reader.shadows_in_look.insert(leaf.id);
         let look = Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
         let mut text = Node::group(reader.doc.alloc_id(), vec![]);
         text.name = Some(format!("{}0:0", super::super::document::TEXT_SLOT));
@@ -9261,6 +9289,8 @@ mod tests {
         assert_eq!((reader.masked_looks.len(), reader.dashed_type.len(), reader.text_looks.len()), (3, 3, 3));
         let ids: HashSet<NodeId> = reader.masked_looks.values().map(|n| n.id).collect();
         assert_eq!(ids.len(), 3);
+        let looks: HashSet<NodeId> = reader.masked_looks.keys().copied().collect();
+        assert_eq!(reader.shadows_in_look, looks);
     }
 
     /// The looks kept for copied objects take of the room for kept looks. Here there is room for one more, so the

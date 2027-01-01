@@ -9,6 +9,7 @@
 //! in isolation mode or pattern editing mode ([`can_edit_mask`]), and neither mode is entered while
 //! a mask is edited ([`outside_mask_editing`]).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -18,6 +19,9 @@ use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, object
 
 /// Name of the temporary mask-editing layer.
 pub const MASK_EDIT_LAYER: &str = "Opacity Mask Editing";
+
+/// The error for an edit that requires leaving opacity mask editing.
+pub const STOP_EDITING_OPACITY_MASK: &str = "stop editing the opacity mask first";
 
 /// Name of the group that holds several mask objects (or none) as one mask art node.
 const MASK_GROUP: &str = "Opacity Mask";
@@ -87,10 +91,46 @@ fn can_enter(s: &Session) -> std::result::Result<(), String> {
 }
 
 /// A document is open and no opacity mask is being edited: isolation mode and pattern editing mode
-/// are not entered while an opacity mask is edited.
+/// are not entered while an opacity mask is edited, and the commands that make layers are off.
 pub(crate) fn outside_mask_editing(s: &Session) -> std::result::Result<(), String> {
     let st = s.active().ok_or("no document open")?;
-    if st.doc.mask_edit.is_some() { Err("stop editing the opacity mask first".into()) } else { Ok(()) }
+    if st.doc.mask_edit.is_some() { Err(STOP_EDITING_OPACITY_MASK.into()) } else { Ok(()) }
+}
+
+/// Refuse the edit from `before` to `d` when it puts a layer, or the masked object itself, into the mask
+/// being edited. Mask art is a plain group, which holds no layers ([`mask_group`]), and an object in
+/// its own mask is removed with the editing layer. Refuse it too when the masked object or its mask is
+/// gone after it and the editing layer holds new or changed art: [`discard_invalid_editor`] deletes that
+/// art with the layer. Edits of a stored mask that already holds a layer are not refused, so the layer can
+/// be taken out.
+pub(crate) fn check_edited_mask(before: &Document, d: &Document) -> Result<()> {
+    fn add_layers(around: &Node, found: &mut HashSet<NodeId>) {
+        for layer in around.children().into_iter().flatten().filter(|c| c.is_layer()) {
+            found.insert(layer.id);
+            add_layers(layer, found);
+        }
+    }
+    let Some(me) = d.mask_edit.filter(|me| before.mask_edit == Some(*me)) else { return Ok(()) };
+    let layers = |d: &Document| -> HashSet<NodeId> {
+        let mut found = HashSet::new();
+        if let Some(editing) = d.node(me.layer) {
+            add_layers(editing, &mut found);
+        }
+        found
+    };
+    let masks_itself = |d: &Document| d.ancestry(me.object).is_some_and(|around| around.contains(&me.layer));
+    if !layers(d).is_subset(&layers(before)) || (masks_itself(d) && !masks_itself(before)) {
+        return Err(EngineError::Other(STOP_EDITING_OPACITY_MASK.into()));
+    }
+    if d.node(me.object).is_none_or(|n| n.extras().mask.is_none())
+        && let Some(children) = d.node(me.layer).and_then(Node::children)
+    {
+        let old: HashMap<NodeId, &Arc<Node>> = before.node(me.layer).and_then(Node::children).into_iter().flatten().map(|c| (c.id, c)).collect();
+        if children.iter().any(|c| old.get(&c.id).is_none_or(|was| *was != c)) {
+            return Err(EngineError::Other(STOP_EDITING_OPACITY_MASK.into()));
+        }
+    }
+    Ok(())
 }
 
 /// Mask art made of `children`: a plain group, so the mask keeps one art node. Editing spreads it

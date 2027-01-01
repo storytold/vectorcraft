@@ -9,6 +9,11 @@
 //! ([`FilterRun::hand_in`]), so the edit is one undo step like any run, unless the document or the
 //! plug-in changed meanwhile: then nothing changes and the status bar says to run it again.
 //!
+//! A filter started on a document with type while the installed fonts are still being read waits for
+//! them first ([`WaitingRun`]), and the progress window says so. The frames ([`poll`]) start its thread
+//! once the type is laid out in them, so the plug-in is given the document as it then is. An edit,
+//! another selection or Cancel ends the wait, and the plug-in does not run.
+//!
 //! A filter of plug-in API level 2 may report how far it has got (`vc_progress`): the progress
 //! window then shows a bar with the share done. Its Cancel also makes the filter's `vc_cancelled`
 //! return 1, so a filter that checks it stops at once; one that doesn't stops at the next slice of
@@ -31,16 +36,17 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use serde_json::{Value, json};
 use vectorcraft_engine::EngineError;
 use vectorcraft_engine::cmd::fileio::progress::{self, Progress};
-use vectorcraft_engine::cmd::plugin::{self, FilterRun};
+use vectorcraft_engine::cmd::plugin::{self, FilterRun, Ready, WaitingRun};
 use vectorcraft_plugins::worker::{FromWorker, PROTOCOL, ToWorker, unexpected};
 use vectorcraft_plugins::{permissions, registry};
 
 use crate::VectorcraftApp;
+use crate::dialogs::missing_fonts;
 use crate::export_progress;
 
 /// What a run's thread hands back: the run, and its output or why it has none.
@@ -201,13 +207,15 @@ impl Drop for InWorker {
 
 /// Where a filter runs.
 enum Backend {
+    /// Nowhere yet: it waits for its document to be laid out in the installed fonts (desktop).
+    Waiting(Box<WaitingRun>),
     /// On a thread of its own (desktop), and what it handed back, waiting while a tool press is held.
     Thread(Receiver<Done>, Option<Box<Done>>),
     /// In a worker (web): the run, unless the session holds it (a filter that calls commands).
     Worker(Box<InWorker>, Option<Box<FilterRun>>),
 }
 
-/// A heavy filter running.
+/// A heavy filter running, or waiting for the fonts first.
 pub struct Running {
     /// What the status bar and the progress window say: `Running “Route Paths”…`.
     pub label: String,
@@ -238,6 +246,26 @@ impl Running {
     fn holds(&self) -> bool {
         matches!(self.backend, Backend::Worker(_, None))
     }
+
+    /// Does it still wait for the fonts, with nothing given to the plug-in yet?
+    fn waits(&self) -> bool {
+        matches!(self.backend, Backend::Waiting(_))
+    }
+
+    /// What the status bar says once it stopped without changing anything: that it was canceled, that it
+    /// failed (`why`), or that its document or its plug-in changed (`None`).
+    fn stopped(&self, why: Option<String>) -> String {
+        match why {
+            _ if self.progress.cancelled() => EngineError::Cancelled.to_string(),
+            Some(e) => format!("{} failed: {e}", self.who),
+            None => document_or_plugin_changed(&self.who),
+        }
+    }
+}
+
+/// The message for a run whose document or plug-in changed.
+fn document_or_plugin_changed(who: &str) -> String {
+    format!("{who} stopped: the document or the plug-in changed meanwhile: run it again")
 }
 
 /// An install a worker checks first ([`check_install`]).
@@ -286,7 +314,9 @@ pub fn in_workers(app: &VectorcraftApp) -> bool {
 }
 
 /// Runs filter `p` (`plugin.run`'s params) on a thread of its own, or in a worker on the web →
-/// `{background: true, status}`; where neither can run it, at once (`plugin.run`'s result).
+/// `{background: true, status}`; where neither can run it, at once (`plugin.run`'s result). Its thread
+/// starts later when the document is not laid out in the installed fonts yet
+/// ([`vectorcraft_engine::Session::try_finish_fonts`]).
 pub fn start(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> {
     if in_workers(app) {
         return start_in_worker(app, "plugin.run", p);
@@ -295,17 +325,31 @@ pub fn start(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> {
         return app.run("plugin.run", p);
     }
     // Bad parameters and a missing document fail here, before anything runs.
-    let run = FilterRun::prepare(&app.session, &p).map_err(|e| e.to_string())?;
-    // Typing that isn't in the document yet is kept next, so the plug-in is given it.
-    let run = match plugin::keep_unapplied_typing(&mut app.session).map_err(|e| e.to_string())? {
-        true => FilterRun::prepare(&app.session, &p).map_err(|e| e.to_string())?,
-        false => run,
+    let mut waiting = WaitingRun::new(&app.session, p.clone()).map_err(|e| e.to_string())?;
+    // Keep typing that is still in progress so the plug-in is given it.
+    if plugin::keep_unapplied_typing(&mut app.session).map_err(|e| e.to_string())? {
+        waiting = WaitingRun::new(&app.session, p.clone()).map_err(|e| e.to_string())?;
+    }
+    let ready = waiting.prepare(&mut app.session).map_err(|e| e.to_string())?;
+    let (who, params) = named("plugin.run", waiting.run(), p);
+    let plugin = waiting.run().plugin().id().to_string();
+    let progress = Progress::new();
+    let backend = match ready {
+        Ready::Now => {
+            let (tx, done) = channel();
+            spawn(app, tx, waiting.into_run(), &progress);
+            Backend::Thread(done, None)
+        }
+        Ready::NotYet => Backend::Waiting(Box::new(waiting)),
+        Ready::Never => return Err(document_or_plugin_changed(&who)),
     };
-    let (who, params) = named("plugin.run", &run, p);
-    let plugin = run.plugin().id().to_string();
-    let (tx, done) = channel();
-    let shown = Progress::new();
-    let reporting = Arc::clone(&shown);
+    Ok(push(app, Started { who, plugin, command: "plugin.run".into(), params, progress, backend }))
+}
+
+/// Runs `run` on a thread of its own, which reports to `shown`, stops at its Cancel and sends its
+/// result to `tx`.
+fn spawn(app: &VectorcraftApp, tx: Sender<Done>, run: FilterRun, shown: &Arc<Progress>) {
+    let reporting = Arc::clone(shown);
     let job = move || {
         let output = vectorcraft_engine::guard::catch_panic(|| progress::scope(&reporting, || run.run()))
             .map_err(|msg| format!("internal error: {msg} (please report this bug)"))
@@ -314,7 +358,6 @@ pub fn start(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> {
         let _ = tx.send((run, output));
     };
     app.host.jobs().spawn("vectorcraft-plugin", Box::new(job));
-    Ok(push(app, Started { who, plugin, command: "plugin.run".into(), params, progress: shown, backend: Backend::Thread(done, None) }))
 }
 
 /// The quoted name of `run`'s filter, and command params `p` that apply its output.
@@ -382,13 +425,18 @@ fn start_in_worker(app: &mut VectorcraftApp, c: &str, p: Value) -> Result<Value,
     vectorcraft_plugins::safe_mode::check().map_err(|e| e.to_string())?;
     // Bad parameters fail first; then the edit in progress is its own undo step, so the run applies
     // as one of its own, given the document with that edit.
-    let run = FilterRun::prepare_for(&app.session, c, &p).map_err(|e| e.to_string())?;
-    let run = match app.session.settle_for_plugin_run().map_err(|e| e.to_string())? {
-        true => FilterRun::prepare_for(&app.session, c, &p).map_err(|e| e.to_string())?,
-        false => run,
-    };
+    let mut waiting = WaitingRun::new_for(&app.session, c, p.clone()).map_err(|e| e.to_string())?;
+    if app.session.settle_for_plugin_run().map_err(|e| e.to_string())? || !waiting.current(&app.session) {
+        waiting = WaitingRun::new_for(&app.session, c, p.clone()).map_err(|e| e.to_string())?;
+    }
+    // Type whose layout a tool holds is given as it is drawn now.
+    let ready = waiting.prepare(&mut app.session).map_err(|e| e.to_string())?;
+    let (who, params) = named(c, waiting.run(), p);
+    if ready == Ready::Never {
+        return Err(document_or_plugin_changed(&who));
+    }
+    let run = waiting.into_run();
     let calls = run.calls();
-    let (who, params) = named(c, &run, p);
     let (job, run) = match calls {
         true => (FilterRun::begin_calls(&mut app.session, c, &params).map_err(|e| e.to_string())?, None),
         false => (run.job(), Some(run)),
@@ -468,7 +516,8 @@ fn now(app: &VectorcraftApp) -> f64 {
 }
 
 /// Applies the runs that are done (each frame). Not while a dialog is open: its OK acts on the
-/// active document, which a run's result changes; the results wait until it is closed. Worker runs
+/// active document, which a run's result changes; the results wait until it is closed, except for the
+/// Missing Fonts dialog while fonts wait for the runs ([`missing_fonts::fonts_wait_for_runs`]). Worker runs
 /// and install checks are read from their inboxes, and their command calls are made; a checked
 /// install waits for the dialog too, since it may ask in one. While a dialog is open, a worker
 /// still gets its request, and Cancel, a passed deadline and a change to its document still end
@@ -476,15 +525,18 @@ fn now(app: &VectorcraftApp) -> f64 {
 /// is refused until it ends. While a tool press is held
 /// ([`crate::canvas::press_in_progress`]), an output that can still apply waits for the release; a
 /// run that failed, was canceled or whose document changed ends at once, and one that holds the
-/// documents goes on. Typing or a preview open without a press doesn't delay an output.
+/// documents goes on. Typing or a preview open without a press doesn't delay an output. A run that
+/// waits for the fonts starts here once it can, and neither while a dialog is open or a script runs nor
+/// while a tool press is held.
 pub fn poll(app: &mut VectorcraftApp) {
     poll_checks(app);
     let mut i = 0;
     while let Some(r) = app.plugin_runs.running.get(i) {
-        let dialog = app.asking_dialog_open() || app.session.script_running();
+        let dialog = app.session.script_running() || (app.asking_dialog_open() && !missing_fonts::fonts_wait_for_runs(app));
         let ended = match &r.backend {
-            Backend::Thread(..) if dialog => None,
+            Backend::Waiting(_) | Backend::Thread(..) if dialog => None,
             Backend::Worker(..) if dialog => watch_worker(app, i),
+            Backend::Waiting(_) => poll_waiting(app, i),
             Backend::Thread(..) => poll_thread(app, i),
             Backend::Worker(..) => poll_worker(app, i),
         };
@@ -498,6 +550,7 @@ pub fn poll(app: &mut VectorcraftApp) {
             app.ui.status.clear();
         }
         match ended {
+            Ended::Waiting(why) => app.status(r.stopped(why)),
             Ended::Thread(done) => finish(app, r, done.map(|d| *d)),
             Ended::Worker(out) => finish_worker(app, r, out),
         }
@@ -517,9 +570,41 @@ fn clear_refusal(app: &mut VectorcraftApp) {
 
 /// How a run ended.
 enum Ended {
+    /// While it waited for the fonts, so the plug-in did not run: why ([`Running::stopped`]).
+    Waiting(Option<String>),
     Thread(Option<Box<Done>>),
     /// Its output, or why it has none; `None`: its document or its plug-in changed.
     Worker(Option<Result<Vec<u8>, String>>),
+}
+
+/// Starts run `i`, which waits for the fonts, on a thread of its own once its document is laid out in
+/// them → how it ended, if it will not run. An edit that the active tool still computes on another
+/// thread is not in the document yet, so the run waits for that too.
+fn poll_waiting(app: &mut VectorcraftApp, i: usize) -> Option<Ended> {
+    let held = crate::canvas::press_in_progress(app) || app.session.tool_waiting();
+    let r = app.plugin_runs.running.get_mut(i)?;
+    let Backend::Waiting(waiting) = &mut r.backend else { return None };
+    if r.progress.cancelled() {
+        return Some(Ended::Waiting(Some(EngineError::Cancelled.to_string())));
+    }
+    if !waiting.current(&app.session) || plugin::unapplied_typing(&app.session) {
+        return Some(Ended::Waiting(None));
+    }
+    if held {
+        return None;
+    }
+    match waiting.prepare(&mut app.session) {
+        Ok(Ready::NotYet) => return None,
+        Ok(Ready::Never) => return Some(Ended::Waiting(None)),
+        Err(e) => return Some(Ended::Waiting(Some(e.to_string()))),
+        Ok(Ready::Now) => {}
+    }
+    r.params = named("plugin.run", waiting.run(), std::mem::take(&mut r.params)).1;
+    let (tx, done) = channel();
+    let Backend::Waiting(waiting) = std::mem::replace(&mut r.backend, Backend::Thread(done, None)) else { return None };
+    let progress = Arc::clone(&r.progress);
+    spawn(app, tx, waiting.into_run(), &progress);
+    None
 }
 
 /// Reads what the thread of run `i` handed back → how it ended, if it has. An output that can still
@@ -637,29 +722,27 @@ fn poll_worker(app: &mut VectorcraftApp, i: usize) -> Option<Ended> {
 /// undo step the session holds for a filter that calls commands. `None`: it stopped because its
 /// document or its plug-in changed.
 fn finish_worker(app: &mut VectorcraftApp, r: Running, out: Option<Result<Vec<u8>, String>>) {
+    let (output, why) = match out.transpose() {
+        Ok(output) => (output, None),
+        Err(e) => (None, Some(e)),
+    };
+    // An output that can't apply any more stopped for the same reason as a run without one.
+    let stopped = r.stopped(why);
     let Backend::Worker(worker, run) = r.backend else { return };
     // The worker ends here, whatever it was doing.
     drop(worker);
-    let changed = |app: &mut VectorcraftApp| app.status(format!("{} stopped: the document or the plug-in changed meanwhile: run it again", r.who));
-    let output = match out {
-        Some(Ok(output)) => output,
-        failed => {
-            if run.is_none() {
-                app.session.end_plugin_calls();
-            }
-            match failed {
-                _ if r.progress.cancelled() => app.status(EngineError::Cancelled.to_string()),
-                Some(Err(e)) => app.status(format!("{} failed: {e}", r.who)),
-                _ => changed(app),
-            }
-            return;
-        }
-    };
     let holds = run.is_none();
+    let Some(output) = output else {
+        if holds {
+            app.session.end_plugin_calls();
+        }
+        app.status(stopped);
+        return;
+    };
     match run {
         Some(run) => {
             if !still_applies(app, &run, &r.command) {
-                changed(app);
+                app.status(stopped);
                 return;
             }
             (*run).hand_in(&mut app.session, output);
@@ -869,6 +952,7 @@ pub(crate) fn inspect(app: &VectorcraftApp) -> Value {
                 "hidden": run.hidden,
                 "cancelRequested": run.progress.cancelled(),
                 "holdsDocuments": run.holds(),
+                "waitsForFonts": run.waits(),
             }))
             .collect::<Vec<_>>()
     )
@@ -880,9 +964,15 @@ pub fn any_pending(app: &VectorcraftApp) -> bool {
     !app.plugin_runs.running.is_empty() || !app.plugin_runs.checks.is_empty()
 }
 
-/// Is a heavy filter running that hasn't been cancelled?
+/// Is a heavy filter running that hasn't been cancelled, or waiting for the fonts to run?
 pub fn any_running(app: &VectorcraftApp) -> bool {
     app.plugin_runs.running.iter().any(|r| !r.progress.cancelled())
+}
+
+/// Is a heavy filter running that hasn't been cancelled and was given its document already? New fonts
+/// would lay that document out again, and its output could not apply.
+pub(crate) fn any_computing(app: &VectorcraftApp) -> bool {
+    app.plugin_runs.running.iter().any(|r| !r.progress.cancelled() && !r.waits())
 }
 
 /// Is a heavy filter running that the progress window shows?
@@ -897,14 +987,18 @@ pub fn holds_documents(app: &VectorcraftApp) -> bool {
 
 /// The progress window of the first run it shows. `export_progress::show` orders the job tables and
 /// decides when a window may appear. The run that holds the documents comes first, since only its
-/// Cancel goes through; its window shows at once and has Cancel only.
+/// Cancel goes through; its window shows at once and has Cancel only. A run that still waits once the
+/// fonts are read waits for something under way in its document, such as a tool between two clicks, and
+/// has no window, which would take the input that ends it.
 pub(crate) fn shown(app: &VectorcraftApp) -> Option<export_progress::Shown> {
+    let loading = vectorcraft_text::FontDb::global().stands_in();
+    let shows = |r: &&Running| r.shown() && (loading || !r.waits());
     let runs = &app.plugin_runs.running;
-    let first = runs.iter().find(|r| r.shown() && r.holds()).or_else(|| runs.iter().find(|r| r.shown()))?;
+    let first = runs.iter().find(|r| shows(r) && r.holds()).or_else(|| runs.iter().find(shows))?;
     let holds = first.holds();
     Some(export_progress::Shown {
         title: crate::i18n::msg(&first.label).to_string(),
-        step: tl!("The plug-in is computing…").to_string(),
+        step: if first.waits() { tl!("Loading fonts…") } else { tl!("The plug-in is computing…") }.to_string(),
         fraction: first.progress.fraction().map(|f| f as f32),
         counts: None,
         queued: None,

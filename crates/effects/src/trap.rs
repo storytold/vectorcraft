@@ -25,7 +25,7 @@
 //! object's visible part (what the objects above leave of it) is what traps, so a trap follows the
 //! edges that actually show. Two objects filled with the same colour need no trap. The lighter
 //! colour is the one with the higher CIE lightness (L*); between colours of equal lightness, the
-//! one with less ink.
+//! one with less ink. A trap has the opacity of the object it spreads from, times that of its fill.
 //!
 //! Gradients and patterns, by VectorCraft's own rules:
 //!
@@ -86,7 +86,7 @@ pub const TRAP_LABEL: &str = "Trap";
 
 /// Parameter documentation of the effect (the panel command `object.pathfinder.trap` documents the
 /// same keys but precision and removeRedundantPoints).
-pub const EFFECT_PARAMS_DOC: &str = "{thickness?: pt 0.01..5000 (0.25; how far the lighter colour reaches into the darker one across vertical edges), heightWidth?: % 1..1000 (100; the reach across horizontal edges as a percentage of the vertical one), tintReduction?: % 0..100 (40; the trap paints the lighter colour at this percentage of its tint), trapsWithProcessColor?: bool (false; a swatch (spot) colour's trap is painted with its CMYK process equivalent), reverseTraps?: bool (false; the darker colour spreads into the lighter one, except a rich black), precision?: pt 0.001..10 (0.01; the tolerance the trap's outline is refitted to), removeRedundantPoints?: bool (true)} adds overprinting traps where the members' visible areas of different fills meet (solid colours, gradients, which count as their average color along the shared edge, and patterns, which without reverseTraps spread into the color or gradient next to them; not freeform or contour gradients) (groups and layers: live Pathfinder over the members)";
+pub const EFFECT_PARAMS_DOC: &str = "{thickness?: pt 0.01..5000 (0.25; how far the lighter colour reaches into the darker one across vertical edges), heightWidth?: % 1..1000 (100; the reach across horizontal edges as a percentage of the vertical one), tintReduction?: % 0..100 (40; the trap paints the lighter colour at this percentage of its tint), trapsWithProcessColor?: bool (false; a swatch (spot) colour's trap is painted with its CMYK process equivalent), reverseTraps?: bool (false; the darker colour spreads into the lighter one, except a rich black), precision?: pt 0.001..10 (0.01; the tolerance the trap's outline is refitted to), removeRedundantPoints?: bool (true)} adds overprinting traps where the members' visible areas of different fills meet (solid colours, gradients, which count as their average color along the shared edge, and patterns, which without reverseTraps spread into the color or gradient next to them; not freeform or contour gradients), each at the opacity of the shape whose fill it spreads (groups and layers: live Pathfinder over the members)";
 
 /// The options of a trap; [`TrapOptions::from_params`] reads and bounds them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -168,6 +168,9 @@ pub struct TrapSource {
     pub path: PathData,
     pub rule: FillRule,
     pub fill: Paint,
+    /// The opacity the fill is drawn at, which a trap that spreads it has too: that of the object times that
+    /// of the fill.
+    pub opacity: f32,
     /// Whether the fill overprints what is below it.
     pub overprint: bool,
     /// Whether the fill's swatch is a spot colour, which prints in its own ink or on the process plate it is
@@ -268,7 +271,8 @@ impl TrapSource {
             Paint::None | Paint::Solid { .. } | Paint::Pattern { .. } => BTreeMap::new(),
         };
         let spot = matches!(&fill, Paint::Solid { swatch: Some(name), .. } if spot(name));
-        TrapSource { path, rule, fill, overprint: top.is_some_and(AppearanceItem::overprint), spot, stop_spots, cover }
+        let opacity = n.opacity * top.map_or(1.0, AppearanceItem::opacity);
+        TrapSource { path, rule, fill, opacity, overprint: top.is_some_and(AppearanceItem::overprint), spot, stop_spots, cover }
     }
 
     /// Is swatch `name` of the fill a spot colour?
@@ -292,7 +296,8 @@ impl TrapSource {
 pub struct TrapPiece {
     pub path: PathData,
     pub paint: Paint,
-    /// 1, but for a pattern, which has no tint of its own: the tint.
+    /// That of the source it spreads from ([`TrapSource::opacity`]). For a pattern, which has no tint of its own,
+    /// it is multiplied by the tint.
     pub opacity: f32,
     pub from: usize,
     pub into: usize,
@@ -340,16 +345,21 @@ fn placed_fill(s: &TrapSource) -> Option<Paint> {
 const EDGE_SAMPLES: usize = 128;
 
 /// Points along the edge where `a` and `b` meet or face each other across a gap within the trap's
-/// reach, each on the outline of `a` and on that of `b`. Empty when they don't meet.
-fn edge_points(a: &PathData, b: &PathData, o: &TrapOptions) -> (Vec<Point>, Vec<Point>) {
+/// reach, each on the outline of `a` and on that of `b`. Empty when they don't meet. An error when no strip
+/// shows whether they do, because one can't be made.
+fn edge_points(a: &PathData, b: &PathData, o: &TrapOptions) -> Result<(Vec<Point>, Vec<Point>), po::PathOpsError> {
     let precision = o.precision.min(po::DEFAULT_PRECISION);
-    let strip = |a, b| po::trap_band(a, FillRule::NonZero, b, FillRule::NonZero, o.thickness, o.height_width, precision);
+    let strip = |a, b| po::try_trap_band(a, FillRule::NonZero, b, FillRule::NonZero, o.thickness, o.height_width, precision);
     let mut band = strip(a, b);
-    if band.is_empty() {
+    if !band.as_ref().is_ok_and(|band| !band.is_empty()) {
         // A sharp corner of `b` can reach `a` across a gap that `a` doesn't reach across.
-        band = strip(b, a);
+        let back = strip(b, a)?;
+        if !back.is_empty() {
+            band = Ok(back);
+        }
     }
-    let Some(near) = band.bounds() else { return Default::default() };
+    let band = band?;
+    let Some(near) = band.bounds() else { return Ok(Default::default()) };
     let near = near.inflate(o.thickness + precision, o.thickness * o.height_width + precision);
     let segments = |p: &PathData| p.to_bezpath().segments().map(|s| (s, s.bounding_box())).filter(|(_, b)| b.overlaps(near)).collect::<Vec<_>>();
     let (a, b) = (segments(a), segments(b));
@@ -378,7 +388,7 @@ fn edge_points(a: &PathData, b: &PathData, o: &TrapOptions) -> (Vec<Point>, Vec<
             pairs.push((on_a, on_b));
         }
     }
-    pairs.into_iter().unzip()
+    Ok(pairs.into_iter().unzip())
 }
 
 /// [`EDGE_SAMPLES`] points spread evenly along the outline of `band`.
@@ -973,24 +983,30 @@ struct Stack<'a> {
 /// `band`, a trap painted with `paint` that lies on source `into` of `stack`, without what lies on sources below
 /// `into` that show through it, for its overprint or because it is not opaque, and give more of an ink there
 /// than the trap has. `cover` tells how a source shows the art below it, and `through` how `into` shows a given
-/// source below it. `None` when the cuts take more steps than a check of a 3D effect has left.
+/// source below it. Fails when a cut can't be made, and when the cuts take more steps than a check of a 3D
+/// effect has left.
 fn clear_of_inks_below(
     mut band: PathData,
     (paint, spot): (&Paint, bool),
     stack: &Stack,
     into: usize,
     (cover, through): (impl Fn(usize) -> Cover, impl Fn(usize) -> Cover),
-) -> Option<PathData> {
+) -> Result<PathData, TrapFailure> {
     let opaque = cover(into) == Cover::Opaque;
-    let Some(over) = stack.sources.get(into).filter(|s| s.overprint || !opaque) else { return Some(band) };
-    let Some(bounds) = band.bounds() else { return Some(band) };
+    let Some(over) = stack.sources.get(into).filter(|s| s.overprint || !opaque) else { return Ok(band) };
+    let Some(bounds) = band.bounds() else { return Ok(band) };
     // `into` is in front all over the band, so a later source that is there is raised under it.
     let woven = |i: usize| stack.woven.contains(&i);
     let under = |i: usize| i < into || (i > into && woven(into) && woven(i));
     let near =
         |(i, (s, b)): (usize, (_, &Option<Rect>))| (under(i) && b.is_some_and(|b| b.overlaps(bounds))).then(|| (s, cover(i), through(i), woven(i)));
     let below: Vec<(&TrapSource, Cover, Cover, bool)> = stack.sources.iter().zip(&stack.boxes).enumerate().rev().filter_map(near).collect();
-    let cut = |a: &PathData, b: &PathData, rule, op| spend_boolean_work([a, b]).then(|| po::boolean(a, FillRule::NonZero, b, rule, op));
+    let cut = |a: &PathData, b: &PathData, rule, op| {
+        if !spend_boolean_work([a, b]) {
+            return Err(TrapFailure::TooManyPairs);
+        }
+        po::try_boolean(a, FillRule::NonZero, b, rule, op, po::DEFAULT_PRECISION).map_err(TrapFailure::Refused)
+    };
     let (trap, own) = (Inks::of(paint, spot), Inks::of(&over.fill, over.spot));
     // How much of an ink another fill has: the process ink `Ok(i)`, or the spot ink of the trap.
     let amount = |of: &Inks, ink: Result<usize, &str>| match ink {
@@ -1027,7 +1043,7 @@ fn clear_of_inks_below(
             }
         }
     }
-    Some(band)
+    Ok(band)
 }
 
 /// The paint of a trap that spreads the fill `p`, and its opacity.
@@ -1077,8 +1093,8 @@ struct Visible {
 }
 
 /// What shows of `sources`. Those that paint no fill hide nothing and have no visible part. `weaves` raise some
-/// of them over others.
-fn visible(sources: &[TrapSource], weaves: WeavesOf) -> Visible {
+/// of them over others. Fails when the part of one of them can't be found.
+fn visible(sources: &[TrapSource], weaves: WeavesOf) -> Result<Visible, po::PathOpsError> {
     let is_pattern = |i: usize| sources.get(i).is_some_and(|s| matches!(s.fill, Paint::Pattern { .. }));
     let mut over = HashSet::new();
     let mut shapes = vec![];
@@ -1091,7 +1107,7 @@ fn visible(sources: &[TrapSource], weaves: WeavesOf) -> Visible {
     }
     let mut faces: Vec<Vec<PathData>> = vec![vec![]; sources.len()];
     let weaves = weaves(&kept);
-    for r in po::regions_woven(&shapes, &weaves, po::DEFAULT_PRECISION, po::WovenSplit::Front) {
+    for r in po::try_regions_woven(&shapes, &weaves, po::DEFAULT_PRECISION, po::WovenSplit::Front)? {
         let mut stack = r.sources.iter().filter_map(|&si| shapes.get(si)).map(|s| s.key as usize).rev();
         if let Some(front) = stack.next().filter(|&i| !weaves.is_empty() && is_pattern(i)) {
             over.extend(stack.filter(|&j| is_pattern(j)).map(|j| (front, j)));
@@ -1100,14 +1116,20 @@ fn visible(sources: &[TrapSource], weaves: WeavesOf) -> Visible {
             face.push(r.path);
         }
     }
-    let faces = faces.into_iter().map(|mut f| match f.len() {
-        0 => PathData::default(),
-        1 => f.pop().unwrap_or_default(),
-        _ => po::unite_all(&f.iter().map(|p| (p, FillRule::NonZero)).collect::<Vec<_>>()),
-    });
+    let parts = united(faces)?;
     let span = |w: &po::Weave| w.parts.iter().map(|p| p.start).min().unwrap_or(0)..w.parts.iter().map(|p| p.end).max().unwrap_or(0);
     let woven = weaves.iter().flat_map(span).filter_map(|i| kept.get(i).copied()).collect();
-    Visible { parts: faces.collect(), over, woven }
+    Ok(Visible { parts, over, woven })
+}
+
+/// The `faces` of each source as one path. Fails when those of one of them can't be united.
+fn united(faces: Vec<Vec<PathData>>) -> Result<Vec<PathData>, po::PathOpsError> {
+    let part = |mut faces: Vec<PathData>| match faces.len() {
+        0 => Ok(PathData::default()),
+        1 => Ok(faces.pop().unwrap_or_default()),
+        _ => po::try_unite_all(&faces.iter().map(|p| (p, FillRule::NonZero)).collect::<Vec<_>>()),
+    };
+    faces.into_iter().map(part).collect()
 }
 
 /// Has [`visible`] given no areas at all, though one of `sources` has some? The shapes are then too
@@ -1167,8 +1189,8 @@ pub const MAX_NEAR_PAIRS: usize = 1 << 20;
 /// one's visible part next to the lighter one's, or of the one next to a pattern (the other way
 /// round with [`TrapOptions::reverse`]), painted per [`trap_paint`].
 /// Empty when no visible edges of different colours meet, or when there are more
-/// than [`MAX_NEAR_PAIRS`] candidate pairs, the pair scan is too long or the visible areas can't be
-/// found (see [`try_traps`] to tell those apart).
+/// than [`MAX_NEAR_PAIRS`] candidate pairs, the pair scan is too long, or the visible areas can't be
+/// found or a strip can't be made (see [`try_traps`] to tell those apart).
 pub fn traps(sources: &[TrapSource], o: &TrapOptions) -> Vec<TrapPiece> {
     try_traps(sources, o).unwrap_or_default()
 }
@@ -1188,6 +1210,9 @@ pub enum TrapFailure {
     TooManyPairs,
     /// The visible areas of the shapes can't be found, as when the shapes are too complex.
     NoAreas,
+    /// The thickness, height-to-width ratio, or precision is non-finite, or the strip along an edge
+    /// could not be made or cut to the part visible above the artwork below.
+    Refused(po::PathOpsError),
     /// A gradient that repeats needs more than [`MAX_SPREAD_STOPS`] stops to go on past its edge, or
     /// more than 10,000 rings.
     TooManyStops,
@@ -1219,21 +1244,24 @@ fn woven_traps_between(
     wanted: impl Fn(usize, usize) -> bool,
     around: impl Fn(usize, (usize, usize), Option<usize>) -> Cover,
 ) -> Result<Vec<TrapPiece>, TrapFailure> {
+    let (w, r) = (o.thickness, o.height_width);
+    if ![w, r, o.precision].iter().all(|size| size.is_finite()) {
+        return Err(TrapFailure::Refused(po::PathOpsError::NonFinite));
+    }
+    if w <= 0.0 || r <= 0.0 {
+        return Ok(vec![]); // `try_trap_band` cuts nothing with these.
+    }
     let fills: Vec<Option<Paint>> = sources.iter().map(placed_fill).collect();
     if fills.iter().flatten().count() < 2 {
         return Ok(vec![]);
     }
-    let (w, r) = (o.thickness, o.height_width);
-    if !(w.is_finite() && w > 0.0 && r.is_finite() && r > 0.0) {
-        return Ok(vec![]); // `trap_band` cuts nothing with these.
-    }
-    let Visible { parts: vis, over, woven } = visible(sources, weaves);
+    let Visible { parts: vis, over, woven } = visible(sources, weaves).map_err(|_| TrapFailure::NoAreas)?;
     if lost(sources, &vis) {
         return Err(TrapFailure::NoAreas);
     }
-    // Only pairs whose visible parts come within the trap's reach can trap (`trap_band` rejects
+    // Only pairs whose visible parts come within the trap's reach can trap (`try_trap_band` rejects
     // the rest by the same bounds), so find those first instead of trying every pair. The hair
-    // keeps rounding from rejecting a pair `trap_band` would keep.
+    // keeps rounding from rejecting a pair `try_trap_band` would keep.
     let rects: Vec<Option<Rect>> =
         vis.iter().zip(&fills).map(|(p, f)| f.as_ref().and(p.bounds()).filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()))).collect();
     let (w, r) = (w.clamp(po::TRAP_MIN_WIDTH, po::TRAP_MAX_WIDTH), r.clamp(po::TRAP_HEIGHT_WIDTH_RANGE.0, po::TRAP_HEIGHT_WIDTH_RANGE.1));
@@ -1251,7 +1279,7 @@ fn woven_traps_between(
             continue;
         }
         let reads_edge = [fi, fj].iter().any(|f| matches!(f, Paint::Gradient(_)));
-        let (pi, pj) = if reads_edge { edge_points(&vis[i], &vis[j], o) } else { Default::default() };
+        let (pi, pj) = if reads_edge { edge_points(&vis[i], &vis[j], o).map_err(TrapFailure::Refused)? } else { Default::default() };
         if reads_edge && pi.is_empty() {
             continue;
         }
@@ -1296,12 +1324,10 @@ fn woven_traps_between(
         if !spend_boolean_work([&vis[from], &vis[into]]) {
             return Err(TrapFailure::TooManyPairs);
         }
-        let mut band = po::trap_band(&vis[from], FillRule::NonZero, &vis[into], FillRule::NonZero, o.thickness, o.height_width, o.precision);
+        let strip = po::try_trap_band(&vis[from], FillRule::NonZero, &vis[into], FillRule::NonZero, o.thickness, o.height_width, o.precision);
+        let mut band = strip.map_err(TrapFailure::Refused)?;
         if let Some(paint) = &added {
-            let Some(clear) = clear_of_inks_below(band, (paint, sources[from].spot), &stack, into, (cover, over)) else {
-                return Err(TrapFailure::TooManyPairs);
-            };
-            band = clear;
+            band = clear_of_inks_below(band, (paint, sources[from].spot), &stack, into, (cover, over))?;
         }
         if o.remove_redundant {
             band = po::remove_redundant_points(&band, o.precision);
@@ -1322,6 +1348,7 @@ fn woven_traps_between(
         if opacity <= 0.0 {
             continue; // Pattern tiles at a tint of 0% draw nothing.
         }
+        let opacity = opacity * sources[from].opacity;
         out.push(TrapPiece { path: band, paint, opacity, from, into });
     }
     Ok(out)
@@ -1357,7 +1384,7 @@ mod tests {
     /// An opaque rectangle filled with `fill`, whose swatches are not spot colors.
     fn filled(r: Rect, fill: Paint) -> TrapSource {
         let (path, rule) = (rectangle(r), FillRule::NonZero);
-        TrapSource { path, rule, fill, overprint: false, spot: false, stop_spots: BTreeMap::new(), cover: Cover::Opaque }
+        TrapSource { path, rule, fill, opacity: 1.0, overprint: false, spot: false, stop_spots: BTreeMap::new(), cover: Cover::Opaque }
     }
 
     fn yellow() -> Color {
@@ -1376,15 +1403,82 @@ mod tests {
         vec![src(Rect::new(0.0, 0.0, 50.0, 40.0), yellow()), src(Rect::new(50.0, 0.0, 100.0, 40.0), blue())]
     }
 
-    /// A band too complex to measure is kept as a trap; an empty one and one without area are not.
-    #[test]
-    fn a_band_too_complex_to_measure_is_still_a_trap() {
-        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+    /// 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross, more than a path
+    /// operation takes.
+    fn grid() -> PathData {
         let bars = |i: u32| {
             let at = f64::from(i) * 0.5;
             [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)]
         };
-        let grid = PathData::new((0..1100).flat_map(bars).flat_map(|bar| rectangle(bar).subpaths).collect());
+        PathData::new((0..1100).flat_map(bars).flat_map(|bar| rectangle(bar).subpaths).collect())
+    }
+
+    /// 2,000 thin bars side by side from x = 0, each 550 high and none touching another. They combine with other
+    /// paths, but the outlines around them of a trap as wide as the row cross too often.
+    fn bars() -> PathData {
+        let bar = |i: u32| rectangle(Rect::new(f64::from(i) * 0.5, 0.0, f64::from(i) * 0.5 + 0.25, 550.0)).subpaths;
+        PathData::new((0..2000).flat_map(bar).collect())
+    }
+
+    /// A strip that cannot be made and non-finite dimensions both return a refusal.
+    #[test]
+    fn a_strip_that_cannot_be_made_is_a_failure() {
+        let o = TrapOptions { thickness: 1000.0, ..Default::default() };
+        let s = [TrapSource { path: bars(), ..src(LEFT, yellow()) }, src(Rect::new(-10.0, 0.0, 0.0, 550.0), blue())];
+        let made = try_traps_between(&s, &o, |_, _| true, |_, _, _| Cover::Opaque);
+        assert_eq!(made.err(), Some(TrapFailure::Refused(po::PathOpsError::TooComplex)));
+        // Sizes that are not finite are wrong also for a shape alone, which makes no trap.
+        let count = |s: &[TrapSource], o: TrapOptions| try_traps_between(s, &o, |_, _| true, |_, _, _| Cover::Opaque).map(|t| t.len());
+        let wrong = || Err::<usize, _>(TrapFailure::Refused(po::PathOpsError::NonFinite));
+        for o in
+            [TrapOptions { thickness: f64::NAN, ..o }, TrapOptions { height_width: f64::INFINITY, ..o }, TrapOptions { precision: f64::NAN, ..o }]
+        {
+            assert_eq!([count(&s, o), count(&s[..1], o)], [wrong(), wrong()], "{o:?}");
+        }
+        assert_eq!(count(&s, TrapOptions { thickness: 0.0, ..o }), Ok(0));
+        // The edge is then read from its other side. Where that can't be done either, it is a failure too.
+        let read = |a: &PathData, b: &PathData| edge_points(a, b, &o).map(|(on_a, on_b)| (on_a.is_empty(), on_b.is_empty()));
+        assert_eq!(read(&s[0].path, &s[1].path), Ok((false, false)));
+        assert_eq!(read(&s[0].path, &s[0].path), Err(po::PathOpsError::TooComplex));
+    }
+
+    /// Art that a trap can't be kept clear of, and shapes whose visible areas can't be found, are failures as well.
+    #[test]
+    fn art_too_complex_to_cut_a_trap_by_is_a_failure() {
+        let pale = TrapSource { path: grid(), ..src(LEFT, yellow()) };
+        let sources = [pale, TrapSource { overprint: true, ..src(LEFT, blue()) }];
+        let none = HashSet::new();
+        let stack = Stack { sources: &sources, boxes: sources.iter().map(|s| s.path.bounds()).collect(), woven: &none };
+        let paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.5, 0.0));
+        let clear = clear_of_inks_below(rectangle(LEFT), (&paint, false), &stack, 1, (|_| Cover::Opaque, |_| Cover::Opaque));
+        assert_eq!(clear.err(), Some(TrapFailure::Refused(po::PathOpsError::TooComplex)));
+        assert_eq!(visible(&sources, &|_| vec![]).err(), Some(po::PathOpsError::TooComplex));
+        assert_eq!(united(vec![vec![], vec![rectangle(LEFT)], vec![grid(), rectangle(LEFT)]]).err(), Some(po::PathOpsError::TooComplex));
+        let made = try_traps_between(&sources, &TrapOptions::default(), |_, _| true, |_, _, _| Cover::Opaque);
+        assert_eq!(made.err(), Some(TrapFailure::NoAreas));
+    }
+
+    /// A trap has the opacity of the source it spreads from, which is that of its object times that of its fill.
+    #[test]
+    fn a_trap_has_the_opacity_of_what_it_spreads() {
+        let mut n = trap_node(NodeId(7), TrapPiece { path: rectangle(LEFT), paint: Paint::solid(yellow()), opacity: 0.5, from: 0, into: 1 });
+        n.opacity = 0.5;
+        let faint = TrapSource::of(rectangle(LEFT), FillRule::NonZero, &n, &n.appearance, None);
+        assert_eq!(faint.opacity, 0.25);
+        let faint = TrapSource { overprint: false, cover: Cover::Opaque, ..faint };
+        let o = TrapOptions { thickness: 2.0, tint: 0.5, ..Default::default() };
+        let opacity = |s: &[TrapSource], o: &TrapOptions| traps(s, o).iter().map(|t| (t.from, t.opacity)).collect::<Vec<_>>();
+        let pair = [faint.clone(), src(RIGHT, blue())];
+        assert_eq!(opacity(&pair, &o), [(0, 0.25)]);
+        assert_eq!(opacity(&pair, &TrapOptions { reverse: true, ..o }), [(1, 1.0)], "that of the other source does not count");
+        let dots = TrapSource { opacity: 0.25, ..pattern(LEFT, "Dots") };
+        assert_eq!(opacity(&[dots, src(RIGHT, blue())], &o), [(0, 0.125)], "times the tint for a pattern");
+    }
+
+    /// A band too complex to measure is kept as a trap; an empty one and one without area are not.
+    #[test]
+    fn a_band_too_complex_to_measure_is_still_a_trap() {
+        let grid = grid();
         assert_eq!(po::try_area(&grid, FillRule::NonZero), Err(po::PathOpsError::TooComplex));
         assert!(!covers_nothing(&grid));
         assert!(!covers_nothing(&rectangle(Rect::new(0.0, 0.0, 10.0, 0.25))));
@@ -1745,10 +1839,10 @@ mod tests {
     #[test]
     fn shapes_without_any_visible_area_are_told_from_shapes_too_complex_to_trap() {
         let s = abutting();
-        assert!(!lost(&s, &visible(&s, &|_| vec![]).parts));
+        assert!(!lost(&s, &visible(&s, &|_| vec![]).unwrap().parts));
         assert!(lost(&s, &[PathData::default(), PathData::default()]));
         let flat = vec![src(Rect::new(0.0, 0.0, 50.0, 0.0), yellow()), src(Rect::new(0.0, 0.0, 0.0, 40.0), blue())];
-        assert!(!lost(&flat, &visible(&flat, &|_| vec![]).parts), "neither shape has an area to see");
+        assert!(!lost(&flat, &visible(&flat, &|_| vec![]).unwrap().parts), "neither shape has an area to see");
         let hair = vec![src(Rect::new(0.0, 0.0, 2000.0, 0.004), yellow())];
         assert!(!lost(&hair, &[PathData::default()]), "thinner than the precision");
     }

@@ -6,6 +6,7 @@ use super::{
     Node, NodeId, NodeKind, Obj, Paint, ParamCurve, ParamCurveNearest, PatternDef, Point, PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES,
     Shape, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2, clamp_between, ps_err,
 };
+use vectorcraft_doc::coarse_images::NEAREST_SIZE;
 use vectorcraft_doc::stroke_geometry::stretched::shown_scale;
 
 /// Most placements a pattern is drawn for so that its images have hard pixels where they are coarse.
@@ -310,6 +311,13 @@ impl Interp<'_> {
         }
     }
 
+    /// Warns when a pattern uses the swatch of its nearest size.
+    fn warn_nearest_size(&mut self, fallback: bool) {
+        if fallback {
+            self.out.warn(NEAREST_SIZE);
+        }
+    }
+
     /// A tiling pattern as a pattern swatch (made the first time): its `PaintProc` drawn in
     /// pattern space, one cell of `XStep` × `YStep` from the corner of its `BBox`; `m` maps pattern
     /// space onto the document.
@@ -342,7 +350,7 @@ impl Interp<'_> {
                 if !(t.proc.same(&key) && t.tile == tile && t.under == under) {
                     return false;
                 }
-                measured = measured.saturating_add(t.images.sizes.len() as u64);
+                measured = measured.saturating_add(t.images.sizes.count() as u64);
                 listed += 1;
                 let apart = (t.cell.determinant() / cell.determinant()).abs().ln().abs();
                 if other.is_none() || apart < nearest {
@@ -356,10 +364,12 @@ impl Interp<'_> {
         // Nested too deep to draw another, listed for as many placements as it can be, or too
         // costly to draw again, the pattern keeps that swatch.
         let costly = |t: &&Tiling| self.out.half_drawn() || !self.affords(t.cost);
+        let fallback = made.is_none();
         let made = made.or(other.filter(|t| deepest || listed >= MAX_PLACEMENTS || costly(t))).map(keep);
         let other = other.map(keep);
         self.spend(measured)?;
         if let Some((name, images, size, _)) = made {
+            self.warn_nearest_size(fallback);
             self.out.images.add(&images, m);
             self.out.sized |= size.is_some();
             return Ok(Paint::Pattern { pattern: name, xf });
@@ -373,8 +383,8 @@ impl Interp<'_> {
         // Drawn again, the cell leaves the stacks as they were: a pattern with one swatch runs its
         // `PaintProc` only once.
         let stacks = if other.is_some() {
-            self.spend_bytes(self.stack.len() + self.dicts.len())?;
-            Some((self.stack.clone(), self.dicts.clone()))
+            self.spend_bytes(self.stack.len() + self.dicts.len() + self.glyph_dicts.len())?;
+            Some((self.stack.clone(), self.dicts.clone(), self.glyph_dicts.clone()))
         } else {
             None
         };
@@ -423,8 +433,8 @@ impl Interp<'_> {
                 Ok(art) => art.is_empty() || !images.as_whole_as(&first) || self.out.half_drawn(),
                 Err(_) => true,
             };
-            if let Some((stack, dicts)) = stacks {
-                (self.stack, self.dicts) = (stack, dicts);
+            if let Some((stack, dicts, glyph_dicts)) = stacks {
+                (self.stack, self.dicts, self.glyph_dicts) = (stack, dicts, glyph_dicts);
             }
             if failed {
                 if art.is_err() {
@@ -438,6 +448,8 @@ impl Interp<'_> {
                 // What the cell changed since a `save` it left open goes with its art.
                 self.undo_saves(saves);
                 self.out.take_back(mark, &warned);
+                // The swatch was drawn for another size.
+                self.out.warn(NEAREST_SIZE);
                 self.out.images.add(&first, m);
                 self.out.sized |= first_size.is_some();
                 // The next use at this size finds the swatch without drawing the cell.

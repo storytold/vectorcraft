@@ -612,6 +612,9 @@ pub(super) struct Painters<'a> {
     converts: bool,
     converted_spots: &'a BTreeSet<String>,
     symbols: vectorcraft_doc::SymbolBoxes<'a>,
+    brushes: vectorcraft_brush::BrushLookup,
+    /// Measures the live effects in brush art.
+    brush_effects: effects::BrushArtBaker,
 }
 
 impl<'a> Painters<'a> {
@@ -630,6 +633,8 @@ impl<'a> Painters<'a> {
             converts,
             converted_spots,
             symbols: d.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
+            brushes: Default::default(),
+            brush_effects: Default::default(),
         };
         let knocks = d.layers_in_knockout_page();
         for layer in d.layers.iter().filter(|l| !draws_nothing(l, knocks(l.id))) {
@@ -641,17 +646,22 @@ impl<'a> Painters<'a> {
     }
 
     /// Where `n` can paint ([`reach`]), grown by as far as the art of its brushed strokes can
-    /// paint past them ([`vectorcraft_brush::reach`], as the renderer culls a brushed path), and for
-    /// art drawn from elsewhere (symbol instances and the like) or with effects, where the renderer
-    /// draws it, geometry effects included.
+    /// paint past them ([`vectorcraft_brush::reach`], as the renderer culls a brushed path, and the live
+    /// effects in that art), and for art drawn from elsewhere (symbol instances and the like) or with
+    /// effects, where the renderer draws it, geometry effects included. The effects of a group or layer draw
+    /// the brush art of its members too.
     fn reach(&self, n: &Node, drawn_elsewhere: bool) -> Option<Rect> {
-        let brush_pad = vectorcraft_brush::reach(&self.symbols, n);
-        let own = reach(n).map(|r| r.inflate(brush_pad, brush_pad));
         let effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
+        let brush_pad = vectorcraft_brush::reach(&self.symbols, n);
+        let live = if brush_pad > 0.0 || drawn_elsewhere || effects { self.brush_effects.reach(&self.symbols, &self.brushes, n) } else { 0.0 };
+        let own_pad = brush_pad + live;
+        let own = reach(n).map(|r| r.inflate(own_pad, own_pad));
         if !drawn_elsewhere && !effects {
             return own;
         }
-        let drawn = vectorcraft_render::effect_bounds(&self.symbols, n).map(|b| b.inflate(1.0, 1.0));
+        let members_pad = if effects { vectorcraft_brush::reach_within(&self.symbols, n) } else { 0.0 };
+        let pad = 1.0 + live + members_pad;
+        let drawn = vectorcraft_render::effect_bounds(&self.symbols, n).map(|b| b.inflate(pad, pad));
         match (own, drawn) {
             (Some(a), Some(b)) => Some(a.union(b)),
             (a, b) => a.or(b),
@@ -1019,6 +1029,38 @@ mod tests {
         let painters = Painters::of(&d, false, &none, &|_| false);
         let found: Vec<NodeId> = painters.near(Rect::new(55.0, 45.0, 60.0, 55.0)).map(|p| p.0).collect();
         assert_eq!(found, [id], "40 pt left of the line, under its nib");
+    }
+
+    /// The shadow of a group reaches as far as the brush art of its members does, with the live effects in that art.
+    #[test]
+    fn the_shadow_of_a_group_reaches_as_far_as_its_brush_art() {
+        use std::sync::Arc;
+
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_doc::Effect;
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        for (size, copy, at) in [(10.0, Some(1000), 2100.0), (300.0, None, 1220.0)] {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), look);
+            art.appearance.effects = copy.map(|dx| effect("distort.transform", json!({"moveH": dx}))).into_iter().collect();
+            let mut d = Document::new(200.0, 200.0);
+            vectorcraft_brush::store(&mut d, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let mut line = Node::path(
+                d.alloc_id(),
+                shapes::line((100.0, 40.0).into(), (100.0, 160.0).into()),
+                Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+            );
+            line.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(line)]);
+            group.appearance.effects = vec![effect("stylize.dropShadow", json!({"x": 1000, "y": 0, "blur": 0}))];
+            let layer = d.layers[0].id;
+            let id = d.insert(Some(layer), 0, group).unwrap();
+            let none = BTreeSet::new();
+            let painters = Painters::of(&d, false, &none, &|_| false);
+            let found = painters.near(Rect::new(at, 90.0, at + 2.0, 110.0)).any(|p| p.0 == id && p.1.x1 >= at);
+            assert!(found, "the shadow of {size} pt stamps at {at}");
+        }
     }
 
     #[test]

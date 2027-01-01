@@ -9,6 +9,7 @@ use kurbo::Shape;
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_doc::cmyk::reserved;
+use vectorcraft_doc::coarse_images::coarse;
 use vectorcraft_doc::separated::{MAX_NAME, Separated};
 use vectorcraft_doc::source_icc::cmyk_source;
 
@@ -133,11 +134,13 @@ const DEPTHS: [u8; 6] = [1, 2, 4, 8, 12, 16];
 
 /// Why an image is missing.
 pub(crate) const TOO_LARGE: &str = "images too large to read were left out";
+/// The warning for an image whose pixels make no picture.
+pub(crate) const IMAGE_UNREAD: &str = "an image that couldn't be read was left out";
 /// Why an image is at a lower resolution than the file's.
-const REDUCED: &str = "images of more than 67 million pixels were read at a lower resolution";
+pub(crate) const REDUCED: &str = "images of more than 67 million pixels were read at a lower resolution";
 
 /// Why an image in several inks has none of its spot inks.
-const LOST_INKS: &str = "images that mix spot inks came in as RGB where their inks couldn't be kept as plates";
+pub(crate) const LOST_INKS: &str = "images that mix spot inks came in as RGB where their inks couldn't be kept as plates";
 
 /// Most distinct colours an image converts through a tint transform.
 const MAX_TINTS: usize = 1 << 16;
@@ -1715,7 +1718,7 @@ impl Interp<'_> {
                 return Ok(());
             }
             let Some(png) = gray_png(img.w, img.h, img.rgba) else {
-                self.out.warn("an image that couldn't be read was left out");
+                self.out.warn(IMAGE_UNREAD);
                 return Ok(());
             };
             // A mask painted in a solid color is colorized by it, as the `.ai` reader opens one and
@@ -1744,7 +1747,7 @@ impl Interp<'_> {
             return Ok(());
         };
         let Some(png) = crate::import::png(&rgba) else {
-            self.out.warn("an image that couldn't be read was left out");
+            self.out.warn(IMAGE_UNREAD);
             return Ok(());
         };
         self.add_image(ImageBlob::new("image/png", png), img.w, img.h, xf, mask, pixelated)
@@ -1798,21 +1801,6 @@ impl Interp<'_> {
         art.id = self.out.doc.alloc_id();
         Some(OpacityMask::new(art, true))
     }
-}
-
-/// Points across an image's samples from which they are coarse ([`coarse`]): 36 samples an inch.
-const COARSE_SAMPLE: f64 = 2.0;
-
-/// Are the samples of an image coarse, which `xf` maps into the document: each at least
-/// [`COARSE_SAMPLE`] across both ways? PostScript paints an enlarged image without `Interpolate`
-/// (PLRM 3rd ed. §4.10, false when an image dictionary leaves it out) with hard pixels, which show
-/// in such an image at the document's own size. A finer one (a photo) is smoothed when the view
-/// enlarges it, as placed images are, and keeps its smooth reduced views.
-pub(crate) fn coarse(xf: Affine) -> bool {
-    let [a, b, c, d, ..] = xf.as_coeffs();
-    // `xf` comes from inverted matrices: a size within rounding of the limit counts as at it.
-    let wide = |v: f64| v >= COARSE_SAMPLE - 1e-6;
-    wide(a.hypot(b)) && wide(c.hypot(d))
 }
 
 /// The display RGB of an image's `color` in `space`: what a fill in the color shows. The inks of an

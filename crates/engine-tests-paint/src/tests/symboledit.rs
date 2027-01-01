@@ -297,6 +297,184 @@ fn leaving_right_after_a_batch_that_edited_and_entered_keeps_its_edits() {
     assert!(close(bounds(&s, second), Rect::new(260.0, 180.0, 340.0, 220.0)), "{:?}", bounds(&s, second));
 }
 
+/// Leaving without an edit of the symbol keeps the step of a batch that entered and then changed other
+/// art. It takes the step back when the batch gave other art the fill it had, made another symbol current,
+/// which is no undo step, or changed the color of the editing layer, which goes with the mode.
+#[test]
+fn leaving_keeps_a_batch_that_entered_only_when_it_changed_other_art() {
+    let cases = [
+        ("the same fill", "#ff0000", 0),
+        ("another current symbol", "#ff0000", 0),
+        ("another color of the editing layer", "#ff0000", 0),
+        ("a new fill", "#00ff00", 2),
+    ];
+    for (then, color, steps_added) in cases {
+        let (mut s, first, square) = instance_and_red_square();
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+        run(&mut s, "symbol.new", json!({"name": "Small"}));
+        run(&mut s, "symbol.setCurrent", json!({"name": "Box"}));
+        let steps = s.doc().unwrap().history.undo.len();
+        let second = match then {
+            "another current symbol" => json!({"command": "symbol.setCurrent", "params": {"name": "Small"}}),
+            "another color of the editing layer" => json!({"command": "layer.setProps", "params": {"color": "#123456"}}),
+            _ => json!({"command": "paint.setFill", "params": {"ids": [square.0], "color": color}}),
+        };
+        run(&mut s, "command.batch", json!({"commands": [{"command": "symbol.edit", "params": {"id": first.0}}, second]}));
+        run(&mut s, "symbol.exitEditing", json!({}));
+        let st = s.doc().unwrap();
+        assert!(st.doc.symbol_edit.is_none(), "{then}");
+        assert_eq!(st.history.undo.len(), steps + steps_added, "{then}");
+        assert_eq!(fill_of(&s, square), color, "{then}");
+    }
+}
+
+/// A new fill and then the old one again leave nothing of a batch that entered, so leaving takes its step
+/// back. An undo group keeps its step for each edit made in it, also for one that a later edit takes back.
+#[test]
+fn leaving_counts_canceling_edits_in_an_undo_group_but_not_in_a_batch() {
+    for (batch, steps_added) in [(true, 0), (false, 2)] {
+        let (mut s, first, square) = instance_and_red_square();
+        let steps = s.doc().unwrap().history.undo.len();
+        let commands = [
+            ("symbol.edit", json!({"id": first.0})),
+            ("paint.setFill", json!({"ids": [square.0], "color": "#00ff00"})),
+            ("paint.setFill", json!({"ids": [square.0], "color": "#ff0000"})),
+        ];
+        if batch {
+            let commands = commands.map(|(command, params)| json!({"command": command, "params": params}));
+            run(&mut s, "command.batch", json!({"commands": commands}));
+        } else {
+            run(&mut s, "edit.undoGroup.begin", json!({}));
+            for (command, params) in commands {
+                run(&mut s, command, params);
+            }
+            run(&mut s, "edit.undoGroup.end", json!({}));
+        }
+        run(&mut s, "symbol.exitEditing", json!({}));
+        let st = s.doc().unwrap();
+        assert!(st.doc.symbol_edit.is_none(), "batch: {batch}");
+        assert_eq!(st.history.undo.len(), steps + steps_added, "batch: {batch}");
+        assert_eq!(fill_of(&s, square), "#ff0000", "batch: {batch}");
+    }
+}
+
+/// Leaving in the undo group that entered and changed other art keeps the change in the group's one step.
+#[test]
+fn leaving_in_the_group_that_entered_keeps_other_art_changed_in_it() {
+    let (mut s, first, square) = instance_and_red_square();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    run(&mut s, "edit.undoGroup.begin", json!({}));
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "paint.setFill", json!({"ids": [square.0], "color": "#00ff00"}));
+    run(&mut s, "symbol.exitEditing", json!({}));
+    run(&mut s, "edit.undoGroup.end", json!({}));
+    let st = s.doc().unwrap();
+    assert!(st.doc.symbol_edit.is_none());
+    assert_eq!(st.history.undo.len(), steps + 1);
+    assert_eq!(fill_of(&s, square), "#00ff00");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// A batch can change other art and then leave the mode that an earlier step entered. The change stays. Only the
+/// leaving is an undo step: undoing it goes back into the mode and keeps the change, and the Undo after that
+/// gives the document from before the mode.
+#[test]
+fn a_batch_that_changes_other_art_and_leaves_keeps_the_change() {
+    for leave in ["symbol.exitEditing", "object.exitIsolation"] {
+        let (mut s, first, square) = instance_and_red_square();
+        let before = s.doc().unwrap().doc.clone();
+        run(&mut s, "symbol.edit", json!({"id": first.0}));
+        let commands = json!([
+            {"command": "paint.setFill", "params": {"ids": [square.0], "color": "#00ff00"}},
+            {"command": leave, "params": {}},
+        ]);
+        run(&mut s, "command.batch", json!({"commands": commands}));
+        let left = s.doc().unwrap().doc.clone();
+        assert!(left.symbol_edit.is_none(), "{leave}");
+        assert_eq!(fill_of(&s, square), "#00ff00", "{leave}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "{leave}: the first Undo");
+        assert_eq!(fill_of(&s, square), "#00ff00", "{leave}: the first Undo");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, before, "{leave}: the second Undo");
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, left, "{leave}: Redo");
+    }
+}
+
+/// A batch that enters the mode, changes other art and leaves again keeps the change and adds one undo step, the
+/// leaving: undoing it goes back into the mode and keeps the change.
+#[test]
+fn a_batch_that_enters_changes_other_art_and_leaves_keeps_the_change() {
+    for leave in ["symbol.exitEditing", "object.exitIsolation"] {
+        let (mut s, first, square) = instance_and_red_square();
+        let steps = s.doc().unwrap().history.undo.len();
+        let commands = json!([
+            {"command": "symbol.edit", "params": {"id": first.0}},
+            {"command": "paint.setFill", "params": {"ids": [square.0], "color": "#00ff00"}},
+            {"command": leave, "params": {}},
+        ]);
+        run(&mut s, "command.batch", json!({"commands": commands}));
+        let left = s.doc().unwrap().doc.clone();
+        assert!(left.symbol_edit.is_none(), "{leave}");
+        assert_eq!(fill_of(&s, square), "#00ff00", "{leave}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{leave}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "{leave}: Undo");
+        assert_eq!(fill_of(&s, square), "#00ff00", "{leave}: Undo");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, left, "{leave}: Redo");
+    }
+}
+
+/// Leaving keeps the entering group's step when a joined scope commits a fill change or when
+/// canceling the scope restores a fill the group changed before the scope began.
+#[test]
+fn leaving_keeps_the_edits_of_a_joined_undo_scope_unless_it_is_canceled() {
+    let [red, green] = ["#ff0000", "#00ff00"];
+    for (before_scope, in_scope, canceled, color, steps_added) in
+        [(red, green, false, green, 2), (red, green, true, red, 0), (green, red, true, green, 2)]
+    {
+        let (mut s, first, square) = instance_and_red_square();
+        let steps = s.doc().unwrap().history.undo.len();
+        run(&mut s, "edit.undoGroup.begin", json!({}));
+        run(&mut s, "symbol.edit", json!({"id": first.0}));
+        if before_scope != red {
+            run(&mut s, "paint.setFill", json!({"ids": [square.0], "color": before_scope}));
+        }
+        let scope = s.begin_undo_scope().unwrap();
+        run(&mut s, "paint.setFill", json!({"ids": [square.0], "color": in_scope}));
+        s.end_undo_scope(scope, canceled);
+        assert_eq!(fill_of(&s, square), color, "{before_scope}, canceled: {canceled}");
+        run(&mut s, "edit.undoGroup.end", json!({}));
+        run(&mut s, "symbol.exitEditing", json!({}));
+        assert_eq!(fill_of(&s, square), color, "{before_scope}, canceled: {canceled}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + steps_added, "{before_scope}, canceled: {canceled}");
+    }
+}
+
+/// Undoing a group that entered and changed other art, then entering again and leaving without an edit,
+/// keeps the group's change for Redo and for leaving after it.
+#[test]
+fn leaving_after_redoing_a_group_that_entered_keeps_other_art_changed_in_it() {
+    let (mut s, first, square) = instance_and_red_square();
+    run(&mut s, "edit.undoGroup.begin", json!({}));
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "paint.setFill", json!({"ids": [square.0], "color": "#00ff00"}));
+    run(&mut s, "edit.undoGroup.end", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "symbol.exitEditing", json!({}));
+    assert_eq!(fill_of(&s, square), "#ff0000", "the group is still undone");
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "symbol.exitEditing", json!({}));
+    assert!(s.doc().unwrap().doc.symbol_edit.is_none());
+    assert_eq!(fill_of(&s, square), "#00ff00");
+}
+
 /// While a symbol is edited, `symbol.place` with `parent`, and a script's `symbolItems.add()` on
 /// another layer, put an instance of that symbol on the layer they name, and the symbol's art and
 /// the editing layer stay as they were.
@@ -464,6 +642,38 @@ fn redefining_with_locked_art_keeps_the_text_edit_open() {
     assert!(error.contains("hidden or locked"), "{error}");
     assert!(s.tool_wants_text());
     assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// Redefining a symbol while another symbol that holds an instance of it is edited scales that instance
+/// once, on the editing layer and in the stored art, also after the mode is left.
+#[test]
+fn redefining_a_symbol_in_the_art_being_edited_scales_its_instance_once() {
+    let (mut s, first, _) = two_instances();
+    let plain = id(&run(&mut s, "shape.rectangle", json!({"x": 10, "y": 200, "width": 30, "height": 30})));
+    let wide = id(&run(&mut s, "shape.rectangle", json!({"x": 100, "y": 220, "width": 120, "height": 20})));
+    let card = id(&run(&mut s, "symbol.new", json!({"name": "Card", "ids": [first.0, plain.0]})));
+    // The transform of the instance of Box in `nodes`.
+    let nested = |nodes: &[std::sync::Arc<Node>]| {
+        nodes.iter().find_map(|n| match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } if symbol == "Box" => Some(*xf),
+            _ => None,
+        })
+    };
+    let stored = |s: &Session| nested(s.doc().unwrap().doc.symbol("Card").unwrap().art.children().unwrap()).unwrap();
+    let near = |a: craft_geom::Affine, b: craft_geom::Affine| a.as_coeffs().iter().zip(b.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9);
+    let was = stored(&s);
+    run(&mut s, "symbol.edit", json!({"id": card.0}));
+
+    run(&mut s, "symbol.update", json!({"name": "Box", "ids": [wide.0], "keepArt": true}));
+    // Box was 80 × 40, and its new art is 120 × 20.
+    let scaled = was * craft_geom::Affine::scale_non_uniform(1.5, 0.5);
+    let d = &s.doc().unwrap().doc;
+    let edit = d.symbol_edit.as_ref().expect("Card is still edited");
+    let on_layer = nested(d.node(edit.layer).unwrap().children().unwrap()).unwrap();
+    assert!(near(on_layer, edit.xf * scaled), "{on_layer:?} for {scaled:?}");
+    assert!(near(stored(&s), scaled), "{:?} for {scaled:?}", stored(&s));
+    run(&mut s, "symbol.exitEditing", json!({}));
+    assert!(near(stored(&s), scaled), "{:?} for {scaled:?} after the edit", stored(&s));
 }
 
 /// Redefining the symbol being edited with `keepArt: true` also leaves symbol editing mode in the

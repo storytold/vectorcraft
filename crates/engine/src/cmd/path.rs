@@ -22,6 +22,7 @@ use super::{
     has_selection, ids_param, index_opt, number_or, object_param, ok, str_param, switch_or, targets,
 };
 use crate::EngineError;
+use crate::history::TransformAgain;
 
 mod edges;
 mod follow;
@@ -142,7 +143,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert Anchor Points",
             [],
             None,
-            "{to: \"corner\"|\"smooth\"} convert the direct-selected anchors (all anchors of fully selected paths, every point of a selected blend's spine; a spine from Replace Spine changes only its handles, its points and the keys' spread along it staying as they are) as one undo step: corner retracts both handles, smooth pulls handles in line with the neighbours, or with the anchor's curves where both neighbours are at one point (across them where the path turns straight back); a smooth anchor with both handles keeps them, and an anchor with no direction there, such as a single point, stays as it is",
+            "{to: \"corner\"|\"smooth\"} convert the direct-selected anchors (all anchors of fully selected paths, every point of a selected blend's spine; a spine from Replace Spine changes only its handles, its points and the keys' spread along it staying as they are) as one undo step: corner retracts both handles, smooth pulls handles in line with the neighbours, or with the anchor's curves where both neighbours are at one point (across them where the path turns straight back); a smooth anchor with both handles keeps them, and an anchor with no direction there, such as a single point, stays as it is. When every anchor already has the requested form, a live shape stays live and the command records no undo step",
             has_selection,
             convert_anchors
         ),
@@ -779,8 +780,9 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
     // Transform Again repeats a move that moved something; a drag records it when it commits. A
     // move that held segments' anchors, bent a curve or left other points of a mesh in place is not one
     // move of the selection.
+    let in_batch = s.batch_stash.is_some();
     let st = s.doc_mut()?;
-    if !held && bends.is_empty() && by_points.is_empty() && st.interaction.is_none() && (d.x != 0.0 || d.y != 0.0) {
+    if !held && bends.is_empty() && by_points.is_empty() && TransformAgain::keeps_step(st, in_batch) && (d.x != 0.0 || d.y != 0.0) {
         let mut options = json!({ "copy": false, "patterns": sc.patterns, "interpolate": interpolate });
         if drawn {
             options["drawn"] = json!(true);
@@ -794,7 +796,8 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         if by_guides != d {
             options[crate::history::GUIDE_STEP] = json!([by_guides.x, by_guides.y]);
         }
-        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Matrix(craft_geom::Affine::translate(d), options)), None);
+        let again = crate::LastTransform::Matrix(craft_geom::Affine::translate(d), options);
+        TransformAgain::record_step(st, in_batch, true, Some(again), None);
     }
     ok()
 }
@@ -3757,14 +3760,21 @@ fn convert_anchors(s: &mut Session, p: &Value) -> Result<Value> {
 fn convert_points(s: &mut Session, targets: &AnchorTargets, blends: &[NodeId], smooth: bool) -> Result<()> {
     s.edit("Convert Anchor Points", |d, _| {
         for (id, v) in targets {
+            // Every point is worked out from the path as it was, so the order does not matter.
+            let changed: Vec<(usize, usize, Anchor)> = d.node(*id).and_then(Node::path_data).map_or_else(Vec::new, |path| {
+                let to = |&(si, ai): &(usize, usize)| {
+                    let sp = path.subpaths.get(si)?;
+                    converted_point(sp, ai, smooth).filter(|to| sp.anchors.get(ai) != Some(to)).map(|to| (si, ai, to))
+                };
+                v.iter().filter_map(to).collect()
+            });
+            // A live shape whose points all stay as they are stays live.
+            if changed.is_empty() {
+                continue;
+            }
             let path = path_mut(d, *id)?;
-            // Every point is worked out from the path as it was, so the order does not matter. The
-            // copy shares its anchors with the document's undo state.
-            let before = path.clone();
-            for &(si, ai) in v {
-                if let Some(to) = before.subpaths.get(si).and_then(|sp| converted_point(sp, ai, smooth))
-                    && let Some(a) = path.subpaths.get_mut(si).and_then(|sp| sp.anchors.get_mut(ai))
-                {
+            for (si, ai, to) in changed {
+                if let Some(a) = path.subpaths.get_mut(si).and_then(|sp| sp.anchors.get_mut(ai)) {
                     *a = to;
                 }
             }

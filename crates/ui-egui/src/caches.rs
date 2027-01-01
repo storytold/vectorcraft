@@ -200,6 +200,8 @@ pub struct CanvasCache {
     /// Measure Type by Glyph Bounds), with the stroke trimming key for preview bounds, and for
     /// Keep Bounding Box Square to the Page.
     pub selection_box: Option<((SelectionBoxKey, bool), Option<vectorcraft_doc::OrientedBox>)>,
+    /// [`VectorcraftApp::key_object_box`], keyed as `selection_box` is.
+    pub(crate) key_object_box: Option<KeyObjectBoxCache>,
     /// [`VectorcraftApp::selection_angle`] for (document uid, revision), while Keep Bounding Box
     /// Square to the Page is on.
     pub(crate) selection_angle: Option<((u64, u64), f64)>,
@@ -298,6 +300,8 @@ pub struct CanvasCache {
     /// Escape cancelled the tool's press while the button is still down: its release still sends the tool its Up,
     /// which gives back a selection tool Cmd lent.
     pub escaped_press: bool,
+    /// Command IDs for the B chords a Rotate drag took. Ignore their repeats until a fresh press.
+    pub drag_took: Vec<String>,
     /// The press of a tool that samples the screen when it is let go outside the window
     /// (`tool_adapter::ScreenPress`), while the button is down.
     pub(crate) screen_press: Option<canvas::ScreenPress>,
@@ -397,7 +401,7 @@ pub struct CanvasCache {
     /// What the Image Trace panel traces, for (document uid, revision).
     pub(crate) trace_target: Option<((u64, u64), Arc<crate::panels::image_trace::Target>)>,
     /// The Repeater panel's information, for its key.
-    pub(crate) repeater_info: Option<(crate::panels::repeater::InfoKey, Option<serde_json::Value>)>,
+    pub(crate) repeater_info: Option<(crate::panels::repeater::InfoKey, crate::panels::repeater::SelectionInfo)>,
     /// Whether Make Repeater can run or why it refuses, for the panel's key.
     pub(crate) repeater_make: Option<(crate::panels::repeater::MakeKey, Result<(), String>)>,
     /// The source and symbol chosen in the Repeater panel, for the Repeater it shows.
@@ -410,7 +414,8 @@ pub struct CanvasCache {
     pub(crate) css_shown: Option<(crate::panels::css_properties::CssKey, Arc<crate::panels::css_properties::Shown>)>,
     /// The SVG Options dialog's SVG code, for every input it reads (compared with `==`).
     pub(crate) svg_code: Option<(crate::dialogs::svg_options::SvgCodeKey, Arc<str>)>,
-    /// The Export for Screens dialog's artboard thumbnails, by document uid, revision and stroke trimming key.
+    /// The Export for Screens dialog's artboard thumbnails, by
+    /// [`artboards_key`](vectorcraft_ui_dialogs::export_for_screens::artboards_key).
     pub artboard_thumbs: Option<ArtboardThumbsCache>,
     /// The families the document uses, for the document's fonts key.
     pub document_families: Option<(FontsKey, Arc<[String]>)>,
@@ -468,6 +473,9 @@ pub(crate) struct PatchCache {
 
 /// Document UID, revision, bounds measure, and the stroke trimming key for preview bounds.
 pub type SelectionBoxKey = (u64, u64, vectorcraft_effects::preview::Measure, Option<u64>);
+
+/// The selection box cache key and the eligible key object with its measured box.
+pub(crate) type KeyObjectBoxCache = ((SelectionBoxKey, bool), Option<(vectorcraft_doc::NodeId, vectorcraft_doc::OrientedBox)>);
 
 /// [`CanvasCache::doc_info`]: (document uid, revision, selection only, whether Objects is shown
 /// (and so the paths' area asked for), the Artboard tool's options, whether the installed fonts are

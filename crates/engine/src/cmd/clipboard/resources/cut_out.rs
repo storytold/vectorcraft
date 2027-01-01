@@ -20,10 +20,12 @@ use super::super::super::textstyles::{NORMAL_CHAR, NORMAL_PARA};
 use super::{Brushes, Defs, Ref, Res, Source, Used, appearance_filter_names, node_filter_names};
 
 /// A copy of `doc` for a file or the clipboard, with `layers`, which hold some of its objects, in
-/// place of its own, and with only the resources those objects use ([`with_used_resources`]).
+/// place of its own, with the threads of the frames they hold ([`crate::cmd::threads::keep_held_frames`])
+/// and with only the resources those objects use ([`with_used_resources`]).
 pub(in crate::cmd) fn cut_to_layers(doc: &Document, layers: Vec<Arc<Node>>) -> Document {
     let mut d = doc.clone();
     d.layers = layers;
+    crate::cmd::threads::keep_held_frames(&mut d);
     with_used_resources(d)
 }
 
@@ -35,7 +37,7 @@ pub(in crate::cmd) fn cut_to_layers(doc: &Document, layers: Vec<Arc<Node>>) -> D
 /// with the resources they use. The settings that decide how the objects are drawn stay too.
 /// A save leaves out the images that nothing in the document shows.
 fn with_used_resources(mut d: Document) -> Document {
-    let held = drop_other_records(&mut d);
+    let mut held = drop_other_records(&mut d);
     let library = OnceCell::new();
     // An open path in brush art can use a fill that is hidden now.
     let stored = |d: &Document| {
@@ -52,6 +54,9 @@ fn with_used_resources(mut d: Document) -> Document {
     let plates_unknown = d.images.iter().any(|(key, blob)| blob.is_proxy() && used.has(Res::Image, key));
     let keeps = |w: &Swatch| used.keeps(w) || plates_unknown && w.spot;
     let swatches: HashSet<String> = d.swatches_iter().filter(|w| keeps(w)).map(|w| w.name.clone()).collect();
+    if d.unknown.contains_key(Document::SYMBOL_SET_DENSITY_KEY) {
+        hold_stored(&d, &used, &brushes, &mut held);
+    }
     d.unknown = used_records(&d.unknown, &used, &brushes, &swatches, &held).into();
     d.symbols.retain(|s| used.has(Res::Symbol, &s.name));
     d.patterns.retain(|p| used.has(Res::Pattern, &p.name));
@@ -141,6 +146,22 @@ fn drop_other_records(d: &mut Document) -> HashSet<NodeId> {
     d.print_setup = None;
     d.extra.clear();
     held
+}
+
+/// Adds to `held` the ids of the objects in the opacity masks on the layers of `d`, and in the art of the
+/// symbols, patterns and graph designs `used`, of `brushes`, the brushes used, and of the tile that pattern
+/// editing's Cancel puts back.
+fn hold_stored(d: &Document, used: &Used, brushes: &[Brush], held: &mut HashSet<NodeId>) {
+    let symbols = d.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).map(|s| &s.art);
+    let designs = d.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).map(|g| &g.art);
+    let original = d.pattern_edit.iter().filter_map(|edit| edit.original.as_ref());
+    let patterns = d.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).chain(original).flat_map(|p| &p.art);
+    let art = d.layers.iter().chain(symbols).chain(designs).chain(patterns).map(|art| &**art);
+    for art in art.chain(brushes.iter().flat_map(Brush::art)) {
+        walk_with_masks(art, &mut |n| {
+            held.insert(n.id);
+        });
+    }
 }
 
 /// The entries of `records` ([`Document::unknown`]) for the resources `used`, the perspective grid,
@@ -477,6 +498,42 @@ mod tests {
         assert_eq!(d.unknown[key], json!({"2": 2.0}));
     }
 
+    /// The density of a set in the art of a symbol stays with the symbol, and one in an opacity mask with
+    /// the masked object.
+    #[test]
+    fn symbol_set_densities_stay_for_the_stored_art_that_stays() {
+        let mask = vectorcraft_doc::OpacityMask::new(filled(3, Paint::None), true);
+        let mut d = doc_of(vec![instance(2, "Card").with_mask(Some(Box::new(mask)))]);
+        d.symbols = vec![symbol("Card", filled(4, Paint::None)), symbol("Unused", filled(5, Paint::None))];
+        let key = Document::SYMBOL_SET_DENSITY_KEY;
+        d.unknown.insert(key.into(), json!({"3": 3.0, "4": 4.0, "5": 5.0}));
+
+        let d = with_used_resources(d);
+        assert_eq!(d.unknown[key], json!({"3": 3.0, "4": 4.0}));
+    }
+
+    /// The density of a set in the art of a brush stays while an object uses the brush.
+    #[test]
+    fn symbol_set_densities_stay_for_the_art_of_the_brushes_used() {
+        let mut brushed = filled(2, Paint::None);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Leaves".into());
+        brushed.appearance = look.into();
+        let mut d = doc_of(vec![brushed]);
+        let brush = |name: &str, id: u64| {
+            let mut b = vectorcraft_brush::defaults().iter().find(|b| !b.art().is_empty()).unwrap().clone();
+            b.name = name.into();
+            b.art_mut().into_iter().for_each(|art| *art = filled(id, Paint::None));
+            b
+        };
+        vectorcraft_brush::store(&mut d, &[brush("Leaves", 20), brush("Unused", 30)]);
+        let key = Document::SYMBOL_SET_DENSITY_KEY;
+        d.unknown.insert(key.into(), json!({"20": 2.0, "30": 3.0}));
+
+        let d = with_used_resources(d);
+        assert_eq!(d.unknown[key], json!({"20": 2.0}));
+    }
+
     /// The document's redefined Normal styles decide how type without other styles looks.
     #[test]
     fn styles_stay_when_used_and_the_normal_styles_always() {
@@ -596,7 +653,8 @@ mod tests {
         }
     }
 
-    /// The pattern being edited stays while its editing layer does, as the layer is drawn by it.
+    /// The pattern being edited stays while its editing layer does, as the layer is drawn by it, and so do
+    /// the Symbol Set Densities of the tile that Cancel puts back.
     #[test]
     fn the_pattern_being_edited_stays_with_its_layer() {
         for (layer, kept) in [(NodeId(1), vec!["Tile"]), (NodeId(50), vec![])] {
@@ -605,8 +663,11 @@ mod tests {
             d.swatches.push(ink("Red"));
             let original = Some(PatternDef::new("Tile", vec![Arc::new(filled(17, linked("Red")))]));
             d.pattern_edit = Some(PatternEdit { pattern: "Tile".into(), layer, original });
+            let key = Document::SYMBOL_SET_DENSITY_KEY;
+            d.unknown.insert(key.into(), json!({"17": 2.0}));
             let d = with_used_resources(d);
             assert_eq!(names(&d.patterns, |p| &p.name), kept);
+            assert_eq!(d.unknown.get(key).is_some(), !kept.is_empty(), "the density of a set in that tile");
             // Cancel puts the tile from before the edit back, with its swatch.
             assert_eq!(names(&d.swatches, |w| &w.name).contains(&"Red"), !kept.is_empty());
             assert_eq!(d.pattern_edit.and_then(|edit| edit.original).is_some(), !kept.is_empty());

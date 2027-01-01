@@ -17,8 +17,8 @@ use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::inks::{Link, StopPlates, inks, plates, spot_color, stop_inks, tree_blends_on_spot_ink, visit_node_colors};
 use vectorcraft_doc::overprint::{
     DiscardWhite, OverprintBlack, any_overprints, clear_overprints, colorized_shown_key, darken_overprints_except, image_overprints_whole,
-    image_row_draws, is_black_ink, is_colorized_image, knockout_shape_of, knocks_out_as_painted, only_knocks_out, over_knockout_shape,
-    refuses_colorize,
+    image_row_draws, is_black_ink, is_colorized_image, knockout_shape_of, knocks_out_as_painted, mode_overprints, only_knocks_out,
+    over_knockout_shape, refuses_colorize,
 };
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::repeater_template::template_name_in;
@@ -253,7 +253,7 @@ pub fn with_own_mask_art(doc: &Document) -> Option<(Document, MaskCopies)> {
 /// keep their swatch links. An amount of cyan, magenta or yellow up to half a percent beside a 100%
 /// black is left out, as an overprinting black's is on a PostScript plate ([`Separator::no_ink`]).
 /// The document's `brush_plate` converts the art of brushes, which is made while drawing from the
-/// strokes' own paints ([`keep_brush_paints`]).
+/// strokes' own paints ([`keep_brush_paints`]). It hides remaining color adjustments after conversion.
 pub(super) fn in_rip_document(doc: &Document, set: &PrintSettings) -> Document {
     let colors = Separator::new(doc, set, true).colors;
     let mut d = without_converted_spots(doc, set);
@@ -262,13 +262,24 @@ pub(super) fn in_rip_document(doc: &Document, set: &PrintSettings) -> Document {
     let mask_brushes = MaskBrushes::new(doc);
     let mut placed = mask_brushes.used_placed_art(doc);
     let mut masks = MaskArt::new(doc, &mask_brushes, placed.iter().map(|(_, art)| art));
-    let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
-    let tiles = d.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
-    for n in d.layers.iter_mut().chain(symbols).chain(tiles).chain(placed.iter_mut().map(|(_, n)| n)) {
+    // The effects in stamped symbols apply before the ink conversion.
+    let keep_stamp_symbols = mask_brushes.stamps_with_effects(doc);
+    let mut brush_symbols = BTreeMap::new();
+    let layers = d.layers.iter_mut().map(|n| (None, n));
+    let symbols = d.symbols.iter_mut().map(|s| (Some(s.name.as_str()), &mut s.art));
+    let tiles = d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()).map(|n| (None, n));
+    for (symbol, n) in layers.chain(symbols).chain(tiles).chain(placed.iter_mut().map(|(_, n)| (None, n))) {
         keep_mask_pixels(n, &mut masks);
+        let stamped = symbol.filter(|_| keep_stamp_symbols);
+        if let Some(name) = stamped {
+            brush_symbols.entry(name.to_owned()).or_insert_with(|| n.clone());
+        }
         let n = Arc::make_mut(n);
         keep_brush_paints(n, false);
         colors.composite(doc, n);
+        if stamped.is_some() {
+            vectorcraft_effects::hide_adjustments(n);
+        }
     }
     for (key, art) in placed {
         d.set_placed_art(&key, art);
@@ -276,7 +287,14 @@ pub(super) fn in_rip_document(doc: &Document, set: &PrintSettings) -> Document {
     masks.finish(&mut d, BTreeMap::new());
     let swatches = swatch_document(doc);
     let discard_white = DiscardWhite::of(&d);
-    d.brush_plate = Some(vectorcraft_doc::BrushPlate::postscript(move |piece| colors.composite(&swatches, piece), discard_white, BTreeMap::new()));
+    d.brush_plate = Some(vectorcraft_doc::BrushPlate::postscript(
+        move |piece| {
+            colors.composite(&swatches, piece);
+            vectorcraft_effects::hide_adjustments(piece);
+        },
+        discard_white,
+        brush_symbols,
+    ));
     d
 }
 
@@ -1049,6 +1067,8 @@ impl<'a> Separator<'a> {
         self.colors.node(self.doc, plate, n);
     }
 
+    /// Convert brush pieces after baking their effects in their source colors. Hide any remaining
+    /// color adjustments on the converted art so they cannot change the plate's ink.
     fn brush_plate(&self, plate: &str, discard_white: DiscardWhite, symbols: BTreeMap<String, Arc<Node>>) -> vectorcraft_doc::BrushPlate {
         let colors = self.colors.clone();
         let swatches = self.brush_swatches.get_or_init(|| Arc::new(swatch_document(self.doc))).clone();
@@ -1063,13 +1083,21 @@ impl<'a> Separator<'a> {
                     let separator = Separator::with_colors(&swatches, colors.clone(), true);
                     separator.clear_inkless_overprints(&plate, piece, &policy, &|_| false, false, false);
                     separator.node(&plate, piece);
+                    vectorcraft_effects::hide_adjustments(piece);
                 },
                 discard_white,
                 symbols,
             )
             .with_overprinting_files(self.overprinting_tiles.stamps.clone())
         } else {
-            vectorcraft_doc::BrushPlate::with_source_symbols(move |piece| colors.node(&swatches, &plate, piece), Some(discard_white), symbols)
+            vectorcraft_doc::BrushPlate::with_source_symbols(
+                move |piece| {
+                    colors.node(&swatches, &plate, piece);
+                    vectorcraft_effects::hide_adjustments(piece);
+                },
+                Some(discard_white),
+                symbols,
+            )
         };
         made.on_spot_ink(spot)
     }
@@ -1493,7 +1521,8 @@ impl<'a> Separator<'a> {
         let mut masks = MaskArt::new(source, mask_brushes, placed.iter().map(|(_, art)| art));
         let brushes = BrushLookup::default();
         let defer_stroke = |st: &StrokeLayer| brushes.stroke(source, st).is_some();
-        let keep_stamp_symbols = (self.postscript || source.setup.discard_white_overprint) && mask_brushes.uses_symbols();
+        let effects = mask_brushes.stamps_with_effects(source);
+        let keep_stamp_symbols = effects || (mask_brushes.uses_symbols() && (self.postscript || source.setup.discard_white_overprint));
         let mut brush_symbols = BTreeMap::new();
         let spot_ink = spot_plate(plate);
         if spot_ink {
@@ -1550,6 +1579,10 @@ impl<'a> Separator<'a> {
                 darken_overprints_except(n, &discard_white, &d.images, &defer_stroke);
             }
             self.node(plate, Arc::make_mut(n));
+            // A stamp past the limits on what effects make draws this art, in the plate's ink.
+            if effects && symbol.is_some() {
+                vectorcraft_effects::hide_adjustments(Arc::make_mut(n));
+            }
             keep_colorized_pixels(n, &d.images, &mut colorized, &mut masks.taken);
         }
         for (key, art) in &placed {
@@ -1971,41 +2004,53 @@ pub(super) fn reserve_brush_names(doc: &Document, taken: &mut BTreeSet<String>) 
 
 /// Whether a file that keeps overprints marks any art of `doc` that the layers show, in the brush tiles
 /// that strokes can draw too ([`Document::has_marked_overprint`], [`vectorcraft_brush::Brush::drawn_art`]).
-/// With Discard White Overprint, whether a tile overprints depends on the colors that the stroke gives it.
+/// With Discard White Overprint, whether a tile overprints depends on the colors that the stroke gives it. A
+/// tile with any ink in them ([`vectorcraft_brush::has_ink`]) overprints with its stroke, also when that stroke
+/// is white. Where the size of its copies counts, they decide instead
+/// ([`vectorcraft_brush::Brush::copies_have_ink`]).
 pub(super) fn has_marked_overprint(doc: &Document) -> bool {
     use std::borrow::Cow;
 
+    // Whether an overprinting stroke draws a tile with ink. Nothing more is looked for then.
+    let marked_art = std::cell::Cell::new(false);
+    let white = DiscardWhite::of(doc);
     let brushes = MaskBrushes::new(doc);
-    // The tiles given in the colors of a stroke, by their address and the text of those colors.
-    let recolored = std::cell::RefCell::new(HashSet::new());
+    // The tiles given so far, by their address, the text of the colors of their stroke and whether they were asked for ink.
+    let given = std::cell::RefCell::new(HashSet::new());
     // The brush renderer omits symbols and pattern paints that draw brushed strokes.
     let drawn_tiles: BTreeMap<_, std::cell::OnceCell<Option<Node>>> =
         brushes.art().map(|art| (std::ptr::from_ref(art), std::cell::OnceCell::new())).collect();
-    doc.has_marked_overprint(|file, n, stroke| {
+    let marked = doc.has_marked_overprint(|file, n, stroke| {
         // A stroke without paint keeps the name of its brush.
-        let name = stroke.brush.as_deref().filter(|_| !stroke.paint.is_none());
+        let name = stroke.brush.as_deref().filter(|_| !stroke.paint.is_none() && !marked_art.get());
         let Some(brush) = name.and_then(|name| brushes.named(file, name)) else { return vec![] };
-        // Pattern brushes place tiles along the whole path regardless of the stored dash.
-        let undashed = (stroke.dash.is_some() && matches!(brush.kind, vectorcraft_brush::BrushKind::Pattern(_))).then(|| {
-            let mut stroke = stroke.clone();
-            stroke.dash = None;
-            stroke
-        });
-        let stroke = undashed.as_ref().unwrap_or(stroke);
         let colors = if doc.setup.discard_white_overprint { vectorcraft_brush::TileColors::of(brush, stroke) } else { None };
         let colors = colors.map(|colors| (format!("{colors:?}"), colors));
+        let overprints = stroke.overprint && stroke.width > 0.0 && stroke.opacity > 0.0 && mode_overprints(stroke.blend);
+        let by_copies = if overprints { brush.copies_have_ink(doc, n, stroke, &mut |p| white.discards(p)) } else { None };
+        if by_copies == Some(true) {
+            marked_art.set(true);
+            return vec![];
+        }
+        let by_tiles = overprints && by_copies.is_none();
         let drawn = |(_, art): (usize, &Node)| {
             let address = std::ptr::from_ref(art);
             let tile = drawn_tiles.get(&address)?.get_or_init(|| vectorcraft_brush::drawn_tile(doc, art)).as_ref()?;
-            let Some((key, colors)) = &colors else { return Some(Cow::Borrowed(tile)) };
-            recolored.borrow_mut().insert((address, key.clone())).then(|| {
-                let mut tile = tile.clone();
-                colors.apply(&mut tile);
-                Cow::Owned(tile)
-            })
+            if !given.borrow_mut().insert((address, colors.as_ref().map(|(key, _)| key.clone()), by_tiles)) {
+                return None;
+            }
+            let mut tile = Cow::Borrowed(tile);
+            if let Some((_, colors)) = &colors {
+                colors.apply(tile.to_mut());
+            }
+            if by_tiles && vectorcraft_brush::has_ink(doc, [&*tile], &mut |p| white.discards(p)) {
+                marked_art.set(true);
+            }
+            Some(tile)
         };
         brush.drawn_art(n, stroke, || n.stroke_path()).into_iter().filter_map(drawn).collect()
-    })
+    });
+    marked || marked_art.get()
 }
 
 impl MaskBrushes {
@@ -2038,6 +2083,13 @@ impl MaskBrushes {
             art.walk(&mut |node| found |= matches!(node.kind, NodeKind::SymbolInstance { .. }));
             found
         })
+    }
+
+    /// Whether these brushes stamp symbols of `doc`, and there are live effects in the art of its symbols, on
+    /// a stamp or around one. They apply to the source colors of the symbols.
+    fn stamps_with_effects(&self, doc: &Document) -> bool {
+        let needs_bake = vectorcraft_effects::needs_bake;
+        self.uses_symbols() && (doc.symbols.iter().any(|s| needs_bake(&s.art)) || self.art().any(needs_bake))
     }
 
     /// The art of the files placed in `doc` that the layers show, in the art of the brushes that
@@ -3353,6 +3405,126 @@ mod mask_tests {
             let art = printed.placed_art_of(key).unwrap();
             let fill = art.children().unwrap()[0].appearance.fill().unwrap();
             assert_eq!((fill.overprint, fill.blend), (overprint, blend), "{how}");
+        }
+    }
+
+    /// Simulated overprints go by the marks that a brush has of its own, whatever the paint of its stroke: a color leaves
+    /// the black below it, and a white that Discard White Overprint knocks out covers it, half opaque too.
+    #[test]
+    fn simulated_overprints_go_by_the_marks_of_a_brush() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+        use vectorcraft_doc::NodeId;
+        use vectorcraft_testkit::raster::{render_artboard, render_artboard_overprints};
+
+        let filled =
+            |id: NodeId, area: Rect, color: Color| Node::path(id, shapes::rectangle(area), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        let [white, yellow, black] = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)].map(|(y, k)| Color::cmyk(0.0, 0.0, y, k));
+        // Stretched along the line of the stroke, the white covers its right half.
+        let marks = [(0.0, yellow), (40.0, white)].map(|(x, color)| Arc::new(filled(NodeId(0), Rect::new(x, 0.0, 80.0, 10.0), color)));
+        let art = ArtBrush { art: Node::group(NodeId(0), marks.to_vec()), colorization: Colorization::None, ..Default::default() };
+        let brush = Brush { name: "Marks".into(), kind: BrushKind::Art(art) };
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({
+            "placement": {"origin": "topLeft"}, "autoRotate": false, "advanced": {"overprints": "simulate"}
+        }))
+        .unwrap();
+        for (paint, discard_white) in [(white, true), (black, true), (white, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.color_mode = ColorMode::Cmyk;
+            doc.setup.discard_white_overprint = discard_white;
+            vectorcraft_brush::store(&mut doc, std::slice::from_ref(&brush));
+            let below = filled(doc.alloc_id(), Rect::new(0.0, 0.0, 100.0, 100.0), black);
+            doc.insert(doc.default_layer(), 0, below).unwrap();
+            let mut line = brush_line(doc.alloc_id(), Paint::solid(paint), "Marks");
+            line.appearance.stroke_mut().unwrap().overprint = true;
+            let line_id = line.id;
+            doc.insert(doc.default_layer(), 1, line).unwrap();
+            let prepared = super::super::printed_document(&doc, &settings);
+            for (name, pixels) in [
+                ("prepared", render_artboard(&prepared)),
+                ("overprint preview", render_artboard_overprints(&prepared)),
+                ("file", render_artboard(&printed_plate(&doc, settings.clone()))),
+            ] {
+                assert!(pixels.over_white(30, 30)[0] < 64, "{name}, {paint:?}: the yellow leaves the black");
+                assert_eq!(pixels.over_white(70, 30)[0] > 192, discard_white, "{name}, {paint:?}: the white");
+            }
+            doc.node_mut(line_id).unwrap().appearance.stroke_mut().unwrap().opacity = 0.5;
+            for (name, printed) in
+                [("prepared", super::super::printed_document(&doc, &settings).into_owned()), ("file", printed_plate(&doc, settings.clone()))]
+            {
+                let pixels = render_artboard(&printed);
+                assert!(pixels.over_white(30, 30)[0] < 64, "{name}, half opaque, {paint:?}: the yellow leaves the black");
+                assert_eq!(pixels.over_white(70, 30)[0] > 96, discard_white, "{name}, half opaque, {paint:?}: the white");
+            }
+        }
+    }
+
+    /// In simulated overprints, an inline graphic or a color glyph of type in a brush leaves the ink below it beside a
+    /// white letter, which covers that ink. Without an overprint the picture covers it too.
+    #[test]
+    fn simulated_overprints_leave_the_ink_below_pictures_in_brush_type() {
+        use craft_geom::{Affine, Point, Rect, shapes};
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_doc::{CharStyle, InlineArt, NodeId, TextObject, TextRun};
+        use vectorcraft_testkit::raster::render_artboard;
+        use vectorcraft_text::FontDb;
+        use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, COLOUR_PPEM, colour_bitmap_font_as, colr_alpha_font, solid_png};
+
+        let filled = |id: NodeId, side: f64, color: Color| {
+            Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+        };
+        let [white, yellow, black] = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)].map(|(y, k)| Color::cmyk(0.0, 0.0, y, k));
+        let fonts = FontDb::global();
+        let colr = "PDF Brush Overprint COLR";
+        let bitmap = "PDF Brush Overprint Bitmap";
+        assert!(fonts.add_font(colr_alpha_font(colr, 1.0).unwrap()) > 0);
+        let png = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
+        assert!(fonts.add_font(colour_bitmap_font_as(bitmap, true, &png).unwrap()) > 0);
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({
+            "placement": {"origin": "topLeft"}, "autoRotate": false, "advanced": {"overprints": "simulate"}
+        }))
+        .unwrap();
+        for (picture, family, characters, inline) in [
+            ("inline graphic", "Source Sans 3", "H".to_string(), true),
+            ("COLR glyph", colr, format!("{COLOUR_CHAR}  H"), false),
+            ("bitmap glyph", bitmap, format!("{COLOUR_CHAR}  H"), false),
+            ("bitmap glyph under a letter", bitmap, format!("{COLOUR_CHAR}H"), false),
+        ] {
+            let style = CharStyle { font_family: family.into(), size: 8.0, fill: Paint::solid(white), ..Default::default() };
+            // Spaces keep the bitmap clear of the letter. Without them the bitmap extends under the left stem.
+            let mut text = TextObject::point(Point::new(0.0, 8.0), &characters, style.clone());
+            if inline {
+                text.runs.insert(0, TextRun::inline(InlineArt::new("Dot"), style));
+            }
+            let mut doc = Document::new(100.0, 100.0);
+            doc.color_mode = ColorMode::Cmyk;
+            doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(filled(NodeId(0), 10.0, yellow)), dynamic: false });
+            let art = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+            let mut scatter = Scatter { art, ..Default::default() };
+            let mut line = brush_line(doc.alloc_id(), Paint::solid(white), "Type");
+            line.transform(Affine::translate((0.0, 20.0)), false);
+            let width = vectorcraft_brush::scatter_art_width_in(&doc, &scatter).unwrap() * line.appearance.stroke().unwrap().width;
+            // Copies 80 pt apart put one on the line, in the middle of the page.
+            let spacing = 8_000.0 / width;
+            scatter.spacing = (spacing, spacing);
+            let brush = Brush { name: "Type".into(), kind: BrushKind::Scatter(scatter) };
+            vectorcraft_brush::store(&mut doc, std::slice::from_ref(&brush));
+            let below = filled(doc.alloc_id(), 100.0, black);
+            doc.insert(doc.default_layer(), 0, below).unwrap();
+            let line_id = line.id;
+            doc.insert(doc.default_layer(), 1, line).unwrap();
+            for overprint in [true, false] {
+                doc.node_mut(line_id).unwrap().appearance.stroke_mut().unwrap().overprint = overprint;
+                let prepared = super::super::printed_document(&doc, &settings).into_owned();
+                for (name, printed) in [("prepared", prepared), ("file", printed_plate(&doc, settings.clone()))] {
+                    let pixels = render_artboard(&printed);
+                    let colors = || (20..80).flat_map(|y| (20..80).map(move |x| (x, y))).map(|(x, y)| pixels.over_white(x, y));
+                    let letter = colors().filter(|&[r, g, b]| r.min(g).min(b) > 200).count();
+                    let saturated = colors().filter(|&[r, g, b]| r.max(g).max(b) - r.min(g).min(b) > 100).count();
+                    assert!((20..1000).contains(&letter), "{picture}, {name}, overprint={overprint}: the white letter on {letter} pixels");
+                    assert_eq!(saturated > 20, !overprint, "{picture}, {name}, overprint={overprint}: the picture on {saturated} pixels");
+                }
+            }
         }
     }
 
@@ -4944,6 +5116,106 @@ mod mask_tests {
         appearance.stroke_mut().unwrap().brush = Some(brush.into());
         let path = craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&[(10.0, 30.0).into(), (90.0, 30.0).into()], false)]);
         Node::path(id, path, appearance)
+    }
+
+    /// The effects in a brush's art apply in its own colors, before the pieces take the ink of a plate: a red
+    /// stamp that Hue/Saturation turns green prints the inks that the same pieces print as objects, also when
+    /// the stamp is a symbol, with the effect in its art, on the instance that the brush holds or on a group
+    /// around it. So does a stamp that Transform makes larger.
+    #[test]
+    fn effects_in_brush_art_apply_before_the_plate() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+        use vectorcraft_doc::NodeId;
+
+        let green = ("adjust.hueSaturation", serde_json::json!({"hue": 120.0}));
+        let larger = ("distort.transform", serde_json::json!({"scaleH": 150.0, "scaleV": 150.0}));
+        let stamp = |effect: Option<&(&str, serde_json::Value)>| {
+            let red = vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), Paint::None, 0.0);
+            // The 4 pt stroke draws it at 20 x 20 pt. It lies around its origin, by which a brush places a symbol.
+            let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(-2.5, -2.5, 2.5, 2.5)), red);
+            n.appearance.effects =
+                effect.map(|(id, params)| vectorcraft_doc::Effect { id: (*id).into(), params: params.clone(), visible: true }).into_iter().collect();
+            n
+        };
+        let places = ["a path", "a symbol", "an instance", "a group"];
+        let cases = [&green, &larger].into_iter().flat_map(|fx| places.into_iter().flat_map(move |on| [false, true].map(|white| (fx, on, white))));
+        for (effect, effect_on, discard_white) in cases {
+            let made = |effect: Option<&(&str, serde_json::Value)>| {
+                let mut brushed = Document::new(100.0, 60.0);
+                brushed.setup.discard_white_overprint = discard_white;
+                let mut art = stamp(effect);
+                if effect_on != "a path" {
+                    let effects = if effect_on == "a symbol" { vec![] } else { std::mem::take(&mut art.appearance.effects) };
+                    brushed.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false });
+                    art = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+                    if effect_on == "a group" {
+                        art = Node::group(NodeId(0), vec![Arc::new(art)]);
+                    }
+                    art.appearance.effects = effects;
+                }
+                let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() });
+                let brush = Brush { name: "Stamps".into(), kind };
+                let line = brush_line(brushed.alloc_id(), Paint::solid(Color::BLACK), &brush.name);
+                let path = line.path_data().unwrap().to_bezpath();
+                let pieces = vectorcraft_brush::stroke_pieces(&brushed, &brush, &path, line.appearance.stroke().unwrap());
+                let mut objects = brushed.clone();
+                for mut piece in pieces {
+                    piece.id = objects.alloc_id();
+                    objects.insert(objects.default_layer(), usize::MAX, piece).unwrap();
+                }
+                brushed.insert(brushed.default_layer(), 0, line).unwrap();
+                vectorcraft_brush::store(&mut brushed, &[brush]);
+                (brushed, objects)
+            };
+            // The gray that each plate prints in the middle of a stamp and where only a larger one reaches.
+            let inks = |d: &Document| {
+                ["Cyan", "Magenta", "Yellow"].map(|ink| {
+                    let plate = vectorcraft_testkit::raster::render_artboard(&printed_plate(d, process_plate(ink)));
+                    [30, 43].map(|y| plate.over_white(50, y))
+                })
+            };
+            let (brushed, objects) = made(Some(effect));
+            let what = format!("{} on {effect_on}, Discard White Overprint {discard_white}", effect.0);
+            assert_eq!(inks(&brushed), inks(&objects), "{what}");
+            assert_ne!(inks(&brushed), inks(&made(None).0), "the stamp prints other inks without the effect: {what}");
+        }
+    }
+
+    /// Brush art that takes plate ink has its color adjustments hidden. The source art keeps them for baking.
+    #[test]
+    fn a_stamped_symbol_in_plate_ink_has_no_live_color_adjustment() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_doc::NodeId;
+
+        let mut doc = Document::new(100.0, 60.0);
+        let red = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), red);
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "adjust.hueSaturation".into(),
+            params: serde_json::json!({"hue": 120.0}),
+            visible: true,
+        });
+        doc.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false });
+        let art = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+        vectorcraft_brush::store(&mut doc, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let line = brush_line(doc.alloc_id(), Paint::solid(Color::BLACK), "Stamps");
+        doc.insert(doc.default_layer(), 0, line).unwrap();
+        let in_rip: PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "inRipSeparations"}})).unwrap();
+        let separated = |postscript| Separator::new(&doc, &PrintSettings::default(), postscript).plate("Cyan");
+        for (what, page) in
+            [("a plate", separated(false)), ("a PostScript plate", separated(true)), ("an In-RIP page", in_rip_document(&doc, &in_rip))]
+        {
+            let (drawn, plate) = (&page.symbols[0].art, page.brush_plate.as_ref().unwrap());
+            let source = plate.source_symbol_art("Stamp").unwrap();
+            assert_eq!([drawn.as_ref(), source].map(vectorcraft_effects::has_adjustment), [false, true], "{what}");
+            assert_eq!(source.appearance.fill_paint(), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), "{what}");
+            assert_ne!(drawn.appearance.fill_paint(), source.appearance.fill_paint(), "{what}");
+            let mut piece = source.clone();
+            plate.convert(&mut piece);
+            assert!(piece.path_data().is_some() && !vectorcraft_effects::has_adjustment(&piece), "{what}");
+        }
     }
 
     /// Brush art, made for the plate when its stroke is drawn, takes the modes of spot inks there.

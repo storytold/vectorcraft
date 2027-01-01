@@ -472,7 +472,7 @@ fn indent_markers_over_many_threaded_paragraphs_send_one_format_command() {
     let commands = params["commands"].as_array().unwrap();
     assert_eq!(commands.len(), 1, "one command for every paragraph");
     assert_eq!(commands[0]["command"], "text.setFormat");
-    assert_eq!(commands[0]["params"]["paragraphIndents"].as_array().unwrap().len(), 128);
+    assert_eq!(commands[0]["params"], json!({"ids": [a, b], "typeSelection": true, "firstLinePosition": 60.0}));
     let after = story_paragraphs(&app, &[a, b]);
     for (was, now) in before.iter().zip(&after) {
         assert_eq!((&now.0, now.1, now.2), (&was.0, was.1, 60.0), "{after:?}");
@@ -602,6 +602,101 @@ fn indent_markers_show_and_set_a_list_paragraphs_laid_out_indent() {
     assert_eq!(indent_values(&app, 0), (22.0, 30.0));
     edit_ruler(&mut app, |v| lower_to(v, 20.0));
     assert_eq!(indent_values(&app, 0), (2.0, 50.0), "the first line stays at 70 pt");
+}
+
+/// Two type objects whose paragraphs have indents and list levels of their own: one of two paragraphs, and one of three
+/// with the left and first-line indents (0, 0), (40, -8) and (5, 0). → the app and the two ids.
+fn mixed_indents_app() -> (VectorcraftApp, u64, u64) {
+    let mut app = indent_app(10.0, 6.0);
+    let a = current(&app).unwrap().0.id.0;
+    app.run("text.setFormat", json!({"ids": [a], "start": 4, "end": 4, "list": "bullet", "listLevel": 2})).unwrap();
+    let area = json!({"width": 300, "height": 100});
+    let b = app.run("text.create", json!({"x": 10, "y": 200, "text": "three\nfour\nfive", "area": area})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"ids": [b], "start": 6, "end": 6, "leftIndent": 40, "firstLineIndent": -8})).unwrap();
+    // Laid out at 41 pt: the third level is 36 pt further in.
+    app.run("text.setFormat", json!({"ids": [b], "start": 11, "end": 11, "list": "bullet", "listLevel": 3, "leftIndent": 5})).unwrap();
+    assert_eq!(indents_of(&app, b), [(0.0, 0.0), (40.0, -8.0), (5.0, 0.0)]);
+    (app, a, b)
+}
+
+/// The left and first-line indents of each paragraph of type object `id`.
+fn indents_of(app: &VectorcraftApp, id: u64) -> Vec<(f64, f64)> {
+    let t = text_of(app, id);
+    (0..t.paragraph_count()).map(|i| (t.para_at(i).left_indent, t.para_at(i).first_line_indent)).collect()
+}
+
+/// The X field moves a marker through a live preview. Recorded over mixed indents in an action, it moves the marker in
+/// the paragraph with the Type tool's caret when the action plays there.
+#[test]
+fn an_action_plays_a_marker_position_from_the_x_field_at_the_caret() {
+    for (marker, position, typed, played) in [
+        (RulerItem::FirstLine, 70.0, [(10.0, 60.0), (10.0, 42.0)], (40.0, 30.0)),
+        (RulerItem::Hanging, 60.0, [(60.0, -44.0), (42.0, -26.0)], (60.0, -28.0)),
+    ] {
+        let (mut app, a, b) = mixed_indents_app();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let began = indents_of(&app, a);
+        app.ui.tabs_panel.marker = Some(marker);
+        let start = app.session.journal.len();
+        type_position(&mut app, position);
+        assert_eq!(indents_of(&app, a), typed);
+        let steps = app.session.journal_for_action(start);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 7, "caret": 7}));
+        app.session.replay(&steps[0].0, &steps[0].1).unwrap();
+        assert_eq!((indents_of(&app, a), indents_of(&app, b)), (began, vec![(0.0, 0.0), played, (5.0, 0.0)]));
+    }
+}
+
+/// A marker drag over paragraphs of different list levels, recorded in an action, puts the marker at the same place on
+/// the ruler in the paragraphs that are selected when the action plays, whatever their indents, list levels and number.
+#[test]
+fn an_action_moves_an_indent_marker_in_the_paragraphs_selected_when_it_plays() {
+    let (mut app, a, b) = mixed_indents_app();
+    let (a_began, b_began) = (indents_of(&app, a), indents_of(&app, b));
+    type Drag = fn(&mut RulerValues);
+    type Indents<const N: usize> = [(f64, f64); N];
+    let cases: [(Drag, Value, Indents<2>, Indents<3>); 3] = [
+        (
+            |v| upper_to(v, 70.0),
+            json!({"typeSelection": true, "firstLinePosition": 70.0}),
+            [(10.0, 60.0), (10.0, 42.0)],
+            [(0.0, 70.0), (40.0, 30.0), (5.0, 29.0)],
+        ),
+        (
+            |v| lower_to(v, 60.0),
+            json!({"typeSelection": true, "leftIndentPosition": 60.0}),
+            [(60.0, -44.0), (42.0, -26.0)],
+            [(60.0, -60.0), (60.0, -28.0), (24.0, -19.0)],
+        ),
+        (
+            |v| move_box(v, 40.0),
+            json!({"typeSelection": true, "leftIndentPosition": 50.0, "moveFirstLine": true}),
+            [(50.0, 6.0), (32.0, 6.0)],
+            [(50.0, 0.0), (50.0, -8.0), (14.0, 0.0)],
+        ),
+    ];
+    for (drag, step, dragged, played) in cases {
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let start = app.session.journal.len();
+        edit_ruler(&mut app, drag);
+        assert_eq!(indents_of(&app, a), dragged, "{step}");
+        let steps = app.session.journal_for_action(start);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        let (command, params) = &steps[0];
+        assert_eq!((command.as_str(), &params["commands"][0]["params"]), ("command.batch", &step));
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        let undo = undo_steps(&app);
+        app.session.replay(command, params).unwrap();
+        assert_eq!((indents_of(&app, a), indents_of(&app, b)), (a_began.clone(), played.to_vec()), "{step}");
+        assert_eq!(undo_steps(&app), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(indents_of(&app, b), b_began);
+    }
 }
 
 /// The X field of a selected indent marker sets the marker's absolute position: the first-line
@@ -1121,6 +1216,89 @@ fn a_batch_that_recreates_the_stops_retires_the_recovered_pick() {
         let left = if picked { [(32.0, "b"), (60.0, "c")] } else { [(35.0, "a"), (60.0, "c")] };
         assert_eq!(led_stops(&panel, id), led(&left), "{case}");
     }
+}
+
+/// The index that the pick of a removed X field left goes back to the first stop when the stops are cleared, in one batch
+/// or in commands with no frame between them, also after another edit of the moved stop, so Delete Tab does not remove
+/// the moved stop of a list made again. It stays for a list that replaces the stops without clearing them.
+#[test]
+fn a_recovered_picks_index_does_not_outlive_the_stops_it_was_moved_in() {
+    for case in ["batch", "batch with an empty list", "batch with an empty list and typeSelection off", "commands", "aligned first", "replaced"] {
+        let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+        panel.wheel_field("X:", 5);
+        let gesture = position_gesture(&panel.app()).expect("the wheel opened a preview");
+        let mut app = panel.app();
+        crate::edits::end_removed(&mut app, &[gesture]);
+        assert!(!app.session.in_interaction(), "{case}: the removal keeps the preview");
+        assert_eq!(app.ui.tabs_panel.stop, 1, "{case}: the moved stop is picked");
+        if case == "aligned first" {
+            let mut aligned = current(&app).unwrap().1;
+            aligned[1].align = TabAlign::Right;
+            assert!(super::apply(&mut app, &aligned), "{case}");
+        }
+        let mut stops = stops_json(&current(&app).unwrap().1);
+        match case {
+            "batch" | "batch with an empty list" | "batch with an empty list and typeSelection off" => {
+                let clear = match case {
+                    "batch" => json!({"command": "text.tabs.clear", "params": {"ids": [id]}}),
+                    "batch with an empty list" => json!({"command": "text.tabs.set", "params": {"ids": [id], "stops": []}}),
+                    _ => json!({"command": "text.tabs.set", "params": {"ids": [id], "stops": [], "typeSelection": false}}),
+                };
+                let commands = json!([
+                    clear,
+                    {"command": "text.tabs.set", "params": {"ids": [id], "stops": stops}},
+                ]);
+                app.run("command.batch", json!({"commands": commands})).unwrap();
+            }
+            "commands" | "aligned first" => {
+                app.run("text.tabs.clear", json!({"ids": [id]})).unwrap();
+                app.run("text.tabs.set", json!({"ids": [id], "stops": stops})).unwrap();
+            }
+            _ => {
+                stops.as_array_mut().unwrap().push(json!({"position": 80, "leader": "d"}));
+                app.run("text.tabs.set", json!({"ids": [id], "stops": stops})).unwrap();
+            }
+        }
+        tab_command(&mut app, DELETE_TAB);
+        drop(app);
+        let left: &[(f64, &str)] = if case == "replaced" { &[(32.0, "b"), (60.0, "c"), (80.0, "d")] } else { &[(35.0, "a"), (60.0, "c")] };
+        assert_eq!(led_stops(&panel, id), led(left), "{case}");
+    }
+}
+
+/// Clearing the stops of the text that the recovered pick was made in leaves the stop shown for the text selected then,
+/// and the first text starts at its first stop when it is selected again.
+#[test]
+fn clearing_a_recovered_picks_text_keeps_the_stop_shown_for_the_selected_one() {
+    let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+    let other = {
+        let mut app = panel.app();
+        let area = json!({"x": 10, "y": 180, "text": "a\tb", "area": {"width": 300, "height": 60}});
+        let other = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+        app.run("text.tabs.set", json!({"ids": [other], "stops": [{"position": 40}, {"position": 80}]})).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        other
+    };
+    panel.frame();
+    panel.wheel_field("X:", 5);
+    let gesture = position_gesture(&panel.app()).expect("the wheel opened a preview");
+    let mut app = panel.app();
+    crate::edits::end_removed(&mut app, &[gesture]);
+    let moved = stops_json(&current(&app).unwrap().1);
+    let shown = |app: &VectorcraftApp| {
+        let (node, para, _) = current_para(app).unwrap();
+        (node.id.0, app.ui.tabs_panel.stop_for(shown_stop_target(app, &node), &para.tabs))
+    };
+    assert_eq!(shown(&app), (id, 1), "the moved stop is picked");
+    app.run("select.set", json!({"ids": [other]})).unwrap();
+    assert_eq!(shown(&app), (other, 1));
+    app.run("text.tabs.clear", json!({"ids": [id]})).unwrap();
+    app.run("text.tabs.set", json!({"ids": [id], "stops": moved})).unwrap();
+    assert_eq!(shown(&app), (other, 1), "clearing the first text leaves the pick in the other one");
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    assert_eq!(shown(&app), (id, 0), "the stops made again start at the first one");
+    app.run("text.editRange", json!({"id": id, "start": 0, "end": 0, "insert": "\n"})).unwrap();
+    assert_eq!(shown(&app), (id, 1), "a new paragraph before it takes its index, and has the stop picked in other text");
 }
 
 /// Which document the steps of a batch leave in front, of `1` in front and `2` behind it. A command that shows a document

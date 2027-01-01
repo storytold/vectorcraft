@@ -27,6 +27,7 @@ mod stats;
 mod test262;
 mod test_crates;
 mod test_lint;
+mod test_report;
 mod test_seed;
 mod time_limit;
 mod ui_commands;
@@ -34,6 +35,7 @@ mod version;
 mod web_fonts;
 mod whats_new;
 
+use std::io::{BufRead, BufReader, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
@@ -63,6 +65,8 @@ commands:
   icons           check the icons of the command buttons a toolbar can hold, the panels, the effects and the option
                   buttons: fail on a button without one, on an icon that is missing, unused or shared, and on a
                   drawing in assets/icons that is too small or larger than its box (xtask/src/test_lint/icons.rs)
+  script-tests    the tests of the Python scripts in .github/scripts; needs Python 3.10 or newer, and ci leaves the
+                  step out on a computer without it
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift
@@ -72,7 +76,7 @@ commands:
   wasm            cargo clippy --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
                   a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
-  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, ui-commands --check, layers, wasm (stops at first failure)
+  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, script-tests, ui-commands --check, layers, wasm (stops at first failure)
   ci group <group> [build | tests | clean]
                   build and run the tests and the doctests of one group of xtask/src/gate_groups.rs,
                   as ci.yml's job for it does, with the features `cargo test --workspace` gives them;
@@ -132,17 +136,34 @@ commands:
                   many pass, as JSON (default target/script-corpus/report-<time>-<pid>.json, a new
                   file); script failures never fail it, and without the corpus it skips
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
-  test262         fetch the pinned ECMAScript conformance suite into corpus/test262 (sha256
+  test262 [--update]
+                  fetch the pinned ECMAScript conformance suite into corpus/test262 (sha256
                   verified), parse its ES5 subset with vectorcraft-js and run the ES5 language
                   and built-in tests its interpreter supports and the String, Number, RegExp
-                  and Date built-ins tests, printing the counts; then fetch json2.js into
-                  corpus/json2 (sha256 verified) and run it
-  web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site, the
-                  interface's startup and demand faces also under fonts/ui/ (the Trunk post_build
-                  hook; a no-op without CRAFT_FONTS_DIR)
-  whats-new [--version X.Y.Z[-pre]]
+                  and Date built-ins tests, printing the counts, and fail when other numbers of
+                  runs fail than xtask/test262-failures.txt has (--update writes that file); then
+                  fetch json2.js into corpus/json2 (sha256 verified) and run it
+  web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site, each
+                  at fonts/<sha16>/<file> with its license (the Trunk post_build hook; a no-op
+                  without CRAFT_FONTS_DIR)
+  version [set X.Y.Z[-pre]]
+                  print the workspace version, or write it to Cargo.toml and Cargo.lock
+  version release <file> [X.Y.Z[-pre]]
+                  print the version a release gets: the one given, a workspace version without -dev as
+                  it is, and otherwise the minor version after the newest release. Fail when it is
+                  published. <file> has a line for each release: the tag, whether it is a draft and
+                  whether it is a pre-release (true or false), with tabs between them
+  version next <file>
+                  print the version main has after the newest release: the next minor version with
+                  -dev. <file> has the tag of one published release a line
+  version set next <file>
+                  set that version, unless the workspace has it or a higher one
+  version check <file>
+                  fail unless the version is higher than the newest release in <file>
+  whats-new [--dry-run | --version X.Y.Z[-pre]]
                   fail when the entries of What's New are not for the release of the workspace
-                  version, or of --version, when there are none, or when one has no picture
+                  version (0.4.0 for 0.4.0-dev), or of --version, when there are none, or when one has
+                  no picture. --dry-run takes entries for a release before a -dev version
   whats-new uncovered <file>
                   list the pull requests in <file>, one [number, \"title\"] a line, that no entry
                   covers, as Markdown
@@ -173,6 +194,7 @@ fn main() -> ExitCode {
         Some("command-params") => test_lint::command_reads::run(&root()),
         Some("catalog-rows") => test_lint::catalog_rows::run(&root()),
         Some("icons") => test_lint::icons::run(&root()),
+        Some("script-tests") => cmd_script_tests(),
         Some("i18n-report") => cmd_i18n_report(),
         Some("ui-commands") => ui_commands::run(&root(), rest.contains(&"--check")),
         Some("layers") => cmd_layers(),
@@ -190,7 +212,7 @@ fn main() -> ExitCode {
         Some("version") => version::run(&root(), &rest),
         Some("whats-new") => whats_new::run(&root(), &rest),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
-        Some("test262") => test262::run_suite(),
+        Some("test262") => test262::run_suite(&rest),
         Some("web-fonts") => web_fonts::run(&root()),
         Some("-h" | "--help" | "help") | None => {
             print!("{USAGE}");
@@ -262,6 +284,67 @@ fn run(mut cmd: Command, what: &str) -> Result<(), String> {
     eprintln!("$ {what}");
     let status = cmd.status().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
     if status.success() { Ok(()) } else { Err(format!("{what}: exited with {status}")) }
+}
+
+/// [`run`] for a lint command, which also fails when Cargo prints a warning of its own
+/// ([`cargo_warning`]). `-D warnings` is for rustc and Clippy: Cargo still exits successfully.
+fn run_lint(mut cmd: Command, what: &str) -> Result<(), String> {
+    eprintln!("$ {what}");
+    if std::io::stderr().is_terminal() {
+        cmd.env("CARGO_TERM_COLOR", "always");
+    }
+    let failed = |e: std::io::Error| format!("{what}: {e}");
+    let mut child = cmd.stderr(Stdio::piped()).spawn().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
+    let workspace = root();
+    let workspace = workspace.to_string_lossy();
+    let mut warnings = Vec::new();
+    let copied = child.stderr.take().map_or(Ok(()), |from| {
+        BufReader::new(from).split(b'\n').try_for_each(|line| {
+            let line = String::from_utf8_lossy(&line?).into_owned();
+            eprintln!("{line}");
+            warnings.extend(cargo_warning(&line, &workspace));
+            Ok(())
+        })
+    });
+    let status = child.wait().map_err(failed)?;
+    copied.map_err(failed)?;
+    if !status.success() {
+        return Err(format!("{what}: exited with {status}"));
+    }
+    if warnings.is_empty() { Ok(()) } else { Err(format!("{what}: Cargo warned about the workspace:\n  {}", warnings.join("\n  "))) }
+}
+
+/// The text of `line`, printed by a command that denies the warnings of rustc and Clippy, when Cargo
+/// warns in it about the workspace, whose folder is `workspace`: for example about a key in a manifest
+/// that it does not read, or a `[patch]` entry that nothing uses. These are not about the workspace: a
+/// configuration file in another folder, a download that Cargo repeats, a file that it `failed to` write
+/// in its cache or in the target folder, code of a dependency that a later Rust will reject, and what a
+/// build script prints (`package@version: …`).
+fn cargo_warning(line: &str, workspace: &str) -> Option<String> {
+    let line = time_limit::plain(line);
+    let text = line.strip_prefix("warning: ")?;
+    if let Some(file) = config_file(text) {
+        return Path::new(&file.replace('\\', "/")).starts_with(workspace.replace('\\', "/")).then(|| text.to_owned());
+    }
+    let from_build_script = text.split_once(": ").and_then(|(package, _)| package.split_once('@')).is_some_and(|(name, version)| {
+        name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) && version.starts_with(|c: char| c.is_ascii_digit())
+    });
+    let other = from_build_script
+        || ["spurious network error", "failed to "].iter().any(|start| text.starts_with(start))
+        || text.contains("will be rejected by a future version of Rust");
+    (!other).then(|| text.to_owned())
+}
+
+/// The configuration file (`.cargo/config.toml`) that Cargo's warning `text` names, when it is about one.
+fn config_file(text: &str) -> Option<&str> {
+    let before = if text.starts_with("unused config key ") {
+        "` in `"
+    } else if text.starts_with("both `") || text.contains("` is deprecated in favor of `config.toml`") {
+        "`"
+    } else {
+        return None;
+    };
+    Some(text.split_once(before)?.1.split_once('`')?.0)
 }
 
 /// `vectorcraft-ui-egui` and `vectorcraft-mcp` without their default features leave
@@ -449,7 +532,7 @@ fn nextest_tests(nextest: &dyn Fn(&str) -> Command, shown: &str, part: Option<sh
         return Err(format!("cargo nextest run {shown}: a shard that runs part of a crate's tests, or runs an archive, needs cargo-nextest"));
     }
     let Some(part) = part else {
-        return run(nextest("run"), &format!("cargo nextest run {shown}"));
+        return nextest_run(nextest("run"), &format!("cargo nextest run {shown}"));
     };
     let mut c = nextest("list");
     c.args(["--color", "never", "--message-format", "json"]);
@@ -469,9 +552,25 @@ fn nextest_tests(nextest: &dyn Fn(&str) -> Command, shown: &str, part: Option<sh
         let mut c = nextest("run");
         c.args(&args);
         let quoted = args.iter().map(|a| if a.contains(' ') { format!("'{a}'") } else { a.clone() }).collect::<Vec<_>>().join(" ");
-        result = result.and(run(c, &format!("cargo nextest run {shown} {quoted}")));
+        result = result.and(nextest_run(c, &format!("cargo nextest run {shown} {quoted}")));
     }
     result
+}
+
+/// Runs `cmd`, a `cargo nextest run` shown as `what`, and lists the tests that ended early
+/// (xtask/src/test_report.rs).
+fn nextest_run(mut cmd: Command, what: &str) -> Result<(), String> {
+    let report = test_report::File::new()?;
+    let may_be_empty = cmd.get_args().any(|arg| arg == "--no-tests=pass");
+    cmd.args(report.args());
+    let ran = run(cmd, what);
+    let told = match report.read() {
+        Ok(Some(tests)) => tests.tell_early(),
+        Ok(None) if ran.is_ok() && !may_be_empty => Err(format!("{what}: nextest wrote no report")),
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    ran.and(told)
 }
 
 /// The doctests, which nextest doesn't run.
@@ -964,11 +1063,17 @@ fn checks_steps() -> Vec<Step> {
     ci_steps().into_iter().filter(|(name, _)| !TEST_STEPS.contains(name) && !FONT_TEST_STEPS.contains(name)).collect()
 }
 
-/// Runs `steps` in turn, stopping at the first that fails; the summary names the steps that passed
-/// and, after a failure, the one that failed and those skipped.
+/// Runs `steps` in turn, stopping at the first that fails; the summary names the steps that passed,
+/// those that this computer can't run ([`skip_reason`]) and, after a failure, the one that failed and
+/// those after it.
 fn run_steps(steps: &[Step]) -> Result<(), String> {
-    let mut done = Vec::new();
-    for (name, f) in steps {
+    let (mut done, mut skipped) = (Vec::new(), Vec::new());
+    for (at, (name, f)) in steps.iter().enumerate() {
+        if let Some(why) = skip_reason(name) {
+            eprintln!("\n=== ci: {name} skipped: {why} ===");
+            skipped.push(*name);
+            continue;
+        }
         eprintln!("\n=== ci: {name} ===");
         if let Err(e) = f() {
             println!("\nCI summary:");
@@ -976,15 +1081,27 @@ fn run_steps(steps: &[Step]) -> Result<(), String> {
                 println!("  ok    {d}");
             }
             println!("  FAIL  {name}: {e}");
-            for (n, _) in steps.iter().skip(done.len() + 1) {
+            for n in skipped.iter().chain(steps.iter().skip(at + 1).map(|(n, _)| n)) {
                 println!("  skip  {n}");
             }
             return Err(format!("ci failed at `{name}`"));
         }
         done.push(*name);
     }
-    println!("\nCI summary: all {} steps passed ({})", done.len(), done.join(", "));
+    let (count, passed) = (done.len(), done.join(", "));
+    if skipped.is_empty() {
+        println!("\nCI summary: all {count} steps passed ({passed})");
+    } else {
+        println!("\nCI summary: {count} steps passed ({passed}), not run: {}", skipped.join(", "));
+    }
     Ok(())
+}
+
+/// Why `ci` leaves out the step `name` on this computer: the script tests need Python. A GitHub runner has it,
+/// so the step runs there, and fails without it.
+fn skip_reason(name: &str) -> Option<String> {
+    let needs_python = name == "script-tests" && std::env::var_os("GITHUB_ACTIONS").is_none();
+    (needs_python && scripts_python().is_none()).then(|| NO_PYTHON.to_owned())
 }
 
 /// The crates and test targets of `font-folder-tests`. Only vectorcraft-cli has a test target
@@ -1039,7 +1156,7 @@ fn ci_steps() -> Vec<Step> {
             Box::new(|| {
                 let mut c = cargo();
                 c.args(["clippy", "--workspace", "--all-targets", "--keep-going", "--", "-D", "warnings"]);
-                run(c, "cargo clippy --workspace --all-targets --keep-going -- -D warnings")
+                run_lint(c, "cargo clippy --workspace --all-targets --keep-going -- -D warnings")
             }),
         ),
         ("test", Box::new(cmd_test)),
@@ -1053,7 +1170,7 @@ fn ci_steps() -> Vec<Step> {
                 // The panels without their interface faces lint clean.
                 let mut c = cargo();
                 c.args(["clippy", "-p", "vectorcraft-ui-egui", "--no-default-features", "--all-targets", "--", "-D", "warnings"]);
-                run(c, "cargo clippy -p vectorcraft-ui-egui --no-default-features --all-targets -- -D warnings")
+                run_lint(c, "cargo clippy -p vectorcraft-ui-egui --no-default-features --all-targets -- -D warnings")
             }),
         ),
         (
@@ -1072,10 +1189,12 @@ fn ci_steps() -> Vec<Step> {
         (
             "font-folder-tests",
             Box::new(|| {
-                for (command, description) in font_folder_tests_commands(has_nextest()) {
-                    run(command, &description)?;
-                }
-                Ok(())
+                let nextest = has_nextest();
+                let mut commands = font_folder_tests_commands(nextest);
+                // The last command of the two for nextest runs the tests.
+                let tests = if nextest { commands.pop() } else { None };
+                commands.into_iter().try_for_each(|(command, what)| run(command, &what))?;
+                tests.map_or(Ok(()), |(command, what)| nextest_run(command, &what))
             }),
         ),
         ("pdf-deps", Box::new(|| pdf_deps::run(&root()))),
@@ -1087,11 +1206,31 @@ fn ci_steps() -> Vec<Step> {
         ("command-params", Box::new(|| test_lint::command_reads::run(&root()))),
         ("catalog-rows", Box::new(|| test_lint::catalog_rows::run(&root()))),
         ("icons", Box::new(|| test_lint::icons::run(&root()))),
+        ("script-tests", Box::new(cmd_script_tests)),
         ("i18n-report", Box::new(cmd_ci_i18n_report)),
         ("ui-commands", Box::new(|| ui_commands::run(&root(), true))),
         ("layers", Box::new(cmd_layers)),
         ("wasm", Box::new(cmd_wasm)),
     ]
+}
+
+const NO_PYTHON: &str = "the scripts in .github/scripts need Python 3.10 or newer as `python3` or `python`";
+
+/// The Python that can run the scripts in .github/scripts.
+fn scripts_python() -> Option<&'static str> {
+    let is_new_enough = |program: &str| {
+        let version = Command::new(program).args(["-c", "import sys; sys.exit(sys.version_info < (3, 10))"]).output();
+        version.is_ok_and(|o| o.status.success())
+    };
+    ["python3", "python"].into_iter().find(|program| is_new_enough(program))
+}
+
+/// `cargo xtask script-tests`: the tests of the Python scripts in .github/scripts, which the workflows run.
+fn cmd_script_tests() -> Result<(), String> {
+    let python = scripts_python().ok_or(NO_PYTHON)?;
+    let mut c = Command::new(python);
+    c.arg(".github/scripts/tests/all.py").current_dir(root());
+    run(c, &format!("{python} .github/scripts/tests/all.py"))
 }
 
 /// `cargo xtask corpus` with at most one of its flags.
@@ -1211,6 +1350,46 @@ mod tests {
             let (_, id) = set.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name} is not in the wasm set"));
             assert!(args.windows(2).any(|w| w == ["-p", id.as_str()]), "{name}: {args:?}");
         }
+    }
+
+    #[test]
+    fn a_lint_step_reports_what_cargo_itself_warns_about() {
+        let own = [
+            "warning: /w/Cargo.toml: unused manifest key: workspace.lint",
+            r"warning: D:\work@2\Cargo.toml: unused manifest key: workspace.lint",
+            "\u{1b}[1m\u{1b}[33mwarning\u{1b}[0m\u{1b}[1m:\u{1b}[0m patch `kurbo v0.13.1 (/w/kurbo)` was not used in the crate graph\r",
+            "warning: `/w/.cargo/config` is deprecated in favor of `config.toml`",
+            "warning: unused config key `build.jobz` in `/w/.cargo/config.toml`",
+        ];
+        let texts = [
+            "/w/Cargo.toml: unused manifest key: workspace.lint",
+            r"D:\work@2\Cargo.toml: unused manifest key: workspace.lint",
+            "patch `kurbo v0.13.1 (/w/kurbo)` was not used in the crate graph",
+            "`/w/.cargo/config` is deprecated in favor of `config.toml`",
+            "unused config key `build.jobz` in `/w/.cargo/config.toml`",
+        ];
+        assert_eq!(own.map(|line| cargo_warning(line, "/w")), texts.map(|text| Some(text.to_owned())));
+        let others = [
+            "warning: spurious network error (3 tries remaining): [28] Timeout was reached",
+            "warning: failed to save last-use data",
+            "warning: failed to auto-clean cache data",
+            "warning: the following packages contain code that will be rejected by a future version of Rust: old v1.0.0",
+            "warning: vectorcraft@0.28.0-dev: vectorcraft.exe built without icon/version resources: not found",
+            "    Checking vectorcraft-doc v0.28.0-dev (/w/crates/doc)",
+            "note: warning: x",
+            "warning: `/home/u/.cargo/config` is deprecated in favor of `config.toml`",
+            "warning: unused config key `build.jobz` in `/home/u/.cargo/config.toml`",
+            "warning: unused config key `build.jobz` in `/w2/.cargo/config.toml`",
+            "warning: unused config key `build.jobz` in `environment variable `CARGO_BUILD_JOBZ``",
+            "warning: both `/home/u/.cargo/config` and `/home/u/.cargo/config.toml` exist. Using `/home/u/.cargo/config`",
+        ];
+        for line in others {
+            assert_eq!(cargo_warning(line, "/w"), None, "{line}");
+        }
+        let text = r"unused config key `build.jobz` in `D:\w\.cargo\config.toml`";
+        let line = format!("warning: {text}");
+        assert_eq!(cargo_warning(&line, r"D:\w"), Some(text.to_owned()));
+        assert_eq!(cargo_warning(&line, r"D:\work"), None);
     }
 
     #[test]

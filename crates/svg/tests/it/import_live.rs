@@ -2375,6 +2375,23 @@ fn an_inner_glow_filter_in_box_units_reopens_live_on_each_object() {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(effect_ids(&d), ["stylize.innerGlow", "stylize.innerGlow"], "{body}");
     }
+    // In each copy of a pattern that holds the image too, which usvg fits to the box of each object.
+    let patterned = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="120">
+        <pattern id="p" width="1" height="1">{}</pattern>
+        <rect width="200" height="120" fill="url(#p)"/><rect x="200" width="200" height="120" fill="url(#p)"/></svg>"##,
+        as_image(&svg(body))
+    );
+    let (d, warnings) = import_with_report(&patterned).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(d.patterns.len(), 2);
+    for pattern in &d.patterns {
+        let mut ids = vec![];
+        for art in &pattern.art {
+            art.walk(&mut |n: &Node| ids.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+        }
+        assert_eq!(ids, ["stylize.innerGlow", "stylize.innerGlow"]);
+    }
     // A shadow of a style isn't of the only `<filter>` with a shadow, not even one with the same numbers.
     let (d, warnings) = open(
         r##"<filter id="s" data-vc-blend="multiply"><feDropShadow dx="5" dy="0" stdDeviation="2"/></filter><rect x="10" y="10" width="20" height="20" filter="url(#s)"/><rect x="60" y="10" width="20" height="20" style="filter:drop-shadow(8px 0 3px red)"/><rect x="110" y="10" width="20" height="20" style="filter:drop-shadow(5px 0 2px black)"/>"##,
@@ -2905,6 +2922,29 @@ fn exported_inner_glows_follow_the_shape_of_other_faint_art() {
     assert!(warnings.is_empty(), "{warnings:?}");
     let read: Vec<_> = art(&back).into_iter().rev().flat_map(|n| n.appearance.effects.iter().map(|e| e.id.as_str())).collect();
     assert_eq!(read, ["stylize.feather", "stylize.innerGlow"]);
+}
+
+/// The opacity of characters without a fill changes nothing of the Inner Glow on their type.
+#[test]
+fn an_inner_glow_on_type_ignores_the_opacity_of_a_missing_fill() {
+    use vectorcraft_doc::{CharStyle, NodeId, TextObject, TextRun};
+    let black = || Paint::solid(Color::BLACK);
+    for (what, fill, fill_opacity, gain) in [
+        ("no fill", Paint::None, 1.0, None),
+        ("no fill at half opacity", Paint::None, 0.5, None),
+        ("a fill at half opacity", black(), 0.5, Some("255")),
+    ] {
+        let style = CharStyle { size: 40.0, fill: black(), ..CharStyle::default() };
+        let mut text = TextObject::point(Point::new(20.0, 60.0), "A", style.clone());
+        text.runs.push(TextRun::new("B", CharStyle { fill, fill_opacity, ..style }));
+        let mut n = Node::new(NodeId(100), NodeKind::Text(Box::new(text)));
+        n.appearance.effects.push(Effect { id: "stylize.innerGlow".into(), params: json!({"blur": 8.0}), visible: true });
+        let mut d = Document::new(200.0, 120.0);
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(svg.matches("<feFlood").count(), 1, "{what}: the glow is written: {svg}");
+        assert_eq!(glow_gains(&svg), gain.into_iter().collect::<Vec<_>>(), "{what}: {svg}");
+    }
 }
 
 /// A Feather that export writes from the outline of art with a see-through fill and stroke reopens live.

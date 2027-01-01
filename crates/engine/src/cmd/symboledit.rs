@@ -160,6 +160,14 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// Keeps the state right after entering in the open interaction, when a batch or a plug-in run entered
+/// ([`crate::Interaction::symbol_entered`]).
+fn remember_entry(st: &mut crate::DocState) {
+    if let Some(it) = &mut st.interaction {
+        it.symbol_entered = Some(st.doc.clone());
+    }
+}
+
 /// A group whose members editing spreads out on the layer: nothing of its own that they would lose
 /// while they are edited.
 fn spreads(art: &Node) -> bool {
@@ -194,32 +202,12 @@ fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance
     Ok(layer)
 }
 
-/// Whether `a` and `b` have the same ruler guides in the same stacking order, which
-/// [`Document::ruler_guides`], a list by id, does not tell.
-fn same_guides(a: &Document, b: &Document) -> bool {
-    fn visit(layers: &[Arc<Node>], out: &mut Vec<NodeId>) {
-        for n in layers {
-            if n.is_ruler_guide() {
-                out.push(n.id);
-            } else if n.is_layer() {
-                visit(n.children().map_or(&[], Vec::as_slice), out);
-            }
-        }
-    }
-    let order = |d: &Document| {
-        let mut out = vec![];
-        visit(&d.layers, &mut out);
-        out
-    };
-    a.ruler_guides() == b.ruler_guides() && order(a) == order(b)
-}
-
 /// Leave symbol editing mode (`symbol.exitEditing`); a no-op outside it. `object.exitIsolation` runs
 /// it too while a symbol is edited. Isolation and the current layer go back to what they were
 /// before. When nothing changed since editing was entered, the entering step is taken back instead of
-/// a step being added, so the document and its redo steps are as they were. Ruler guides changed
-/// meanwhile are not the symbol's art but stay in the document, so leaving is then an edit: a step of
-/// its own, or part of the step of an open undo group or batch.
+/// a step being added, so the document and its redo steps are as they were. Ruler guides and art
+/// outside the symbol that changed meanwhile stay in the document, so leaving is then an edit: a step
+/// of its own, or part of the step of an open undo group.
 pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     let Some(se) = s.doc()?.doc.symbol_edit.clone() else { return ok() };
     super::settle_interaction(s)?;
@@ -230,12 +218,10 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     // Saved while editing: the saved file holds no editing layer, so leaving keeps it saved.
     let saved_here = st.saved_doc.symbol_edit.as_ref().is_some_and(|e| e.layer == se.layer);
     let clean = !st.is_dirty();
-    // Not after a save, since taking the entering step back would undo what the save changed. Ruler
-    // guides changed or reordered in the undo group or batch that entered must stay.
+    // Not after a save, since taking the entering step back would undo what the save changed.
     let mut outer = Return::default();
     if unchanged
         && !saved_here
-        && st.history.symbol_edit_return.before.as_ref().is_some_and(|before| same_guides(before, &st.doc))
         && let Some(back) = take_entering_back(st)
     {
         outer = back;
@@ -273,8 +259,11 @@ pub(crate) fn enter_with_return<T>(s: &mut Session, enter: impl FnOnce(&mut Sess
     }
     let previous = std::mem::replace(&mut st.history.symbol_edit_return, back);
     let entered = enter(s);
-    if entered.is_err() {
-        s.doc_mut()?.history.symbol_edit_return = previous;
+    let st = s.doc_mut()?;
+    if entered.is_ok() {
+        remember_entry(st);
+    } else {
+        st.history.symbol_edit_return = previous;
     }
     entered
 }
@@ -284,13 +273,14 @@ pub(crate) fn enter_with_return<T>(s: &mut Session, enter: impl FnOnce(&mut Sess
 /// ([`Return::outer`]). `None`, with nothing changed, after edits that were undone (their redo steps
 /// hold the editing layer) and when the last step is not the entering step. It is only when it starts
 /// from the document entering started from: a batch step that entered after other edits starts from
-/// before them. Palette identity edits joined to that step must stay too.
+/// before them. Palette identity edits joined to that step must stay too, and so must other edits made
+/// after entering that the step holds, such as those of the undo group or batch that entered.
 pub(crate) fn take_entering_back(st: &mut crate::DocState) -> Option<Return> {
     let before = st.history.symbol_edit_return.before.as_ref()?;
     if !st.history.redo.is_empty() {
         return None;
     }
-    let entry = st.history.undo.pop_if(|entry| entry.swatch_edits.is_empty() && Arc::ptr_eq(before, &entry.doc))?;
+    let entry = st.history.undo.pop_if(|entry| !entry.edited_after_entry && entry.swatch_edits.is_empty() && Arc::ptr_eq(before, &entry.doc))?;
     let now = std::mem::replace(&mut st.doc, entry.doc);
     st.take_freed_svg_source_targets(now.peek_next_id());
     // What changed outside the undo history while editing (the current symbol and brush, the
@@ -660,28 +650,25 @@ fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: 
     }
     // The default brushes hold no instances, so only a stored library can change. A stored entry
     // whose art holds no changed instance, or that does not parse, is stored again as it was read;
-    // a changed one is merged into its entry, which keeps the fields the brush definition does not read.
-    let Some(stored) = d.unknown.get(vectorcraft_brush::DOC_KEY).and_then(Value::as_array).cloned() else { return };
+    // a changed one keeps the fields that its brush doesn't have.
+    let Some(mut stored) = d.unknown.get(vectorcraft_brush::DOC_KEY).and_then(Value::as_array).cloned() else { return };
     let mut changed = false;
-    let lib: Vec<Value> = stored
-        .into_iter()
-        .map(|raw| {
-            let Ok(mut b) = vectorcraft_brush::Brush::from_json(raw.clone()) else { return raw };
-            if !b.art().into_iter().any(|n| holds_changed_instance(n, &names)) {
-                return raw;
+    for entry in &mut stored {
+        let Ok(was) = vectorcraft_brush::Brush::from_json(entry.clone()) else { continue };
+        if !was.art().into_iter().any(|n| holds_changed_instance(n, &names)) {
+            continue;
+        }
+        let mut b = was.clone();
+        for art in b.art_mut() {
+            if holds_changed_instance(art, &names) {
+                each_changed_instance(art, &names, &mut follow);
             }
-            let base = serde_json::to_value(&b).unwrap_or_default();
-            for art in b.art_mut() {
-                if holds_changed_instance(art, &names) {
-                    each_changed_instance(art, &names, &mut follow);
-                }
-            }
-            changed = true;
-            super::swatch::merge_stored(raw, &base, serde_json::to_value(&b).unwrap_or_default())
-        })
-        .collect();
+        }
+        vectorcraft_brush::update_entry(entry, &was, &b);
+        changed = true;
+    }
     if changed {
-        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), Value::Array(lib));
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), Value::Array(stored));
     }
 }
 

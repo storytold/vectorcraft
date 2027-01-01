@@ -222,7 +222,8 @@ impl Exporter<'_> {
     fn splits_type(&self, t: &TextObject) -> bool {
         t.runs.iter().all(|r| {
             let c = &r.style;
-            opaque_paint(&c.fill) && !self.area_paint(&c.fill, true) && !c.overprint_fill && !c.has_stroke() && r.inline.is_none()
+            let opaque = c.fill_opacity >= 1.0 && opaque_paint(&c.fill) && !self.area_paint(&c.fill, true);
+            opaque && !c.overprint_fill && !c.has_stroke() && r.inline.is_none()
         })
     }
 
@@ -328,8 +329,16 @@ impl Exporter<'_> {
     /// ([`Self::written_parts`]), or the art can't be painted over itself where parts overlap: only one
     /// opaque image is, and where there can be no soft mask ([`Self::masks_parts`]), other opaque art
     /// ([`Self::repeats`]). The art can be in one more clip group ([`inner_clip`]): each part is then in
-    /// both clipping paths, so the gaps the inner one leaves stay open.
-    pub(super) fn clipped_in_parts(&mut self, s: &mut Surface, clip: &(BezPath, FillRule), rest: &[Arc<Node>], page: Rect) -> bool {
+    /// both clipping paths, so the gaps the inner one leaves stay open. Before the parts, `below` draws
+    /// what the clipping path paints below the art, in no clip of this function.
+    pub(super) fn clipped_in_parts(
+        &mut self,
+        s: &mut Surface,
+        clip: &(BezPath, FillRule),
+        rest: &[Arc<Node>],
+        page: Rect,
+        below: impl FnOnce(&mut Self, &mut Surface),
+    ) -> bool {
         let Some(limits) = Limits::on_page(Affine::scale(self.page_unit) * ctm(s)) else { return false };
         let inner = inner_clip(rest, self.knockout);
         if inner.is_none() && !limits.may_be_passed_by(&clip.0) {
@@ -360,6 +369,7 @@ impl Exporter<'_> {
         if !opaque {
             return false;
         }
+        below(self, s);
         // The clipping paths in the art are divided again in each part, while there is some left.
         let outermost = self.repeats_left.replace(left).is_none();
         let paper = self.paper;
@@ -445,6 +455,14 @@ fn parts_mask(s: &mut Surface, parts: &[WrittenPart], rule: krilla::paint::FillR
 /// Whether the fills and strokes of `n` are painted without effects or a blend mode of the object.
 fn paints_plainly(n: &Node) -> bool {
     n.blend == BlendMode::Normal && n.appearance.effects.is_empty()
+}
+
+/// Whether the fills of `n` paint nothing outside its outline: it is a path or a compound path, and none of its
+/// fills has an effect or a contour gradient that goes around the outline. Type can have underlines and pictures
+/// there.
+pub(super) fn fills_its_outline(n: &Node) -> bool {
+    let inside = |item: &AppearanceItem| !item.visible() || (item.effects().is_empty() && item.paint().contour_outset() == 0.0);
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.effects.is_empty() && n.appearance.items.iter().all(inside)
 }
 
 /// Whether `n` is drawn, with nothing that changes how what it holds or paints is drawn.
@@ -745,7 +763,7 @@ fn trimmed(contour: &[PathSeg], cut: Cut, step: f64) -> Option<Vec<PathSeg>> {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
     use vectorcraft_doc::{CharStyle, Document, Effect, FillLayer, StrokeLayer, TextRun};
 
     use super::*;
@@ -769,6 +787,45 @@ mod tests {
         let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
         let strokes = [stroke.clone(), StrokeLayer { align: StrokeAlign::Inside, ..stroke.clone() }, StrokeLayer { effects: effects(), ..stroke }];
         assert_eq!(strokes.map(|st| ex.splits(&AppearanceItem::Stroke(st))), [true, false, false], "plain, inside its path, an effect");
+    }
+
+    /// Only the plain fills of a path are known to paint nothing outside it.
+    #[test]
+    fn a_fill_with_an_effect_or_an_outward_contour_gradient_can_paint_outside_its_outline() {
+        let filled = |change: &dyn Fn(&mut FillLayer)| {
+            let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+            change(&mut fill);
+            let look = vectorcraft_doc::Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
+            Node::path(vectorcraft_doc::NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+        };
+        let effect = || Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true };
+        let contour = |direction| {
+            let mut paint = GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK)]));
+            paint.contour = Some(ContourGradient { direction, ..ContourGradient::default() });
+            Paint::Gradient(Box::new(paint))
+        };
+        let with_effect = |f: &mut FillLayer| f.effects.push(effect());
+        let mut shadowed = filled(&|_| {});
+        shadowed.appearance.effects.push(effect());
+        let type_object = NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "A", CharStyle::default())));
+        for (what, node, inside) in [
+            ("a color", filled(&|_| {}), true),
+            ("an inward contour gradient", filled(&|f| f.paint = contour(ContourDirection::Inward)), true),
+            ("an outward contour gradient", filled(&|f| f.paint = contour(ContourDirection::Outward)), false),
+            ("an effect on the fill", filled(&with_effect), false),
+            (
+                "an effect on a hidden fill",
+                filled(&|f| {
+                    with_effect(f);
+                    f.visible = false;
+                }),
+                true,
+            ),
+            ("an effect on the path", shadowed, false),
+            ("type", Node::new(vectorcraft_doc::NodeId(1), type_object), false),
+        ] {
+            assert_eq!(fills_its_outline(&node), inside, "{what}");
+        }
     }
 
     /// So are characters only when all of them have an opaque fill alone.

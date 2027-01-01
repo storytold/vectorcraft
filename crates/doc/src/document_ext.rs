@@ -196,7 +196,7 @@ impl Document {
     /// all of it, they are hidden only if they were before, and hold a guide path round the art they
     /// held, which counts as all of that art where the guides' box is measured
     /// ([`crate::NodeExtras::slicing_box`]) and where a repeat lays out its copies
-    /// ([`crate::NodeExtras::layout_box`]). A symbol without guides keeps its template layers for the
+    /// ([`crate::NodeExtras::laid_out_as`]). A symbol without guides keeps its template layers for the
     /// instances that no appearance reads when the box of one of them places other art
     /// ([`Self::with_read_symbols_apart`]). The emptied layers stay in their places. Borrowed when there
     /// are none. Other template layers keep their art, and one with an appearance of its own has the
@@ -1065,9 +1065,10 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: O
                 if let Some(cut) = boxes.slicing_box(n).filter(|cut| *cut != b) {
                     outline.extras_mut().slicing_box = Some(cut);
                 }
-                // A repeat lays out its copies by the squares that stand for symbol instances.
-                if let Some(square) = n.geometric_bounds().filter(|square| *square != b) {
-                    outline.extras_mut().layout_box = Some(square);
+                // A repeat lays out its copies by the squares that stand for symbol instances, or by the
+                // art of the symbols. It measures the layer itself for both.
+                if n.geometric_bounds().is_some_and(|squares| squares != b) {
+                    outline.extras_mut().laid_out_as = Some(n.clone());
                 }
                 Arc::new(outline)
             });
@@ -1495,8 +1496,9 @@ impl<'a> crate::SymbolBoxes<'a> {
 }
 
 /// Change with `f` the nodes of `n`'s tree (opacity-mask art included) for which `wants` holds,
-/// copying out of the shared art only the branches that hold one.
-fn edit_branches_where(n: &mut Arc<Node>, wants: &impl Fn(&Node) -> bool, f: &mut impl FnMut(&mut Node)) {
+/// copying out of the shared art only the branches that hold one. [`Document::edit_nodes_where`] does it in every
+/// tree of a document.
+pub fn edit_branches_where(n: &mut Arc<Node>, wants: &impl Fn(&Node) -> bool, f: &mut impl FnMut(&mut Node)) {
     let mut any = false;
     crate::swatches::walk_with_masks(n, &mut |c| any |= wants(c));
     if !any {
@@ -1619,14 +1621,24 @@ impl Document {
         }
     }
 
-    /// Move the stored registration when a symbol is renamed.
-    pub fn rename_symbol_registration(&mut self, from: &str, to: &str) {
+    /// Move the size, Symbol Options, and variant record for symbol `from` to `to`, its new name. They
+    /// stay as they are stored, those that can't be read included. What is stored under `to` goes.
+    pub fn rename_symbol_settings(&mut self, from: &str, to: &str) {
         if from == to {
             return;
         }
-        let reg = self.symbol_registration(from);
-        self.set_symbol_registration(from, SymbolRegistration::CENTER);
-        self.set_symbol_registration(to, reg);
+        for key in
+            [crate::SYMBOL_SIZES, SYMBOL_REGISTRATION, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, crate::SYMBOL_PIXEL_ALIGNED, crate::SYMBOL_VARIANTS]
+        {
+            let Some(settings) = self.unknown.get_mut(key).and_then(|m| m.as_object_mut()) else { continue };
+            match settings.remove(from) {
+                Some(setting) => settings.insert(to.into(), setting),
+                None => settings.remove(to),
+            };
+            if settings.is_empty() {
+                self.unknown.remove(key);
+            }
+        }
     }
 
     /// Where the registration point of symbol instance `n` is on the page: the point of its
@@ -1676,16 +1688,6 @@ impl Document {
         }
     }
 
-    /// Move the stored export type when a symbol is renamed.
-    pub fn rename_symbol_export_type(&mut self, from: &str, to: &str) {
-        if from == to {
-            return;
-        }
-        let kind = self.symbol_export_type(from);
-        self.clear_symbol_export_type(from);
-        self.set_symbol_export_type(to, kind);
-    }
-
     /// Symbol Options › 9-slice guides for `name`: `None` when 9-slice scaling is off (default). A
     /// symbol of a placed document has the guides its file gives it.
     pub fn symbol_nine_slice(&self, name: &str) -> Option<SymbolNineSlice> {
@@ -1709,16 +1711,6 @@ impl Document {
         if let Some(o) = m.as_object_mut() {
             o.insert(name.into(), g.to_value());
         }
-    }
-
-    /// Move the stored 9-slice guides when a symbol is renamed.
-    pub fn rename_symbol_nine_slice(&mut self, from: &str, to: &str) {
-        if from == to {
-            return;
-        }
-        let g = self.symbol_nine_slice(from);
-        self.set_symbol_nine_slice(from, None);
-        self.set_symbol_nine_slice(to, g);
     }
 }
 

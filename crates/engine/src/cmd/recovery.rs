@@ -52,6 +52,7 @@ use vectorcraft_doc::{Document, ImageBlob};
 use super::fileio::{self, SAVE_FORMATS, SaveJob, SaveMode, SavePlan};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, text_param};
 use crate::DocState;
+use crate::doc_state::{CONVERTED_MARK, RECOVERED_MARK};
 
 /// Documents with more objects than this are complex: with Preferences → Turn off Data Recovery
 /// for complex documents, they get no recovery copy.
@@ -1209,15 +1210,21 @@ pub fn leave(s: &mut Session) {
 pub struct RecoveryCopy {
     /// The copy's name in the store (`<area>/<name>`, without extension).
     pub file: String,
-    /// The document as last copied (unchanged since: no new copy needed).
+    /// The document as last copied. No new copy is needed while this and `details` are unchanged.
     pub doc: Arc<Document>,
+    /// What the copy's details entry says about the document ([`details_of`]).
+    details: Meta,
 }
 
 /// What a copy's details entry says.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Meta {
     title: String,
+    /// The name in `title`, without a file extension or a mark ([`DocState::name_stem`]). Older
+    /// copies did not record it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     /// The document's file when it was copied, if it had one.
     path: Option<String>,
     /// The format Save writes for it ([`SAVE_FORMATS`]).
@@ -1246,6 +1253,9 @@ struct Meta {
     /// [`crate::DocState::links_from`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     links_from: Option<String>,
+    /// The id of that file's format ([`crate::DocState::links_format`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links_format: Option<String>,
     /// The file it was converted from, for a copy without `path`
     /// ([`crate::DocState::source_file`]): opening that file brings the restored document to the
     /// front.
@@ -1287,8 +1297,44 @@ struct Meta {
     svg_save_options: Option<serde_json::Map<String, Value>>,
 }
 
+/// What a copy of document `st` says about it besides its content, for the restored document. What
+/// belongs to the copy itself stays empty: when it was written, the fonts its type was laid out in
+/// and its images.
+fn details_of(st: &DocState) -> Meta {
+    let native = matches!(st.format, "vectorcraft" | "template");
+    let native_choice = |key: &str| st.save_options.get(key).and_then(Value::as_bool).filter(|_| native);
+    // The title that a dialog only previews is not the document's.
+    let confirmed = st.confirmed_doc();
+    Meta {
+        title: st.title_with(confirmed),
+        name: Some(st.name_stem_with(confirmed)),
+        path: st.path.clone(),
+        format: st.format.to_string(),
+        native_pdf_compatible: native_choice("pdfCompatible"),
+        native_preview: native_choice("preview"),
+        saved: None,
+        imported_from: st.imported_from.clone(),
+        also_imported_from: st.also_imported_from.clone(),
+        import_losses: st.import_losses.clone(),
+        other_losses: st.other_losses.clone(),
+        links_from: st.links_from.clone().filter(|_| st.path.is_none()),
+        links_format: st.links_format.filter(|_| st.path.is_none()).map(str::to_string),
+        source_file: st.converted_from().cloned(),
+        unresolved_fonts: BTreeSet::new(),
+        before_installed_fonts: false,
+        text_as: Some(st.opened_text_as).filter(|t| *t != vectorcraft_pdf::TextAs::default()),
+        from_pdf_content: st.opened_from_pdf_content,
+        images: BTreeMap::new(),
+        by_script: st.by_script.is_some(),
+        svg_open_standard_sizing: st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard,
+        svg_open_restored: st.svg_open_restored,
+        svg_open_physical: st.svg_open_physical,
+        svg_save_options: matches!(st.format, "svg" | "svgz").then(|| super::fileio::remembered_save_options(st)),
+    }
+}
+
 /// One of a copy's images: its entry in the copy's area.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct ImageRef {
     mime: String,
@@ -1576,7 +1622,9 @@ impl RecoveryJob {
             return;
         }
         let snapshot = self.save.snapshot().clone();
-        let copy = RecoveryCopy { file: self.file.clone(), doc: snapshot };
+        // As they were when the job was made: a save that finished since can have changed them.
+        let details = Meta { saved: None, unresolved_fonts: BTreeSet::new(), before_installed_fonts: false, ..self.meta };
+        let copy = RecoveryCopy { file: self.file.clone(), doc: snapshot, details };
         let area = self.file.split_once('/').map(|(a, _)| a);
         let current = s.recovery.own.as_ref().is_some_and(|o| o.store.location() == self.store.location() && Some(o.area.as_str()) == area);
         match s.document_mut(self.uid).filter(|st| st.has_unsaved_work()) {
@@ -1621,9 +1669,11 @@ fn object_count(doc: &Document) -> usize {
 }
 
 /// Whether document `st`'s last recovery copy holds its confirmed content now
-/// ([`DocState::confirmed_doc`]).
+/// ([`DocState::confirmed_doc`]) and its details. A save can change only the details: Save a Copy
+/// over the file the document was read from changes what is known of that file, and Save As gives
+/// the document another file while newer edits stay unsaved.
 fn copy_is_current(st: &DocState) -> bool {
-    st.recovery.as_ref().is_some_and(|c| st.confirmed_same_content(&c.doc))
+    st.recovery.as_ref().is_some_and(|c| st.confirmed_same_content(&c.doc) && c.details == details_of(st))
 }
 
 /// Whether a crash now would lose none of document `st`'s confirmed work: it has no unsaved
@@ -1794,39 +1844,8 @@ fn jobs_skipping(
         // Read before the copy is laid out: the fonts may be read meanwhile.
         let before_installed_fonts = st.awaits_fonts();
         let save = fileio::job_for(s, st, plan)?;
-        let meta = Meta {
-            title: title.clone(),
-            path: st.path.clone(),
-            format: st.format.to_string(),
-            native_pdf_compatible: if matches!(st.format, "vectorcraft" | "template") {
-                st.save_options.get("pdfCompatible").and_then(Value::as_bool)
-            } else {
-                None
-            },
-            native_preview: if matches!(st.format, "vectorcraft" | "template") {
-                st.save_options.get("preview").and_then(Value::as_bool)
-            } else {
-                None
-            },
-            saved,
-            imported_from: st.imported_from.clone(),
-            also_imported_from: st.also_imported_from.clone(),
-            import_losses: st.import_losses.clone(),
-            other_losses: st.other_losses.clone(),
-            links_from: st.links_from.clone().filter(|_| st.path.is_none()),
-            source_file: st.converted_from().cloned(),
-            unresolved_fonts: save.doc().unresolved_fonts.clone(),
-            before_installed_fonts,
-            text_as: Some(st.opened_text_as).filter(|t| *t != vectorcraft_pdf::TextAs::default()),
-            from_pdf_content: st.opened_from_pdf_content,
-            // Filled in as the copy is written.
-            images: BTreeMap::new(),
-            by_script: st.by_script.is_some(),
-            svg_open_standard_sizing: st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard,
-            svg_open_restored: st.svg_open_restored,
-            svg_open_physical: st.svg_open_physical,
-            svg_save_options: matches!(st.format, "svg" | "svgz").then(|| super::fileio::remembered_save_options(st)),
-        };
+        // The images are filled in as the copy is written.
+        let meta = Meta { saved, unresolved_fonts: save.doc().unresolved_fonts.clone(), before_installed_fonts, ..details_of(st) };
         let hold = s.recovery.own.as_ref().and_then(|own| own.hold.as_ref()).map(Arc::downgrade);
         out.push(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone(), hold, slot, order });
     }
@@ -2203,8 +2222,41 @@ fn targets(s: &mut Session, store: &dyn RecoveryStore, cmd: &str, p: &Value, dis
     Ok(out)
 }
 
-/// Open copy `file` as a new document: "<name> [Recovered]", modified, with its original path
-/// (for Save As) and format. An owned copy moves into this session's area; an unmarked one is copied without changing its source.
+/// Names a copy that opens without its original file or has an empty title. Keeps a nonblank
+/// File Info title. If File Info has no title, it can inherit the replaced title ([`fileio::is_own_title`]).
+/// `file` is the copy's name in the store.
+fn name_restored(doc: &mut Document, meta: &mut Meta, file: &str) {
+    if meta.path.is_none() || doc.title.is_empty() {
+        let name = recovered_name(meta, &doc.title, file);
+        let own = std::mem::replace(&mut doc.title, name);
+        let no_info_title = doc.metadata.title.as_deref().is_none_or(|t| t.trim().is_empty());
+        if no_info_title && own != doc.title && fileio::is_own_title(&own) {
+            doc.metadata.title = Some(own);
+        }
+    }
+    // The restored copy's details give the next prompt the name the document opens with now.
+    if meta.path.is_none() {
+        meta.title = format!("{}{RECOVERED_MARK}", doc.title);
+        meta.name = Some(doc.title.clone());
+    }
+}
+
+/// The name a restored document takes: the one its copy's details record. An older copy's details
+/// have only the tab's title, which loses the mark a recovered or converted document's tab had, else
+/// its file extension. A copy whose details are missing uses `own`, the title stored in it, without
+/// a known extension. A copy without any title is named after `file`, the copy itself.
+fn recovered_name(meta: &Meta, own: &str, file: &str) -> String {
+    let marked = |title: &str| [RECOVERED_MARK, CONVERTED_MARK].iter().find_map(|mark| title.strip_suffix(mark)).map(str::to_string);
+    // A mark the stored title ends in too is part of the name. The tab showed any other marked name
+    // without an extension already.
+    let from_title = |title: &str| marked(title).filter(|_| title != own).unwrap_or_else(|| fileio::title_stem(title));
+    let recorded = meta.name.clone().unwrap_or_else(|| from_title(&meta.title));
+    [recorded, fileio::title_stem(own)].into_iter().find(|name| !name.is_empty()).unwrap_or_else(|| file.to_string())
+}
+
+/// Opens `file` as a modified document named "<name> [Recovered]". A draft that moves into this
+/// session's area keeps its original path for Save As. A draft left in its source area opens
+/// without that save target.
 fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from: &str, hold: &[Hold]) -> Result<Value> {
     vectorcraft_doc::cancel::check()?;
     let bytes = store.read(&format!("{file}{DOC_EXT}")).map_err(EngineError::Other)?;
@@ -2261,6 +2313,8 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
         meta.links_from = meta.path.take().or(meta.links_from);
         // The original opens from its file, not as an unverified copy.
         meta.source_file = None;
+        // The format is not verified either: without it, no link to that file may be written.
+        meta.links_format = None;
         // Unverified metadata must not choose arbitrary entry names in a different, owned area.
         let mut safe = BTreeMap::new();
         meta.images.retain(|_, r| {
@@ -2289,6 +2343,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     let mut taken: Vec<String> = copies_in(&store.list_area(&area).map_err(EngineError::Other)?).into_iter().map(|(_, f)| f).collect();
     taken.extend(open_copies(s));
     let stem = file.rsplit('/').next().unwrap_or(file);
+    name_restored(&mut doc, &mut meta, stem);
     let preferred = format!("{area}/{stem}");
     let mine = if copy_only || taken.contains(&preferred) || !store.available(&preferred) {
         fresh_name(store.as_ref(), &area, &safe_stem(stem), &taken)?
@@ -2318,17 +2373,15 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
         let result = require_mutable(store.as_ref(), from, hold.first().map(|h| h.as_ref())).and_then(|()| remove_copy_files(store.as_ref(), file));
         cleanup(result, &mut warnings);
     }
-    if doc.title.is_empty() {
-        doc.title = if meta.title.is_empty() { stem.to_string() } else { meta.title.clone() };
-    }
     // Bind only after the copy's external resources and linked files have been restored.
     warnings.extend(Session::refresh_text_bounds_after_font_load(&mut doc, fonts.is_some()));
     warnings.extend(font_notes);
     warnings.extend(links.warnings.iter().cloned());
     let index = s.add_document(doc, meta.path.clone());
     let st = s.doc_mut()?;
-    st.recovered = true;
+    st.mark_recovered();
     st.links_from = links_from;
+    st.links_format = meta.links_format.as_deref().and_then(fileio::format).map(|f| f.id);
     st.source_file = meta.source_file.clone();
     st.document_fonts = fonts;
     st.looked_for_document_fonts = looked;
@@ -2361,7 +2414,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     }
     st.mark_unsaved();
     // The copy stays until the document is saved or closed.
-    st.recovery = Some(RecoveryCopy { file: mine.clone(), doc: st.doc.clone() });
+    st.recovery = Some(RecoveryCopy { file: mine.clone(), doc: st.doc.clone(), details: details_of(st) });
     let title = st.title();
     Ok(super::fileio::merge(
         json!({ "index": index, "title": title, "file": mine, "path": shown_path(meta.path), "warnings": warnings }),
@@ -2419,7 +2472,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Recovery Data",
             [],
             None,
-            "{} write a recovery copy of every modified document changed since its last copy, in this app's own area of the store (the app does this every autosaveInterval minutes while autosaveRecovery is on; documents of more than 20000 objects are skipped while recoveryOffForComplex is on). An open dialog's live preview is neither copied nor counted as a change. Images are stored apart, each once while unchanged. A copy goes when its document is saved, reverted or closed → {saved: [{file, title, bytes, imageBytes (images written this time)}], skipped: [{title, reason}], location} (location: the recovery folder, or browser storage on the web; null under automation read roots when the folder is outside them)",
+            "{} write a recovery copy of every modified document whose content, own file or source files changed since its last copy, in this app's own area of the store (the app does this every autosaveInterval minutes while autosaveRecovery is on; documents of more than 20000 objects are skipped while recoveryOffForComplex is on). An open dialog's live preview is neither copied nor counted as a change. Images are stored apart, each once while unchanged. A copy goes when its document is saved, reverted or closed → {saved: [{file, title, bytes, imageBytes (images written this time)}], skipped: [{title, reason}], location} (location: the recovery folder, or browser storage on the web; null under automation read roots when the folder is outside them)",
             has_store,
             save
         ),

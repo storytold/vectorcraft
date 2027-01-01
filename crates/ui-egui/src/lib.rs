@@ -344,8 +344,8 @@ pub struct VectorcraftApp {
     pub(crate) screen_pick: craft::color_ui::ui::ScreenPick,
     /// The font catalog's watch for fonts installed or removed while the app runs.
     pub(crate) font_watch: Option<craft::font_catalog::Watch>,
-    /// Set by [`Self::font_watch`] when it found fonts installed or removed, until the documents' fonts are scanned
-    /// again for them.
+    /// Set by [`Self::font_watch`] when it found fonts installed or removed, and by [`Self::note_document_fonts_changed`],
+    /// until the documents' fonts are scanned again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// [`session_fonts::changes`] when the documents last took up the fonts added in the browser.
     pub(crate) session_fonts_seen: u64,
@@ -461,8 +461,8 @@ pub struct VectorcraftApp {
     pub(crate) flattener_preview: panels::flattener_preview::FlattenerPreviewModel,
     /// The Flatten Transparency dialog's record.
     pub(crate) flatten_dialog: dialogs::flatten::FlattenDialog,
-    /// The Print dialogs' records.
-    pub(crate) print_dialog: dialogs::print::PrintDialogs,
+    /// The Print dialogs' records. Boxed: they are large.
+    pub(crate) print_dialog: Box<dialogs::print::PrintDialogs>,
     /// The Save PDF dialog's record, while it is open.
     pub(crate) save_pdf: Option<dialogs::save_pdf::SavePdfOpen>,
     /// Summary checks dropped while they were encoding, also by a closed Save PDF dialog: the next one waits for them.
@@ -507,6 +507,8 @@ pub struct VectorcraftApp {
     /// (`--automation-read-root`, `--automation-write-root`); `None`: anywhere. See
     /// [`Self::with_automation_roots`].
     automation_roots: Option<Arc<AutomationRoots>>,
+    /// Whether [`Self::automation_roots`] grants any file now, for an agent started without folders.
+    outside: app::OutsideFolders,
     /// The files the OS dropped in a pass that carried injected input, while the drag session holds them: every pass
     /// until the session lets them go, the one that delivers them included, is confined to the automation roots as well
     /// ([`Self::ui`]).
@@ -576,6 +578,28 @@ impl VectorcraftApp {
     /// Trace) is applied while it stays open (#11147).
     pub(crate) fn asking_dialog_open(&self) -> bool {
         self.dialog_open(OpenFilter::Asks, false, false)
+    }
+
+    /// Whether the dialogs about the app's own update ([`updates_ui`]) are open and nothing else is that takes the keys:
+    /// no other dialog, no popup above or below them, and no window the dialog host does not hold (Preferences, Keyboard
+    /// Shortcuts, What's New, the command palette). A script's palettes and an icon column's flyout are not counted.
+    pub(crate) fn only_update_notice_open(&self) -> bool {
+        let flyouts = panel_docking::panel_layers(self);
+        let popup = |ctx| overlay::open_popups(ctx).iter().any(|(id, _, _)| !flyouts.contains(id));
+        let other_window = self.shortcuts_dialog.is_some() || prefs_dialog::is_open(self) || whats_new::is_open(self) || self.ui.palette_open;
+        !other_window && updates_ui::alone_on_host(self) && !self.ui_ctx.as_ref().is_some_and(popup)
+    }
+
+    /// [`Self::asking_dialog_open`] for a command that automation sends. The dialogs about the app's own update ask nothing
+    /// about a document, so they do not stop it while nothing else is open ([`Self::only_update_notice_open`]).
+    pub(crate) fn dialog_stops_automation(&self) -> bool {
+        self.asking_dialog_open() && !self.only_update_notice_open()
+    }
+
+    /// Whether automation acts now and only the dialogs about the app's own update are open, which do not stop it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn automation_passes_update_notice(&self) -> bool {
+        self.automation_is_acting() && self.only_update_notice_open()
     }
 
     /// Whether a modal layer (job progress included), a popup or a pending app modal has the keys. An icon column's

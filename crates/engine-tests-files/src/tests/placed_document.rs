@@ -1763,6 +1763,214 @@ fn an_svg_counts_a_document_nested_too_deep_in_an_effect_image_once() {
     assert_eq!(warned(&mut s, &json!({"format": "svg", "images": "link"}), PAST_LIMIT), 1);
 }
 
+/// The warning of output about one placed document whose file the document does not hold.
+const WITHOUT_FILE: &str = "1 placed document shows nothing: neither its file nor a preview of it is in the document (relink it)";
+
+/// A document with a red square and, over it, a placed document whose file it does not hold.
+fn with_a_lost_placement() -> (Session, NodeId) {
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    hold_placed(d, "lost-placement".into(), &[]);
+    d.images.remove("lost-placement").unwrap();
+    let mut lost = None;
+    d.visit_placed(|n, _| lost = Some(n.id));
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look(RED))).unwrap();
+    (s, lost.unwrap())
+}
+
+/// A placed document whose file is not in the document shows nothing, and exports, a save for an older
+/// version and a print job say so. A PDF does not count one that is hidden.
+#[test]
+fn output_warns_of_a_placed_document_whose_file_is_not_in_the_document() {
+    let (mut s, lost) = with_a_lost_placement();
+    let older = vectorcraft_format::PLACED_SINCE - 1;
+    let pdf = json!({"format": "pdf", "preserveEditing": false});
+    for params in [
+        json!({"format": "vectorcraft", "version": older, "preview": false, "pdfCompatible": false}),
+        pdf.clone(),
+        json!({"format": "eps"}),
+        json!({"format": "svg", "images": "embed"}),
+        json!({"format": "svg", "images": "link"}),
+        json!({"format": "png", "ppi": 72}),
+        json!({"format": "hpgl"}),
+        json!({"format": "cmx"}),
+        json!({"format": "dxf"}),
+    ] {
+        assert_eq!(warned(&mut s, &params, WITHOUT_FILE), 1, "{params}");
+    }
+    let printed = s.execute("file.print", &json!({"format": "pdf"})).unwrap();
+    assert_eq!(printed["warnings"].as_array().unwrap().iter().filter(|w| *w == WITHOUT_FILE).count(), 1, "{}", printed["warnings"]);
+
+    let state = s.doc_mut().unwrap();
+    Arc::make_mut(&mut state.doc).node_mut(lost).unwrap().visible = false;
+    state.revision += 1;
+    assert_eq!(warned(&mut s, &pdf, WITHOUT_FILE), 0, "hidden");
+}
+
+/// A file that leaves opacity masks out does not count a placed document without its file that only such a
+/// mask shows. One that holds the mask does.
+#[test]
+fn a_placed_document_without_its_file_in_a_mask_counts_where_the_mask_is_written() {
+    let (mut s, _) = with_a_lost_placement_in_a_mask();
+    for (params, want) in [
+        (json!({"format": "svg", "images": "link"}), 1),
+        (json!({"format": "svg", "images": "link", "profile": "tiny12"}), 0),
+        (json!({"format": "svg", "images": "embed", "profile": "tiny12"}), 0),
+        (json!({"format": "hpgl"}), 0),
+        (json!({"format": "dxf"}), 0),
+        (json!({"format": "emf"}), 0),
+    ] {
+        assert_eq!(warned(&mut s, &params, WITHOUT_FILE), want, "{params}");
+    }
+}
+
+/// An EMF draws a group with a drop shadow into an image, which shows the opacity masks in the group. A plot
+/// holds no images, so it leaves out those masks.
+#[test]
+fn a_placed_document_without_its_file_in_a_mask_counts_where_an_effect_image_shows_it() {
+    let (mut s, square) = with_a_lost_placement_in_a_mask();
+    let group = s.execute("object.group", &json!({"ids": [square.0]})).unwrap()["id"].clone();
+    let params = json!({"x": 5, "y": 5, "blur": 3});
+    s.execute("effect.apply", &json!({"ids": [group], "item": null, "effect": "stylize.dropShadow", "params": params})).unwrap();
+    for (format, want) in [("emf", 1), ("hpgl", 0)] {
+        let params = json!({"format": format});
+        assert_eq!(warned(&mut s, &params, WITHOUT_FILE), want, "{params}");
+    }
+}
+
+/// [`with_a_lost_placement`] in the opacity mask of the red square, whose id it gives.
+fn with_a_lost_placement_in_a_mask() -> (Session, NodeId) {
+    let (mut s, lost) = with_a_lost_placement();
+    let square = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+    let state = s.doc_mut().unwrap();
+    let d = Arc::make_mut(&mut state.doc);
+    let placed = d.remove(lost).unwrap();
+    let white = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look([255; 3]));
+    let mask = Node::group(d.alloc_id(), vec![Arc::new(white), placed]);
+    d.node_mut(square).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+    state.revision += 1;
+    (s, square)
+}
+
+/// A plot leaves out the layers that do not print, so a placed document without its file on one does not
+/// count. Files that hold those layers count it.
+#[test]
+fn vector_exports_count_a_missing_placement_on_a_non_printing_layer_only_when_written() {
+    let (mut s, lost) = with_a_lost_placement();
+    let state = s.doc_mut().unwrap();
+    let d = Arc::make_mut(&mut state.doc);
+    let placed = d.remove(lost).unwrap();
+    let mut layer = Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, printable, .. } = &mut layer.kind {
+        children.push(placed);
+        *printable = false;
+    }
+    d.layers.push(Arc::new(layer));
+    state.revision += 1;
+    for (format, want) in [("hpgl", 0), ("dxf", 1), ("png", 1)] {
+        let params = json!({"format": format});
+        assert_eq!(warned(&mut s, &params, WITHOUT_FILE), want, "{params}");
+    }
+}
+
+/// A PDF leaves the layers that do not print out of symbols too, unless `includeNonPrinting` or `createLayers`
+/// keeps them. A placed document without its file on such a layer then counts only when the PDF draws the
+/// symbol into an image, which shows the layer.
+#[test]
+fn a_pdf_counts_a_missing_placement_on_a_non_printing_layer_of_a_symbol_only_when_written() {
+    let (mut s, lost) = with_a_lost_placement();
+    let state = s.doc_mut().unwrap();
+    let d = Arc::make_mut(&mut state.doc);
+    let placed = d.remove(lost).unwrap();
+    let mut notes = Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, printable, .. } = &mut notes.kind {
+        children.push(placed);
+        *printable = false;
+    }
+    let red = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look(RED));
+    let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(red), Arc::new(notes)]));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mixed".into(), art });
+    let (instance, layer) = (d.alloc_id(), d.layers[0].id);
+    let kind = NodeKind::SymbolInstance { symbol: "Mixed".into(), xf: Default::default() };
+    d.insert(Some(layer), 0, Node::new(instance, kind)).unwrap();
+    state.revision += 1;
+    let pdf = |include: bool, layers: bool| json!({"format": "pdf", "preserveEditing": false, "includeNonPrinting": include, "createLayers": layers});
+    for (include, layers, want) in [(false, false, 0), (true, false, 1), (false, true, 1)] {
+        let params = pdf(include, layers);
+        assert_eq!(warned(&mut s, &params, WITHOUT_FILE), want, "{params}");
+    }
+    let params = json!({"amount": 4, "quality": "draft"});
+    s.execute("effect.apply", &json!({"ids": [instance.0], "item": null, "effect": "blur.radial", "params": params})).unwrap();
+    assert_eq!(warned(&mut s, &pdf(false, false), WITHOUT_FILE), 1, "in an image");
+}
+
+/// A WMF writes one color for a pattern, so a placed document without its file in the tile does not count.
+#[test]
+fn vector_exports_count_a_missing_placement_in_a_pattern_only_when_written() {
+    let (mut s, lost) = with_a_lost_placement();
+    let state = s.doc_mut().unwrap();
+    let d = Arc::make_mut(&mut state.doc);
+    let placed = d.remove(lost).unwrap();
+    let holder = d.layers[0].children().unwrap()[0].clone();
+    let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let red = Node::path(d.alloc_id(), shapes::rectangle(tile), look(RED));
+    let mut pattern = vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(red), placed]);
+    pattern.tile = tile;
+    d.patterns.push(pattern);
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
+    d.node_mut(holder.id).unwrap().appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+    state.revision += 1;
+    for (format, want) in [("wmf", 0), ("emf", 1), ("png", 1)] {
+        let params = json!({"format": format});
+        assert_eq!(warned(&mut s, &params, WITHOUT_FILE), want, "{params}");
+    }
+}
+
+/// SVG Tiny 1.2 leaves out the opacity masks in placed files too. A placed document without its file in one
+/// counts when an effect or a halftone around the masked object shows the mask.
+#[test]
+fn embedded_svg_tiny_counts_masks_in_placed_files_only_when_sampled() {
+    for effect in [None, Some(("blur.radial", json!({"amount": 4, "quality": "draft"}))), Some(("addon.color.halftone", json!({"frequency": 20})))] {
+        let (mut inner, square) = with_a_lost_placement_in_a_mask();
+        if let Some((id, params)) = &effect {
+            let d = Arc::make_mut(&mut inner.doc_mut().unwrap().doc);
+            let art = d.remove(square).unwrap();
+            let group = d.alloc_id();
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, Node::group(group, vec![art])).unwrap();
+            inner.execute("effect.apply", &json!({"ids": [group.0], "item": null, "effect": id, "params": params})).unwrap();
+        }
+        let bytes = whole_file(&inner.doc().unwrap().doc);
+        let mut outer = session();
+        let d = Arc::make_mut(&mut outer.doc_mut().unwrap().doc);
+        hold_placed(d, "masked-file".into(), &bytes);
+        let svg = json!({"format": "svg", "images": "embed"});
+        let tiny = json!({"format": "svg", "images": "embed", "profile": "tiny12"});
+        assert_eq!(warned(&mut outer, &svg, WITHOUT_FILE), 1, "{effect:?}");
+        assert_eq!(warned(&mut outer, &tiny, WITHOUT_FILE), usize::from(effect.is_some()), "{effect:?}");
+    }
+}
+
+/// An SVG with linked images counts a placed document without its file once when an effect draws it into an
+/// image and the art shows it as well.
+#[test]
+fn an_svg_counts_a_placed_document_without_its_file_in_an_effect_image_once() {
+    let (mut s, lost) = with_a_lost_placement();
+    let square = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+    let group = s.execute("object.group", &json!({"ids": [square.0, lost.0]})).unwrap()["id"].as_u64().unwrap();
+    radial_blur(&mut s, NodeId(group));
+    let link = json!({"format": "svg", "images": "link"});
+    assert_eq!(warned(&mut s, &link, WITHOUT_FILE), 1, "in the image");
+    let state = s.doc_mut().unwrap();
+    let d = Arc::make_mut(&mut state.doc);
+    let again = Node { id: d.alloc_id(), ..d.node(lost).unwrap().clone() };
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, again).unwrap();
+    state.revision += 1;
+    assert_eq!(warned(&mut s, &link, WITHOUT_FILE), 1, "in the image and as art");
+}
+
 /// A save with Include Linked Files looks for links in every file placed in the document, however many
 /// there are.
 #[test]
@@ -5122,13 +5330,20 @@ fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelop
 
 /// New values for a Transform effect whose random results an expansion kept make it a plain one, also
 /// when the values it had, `randomSettled` included, are given with them. Hiding it, or giving it the
-/// values it has, does not.
+/// values it has, does not, also when a file stores a number as text and a switch as a number.
 #[test]
 fn an_edited_transform_effect_no_longer_keeps_random_results() {
+    for (move_h, random) in [(json!(25), json!(false)), (json!("25 pt"), json!(0))] {
+        edits_of_a_settled_transform(&move_h, &random);
+    }
+}
+
+/// [`an_edited_transform_effect_no_longer_keeps_random_results`] for one way to store the effect's values.
+fn edits_of_a_settled_transform(move_h: &Value, random: &Value) {
     let mut s = session();
     let mut art = rect(502, 0.0, 10.0, look(RED));
     let map = json!([0.0, 1.0, -1.0, 0.0]);
-    let params = json!({"moveH": 25, "random": false, "randomSettled": true, "referenceMap": map, "moveMap": map});
+    let params = json!({"moveH": move_h, "random": random, "randomSettled": true, "referenceMap": map, "moveMap": map});
     art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
     let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     host.raise_next_id(1000);
@@ -5143,7 +5358,8 @@ fn an_edited_transform_effect_no_longer_keeps_random_results() {
         p.as_object_mut().unwrap().extend(edit.as_object().unwrap().clone());
         s.execute("effect.setParams", &p).unwrap();
         let effect = &s.doc().unwrap().doc.node(NodeId(502)).unwrap().appearance.effects[0];
-        assert_eq!((effect.params["moveH"].as_f64(), effect.params.get("randomSettled").is_some()), (Some(25.0), kept), "{edit}");
+        let moved = vectorcraft_doc::random_transform::number(&effect.params, "moveH");
+        assert_eq!((moved, effect.params.get("randomSettled").is_some()), (Some(25.0), kept), "{edit} over {move_h}");
     }
 }
 

@@ -21,6 +21,17 @@ fn save_library_waits_for_the_drawing_that_opened_it() {
 }
 
 #[test]
+fn save_library_starts_with_every_part_of_a_document_name_with_a_dot() {
+    let (mut app, _) = tests_export::app(1);
+    app.run("symbol.new", json!({"name": "Mark"})).unwrap();
+    for (title, name) in [("project.v2", "project.v2"), ("Poster.svg", "Poster")] {
+        std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).title = title.into();
+        save_symbol_library::open(&mut app, vec!["Mark".into()]).unwrap();
+        assert_eq!(tests_export::fields(&app)["name"], name, "{title}");
+    }
+}
+
+#[test]
 fn reopening_save_library_uses_the_new_drawings_draft() {
     let (mut app, written) = tests_export::app(1);
     app.run("symbol.new", json!({"name": "Source Mark"})).unwrap();

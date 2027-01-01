@@ -1082,7 +1082,7 @@ fn looking_at_a_mask_or_symbol_that_holds_a_symbol_set_keeps_the_document_saved(
     s.doc_mut().unwrap().mark_saved();
     let saved = s.doc().unwrap().doc.clone();
     let recorded = saved.unknown.get(Document::SYMBOL_SET_DENSITY_KEY).cloned();
-    assert_eq!(recorded.as_ref().and_then(|r| r.as_object()).map(|r| r.len()), Some(2), "{recorded:?}");
+    assert!(recorded.as_ref().and_then(|r| r.as_object()).is_some_and(|r| r.len() >= 2), "both sets: {recorded:?}");
     let obj = json!({"id": below});
     let visits = [
         ("transparency.editOpacityMask", obj, "transparency.stopEditingOpacityMask"),
@@ -1122,6 +1122,59 @@ fn edits_grouped_with_entering_mask_editing_are_kept() {
     assert!(dirty(&s));
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(!dirty(&s) && doc(&s).mask_edit.is_none());
+}
+
+/// An undo group, a batch and a script can each enter mask editing and change other art in one step, as with
+/// symbol editing. Leaving without an edit of the mask keeps that step and adds one of its own, and Undo and Redo
+/// go through both. A run that only enters leaves a step that leaving takes back.
+#[test]
+fn leaving_a_mask_keeps_other_art_changed_in_the_step_that_entered() {
+    for entered_by in ["undo group", "batch", "script"] {
+        for edited in [true, false] {
+            let case = format!("{entered_by}, edited {edited}");
+            let (mut s, obj) = saved_with_a_mask();
+            let (before, was) = (steps(&s), s.doc().unwrap().doc.clone());
+            let mut calls = vec![("transparency.editOpacityMask", json!({"id": obj.0}))];
+            if edited {
+                calls.push(("transparency.set", json!({"ids": [obj.0], "opacity": 40})));
+            }
+            match entered_by {
+                "undo group" => {
+                    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+                    for (command, params) in &calls {
+                        s.execute(command, params).unwrap();
+                    }
+                    s.execute("edit.undoGroup.end", &json!({})).unwrap();
+                }
+                "batch" => {
+                    let commands: Vec<_> = calls.iter().map(|(command, params)| json!({"command": command, "params": params})).collect();
+                    s.execute("command.batch", &json!({"commands": commands})).unwrap();
+                }
+                _ => {
+                    let source: String = calls.iter().map(|(command, params)| format!("vc.run('{command}', {params});")).collect();
+                    s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+                }
+            }
+            let editing = s.doc().unwrap().doc.clone();
+            assert!(editing.mask_edit.is_some(), "{case}");
+            assert_eq!(steps(&s).0, before.0 + 1, "{case}: one step");
+
+            leave(&mut s);
+            let left = s.doc().unwrap().doc.clone();
+            assert!(left.mask_edit.is_none(), "{case}");
+            assert_eq!(dirty(&s), edited, "{case}");
+            if !edited {
+                assert_eq!(steps(&s), before, "{case}: the entering step is taken back");
+                continue;
+            }
+            assert!(left.node(obj).unwrap().opacity < 1.0, "{case}: leaving keeps the opacity");
+            assert_eq!(steps(&s).0, before.0 + 2, "{case}: leaving is a step");
+            for (command, state) in [("edit.undo", &editing), ("edit.undo", &was), ("edit.redo", &editing), ("edit.redo", &left)] {
+                s.execute(command, &json!({})).unwrap();
+                assert_eq!(s.doc().unwrap().doc, *state, "{case}: {command}");
+            }
+        }
+    }
 }
 
 /// What a command writes on the editing layer after its edit (an add-on shape's own data) goes into
