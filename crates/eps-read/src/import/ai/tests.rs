@@ -31911,7 +31911,7 @@ fn a_state_block_after_a_version_8_brush_record_is_the_paths() {
     let good = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
     let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
     let tag = "/Adobe_Brushed_Path () XT\n";
-    let (set, plain) = ((0.5, BlendMode::Multiply, true, Knockout::On, true), (1.0, BlendMode::Normal, false, Knockout::Off, false));
+    let (set, plain) = ((0.5, BlendMode::Multiply, [true; 3]), (1.0, BlendMode::Normal, [false; 3]));
     for (what, record, live) in [("live", good, true), ("its drawn look", vec![], false)] {
         let path = version_8_brushed(CALLIGRAPHIC, &look, &record);
         for (end, of_path, of_layer) in [(6, set, plain), (7, plain, set)] {
@@ -31921,7 +31921,7 @@ fn a_state_block_after_a_version_8_brush_record_is_the_paths() {
                 let a = art(&doc);
                 let [object] = a.as_slice() else { panic!("{what}, {after}: {a:#?}") };
                 assert_eq!(matches!(object.kind, NodeKind::Path { .. }), live, "{what}, {after}: {a:#?}");
-                let of = |n: &Node| (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
+                let of = |n: &Node| (n.opacity, n.blend, [n.isolate, n.knockout == Knockout::On, n.knockout_shape]);
                 assert_eq!((of(object), of(&doc.layers[0])), (of_path, of_layer), "{what}, {after}");
             }
         }
