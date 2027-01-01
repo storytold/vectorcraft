@@ -8,6 +8,9 @@
 //! document ([`crate::import_fonts`]) that draws the type as the file did until its text is
 //! edited ([`keep_file_fonts`]); otherwise the text shows in the fallback font until it is.
 //!
+//! Glyphs that the file sets vertically, one below another, make a column of vertical type. They can
+//! have different sizes, and baseline shift keeps a glyph where the file set it beside the others.
+//!
 //! Glyphs each turned a little further along a curve (type set on a path: apps write each glyph
 //! with its own placement) make one type-on-a-path object, its path through the glyphs' baseline.
 
@@ -92,6 +95,13 @@ pub(crate) struct Upright {
     /// The horizontal advance and the depth of the vertical cell in points. A WMode 1 glyph has
     /// no horizontal advance and its cell is one em deep.
     pub advance: Option<Vec2>,
+}
+
+impl Upright {
+    /// How far down the cell of a glyph of `size` points goes, to where the next one starts.
+    fn depth(&self, size: f64) -> f64 {
+        self.advance.map_or(size, |advance| advance.y)
+    }
 }
 
 /// A stroke on type: its paint and width, and the cap, join, miter limit and dashes the file
@@ -359,7 +369,8 @@ pub(crate) struct TextLine {
     /// Indices of attached marks, whose origins are off the baseline.
     baseline_marks: Vec<usize>,
     /// Runs of glyphs drawn alike: their look, how far the file raised them off the line's
-    /// baseline (points, up; text rise, `Ts`), their text.
+    /// baseline (points, up; text rise, `Ts`) or set them to the right of a column's center line,
+    /// their text.
     runs: Vec<(Look, f64, String)>,
     /// Where the last glyph's text starts in the last run (bytes): a stroke over that glyph
     /// alone restyles only its text ([`stroke_last`](Self::stroke_last)).
@@ -1184,6 +1195,10 @@ impl<'a> DrawnLine<'a> {
 /// The most a glyph on a curve turns from the one before it (about 20°).
 const CURVE_TURN_COS: f64 = 0.94;
 
+/// How far above its origin the cell of a WMode 1 glyph starts, in ems: the default of a font's `DW2`
+/// (ISO 32000-1 §9.7.4.3), and where layout starts the em box of a font without vertical metrics.
+const EM_TOP: f64 = 0.88;
+
 /// Where a level line ends ([`TextLine::level_step`]).
 #[derive(Clone, Copy)]
 struct LevelEnd {
@@ -1204,6 +1219,18 @@ struct LevelStep {
     shift: f64,
     /// The glyph is on the straight line. Otherwise it is turned along a curve.
     on_line: bool,
+}
+
+/// How a glyph continues a column ([`TextLine::column_step`]).
+#[derive(Clone, Copy)]
+struct ColumnStep {
+    /// From the foot of the last glyph's cell to the top of this one's (points down the column).
+    gap: f64,
+    /// How far to the right of the column's center line this glyph is set (points).
+    shift: f64,
+    /// Where the next glyph's origin is when nothing spaces the two and its cell starts as far above
+    /// it as the first one's does.
+    next: Point,
 }
 
 impl TextLine {
@@ -1511,42 +1538,22 @@ impl TextLine {
             self.pens.clear();
             self.column = false;
         }
-        let down = -self.at.up();
-        let size = self.at.size.max(at.size);
-        let Some((last, _, run)) = self.runs.last_mut() else {
+        let step = self.column_step(at, opacity, upright);
+        let Some((last, last_shift, run)) = self.runs.last_mut() else {
             self.runs.push((look.clone(), 0.0, text.to_string()));
             self.last_start = 0;
             self.record_upright_glyph(look, at, upright, content);
-            let next = at.origin + down * upright.advance.map_or(at.size, |advance| advance.y);
+            let next = at.origin - self.at.up() * upright.depth(at.size);
             (self.upright, self.next, self.last, self.last_at) = (Some(upright), next, at.origin, at);
             self.last_closed = false;
             return true;
         };
-        let across = (at.origin - self.at.origin).dot(self.at.dir);
-        // The pen is where a glyph's origin comes when its cell starts as far above it as the first one's
-        // does. How much further down the cell of this one starts:
-        let first = upright.advance.and(self.upright);
-        let lower = first.map_or(0.0, |first| ((upright.top - at.origin) - (first.top - self.at.origin)).dot(down));
-        let step = (at.origin - self.next).dot(down) + lower;
-        // Only glyphs set vertically (WMode 1, or in a form for vertical type) come here, so a second one
-        // below the first, where its cell ends (one em on, when that isn't known) or letter-spaced up to
-        // another em, makes a column.
-        let first_step = (at.origin - self.last).dot(down);
-        let follows = if first.is_some() { step > -size * 0.05 && step < size } else { first_step > size * 0.95 && first_step < size * 2.0 };
-        let starts_column = !self.column && self.upright.is_some() && follows;
-        let in_column = (self.column || starts_column)
-            && opacity == self.opacity
-            && at.dir.dot(self.at.dir) > 0.9995
-            && across.abs() < size * 0.6
-            && step > -size * 0.3
-            && step < size * 1.2;
-        if !in_column {
-            return false;
-        }
+        let Some(ColumnStep { gap, shift, next }) = step else { return false };
         self.column = true;
-        // Letter-spaced Japanese is common: a gap reads as a space only when a whole em is left
-        // out (the tracking set in `finish` keeps narrower gaps).
-        if content.reads_gap() && step > size * 0.9 && !run.is_empty() && !run.ends_with(is_space) && !text.starts_with(is_space) {
+        // Letter-spaced Japanese is common: a gap reads as a space only when a whole em of the smaller of
+        // the two glyphs is left out (the tracking set in `finish` keeps narrower gaps).
+        let em = self.last_at.size.min(at.size);
+        if content.reads_gap() && gap > em * 0.9 && !run.is_empty() && !run.ends_with(is_space) && !text.starts_with(is_space) {
             run.push(' ');
             self.slots.push(None);
             // The space is in the run of the glyph before it, whose stroke may be raised.
@@ -1556,19 +1563,46 @@ impl TextLine {
                 self.raised_ends.push(self.authored.len());
             }
         }
-        if last.takes(look) && (matches!(content, TextContent::Pen) || (!content.replaces() && !self.authored.last().copied().unwrap_or(false))) {
+        if last.takes(look) && (*last_shift - shift).abs() < 1e-3 && (pen || (!content.replaces() && !self.authored.last().copied().unwrap_or(false)))
+        {
             self.last_start = run.len();
             run.push_str(text);
         } else {
-            self.runs.push((look.clone(), 0.0, text.to_string()));
+            self.runs.push((look.clone(), shift, text.to_string()));
             self.last_start = 0;
         }
         self.record_upright_glyph(look, at, upright, content);
-        self.next = at.origin + down * (upright.advance.map_or(at.size, |advance| advance.y) + lower);
+        self.next = next;
         self.last = at.origin;
         self.last_at = at;
         self.last_closed = false;
         true
+    }
+
+    /// How a glyph at `at`, set vertically as `upright`, continues this column. `None`: it starts another
+    /// line.
+    fn column_step(&self, at: Placement, opacity: f32, upright: Upright) -> Option<ColumnStep> {
+        let first = self.upright?;
+        let size = self.at.size.max(at.size);
+        let down = -self.at.up();
+        // How much further down the cell of this glyph starts from its origin than the first one's does:
+        // the cell of a smaller glyph starts nearer to it.
+        let lower = ((upright.top - at.origin) - (first.top - self.at.origin)).dot(down);
+        let gap = (at.origin - self.next).dot(down) + lower;
+        let beside = (upright.top - first.top).dot(self.at.dir);
+        // Only glyphs set vertically (WMode 1, or in a form for vertical type) come here, so a second one
+        // below the first, where its cell ends or letter-spaced up to another em, makes a column.
+        let follows = self.column || (gap > -size * 0.05 && gap < size);
+        let in_column = follows
+            && opacity == self.opacity
+            && at.dir.dot(self.at.dir) > 0.9995
+            && beside.abs() < size * 0.6
+            && gap > -size * 0.3
+            && gap < size * 1.2;
+        // Within a hair of the center line (rounding in the file) is on it.
+        let shift = if beside.abs() > size * 0.01 { beside } else { 0.0 };
+        let next = at.origin + down * (upright.depth(at.size) + lower);
+        in_column.then_some(ColumnStep { gap, shift, next })
     }
 
     /// Records an upright glyph and the characters it represents in the column.
@@ -2844,6 +2878,34 @@ impl TextLine {
         Some((*baseline.get(slot.glyph)? - at.origin).dot(at.dir))
     }
 
+    /// Sets the line where most of its characters are, and makes the shifts of its runs the baseline
+    /// shifts of the others (a line starting with a raised footnote mark keeps the baseline of its text).
+    fn settle_shifts(&mut self, on_path: bool) {
+        if on_path {
+            // Type on a path sits on its curve: no glyph is shifted off it.
+            for (_, shift, _) in &mut self.runs {
+                *shift = 0.0;
+            }
+            return;
+        }
+        if self.upright.is_some() {
+            column_baseline_shifts(&mut self.runs);
+        }
+        let base = most_common_shift(&self.runs);
+        if base == 0.0 {
+            return;
+        }
+        match &mut self.upright {
+            // A baseline shift moves the characters of a column to the right.
+            Some(first) => first.top += self.at.dir * base,
+            // Up the slant the type leans by (a sheared text matrix), as the file raises it.
+            None => self.at.origin += (self.at.up() + self.at.dir * self.at.slant) * base,
+        }
+        for (_, shift, _) in &mut self.runs {
+            *shift -= base;
+        }
+    }
+
     /// The point type object, its opacity and what else the line tells.
     pub fn finish(mut self) -> Option<(TextObject, f32, LineFacts)> {
         self.flush_stroke();
@@ -2883,31 +2945,7 @@ impl TextLine {
         let chars: usize = self.runs.iter().map(|(.., t)| t.chars().count()).sum();
         self.slots.truncate(chars);
         self.authored.truncate(chars);
-        // The baseline most of the characters sit on is the line's: the others are shifted off it
-        // (a line starting with a raised footnote mark keeps the baseline of its text).
-        let mut on: Vec<(f64, usize)> = vec![];
-        for (_, shift, text) in &self.runs {
-            let n = text.chars().count();
-            match on.iter_mut().find(|(s, _)| (s - shift).abs() < 1e-3) {
-                Some((_, count)) => *count += n,
-                None => on.push((*shift, n)),
-            }
-        }
-        // A tie keeps the first glyph's ("m²" sits on the m's baseline).
-        let base = on.iter().fold(None::<(f64, usize)>, |best, &(s, n)| if best.is_none_or(|(_, b)| n > b) { Some((s, n)) } else { best });
-        let base = base.map_or(0.0, |(s, _)| s);
-        if path.is_some() {
-            // Type on a path sits on its curve: no glyph is shifted off it.
-            for (_, shift, _) in &mut self.runs {
-                *shift = 0.0;
-            }
-        } else if base != 0.0 {
-            // Up the slant the type leans by (a sheared text matrix), as the file raises it.
-            self.at.origin += (self.at.up() + self.at.dir * self.at.slant) * base;
-            for (_, shift, _) in &mut self.runs {
-                *shift -= base;
-            }
-        }
+        self.settle_shifts(path.is_some());
         // Type on a path and vertical type don't lean (below).
         facts.leaning_pen = path.is_none()
             && self.upright.is_none()
@@ -3038,7 +3076,7 @@ impl TextLine {
             runs: t.runs.clone(),
             slots: std::mem::take(&mut self.slots),
             along: t.para.direction.is_none().then_some(along),
-            slant: if path.is_some() { 0.0 } else { self.at.slant },
+            slant: if path.is_some() || t.vertical { 0.0 } else { self.at.slant },
             size: self.at.size,
             length: path_length.unwrap_or(length),
             gaps,
@@ -3054,6 +3092,33 @@ impl TextLine {
             facts.as_drawn = Some(Box::new(s));
         }
         Some((t, self.opacity, facts))
+    }
+}
+
+/// The shift that most characters of `runs` have. A tie keeps the first glyph's ("m²" sits on the m's
+/// baseline).
+fn most_common_shift(runs: &[(Look, f64, String)]) -> f64 {
+    let mut shifts: Vec<(f64, usize, usize)> = runs.iter().enumerate().map(|(i, (_, shift, text))| (*shift, i, text.chars().count())).collect();
+    shifts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Shifts a hair apart are one: the first glyph's of them.
+    let alike = shifts.chunk_by(|a, b| b.0 - a.0 < 1e-3);
+    let counted = alike.filter_map(|same| Some((same.iter().map(|s| s.2).sum::<usize>(), same.iter().min_by_key(|s| s.1)?)));
+    counted.max_by(|(n, first), (m, other)| n.cmp(m).then(other.1.cmp(&first.1))).map_or(0.0, |(_, first)| first.0)
+}
+
+/// Turns how far the glyphs of a column are to the right of its center line into the baseline shifts that
+/// set them there. A column sets characters of every size on one baseline, which the center of a smaller
+/// one is nearer to.
+fn column_baseline_shifts(runs: &mut [(Look, f64, String)]) {
+    let db = vectorcraft_text::FontDb::global();
+    let center = |look: &Look| {
+        let face = db.face_version(&look.family, &look.style, look.version.as_deref());
+        look.size * face.map_or(EM_TOP - 0.5, |face| face.ideographic_centre())
+    };
+    let Some(first) = runs.first().map(|(look, ..)| center(look)) else { return };
+    for (look, shift, _) in runs {
+        let off = *shift + first - center(look);
+        *shift = if off.abs() > look.size * 0.01 { off } else { 0.0 };
     }
 }
 
@@ -3210,7 +3275,7 @@ pub(crate) struct Spacing {
     /// How far along the line, column, or path the file put each glyph. Reordered text has no
     /// per-glyph positions.
     along: Option<Vec<f64>>,
-    /// The type's slant ([`Placement::slant`]; 0 on a path).
+    /// The type's slant ([`Placement::slant`]; 0 on a path and in a column, which don't lean).
     slant: f64,
     size: f64,
     /// How long the file set the line (points): along its path, to the end of a column, or to
@@ -3335,31 +3400,12 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
 /// them ([`place_syllables`]), and their layout. `laid` is its layout without any spacing. `None` when
 /// `spaced`, the layout of `t` as it is, has them there already, and when they can't be placed so.
 fn place_in_column(t: &TextObject, s: &Spacing, laid: &TextLayout, spaced: &TextLayout) -> Option<(Vec<TextRun>, TextLayout)> {
-    let plain = t.plain_text();
-    let chars: Vec<usize> = plain.char_indices().map(|(byte, _)| byte).collect();
+    let unspaced = TextObject { runs: s.runs.clone(), ..t.clone() };
+    let chars: Vec<usize> = unspaced.plain_text().char_indices().map(|(byte, _)| byte).collect();
     if chars.len() != s.slots.len() {
         return None;
     }
-    // Where the pen has to be for each glyph the file placed: above the glyph's origin by as much as the
-    // layout has its cell reach above it, measured from the pen of the first glyph.
-    let mut along = s.along.clone()?;
-    let mut height = None;
-    let mut pen = 0.0;
-    for glyphs in laid.glyphs.chunk_by(|a, b| a.byte == b.byte) {
-        let g = glyphs.first()?;
-        let slot = s.slots.get(chars.binary_search(&g.byte).ok()?)?;
-        if g.upright {
-            let below = (g.xf * Point::ORIGIN).y - pen;
-            let first = *height.get_or_insert(below);
-            if let Some(slot) = slot {
-                *along.get_mut(slot.glyph)? -= below - first;
-            }
-        } else if slot.is_some() && !plain.get(g.byte..)?.starts_with(char::is_whitespace) {
-            // The layout sets this one on its side, and the file upright.
-            return None;
-        }
-        pen += glyphs.iter().map(|g| g.advance).sum::<f64>();
-    }
+    let along = column_pens(&unspaced, s, laid, &chars)?;
     let in_place = |(slot, pen): (&Option<Slot>, Option<(f64, f64)>)| {
         let want = slot.and_then(|slot| along.get(slot.glyph));
         want.zip(pen).is_none_or(|(want, (pen, _))| (pen - want).abs() <= s.size * 0.01)
@@ -3367,7 +3413,37 @@ fn place_in_column(t: &TextObject, s: &Spacing, laid: &TextLayout, spaced: &Text
     if s.slots.iter().zip(pens(spaced, &chars)).all(in_place) {
         return None;
     }
-    place_syllables(&TextObject { runs: s.runs.clone(), ..t.clone() }, s, &along)
+    place_syllables(&unspaced, s, &along)
+}
+
+/// Where the pen has to be for each glyph that the file placed in column `t`, down the column from where it
+/// is for the first one. `s` has the glyphs' origins, and `laid`, the layout of `t` without any spacing, how
+/// far below the pen it draws them. `chars` is where each character of `t` starts. `None` when the layout of
+/// an installed font sets a glyph on its side, which the file sets upright.
+fn column_pens(t: &TextObject, s: &Spacing, laid: &TextLayout, chars: &[usize]) -> Option<Vec<f64>> {
+    let plain = t.plain_text();
+    let mut along = s.along.clone()?;
+    let (mut first_top, mut first_extra) = (None, None);
+    let mut pen = 0.0;
+    for glyphs in laid.glyphs.chunk_by(|a, b| a.byte == b.byte) {
+        let g = glyphs.first()?;
+        let slot = s.slots.get(chars.binary_search(&g.byte).ok()?)?;
+        // The cell of a smaller glyph starts nearer to its origin.
+        let top = EM_TOP * t.runs.get(g.run)?.style.size;
+        let mut below = top - *first_top.get_or_insert(top);
+        if g.upright {
+            // The cells of some glyphs start higher or lower than that in the font, or are longer than an em.
+            let extra = (g.xf * Point::ORIGIN).y - pen - top;
+            below += extra - *first_extra.get_or_insert(extra);
+        } else if t.file_fonts.is_none() && slot.is_some() && !plain.get(g.byte..)?.starts_with(char::is_whitespace) {
+            return None;
+        }
+        if let Some(slot) = slot {
+            *along.get_mut(slot.glyph)? -= below;
+        }
+        pen += glyphs.iter().map(|g| g.advance).sum::<f64>();
+    }
+    Some(along)
 }
 
 /// The runs of type `t` that put each shaped cluster with a slot at its first character where the file
@@ -3422,11 +3498,11 @@ fn place_syllables(t: &TextObject, s: &Spacing, along: &[f64]) -> Option<(Vec<Te
 
 /// Restores the recorded origins of a retained vertical line whose glyph clusters match its slots.
 fn place_vertical_file_glyphs(t: &TextObject, s: &Spacing, laid: &TextLayout) -> Option<(Vec<TextRun>, TextLayout)> {
-    let along = s.along.as_ref()?;
     let chars: Vec<_> = t.plain_text().char_indices().map(|(byte, _)| byte).collect();
     if chars.len() != s.slots.len() {
         return None;
     }
+    let along = column_pens(t, s, laid, &chars)?;
     let mut targets = Vec::new();
     for glyphs in laid.glyphs.chunk_by(|a, b| a.byte == b.byte) {
         let start = chars.binary_search(&glyphs[0].byte).ok()?;
