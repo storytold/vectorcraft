@@ -580,6 +580,28 @@ impl VectorcraftApp {
         self.dialog_open(OpenFilter::Asks, false, false)
     }
 
+    /// Whether the dialogs about the app's own update ([`updates_ui`]) are open and nothing else is that takes the keys:
+    /// no other dialog, no popup above or below them, and no window the dialog host does not hold (Preferences, Keyboard
+    /// Shortcuts, What's New, the command palette). A script's palettes and an icon column's flyout are not counted.
+    pub(crate) fn only_update_notice_open(&self) -> bool {
+        let flyouts = panel_docking::panel_layers(self);
+        let popup = |ctx| overlay::open_popups(ctx).iter().any(|(id, _, _)| !flyouts.contains(id));
+        let other_window = self.shortcuts_dialog.is_some() || prefs_dialog::is_open(self) || whats_new::is_open(self) || self.ui.palette_open;
+        !other_window && updates_ui::alone_on_host(self) && !self.ui_ctx.as_ref().is_some_and(popup)
+    }
+
+    /// [`Self::asking_dialog_open`] for a command that automation sends. The dialogs about the app's own update ask nothing
+    /// about a document, so they do not stop it while nothing else is open ([`Self::only_update_notice_open`]).
+    pub(crate) fn dialog_stops_automation(&self) -> bool {
+        self.asking_dialog_open() && !self.only_update_notice_open()
+    }
+
+    /// Whether automation acts now and only the dialogs about the app's own update are open, which do not stop it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn automation_passes_update_notice(&self) -> bool {
+        self.automation_is_acting() && self.only_update_notice_open()
+    }
+
     /// Whether a modal layer (job progress included), a popup or a pending app modal has the keys. An icon column's
     /// flyout is not counted: the panel it shows leaves the window's shortcuts to the window, as a docked panel does.
     /// The questions a file asks as it opens (its profile question, its Missing Fonts dialog, a text file's Text Import
