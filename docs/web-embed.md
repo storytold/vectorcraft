@@ -174,12 +174,13 @@ editor.contentWindow.postMessage(
 ```
 
 - **Indexes.** 1 to 16, each `{bytes}` or `{url, sha256}` with an https URL, in
-  [craft-font-index](https://github.com/storytold/craft-font-index) format, JSON or gzipped JSON, and
-  at most 32 MiB. Each message replaces the set before it. It is taken whole or not at all: a set
-  with an index that can't be fetched or read changes nothing, and is answered with
-  `vectorcraft:failed`, whose `error` starts `fonts:`. The last set that can be used stands, even if an
-  earlier one arrives after it. A family is left out, with no message, when its `license` isn't one of
-  the open licenses craft-font-index names, and so is a font collection (`.ttc`, `.otc`).
+  [craft-font-index](https://github.com/storytold/craft-font-index) format, JSON or gzipped JSON,
+  and at most 32 MiB, both as sent and once unzipped. Each message replaces the set before it. It is
+  taken whole or not at all: a set with an index that can't be fetched or read changes nothing, and
+  is answered with `vectorcraft:failed`, whose `error` starts `fonts:`. The last set that can be
+  used stands, even if an earlier one arrives after it. A family is left out, with no message, when
+  its `license` isn't one of the open licenses craft-font-index names, and so is a font collection
+  (`.ttc`, `.otc`).
 - **Faces.** When type in an open document uses a listed family in a style the index lists, the app
   fetches that one file from the URLs the index gives, in order, until one works. It fetches four at
   once, and refuses a file over 64 MiB. Until a face arrives, its type shows in another font. When it
@@ -188,8 +189,10 @@ editor.contentWindow.postMessage(
   PostScript name the index gives. A file that fails isn't used. The status line names the font, and
   sending the set again tries it again.
 - **Requests.** Index and font requests send no referrer, and cookies only to the page's own origin.
-  Another origin has to allow the request with CORS. If it also exposes `Content-Range`, an
-  interrupted download goes on where it stopped; otherwise it starts again, once.
+  Another origin has to allow the request with CORS. When a font or index download is interrupted
+  after at least 64 KiB arrived, the app asks for the rest. Another origin has to expose
+  `Content-Range` for that; otherwise the download starts again, once. If less arrived, that URL has
+  failed.
 
 Commands, scripts, plug-ins and agents can't add an index.
 
