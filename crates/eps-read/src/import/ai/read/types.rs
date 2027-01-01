@@ -945,12 +945,12 @@ impl BrushArtColors {
 }
 
 /// Picks the first definition of each name and kind out of the named colors of brush art, up to a number
-/// of them. The first use of a kept one at a 0% tint is picked too, without counting: the warning about
-/// such links needs it (`Reader::file_swatches`).
+/// of them. The first use of a kept one at a tint that shows none of it ([`Named::is_blank`]) is picked too,
+/// without counting: the warning about such links needs it (`Reader::file_swatches`).
 #[derive(Debug)]
 pub(super) struct FirstColors {
     limit: usize,
-    /// The names and kinds kept, each with whether a use at a 0% tint was.
+    /// The names and kinds kept, each with whether a use at such a tint was.
     kept: HashMap<(String, bool), bool>,
 }
 
@@ -961,14 +961,14 @@ impl FirstColors {
 
     /// Whether `n`, the next color in order, is kept.
     pub(super) fn keep(&mut self, n: &Named) -> bool {
-        let zero = n.tint <= 0.0;
+        let blank = n.is_blank();
         let key = (n.name.clone(), n.spot);
         if let Some(had) = self.kept.get_mut(&key) {
-            return zero && !std::mem::replace(had, true);
+            return blank && !std::mem::replace(had, true);
         }
         let room = self.kept.len() < self.limit;
         if room {
-            self.kept.insert(key, zero);
+            self.kept.insert(key, blank);
         }
         room
     }

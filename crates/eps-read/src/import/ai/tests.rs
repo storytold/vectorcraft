@@ -1340,9 +1340,26 @@ fn a_spot_ink_and_a_process_color_of_one_name_get_a_swatch_each() {
 /// A gradient mesh of two patches, one in the spot ink "Brand" and one in the process color, at the
 /// tints given.
 fn mesh_in_both(spot: &str, process: &str) -> String {
-    let spot = mesh_in("[0 1 0 0 /DeviceCMYK (Brand) /Spot]", spot);
-    let process = mesh_in("[1 0 0 0 /DeviceCMYK (Brand) /Process]", process).replace("%_[0 0] /P X#", "%_[0 1] /P X#");
-    format!("{}{}", spot.strip_suffix("/End X!\n").unwrap(), process.strip_prefix("/Mesh X!\n").unwrap())
+    mesh_of_two(("[0 1 0 0 /DeviceCMYK (Brand) /Spot]", spot), ("[1 0 0 0 /DeviceCMYK (Brand) /Process]", process))
+}
+
+/// A gradient mesh of two patches, each in a color space at the tint given.
+fn mesh_of_two(first: (&str, &str), second: (&str, &str)) -> String {
+    let (first, second) = (mesh_in(first.0, first.1), mesh_in(second.0, second.1).replace("%_[0 0] /P X#", "%_[0 1] /P X#"));
+    format!("{}{}", first.strip_suffix("/End X!\n").unwrap(), second.strip_prefix("/Mesh X!\n").unwrap())
+}
+
+/// The swatches that the points of the meshes of `doc` are linked to.
+fn mesh_links(doc: &Document) -> std::collections::BTreeSet<Option<String>> {
+    let mut links = std::collections::BTreeSet::new();
+    for node in art(doc) {
+        node.walk(&mut |n| {
+            if let NodeKind::Mesh(mesh) = &n.kind {
+                links.extend(mesh.points.iter().map(|p| p.swatch.clone()));
+            }
+        });
+    }
+    links
 }
 
 /// Two patches of one gradient mesh, one in the spot ink and one in the process color of a name, are
@@ -1350,15 +1367,7 @@ fn mesh_in_both(spot: &str, process: &str) -> String {
 #[test]
 fn a_mesh_keeps_a_spot_ink_and_a_process_color_of_one_name() {
     let doc = read_ok(&layer(&mesh_in_both("0.5", "0.5"))).doc;
-    let mut got = std::collections::BTreeSet::new();
-    for node in art(&doc) {
-        node.walk(&mut |n| {
-            if let NodeKind::Mesh(mesh) = &n.kind {
-                got.extend(mesh.points.iter().map(|p| p.swatch.clone()));
-            }
-        });
-    }
-    assert_eq!(got, [Some("Brand".to_string()), Some("Brand 2".to_string())].into());
+    assert_eq!(mesh_links(&doc), [Some("Brand".to_string()), Some("Brand 2".to_string())].into());
     let color = |name: &str| doc.swatch(name).map(|s| (s.paint.color(), s.spot));
     assert_eq!(color("Brand"), Some((Some(BRAND_SPOT.1), true)));
     assert_eq!(color("Brand 2"), Some((Some(BRAND_PROCESS.1), false)));
@@ -1421,16 +1430,25 @@ fn a_brushs_art_keeps_a_spot_ink_and_a_process_color_of_one_name() {
     assert_eq!(got, [("Brand".to_string(), 1.0, BRAND_SPOT.1, true), ("Brand 2".to_string(), 1.0, BRAND_PROCESS.1, false)]);
 }
 
+/// "Brand" as a spot ink and as a process color at 100%, each with what gives its operator a tint that shows
+/// none of it: 0%, and for two light RGB colors the lowest tint that the operand can have.
+const BRAND_AT_NO_TINT: [(&str, &str, fn(&str) -> String); 2] = [
+    (BRAND_SPOT.0, BRAND_PROCESS.0, |op| op.replace(" 0 0 X", " 1 0 X")),
+    ("1 0.9 0.9 (Brand) 0 1 Xx\n", "0.9 0.9 1 (Brand) 0 1 Xk\n", |op| op.replace(" 0 1 X", " 0.99999994 1 X")),
+];
+
 /// Art at no tint of a color shows nothing of it, so a warning tells that its link follows the name when
 /// it is in the color that got another one.
 #[test]
 fn no_tint_of_the_second_color_of_a_name_is_told_of() {
     let square = rect_path(0.0, 0.0, 10.0, 10.0);
-    for (last, told) in [(BRAND_PROCESS.0, true), (BRAND_SPOT.0, false)] {
-        let none = last.replace(" 0 0 X", " 1 0 X");
-        let r = read_ok(&layer(&format!("{}{square}f\n{}{square}f\n{none}{square}f\n", BRAND_SPOT.0, BRAND_PROCESS.0)));
-        assert_eq!(linked(&r.doc, &fill(&art(&r.doc)[2])).0, "Brand", "{none}");
-        assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), told, "{none}: {:?}", r.warnings);
+    for (spot, process, none) in BRAND_AT_NO_TINT {
+        for (last, told) in [(process, true), (spot, false)] {
+            let last = none(last);
+            let r = read_ok(&layer(&format!("{spot}{square}f\n{process}{square}f\n{last}{square}f\n")));
+            assert_eq!(linked(&r.doc, &fill(&art(&r.doc)[2])).0, "Brand", "{last}");
+            assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), told, "{last}: {:?}", r.warnings);
+        }
     }
 }
 
@@ -1457,20 +1475,20 @@ fn zero_tint_of_the_second_color_in_a_mesh_warns() {
 fn no_tint_of_the_second_color_in_a_brushs_art_is_told_of() {
     let square = rect_path(0.0, 0.0, 4.0, 4.0);
     let paths = |ops: &[&str]| ops.iter().map(|op| format!("{op}{square}f\n")).collect::<String>();
-    let none = |op: &str| op.replace(" 0 0 X", " 1 0 X");
-    let (spot, process) = (BRAND_SPOT.0, BRAND_PROCESS.0);
     let mist = plugin_object(SCATTER, "Mist", &SPRAY.replace("Dot art", "Dash art"));
-    for (dot, dash, warns) in [
-        (paths(&[spot, process]), paths(&[process]), false),
-        (paths(&[spot, process, &none(process)]), paths(&[process]), true),
-        (paths(&[spot, process]), paths(&[&none(process)]), true),
-        (paths(&[spot, process, &none(spot)]), paths(&[&none(spot)]), false),
-    ] {
-        let section = |name: &str, body: &str| format!("%AI8_BeginBrushPattern\n({name})\n0 A\nu\n{body}U\n%AI8_EndBrushPattern\n");
-        let defs = format!("{}{}", section("Dot art", &dot), section("Dash art", &dash));
-        let r = read_ok(&format!("{defs}{}{mist}{}", plugin_object(SCATTER, "Spray", SPRAY), layer("")));
-        assert!(r.doc.swatch("Brand 2").is_some_and(|s| !s.spot), "{:?}", r.warnings);
-        assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), warns, "{dot}, {dash}: {:?}", r.warnings);
+    for (spot, process, none) in BRAND_AT_NO_TINT {
+        for (dot, dash, warns) in [
+            (paths(&[spot, process]), paths(&[process]), false),
+            (paths(&[spot, process, &none(process)]), paths(&[process]), true),
+            (paths(&[spot, process]), paths(&[&none(process)]), true),
+            (paths(&[spot, process, &none(spot)]), paths(&[&none(spot)]), false),
+        ] {
+            let section = |name: &str, body: &str| format!("%AI8_BeginBrushPattern\n({name})\n0 A\nu\n{body}U\n%AI8_EndBrushPattern\n");
+            let defs = format!("{}{}", section("Dot art", &dot), section("Dash art", &dash));
+            let r = read_ok(&format!("{defs}{}{mist}{}", plugin_object(SCATTER, "Spray", SPRAY), layer("")));
+            assert!(r.doc.swatch("Brand 2").is_some_and(|s| !s.spot), "{:?}", r.warnings);
+            assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), warns, "{dot}, {dash}: {:?}", r.warnings);
+        }
     }
 }
 
@@ -1500,6 +1518,49 @@ fn a_spot_ink_and_a_process_color_that_look_alike_share_a_swatch_with_a_warning(
     let brand = ("Brand".to_string(), 1.0, BRAND_SPOT.1, true);
     assert_eq!(got, [brand.clone(), brand]);
     assert!(r.warnings.iter().any(|w| w.contains("share one swatch")), "{:?}", r.warnings);
+}
+
+/// Art at a tint that the spot ink and the process color of one name both show alike is linked to the swatch
+/// of the name, whichever of the two it is in, and a warning tells of it. Art at 100%, where the two differ,
+/// is linked to its own. Where a local swatch has the name, the ink has another and the alike tints go there.
+#[test]
+fn a_tint_that_two_colors_of_one_name_show_alike_keeps_the_name() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let in_rgb = RGB_INK.replace("0.18 1 1 0.1 ", "");
+    let art_in = |ink: &str, op: &str| ["0", "0.5"].map(|t| format!("{ink} {t} 1 {op}\n{square}f\n")).concat();
+    let (spot, process) = (art_in(RGB_INK, "Xx"), art_in(&in_rgb, "Xk"));
+    let local = "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0.5 k\n(Ink Red)\nPc\nPB\n%AI5_EndPalette\n";
+    let mesh = mesh_in(&format!("[{RGB_FORM} /Spot]"), "1");
+    let (name, second) = ("Ink Red", "Ink Red 2");
+    for (what, palette, body, spot_has, want) in [
+        ("the ink first", "", format!("{spot}{process}"), name, [name, name, second, name]),
+        ("the process color first", "", format!("{process}{spot}"), second, [name, name, second, name]),
+        ("a local swatch of the name", local, format!("{spot}{process}{mesh}"), second, [second, second, name, second]),
+    ] {
+        let r = read_ok(&format!("{CMYK_MODEL}{palette}{}", layer(&body)));
+        let links: Vec<Paint> = art(&r.doc).iter().take(4).map(|n| fill(n)).collect();
+        let links: Vec<Option<&str>> = links.iter().map(|p| if let Paint::Solid { swatch, .. } = p { swatch.as_deref() } else { None }).collect();
+        assert_eq!(links, want.map(Some), "{what}");
+        assert!(r.doc.swatch(spot_has).is_some_and(|s| s.spot && s.paint.color() == Some(INK_CMYK)), "{what}");
+        assert!(r.warnings.iter().any(|w| w.contains("share one swatch")), "{what}: {:?}", r.warnings);
+    }
+}
+
+/// The corners of a mesh in the spot ink and the process color of one name at a tint so low that it shows
+/// neither are linked to the swatch of the name, as at a 0% tint, with the warning on that.
+#[test]
+fn a_mesh_at_a_tint_too_low_to_show_keeps_the_name_of_its_two_colors() {
+    let (spot, process) = ("[1 0 0 /DeviceRGB (Brand) /Spot]", "[0 0 1 /DeviceRGB (Brand) /Process]");
+    for (first, second, spot_first) in [(spot, process, true), (process, spot, false)] {
+        for (tint, names, told) in [("0.00000001", vec!["Brand"], true), ("0.5", vec!["Brand", "Brand 2"], false)] {
+            let r = read_ok(&layer(&mesh_of_two((first, tint), (second, tint))));
+            let want = names.iter().map(|name| Some((*name).to_string())).collect();
+            assert_eq!(mesh_links(&r.doc), want, "{first} first, {tint}");
+            let is_spot = |name: &str| r.doc.swatch(name).map(|s| s.spot);
+            assert_eq!((is_spot("Brand"), is_spot("Brand 2")), (Some(spot_first), Some(!spot_first)), "{first} first, {tint}");
+            assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), told, "{first} first, {tint}: {:?}", r.warnings);
+        }
+    }
 }
 
 /// Type in a spot ink whose name the art uses for a global process color keeps the ink.

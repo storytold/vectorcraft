@@ -668,7 +668,7 @@ fn channel_gap(a: &Color, b: &Color) -> f32 {
 /// Gives each linked point of `meshes` the exact color of its ink at its tint: a point added between
 /// corners has a mix of theirs, which rounds. `named` has the colors that the corners link to, and
 /// `linked` the place there of each link name, which the points have in place of the swatch's. A color of
-/// `named` takes a tint of 0 when a point has it at a 0% tint.
+/// `named` takes a tint of 0 when a point has it at a tint that shows none of it ([`Named::is_blank_at`]).
 pub(super) fn settle_links<'m>(meshes: impl IntoIterator<Item = &'m mut GradientMesh>, named: &mut [Named], linked: &HashMap<Arc<str>, usize>) {
     for p in meshes.into_iter().flat_map(|mesh| &mut mesh.points) {
         let Some(at) = p.swatch.as_deref().and_then(|link| linked.get(link)) else { continue };
@@ -677,7 +677,7 @@ pub(super) fn settle_links<'m>(meshes: impl IntoIterator<Item = &'m mut Gradient
         if channel_gap(&p.color, &color) <= MIX_ROUNDING {
             p.color = color;
         }
-        if p.tint <= 0.0 {
+        if ink.is_blank_at(p.tint) {
             ink.tint = 0.0;
         }
         if p.swatch.as_ref() != Some(&ink.name) {

@@ -16,7 +16,7 @@ use super::{
 use crate::import::ai::envelope::compared_pages;
 use crate::import::ai::obj::{Names, ReadAs};
 use crate::import::ai::style::ArtStyle;
-use crate::import::ai::type_paint::{Apart, NewNames};
+use crate::import::ai::type_paint::{Apart, NewNames, OneOfTwo, Tints};
 use crate::import::ai::{EVEN_ALONG_CURVES_KEY, NameEncoding, StepRoom, for_copies};
 use vectorcraft_color::GradientKind;
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
@@ -1430,6 +1430,13 @@ fn place_inks(
     }
 }
 
+/// The color `n` of the file with the RGB color that its tints are mixed from: for a spot ink, also the one
+/// that `sources` has for its name.
+fn tints_of(n: &super::Named, sources: &Names) -> Tints {
+    let source = || sources.tint_source(&n.name).filter(|source| n.spot && source.shown == n.color).map(|source| source.ink);
+    Tints { color: n.color, rgb: n.rgb.or_else(source) }
+}
+
 /// Gives each name of `kinds`, a spot ink and a global process color, a second swatch in `doc`, for the
 /// color of the kind that the swatch of the name (or its new one in `renamed`) isn't. A swatch of `doc`
 /// that has that name, kind and color takes the new name; else there is a new one. `free` numbers the
@@ -1455,22 +1462,20 @@ fn split_kinds<'n>(
         // A swatch that isn't global keeps no link to it.
         let Some(swatch) = swatches.get(name.as_str()).filter(|s| s.global || s.spot) else { continue };
         let Some(color) = swatch.paint.color() else { continue };
-        let other = if swatch.spot { *process } else { *spot };
+        let (other, keeps) = if swatch.spot { (*process, *spot) } else { (*spot, *process) };
         if other.color == color {
             alike = true;
         } else {
-            let spot_rgb =
-                spot.rgb.or_else(|| tint_sources.tint_source(&spot.name).filter(|source| source.shown == spot.color).map(|source| source.ink));
-            alike |= spot_rgb == Some(process.color);
-            let rgb = if other.spot { spot_rgb } else { other.rgb };
-            others.push((other, rgb));
+            let color = OneOfTwo { own: tints_of(other, tint_sources), other: tints_of(keeps, tint_sources) };
+            alike |= color.alike();
+            others.push((other, color));
         }
     }
     let mut wanted: HashMap<String, &super::Named> = HashMap::new();
-    for (n, rgb) in others {
+    for (n, color) in others {
         let name = free(&n.name);
         wanted.insert(shown(n), n);
-        apart.insert(n.name.clone(), Apart { color: n.color, rgb, spot: n.spot, name });
+        apart.insert(n.name.clone(), Apart { color, spot: n.spot, name });
     }
     // A palette can list the two colors under their one name.
     for s in doc.swatches_iter_mut().filter(|s| s.global || s.spot) {
@@ -2568,7 +2573,7 @@ impl<'a> Reader<'a> {
             .collect();
         // The names of `local_clashes` whose spot ink takes a numbered name, with the ink's color, and the
         // process colors of those names.
-        let (mut inks_apart, mut process) = (HashMap::new(), HashMap::new());
+        let (mut inks_apart, mut process): (HashMap<String, Tints>, HashMap<String, Tints>) = Default::default();
         let colors = self
             .spots
             .iter()
@@ -2589,9 +2594,9 @@ impl<'a> Reader<'a> {
             } else if !reserved && local_clashes.contains(&n.name) {
                 // A process color of the name keeps it, and may come before the ink.
                 if !spot {
-                    process.entry(n.name.clone()).or_insert(n.color);
+                    process.entry(n.name.clone()).or_insert_with(|| tints_of(n, &self.names));
                 } else if let std::collections::hash_map::Entry::Vacant(ink) = inks_apart.entry(n.name.clone()) {
-                    ink.insert(n.color);
+                    ink.insert(tints_of(n, &self.names));
                     clashes.push(swatch);
                 }
             } else if !reserved && first {
@@ -2648,12 +2653,20 @@ impl<'a> Reader<'a> {
         let mut kinds = self.two_kinds(type_colors);
         kinds.retain(|(spot, _)| !local_clashes.contains(&spot.name));
         let (apart, alike) = split_kinds(doc, &kinds, &self.names, &renamed, |base| free_swatch_name(&mut taken, &mut next, base));
-        if alike {
+        // A local swatch keeps no link, so a process color at a tint that the ink can have too follows the ink.
+        let process: HashMap<String, OneOfTwo> = process
+            .into_iter()
+            .filter_map(|(name, own)| {
+                let other = *inks_apart.get(&name)?;
+                Some((name, OneOfTwo { own, other }))
+            })
+            .collect();
+        if alike || process.values().any(OneOfTwo::alike) {
             warnings.push("a spot ink and a global process color with the same name share one swatch where their colors or tints match".to_string());
         }
         // A link at no tint has no color to be found by, so it stays with the name.
         let mut certain = self.certain_kinds(type_colors);
-        if certain.any(|n| n.tint <= 0.0 && apart.get(&n.name).is_some_and(|a| a.spot == n.spot)) {
+        if certain.any(|n| n.is_blank() && apart.get(&n.name).is_some_and(|a| a.spot == n.spot)) {
             warnings
                 .push("colors at a 0% tint are linked to the first swatch of a name that a spot ink and a global process color share".to_string());
         }
@@ -2662,8 +2675,6 @@ impl<'a> Reader<'a> {
         let in_file: HashMap<String, String> = numbered.map(|(new, name)| (new.clone(), name.clone())).collect();
         self.source_tints(doc, &in_file);
         place_inks(doc, placed, &in_file, &mut renamed, |base| free_swatch_name(&mut taken, &mut next, base));
-        // A process color like the ink can't be told from it.
-        process.retain(|name, color| inks_apart.get(name) != Some(color));
         (NewNames { renamed, process, apart }, warnings)
     }
 
