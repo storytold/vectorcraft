@@ -152,6 +152,12 @@ impl<'a> StoryReads<'a> {
     pub(super) fn own_scale(&self, story: u32, frame: usize) -> Option<f64> {
         self.read.get(&story)?.as_ref()?.own_scale(frame)
     }
+
+    /// Does `t`, made from story `story`, leave out text that the file shows
+    /// ([`Story::leaves_out_shown_text`])?
+    pub(super) fn leaves_out_shown_text(&self, story: u32, t: &vectorcraft_doc::TextObject) -> bool {
+        self.read.get(&story).and_then(Option::as_ref).is_some_and(|s| s.leaves_out_shown_text(t))
+    }
 }
 
 /// Match page objects to the nearest slot that `open` (the slots whose type wasn't made) has and

@@ -3389,6 +3389,26 @@ impl Story {
         true
     }
 
+    /// Does `t`, area type of one frame made from this story, leave out text that the file shows in its
+    /// frame? That is text other than spaces, up to the last character that the file's layout sets
+    /// ([`laid_out_lines`]), or, when the layout doesn't count its characters, fewer lines than it
+    /// has. Text the file itself leaves out doesn't count. The layout of a threaded story is read for
+    /// its first frame alone, whose text can move on to the next, so it isn't looked at.
+    pub(super) fn leaves_out_shown_text(&self, t: &TextObject) -> bool {
+        if !matches!((self.frames.as_slice(), &t.kind), ([FrameKind::Area(..)], TextKind::Area { .. })) {
+            return false;
+        }
+        let db = vectorcraft_text::FontDb::global();
+        let Some(&(chars, _)) = self.laid_out.last() else {
+            let laid = vectorcraft_text::layout(db, t);
+            return laid.overflow && laid.lines.len() < self.lines.len();
+        };
+        let text = t.plain_text();
+        let end = text.char_indices().nth(chars).map_or(text.len(), |(at, _)| at);
+        let shown = vectorcraft_text::thread::shown_bytes(db, t);
+        text.get(shown..end).is_some_and(|left_out| left_out.chars().any(|c| !c.is_whitespace()))
+    }
+
     /// Were tab stops past [`MAX_STORY_TABS`] left out of its paragraphs (so far: making its text
     /// object counts them again)?
     pub(super) fn tabs_left_out(&self) -> bool {

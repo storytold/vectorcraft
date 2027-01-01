@@ -2913,6 +2913,32 @@ fn ai_area_type_fits_its_original_frame_in_the_embedded_font() {
     assert!((height(media) - 8.0).abs() < 1e-6, "the embedded font fits when the editing copy opens after PDF import");
 }
 
+/// Area type that fits its frame in the font the file carries, and not in the substitute: opening it
+/// in the substitute says which text object hides text (#6332).
+#[test]
+fn an_ai_file_whose_type_no_longer_fits_its_frame_opens_with_a_warning() {
+    // "Hi" is 11.2 pt wide in the file's font and wider in the substitute: the frame is between the two.
+    let corners = [(8191.5, 8191.5), (8191.5, 8211.5), (8204.0, 8211.5), (8204.0, 8191.5), (8191.5, 8191.5)];
+    let segments: Vec<String> = corners.windows(2).map(|w| format!("{0} {1} {0} {1} {2} {3} {2} {3}", w[0].0, w[0].1, w[1].0, w[1].1)).collect();
+    let frame = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", segments.join(" "));
+    let private = typed_document_in_frame("Zyxwvu-Serif", &frame);
+    let file = built_carried_font_ai(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]), &private, &['H', 'i']);
+    for (embedded, hidden) in [(true, false), (false, true)] {
+        let mut s = Session::new();
+        let r = open(&mut s, "narrow.ai", &file, json!({"embeddedFonts": embedded})).unwrap();
+        let mut over = vec![];
+        s.doc().unwrap().doc.walk(|n| match &n.kind {
+            NodeKind::Text(t) if vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).overflow => over.push(n.id.0),
+            _ => {}
+        });
+        assert_eq!(over.len(), usize::from(hidden), "embedded fonts {embedded}: {r}");
+        let notes: Vec<&str> = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|w| w.contains("is hidden")).collect();
+        assert_eq!(notes.len(), over.len(), "{r}");
+        // The id is the one the open document has.
+        assert!(notes.iter().zip(&over).all(|(note, id)| note.ends_with(&format!("(id {id})"))), "{over:?}: {r}");
+    }
+}
+
 /// Type asked for as outlines on a page that draws nothing: the editing data's type, outlined (the
 /// page has none to give).
 #[test]
