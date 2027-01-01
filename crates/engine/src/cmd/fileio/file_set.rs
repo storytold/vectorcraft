@@ -366,11 +366,11 @@ mod tests {
         let canceled_at = |at: &str| {
             let token = CancelToken::new();
             let write = |path: &str, _: &[u8], ()| {
-                cancel::check()?;
+                let written = put(path)?;
                 if path == at {
                     token.cancel();
                 }
-                put(path)
+                Ok(written)
             };
             let result = cancel::scope(&token, None, || files.write(&[], write));
             (result, names(&dir), [&first, &last].map(|path| std::fs::read_to_string(path).unwrap()))
@@ -398,15 +398,16 @@ mod tests {
         }
     }
 
-    /// The link was there before the command. The file that it leads to is the one that the command wrote.
+    /// The link was there before the command. The file that it leads to is the one that the command wrote, with a
+    /// writer that follows the link.
     #[cfg(unix)]
     #[test]
     fn undoing_a_write_through_a_dangling_link_keeps_the_link() {
         let dir = TempDir::new("file-set-link");
-        let [link] = paths(&dir, ["link"], &[]);
+        let [link, file] = paths(&dir, ["link", "file"], &[]);
         std::os::unix::fs::symlink("file", &link).unwrap();
         let set = FileSet::default();
-        assert!(set.write(&link, b"after", || put(&link)).unwrap());
+        assert!(set.write(&link, b"after", || put(&file)).unwrap());
         assert_eq!(names(&dir), ["file", "link"]);
         set.undo();
         assert_eq!(names(&dir), ["link"]);
