@@ -7,7 +7,7 @@ use vectorcraft_color::{
 };
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{Appearance, CharStyle, ColorMode, Document, Node, NodeId, NodeKind, OpacityMask, PatternDef, Symbol, TextObject};
-use vectorcraft_svg::{ExportOptions, export, import};
+use vectorcraft_svg::{ExportOptions, base64_encode, export, import};
 use vectorcraft_testkit::raster::{channel_diff, render_artboard};
 
 fn black_to_white() -> GradientPaint {
@@ -971,6 +971,132 @@ fn linear_rgb_inherits_cascades_and_holds_for_every_user() {
     assert!(counts[..3].iter().all(|&n| n > 2), "{counts:?}");
     assert_eq!(counts[3], 2, "{counts:?}");
     assert!(counts[4] > 2, "{counts:?}");
+}
+
+/// Two viewports of one width and another height, and two of another width.
+const VIEWPORTS: [[(u32, u32); 2]; 2] = [[(200, 100), (200, 200)], [(200, 100), (400, 100)]];
+
+/// The gradients of the fill and the stroke of a rectangle in each of the two `viewports`, painted with a
+/// gradient of the kind `tag` that has percentages of the viewport, the attributes `attrs` and `stops`.
+fn in_viewports(viewports: [(u32, u32); 2], tag: &str, attrs: &str, stops: &str) -> Vec<Gradient> {
+    let shown = viewports.map(|(w, h)| {
+        format!(r##"<svg width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="url(#g)" stroke="url(#g)" stroke-width="4"/></svg>"##)
+    });
+    let gradient = format!(r#"<{tag} id="g" gradientUnits="userSpaceOnUse" y1="50%" y2="50%" {attrs}>{stops}</{tag}>"#);
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200"><defs>{gradient}</defs>{}</svg>"#, shown.concat());
+    let mut found = vec![];
+    import(&svg).unwrap().walk(|n| {
+        for paint in [n.appearance.fill_paint(), n.appearance.stroke_paint()] {
+            if let Paint::Gradient(g) = paint {
+                found.push(g.gradient);
+            }
+        }
+    });
+    found
+}
+
+/// A gradient with percentages of the viewport mixes in linear light in each viewport it is used in, also
+/// where its lengths are others.
+#[test]
+fn a_linear_rgb_gradient_mixes_in_linear_light_in_every_viewport() {
+    let stops = r#"<stop stop-color="black"/><stop offset="1" stop-color="white"/>"#;
+    for viewports in VIEWPORTS {
+        for tag in ["linearGradient", "radialGradient"] {
+            let read = in_viewports(viewports, tag, r#"color-interpolation="linearRGB""#, stops);
+            let middles: Vec<f32> = read.iter().map(|g| g.sample(0.5).0.to_rgb()[0] * 255.0).collect();
+            assert_eq!(middles.len(), 4, "{tag} {viewports:?}");
+            assert!(middles.iter().all(|m| (m - 188.0).abs() < 1.0), "{tag} {viewports:?}: {middles:?}");
+        }
+    }
+}
+
+/// A moved midpoint comes back in each viewport its gradient is used in.
+#[test]
+fn a_midpoint_comes_back_in_every_viewport() {
+    let stops =
+        r##"<stop stop-color="#000"/><stop offset="0.25" stop-color="#808080" data-vc-midpoint="0.25"/><stop offset="1" stop-color="#fff"/>"##;
+    for viewports in VIEWPORTS {
+        for tag in ["linearGradient", "radialGradient"] {
+            let read = in_viewports(viewports, tag, "", stops);
+            let read: Vec<Vec<_>> = read.iter().map(|g| g.stops.iter().map(|s| (s.offset, s.midpoint)).collect()).collect();
+            assert_eq!(read, vec![vec![(0.0, 0.25), (1.0, 0.5)]; 4], "{tag} {viewports:?}");
+        }
+    }
+}
+
+/// A gradient mixes as its own element says, also where usvg gives it another id, and where another
+/// gradient has its stops or its id.
+#[test]
+fn each_gradient_mixes_as_its_own_element_says() {
+    const LINEAR: &str = r#"color-interpolation="linearRGB""#;
+    const LIME: &str = r#"<stop offset="1" stop-color="lime"/>"#;
+    let gradient = |id: &str, attrs: &str| format!(r#"<linearGradient id="{id}" {attrs}><stop stop-color="red"/>{LIME}</linearGradient>"#);
+    // `b` has the stops of `a`.
+    let linked = |attrs: &str| format!(r##"<linearGradient id="b" href="#a" gradientUnits="userSpaceOnUse" {LINEAR} {attrs}/>"##);
+    let rect = |id: &str| format!(r##"<rect width="20" height="20" fill="url(#{id})"/>"##);
+    let image = |body: &str| {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">{body}</svg>"#);
+        format!(r#"<image width="20" height="20" href="data:image/svg+xml;base64,{}"/>"#, base64_encode(svg.as_bytes()))
+    };
+    // usvg makes the paint of a `<use>` first, and no object in its tree has that one.
+    let shown = |id: &str| {
+        format!(r##"<defs><svg id="s"><rect width="20" height="20"/></svg></defs><use href="#s" width="20" height="20" fill="url(#{id})"/>"##)
+    };
+    let used = |stop: &str| format!(r#"<linearGradient id="g" gradientUnits="userSpaceOnUse" {LINEAR}>{stop}{LIME}</linearGradient>{}"#, shown("g"));
+    let used_red = used(r#"<stop stop-color="red"/>"#);
+    let unused = format!(r#"<linearGradient id="unused"><stop stop-color="red"/><stop offset="0.5" stop-color="blue"/>{LIME}</linearGradient>"#);
+    let (a, b) = (rect("a"), rect("b"));
+    // `art` in two viewports.
+    let twice = |art: &str| format!(r#"<svg width="100" height="20">{art}</svg><svg width="200" height="20">{art}</svg>"#);
+    let both = twice(&b);
+    // `b` in a viewport of 100 by 20, and in one of 1 by 1.
+    let one = format!(r#"<svg width="100" height="20">{b}</svg><svg width="20" height="20" viewBox="0 0 1 1">{b}</svg>"#);
+    let boxed = gradient("a", "");
+    let pixels = gradient("a", r#"gradientUnits="userSpaceOnUse" x2="100""#);
+    let centered = gradient("a", r#"gradientUnits="userSpaceOnUse" x2="50" transform-origin="center""#);
+    let through_radial = format!(r##"<radialGradient id="m" href="#a"/><linearGradient id="b" href="#m" gradientUnits="userSpaceOnUse" {LINEAR}/>"##);
+    let context = r##"<defs><g id="t"><rect width="20" height="20" fill="context-fill"/></g></defs><use href="#t" fill="url(#b)"/>"##;
+    let (plain, light) = (gradient("g", "") + &rect("g"), gradient("g", LINEAR) + &rect("g"));
+    let document = |body: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">{body}</svg>"#);
+    // Halfway from red to lime, linear light has more of both.
+    let is_light = |g: &Gradient| g.sample(0.5).0.to_rgb()[0] > 0.6;
+    for (body, want) in [
+        (used_red.clone(), vec![true]),
+        (used_red.clone() + &unused, vec![true]),
+        (used(r#"<stop style="stop-color:currentColor" color="red"/>"#), vec![true]),
+        // usvg leaves out the blue one of the three stops in one place.
+        (used(r#"<stop stop-color="red"/><stop stop-color="blue"/><stop stop-color="red"/>"#), vec![true]),
+        (boxed.clone() + &linked("") + &a + &a + &both, vec![false, false, true, true]),
+        // In the second viewport it has the lengths of `a`.
+        (boxed.clone() + &linked("") + &a + &one, vec![false, true, true]),
+        (pixels.clone() + &linked(r#"x2="50%""#) + &a + &both, vec![false, true, true]),
+        (boxed + &linked("") + &shown("a") + &b, vec![false, true]),
+        (pixels.clone() + &linked("") + &shown("b"), vec![true]),
+        (pixels.clone() + &through_radial + &a + &both, vec![false, true, true]),
+        // usvg makes another one of the same length for the second viewport, or for an object in a `<use>`.
+        (centered + &linked("") + &twice(&format!("{a}{b}")), vec![false, true, false, true]),
+        (pixels.clone() + &linked(r#"x2="50" transform-origin="center""#) + &both, vec![true, true]),
+        (pixels + &linked(r#"x2="50""#) + &a + context, vec![false, true]),
+        // An SVG image has gradients of its own.
+        (light.clone() + &image(&plain), vec![true, false]),
+        (plain.clone() + &image(&light), vec![false, true]),
+        (used_red + &image(&plain), vec![true, false]),
+    ] {
+        let mixed: Vec<bool> = imported_gradients(&document(&body)).iter().map(is_light).collect();
+        assert_eq!(mixed, want, "{body}");
+    }
+    // So does the image in each copy of a pattern, which usvg fits to the box of each object.
+    let pattern = format!(r#"<pattern id="p" width="1" height="1">{}</pattern>"#, image(&light));
+    let d = import(&document(&(pattern + &rect("p") + &rect("p")))).unwrap();
+    let mut mixed = vec![];
+    for art in d.patterns.iter().flat_map(|p| &p.art) {
+        art.walk(&mut |n: &Node| {
+            if let Paint::Gradient(g) = n.appearance.fill_paint() {
+                mixed.push(is_light(&g.gradient));
+            }
+        });
+    }
+    assert_eq!(mixed, [true, true]);
 }
 
 /// The fill of the first object `body` imports to.

@@ -47,6 +47,10 @@ fn art_in_a_group_svg_isolates_does_not_blend_with_the_art_below() {
     // The bounding box of a second one, whose clip path usvg names itself.
     let boxed = format!(r##"<g clip-path="url(#box)">{CYAN}</g>"##);
     assert!(!mixes(&format!(r##"<g clip-path="url(#box)"><path d="M0 0h1v1z"/></g>{boxed}"##)));
+    // It names one with percentages itself too, in a viewport of another size.
+    let percent = r#"<clipPath id="percent"><rect width="100%" height="100%"/></clipPath>"#;
+    let clipped = |size: u32, art: &str| format!(r##"<svg width="{size}" height="{size}"><g clip-path="url(#percent)">{art}</g></svg>"##);
+    assert!(!mixes(&format!("{percent}{}{}", clipped(10, r#"<path d="M0 0h1v1z"/>"#), clipped(40, CYAN))));
     for u in [r#"opacity=".999""#, r#"style="isolation:isolate""#, r##"clip-path="url(#clip)""##] {
         assert!(!mixes(&format!(r##"<use xlink:href="#symbol" width="40" height="40" {u}/>"##)), "{u}");
     }
