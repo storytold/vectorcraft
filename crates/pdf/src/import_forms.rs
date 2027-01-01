@@ -1,6 +1,6 @@
-//! The forms a file draws characters in other than the ones their fonts give them by default: old
-//! style figures, small capitals, fractions, ordinals, discretionary ligatures, and the brackets,
-//! commas and long vowel marks of vertical type. A PDF file names the characters of a glyph and not
+//! The forms a file draws with font features include old style figures, small capitals, fractions,
+//! ordinals, ligatures, contextual alternates, and the brackets, commas, and long vowel marks of
+//! vertical type. A PDF file names the characters of a glyph and not
 //! the OpenType feature it was set with, and a font embedded in part numbers its glyphs anew, so a
 //! form is told by its outline: [`FormSearch`] looks for it among the glyphs that the features of
 //! the installed face give for the characters, and [`set_forms`] sets a line in the features, or
@@ -68,8 +68,8 @@ pub(crate) struct DrawnForm {
     /// set is also tried with standard ligatures disabled. The list is empty for a form that only
     /// features outside the character style give (such as `case` or `c2sc`).
     sets: Vec<Vec<String>>,
-    /// The features that are on by default give it where the letters around it call for it, and no
-    /// feature of a character style does. The layout of a line decides whether it is drawn.
+    /// Default features can draw this form, and no feature of a character style supplies it.
+    /// The line's layout determines whether those features draw it in context.
     by_default: bool,
     /// Its cell in a column, for a form that vertical layout gives the character.
     column: Option<ColumnCell>,
@@ -326,11 +326,11 @@ struct Line<'a> {
 }
 
 impl<'a> Line<'a> {
-    fn of(t: &'a TextObject, forms: &'a BTreeMap<usize, Arc<DrawnForm>>) -> Self {
+    fn of(t: &'a TextObject, forms: &'a BTreeMap<usize, Arc<DrawnForm>>, skip_default: bool) -> Self {
         let chars: Vec<char> = t.runs.iter().flat_map(|run| run.text.chars()).collect();
         let mut wanted = vec![Wanted::Usual; chars.len()];
         let mut mismatched = false;
-        for (&start, form) in forms.iter().filter(|(_, form)| !form.by_default) {
+        for (&start, form) in forms.iter().filter(|(_, form)| !skip_default || !form.by_default) {
             let count = form.characters();
             if !form.draws(chars.iter().skip(start).take(count).copied()) {
                 mismatched = true;
@@ -483,16 +483,20 @@ impl<'a> Line<'a> {
 /// does, in whole words where they leave the rest of a word as it is, and a character whose form no
 /// feature of a style gives gets the glyph itself. The line stays as it is when that brings it no
 /// closer to the file. It returns whether all forms match the text and are drawn in the retained runs.
-/// The forms that only the features on by default give are left to the layout, which also depends on
-/// the order of the characters: the syllables of some scripts are put in reading order later.
+/// This includes forms supplied by default features. When the line contains a character that may
+/// be drawn out of reading order, the later comparison of the reordered line checks those forms.
 pub(crate) fn set_forms(t: &mut TextObject, forms: &BTreeMap<usize, Arc<DrawnForm>>) -> bool {
-    if forms.values().all(|form| form.by_default) {
+    if forms.is_empty() {
+        return true;
+    }
+    let skip_default = forms.values().any(|form| form.by_default) && t.runs.iter().any(|run| crate::import_syllables::may_move(&run.text));
+    if skip_default && forms.values().all(|form| form.by_default) {
         return true;
     }
     if t.runs.iter().any(|run| run.inline.is_some()) {
         return false;
     }
-    let line = Line::of(t, forms);
+    let line = Line::of(t, forms, skip_default);
     let matched = !line.mismatched;
     let unlike = line.unlike(&line.usual);
     if unlike.is_empty() {
@@ -503,6 +507,9 @@ pub(crate) fn set_forms(t: &mut TextObject, forms: &BTreeMap<usize, Arc<DrawnFor
     // A form can depend on characters beyond its stretch. A second try uses glyph choices for
     // the forms of single characters that are still missing.
     for _ in 0..2 {
+        if settings.iter().all(|setting| *setting == Setting::Plain) {
+            break;
+        }
         let set = TextObject { runs: line.runs(&settings), ..t.clone() };
         let left = line.unlike(&Drawn::of(&set));
         for i in &left {
@@ -679,24 +686,46 @@ mod tests {
         assert_eq!(form.sets, [vec!["dlig".to_string()], vec!["-liga".to_string(), "dlig".to_string()]]);
     }
 
-    /// A line is set without the forms that only the features on by default give, also where its layout
-    /// draws other glyphs: a contextual alternate without the letter after it, and a standard ligature in
-    /// type that has those off.
+    /// A contextual form missing from the layout takes its glyph. A form already drawn needs no
+    /// setting. A missing ligature keeps its text and reports a loss, and a line whose syllables
+    /// may need reordering defers the comparison of default forms.
     #[test]
-    fn a_form_of_the_features_on_by_default_is_left_to_the_layout() {
+    fn forms_from_default_features_are_checked_against_the_layout() {
         use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
         let db = FontDb::global();
         db.add_font(substitutions_in_text_font().expect("the test font builds"));
         let face = db.face(SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
-        for (text, drawn, features) in [("a", 'C', &[][..]), ("cb", 'V', &["-liga"][..])] {
-            let gid = face.glyph_for(drawn);
+        let contextual_gid = face.glyph_for('C');
+        let form = |text, gid| {
             let form = DrawnForm::of(&face, text, &in_file_space(&face, gid), &FormSearch::new()).expect("a form");
-            let mut t = line(SUBSTITUTIONS_IN_TEXT_FAMILY, text, features);
-            let (before, usual) = (runs(&t), glyphs(&t));
-            assert!(!usual.contains(&Some(gid)), "{text}: the layout draws other glyphs");
-            assert!(set_forms(&mut t, &BTreeMap::from([(0, Arc::new(form))])), "{text}");
-            assert_eq!((runs(&t), glyphs(&t)), (before, usual), "{text}");
+            assert!(form.by_default, "{text}");
+            BTreeMap::from([(0, Arc::new(form))])
+        };
+        let contextual = form("a", contextual_gid);
+        let mut isolated = line(SUBSTITUTIONS_IN_TEXT_FAMILY, "a", &[]);
+        assert_eq!(glyphs(&isolated), [Some(face.glyph_for('a'))]);
+        assert!(set_forms(&mut isolated, &contextual));
+        assert_eq!(isolated.plain_text(), "a");
+        assert_eq!(isolated.first_style().glyph_alternate, Some(face.choice('a', contextual_gid)));
+        assert_eq!(glyphs(&isolated), [Some(contextual_gid)]);
+
+        for text in ["ab", "a\u{093F}"] {
+            let mut t = line(SUBSTITUTIONS_IN_TEXT_FAMILY, text, &[]);
+            let before = t.runs.clone();
+            if text == "ab" {
+                assert_eq!(glyphs(&t)[0], Some(contextual_gid));
+            }
+            assert!(set_forms(&mut t, &contextual), "{text}");
+            assert_eq!(t.runs, before, "{text}");
         }
+
+        let mut disabled = line(SUBSTITUTIONS_IN_TEXT_FAMILY, "cb", &["-liga"]);
+        let before = disabled.runs.clone();
+        let ligature_gid = face.glyph_for('V');
+        assert!(!glyphs(&disabled).contains(&Some(ligature_gid)));
+        assert!(!set_forms(&mut disabled, &form("cb", ligature_gid)));
+        assert_eq!(disabled.plain_text(), "cb");
+        assert_eq!(disabled.runs, before);
     }
 
     /// A ligature that no style feature can draw leaves its text in place and reports a missing form.
@@ -747,7 +776,7 @@ mod tests {
     fn every_glyph_of_a_character_is_compared() {
         let plain = line(SANS, "x", &[]);
         let forms = BTreeMap::new();
-        let alone = Line::of(&plain, &forms);
+        let alone = Line::of(&plain, &forms, false);
         let marked = Drawn::of(&line(SANS, "x\u{323}", &[]));
         assert_eq!(marked.glyphs(0).count(), 2, "the letter and its mark");
         assert_eq!([alone.alike(0, &marked), alone.alike(0, &Drawn::of(&plain))], [false, true]);

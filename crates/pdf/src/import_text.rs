@@ -1463,18 +1463,17 @@ impl TextLine {
     }
 
     pub fn push_upright_content(&mut self, look: &Look, at: Placement, opacity: f32, upright: Upright, content: TextContent<'_>) -> bool {
-        if self.textless && !matches!(content, TextContent::Pen) {
+        let pen = matches!(content, TextContent::Pen);
+        if self.textless && !pen {
             return false;
         }
-        if let Some(advance) = upright.advance
-            && self.upright.is_none()
-            && !self.column
-            && self.has_text()
-            && self.near_level_end(at, self.next)
-        {
-            return self.push_content(look, at, opacity, advance.x, content);
-        }
         self.flush_stroke();
+        if let Some(advance) = upright.advance {
+            self.level_first_glyph(at, opacity, pen);
+            if self.upright.is_none() && !self.column && self.has_text() && self.near_level_end(at, self.next) {
+                return self.push_content(look, at, opacity, advance.x, content);
+            }
+        }
         let text = content.text();
         if !text.is_empty() && self.authored.is_empty() && self.upright.is_some() {
             // Suppressed vertical glyphs likewise provide no text anchor.
@@ -1723,7 +1722,7 @@ impl TextLine {
     /// Records a leading vertical form as horizontal when the next glyph continues its baseline.
     fn level_first_glyph(&mut self, at: Placement, opacity: f32, pen: bool) {
         let Some(advance) = self.upright.and_then(|upright| upright.advance) else { return };
-        if self.column || self.baseline.len() != 1 || !self.has_text() || self.has_actual_text() || (self.textless && !pen) {
+        if self.column || self.baseline.len() != 1 || !self.has_text() || (self.textless && !pen) {
             return;
         }
         let end = self.at.origin + self.at.dir * advance.x;
@@ -1752,8 +1751,13 @@ impl TextLine {
         self.last_dir = self.at.dir;
         self.last_size = self.at.size;
         self.text_bytes = self.runs.iter().map(|(.., text)| text.len()).sum();
-        if let Some(Some(slot)) = self.slots.first_mut() {
-            slot.advance = (slot.characters == 1).then_some(advance.x);
+        if let Some(slot) = self.slots.first_mut() {
+            if self.authored.first() == Some(&true) {
+                self.actual_slot = Some(0);
+                *slot = Some(Slot { glyph: 0, advance: None, characters: 1 });
+            } else if let Some(slot) = slot {
+                slot.advance = (slot.characters == 1).then_some(advance.x);
+            }
         }
         if let Some(pen) = self.pens.first_mut() {
             pen.top = None;
@@ -5133,5 +5137,59 @@ mod tests {
             assert_eq!(covered, [false, false, true, false, true, true], "the gap between two strokes is clear");
         }
         assert_eq!((line.strokes_over.len(), line.strokes_before.len()), (TextLine::MAX_STROKES_OVER, TextLine::MAX_STROKES_OVER));
+    }
+
+    /// A vertical form with replacement text can start a level line. A later glyph in the span
+    /// places its own character, and a mapped glyph after the span continues the same line.
+    #[test]
+    fn a_leading_vertical_form_with_actual_text_joins_its_baseline() {
+        let (look, _) = filled_and_stroke();
+        let at = |x| Placement { origin: Point::new(x, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        let first_advance = 10.0;
+        let upright = Upright { top: Point::new(5.0, 82.0), advance: Some(Vec2::new(first_advance, 20.0)) };
+        let note_span = |line: &mut TextLine, (text, draws): (&str, &str), glyph, (index, x)| {
+            line.note_spaces(None);
+            line.note_filled_glyph(SpanGlyphId(Some(glyph)), false);
+            line.note_span_glyph(text, draws);
+            line.place_actual(index);
+            line.add_ink(&Rect::new(x, 90.0, x + 5.0, 100.0).to_path(0.1));
+        };
+        for (replacement, second) in [("！", first_advance), ("！L", first_advance + 2.0)] {
+            let finish = |first_upright| {
+                let mut line = TextLine::new(at(0.0), 1.0);
+                line.file_font = true;
+                let first = TextContent::Actual(replacement);
+                let added = if first_upright {
+                    line.push_upright_content(&look, at(0.0), 1.0, upright, first)
+                } else {
+                    line.push_content(&look, at(0.0), 1.0, first_advance, first)
+                };
+                assert!(added);
+                note_span(&mut line, (replacement, "！"), 1, (0, 0.0));
+                if replacement == "！L" {
+                    assert!(line.push_content(&look, at(second), 1.0, 10.0, TextContent::Pen));
+                    note_span(&mut line, ("", "L"), 2, (1, second));
+                } else {
+                    assert!(line.push(&look, at(second), 1.0, 10.0, "L"));
+                }
+                assert_eq!(line.actual_slot, Some(0));
+                assert!(matches!(line.slots[0], Some(Slot { glyph: 0, advance: None, characters: 1 })));
+                assert!(line.pens[0].top.is_none());
+                assert_eq!(line.pens[0].advance, first_advance);
+                line.finish().expect("one text line")
+            };
+            let (expected, _, expected_facts) = finish(false);
+            let (actual, _, facts) = finish(true);
+            assert!(!actual.vertical);
+            assert_eq!(actual.plain_text(), "！L");
+            assert_eq!(actual.runs, expected.runs);
+            assert_eq!(actual.xf, expected.xf);
+            let spacing = facts.respace.expect("the file's spacing");
+            let expected_spacing = expected_facts.respace.expect("the horizontal glyphs' spacing");
+            assert_eq!(spacing.length, expected_spacing.length);
+            assert_eq!(spacing.along, expected_spacing.along);
+            let slot = spacing.slots[1].expect("the second glyph places its character");
+            assert_eq!(spacing.along.expect("positions along the baseline")[slot.glyph], second);
+        }
     }
 }

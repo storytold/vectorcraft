@@ -676,6 +676,7 @@ fn featured(d: &Document) -> Vec<(String, String)> {
 /// features. The first glyph can identify its face even when an OpenType feature supplies its form.
 #[test]
 fn opentype_forms_come_back_with_their_features() {
+    use crate::import_forms::LOST_FORMS_NOTE;
     use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, TYPED_LIGATURES_FAMILY, substitutions_in_text_font, typed_ligatures_font};
     type Row = (&'static str, &'static [(&'static str, &'static str)]);
     const SANS: &str = "Source Sans 3";
@@ -691,6 +692,7 @@ fn opentype_forms_come_back_with_their_features() {
         (SUBSTITUTIONS_IN_TEXT_FAMILY, &[("xfiy", "dlig")]),
         (SUBSTITUTIONS_IN_TEXT_FAMILY, &[("xcbiy", "-liga dlig")]),
         (SUBSTITUTIONS_IN_TEXT_FAMILY, &[("ab", "")]),
+        (SUBSTITUTIONS_IN_TEXT_FAMILY, &[("cb", "")]),
         (TYPED_LIGATURES_FAMILY, &[("xbb", "dlig smcp")]),
     ];
     for (family, runs) in rows {
@@ -702,11 +704,27 @@ fn opentype_forms_come_back_with_their_features() {
         let mut t = TextObject::point(Point::new(20.0, 80.0), "", style(24.0));
         t.runs = runs.iter().map(|(text, features)| TextRun::new(*text, set(features))).collect();
         let d = doc(vec![t]);
-        let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+        let report = import_with_report(&pdf(&d, false).bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+        let back = report.document;
         let found = featured(&back);
         let found: Vec<(&str, &str)> = found.iter().map(|(text, features)| (text.as_str(), features.as_str())).collect();
         assert_eq!(found, runs);
         assert_same_glyphs(&d, &back, &format!("{runs:?}"));
+        if family == SUBSTITUTIONS_IN_TEXT_FAMILY && matches!(runs, [("ab" | "cb", "")]) {
+            if runs[0].0 == "cb" {
+                let face = FontDb::global().face(family, "Regular").unwrap();
+                let glyphs = drawn_glyphs(&d);
+                assert_eq!(glyphs.len(), 1, "The font draws a standard ligature.");
+                assert_eq!(glyphs[0].0, (face.id(), face.glyph_for('V')));
+            }
+            assert_eq!(texts(&back), [runs[0].0]);
+            back.walk(|n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    assert!(t.runs.iter().all(|run| run.style.features.is_empty() && run.style.glyph_alternate.is_none()));
+                }
+            });
+            assert!(!report.warnings.iter().any(|note| note == LOST_FORMS_NOTE), "{:?}", report.warnings);
+        }
     }
 }
 
@@ -752,6 +770,28 @@ fn a_form_without_a_style_feature_comes_back_as_the_glyph_of_its_character() {
         }
     });
     assert_eq!(glyphs, [("H".to_string(), small.gid), ("H".to_string(), small.gid)]);
+}
+
+/// A contextual form without the letter that calls for it opens as a glyph choice.
+#[test]
+fn an_isolated_contextual_form_comes_back_as_a_glyph_choice() {
+    use crate::import_forms::LOST_FORMS_NOTE;
+    use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+    let db = FontDb::global();
+    db.add_font(substitutions_in_text_font().unwrap());
+    let face = db.face(SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").unwrap();
+    let chosen = face.choice('a', face.glyph_for('C'));
+    let st = CharStyle { font_family: SUBSTITUTIONS_IN_TEXT_FAMILY.into(), glyph_alternate: Some(chosen.clone()), ..style(24.0) };
+    let d = doc(vec![TextObject::point(Point::new(20.0, 80.0), "a", st)]);
+    let report = import_with_report(&pdf(&d, false).bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+    assert_eq!(texts(&report.document), ["a"]);
+    assert_same_glyphs(&d, &report.document, "an isolated contextual form");
+    report.document.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            assert_eq!(t.first_style().glyph_alternate.as_ref(), Some(&chosen));
+        }
+    });
+    assert!(!report.warnings.iter().any(|note| note == LOST_FORMS_NOTE), "{:?}", report.warnings);
 }
 
 /// The marks of a vertical column open in their vertical forms, as vertical type, also next to a
@@ -802,7 +842,7 @@ fn vertical_forms_stay_on_a_horizontal_baseline() {
     let face = db.face(VERTICAL_PUNCTUATION_FAMILY, "Regular").unwrap();
     let gid = face.glyph_for('I');
     let chosen = CharStyle { glyph_alternate: Some(face.choice('！', gid)), ..plain.clone() };
-    for text in ["L！L", "！L", "L！"] {
+    for text in ["L！L", "！L", "L！", "！！L", "L！！L", "！！"] {
         let mut t = TextObject::point(Point::new(20.0, 80.0), "", plain.clone());
         t.runs = text.chars().map(|c| TextRun::new(c, if c == '！' { chosen.clone() } else { plain.clone() })).collect();
         let d = doc(vec![t]);
