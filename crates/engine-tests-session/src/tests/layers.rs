@@ -1567,7 +1567,8 @@ fn a_layer_stored_in_an_opacity_mask_takes_no_other_layer_and_can_be_moved_out()
     let other = id(&run(&mut s, "layer.new", json!({})));
     s.edit("Store a Layer", |d, _| {
         let mut stored = Node::layer(d.alloc_id(), "Stored", LayerColor::Preset(0));
-        let held = d.node_mut(art).unwrap().extras_mut().mask.as_mut().unwrap();
+        let mut extras = d.node_mut(art).unwrap().extras_mut();
+        let held = extras.mask.as_mut().unwrap();
         stored.children_mut().unwrap().push(held.art.clone());
         held.art = std::sync::Arc::new(stored);
         Ok(())

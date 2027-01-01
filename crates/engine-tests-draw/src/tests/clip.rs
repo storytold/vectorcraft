@@ -2112,7 +2112,8 @@ fn a_live_paint_clipping_path_that_takes_in_other_art_releases_the_clip() {
             s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
             layer
         } else {
-            select(&mut s, if from_outside { &[art, mask] } else { &[added, art, mask] });
+            let clipped = [added, art, mask];
+            select(&mut s, &clipped[usize::from(from_outside)..]);
             id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap())
         };
         select(&mut s, &[mask]);
