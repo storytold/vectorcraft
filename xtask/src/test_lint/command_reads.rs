@@ -22,7 +22,8 @@
 //! (`bool_or(p, "key", false)`). The crates split from the engine ([`SPLIT`]) count as a part of it. A
 //! call that can lead to another crate (`serde_json::to_value(p)`) is not followed, and a name that the
 //! code has given another value is not read as the parameter. After `use super::size::set as put;` the call
-//! `put(p)` leads to `set`, and so does `helpers::put(p)` when the module `helpers` has the import.
+//! `put(p)` leads to `set`, and so does `helpers::put(p)` when the module `helpers` has the import. An
+//! import in a block comes before a function or an import outside of the block.
 //!
 //! Several commands can reach one read, and a function can ask for a key that only some of them take. The
 //! step reports a read only when none of the commands that reach it lists the key or leaves its keys open,
@@ -51,9 +52,14 @@ const ENGINE: &str = "crates/engine/src/";
 /// The crates below the engine that have a part of the code of its commands: the name in an import, and the folder.
 const SPLIT: &[(&str, &str)] = &[("vectorcraft_addons", "crates/addons/src/"), ("vectorcraft_engine_base", "crates/engine-base/src/")];
 
+/// The folder of the crate that has the file, when that is the engine or a crate split from it.
+fn crate_folder(path: &str) -> Option<&'static str> {
+    SPLIT.iter().map(|&(_, folder)| folder).chain([ENGINE]).find(|folder| path.starts_with(folder))
+}
+
 /// Whether the file is one of the engine or of a crate split from it.
 fn is_engine_file(path: &str) -> bool {
-    path.starts_with(ENGINE) || SPLIT.iter().any(|(_, folder)| path.starts_with(folder))
+    crate_folder(path).is_some()
 }
 
 /// Whether `root` is the name of a crate split from the engine.
@@ -159,7 +165,7 @@ impl Imports {
     }
 }
 
-/// What an import names, for a name that an import gives with `as`: `super::size::set` in
+/// What an import names, for one of the names in [`Engine::renamed`]: `super::size::set` in
 /// `use super::size::set as put;`.
 struct Renamed {
     path: String,
@@ -167,6 +173,13 @@ struct Renamed {
     code: usize,
     at: usize,
     import: Import,
+}
+
+impl Renamed {
+    /// Whether the import gives the `name` that its path ends with: `use super::helpers::put;`.
+    fn passes_on(&self, name: &str) -> bool {
+        self.path.rsplit("::").next() == Some(name)
+    }
 }
 
 struct Engine {
@@ -185,7 +198,8 @@ struct Engine {
     foreign: Vec<Vec<Span>>,
     /// The names that each file imports from the crates of [`SPLIT`], with their paths and scopes.
     split: Vec<HashMap<String, (String, Span)>>,
-    /// The names that the imports of all files give with `as`, each with all imports that give it.
+    /// The names that imports give with `as`, or in a block of a file that has a function of the name, each with the
+    /// imports of all files that give it.
     renamed: HashMap<String, Vec<Renamed>>,
     /// The names of the constants of each file.
     declared: Vec<HashSet<String>>,
@@ -367,7 +381,10 @@ impl Engine {
         for (i, function) in functions.iter().enumerate() {
             by_name.entry(function.name.clone()).or_default().push(i);
         }
-        let renamed = renames(&codes, &imports_of);
+        let has = |code: usize, name: &str| {
+            by_name.get(name).is_some_and(|all| all.iter().any(|&i| functions[i].code == code && functions[i].of_type.is_none()))
+        };
+        let renamed = renames(&codes, &imports_of, has);
         let consts: Vec<HashMap<String, String>> = codes.iter().map(|code| command_specs::constants(&code.src, &code.m)).collect();
         let mut common: HashMap<String, Option<String>> = HashMap::new();
         let declared: Vec<HashSet<String>> = codes.iter().map(|code| command_specs::constant_names(&code.src, &code.m)).collect();
@@ -481,6 +498,12 @@ impl Engine {
             named.retain(|&i| self.codes[self.functions[i].code].path == file);
         }
         let [function] = named[..] else { return None };
+        // `use super::helpers::*;` can give the name that an import of `helpers` gives another function.
+        let name = path.rsplit("::").next().unwrap_or_default();
+        let gives_another = |new: &Renamed| !new.passes_on(name) && self.can_lead(path, (new.code, new.at), (code, at));
+        if !self.is_module_of(path, code, self.functions[function].code) && self.renames_of(path).iter().any(gives_another) {
+            return None;
+        }
         self.is_of_engine(path, self.start_of(function), (code, at)).then_some(function)
     }
 
@@ -493,31 +516,61 @@ impl Engine {
     }
 
     /// The imports of [`Engine::renamed`] that give `path` at `at` in `code` its last name: those around a name alone, or
-    /// those of the module in the path. A function of that name that is visible there comes first.
+    /// those of the module in the path. A function of that name that is visible there comes before an import outside of
+    /// its block, and an import in a block comes before what is outside of the block.
     fn renaming(&self, path: &str, code: usize, at: usize) -> Vec<&Renamed> {
         let alone = !path.contains("::");
+        let place = self.place(code, at);
         let gives = |new: &&Renamed| {
             let reaches = if alone {
-                self.codes[new.code].path == self.codes[code].path && new.import.reaches(self.place(code, at))
+                self.codes[new.code].path == self.codes[code].path && new.import.reaches(place)
             } else {
                 // An import in a block gives nothing to a path from outside of it.
                 new.import.scope.0 == 0 && self.is_module_of(path, code, new.code)
             };
-            let own = || self.functions_of(path).any(|i| self.functions[i].code == new.code && self.is_visible(i, Some((code, at))));
-            reaches && !own() && self.is_of_engine(path, (new.code, new.at), (code, at))
+            let own = || {
+                self.functions_of(path).any(|i| {
+                    let (its_code, its_start) = self.start_of(i);
+                    let in_scope = new.import.reaches(place.map(|_| its_start));
+                    its_code == new.code && in_scope && self.is_visible(i, alone.then_some((code, at)))
+                })
+            };
+            // `use super::size as put; put::set(p);` gives no function.
+            let is_function = || !alone || gives_first(&self.codes[new.code].m, &new.import, path);
+            reaches && !own() && self.is_of_engine(path, (new.code, new.at), (code, at)) && is_function()
         };
-        self.renames_of(path).iter().filter(gives).collect()
+        let mut found: Vec<&Renamed> = self.renames_of(path).iter().filter(gives).collect();
+        let blocks = found.iter().filter(|new| new.import.always).map(|new| new.import.scope.0);
+        let nearest = blocks.max().filter(|_| alone && place.is_some());
+        found.retain(|new| nearest.is_none_or(|nearest| new.import.scope.0 >= nearest));
+        found
+    }
+
+    /// The folder of the crate that `path` in `code` starts at: the one of the file for `crate::put`, or the one of a crate
+    /// of [`SPLIT`] after its name.
+    fn root_of(&self, path: &str, code: usize) -> Option<&'static str> {
+        match path.split_once("::")?.0 {
+            "crate" => crate_folder(&self.codes[code].path),
+            root => SPLIT.iter().find(|(name, _)| *name == root).map(|&(_, folder)| folder),
+        }
     }
 
     /// Whether the file of `its_code` is the one of the module that `path` in `code` names before its last name: the
-    /// parent of the file for `super::put`.
+    /// parent of the file for `super::put`, and the `lib.rs` of the crate for `crate::put`. A module without a file where
+    /// the path leads is known by its name only: it can be in another file, or come from an import.
     fn is_module_of(&self, path: &str, code: usize, its_code: usize) -> bool {
         let folder = |code: usize| module_folder(&self.codes[code].path);
-        let (mut of_module, mut rest) = (Some(folder(code)), path.strip_prefix("self::").unwrap_or(path));
+        let (mut of_module, mut rest) = match self.root_of(path, code) {
+            Some(root) => (root.strip_suffix('/'), path.split_once("::").map_or(path, |(_, rest)| rest)),
+            None => (Some(folder(code)), path.strip_prefix("self::").unwrap_or(path)),
+        };
         while let Some(next) = rest.strip_prefix("super::") {
             (of_module, rest) = (of_module.and_then(|folder| Some(folder.rsplit_once('/')?.0)), next);
         }
-        if rest.contains("::") { self.is_near(path, Some(code), its_code) } else { of_module == Some(folder(its_code)) }
+        let Some((modules, _)) = rest.rsplit_once("::") else { return of_module == Some(folder(its_code)) };
+        let named = of_module.map(|of_module| format!("{of_module}/{}", modules.replace("::", "/")));
+        let is_named = |code: usize| named.as_deref() == Some(folder(code));
+        if (0..self.codes.len()).any(is_named) { is_named(its_code) } else { self.is_near(path, Some(code), its_code) }
     }
 
     /// The functions with the last name of `path`.
@@ -1043,9 +1096,9 @@ fn split_names(m: &[u8], imports: &Imports) -> HashMap<String, (String, Span)> {
     named.filter(|(_, name, _)| imports.give_once(m, name)).map(|(path, name, scope)| (name, (path, scope))).collect()
 }
 
-/// The names that the `imports` of `codes` give with `as`, each with all imports that give it. One without `as` passes
-/// the name on: `use super::helpers::put;`.
-fn renames(codes: &[Code], imports: &[Imports]) -> HashMap<String, Vec<Renamed>> {
+/// The names that the `imports` of `codes` give with `as`, or in a block of a file that `has` a function of the name, each
+/// with all imports that give it. One without `as` passes the name on: `use super::helpers::put;`.
+fn renames(codes: &[Code], imports: &[Imports], has: impl Fn(usize, &str) -> bool) -> HashMap<String, Vec<Renamed>> {
     let mut all = vec![];
     for (code, (Code { m, .. }, of_file)) in codes.iter().zip(imports).enumerate() {
         for &import in of_file.own.iter().chain(&of_file.others) {
@@ -1053,8 +1106,8 @@ fn renames(codes: &[Code], imports: &[Imports]) -> HashMap<String, Vec<Renamed>>
         }
     }
     // `as _` gives no name.
-    let is_new = |name: &str, path: &str| name != "_" && path.rsplit("::").next() != Some(name);
-    let new: HashSet<String> = all.iter().filter(|(name, by)| is_new(name, &by.path)).map(|(name, _)| name.clone()).collect();
+    let is_new = |name: &str, by: &Renamed| name != "_" && (!by.passes_on(name) || by.import.scope.0 > 0 && has(by.code, name));
+    let new: HashSet<String> = all.iter().filter(|(name, by)| is_new(name, by)).map(|(name, _)| name.clone()).collect();
     let mut found: HashMap<String, Vec<Renamed>> = HashMap::new();
     for (name, by) in all.into_iter().filter(|(name, _)| new.contains(name)) {
         found.entry(name).or_default().push(by);
@@ -1395,6 +1448,25 @@ mod tests {
     }
 
     #[test]
+    fn an_import_in_a_block_comes_before_what_is_outside_of_the_block() {
+        let put = "fn put(p: &Value) { p.get(\"depth\"); }\n";
+        let fit = "fn fit(p: &Value) { p.get(\"depth\"); }\n";
+        for (code, read) in [
+            (format!("{put}fn run(p: &Value) {{ use super::size::set as put; put(p); }}"), "height"),
+            (format!("{fit}fn run(p: &Value) {{ use super::size::fit; fit(p); }}"), "height"),
+            (format!("fn run(p: &Value) {{\n{put}{{ use super::size::set as put; put(p); }}\n}}"), "height"),
+            ("use super::color::set as put;\nfn run(p: &Value) { use super::size::set as put; put(p); }".to_owned(), "height"),
+            // The call is not in the block of the import, and the import gives a module.
+            (format!("{put}fn run(p: &Value) {{ {{ use super::size::set as put; }} put(p); }}"), "depth"),
+            (format!("{put}fn run(p: &Value) {{ use super::size as put; put::draw(); put(p); }}"), "depth"),
+        ] {
+            assert_eq!(keys_of_run(&code, &[]), [read], "{code}");
+        }
+        let builds = format!("{put}fn run(p: &Value) {{ #[cfg(unix)] use super::size::set as put; put(p); }}");
+        assert_eq!(keys_of_run(&builds, &[]), [""; 0], "which of the two it is depends on the build");
+    }
+
+    #[test]
     fn a_function_is_followed_by_the_name_that_an_import_of_another_file_gives_it() {
         let helpers = "crates/engine/src/cmd/helpers.rs";
         let gives = "pub(super) use super::size::set as put;";
@@ -1427,6 +1499,37 @@ mod tests {
     }
 
     #[test]
+    fn a_path_from_the_root_of_a_crate_leads_to_the_modules_of_that_crate() {
+        let root = ("crates/engine/src/lib.rs", "pub use crate::cmd::size::set as put;");
+        let helpers = ("crates/engine/src/cmd/helpers.rs", "pub(super) use super::size::set as put;");
+        let addons = ("crates/addons/src/lib.rs", "pub use crate::shape::angle::set as put;");
+        let addons_helpers = ("crates/addons/src/helpers.rs", "pub use crate::shape::angle::set as put;");
+        let angle = ("crates/addons/src/shape/angle.rs", "pub fn set(p: &Value) { p.get(\"angle\"); }");
+        let below = ("crates/engine/src/cmd/color/b.rs", "pub(super) use crate::cmd::size::set as put;");
+        // A function of the name that none of the imports gives.
+        let other = ("crates/engine/src/cmd/b.rs", "pub(super) fn put(p: &Value) { p.get(\"depth\"); }");
+        for (call, more, read) in [
+            ("crate::put", vec![root, other], "height"),
+            ("vectorcraft_addons::put", vec![addons, angle, other], "angle"),
+            // Another crate, or another folder, has a module with the name of the one in the path.
+            ("crate::cmd::helpers::put", vec![helpers, addons_helpers, angle, other], "height"),
+            ("crate::cmd::b::put", vec![below, other], "depth"),
+        ] {
+            assert_eq!(keys_of_run(&format!("fn run(p: &Value) {{ {call}(p); }}"), &more), [read], "{call}");
+        }
+        // The module in the path has the name from an import of all items, from a `mod` of the file or under another name.
+        let all = ("crates/engine/src/lib.rs", "pub use cmd::helpers::*;");
+        for (code, more) in [
+            ("fn run(p: &Value) { crate::put(p); }", vec![all, helpers, other]),
+            ("use super::helpers::*;\nfn run(p: &Value) { put(p); }", vec![helpers, other]),
+            ("use super::helpers as given;\nfn run(p: &Value) { given::put(p); }", vec![helpers, other]),
+            ("mod near {\n    pub use crate::cmd::size::set as put;\n}\nfn run(p: &Value) { near::put(p); }", vec![other]),
+        ] {
+            assert_eq!(keys_of_run(code, &more), [""; 0], "the `put` of `b.rs` is another function: {code}");
+        }
+    }
+
+    #[test]
     fn a_function_that_code_reaches_by_a_name_of_an_import_is_not_reported() {
         let given = "put(&json!({\"height\": 1}))";
         let private = "use super::size::set as put;\nfn run(p: &Value) { put(p); }\n";
@@ -1435,6 +1538,9 @@ mod tests {
             format!("{private}fn draw(all: &[Value]) {{ all.iter().for_each(put); }}"),
             format!("use super::size::{{fit, set as put}};\nfn run(p: &Value) {{ put(p); }}\nfn draw() {{ {given}; }}"),
             format!("fn run(p: &Value) {{ super::size::set(p); }}\nfn draw() {{ use super::size::{{fit, set as put}}; {given}; }}"),
+            // The file has a function of the name, and the block imports another one.
+            "fn fit(p: &Value) {}\nfn run(p: &Value) { super::size::fit(p); }\nfn draw() { use super::size::fit; fit(&json!({\"height\": 1})); }"
+                .to_owned(),
             format!(
                 "mod near {{ pub use crate::cmd::size::set as put; }}\nfn run(p: &Value) {{ super::size::set(p); }}\nfn draw() {{ near::{given}; }}"
             ),

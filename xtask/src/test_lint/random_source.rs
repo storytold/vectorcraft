@@ -17,22 +17,25 @@
 //!
 //! It does not follow the time into another function or a field, and it does not read `Instant::now()`, which
 //! code uses for deadlines. A parameter of a closure, a loop or a match arm holds the time when it is made from
-//! it (`now.map(|since| …)`), and it hides a local of its name. A default is no other value when it is that of an
-//! `Option`, and neither is a fallback that gives an error, no value or a second answer of the system. The rule
-//! does not find an error that a `match` or an `if` drops. `RandomState` is a row of [`super::shared_method`].
+//! it (`now.map(|since| …)`), and it hides a local of its name. The error of a `Result` is followed on its own:
+//! `map` keeps the one it gets, and `ok_or` or `map_err` gives another one. A default is no other value when it
+//! is that of an `Option`, and neither is a fallback that gives an error, no value or a second answer of the
+//! system. The rule does not find an error that a `match` or an `if` drops. `RandomState` is a row of
+//! [`super::shared_method`].
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::empty_maximum::{call_end, last_value};
-use super::flow::{Callable, arguments, block_expression, callables, closure_body, is_some, name_before, plain_let, receiver};
+use super::flow::{Callable, arguments, block_expression, callables, closure_body, is_some, name_before, plain_let, receiver, unborrowed};
 use super::loops::{is_word, shipped};
-use super::name_scopes::binders;
+use super::name_scopes::{Binders, binders};
 use super::reach::param_spans;
 use super::thread_spawn::{Import, builds, ends_with_word, imports, parameter_list};
 use super::{
-    CfgSpan, File, Hit, Rule, angle_end, annotation_start, block_like_close, calls_at, cfg_spans_of, contains, enclosing_block, enclosing_open,
-    inline_module_name, is_assignment, is_ident, let_pattern_end, matching, name_at, norm, pattern_names, skip_turbofish, skip_ws, split_args,
-    stamp_after_attrs, statement_end, statement_start, turbofish_head, words,
+    CfgSpan, File, Hit, Rule, angle_end, annotation_start, block_like_close, block_tail, calls_at, cfg_spans_of, conditional_let, contains,
+    enclosing_block, enclosing_open, inline_module_name, is_assignment, is_ident, let_pattern_end, matching, name_at, norm, pattern_names,
+    skip_turbofish, skip_ws, split_args, stamp_after_attrs, statement_end, statement_start, top_level_at, turbofish_head, words,
 };
 
 type Span = (usize, usize);
@@ -95,8 +98,8 @@ const MAPS: &[&str] = &["and_then", "filter_map", "flat_map", "map", "map_or", "
 /// The methods that give their closure the error of what they are called on. `map_or_else` gives it to its first one.
 const ERRORS: &[&str] = &["inspect_err", "is_err_and", "map_err", "or_else", "unwrap_or_else"];
 
-/// The methods that put an error of their own in the place of a failure.
-const NEW_ERRORS: &[&str] = &["map_err", "ok_or", "ok_or_else", "or", "or_else"];
+/// The methods whose value is the error of what they are called on.
+const TAKEN_ERRORS: &[&str] = &["err", "expect_err", "unwrap_err"];
 
 /// The methods of `Result` and `Option` that give a failure on when the value they are called on has one.
 /// <https://doc.rust-lang.org/std/result/enum.Result.html>
@@ -218,20 +221,46 @@ fn statics(m: &[u8], functions: &[Callable]) -> Vec<Callable> {
     words(m, b"static", 0, m.len()).into_iter().filter(is_item).filter_map(value).collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many values this thread has followed to find where an error comes from or goes.
+    static FOLLOWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn count_followed() {
+    #[cfg(test)]
+    FOLLOWED.set(FOLLOWED.get() + 1);
+}
+
 /// What gives names of a function their value.
 enum Step {
-    /// A `let`, or a parameter of the function, a closure, a loop or a match arm: the names in `pattern` have what is
-    /// made from `source` in all of `holds`. There is no `source` for a value that the rule does not follow.
-    Bind { pattern: Span, source: Option<Span>, holds: Span },
+    /// A `let`, or a parameter of the function, a closure, a loop or a match arm: the names in `pattern` have a value
+    /// from one of the `sources` in all of `holds`. There is none for a value that the rule does not follow.
+    Bind { pattern: Span, sources: Vec<Source>, holds: Span },
     /// `name = value;`
     Assign { name: Span, value: Span },
 }
 
+/// What a name gets of the value of some code.
+#[derive(Clone, Copy)]
+enum Part {
+    /// All of it: `row` in `let row = …;`.
+    Whole,
+    /// What it holds, or a part of that: `n` in `Ok(n)`, and `a` in `(a, b)`.
+    Value,
+    /// Its error: `e` in `Err(e)`.
+    Error,
+}
+
+/// The part of the value of the code in a span.
+type Source = (Part, Span);
+
 /// The steps of the function `own`, each after the code that its value is made from.
 fn steps(m: &[u8], own: &Callable) -> Vec<Step> {
-    let mut steps = parameters(m, own);
+    let known = binders(m);
+    let mut steps = parameters(m, &known, own);
     for (at, name) in names(m, own.body) {
-        steps.extend(if name == b"let" { declared(m, own, at) } else { assignment(m, own, (at, at + name.len())) });
+        steps.extend(if name == b"let" { declared(m, &known, own, at) } else { assignment(m, own, (at, at + name.len())) });
     }
     steps.sort_by_key(|&(known, _)| known);
     steps.into_iter().map(|(_, step)| step).collect()
@@ -239,41 +268,84 @@ fn steps(m: &[u8], own: &Callable) -> Vec<Step> {
 
 /// The parameters of the function and of each closure, loop and match arm in it, with the place where their value is
 /// known.
-fn parameters(m: &[u8], own: &Callable) -> Vec<(usize, Step)> {
+fn parameters(m: &[u8], known: &Binders, own: &Callable) -> Vec<(usize, Step)> {
     let inside = |at: usize| own.body.0 <= at && at <= own.body.1;
     let patterns = |list: Span| param_spans(m, list).into_iter().map(|(from, to)| (from, annotation_start(m, from, to)));
-    let known = binders(m);
     let mut found = vec![];
     for pattern in parameter_list(m, own).into_iter().flat_map(patterns) {
-        found.push((own.body.0, Step::Bind { pattern, source: None, holds: own.body }));
+        found.push((own.body.0, Step::Bind { pattern, sources: vec![], holds: own.body }));
     }
     for closure in known.closures().iter().filter(|closure| inside(closure.open)) {
         let Some(end) = closure.end else { continue };
         for (index, pattern) in patterns((closure.open + 1, closure.close)).enumerate() {
-            found.push((closure.open, Step::Bind { pattern, source: passed_to(m, closure.open, index), holds: (closure.open, end) }));
+            let sources = passed_to(m, closure.open, index).into_iter().collect();
+            found.push((closure.open, Step::Bind { pattern, sources, holds: (closure.open, end) }));
         }
     }
     for each in known.loops().iter().filter(|each| inside(each.at)) {
-        let source = Some((each.pattern.1 + "in".len(), each.scope.0));
-        found.push((each.scope.0, Step::Bind { pattern: each.pattern, source, holds: each.scope }));
+        let sources = vec![(Part::Value, (each.pattern.1 + "in".len(), each.scope.0))];
+        found.push((each.scope.0, Step::Bind { pattern: each.pattern, sources, holds: each.scope }));
     }
     for arm in known.arms().iter().filter(|arm| inside(arm.start)) {
         let pattern = (arm.start, arm.guard);
-        found.push((arm.start, Step::Bind { pattern, source: matched(m, arm.start), holds: (arm.start, arm.end) }));
+        let sources = matched(m, arm.start).map_or(vec![], |value| taken(m, pattern, value));
+        found.push((arm.start, Step::Bind { pattern, sources, holds: (arm.start, arm.end) }));
     }
     found
 }
 
-/// The `let` at `at`, with the end of its value.
-fn declared(m: &[u8], own: &Callable, at: usize) -> Option<(usize, Step)> {
-    let pattern = at + "let".len();
-    let equals = binding_equals(m, pattern)?;
-    let before = m[..at].trim_ascii_end();
-    let condition = ends_with_word(before, "if") || ends_with_word(before, "while") || before.ends_with(b"&&");
-    let end = if condition { m[equals..].iter().position(|&c| c == b'{').map_or(m.len(), |i| equals + i) } else { statement_end(m, equals) };
-    let block = if condition { Some(end) } else { enclosing_open(m, at) };
-    let holds = (end, block.and_then(|open| matching(m, open)).unwrap_or(own.body.1));
-    Some((end, Step::Bind { pattern: (pattern, annotation_start(m, pattern, equals)), source: Some((equals, end)), holds }))
+/// The `let` at `at`, with the end of its value. The conditions after the value in a chain, and the `else` of a
+/// `let … else`, are no part of the value.
+fn declared(m: &[u8], known: &Binders, own: &Callable, at: usize) -> Option<(usize, Step)> {
+    let start = at + "let".len();
+    let equals = binding_equals(m, start)?;
+    let (value, holds) = if conditional_let(m, at) {
+        let holds = known.condition_names(at)?;
+        ((equals + 1, holds.0), holds)
+    } else {
+        let end = statement_end(m, equals);
+        let close = enclosing_open(m, at).and_then(|open| matching(m, open)).unwrap_or(own.body.1);
+        (before_else(m, (equals + 1, end)), (end, close))
+    };
+    let pattern = (start, annotation_start(m, start, equals));
+    Some((holds.0, Step::Bind { pattern, sources: taken(m, pattern, value), holds }))
+}
+
+/// The value in `span` without the `else` block of a `let … else`.
+fn before_else(m: &[u8], (from, to): Span) -> Span {
+    let end = from + m[from..to].trim_ascii_end().len();
+    let block = m[from..end].ends_with(b"}").then(|| enclosing_open(m, end - 1)).flatten().filter(|&open| open > from);
+    let head = block.map(|open| m[from..open].trim_ascii_end()).filter(|head| ends_with_word(head, "else"));
+    let value = head.map(|head| head[..head.len() - "else".len()].trim_ascii_end());
+    // The value of a `let … else` ends with no `}`, and `if ready { a } else { b }` is a value itself.
+    value.filter(|value| !value.ends_with(b"}")).map_or((from, to), |value| (from, from + value.len()))
+}
+
+/// What the names in the `pattern` get of the value of the code in `of`, for each alternative of the pattern
+/// (`Ok(n) | Err(n)`).
+fn taken(m: &[u8], (from, to): Span, of: Span) -> Vec<Source> {
+    // `let (Ok(n) | Err(n)) = …;`
+    let (from, to) = block_tail(m, stamp_after_attrs(m, from, to), to);
+    if !m[from..to].iter().any(|c| matches!(c, b'(' | b'[' | b'{')) {
+        return vec![(Part::Whole, of)];
+    }
+    let part = |at: usize| if last_name(m, unborrowed(m, (at, to)).0) == b"Err" { Part::Error } else { Part::Value };
+    let bars = top_level_at(&String::from_utf8_lossy(&m[from..to]), "|");
+    let starts = std::iter::once(from).chain(bars.into_iter().map(|bar| from + bar + 1));
+    // A pattern can start with a `|`.
+    starts.filter(|&at| m.get(skip_ws(m, at)) != Some(&b'|')).map(|at| (part(at), of)).collect()
+}
+
+/// The last name of the path at `at`: `Err` in `Result::Err(e)`.
+fn last_name(m: &[u8], at: usize) -> &[u8] {
+    let mut name = name_at(m, at);
+    loop {
+        let next = skip_turbofish(m, skip_ws(m, name.1));
+        if !m[next..].starts_with(b"::") {
+            return &m[name.0..name.1];
+        }
+        name = name_at(m, next + 2);
+    }
 }
 
 /// The assignment to the name in `span`, with the end of its value. `None` for a name that is no statement of its own.
@@ -289,6 +361,8 @@ struct Local {
     holds: Span,
     /// Whether the value is made from the time or the process id.
     clock: bool,
+    /// Whether the error of the value is, for a `Result`.
+    error: bool,
 }
 
 /// The names of one function that hold the time or the process id.
@@ -297,38 +371,49 @@ struct Timed<'a> {
     m: &'a [u8],
     clocks: Vec<usize>,
     /// Method calls, each with the code that gives their value nothing by itself: the arguments of the [`CHOICES`], and
-    /// what a method is called on that hands it to a closure ([`MAPS`], [`FOLDS`]).
+    /// what a method is called on that hands it to a closure ([`MAPS`], [`FOLDS`]) or gives its error ([`TAKEN_ERRORS`]).
     left_out: Vec<(usize, Span)>,
+    /// The calls of the [`TAKEN_ERRORS`], each with what it is called on.
+    errors: Vec<(usize, Span)>,
     /// The patterns that bind a name. They read none.
     patterns: Vec<Span>,
     /// One for each step, in their order.
     locals: Vec<Local>,
+    /// The answers of [`Self::error_reads`], each for the span of some code. The names in the code get their value from
+    /// steps before its end, so that a later step changes no answer.
+    known: RefCell<HashMap<Span, bool>>,
 }
 
 impl<'a> Timed<'a> {
     fn of(src: &'a [u8], m: &'a [u8], own: &Callable, clocks: Vec<usize>) -> Self {
-        let left_out = calls_at(m, own.body.0, own.body.1).into_iter().filter(|(_, _, method)| *method).filter_map(|(at, name, _)| {
+        let (mut left_out, mut errors) = (vec![], vec![]);
+        for (at, name, _) in calls_at(m, own.body.0, own.body.1).into_iter().filter(|(_, _, method)| *method) {
             let (name, given) = (name.as_str(), arguments(m, at));
-            if CHOICES.contains(&name) {
-                return Some((at, (given.first()?.0, given.last()?.1)));
-            }
             // The last argument gets the value. `map_or_else(|_| 0, mix)` gives it to a function.
             let to_closure = given.last().is_some_and(|&last| closure_body(m, last).is_some());
-            (to_closure && (MAPS.contains(&name) || FOLDS.contains(&name))).then(|| (at, receiver(m, at)))
-        });
+            if CHOICES.contains(&name) {
+                left_out.extend(given.first().zip(given.last()).map(|(first, last)| (at, (first.0, last.1))));
+            } else if TAKEN_ERRORS.contains(&name) {
+                errors.push((at, receiver(m, at)));
+            } else if to_closure && (MAPS.contains(&name) || FOLDS.contains(&name)) {
+                left_out.push((at, receiver(m, at)));
+            }
+        }
+        left_out.extend(errors.iter().copied());
         let steps = steps(m, own);
         let patterns = steps.iter().filter_map(|step| match step {
             Step::Bind { pattern, .. } => Some(*pattern),
             Step::Assign { .. } => None,
         });
-        let mut timed = Timed { src, m, clocks, left_out: left_out.collect(), patterns: patterns.collect(), locals: vec![] };
+        let patterns = patterns.collect();
+        let mut timed = Timed { src, m, clocks, left_out, errors, patterns, locals: vec![], known: RefCell::default() };
         for step in steps {
             match step {
-                Step::Bind { pattern: (from, to), source, holds } => {
-                    let fails = names(m, (from, to)).next().is_some_and(|(_, name)| name == b"Err");
-                    let clock = source.is_some_and(|source| timed.reads(if fails { error_of(m, source) } else { source }));
+                Step::Bind { pattern: (from, to), sources, holds } => {
+                    let gets: Vec<(bool, bool)> = sources.into_iter().map(|source| timed.gives(source)).collect();
+                    let (clock, error) = (gets.iter().any(|gets| gets.0), gets.iter().any(|gets| gets.1));
                     let names = pattern_names(&String::from_utf8_lossy(&m[from..to])).collect();
-                    timed.locals.push(Local { names, holds, clock });
+                    timed.locals.push(Local { names, holds, clock, error });
                 }
                 Step::Assign { name, value } => timed.assign(name, value),
             }
@@ -347,28 +432,43 @@ impl<'a> Timed<'a> {
         self.local(name, at).is_some_and(|local| local.clock)
     }
 
-    /// Takes in an assignment. The time stays in the local until its own scope ends, and another value only until the
-    /// block of the assignment ends, which may not run.
+    /// Takes in an assignment. After its block, which may not run, the local has the value of the assignment or the one
+    /// from before it.
     fn assign(&mut self, (at, end): Span, value: Span) {
         let m = self.m;
         let name = &m[at..end];
-        let Some(until) = self.local(name, at).map(|local| local.holds.1) else { return };
-        let clock = self.reads(value);
-        let block = enclosing_open(m, at).and_then(|open| matching(m, open)).unwrap_or(until);
+        let Some(before) = self.local(name, at) else { return };
+        let (until, clock, error) = (before.holds.1, before.clock, before.error);
+        let made = self.gives((Part::Whole, value));
+        let either = (made.0 || clock, made.1 || error);
         // `n += 1` keeps what `n` had.
-        if clock || m[skip_ws(m, end)] == b'=' {
-            let holds = (value.1, if clock { until } else { until.min(block) });
-            self.locals.push(Local { names: vec![String::from_utf8_lossy(name).into_owned()], holds, clock });
+        let inside = if m[skip_ws(m, end)] == b'=' { made } else { either };
+        let block = enclosing_open(m, at).and_then(|open| matching(m, open)).unwrap_or(until);
+        for (end, (clock, error)) in [(until, either), (until.min(block), inside)] {
+            let names = vec![String::from_utf8_lossy(name).into_owned()];
+            self.locals.push(Local { names, holds: (value.1, end), clock, error });
         }
     }
 
+    /// Whether what a name gets from the source is made from a clock, and whether the error of that is.
+    fn gives(&self, (part, span): Source) -> (bool, bool) {
+        let clock = match part {
+            Part::Whole => return (self.reads(span), self.error_reads(span)),
+            Part::Value => self.reads(span),
+            Part::Error => self.error_reads(span),
+        };
+        (clock, clock)
+    }
+
     /// Whether the value of the code in `span` is made from a clock or a local that holds one, also in the text of a
-    /// `format!`. What a method in the code leaves out ([`Self::left_out`]) is no part of the value.
+    /// `format!` and in an error that the code takes out ([`Self::errors`]). What a method in the code leaves out
+    /// ([`Self::left_out`]) is no part of the value.
     fn reads(&self, (from, to): Span) -> bool {
         let m = self.m;
         let leaves = |at: usize, (call, (open, close)): (usize, Span)| from <= call && call < to && open <= at && at < close;
         let counts = |at: usize| !self.left_out.iter().any(|&left_out| leaves(at, left_out));
         self.clocks.iter().any(|&at| from <= at && at < to && counts(at))
+            || self.errors.iter().any(|&(call, of)| from <= call && call < to && counts(call) && self.error_reads(of))
             || names(m, (from, to)).any(|(at, name)| {
                 let before = m[..at].trim_ascii_end();
                 let field = before.ends_with(b".") && !before.ends_with(b"..");
@@ -380,33 +480,73 @@ impl<'a> Timed<'a> {
             })
             || captures(self.src, m, (from, to)).into_iter().any(|(at, name)| self.holds_clock(name, at) && counts(at))
     }
+
+    /// Whether the error of the `Result` that the code in `span` gives is made from a clock or a local that holds one.
+    fn error_reads(&self, span: Span) -> bool {
+        if let Some(&known) = self.known.borrow().get(&span) {
+            return known;
+        }
+        let reads = self.error_is_timed(span);
+        self.known.borrow_mut().insert(span, reads);
+        reads
+    }
+
+    /// The answer of [`Self::error_reads`] for code that it has not read. Methods such as `map` keep the error of what
+    /// they are called on, and `ok_or` or `map_err` gives another one.
+    fn error_is_timed(&self, span: Span) -> bool {
+        count_followed();
+        let m = self.m;
+        let (from, to) = unborrowed(m, (closure_body(m, span).unwrap_or(span.0), span.1));
+        let span = block_tail(m, from, to);
+        let Some(at) = last_method(m, span) else {
+            return self.local(&m[span.0..span.1], span.0).map_or_else(|| self.reads(span), |local| local.error);
+        };
+        let (from, to) = name_at(m, at);
+        let argument = arguments(m, at).first().copied().unwrap_or((to, to));
+        let keeps = || self.error_reads(receiver(m, at));
+        // `map_err(mix)` gives the error to a function.
+        let to_function = closure_body(m, argument).is_none();
+        match &m[from..to] {
+            b"ok_or" | b"ok_or_else" => self.reads(argument),
+            b"map_err" => self.reads(argument) || to_function && keeps(),
+            b"or" => self.error_reads(argument),
+            b"or_else" => self.error_reads(argument) || to_function && keeps(),
+            b"and" | b"and_then" => keeps() || self.error_reads(argument),
+            // The value can be a `Result` of its own, whose error this gives too.
+            b"flatten" | b"transpose" => keeps() || self.reads(span),
+            name if PASSES.iter().any(|own| own.as_bytes() == name) => keeps(),
+            _ => self.reads(span),
+        }
+    }
 }
 
-/// The code that the closure at `pipe` gets its parameter `index` from: the value that its method is called on, the error
-/// of that value, or what one of the [`FOLDS`] gets before the closure. `None` for a closure that no method gets.
-fn passed_to(m: &[u8], pipe: usize, index: usize) -> Option<Span> {
+/// What the closure at `pipe` gets its parameter `index` from: the value that its method is called on, the error of that
+/// value, or what one of the [`FOLDS`] gets before the closure. `None` for a closure that no method gets.
+fn passed_to(m: &[u8], pipe: usize, index: usize) -> Option<Source> {
     let open = enclosing_open(m, pipe).filter(|&open| m[open] == b'(')?;
-    let head = turbofish_head(m[..open].trim_ascii_end());
-    let method = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
-    if !head[..method].trim_ascii_end().ends_with(b".") {
-        return None;
-    }
-    let one_of = |methods: &[&str]| methods.iter().any(|name| name.as_bytes() == &head[method..]);
+    let at = method_before(m, open)?;
+    let (from, to) = name_at(m, at);
+    let one_of = |methods: &[&str]| methods.iter().any(|name| name.as_bytes() == &m[from..to]);
     if index == 0 && one_of(FOLDS) {
-        return Some((open + 1, pipe));
+        return Some((Part::Value, (open + 1, pipe)));
     }
-    let value = receiver(m, method);
-    let is_first = arguments(m, method).first().is_some_and(|&(_, end)| pipe < end);
-    Some(if one_of(ERRORS) || is_first && one_of(&["map_or_else"]) { error_of(m, value) } else { value })
+    let is_first = arguments(m, at).first().is_some_and(|&(_, end)| pipe < end);
+    let part = if one_of(ERRORS) || is_first && one_of(&["map_or_else"]) { Part::Error } else { Part::Value };
+    Some((part, receiver(m, at)))
 }
 
-/// The code that gives the error of the value in `span`: the argument of the last of the [`NEW_ERRORS`], or all of it.
-fn error_of(m: &[u8], span: Span) -> Span {
-    let replaces = |(at, name, method): &(usize, String, bool)| {
-        *method && NEW_ERRORS.contains(&name.as_str()) && enclosing_open(m, *at).is_none_or(|open| open < span.0)
-    };
-    let last = calls_at(m, span.0, span.1).into_iter().rfind(replaces);
-    last.and_then(|(at, ..)| arguments(m, at).first().copied()).unwrap_or(span)
+/// The method whose arguments start at the bracket at `open`.
+fn method_before(m: &[u8], open: usize) -> Option<usize> {
+    let head = turbofish_head(m[..open].trim_ascii_end());
+    let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
+    let before = head[..name].trim_ascii_end();
+    (name < head.len() && before.ends_with(b".") && !before.ends_with(b"..")).then_some(name)
+}
+
+/// The method that the expression in `span` ends with a call of: `ok` in `now.elapsed().ok()`.
+fn last_method(m: &[u8], (from, to): Span) -> Option<usize> {
+    let close = to.checked_sub(1).filter(|&close| from < close && m[close] == b')')?;
+    method_before(m, enclosing_open(m, close)?).filter(|&at| from < at)
 }
 
 /// What the `match` with the arm at `from` reads.
@@ -580,7 +720,8 @@ fn assigned(m: &[u8], at: usize) -> Option<Span> {
     // A shift has two characters before the `=`, and `<=` compares.
     let assigns = operator == 0 || operator == 2 && matches!(m[at], b'<' | b'>') || operator == 1 && !matches!(m[at], b'<' | b'>');
     let equals = at + operator;
-    (assigns && m.get(equals) == Some(&b'=') && !matches!(m.get(equals + 1), Some(b'=' | b'>'))).then(|| (equals, value_end(m, equals + 1, b"")))
+    let value = equals + 1;
+    (assigns && m.get(equals) == Some(&b'=') && !matches!(m.get(value), Some(b'=' | b'>'))).then(|| (value, value_end(m, value, b"")))
 }
 
 /// The end of the value at `from`: the `,` or the `;` after it, one of the characters of `ends`, or the end
@@ -601,11 +742,12 @@ fn value_end(m: &[u8], from: usize, ends: &[u8]) -> usize {
 /// The reads of the system's random numbers whose error nothing sees, with the name of each function.
 fn dropped_errors(m: &[u8]) -> Vec<(usize, String)> {
     let imported = imports(m);
+    let failures = Failures { m, imported: &imported, kept: RefCell::default() };
     calls_at(m, 0, m.len())
         .into_iter()
         .filter_map(|(at, name, method)| {
             let called = system_call(m, &imported, at, &name, method)?;
-            drops_error(m, &imported, at).then_some((at, called))
+            failures.drops_error(at).then_some((at, called))
         })
         .collect()
 }
@@ -674,120 +816,167 @@ pub(super) fn in_scope<T>(m: &[u8], at: usize, find: impl Fn(Option<usize>) -> O
     }
 }
 
-/// Whether nothing sees the error of the call at `at`.
-fn drops_error(m: &[u8], imported: &[Import], at: usize) -> bool {
-    let Some(mut end) = call_end(m, at) else { return false };
-    // Whether the value of the chain is an `Option` once the error is gone.
-    let mut optional = false;
-    loop {
-        let next = skip_ws(m, end);
-        if m.get(next) != Some(&b'.') {
-            break;
+/// What a method makes of the failure that the value before it has.
+enum Outcome {
+    /// The value of the method has it: an error, no value, or what the system answers when it is asked again.
+    Kept,
+    /// The method gives another value in its place.
+    Replaced,
+    /// The code sees the failure, or the method is not one that the rule knows.
+    Other,
+}
+
+/// Where the failures of the system's random numbers go in the code of one build.
+struct Failures<'a> {
+    m: &'a [u8],
+    imported: &'a [Import],
+    /// The answers of [`Self::keeps_failure`], each for the span of a fallback.
+    kept: RefCell<HashMap<Span, bool>>,
+}
+
+impl Failures<'_> {
+    /// Whether nothing sees the error of the call at `at`.
+    fn drops_error(&self, at: usize) -> bool {
+        let m = self.m;
+        let Some(end) = call_end(m, at) else { return false };
+        let (end, method) = self.passed_on(end);
+        if let Some(outcome) = method {
+            return matches!(outcome, Outcome::Replaced);
         }
-        let method = skip_ws(m, next + 1);
-        let len = m[method..].iter().take_while(|&&c| is_ident(c)).count();
-        let Some(after) = call_end(m, method) else { return false };
-        let argument = arguments(m, method).first().copied().unwrap_or((after, after));
-        match &m[method..method + len] {
-            b"inspect" | b"inspect_err" | b"map_err" | b"ok" => {}
-            b"and_then" => optional = false,
-            b"map" => optional = gives_some(m, imported, argument),
+        let next = skip_ws(m, end);
+        match m.get(next) {
+            Some(b';') => drops_statement(m, at, next + 1),
+            // `drop(getrandom::fill(&mut salt));`
+            Some(b')') => enclosing_open(m, at).is_some_and(|open| ends_with_word(m[..open].trim_ascii_end(), "drop")),
+            _ => false,
+        }
+    }
+
+    /// The end of the methods after `end` whose values have the failure of the value before them, and what the method
+    /// after those makes of it. `None` when no method follows.
+    fn passed_on(&self, mut end: usize) -> (usize, Option<Outcome>) {
+        let m = self.m;
+        // Whether a success is an `Option`, as after `.map(Some)`.
+        let mut optional = false;
+        loop {
+            let next = skip_ws(m, end);
+            if m.get(next) != Some(&b'.') {
+                return (end, None);
+            }
+            let method = name_at(m, next + 1);
+            let Some(after) = call_end(m, method.0) else { return (end, Some(Outcome::Other)) };
+            match self.outcome(method, optional) {
+                (Outcome::Kept, still) => (end, optional) = (after, still),
+                (outcome, _) => return (end, Some(outcome)),
+            }
+        }
+    }
+
+    /// What the method with the name at `from..to` makes of a failure, and whether a success is an `Option` after it.
+    /// `optional` tells whether it is one before the method.
+    fn outcome(&self, (from, to): Span, optional: bool) -> (Outcome, bool) {
+        let (m, imported) = (self.m, self.imported);
+        let argument = arguments(m, from).first().copied().unwrap_or((to, to));
+        let kept = |keeps: bool| if keeps { Outcome::Kept } else { Outcome::Replaced };
+        match &m[from..to] {
+            b"map" => (Outcome::Kept, gives_some(m, imported, argument)),
             // The default of an `Option` is no value.
-            b"unwrap_or_default" if optional => optional = false,
-            b"map_or_default" if gives_some(m, imported, argument) => optional = false,
-            b"map_or_default" | b"unwrap_or_default" => return true,
-            b"or" | b"or_else" if keeps_failure(m, imported, argument) => {}
-            b"map_or" | b"map_or_else" | b"unwrap_or" | b"unwrap_or_else" if keeps_failure(m, imported, argument) => optional = false,
-            b"map_or" | b"map_or_else" | b"or" | b"or_else" | b"unwrap_or" | b"unwrap_or_else" => return true,
-            _ => return false,
+            b"unwrap_or_default" => (kept(optional), false),
+            b"map_or_default" => (kept(gives_some(m, imported, argument)), false),
+            b"or" | b"or_else" => (kept(self.keeps_failure(argument)), optional),
+            b"map_or" | b"map_or_else" | b"unwrap_or" | b"unwrap_or_else" => (kept(self.keeps_failure(argument)), false),
+            b"and" | b"and_then" | b"flatten" | b"transpose" | b"zip" => (Outcome::Kept, false),
+            name if PASSES.iter().any(|own| own.as_bytes() == name) => (Outcome::Kept, optional),
+            _ => (Outcome::Other, false),
         }
-        end = after;
     }
-    let next = skip_ws(m, end);
-    match m.get(next) {
-        Some(b';') => drops_statement(m, at, next + 1),
-        // `drop(getrandom::fill(&mut salt));`
-        Some(b')') => enclosing_open(m, at).is_some_and(|open| ends_with_word(m[..open].trim_ascii_end(), "drop")),
-        _ => false,
-    }
-}
 
-/// Whether the fallback in `span` can stop the work, or gives no value, an error or what the system answers when it is
-/// asked again.
-fn keeps_failure(m: &[u8], imported: &[Import], (from, to): Span) -> bool {
-    if ["abort", "exit", "panic", "resume_unwind"].iter().any(|name| !words(m, name.as_bytes(), from, to).is_empty()) {
-        return true;
+    /// Whether the fallback in `span` can stop the work, or gives no value, an error or what the system answers when it
+    /// is asked again.
+    fn keeps_failure(&self, span: Span) -> bool {
+        if let Some(&known) = self.kept.borrow().get(&span) {
+            return known;
+        }
+        let keeps = self.can_fail(span);
+        self.kept.borrow_mut().insert(span, keeps);
+        keeps
     }
-    let code = (closure_body(m, (from, to)).unwrap_or_else(|| skip_ws(m, from)), to);
-    let given = |at: usize, name: &str| {
+
+    /// The answer of [`Self::keeps_failure`] for a fallback that it has not read. Each value in the fallback is followed
+    /// once, however many names lead to it.
+    fn can_fail(&self, (from, to): Span) -> bool {
+        let m = self.m;
+        if ["abort", "exit", "panic", "resume_unwind"].iter().any(|name| !words(m, name.as_bytes(), from, to).is_empty()) {
+            return true;
+        }
+        let code = (closure_body(m, (from, to)).unwrap_or_else(|| skip_ws(m, from)), to);
         // `None::<u64>` ends with its type.
-        let end = call_end(m, at).unwrap_or_else(|| m[..skip_turbofish(m, skip_ws(m, at + name.len()))].trim_ascii_end().len());
-        is_given(m, imported, code, (receiver(m, at).0, end))
-    };
-    // A `loop` asks until there is an answer.
-    let in_loop = |at: usize| words(m, b"loop", code.0, at).into_iter().any(|word| block_like_close(m, word).is_some_and(|close| at < close));
-    ["Err", "None"].iter().any(|name| words(m, name.as_bytes(), from, to).into_iter().any(|at| given(at, name)))
-        || calls_at(m, from, to)
-            .into_iter()
-            .any(|(at, name, method)| system_call(m, imported, at, &name, method).is_some() && (in_loop(at) || given(at, &name)))
-}
-
-/// Whether the code in `span` gives the failure in `value` on: with a `?`, a `return` or a method that stops the work, or
-/// in the value that it gives.
-fn is_given(m: &[u8], imported: &[Import], span: Span, (from, to): Span) -> bool {
-    let end = passed_on(m, imported, to);
-    let next = skip_ws(m, end);
-    match m.get(next) {
-        Some(b'?') => return true,
-        // `unwrap()` stops the work, and `is_ok()` drops the error.
-        Some(b'.') => {
-            let (from, to) = name_at(m, next + 1);
-            return matches!(&m[from..to], b"expect" | b"unwrap");
+        let typed = |end: usize| m[..skip_turbofish(m, skip_ws(m, end))].trim_ascii_end().len();
+        let value = |at: usize, name: &str| (receiver(m, at).0, call_end(m, at).unwrap_or_else(|| typed(at + name.len())));
+        let mut next: Vec<Span> = vec![];
+        for name in ["Err", "None"] {
+            next.extend(words(m, name.as_bytes(), from, to).into_iter().map(|at| value(at, name)));
         }
-        _ => {}
+        for (at, name, method) in calls_at(m, from, to) {
+            if system_call(m, self.imported, at, &name, method).is_none() {
+                continue;
+            }
+            // A `loop` asks until there is an answer.
+            if words(m, b"loop", code.0, at).into_iter().any(|word| block_like_close(m, word).is_some_and(|close| at < close)) {
+                return true;
+            }
+            next.push(value(at, &name));
+        }
+        let mut seen = HashSet::new();
+        while let Some(value) = next.pop() {
+            if !seen.insert(value) {
+                continue;
+            }
+            count_followed();
+            match self.leads(code, value) {
+                Some(more) => next.extend(more),
+                None => return true,
+            }
+        }
+        false
     }
-    let head = m[..from].trim_ascii_end();
-    if head.len() <= span.0 && next >= span.1 || ends_with_word(head, "return") || ends_with_word(head, "break") {
-        return true;
-    }
-    let around = enclosing_open(m, from).filter(|&open| open >= span.0);
-    let Some((open, close)) = around.and_then(|open| Some((open, matching(m, open)?))) else { return false };
-    if m[open] != b'{' {
-        // An argument of a call, or a part of a tuple or of an array.
-        let callee = turbofish_head(m[..open].trim_ascii_end());
-        let part = (head.len() == open + 1 || head.ends_with(b",")) && (next == close || m[next] == b',');
-        let whole = (name_before(callee).map_or(open, |name| receiver(m, name).0), close + 1);
-        return part && !callee.ends_with(b"!") && is_given(m, imported, span, whole);
-    }
-    // `let again = getrandom::u64();`
-    let statement = skip_ws(m, statement_start(m, open, from));
-    let bound = is_word(m, statement, b"let").then(|| plain_let(m, statement)).flatten();
-    if let Some((name, _)) = bound.filter(|&(_, value)| value == (from, next)) {
-        return words(m, name.as_bytes(), next, close).into_iter().any(|at| is_given(m, imported, span, (at, at + name.len())));
-    }
-    // The value of an arm or of a field, or the last one of a block.
-    let valued = (head.ends_with(b"=>") || head.ends_with(b":")) && (matches!(m[next], b',' | b'}') || m[end - 1] == b'}');
-    let last = next == close && matches!(head.last(), Some(b'{' | b';' | b'}'));
-    (valued || last) && block_expression(m, open).is_some_and(|whole| is_given(m, imported, span, whole))
-}
 
-/// The end of the methods after `end` that give a failure on.
-fn passed_on(m: &[u8], imported: &[Import], mut end: usize) -> usize {
-    loop {
+    /// The values that get the failure of the value at `from..to` in the `code` of a fallback: the call that it is an
+    /// argument of, the uses of its name or the block that it is the value of. `None` when the fallback gives the failure
+    /// on: with a `?`, a `return` or a method that stops the work, or in the value that it gives.
+    fn leads(&self, code: Span, (from, to): Span) -> Option<Vec<Span>> {
+        let m = self.m;
+        let (end, method) = self.passed_on(to);
         let next = skip_ws(m, end);
-        if m.get(next) != Some(&b'.') {
-            return end;
+        if method.is_some() {
+            // `unwrap()` stops the work, and `is_ok()` drops the error.
+            let (from, to) = name_at(m, next + 1);
+            return (!matches!(&m[from..to], b"expect" | b"unwrap")).then(Vec::new);
         }
-        let (from, to) = name_at(m, next + 1);
-        let Some(after) = call_end(m, from) else { return end };
-        let passes = match &m[from..to] {
-            b"or" | b"or_else" => arguments(m, from).first().is_some_and(|&argument| keeps_failure(m, imported, argument)),
-            name => PASSES.iter().any(|own| own.as_bytes() == name),
-        };
-        if !passes {
-            return end;
+        let head = m[..from].trim_ascii_end();
+        let whole = head.len() <= code.0 && next >= code.1;
+        if whole || m.get(next) == Some(&b'?') || ends_with_word(head, "return") || ends_with_word(head, "break") {
+            return None;
         }
-        end = after;
+        let around = enclosing_open(m, from).filter(|&open| open >= code.0);
+        let Some((open, close)) = around.and_then(|open| Some((open, matching(m, open)?))) else { return Some(vec![]) };
+        if m[open] != b'{' {
+            // An argument of a call, or a part of a tuple or of an array.
+            let callee = turbofish_head(m[..open].trim_ascii_end());
+            let part = (head.len() == open + 1 || head.ends_with(b",")) && (next == close || m[next] == b',');
+            let call = (name_before(callee).map_or(open, |name| receiver(m, name).0), close + 1);
+            return Some(if part && !callee.ends_with(b"!") { vec![call] } else { vec![] });
+        }
+        // `let again = getrandom::u64();`
+        let statement = skip_ws(m, statement_start(m, open, from));
+        let bound = is_word(m, statement, b"let").then(|| plain_let(m, statement)).flatten();
+        if let Some((name, _)) = bound.filter(|&(_, value)| value == (from, next)) {
+            return Some(words(m, name.as_bytes(), next, close).into_iter().map(|at| (at, at + name.len())).collect());
+        }
+        // The value of an arm or of a field, or the last one of a block.
+        let valued = (head.ends_with(b"=>") || head.ends_with(b":")) && (matches!(m[next], b',' | b'}') || m[end - 1] == b'}');
+        let last = next == close && matches!(head.last(), Some(b'{' | b';' | b'}'));
+        Some(if valued || last { block_expression(m, open).into_iter().collect() } else { vec![] })
     }
 }
 
@@ -904,6 +1093,13 @@ mod tests {
             ("SystemTime::now().duration_since(start).map_err(|e| {\n    let seed = e.duration();\n    seed\n})", vec![2]),
             ("row.time.ok_or(now_unix()).unwrap_or_else(|code| {\n    let seed = code;\n    seed\n})", vec![2]),
             ("if let Err(e) = SystemTime::now().elapsed() {\n    let seed = e.duration();\n}", vec![2]),
+            ("let seed = None::<u32>.ok_or(std::process::id()).unwrap_err();", vec![1]),
+            ("let seed = SystemTime::now().elapsed().map(|_| 0).unwrap_or_else(|e| e.duration().as_secs());", vec![1]),
+            ("let mut r = Ok(1);\nif first {\n    r = SystemTime::now().elapsed().map(|_| 0);\n}\nlet seed = r.unwrap_err();", vec![5]),
+            ("let mut r = Ok(1);\nlet last = SystemTime::now().elapsed().map(|_| 0);\nr = last;\nlet seed = r.unwrap_err();", vec![4]),
+            // A pattern with two alternatives.
+            ("match row.time.map_err(|_| now_unix()) {\n    Ok(n) | Err(n) => {\n        let id = n;\n        id\n    }\n}", vec![3]),
+            ("let (Ok(n) | Err(n)) = row.time.map_err(|_| now_unix());\nlet id = n;", vec![2]),
             // A text that captures a local.
             ("let n = now_unix();\nlet key = format!(r\"\\u{n}\");", vec![2]),
             ("let n = now_unix();\nlet key = format!(\"\\\\u{n}\");", vec![2]),
@@ -1038,6 +1234,70 @@ mod tests {
     }
 
     #[test]
+    fn the_error_of_a_result_is_followed_on_its_own() {
+        // Each `Result`, and whether its error is made from the time or the process id.
+        for (result, timed) in [
+            ("SystemTime::now().elapsed()", true),
+            ("SystemTime::now().elapsed().map(|_| 0)", true),
+            ("SystemTime::now().elapsed().and_then(|_| Ok(0))", true),
+            ("SystemTime::now().elapsed().map(|_| Ok(0)).flatten()", true),
+            ("SystemTime::now().elapsed().map_err(mix)", true),
+            ("SystemTime::now().elapsed().or_else(mix)", true),
+            ("row.time.and(SystemTime::now().elapsed())", true),
+            ("row.time.or(SystemTime::now().elapsed())", true),
+            ("row.time.ok_or(std::process::id())", true),
+            ("row.time.ok_or_else(|| now_unix())", true),
+            ("now_unix().checked_add(1).ok_or(7)", false),
+            ("SystemTime::now().elapsed().map_err(|_| 7)", false),
+            ("SystemTime::now().elapsed().or(Err(7))", false),
+            ("SystemTime::now().elapsed().or_else(|_| Err(7))", false),
+        ] {
+            // Each way to take the error out, and the line of the name that gets it.
+            for (body, line) in [
+                (format!("let id = {result}.unwrap_err();"), 1),
+                (format!("let r = {result};\nlet id = r.expect_err(\"a code\");"), 2),
+                (format!("if let Some(code) = {result}.err() {{\n    let id = code;\n}}"), 2),
+                (format!("{result}.unwrap_or_else(|code| {{\n    let id = code;\n    id\n}})"), 2),
+                (format!("let Err(code) = {result} else {{ return }};\nlet id = code;"), 2),
+                (format!("if let Err(code) = {result} && ready(code) {{\n    let id = code;\n}}"), 2),
+                (format!("if let Result::<u64, u32>::Err(code) = {result} {{\n    let id = code;\n}}"), 2),
+                (format!("match {result} {{\n    Ok(_) => 1,\n    | std::result::Result::Err(code) => {{\n        let id = code;\n    }}\n}}"), 4),
+            ] {
+                assert_eq!(lines(&body), if timed { vec![line] } else { vec![] }, "{body}");
+            }
+        }
+    }
+
+    /// How many values the rule follows in `body` to find where an error comes from or goes.
+    fn followed(body: &str) -> usize {
+        let before = FOLLOWED.get();
+        lines(body);
+        FOLLOWED.get() - before
+    }
+
+    #[test]
+    fn a_value_is_followed_once_for_all_the_names_that_lead_to_it() {
+        // Each name is made from two uses of the one before it.
+        let names = |count: usize| {
+            let made: String = (1..=count).map(|n| format!("    let x{n} = choose(x{0}, x{0});\n", n - 1)).collect();
+            format!("let id = getrandom::u64().unwrap_or_else(|_| {{\n    let x0 = getrandom::u64().ok();\n{made}    log(x{count});\n    7\n}});")
+        };
+        assert_eq!(lines(&names(2)), [1]);
+        // Each error is taken out of the one before it.
+        let errors = |count: usize| format!("log(now_unix());\nlet n = row.time{};", ".unwrap_err().flatten()".repeat(count));
+        for bodies in [[2, 5, 8].map(names), [2, 5, 8].map(errors)] {
+            let [few, more, most] = bodies.each_ref().map(|body| followed(body));
+            assert!(few > 0, "{}", bodies[0]);
+            assert_eq!(most - more, more - few, "{}", bodies[0]);
+        }
+        // Each fallback holds the ones after it.
+        let depth = 8;
+        let nested = (0..depth).fold("getrandom::u64()".to_owned(), |inner, _| format!("getrandom::u64().or_else(|_| {inner})"));
+        let count = followed(&format!("let id = {nested}?;"));
+        assert!((1..=depth * depth).contains(&count), "{count}");
+    }
+
+    #[test]
     fn a_dropped_error_of_the_random_source_is_reported() {
         for (body, found) in [
             ("let _ = getrandom::fill(&mut salt);", vec![1]),
@@ -1074,6 +1334,8 @@ mod tests {
             ("let id = getrandom::u64().unwrap_or_else(|_| match getrandom::u64() {\n    Ok(n) => n,\n    Err(_) => 7,\n});", vec![1]),
             ("let id = getrandom::u64().unwrap_or_else(|_| {\n    let again = getrandom::u64();\n    u64::from(again.is_ok())\n});", vec![1]),
             ("let id = getrandom::u64().unwrap_or_else(|_| {\n    log(getrandom::u64());\n    7\n});", vec![1]),
+            ("let id = getrandom::u64().ok().or_else(|| getrandom::u64().map_or_else(|_| Some(7), Some))?;", vec![1]),
+            ("let id = getrandom::u64().ok().filter(|&n| n != 0).unwrap_or(7);", vec![1]),
             // A fallback that only compares with an error or with no value, or names them.
             ("let id = getrandom::u64().unwrap_or_else(|_| match last {\n    Some(n) => n,\n    None => 7,\n});", vec![1]),
             ("let id = getrandom::u64().unwrap_or_else(|_| u64::from(last == None));", vec![1]),
@@ -1138,6 +1400,9 @@ mod tests {
             "let id = getrandom::u64().or_else(move |_| checked(getrandom::u64()))?;",
             "let id = getrandom::u64().ok().or_else(|| getrandom::u64().ok().filter(|&n| n != 0));",
             "let id = getrandom::u64().ok().or_else(|| Some(getrandom::u64().ok()).flatten())?;",
+            "getrandom::u64().ok().or_else(|| getrandom::u64().map_or_else(|_| None, Some))",
+            "getrandom::u64().ok().or_else(|| {\n    getrandom::u64().map(Some).unwrap_or_default()\n})",
+            "getrandom::u64().ok().or_else(|| getrandom::u64().map_or_default(Some))",
             "let id = getrandom::u64().unwrap_or_else(|_| *getrandom::u64().as_ref().expect(\"random numbers\"));",
             "let id = getrandom::u64().unwrap_or_else(|_| loop {\n    if let Ok(n) = getrandom::u64() {\n        break n;\n    }\n});",
             "let id = getrandom::u64().map(Some).or_else(|_| Ok(None))?;",

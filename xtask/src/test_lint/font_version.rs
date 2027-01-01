@@ -48,25 +48,34 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             }
             let (Some(first), Some(last)) = (read(file, &all, left, 0), read(file, &all, right, 0)) else { continue };
             // The same local on both sides is one read.
-            if first.0 == last.0 || first.1 != last.1 || !equal && !VIEWS.contains(&first.1) {
+            if first.at == last.at || first.name != last.name || !equal && !VIEWS.contains(&first.name) {
                 continue;
             }
             // Fonts held after the first read can have changed since it.
-            if holds(file, &all, (t.open, first.0.min(last.0).max(t.open)), &mut vec![]) {
+            if holds(file, &all, (t.open, first.at.min(last.at).max(t.open)), &mut vec![]) {
                 continue;
             }
-            let note = format!("two reads of `{}`, which the scan of the system's fonts can change between them", first.1);
+            let note = format!("two reads of `{}`, which the scan of the system's fonts can change between them", first.name);
             let mut hit = file.hit(a.at, Rule::FontVersion, &t.name, note);
             hit.last = file.lines.of(right.1);
-            hit.gates.extend([first.0, last.0].map(|at| file.lines.of(at)));
+            hit.gates.extend([first.call, first.at, last.call, last.at].map(|at| file.lines.of(at)));
             hits.push(hit);
         }
     }
     hits
 }
 
-/// Where the operand reads one of [`READS`], and which.
-fn read(file: &File, all: &[Callable], span: Span, depth: usize) -> Option<(usize, &'static str)> {
+/// A read of one of [`READS`].
+struct Read {
+    name: &'static str,
+    /// What the test calls for it: the read itself, a function or closure of the file, or one of [`RUNS`].
+    call: usize,
+    /// Where the value is read: inside the callback for one of [`RUNS`], else at `call`.
+    at: usize,
+}
+
+/// The read of one of [`READS`] that the operand gets its value from.
+fn read(file: &File, all: &[Callable], span: Span, depth: usize) -> Option<Read> {
     let m = &file.m;
     if depth > DEPTH {
         return None;
@@ -79,15 +88,19 @@ fn read(file: &File, all: &[Callable], span: Span, depth: usize) -> Option<(usiz
     }
     if let Some((at, name)) = whole_call(m, span) {
         if let Some(own) = READS.iter().find(|own| **own == name) {
-            return Some((at, *own));
+            return Some(Read { name: own, call: at, at });
         }
-        let value = match called(file, all, &name, at)[..] {
-            [callee] => value_of(m, &all[callee]),
-            [] if RUNS.contains(&name.as_str()) => callback(m, span),
-            _ => None,
-        }?;
-        let (place, own) = read(file, all, value, depth + 1)?;
-        return Some((if (value.0..value.1).contains(&place) { at } else { place }, own));
+        let (value, is_callback) = match called(file, all, &name, at)[..] {
+            [callee] => (value_of(m, &all[callee])?, false),
+            [] if RUNS.contains(&name.as_str()) => (callback(m, span)?, true),
+            _ => return None,
+        };
+        let inner = read(file, all, value, depth + 1)?;
+        if !(value.0..value.1).contains(&inner.at) {
+            return Some(inner);
+        }
+        // Each call of a function of the file reads the value once more. A callback is a part of the code around the call.
+        return Some(Read { name: inner.name, call: at, at: if is_callback { inner.at } else { at } });
     }
     let names = locals(m, span);
     let [(at, name)] = names.as_slice() else { return None };
@@ -231,6 +244,24 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_in_a_callback_counts_for_the_reads_after_it() {
+        let read = "control_version(&app, &ctx)";
+        let wait = "app.fonts.family_list();";
+        for (first, second, hits) in [
+            (format!("in_language(lang, || {{ {wait} {read} }})"), read.to_owned(), 0),
+            (format!("in_language(lang, || {{ {wait} let version = {read}; version }})"), read.to_owned(), 0),
+            (format!("in_language(lang, || in_language(other, || {{ {wait} {read} }}))"), read.to_owned(), 0),
+            (format!("in_language(lang, || {{ app.draw(); {read} }})"), read.to_owned(), 1),
+            // The wait comes after the first read.
+            (format!("in_language(lang, || {{ let version = {read}; {wait} version }})"), read.to_owned(), 1),
+            (read.to_owned(), format!("in_language(lang, || {{ {wait} {read} }})"), 1),
+        ] {
+            let body = format!("let before = {first};\nassert_eq!({second}, before);");
+            assert_eq!(in_test(&body), hits, "{body}");
+        }
+    }
+
+    #[test]
     fn other_values_pass() {
         for body in [
             // A test that changes the fonts says that it did.
@@ -269,5 +300,9 @@ mod tests {
         let allowed = src.replace("assert_eq!(", "// test-lint: allow font-version the scan has ended\nassert_eq!(");
         assert_ne!(src, allowed);
         assert!(hits(&allowed).is_empty());
+        let callback = "#[test]\nfn t() {\nlet before = in_language(lang, || {\n    app.draw();\n    control_version(&app, &ctx)\n});\nassert_eq!(control_version(&app, &ctx), before);\n}\n";
+        let found = hits(callback);
+        let touched: Vec<usize> = (1..=8).filter(|&line| touches(&found[0], Some(&[line].into()))).collect();
+        assert_eq!(touched, [3, 5, 7], "the call with the callback, the read in it and the assertion");
     }
 }
