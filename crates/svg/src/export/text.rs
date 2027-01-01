@@ -688,6 +688,12 @@ impl Writer<'_> {
                 self.warn("type on a closed path with a paragraph break is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
+            // A break between the characters of a right-to-left paragraph's line does that on an open path
+            // too.
+            if lay.lines.first().is_some_and(|line| line.para_rtl) && plain.trim_end_matches('\n').contains('\n') {
+                self.warn("right-to-left type on a path with a paragraph break is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
             // A reader turns each `<textPath>` glyph with the path, as Rainbow does: Skew, 3D
             // Ribbon, Stair Step and Gravity keep their look as outlines.
             if t.path_effect != vectorcraft_doc::PathEffect::Rainbow {
@@ -764,6 +770,10 @@ impl Writer<'_> {
         } else {
             None
         };
+        if standard_rtl_letter(t) {
+            self.warn(BIDI_OUTLINE_WARNING);
+            return self.text_outlines(n, t, lay);
+        }
         // Last, so type outlined for a reason above names that reason alone.
         if let Some(why) = self.carried_font_outlines(FontDb::global(), t, lay) {
             self.warn(&why);
@@ -784,8 +794,8 @@ impl Writer<'_> {
             self.warn(why);
             return self.text_outlines(n, t, lay);
         }
-        let written: Vec<String> = lines.iter().map(|line| line.segs.iter().map(|seg| seg.text.as_str()).collect()).collect();
-        if reader_reorders(&written) {
+        let written = || lines.iter().map(|line| line.segs.iter().map(|seg| seg.text.as_str()).collect()).collect::<Vec<String>>();
+        if lines.iter().flat_map(|line| &line.segs).any(|seg| vectorcraft_text::can_set_rtl(&seg.text)) && reader_reorders(&written()) {
             self.warn(BIDI_OUTLINE_WARNING);
             return self.text_outlines(n, t, lay);
         }
@@ -2331,6 +2341,17 @@ fn without_unused_directions(t: &TextObject) -> Option<TextObject> {
         first += breaks;
     }
     changed.then_some(undirected)
+}
+
+/// Whether a paragraph of `t` with a Standard composer holds a right-to-left letter. The composer sets it
+/// without the joining and the marks a reader gives it, also where a left-to-right override keeps the
+/// letters in typed order.
+fn standard_rtl_letter(t: &TextObject) -> bool {
+    vectorcraft_text::typed_order_can_change(t)
+        && t.plain_text()
+            .split('\n')
+            .enumerate()
+            .any(|(i, paragraph)| !t.para_at(i).composer.shapes_complex_scripts() && vectorcraft_text::has_rtl_letter(paragraph))
 }
 
 /// Whether a reader sets characters of `lines` right to left in a left-to-right `<text>`.

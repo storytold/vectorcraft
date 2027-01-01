@@ -93,8 +93,9 @@ pub use svg_glyph::{SvgGlyphReader, set_svg_glyph_reader};
 pub use kept::{KeptLayoutsFrame, LayoutSharing, LayoutStamp, keep_layout, share_layout, shared_layout, take_kept_layout};
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 pub use layout::{
-    MirroredBytes, decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof,
-    layout_with, reader_sets_rtl, scaled, take_source_composer, typed_order_can_change, uses_shaped_frame, wraps_by_box,
+    MirroredBytes, can_set_rtl, decorations, drawn, fit_first_line, fit_lines, fit_source_lines, has_rtl_letter, in_file_fonts, layout,
+    layout_and_ink, layout_for_proof, layout_with, reader_sets_rtl, scaled, take_source_composer, typed_order_can_change, uses_shaped_frame,
+    wraps_by_box,
 };
 pub use output_layouts::{OutputLayouts, laid_out};
 pub use shape::{

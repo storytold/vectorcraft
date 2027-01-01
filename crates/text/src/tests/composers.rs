@@ -336,6 +336,17 @@ fn a_reader_sets_some_characters_right_to_left() {
     }
 }
 
+/// A Hebrew or Arabic letter counts as a right-to-left letter in a left-to-right override too. An
+/// Arabic-Indic digit and a right-to-left override do not.
+#[test]
+fn right_to_left_letters_are_found_in_an_override() {
+    for (text, found) in
+        [("\u{202D}ab \u{5D0}\u{202C}", true), ("\u{202D}\u{633}\u{202C}", true), ("\u{661} / \u{662}", false), ("a\u{202E}b\u{202C}", false)]
+    {
+        assert_eq!(crate::has_rtl_letter(text), found, "{text:?}");
+    }
+}
+
 /// A reader can change the order of type that has a Standard composer and a character of right-to-left
 /// text.
 #[test]

@@ -16,14 +16,29 @@ pub(super) struct ParaOrder<'a> {
 /// left-to-right base direction. An isolated Arabic-Indic number keeps its digit order, but
 /// spaces and signs between two such numbers can be set right to left.
 pub fn reader_sets_rtl(text: &str) -> bool {
-    text.chars().any(starts_bidi) && BidiInfo::new(text, Some(Level::ltr())).has_rtl()
+    can_set_rtl(text) && BidiInfo::new(text, Some(Level::ltr())).has_rtl()
+}
+
+/// Whether `text` holds a character that the bidirectional algorithm can set right to left in
+/// left-to-right text: a right-to-left letter, an Arabic number, or a right-to-left embedding, override
+/// or isolate.
+pub fn can_set_rtl(text: &str) -> bool {
+    text.chars().any(starts_bidi)
+}
+
+/// Whether `text` holds a letter of a right-to-left script. A reader joins Arabic letters, and can take
+/// the direction of a line from its first letter, also where a left-to-right override keeps the letters in
+/// typed order.
+pub fn has_rtl_letter(text: &str) -> bool {
+    use unicode_bidi::BidiClass::{AL, R};
+    text.chars().any(|c| matches!(unicode_bidi::bidi_class(c), R | AL))
 }
 
 /// Whether a reader can put a part of `t` in another order than a Standard composer does
 /// ([`reader_sets_rtl`]): a paragraph has a Standard composer, and the text has a right-to-left letter,
 /// an Arabic number, or a right-to-left embedding, override or isolate.
 pub fn typed_order_can_change(t: &TextObject) -> bool {
-    t.para_styles().any(|para| !para.composer.shapes_complex_scripts()) && t.runs.iter().any(|run| run.text.chars().any(starts_bidi))
+    t.para_styles().any(|para| !para.composer.shapes_complex_scripts()) && t.runs.iter().any(|run| can_set_rtl(&run.text))
 }
 
 /// The bytes of a type object's text where a bracket is drawn as the one that mirrors it: those set right

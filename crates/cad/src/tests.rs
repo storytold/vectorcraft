@@ -2180,6 +2180,10 @@ fn type_in_typed_order_is_outlined() {
         ("\u{661}\u{662} / \u{663}\u{664}", [StandardEveryLine, EveryLine], true),
         ("\u{661}\u{662} / |\u{663}\u{664}", [StandardEveryLine, EveryLine], false),
         ("\u{202D}ab\u{2028}\u{5D0}\u{5D1}\u{202C}", [StandardEveryLine, EveryLine], true),
+        // An app can take the direction of the entity from its first letter.
+        ("\u{202D}\u{5D0}\u{5D1}\u{202C} 1", [StandardEveryLine, EveryLine], true),
+        // The entity is written without the control character, which ends a paragraph for a reader.
+        ("\u{661}\u{1E} / \u{662}", [StandardEveryLine, EveryLine], true),
     ] {
         let d = doc_with(|d| {
             let mut typed = |y: f64| {

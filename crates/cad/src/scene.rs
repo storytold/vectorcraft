@@ -737,7 +737,14 @@ fn loses_typed_order(t: &TextObject) -> bool {
     let layout = vectorcraft_text::laid_out(t);
     text_pieces(&plain, &layout).iter().any(|piece| {
         let paragraph = piece.glyphs.first().map_or(0, |g| breaks.partition_point(|at| *at < g.byte));
-        !t.para_at(paragraph).composer.shapes_complex_scripts() && vectorcraft_text::reader_sets_rtl(&piece.text)
+        if t.para_at(paragraph).composer.shapes_complex_scripts() {
+            return false;
+        }
+        // A text entity has a space for a tab and a break and leaves out other control characters, and an
+        // app can take its direction from its first letter.
+        let breaks_to_spaces = piece.text.chars().map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c });
+        let written: String = breaks_to_spaces.filter(|c| !c.is_control()).collect();
+        vectorcraft_text::has_rtl_letter(&written) || vectorcraft_text::reader_sets_rtl(&written)
     })
 }
 
@@ -1049,21 +1056,27 @@ impl<'a> Scene<'a> {
     /// again one by one. Type written as text entities counts its glyphs alone: a text entity has no
     /// stroke, and the ruby and the inline graphics in the type are not written.
     fn type_reaches_region(&self, n: &Node, b: Rect) -> bool {
+        let outlines_reach = || {
+            let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
+            reach > 0.0 && overlaps(b.inflate(reach, reach), self.o.region)
+        };
         if let NodeKind::Text(t) = &n.kind
-            && !self.outlines_type(t)
+            && self.keeps_text(t)
         {
             let on_region = |glyphs: Rect| overlaps(t.xf.transform_rect_bbox(glyphs), self.o.region);
-            // The layout's box holds the glyphs, so type whose known box is off the region is not
-            // laid out.
-            if t.cached_bounds.is_some_and(|b| !on_region(b)) {
+            // The layout's box holds the glyphs, so type whose known box is off the region is laid out
+            // only to find whether it is outlined, where its outlines can reach the region.
+            let off = t.cached_bounds.is_some_and(|b| !on_region(b));
+            if off && !outlines_reach() {
                 return false;
             }
-            let db = vectorcraft_text::FontDb::global();
-            // One by one: the region can lie between two glyphs.
-            return vectorcraft_text::laid_out(&db.font_heights_resolved(t)).glyph_inks().any(on_region);
+            if !loses_typed_order(t) {
+                let db = vectorcraft_text::FontDb::global();
+                // One by one: the region can lie between two glyphs.
+                return !off && vectorcraft_text::laid_out(&db.font_heights_resolved(t)).glyph_inks().any(on_region);
+            }
         }
-        let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
-        reach > 0.0 && overlaps(b.inflate(reach, reach), self.o.region)
+        outlines_reach()
     }
 
     /// Can the brush art along the strokes in `n` reach the region

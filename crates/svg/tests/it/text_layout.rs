@@ -1286,9 +1286,12 @@ fn type_in_typed_order_is_outlined_where_a_reader_reorders_it() {
                 });
                 vectorcraft_svg::export_full(&d, &ExportOptions::default(), None)
             };
-            let hebrew = written("(\u{5D0}\u{5D1}) 1");
-            let warned = hebrew.warnings.iter().any(|w| w.contains("bidirectional"));
-            assert!(!hebrew.svg.contains("<text") && warned, "{case}, {direction:?}: {:?}: {}", hebrew.warnings, hebrew.svg);
+            // A left-to-right override keeps the order of the Arabic letters, which a reader joins.
+            for text in ["(\u{5D0}\u{5D1}) 1", "\u{202D}\u{633}\u{644}\u{202C}"] {
+                let out = written(text);
+                let warned = out.warnings.iter().any(|w| w.contains("bidirectional"));
+                assert!(!out.svg.contains("<text") && warned, "{text:?}, {case}, {direction:?}: {:?}: {}", out.warnings, out.svg);
+            }
             let latin = written("(ab) 1");
             let tag = text_tag(&latin.svg);
             let right_to_left = direction == Some(ParaDirection::RightToLeft);
@@ -1362,6 +1365,22 @@ fn a_break_that_ends_type_on_a_path_does_not_move_an_anchored_line() {
         let path = xml.descendants().find(|n| n.has_tag_name("textPath")).unwrap();
         let text: String = path.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).collect();
         assert_eq!(text, "To", "{justify:?}: {svg}");
+    }
+}
+
+/// A paragraph break between characters takes no room on a path, and live type has a space for it, so
+/// right-to-left type with one in a Standard composer is written as outlines on an open path.
+#[test]
+fn right_to_left_type_on_an_open_path_with_a_paragraph_break_is_outlined() {
+    use vectorcraft_doc::{Composer, ParaDirection};
+    for (text, live) in [("A\nB", false), ("A B", true), ("AB\n", true)] {
+        let d = bidi_doc(text, |t| {
+            t.kind = TextKind::OnPath { path: PathData::from_bezpath(&level_path()), start: 0.0, end: None };
+            (t.para.composer, t.para.direction, t.para.justify) = (Composer::StandardEveryLine, Some(ParaDirection::RightToLeft), Justify::Auto);
+        });
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        let warned = out.warnings.iter().any(|w| w.contains("paragraph break"));
+        assert_eq!((out.svg.contains("<text"), warned), (live, !live), "{text:?}: {:?}: {}", out.warnings, out.svg);
     }
 }
 

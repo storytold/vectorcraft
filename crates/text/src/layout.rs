@@ -37,7 +37,7 @@ mod shaped;
 mod vertical;
 mod warichu;
 
-pub use bidi::{MirroredBytes, reader_sets_rtl, typed_order_can_change};
+pub use bidi::{MirroredBytes, can_set_rtl, has_rtl_letter, reader_sets_rtl, typed_order_can_change};
 use bidi::{ParaOrder, para_bidi_with};
 pub(crate) use bidi::{is_rtl, para_bidi, starts_bidi};
 pub(crate) use breaking::is_hanging_punctuation;

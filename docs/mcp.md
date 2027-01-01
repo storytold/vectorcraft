@@ -33913,7 +33913,8 @@ aligns the paragraph to (vertical type on a path starts at the start bracket wit
 composer are). Character Direction and the direction controls typed in the text do not change the order there, and a list has
 its marker and its indents at the left. Where an app that opens an SVG, DXF or DWG file would put the characters of such a
 paragraph in another order, as it does with Hebrew and Arabic letters, the type is written as outlines, with a warning.
-So is type on a path in an SVG file when it overflows the path and its first paragraph runs right to left.
+So is type on a path in an SVG file when its first paragraph runs right to left and it overflows the path or has more than
+one paragraph.
 Each composer measures the glyphs it sets, so lines in these scripts can break at different points under a Standard composer than under its shaping counterpart. The scripts a Standard composer leaves unshaped are Indic, Arabic and the
 other joining scripts (Syriac, N'Ko, Mongolian, Adlam…) and Hebrew; Latin, Greek, Cyrillic, CJK, Thai and the rest keep their
 kerning and ligatures under every composer. Letters left unshaped do not join, so Insert Kashidas adds no tatweel between them. An older VectorCraft cannot open a file that uses a composer it doesn't know (a Standard or Balanced one). `.ai`, EPS and PDF files carry no composer.
