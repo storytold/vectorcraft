@@ -7,21 +7,21 @@ use std::sync::Arc;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::blend::any_blend_step_from_undrawn;
 use vectorcraft_doc::cancel::{CancelToken, scope};
-use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, TextObject};
+use vectorcraft_doc::{AppearanceItem, BlendSpacing, Document, Effect, Node, NodeKind, TextObject};
 use vectorcraft_text::{FontDb, decorations, laid_out};
 
 use crate::{frame_paint_items, instance_art, stain};
 
 /// How many objects [`has_ink`] looks at and copies in all.
-const MAX_OBJECTS: usize = 10_000;
+pub(crate) const MAX_OBJECTS: usize = 10_000;
 
 /// Whether `art`, tiles or pieces of a brush that a stroke of `doc` draws with, paints anything but the whites that
 /// `discards_white` accepts. The art of its symbols, inline graphics and patterns is looked at too, and type counts as
 /// it is laid out. Gradients, color glyphs, images, placed files, copies in sampled colors and visible effects count as
 /// ink, and a mesh does with a point in another color. A root of `art` is drawn when it is hidden.
 ///
-/// The steps of a blend count as they are drawn: between a hidden or clear key and a white one, they can show ink that
-/// neither key does.
+/// The steps of a blend count as they are drawn at the size of `art`: between a hidden or clear key and a white one, they
+/// can show ink that neither key does.
 ///
 /// Art counts as ink too when more than 10,000 objects would have to be looked at or copied. A symbol that an instance
 /// changes is copied whole, with its hidden objects, and the objects of the copy that show are looked at after that. So
@@ -30,6 +30,13 @@ const MAX_OBJECTS: usize = 10_000;
 pub fn has_ink<'a>(doc: &Document, art: impl IntoIterator<Item = &'a Node>, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
     let mut search = Search { doc, discards_white, seen: HashSet::new(), left: MAX_OBJECTS, blends: Vec::new() };
     art.into_iter().any(|root| search.finds_ink(Arc::new(root.clone()))) || search.finds_ink_in_steps()
+}
+
+/// Whether `art` holds a blend with Specified Distance, which has more steps the larger it is drawn, and another number
+/// of them at another angle.
+pub(crate) fn has_spaced_blend(art: &Node) -> bool {
+    let spaced = |n: &Node| matches!(&n.kind, NodeKind::Blend { spec, .. } if matches!(spec.spacing, BlendSpacing::Distance(_)));
+    art.try_walk(&mut |n| if spaced(n) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
 /// What [`has_ink`] goes by, and how far it is.
@@ -214,8 +221,8 @@ mod tests {
     use vectorcraft_doc::repeater::BackdropMode;
     use vectorcraft_doc::text::{Bullet, ParaList};
     use vectorcraft_doc::{
-        Appearance, BlendSpacing, BlendSpec, CharStyle, GradientMesh, InlineArt, MeshPoint, NodeId, PatternDef, RepeatKind, RepeatSpec, StrokeLayer,
-        Symbol, TextRun,
+        Appearance, BlendSpec, CharStyle, GradientMesh, InlineArt, MeshPoint, NodeId, PatternDef, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
+        TextRun,
     };
     use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_alpha_font};
 

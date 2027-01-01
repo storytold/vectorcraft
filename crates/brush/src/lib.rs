@@ -874,14 +874,29 @@ impl Brush {
     /// ([`Self::drawn_art`], [`drawn_tile`]) has ink in the colors the stroke gives it ([`has_ink`]). Each paint of the
     /// art then overprints or knocks out by itself. A brush that draws in the paint of the stroke, or only such whites,
     /// knocks out with the stroke.
+    ///
+    /// A blend with Specified Distance can have steps in a larger or turned copy that it does not have in its tile. With
+    /// one in the art, the copies along the path of `n` are looked at too, and count as ink once they are more than
+    /// 10,000 objects, anchors and bytes of type.
     pub fn marks_overprint(&self, doc: &Document, n: &Node, stroke: &StrokeLayer, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
         let colors = TileColors::of(self, stroke);
-        self.drawn_art(n, stroke, || n.stroke_path()).into_iter().filter_map(|(_, tile)| drawn_tile(doc, tile)).any(|mut tile| {
+        let mut spaced = false;
+        for (_, tile) in self.drawn_art(n, stroke, || n.stroke_path()) {
+            let Some(mut tile) = drawn_tile(doc, tile) else { continue };
             if let Some(colors) = &colors {
                 colors.apply(&mut tile);
             }
-            has_ink(doc, [&tile], discards_white)
-        })
+            if has_ink(doc, [&tile], discards_white) {
+                return true;
+            }
+            spaced |= ink::has_spaced_blend(&tile);
+        }
+        spaced
+            && n.stroke_path().is_some_and(|path| {
+                let mut left = ink::MAX_OBJECTS;
+                let copies = without_counting_cuts(|| stroke_pieces_within(doc, self, &path, stroke, &mut left));
+                left == 0 || has_ink(doc, &copies, discards_white)
+            })
     }
 
     /// What the brush draws of its own art for `stroke`: its pieces along `path`, taken off `left`
