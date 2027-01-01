@@ -3235,8 +3235,8 @@ impl Nested<'_> {
         // Whether `n`, a clip group holding just the object, is Clip to Bounding Box's own from now
         // on ([`placement_clip`](vectorcraft_doc::NodeExtras::placement_clip)), as in the layers.
         let mut mark = None;
-        // Whether `n`, Clip to Bounding Box's own clip group, lets its art go.
-        let mut release = false;
+        // Whether `n`, Clip to Bounding Box's own clip group, lets its art go, and whether the one around `n` does.
+        let (mut release, mut let_go) = (false, false);
         if let Some(children) = n.children() {
             // A clip group holding just the object: its clipping path changes.
             let clips = matches!(n.kind, NodeKind::Group { clip: true, .. });
@@ -3283,7 +3283,7 @@ impl Nested<'_> {
                 let mut new = Arc::new(new);
                 let _ = self.update(&mut new, true);
                 release |= loose && leaves;
-                self.let_go = !loose && leaves;
+                let_go |= !loose && leaves;
                 match (clip, clip_path) {
                     (ClipTo::Keep, _) => slots.push((i, new)),
                     // Clip to Bounding Box's own clip group takes the rectangle; a clip group the
@@ -3333,6 +3333,8 @@ impl Nested<'_> {
                 }
             }
         }
+        // For the group around `n`, now that no other child of `n` can take it.
+        self.let_go = let_go;
         if mask.is_none() && slots.is_empty() && declipped.is_none() && reclipped.is_none() {
             return None;
         }
@@ -3557,9 +3559,12 @@ fn overflows(xf: Affine, size: (f64, f64), (frame, room): Clip) -> bool {
 }
 
 /// The selection box of `n`, an image or placed document that was placed with `old` and now is with `new`, or of
-/// the clip group that moved with it, turns with the art.
+/// the clip group that moved with it, turns with the art. Only the turn counts ([`upright`]): a file of another
+/// size is also scaled, which doesn't turn the art.
 fn turn_box(n: &mut Node, old: Affine, new: Affine) {
-    n.bbox_angle = vectorcraft_doc::orient::transformed_angle(n.bbox_angle, new * old.inverse());
+    if let (Some(old), Some(new)) = (upright(old), upright(new)) {
+        n.bbox_angle = vectorcraft_doc::orient::transformed_angle(n.bbox_angle, new * old.inverse());
+    }
 }
 
 /// [`turn_box`] for clip group `group` of `d` and its clipping path.

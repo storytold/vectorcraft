@@ -869,6 +869,33 @@ fn a_file_read_at_file_dimensions_turns_the_selection_box() {
     assert!(close(box_angle(&s, id), 0.0) && close(box_angle(&s, group), 0.0), "{} {}", box_angle(&s, id), box_angle(&s, group));
 }
 
+/// A file of other proportions read into the same bounds leaves the selection box as it was: the art doesn't turn,
+/// though its pixels are scaled another way. So it is for one that is fitted into them.
+#[test]
+fn a_file_of_other_proportions_leaves_the_selection_box() {
+    for preserve in [vectorcraft_doc::links::Preserve::Bounds, vectorcraft_doc::links::Preserve::Fit] {
+        for reset in [false, true] {
+            let (mut s, id, d) = squeezed("relink-proportions");
+            run(&mut s, "object.rotate", json!({"angle": 30}));
+            if reset {
+                run(&mut s, "object.resetBoundingBox", json!({}));
+            }
+            s.edit("t", |d, _| {
+                if let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind {
+                    im.placement.preserve = preserve;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let before = box_angle(&s, id);
+            assert!(close(before, if reset { 0.0 } else { 30.0 }), "{before}");
+            write(&d.file("tall.png"), &png(300, 900, BLUE));
+            run(&mut s, "links.relink", json!({"ids": [id.0], "path": d.file("tall.png")}));
+            assert!(close(box_angle(&s, id), before), "{preserve:?}, reset {reset}: {}", box_angle(&s, id));
+        }
+    }
+}
+
 /// Bounds and Transforms move nothing: the file is the one shown, in the same bounds at the same
 /// scale. Nor does choosing Fit again once the image is in proportion.
 #[test]
@@ -1715,6 +1742,28 @@ fn a_relink_lets_an_image_in_a_symbol_out_of_a_clip_turned_off() {
         let mut fades = false;
         s.doc().unwrap().doc.symbols[0].art.walk(&mut |n: &vectorcraft_doc::Node| fades |= n.opacity == 0.5);
         assert_eq!(fades, faded, "{case}: the group's opacity stays");
+    }
+}
+
+/// So does an image in a symbol whose file's own clip group is inside Clip to Bounding Box's: the file's stays when the
+/// new file has a clipping path too.
+#[test]
+fn a_relink_lets_an_image_in_a_symbol_and_its_files_clip_out_of_a_clip_turned_off() {
+    for (file, left) in [("other.eps", 1), ("wide.png", 0)] {
+        let (mut s, id, d) = squeezed("nested-dcs-clip-off");
+        write(&d.file("pic.eps"), &dcs_file());
+        write(&d.file("other.eps"), &dcs_file());
+        write(&d.file("wide.png"), &png(900, 300, BLUE));
+        apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+        let group = clip_group_of(&s, id);
+        run(&mut s, "links.relink", json!({"ids": [id.0], "path": d.file("pic.eps")}));
+        run(&mut s, "symbol.new", json!({"name": "Clipped", "ids": [group.0]}));
+        let inner = linked_in_symbol(&s);
+        let marks = |s: &Session| symbol_clips(s, "Clipped", inner).iter().filter(|(_, ours)| *ours).count();
+        assert_eq!((symbol_clips(&s, "Clipped", inner).len(), marks(&s)), (2, 1), "the file's clip group inside Clip to Bounding Box's");
+        run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "clip": false}));
+        run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file(file)}));
+        assert_eq!((symbol_clips(&s, "Clipped", inner).len(), marks(&s)), (left, 0), "{file}");
     }
 }
 
