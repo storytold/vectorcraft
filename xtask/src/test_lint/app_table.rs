@@ -8,8 +8,12 @@
 //! The rule reads the test code in the crates of the interface and of the apps, including modules that only test builds
 //! load. A row holds an app when a function or a closure with a name gives it one, also inside a tuple, an array, a
 //! struct or a variant, and when it takes one from a local. The declarations of the functions and of the types decide
-//! this, in every file of these crates. When several files declare a name, the ones in the nearest folder count, and
-//! each of them has to give an app.
+//! this, in every file of these crates.
+//!
+//! A name has the meaning that the innermost block around it gives it, by a declaration or an import. The code that an
+//! `include!` takes counts as written at its place. When the file has a `use super::*`, a name that it does not give a
+//! meaning is looked for in the modules above it. For an import, a path, and a name without a meaning there, the rule takes
+//! every item of that name outside functions, and each of them has to give an app.
 //!
 //! All rows of a table have one type. When one of them holds an app, every other row has room for one too: a `None`
 //! beside a `Some(app())`, and a row that the rule cannot read. An app that a row makes behind a `&`, as in `&app()`,
@@ -19,8 +23,8 @@
 //! (`Box::new(app())`, or a struct that keeps it in an `Rc`), a table that takes its apps only from methods, fields, an
 //! `if`, a `match` or a pattern, and a table that `map` or `from_fn` makes.
 //!
-//! A table counts in a change when the base has no such table on that line, or on the line that its code had before it
-//! moved. A table that the change does not touch counts too when one of its functions starts to give an app.
+//! A table counts in a change when the base has no table with as many such rows on that line, or on the line that its code
+//! had before it moved. A table that the change does not touch counts too when one of its functions starts to give an app.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -28,17 +32,20 @@ use std::path::Path;
 use super::flow::{Callable, Source, Span, binding, callables, closure_body, is_method, source, type_name, unborrowed};
 use super::moved_code::{Hunks, Moves};
 use super::reach::param_spans;
-use super::removed_message::kept_to_tests_in;
-use super::shared_process::type_head;
+use super::removed_message::{kept_to_tests_in, loaded_by_path};
+use super::shared_process::{type_head, use_tree};
 use super::thread_spawn::parameter_list;
 use super::types::{declared, fields};
 use super::{
-    File, Hit, Rule, allows, block_tail, changed_files, changed_in, in_regions, is_allowed, is_ident, line_diff, mask, matching, name_at, norm,
-    parallel, read_all, read_small, skip_ws, split_args, statement_end, texts_at, untracked, words,
+    File, Hit, Rule, allows, block_tail, changed_files, changed_in, in_regions, included_files, inline_module_name, is_allowed, is_ident, line_diff,
+    mask, matching, module_parent, name_at, norm, parallel, read_all, read_small, skip_ws, split_args, statement_end, texts_at, untracked, words,
 };
 
 /// The crates that make whole apps: the ones of the interface, and the apps.
 const CRATES: [&str; 2] = ["crates/ui-", "apps/"];
+
+/// The crates of the interface in the path of an import.
+const INTERFACE: &str = "vectorcraft_ui_";
 
 /// The type of a whole app.
 const APP: &str = "VectorcraftApp";
@@ -52,8 +59,16 @@ const MOST: usize = 2;
 /// How many expressions, calls and types a row is followed through.
 const STEPS: usize = 8;
 
+/// How many modules a name is followed out of.
+const MODULES: usize = 16;
+
 /// The tables of `sources`. The functions and the types that they name can be in any of these files.
 pub(super) fn all(sources: &[(String, String)]) -> Vec<Hit> {
+    counted(sources).into_iter().map(|(hit, _)| hit).collect()
+}
+
+/// [`all`], each table with the number of its rows that have room for an app.
+fn counted(sources: &[(String, String)]) -> Vec<(Hit, usize)> {
     let own: Vec<&(String, String)> = sources.iter().filter(|(path, _)| can_make_apps(path)).collect();
     let files = parallel::map(&own, |(path, src)| Code::of(path, src));
     let index = Index::of(&files);
@@ -76,9 +91,9 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
     }
     let own: Vec<String> = files.iter().filter(|path| can_make_apps(path)).cloned().collect();
     let mut sources = read_all(root, &own)?;
-    let hits = all(&sources);
+    let hits = counted(&sources);
     if hits.is_empty() {
-        return Ok(hits);
+        return Ok(vec![]);
     }
     sources.retain(|(path, _)| !paths.contains(path));
     let texts = texts_at(root, base, &paths.into_iter().collect::<Vec<_>>())?;
@@ -90,69 +105,164 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
     changed.retain(|path, _| can_make_apps(path));
     let moves = Moves::find(&changed, &hunks, &read_base, &|path| read_small(root, path));
     sources.extend(texts);
-    let before = all(&sources);
-    let was_there = |hit: &Hit| {
+    let before = counted(&sources);
+    let was_there = |(hit, rows): &(Hit, usize)| {
         let line = hunks.get(&hit.path).map_or(Some(hit.line), |hunks| hunks.base_line(hit.line));
         let origin = moves.origin(&hit.path, hit.line).or_else(|| line.map(|line| (hit.path.as_str(), (line, line))));
-        origin.is_some_and(|(path, (first, last))| before.iter().any(|old| old.path == path && (first..=last).contains(&old.line)))
+        let is_old = |(path, (first, last)): (&str, Span)| {
+            before.iter().any(|(old, of_old)| old.path == path && (first..=last).contains(&old.line) && of_old >= rows)
+        };
+        origin.is_some_and(is_old)
     };
-    Ok(hits.into_iter().filter(|hit| !was_there(hit)).collect())
+    Ok(hits.into_iter().filter(|hit| !was_there(hit)).map(|(hit, _)| hit).collect())
 }
 
 fn can_make_apps(path: &str) -> bool {
     CRATES.iter().any(|dir| path.starts_with(dir))
 }
 
-/// The masked code of a file, and what it declares.
+/// An item of a file: where it starts, its name, and the types that it has or gives.
+type Item = (usize, String, Vec<String>);
+
+/// The meanings of each name of a file, each with the block that it holds for.
+type Names<'a> = HashMap<&'a str, Vec<(Span, Meaning<'a>)>>;
+
+/// The masked code of a file, and the names in it.
 struct Code<'a> {
     path: &'a str,
     src: &'a str,
     m: Vec<u8>,
     callables: Vec<Callable>,
-    /// Each type with the types in it, and each function with the type that it gives. A function of an `impl` is
-    /// `Type::function`.
-    parts: Vec<(String, Vec<String>)>,
+    parts: Vec<Part>,
+    imports: Vec<Import>,
+    /// Each `include!`: its place, the innermost block around it, and the file that it takes.
+    included: Vec<(usize, Span, String)>,
+}
+
+/// A type with the types in it, or a function with the type that it gives.
+struct Part {
+    /// `Type::function` for a function of an `impl`.
+    name: String,
+    types: Vec<String>,
+    /// Where the item starts.
+    at: usize,
+    /// The innermost block around the item.
+    block: Span,
+}
+
+/// A name that a `use` brings in. `*` is every name of a module.
+struct Import {
+    name: String,
+    /// What the name stands for.
+    path: Vec<String>,
+    /// Whether it can be an item of these crates.
+    is_own: bool,
+    /// The innermost block around the `use`.
+    block: Span,
+}
+
+/// What a name stands for.
+#[derive(Clone, Copy)]
+enum Meaning<'a> {
+    /// An item, with the file that declares it.
+    Item(usize, &'a Part),
+    Import(&'a Import),
 }
 
 impl<'a> Code<'a> {
     fn of(path: &'a str, src: &'a str) -> Self {
         let m = mask(src);
-        let callables = callables(&m);
-        let mut parts = types(&m);
-        parts.extend(aliases(&m));
-        parts.extend(callables.iter().filter_map(|function| given(&m, function)));
-        Code { path, src, m, callables, parts }
+        let (callables, blocks) = (callables(&m), blocks(&m));
+        let items = types(&m).into_iter().chain(aliases(&m)).chain(callables.iter().filter_map(|function| given(&m, function)));
+        let parts = items.map(|(at, name, types)| Part { name, types, at, block: block_around(&blocks, at) }).collect();
+        let imports = imports(&m, &blocks);
+        let included = included_files(path, src, &m).into_iter().map(|(at, _, file)| (at, block_around(&blocks, at), file)).collect();
+        Code { path, src, m, callables, parts, imports, included }
+    }
+
+    /// Whether the code of the file can use every name of the module above it: a `use super::*` outside its blocks.
+    fn sees_above(&self) -> bool {
+        self.imports.iter().any(|import| import.name == "*" && import.path == ["super"] && import.block.0 == 0)
     }
 }
 
+/// The blocks of `m`, in the order of their `{`. One that does not close ends with the file.
+fn blocks(m: &[u8]) -> Vec<Span> {
+    let mut found: Vec<Span> = vec![];
+    let mut open: Vec<usize> = vec![];
+    for (at, &c) in m.iter().enumerate() {
+        if c == b'{' {
+            open.push(found.len());
+            found.push((at, m.len()));
+        } else if c == b'}'
+            && let Some(block) = open.pop()
+        {
+            found[block].1 = at;
+        }
+    }
+    found
+}
+
+/// The innermost of `blocks` around `at`, or the whole file.
+fn block_around(blocks: &[Span], at: usize) -> Span {
+    let before = blocks.partition_point(|&(open, _)| open < at);
+    blocks[..before].iter().rfind(|&&(_, close)| at < close).copied().unwrap_or((0, usize::MAX))
+}
+
+/// Whether only the code in the block can name what it declares: the block of a function, and not a module or the whole file.
+fn is_closed(m: &[u8], (open, _): Span) -> bool {
+    open > 0 && inline_module_name(&m[..open]).is_none()
+}
+
+/// The names that the `use` items of `m` bring in. `blocks` are its blocks.
+fn imports(m: &[u8], blocks: &[Span]) -> Vec<Import> {
+    let declared: BTreeSet<&[u8]> =
+        words(m, b"mod", 0, m.len()).into_iter().map(|at| name_at(m, at + "mod".len())).map(|(from, to)| &m[from..to]).collect();
+    let is_own =
+        |first: &String| matches!(first.as_str(), "crate" | "self" | "super") || first.starts_with(INTERFACE) || declared.contains(first.as_bytes());
+    let mut found = vec![];
+    for at in words(m, b"use", 0, m.len()) {
+        let mut names = vec![];
+        use_tree(m, (at + "use".len(), statement_end(m, at)), &[], &mut names);
+        let block = block_around(blocks, at);
+        found.extend(names.into_iter().map(|(name, path)| Import { is_own: path.first().is_some_and(is_own), name, path, block }));
+    }
+    found
+}
+
 /// The structs and the enums of `m`, each with the types of its fields.
-fn types(m: &[u8]) -> Vec<(String, Vec<String>)> {
-    let mut found: Vec<(String, Vec<String>)> = vec![];
-    for (name, open) in declared(m) {
-        let parts = fields(m, open).unwrap_or_default().into_iter().map(|field| norm(&m[field.ty.at..field.ty.end]));
-        // The variants of an enum follow one another as `Kind::Variant`.
-        let kind = name.split("::").next().unwrap_or_default();
-        match found.last_mut().filter(|(last, _)| name.contains("::") && last == kind) {
-            Some((_, of_enum)) => of_enum.extend(parts),
-            None => found.push((kind.to_owned(), parts.collect())),
+fn types(m: &[u8]) -> Vec<Item> {
+    let mut found: Vec<Item> = vec![];
+    for keyword in [b"struct".as_slice(), b"enum".as_slice()] {
+        for at in words(m, keyword, 0, m.len()) {
+            let (from, to) = name_at(m, at + keyword.len());
+            found.push((at, String::from_utf8_lossy(&m[from..to]).into_owned(), vec![]));
+        }
+    }
+    found.sort_unstable();
+    for (_, open) in declared(m) {
+        let types = fields(m, open).unwrap_or_default().into_iter().map(|field| norm(&m[field.ty.at..field.ty.end]));
+        // The fields are the ones of the last type that starts before them.
+        if let Some((.., own)) = found.iter_mut().rfind(|(at, ..)| *at < open) {
+            own.extend(types);
         }
     }
     found
 }
 
 /// The names that the `type` items of `m` give to types.
-fn aliases(m: &[u8]) -> Vec<(String, Vec<String>)> {
+fn aliases(m: &[u8]) -> Vec<Item> {
     let alias = |at: usize| {
         let (from, to) = name_at(m, at + "type".len());
         let end = statement_end(m, to);
         let equals = to + m[to..end].iter().position(|&c| c == b'=')?;
-        (from < to).then(|| (String::from_utf8_lossy(&m[from..to]).into_owned(), vec![norm(&m[equals + 1..end])]))
+        (from < to).then(|| (at, String::from_utf8_lossy(&m[from..to]).into_owned(), vec![norm(&m[equals + 1..end])]))
     };
     words(m, b"type", 0, m.len()).into_iter().filter_map(alias).collect()
 }
 
 /// The name of `function` with the type that it gives. `None` for a closure, a method and a function that gives nothing.
-fn given(m: &[u8], function: &Callable) -> Option<(String, Vec<String>)> {
+fn given(m: &[u8], function: &Callable) -> Option<Item> {
     if function.scope.is_some() || is_method(function) {
         return None;
     }
@@ -164,39 +274,84 @@ fn given(m: &[u8], function: &Callable) -> Option<(String, Vec<String>)> {
     Some(match type_head(m, function.span.0) {
         Some(head) => {
             let kind = type_name(m, head);
-            (format!("{kind}::{}", function.name), vec![ty.replace("Self", &kind)])
+            (head.0, format!("{kind}::{}", function.name), vec![ty.replace("Self", &kind)])
         }
-        None => (function.name.clone(), vec![ty.to_owned()]),
+        None => (function.span.0, function.name.clone(), vec![ty.to_owned()]),
     })
 }
 
-/// What the files declare, by name.
+/// What the names in the files mean.
 struct Index<'a> {
     files: &'a [Code<'a>],
-    named: HashMap<&'a str, Vec<(usize, &'a [String])>>,
+    /// The names of each file.
+    named: Vec<Names<'a>>,
+    /// The items outside functions by name, each with the file that declares it.
+    open: HashMap<&'a str, Vec<(usize, &'a Part)>>,
+    /// For each file, the places whose names its code can use too, each with its file: every `include!` of the file, or the
+    /// start of the files of the module above it.
+    outer: Vec<Vec<(usize, usize)>>,
 }
 
 impl<'a> Index<'a> {
     fn of(files: &'a [Code<'a>]) -> Self {
-        let mut named: HashMap<&str, Vec<(usize, &[String])>> = HashMap::new();
-        for (at, file) in files.iter().enumerate() {
-            for (name, types) in &file.parts {
-                named.entry(name.as_str()).or_default().push((at, types.as_slice()));
+        let by_path: HashMap<&str, usize> = files.iter().enumerate().map(|(at, file)| (file.path, at)).collect();
+        let mut index = Index { files, named: vec![HashMap::new(); files.len()], open: HashMap::new(), outer: vec![vec![]; files.len()] };
+        for (file, code) in files.iter().enumerate() {
+            for part in code.parts.iter().filter(|part| !is_closed(&code.m, part.block)) {
+                index.open.entry(part.name.as_str()).or_default().push((file, part));
+            }
+            index.add(file, file, None);
+            for (at, block, path) in &code.included {
+                if let Some(&of) = by_path.get(path.as_str()) {
+                    index.outer[of].push((file, *at));
+                    index.add(file, of, Some(*block));
+                }
             }
         }
-        Index { files, named }
+        let loaded = loaded_by_path(files.iter().map(|file| (file.path, file.src)));
+        for (file, code) in files.iter().enumerate() {
+            if index.outer[file].is_empty() && code.sees_above() {
+                let parents: Vec<usize> = match loaded.get(code.path) {
+                    Some(routes) => routes.iter().filter_map(|(parent, _)| by_path.get(parent.as_str()).copied()).collect(),
+                    None => above(code.path, &by_path),
+                };
+                index.outer[file] = parents.into_iter().map(|parent| (parent, 0)).collect();
+            }
+        }
+        index
+    }
+
+    /// Adds the names of the file `of` to the ones of `file`. When an `include!` in the block `included` takes the file, these
+    /// are its names outside its blocks, and they hold for `included`.
+    fn add(&mut self, file: usize, of: usize, included: Option<Span>) {
+        let code = &self.files[of];
+        let held_by = |block: Span| match included {
+            Some(around) => (block.0 == 0).then_some(around),
+            None => Some(block),
+        };
+        let names = &mut self.named[file];
+        for part in &code.parts {
+            if let Some(block) = held_by(part.block) {
+                names.entry(part.name.as_str()).or_default().push((block, Meaning::Item(of, part)));
+            }
+        }
+        for import in &code.imports {
+            if let Some(block) = held_by(import.block) {
+                names.entry(import.name.as_str()).or_default().push((block, Meaning::Import(import)));
+            }
+        }
     }
 
     /// The hits for `tables`, the tables of the file, less the ones that a comment allows. All code of the file is test code
     /// when it is `test_only`, and otherwise only its tests are.
-    fn hits(&self, file: usize, tables: &[(usize, usize)], test_only: bool) -> Vec<Hit> {
+    fn hits(&self, file: usize, tables: &[(usize, usize)], test_only: bool) -> Vec<(Hit, usize)> {
         let Code { path, src, .. } = &self.files[file];
         let file = File::new(path, src);
         let allowed = allows(src, &file.m);
         let note = |rows: usize| format!("{rows} rows take the stack space of a whole `{APP}` each");
         let tables = tables.iter().copied().filter(|&(at, _)| test_only || in_regions(&file.regions, at));
-        let hits = tables.map(|(at, rows)| file.hit(at, Rule::AppTable, file.test_at(at), note(rows)));
-        hits.filter(|hit| !is_allowed(&allowed, hit.rule, hit.first, hit.line)).collect()
+        let hits = tables.map(|(at, rows)| (file.hit(at, Rule::AppTable, file.test_at(at), note(rows)), rows));
+        hits.filter(|(hit, _)| !is_allowed(&allowed, hit.rule, hit.first, hit.line)).collect()
     }
 
     /// Where each list starts that has room for an app in more than [`MOST`] rows, and the number of these rows.
@@ -251,34 +406,59 @@ impl<'a> Index<'a> {
     /// Whether the call of `path` at `at` gives a value with an app in its own memory.
     fn gives(&self, file: usize, path: &str, at: usize, steps: usize) -> bool {
         let Code { m, callables, .. } = &self.files[file];
-        let Some((before, name)) = path.rsplit_once("::") else {
-            return match binding(m, callables, path, at) {
-                Some((_, Some(Source::Let(value)))) => closure_body(m, value).is_some_and(|from| self.keeps(file, (from, value.1), false, steps)),
-                Some(_) => false,
-                None => self.names_app(file, path, steps),
-            };
-        };
-        let kind = before.rsplit(':').next().unwrap_or_default();
-        let of_type = kind.starts_with(|c: char| c.is_ascii_uppercase());
-        self.names_app(file, &if of_type { format!("{kind}::{name}") } else { name.to_owned() }, steps)
+        let local = if path.contains("::") { None } else { binding(m, callables, path, at) };
+        match local {
+            Some((_, Some(Source::Let(value)))) => closure_body(m, value).is_some_and(|from| self.keeps(file, (from, value.1), false, steps)),
+            Some(_) => false,
+            None => self.names_app(file, at, path, steps),
+        }
     }
 
-    /// Whether the files nearest to `file` that declare `name` all give it an app: in the type of this name, or in what
-    /// the function gives.
-    fn names_app(&self, file: usize, name: &str, steps: usize) -> bool {
+    /// Whether everything that `path`, a name or a path at `at` in `file`, can stand for has an app in its own memory: a type,
+    /// or what a function gives.
+    fn names_app(&self, file: usize, at: usize, path: &str, steps: usize) -> bool {
         if steps == 0 {
             return false;
         }
-        let declared = self.named.get(name).map(Vec::as_slice).unwrap_or_default();
-        let near = |of: usize| shared_start(self.files[file].path, self.files[of].path);
-        let Some(nearest) = declared.iter().map(|&(of, _)| near(of)).max() else { return false };
-        let mut nearest = declared.iter().filter(|&&(of, _)| near(of) == nearest);
-        nearest.all(|&(of, types)| types.iter().any(|ty| self.holds(of, ty, steps - 1)))
+        let (before, last) = path.rsplit_once("::").unwrap_or(("", path));
+        let kind = before.rsplit("::").next().unwrap_or_default();
+        let of_type = kind.starts_with(|c: char| c.is_ascii_uppercase());
+        let head = if of_type { kind } else { last };
+        let full = |head: &str| if of_type { format!("{head}::{last}") } else { head.to_owned() };
+        let has_app = |&(of, part): &(usize, &Part)| part.types.iter().any(|ty| self.holds(of, part.at, ty, steps - 1));
+        let every = |name: &str| self.open.get(name).is_some_and(|items| items.iter().all(has_app));
+        let name = full(head);
+        let mut places = if name == path { vec![(file, at)] } else { vec![] };
+        for _ in 0..MODULES {
+            let found: Vec<Meaning> = places.iter().flat_map(|&(file, at)| self.innermost(file, at, &name, head)).collect();
+            if !found.is_empty() {
+                return found.into_iter().all(|meaning| match meaning {
+                    Meaning::Item(of, part) => has_app(&(of, part)),
+                    Meaning::Import(import) => import.is_own && import.path.last().is_some_and(|item| every(&full(item))),
+                });
+            }
+            places = places.iter().flat_map(|&(file, _)| self.outer[file].iter().copied()).collect();
+            // Two files can have the same module above them.
+            places.sort_unstable();
+            places.dedup();
+        }
+        every(&name)
     }
 
-    /// Whether a value of the type `ty`, which `file` writes, has an app in its own memory.
-    fn holds(&self, file: usize, ty: &str, steps: usize) -> bool {
-        let any = |list: &str| param_spans(list.as_bytes(), (0, list.len())).into_iter().any(|(from, to)| self.holds(file, &list[from..to], steps));
+    /// The meanings of `name`, and of an import of `head`, in the innermost block of `file` around `at` that has one.
+    fn innermost(&self, file: usize, at: usize, name: &str, head: &str) -> Vec<Meaning<'a>> {
+        let meanings = |name: &str| self.named[file].get(name).map(Vec::as_slice).unwrap_or_default();
+        let items = meanings(name).iter().filter(|(_, meaning)| matches!(meaning, Meaning::Item(..)));
+        let imports = meanings(head).iter().filter(|(_, meaning)| matches!(meaning, Meaning::Import(_)));
+        let around: Vec<_> = items.chain(imports).filter(|((open, close), _)| *open <= at && at < *close).collect();
+        let open = around.iter().map(|(block, _)| block.0).max();
+        around.into_iter().filter(|(block, _)| Some(block.0) == open).map(|(_, meaning)| *meaning).collect()
+    }
+
+    /// Whether a value of the type `ty`, which `file` writes at `at`, has an app in its own memory.
+    fn holds(&self, file: usize, at: usize, ty: &str, steps: usize) -> bool {
+        let any =
+            |list: &str| param_spans(list.as_bytes(), (0, list.len())).into_iter().any(|(from, to)| self.holds(file, at, &list[from..to], steps));
         if let Some(parts) = ty.strip_prefix('(').and_then(|ty| ty.strip_suffix(')')) {
             return any(parts);
         }
@@ -287,8 +467,21 @@ impl<'a> Index<'a> {
         }
         let (path, arguments) = ty.strip_suffix('>').and_then(|ty| ty.split_once('<')).unwrap_or((ty, ""));
         let name = path.rsplit(':').next().unwrap_or_default();
-        path.bytes().all(|c| is_ident(c) || c == b':')
-            && (name == APP || (IN_PLACE.contains(&name) && any(arguments)) || self.names_app(file, name, steps))
+        if !path.bytes().all(|c| is_ident(c) || c == b':') {
+            return false;
+        }
+        name == APP || if IN_PLACE.contains(&name) && !arguments.is_empty() { any(arguments) } else { self.names_app(file, at, path, steps) }
+    }
+}
+
+/// The files of the module above the file `path`. A module without a file of its own is passed by.
+fn above(path: &str, by_path: &HashMap<&str, usize>) -> Vec<usize> {
+    let mut module = path.to_owned();
+    loop {
+        let Some((_, mut parents)) = module_parent(&module) else { return vec![] };
+        let found: Vec<usize> = parents.iter().filter_map(|parent| by_path.get(parent.as_str()).copied()).collect();
+        let Some(next) = parents.pop().filter(|_| found.is_empty()) else { return found };
+        module = next;
     }
 }
 
@@ -299,17 +492,19 @@ fn value_start(m: &[u8], (from, to): Span) -> usize {
     if colon < to && m[colon] == b':' && m.get(colon + 1) != Some(&b':') { colon + 1 } else { from }
 }
 
-/// How many parts two paths have in common at their start.
-fn shared_start(a: &str, b: &str) -> usize {
-    a.split('/').zip(b.split('/')).take_while(|(a, b)| a == b).count()
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{finish, git, is_scanned, places};
     use super::*;
 
     const TESTS: &str = "crates/ui-egui/src/panels/tests.rs";
+    const LIB: &str = "crates/ui-egui/src/lib.rs";
+    const PANELS: &str = "crates/ui-egui/src/panels.rs";
+    const FILL: &str = "crates/ui-egui/src/dialogs/fill.rs";
+    const STROKE: &str = "crates/ui-egui/src/dialogs/stroke.rs";
+
+    /// A test with a table of three calls of `made`.
+    const LIST: &str = "fn t() {\n    check([made(), made(), made()]);\n}\n";
 
     /// What the tables of the tests call, on 29 lines.
     const MADE: &str = "\
@@ -351,6 +546,16 @@ impl Panel {
 
     fn found(files: &[(&str, &str)]) -> Vec<Hit> {
         all(&files.iter().map(|(path, src)| ((*path).to_owned(), (*src).to_owned())).collect::<Vec<_>>())
+    }
+
+    /// The function `name`, which gives a value of the type `ty`.
+    fn function(name: &str, ty: &str) -> String {
+        format!("pub fn {name}() -> {ty} {{\n    make()\n}}\n")
+    }
+
+    /// How many tables there are in the file [`TESTS`] with the code `src` and in the files `others`.
+    fn count(src: &str, others: &[(&str, &str)]) -> usize {
+        found(&[&[(TESTS, src)][..], others].concat()).len()
     }
 
     /// The note of each table in `src`.
@@ -434,6 +639,7 @@ impl Panel {
             "Both",
             "super::Held",
             "Shown",
+            "egui_kittest::Harness<'static, VectorcraftApp>",
         ] {
             assert_eq!(reported(ty), 1, "{ty}");
         }
@@ -456,25 +662,96 @@ impl Panel {
     }
 
     #[test]
-    fn a_name_has_the_meaning_of_the_nearest_folder() {
-        let lib = "crates/ui-egui/src/lib.rs";
-        let (fill, stroke) = ("crates/ui-egui/src/panels/fill.rs", "crates/ui-egui/src/panels/stroke.rs");
-        let app = "impl VectorcraftApp {\n    pub fn new() -> Self {\n        make()\n    }\n}\npub fn made() -> VectorcraftApp {\n    VectorcraftApp::new()\n}\n";
-        let number = "pub fn made() -> u8 {\n    1\n}\n";
-        let list = "fn t() {\n    check([made(), super::made(), made()]);\n}\n";
-        for (case, files, count) in [
-            ("no file declares it", vec![], 0),
-            ("another folder", vec![(lib, app)], 1),
-            ("a nearer file gives a number", vec![(lib, app), (fill, number)], 0),
-            ("a nearer file gives an app", vec![(lib, number), (fill, app)], 1),
-            ("two files of the folder differ", vec![(fill, app), (stroke, number)], 0),
-            ("two files of the folder agree", vec![(fill, app), (stroke, app)], 1),
+    fn a_name_of_another_file_comes_from_an_include_or_a_module_above() {
+        let (app, number) = (function("made", "VectorcraftApp"), function("made", "u8"));
+        let (app, number) = (app.as_str(), number.as_str());
+        let (shared, rows) = ("crates/ui-egui/src/shared.rs", "crates/ui-egui/src/tests/support/rows.rs");
+        let (of_fill, tests_fill) = ("crates/ui-egui/src/panels/fill.rs", "crates/ui-egui/src/panels/tests_fill.rs");
+        let above = "use super::*;\n";
+        let below = format!("{above}{LIST}");
+        let number_below = format!("{above}{number}");
+        let with_path = format!("#[path = \"tests_fill.rs\"]\nmod tests;\n{app}");
+        let include = "include!(\"../shared.rs\");\n";
+        for (case, src, others, tables) in [
+            ("no file declares it", below.clone(), vec![], 0),
+            ("the module above gives an app", below.clone(), vec![(PANELS, app), (FILL, number)], 1),
+            ("the module above gives a number", below.clone(), vec![(PANELS, number), (FILL, app)], 0),
+            ("a module further up gives an app", below.clone(), vec![(PANELS, above), (LIB, app), (FILL, number)], 1),
+            ("the module above counts before one further up", below.clone(), vec![(PANELS, number_below.as_str()), (LIB, app)], 0),
+            ("the file gives an app", format!("{below}{app}"), vec![(PANELS, number)], 1),
+            ("the file gives a number", format!("{below}{number}"), vec![(PANELS, app)], 0),
+            ("an included file gives an app", format!("{below}{include}"), vec![(shared, app), (PANELS, number)], 1),
+            ("an included file gives a number", format!("{below}{include}"), vec![(shared, number), (PANELS, app)], 0),
+            ("an included file in a module", format!("{number}mod rows {{\n    {include}{LIST}}}\n"), vec![(shared, app)], 1),
+            ("a table in an included file", format!("include!(\"../tests/support/rows.rs\");\n{app}"), vec![(rows, LIST), (LIB, number)], 1),
+            ("a file that a `#[path]` loads", String::new(), vec![(tests_fill, below.as_str()), (of_fill, with_path.as_str()), (PANELS, number)], 1),
+            ("files without a way to them agree", LIST.to_owned(), vec![(PANELS, app), (FILL, app)], 1),
+            ("files without a way to them differ", LIST.to_owned(), vec![(PANELS, app), (FILL, number)], 0),
         ] {
-            assert_eq!(found(&[&[(TESTS, list)][..], &files].concat()).len(), count, "{case}");
+            assert_eq!(count(&src, &others), tables, "{case}");
         }
-        let list = "fn t() {\n    check([VectorcraftApp::new(), VectorcraftApp::new(), VectorcraftApp::new()]);\n}\n";
-        assert_eq!(found(&[(TESTS, list), (lib, app)]).len(), 1);
-        assert!(found(&[(TESTS, list), (lib, number)]).is_empty());
+    }
+
+    #[test]
+    fn an_import_or_a_path_counts_when_every_item_of_the_name_gives_an_app() {
+        let (app, number) = (function("made", "VectorcraftApp"), function("made", "u8"));
+        let (app, number) = (app.as_str(), number.as_str());
+        let (other, row) = (function("app", "VectorcraftApp"), function("made", "Row"));
+        let rows = (FILL, "pub struct Row {\n    app: VectorcraftApp,\n}\n");
+        let paths = LIST.replace("made()", "super::made()");
+        let import = format!("use super::*;\nuse crate::dialogs::fill::made;\n{LIST}");
+        let window = function("made", "egui_kittest::Harness<'static, u8>");
+        for (case, src, others, tables) in [
+            ("a path to an app", paths.clone(), vec![(PANELS, app)], 1),
+            ("a path to one of two functions", paths, vec![(PANELS, app), (FILL, number)], 0),
+            ("an import of an app", import.clone(), vec![(PANELS, app), (FILL, app)], 1),
+            ("an import beside the module above", import, vec![(PANELS, app), (FILL, number)], 0),
+            (
+                "an import with a new name",
+                format!("use crate::dialogs::fill::app as made;\n{LIST}"),
+                vec![(FILL, other.as_str()), (STROKE, number)],
+                1,
+            ),
+            ("an import from another crate", format!("use egui_kittest::made;\n{LIST}"), vec![(FILL, app)], 0),
+            ("a type", format!("use crate::dialogs::fill::Row;\n{row}{LIST}"), vec![rows], 1),
+            ("a type that the file does not import", format!("{row}{LIST}"), vec![rows], 1),
+            ("a type of another crate", format!("use vectorcraft_engine::Row;\n{row}{LIST}"), vec![rows], 0),
+            ("a type of the file", format!("enum Row {{\n    Closed,\n}}\n{row}{LIST}"), vec![rows], 0),
+            (
+                "the arguments of a type",
+                format!("{window}{LIST}"),
+                vec![(FILL, "pub type Harness = egui_kittest::Harness<'static, VectorcraftApp>;\n")],
+                0,
+            ),
+        ] {
+            assert_eq!(count(&src, &others), tables, "{case}");
+        }
+        let list = LIST.replace("made()", "VectorcraftApp::new()");
+        assert_eq!(count(&list, &[(LIB, "impl VectorcraftApp {\n    pub fn new() -> Self {\n        make()\n    }\n}\n")]), 1);
+        assert_eq!(count(&list, &[(LIB, number)]), 0);
+    }
+
+    #[test]
+    fn a_name_has_the_meaning_of_the_innermost_block() {
+        let list = "check([made(), made(), made()]);";
+        let (app, number) = ("fn made() -> VectorcraftApp { make() }", "fn made() -> u8 { make() }");
+        let row = "fn made() -> Row { make() }";
+        for (case, src, lines) in [
+            ("a function in each test", format!("fn a() {{\n{app}\n{list}\n}}\nfn b() {{\n{number}\n{list}\n}}\n"), vec![3]),
+            ("an app in the test", format!("{number}\nfn a() {{\n{list}\n{app}\n}}\nfn b() {{\n{list}\n}}\n"), vec![3]),
+            ("a number in the test", format!("{app}\nfn a() {{\n{number}\n{list}\n}}\nfn b() {{\n{list}\n}}\n"), vec![7]),
+            ("a function of another test", format!("fn a() {{\n{app}\n}}\nfn b() {{\n{list}\n}}\n"), vec![]),
+            ("a block in the test", format!("fn a() {{\n{{\n{app}\n{list}\n}}\n{list}\n}}\n"), vec![4]),
+            ("two modules", format!("mod a {{\n{app}\nfn t() {{\n{list}\n}}\n}}\nmod b {{\n{number}\nfn t() {{\n{list}\n}}\n}}\n"), vec![4]),
+            (
+                "a struct in the test",
+                format!("struct Row {{ n: u8 }}\nfn a() {{\nstruct Row {{ app: VectorcraftApp }}\n{row}\n{list}\n}}\nfn b() {{\n{row}\n{list}\n}}\n"),
+                vec![5],
+            ),
+            ("an import in the test", format!("{app}\nfn a() {{\nuse other::made;\n{list}\n}}\nfn b() {{\n{list}\n}}\n"), vec![7]),
+        ] {
+            assert_eq!(found(&[(TESTS, &src)]).iter().map(|hit| hit.line).collect::<Vec<_>>(), lines, "{case}");
+        }
     }
 
     #[test]
@@ -497,11 +774,10 @@ impl Panel {
 
     #[test]
     fn a_table_in_a_module_that_only_test_builds_load_is_reported() {
-        let lib = "crates/ui-egui/src/lib.rs";
         let fixture = "crates/ui-egui/src/fixture.rs";
         let src = "fn app() -> VectorcraftApp { make() }\nfn fixture() {\n    check([app(), app(), app()]);\n}\n";
-        assert_eq!(places(&found(&[(lib, "#[cfg(test)]\nmod fixture;\n"), (fixture, src)])), [(fixture, 3)]);
-        assert!(found(&[(lib, "mod fixture;\n"), (fixture, src)]).is_empty());
+        assert_eq!(places(&found(&[(LIB, "#[cfg(test)]\nmod fixture;\n"), (fixture, src)])), [(fixture, 3)]);
+        assert!(found(&[(LIB, "mod fixture;\n"), (fixture, src)]).is_empty());
     }
 
     #[test]
@@ -520,6 +796,12 @@ impl Panel {
         write(TESTS, &old);
         write(level, &gives("u8"));
         write(levels, "fn t() {\n    check([level(1), level(2), level(3)]);\n}\n");
+        // A list with one row on each line.
+        let longer = "crates/ui-egui/src/rows/tests.rs";
+        let rows = |count: usize| {
+            format!("fn app() -> VectorcraftApp {{\n    make()\n}}\nfn t() {{\n    check([\n{}    ]);\n}}\n", "        app(),\n".repeat(count))
+        };
+        write(longer, &rows(4));
         git(root, &["init", "--quiet"]).unwrap();
         git(root, &["add", "-A"]).unwrap();
         let base = git(root, &["write-tree"]).unwrap();
@@ -528,6 +810,11 @@ impl Panel {
             since(root, &base, &files).unwrap()
         };
         assert_eq!(places(&found()), [], "nothing changed");
+        write(longer, &rows(5));
+        assert_eq!(places(&found()), [(longer, 5)], "one more row");
+        write(longer, &rows(3));
+        assert_eq!(places(&found()), [], "a row less");
+        write(longer, &rows(4));
         write(TESTS, &format!("// The tables of the panels.\n{old}"));
         assert_eq!(places(&found()), [], "the table of the base is on another line");
 

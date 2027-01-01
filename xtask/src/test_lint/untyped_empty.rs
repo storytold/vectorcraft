@@ -10,7 +10,13 @@
 //! `collect`, in which `map` takes the item or a field of a tuple. It does not report a list whose type the file does not
 //! write, such as a field of a struct or the result of a function in another file.
 //!
+//! When a change of a `Cargo.toml` brings `serde_json` into the tests of a crate, the files of the crate that the change does
+//! not touch are read too.
+//!
 //! <https://docs.rs/serde_json/latest/serde_json/enum.Value.html> lists the types that a `Value` compares with.
+
+use std::collections::BTreeSet;
+use std::path::Path;
 
 use super::flow::{Callable, Source, Span, arguments, bare, binding, callables, called, closure_body, receiver, unborrowed, whole_call};
 use super::loops::is_word;
@@ -20,8 +26,9 @@ use super::reach::param_spans;
 use super::thread_spawn::parameter_list;
 use super::undeclared_read::Manifests;
 use super::{
-    File, Hit, Rule, annotation_start, block_tail, closure_body_start, closure_params_end, conditional_let, ident_char, is_assert_macro,
-    let_pattern_end, macro_calls, name_byte, norm, norm_words, skip_turbofish, skip_ws, statement_end, tuple_elements, words,
+    File, Hit, MAX_FILE, Rule, allows, annotation_start, block_tail, cached_read, closure_body_start, closure_params_end, conditional_let, crate_of,
+    git, ident_char, is_allowed, is_assert_macro, let_pattern_end, macro_calls, name_byte, norm, norm_words, parallel, read_all, read_git_blob,
+    read_small, skip_turbofish, skip_ws, statement_end, tuple_elements, words,
 };
 
 /// How many expressions a type is followed through.
@@ -61,6 +68,33 @@ pub(super) fn hits(file: &File, manifests: &Manifests) -> Vec<Hit> {
         Some(hit)
     };
     lists.into_iter().filter_map(hit).collect()
+}
+
+/// The hits in the crates whose tests are compiled with `serde_json` and were not at `base`. `files` are the scanned files of
+/// the work tree.
+pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit>, String> {
+    let changed = git(root, &["diff", "--name-only", "-z", "--no-renames", base, "--", ":(glob)**/Cargo.toml"])?;
+    let changed: BTreeSet<&str> = changed.split('\0').filter(|path| !path.is_empty()).collect();
+    if changed.is_empty() {
+        return Ok(vec![]);
+    }
+    let read = cached_read(|path| read_small(root, path));
+    let read_base = |path: &str| if changed.contains(path) { read_git_blob(root, base, path, MAX_FILE) } else { read(path) };
+    let (now, before) = (Manifests::of(files, &read), Manifests::of(files, &read_base));
+    let mut crates: BTreeSet<String> = files.iter().map(|path| crate_of(path)).collect();
+    crates.retain(|name| {
+        let manifest = format!("{name}/Cargo.toml");
+        now.has_package(&manifest, "serde_json") && !before.has_package(&manifest, "serde_json")
+    });
+    let own: Vec<String> = files.iter().filter(|path| crates.contains(&crate_of(path))).cloned().collect();
+    let found = parallel::map(&read_all(root, &own)?, |(path, src)| {
+        let file = File::new(path, src);
+        let allowed = allows(src, &file.m);
+        let mut found = hits(&file, &now);
+        found.retain(|hit| !is_allowed(&allowed, hit.rule, hit.first, hit.line));
+        found
+    });
+    Ok(found.concat())
 }
 
 /// Whether the expression is an empty list whose items have no type: `[]`, `&[]`, `vec![]` and `Vec::new()`.
@@ -279,7 +313,7 @@ fn referred(mut ty: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Ctx, finish, lint_file, touches};
+    use super::super::{Ctx, finish, is_scanned, lint_file, places, touches};
     use super::*;
 
     const PATH: &str = "crates/x/src/tests.rs";
@@ -487,5 +521,47 @@ where
         let allowed = src.replace("    assert_eq!(", "    // test-lint: allow untyped-empty the macro of this crate gives the type\n    assert_eq!(");
         assert_ne!(allowed, src);
         assert_eq!(reported(&allowed, &with("serde_json")).len(), 0);
+    }
+
+    #[test]
+    fn a_manifest_that_brings_in_serde_json_counts() {
+        let repo = tempfile::Builder::new().prefix("test-lint-untyped-empty-").tempdir().unwrap();
+        let root = repo.path();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let manifest = |name: &str, dependencies: &str| {
+            write(&format!("crates/{name}/Cargo.toml"), &format!("[package]\nname = \"{name}\"\n{dependencies}"));
+        };
+        let src = "fn lines() -> Vec<usize> {\n    make()\n}\n#[test]\nfn t() {\n    assert_eq!(lines(), []);\n}\n";
+        let allowed = src.replace("    assert_eq!", "    // test-lint: allow untyped-empty the macro of this crate gives the type\n    assert_eq!");
+        for name in ["first", "second", "third"] {
+            write(&format!("crates/{name}/src/lib.rs"), src);
+            write(&format!("crates/{name}/src/allowed.rs"), &allowed);
+        }
+        manifest("first", "");
+        manifest("second", "[dependencies]\nfirst.workspace = true\n");
+        manifest("third", "[dev-dependencies]\nserde_json = \"1\"\n");
+        git(root, &["init", "--quiet"]).unwrap();
+        git(root, &["add", "-A"]).unwrap();
+        let base = git(root, &["write-tree"]).unwrap();
+        let found = || {
+            let files: Vec<String> = crate::repo_files(root).unwrap().into_iter().filter(|path| is_scanned(path)).collect();
+            since(root, &base, &files).unwrap()
+        };
+        assert_eq!(places(&found()), [], "nothing changed");
+        manifest("third", "[dependencies]\nserde_json = \"1\"\n");
+        assert_eq!(places(&found()), [], "the tests had it before");
+        let (first, second) = ("crates/first/src/lib.rs", "crates/second/src/lib.rs");
+        for (dependencies, hits) in [
+            ("[build-dependencies]\nserde_json = \"1\"\n", vec![]),
+            ("[dev-dependencies]\nserde_json = \"1\"\n", vec![(first, 6)]),
+            ("[dependencies]\nserde_json = \"1\"\n", vec![(first, 6), (second, 6)]),
+        ] {
+            manifest("first", dependencies);
+            assert_eq!(places(&found()), hits, "{dependencies}");
+        }
     }
 }

@@ -118,10 +118,14 @@ fn kept_to_tests(paths: &[String], read: &dyn Fn(&str) -> Option<String>, overri
 pub(super) fn kept_to_tests_in(paths: &[String], sources: &[(String, String)]) -> HashSet<String> {
     let by_path: HashMap<&str, &str> = sources.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect();
     let read = |path: &str| by_path.get(path).map(|src| (*src).to_owned());
-    // rustfmt writes the attribute of a module in another file as `#[path = "…"]`.
-    let with_path = sources.iter().filter(|(_, src)| src.contains("path = \""));
-    let overrides = path_overrides(with_path.map(|(path, src)| (path.as_str(), src.as_str())));
+    let overrides = loaded_by_path(sources.iter().map(|(path, src)| (path.as_str(), src.as_str())));
     kept_to_tests(paths, &read, &overrides)
+}
+
+/// The files that a `#[path]` loads, as [`path_overrides`] gives them. `sources` has the path and the text of each file.
+pub(super) fn loaded_by_path<'a>(sources: impl Iterator<Item = (&'a str, &'a str)>) -> Overrides {
+    // rustfmt writes the attribute of a module in another file as `#[path = "…"]`.
+    path_overrides(sources.filter(|(_, src)| src.contains("path = \"")))
 }
 
 /// Whether `new` has a line that names a crate of craft-libs and that `old` does not have.

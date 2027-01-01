@@ -1868,12 +1868,15 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         // These also read files that the change does not have.
         found.counted.extend(test_only_fn::since(root, &base, &files, &lints_off)?);
         found.counted.extend(app_table::since(root, &base, &files)?);
+        found.counted.extend(untyped_empty::since(root, &base, &files)?);
         found.counted.extend(dev_dependency::since(root, &base, &files)?);
         found.counted.extend(missing_field::since(root, &base)?);
         found.counted.extend(stale_path::since(root, &base, &repo)?);
         found.counted.extend(removed_message::since(root, &base, &files)?);
         found.counted.extend(unloaded);
         found.counted.sort();
+        // `untyped-empty` gives a hit on a changed line twice when `serde_json` is new in the crate.
+        found.counted.dedup();
         finish(&found.counted, found.older, found.files, &base)
     };
     let mut problems = tree_problems(root, &repo, &files);
