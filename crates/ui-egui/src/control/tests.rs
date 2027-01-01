@@ -609,7 +609,7 @@ fn a_file_selected_in_javascript_files_is_a_sent_path() {
 }
 
 /// A reply names a linked JavaScript file that the request sent as `ui.inspect` and `svgInteractivity.info` do: its
-/// relative path is taken from the active document's folder, or from the working folder when that document has no file.
+/// relative path is taken from the active document's folder, and only its file name is shown when that document has no file.
 #[test]
 fn a_sent_path_of_a_linked_file_is_taken_from_the_documents_folder() {
     let base = crate::tests_folder::Folder::new("sent-from-document");
@@ -621,7 +621,7 @@ fn a_sent_path_of_a_linked_file_is_taken_from_the_documents_folder() {
         (&inside, Some(inside.join("art.svg")), near, near),
         (&inside, Some(inside.join("art.svg")), away, "menu.js"),
         (&working, Some(base.join("art.svg")), near, "menu.js"),
-        (&working, None, near, near),
+        (&working, None, near, "menu.js"),
     ] {
         let case = format!("{sent} from {document:?} with the root {root:?}");
         let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root.as_path()], &[]).unwrap();

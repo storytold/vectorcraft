@@ -1654,8 +1654,8 @@ the suite) keep the agent to the folders you give it:
   parameter of such a name is text, while one with a path param's name (`path`, `file`, `fontsFolder`) stays a path. The same
   two preferences are paths in `prefs.set`, as its `value` and in its `values`, and so is the file that a request selects in the
   JavaScript Files dialog (`selected`). The relative path of a linked JavaScript file (`file` and `selected` in that dialog, and
-  the `file` of the two commands above) is taken from the active document's folder, as `svgInteractivity.info` takes it, or
-  from the working folder when the document has no file. A path sent with spaces around it is also hidden where the reply names it without them.
+  the `file` of the two commands above) is taken from the active document's folder, as `svgInteractivity.info` takes it. When
+  the document has no file, both show the path by its file name alone. A path sent with spaces around it is also hidden where the reply names it without them.
   On Windows, a path whose folders are separated by colons (`Disk:Folder:menu.js`) is shown by its last part. The hidden libraries' ids and paths are
   matched before the paths the request sent, so a sent path written over part of a hidden library's path does not
   keep that path in the reply. A relative path is not replaced where it ends a longer path (`/work/data/icon.svg`

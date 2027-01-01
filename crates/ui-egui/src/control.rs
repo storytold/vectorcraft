@@ -570,7 +570,8 @@ impl SentLinks<'_> {
     }
 
     /// Does a reply name the linked file `f` by its file name alone, as `svgInteractivity.info` does for a link of each
-    /// of the documents ([`script_hidden`])? Without a document, its relative path is taken from the working folder.
+    /// of the documents ([`script_hidden`])? Without a document, or with one that has no file, a relative path has no
+    /// folder to be taken from and is named so.
     fn hide(self, f: &str) -> bool {
         match self.documents {
             [] => script_hidden(f, None),
