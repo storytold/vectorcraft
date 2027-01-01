@@ -3,7 +3,8 @@
 - When a person agrees in a save panel to replace the document's file, the automated save or export that
   opened the panel replaces the version that is there at the answer, also one of another program. This
   also holds when the options of the format or a question about something else follow. The OK of a question
-  whether to replace files allows the version that is there at that moment in the same way.
+  whether to replace files allows the version that is there at that moment in the same way. When no file is
+  there at that moment, the export replaces none that comes later, also not one that the save panel allowed.
 - A version written after the answer stays when the last comparison, right before the file is replaced,
   finds it, also one that another program puts in the place of a link. What is written between that
   comparison and the replacement is written over. An export over such a file in the place of a link leaves

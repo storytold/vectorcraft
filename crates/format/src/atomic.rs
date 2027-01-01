@@ -915,12 +915,13 @@ fn unfinished_text(tmp: &Path) -> Vec<u8> {
 }
 
 /// Whether `mark`, the file at the name of the mark of `tmp`, says that `tmp` is not whole. An emptied
-/// mark does not, and neither does another file that has the name by now.
+/// mark does not, and neither does another file that has the name by now, or anything else than a file.
 pub(crate) fn marks_unfinished(mark: io::Result<File>, tmp: &Path) -> bool {
     let text = unfinished_text(tmp);
     // A byte more than a mark has tells a longer file, of which no more is read.
     let (most, mut said) = (text.len() as u64 + 1, Vec::new());
-    mark.is_ok_and(|mark| mark.take(most).read_to_end(&mut said).is_ok()) && said == text
+    let is_file = |mark: &File| mark.metadata().is_ok_and(|found| found.is_file());
+    mark.is_ok_and(|mark| is_file(&mark) && mark.take(most).read_to_end(&mut said).is_ok()) && said == text
 }
 
 /// Opens what has the name of a mark, to read it, and follows no link there.
@@ -2499,8 +2500,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
-    /// A link at the name of a mark marks nothing, whatever it leads to. Neither does a FIFO: it is opened
-    /// without waiting for a writer (without `O_NONBLOCK` this test does not return).
+    /// A link at the name of a mark marks nothing, whatever it leads to. Neither does a FIFO, whatever is written
+    /// into it: it is opened without waiting for a writer (without `O_NONBLOCK` this test does not return).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_link_or_a_fifo_at_the_name_of_a_mark_marks_nothing() {
@@ -2515,7 +2516,9 @@ mod tests {
         let link = marks_unfinished(open_mark(&mark), &tmp);
         std::fs::remove_file(&mark).unwrap();
         rustix::fs::mknodat(rustix::fs::CWD, &mark, rustix::fs::FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
-        let fifo = marks_unfinished(open_mark(&mark), &tmp);
+        let opened = open_mark(&mark).unwrap();
+        std::fs::write(&mark, unfinished_text(&tmp)).unwrap();
+        let fifo = marks_unfinished(Ok(opened), &tmp);
         assert_eq!([file, link, fifo], [true, false, false]);
     }
 

@@ -70,8 +70,8 @@ impl OwnFile {
         Some(Self::version(path, Some(current(path)?), None))
     }
 
-    /// This version for a save that reads the file again when it finds another one there. While the contents of
-    /// this version aren't known, a file with another change time counts as changed, also when it has the same
+    /// This version for a save that reads the file again when it finds another one there, or for an answer that
+    /// allows this version alone. While the contents of this version aren't known, a file with another change time counts as changed, also when it has the same
     /// size and time. On Unix every write and every change of the metadata sets that time.
     #[must_use]
     pub fn by_change_time(self) -> Self {
