@@ -60,9 +60,6 @@ const MAX_CHECKED_POINTS: usize = 65_536;
 /// The most glyphs one shape is reported to be ([`RetypeIndex::matches`]), and the most of one face
 /// [`RetypeIndex::near_matches`] reports.
 pub const MAX_CANDIDATES: usize = 16;
-/// The most glyphs [`RetypeIndex::near_matches_in`] reports for one shape. In the fonts that come with the app a bar
-/// fits up to 26 glyphs of one font, and a dot up to 17.
-pub const MAX_FACE_CANDIDATES: usize = 64;
 /// How far apart two shapes' spread-to-length ratios may be and still be compared.
 const INVARIANT_SLACK: f64 = 0.02;
 /// The largest tolerance [`RetypeIndex::near_matches`] takes, and the leftover distance at which
@@ -679,14 +676,14 @@ impl RetypeIndex {
     /// comparing its outline with one of at most 4 others with the same hash as one per element of
     /// its outline); once they are spent, the glyphs not yet ranked or compared are left out.
     pub fn near_matches(&self, shape: &BezPath, tolerance: f64) -> Vec<GlyphMatch> {
-        self.near_matches_among(shape, tolerance, None, NEAR_FITS, u64::MAX).0
+        self.near_matches_among(shape, tolerance, None, NEAR_FITS, u64::MAX, MAX_CANDIDATES).0
     }
 
     /// [`Self::near_matches`] among the glyphs of the `outlines` outlines closest to `shape` in
     /// proportion alone, taking the point comparisons made from `work` as well, which may hold fewer
     /// than a shape may take. Also returns whether the comparison finishes within the allowance.
     pub fn near_matches_closest(&self, shape: &BezPath, tolerance: f64, outlines: usize, work: &mut u64) -> (Vec<GlyphMatch>, bool) {
-        let (found, spent, complete) = self.near_matches_among(shape, tolerance, None, outlines, *work);
+        let (found, spent, complete) = self.near_matches_among(shape, tolerance, None, outlines, *work, MAX_CANDIDATES);
         *work = work.saturating_sub(spent);
         (found, complete)
     }
@@ -726,23 +723,23 @@ impl RetypeIndex {
 
     /// [`Self::near_matches`] among the glyphs of the indexed face with id `face` alone: the glyphs
     /// of the 256 of its outlines closest to `shape` in proportion, which the glyphs of the other faces cannot
-    /// crowd out. At most [`MAX_FACE_CANDIDATES`]. Empty when the index does not hold that face.
-    pub fn near_matches_in(&self, shape: &BezPath, tolerance: f64, face: u32) -> Vec<GlyphMatch> {
-        self.near_matches_in_closest(shape, tolerance, face, NEAR_FITS)
+    /// crowd out. At most `most` of them. Empty when the index does not hold that face.
+    pub fn near_matches_in(&self, shape: &BezPath, tolerance: f64, face: u32, most: usize) -> Vec<GlyphMatch> {
+        self.near_matches_in_closest(shape, tolerance, face, NEAR_FITS, most)
     }
 
     /// [`Self::near_matches_in`] among the glyphs of the `outlines` outlines of the face closest to
     /// `shape` in proportion alone.
-    pub fn near_matches_in_closest(&self, shape: &BezPath, tolerance: f64, face: u32, outlines: usize) -> Vec<GlyphMatch> {
+    pub fn near_matches_in_closest(&self, shape: &BezPath, tolerance: f64, face: u32, outlines: usize, most: usize) -> Vec<GlyphMatch> {
         match self.faces.iter().position(|f| f.id() == face) {
-            Some(i) => self.near_matches_among(shape, tolerance, Some(i), outlines, u64::MAX).0,
+            Some(i) => self.near_matches_among(shape, tolerance, Some(i), outlines, u64::MAX, most).0,
             None => vec![],
         }
     }
 
     /// [`Self::near_matches`], among the glyphs of face `only` (an index into `faces`) when given,
-    /// of the `outlines` outlines closest to the shape ([`NEAR_FITS`] at most) and within
-    /// `allowance` point comparisons, with how many it makes and whether the comparison finishes.
+    /// of the `outlines` outlines closest to the shape ([`NEAR_FITS`] at most), at most `most` glyphs of each face,
+    /// and within `allowance` point comparisons, with how many it makes and whether the comparison finishes.
     fn near_matches_among(
         &self,
         shape: &BezPath,
@@ -750,6 +747,7 @@ impl RetypeIndex {
         only: Option<usize>,
         outlines: usize,
         allowance: u64,
+        most: usize,
     ) -> (Vec<GlyphMatch>, u64, bool) {
         // NaN too.
         if tolerance.is_nan() || tolerance <= 0.0 {
@@ -822,7 +820,7 @@ impl RetypeIndex {
         out.sort_by(|a, b| {
             a.1.is_turned().cmp(&b.1.is_turned()).then(a.1.residual.total_cmp(&b.1.residual)).then(a.0.cmp(&b.0)).then(a.1.ch.cmp(&b.1.ch))
         });
-        keep_per_face(&mut out, if only.is_some() { MAX_FACE_CANDIDATES } else { MAX_CANDIDATES });
+        keep_per_face(&mut out, most);
         (out.into_iter().map(|(_, m)| m).collect(), taken - work, ranked && work > 0)
     }
 
@@ -2781,17 +2779,17 @@ mod tests {
         let simple = simplified(&period, 0.05);
         let index = RetypeIndex::build_near(&db, faces.clone(), &BTreeSet::new(), &[near_key(&simple).unwrap()]);
         for face in [&faces[0], &source] {
-            let found = index.near_matches_in(&simple, 0.02, face.id());
+            let found = index.near_matches_in(&simple, 0.02, face.id(), MAX_CANDIDATES);
             assert!(found.iter().all(|m| m.face.id() == face.id()), "{}", face.family);
-            assert!(found.iter().any(|m| m.ch == '.'), "{}: {} matches", face.family, found.len());
+            assert!(found.iter().any(|m| m.ch == '.') && found.len() <= MAX_CANDIDATES, "{}: {} matches", face.family, found.len());
         }
         // A face the index does not hold has no matches.
         let other = db.face("Inter", "Regular").unwrap();
-        assert!(index.near_matches_in(&simple, 0.02, other.id()).is_empty());
+        assert!(index.near_matches_in(&simple, 0.02, other.id(), MAX_CANDIDATES).is_empty());
     }
 
     #[test]
-    fn near_matches_in_one_face_hold_more_of_its_glyphs_than_those_of_several_faces() {
+    fn near_matches_in_one_face_hold_at_most_the_number_asked_for() {
         use kurbo::Shape;
         let bar = |width: f64| kurbo::Rect::new(0.0, 0.0, width, 660.0).to_path(0.1);
         let shape = Affine::translate((100.0, 200.0)) * Affine::scale(0.05) * bar(81.0);
@@ -2803,16 +2801,20 @@ mod tests {
             descent: -200.0,
             fs_type: None,
         };
-        // Fonts that draw so many characters as one bar.
-        for (count, among_all, alone) in [(3, 3, 3), (20, 16, 20), (64, 16, 64), (70, 16, 64)] {
+        // How many characters the font draws as one bar, and how many glyphs are kept of at most 16 and of at most 64.
+        for (count, up_to_16, up_to_64) in [(3, 3, 3), (20, 16, 20), (64, 16, 64), (70, 16, 64)] {
             let glyphs: Vec<crate::FileGlyph> =
                 (0..count).map(|i| crate::FileGlyph { ch: char::from_u32(0xA000 + i).unwrap(), outline: bar(80.0), advance: 280.0 }).collect();
             let db = FontDb::with_font_dirs(vec![]);
             db.add_font(crate::build_file_font(&info, &glyphs).unwrap());
             let face = db.face("Bar Crowd", "Regular").unwrap();
             let index = RetypeIndex::build_near(&db, vec![face.clone()], &BTreeSet::new(), &[near_key(&shape).unwrap()]);
-            let kept = (index.near_matches(&shape, 0.02).len(), index.near_matches_in(&shape, 0.02, face.id()).len());
-            assert_eq!(kept, (among_all, alone), "{count} characters");
+            let kept = (
+                index.near_matches(&shape, 0.02).len(),
+                index.near_matches_in(&shape, 0.02, face.id(), MAX_CANDIDATES).len(),
+                index.near_matches_in(&shape, 0.02, face.id(), 64).len(),
+            );
+            assert_eq!(kept, (up_to_16, up_to_16, up_to_64), "{count} characters");
         }
     }
 

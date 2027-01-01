@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use kurbo::{Affine, BezPath, PathEl, Point, Vec2};
+use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape as _, Vec2};
 use vectorcraft_text::FontFace;
 use vectorcraft_text::retype::{GlyphMatch, NEAR_WORK, RetypeIndex, near_key};
 
-use super::super::touching::tests::{bundled, piece};
+use super::super::touching::tests::{bundled, drawn_alike, piece};
 use super::{Choice, FaceVote, Held, Line, MAX_HELD, Part, Piece, Scripts, Votes, is_combining_mark, is_solid, part_key};
 
 const TOLERANCE: f64 = super::super::image::DEFAULT_TOLERANCE;
@@ -69,8 +69,9 @@ fn read(shapes: &[(BezPath, Vec<GlyphMatch>)], index: &[RetypeIndex], votes: &[F
             joined
         });
         if !joined {
-            lines.extend(held.start(part, &choice, TOLERANCE));
-            cut_short |= part.starts_cut_short(&votes);
+            let line = held.start(part, &choice, TOLERANCE);
+            cut_short |= part.starts_cut_short(line.as_ref(), &votes);
+            lines.extend(line);
         }
     }
     (lines, cut_short)
@@ -128,9 +129,16 @@ fn a_bar_is_compared_with_the_font_most_letters_fit_when_its_matches_leave_it_ou
     let (regular, bold) = (sans("Regular"), sans("Bold"));
     // The bold bar, which the list of its matches has as a | of the other style.
     let shapes = [(bar(&bold, Point::ORIGIN), vec![near(&regular, '|', Point::ORIGIN, 0.0)])];
+    // `all` is the number of comparisons that the lookup of the bar in the bold font makes when enough are left.
+    let index = [index_of_bars(&bold, NEAR_WORK)];
+    let _ = read(&shapes, &index, &[(bold.id(), 3, 0.03)]);
+    let all = NEAR_WORK - index[0].near_work_left();
+    assert!(all > 1, "the lookup makes {all} comparisons");
     // The votes, the comparisons left, what the bar is then, and whether their lack is reported.
     let rows: [(&[FaceVote], u64, &str, bool); _] = [
         (&[(bold.id(), 3, 0.03)], NEAR_WORK, "I Bold", false),
+        (&[(bold.id(), 3, 0.03)], all, "I Bold", false),
+        (&[(bold.id(), 3, 0.03)], 1, "| Regular", true),
         (&[(bold.id(), 3, 0.03)], 0, "| Regular", true),
         (&[(regular.id(), 3, 0.03), (bold.id(), 2, 0.02)], NEAR_WORK, "| Regular", false),
         (&[(regular.id(), 3, 0.03), (bold.id(), 2, 0.02)], 0, "| Regular", false),
@@ -139,6 +147,18 @@ fn a_bar_is_compared_with_the_font_most_letters_fit_when_its_matches_leave_it_ou
         let (lines, cut_short) = read(&shapes, &[index_of_bars(&bold, work)], votes);
         assert_eq!((glyphs(&lines).as_str(), cut_short), (text, reported), "{work} comparisons, {votes:?}");
     }
+}
+
+#[test]
+fn a_bar_is_a_letter_of_a_font_that_draws_many_signs_as_the_same_bar() {
+    let stroke = Rect::new(0.0, 0.0, 80.0, 660.0).to_path(0.1);
+    // The 22 signs come before the l in Unicode, the order of glyphs that fit equally well.
+    let (db, alike) = drawn_alike(('!'..='/').chain(':'..='@').chain(['l']), &stroke);
+    let shape = Affine::scale(SIZE / 1000.0) * stroke;
+    let index = RetypeIndex::build_near(&db, [alike.clone()], &BTreeSet::new(), &[near_key(&shape).unwrap()]);
+    let shapes = [(shape, vec![near(&sans("Regular"), '|', Point::ORIGIN, 0.0)])];
+    let (lines, cut_short) = read(&shapes, &[index], &[(alike.id(), 3, 0.03)]);
+    assert_eq!((glyphs(&lines).as_str(), cut_short), ("l Regular", false));
 }
 
 #[test]

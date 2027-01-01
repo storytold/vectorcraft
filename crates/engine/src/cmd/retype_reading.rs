@@ -25,6 +25,10 @@ const MAX_HELD: usize = 16;
 /// The most fonts besides its own that a line is read again in.
 const MAX_OTHER_FACES: usize = 4;
 
+/// The most glyphs of each index that a lookup in one font adds to the matches of a shape. In the fonts that
+/// come with the app a bar fits up to 26 glyphs of one font, and a dot up to 17.
+const MAX_FACE_CANDIDATES: usize = 64;
+
 /// Is the shape that `matches` are the near matches of a bar, a dot or another solid shape? Glyphs of
 /// many fonts look like it, so it does not tell which font it is set in. The closest glyph decides it.
 pub(super) fn is_solid(matches: &[GlyphMatch]) -> bool {
@@ -244,7 +248,7 @@ impl<'a> Part<'a> {
         let mut found: Vec<GlyphMatch> = self.matches.iter().filter(|m| m.face.id() == face).cloned().collect();
         if self.is_looked_up_in(face) {
             let mut seen: HashSet<(u32, char)> = found.iter().map(|m| (m.gid, m.ch)).collect();
-            let alone = near_in_face(self.pc, self.indexes, self.tolerance, face);
+            let alone = near_in_face(self.pc, self.indexes, self.tolerance, face, MAX_FACE_CANDIDATES);
             found.extend(alone.into_iter().filter(|m| seen.insert((m.gid, m.ch))));
         }
         found
@@ -269,10 +273,10 @@ impl<'a> Part<'a> {
         votes.most.filter(|face| self.solid && self.matches.iter().all(|m| m.face.id() != *face))
     }
 
-    /// Do the comparisons run out before [`Held::start`] finds the part's glyphs in the font most letters
-    /// fit? The answer is the same whether or not a line starts with the part.
-    pub(super) fn starts_cut_short(&self, votes: &Votes) -> bool {
-        self.left_out(votes).is_some_and(|face| self.is_cut_short_in(face))
+    /// Is the part kept from starting a line in the font most letters fit for lack of comparisons? `line` is the line
+    /// that [`Held::start`] starts with it, if any.
+    pub(super) fn starts_cut_short(&self, line: Option<&Line>, votes: &Votes) -> bool {
+        self.left_out(votes).is_some_and(|face| line.is_none_or(|l| l.face.id() != face) && self.is_cut_short_in(face))
     }
 
     /// The other character the part is, when it is on a line as a combining mark: one of `own`, its

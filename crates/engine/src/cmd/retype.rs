@@ -2113,15 +2113,15 @@ fn may_reach(l: &Line, pc: &Piece) -> bool {
 }
 
 /// The near matches of whole shape `pc` among the glyphs of the face with id `face` in `indexes`
-/// alone, within `tolerance` ([`RetypeIndex::near_matches_in`]), kept to those that paint what the
-/// shape paints: a letter traced from an image as [`traced_painted`] checks, a shape with a visible
-/// fill under its fill rule.
-fn near_in_face(pc: &Piece, indexes: &[RetypeIndex], tolerance: f64, face: u32) -> Vec<GlyphMatch> {
+/// alone, within `tolerance` and at most `most` of each index ([`RetypeIndex::near_matches_in`]),
+/// kept to those that paint what the shape paints: a letter traced from an image as
+/// [`traced_painted`] checks, a shape with a visible fill under its fill rule.
+fn near_in_face(pc: &Piece, indexes: &[RetypeIndex], tolerance: f64, face: u32, most: usize) -> Vec<GlyphMatch> {
     let fill = pc.filled.then_some(pc.nonzero);
     indexes
         .iter()
         .flat_map(|ix| {
-            let found = ix.near_matches_in(&pc.path, tolerance, face);
+            let found = ix.near_matches_in(&pc.path, tolerance, face, most);
             match fill {
                 _ if pc.image.is_some() => traced_painted(ix, found, &pc.path, tolerance),
                 Some(nonzero) => found.iter().filter_map(|m| ix.painted_agrees(m, &pc.path, nonzero, tolerance)).collect(),
@@ -2245,9 +2245,7 @@ fn shared_face_matches(
     in_shares(&outlines, &letters, false, &[&index], &mut |k, retry| {
         let Some(&(i, tol)) = misses.get(k) else { return };
         let (Some(pc), Some(parts)) = (pieces.get(i), found.get_mut(i)) else { return };
-        // As many of each face as the first comparison keeps.
-        let in_face = |face: &u32| near_in_face(pc, std::slice::from_ref(&index), tol, *face).into_iter().take(MAX_CANDIDATES);
-        let ms: Vec<GlyphMatch> = ids.iter().flat_map(in_face).collect();
+        let ms: Vec<GlyphMatch> = ids.iter().flat_map(|face| near_in_face(pc, std::slice::from_ref(&index), tol, *face, MAX_CANDIDATES)).collect();
         if !ms.is_empty() {
             apply_retry(parts, vec![ms], retry && is_spent(&index));
         }
@@ -3178,8 +3176,8 @@ struct Retyped {
     letters_unmatched: usize,
     /// The selected images that are not read.
     not_read: Vec<NodeId>,
-    /// Whether a limit left shapes out or unread, kept a shape from joining its line, or kept a bar at
-    /// the start of a line from being compared with the font most letters fit.
+    /// Whether a limit left shapes out or unread, kept a shape from joining its line, or kept a bar
+    /// from starting a line in the font most letters fit.
     truncated: bool,
     installed: installed::Installed,
 }
@@ -3244,7 +3242,7 @@ impl Matched {
                 });
                 if !joined {
                     let line = held.start(part, &choice, slack);
-                    truncated |= part.starts_cut_short(votes);
+                    truncated |= part.starts_cut_short(line.as_ref(), votes);
                     let Some(l) = line else {
                         // Only combining marks: no line starts with one, so the shape stays an
                         // outline (a shape of several glyphs then is not whole type, see
