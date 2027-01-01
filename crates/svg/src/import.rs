@@ -515,19 +515,18 @@ fn import_after(
 
     // Top-level `<g>` elements with an id or our export's layer mark become layers, named from their
     // labels (`data-name`…) else their ids, or numbered; otherwise all art goes into "Layer 1". A clip
-    // path on one (as on an Inkscape layer, or our clipping layers) makes it a clipping layer. Top-level
-    // text joins the layer below it (the first layer if none is). An image our export shares is
-    // drawn by a `<use>`, which usvg makes a group too, but it is an object as an `<image>` is.
-    // The root's `background-color` is no art of a layer: it gets a layer of its own, the lowest.
+    // path on one (as on an Inkscape layer, or our clipping layers) makes it a clipping layer, and an
+    // `<a>` around one with a layer mark links it. Top-level text joins the layer below it (the first
+    // layer if none is). An image our export shares is drawn by a `<use>`, which usvg makes a group too,
+    // but it is an object as an `<image>` is. The root's `background-color` is no art of a layer: it
+    // gets a layer of its own, the lowest.
     let shared_images = found.shared_images;
-    let eligible = |im: &Importer, g: &usvg::Group| {
-        !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && im.text_slot(g).is_none()
-    };
+    let eligible = |im: &Importer, g: &usvg::Group| !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && im.text_slot(g).is_none();
     let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if eligible(im, g) && im.reads_as_layer(g).is_some_and(|layer| eligible(im, layer)));
     // Joins a layer too: a hidden nested `<svg>` or `<switch>`.
     let hidden_wraps = found.hidden_wraps;
     let joins = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some() || hidden_wraps.contains(g.id()));
-    // Loose art must stay outside a layer's opacity, blend mode, mask and effects.
+    // Loose art must stay outside a layer's opacity, blend mode, mask, effects and link.
     let fades = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !im.only_clips(g) || im.reads_as_layer(g).is_some_and(|layer| !std::ptr::eq(layer, &**g)));
     let layer_mode = |im: &Importer, art: &[usvg::Node]| {
         let loose = art.iter().any(|c| !is_layer(im, c));

@@ -172,6 +172,11 @@ impl Writer<'_> {
         BrushMarks { overprint: true, live_symbols }
     }
 
+    /// Whether the art being written overprints with a brush stroke.
+    pub(super) fn in_overprinting_brush(&self) -> bool {
+        self.brush_marks.overprint
+    }
+
     /// Whether a symbol instance here is written as its art because it overprints with a brush stroke.
     /// One inside [`MAX_NEST`] others stays live, with a warning: its art would be left out.
     pub(super) fn expands_marked_symbols(&mut self) -> bool {

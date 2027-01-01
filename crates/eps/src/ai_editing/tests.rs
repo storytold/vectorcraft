@@ -22211,7 +22211,7 @@ fn instances_the_data_cant_hold_are_written_as_their_art() {
     assert_eq!(instances(&tile[0]), 0, "{:?}", tile[0].kind);
     let NodeKind::Group { children, .. } = &tile[0].kind else { panic!("{:?}", tile[0].kind) };
     assert_eq!(paints_of_nodes(&back, children), paints_of_nodes(&back, &[Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF))]));
-    // A symbol holding an instance of itself: defined once, that instance as its art.
+    // A symbol holding an instance of itself: defined once, that instance as its art, 8 deep.
     let mut doc = Document::new(200.0, 100.0);
     let looped_art = {
         let me = instance(&mut doc, "Loop", Affine::translate((20.0, 0.0)));
@@ -22222,7 +22222,7 @@ fn instances_the_data_cant_hold_are_written_as_their_art() {
     let looped = instance(&mut doc, "Loop", Affine::translate((100.0, 10.0)));
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), usize::MAX, looped).unwrap();
-    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::SYMBOL_ART]);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::SYMBOL_ART, writer::DEEP_ART]);
     let p = program(&doc);
     assert_eq!(p.matches("%AI14_BeginSymbol\n(Loop)\n").count(), 1, "{p}");
     assert_eq!(kinds(&read_back(&doc)), ["instance"]);

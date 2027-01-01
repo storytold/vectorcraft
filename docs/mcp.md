@@ -10069,8 +10069,8 @@ written and comes back in parts with the same attributes, except that the SVG id
 after the first part (`both`, `both-2`), and `warnings` reports it.
 Place and the `clipboard.import*` commands leave the layers of a file out, and put the objects of a knockout layer in one
 knockout group, without its template sublayers and ruler guides (Place leaves out the paths made into guides too).
-Both also make a group of a layer with another look of its own (see Place). A layer that directly contains paths made
-into guides and nothing else makes no group. `clipboard.import*` brings those guides in loose.
+Both also make a group of a layer with another look or a link of its own (see Place). A layer that directly contains
+paths made into guides and nothing else makes no group. `clipboard.import*` brings those guides in loose.
 `warnings` of a `clipboard.import*` command reports template sublayers left out this way. When
 `clipboard.importPdf` reads the page and not a file's editing data, the page has no layers.
 That group adds a level: `warnings` of the command reports art that is then too deep and is merged or left out.
@@ -24695,11 +24695,12 @@ notes clears the notes message that an earlier Copy or Cut left. The `clipboard.
 A linked file that the clipboard holds only as a preview is looked for at its path, then at its relative path and by
 name from where the document was when the objects were copied, also after that document is closed.
 
-The objects of a file's layer with a look of its own, such as an opacity, an effect or a clipping path, come in as one
-group with that look. A layer that directly contains paths made into guides and nothing else makes no group, and its
-guides come in loose. The group adds a level, and a layer whose art is all left out for being nested or drawn too deep
-in it makes no group either: its guides come in loose, and the import is refused when nothing else is left. The objects
-of other layers come in loose, as described below. The art of a hidden layer comes in hidden, its group too.
+The objects of a file's layer with a look of its own, such as an opacity, an effect or a clipping path, or with a link
+of its own come in as one group with that look and link. A layer that directly contains paths made into guides and
+nothing else makes no group, and its guides come in loose. The group adds a level, and a layer whose art is all left
+out for being nested or drawn too deep in it makes no group either: its guides come in loose, and the import is refused
+when nothing else is left. The objects of other layers come in loose, as described below. The art of a hidden layer
+comes in hidden, its group too.
 Opacity masks move with the art wherever it is centered or pasted, unlinked ones too.
 
 What other apps copied goes into the clipboard with `clipboard.importSvg`, `clipboard.importPdf {dataBase64, page?,

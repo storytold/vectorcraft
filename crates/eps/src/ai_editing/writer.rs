@@ -1448,7 +1448,9 @@ impl<'a> Writer<'a> {
     /// and room for it is kept before the definition is written. Not in the art of an overprinting
     /// brush stroke ([`Self::expands_marked_symbols`]).
     fn live_instance_in_room(&mut self, n: &Node, symbol: &str, xf: Affine) -> bool {
-        if self.expands_marked_symbols() || !self.take_objects(1) {
+        // No instance can be written for some, such as an isolated one: those never stay live.
+        let never_live = self.in_overprinting_brush() && !self.may_be_live(n, symbol, xf);
+        if never_live || self.expands_marked_symbols() || !self.take_objects(1) {
             return false;
         }
         if self.live_instance(n, symbol, xf) {
