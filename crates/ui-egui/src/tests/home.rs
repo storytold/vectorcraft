@@ -133,8 +133,12 @@ fn home_holds_back_edit_original_for_a_selected_link() {
     // selection alone.
     app.ui.home = None;
     app.run("select.none", json!({})).unwrap();
+    assert_eq!(app.run("ui.links.goTo", json!({})), Ok(serde_json::Value::Null));
     app.run("app.home", json!({})).unwrap();
-    crate::panels::links::go_to(&mut app, id);
+    let refused = Err(crate::toolbar::UNDER_HOME.to_string());
+    assert_eq!(crate::panels::links::go_to(&mut app, id), refused);
+    assert_eq!(app.run("ui.links.goTo", json!({"id": id})).map(drop), refused, "the panel's command");
+    assert_eq!(app.run("ui.links.goTo", json!({})).map(drop), refused, "the panel's command with no selected link");
     assert!(app.session.active().unwrap().selection.is_empty(), "Go To Link leaves the covered selection alone");
     assert!(app.ui.home.is_some());
 }
@@ -557,6 +561,46 @@ fn a_file_asked_for_again_after_a_dialog_closes_comes_forward_last() {
     assert_eq!(app.session.active_index(), Some(0));
     assert_eq!(app.ui.recent_files, recent);
     assert_eq!(crate::io::RECENT_NOTES.get(), 2);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// While only the notice about an update is open, a program that controls the window brings an open file to the front and
+/// reopens a closed document. The same requests of a person wait for the notice or are refused.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_program_shows_an_open_file_and_reopens_a_closed_one_behind_the_update_notice() {
+    let (mut app, d, path) = saved_and_another("behind-the-update-notice");
+    let other = d.join("other.vectorcraft").to_string_lossy().to_string();
+    app.run("file.saveAs", json!({"path": other})).unwrap();
+    app.run("file.close", json!({})).unwrap();
+    app.run("file.new", json!({})).unwrap();
+    let waiting = d.join("waiting.vectorcraft").to_string_lossy().to_string();
+    app.run("file.saveAs", json!({"path": waiting})).unwrap();
+    let mut app = crate::testing::windowed(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::updates_ui::show_prompt_for_test(&app);
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+
+    for asked in [&path, &waiting] {
+        assert_eq!(crate::io::open_reporting(&mut app, asked).unwrap(), serde_json::Value::Null);
+    }
+    assert_eq!(app.opening.activate.len(), 2);
+    assert!(app.run("file.reopenClosed", json!({})).is_err_and(|e| e.contains("Answer the open question first")));
+    assert_eq!((app.session.documents().len(), app.session.active_index()), (2, Some(1)));
+
+    let by_program = |app: &mut VectorcraftApp, method: &str, params: serde_json::Value| {
+        app.with_request_origin(|app| crate::testing::control_reply(app, method, params)).unwrap()["result"].take()
+    };
+    let shown = by_program(&mut app, "app.open", json!({"path": path}));
+    assert_eq!((&shown["activated"], &shown["index"]), (&json!(true), &json!(0)), "{shown}");
+    assert_eq!(app.session.active_index(), Some(0));
+    let queued: Vec<&str> = app.opening.activate.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(queued, [waiting.as_str()]);
+
+    let reopened = by_program(&mut app, "engine.execute", json!({"command": "file.reopenClosed", "params": {}}));
+    let front = app.session.active().unwrap();
+    assert_eq!((app.session.documents().len(), front.path.as_deref()), (3, Some(other.as_str())), "{reopened}");
+    assert_eq!(crate::tests::picks::open_dialogs(&app).len(), 1, "the notice stays");
     let _ = std::fs::remove_dir_all(d);
 }
 

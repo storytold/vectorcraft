@@ -29,7 +29,10 @@ use super::random_source::visible_import;
 use super::shared_process::{enclosing_brace, type_head};
 use super::short_limit::arms;
 use super::thread_spawn::{Import, imports};
-use super::{File, enclosing_open, is_ident, matching, norm, read_all, skip_ws, split_args, statement_end, words};
+use super::unknown_command::rows;
+use super::unread_params::NO_TABLE;
+use super::{File, enclosing_open, is_ident, mask, matching, norm, read_all, skip_ws, split_args, statement_end, words};
+use crate::ui_commands::{PANELS, SOURCE};
 
 /// The crates of the interface: the folder with the code of each, and its name in a path.
 const INTERFACE: [(&str, &str); 2] = [("crates/ui-dialogs/src", "vectorcraft_ui_dialogs"), ("crates/ui-egui/src", "vectorcraft_ui_egui")];
@@ -46,18 +49,26 @@ const READS: [&str; 3] = ["get", "is_null", "is_object"];
 /// The most names in a path that the check follows. An import that leads to itself makes its path longer at each step.
 const LONGEST: usize = 16;
 
-/// Checks the descriptions in `(id, text)`, which the file `table` holds, against the code of the interface.
-pub fn check<'a>(root: &Path, table: &str, commands: impl Iterator<Item = (&'a str, &'a str)>) -> Result<(), String> {
-    let of_interface = |path: &String| path.ends_with(".rs") && path != table && INTERFACE.iter().any(|(folder, _)| path.starts_with(folder));
-    let files: Vec<String> = crate::repo_files(root)?.into_iter().filter(of_interface).collect();
-    let (followed, unread) = unread(read_all(root, &files)?, commands);
+/// Checks the descriptions of the app's commands against the code of the interface: `listed`, the `(id, text)` of
+/// [`SOURCE`], and the rows of [`PANELS`].
+pub fn check<'a>(root: &Path, listed: impl Iterator<Item = (&'a str, &'a str)>) -> Result<(), String> {
+    let of_interface = |path: &str| path.ends_with(".rs") && INTERFACE.iter().any(|(folder, _)| path.starts_with(folder));
+    let files: Vec<String> = crate::repo_files(root)?.into_iter().filter(|path| of_interface(path) && path != SOURCE && path != PANELS).collect();
+    let table = std::fs::read_to_string(root.join(PANELS)).map_err(|e| format!("{PANELS}: {e}"))?;
+    let rows = rows(PANELS, &table, &mask(&table)).ok_or_else(|| format!("{PANELS}: {NO_TABLE}"))?;
+    let of_panels = rows.iter().filter_map(|row| match &row.fields[..] {
+        [Some(id), Some(text)] => Some((id.as_str(), text.as_str())),
+        _ => None,
+    });
+    let (followed, unread) = unread(read_all(root, &files)?, listed.chain(of_panels));
     if followed == 0 {
-        return Err(format!("{table}: no command found whose params the code under {} reads", INTERFACE.map(|(folder, _)| folder).join(" and ")));
+        return Err(format!("no command of the app found whose params the code under {} reads", INTERFACE.map(|(folder, _)| folder).join(" and ")));
     }
+    eprintln!("TEMPORARY followed {followed}");
     if unread.is_empty() {
         return Ok(());
     }
-    Err(format!("{table}: the params texts of these commands name a key that their code never reads:\n  {}", unread.join("\n  ")))
+    Err(format!("the params texts of these commands in {SOURCE} or {PANELS} name a key that their code never reads:\n  {}", unread.join("\n  ")))
 }
 
 /// How many of the commands the check follows, and the keys that their code does not read, as ``ui.save: `id` ``.

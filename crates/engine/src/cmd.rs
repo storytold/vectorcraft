@@ -1019,6 +1019,7 @@ pub(crate) use addons::{
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
 pub use addons::{selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
+pub use appearance::CHARACTER_BLEND_WARNING;
 pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast_shown};
 #[cfg(test)]
 pub(crate) use docinfo::path_metrics_measured;
@@ -1026,12 +1027,13 @@ pub(crate) use docinfo::path_metrics_measured;
 /// write a resolution and a number of bytes. [`PathMetrics`] is what [`Session::selection_path_metrics`] gives.
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, PathMetrics, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
-pub use edit::check_paste;
+pub use edit::{PASTE_NOT_CENTERED, check_paste};
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
 /// its menus' entries off where the command would refuse.
 pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};
 pub use layerpanel::{RowsTaken, can_build_layers, can_release_to_layers, rows_taken};
+pub use maskedit::STOP_EDITING_OPACITY_MASK;
 /// How far `object.nudge` moves with its params.
 pub use object::nudge_distance;
 pub(crate) use object::{

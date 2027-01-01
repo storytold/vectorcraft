@@ -1,4 +1,4 @@
-use super::slots::{perspective_grid, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
+use super::slots::{perspective_grid, recent_font_slot, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
 use super::state::{command_chords, command_shortcuts, hidden_when_disabled};
 use super::tree::menu_tree;
 use super::ui_commands::UI_COMMANDS;
@@ -135,10 +135,7 @@ fn flip_label(app: &VectorcraftApp, id: &str) -> Option<String> {
 /// The menu slots that show a name: recent fonts, saved views and selections, recent files, libraries and presets.
 fn slot_label(app: &VectorcraftApp, id: &str) -> Option<String> {
     let text: String = match id {
-        id if id.starts_with("type.recentFont") => {
-            let n: usize = id["type.recentFont".len()..].parse().unwrap_or(0);
-            n.checked_sub(1).and_then(|i| app.recent_fonts().get(i)).cloned().unwrap_or_else(|| "—".into())
-        }
+        id if id.starts_with("type.recentFont") => recent_font_slot(app, id).cloned().unwrap_or_else(|| "—".into()),
         id if saved_view_slot(id).is_some() => saved_view(app, id).map(|v| v.name.clone()).unwrap_or_else(|| "—".into()),
         id if saved_selection_slot(id).is_some() => saved_selection_name(app, id).unwrap_or_else(|| "—".into()),
         id if id.starts_with("file.openRecent") => recent_slot(app, id)

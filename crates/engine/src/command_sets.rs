@@ -295,6 +295,7 @@ const WAITS_FOR_FONT_SCAN: &[&str] = &[
     "document.serialize",
     "object.repeater.geometry.copy",
     "print.preview",
+    "script.palette.event",
     "script.run",
     "script.startup.run",
     "text.addFontFiles",

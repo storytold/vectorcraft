@@ -134,6 +134,7 @@ fn save_symbols_writes_a_user_library_that_reopens_and_adds_to_another_document(
     assert_eq!(user, [("Masonry".to_string(), "window.userSymbolLibrary1".to_string())]);
     // Reopened in a library panel, its symbol goes into another document.
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    assert_eq!(app.run("window.userSymbolLibrary01", json!({})), Err("no such user library".to_string()));
     app.run("window.userSymbolLibrary1", json!({})).unwrap();
     assert_eq!(last_open(&app.ui).map(|p| p.id.as_str()), Some("user/Masonry.vectorcraft"));
     let (name, lib) = SymbolLibraries::get(&app, "user/Masonry.vectorcraft").unwrap();

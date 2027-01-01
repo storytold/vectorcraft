@@ -611,18 +611,6 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(save_row(view), CommandState::new().title(tl!("Save…")).enabled(app.session.active().is_some()));
 }
 
-/// `ui.docInfo.category {category?}`: shows that category in the panel, or all of them for `""`, null or none. An
-/// unknown category is refused with the ones that exist.
-fn show_category(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    let category = crate::menus::opt_text(p, "category")?.unwrap_or_default();
-    if !category.is_empty() && !CATEGORIES.iter().any(|(id, _)| *id == category) {
-        let ids: Vec<&str> = CATEGORIES.iter().map(|(id, _)| *id).collect();
-        return Err(format!("unknown category `{category}`; one of {}", ids.join(", ")));
-    }
-    app.ui.doc_info.category = category.to_string();
-    Ok(Value::Null)
-}
-
 /// Runs the panel menu's own rows; `None` for an id that is not one of them.
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     match id {
@@ -630,7 +618,18 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
             app.ui.doc_info.selection_only = !app.ui.doc_info.selection_only;
             Some(Ok(Value::Null))
         }
-        "ui.docInfo.category" => Some(show_category(app, params)),
+        "ui.docInfo.category" => {
+            let category = match crate::menus::opt_text(params, "category") {
+                Ok(category) => category.unwrap_or_default(),
+                Err(e) => return Some(Err(e)),
+            };
+            if !category.is_empty() && !CATEGORIES.iter().any(|(id, _)| *id == category) {
+                let ids: Vec<&str> = CATEGORIES.iter().map(|(id, _)| *id).collect();
+                return Some(Err(format!("unknown category `{category}`; one of {}", ids.join(", "))));
+            }
+            app.ui.doc_info.category = category.to_string();
+            Some(Ok(Value::Null))
+        }
         _ => None,
     }
 }

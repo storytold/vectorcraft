@@ -59,7 +59,7 @@ commands:
   command-params  check the params texts of the engine's commands: fail on a parameter that a command's
                   code reads, or a test gives it, and its text does not list, on a parameter that a
                   command needs and a test leaves out, on an id that a test runs and no command has,
-                  and on a params text that cannot be read
+                  on a params text that cannot be read, and on a command of the app without one
   catalog-rows    check the language catalogs for the rows that tests need: fail on a string in a list such as
                   UI_STRINGS that a catalog has no row for (xtask/src/test_lint/catalog_rows.rs)
   icons           check the icons of the command buttons a toolbar can hold, the panels, the effects and the option
@@ -68,7 +68,7 @@ commands:
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift;
-                  both fail on a params text that cannot be read
+                  both fail on a params text that cannot be read, and on one that names a key its command never reads
   pdf-deps        verify immutable shared PDF writer, patched Krilla, usvg and jxl-oxide sources
   layers         enforce the crate dependency layering (plan/architecture.md §3), and that the engine's and the
                   interface's test crates build their dependencies with the features the two crates' own tests do
@@ -135,11 +135,13 @@ commands:
                   many pass, as JSON (default target/script-corpus/report-<time>-<pid>.json, a new
                   file); script failures never fail it, and without the corpus it skips
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
-  test262         fetch the pinned ECMAScript conformance suite into corpus/test262 (sha256
+  test262 [--update]
+                  fetch the pinned ECMAScript conformance suite into corpus/test262 (sha256
                   verified), parse its ES5 subset with vectorcraft-js and run the ES5 language
                   and built-in tests its interpreter supports and the String, Number, RegExp
-                  and Date built-ins tests, printing the counts; then fetch json2.js into
-                  corpus/json2 (sha256 verified) and run it
+                  and Date built-ins tests, printing the counts, and fail when other numbers of
+                  runs fail than xtask/test262-failures.txt has (--update writes that file); then
+                  fetch json2.js into corpus/json2 (sha256 verified) and run it
   web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site, each
                   at fonts/<sha16>/<file> with its license (the Trunk post_build hook; a no-op
                   without CRAFT_FONTS_DIR)
@@ -208,7 +210,7 @@ fn main() -> ExitCode {
         Some("version") => version::run(&root(), &rest),
         Some("whats-new") => whats_new::run(&root(), &rest),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
-        Some("test262") => test262::run_suite(),
+        Some("test262") => test262::run_suite(&rest),
         Some("web-fonts") => web_fonts::run(&root()),
         Some("-h" | "--help" | "help") | None => {
             print!("{USAGE}");

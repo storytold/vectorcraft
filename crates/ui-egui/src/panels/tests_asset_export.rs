@@ -84,6 +84,35 @@ fn close_screens(p: &Panel, ok: bool) -> bool {
 }
 
 #[test]
+fn asset_collection_groups_the_selection_unless_multiple_is_true() {
+    for (params, separate) in [(json!({"multiple": true}), true), (json!({"multiple": false}), false), (json!({}), false)] {
+        let (mut app, _, [a, b]) = app(false);
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        app.run("ui.assetExport.add", params.clone()).unwrap();
+        let mut groups: Vec<Vec<u64>> = assets(&mut app)
+            .into_iter()
+            .map(|asset| {
+                let mut nodes: Vec<_> = asset["nodes"].as_array().unwrap().iter().map(|id| id.as_u64().unwrap()).collect();
+                nodes.sort_unstable();
+                nodes
+            })
+            .collect();
+        groups.sort_unstable();
+        let expected = if separate { vec![vec![a], vec![b]] } else { vec![vec![a, b]] };
+        assert_eq!(groups, expected, "{params}");
+    }
+}
+
+#[test]
+fn asset_collection_returns_the_engine_error_without_a_selection() {
+    let (mut app, _, _) = app(false);
+    app.run("select.none", json!({})).unwrap();
+    let error = app.run("assets.add", json!({})).unwrap_err();
+    assert_eq!(app.run("ui.assetExport.add", json!({})), Err(error));
+    assert_eq!(assets(&mut app).len(), 0);
+}
+
+#[test]
 fn the_rows_are_the_shared_export_settings() {
     let (mut app, log, [a, b]) = app(true);
     app.run("assets.add", json!({"ids": [a, b]})).unwrap();

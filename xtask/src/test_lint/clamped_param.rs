@@ -30,8 +30,8 @@ const COMMANDS: [&str; 5] =
     ["crates/engine/src/cmd/", "crates/engine/src/cmd.rs", "crates/mcp/src/", "crates/ui-dialogs/src/", "crates/ui-egui/src/"];
 
 /// The functions that give the number of a key, called with the params and the key first.
-const READERS: [&str; 12] =
-    ["count_or", "f64_or", "f64_req", "given", "length_given", "number_given", "number_or", "opt", "opt_id", "opt_index", "opt_number", "whole_or"];
+const READERS: [&str; 11] =
+    ["count_or", "f64_or", "f64_req", "given", "length_given", "number_given", "number_or", "opt", "opt_index", "opt_number", "whole_or"];
 
 /// The methods that move a number into a range, or to one end of it.
 const LIMITS: [&str; 3] = ["clamp", "max", "min"];
@@ -782,13 +782,12 @@ mod tests {
         let hits = |path: &str, body: &str| hits_in(path, &format!("fn shot(p: &Value) -> Result<f64, String> {{\n    {body}\n}}\n")).len();
         for (path, body) in [
             ("crates/mcp/src/headless.rs", "let scale = opt(p, \"scale\", Value::as_f64, \"a number\")?.unwrap_or(1.0).clamp(0.01, 16.0);"),
-            ("crates/ui-egui/src/print.rs", "let id = opt_id(p, \"id\")?.map(|id| id.min(limit));"),
             ("crates/ui-egui/src/print.rs", "let copies = opt_index(p, \"copies\")?.map(|n| n.max(1));"),
             ("crates/ui-egui/src/print.rs", "let angle = crate::menus::opt_number(p, \"angle\")?.map(|a| a.min(90.0));"),
         ] {
             assert_eq!(hits(path, body), 1, "{body}");
             // The same value without the limit.
-            let limits = [".clamp(0.01, 16.0)", ".map(|n| n.max(1))", ".map(|a| a.min(90.0))", ".map(|id| id.min(limit))"];
+            let limits = [".clamp(0.01, 16.0)", ".map(|n| n.max(1))", ".map(|a| a.min(90.0))"];
             let plain = limits.iter().fold(body.to_owned(), |body, limit| body.replace(limit, ""));
             assert_ne!(plain, body);
             assert_eq!(hits(path, &plain), 0, "{plain}");

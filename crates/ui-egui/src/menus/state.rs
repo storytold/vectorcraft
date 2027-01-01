@@ -614,9 +614,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         id if id == crate::closed_docs::LAST || crate::closed_docs::is_slot(id) => crate::closed_docs::of_command(app, id).is_some(),
         "file.clearRecent" => !app.ui.recent_files.is_empty() || !app.session.closed_documents().is_empty(),
         "help.clearRecentCommands" => !app.ui.recent_commands.is_empty() || !app.ui.command_uses.is_empty(),
-        id if id.starts_with("type.recentFont") => {
-            document_shown() && id["type.recentFont".len()..].parse::<usize>().is_ok_and(|n| n >= 1 && n <= app.recent_fonts().len())
-        }
+        id if id.starts_with("type.recentFont") => document_shown() && recent_font_slot(app, id).is_some(),
         id if saved_selection_slot(id).is_some() => document_shown() && saved_selection_name(app, id).is_some(),
         id if saved_view_slot(id).is_some() => document_shown() && saved_view(app, id).is_some(),
         // Read only by [`needs_document`]: `why_off` answers for Expand from [`expand_dialog_off`].

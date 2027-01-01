@@ -189,6 +189,22 @@ fn a_run_goes_on_in_the_scope_of_the_caller_that_answers_its_dialog() {
     }
 }
 
+/// Whether a run started under automation roots does not change with the caller that answers its dialog.
+#[test]
+fn a_run_started_under_automation_roots_or_not_whoever_answers_its_dialog() {
+    let dir = vectorcraft_testkit::TempDir::new("script-start-scope");
+    let roots = crate::file_access::AutomationRoots::new(&[&dir], &[&dir]).unwrap();
+    for started in [true, false] {
+        let mut s = one_doc();
+        assert!(!s.script_started_confined(), "no script runs");
+        crate::file_access::confine(roots.as_ref().filter(|_| started), || framed(&mut s, "confirm('Go?'); confirm('On?');"));
+        assert_eq!(s.script_started_confined(), started);
+        crate::file_access::confine(roots.as_ref().filter(|_| !started), || assert!(s.script_answer(DialogAnswer::Confirm(true))));
+        assert!(pump(&mut s).is_none(), "the run waits at its second confirm");
+        assert_eq!(s.script_started_confined(), started);
+    }
+}
+
 /// A file that the run has open outside the automation roots keeps what the script wrote before an answer given in them,
 /// and takes no more writes; one open for reading gives no more of its text. After a person's answer both go on.
 #[test]
