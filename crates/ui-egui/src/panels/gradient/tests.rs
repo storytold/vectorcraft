@@ -2856,6 +2856,39 @@ fn a_slider_drag_moves_the_stop_of_each_selected_ramp() {
     assert_eq!(ramps_of(&rig.app(), ids), original);
 }
 
+/// A marker dragged away and back to its place edits no ramp: the other ramp has that stop, or that midpoint, elsewhere.
+#[test]
+fn a_marker_dragged_back_to_its_place_leaves_each_selected_ramp_as_it_was() {
+    let cases = [
+        ("a stop moved along the slider", "Color stop 2 of 4", vec2(30.0, 0.0), (Some(1), None)),
+        ("a stop pulled off the slider", "Color stop 2 of 4", vec2(0.0, 300.0), (Some(1), None)),
+        ("a diamond", "Midpoint 2", vec2(10.0, 0.0), (None, Some(1))),
+    ];
+    for (what, marker, by, selected) in cases {
+        let (mut app, ids) = two_ramps();
+        app.run("paint.editGradient", json!({"ids": [ids[1].0], "stop": {"index": 1, "midpoint": 0.3}, "stroke": false})).unwrap();
+        let original = ramps_of(&app, ids);
+        let (undo, ran) = (app.session.doc().unwrap().history.undo.len(), app.session.journal.len());
+        let mut rig = Rig::new(app);
+        let from = rig.at(marker);
+        rig.fixture.drag_hold_at(from, by);
+        let away = ramps_of(&rig.app(), ids);
+        assert!(away[0] != original[0] && away[1] != original[1], "{what}: the drag shows the change in both ramps");
+
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+        assert_eq!(ramps_of(&rig.app(), ids), original, "{what}, held at its place");
+
+        rig.fixture.release_at(from);
+        let app = rig.app();
+        assert_eq!(ramps_of(&app, ids), original, "{what}, released at its place");
+        assert!(!app.session.in_interaction(), "{what}: the release ends the preview");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "{what} adds no undo step");
+        let edits = app.session.journal.since(ran).iter().filter(|(command, _)| !command.starts_with("gradient.select")).collect::<Vec<_>>();
+        assert_eq!(edits, Vec::<&(String, Value)>::new(), "{what} runs no edit");
+        assert_eq!((app.session.selected_stop(), app.session.selected_gradient_midpoint()), selected, "{what} stays selected");
+    }
+}
+
 /// On the slider a click adds a stop, an Alt drag copies one or exchanges its color with that of the stop it ends on, and
 /// a drag off the slider removes one. Each selected ramp keeps its other stops, and the gesture is one undo step.
 #[test]

@@ -936,6 +936,10 @@ impl Tool for GradientTool {
             _ => {
                 let step = if mods.shift { NUDGE_BIG } else { NUDGE };
                 let offset = (stops[i].offset + if key == ToolKey::Left { -step } else { step }).clamp(0.0, 1.0);
+                // A stop at the end of the bar stays there, and so do the matching stops of the other gradients.
+                if offset == stops[i].offset {
+                    return vec![];
+                }
                 (json!({ "index": i, "offset": offset }), move_stop(stops, i, offset).1)
             }
         };

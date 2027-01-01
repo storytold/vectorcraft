@@ -1257,7 +1257,8 @@ fn move_shown_stop(app: &mut VectorcraftApp, stops: &[GradientStop], index: usiz
 }
 
 /// Run the `stop` edits `edits` of the active proxy's paint after the steps `joined` ([`preview_steps`]). Each targeted
-/// gradient changes the stop of its own that goes with the one named (`matching`), and freeform art stays as it is.
+/// gradient changes the stop of its own that goes with the one named (`matching`), and freeform art stays as it is. With
+/// no step to run, the preview of a drag shows the document as it was, and the release ends it without an undo step.
 fn run_stop_edits(app: &mut VectorcraftApp, joined: (Value, Vec<Value>), edits: Vec<Value>, phase: Live) -> Result<(), String> {
     let stroke = !app.session.fill_active;
     let (mut batch, mut steps) = joined;
@@ -1266,8 +1267,18 @@ fn run_stop_edits(app: &mut VectorcraftApp, joined: (Value, Vec<Value>), edits: 
         stop["skipFreeform"] = json!(true);
         json!({"command": "paint.editGradient", "params": {"stop": stop, "keepModel": true, "stroke": stroke}})
     }));
-    if steps.len() == 1 && batch == json!({}) {
-        return super::try_live_run(app, "Gradient", "paint.editGradient", steps[0]["params"].take(), phase);
+    if steps.is_empty() && phase == Live::Released {
+        // A canvas press in the same pass can have ended the preview already (`committed_preview`).
+        if !std::mem::take(&mut app.canvas.committed_preview) {
+            crate::edits::end_preview(app, CancelReason::Unchanged);
+        }
+        return Ok(());
+    }
+    if let [step] = steps.as_mut_slice()
+        && batch == json!({})
+        && let Some(command) = step["command"].as_str().map(str::to_owned)
+    {
+        return super::try_live_run(app, "Gradient", &command, step["params"].take(), phase);
     }
     batch["commands"] = json!(steps);
     super::try_live_run(app, "Gradient", "command.batch", batch, phase)
@@ -2542,9 +2553,12 @@ fn midpoint_edit(before: &GradientStops, after: &GradientStops, selected: Option
 }
 
 /// The stop of `before` that `after` moves, by its index in `before`, and its new location, when `after` moves only
-/// `selected`, a stop of `after`. Its tag names it, since the move can change its index. A stop dragged back to its
-/// place counts as moved there. An added, copied, removed or swapped stop gives `None`.
+/// `selected`, a stop of `after`. Its tag names it, since the move can change its index. An added, copied, removed or
+/// swapped stop gives `None`, and so does an `after` that is the same as `before`.
 fn location_edit(before: &GradientStops, after: &GradientStops, selected: Option<StopRef>) -> Option<(usize, f32)> {
+    if after == before {
+        return None;
+    }
     let Some(StopRef::Color(at)) = selected else { return None };
     let moved = *after.color.get(at)?;
     let index = usize::try_from(moved.tag).ok()?.checked_sub(1)?;
@@ -2669,11 +2683,12 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
             && crate::edits::removed_preview_may_commit(app, ramp.id)
     });
     apply_edits(app, &out.edit, EditPath::Preview, |app, s: &GradientStops, phase| {
-        if let Some((index, midpoint)) = midpoint_edit(&given, s, out.selected) {
-            edit_midpoint(app, index, midpoint, phase);
-        } else {
-            let base = app.ui.gradient_panel.begun.clone().unwrap_or_else(|| stops.clone());
-            write_ramp(app, &g.gradient, &base, s, spots.as_ref(), out.selected, phase);
+        let base = app.ui.gradient_panel.begun.clone().unwrap_or_else(|| stops.clone());
+        // A diamond back at its place leaves the midpoint of every gradient as it was.
+        let back = *s == editor_stops(&shown_stops(app, &base));
+        match midpoint_edit(&given, s, out.selected) {
+            Some((index, midpoint)) if !back => edit_midpoint(app, index, midpoint, phase),
+            _ => write_ramp(app, &g.gradient, &base, s, spots.as_ref(), out.selected, phase),
         }
         app.ui.gradient_panel.previewed = (phase == Live::Dragging).then(|| s.clone());
     });

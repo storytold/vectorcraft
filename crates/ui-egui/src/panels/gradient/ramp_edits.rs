@@ -49,8 +49,8 @@ impl Ramp {
 }
 
 /// The `stop` edits of `paint.editGradient` that turn `before`, the slider's stops of a gradient with the stops `base`,
-/// into `after`. Each edit counts the stops as the edits ahead of it leave them. `None` when such edits do not give
-/// those stops.
+/// into `after`. Each edit counts the stops as the edits ahead of it leave them. Stops that stay as they are take no
+/// edit. `None` when such edits do not give those stops.
 pub(super) fn stop_edits(base: &[GradientStop], before: &GradientStops, after: &GradientStops) -> Option<Vec<Value>> {
     let (before, after) = (&before.color, &after.color);
     if let Some((i, j)) = swapped(before, after) {
@@ -95,10 +95,6 @@ pub(super) fn stop_edits(base: &[GradientStop], before: &GradientStops, after: &
         if stop.midpoint != shown.midpoint {
             ramp.edits.push(json!({ "index": i, "midpoint": shown.midpoint }));
         }
-    }
-    // A drag back to where it began shows the gradient as it was.
-    if ramp.edits.is_empty() {
-        ramp.edits.push(json!({ "index": 0, "offset": base.first()?.offset }));
     }
     Some(ramp.edits)
 }
@@ -178,7 +174,7 @@ mod tests {
         let want = json!([{ "action": "remove", "index": 0 }, { "index": 1, "offset": 0.75 }, { "index": 0, "midpoint": 0.3_f32 }]);
         assert_eq!(changed.map(Value::from), Some(want));
         let unchanged = edits(&[0.0, 1.0], |_| ());
-        assert_eq!(unchanged, Some(vec![json!({ "index": 0, "offset": 0.0 })]), "the preview shows the gradient as it was");
+        assert_eq!(unchanged, Some(vec![]), "an edit of any stop would also change the gradients where that stop is elsewhere");
     }
 
     #[test]

@@ -473,6 +473,24 @@ fn delete_and_arrows_act_on_the_selected_stop() {
     assert_eq!(a[1], GradientTool::select_stop(1));
 }
 
+/// An edit that puts a stop where it already is would move the matching stop of another gradient there.
+#[test]
+fn an_arrow_key_toward_the_end_of_the_bar_that_a_stop_is_at_edits_no_gradient() {
+    let (d, s) = graded(three());
+    let p = paint();
+    let mut cx = cx(&d, &s, &p);
+    let mut t = GradientTool::default();
+    for (stop, outward, inward) in [(0, ToolKey::Left, ToolKey::Right), (2, ToolKey::Right, ToolKey::Left)] {
+        cx.gradient_stop = Some(stop);
+        for mods in [Mods::default(), SHIFT] {
+            assert!(t.claims_key(&cx, outward), "the key does nothing else: stop {stop}, {mods:?}");
+            assert_eq!(t.key(&cx, outward, mods), vec![], "stop {stop}, {mods:?}");
+            let a = t.key(&cx, inward, mods);
+            assert_eq!(one_stop(exec(&a[0]).1, "offset").0, Some(stop as u64), "the other arrow moves the stop: {mods:?}");
+        }
+    }
+}
+
 #[test]
 fn a_click_inside_the_art_applies_the_gradient_from_there() {
     let (d, id) = doc_with_rect();
