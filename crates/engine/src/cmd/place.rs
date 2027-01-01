@@ -1501,7 +1501,7 @@ fn pdf_art(
     // as stored, as a VectorCraft document's do.
     if alone
         && let Some(base) = base
-        && let Some(_reading) = document::Reading::enter(bytes)
+        && let Some(_resolving) = document::resolving(bytes)
     {
         let links = super::links::resolve(&mut doc, base, false, false);
         fileio::clear_resolved_preview_notices(&doc, &mut warnings);

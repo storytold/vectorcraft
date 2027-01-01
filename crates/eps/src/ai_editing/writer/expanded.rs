@@ -496,6 +496,7 @@ impl<'a> Writer<'a> {
     /// had a piece of it, and that charge falls to what baking made of the pieces that there are.
     /// Art placed at the document's own size ([`Self::places_at_full_size`]) is looked through with its
     /// opacity masks ([`Self::node_on_canvas`]), which count then too.
+    #[inline(never)]
     fn place_expanded_instance(&mut self, n: &Node, symbol: &str, xf: Affine, source: &Arc<Node>, on_layers: bool) -> Option<(Arc<Node>, StyledMap)> {
         let live = self.placing_doc(symbol);
         let full = self.places_at_full_size(symbol);
