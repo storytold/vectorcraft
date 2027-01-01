@@ -4429,9 +4429,10 @@ impl<'a> Inked<'a> {
     /// `clip`.
     fn of(doc: &'a Document, art: &[Node], o: &FlattenOptions, (region, clip): (Rect, Option<&PathData>), scale: f64) -> Self {
         let overprints = o.composited_overprints(doc);
+        let holds_plates = !o.process_images && (o.makes_ink_images(doc) || o.no_transparency.is_some());
         let mut printing = |d: &Document, art: &Node, spots: &mut spots::Spots, most: usize| {
             spots.overprints = overprints.clone();
-            if o.process_images {
+            if !holds_plates {
                 // An image without plates only notes whether an ink prints in it, as [`prints_spots`] tells.
                 return printed_inks(d, art, spots, (region, clip), (scale.min(2.0), true), 1).ok();
             }
@@ -4746,7 +4747,10 @@ fn printed_inks(
             made_art: Some(raster_art()),
             ..Default::default()
         };
-        let drawn = vectorcraft_render::Renderer::for_pictures().render_region_with(&isolated_doc(d, vec![art]), region, scale, &opts);
+        // These pixels are not written, so a Rasterize effect that falls back in them is not counted.
+        let drawn = vectorcraft_render::without_rasterize_band_fallbacks(|| {
+            vectorcraft_render::Renderer::for_pictures().render_region_with(&isolated_doc(d, vec![art]), region, scale, &opts)
+        });
         vectorcraft_doc::cancel::check().map(|()| (spots::coverage(&drawn.pixels), drawn.width.max(1) as usize))
     };
     let shown = match clip {
