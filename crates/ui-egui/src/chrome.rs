@@ -393,13 +393,13 @@ mod slot_tests {
             assert_eq!(places(&panel), before, "the labels stay where they are");
             if !replayed {
                 let link = craft::ui::contract::Role::LINK;
-                for (at, label) in labels.iter().enumerate() {
-                    panel.focus_role(label, link);
-                    assert!(panel.focused_role(label, link), "{label} has the keyboard focus");
-                    let mut one = all(false);
-                    one[at] = vec![true];
-                    assert_eq!(lines(&mut panel), one, "only {label}, with the keyboard focus, has its line");
-                }
+                // "Stroke:" and "Opacity:" label a field, and a field's label takes no keyboard focus.
+                panel.focus_role("Style:", link);
+                assert!(panel.focused_role("Style:", link), "Style: has the keyboard focus");
+                assert_eq!(lines(&mut panel), [vec![false], vec![false], vec![true], vec![false]], "only Style: has its line");
+                panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+                assert!(panel.focused_role("Transform", link), "Tab goes from Style: to Transform");
+                assert_eq!(lines(&mut panel), [vec![false], vec![false], vec![false], vec![true]], "only Transform has its line");
             }
             set(&panel, "uiContrast", json!("high"));
             assert_eq!(lines(&mut panel), all(true), "with high contrast the labels keep their line");
