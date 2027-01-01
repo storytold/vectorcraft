@@ -223,7 +223,7 @@ mod tests {
     /// far from every id and next to one, and a key that the command does not take, in its parameters and
     /// inside one of them.
     #[test]
-    fn no_panic_fails_on_a_call_that_reaches_no_command() {
+    fn no_panic_fails_on_a_call_that_runs_no_command() {
         let mut s = session();
         for (id, params, named) in [
             ("no.such.command", json!({}), "`no.such.command`"),

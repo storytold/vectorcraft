@@ -21,6 +21,7 @@
 use std::collections::HashSet;
 
 use super::command_params::after;
+use super::counted_rows::is_there;
 use super::flow::{Callable, binding, closure_around, path_start, plain_let, receiver, std_drop};
 use super::unheld_answer::needs_none;
 use super::{File, block_close, command_specs, contains, dropped_frame, is_ident, literals_in, mask, matching, skip_ws, words};
@@ -122,7 +123,8 @@ pub(super) fn gives_none(m: &[u8], at: usize) -> bool {
 /// Whether an assertion needs the call at `at` to give `None` ([`needs_none`]), directly or through a local. The
 /// assertion on a local has to run whenever the call does ([`runs_with`]). Only the first use of a mutable local can
 /// show what the call gave it.
-pub(super) fn expects_none(m: &[u8], all: &[Callable], at: usize) -> bool {
+pub(super) fn expects_none(file: &File, all: &[Callable], at: usize) -> bool {
+    let m = &file.m;
     let Some(next) = after(m, at) else { return false };
     let (value, start) = ((receiver(m, at).0, next), statement(m, at));
     let local = m[start..].starts_with(b"let ").then(|| plain_let(m, start)).flatten().filter(|&(_, given)| given == value);
@@ -133,17 +135,20 @@ pub(super) fn expects_none(m: &[u8], all: &[Callable], at: usize) -> bool {
                 let (of, source) = binding(m, all, &name, at)?;
                 (of == start).then_some((at, source.is_some()))
             });
-            let needs_it = |(at, has_source): (usize, bool)| has_source && runs_with(m, all, start, at) && needs_none(m, (at, at + name.len()));
+            let needs_it = |(at, has_source): (usize, bool)| has_source && runs_with(file, all, next, at) && needs_none(m, (at, at + name.len()));
             if mutable { uses.next().is_some_and(needs_it) } else { uses.any(needs_it) }
         })
 }
 
-/// Whether the code at `at` runs whenever the statement at `start` before it does: both are in the same block and the
-/// same closure, and no `return`, `break` or `continue` is between them.
-fn runs_with(m: &[u8], all: &[Callable], start: usize, at: usize) -> bool {
-    block_close(m, start) == block_close(m, at)
-        && closure_around(m, all, start) == closure_around(m, all, at)
-        && [b"return".as_slice(), b"break", b"continue"].iter().all(|word| words(m, word, start, at).is_empty())
+/// Whether the code at `at` runs whenever the call that ends at `from` before it does: both are in the same block and the
+/// same closure, no `cfg` covers only the code at `at`, and no `return`, `break`, `continue` or `?` is between them.
+fn runs_with(file: &File, all: &[Callable], from: usize, at: usize) -> bool {
+    let m = &file.m;
+    block_close(m, from) == block_close(m, at)
+        && closure_around(m, all, from) == closure_around(m, all, at)
+        && is_there(file, at, from)
+        && !m[from..at].contains(&b'?')
+        && [b"return".as_slice(), b"break", b"continue"].iter().all(|word| words(m, word, from, at).is_empty())
 }
 
 /// Where the code has the answer of the run at `at`: that call, or the outermost call of a function in
@@ -340,6 +345,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
             "let id = close(&mut s);\nif id.is_none() {\n    assert!(id.is_none());\n}",
             "let id = close(&mut s);\nif id.is_some() {\n    return;\n}\nassert!(id.is_none());",
             "let id = close(&mut s);\nlet check = || assert!(id.is_none());",
+            "let id = close(&mut s);\nother(&mut s)?;\nassert!(id.is_none());",
+            "let id = close(&mut s);\n#[cfg(unix)]\nassert!(id.is_none());",
             "let mut id = close(&mut s);\nif open {\n    assert!(id.is_none());\n}\nid = Some(3);",
         ] {
             assert_eq!(notes(&format!("{close}{dropped}")), [DROPPED], "{dropped}");
@@ -354,6 +361,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
             "assert_eq!(None, close(&mut s), \"closes nothing\");",
             "let id = close(&mut s);\nassert!(id.is_none());",
             "let id = close(&mut s);\nassert_eq!(None, id);",
+            "let id = close(session()?);\nassert!(id.is_none());",
             "let mut id = close(&mut s);\nassert!(id.is_none());\nid = Some(3);",
             "let id = close(&mut s);\nif open {\n    check(&s);\n}\nassert!(id.is_none());",
             "if open {\n    let id = close(&mut s);\n    assert!(id.is_none());\n}",

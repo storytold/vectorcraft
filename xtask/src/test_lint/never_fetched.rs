@@ -10,8 +10,9 @@
 //! so when the block of the message goes on with a `return`, a `continue`, a `break` or a `None`, or when the
 //! function prints the message instead of running a check. An assertion after the loop of a `continue` or a
 //! `break` does not change this, because a count of failures is 0 without the files too. A message does not
-//! count when the code after it in its block fails the test: an assertion, a `panic!` or an `Err`. The rule also
-//! leaves out a test that is ignored with a reason, because a person or a command starts it.
+//! count when the code after it in its block fails the test: an assertion, a `panic!` or an `Err` that the code
+//! gives. An `Err` in a pattern, as in `if let Err(e) = tidy()`, only reads a result. The rule also leaves out a
+//! test that is ignored with a reason, because a person or a command starts it.
 //!
 //! `cargo xtask test-lint` reads all tests and all workflows on every run ([`all`]), so a change that takes
 //! the command out of a workflow is reported at the test that needs it. The rule does not read the commands
@@ -21,13 +22,14 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::flow::{Callable, callables, called, holder, is_declared};
+use super::command_params::after;
+use super::flow::{Callable, callables, called, closure_around, holder, is_declared};
 use super::unseeded_random::is_workflow;
 use super::{
-    File, Hit, MAX_FILE, Rule, allows, block_marks, calls_at, checks_itself, deeper_lines, enclosing_open, fold_block, git_search,
+    File, Hit, MAX_FILE, Rule, allows, block_marks, calls_at, checks_itself, command_word, deeper_lines, enclosing_open, fold_block, git_search,
     ignored_with_reason, in_regions, is_allowed, is_assert_macro, is_helper_call, is_ident, is_scanned, literals_in, macro_args, macro_calls,
-    matching, open_quote, parallel, quoted_scalar, read_small, runs_instead, shell_code, shell_separators, shell_words, skip_ws, unescape, words,
-    workflow_code,
+    matching, open_quote, parallel, quoted_scalar, read_small, runs_instead, shell_assignment, shell_code, shell_separators, shell_words, skip_ws,
+    unescape, words, workflow_code,
 };
 
 /// How a message names a command.
@@ -35,6 +37,9 @@ const XTASK: &str = "cargo xtask";
 
 /// The macros that a test writes a message with.
 const PRINTS: &[&str] = &["print", "println", "eprint", "eprintln"];
+
+/// The programs that run the command in their arguments, each with the letters of its options that take the next word.
+const RUNNERS: &[(&str, &str)] = &[("env", "Cu"), ("nice", "n"), ("nohup", ""), ("sudo", "CDRTUghprtu"), ("timeout", "ks"), ("xvfb-run", "efnpsw")];
 
 /// A command of `cargo xtask` with what comes after it: `["corpus", "--affinity"]`.
 type Run = Vec<String>;
@@ -87,9 +92,23 @@ fn is_skip(file: &File, all: &[Callable], at: usize, close: usize) -> bool {
     let end = block.filter(|_| !is_arm).and_then(|open| matching(m, open)).unwrap_or(close);
     in_regions(&file.regions, at)
         && !checks_itself(m, close, end)
-        && words(m, b"Err", close, end).is_empty()
+        && !gives_err(m, all, (at, close), end)
         && !by_hand()
         && skips_checks(file, all, at, close, end)
+}
+
+/// Whether the code after the message in `at..=close` gives an `Err(…)` in its block, which ends at `end`, alone or in
+/// another value. In a pattern, as in `if let Err(e) = tidy()`, an `Err` only reads a result, and one in another
+/// closure goes to what calls that closure.
+fn gives_err(m: &[u8], all: &[Callable], (at, close): (usize, usize), end: usize) -> bool {
+    words(m, b"Err", close, end).into_iter().any(|err| {
+        // The outermost brackets that hold it in its block: those of `Some(Err(e))`.
+        let outer = std::iter::successors(enclosing_open(m, err), |&open| enclosing_open(m, open)).take_while(|&open| m[open] != b'{').last();
+        let next = outer.map_or_else(|| after(m, err), |open| matching(m, open).map(|close| skip_ws(m, close + 1)));
+        // After a pattern comes a `=`, a `|` or an `if`.
+        let is_given = next.and_then(|next| m.get(next)).is_some_and(|c| b";},?.".contains(c));
+        is_given && closure_around(m, all, err) == closure_around(m, all, at)
+    })
 }
 
 /// Whether the code passes over checks where it prints the message in `at..=close`, whose block ends at `end`: the
@@ -227,19 +246,48 @@ fn runs_in(script: &str) -> Vec<Run> {
     runs
 }
 
-/// Adds the `cargo xtask` commands that one command of a pipeline runs to `runs`. A program such as `timeout` runs the
-/// command in its arguments, so the first of `cargo`, a shell, `echo` and `printf` in the command decides. The last two
-/// only print their arguments.
+/// Adds the `cargo xtask` commands that one command of a pipeline runs to `runs`.
 fn read_command(command: &str, runs: &mut Vec<Run>) {
-    let words = shell_words(command);
-    let decides = |name: &str| matches!(name, "cargo" | "echo" | "printf") || runs_scripts(name);
-    let Some(at) = words.iter().position(|word| decides(name_of(word))) else { return };
-    let (program, args) = (name_of(words[at]), without_redirects(&words[at + 1..]));
-    match program {
-        "echo" | "printf" => {}
-        "cargo" => runs.extend(xtask_run(&args)),
-        _ => runs.extend(script_argument(program, &args).map_or(vec![], |script| runs_in(&script))),
+    let words = without_redirects(&shell_words(command));
+    let Some(at) = program_at(&words) else { return };
+    let (program, args) = (name_of(words[at]), &words[at + 1..]);
+    if program == "cargo" {
+        runs.extend(xtask_run(args));
+    } else {
+        runs.extend(script_argument(program, args).map_or(vec![], |script| runs_in(&script)));
     }
+}
+
+/// Where the program that a command runs is among its words, when it is `cargo` or a shell. A keyword, an assignment, a
+/// variable, an option and a program of [`RUNNERS`] with what it gets can come before it. Every other program only gets
+/// the words after it as arguments.
+fn program_at(words: &[&str]) -> Option<usize> {
+    let (mut at, mut takes) = (0, None);
+    while let Some(&word) = words.get(at) {
+        let name = name_of(word);
+        if name == "cargo" || runs_scripts(name) {
+            return Some(at);
+        }
+        let runner = RUNNERS.iter().find(|(runner, _)| *runner == name);
+        takes = runner.map(|&(_, letters)| letters).or(takes);
+        // What a runner can get before the command: a duration, or an assignment in quotes.
+        let is_given = takes.is_some() && (word.starts_with(|c: char| c.is_ascii_digit()) || shell_assignment(word.trim_start_matches(['"', '\''])));
+        at += if word.starts_with('-') {
+            1 + usize::from(takes.is_some_and(|letters| takes_next(word, letters)))
+        } else if runner.is_some() || is_given || name.starts_with('$') || command_word(word).is_none() {
+            1
+        } else {
+            // The commands of a function start after its `{`, and those of a `case` after a label.
+            words[at..].iter().position(|word| *word == "{" || word.ends_with(')'))? + 1
+        };
+    }
+    None
+}
+
+/// Whether the option `word` takes the next word as its value. `letters` are those of the options with a value, so `-u`
+/// and `-Eu` of `sudo` take the next word, and `-uroot` does not.
+fn takes_next(word: &str, letters: &str) -> bool {
+    !word.starts_with("--") && word.find(|c: char| letters.contains(c)).is_some_and(|at| at + 1 == word.len())
 }
 
 /// The arguments of a command without its redirections and their targets.
@@ -452,6 +500,15 @@ mod tests {
             "        run: timeout 30m /bin/bash -o pipefail -c 'cargo xtask corpus --affinity'",
             "        run: bash --noprofile -euo pipefail -c 'cargo xtask corpus --affinity'",
             "        run: env SUITE=all nice cargo xtask corpus --affinity",
+            "        run: env \"RUSTFLAGS=-C debuginfo=0\" cargo xtask corpus --affinity",
+            "        run: timeout -s KILL \"$LIMIT\" cargo xtask corpus --affinity",
+            "        run: sudo -E cargo xtask corpus --affinity",
+            "        run: sudo -u runner cargo xtask corpus --affinity",
+            "        run: sudo -urunner cargo xtask corpus --affinity",
+            "        run: time -p cargo xtask corpus --affinity",
+            "        run: if ! cargo xtask corpus --affinity; then exit 1; fi",
+            "        run: |\n          fetch() { cargo xtask corpus --affinity; }\n          fetch\n",
+            "        run: case $SUITE in affinity) cargo xtask corpus --affinity ;; esac",
             "        run: |\n          case $SUITE in\n            affinity) cargo xtask corpus --affinity ;;\n          esac\n",
             "        run: |\n          set -e\n          cargo xtask corpus --affinity\n          cargo test -p affinity",
             "        run: |\n          cargo xtask corpus \\\n            --affinity\n",
@@ -516,6 +573,9 @@ mod tests {
             "        run: printf 'cargo xtask test262\\n'",
             "        run: env LC_ALL=C printf '%s\\n' cargo xtask test262",
             "        run: timeout 5 echo cargo xtask test262",
+            "        run: sudo -E echo cargo xtask test262",
+            "        run: git ls-files -- cargo xtask test262",
+            "        run: timeout 5 git ls-files -- cargo xtask test262",
             "        run: grep 'cargo xtask test262' README.md",
             "        run: gh issue comment 1 --body \"run cargo xtask test262\"",
             "        run: |\n          gh issue comment 1 --body \"Please\n          run cargo xtask test262\"",
@@ -577,6 +637,14 @@ mod tests {
             "'roots: for root in roots() {\n    for folder in folders(&root) {\n        if folder.exists() {\n            \
              assert_eq!(failures(&folder), 0);\n            continue 'roots;\n        }\n    }\n    \
              println!(\"run cargo xtask test262\");\n}",
+            // An `Err` that the code only reads, or that another closure gives.
+            "let Some(root) = suite_root() else {\n    println!(\"run cargo xtask test262\");\n    \
+             if let Err(e) = tidy() {\n        eprintln!(\"{e}\");\n    }\n    return;\n};\nassert_eq!(failures(&root), 0);",
+            "let Some(root) = suite_root() else {\n    println!(\"run cargo xtask test262\");\n    match (tidy(), clean()) {\n        \
+             (Ok(()), Ok(())) => {}\n        (Err(e), _) | (_, Err(e)) => eprintln!(\"{e}\"),\n    }\n    return;\n};\n\
+             assert_eq!(failures(&root), 0);",
+            "let Some(root) = suite_root() else {\n    println!(\"run cargo xtask test262\");\n    \
+             tidy().or_else(|e| if e.is_empty() { Ok(()) } else { Err(e) }).ok();\n    return;\n};\nassert_eq!(failures(&root), 0);",
             // The count is 0 without the files too.
             "let mut failed = 0;\nfor root in roots() {\n    if !root.exists() {\n        println!(\"run cargo xtask test262\");\n        \
              break;\n    }\n    failed += failures(&root);\n}\nassert_eq!(failed, 0);",
@@ -620,6 +688,9 @@ mod tests {
             "if !root.exists() {\n    eprintln!(\"run cargo xtask test262\");\n    assert!(!required);\n    return;\n}",
             "eprintln!(\"run cargo xtask test262\");\nassert!(root.exists());",
             "if !root.exists() {\n    eprintln!(\"run cargo xtask test262\");\n    return Err(\"no suite\".into());\n}",
+            "if !root.exists() {\n    eprintln!(\"run cargo xtask test262\");\n    if required {\n        return Err(\"no suite\".into());\n    }\n    \
+             return Ok(());\n}",
+            "if !root.exists() {\n    eprintln!(\"run cargo xtask test262\");\n    return Some(Err(\"no suite\"));\n}",
             "assert!(root.exists());\nprintln!(\"to write the table, run cargo xtask tables\");",
             "if failures > 0 {\n    eprintln!(\"run cargo xtask test262\");\n}\nassert_eq!(failures, 0);",
             "println!(\"run cargo xtask test262\");\nfor root in roots() {\n    if !root.exists() { continue; }\n    read_suite(&root);\n}",

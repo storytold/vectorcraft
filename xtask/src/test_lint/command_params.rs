@@ -919,7 +919,7 @@ fn losing(file: &File, all: &[Callable], ready: &Ready) -> Option<Vec<usize>> {
     }
     let (mut lost, mut expected, mut followed) = (vec![], false, HashSet::new());
     while let Some(at) = calls.pop() {
-        if expects_none(m, all, at) {
+        if expects_none(file, all, at) {
             expected = true;
             continue;
         }

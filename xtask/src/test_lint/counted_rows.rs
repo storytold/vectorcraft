@@ -167,8 +167,8 @@ fn length_is_asserted(m: &[u8], (from, to): (usize, usize), count: i128, is_leng
     })
 }
 
-/// Whether each build with the code at `pos` has the declaration at `at`: no `cfg` covers only the declaration.
-fn is_there(file: &File, at: usize, pos: usize) -> bool {
+/// Whether each build with the code at `pos` also has the code at `at`: no `cfg` covers only the code at `at`.
+pub(super) fn is_there(file: &File, at: usize, pos: usize) -> bool {
     let here = cfgs_at(&file.cfgs, pos);
     cfgs_at(&file.cfgs, at).iter().all(|gate| here.contains(gate))
 }
