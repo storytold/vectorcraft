@@ -8063,40 +8063,52 @@ fn placed_pages_of_one_file_keep_images_of_their_own() {
     assert!(keys.iter().all(|k| r.doc.images.contains_key(k)) && r.doc.images.len() == 2, "{keys:?}");
 }
 
-/// A placed file's preview has straight alpha in the data of the app the format comes from, and colors
-/// multiplied by their alpha in other data.
+/// A placed file's preview has straight alpha in the data of the app the format comes from and in
+/// VectorCraft's whose header says so, and colors multiplied by their alpha in other data.
 #[test]
 fn a_placed_files_preview_keeps_the_colors_of_its_translucent_pixels() {
+    use crate::ai_editing::{CREATOR_TEXT, STRAIGHT_PREVIEWS};
+
     let preview = [&b"2 1 8 32 17 "[..], &[128, 30, 60, 120, 9, 59, 118, 194]].concat();
     let data = placed(true, "[5 0 0 -5 0 200]", "a.png", Some(&preview), "");
     let at = data.windows(15).position(|w| w == b"%%Creator: test").unwrap();
+    let illustrator = "%%Creator: Adobe Illustrator(R) 24.0";
+    let own = format!("%%Creator: {CREATOR_TEXT}");
+    let marked = format!("{own}\n%{STRAIGHT_PREVIEWS}");
+    let (straight, multiplied) = ([[30, 60, 120, 128], [59, 118, 194, 9]], [[59, 119, 239, 128], [255, 255, 255, 9]]);
     for (creator, want) in [
-        ("%%Creator: Adobe Illustrator(R) 24.0", [[30, 60, 120, 128], [59, 118, 194, 9]]),
-        ("%%Creator: test", [[59, 119, 239, 128], [255, 255, 255, 9]]),
+        (illustrator, straight),
+        ("%%Creator: test", multiplied),
+        (own.as_str(), multiplied),
+        (marked.as_str(), straight),
+        (format!("%{STRAIGHT_PREVIEWS}\n{own}").as_str(), straight),
     ] {
         let mut data = data.clone();
         data.splice(at..at + 15, creator.bytes());
         let (img, _) = pixels(&read(&data).unwrap().doc);
         assert_eq!([img.get_pixel(0, 0).0, img.get_pixel(1, 0).0], want, "{creator}");
     }
-    // Editing data without a creator line has the creator of the program around it.
+    // Editing data without a creator line takes the preview alpha convention from the program around it.
     let mut inner = data;
     inner.drain(at..at + 16);
-    let outer = b"%!PS-Adobe-3.0\n%%Creator: Adobe Illustrator(R) 24.0\n%%EndComments\n";
-    let (img, _) = pixels(&super::read_beside(&inner, true, outer, false, NameEncoding::default()).unwrap().doc);
-    assert_eq!([img.get_pixel(0, 0).0, img.get_pixel(1, 0).0], [[30, 60, 120, 128], [59, 118, 194, 9]]);
-
     let tile = "%AI3_BeginPattern: (Placed Artwork)\n(Placed Artwork) 0 0 40 40\n%AI5_BeginPlace\n%%FileType: 1\n\
                 [1 0 0 -1 0 40] 0 0 40 40 4 4 0\n(tile.png)`\n%%IncludeFile:tile.png\n\
                 %AI26_BeginPlacedObjectPreview\n1 1 4 32 17 \x40\x0f\x1e\x3c\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\nE\n%AI3_EndPattern\n";
-    let source = stream(&format!("{tile}{}", layer(""))).replacen("%%Creator: test", "%%Creator: Adobe Illustrator(R) 24.0", 1);
-    let doc = read(source.as_bytes()).unwrap().doc;
-    assert!(doc.pattern("Placed Artwork").is_some());
-    let mut images = vec![];
-    doc.visit_images(|_, im| images.push(im));
-    let [im] = images.as_slice() else { panic!("expected one pattern image") };
-    let blob = &doc.images[&im.key];
-    assert_eq!(craft_image_codecs::decode(&blob.bytes).unwrap().to_rgba8(), [15, 30, 60, 64]);
+    let source = stream(&format!("{tile}{}", layer("")));
+    for header in [illustrator, marked.as_str()] {
+        let outer = format!("%!PS-Adobe-3.0\n{header}\n%%EndComments\n");
+        let (img, _) = pixels(&super::read_beside(&inner, true, outer.as_bytes(), false, NameEncoding::default()).unwrap().doc);
+        assert_eq!([img.get_pixel(0, 0).0, img.get_pixel(1, 0).0], straight, "outer header {header}");
+
+        let source = source.replacen("%%Creator: test", header, 1);
+        let doc = read(source.as_bytes()).unwrap().doc;
+        assert!(doc.pattern("Placed Artwork").is_some(), "pattern header {header}");
+        let mut images = vec![];
+        doc.visit_images(|_, im| images.push(im));
+        let [im] = images.as_slice() else { panic!("expected one pattern image with header {header}") };
+        let blob = &doc.images[&im.key];
+        assert_eq!(craft_image_codecs::decode(&blob.bytes).unwrap().to_rgba8(), [15, 30, 60, 64], "pattern header {header}");
+    }
 }
 
 #[test]
@@ -16864,6 +16876,43 @@ fn a_placed_pdfs_objects_count_toward_the_objects_read() {
     assert_eq!(more, fewer + 1, "on a layer");
     let (more, fewer) = (read(in_symbol(two)), read(in_symbol(one)));
     assert_eq!(more, fewer + 1, "in a symbol");
+}
+
+/// The web link that a placed PDF has on its square is not art: the square comes in without a URL, on a layer and in a
+/// symbol. A link whose address is too long for an import of the PDF is no loss there either, and the symbol is kept.
+#[test]
+fn a_placed_pdf_comes_in_without_its_web_links() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    // The URL of each path in `roots`, if it has one.
+    let urls = |roots: &[Arc<Node>]| {
+        let mut found = vec![];
+        for root in roots {
+            root.walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Path { .. }) {
+                    found.push(n.url().map(String::from));
+                }
+            });
+        }
+        found
+    };
+    let (kept, too_long) = ("https://example.com/page".to_string(), format!("https://example.com/{}", "x".repeat(40_000)));
+    for (what, address, alone, losses) in [("a link", &kept, Some(kept.clone()), 0), ("a link that is left out", &too_long, None, 1)] {
+        let entries = format!("/Annots [<< /Subtype /Link /Rect [1 2 5 8] /A << /S /URI /URI ({address}) >> >>]");
+        let linked = pdf(&[PdfPage { entries, ..PdfPage::new(10.0, 10.0, "1 0 0 rg 1 2 4 6 re f") }], None);
+        let report = vectorcraft_pdf::import_with_report(&linked, &vectorcraft_pdf::ImportOptions::default()).unwrap();
+        assert_eq!(urls(&report.document.layers), [alone], "{what}, in the PDF alone");
+        assert_eq!(report.warnings.iter().filter(|w| vectorcraft_pdf::is_loss(w)).count(), losses, "{what}: {:?}", report.warnings);
+
+        let placed = read_ok(&layer(&placed_pdf(&linked, 0.0, 50.0)));
+        assert!(placed.warnings.is_empty(), "{what}: {:?}", placed.warnings);
+        assert_eq!(urls(&placed.doc.layers), [None], "{what}, on a layer");
+
+        let shown = instance("Placed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]);
+        let placed = read_ok(&with_placed_symbol(&placed_pdf(&linked, -8104.0, 8257.0), &shown));
+        assert!(placed.warnings.is_empty() && placed.unread.is_empty(), "{what}: {:?} {:?}", placed.warnings, placed.unread);
+        let [symbol] = placed.doc.symbols.as_slice() else { panic!("{what}: {} symbols", placed.doc.symbols.len()) };
+        assert_eq!(urls(std::slice::from_ref(&symbol.art)), [None], "{what}, in a symbol");
+    }
 }
 
 /// The content of a placed PDF in a symbol's art stays in the symbol, under ids of the document and

@@ -17,7 +17,8 @@
 //! - a function or a closure of the test's file that calls one of these.
 //!
 //! A function that sets the limit and runs a closure it is given counts too, at the calls that give it
-//! one of these calls in that closure. The body of a closure or a nested function counts where it runs, not
+//! one of these calls in that closure. A closure or a function of the test's file comes before such a function
+//! of another file with the same name. The body of a closure or a nested function counts where it runs, not
 //! where it is written.
 //!
 //! The rule leaves out a function that is in another folder of the crate than the limit, as reading a
@@ -26,6 +27,7 @@
 //! the helpers of other test files, methods, a limit that a guard value sets, and threads that the code
 //! under test starts in another way.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::flow::{
@@ -115,7 +117,7 @@ pub(super) fn threads(files: &[(String, String)]) -> Threads {
         let own = entries(path, &m);
         let other = all.iter().filter(|c| c.scope.is_none() && same(&c.name) && !own.contains(&c.name) && !is_method(c));
         let others = other.map(|c| format!("{}::{}", module(path), c.name)).collect();
-        (scoped(&m, &all, &known.limits), others)
+        (scoped(&m, &all, &known.limits).into_iter().map(|(own, scoped)| (all[own].name.clone(), scoped)).collect(), others)
     });
     for ((path, _), (scoped, others)) in files.iter().zip(more) {
         if let Some(known) = found.get_mut(&crate_of(path)) {
@@ -193,17 +195,17 @@ fn loops(m: &[u8], c: &Callable) -> bool {
 }
 
 /// The functions and closures that run a parameter of theirs (`f()`), or give it to something that can
-/// (`each(f)`), while one of `limits` is set.
-fn scoped(m: &[u8], all: &[Callable], limits: &Limits) -> Vec<(String, Scoped)> {
+/// (`each(f)`), while one of `limits` is set, as indexes in `all`.
+fn scoped(m: &[u8], all: &[Callable], limits: &Limits) -> Vec<(usize, Scoped)> {
     let mut found = vec![];
     for (limit, _, (from, to)) in spans(m, all, limits) {
-        let Some(own) = holder(all, from).map(|own| &all[own]) else { continue };
+        let Some(own) = holder(all, from) else { continue };
         let called = calls_at(m, from, to).into_iter().filter(|(_, _, method)| !method).map(|(_, name, _)| name);
         // The statement that sets the limit reads the value of it, and so does the setter that ends the code.
         let given = locals(m, (statement_end(m, from).min(to), to)).into_iter().filter(|(at, name)| at + name.len() < to).map(|(_, name)| name);
-        let runs: Vec<usize> = called.chain(given).filter_map(|name| own.params.iter().position(|param| *param == name)).collect();
+        let runs: Vec<usize> = called.chain(given).filter_map(|name| all[own].params.iter().position(|param| *param == name)).collect();
         if !runs.is_empty() {
-            found.push((own.name.clone(), Scoped { folder: limits[&limit].folder.clone(), runs }));
+            found.push((own, Scoped { folder: limits[&limit].folder.clone(), runs }));
         }
     }
     found
@@ -459,9 +461,15 @@ pub(super) fn hits(file: &File, threads: &Threads) -> Vec<Hit> {
     for (name, first, span) in spans(m, &all, &known.limits).into_iter().filter(|&(_, first, _)| in_regions(&file.regions, first)) {
         report(first, span, &format!("`{name}`"), &known.limits[&name].folder);
     }
+    let here = LazyCell::new(|| scoped(m, &all, &known.limits));
     for (at, name, method) in calls_at(m, 0, m.len()) {
         let Some(scoped) = known.scoped.get(&name).filter(|_| !method && in_regions(&file.regions, at)) else { continue };
         if m[..at].trim_ascii_end().ends_with(b"fn") {
+            continue;
+        }
+        // A closure or a function of this file with the name of a function of another file that sets the limit.
+        let own = called(file, &all, &name, at);
+        if !own.is_empty() && !here.iter().any(|(sets, _)| own.contains(sets)) {
             continue;
         }
         // The other arguments are read before the function sets the limit.
@@ -794,6 +802,16 @@ mod tests {
                      #[test]\nfn t() {\n    usual(2, { let _ = open(&b); 9 }, || read(&b, 0));\n}\n";
         assert_eq!(hits_in(usual), []);
         assert_eq!(hits_in(&usual.replace("|| read(&b, 0)", "|| open(&b)")).len(), 1);
+    }
+
+    #[test]
+    fn a_callable_of_the_file_comes_before_one_of_another_file_with_its_name() {
+        assert_eq!(hits("let within = |n: usize, d: D| d.n + n;\n    assert_eq!(within(2, open(&b)), 3);"), []);
+        let own = |limit: &str| {
+            format!("fn within(n: usize, f: impl Fn()) {{\n    {limit}\n    f();\n}}\n#[test]\nfn t() {{\n    within(2, || open(&b));\n}}\n")
+        };
+        assert_eq!(hits_in(&own("check(n);")), []);
+        assert_eq!(hits_in(&own("TEST_MAX.set(n);")).len(), 1);
     }
 
     #[test]

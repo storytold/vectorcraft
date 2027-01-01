@@ -344,6 +344,7 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     wait_for_save_of(app, path)?;
     let canonical = std::fs::canonicalize(path).ok();
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref(), &Value::Null)? {
+        crate::opening::drop_waiting(app, path, canonical.as_deref());
         return Ok(r);
     }
     // A second read would open a second copy.
@@ -1256,16 +1257,19 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     // a drag acts on the active document, its tab comes to the front once that ends
     // ([`crate::opening::poll`]), as a file that finishes opening then does. A file asked for
     // again replaces its older requests, under the spelling and roots it was asked for last.
-    // When switching is allowed, the earlier requests come forward first, then this one. A
-    // replay, and a request while a script runs and nothing blocks switching, go straight to
-    // activation.
+    // When switching is allowed, the earlier requests come forward first, then this one.
+    // An automation request that only the update notice would hold back activates its file and
+    // leaves requests for other files waiting. A replay or a request while a script runs with
+    // switching allowed goes straight to activation.
     let mut canonical = std::fs::canonicalize(path).ok();
+    let switches = crate::opening::may_switch(app);
+    let beside_notice = !switches && app.automation_is_acting() && crate::opening::may_switch_for_automation(app);
     if !app.opening.replaying_activation
-        && ((!app.opening.activate.is_empty() && !app.session.script_running()) || !crate::opening::may_switch(app))
+        && ((!app.opening.activate.is_empty() && !app.session.script_running()) || !switches)
         && document_index_for_path(app, path, canonical.as_deref(), p).is_some()
     {
-        app.opening.activate.retain(|(p, _)| !same_file(Path::new(p), Path::new(path), canonical.as_deref()));
-        if !crate::opening::drain_activations(app) {
+        crate::opening::drop_waiting(app, path, canonical.as_deref());
+        if !beside_notice && !crate::opening::drain_activations(app) {
             let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
             app.opening.activate.push((path.to_string(), scope));
             return Ok(Value::Null);

@@ -18,7 +18,6 @@ pub(super) use vectorcraft_doc::stroke_geometry::stretched::{HAIRLINE, LINE_OUTL
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask, StrokeLayer};
 
 use super::cid::Unsure;
-use super::data::coarse;
 use super::interp::{Interp, MAX_GSAVE, Spare, matrix_obj};
 use super::obj::{Counted, DictRef, Key, Live, Obj, Op, PsError, Res, Shared, clamp_between, ps_err};
 use super::text::{MISSING_CID_FONT, NEAR_CMAP, NO_NOTDEF, OTHER_OUTLINES, UNMAPPED_CMAP, UNREAD_CMAP};

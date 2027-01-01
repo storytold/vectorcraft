@@ -892,7 +892,8 @@ impl VectorcraftApp {
         // A palette event whose run starts on the next frame. While a run goes on, the block below
         // asks for its frames, and a run that waits for the person goes on at their next input. An
         // event that waits for an open undo group asks for no frame; the pass that ends the group
-        // asks for the next one (`ui_frame`).
+        // asks for the next one (`ui_frame`). Nor does one that waits for the installed fonts: the
+        // end of their scan asks for it (`watch_fonts`).
         if crate::script_palettes::can_start(self) {
             ctx.request_repaint();
         }

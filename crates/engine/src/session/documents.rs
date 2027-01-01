@@ -414,6 +414,21 @@ impl Session {
         self.active.and_then(|i| self.docs.get_mut(i))
     }
 
+    /// The active document with its content now, to compare with [`Session::active_has_content`].
+    pub fn active_content_stamp(&self) -> Option<crate::ContentStamp> {
+        self.active().map(DocState::content_stamp)
+    }
+
+    /// Whether the active document is still the one `stamp` was taken of, with the same content
+    /// ([`DocState::has_content`]); for `None`, whether still no document is active.
+    pub fn active_has_content(&self, stamp: Option<&crate::ContentStamp>) -> bool {
+        match (self.active(), stamp) {
+            (Some(st), Some(stamp)) => st.has_content(stamp),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     pub fn doc(&self) -> Result<&DocState> {
         self.active().ok_or(EngineError::NoDocument)
     }
@@ -833,7 +848,8 @@ impl Session {
     /// in this session or another of the process) → whether some of it still waits, so the app looks
     /// again. It is a change that is not an edit: no undo step, and a saved document stays saved.
     /// Only what measuring changes is replaced, and live Repeater backdrops that may draw text are
-    /// sampled again. Only threads with a frame that changed flow again, and after a change of the
+    /// sampled again. A document that draws no type keeps its revision, so that work started on it
+    /// goes on. Only threads with a frame that changed flow again, and after a change of the
     /// packs those with type in a language that hyphenates with one; only area type on a layer that
     /// changed takes new wrap shapes, as after an edit. A document with an interaction open (a
     /// drag, a dialog's preview, typing) waits until it ends, and every document waits while a
@@ -875,6 +891,21 @@ impl Session {
             self.measure_type_in_fonts_now(false);
         }
         Ok(())
+    }
+
+    /// [`Session::finish_fonts`], which does not wait for the installed fonts where lookups do not
+    /// ([`vectorcraft_text::FontWait::not_waiting`]) → whether the active document is laid out in the
+    /// fonts now, or draws no type. Work that is given the document and applies only while it keeps its
+    /// revision starts once it is: until then the end of the fonts' first scan, or of what holds the
+    /// type as it is ([`Session::poll_fonts`]), can give the document a new one. The call starts the
+    /// scan unless something did before.
+    pub fn try_finish_fonts(&mut self) -> Result<bool> {
+        let loading = vectorcraft_text::FontDb::global().answers_without_installed();
+        if !loading {
+            self.finish_fonts()?;
+        }
+        let laid_out = !loading && !self.type_out_of_date();
+        Ok(laid_out || self.active().is_none_or(|st| !follows_fonts(&st.doc)))
     }
 
     /// Whether the active document's type was measured before the fonts last changed. Laying it out
@@ -955,6 +986,20 @@ impl Session {
         }
     }
 
+    /// Runs `follow`, which keeps up with type that was just laid out again, such as the selection of its
+    /// characters → its result. The revisions it gives the active document are no edit either
+    /// ([`DocState::revision_but_for_type`]).
+    pub(crate) fn follow_type_layout<T>(&mut self, follow: impl FnOnce(&mut Session) -> T) -> T {
+        let before = self.active().map(|st| (st.uid, st.revision_but_for_type()));
+        let result = follow(self);
+        if let Some((uid, before)) = before
+            && let Some(st) = self.active_mut().filter(|st| st.uid == uid)
+        {
+            st.type_revisions += st.revision_but_for_type().saturating_sub(before);
+        }
+        result
+    }
+
     /// Poll the font layout and report a selection that could not follow the reflowed text, so the
     /// window's automatic polling can show the same warning as Refresh Font List.
     pub fn poll_fonts_with_warning(&mut self) -> (bool, Option<&'static str>) {
@@ -990,14 +1035,27 @@ impl Session {
         let (active_changed, waits) = self.measure_type_in_fonts_now(true);
         self.follow_bookmarks();
         let selection_lost = if active_changed && notify {
-            self.notify_text_tool("text.relayout");
-            let lost = cmd::restore_font_reflow_selection(self, before);
+            let lost = self.follow_font_reflow_selection(before);
             self.after_command(None);
             lost
         } else {
             false
         };
         (active_changed, waits, selection_lost)
+    }
+
+    /// Lay out type in the current fonts before a script reads it, keeping the Type tool's selection.
+    pub(crate) fn measure_type_for_script(&mut self) {
+        let before = cmd::font_reflow_selection(self);
+        if self.measure_type_in_fonts_now(false).0 {
+            let selection_lost = self.follow_font_reflow_selection(before);
+            self.note_font_reflow_selection_loss(selection_lost);
+        }
+    }
+
+    fn follow_font_reflow_selection(&mut self, before: Option<(NodeId, usize, usize)>) -> bool {
+        self.notify_text_tool("text.relayout");
+        cmd::restore_font_reflow_selection(self, before)
     }
 
     /// Measure the type of each open document measured before the fonts last changed, in the
@@ -1337,7 +1395,13 @@ impl DocState {
         self.threads_wait_for_packs |= measured_before_packs(&kept);
         self.doc = kept;
         self.doc.type_measured.set(now);
+        self.count_type_revision();
+    }
+
+    /// Count a revision that only laid type out again ([`DocState::revision_but_for_type`]).
+    fn count_type_revision(&mut self) {
         self.revision += 1;
+        self.type_revisions += 1;
     }
 }
 
@@ -1364,13 +1428,11 @@ fn threads_pack_changes_reach(doc: &Document, threads_wait: bool) -> Vec<NodeId>
 /// Measure the type of `st`'s document in the fonts and with the Language packs now
 /// ([`Session::poll_fonts`]) → whether it changed. Only the type whose measuring differs is
 /// replaced, with the nodes on the way to it; when none differs and no thread flows again, the
-/// document is left as it is, marked measured. Also the warning of [`measure_type`].
+/// document is left as it is, marked measured. The document gets a new revision when it changed and
+/// when it [`follows_fonts`]. Also the warning of [`measure_type`].
 fn measure_document(st: &mut DocState, now: u64) -> (bool, Option<&'static str>) {
     // Outside a command, or for a document in the back, the limit set is not this document's.
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
-    // The canvas redraws type in the fonts now either way: a face may draw differently in the
-    // same measurements.
-    st.revision += 1;
     let (mut changed, mut warning) = (false, None);
     let threads_wait = st.threads_wait_for_packs;
     st.change_unsaved(|doc| (changed, warning) = measure_type(doc, threads_wait));
@@ -1380,7 +1442,26 @@ fn measure_document(st: &mut DocState, now: u64) -> (bool, Option<&'static str>)
     });
     st.threads_wait_for_packs = false;
     st.doc.type_measured.set(now);
-    (changed || sampled_changed, warning)
+    let changed = changed || sampled_changed;
+    // The canvas redraws type that measures as it did too: a face may draw differently in the same
+    // measurements.
+    if changed || follows_fonts(&st.doc) {
+        st.count_type_revision();
+    }
+    (changed, warning)
+}
+
+/// Whether a change of the fonts can change how `doc` is laid out or drawn: it has type
+/// ([`has_type`]), its brushes' art or a placed document can have type
+/// ([`vectorcraft_render::draws_type`]), or it has font names still as its file gave them
+/// ([`Document::unresolved_fonts`]).
+fn follows_fonts(doc: &Document) -> bool {
+    !doc.unresolved_fonts.is_empty() || has_type(doc) || vectorcraft_render::draws_type(doc)
+}
+
+/// Whether one of `doc`'s [`text_trees`] holds type.
+fn has_type(doc: &Document) -> bool {
+    text_trees(doc).any(|tree| has_text_where(tree, &mut |_| true))
 }
 
 /// Measure the type of `doc` in the fonts and with the Language packs now, with the font names it
@@ -1485,7 +1566,7 @@ impl DocState {
     /// Whether the document has type that may be laid out without the installed fonts, whose first
     /// scan has not ended yet ([`vectorcraft_text::FontWait::not_waiting`]).
     pub fn awaits_fonts(&self) -> bool {
-        vectorcraft_text::FontDb::global().stands_in() && text_trees(&self.doc).any(|tree| has_text_where(tree, &mut |_| true))
+        vectorcraft_text::FontDb::global().stands_in() && has_type(&self.doc)
     }
 }
 
@@ -1555,7 +1636,7 @@ impl<'a> NamedFonts<'a> {
         if let Some(entries) = doc.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) {
             for entry in entries {
                 let Ok(brush) = vectorcraft_brush::Brush::from_json(entry.clone()) else { continue };
-                for (key, art) in cmd::repeater::brush_roots(&brush) {
+                for (key, art) in brush.art_fields() {
                     let mut root = Arc::new(art.clone());
                     if self.resolve_tree(&mut root, &mut ChangedMasks::default())
                         && let Some(raw) = entry.get_mut(key)
