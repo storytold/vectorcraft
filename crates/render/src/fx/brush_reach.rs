@@ -812,7 +812,7 @@ pub(super) fn stroke_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath
     let path = effected_path(doc, n, &node_bezpath(n)?);
     let brushed = measured(symbols, |m| {
         let brush = m.brushes.stroke(doc, st)?;
-        let pieces = vectorcraft_brush::stroke_pieces(doc, &brush, &path, st);
+        let pieces = vectorcraft_brush::without_counting_cuts(|| vectorcraft_brush::stroke_pieces(doc, &brush, &path, st));
         Some(pieces_outline(symbols, &pieces, pieces_bounds(symbols, &pieces)?, false).0)
     });
     let outline = brushed.unwrap_or_else(|| {
@@ -1658,10 +1658,11 @@ impl Measure<'_, '_> {
                 return acc;
             }
             let raster = item_raster(ran, drawn);
-            let pieces = match self.contours.borrow_mut().as_mut().and_then(|(whole, values)| Some((whole, values.get_mut(i)?))) {
+            let make = || match self.contours.borrow_mut().as_mut().and_then(|(whole, values)| Some((whole, values.get_mut(i)?))) {
                 Some((whole, values)) => vectorcraft_brush::contour_pieces(doc, &brush, whole, &along, stroke, values),
                 None => vectorcraft_brush::stroke_pieces(doc, &brush, &along, stroke),
             };
+            let pieces = vectorcraft_brush::without_counting_cuts(make);
             let art = pieces_bounds(self.symbols, &pieces).map(|b| spread(self.symbols, &raster, b));
             let frame = along.bounding_box();
             let past = |b: Rect| (frame.x0 - b.x0).max(frame.y0 - b.y0).max(b.x1 - frame.x1).max(b.y1 - frame.y1);
@@ -1673,7 +1674,7 @@ impl Measure<'_, '_> {
             let most = Some(room.past()).filter(|p| *p > 0.0).map(|p| spread(self.symbols, &raster, frame.inflate(p + effects, p + effects)));
             // The same stroke placed elsewhere takes other random values, which can paint farther than
             // these do, or paint where these draw nothing.
-            let random = vectorcraft_brush::random_reach(&brush, &along, stroke, |art| pieces_bounds(self.symbols, &[art]));
+            let random = vectorcraft_brush::random_reach_in(doc, &brush, &along, stroke, |art| pieces_bounds(self.symbols, &[art]));
             let random = random.map(|r| spread(self.symbols, &raster, frame.inflate(r, r)));
             let past = [most, random, art].into_iter().flatten().map(past).fold(0.0, f64::max);
             // An instance that lengthens the path can enlarge the art along it, and its effects with it.

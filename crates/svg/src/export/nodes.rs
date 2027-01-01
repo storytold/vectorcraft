@@ -2105,7 +2105,7 @@ impl Writer<'_> {
         }
         let db = vectorcraft_text::FontDb::global();
         let resolved = self.doc.inline_resolved(t);
-        let lay = vectorcraft_text::layout(db, &db.font_heights_resolved(&resolved));
+        let lay = vectorcraft_text::laid_out(&db.font_heights_resolved(&resolved));
         let runs = DrawnRuns {
             inlines: lay.inlines.iter().map(|ig| ig.run).collect(),
             characters: lay.glyphs.iter().chain(&lay.ruby).map(|g| g.run).collect(),
@@ -2780,12 +2780,13 @@ impl Writer<'_> {
 
     /// The box of what `n` paints in the current user space, as [`Self::region_attrs`] measures
     /// it: `Some(None)` when it has no box, `None` when the box can't be told (type, or nesting
-    /// deeper than [`MAX_REACH_DEPTH`]). The box of a piece of a mesh-warped image also holds the
-    /// outline it can knock out ([`Self::outline_box`]).
+    /// deeper than [`MAX_REACH_DEPTH`]). It has room for the live effects in brush art
+    /// ([`vectorcraft_effects::BrushArtBaker::reach`]). The box of a piece of a mesh-warped image also
+    /// holds the outline it can knock out ([`Self::outline_box`]).
     fn paint_box(&self, symbols: &vectorcraft_doc::SymbolBoxes, art_reach: &mut HashMap<String, PaintReach>, n: &Node) -> Option<Option<Rect>> {
         let knocked_out = self.outline_box(n);
         let Some(v) = n.visual_bounds_with(symbols) else { return Some(knocked_out) };
-        let r = self.paint_reach(symbols, art_reach, n, v, 0)?.all;
+        let r = self.paint_reach(symbols, art_reach, n, v, 0)?.all + self.brush_effects.reach(symbols, &self.brushes, n);
         let g = n.geometric_bounds_with(symbols).unwrap_or(v);
         let stroke = [g.x0 - v.x0, g.y0 - v.y0, v.x1 - g.x1, v.y1 - g.y1].into_iter().fold(0.0, f64::max);
         let scaled = self.xf.transform_rect_bbox(v.inflate(r, r));
@@ -2852,6 +2853,7 @@ impl Writer<'_> {
         };
         let items = n.appearance.items.iter().map(|i| reach(i.effects())).fold(0.0, f64::max);
         let effects = reach(&n.appearance.effects) + items;
+        // test-lint: allow brush-reach `paint_box` adds the live effects in the brush art of the whole object
         let own = PaintReach { all: effects + vectorcraft_brush::reach(symbols, n), effects };
         if vectorcraft_doc::live::is_live(n) {
             if depth >= MAX_REACH_DEPTH {
@@ -6267,7 +6269,7 @@ mod placed_art_tests {
     #[test]
     fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
         let written = |d: &Document, room| {
-            let write = || super::super::write(d, d, &Default::default(), None, "", None, None).0;
+            let write = || super::super::write(d, d, &Default::default(), None, "", (None, None), None).0;
             let out = vectorcraft_doc::live::with_generation_budget(room, write);
             let warned = out.warnings.iter().any(|w| w == REPEATER_UNDISTORTED);
             (out.svg, warned)

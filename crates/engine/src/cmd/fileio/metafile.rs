@@ -75,8 +75,8 @@ pub(super) fn encode_flattening(
     let write = || {
         // Raster effects are prepared for the whole document; the warnings cover the art over the
         // chosen artboards.
-        let ((flat, missed), warnings) =
-            super::export::with_band_warning_over(doc, doc, &rects, hidden, || flatten(doc), |_| None, |d| flattener(kind)(d).0);
+        let prepare = || super::export::counting_cuts_over(doc, &rects, hidden, || flatten(doc), flattener(kind));
+        let ((flat, missed), warnings) = super::export::with_band_warning_over(doc, doc, &rects, hidden, prepare, |_| None, |d| flattener(kind)(d).0);
         (prepared, lost) = (warnings, missed);
         let art = flat.as_ref().unwrap_or(doc);
         blends_lost = writes_blend_loss(art, &rects, kind, &lost);

@@ -989,7 +989,7 @@ fn the_clipping_path_is_on_top_in_a_document_and_first_in_its_file() {
 }
 
 /// Deleting the clipping path, or moving it out of its clip group (into the layer, or into a group
-/// made of it and art inside the clip), releases the clip: no other member becomes the clipping
+/// made of it and some of the art inside the clip), releases the clip: no other member becomes the clipping
 /// path, and the art shows whole. The path moved out is a plain path, and stays one when it goes
 /// back. The same for a clipping layer.
 #[test]
@@ -1086,7 +1086,7 @@ fn moving_the_only_mask_out_of_a_layer_with_a_ruler_guide_releases_it() {
 
 /// The clipping path wrapped alone inside its clip, in a group or a compound path, gives the
 /// wrapper its place: the clip clips by the same shape, on the canvas, in the SVG and PDF output
-/// and in its file opened again, and undo gives the path back. Wrapped together with art, it
+/// and in its file opened again, and undo gives the path back. Wrapped together with some of the art, it
 /// releases the clip ([`deleting_the_clipping_path_or_moving_it_out_releases_the_clip`]).
 #[test]
 fn the_clipping_path_wrapped_alone_in_a_group_or_a_compound_path_still_clips() {
@@ -1140,6 +1140,177 @@ fn the_clipping_path_wrapped_alone_in_a_group_or_a_compound_path_still_clips() {
     assert!(node(&s, layer).clips(), "the layer still clips");
     assert_eq!(clips_by(&s, layer), Some(w));
     assert!(clipped(&s));
+}
+
+/// Two rectangles that reach past a circle over them, colored apart, with the circle painted after it became
+/// their clipping path. Returns the clip group and the rectangles and the circle in it, bottom first.
+fn painted_clip(s: &mut Session) -> (NodeId, [NodeId; 3]) {
+    let mut rect = |x: f64, color: &str| {
+        let id = id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 30, "width": 40, "height": 60})).unwrap());
+        s.execute("paint.setFill", &json!({"ids": [id.0], "color": color})).unwrap();
+        id
+    };
+    let (left, right) = (rect(5.0, "#ff0000"), rect(50.0, "#0000ff"));
+    let circle = ellipse(s, 15.0, 65.0);
+    select(s, &[left, right, circle]);
+    let clip = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [circle.0], "color": "#ffff00"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [circle.0], "color": "#00ff00"})).unwrap();
+    (clip, [left, right, circle])
+}
+
+/// Group of the clipping path and all the art it clips makes a clip group of them in their old one,
+/// and what shows stays the same (#16985), in one undo step. A hidden member and a guide left out do not count.
+#[test]
+fn grouping_the_clipping_path_with_all_its_art_keeps_the_clip() {
+    for left_out in [false, true] {
+        let mut s = session();
+        let (clip, members) = painted_clip(&mut s);
+        let mut others = vec![];
+        if left_out {
+            let hidden = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 9, "height": 9})).unwrap());
+            // The art covers the guide, whose place in the paint order changes.
+            let guide = id_of(&s.execute("shape.rectangle", &json!({"x": 25, "y": 50, "width": 9, "height": 9})).unwrap());
+            s.edit("Hidden member and guide", |d, _| {
+                d.move_node(hidden, Some(clip), 0)?;
+                d.move_node(guide, Some(clip), 1)?;
+                d.node_mut(hidden).unwrap().visible = false;
+                let NodeKind::Path { guide, .. } = &mut d.node_mut(guide).unwrap().kind else { panic!("still a path") };
+                *guide = true;
+                Ok(())
+            })
+            .unwrap();
+            others = vec![hidden, guide];
+        }
+        let before = render(&s);
+        assert!(!opaque(&before, 7, 32) && opaque(&before, 30, 50), "clipped at first");
+        let steps = s.doc().unwrap().history.undo.len();
+        let group = group_of(&mut s, &members);
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+        assert_eq!(child_ids(&s, group), members);
+        assert_eq!(clips_by(&s, group), Some(members[2]));
+        assert_eq!(child_ids(&s, clip), [others.as_slice(), &[group]].concat());
+        assert_eq!(clips_by(&s, clip), None, "the old clip group is a plain group");
+        assert_eq!(render(&s).pixels, before.pixels, "left out: {left_out}");
+        assert_outputs_agree(&mut s, &[(7, 32), (30, 50), (88, 88)]);
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, clip), Some(members[2]), "undone");
+        assert_eq!(render(&s).pixels, before.pixels, "undone");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(render(&s).pixels, before.pixels, "redone");
+        // Ungroup of the plain group around it leaves the new clip group.
+        select(&mut s, &[clip]);
+        s.execute("object.ungroup", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, group), Some(members[2]), "ungrouped");
+        assert_eq!(render(&s).pixels, before.pixels, "ungrouped");
+    }
+}
+
+#[test]
+fn grouping_selected_art_in_a_subgroup_keeps_the_clip_when_all_of_it_is_selected() {
+    for complete in [false, true] {
+        let mut s = session();
+        let (clip, [left, right, mask]) = painted_clip(&mut s);
+        let subgroup = group_of(&mut s, &[left, right]);
+        let before = render(&s);
+        assert!(!opaque(&before, 7, 32) && opaque(&before, 30, 50));
+
+        let members = if complete { vec![left, right, mask] } else { vec![left, mask] };
+        let group = group_of(&mut s, &members);
+        assert_eq!(child_ids(&s, group), members);
+        assert_eq!(clips_by(&s, clip), None);
+        assert_eq!(clips_by(&s, group), complete.then_some(mask));
+        let after = render(&s);
+        if complete {
+            assert_eq!(after.pixels, before.pixels);
+        } else {
+            assert_eq!(child_ids(&s, subgroup), [right]);
+            assert!(opaque(&after, 7, 32));
+        }
+    }
+}
+
+/// The same for a clipping layer, whose members go in a clip group: the new group, or one in it when art of
+/// another layer is grouped too, which stays unclipped.
+#[test]
+fn grouping_a_clipping_layers_path_with_all_its_art_keeps_the_clip() {
+    for with_other in [false, true] {
+        let mut s = session();
+        let art = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 60})).unwrap());
+        let circle = ellipse(&mut s, 20.0, 60.0);
+        s.execute("select.none", &json!({})).unwrap();
+        s.execute("layer.clippingMask.toggle", &json!({})).unwrap();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        assert_eq!(clips_by(&s, layer), Some(circle));
+        s.execute("layer.new", &json!({})).unwrap();
+        let other = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 80, "width": 100, "height": 15})).unwrap());
+        let before = render(&s);
+        assert!(!opaque(&before, 3, 3) && opaque(&before, 50, 50) && opaque(&before, 3, 85));
+        let mut ids = vec![art, circle];
+        ids.extend(with_other.then_some(other));
+        let group = group_of(&mut s, &ids);
+        let inner = if with_other { child_ids(&s, group)[0] } else { group };
+        assert_eq!((child_ids(&s, inner), clips_by(&s, inner)), (vec![art, circle], Some(circle)), "with other art: {with_other}");
+        if with_other {
+            assert_eq!((child_ids(&s, group), clips_by(&s, group)), (vec![inner, other], None));
+        }
+        assert!(matches!(s.doc().unwrap().doc.node(layer).unwrap().kind, NodeKind::Layer { clip: false, .. }));
+        assert_eq!(render(&s).pixels, before.pixels, "with other art: {with_other}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, layer), Some(circle), "undone");
+    }
+}
+
+/// Grouped with objects outside it, a clip group whose members are all selected goes into the new group whole. In
+/// a clip group inside another, the members of both are grouped as the inner clip group and the rest of the outer
+/// one, which goes on clipping them.
+#[test]
+fn grouping_a_whole_clip_with_other_objects_keeps_each_clip() {
+    let mut s = session();
+    let (clip, members) = painted_clip(&mut s);
+    let other = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 10})).unwrap());
+    let before = render(&s);
+    let mut ids = members.to_vec();
+    ids.push(other);
+    let group = group_of(&mut s, &ids);
+    assert_eq!((child_ids(&s, group), clips_by(&s, group)), (vec![clip, other], None));
+    assert_eq!((child_ids(&s, clip), clips_by(&s, clip)), (members.to_vec(), Some(members[2])));
+    assert_eq!(render(&s).pixels, before.pixels);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let window = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 100})).unwrap());
+    select(&mut s, &[clip, other, window]);
+    let outer = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    let before = render(&s);
+    assert!(opaque(&before, 50, 50) && !opaque(&before, 70, 50) && !opaque(&before, 70, 5));
+    ids.push(window);
+    let group = group_of(&mut s, &ids);
+    assert_eq!((child_ids(&s, group), clips_by(&s, group)), (vec![clip, other, window], Some(window)));
+    assert_eq!((child_ids(&s, clip), clips_by(&s, clip)), (members.to_vec(), Some(members[2])));
+    assert_eq!((child_ids(&s, outer), clips_by(&s, outer)), (vec![group], None));
+    assert_eq!(render(&s).pixels, before.pixels);
+}
+
+#[test]
+fn grouping_two_sibling_clips_keeps_loose_art_between_them() {
+    let mut s = session();
+    let (back_clip, back) = painted_clip(&mut s);
+    let loose = id_of(&s.execute("shape.rectangle", &json!({"x": 20, "y": 45, "width": 65, "height": 10})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [loose.0], "color": "#ff00ff"})).unwrap();
+    let (front_clip, front) = painted_clip(&mut s);
+    s.execute("object.move", &json!({"ids": [front_clip.0], "dx": 15, "dy": 10})).unwrap();
+    assert_eq!(layer_top(&s), [back_clip, loose, front_clip]);
+    let before = render(&s);
+
+    let group = group_of(&mut s, &[back.as_slice(), &[loose], front.as_slice()].concat());
+    assert_eq!(child_ids(&s, group), [back_clip, loose, front_clip]);
+    assert_eq!(clips_by(&s, group), None);
+    for (clip, members) in [(back_clip, back), (front_clip, front)] {
+        assert_eq!(child_ids(&s, clip), members);
+        assert_eq!(clips_by(&s, clip), Some(members[2]));
+    }
+    assert_eq!(render(&s).pixels, before.pixels);
 }
 
 /// A command that puts one live or generated object in the place of the clipping path alone keeps
@@ -1889,8 +2060,8 @@ fn check_mask_conversion(command: &str, params: Value) {
     }
 }
 
-/// One object made of the clipping path and art it clips is art, as a group of them is: the clip is
-/// released, so the rest of its art still shows.
+/// One object made of the clipping path and some of the art it clips is art, as a group of them is: the
+/// clip is released, so the rest of its art still shows.
 #[test]
 fn an_object_made_of_the_clipping_path_and_clipped_art_releases_the_clip() {
     for (command, params) in [

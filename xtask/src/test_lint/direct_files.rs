@@ -102,7 +102,7 @@ const DIRECT_WRITES: &[Direct<'_>] = &[
         &[("create_checked", 2), ("write_checked", 2)],
         "the callers check the path, and the open folder is checked again",
     ),
-    ("crates/engine/src/cmd/links.rs", &[("copy_or_remove", 1), ("unembed_to_folder", 1)], "removes files that the same call wrote"),
+    ("crates/engine/src/cmd/links.rs", &[("remove_copies", 1), ("unembed_to_folder", 1)], "removes files that the same call wrote"),
     ("crates/engine/src/cmd/swatchlib.rs", &[("copy_to_user", 1)], "removes the file that the same call wrote"),
     ("crates/ui-egui/src/dialogs/proof_setup.rs", &[("list_saved", 1)], "removes an empty folder that the dialog made"),
 ];
@@ -147,7 +147,11 @@ const DIRECT: &[Direct<'_>] = &[
         &[("file_identity", 2), ("real_file", 3)],
         "compares a destination with the files the document was read from",
     ),
-    ("crates/engine/src/cmd/fileio/losses.rs", &[("lost_in", 1)], "compares a destination with the files the document was read from"),
+    (
+        "crates/engine/src/cmd/fileio/losses.rs",
+        &[("is_one_entry", 1), ("lost_in", 1)],
+        "compares a destination with the files the document was read from",
+    ),
     ("crates/engine/src/cmd/fileio/new_names.rs", &[("expect_new", 2)], "notes that a name is free; the write checks its path"),
     ("crates/engine/src/cmd/fileio/save.rs", &[("read_small", 2)], "the system's list of the user's folders"),
     ("crates/engine/src/cmd/findfiles/rules.rs", &[("folder_siblings", 1), ("system", 1)], "looks which folders are the system's"),

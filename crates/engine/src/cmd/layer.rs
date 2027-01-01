@@ -1252,8 +1252,8 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     let rows = if copy { vec![] } else { Placed::leaving(d, &ids, parent) };
     let left = if copy { vec![] } else { super::intertwine::groups_of(d, &ids) };
     // For each copy, whether its original stays in a live object or compound path that it leaves.
-    let freed = |id: &NodeId| d.parent_of(*id).is_some_and(|from| super::textwrap::leaves_live_object(d, from, parent));
-    let copies: Vec<bool> = if copy { ids.iter().map(freed).collect() } else { vec![] };
+    let mut leaving = super::textwrap::Leaving::new(d, parent);
+    let copies: Vec<bool> = if copy { ids.iter().map(|id| leaving.live_from(*id).is_some()).collect() } else { vec![] };
     let before = (Placed::needs_before(&rows, &left) || copies.contains(&true)).then(|| Arc::clone(d));
     let move_rows = |d: &mut Document, sel: &mut Selection| {
         // A copy takes nothing from where it is.
@@ -1265,11 +1265,13 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
                     rows.push(Arc::new(row_to_copy(d, *id)?));
                 }
                 let mut nodes = vec![];
+                let mut outlines = Default::default();
                 // A copied layer's ruler guides are copied with it, and a copied connector is attached to
                 // the objects copied with it.
-                for (id, mut n) in ids.iter().zip(d.reid_connector_parts(&rows)) {
+                for ((id, mut n), freed) in ids.iter().zip(d.reid_connector_parts(&rows)).zip(&copies) {
                     // A copy outside the live object or compound path the row is in has its text wrap.
-                    if let Some(wrap) = d.parent_of(*id).and_then(|from| super::textwrap::wrap_to_take_along(d, *id, from, parent)) {
+                    let from = d.parent_of(*id).filter(|_| *freed);
+                    if let Some(wrap) = from.and_then(|from| super::textwrap::wrap_to_take_along_among(d, *id, from, parent, &mut outlines)) {
                         n.extras_mut().wrap = Some(wrap);
                     }
                     // A copy of a path of a compound path has the compound path's look.
@@ -2148,6 +2150,46 @@ mod tests {
             .unwrap();
             assert!(has_empty_artboards(&s).is_err(), "{owner}");
             assert!(empty_artboards(&s.doc().unwrap().doc).is_empty(), "{owner}");
+        }
+    }
+
+    #[test]
+    fn delete_empty_artboards_keeps_a_board_reached_only_by_the_live_effects_in_brush_art() {
+        for (offset, reached) in [(60.0, true), (1.0, false)] {
+            for owner in ["path", "group", "symbol"] {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+                s.execute("artboard.new", &json!({"x": 300, "y": 90, "width": 10, "height": 10})).unwrap();
+                s.edit("Artwork with an offset brush", |d, _| {
+                    let mut art = Node::path(
+                        NodeId(12),
+                        craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+                        Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0),
+                    );
+                    art.appearance.effects =
+                        vec![vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": offset}), visible: true }];
+                    let kind = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter { art, ..Default::default() });
+                    vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Offset".into(), kind }]);
+                    let mut stroke = StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+                    stroke.brush = Some("Offset".into());
+                    let path = craft_geom::shapes::line((250.0, 80.0).into(), (250.0, 110.0).into());
+                    let line = Node::path(d.alloc_id(), path, Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() });
+                    let n = match owner {
+                        "path" => line,
+                        "group" => Node::group(d.alloc_id(), vec![Arc::new(line)]),
+                        _ => {
+                            d.symbols.push(Symbol { name: "Brushed line".into(), dynamic: false, art: Arc::new(line) });
+                            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Brushed line".into(), xf: Affine::IDENTITY })
+                        }
+                    };
+                    let parent = d.layers[0].id;
+                    d.insert(Some(parent), 0, n)?;
+                    Ok(())
+                })
+                .unwrap();
+                let kept = !empty_artboards(&s.doc().unwrap().doc).contains(&1);
+                assert_eq!(kept, reached, "{owner}, {offset} pt");
+            }
         }
     }
 

@@ -23,7 +23,9 @@ import json, os, pathlib, signal, socket, sys, tomllib
 here = pathlib.Path(__file__).parent
 fault = (here / "fault").read_text()
 settings = pathlib.Path(os.environ["VECTORCRAFT_CONFIG_DIR"]) / "config.toml"
-(here / "seen.json").write_text(json.dumps({"pid": os.getpid(), "env": dict(os.environ), "settings": settings.exists()}))
+(here / "seen.json").write_text(json.dumps({"pid": os.getpid(), "env": dict(os.environ), "settings": settings.exists(),
+                                               "args": sys.argv[1:], "folder": os.getcwd(),
+                                               "recent": tomllib.loads(settings.read_text())["ui"]["recent_files"] if settings.exists() else []}))
 print("stand-in: " + fault, flush=True)
 if fault == "crash-at-start":
     sys.exit(7)
@@ -62,7 +64,8 @@ for line in stream:
         stream.close()
         signal.pause()
     elif method == "app.quit":
-        settings.write_text(settings.read_text() if settings.exists() else "recent = " + json.dumps(str(settings.parent.parent / titles[0])) + "\n")
+        separator = "\\" if fault == "backslash" else "/"
+        settings.write_text(settings.read_text() if settings.exists() else "recent = " + json.dumps(f"{settings.parent.parent}{separator}{titles[0]}") + "\n")
         sys.exit(9 if fault == "fail-to-quit" else 0)
     stream.write((json.dumps(reply) + "\n").encode())
     stream.flush()
@@ -104,6 +107,8 @@ class StartCheck(unittest.TestCase):
         ours = {name for name in seen["env"] if name.startswith("VECTORCRAFT_")}
         self.assertEqual(ours, {"VECTORCRAFT_CONFIG_DIR", "VECTORCRAFT_CONTROL_TOKEN"})
         self.assertNotIn("APPLE_PASSWORD", seen["env"])
+        self.assertEqual(seen["args"][2:], ["--automation-read-root", seen["folder"], "--automation-write-root", seen["folder"]])
+        self.assertEqual(seen["recent"], [f"{seen['folder']}/start-check.svg"], "the app may name its recent file")
         self.assertFalse(Path(seen["env"]["VECTORCRAFT_CONFIG_DIR"]).exists(), "the settings folder is removed")
 
     def test_a_connection_that_closes_during_start_is_tried_again(self):
@@ -175,9 +180,10 @@ class StartCheck(unittest.TestCase):
 
     def test_save_settings_starts_without_settings_and_writes_the_new_ones(self):
         saved = self.folder / "saved.toml"
-        self.check(save_settings=saved)
-        self.assertFalse(json.loads((self.folder / "seen.json").read_text())["settings"])
-        self.assertEqual(saved.read_text(), 'recent = "/start-check/start-check.svg"\n', "without the temporary folder")
+        for fault in ("none", "backslash"):
+            self.check(fault, save_settings=saved)
+            self.assertFalse(json.loads((self.folder / "seen.json").read_text())["settings"])
+            self.assertEqual(saved.read_text(), 'recent = "/start-check/start-check.svg"\n', "without the temporary folder")
 
     def test_a_linux_machine_that_cannot_show_the_window_skips_the_check_but_fails_on_github_actions(self):
         with patch.object(start_check, "display", DISPLAY), patch.object(start_check.sys, "platform", "linux"), \

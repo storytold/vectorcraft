@@ -307,6 +307,9 @@
 //! `joined-values` reads code that ships for a message that stays in English: its text has two values side
 //! by side, and no row of a catalog can match it ([`joined_values`]).
 //!
+//! `brush-reach` also reads code that ships: a box that grows by the room of brush art without the live
+//! effects in that art, so what only those effects bring into a region is left out ([`brush_reach`]).
+//!
 //! Ten read code that ships for a wrong answer:
 //! - `default-extras`: the rarely set parts of an object compared with their default, which a path that was
 //!   scaled or turned never equals ([`default_extras`]).
@@ -321,6 +324,8 @@
 //!   document keeps it on top ([`clip_by_place`]).
 //! - `settled-copies`: code that settles the random values of every object in some art, also of the keys and
 //!   the sources that a blend or a repeat draws again ([`settled_copies`]).
+//! - `effect-param-read`: a number or a switch of an effect read in another way than the effect reads it
+//!   ([`effect_param_read`]).
 //! - `nested-mask`: art that takes the place of an object without its opacity mask when one object in the art
 //!   has a mask ([`nested_mask`]).
 //! - `unsettled-look`: output that gives a new object the appearance of another one, whose random effects
@@ -464,7 +469,8 @@
 //! of them read a user's file whole ([`whole_file`]).
 //!
 //! Every run also compares the files that the engine, the text crate and the interface read and write
-//! directly with a list, whichever lines a change has ([`direct_files`]).
+//! directly with a list, whichever lines a change has ([`direct_files`]). It does the same with the engine
+//! functions that write a file without looking at the open drawings ([`drawing_write`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit` or `crates/testkit-core`), an item under `#[cfg(test)]` or
@@ -499,6 +505,7 @@ mod asserted;
 mod bare_decoder;
 mod bare_refusal;
 mod bent_closing_edge;
+mod brush_reach;
 mod build_folder;
 mod builtin_workspace;
 mod cache_key;
@@ -524,12 +531,14 @@ mod dev_dependency;
 mod direct_files;
 mod document_date;
 mod double_borrow;
+mod drawing_write;
 mod dropped_edit;
 mod dropped_frame;
 mod dropped_notes;
 mod dropped_parse;
 mod dropped_range;
 mod dropped_refusal;
+mod effect_param_read;
 mod effect_params;
 mod either_outcome;
 mod empty_clip_box;
@@ -779,6 +788,7 @@ pub enum Rule {
     RefusedBoolean,
     BentClosingEdge,
     UncutOutline,
+    BrushReach,
     LetterPaper,
     BareDecoder,
     JoinedValues,
@@ -788,6 +798,7 @@ pub enum Rule {
     SplitCanvas,
     ClipByPlace,
     SettledCopies,
+    EffectParamRead,
     NestedMask,
     UnsettledLook,
     UnsettledMembers,
@@ -934,6 +945,7 @@ impl Rule {
         Rule::RefusedBoolean,
         Rule::BentClosingEdge,
         Rule::UncutOutline,
+        Rule::BrushReach,
         Rule::LetterPaper,
         Rule::BareDecoder,
         Rule::JoinedValues,
@@ -943,6 +955,7 @@ impl Rule {
         Rule::SplitCanvas,
         Rule::ClipByPlace,
         Rule::SettledCopies,
+        Rule::EffectParamRead,
         Rule::NestedMask,
         Rule::UnsettledLook,
         Rule::UnsettledMembers,
@@ -1089,6 +1102,7 @@ impl Rule {
             Rule::RefusedBoolean => "refused-boolean",
             Rule::BentClosingEdge => "bent-closing-edge",
             Rule::UncutOutline => "uncut-outline",
+            Rule::BrushReach => "brush-reach",
             Rule::LetterPaper => "letter-paper",
             Rule::BareDecoder => "bare-decoder",
             Rule::JoinedValues => "joined-values",
@@ -1098,6 +1112,7 @@ impl Rule {
             Rule::SplitCanvas => "split-canvas",
             Rule::ClipByPlace => "clip-by-place",
             Rule::SettledCopies => "settled-copies",
+            Rule::EffectParamRead => "effect-param-read",
             Rule::NestedMask => "nested-mask",
             Rule::UnsettledLook => "unsettled-look",
             Rule::UnsettledMembers => "unsettled-members",
@@ -1372,6 +1387,9 @@ impl Rule {
             Rule::UncutOutline => {
                 "take the path from `shape_builder_shapes` in crates/tools/src/builder, which cuts it to every clipping mask around it, or give the outermost clip group to `shown_paths`, which cuts to the masks inside that group: a click must not find a part that a clip group hides. If no mask can be around the path, or the tool changes hidden parts on purpose, say so in an allow comment"
             }
+            Rule::BrushReach => {
+                "add `BrushArtBaker::reach` of the same object, which gives how far the live effects in brush art paint past the box: an Offset Path in the art of a brush can paint much farther than the brush definition says. If the code draws no brush art, or its caller adds the effects, say so in an allow comment"
+            }
             Rule::LetterPaper => {
                 "take the settings from the session, with `default_print_settings`, or with `first_print_settings` for a document that was never set up for printing: both are on the paper of the system's region. If only options other than the paper are read, say so in an allow comment"
             }
@@ -1380,6 +1398,9 @@ impl Rule {
             }
             Rule::ClipByPlace => {
                 "take the clipping path with `Node::clipping_path` or `Node::clipping_path_index`, or from a list of members with `vectorcraft_doc::split_clipping_path`: an open document keeps it on top of the art, so the first member is art that it clips. If the code has just built the group, say so in an allow comment"
+            }
+            Rule::EffectParamRead => {
+                "read it with `num`, `number`, `flag` or `copies` of `vectorcraft_doc::random_transform`, as the effect does: a file can store the number as text and the switch as 1. Where the code made the effect itself, write `// test-lint: allow effect-param-read <reason>` on the line above"
             }
             Rule::UnsettledLook => {
                 "call `random_transform::settle_appearance` or `settle_own` on the object before the new one gets its appearance: a Transform with Random on takes its shares from the id of its object, so the copies move. If the new object is to take shares of its own, say so in an allow comment"
@@ -1657,7 +1678,7 @@ fn route_gate_changed(
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `bent-closing-edge`, `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `unsettled-look`,
-/// `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `data-link`,
+/// `effect-param-read`, `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `data-link`,
 /// `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `kept-box`, `joined-warning`,
 /// `foreign-href`, `spliced-plural`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and
 /// `lost-symbol-size`, and of `cleared-cache` when the function starts to make textures, which read the code that ships too, of
@@ -1669,7 +1690,7 @@ fn route_gate_changed(
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
 /// An `unmade-folder` hit also counts if the test lost the line that made the folder.
-/// `joined-values`, `default-extras`, `letter-paper` and `bare-decoder` read the code that ships as well.
+/// `joined-values`, `default-extras`, `letter-paper`, `brush-reach` and `bare-decoder` read the code that ships as well.
 /// A `short-limit` hit also counts if the local or the constant that it reads got a shorter time, or if
 /// the test starts to need the outcome.
 /// An `unlisted-param` or `missing-param` hit also counts if an import gave the name of a function that runs
@@ -1683,12 +1704,14 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::RefusedBoolean
             | Rule::BentClosingEdge
             | Rule::UncutOutline
+            | Rule::BrushReach
             | Rule::LetterPaper
             | Rule::BareDecoder
             | Rule::JoinedValues
             | Rule::DefaultExtras
             | Rule::ClipByPlace
             | Rule::SettledCopies
+            | Rule::EffectParamRead
             | Rule::NestedMask
             | Rule::UnsettledLook
             | Rule::UnsettledMembers
@@ -1809,7 +1832,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         hits.sort();
         print!("{}", report(&hits, sources.len()));
         let repo = crate::repo_files(root)?;
-        for checked in [unseeded_random::check(root, &repo), whole_file::check(root, &repo), direct_files::check(root, &repo)] {
+        for checked in
+            [unseeded_random::check(root, &repo), whole_file::check(root, &repo), direct_files::check(root, &repo), drawing_write::check(root, &repo)]
+        {
             if let Err(problems) = checked {
                 println!("{problems}");
             }
@@ -1823,6 +1848,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     unseeded_random::check(root, &repo)?;
     whole_file::check(root, &repo)?;
     direct_files::check(root, &repo)?;
+    drawing_write::check(root, &repo)?;
     let shared = shared_method::check(root, &files);
     let base = resolve_base(root, opts.base)?;
     let mut found = hits_since(root, &base, &files, ci_env, &lints_off)?;
@@ -4513,6 +4539,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(refused_boolean::hits(&file, inherited_cfgs));
     hits.extend(bent_closing_edge::hits(&file, inherited_cfgs));
     hits.extend(uncut_outline::hits(&file, inherited_cfgs));
+    hits.extend(brush_reach::hits(&file, inherited_cfgs));
     hits.extend(letter_paper::hits(&file, inherited_cfgs));
     hits.extend(bare_decoder::hits(&file, inherited_cfgs));
     hits.extend(joined_values::hits(&file, inherited_cfgs));
@@ -4522,6 +4549,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(split_canvas::hits(&file));
     hits.extend(clip_by_place::hits(&file, inherited_cfgs));
     hits.extend(settled_copies::hits(&file, inherited_cfgs));
+    hits.extend(effect_param_read::hits(&file, inherited_cfgs));
     hits.extend(nested_mask::hits(&file, inherited_cfgs));
     hits.extend(unsettled::hits(&file, inherited_cfgs));
     hits.extend(empty_clip_box::hits(&file, inherited_cfgs));

@@ -488,7 +488,7 @@ impl FontDb {
         #[cfg(not(target_arch = "wasm32"))]
         {
             // The family's files are not known yet: a later lookup loads them.
-            if self.answers_without_installed() {
+            if self.lacks_installed() {
                 return;
             }
             let key = family.to_ascii_lowercase();
@@ -915,19 +915,22 @@ impl FontDb {
     /// covers `c` and shapes the script, plus the family's other styles. Misses are kept by script
     /// when the search confirms no installed font lists it, or by character otherwise.
     #[cfg(not(target_arch = "wasm32"))]
-    fn search_installed(&self, c: char, accepts: &dyn Fn(&FontFace) -> bool, script: Option<Script>) -> bool {
+    pub(super) fn search_installed(&self, c: char, accepts: &dyn Fn(&FontFace) -> bool, script: Option<Script>) -> bool {
         // Without the installed fonts, nothing is found and no miss is remembered.
         if c.is_control() || c.is_whitespace() || self.answers_without_installed() {
             return false;
         }
-        let scans = {
+        {
             let sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
             let unshaped = script.is_some_and(|s| sys.unshaped_scripts.contains(&s) || sys.unshaped.contains(&c));
             if !sys.enabled || sys.misses.contains(&c) || unshaped {
                 return false;
             }
-            sys.scans
-        };
+        }
+        if self.lacks_installed() {
+            return false;
+        }
+        let scans = self.sys.lock().unwrap_or_else(|e| e.into_inner()).scans;
         let covered = |db: &FontDb| {
             let faces = db.read_faces().clone();
             faces.iter().any(|f| f.covers(c) && accepts(f))

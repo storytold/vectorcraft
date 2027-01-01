@@ -296,6 +296,27 @@ fn a_file_of_the_wrong_type_is_refused_and_opens_no_picker() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// The files that the app writes itself, such as a set of shortcuts or a picture of an artboard, do not
+/// replace the open drawing through a link to it.
+#[test]
+fn a_file_the_app_writes_itself_keeps_the_open_drawing_behind_a_link() {
+    let (mut app, tx, base) = confined("data-file-link");
+    let (own, link) = (base.join("out/doc.vectorcraft"), base.join("out/notes.txt"));
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    app.run("file.saveAs", json!({"path": s(own.clone())})).unwrap();
+    std::fs::hard_link(&own, &link).unwrap();
+    let before = std::fs::read(&own).unwrap();
+    let execute = |command: &str| ("engine.execute", json!({"command": command, "params": {"path": s(link.clone())}}));
+    for (method, params) in
+        [execute("docInfo.save"), execute("shortcuts.export"), execute("shortcuts.exportText"), ("ui.render", json!({"path": s(link.clone())}))]
+    {
+        let r = request(&mut app, &tx, method, params.clone());
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("the file of an open document")), "{method} {params}: {r}");
+        assert_eq!(std::fs::read(&own).unwrap(), before, "{method} {params}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn note_recent_records_the_spelling_without_a_key_when_read_is_refused() {
     let (mut app, _, base) = confined("recent-key");

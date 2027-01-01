@@ -221,7 +221,7 @@ fn unreadable_docking_data_is_dropped_and_reported() {
 #[test]
 fn removed_panels_and_settings_are_left_out_without_a_report() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    let removed = [("glyphs", "generateImage"), ("navigator", "artcraftLibrary")];
+    let removed = [("glyphs", "generateImage"), ("navigator", "artcraftLibrary"), ("magicWand", "findReplaceArt")];
     for (panel, _) in removed {
         app.run("window.panel", json!({ "panel": panel })).unwrap();
         assert!(panel_docking::layout_of(&app.ui).contains(&panel.to_string()), "{panel}");

@@ -318,7 +318,7 @@ pub(super) fn trace_presets_export(s: &mut Session, p: &Value) -> Result<Value> 
     }
     match opt_str(C, p, "path")? {
         Some(path) => {
-            crate::cmd::fileio::write_file(path, text.as_bytes())?;
+            crate::cmd::fileio::write_data_file(s, path, text.as_bytes(), C)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),

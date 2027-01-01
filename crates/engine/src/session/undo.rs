@@ -658,8 +658,8 @@ impl Session {
     /// back. That needs the scope to have opened its own undo group, no interaction in progress, the document to be back
     /// at its start ([`Document::is_back_at`]), and the paint state, the active Appearance row and the character settings
     /// for new type to equal those the scope began with; otherwise the scope keeps its edits. The document's content stays
-    /// the same, so
-    /// [`crate::DocState::history_restores`] does too. Other session state is not compared, so a scope that ran a
+    /// the same, so [`crate::DocState::history_restores`] does too, and so does [`crate::DocState::selections`] when the
+    /// selection is as it was when this is called. Other session state is not compared, so a scope that ran a
     /// journaled command that changes any, such as Copy, ends with [`Session::end_undo_scope`]. Returns whether the step
     /// was dropped.
     pub fn end_undo_scope_dropping_unchanged(&mut self, scope: UndoScope) -> bool {
@@ -668,10 +668,13 @@ impl Session {
             return false;
         }
         let (uid, paint, item, marks) = (scope.uid, scope.paint.clone(), scope.appearance_item.clone(), self.gradient_marks());
-        let restores = self.document_mut(uid).map(|st| st.history_restores);
+        let before = self.document_mut(uid).map(|st| (st.history_restores, st.selections, st.selection.clone()));
         self.end_undo_scope(scope, true);
-        if let (Some(st), Some(restores)) = (self.document_mut(uid), restores) {
+        if let (Some(st), Some((restores, selections, selection))) = (self.document_mut(uid), before) {
             st.history_restores = restores;
+            if st.selection == selection {
+                st.selections = selections;
+            }
         }
         self.paint = paint;
         self.active_appearance_item = item;

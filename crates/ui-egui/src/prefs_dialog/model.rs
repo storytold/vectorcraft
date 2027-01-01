@@ -25,6 +25,7 @@ use super::{FOLDER_ROWS, PrefsWindow, TITLE_BAR_CHOICE, UI_FIELDS, controls, des
 use crate::VectorcraftApp;
 use crate::dialogs::{form, host::HeldOk};
 use crate::i18n::{Lang, LangExt as _};
+use crate::workspaces::options;
 use craft::color_ui::ui::ColorPickerDialog;
 use craft::ui::dialog::{DialogId, DialogResult, PromptChoice, StandardPrompt};
 
@@ -471,7 +472,7 @@ impl Live<'_> {
     /// Can the draft or a workspace override supply picas to a length field?
     fn picas_in_use(&self) -> bool {
         let overrides = self.app.session.unit_overrides;
-        [overrides.stroke, overrides.type_size].contains(&Some(Unit::Picas))
+        [overrides.general, overrides.stroke, overrides.type_size].contains(&Some(Unit::Picas))
             || ["unitsGeneral", "unitsStroke", "unitsType", "unitsAsianType"].iter().any(|k| self.text_of(k) == Unit::Picas.key())
     }
 
@@ -1238,10 +1239,10 @@ impl PreferencesDraft for Live<'_> {
             crate::workspaces::sync_touch_workspace(self.app, self.app.touch_screen);
         }
         if let Some(on) = row("__smartGuides") {
-            self.app.ui.view.smart_guides = on;
+            options::set_shared_switch(&mut self.app.ui, "smartGuides", on);
         }
         if let Some(on) = row("__snapToGrid") {
-            self.app.ui.view.snap_to_grid = on;
+            options::set_shared_switch(&mut self.app.ui, "snapToGrid", on);
         }
         if !before_switch && let Some(on) = row("__taskBar") {
             self.app.ui.task_bar = on;
@@ -1263,8 +1264,8 @@ impl PreferencesDraft for Live<'_> {
         if let Some(state) = self.app.session.active() {
             self.w.draft.set("unitsGeneral", &state.doc.units.key());
         }
-        self.w.draft.set("__smartGuides", &self.app.ui.view.smart_guides);
-        self.w.draft.set("__snapToGrid", &self.app.ui.view.snap_to_grid);
+        self.w.draft.set("__smartGuides", &options::shared_switch(&self.app.ui, "smartGuides"));
+        self.w.draft.set("__snapToGrid", &options::shared_switch(&self.app.ui, "snapToGrid"));
         self.w.draft.set("__taskBar", &self.app.ui.task_bar);
         if let Some(agents) = super::agent_settings(self.app) {
             self.w.draft.set(AGENTS_KEY, &agents);

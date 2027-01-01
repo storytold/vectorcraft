@@ -24,10 +24,11 @@ use vectorcraft_doc::{
     SymbolBoxes, TextObject, live,
 };
 use vectorcraft_eps::Level;
+use vectorcraft_flatten::gradient_inks::{MIXES_SHIFTED, SPOTS_TO_PROCESS};
 use vectorcraft_pdf::{DocumentColors, OutputMode, PrintOverprints, PrintSettings};
 use vectorcraft_render::effects::MarkedFrames;
 use vectorcraft_render::{AntiAlias, RenderOptions, effects};
-use vectorcraft_text::{FontDb, decorations, layout};
+use vectorcraft_text::{FontDb, decorations, laid_out};
 
 use super::fileio::pdf::pdf_error;
 use super::flatten::{
@@ -180,8 +181,8 @@ pub(crate) fn prepare_noting(
     };
     o.process_mixes = o.process_images && matches!(format, JobFormat::Pdf(_));
     // Ignoring artboards or skipping blank ones makes the sheets depend on the art. When flattening
-    // changes the sheets, check damaged images, art that stays live, art nested too deep and flattened
-    // PostScript art on the new sheets.
+    // changes the sheets, check damaged images, art that stays live, art nested too deep, the inks of
+    // outlined strokes and flattened PostScript art on the new sheets.
     let mut pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
     let postscript = format.level().is_some();
     let follows_art = set.skip_blank || matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
@@ -196,7 +197,7 @@ pub(crate) fn prepare_noting(
         let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
         output.losses.extend(notes.lost_inks_warning(after.as_deref()).map(str::to_owned));
         if sheets_changed(pages.as_deref(), after.as_deref()) {
-            if notes.undecoded_anywhere || notes.live_anywhere || notes.nested_anywhere {
+            if notes.undecoded_anywhere || notes.live_anywhere || notes.nested_anywhere || notes.stroke_inks_anywhere {
                 // Recheck all the losses in one flattening using the new sheet areas.
                 notes = flatten_document_noting_undecoded(&printed, &o, after.as_deref(), None)?.1;
             }
@@ -219,6 +220,10 @@ pub(crate) fn prepare_noting(
     output.losses.extend(notes.clipping_text_warning().map(str::to_owned));
     if spots_in_process {
         output.losses.push(super::flatten::SPOTS_IN_PROCESS.to_owned());
+    }
+    output.losses.extend(notes.stroke_inks_lost.then(|| SPOTS_TO_PROCESS.to_owned()));
+    if notes.shifted {
+        output.losses.push(MIXES_SHIFTED.to_owned());
     }
     output.losses.extend(notes.nested);
     Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
@@ -884,7 +889,7 @@ impl<'a> CharacterOutlines<'a> {
         }
         let text = self.inline_bounds.resolve(text);
         let db = FontDb::global();
-        let drawn = layout(db, &text);
+        let drawn = laid_out(&text);
         if own_ink {
             let inks = |run: usize| text.runs.get(run).is_some_and(|run| has_simulated_ink(&run.style, &self.white));
             if drawn.glyphs.iter().chain(&drawn.ruby).any(|g| !g.outline.elements().is_empty() && inks(g.run))
@@ -894,7 +899,7 @@ impl<'a> CharacterOutlines<'a> {
             }
         }
         if inline_candidate {
-            for inline in drawn.inlines {
+            for inline in &drawn.inlines {
                 let Some(graphic) = text.runs.get(inline.run).and_then(|run| run.inline.as_ref()) else { continue };
                 if self.symbol_reaches_characters(&graphic.symbol, depth - 1, inline_depth + 1, scan)? {
                     return Ok(true);

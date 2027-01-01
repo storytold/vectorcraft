@@ -236,8 +236,8 @@ pub(crate) fn generic(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
 /// One row per stored value of an effect that has no rows of its own (a plug-in no longer
 /// installed): the JSON type of each value decides the kind, as for [`generic`].
 pub fn stored_params(cx: &EffectCx, values: &Map<String, Value>) -> Vec<Param> {
-    let relative = values.get("relative").and_then(Value::as_bool).unwrap_or(false);
     let stored = Value::Object(values.clone());
+    let relative = vectorcraft_effects::flag(&stored, "relative", false);
     values.iter().filter_map(|(key, value)| generic_row(cx, key, value, relative, &stored)).collect()
 }
 

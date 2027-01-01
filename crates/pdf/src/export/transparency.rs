@@ -369,7 +369,7 @@ fn run_draws_art(r: &vectorcraft_doc::TextRun, sought: Sought) -> bool {
 /// The laid-out outlines shared by appearance rows, character paints and brush expansion.
 struct TextArt<'a> {
     text: Cow<'a, TextObject>,
-    layout: TextLayout,
+    layout: Arc<TextLayout>,
     bars: Vec<(usize, BezPath)>,
 }
 
@@ -844,8 +844,12 @@ impl<'s, 'a> Search<'s, 'a> {
             let Some(brush) = ex.brushes.stroke(ex.doc, st) else { return false };
             let mut used = 0;
             let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, ex.symbol_limit);
+            let effects = |pieces| ex.brush_effects.measure(ex.doc, pieces);
+            budget.effects = Some(&effects);
             let geometry = (self.mounted_origin, None);
-            let (pieces, _) = vectorcraft_brush::drawing_pieces_with_budget(ex.doc, &brush, &bp, st, ex.brush_plate, geometry, &mut budget);
+            let (pieces, _) = vectorcraft_brush::without_counting_cuts(|| {
+                vectorcraft_brush::drawing_pieces_with_budget(ex.doc, &brush, &bp, st, ex.brush_plate, geometry, &mut budget)
+            });
             budget.left_out || pieces.iter().any(|piece| meets(ex.painted_box(piece)))
         })
     }
@@ -901,6 +905,10 @@ impl<'s, 'a> Search<'s, 'a> {
             ![bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().all(|v| v.is_finite()) || super::exporter::rects_overlap(bounds, page)
         };
         if !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty()) || n.extras().perspective.is_some() {
+            return true;
+        }
+        // The room for brush art past the glyphs doesn't count what live effects in it add.
+        if vectorcraft_effects::draws_live_brush_art(&self.ex.symbols, &self.ex.brushes, n) {
             return true;
         }
         if let Some(shape) = n.type_path_shape()
@@ -1356,15 +1364,12 @@ impl<'s, 'a> Search<'s, 'a> {
         });
         let mut used = 0;
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, self.ex.symbol_limit);
-        let (pieces, _) = vectorcraft_brush::drawing_pieces_with_budget(
-            self.ex.doc,
-            &brush,
-            &bp,
-            st,
-            self.ex.brush_plate,
-            (self.mounted_origin, source),
-            &mut budget,
-        );
+        let effects = |pieces| self.ex.brush_effects.measure(self.ex.doc, pieces);
+        budget.effects = Some(&effects);
+        let geometry = (self.mounted_origin, source);
+        let (pieces, _) = vectorcraft_brush::without_counting_cuts(|| {
+            vectorcraft_brush::drawing_pieces_with_budget(self.ex.doc, &brush, &bp, st, self.ex.brush_plate, geometry, &mut budget)
+        });
         pieces.iter().any(|piece| !self.charge(piece) || self.node(piece, Some(page), at))
     }
 
@@ -1543,6 +1548,37 @@ mod tests {
         art.appearance.fill_mut().unwrap().opacity = 0.5;
         d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(art) });
         Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY })
+    }
+
+    /// Searching a page for the art of a brush stroke cut at its limit counts no cut: writing the art does.
+    #[test]
+    fn a_search_of_brush_art_counts_no_cut_stroke() {
+        use craft_geom::{Anchor, PathData, SubPath};
+        use vectorcraft_brush::{Brush, Scatter, store, strokes_cut};
+        use vectorcraft_doc::OpacityMask;
+
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0));
+        let mut art = Node::path(NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        art.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+        // The disabled mask paints nothing, and its anchors count toward the limit: about 200 copies reach it.
+        let anchors = (0..10_000).map(|i| Anchor::corner((f64::from(i % 100) / 100.0, f64::from(i / 100) / 100.0).into())).collect();
+        let mask = Node::path(NodeId(0), PathData::single(SubPath::new(anchors, false)), Appearance::default_art());
+        art.extras_mut().mask = Some(Box::new(OpacityMask { disabled: true, linked: false, ..OpacityMask::new(mask, true) }));
+        let mut d = Document::new(100.0, 400.0);
+        store(&mut d, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art, spacing: (20.0, 20.0), ..Default::default() }) }]);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Stamp".into());
+        let line = Node::path(NodeId(1), shapes::line((10.0, 20.0).into(), (90.0, 20.0).into()), look);
+
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        let mut search = Search::new(&ex, Sought::Blending, vectorcraft_doc::MAX_SYMBOL_NODES);
+        let (near, far) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(0.0, 300.0, 100.0, 400.0));
+        let before = strokes_cut();
+        let stroke = line.appearance.stroke().unwrap();
+        let blends = [near, far].map(|page| search.stroke(&line, stroke, Some(page), At::default(), None));
+        assert_eq!((blends, strokes_cut() - before), ([true, false], 0), "the stroke's art");
+        assert_eq!((search.brush_art_reaches(&line, Some(far), At::default()), strokes_cut() - before), (false, 0), "its reach");
     }
 
     /// A writer that draws overprinting characters with Darken does not isolate a see-through group that
@@ -2108,7 +2144,7 @@ mod tests {
             let mut t = TextObject::point(craft_geom::Point::ZERO, "A", vectorcraft_doc::CharStyle::default());
             t.xf = Affine::translate((50.0, 50.0)) * type_scale;
             let mut text = TextArt::new(&d, &t);
-            let glyph = &mut text.layout.glyphs[0];
+            let glyph = &mut Arc::make_mut(&mut text.layout).glyphs[0];
             (glyph.colour, glyph.xf) = (Some(line.clone()), glyph_xf);
             for (x, shows) in pages {
                 let mut search = Search::new(&ex, Sought::Transparency, vectorcraft_doc::MAX_SYMBOL_NODES);

@@ -16,6 +16,7 @@ use vectorcraft_doc::path_outline::{self, subpath_control_bounds as unite_contro
 use vectorcraft_doc::{
     AnchorRef, Appearance, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
 };
+use vectorcraft_flatten::gradient_inks::{note_inks, noting_inks};
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::outline::OUTLINE_TOO_COMPLEX;
 pub(super) use vectorcraft_flatten::outline::try_outline_strokes_with_retry;
@@ -1326,12 +1327,12 @@ pub const TRIM_PARAM_COMMANDS: &[&str] = &[
 pub const LOBE_FALLBACK_WARNING: &str = "A stroke outline was too complex to trim, so it kept its inner lobes.";
 
 /// Journal the trimming override or effective preference, run the command with that setting,
-/// and report any outline fallback in its result.
+/// and report any outline fallback and any brush stroke cut at its limit in its result.
 pub(super) fn with_trim_param(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
     debug_assert!(TRIM_PARAM_COMMANDS.contains(&cmd), "{cmd} journals trimInnerStrokeLobes");
     let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), cmd)?;
     s.note_journal("trimInnerStrokeLobes", json!(trim));
-    with_lobe_warning(trim, WARNING_DETAIL_COMMANDS.contains(&cmd), || run(s))
+    with_stroke_warnings(trim, WARNING_DETAIL_COMMANDS.contains(&cmd), || run(s))
 }
 
 /// Commands whose results list each warning in `warningDetails` as well as joining them in `warning`.
@@ -1351,38 +1352,69 @@ const WARNING_DETAIL_COMMANDS: &[&str] = &[
     "object.rasterize",
 ];
 
-/// Run with the requested trimming setting and add any outline fallback to the reply.
+/// Run with the requested trimming setting and add any outline fallback and any brush stroke cut at its
+/// limit to the reply.
 pub(super) fn with_trim_warning(trim: bool, run: impl FnOnce() -> Result<Value>) -> Result<Value> {
-    with_lobe_warning(trim, false, run)
+    with_stroke_warnings(trim, false, run)
 }
 
-/// Run with the requested trimming setting and add any outline fallback to the reply's `warning`,
-/// and to its `warningDetails` when the reply has them or `details` asks for them.
-fn with_lobe_warning(trim: bool, details: bool, run: impl FnOnce() -> Result<Value>) -> Result<Value> {
-    if !trim {
-        return with_trim_inner_lobes(false, run);
-    }
-    let (result, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(true, run));
+/// Run with the requested trimming setting and add any outline fallback and any brush stroke cut at its
+/// limit to the reply's `warning`, and to its `warningDetails` when the reply has them or `details` asks
+/// for them.
+fn with_stroke_warnings(trim: bool, details: bool, run: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    let cut_before = vectorcraft_brush::strokes_cut();
+    let (result, fallback) = if trim { with_lobe_fallback(|| with_trim_inner_lobes(true, run)) } else { (with_trim_inner_lobes(false, run), false) };
     let mut result = result?;
-    if fallback && let Some(fields) = result.as_object_mut() {
-        // A nested command's reply that the enclosing one passes on can already carry it.
-        let warning = match fields.get("warning").and_then(Value::as_str) {
-            Some(warning) if warning.contains(LOBE_FALLBACK_WARNING) => None,
-            Some(warning) if !warning.is_empty() => Some(format!("{warning}; {LOBE_FALLBACK_WARNING}")),
-            _ => Some(LOBE_FALLBACK_WARNING.to_string()),
-        };
-        if let Some(warning) = warning {
-            fields.insert("warning".into(), json!(warning));
-            match fields.get_mut("warningDetails").and_then(Value::as_array_mut) {
-                Some(list) => list.push(json!(LOBE_FALLBACK_WARNING)),
-                None if details => {
-                    fields.insert("warningDetails".into(), json!([LOBE_FALLBACK_WARNING]));
-                }
-                None => {}
-            }
+    if let Some(fields) = result.as_object_mut() {
+        for warning in fallback.then_some(LOBE_FALLBACK_WARNING).into_iter().chain(super::rasterfx::cut_brush_warning(cut_before)) {
+            add_warning(fields, warning, details);
         }
     }
     Ok(result)
+}
+
+/// Add `warning` to the `warning` of a reply's `fields` unless it is there already, and to the
+/// `warningDetails` when there are any or `details` asks for them.
+fn add_warning(fields: &mut serde_json::Map<String, Value>, warning: &str, details: bool) {
+    let joined = match fields.get("warning").and_then(Value::as_str) {
+        // A nested command's reply that the enclosing one passes on can already carry it.
+        Some(given) if given.contains(warning) => return,
+        Some(given) if !given.is_empty() => format!("{given}; {warning}"),
+        _ => warning.to_string(),
+    };
+    fields.insert("warning".into(), json!(joined));
+    match fields.get_mut("warningDetails").and_then(Value::as_array_mut) {
+        Some(list) => list.push(json!(warning)),
+        None if details => {
+            fields.insert("warningDetails".into(), json!([warning]));
+        }
+        None => {}
+    }
+}
+
+/// A brush stroke cut at its limit is in the reply once, with the trimming of inner lobes on or off, and
+/// in `warningDetails` only for the commands that have them.
+#[cfg(test)]
+#[test]
+fn commands_that_outline_strokes_report_a_cut_brush_stroke() {
+    use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut, strokes_cut};
+
+    let mut s = Session::new();
+    for trim in [true, false] {
+        let params = json!({"trimInnerStrokeLobes": trim});
+        for (cmd, details) in [("object.path.outlineStroke", Value::Null), ("effect.expandAppearance", json!([STROKE_CUT]))] {
+            let cut = with_trim_param(&mut s, &params, cmd, |s| {
+                with_trim_param(s, &params, cmd, |_| {
+                    restore_strokes_cut(strokes_cut() + 1);
+                    Ok(json!({}))
+                })
+            })
+            .unwrap();
+            assert_eq!((&cut["warning"], &cut["warningDetails"]), (&json!(STROKE_CUT), &details), "{cmd}, trim: {trim}");
+            let whole = with_trim_param(&mut s, &params, cmd, |_| Ok(json!({}))).unwrap();
+            assert_eq!(whole, json!({}), "{cmd}, trim: {trim}");
+        }
+    }
 }
 
 /// Pathfinder, Rasterize, Flatten Transparency and Expand Appearance list an outline fallback in
@@ -2978,10 +3010,16 @@ pub(super) fn outline_stroke_except(s: &mut Session, p: &Value, stays: StaysStro
 /// [`outline_stroke_except`].
 fn outline_selection(s: &mut Session, stays: StaysStroked, left: &mut Vec<NodeId>) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let (ids, wrap_dropped) = with_dropped(|| outline_roots(s, &roots, stays, left))?;
+    let (outlined, inks) = noting_inks(|| with_dropped(|| outline_roots(s, &roots, stays, left)));
+    let (ids, wrap_dropped) = outlined?;
+    // Expand gives the warnings of its strokes with those of its fills.
+    note_inks(inks);
     let mut reply = ids_json(&ids);
     report_left_because(&mut reply, left, LEFT_AS_THEY_ARE);
     warn_dropped(&mut reply, wrap_dropped);
+    for note in inks.warnings() {
+        append_warning(&mut reply, note);
+    }
     Ok(reply)
 }
 

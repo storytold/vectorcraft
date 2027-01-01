@@ -333,6 +333,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             // A native file goes into the file as it is encoded. A file that has to be asked about
             // keeps what it holds.
             if let Some(stream) = stream {
+                asks.check_drawing(&path, Some(f.id))?;
                 if asks.asks(exists.as_ref(), &path, &allowed, &path) {
                     return Ok(json!({ "replaces": [&path] }));
                 }
@@ -341,6 +342,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                 // have come to lead to the file the document was read from, or another program may
                 // have created it.
                 let check = || {
+                    asks.check_drawing(&path, Some(f.id)).map_err(EngineError::Other)?;
                     if asks.loses(&path) || taken(&path) {
                         late.set(true);
                         return Err(EngineError::Cancelled);
@@ -379,6 +381,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                             })
                         })
                     })?;
+                    batch.formats[0] = Some(f.id);
                     *stage.lock().unwrap_or_else(PoisonError::into_inner) = Some(batch);
                     Ok(enc)
                 })?;
@@ -396,6 +399,8 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             let named = enc.named(&doc, &path);
             // The document portal keeps only the answered file: refused before the replace question.
             fileio::portal_grants_only(&path, named.iter().map(|(p, _)| p.as_str())).map_err(|e| e.to_string())?;
+            let output_format = |at| (at < enc.files.len()).then_some(f.id);
+            named.iter().enumerate().try_for_each(|(at, (p, _))| asks.check_drawing(p, output_format(at)))?;
             let replaced: Vec<&String> = named.iter().map(|(p, _)| p).filter(|p| asks.asks(exists.as_ref(), &path, &allowed, p)).collect();
             if !replaced.is_empty() {
                 return Ok(json!({ "replaces": replaced }));
@@ -409,6 +414,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                     // Checked again right before it is written: it may have come to lead to the file
                     // the document was read from while the ones before it were written, or another
                     // program may have created it.
+                    asks.check_drawing(p, output_format(at))?;
                     if asks.loses(p) || taken(p) {
                         late = Some((at, p));
                         break;
@@ -431,8 +437,8 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             }
             if let Some((at, p)) = late {
                 let mut batch = OutputBatch { written: at, ..OutputBatch::default() };
-                for (p, bytes) in &named {
-                    batch.push(p, bytes)?;
+                for (at, (p, bytes)) in named.iter().enumerate() {
+                    batch.push_in_format(p, bytes, output_format(at))?;
                 }
                 *stage.lock().unwrap_or_else(PoisonError::into_inner) = Some(batch);
                 out["replaces"] = json!([p]);
@@ -857,6 +863,18 @@ impl Output {
     }
 }
 
+/// The id of the format of the bytes in the `reply` of `id`, which the name of their file may not give.
+/// A cutter language that no format reads is `cut`.
+pub(crate) fn written_format(id: &str, reply: &Value) -> Option<&'static str> {
+    let named = |key: &str| reply.get(key).and_then(Value::as_str);
+    match (id, named("format")) {
+        ("document.exportForOffice", _) => Some("png"),
+        ("cut.export", _) => Some(named("language").and_then(fileio::format).map_or("cut", |f| f.id)),
+        (_, Some("postscript")) => Some("ps"),
+        (_, format) => format.and_then(fileio::format).map(|f| f.id),
+    }
+}
+
 /// Runs `id` with `params` and writes its bytes to `path`, else to a picked or suggested file.
 /// With [`crate::Services::stream_shared`], desktop Export Selection encodes native output straight
 /// into the file at `path`, or into a temporary file before asking for a path.
@@ -907,6 +925,7 @@ pub(crate) fn write_output(
     }
     // The command was journaled without the file its bytes go to.
     let format = v.get("format").and_then(Value::as_str);
+    let source = source.map(|source| source.writing(written_format(id, &v)));
     let mut recorded = match taken {
         Some(params) => taken_step(app, id, params, format),
         None => take_back_step(app, at, id, format),
@@ -975,7 +994,7 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     let view = params.get("viewAfterSaving").and_then(Value::as_bool).unwrap_or(false);
     let given = params.as_object_mut().and_then(|o| o.remove("path")).and_then(|p| p.as_str().map(str::to_string));
     let asked_in = app.session.active().map(|st| (st.uid, st.reverts));
-    let source = app.session.active().and_then(|st| fileio::lossy_source(st, &params));
+    let source = app.session.active().and_then(|st| fileio::lossy_source(st, &params)).map(|source| source.writing(Some("pdf")));
     let at = app.session.journal.len();
     // The command gets no path, so it needs no answer about the file, and takes no list of files.
     let mut options = params.clone();
@@ -1405,10 +1424,11 @@ impl StagedFiles {
 
     /// Copies the staged file number `index` over the one at its path through `stream` → false, with
     /// the file there kept, when `rules` ask about it as the writing starts or once it is copied.
-    fn stream_over(&self, index: usize, stream: &SharedStreamFn, rules: &ReplaceRules) -> Result<bool, String> {
+    fn stream_over(&self, index: usize, stream: &SharedStreamFn, rules: &ReplaceRules, format: Option<&str>) -> Result<bool, String> {
         let path = &self.entries[index].0;
         let asks = std::cell::Cell::new(false);
         let check = || {
+            rules.check_drawing(path, format).map_err(std::io::Error::other)?;
             if !asks.get() {
                 asks.set(rules.asks(path));
             }
@@ -1514,11 +1534,13 @@ fn write_prepared(
                 cancel::check().map_err(|e| e.to_string())?;
                 create_export_folder(&folder)?;
             }
+            prepared.files.entries[prepared.written..].iter().try_for_each(|(path, _, _)| rules.check_drawing(path, None))?;
             while prepared.written < prepared.files.entries.len() {
                 let index = prepared.written;
                 let bytes = prepared.files.read(index)?;
                 let path = &prepared.files.entries[index].0;
                 vectorcraft_engine::file_access::check_write(path)?;
+                rules.check_drawing(path, None)?;
                 let commit = || -> Result<bool, String> {
                     if rules.creates(path) {
                         // Hosts without exclusive creation cannot safely commit an unapproved file.
@@ -1830,10 +1852,12 @@ impl JointAssets {
                     if !replaced.is_empty() {
                         return Ok(json!({"replaces": replaced}));
                     }
+                    batch.files.entries[batch.written..].iter().try_for_each(|(path, _, _)| rules.check_drawing(path, None))?;
                     while batch.written < batch.files.entries.len() {
                         let bytes = batch.files.read(batch.written)?;
                         let path = &batch.files.entries[batch.written].0;
                         vectorcraft_engine::file_access::check_write(path)?;
+                        rules.check_drawing(path, None)?;
                         let commit = || -> Result<bool, String> {
                             if rules.creates(path) {
                                 let create = new_file.as_ref().ok_or("the export writer cannot create files without replacing them")?;
@@ -2026,6 +2050,8 @@ pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, (c
 #[derive(Default)]
 pub(crate) struct OutputBatch {
     files: StagedFiles,
+    /// The written format of each staged file. None uses the file's name.
+    formats: Vec<Option<&'static str>>,
     reply: Value,
     written: usize,
     engine_fallback: bool,
@@ -2046,11 +2072,21 @@ impl OutputBatch {
 
     /// Stages for `path` what `encode` writes ([`StagedFiles::push_with`]).
     pub(crate) fn push_with<T>(&mut self, path: &str, encode: impl FnOnce(&mut dyn std::io::Write) -> Result<T, String>) -> Result<T, String> {
-        self.files.push_with(path, encode)
+        let result = self.files.push_with(path, encode)?;
+        self.formats.push(None);
+        Ok(result)
     }
 
+    /// Stages bytes for `path`, whose file name gives the format.
     pub(crate) fn push(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
-        self.files.push(path, bytes)
+        self.push_in_format(path, bytes, None)
+    }
+
+    /// Stages bytes for `path` with a known output format when supplied.
+    pub(crate) fn push_in_format(&mut self, path: &str, bytes: &[u8], format: Option<&'static str>) -> Result<(), String> {
+        self.files.push(path, bytes)?;
+        self.formats.push(format);
+        Ok(())
     }
 
     pub(crate) fn reply(&mut self, reply: Value) {
@@ -2060,6 +2096,7 @@ impl OutputBatch {
     pub(crate) fn commit(&mut self, rules: &ReplaceRules, create: Option<&crate::services::WriteNewFn>, write: Writer) -> Result<Value, String> {
         let paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
         validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
+        paths[self.written..].iter().zip(&self.formats[self.written..]).try_for_each(|(path, &format)| rules.check_drawing(path, format))?;
         let replaces = fileio::replaced(rules.check(), paths[self.written..].iter().map(String::as_str));
         if !replaces.is_empty() {
             return Ok(json!({"replaces": replaces}));
@@ -2068,8 +2105,10 @@ impl OutputBatch {
             cancel::check().map_err(|e| e.to_string())?;
             let path = &paths[self.written];
             vectorcraft_engine::file_access::check_write(path)?;
+            let format = self.formats[self.written];
+            rules.check_drawing(path, format)?;
             if let Some(stream) = self.stream.as_ref().filter(|_| !rules.creates(path)) {
-                if !self.files.stream_over(self.written, stream, rules)? {
+                if !self.files.stream_over(self.written, stream, rules, format)? {
                     return Ok(json!({"replaces": [path]}));
                 }
                 self.written += 1;

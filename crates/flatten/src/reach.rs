@@ -923,6 +923,12 @@ impl Own {
     /// How far the way from `p` in direction `out` is nearer to `p` than to this line. What lies
     /// further is reached from there, so strips from two sides meet and don't cross.
     fn halfway(&self, p: Point, out: Vec2) -> f64 {
+        self.way(p, out).0
+    }
+
+    /// [`Self::halfway`], and whether a place between the ends of this line sets it. Along a straight
+    /// edge it then grows or shrinks evenly.
+    fn way(&self, p: Point, out: Vec2) -> (f64, bool) {
         /// The sine of the least angle between a line and an edge that it leaves.
         const ASIDE: f64 = 0.02;
         // The radius of the circle through `p` and `q` around a place on the way.
@@ -934,7 +940,7 @@ impl Own {
         let ends = to(self.a).min(to(self.b));
         let length = self.a.distance(self.b);
         if !self.whole || length == 0.0 {
-            return ends;
+            return (ends, false);
         }
         // The one that touches the line between its ends.
         let d = (self.b - self.a) / length;
@@ -947,17 +953,22 @@ impl Own {
         let between = (place - self.a).dot(d);
         // One behind the edge that runs along it is never touched.
         if facing < 1e-9 || between < -1e-9 || between > length + 1e-9 {
-            return ends;
+            return (ends, false);
         }
         let ahead = if p.distance(place) > 1e-9 { to(place) } else { ends };
-        if ahead.is_finite() { ends.min(radius) } else { ends }
+        if ahead.is_finite() { (ends.min(radius), true) } else { (ends, false) }
     }
+}
+
+/// Whether the line between `a.0` and `a.1` goes across that between `b.0` and `b.1`.
+fn across(a: (Point, Point), b: (Point, Point)) -> bool {
+    let side = |l: (Point, Point), p: Point| (l.1 - l.0).cross(p - l.0);
+    side(a, b.0) * side(a, b.1) < 0.0 && side(b, a.0) * side(b, a.1) < 0.0
 }
 
 /// How far it is from the line between `a.0` and `a.1` to that between `b.0` and `b.1`.
 fn apart(a: (Point, Point), b: (Point, Point)) -> f64 {
-    let side = |l: (Point, Point), p: Point| (l.1 - l.0).cross(p - l.0);
-    if side(a, b.0) * side(a, b.1) < 0.0 && side(b, a.0) * side(b, a.1) < 0.0 {
+    if across(a, b) {
         return 0.0;
     }
     let from = |p: Point, l: (Point, Point)| beside(p, l.0, l.1);
@@ -982,16 +993,62 @@ pub fn beside(p: Point, a: Point, b: Point) -> f64 {
 #[derive(Clone, Copy)]
 struct Place {
     t: f64,
+    p: Point,
+    /// The direction out of the area.
+    out: Vec2,
     /// How far the way out is clear of walls.
     clear: f64,
     /// How far the edge goes out there.
     depth: f64,
+    /// The line that sets `depth`, where that changes evenly along the edge ([`Own::way`]).
+    by: Option<Own>,
 }
 
 /// What can be in the way of an edge.
 struct Ahead {
     walls: Vec<(Point, Point)>,
     own: Vec<Own>,
+    /// Whether a stretch that goes out evenly needs no places between its ends ([`Self::evenly`]). Past
+    /// a gap, the place where the edge gets further than the gap is needed as well.
+    sparse: bool,
+}
+
+impl Ahead {
+    /// Whether an edge goes out evenly from `a` to `b`: one line sets how far it goes at both, and no
+    /// other one is nearer to a place between them.
+    fn evenly(&self, a: &Place, b: &Place, work: &mut usize) -> bool {
+        /// The part of how far the edge goes that the end of another line can take from it.
+        const OFF: f64 = 0.01;
+        let sets = |o: &Own, place: &Place| {
+            let (depth, even) = o.way(place.p, place.out);
+            even && (depth - place.depth).abs() <= 1e-9
+        };
+        let same_side = |o: &Own| {
+            let along = o.b - o.a;
+            let length = along.hypot();
+            let side = |p: Point| along.cross(p - o.a) / length;
+            // The depth drops to zero where the line crosses the edge.
+            side(a.p) * side(b.p) > -1e-9
+        };
+        let Some(by) = [a.by, b.by].into_iter().flatten().find(|o| sets(o, a) && sets(o, b) && same_side(o)) else { return false };
+        // The circles that touch the edge between `a` and `b` and also touch `by` have their middles on
+        // one line and grow evenly along it.
+        let (from, to) = (a.p + a.out * a.depth, b.p + b.out * b.depth);
+        let (along, more, length) = (to - from, b.depth - a.depth, a.p.distance(b.p));
+        // One that is in a circle by a part of how far it is from the edge takes about that part from
+        // the radius there.
+        let inside = |q: Point| {
+            let v = q - from;
+            // The place of the circle that `q` is furthest in.
+            let s = ((v.dot(along) + more * v.cross(along).abs() / length) / along.hypot2()).clamp(0.0, 1.0);
+            (v - along * s).hypot() < a.depth + more * s - OFF * (q - a.p).dot(a.out).max(0.0) - 1e-9
+        };
+        // The circles all touch `by` from one side, so it goes past their middles.
+        let free = |o: &Own| !(inside(o.a) || inside(o.b)) && ((o.a, o.b) == (by.a, by.b) || !across((o.a, o.b), (from, to)));
+        let taken = self.own.iter().position(|o| !free(o));
+        spend(work, taken.map_or(self.own.len(), |i| i + 1));
+        taken.is_none()
+    }
 }
 
 /// Where a line of an area can be nearer than the reach to what the area gains from `r`, in any
@@ -1067,14 +1124,11 @@ impl Outline {
     /// away from it, and as it is where it can't.
     fn strips(&self, e: &Edge, gap: f64, walls: &Walls, work: &mut usize, pieces: &mut Vec<Piece>) {
         let r = Rect::from_points(e.a, e.b);
-        let near = Ahead { walls: walls.near(r, work), own: self.own(e.contour, e.line, self.ahead_of(e), work) };
+        let near = Ahead { walls: walls.near(r, work), own: self.own(e.contour, e.line, self.ahead_of(e), work), sparse: gap == 0.0 };
         let (from, to) = (self.place(e.curve, e.t.0, walls, &near, work), self.place(e.curve, e.t.1, walls, &near, work));
         let mut places = vec![from];
         self.measure(e.curve, from, to, walls, &near, &mut places, work);
-        let under = |place: Place| {
-            let (p, out) = self.side(e.curve, place.t);
-            (p, Spot::new(p + out * place.depth, place.depth))
-        };
+        let under = |place: Place| (place.p, Spot::new(place.p + place.out * place.depth, place.depth));
         let blocked = |place: Place| place.clear <= LEAST.max(gap) || (gap > 0.0 && place.depth <= LEAST.max(gap));
         let mut strip: Option<Strip> = None;
         for pair in places.windows(2) {
@@ -1136,18 +1190,27 @@ impl Outline {
         spend(work, near.walls.len() + near.own.len());
         let (p, out) = self.side(curve, t);
         let clear = walls.clear(p, out, REACH, &near.walls);
-        Place { t, clear, depth: near.own.iter().map(|o| o.halfway(p, out)).fold(clear, f64::min) }
+        let straight = self.curves.get(curve).is_some_and(|c| c.straight);
+        let mut place = Place { t, p, out, clear, depth: clear, by: None };
+        for o in &near.own {
+            let (depth, even) = o.way(p, out);
+            if depth < place.depth {
+                (place.depth, place.by) = (depth, (even && straight).then_some(*o));
+            }
+        }
+        place
     }
 
     /// Adds places on `curve` after `from` up to `to`: close enough together that nothing in the way
-    /// lies between two of them, and closer where they differ.
+    /// lies between two of them, and closer where they differ. A stretch that goes out evenly gets none
+    /// between its ends.
     #[allow(clippy::too_many_arguments)]
     fn measure(&self, curve: usize, from: Place, to: Place, walls: &Walls, near: &Ahead, places: &mut Vec<Place>, work: &mut usize) {
         /// The part of the reach that is kept free of the outline, less how far that can be off.
         const FREE: f64 = 0.99 * REACH;
-        let ((p, p_out), (q, q_out)) = (self.side(curve, from.t), self.side(curve, to.t));
+        let (p, q) = (from.p, to.p);
         let base = p.distance(q);
-        let length = base.max((p + p_out * from.depth).distance(q + q_out * to.depth));
+        let length = base.max((p + from.out * from.depth).distance(q + to.out * to.depth));
         let even = length <= STEP && (from.depth - to.depth).abs() <= STEP / 4.0;
         // What is in the way is looked at only where the stretch can be divided.
         if (near.walls.is_empty() && near.own.is_empty()) || base <= FINE || *work == 0 || even {
@@ -1155,16 +1218,22 @@ impl Outline {
             return;
         }
         let far = REACH + walls.margin + STEP;
+        let outer = if near.walls.is_empty() { vec![] } else { meeting(&near.walls, Rect::from_points(p, q).inflate(far, far), work) };
+        if near.sparse && outer.is_empty() && near.evenly(&from, &to, work) {
+            places.push(to);
+            return;
+        }
         // A line that is further than the reach from the places that far out is nearer to none of
         // what the edge reaches.
-        let out = (p + p_out * REACH, q + q_out * REACH);
+        let out = (p + from.out * REACH, q + to.out * REACH);
         spend(work, near.own.len());
         let window = Rect::from_points(out.0, out.1).inflate(FREE, FREE);
-        let nearer = |o: &Own| meet(window, Rect::from_points(o.a, o.b)) && apart((o.a, o.b), out) < FREE;
-        let near = Ahead {
-            walls: if near.walls.is_empty() { vec![] } else { meeting(&near.walls, Rect::from_points(p, q).inflate(far, far), work) },
-            own: with_room(near.own.len(), near.own.iter().copied().filter(nearer)),
+        let nearer = |o: &Own| {
+            // A line that sets the depth at an end can still limit the places between.
+            (near.sparse && [from.by, to.by].into_iter().flatten().any(|by| (by.a, by.b) == (o.a, o.b)))
+                || (meet(window, Rect::from_points(o.a, o.b)) && apart((o.a, o.b), out) < FREE)
         };
+        let near = Ahead { walls: outer, own: with_room(near.own.len(), near.own.iter().copied().filter(nearer)), sparse: near.sparse };
         if (near.walls.is_empty() && near.own.is_empty()) || *work == 0 {
             places.push(to);
             return;
@@ -1410,6 +1479,76 @@ mod tests {
         }
     }
 
+    /// An edge that one line ahead of it limits evenly is looked at where that starts and ends, and goes
+    /// as far in between as when it is looked at closely: squares in rows, a comb, and two bars with two
+    /// islands between them, which are near a part of an edge only. The tip of one almost touches it.
+    #[test]
+    fn an_edge_that_goes_out_evenly_is_looked_at_in_few_places() {
+        let block = |x: f64, y: f64, width: f64, height: f64| vec![(x, y), (x + width, y), (x + width, y + height), (x, y + height)];
+        let rows = (0..25).map(|i| block(3.3 * f64::from(i % 5), 3.3 * f64::from(i / 5), 2.4, 2.4)).collect();
+        let tooth = |i: i32| [(0.0, 5.0), (1.2, 5.0), (1.2, 1.0), (2.0, 1.0)].map(|(x, y)| (2.0 * f64::from(i) + x, y));
+        let comb = vec![(0..6).flat_map(tooth).chain([(12.0, 0.0), (0.0, 0.0)]).collect()];
+        let tip = vec![(2.0, 3.05), (2.9, 3.7), (2.5, 3.8)];
+        let islands = vec![block(0.0, 0.0, 10.0, 3.0), block(0.0, 4.2, 10.0, 3.0), block(4.9, 3.5, 0.2, 0.2), tip];
+        // How many times fewer places and comparisons it takes at least.
+        for (what, polygons, fewer) in [("squares in rows", rows, 2), ("a comb", comb, 2), ("islands", islands, 1)] {
+            for angle in [0.0_f64, 0.3] {
+                let (sin, cos) = angle.sin_cos();
+                let turned = |(x, y): &(f64, f64)| Point::new(x * cos - y * sin, x * sin + y * cos);
+                let subpath = |points: &Vec<(f64, f64)>| SubPath::polyline(&points.iter().map(turned).collect::<Vec<_>>(), true);
+                let outline = Outline::new(&PathData::new(polygons.iter().map(subpath).collect()), MAX_LINES).unwrap();
+                let walls = Walls::new(vec![], 0.25);
+                let (mut few, mut many, mut worked) = (0, 0, (0, 0));
+                for (contour, lines) in outline.contours.iter().enumerate() {
+                    for line in lines.clone() {
+                        let l = &outline.lines[line];
+                        let edge = Edge { contour, line, curve: l.curve, t: l.t, a: l.a, b: l.b, beyond: None };
+                        let measured = |sparse: bool| {
+                            let (most, mut work) = (1_000_000, 1_000_000);
+                            let near = Ahead { walls: vec![], own: outline.own(contour, line, outline.ahead_of(&edge), &mut { most }), sparse };
+                            let [from, to] = [l.t.0, l.t.1].map(|t| outline.place(l.curve, t, &walls, &near, &mut work));
+                            let mut places = vec![from];
+                            outline.measure(l.curve, from, to, &walls, &near, &mut places, &mut work);
+                            (places, most - work)
+                        };
+                        let ((sparse, less), (close, more)) = (measured(true), measured(false));
+                        (few, many, worked) = (few + sparse.len(), many + close.len(), (worked.0 + less, worked.1 + more));
+                        for place in &close {
+                            let next = sparse.partition_point(|p| p.t < place.t).max(1);
+                            let (a, b) = (&sparse[next - 1], &sparse[next]);
+                            let depth = a.depth + (b.depth - a.depth) * ((place.t - a.t) / (b.t - a.t));
+                            assert!((depth - place.depth).abs() < 0.011, "{what}, line {line} at {:?}: {depth} for {}", place.p, place.depth);
+                        }
+                    }
+                }
+                assert!(fewer * few < many, "{what}: {few} places of {many}");
+                assert!(fewer * worked.0 < worked.1, "{what}: {worked:?} comparisons");
+            }
+        }
+    }
+
+    /// A line that crosses an edge limits its ends from two sides. The edge doesn't go out where they
+    /// cross, so it is looked at closely.
+    #[test]
+    fn a_line_that_crosses_an_edge_changes_how_far_it_goes_out() {
+        let outline = Outline::new(&shapes::rectangle(Rect::new(0.0, -1.0, 0.35, 0.0)), MAX_LINES).unwrap();
+        let l = outline.lines.iter().find(|l| l.a.y == 0.0 && l.b.y == 0.0).unwrap();
+        let walls = Walls::new(vec![], 0.25);
+        let near = Ahead { walls: vec![], own: vec![Own { a: Point::new(-1.0, -0.103), b: Point::new(1.0, 0.097), whole: true }], sparse: true };
+        let mut work = 1000;
+        let [from, to] = [l.t.0, l.t.1].map(|t| outline.place(l.curve, t, &walls, &near, &mut work));
+        let mut places = vec![from];
+        outline.measure(l.curve, from, to, &walls, &near, &mut places, &mut work);
+        for i in 1..=20 {
+            let t = from.t + (to.t - from.t) * f64::from(i) / 21.0;
+            let place = outline.place(l.curve, t, &walls, &near, &mut work);
+            let next = places.partition_point(|p| p.t < t);
+            let (a, b) = (&places[next - 1], &places[next]);
+            let depth = a.depth + (b.depth - a.depth) * ((t - a.t) / (b.t - a.t));
+            assert!((depth - place.depth).abs() < 0.02, "at {:?}: {depth} for {}", place.p, place.depth);
+        }
+    }
+
     /// A stretch short enough to stay whole is kept without a look at what is ahead of it, and a longer
     /// one is divided until its parts are that short, or until the work runs out.
     #[test]
@@ -1421,7 +1560,7 @@ mod tests {
         let (a, b) = (p + out - across, p + out + across);
         for (what, lines, outer) in [("its own lines", 50, 0), ("walls", 0, 50), ("both", 50, 50)] {
             let walls = Walls::new(vec![(a, b); outer], 0.25);
-            let near = Ahead { walls: walls.walls.clone(), own: vec![Own { a, b, whole: true }; lines] };
+            let near = Ahead { walls: walls.walls.clone(), own: vec![Own { a, b, whole: true }; lines], sparse: false };
             // How many places are added, and the work that is left.
             let measured = |to: f64, mut work: usize| {
                 let ends = [0.0, to].map(|t| outline.place(l.curve, t, &walls, &near, &mut { usize::MAX }));

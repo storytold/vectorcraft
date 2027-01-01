@@ -469,6 +469,9 @@ fn style_apply(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(usize::from(*d != *before))
     })?;
+    if !add {
+        s.note_replaced_looks(&ids);
+    }
     ok()
 }
 
@@ -603,10 +606,8 @@ fn style_redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let name = s.doc()?.doc.graphic_styles[i].name.clone();
     let chars = s.prefs.override_char_color;
     let before = s.doc()?.doc.clone();
-    s.edit_named("Redefine Graphic Style “{name}”", &name, false, |d, _| {
-        redefine_in(d, &before, i, look, src, chars);
-        Ok(())
-    })?;
+    let followed = s.edit_named("Redefine Graphic Style “{name}”", &name, false, |d, _| Ok(redefine_in(d, &before, i, look, src, chars)))?;
+    s.note_replaced_looks(&followed);
     Ok(json!({ "name": name }))
 }
 
@@ -614,8 +615,8 @@ fn style_redefine(s: &mut Session, p: &Value) -> Result<Value> {
 /// keeping its name and id, as Redefine Graphic Style does: the objects still linked to it follow
 /// the new definition, edited ones are unlinked and keep their look, and object `src` (the one the
 /// look comes from, if any) becomes linked. `before` is `d` before the edit; `chars` is Override
-/// Character Color.
-pub(crate) fn redefine_in(d: &mut Document, before: &Document, i: usize, look: GraphicStyle, src: Option<NodeId>, chars: bool) {
+/// Character Color. Returns the objects that took the new definition.
+pub(crate) fn redefine_in(d: &mut Document, before: &Document, i: usize, look: GraphicStyle, src: Option<NodeId>, chars: bool) -> Vec<NodeId> {
     let id = d.graphic_style_id(i);
     let name = d.graphic_styles[i].name.clone();
     let old = std::mem::replace(&mut d.graphic_styles[i], GraphicStyle { name, id, ..look });
@@ -662,6 +663,7 @@ pub(crate) fn redefine_in(d: &mut Document, before: &Document, i: usize, look: G
         let link = (!super::graph::is_design_art(d, src)).then_some(id);
         set_link(d, &[src], link);
     }
+    follow_marks
 }
 
 fn style_break_link(s: &mut Session, p: &Value) -> Result<Value> {

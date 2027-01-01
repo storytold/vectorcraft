@@ -168,8 +168,60 @@ fn to_pixels(loop_pts: &[Point], u: usize) -> Vec<Point> {
 }
 
 /// The most polygon edges that all of a class's holes may be tested against to find the outline each
-/// belongs to ([`hole_owners`]): 10,000 holes inside one outline of 40,000 edges.
+/// belongs to ([`hole_owners`]): 10,000 holes with 40,000 edges on the row of each.
 const MAX_OWNER_EDGE_TESTS: usize = 400_000_000;
+
+/// The edges of an outline, listed by the rows of equal height that they cross. A point is tested against the
+/// edges on its own row ([`EdgeRows::holds`]).
+struct EdgeRows<'a> {
+    outline: &'a [Point],
+    /// The smallest `y` of the outline, where the first row starts.
+    top: f64,
+    /// The height of a row: four times the average climb of an edge, so that most edges lie in one or two rows.
+    step: f64,
+    /// For each row, its edges by the index of their first point. Level edges, which a line to the right never
+    /// crosses, are left out.
+    rows: Vec<Vec<usize>>,
+}
+
+impl<'a> EdgeRows<'a> {
+    fn of(outline: &'a [Point], top: f64) -> Self {
+        let mut listed = Self { outline, top, step: 0.0, rows: vec![] };
+        let climbs = (0..outline.len()).filter_map(|i| listed.edge(i)).map(|[a, b]| (b.y - a.y).abs());
+        listed.step = 4.0 * climbs.sum::<f64>() / outline.len().max(1) as f64;
+        for i in 0..outline.len() {
+            let Some([a, b]) = listed.edge(i).filter(|[a, b]| a.y != b.y) else { continue };
+            let (first, last) = (listed.row(a.y.min(b.y)), listed.row(a.y.max(b.y)));
+            if listed.rows.len() <= last {
+                listed.rows.resize_with(last + 1, Vec::new);
+            }
+            listed.rows.iter_mut().take(last + 1).skip(first).for_each(|row| row.push(i));
+        }
+        listed
+    }
+
+    /// The edge from point `i` to the next one.
+    fn edge(&self, i: usize) -> Option<[Point; 2]> {
+        Some([*self.outline.get(i)?, *self.outline.get((i + 1) % self.outline.len())?])
+    }
+
+    /// The row that `y` lies in. A closed outline climbs at least twice its height, so it has at most an eighth as
+    /// many rows as points.
+    fn row(&self, y: f64) -> usize {
+        ((y - self.top) / self.step) as usize
+    }
+
+    /// The edges on the row of `p`.
+    fn beside(&self, p: Point) -> &[usize] {
+        self.rows.get(self.row(p.y)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether the outline holds `p`: a line from `p` to the right crosses an odd number of edges.
+    fn holds(&self, p: Point) -> bool {
+        let crosses = |[a, b]: &[Point; 2]| (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x;
+        self.beside(p).iter().filter_map(|&i| self.edge(i)).filter(crosses).count() % 2 == 1
+    }
+}
 
 /// `[x0, y0, x1, y1]` of `poly`'s points (zeros for none).
 fn bounds(poly: &[Point]) -> [f64; 4] {
@@ -179,11 +231,14 @@ fn bounds(poly: &[Point]) -> [f64; 4] {
 }
 
 /// The outline each of `holes` belongs to: the smallest of `outers` (each with its area) that
-/// contains the hole's first point, or `None` when none does. Only the edges of an outline whose
-/// box holds that point, and that is smaller than the one found so far, are tested; more than
-/// `max_edge_tests` such tests for all the holes give [`TraceError::TooManyHoles`].
+/// contains the hole's first point, or `None` when none does. Only an outline whose box holds that
+/// point, and that is smaller than the one found so far, is tested, by its edges on the row of the
+/// point ([`EdgeRows`]). More than `max_edge_tests` such tests for all the holes give
+/// [`TraceError::TooManyHoles`].
 fn hole_owners(outers: &[(f64, Vec<Point>)], holes: &[Vec<Point>], max_edge_tests: usize) -> Result<Vec<Option<usize>>, TraceError> {
     let boxes: Vec<[f64; 4]> = outers.iter().map(|(_, o)| bounds(o)).collect();
+    // The rows of an outline are listed when the first hole needs them.
+    let mut listed: Vec<Option<EdgeRows>> = outers.iter().map(|_| None).collect();
     let mut edges = 0usize;
     let mut owners = Vec::with_capacity(holes.len());
     for hole in holes {
@@ -192,34 +247,22 @@ fn hole_owners(outers: &[(f64, Vec<Point>)], holes: &[Vec<Point>], max_edge_test
             continue;
         };
         let mut best: Option<(usize, f64)> = None;
-        for (i, (area, o)) in outers.iter().enumerate() {
-            let b = boxes.get(i).copied().unwrap_or_default();
+        for (i, ((area, o), (b, rows))) in outers.iter().zip(boxes.iter().zip(&mut listed)).enumerate() {
             if p.x < b[0] || p.x > b[2] || p.y < b[1] || p.y > b[3] || best.is_some_and(|(_, a)| a <= *area) {
                 continue;
             }
-            edges = edges.saturating_add(o.len());
+            let rows = rows.get_or_insert_with(|| EdgeRows::of(o, b[1]));
+            edges = edges.saturating_add(rows.beside(p).len());
             if edges > max_edge_tests {
                 return Err(TraceError::TooManyHoles);
             }
-            if point_in_poly(p, o) {
+            if rows.holds(p) {
                 best = Some((i, *area));
             }
         }
         owners.push(best.map(|(i, _)| i));
     }
     Ok(owners)
-}
-
-fn point_in_poly(p: Point, poly: &[Point]) -> bool {
-    let n = poly.len();
-    let mut inside = false;
-    for i in 0..n {
-        let (Some(&a), Some(&b)) = (poly.get(i), poly.get((i + 1) % n)) else { continue };
-        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
-            inside = !inside;
-        }
-    }
-    inside
 }
 
 /// What the working-resolution class map says about the pixels around an outline.
@@ -762,11 +805,26 @@ mod owner_tests {
         let hole = |at: f64| square(at, 5.0).1;
         let holes = [hole(30.0), hole(80.0), hole(210.0), hole(150.0), vec![]];
         let want = [Some(1), Some(0), Some(2), None, None];
-        // The first hole is in the boxes of two outlines, the next two in one each, the fourth in none: 16 edges.
-        assert_eq!(hole_owners(&outers, &holes, 16).unwrap(), want);
-        assert!(matches!(hole_owners(&outers, &holes, 15), Err(TraceError::TooManyHoles)));
-        // The smaller square is found first, saving four edge tests.
+        // The first hole is in the boxes of two outlines, the next two in one each, the fourth in none. Each of
+        // these four tests reads the two upright edges of a square.
+        assert_eq!(hole_owners(&outers, &holes, 8).unwrap(), want);
+        assert!(matches!(hole_owners(&outers, &holes, 7), Err(TraceError::TooManyHoles)));
+        // The smaller square is found first, saving two edge tests.
         let turned: Vec<_> = outers.iter().rev().cloned().collect();
-        assert_eq!(hole_owners(&turned, &holes, 12).unwrap(), [Some(1), Some(2), Some(0), None, None]);
+        assert_eq!(hole_owners(&turned, &holes, 6).unwrap(), [Some(1), Some(2), Some(0), None, None]);
+    }
+
+    /// A hole in a detailed outline is tested against the few edges on its own row.
+    #[test]
+    fn a_hole_reads_the_edges_on_its_row_only() {
+        let height = 1000u32;
+        // Both sides have a point at every whole height. The right one runs to and fro between 100 and 101.
+        let side = |x: f64, y: u32| Point::new(x + f64::from(y % 2), f64::from(y));
+        let outline: Vec<Point> = (0..=height).map(|y| side(100.0, y)).chain((0..=height).rev().map(|y| side(0.0, y))).collect();
+        // A quarter past an even height the right side is at 100.25, past an odd one at 100.75.
+        let holes: Vec<Vec<Point>> = (0..height).map(|y| vec![Point::new(100.5, f64::from(y) + 0.25)]).collect();
+        let want: Vec<Option<usize>> = (0..height).map(|y| (y % 2 == 1).then_some(0)).collect();
+        // A row is not quite four edges high, so it holds parts of at most five edges of each side.
+        assert_eq!(hole_owners(&[(1e5, outline)], &holes, 10 * holes.len()).unwrap(), want);
     }
 }

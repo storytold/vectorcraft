@@ -560,13 +560,14 @@ fn unmoved(s: &Session, ids: &[NodeId], still: impl Fn(&PerspectiveGrid, Plane, 
 
 /// Remember `again` (`perspective.transform` params) for Object › Transform › Transform Again, once
 /// the drag that made it is committed. `edited`: the move changed the document, so the history
-/// state it made repeats it ([`crate::history::TransformAgain::record`]).
+/// state it made repeats it ([`crate::history::TransformAgain::record_step`]).
 fn record_again(s: &mut Session, again: Value, edited: bool) -> Result<()> {
+    let in_batch = s.batch_stash.is_some();
     let st = s.doc_mut()?;
-    match &mut st.interaction {
-        Some(it) => it.perspective_again = Some(again),
-        None => crate::history::TransformAgain::record(st, edited, None, Some(again)),
+    if let Some(it) = &mut st.interaction {
+        it.perspective_again = Some(again.clone());
     }
+    crate::history::TransformAgain::record_step(st, in_batch, edited, None, Some(again));
     Ok(())
 }
 
@@ -924,7 +925,7 @@ pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
     if !(dx.is_finite() && dy.is_finite()) || (dx == 0.0 && dy == 0.0) {
         return Err(bad(C, "dx and dy give the arrow's direction"));
     }
-    let k = crate::cmd::object::nudge_step(s.prefs.keyboard_increment, switch_or(p, "big", false, C)?, switch_or(p, "fine", false, C)?);
+    let k = crate::cmd::object::nudge_step(s.keyboard_increment(), switch_or(p, "big", false, C)?, switch_or(p, "fine", false, C)?);
     let copy = switch_or(p, "copy", false, C)?;
     // A saved step without the choice was recorded when a selected member of any compound path moved the
     // whole compound path, in paint order.

@@ -486,11 +486,12 @@ impl Placed {
     /// the objects still count in it, and once for all of them.
     pub(crate) fn leaving(d: &Document, ids: &[NodeId], to: Option<NodeId>) -> Vec<Self> {
         let mut outlines = HashMap::new();
+        let mut leaving = super::textwrap::Leaving::new(d, to);
         ids.iter()
             .map(|&id| {
-                let from = d.parent_of(id);
-                let wrap = from.and_then(|from| super::textwrap::wrap_to_take_along_among(d, id, from, to, &mut outlines));
-                Self { id, from, wrap, freed: from.is_some_and(|from| super::textwrap::leaves_live_object(d, from, to)) }
+                let Some((from, freed)) = leaving.from(id) else { return Self { id, from: None, wrap: None, freed: false } };
+                let wrap = if freed { super::textwrap::wrap_to_take_along_among(d, id, from, to, &mut outlines) } else { None };
+                Self { id, from: Some(from), wrap, freed }
             })
             .collect()
     }
@@ -652,8 +653,8 @@ pub(super) fn fit_freed_wraps_within(before: &Document, d: &mut Document, ids: i
 /// ([`fit_freed_wraps`]), and the joined object is when one of them, such as a group, is gone.
 pub(crate) fn joining_with_wraps_fitted(d: &mut Document, ids: &[NodeId], join: impl FnOnce(&mut Document) -> Result<NodeId>) -> Result<NodeId> {
     let to = ids.last().and_then(|id| d.parent_of(*id));
-    let leaves = |id: &NodeId| d.parent_of(*id).is_some_and(|from| super::textwrap::leaves_live_object(d, from, to));
-    let freed: Vec<NodeId> = ids.iter().copied().filter(leaves).collect();
+    let mut leaving = super::textwrap::Leaving::new(d, to);
+    let freed: Vec<NodeId> = ids.iter().copied().filter(|id| leaving.live_from(*id).is_some()).collect();
     let before = (!freed.is_empty()).then(|| d.clone());
     let joined = join(d)?;
     if let Some(before) = &before {
@@ -1171,10 +1172,8 @@ pub(crate) fn settle_moved_copies(before: &Document, doc: &mut Arc<Document>) {
     use vectorcraft_render::effects::holds_pathfinder;
 
     fn outside(before: &[Arc<Node>], after: &[Arc<Node>], editing: Option<NodeId>, compared: &Cell<usize>, out: &mut Vec<NodeId>) {
-        let earlier = Earlier::new(before);
-        for (i, n) in after.iter().enumerate() {
-            let old = earlier.get(i, n.id);
-            if old.is_some_and(|old| Arc::ptr_eq(old, n)) || editing == Some(n.id) {
+        for (_, n, old) in vectorcraft_doc::changed_nodes(before, after) {
+            if editing == Some(n.id) {
                 continue;
             }
             if holds_pathfinder(n) {
