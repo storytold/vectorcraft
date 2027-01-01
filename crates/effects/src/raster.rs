@@ -2217,14 +2217,17 @@ pub struct JoinedCopies {
 }
 
 impl JoinedCopies {
-    /// Keep the copies of `id` in `doc` on one path when an effect of a group or layer around it reshapes them
-    /// together ([`crate::geometry::joins_copies`]), or when a fill or stroke of one does
-    /// ([`crate::reshape::row_geometry_takes_copies`]). An Offset Path around it counts for the copies as it
-    /// does on the canvas ([`LATER_OFFSET`]).
+    /// Keep the copies of `id` in `doc` on one path when a group or layer around it takes them together: with an
+    /// effect that reshapes them so ([`crate::geometry::joins_copies`]), with a fill or stroke that does
+    /// ([`crate::reshape::row_geometry_takes_copies`]), or as a compound shape or with a Pathfinder or Vector Bevel
+    /// effect, to which each path is a shape. An Offset Path around it counts for the copies as it does on the
+    /// canvas ([`LATER_OFFSET`]).
     pub fn under_ancestors_of(doc: &Document, id: NodeId) -> Self {
         let ancestry = doc.ancestry(id).unwrap_or_default();
         let mut around = ancestry.iter().copied().filter(|&a| a != id).filter_map(|a| doc.node(a));
-        let joins = around.clone().any(|n| crate::geometry::joins_copies(&n.appearance.effects) || crate::reshape::row_geometry_takes_copies(n));
+        let takes_shapes = |n: &Node| crate::has_pathfinder(n) || crate::has_vector_bevel(n);
+        let reshapes = |n: &Node| crate::geometry::joins_copies(&n.appearance.effects) || crate::reshape::row_geometry_takes_copies(n);
+        let joins = around.clone().any(|n| takes_shapes(n) || reshapes(n));
         let offsets = around.any(|n| crate::offset::offsets(&n.appearance.effects));
         let was = JOINED_COPIES.get();
         let offset = LATER_OFFSET.get();

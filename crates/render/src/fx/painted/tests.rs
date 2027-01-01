@@ -13,6 +13,7 @@ use crate::effects::{PixelSpace, RasterFx, effect_catalog, raster_effects};
 use crate::fx::pixels::PIXEL_CONTENT_BUDGET;
 use crate::placed_document::LayerMode;
 use crate::renderer::PixelRect;
+use crate::tests::widelayer::with_bounds_kept;
 use crate::tests_fontchange::fonts_steady;
 use crate::{RenderOptions, Rendered, Renderer};
 
@@ -230,7 +231,7 @@ fn a_filter_draws_type_as_its_outlines() {
         group(20, false, vec![Node::new(NodeId(15), NodeKind::Blend { children: keys, spec: Box::default() })])
     };
     let all: Vec<_> = filters().into_iter().filter(|f| !matches!(f.id.as_str(), "blur.radial" | "video.deinterlace")).collect();
-    let cases: [(&str, Vec<Effect>, &dyn Fn() -> Node); 4] = [
+    let cases: [(_, _, &dyn Fn() -> Node); _] = [
         ("type", all, &|| letter(25.0)),
         ("a group of type", patterns(), &|| group(20, false, vec![letter(25.0)])),
         ("type beside a path", patterns(), &beside),
@@ -270,17 +271,20 @@ fn a_filter_draws_an_instance_of_a_symbol_that_holds_type_as_its_art() {
 fn the_outlines_of_filtered_type_are_measured_once() {
     let _fonts = fonts_steady();
     let mut d = page(with_effects(letter(25.0), &[&patterns()[0]]));
-    let mut r = Renderer::new();
-    let mut measured = |d: &Document| {
+    let measured = |r: &mut Renderer, d: &Document| {
         let _ = r.render(d, SIDE, SIDE, Affine::IDENTITY, &on_white());
         r.shown_measured
     };
-    let first = measured(&d);
+    let (mut r, first, next) = with_bounds_kept(|| {
+        let mut r = Renderer::new();
+        let (first, next) = (measured(&mut r, &d), measured(&mut r, &d));
+        (r, first, next)
+    });
     assert!(first > 0, "the first frame measures the letter");
-    assert_eq!(measured(&d), first, "the next frame takes the box that is kept");
+    assert_eq!(next, first, "the next frame takes the box that is kept");
     let NodeKind::Text(t) = &mut d.node_mut(NodeId(10)).unwrap().kind else { panic!("type") };
     t.runs[0].text = "W".into();
-    assert!(measured(&d) > first, "another letter is measured");
+    assert!(measured(&mut r, &d) > first, "another letter is measured");
 }
 
 /// Rasterize and Radial Blur go by the layout box of type, and Unsharp Mask has no pattern.
@@ -469,6 +473,7 @@ fn guides_are_taken_out_of_the_art_around_them() {
         ("above", vec![art(), line()], false, Some((false, 1))),
         ("between", vec![art(), line(), cover()], false, Some((false, 2))),
         ("below a Multiply cover", vec![art(), line(), multiply(vec![cover()])], false, None),
+        ("below a Multiply cover alone", vec![line(), multiply(vec![cover()])], false, Some((true, 0))),
         ("in a group between", vec![group(21, false, vec![art(), line()]), cover()], false, Some((false, 2))),
         ("below and between", vec![line(), art(), line(), cover()], false, Some((true, 2))),
         ("at the part limit", alternating(LAST_PART + 1), false, Some((false, LAST_PART))),

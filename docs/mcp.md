@@ -16972,8 +16972,9 @@ the document's raster effects resolution (shadows and outer glows under the art,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
 glow replaces the object with the image). When each copy that a Transform effect makes has the shadow or glow, of the
 object or of a fill or stroke, each copy gets an image of it under itself, and the image lies on the copies below. With a white
-raster effects background, the shadows and glows of the object, and those of the fills and strokes of a path, stay in
-one image under all the copies. When a group, layer or blend whose members knock each other out has such a
+raster effects background, the shadows and glows of a path, compound path, type, image or symbol instance, and those of
+its fills and strokes, stay in one image under all the copies, unless they all use Multiply, all use Darken or all use
+Color Burn. When a group, layer or blend whose members knock each other out has such a
 shadow or glow of its own, its members go in a knockout group of their own above the image, except in a layer with
 sublayers or with a clipping path that paints, and in a live group such as a graph or a Live Paint group: there the
 image is one of the members that knock each other out. The pieces of any other object never knock each other out, so the object

@@ -73,7 +73,7 @@ fn render_document(d: &vectorcraft_doc::Document) -> Rendered {
 }
 
 /// Pixels whose color differs by more than 16 in a channel.
-fn differing(a: &Rendered, b: &Rendered) -> usize {
+pub(super) fn differing(a: &Rendered, b: &Rendered) -> usize {
     let (a, b) = (a.pixels.as_chunks::<4>().0, b.pixels.as_chunks::<4>().0);
     a.iter().zip(b).filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 16)).count()
 }

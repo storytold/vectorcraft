@@ -1,10 +1,10 @@
 //! Expand of objects that a Transform effect copies: the copies keep their shadows, brushes and reshaped outlines.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{AppearanceItem, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
 use vectorcraft_render::Rendered;
 
-use super::expand_knockout::{cast_shadow, made, node, render, run, select, session, square};
+use super::expand_knockout::{cast_shadow, differing, made, node, render, run, select, session, square};
 use crate::*;
 
 /// The commands that make plain art of an object with effects.
@@ -123,54 +123,126 @@ fn the_shadow_of_a_fill_or_stroke_stays_on_the_copies_under_it() {
     }
 }
 
-/// With the white background of the Document Raster Effects Settings the shadows of the object, or of its fill,
-/// stay in one image below all copies, as an opaque image below each copy would hide the copies under it.
+/// How many images `art` holds.
+fn images_in(art: &Node) -> usize {
+    let mut images = 0;
+    art.walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+    images
+}
+
+/// Give `id` a blue stroke of 4 pt over its fill.
+fn stroke_blue(s: &mut Session, id: NodeId) {
+    run(s, "paint.setStroke", json!({"ids": [id.0], "color": "#0000ff"}));
+    run(s, "stroke.set", json!({"ids": [id.0], "weight": 4}));
+}
+
+fn on_white(s: &mut Session) {
+    run(s, "document.rasterEffectsSettings", json!({"background": "white"}));
+}
+
+/// With the white background of the Document Raster Effects Settings the shadows of the object, or of its fill or
+/// stroke, stay in one image below all copies. An opaque image below each copy would hide the copies under it, and
+/// one below the stroke would hide the fill.
 #[test]
 fn shadows_of_copies_on_a_white_background_stay_in_one_image_below_them() {
-    for on_fill in [false, true] {
+    for on in ["object", "fill", "stroke"] {
         let mut s = session();
         let id = red_object(&mut s, "path");
+        if on == "stroke" {
+            stroke_blue(&mut s, id);
+        }
+        let colored = |s: &Session| {
+            let r = render(s);
+            (red_pixels(&r), count(&r, |p| p[0] < 16 && p[1] < 16 && p[2] > 240))
+        };
         copy(&mut s, id, 20, 5);
-        let without_shadow = red_pixels(&render(&s));
+        let without_shadow = colored(&s);
         undo(&mut s);
-        run(&mut s, "document.rasterEffectsSettings", json!({"background": "white"}));
-        let item = on_fill.then(|| painted_item(&s, id, false));
+        on_white(&mut s);
+        let item = (on != "object").then(|| painted_item(&s, id, on == "stroke"));
         apply_effect(&mut s, id, item, "stylize.dropShadow", hard_shadow());
         copy(&mut s, id, 20, 5);
         run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
         let art = node(&s, id);
-        let images: Vec<bool> = art.children().unwrap().iter().map(|c| matches!(c.kind, NodeKind::Image(_))).collect();
-        assert_eq!(images, [true, false, false], "on the fill {on_fill}: the image lies below both squares");
-        assert_eq!(red_pixels(&render(&s)), without_shadow, "on the fill {on_fill}: both squares show whole");
+        assert_eq!(images_in(&art), 1, "shadow of the {on}: one image for both squares");
+        let lowest = art.children().unwrap().first().unwrap();
+        assert!(matches!(lowest.kind, NodeKind::Image(_)), "shadow of the {on}: the image lies below both squares");
+        assert_eq!(colored(&s), without_shadow, "shadow of the {on}: both squares show whole");
+        let x = if on == "stroke" { 120 } else { 110 };
+        assert!(render(&s).pixel(x, 90)[0] < 16, "the shadow of the {on} shows beside the squares");
     }
 }
 
-/// The Leaves brush takes its random values along the path and the copy that a Transform effect makes of it in
-/// turn, so the leaves of the copy are not those of the path. Expand draws the same leaves, also with a shadow
-/// before or after the Transform effect, or between two of them.
+/// White covers nothing in Multiply and Darken, so there each copy has an image, and its shadow falls on the copy
+/// under it.
+#[test]
+fn multiplied_and_darkened_shadows_stay_with_each_copy_on_a_white_background() {
+    for mode in ["multiply", "darken"] {
+        for on_stroke in [false, true] {
+            let what = format!("{mode}, on the stroke {on_stroke}");
+            let mut s = session();
+            let id = red_object(&mut s, "path");
+            if on_stroke {
+                stroke_blue(&mut s, id);
+            }
+            on_white(&mut s);
+            let item = on_stroke.then(|| painted_item(&s, id, true));
+            let shadow = json!({"x": 20, "y": 20, "blur": 0, "opacity": 100, "mode": mode});
+            apply_effect(&mut s, id, item, "stylize.dropShadow", shadow);
+            copy(&mut s, id, 20, 5);
+            let before = render(&s);
+            run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+            assert_eq!(images_in(&node(&s, id)), 2, "{what}: an image for each square");
+            let off = far_apart(&before, &render(&s));
+            assert!(off < 20, "{what}: {off} pixels off the canvas");
+        }
+    }
+}
+
+/// The Leaves brush takes its random values along the path and the copies that Transform effects make of it in turn,
+/// so the leaves of a copy are not those of the path. Expand draws the same leaves, also with a shadow before, after
+/// or between the Transform effects, and with copies whose strokes scale. On a white raster effects background the
+/// shadows are in one image below all copies and fall on none of them, so there they lie beside the page.
 #[test]
 fn a_random_brush_keeps_its_art_along_the_copies_of_a_path() {
-    for shadow in ["no", "earlier", "later", "middle"] {
+    let cases: [&[_]; _] = [
+        &["copy"],
+        &["shadow", "copy"],
+        &["copy", "shadow"],
+        &["near copy", "shadow", "copy"],
+        &["near copy", "copy with its strokes"],
+        &["white", "near copy", "far shadow", "copy"],
+        &["white", "far shadow of the stroke", "near copy", "copy"],
+    ];
+    for steps in cases {
+        let what = steps.join(", ");
         let mut s = session();
         let id = made(&mut s, "path.create", json!({"d": "M30 50 C60 20 120 120 170 80"}));
         run(&mut s, "paint.setFill", json!({"none": true}));
         run(&mut s, "paint.setStroke", json!({"color": "#ff0000"}));
         run(&mut s, "stroke.set", json!({"weight": 2}));
         run(&mut s, "brush.apply", json!({"name": "Leaves"}));
-        if shadow == "middle" {
-            copy(&mut s, id, 0, 30);
-        }
-        if matches!(shadow, "earlier" | "middle") {
-            cast_shadow(&mut s, id);
-        }
-        copy(&mut s, id, 0, 60);
-        if shadow == "later" {
-            cast_shadow(&mut s, id);
+        for &step in steps {
+            match step {
+                "copy" => copy(&mut s, id, 0, 60),
+                "near copy" => copy(&mut s, id, 0, 30),
+                "copy with its strokes" => {
+                    apply_effect(&mut s, id, None, "distort.transform", json!({"moveV": 60, "copies": 1, "strokes": true}));
+                }
+                "shadow" => cast_shadow(&mut s, id),
+                "far shadow" => apply_effect(&mut s, id, None, "stylize.dropShadow", far_shadow()),
+                "far shadow of the stroke" => {
+                    let item = painted_item(&s, id, true);
+                    apply_effect(&mut s, id, Some(item), "stylize.dropShadow", far_shadow());
+                }
+                "white" => on_white(&mut s),
+                _ => panic!("no step {step}"),
+            }
         }
         let before = render(&s);
         let leaves = count(&before, |p| p[1] > p[0]);
-        assert!(leaves > 1000, "{shadow} shadow: the green leaves draw: {leaves} pixels");
-        if shadow == "no" {
+        assert!(leaves > 1000, "{what}: the green leaves draw: {leaves} pixels");
+        if what == "copy" {
             let pixels = (0..100).flat_map(|y| (0..200).map(move |x| (x, y)));
             let other = pixels.filter(|&(x, y)| before.pixel(x, y)[0].abs_diff(before.pixel(x, y + 60)[0]) > 64).count();
             assert!(other > 500, "the leaves of the copy are not those of the path: {other} pixels differ");
@@ -183,9 +255,9 @@ fn a_random_brush_keeps_its_art_along_the_copies_of_a_path() {
                 let brushes = |i: &&AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some());
                 brushed += n.appearance.items.iter().filter(brushes).count();
             });
-            assert_eq!(brushed, 0, "{shadow} shadow: {command} makes art of the brush");
+            assert_eq!(brushed, 0, "{what}: {command} makes art of the brush");
             let off = far_apart(&before, &render(&s));
-            assert!(off < 20, "{shadow} shadow: {command}: {off} pixels off the canvas");
+            assert!(off < 20, "{what}: {command}: {off} pixels off the canvas");
             undo(&mut s);
         }
     }
@@ -198,6 +270,11 @@ fn apply_effect(s: &mut Session, id: NodeId, item: Option<usize>, effect: &str, 
 /// The params of a hard black Drop Shadow, 20 pt to the right and down.
 fn hard_shadow() -> Value {
     json!({"x": 20, "y": 20, "blur": 0, "opacity": 100, "mode": "normal"})
+}
+
+/// The params of a hard black Drop Shadow that lies beside the page.
+fn far_shadow() -> Value {
+    json!({"x": 300, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"})
 }
 
 /// A square with either a fill or a 4 pt stroke.
@@ -238,6 +315,7 @@ fn later_object_effects_keep_the_look_of_joined_copies() {
         ("shadow and inset", false, &["shadow", "copy", "inset"]),
         ("inset before a copied shadow", false, &["copy", "inset", "shadow", "copy"]),
         ("inset after a copied shadow", false, &["copy", "shadow", "copy", "inset"]),
+        ("inset after a copied shadow on white", false, &["white", "copy", "far shadow", "wide copy", "inset"]),
         ("outset on a stroked path", true, &["copy", "outset"]),
         ("Roughen", false, &["copy", "roughen"]),
         ("Tweak", false, &["copy", "tweak"]),
@@ -253,10 +331,19 @@ fn later_object_effects_keep_the_look_of_joined_copies() {
                     copy(&mut s, id, 35, 0);
                     continue;
                 }
+                "wide copy" => {
+                    copy(&mut s, id, 70, 0);
+                    continue;
+                }
                 "shadow" => {
                     cast_shadow(&mut s, id);
                     continue;
                 }
+                "white" => {
+                    on_white(&mut s);
+                    continue;
+                }
+                "far shadow" => ("stylize.dropShadow", far_shadow()),
                 "inset" => ("path.offsetPath", json!({"offset": -6})),
                 "outset" => ("path.offsetPath", json!({"offset": 6})),
                 "roughen" => ("distort.roughen", json!({"size": 12, "detail": 15})),
@@ -298,12 +385,15 @@ fn fill_and_stroke_effects_keep_the_look_of_joined_copies() {
     }
 }
 
+/// Outline and Vector Bevel take each path as a shape, so they would draw edges between two paths that overlap.
 #[test]
 fn a_member_expanded_alone_keeps_its_copies_together_for_group_effects() {
     let cases = [
         ("path.offsetPath", json!({"offset": -6}), false),
         ("distort.roughen", json!({"size": 12, "detail": 15}), false),
         ("distort.twist", json!({"angle": 90}), true),
+        ("pathfinder.outline", json!({}), false),
+        ("stylize.vectorBevel", json!({}), false),
     ];
     for (effect, params, own_fill) in cases {
         let mut s = session();
@@ -320,7 +410,7 @@ fn a_member_expanded_alone_keeps_its_copies_together_for_group_effects() {
         let before = render(&s);
         run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
         assert!(node(&s, id).appearance.effects.is_empty(), "{effect}: the member's Transform is baked");
-        let off = far_apart(&before, &render(&s));
+        let off = differing(&before, &render(&s));
         assert!(off < 20, "{effect}: {off} pixels off the canvas");
     }
 }
