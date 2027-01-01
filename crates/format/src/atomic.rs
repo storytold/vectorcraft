@@ -1697,9 +1697,9 @@ fn stem_with_letters(exact: &std::ffi::OsStr) -> String {
 }
 
 /// The stems that the files of a save of `target` can have: the one with letters, and the name alone when it is
-/// short. A short name can have both: earlier versions gave it no letters, and the file system can take a name that
-/// is too long for the same one, such as the one with a Kelvin sign for its K. A name that is the stem of another
-/// file too does not say whose the files are.
+/// short. Earlier versions gave no short name letters, and one spelling of a name can be short while another one of
+/// the same file is too long, such as the one with a Kelvin sign for a K. A name that is the stem of another file too
+/// does not say whose the files are.
 pub(crate) fn stems_of(target: &Path) -> Vec<String> {
     let Some(exact) = target.file_name() else { return Vec::new() };
     let (name, folded) = (exact.to_string_lossy(), fold(&exact.to_string_lossy()));
@@ -1735,20 +1735,19 @@ fn ends_in_letters(composed: &str) -> bool {
 /// Letters that tell apart the files whose names start the same, from the name as it is (`exact`) and [`fold`]ed.
 ///
 /// The last sixteen have four bits each of a hash of the folded name, and each is a capital by one bit of a hash of
-/// the exact one. So the letters of two names that differ only in case differ only in case too, and the file system
-/// decides whether those are one file.
+/// the name with each accent in its letter. So the letters of two names that differ only in case differ only in case
+/// too, and the file system decides whether those are one file.
 ///
-/// A name with characters beyond ASCII has sixteen [`DOTTED`] letters before them. One bit of a hash of the
-/// characters that the name is stored as says for each whether it is one character or two. The capitals of such a
-/// name do not depend on that. So the letters of two names that differ only in how accents are stored differ only in
-/// that too.
+/// A name that has characters beyond ASCII when it is folded has sixteen [`DOTTED`] letters before them. One bit of a
+/// hash of the characters that the name is stored as says for each whether it is one character or two. So the letters
+/// of two names that differ only in how accents are stored differ only in that too. In any other name, a character
+/// that stands for an ASCII one counts as that one, such as the Kelvin sign for a K.
 fn name_letters(exact: &std::ffi::OsStr, folded: &str) -> String {
     // FNV-1a.
     let hash = |bytes: &[u8]| bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
-    let beyond_ascii = !folded.is_ascii();
     let capitals = match exact.to_str() {
-        Some(name) if beyond_ascii => hash(name.nfc().collect::<String>().as_bytes()),
-        _ => hash(exact.as_encoded_bytes()),
+        Some(name) => hash(name.nfc().collect::<String>().as_bytes()),
+        None => hash(exact.as_encoded_bytes()),
     };
     let bits = hash(folded.as_bytes());
     let letter = |at: u32| {
@@ -1756,7 +1755,7 @@ fn name_letters(exact: &std::ffi::OsStr, folded: &str) -> String {
         if (capitals >> at) & 1 == 1 { letter.to_ascii_uppercase() } else { letter }
     };
     let mut letters = String::new();
-    if beyond_ascii {
+    if !folded.is_ascii() {
         // In capitals, so that case makes no difference.
         let stored: String = exact.to_string_lossy().chars().map(capital).collect();
         let stored = hash(stored.as_bytes());
@@ -1895,7 +1894,8 @@ mod tests {
     }
 
     /// Some file systems take the Kelvin sign for a K, which has fewer bytes. So a name can be too long for the files
-    /// of a save while the same name with the K is not. Each of the two looks for the stem of the other too.
+    /// of a save while the same name with the K is not. Each of the two looks for the stem of the other too, in the
+    /// same case, since such a file system can mind case.
     #[test]
     fn a_name_that_is_too_long_in_one_spelling_looks_for_the_stem_of_the_other() {
         let [short, long] = ["K", "\u{212a}"].map(|sign| PathBuf::from(format!("{}{sign}.svg", "a".repeat(175))));
@@ -1903,7 +1903,7 @@ mod tests {
         assert_eq!([alone.len(), lettered.len()], [180, 197]);
         for (path, other) in [(&short, &lettered), (&long, &alone)] {
             let stems = stems_of(path);
-            assert!(stems.iter().any(|stem| fold(stem) == fold(other)), "{other} is not one of {stems:?}");
+            assert!(stems.iter().any(|stem| stem.nfc().eq(other.nfc())), "{other} is not one of {stems:?}");
         }
     }
 
