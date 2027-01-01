@@ -1067,12 +1067,16 @@ fn each_gradient_mixes_as_its_own_element_says() {
         (used_red.clone() + &unused(&format!(r#"<stop offset="0.5" stop-color="blue"/>{LIME}"#)), vec![true]),
         (used_red.clone() + &unused(r#"<stop offset="75%" stop-color="lime"/>"#), vec![true]),
         (used_red.clone() + &unused(r#"<stop offset="1" stop-color="lime" stop-opacity="50%"/>"#), vec![true]),
-        (used(r#"stop-color="red""#, r#"<stop stop-color="inherit"/>"#), vec![true]),
+        (format!(r#"<g stop-color="red">{}</g>"#, used(r#"stop-color="inherit""#, r#"<stop stop-color="inherit"/>"#)), vec![true]),
         (used(r#"stop-opacity="73.2%""#, r##"<stop stop-color="#ff000080" stop-opacity="inherit"/>"##), vec![true]),
         (used("", r#"<stop style="stop-color:currentColor" color="red"/>"#), vec![true]),
-        // usvg leaves out the blue one of the three stops in one place.
+        (
+            "<style>stop{color:red!important}</style>".to_string() + &used("", r#"<stop style="stop-color:currentColor;color:blue!important"/>"#),
+            vec![true],
+        ),
+        // usvg leaves out the blue stop, and moves the second red one a little.
         (used("", r#"<stop stop-color="red"/><stop stop-color="blue"/><stop stop-color="red"/>"#), vec![true]),
-        // usvg brings the third stop up to the second.
+        // usvg moves the third stop up to the second, and the second one down a little.
         (used("", r#"<stop stop-color="red"/><stop offset="0.9" stop-color="lime"/><stop offset="0.65" stop-color="lime"/>"#), vec![true]),
         (boxed.clone() + &linked("") + &a + &a + &both, vec![false, false, true, true]),
         // In the second viewport `b` has the lengths of `a`.

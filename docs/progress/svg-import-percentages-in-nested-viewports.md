@@ -14,13 +14,14 @@
   `transform-origin` from a style sheet, including an `!important` rule. Test:
   `links_in_art_shown_in_viewports_of_two_sizes_are_kept` in `crates/svg/tests/it/links.rs`.
 - Import reads the gradients, filters and clip paths of an SVG image from that image, also when the SVG
-  around it has a gradient with the same id, and in each copy of a pattern that holds the image. Test:
-  `each_gradient_mixes_as_its_own_element_says`.
+  around it has a gradient with the same id, and in each copy of a pattern that holds the image. Tests:
+  `each_gradient_mixes_as_its_own_element_says`, `an_svg_image_is_isolated` and
+  `an_inner_glow_filter_in_box_units_reopens_live_on_each_object`.
 - The limit on the elements of an SVG counts a pattern, gradient, mask, clip path or filter with percentages
   once for each size of viewport that shows it. When the file gives these sizes in percentages or in units of
-  the font size, or when rounding can change them, it counts once for each viewport. It counts each use when
-  such a viewport is inside a pattern, mask, clip path, marker or filter, or when the file has an
-  `<feImage>`. Tests: `a_resource_with_a_percentage_counts_for_each_size_of_viewport`,
+  the font size, or when rounding can change them, it counts once for each viewport, or for each use if a
+  viewport is inside a pattern, mask, clip path, marker or filter or the file has an `<feImage>`. Tests:
+  `a_resource_with_a_percentage_counts_for_each_size_of_viewport`,
   `percentages_count_wherever_they_are` and `percentages_elsewhere_do_not_count` in
   `crates/svg/src/import/circles/viewports.rs`.
 - Not yet: in the second viewport, the swatch of such a pattern and the clipping path of such a group have a

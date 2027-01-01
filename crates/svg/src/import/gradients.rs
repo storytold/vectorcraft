@@ -23,6 +23,7 @@ use super::budget::{shown_id, svg_name, value};
 use super::circles::viewports;
 use super::convert::{MIDPOINT, MarkedStop, marked_stops, own_stops, stops_read, stops_with_offsets};
 use super::{HashMap, HashSet, XNode, css, roxmltree, server_transform};
+use crate::export::one_place;
 
 /// What a file says about the gradients in the tree usvg makes of it.
 #[derive(Default)]
@@ -193,12 +194,11 @@ enum Stops {
 /// The stops of a gradient, and the name of the elements it can be of.
 type StopsAndKind<'a> = (Stops, &'a str);
 
-/// A stop: its offset in steps of 1/1024, its color, and the bits of its opacity. usvg moves stops in one
-/// place apart by less than such a step.
-type StopKey = (u16, [u8; 3], u32);
+/// The bits of a stop's offset, its color, and the bits of its opacity.
+type StopKey = (u32, [u8; 3], u32);
 
 fn stop_key(offset: f32, color: [u8; 3], opacity: usvg::Opacity) -> StopKey {
-    ((offset * 1024.0).round() as u16, color, opacity.get().to_bits())
+    (offset.to_bits(), color, opacity.get().to_bits())
 }
 
 /// The stops of `g` in the tree.
@@ -206,10 +206,11 @@ fn drawn_stops(g: &usvg::BaseGradient) -> Vec<StopKey> {
     g.stops().iter().map(|s| stop_key(s.offset().get(), [s.color().red, s.color().green, s.color().blue], s.opacity())).collect()
 }
 
-/// What usvg reads for property `name` of the stop `s`. `inherit` stands for what its parent has.
+/// What usvg reads for property `name` of the stop `s`. `inherit` stands for what its parent has, and so does
+/// no value at all for `color`.
 fn stop_value(s: XNode, name: &str, styles: &css::Styles) -> Option<String> {
-    let elements = s.ancestors().filter(|a| a.is_element());
-    elements.map(|e| given(e, name, styles)).find(|v| v.as_deref() != Some("inherit")).flatten()
+    let mut values = s.ancestors().filter(|a| a.is_element()).map(|e| given(e, name, styles));
+    values.find(|v| v.as_deref().map_or(name != "color", |v| v != "inherit")).flatten()
 }
 
 /// The `stop-opacity` of the stop `s`, a number or a percentage: 1 for anything else.
@@ -221,17 +222,36 @@ fn stop_opacity(s: XNode, styles: &css::Styles) -> usvg::Opacity {
     }
 }
 
-/// The stops that usvg keeps of gradient element `g`. It moves a stop with a smaller offset than the one
-/// before it to the place of that one.
+/// Moves `stops` apart as usvg does those it keeps: the second of two at 0 goes up a little. Then, of two in
+/// one place, the first goes down a little, and a stop before the place of the one ahead of it goes there.
+fn shift_offsets<T>(stops: &mut [(f32, T)]) {
+    for i in 1..stops.len() {
+        if let Some([(before, _), (after, _), ..]) = stops.get_mut(i - 1..)
+            && one_place(*before, 0.0)
+            && one_place(*after, 0.0)
+        {
+            *after = *before + f32::EPSILON;
+        }
+    }
+    for i in 1..stops.len() {
+        if let Some([(before, _), (after, _), ..]) = stops.get_mut(i - 1..)
+            && (*before > *after || one_place(*before, *after))
+        {
+            *after = *before;
+            *before = (*before - f32::EPSILON).max(0.0);
+        }
+    }
+}
+
+/// The stops that usvg keeps of gradient element `g`, with the offsets it gives them.
 fn written_stops(g: XNode, styles: &css::Styles) -> Vec<StopKey> {
-    let mut reached = 0.0f32;
-    let read = stops_read(stops_with_offsets(g), |_| {});
+    let mut read = stops_read(stops_with_offsets(g), |_| {});
+    shift_offsets(&mut read);
     let keys = read.into_iter().map(|(offset, s)| {
-        reached = reached.max(offset);
         let own = stop_value(s, "stop-color", styles);
-        let color = if own.as_deref() == Some("currentColor") { styles.prop(s, "color") } else { own };
+        let color = if own.as_deref() == Some("currentColor") { stop_value(s, "color", styles) } else { own };
         let c = color.and_then(|c| svgtypes::Color::from_str(&c).ok()).unwrap_or_else(svgtypes::Color::black);
-        stop_key(reached, [c.red, c.green, c.blue], usvg::Opacity::new_u8(c.alpha) * stop_opacity(s, styles))
+        stop_key(offset, [c.red, c.green, c.blue], usvg::Opacity::new_u8(c.alpha) * stop_opacity(s, styles))
     });
     keys.collect()
 }

@@ -25,7 +25,12 @@ fn svg(body: &str) -> String {
 
 /// Does the cyan in `body` multiply with the yellow below it (green), or not (cyan)?
 fn mixes(body: &str) -> bool {
-    let [r, g, b, _] = render_artboard(&import(&svg(body)).unwrap()).pixel(20, 20);
+    mixes_at(body, 20)
+}
+
+/// [`mixes`], at `x` in the middle row.
+fn mixes_at(body: &str, x: u32) -> bool {
+    let [r, g, b, _] = render_artboard(&import(&svg(body)).unwrap()).pixel(x, 20);
     assert!(r < 4 && g > 250 && !(4..=250).contains(&b), "{body}: {r} {g} {b}");
     b < 4
 }
@@ -85,11 +90,21 @@ fn an_svg_image_is_isolated() {
     // Its own clip paths do, whatever their ids, and groups our export marked don't.
     let clipped = format!(r##"<clipPath id="clipPath7"><rect width="40" height="40"/></clipPath><g clip-path="url(#clipPath7)">{CYAN}</g>"##);
     assert!(!mixes(&image(&svg(&clipped))));
+    let marked = |id: &str| format!(r#"<g {id} opacity=".999" data-vc-blend-through="true">{CYAN}</g>"#);
     for id in ["", r#"id="named""#] {
-        let marked = format!(r#"<g {id} opacity=".999" data-vc-blend-through="true">{CYAN}</g>"#);
+        let marked = marked(id);
         assert!(mixes(&image(&svg(&marked))), "{id}");
         // The marks and clip paths are those of each file.
         assert!(mixes(&format!("{}{marked}", image(&svg("")))), "{id}");
+    }
+    // So do those in each copy of a pattern, which usvg fits to the box of each object.
+    for (art, mixed) in [(marked(""), true), (clipped, false)] {
+        let body = format!(
+            r##"<pattern id="p" width="1" height="1">{}</pattern>
+            <rect width="20" height="40" fill="url(#p)"/><rect x="20" width="20" height="40" fill="url(#p)"/>"##,
+            image(&svg(&art))
+        );
+        assert_eq!([mixes_at(&body, 10), mixes_at(&body, 30)], [mixed; 2], "{art}");
     }
     let selected = format!(r#"<style>g:first-child, g[id]{{display:none}}</style><g opacity=".999" data-vc-blend-through="true">{CYAN}</g>"#);
     assert!(mixes(&image(&svg(&selected))), "nothing is written that a selector matches");
