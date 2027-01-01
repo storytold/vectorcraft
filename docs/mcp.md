@@ -28721,13 +28721,15 @@ to keep that look:
 When the frame before the one that left ends inside a paragraph and the frame after it goes on inside a paragraph with
 the same attributes, a start number apart, the two parts are one paragraph from then on. When the frame after it starts
 a paragraph or goes on inside one with other attributes, a paragraph break ends the last paragraph of the frame before,
-so its last line is aligned as the last line of a paragraph.
+so its last line is aligned as the last line of a paragraph. When the frame before ends with a paragraph break, the
+frame after it keeps the attributes of the paragraph it starts, also when the same `document.patch` changes those of the
+empty paragraph after that break.
 
 In a copy of a frame, the first paragraph has its first-line indent and its bullet or number again, and the numbers
 count from 1; only the point type that `addon.type.releasePath` makes with `keepOriginal` has the look of its frame.
 The first paragraph also starts again, and numbers without a `startNumber` count from 1, in a thread that a patch
 makes of frames in another order or of several stories. After `text.thread.releaseSelection` the frames that stay
-hold the whole story, so its first paragraph starts in the first of them.
+hold the whole story, so its first paragraph starts in the first of them and its numbers count from there.
 
 When every frame of a thread is copied or cut together, a paste command links the pasted frames to each other in the
 same order, one thread for each place they are pasted, and a continued paragraph stays continued. Frames copied without
@@ -30338,7 +30340,10 @@ Type tool edits, `text.convertListToText` ends its typing first and moves its an
 inserted at or before them, whether the call comes from the menu, MCP or the control channel.
 After Select All in a frame of threaded text, a call without `ids`, `id`, `start` or `end` converts every paragraph of
 every frame of the story, locked and hidden frames included. `ids` naming a locked or hidden frame converts its
-paragraphs too. When the call converts every frame of the story, the whole story stays selected.
+paragraphs too. Without a range, a frame that ends with a paragraph break converts the paragraphs before that break; the
+paragraph that a later frame's text starts stays in its list unless `ids` names that frame too
+([Paragraph attributes per paragraph](#paragraph-attributes-per-paragraph)).
+When the call converts every frame of the story, the whole story stays selected.
 In threaded type, when the caret's character moved to another frame, the Type tool edits that frame with the caret
 next to the same character, and that frame becomes the selection when it was not selected.
 
@@ -31439,8 +31444,8 @@ spaceBefore, spaceAfter, hyphenate, mojikumi, burasagari, direction, leadingMode
 touches (a caret, `start == end`, touches its paragraph). Without a range they change every paragraph of the
 targeted objects. In a frame of threaded text that ends with a paragraph break while a later frame of its thread holds
 text, the empty paragraph after that break is the one that the later frame's text is in, so without a range it changes
-only when the later frame is targeted as well (VectorCraft's own rule, which `appearance.copyFrom` follows too). With a
-range, the character attributes of `text.setStyle` and `text.setFormat` style
+only when the later frame is targeted as well (VectorCraft's own rule, which `appearance.copyFrom` and
+`text.convertListToText` follow too). With a range, the character attributes of `text.setStyle` and `text.setFormat` style
 that range of characters. When every paragraph that `text.tabs.set` or `text.tabs.clear` targets already has those
 stops, the command changes nothing and records no undo step. `text.tabs.set` rejects a supplied `align`, `leader`, or
 `alignOn` value that is not a string, an empty `alignOn` value or one of more than one character, a leader of more than

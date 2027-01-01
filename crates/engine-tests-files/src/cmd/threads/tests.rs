@@ -269,6 +269,22 @@ fn a_list_on_a_frame_that_ends_with_a_paragraph_break_leaves_the_next_frame_with
     assert_eq!([marker_texts(&s, a), marker_texts(&s, b)], [["1."], ["2."]]);
 }
 
+/// Convert to Text on a frame whose text ends with a paragraph break converts the frame's own list
+/// paragraphs. The one that the next frame starts stays in its list unless that frame is given as well.
+#[test]
+fn convert_to_text_on_a_frame_leaves_the_next_frames_paragraph_in_its_list() {
+    let (mut s, a, b) = ended_before_text();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "list": "number"})).unwrap();
+    for (ids, texts, numbers) in [(vec![a], ["1.\ta\n", "def"], 1), (vec![a, b], ["1.\ta\n", "2.\tdef"], 0)] {
+        let reply = s.execute("text.convertListToText", &json!({"ids": ids})).unwrap();
+        assert_eq!(reply["converted"].as_u64(), Some(ids.len() as u64), "{ids:?}");
+        assert_eq!([a, b].map(|id| text(&s, id)), texts, "{ids:?}");
+        assert_eq!([marker_texts(&s, a), marker_texts(&s, b)], [vec![], vec!["1."; numbers]], "{ids:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!([marker_texts(&s, a), marker_texts(&s, b)], [["1."], ["2."]], "{ids:?}: undo");
+    }
+}
+
 /// The text goes on after a frame that is too low for a line: its paragraph keeps its attributes there too.
 #[test]
 fn a_frame_with_no_room_for_a_line_does_not_hide_the_paragraph_after_it() {
@@ -674,6 +690,28 @@ fn numbered_list_paragraphs_count_on_through_a_thread() {
     s.execute("text.thread.releaseSelection", &json!({})).unwrap();
     assert!(threads(&s).is_empty());
     assert_eq!(marker_texts(&s, b), all(1), "the frame left holds the story");
+}
+
+/// Release Selection gives the frames that stay the whole story. Its list paragraphs count from 1 in the
+/// first of those frames, whichever frames leave, and no paragraph gets a start number.
+#[test]
+fn the_frames_that_release_selection_leaves_number_the_story_from_1() {
+    for (out, shown) in [(vec![0], 12), (vec![1], 12), (vec![2], 6), (vec![0, 1], 12), (vec![0, 2], 2), (vec![1, 2], 4)] {
+        let (mut s, frames) = three_frames(&"Item\n".repeat(12), 200.0);
+        s.execute("text.setFormat", &json!({"ids": frames, "list": "number"})).unwrap();
+        let released: Vec<u64> = out.iter().map(|i: &usize| frames[*i]).collect();
+        s.execute("select.set", &json!({"ids": released})).unwrap();
+        s.execute("text.thread.releaseSelection", &json!({})).unwrap();
+        let stay: Vec<u64> = frames.into_iter().filter(|id| !released.contains(id)).collect();
+        let numbers = stay.iter().flat_map(|id| marker_texts(&s, *id)).collect::<Vec<_>>();
+        assert_eq!(numbers, (1..=shown).map(|n| format!("{n}.")).collect::<Vec<_>>(), "released {out:?}");
+        let doc = &s.doc().unwrap().doc;
+        let paras = stay.iter().flat_map(|id| match &doc.node(NodeId(*id)).unwrap().kind {
+            NodeKind::Text(t) => t.paragraph_styles(),
+            _ => panic!("not text"),
+        });
+        assert_eq!(paras.filter_map(|para| para.list?.start).collect::<Vec<_>>(), Vec::<u32>::new(), "released {out:?}");
+    }
 }
 
 /// A frame converted to point type has no count of a thread and keeps the numbers it showed, also

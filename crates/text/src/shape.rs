@@ -593,7 +593,8 @@ pub(crate) fn mark_joined_ends(text: &str, start: usize, sg: &mut [SGlyph]) {
 ///   as well. After a forced line break, and after a zero width space and the spaces behind it, a
 ///   line still breaks before a word joiner (LB4, LB8).
 /// - before a no-break space or a non-breaking hyphen that follows neither a space nor a hyphen
-///   (LB12a). The combining marks on that character do not count (LB9).
+///   (LB12a, in which an en dash is not a hyphen). The combining marks on that character do not count
+///   (LB9).
 fn joined_ends(text: &str) -> Vec<usize> {
     let mut ends = Vec::new();
     for (at, c) in text.char_indices() {
@@ -613,7 +614,7 @@ fn joined_ends(text: &str) -> Vec<usize> {
                 ends.push(at + c.len_utf8());
             }
             '\u{A0}' | '\u{202F}' | '\u{2011}' => {
-                let lets_break = |b: char| crate::is_line_space(b) || matches!(b, '-' | '\u{2010}' | '\u{2013}' | SOFT_HYPHEN | '\u{2028}');
+                let lets_break = |b: char| crate::is_line_space(b) || matches!(b, '-' | '\u{2010}' | SOFT_HYPHEN | '\u{2028}');
                 if before().chars().rev().find(|&b| !is_combining_mark(b)).is_some_and(|b| !lets_break(b)) {
                     ends.push(at);
                 }

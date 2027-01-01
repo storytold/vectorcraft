@@ -999,18 +999,29 @@ fn the_lines_of_a_thread_stay_as_they_are_when_a_frame_leaves_it() {
     }
 }
 
-/// A frame that starts with a whole paragraph keeps the attributes of its paragraphs, the first-line indent
-/// included, when Remove Threading takes it out of its thread.
+/// A frame that starts with a whole paragraph keeps the attributes of its paragraphs, the list and the
+/// first-line indent included, when Remove Threading takes it out of its thread. The number that its first
+/// paragraph shows there is the start number of that paragraph from then on.
 #[test]
 fn a_frame_that_starts_a_paragraph_keeps_its_attributes_without_its_thread() {
     let (mut s, frames) = three_frames(&"Short line.\n".repeat(12), 200.0);
-    s.execute("text.setFormat", &json!({"ids": frames, "firstLineIndent": 24})).unwrap();
-    let before = frames.map(|id| type_object(&s, id).paragraph_styles());
+    s.execute("text.setFormat", &json!({"ids": frames, "list": "number", "firstLineIndent": 24})).unwrap();
+    // A frame's paragraphs without their start numbers, and its lines.
+    let look = |s: &Session, id: u64| {
+        let mut paras = type_object(s, id).paragraph_styles();
+        for para in &mut paras {
+            para.list = para.list.map(|list| list.starting_at(None));
+        }
+        (paras, drawn_lines(s, id))
+    };
+    let starts = |s: &Session, id: u64| type_object(s, id).paragraph_styles().iter().filter_map(|para| para.list?.start).collect::<Vec<_>>();
+    assert_eq!(frames.map(|id| marker_texts(&s, id)), [counted(1, 4), counted(5, 6), counted(7, 12)]);
+    let before = frames.map(|id| look(&s, id));
     s.execute("select.set", &json!({"ids": [frames[1]]})).unwrap();
     s.execute("text.thread.remove", &json!({})).unwrap();
     assert!(threads(&s).is_empty());
-    assert_eq!(frames.map(|id| type_object(&s, id).paragraph_styles()), before);
-    assert_eq!(frames.map(|id| first_line(&s, id)), [(false, 24.0, 0); 3]);
+    assert_eq!(frames.map(|id| look(&s, id)), before);
+    assert_eq!(frames.map(|id| starts(&s, id)), [vec![], vec![5], vec![7]]);
 }
 
 /// Frames threaded in another order are a new story, whose numbers count from 1. The frame left out of it
@@ -1026,6 +1037,40 @@ fn frames_threaded_in_another_order_count_from_1() {
     assert_eq!([a, b, c].map(|id| marker_texts(&s, id)), [counted(1, 4), vec![], counted(1, 8)]);
 }
 
+/// The node of type object `id` after `change`, for the `replace` list of `document.patch`.
+fn changed_type(s: &Session, id: u64, change: fn(&mut TextObject)) -> Value {
+    let mut node = s.doc().unwrap().doc.node(NodeId(id)).unwrap().clone();
+    let NodeKind::Text(t) = &mut node.kind else { panic!("{id} is not type") };
+    change(t);
+    serde_json::to_value(&node).unwrap()
+}
+
+/// The empty paragraph that a frame ends with is the one that the next frame starts. When a patch indents it and
+/// takes the next frame out of the thread, or makes point type of that frame, the last frame keeps its
+/// paragraphs as they are.
+#[test]
+fn a_patch_that_indents_an_empty_last_paragraph_keeps_the_frame_after_the_one_it_takes_out() {
+    for (taken_out, as_point_type, shared) in [(false, false, 30.0), (true, false, 0.0), (false, true, 0.0)] {
+        let case = format!("taken out {taken_out}, point type {as_point_type}");
+        let (mut s, frames) = three_frames(&"Item\n".repeat(12), 200.0);
+        let [a, b, c] = frames;
+        let mut replace = vec![changed_type(&s, a, |t| {
+            let end = t.paragraph_count();
+            t.edit_paras(Some(end - 1..end), |para| para.left_indent = 30.0);
+        })];
+        if as_point_type {
+            replace.push(changed_type(&s, b, |t| t.kind = TextKind::Point));
+        }
+        let lists = if taken_out { vec![[b]] } else { vec![] };
+        let patch = based(&mut s, json!({"replace": replace, "threads": lists}));
+        s.execute("document.patch", &patch).unwrap();
+        let left = if taken_out || as_point_type { vec![a, c] } else { vec![a, b, c] };
+        assert_eq!(threads(&s), [left], "{case}");
+        let indents = frames.map(|id| type_object(&s, id).paragraph_styles().iter().map(|para| para.left_indent).collect::<Vec<_>>());
+        assert_eq!(indents, [vec![0.0, 0.0, 0.0, 0.0, shared], vec![shared, 0.0, 0.0], vec![0.0; 7]], "{case}");
+    }
+}
+
 /// The numbers of a frame count on from the text that a patch gives the frame before it, when the same patch
 /// lists the thread again, takes the last frame out of it, or makes point type of that frame.
 #[test]
@@ -1034,15 +1079,9 @@ fn numbers_count_on_from_a_frame_that_the_same_patch_edits() {
         let (mut s, frames) = three_frames(&"Item\n".repeat(12), 200.0);
         let [a, _, c] = frames;
         s.execute("text.setFormat", &json!({"ids": frames, "list": "number"})).unwrap();
-        let changed = |id: u64, change: fn(&mut TextObject)| {
-            let mut node = s.doc().unwrap().doc.node(NodeId(id)).unwrap().clone();
-            let NodeKind::Text(t) = &mut node.kind else { panic!("{id} is not type") };
-            change(t);
-            serde_json::to_value(&node).unwrap()
-        };
-        let mut replace = vec![changed(a, |t| t.runs[0].text.push_str("Item\n"))];
+        let mut replace = vec![changed_type(&s, a, |t| t.runs[0].text.push_str("Item\n"))];
         if listed.is_none() {
-            replace.push(changed(c, |t| t.kind = TextKind::Point));
+            replace.push(changed_type(&s, c, |t| t.kind = TextKind::Point));
         }
         let lists: Vec<&[u64]> = listed.iter().map(|n| &frames[..*n]).collect();
         let patch = based(&mut s, json!({"replace": replace, "threads": lists}));

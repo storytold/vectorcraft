@@ -2203,10 +2203,10 @@ fn no_line_ends_next_to_a_word_joiner() {
 #[test]
 fn a_line_ends_before_a_no_break_character_only_after_a_space_or_a_hyphen() {
     for c in ['\u{A0}', '\u{202F}', '\u{2011}'] {
-        for before in ['/', '\u{2014}', '一'] {
+        for before in ['/', '\u{2013}', '\u{2014}', '一'] {
             assert_eq!(joined_candidates(&format!("a{before}{c}b")), Vec::<usize>::new(), "{c:?} after {before:?}");
         }
-        for before in ['-', '\u{2010}', '\u{2013}', '\u{AD}', ' '] {
+        for before in ['-', '\u{2010}', '\u{AD}', ' '] {
             assert_eq!(joined_candidates(&format!("a{before}{c}b")), [2], "{c:?} after {before:?}");
         }
         assert!(!joined(&format!("a-\u{0301}{c}b"))[2].joins_next, "{c:?} after a hyphen and combining mark");

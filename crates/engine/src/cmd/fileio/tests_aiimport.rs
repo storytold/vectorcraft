@@ -1901,6 +1901,46 @@ fn a_restyled_frame_can_return_to_its_carried_font() {
     }
 }
 
+/// A frame whose paragraph ends where the next frame, point type now, leaves the thread stays in the font its
+/// file carries, also when the frame after it holds type of that family that the file carries no font for.
+#[test]
+fn a_frame_that_gets_a_paragraph_break_stays_in_its_carried_font_when_the_next_one_leaves() {
+    let (doc, a, b) = thread_with_carried_font("wide wide\nw");
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    let c = NodeId(s.execute("text.thread.add", &json!({"from": b.0, "at": [400, 10]})).unwrap()["id"].as_u64().unwrap());
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    let images = doc.images.clone();
+    for (id, text) in [(a, "wide "), (b, "wide\n"), (c, "w")] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        let style = vectorcraft_doc::CharStyle {
+            font_family: font.family.clone(),
+            font_style: font.style.clone(),
+            // The line of the last frame's letter is taller than the first frame.
+            size: if id == c { 130.0 } else { 12.0 },
+            ..t.runs[0].style.clone()
+        };
+        t.runs = vec![vectorcraft_doc::TextRun::new(text, style)];
+        t.file_fonts = None;
+        if id != c {
+            t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], text)));
+            assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |k| images.get(k)));
+        }
+    }
+    crate::cmd::threads::mark_continued(&mut doc);
+    let before = doc.clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.kind = vectorcraft_doc::TextKind::Point;
+
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+
+    assert_eq!(doc.text_threads, [[a, c]]);
+    assert_eq!([a, c].map(|id| imported_frame(&doc, id).plain_text()), ["wide \n", "w"]);
+    assert_frame_in_carried_font(imported_frame(&doc, a));
+    assert_frame_in_named_font(&doc, c);
+}
+
 /// Give the frames of `parts` their text in the carried font, the first frame's in capitals by its
 /// paragraph style. Returns the document as it was before the first frame took that style.
 fn style_first_frame_in_capitals(doc: &mut Document, parts: &[(NodeId, &str)]) -> Document {

@@ -258,18 +258,7 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         }
         // A frame that is point type now took its text with it: the frames after it keep their look.
         if cuts.contains(&true) {
-            let mut end = StoryEnd::default();
-            let mut previous = None;
-            for (source, cut) in sources.iter_mut().zip(cuts) {
-                let Some(look) = end.pass(source, cut) else { continue };
-                if let (Some(next), Some(t)) = (look.break_before, previous) {
-                    end_paragraph(t, next);
-                }
-                if let Some(paras) = look.paras {
-                    source.set_paragraph_styles(paras);
-                }
-                previous = Some(source);
-            }
+            keep_sources_look(doc, &source_ids, &mut sources, &cuts);
         }
         let source_refs: Vec<&TextObject> = sources.iter().collect();
         let paras = vectorcraft_text::thread::story_paras_restyled(&source_refs, &later_wins, &earlier_wins);
@@ -655,9 +644,10 @@ struct StoryEnd {
 
 /// What a frame with text takes to look as it does in the thread it was in ([`StoryEnd::pass`]).
 struct FrameLook {
-    /// The attributes of its first paragraph, when a paragraph break has to end the last paragraph of the
-    /// frame with text before it ([`end_paragraph`]).
-    break_before: Option<ParaStyle>,
+    /// When it starts a paragraph and a different frame came right before it: the attributes of that paragraph,
+    /// for the empty paragraph that the frame with text before it ends with, and whether that frame gets a
+    /// paragraph break for it ([`end_with_paragraph`]).
+    start: Option<(ParaStyle, bool)>,
     /// The attributes of its paragraphs, when they change.
     paras: Option<Vec<ParaStyle>>,
 }
@@ -668,7 +658,8 @@ impl StoryEnd {
     /// Such a frame still has the state it had in the thread ([`holds_frame_state`]), and what follows it
     /// goes on from there:
     /// - A paragraph break ends the paragraph that the frame before `t` ends inside, unless `t` goes on
-    ///   inside a paragraph with the same attributes, a start number apart.
+    ///   inside a paragraph with the same attributes, a start number apart. The empty paragraph after the
+    ///   break is the one that `t` starts.
     /// - A first paragraph that went on from a frame which is not before `t` any more starts in `t` as its
     ///   lines did: in no list and without its first-line indent ([`start_unmarked`]).
     /// - A numbered paragraph that would count from another number is given the one it shows
@@ -689,8 +680,9 @@ impl StoryEnd {
             ParaList::next_marker(self.para.list, false, &mut self.counts);
             self.goes_on = false;
         }
+        let starts = cut && !self.goes_on;
         let mut paras = own.clone();
-        if let Some(first) = paras.first_mut().filter(|_| cut && t.first_para_continues && !self.goes_on) {
+        if let Some(first) = paras.first_mut().filter(|_| starts && t.first_para_continues) {
             start_unmarked(first, text.split('\n').next().unwrap_or_default(), t.vertical);
         }
         let (mut shown, mut counts) = (if cut { t.list_counts() } else { self.shown }, self.counts);
@@ -716,7 +708,8 @@ impl StoryEnd {
             }
         }
         self.goes_on = !text.ends_with('\n');
-        Some(FrameLook { break_before: paras.first().filter(|_| parted).cloned(), paras: (paras != own).then_some(paras) })
+        let start = paras.first().filter(|_| starts).map(|first| (first.clone(), parted));
+        Some(FrameLook { start, paras: (paras != own).then_some(paras) })
     }
 }
 
@@ -744,35 +737,41 @@ fn start_unmarked(para: &mut ParaStyle, text: &str, vertical: bool) {
     para.list = None;
 }
 
-/// Ends the last paragraph of `t` with a paragraph break, for the next frame's first paragraph, with the attributes
-/// `next`, to start after it. `t` stays in the fonts that a file carries for its text.
-fn end_paragraph(t: &mut TextObject, next: ParaStyle) {
-    let Some(style) = t.runs.last().map(|r| r.style.clone()) else { return };
-    let in_use = !t.file_fonts_in_use().is_empty();
+/// Gives the empty paragraph that `t` ends with the attributes `next` of the paragraph that the next frame starts,
+/// which is the same one. When `t` ends inside a paragraph (`parted`), a paragraph break ends that one first, and `t`
+/// stays in the fonts that a file carries for its text.
+fn end_with_paragraph(t: &mut TextObject, next: ParaStyle, parted: bool) {
     let mut paras = t.paragraph_styles();
-    paras.push(next);
-    t.runs.push(TextRun::new("\n", style));
-    t.set_paragraph_styles(paras);
-    if in_use && let Some(fonts) = &mut t.file_fonts {
-        fonts.text = vectorcraft_doc::text::text_hash(t.runs.iter().map(|r| r.text.as_str()));
+    if !parted {
+        paras.pop();
+    } else if let Some(style) = t.runs.last().map(|r| r.style.clone()) {
+        let in_use = !t.file_fonts_in_use().is_empty();
+        t.runs.push(TextRun::new("\n", style));
+        if in_use && let Some(fonts) = &mut t.file_fonts {
+            fonts.text = vectorcraft_doc::text::text_hash(t.runs.iter().map(|r| r.text.as_str()));
+        }
     }
+    paras.push(next);
+    t.set_paragraph_styles(paras);
 }
 
 /// The frames `story` of the thread `was`, in its order, are a story of their own from now on, each with the
 /// text it holds and still with the state it had in the thread: gives their paragraphs the attributes, and
 /// the breaks between them, that keep the look they have there ([`StoryEnd::pass`]), for [`reflow`] to count
-/// the story anew. `was` may start with the frame that comes right before `story` in the thread.
-fn keep_look(d: &mut Document, was: &[NodeId], story: &[NodeId]) {
+/// the story anew. `was` may start with the frame that comes right before `story` in the thread. `flows`: whether
+/// the story flows again in any case. When it does not, the empty paragraph that a frame ends with keeps its
+/// attributes: changing the frame would make the story flow, and text could move between the frames.
+fn keep_look(d: &mut Document, was: &[NodeId], story: &[NodeId], flows: bool) {
     let mut end = StoryEnd::default();
     let mut rest = was.iter();
     let mut previous = None;
     for id in story {
         let cut = rest.position(|w| w == id) != Some(0);
         let Some(look) = text_of(d, *id).and_then(|t| end.pass(t, cut)) else { continue };
-        if let Some(next) = look.break_before
+        if let Some((next, parted)) = look.start.filter(|(_, parted)| *parted || flows)
             && let Some(NodeKind::Text(t)) = previous.and_then(|id| d.node_mut(id)).map(|n| &mut n.kind)
         {
-            end_paragraph(t, next);
+            end_with_paragraph(t, next, parted);
             refresh_bounds(t);
         }
         if let Some(paras) = look.paras
@@ -781,6 +780,31 @@ fn keep_look(d: &mut Document, was: &[NodeId], story: &[NodeId]) {
             t.set_paragraph_styles(paras);
         }
         previous = Some(*id);
+    }
+}
+
+/// Gives the `sources` of a story that [`reflow`] flows, the text of the frames `ids` in their order, the attributes
+/// and the breaks that keep the look they have ([`StoryEnd::pass`]). `cuts` tells for each one whether a frame that is
+/// point type now came right before it.
+fn keep_sources_look(doc: &mut Document, ids: &[NodeId], sources: &mut [TextObject], cuts: &[bool]) {
+    let mut end = StoryEnd::default();
+    let mut previous: Option<(NodeId, &mut TextObject)> = None;
+    for ((id, source), cut) in ids.iter().zip(sources).zip(cuts) {
+        let Some(look) = end.pass(source, *cut) else { continue };
+        if let (Some((next, parted)), Some((earlier, t))) = (look.start, previous) {
+            end_with_paragraph(t, next, parted);
+            // The flow gives the frame that text, with the break: it stays in the fonts that a file carries for it.
+            if parted
+                && t.file_fonts.is_some()
+                && let Some(NodeKind::Text(frame)) = doc.node_mut(earlier).map(|n| &mut n.kind)
+            {
+                frame.file_fonts = t.file_fonts.clone();
+            }
+        }
+        if let Some(paras) = look.paras {
+            source.set_paragraph_styles(paras);
+        }
+        previous = Some((*id, source));
     }
 }
 
@@ -1266,7 +1290,7 @@ pub(crate) fn leave_threads(d: &mut Document, was: &[(NodeId, TextObject)]) {
         }
         // The thread as it was, with the type that takes a frame's place in that place.
         let old: Vec<NodeId> = thread.iter().map(|id| find(id).and_then(|(_, kept)| *kept).unwrap_or(*id)).collect();
-        keep_look(d, &old, &keep);
+        keep_look(d, &old, &keep, false);
         changed.push(keep.clone());
         d.text_threads[i] = keep;
     }
@@ -1676,7 +1700,7 @@ pub(crate) fn set_threads(d: &mut Document, threads: &[Vec<NodeId>]) -> std::res
     let parts: Vec<(&[NodeId], Vec<NodeId>)> =
         d.text_threads.iter().filter(|t| t.windows(2).all(in_order)).filter_map(|t| Some((thread_of(t)?, t.clone()))).collect();
     for (was, part) in &parts {
-        keep_look(d, was, part);
+        keep_look(d, was, part, true);
     }
     for id in changed.iter().chain(threads).flatten() {
         touch(d, *id);
@@ -1709,7 +1733,11 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
             // re-flow to share it out among them once.
             empty_of_story(d, keep.iter().skip(1), &parts, true);
             if let Some(first) = keep.first() {
-                // It starts the story, also when it is left alone and so out of a thread.
+                // It starts the story, also when it is left alone and so out of a thread: no list paragraphs are
+                // counted before it.
+                if let Some(NodeKind::Text(t)) = d.node_mut(*first).map(|n| &mut n.kind) {
+                    t.set_list_counts(ListCounts::default());
+                }
                 hold_story(d, *first, &parts, false);
             }
             d.text_threads[i] = keep;
@@ -1833,7 +1861,7 @@ fn set_neighbor(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // The first frame after the break starts its story, which keeps the look it has and flows
             // again on this edit.
-            keep_look(d, &chain, &tail);
+            keep_look(d, &chain, &tail, true);
             if let Some(f) = tail.first() {
                 touch(d, *f);
             }
