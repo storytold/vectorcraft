@@ -1259,7 +1259,7 @@ fn r12_cuts_a_thin_subpath_where_it_crosses_the_united_fill() {
         ("backward", level(100.0, 0.0), false, vec![vec![100.0, 60.0], vec![10.0, 0.0]]),
         ("up to the square", level(0.0, 10.0), false, vec![vec![0.0, 10.0]]),
         ("closed", level(30.0, 100.0), true, vec![vec![60.0, 100.0, 60.0]]),
-        ("out and in at another place", bridge, true, vec![vec![30.0, 30.0, 50.0, 50.0], vec![50.0, 50.0, 30.0, 30.0]]),
+        ("out and in at another place", bridge, true, vec![vec![50.0, 50.0, 30.0, 30.0], vec![30.0, 30.0, 50.0, 50.0]]),
     ] {
         let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
         bp.extend(PathData::single(SubPath::polyline(&points.iter().map(|&p| p.into()).collect::<Vec<_>>(), closed)).to_bezpath());
