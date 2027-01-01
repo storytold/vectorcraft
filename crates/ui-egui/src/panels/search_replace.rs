@@ -69,7 +69,14 @@ const GUTTER_W: f32 = 58.0;
 /// The least width of the panel's body at which a condition's field, operator, value and Remove button share one line.
 const ONE_LINE_WIDTH: f32 = 400.0;
 const GROUP_COLS: [ColumnWidth; 2] = [ColumnWidth::Fixed(GUTTER_W), ColumnWidth::fill(1.0).giving_way()];
-const HEADER_COLS: [ColumnWidth; 4] = [ColumnWidth::fill(1.0).giving_way(), ColumnWidth::Content, ColumnWidth::Content, ColumnWidth::Content];
+const HEADER_COLS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0).giving_way(), ColumnWidth::Content, ColumnWidth::Content];
+/// The header with its `Search in:` caption as a cell of its own, shown where
+/// the panel is wide enough for the caption and the scope icons to share one row.
+const HEADER_COLS_CAPTION: [ColumnWidth; 4] = [ColumnWidth::fill(1.0).giving_way(), ColumnWidth::Content, ColumnWidth::Content, ColumnWidth::Content];
+/// The least width of the panel's body at which the header keeps its `Search in:`
+/// caption: below it the caption is left out so the three scope icons share one
+/// row. The picker keeps its accessible name either way.
+const HEADER_CAPTION_MIN_WIDTH: f32 = 260.0;
 
 /// Search scope shown in the panel header.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1797,8 +1804,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .show(ui, |ui, _| {
             Stack::new().label(tl!("Advanced Search & Replace")).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
                 // Header row: title text and close button removed; "From Selection", the "Search in:"
-                // caption as a grid cell of its own, and the right-aligned scope picker.
-                Grid::new(&HEADER_COLS).fill_width().cells(CellAlign::Center).gap(Gap::Item).id_salt("sr-header").show(ui, |ui, _| {
+                // caption as a grid cell of its own where the panel is wide enough, and the
+                // right-aligned scope picker. In narrow panels the caption is left out so the
+                // scope icons share one row; the picker keeps its accessible name either way.
+                let show_caption = ui.available_width() >= HEADER_CAPTION_MIN_WIDTH;
+                let header_cols: &[ColumnWidth] = if show_caption { &HEADER_COLS_CAPTION } else { &HEADER_COLS };
+                Grid::new(header_cols).fill_width().cells(CellAlign::Center).gap(Gap::Item).id_salt("sr-header").show(ui, |ui, _| {
                     Stack::new().id_salt("sr-header-spacer").show(ui, |_, _| {});
                     Row::new().align(RowAlign::End).wrap(false).id_salt("sr-header-sel").show(ui, |ui, _| {
                         if Button::new(tl!("From Selection"))
@@ -1813,7 +1824,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                             body_clicks.from_selection = true;
                         }
                     });
-                    Text::new(tl!("Search in:")).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+                    if show_caption {
+                        Text::new(tl!("Search in:")).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+                    }
                     Stack::new().id_salt("sr-header-scope").show(ui, |ui, _| {
                         Segmented::new(tl!("Search in:"), Bind::bound(&mut app.ui.search_replace_panel.scope), &scope_entries)
                             .id_salt("sr-scope")
@@ -2052,6 +2065,37 @@ mod tests {
             assert_eq!(ends.len(), 3, "{field:?}: {ends:?}");
             for end in ends {
                 assert!(end.max.x <= PANEL_MIN_WIDTH, "{field:?}: a row runs past the panel's {PANEL_MIN_WIDTH} points: {end:?}");
+            }
+        }
+    }
+
+    /// The header leaves its `Search in:` caption out in narrow panels so the three
+    /// scope icons share one row, and shows it where the panel is wide enough.
+    #[test]
+    fn header_scope_icons_share_one_row_at_the_narrowest_panel() {
+        use crate::panel_docking::PANEL_MIN_WIDTH;
+        use crate::tests::panel_harness::Panel;
+
+        for (width, caption) in [(PANEL_MIN_WIDTH, false), (700.0, true)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+            let mut panel = Panel::showing(VectorcraftApp::new(s, Default::default()), show);
+            panel.room(egui::vec2(width, 600.0));
+            panel.frame();
+            panel.frame();
+            let mut icons = Vec::new();
+            for name in ["Search in Document", "Search in Artboard", "Search in Selection"] {
+                icons.extend(panel.rects(name));
+            }
+            assert_eq!(icons.len(), 3, "three scope icons at {width} pt: {icons:?}");
+            for icon in &icons {
+                assert!((icon.center().y - icons[0].center().y).abs() < 1.5, "the scope icons share one row at {width} pt: {icons:?}");
+            }
+            let captions = panel.rects("Search in:");
+            if caption {
+                assert!(captions.len() >= 2, "the caption cell is shown at {width} pt: {captions:?}");
+            } else {
+                assert_eq!(captions.len(), 1, "only the picker keeps its name at {width} pt: {captions:?}");
             }
         }
     }
