@@ -1308,8 +1308,8 @@ fn a_grid_set_during_a_selection_drag_survives_preview_escape_release_and_undo()
 /// With an envelope on show in place of the selected square, a fill chosen from outside the dialog goes to new art alone.
 /// The dialog's square is selected again after it: new art keeps the fill with New Art Has Basic Appearance on or with
 /// `defaultsOnly`, and has the square's look otherwise. A cancel leaves it so, also after another preview. A rectangle
-/// that another command draws has that fill. With the setting off, new art has the look of the envelope while it is on
-/// show, which is the square's, and that of the square once the rectangle is drawn. The journal replays the same paints.
+/// that another command draws has that fill. With the setting off, new art has the look of the selected square from that
+/// command on, as it does without a dialog. The journal replays the same paints.
 #[test]
 fn a_fill_chosen_while_a_dialog_previews_replays_as_the_cancel_leaves_it() {
     const WARP: &str = "object.envelope.makeWithWarp";
@@ -1331,22 +1331,22 @@ fn a_fill_chosen_while_a_dialog_previews_replays_as_the_cancel_leaves_it() {
             s.preview(WARP, &bend).unwrap();
 
             s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": only})).unwrap();
-            let on_show = if basic { &chosen } else { &square };
             let kept = if basic || only { &chosen } else { &square };
-            assert_eq!(fill(&s), *on_show, "{case}: after the command");
+            let left = if draw && !basic { &square } else { kept };
+            assert_eq!(fill(&s), *kept, "{case}: after the command");
             if again {
                 s.preview(WARP, &bend).unwrap();
             }
             if draw {
                 let params = json!({"x": 200, "y": 200, "width": 30, "height": 30, "select": false});
                 let id = NodeId(s.execute("shape.rectangle", &params).unwrap()["id"].as_u64().unwrap());
-                assert_eq!(fill(&s), *on_show, "{case}: after the rectangle");
+                assert_eq!(fill(&s), *left, "{case}: after the rectangle");
                 let doc = &s.doc().unwrap().doc;
                 let drawn = doc.node(id).unwrap().appearance.fill().and_then(|f| f.paint.color()).map(|c| c.to_hex());
                 assert_eq!(drawn, *kept, "{case}: the rectangle's fill");
             }
             s.cancel_interaction().unwrap();
-            assert_eq!(fill(&s), *if draw { on_show } else { kept }, "{case}: after the cancel");
+            assert_eq!(fill(&s), *left, "{case}: after the cancel");
             replay_from(&s, start, &mut replayed);
             assert_eq!(replayed.paint, s.paint, "{case}: the replayed paints");
             assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "{case}: the replayed document");
@@ -2728,8 +2728,8 @@ fn a_dialog_refuses_prefs_import_as_its_preview() {
     assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
 }
 
-/// Canceling an undo group of another document from outside a dialog's preview leaves the copy made inside the preview
-/// in the journal, so a replay copies what the live copy copied.
+/// Canceling an undo group of another document from outside a dialog's preview leaves the preview on show. The copy made
+/// inside it stays in the journal, so a replay copies what the live copy copied.
 #[test]
 fn canceling_another_documents_undo_group_keeps_a_dialog_previews_copy() {
     let (mut s, _, other) = two_squares(true);
@@ -2747,8 +2747,9 @@ fn canceling_another_documents_undo_group_keeps_a_dialog_previews_copy() {
     s.execute("edit.copy", &json!({})).unwrap();
     let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap();
     s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [other], "the preview is on show");
     s.cancel_interaction().unwrap();
-    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the copy is journaled");
+    assert!(s.journal.since(start).iter().any(|(_, p)| p["discard"] == true), "the copy is journaled");
     replay_from(&s, start, &mut replayed);
     assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
     assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).ok(), Some(copied), "the replay copies the preview");

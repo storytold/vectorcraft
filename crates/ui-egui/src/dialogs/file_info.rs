@@ -980,8 +980,9 @@ mod tests {
             let mut app = windowed();
             app.session.attach_metadata_templates_dir(dir.join("Metadata Templates"));
             app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-            app.run("file.info", json!({"author": if typed { "Hedy" } else { "Ada" }})).unwrap();
+            // A template holds the document's fields: this one is saved before there is an author.
             app.run("file.info.saveTemplate", json!({"name": "Studio", "fields": {"rating": 3}})).unwrap();
+            app.run("file.info", json!({"author": if typed { "Hedy" } else { "Ada" }})).unwrap();
             app.run("ui.fileInfoDialog", json!({})).unwrap();
             if typed {
                 with_dialog(&app, |d| d.value.insert("author".into(), json!("Ada"))).unwrap();
