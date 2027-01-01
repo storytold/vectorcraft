@@ -17718,10 +17718,13 @@ it does not move with the object below it. Where two links with different addres
 rectangle too when its object lies below the lower link. Where two such links do not overlap, the box of one's object
 can still reach into the area of the other link. Whether they overlap or not, the upper link becomes a rectangle when
 the object in front would cover more than a quarter of the other link's area in addition to what its own link covers of
-that area. A link inside a lower link with the same address is left out when both fit the same object, or when that
-address still opens on at least three quarters of it without the link. It is kept, also when both fit the same object,
-when a link with another address lies between the two and overlaps it. The area of a link that is left out this way
-still counts where the object of a later link would cover it.
+that area. A link inside a lower link with the same address is left out when that address still opens on at least three
+quarters of it without the link. When both fit the same object, only what the objects of other links cover of it counts
+against that. It is kept, also when both fit the same object, when a link with another address lies between the two and
+overlaps it. The area of a link that is left out this way still counts where the object of a later link would cover it.
+An import compares the areas of links with the boxes of objects and with each other at most 50 million times. A link that
+still has to be compared after that becomes such a rectangle, also where it fits an object or repeats another link, so it
+does not move with that object.
 A file that opens from its editing data has only the URLs of that data, also on type and art that it takes from its
 pages. The import leaves out links to pages and files, relative addresses, scripts and the other kinds of annotations.
 It also leaves out, with a warning, an address that is not valid in the encoding that its byte order mark names, and one
@@ -19414,8 +19417,8 @@ CMYK output intent are written as DeviceCMYK, and the profile is embedded once, 
 (unless colors are converted to a CMYK `destination` of another profile, which then tags them), and RGB
 colors stay tagged. Where CMYK colors are DeviceCMYK, a gray is written as black ink alone (DeviceCMYK `0 0 0 k`), not
 tagged, and a gray image without a profile of its own is DeviceGray, so both print on the black plate only.
-A white in the art of a brush on an overprinting stroke is an exception with `discardWhiteOverprint` on, in every
-PDF but PDF/A: it is written as 0% of the `/All` colorant, which clears every plate, spot inks included, where the file
+A white in the art of a brush on an overprinting stroke is an exception with `discardWhiteOverprint` on, also in
+PDF/A: it is written as 0% of the `/All` colorant, which clears every plate, spot inks included, where the file
 blends in CMYK, where its own color is written in CMYK, or where the document has a spot color. A file opened without
 its editing data gives it as 0% of Registration.
 Images of RGB colors stay RGB, also where every pixel is gray, unless a CMYK `destination` converts them to CMYK.

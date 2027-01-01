@@ -15,6 +15,7 @@ use vectorcraft_engine_art::plain_shape;
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::{BrushArtBaker, drawn_brush_pieces, is_id_seeded as seeded};
 
+use crate::analysis::outlined_text_as_drawn;
 use crate::expand::{
     ItemImage, drawn_pieces, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy, with_own_ids,
 };
@@ -331,6 +332,22 @@ pub fn stroke_brush<'a>(
     Some((StrokeBrush::File(brush), Cow::Borrowed(st)))
 }
 
+/// Replaces the type in `n`, art that a brush draws, whose fills and strokes are to darken one by one
+/// ([`vectorcraft_doc::CharStyle::outlines_darken`]) with its outlines. They have the blend modes of these
+/// paints, which live type has no place for. Type that clips, and type that gives no outlines, stays as it is.
+fn outline_darkened_type(d: &Document, n: &mut Node) {
+    if let NodeKind::Text(t) = &n.kind {
+        let darkens = t.runs.iter().any(|run| run.style.outlines_darken) && !n.is_clipping_path();
+        if darkens && let Some(outlines) = outlined_text_as_drawn(d, n, false) {
+            *n = outlines;
+        }
+    } else if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
+        for child in children {
+            outline_darkened_type(d, Arc::make_mut(child));
+        }
+    }
+}
+
 /// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
 /// stroke's opacity, blend mode and raster effects), or the outline of the stroke (as on the canvas)
 /// filled with the stroke's paint, opacity, blend mode and effects (a gradient along or across the stroke: gradient meshes in a clip group shaped
@@ -353,6 +370,9 @@ pub fn outlined_stroke(
             budget.effects = Some(&effects);
         }
         let (mut pieces, blend) = drawn_brush_pieces(d, &b, &path.to_bezpath(), &st, d.brush_plate.as_ref(), Default::default(), &mut budget);
+        if st.darkened {
+            pieces.iter_mut().for_each(|piece| outline_darkened_type(d, piece));
+        }
         let art = match pieces.len() {
             0 => return Ok(None),
             1 => pieces.remove(0),
@@ -939,7 +959,7 @@ mod tests {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, Scatter};
     use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint, Swatch};
     use vectorcraft_doc::appearance::StrokeGradientMode;
-    use vectorcraft_doc::{BlendSpacing, BlendSpec, BrushPlate, ImageBlob, LinkInfo, PlacedDocument};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, BrushPlate, CharStyle, ImageBlob, LinkInfo, PlacedDocument, TextObject, TextRun};
     use vectorcraft_render::effects::with_repeater_allowance;
 
     use super::*;
@@ -1040,6 +1060,40 @@ mod tests {
         let mut blends = vec![];
         art.walk(&mut |n| blends.extend(n.appearance.fill().map(|f| f.blend)));
         assert_eq!((art.opacity, art.blend, blends), (0.5, BlendMode::Normal, vec![BlendMode::Darken, BlendMode::Normal]));
+    }
+
+    /// Type with an ink and a white in the art of a stroke whose overprint is simulated becomes outlines. Each paint of
+    /// them has its own blend mode, so the ink darkens what is below it and the white covers it. Type in inks alone
+    /// stays live and darkens as one picture.
+    #[test]
+    fn type_with_a_white_in_the_marks_of_a_darkened_stroke_is_outlined() {
+        let [cyan, black, white] = [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]].map(|[c, k]| Paint::solid(Color::cmyk(c, 0.0, 0.0, k)));
+        let darkened = |second: &Paint| {
+            let style = |fill: &Paint| CharStyle { fill: fill.clone(), ..Default::default() };
+            let mut text = TextObject::point(Point::new(0.0, 10.0), "H", style(&cyan));
+            text.runs.push(TextRun::new("H", style(second)));
+            let letters = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+            let art = Node::group(NodeId(0), vec![Arc::new(letters)]);
+            let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() });
+            let brushes = [Brush { name: "Letters".into(), kind }];
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+            (stroke.brush, stroke.blend, stroke.darkened) = (Some("Letters".into()), BlendMode::Darken, true);
+            let path = PathData::single(SubPath::polyline(&[Point::new(10.0, 50.0), Point::new(11.0, 50.0)], false));
+            outlined_stroke(&mut Document::new(100.0, 100.0), &brushes, &path, FillRule::NonZero, &stroke).unwrap().unwrap()
+        };
+        let (mut live, mut fills) = (0, vec![]);
+        darkened(&white).walk(&mut |n| match &n.kind {
+            NodeKind::Text(_) => live += 1,
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => fills.extend(n.appearance.fill().map(|f| (f.paint.clone(), f.blend))),
+            _ => {}
+        });
+        let letters = [(cyan.clone(), BlendMode::Darken), (white.clone(), BlendMode::Normal)];
+        assert!(!fills.is_empty() && fills.chunks(2).all(|pair| pair == letters), "{fills:?}");
+        assert_eq!(live, 0, "no type stays live");
+
+        let mut blends = vec![];
+        darkened(&black).walk(&mut |n| blends.extend(matches!(n.kind, NodeKind::Text(_)).then_some(n.blend)));
+        assert!(!blends.is_empty() && blends.iter().all(|blend| *blend == BlendMode::Darken), "{blends:?}");
     }
 
     /// On a print plate, the brushed strokes that one run of the flattener outlines share the limit on what

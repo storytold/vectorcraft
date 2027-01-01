@@ -969,7 +969,7 @@ impl Exporter<'_> {
 
     /// Is `c` a gray without ink that knocks out where the art around it overprints, such as a brush on an
     /// overprinting stroke? With Discard White Overprint, paper white does. As DeviceCMYK it would keep the
-    /// inks below it. In PDF/A every color knocks out.
+    /// inks below it. In PDF/A every gray sets the plates of the process inks as it is.
     fn knocks_out_white(&self, c: &Color) -> bool {
         matches!(*c, Color::Gray { k } if k <= 0.0)
             && self.doc.setup.discard_white_overprint
@@ -978,17 +978,16 @@ impl Exporter<'_> {
     }
 
     /// Is `p` a white in the art of a brush on an overprinting stroke that Discard White Overprint lets knock
-    /// out? The color it is written in would keep inks below it: `0 0 0 0 k` keeps all of them with the
-    /// overprint mode of the file, 0% of a spot ink the other ones, and a white in gray or RGB the spot inks.
-    /// So it is written as 0% of every plate ([`Self::brush_white`]). A file that blends in RGB can still
-    /// write a CMYK white in CMYK, and a white in gray or RGB there sets every plate of a document without
-    /// spot inks as it is. In PDF/A every color knocks out.
+    /// out? The color it is written in would keep inks below it. `0 0 0 0 k` keeps all of them with the
+    /// overprint mode of the file, and in PDF/A the spot inks. 0% of a spot ink keeps the other inks, and a
+    /// white in gray or RGB the spot inks. So it is written as 0% of every plate ([`Self::brush_white`]). A
+    /// file that blends in RGB can still write a CMYK white in CMYK, and a white in gray or RGB there sets
+    /// every plate of a document without spot inks as it is.
     fn brush_white_knocks_out(&mut self, p: &Paint) -> bool {
         let Paint::Solid { color, .. } = p else { return false };
         self.brush_overprints
             && self.doc.setup.discard_white_overprint
             && self.keeps_inks_below()
-            && self.out.standard != Standard::PdfA2b
             && self.paper_white(p)
             && (self.out.blends_cmyk(self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
                 || matches!(self.output_color(color), Color::Cmyk { .. })

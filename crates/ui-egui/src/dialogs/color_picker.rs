@@ -677,7 +677,8 @@ impl SwatchPreview {
 }
 
 /// `dialog` with the swatches of the active document and the swatch libraries in its Color Swatches view, drawn as
-/// [`drawn_in_print`] says.
+/// [`drawn_in_print`] says. Its CMYK fields convert through the CMYK profile that the swatches show in
+/// ([`with_fields_in`]).
 pub(super) fn with_swatch_view(
     app: &VectorcraftApp,
     dialog: ColorPickerDialog,
@@ -687,9 +688,19 @@ pub(super) fn with_swatch_view(
 ) -> ColorPickerDialog {
     let doc = app.session.active().map(|st| st.doc.as_ref());
     let (swatches, listed) = swatch_view_of(app, doc, None, true);
-    let profiles = doc.map(vectorcraft_engine::cmd::colormgmt::doc_cms);
-    let dialog = drawn_in_print(dialog, &swatches, &listed, cmyk, inks.or(profiles.as_ref()), preview);
+    let profiles = inks.cloned().or_else(|| doc.map(vectorcraft_engine::cmd::colormgmt::doc_cms)).unwrap_or_else(cms::active);
+    let dialog = drawn_in_print(with_fields_in(dialog, &profiles), &swatches, &listed, cmyk, Some(&profiles), preview);
     with_swatches(dialog, swatches, &listed)
+}
+
+/// `dialog`, a picker whose OK takes the RGB color it shows, with its CMYK fields converting through the CMYK profile of
+/// `profiles`, those that its swatches show in. Editing an ink of a picked swatch gives the color that the inks have
+/// there. A profile without a converter leaves the built-in coated CMYK ([`working_cmyk`]).
+fn with_fields_in(dialog: ColorPickerDialog, profiles: &cms::Cms) -> ColorPickerDialog {
+    match working_cmyk(profiles) {
+        Some(converter) => dialog.cmyk(&converter),
+        None => dialog,
+    }
 }
 
 /// Maps RGB and Lab swatches to their nearest CMYK reproduction for print in a CMYK document, each
@@ -1140,15 +1151,13 @@ pub(crate) fn open_for_panel(app: &mut VectorcraftApp, request: ColorRequest, ro
         return;
     };
     let profiles = OwnerProfiles::of_active(app);
-    let mut dialog = ColorPickerDialog::from_request(request)
+    let dialog = ColorPickerDialog::from_request(request)
         .eyedropper(true)
         .add_to_swatches(false)
         .gamut(profiles.gamut())
         .working_rgb(OwnerRgb(profiles.clone()));
-    if let Some(converter) = picker_cmyk(cmyk, None).and_then(|cms| working_cmyk(&cms)) {
-        dialog = dialog.cmyk(&converter);
-    }
-    let (mut dialog, view, through) = with_followed_swatches(app, dialog, &profiles, cmyk, cmyk, SwatchPreview::Picker);
+    let dialog = with_fields_in(dialog, &profiles.last_known().unwrap_or_else(cms::active));
+    let (mut dialog, view, through) = with_followed_swatches(app, dialog, &profiles, cmyk, true, SwatchPreview::Picker);
     let start = dialog.opening().map_or(Srgba::rgb(1.0, 1.0, 1.0), |picked| picked.color);
     let canvas = CanvasSample::opening(app);
     if let Some(canvas) = &canvas {
@@ -1565,7 +1574,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let kept = if closed_owner { kept_profiles(app, parent) } else { None };
         let own_profiles = OwnerProfiles::new(profiles.as_ref().filter(|_| owner.is_some()).or(kept.as_ref()).cloned());
         // The picker reads the colors of the dialog's drawing through that drawing's profiles, in front or not. Over a
-        // dialog with no drawing of its own the CMYK fields read a CMYK document in front, as its own pickers do.
+        // dialog with no drawing of its own it reads a CMYK document in front, as its own pickers do.
         let inks = own_profiles.last_known().or_else(|| profiles.clone().filter(|_| cmyk));
         // A Recolor Artwork row's color opens in its own model, as the picker opened on its own does: a CMYK row shows
         // its inks in the CMYK fields, and a CMYK document's row converts through the document's CMYK profile.
@@ -1596,12 +1605,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             .add_to_swatches(false)
             .gamut(own_profiles.gamut())
             .working_rgb(OwnerRgb(own_profiles.clone()));
-        let converter = match &own {
-            Some((_, converter)) => converter.clone(),
-            None => inks.as_deref().and_then(working_cmyk),
-        };
-        if let Some(converter) = &converter {
-            child = child.cmyk(converter);
+        // A Recolor Artwork row brings a converter of its own.
+        if own.is_none() {
+            child = with_fields_in(child, &inks.clone().or_else(|| profiles.clone()).unwrap_or_else(cms::active));
         }
         let dimension = dialogs.with(|h| h.get_by_id::<super::dimension::DimensionDialog>(parent).is_some());
         let preview = match (over_recolor, export, dimension) {

@@ -446,6 +446,20 @@ fn a_repeated_link_stays_where_objects_would_change_what_opens() {
     let d = open(squares(&[link([20.0, 50.0, 63.5, 80.0], "red", ""), link([59.0, 50.0, 63.5, 80.0], "red", "")].concat()));
     assert_eq!(kinds(&d), [(false, address("red")), (true, address("red"))]);
     assert_boxes(&d, &[Rect::new(20.0, 20.0, 60.0, 50.0), Rect::new(59.0, 20.0, 63.5, 50.0)], "past the red square");
+
+    // Each link to the red box fits it. The blue box in front reaches 3.9 pt past its own link over that box: a fifth of
+    // the first link, and more than a quarter of a link that is 15 pt wide, but not of one of 14.5 pt.
+    let content = "1 0 0 rg 10 50 18 20 re f 0 0 1 rg 21.1 50 29.9 20 re f";
+    let (first, beside) = (link([10.0, 50.0, 28.0, 70.0], "red", ""), link([25.0, 50.0, 51.0, 70.0], "blue", ""));
+    for (right, stays) in [(25.0, true), (24.5, false)] {
+        let entries = format!("/Annots [{first}{beside}{}]", link([10.0, 50.0, right, 70.0], "red", ""));
+        let d = open(PdfPage { entries, ..PdfPage::new(200.0, 100.0, content) });
+        let drawn = [(false, address("red")), (false, address("blue")), (true, address("red"))];
+        let areas = [Rect::new(10.0, 30.0, 28.0, 50.0), Rect::new(21.1, 30.0, 51.0, 50.0), Rect::new(10.0, 30.0, right, 50.0)];
+        let links = if stays { 3 } else { 2 };
+        assert_eq!(kinds(&d), drawn[..links], "the last link ends at {right}");
+        assert_boxes(&d, &areas[..links], "the links to two boxes");
+    }
 }
 
 /// A link that repeats another one can stick out of it by less than two edges in the same place are apart. Links that
