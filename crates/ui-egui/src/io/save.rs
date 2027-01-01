@@ -3884,11 +3884,11 @@ fn write_claimed(
                 return Ok(json!({ "replaces": replaced }));
             }
         }
-        let mut name_error = None;
+        let mut refused = None;
         let mut free = Vec::new();
         let check = |paths: &[&str], content_named: Range<usize>, untouched: &[usize]| {
             if let Some(error) = occupied.as_ref().and_then(|occupied| check_host_outputs(paths, content_named, occupied)) {
-                name_error = Some(error);
+                refused = Some(error);
                 return Some(Value::Null);
             }
             let path = job.plan().path.as_deref().unwrap_or_default();
@@ -3903,6 +3903,11 @@ fn write_claimed(
             let replaces = |p: &str| !replaced_files(exists.as_ref(), path, &known, [p]).is_empty();
             let replaced: Vec<&str> = writes.clone().filter(|p| loses(p) || replaces(p)).collect();
             if replaced.is_empty() {
+                // Before the first file is written, so that a refusal leaves no part of the save.
+                if let Some(error) = writes.clone().find_map(|p| own_file.check(p).err()) {
+                    refused = Some(error.to_string());
+                    return Some(Value::Null);
+                }
                 free.push(FreeNames::note(exists.as_ref(), path, &known, writes));
                 return None;
             }
@@ -3987,7 +3992,7 @@ fn write_claimed(
             }
             None => r,
         };
-        if let Some(error) = name_error {
+        if let Some(error) = refused {
             return Err(error);
         }
         #[cfg(not(target_arch = "wasm32"))]

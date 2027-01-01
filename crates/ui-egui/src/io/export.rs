@@ -401,7 +401,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                     }
                     // Staged for the question's OK, which writes the document as this export has it.
                     let mut batch = OutputBatch::streaming(stream);
-                    batch.own_files = vec![own_file.clone().answered()];
+                    batch.own_files = vec![own_file.clone()];
                     let enc = checking_type_edges(type_edges, || {
                         with_trim_inner_lobes(trim_inner_lobes, || {
                             batch.push_with(&path, |w| {
@@ -1486,9 +1486,14 @@ impl StagedFiles {
     }
 
     /// Copies the staged file number `index` over the one at its path through `stream` → false, with
-    /// the file there kept, when `rules` ask about it as the writing starts or once it is copied.
+    /// the file there kept, when `rules` ask about it as the writing starts or once it is copied. `own_file` is
+    /// compared then too, and right before the file is replaced.
     fn stream_over(&self, index: usize, stream: &SharedStreamFn, rules: &ReplaceRules, own_file: &OwnTarget) -> Result<bool, String> {
         let path = &self.entries[index].0;
+        if rules.asks(path) {
+            return Ok(false);
+        }
+        own_file.check(path).map_err(|e| e.to_string())?;
         let asks = std::cell::Cell::new(false);
         let check = || {
             if !asks.get() {
@@ -1503,7 +1508,10 @@ impl StagedFiles {
             check()
         };
         let mut hash = None;
-        let written = if own_file.is_at(path) { stream(path, &mut digesting_fill(&mut fill, &mut hash)) } else { stream(path, &mut fill) };
+        let written = own_file.replacing(path, || {
+            let mut checked = own_file.checking_fill(path, &mut fill);
+            if own_file.is_at(path) { stream(path, &mut digesting_fill(&mut checked, &mut hash)) } else { stream(path, &mut checked) }
+        });
         if asks.get() {
             return Ok(false);
         }
@@ -2354,6 +2362,61 @@ mod staging_tests {
         assert_eq!(output.write(&mut app, &path, None, &OwnTarget::default()).unwrap(), Some(reply));
         assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
         assert!(vectorcraft_format::load(&std::fs::read(&path).unwrap()).is_ok(), "the staged bytes are a whole document");
+    }
+
+    /// An automated native export over the document's file finds that another program created the file meanwhile,
+    /// and asks. The OK is for the version there then: one that the program writes as the staged file is copied, or
+    /// right before it is put in place, stays.
+    #[test]
+    fn a_streamed_retry_keeps_a_version_written_after_the_answer() {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Later {
+            Never,
+            AsItStarts,
+            OnceCopied,
+        }
+        const CREATED: &[u8] = b"another program's new file";
+        const LATER: &[u8] = b"a later version of the other program";
+
+        for later in [Later::Never, Later::AsItStarts, Later::OnceCopied] {
+            let dir = vectorcraft_testkit::TempDir::new("streamed-retry-version");
+            let path = dir.join("Art.vectorcraft").to_string_lossy().into_owned();
+            let asked = AtomicBool::new(false);
+            let stream: SharedStreamFn = Arc::new(move |p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+                let retry = asked.swap(true, Ordering::Relaxed);
+                if retry && later == Later::OnceCopied {
+                    let written = fileio::write_file_with(p, &mut |w| fill(w).and_then(|()| std::fs::write(p, LATER)));
+                    return written.map_err(|e| e.to_string());
+                }
+                if !retry || later == Later::AsItStarts {
+                    std::fs::write(p, if retry { LATER } else { CREATED }).map_err(|e| e.to_string())?;
+                }
+                vectorcraft_format::write_atomic_with(std::path::Path::new(p), |staged| fill(staged)).map_err(|e| e.to_string())
+            });
+            let services = crate::Services {
+                exists: Some(Arc::new(|p| std::path::Path::new(p).exists())),
+                stream_shared: Some(stream),
+                ..crate::Services::default()
+            };
+            let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+            app.session.prefs.background_export = false;
+            app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+            app.session.execute("document.save", &json!({"path": path})).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            fileio::expect_new(&path);
+            let export = json!({"format": "vectorcraft", "path": path});
+            crate::file_asks::as_automated(&mut app, true, |app| app.run("file.exportAs", export)).unwrap();
+            assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![path.clone()]), "{later:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), CREATED, "{later:?}: nothing replaces the file while it asks");
+            crate::testing::picks::answer_replace(&mut app, true);
+            let there = std::fs::read(&path).unwrap();
+            assert_eq!(there == LATER, later != Later::Never, "{later:?}: {}", app.ui.status);
+            assert_ne!(there, CREATED, "{later:?}");
+            fileio::settle_new(&path);
+        }
     }
 
     /// Retrying a batch reads bytes back from disk and keeps only one output in memory.

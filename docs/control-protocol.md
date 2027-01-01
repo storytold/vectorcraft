@@ -1814,7 +1814,10 @@ in the window, headless and in a batch, also when the path names the file throug
 other bytes counts as changed, and one with the same bytes and another modification time does not. When the bytes
 last read or written are not known, which can be so for a file larger than 64 MiB until it is saved, or the file
 cannot be read now, it counts as changed if its size, its modification time or, on macOS and Linux, the file
-itself differs.
+itself differs. The same bytes with another modification time then count as changed, and an edit in place that keeps
+the size and the modification time is not noticed.
+The last comparison is right before the file is replaced: what another program writes between the two is written over.
+A save or an export that writes several files compares them before it writes the first one.
 Write to another file to keep both versions. Export for Screens and font exports do not make this check. When an
 export writes a file for each artboard, one of them can also be a hard link to the document's file. VectorCraft finds
 that link once the files are encoded: a file that replaced the link before that is written over.

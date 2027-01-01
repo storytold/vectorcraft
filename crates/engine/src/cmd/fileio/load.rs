@@ -3453,6 +3453,7 @@ fn read_opened_source(
     // read has other contents by now, so the document doesn't stand for it.
     let now = path.as_deref().and_then(source_stamp);
     let replaced = now.is_some_and(|now| now.size != input.len());
+    let before = path.as_ref().map_or(super::own_file::Before::NotTaken, |_| contents_for_own_file(name, stamp, input));
     // Linked pages, an importer plug-in and a text file don't read a PSD file's layers.
     let psd = || detect(name, head).is_some_and(|f| matches!(f.id, "psd" | "psb")) && !crate::cmd::place::opens_as_text(name, head);
     if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
@@ -3497,7 +3498,7 @@ fn read_opened_source(
         format: loaded.format.id.to_owned(),
         stamp,
     });
-    let own_file = path.as_deref().and_then(|path| own_file_for_open(path, loaded.format.id, stamp, replaced, given));
+    let own_file = path.as_deref().and_then(|path| own_file_for_open(path, loaded.format.id, stamp, replaced, given, before));
     let mut file = ReadFile {
         loaded,
         as_template: false,
@@ -3532,12 +3533,27 @@ fn read_opened_source(
     Ok(file)
 }
 
-/// The version the document keeps when it opens with its own file, whose bytes are `input`.
-fn own_file_for_open(path: &str, format: &str, stamp: Option<crate::SourceStamp>, replaced: bool, input: FileSource<'_>) -> Option<super::OwnFile> {
+/// [`super::OwnFile::before_decoding`] of the file `name` on disk, unless its first bytes show a format that
+/// a document doesn't keep as its own file: of a large image the reader may take only a part.
+fn contents_for_own_file(name: &str, stamp: Option<crate::SourceStamp>, input: FileSource<'_>) -> super::own_file::Before {
+    let keeps = detect(name, input.head()).is_none_or(|format| SAVE_FORMATS.contains(&format.id));
+    if keeps { super::OwnFile::before_decoding(stamp, input) } else { super::own_file::Before::NotTaken }
+}
+
+/// The version the document keeps when it opens with its own file, whose bytes are `input`. `before` comes from
+/// [`contents_for_own_file`].
+fn own_file_for_open(
+    path: &str,
+    format: &str,
+    stamp: Option<crate::SourceStamp>,
+    replaced: bool,
+    input: FileSource<'_>,
+    before: super::own_file::Before,
+) -> Option<super::OwnFile> {
     if !SAVE_FORMATS.contains(&format) {
         return None;
     }
-    if replaced { Some(super::OwnFile::changed_during_read(path)) } else { super::OwnFile::given(path, stamp, input) }
+    if replaced { Some(super::OwnFile::changed_during_read(path)) } else { super::OwnFile::given(path, stamp, input, before) }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
