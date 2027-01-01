@@ -28600,37 +28600,46 @@ fn the_warning_about_hidden_members_follows_the_art_without_template_sublayers()
     }
 }
 
+/// A filled polygon of `corners` corners around the page. With 70,000 it is past the limits of a 3D effect and
+/// of a Pathfinder effect.
+fn wide_polygon(doc: &mut Document, corners: usize) -> Node {
+    let corner = |i: usize| {
+        let (s, c) = (i as f64 * std::f64::consts::TAU / corners as f64).sin_cos();
+        craft_geom::Point::new(100.0 + 10_000.0 * c, 50.0 + 10_000.0 * s)
+    };
+    let outline = craft_geom::SubPath::polyline(&(0..corners).map(corner).collect::<Vec<_>>(), true);
+    Node::path(doc.alloc_id(), PathData::single(outline), Appearance::basic(black_fill(), Paint::None, 0.0))
+}
+
 /// A 3D effect past its limits stays on its group, whose hidden member stays in it and has the effect too. A
 /// Pathfinder effect past its limits leaves the hidden member among the others, which a Transform effect then
-/// moves together. Neither gives the warning. A hidden group that stays in its place does when a Pathfinder
-/// effect in it leaves out a hidden member of its own.
+/// moves together. Neither gives the warning. Nor does the hidden member that the Pathfinder effect of a group in
+/// such a group leaves out, unless another effect moves the pieces. That of a hidden one, which stays in its
+/// place, is not put back.
 #[test]
 fn a_hidden_member_that_an_effect_past_its_limits_leaves_in_its_group_is_not_warned_about() {
     use serde_json::json;
     let extrude = || vec![fx("threeD.extrude", json!({}))];
-    let trim = || fx("pathfinder.trim", json!({}));
-    let cut = || vec![trim(), fx("distort.transform", json!({"moveH": 40.0}))];
-    for (effects, corners, hidden_group, warns) in [
-        (extrude(), 4, false, true),
-        (extrude(), 70_000, false, false),
-        (extrude(), 70_000, true, true),
-        (cut(), 4, false, true),
-        (cut(), 70_000, false, false),
+    let trim = || vec![fx("pathfinder.trim", json!({}))];
+    let moved = || vec![fx("pathfinder.trim", json!({})), fx("distort.transform", json!({"moveH": 40.0}))];
+    for (effects, corners, inner, warns) in [
+        (extrude(), 4, None, true),
+        (extrude(), 70_000, None, false),
+        (extrude(), 70_000, Some((false, trim())), true),
+        (extrude(), 70_000, Some((true, trim())), false),
+        (extrude(), 70_000, Some((true, moved())), true),
+        (moved(), 4, None, true),
+        (moved(), 70_000, None, false),
     ] {
-        let what = format!("{effects:?}, {corners} corners, in a hidden group: {hidden_group}");
+        let what = format!("{effects:?}, {corners} corners, in a group of its own: {inner:?}");
         let mut doc = Document::new(200.0, 100.0);
-        let corner = |i: usize| {
-            let (s, c) = (i as f64 * std::f64::consts::TAU / corners as f64).sin_cos();
-            craft_geom::Point::new(100.0 + 10_000.0 * c, 50.0 + 10_000.0 * s)
-        };
-        let outline = craft_geom::SubPath::polyline(&(0..corners).map(corner).collect::<Vec<_>>(), true);
-        let shown = Node::path(doc.alloc_id(), PathData::single(outline), Appearance::basic(black_fill(), Paint::None, 0.0));
+        let shown = wide_polygon(&mut doc, corners);
         let mut g = group(&mut doc, vec![shown], false);
         g.appearance = Appearance { effects, ..Appearance::default() }.into();
-        if hidden_group {
-            let mut inner = stroked_with(&mut doc, true, vec![trim()]);
-            inner.visible = false;
-            inner = with_hidden(&mut doc, inner, "Unseen", false);
+        if let Some((visible, effects)) = inner {
+            let inner = stroked_with(&mut doc, true, effects);
+            let mut inner = with_hidden(&mut doc, inner, "Unseen", false);
+            inner.visible = visible;
             g.children_mut().unwrap().push(Arc::new(inner));
         } else {
             g = with_hidden(&mut doc, g, "Unseen", false);
@@ -28638,6 +28647,34 @@ fn a_hidden_member_that_an_effect_past_its_limits_leaves_in_its_group_is_not_war
         put(&mut doc, g);
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert_eq!(out.warnings.iter().any(|w| w == writer::HIDDEN_EFFECTS), warns, "{what}: {:?}", out.warnings);
+    }
+}
+
+/// An instance of a missing symbol keeps the 3D effect of a group from being applied, and its Pathfinder effect
+/// is. The hidden member goes back in the group, which still has the 3D effect, so there is no warning. There is one
+/// when a Transform effect moves the pieces, and when the hidden member goes beside the group, as it does in
+/// a group with a Pathfinder effect past its limits.
+#[test]
+fn a_hidden_member_has_the_3d_effect_that_stays_on_its_cut_group() {
+    use serde_json::json;
+    let turned = || vec![fx("pathfinder.trim", json!({})), fx("threeD.extrude", json!({}))];
+    let moved = || turned().into_iter().chain([fx("distort.transform", json!({"moveH": 40.0}))]).collect::<Vec<_>>();
+    for (effects, in_group, warns) in [(turned(), false, false), (moved(), false, true), (turned(), true, true)] {
+        let what = format!("{effects:?}, in a cut group: {in_group}");
+        let mut doc = Document::new(200.0, 100.0);
+        let missing = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Gone".into(), xf: Affine::IDENTITY });
+        let mut g = stroked_with(&mut doc, true, effects);
+        g.children_mut().unwrap().push(Arc::new(missing));
+        g = with_hidden(&mut doc, g, "Unseen", false);
+        if in_group {
+            let wide = wide_polygon(&mut doc, 70_000);
+            g = group(&mut doc, vec![wide, g], false);
+            g.appearance = Appearance { effects: vec![fx("pathfinder.trim", json!({}))], ..Appearance::default() }.into();
+        }
+        put(&mut doc, g);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::HIDDEN_EFFECTS), warns, "{what}: {:?}", out.warnings);
+        assert_eq!(hidden_named(&read_back(&doc).layers, "Unseen"), 1, "{what}");
     }
 }
 
