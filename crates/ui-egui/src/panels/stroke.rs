@@ -545,6 +545,21 @@ pub(crate) fn weight_number(app: &VectorcraftApp, weight: Option<f64>, target: &
     }
 }
 
+/// The Corner Radius field of the selected smart connectors, blank when they differ. `target` is the selection
+/// it edits ([`edit_target`]): a value typed and not entered does not go to the next selection.
+pub(crate) fn connector_radius_number(radius: Option<f64>, target: &EditTarget) -> NumberField<'static> {
+    NumberField::new(tl!("Corner Radius:"), Bind::given(radius)).range(0.0..=1000.0).edit_target(target)
+}
+
+/// Applies the edits of a Corner Radius field ([`connector_radius_number`]) to the selected connectors: the art
+/// shows each value of a scrub, a wheel run and typing as it comes, the gesture is one undo step, and Escape
+/// leaves the radius as it was.
+pub(crate) fn apply_connector_radius(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>) {
+    apply_number(app, edit, |app, radius, phase| {
+        super::live_run(app, "Corner Radius", "connector.set", json!({"radius": radius}), phase);
+    });
+}
+
 /// The document edit state and session destination before a preview.
 /// A field drops its unfinished value when either changes.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]

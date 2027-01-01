@@ -1465,10 +1465,7 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             let radius = connector.radius.unwrap_or(vectorcraft_doc::connector::CORNER_RADIUS);
             let same = connectors.iter().all(|(_, other, _)| other.radius.unwrap_or(vectorcraft_doc::connector::CORNER_RADIUS) == radius);
             radius_edit = Field::new(tl!("Corner Radius:"))
-                .show(ui, |ui, _| {
-                    let field = NumberField::new(tl!("Corner Radius:"), Bind::given(same.then_some(radius))).range(0.0..=1000.0).edit_target(&target);
-                    field.show(ui).edit
-                })
+                .show(ui, |ui, _| crate::panels::stroke::connector_radius_number(same.then_some(radius), &target).show(ui).edit)
                 .inner;
         }
         for (key, label, binding, at) in single.into_iter().flatten() {
@@ -1512,21 +1509,13 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.status(e);
     }
     if let Some(edit) = radius_edit {
-        apply_corner_radius(app, &edit);
+        crate::panels::stroke::apply_connector_radius(app, &edit);
     }
     if let Some(params) = set
         && let Err(e) = app.run("connector.set", params)
     {
         app.status(e);
     }
-}
-
-/// Applies the edits of a Corner Radius field to the selected connectors: the art shows each value of a scrub, a wheel
-/// run and typing as it comes, the gesture is one undo step, and Escape leaves the radius as it was.
-fn apply_corner_radius(app: &mut VectorcraftApp, edit: &craft::ui::contract::EditResponse<Option<f64>>) {
-    crate::edits::apply_number(app, edit, |app, radius, phase| {
-        crate::panels::live_run(app, "Corner Radius", "connector.set", json!({"radius": radius}), phase);
-    });
 }
 
 /// The stroke of `node` that `stroke.set` changes: the stroke on the active Appearance row `item` where the object
@@ -1593,12 +1582,9 @@ pub(crate) fn connector_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     if rounded {
         craft::ui::display::Text::new(tl!("Radius:")).show(ui);
         let target = crate::panels::stroke::edit_target(app, ui.ctx());
-        let field = NumberField::new(tl!("Corner Radius:"), Bind::given(same_radius.then_some(radius)))
-            .range(0.0..=1000.0)
-            .id_salt("connectorBarRadius")
-            .edit_target(&target);
+        let field = crate::panels::stroke::connector_radius_number(same_radius.then_some(radius), &target).id_salt("connectorBarRadius");
         let edit = field.show(ui).edit;
-        apply_corner_radius(app, &edit);
+        crate::panels::stroke::apply_connector_radius(app, &edit);
     }
     crate::panels::stroke::arrow_selects(app, ui, stroke.as_ref(), true, mixed_heads);
     if let Some(stroke) = &stroke {
