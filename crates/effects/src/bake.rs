@@ -2050,6 +2050,11 @@ pub(crate) fn counts_losses() -> bool {
     SHOWS.get() != Shows::Hidden && !UNWRITTEN.get()
 }
 
+/// Whether the objects looked at are members of a blend ([`IN_BLEND`]).
+pub(crate) fn in_blend() -> bool {
+    IN_BLEND.get()
+}
+
 /// Does the running export leave out `n`, a member of the object being baked that is in no blend? Never outside
 /// an export.
 pub(crate) fn leaves_out_member(n: &Node) -> bool {

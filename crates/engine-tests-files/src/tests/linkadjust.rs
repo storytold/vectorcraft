@@ -617,11 +617,13 @@ fn expand_leaves_all_of_a_group_whose_link_is_not_loaded() {
 }
 
 /// Printing and a PDF export say that a linked image lacks its adjustment only when it is written: not when the
-/// image, or a group that holds it, is hidden, and not when it lies outside the artboards that are written.
+/// image, or a group that holds it, is hidden, and not when it lies outside the artboards that are written, also in
+/// an adjusted group that reaches them.
 #[test]
 fn only_images_that_are_written_count_as_lacking_their_adjustment() {
     let missing = vectorcraft_render::effects::ADJUSTMENTS_LEFT_OUT;
-    for grouped in [false, true] {
+    // The adjustment is on the image, or on the group of it and a rectangle there or on the other artboard.
+    for beside in [None, Some(1100), Some(100)] {
         let dir = Folder::new("adjust-written");
         let (pic, saved) = (dir.file("photo.png"), dir.file("poster.vectorcraft"));
         write(&pic, &png(640, 320, [255, 0, 0]));
@@ -630,9 +632,8 @@ fn only_images_that_are_written_count_as_lacking_their_adjustment() {
         Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[1].rect = craft_geom::Rect::new(1000.0, 0.0, 1300.0, 200.0);
         let mut ids = vec![s.execute("file.place", &json!({"path": pic, "at": [1150, 100]})).unwrap()["ids"][0].as_u64().unwrap()];
         s.execute("object.scale", &json!({"sx": 25, "sy": 25})).unwrap();
-        // The adjustment is on the image, or on the group around it.
-        if grouped {
-            ids.push(s.execute("shape.rectangle", &json!({"x": 1100, "y": 50, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+        if let Some(x) = beside {
+            ids.push(s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
             s.execute("select.set", &json!({"ids": ids})).unwrap();
             s.execute("object.group", &json!({})).unwrap();
         }
@@ -653,9 +654,61 @@ fn only_images_that_are_written_count_as_lacking_their_adjustment() {
                 ] {
                     let r = s.execute(command, &params).unwrap();
                     let warned = r["warnings"].as_array().is_some_and(|all| all.iter().any(|w| w == missing));
-                    assert_eq!(warned, visible && board == 2, "{command} {params}, visible {visible}, grouped {grouped}: {}", r["warnings"]);
+                    assert_eq!(warned, visible && board == 2, "{command} {params}, visible {visible}, beside {beside:?}: {}", r["warnings"]);
                 }
             }
         }
     }
+}
+
+/// An image that is hidden doesn't count as lacking its adjustment because another one of the same file shows
+/// without one.
+#[test]
+fn a_hidden_image_doesnt_count_for_a_shown_one_of_its_file() {
+    let missing = vectorcraft_render::effects::ADJUSTMENTS_LEFT_OUT;
+    let (mut s, id) = opened_without_its_file("adjust-twins", (640, 320), [255, 0, 0], 25.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let twin = NodeId(s.execute("edit.duplicate", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("effect.apply", &json!({"ids": [twin.0], "effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, twin.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 0}})).unwrap();
+    for visible in [true, false] {
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(twin).unwrap().visible = visible;
+        let r = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
+        assert_eq!(r.to_string().contains(missing), visible, "{}", r["warnings"]);
+    }
+}
+
+/// Expand Appearance also leaves a group that a raster effect would draw with the opacity mask of a member, when an
+/// image in that mask waits for its file.
+#[test]
+fn expand_leaves_a_group_drawn_with_a_mask_whose_link_is_not_loaded() {
+    let (mut s, id) = opened_without_its_file("adjust-in-mask", (640, 320), [255, 0, 0], 25.0);
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+    let art = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let at = art.geometric_bounds().unwrap();
+    let rect = json!({"x": at.x0, "y": at.y0, "width": at.width(), "height": at.height()});
+    let ids = [0, 1].map(|_| s.execute("shape.rectangle", &rect).unwrap()["id"].as_u64().unwrap());
+    s.edit("t", |d, _| {
+        d.node_mut(NodeId(ids[0])).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        d.remove(id)?;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 3}})).unwrap();
+    let group = s.doc().unwrap().selection.objects[0];
+    let before = s.doc().unwrap().doc.node(group).unwrap().clone();
+    let error = s.execute("effect.expandAppearance", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("adjust-in-mask.png"), "{error}");
+    assert_eq!(*s.doc().unwrap().doc.node(group).unwrap(), before);
+    // Without the mask in use nothing waits.
+    s.edit("t", |d, _| {
+        d.node_mut(NodeId(ids[0])).unwrap().extras_mut().mask.as_mut().unwrap().disabled = true;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
 }

@@ -524,6 +524,10 @@ struct Keep {
     hide: bool,
     /// Take the link off each linked image it recolors ([`Live::embed`]).
     embed: bool,
+    /// The object is a member of a blend, whose steps can show hidden ones.
+    in_blend: bool,
+    /// The running export leaves the object out.
+    left_out: bool,
 }
 
 /// [`adjust`] with the options `keep`.
@@ -535,11 +539,13 @@ fn adjust_keeping_places(
     has_image: &dyn Fn(&str) -> bool,
     keep: Keep,
 ) -> Option<Node> {
-    let Keep { hide, embed } = keep;
+    let Keep { hide, embed, in_blend, left_out } = keep;
     let mut m: Option<Node> = None;
     let keeps_keys = matches!(n.kind, NodeKind::Blend { .. }) && holds_instance(n);
     if !keeps_keys && let Some(ch) = n.children() {
+        let in_blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
         for (i, c) in ch.iter().enumerate() {
+            let keep = Keep { in_blend, left_out: left_out || !in_blend && crate::bake::leaves_out_member(c), ..keep };
             let new = if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
                 // The adjustments of its top fill change the paint that stains it.
                 let mut new = None;
@@ -561,12 +567,16 @@ fn adjust_keeping_places(
     if let Some(map) = color_map(&adjustments) {
         let mm = m.get_or_insert_with(|| n.clone());
         take_off(&mut mm.appearance.effects, hide);
+        if crate::bake::baking_for_export() {
+            WRITTEN.set(Some(if left_out { HashSet::new() } else { written_images(mm, in_blend) }));
+        }
         crate::marks::keeping_marks(mm, |mm| {
             recolor_around_instances(mm, &adjustments, &mut Live { map: &map, swatches, images, has_image, embed });
             recolor_gradient_art_in(mm, &mut |whole| {
                 recolor_node(whole, Reach::ALL, &mut Live { map: &map, swatches, images, has_image, embed });
             });
         });
+        WRITTEN.set(None);
     }
     m
 }
@@ -654,7 +664,7 @@ fn take_off(effects: &mut Vec<Effect>, hide: bool) {
 /// when it has none. Swatches are those of `doc`.
 pub(crate) fn member_recolored(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let swatches = |name: &str| doc.and_then(|d| crate::addons::duotone::swatch_kind(d, name));
-    adjust_keeping_places(n, &[], &swatches, &mut |_, _, _| None, &|_| false, Keep { hide: true, embed: false })
+    adjust_keeping_places(n, &[], &swatches, &mut |_, _, _| None, &|_| false, Keep { hide: true, ..Keep::default() })
 }
 
 /// `n` with the color adjustments of its fills and strokes applied, or `None` when they have none.
@@ -1003,6 +1013,9 @@ pub const SPOT_PLATES_RECOLORED: &str = "images with spot channels lost them to 
 
 thread_local! {
     static ADJUSTMENTS_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The images that count as written while an object is adjusted for an export ([`written_images`]). `None`
+    /// otherwise: each counts.
+    static WRITTEN: std::cell::RefCell<Option<HashSet<String>>> = const { std::cell::RefCell::new(None) };
     static SPOT_PLATES_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1018,21 +1031,21 @@ pub fn restore_adjusted_image_counts((left_out, recolored): (u64, u64)) {
 }
 
 /// The keys of the images in `n`, and of their masked pixels, without the images that the running export
-/// leaves out ([`crate::bake::leaves_out_member`]). `n` itself counts.
-fn written_images(n: &Node) -> HashSet<&str> {
-    fn add<'a>(n: &'a Node, in_blend: bool, out: &mut HashSet<&'a str>) {
+/// leaves out ([`crate::bake::leaves_out_member`]). `n` itself counts. `in_blend` is as in [`Keep`].
+fn written_images(n: &Node, in_blend: bool) -> HashSet<String> {
+    fn add(n: &Node, in_blend: bool, out: &mut HashSet<String>) {
         if let NodeKind::Image(im) = &n.kind {
-            out.insert(&im.key);
-            out.extend(Document::color_mask_of(n).map(|m| m.key.as_str()));
+            out.insert(im.key.clone());
+            out.extend(Document::color_mask_of(n).map(|m| m.key.clone()));
         }
         // The steps of a blend can show its hidden members.
-        let in_blend = in_blend || vectorcraft_doc::live::shows_hidden_members(n, false);
+        let in_blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
         for c in n.children().into_iter().flatten().filter(|c| in_blend || !crate::bake::leaves_out_member(c)) {
             add(c, in_blend, out);
         }
     }
     let mut out = HashSet::new();
-    add(n, false, &mut out);
+    add(n, in_blend, &mut out);
     out
 }
 
@@ -1080,8 +1093,8 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
     masked.retain(|k| d.images.contains_key(*k));
     let color_mode = d.color_mode;
     let recolored = RECOLORED.get();
-    let written = std::cell::OnceCell::new();
-    let counts = |key: &str| crate::bake::counts_losses() && written.get_or_init(|| written_images(src)).contains(key);
+    // An image that several objects show counts for those that are adjusted now and written.
+    let counts = |key: &str| crate::bake::counts_losses() && WRITTEN.with_borrow(|w| w.as_ref().is_none_or(|w| w.contains(key)));
     let mut hook = |key: &str, map: &ColorMap, embedded: bool| -> Option<String> {
         let source = d.images.get(key)?;
         if source.is_proxy() {
@@ -1132,7 +1145,7 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
         Some(k)
     };
     // Placements with the same adjustments and profile choice can share a recolored copy.
-    let keep = Keep { hide: false, embed: true };
+    let keep = Keep { hide: false, embed: true, in_blend: crate::bake::in_blend(), left_out: false };
     sharing_recolored_images(|| adjust_keeping_places(src, &[], &|name| kinds.get(name).copied(), &mut hook, &|key| masked.contains(&key), keep))
 }
 

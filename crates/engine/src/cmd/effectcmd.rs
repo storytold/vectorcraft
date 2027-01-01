@@ -4876,9 +4876,9 @@ fn nothing_expanded(raster: &RasterBudget, held: bool) -> EngineError {
 /// loaded, each with the name of that file: a color adjustment in the object recolors the image, and what the image
 /// shows (the masked pixels, with a color mask) is its preview, whose colors output leaves be, or the missing-file
 /// placeholder. They are the outermost objects that are written out: those with an appearance, and the instances
-/// that expand and that `keep` doesn't list. `clean` holds the symbols, each with whether an adjustment is around
-/// them, that are known to hold no such image.
-fn left_for_links<'a>(d: &'a Document, root: &'a Node, keep: &HashSet<NodeId>, clean: &mut HashSet<(&'a str, bool)>) -> Vec<(NodeId, String)> {
+/// that expand and that `keep` doesn't list. `clean` holds the symbols, each with whether an adjustment and whether a
+/// raster effect is around them, that are known to hold no such image.
+fn left_for_links<'a>(d: &'a Document, root: &'a Node, keep: &HashSet<NodeId>, clean: &mut HashSet<(&'a str, bool, bool)>) -> Vec<(NodeId, String)> {
     let mut left = vec![];
     let mut todo = vec![root];
     while let Some(n) = todo.pop() {
@@ -4897,11 +4897,17 @@ fn left_for_links<'a>(d: &'a Document, root: &'a Node, keep: &HashSet<NodeId>, c
 
 /// The file name of the first image in `n` that [`left_for_links`] looks for, with the art of the symbols `n` shows.
 /// An adjustment on a fill or stroke row recolors only that row, and a colorized image takes one in its paint:
-/// neither touches pixels, and no more does an adjustment whose values leave every color as it is. Each symbol is looked at once with an adjustment around it and once without.
-fn unloaded_adjusted_link<'a>(d: &'a Document, n: &'a Node, clean: &mut HashSet<(&'a str, bool)>) -> Option<String> {
+/// neither touches pixels, and no more does an adjustment whose values leave every color as it is. A raster effect
+/// draws the opacity masks of the members into its image: they are looked at too, without the adjustments around
+/// them. Each symbol is looked at once for each way of being in adjustments and raster effects.
+fn unloaded_adjusted_link<'a>(d: &'a Document, n: &'a Node, clean: &mut HashSet<(&'a str, bool, bool)>) -> Option<String> {
     let mut seen = HashSet::new();
-    let mut todo = vec![(n, false)];
-    while let Some((n, adjusted)) = todo.pop() {
+    let mut todo = vec![(n, false, false)];
+    while let Some((n, adjusted, drawn)) = todo.pop() {
+        if drawn && let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+            todo.push((&mask.art, false, true));
+        }
+        let drawn = drawn || !rasterfx::raster_fx(n).is_empty();
         let adjusted = adjusted || effects::color_map(&n.appearance.effects).is_some_and(|map| !map.changes_nothing());
         match &n.kind {
             NodeKind::Image(_) if n.extras().colorize.is_some() => {}
@@ -4913,15 +4919,15 @@ fn unloaded_adjusted_link<'a>(d: &'a Document, n: &'a Node, clean: &mut HashSet<
                 }
             }
             NodeKind::SymbolInstance { symbol, .. } => {
-                let shown = (symbol.as_str(), adjusted);
+                let shown = (symbol.as_str(), adjusted, drawn);
                 if !clean.contains(&shown)
                     && seen.insert(shown)
                     && let Some(symbol) = d.symbol(symbol)
                 {
-                    todo.push((&symbol.art, adjusted));
+                    todo.push((&symbol.art, adjusted, drawn));
                 }
             }
-            _ => todo.extend(n.children().into_iter().flatten().rev().map(|c| (&**c, adjusted))),
+            _ => todo.extend(n.children().into_iter().flatten().rev().map(|c| (&**c, adjusted, drawn))),
         }
     }
     clean.extend(seen);
