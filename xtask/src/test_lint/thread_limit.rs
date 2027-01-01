@@ -827,9 +827,15 @@ mod tests {
                 let found: Vec<_> = hits_in(&file(first, second)).iter().map(|h| h.line).collect();
                 assert_eq!(found, lines, "{import} {first:?} {second:?}");
             }
-            // A function of a module that the call does not name does not stand for the helper either.
-            let beside = format!("{}mod kit {{\n    pub {own}\n}}\n", file(own, ""));
-            assert_eq!(hits_in(&beside).iter().map(|h| h.line).collect::<Vec<_>>(), [13], "{import}");
+            // A function of a module or a type that the call does not name does not stand for the helper either.
+            for holder in ["mod kit", "impl Kit"] {
+                let beside = format!("{}{holder} {{\n    pub {own}\n}}\n", file(own, ""));
+                assert_eq!(hits_in(&beside).iter().map(|h| h.line).collect::<Vec<_>>(), [13], "{import} {holder}");
+            }
+            // The functions of a test are not in scope in a module that is written in the test.
+            let module = format!("    {own}\n    mod inner {{\n        {import}\n        fn run(b: &[u8]) {{\n{}        }}\n    }}\n", limited(""));
+            let test = format!("#[test]\nfn a() {{\n    {own}\n}}\n#[test]\nfn t() {{\n{module}    inner::run(&b);\n}}\n");
+            assert_eq!(hits_in(&test).iter().map(|h| h.line).collect::<Vec<_>>(), [13], "{import} in a module");
             // The function is in scope in all of its block, and not after it.
             let body = format!("{{\n        {own}\n        open(&b);\n    }}\n    open(&b);");
             let test = format!("{import}\n#[test]\nfn t() {{\n    let old = TEST_MAX.replace(2);\n    {body}\n    TEST_MAX.set(old);\n}}\n");
