@@ -1473,7 +1473,7 @@ impl Renderer {
         if !effects::render_allowance::take_image(u64::from(w) * u64::from(h)) {
             return None;
         }
-        let _shapes = vectorcraft_effects::TypeOnOnePath::separate();
+        let _apart = (vectorcraft_effects::TypeOnOnePath::separate(), vectorcraft_effects::JoinedCopies::separate());
         self.masks_drawn += 1;
         let mut mctx = f.offscreen_context(w, h);
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,

@@ -2236,6 +2236,12 @@ impl JoinedCopies {
         Self { was, offset, _thread: PhantomData }
     }
 
+    /// Leave copies as they are without another of these around them, for art of its own such as a pattern tile
+    /// or a mask.
+    pub fn separate() -> Self {
+        Self { was: JOINED_COPIES.replace(false), offset: LATER_OFFSET.replace(false), _thread: PhantomData }
+    }
+
     /// Do the copies of a path stay on one path for what is around it?
     pub(crate) fn on() -> bool {
         JOINED_COPIES.get()

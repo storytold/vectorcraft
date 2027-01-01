@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use super::bounds::{
-    cull_bounds, dotted, drawn_box, draws_in_outline, export_cull_bounds, holds_outlined_layer, holds_view_items, node_bezpath, paints_by_box,
-    tight_bounds_each,
+    cull_bounds, dotted, drawn_box, draws_in_outline, export_cull_bounds, holds_outlined_layer, holds_view_items, node_bezpath, node_holds,
+    paints_by_box, tight_bounds_each,
 };
 use super::brush_reach::{before_raster, brush_art_bounds_each};
 use super::entries::Content;
@@ -16,7 +16,8 @@ use crate::node_checks::may_draw;
 use crate::placed_document::{LayerMode, enter_layer};
 use crate::view_items::ViewItems;
 use craft_geom::union_opt;
-use vectorcraft_doc::{Appearance, color::BlendMode};
+use vectorcraft_doc::color::{BlendMode, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem};
 use vectorcraft_effects::preview::clip_region_box;
 
 /// How many device pixels the raster of a chain of effects goes past what they can paint.
@@ -46,7 +47,7 @@ impl ShownItems {
         if !holds_view_items(symbols, art, shown) {
             return None;
         }
-        let mut parts = Parts { symbols, undrawn, shown, at: 0 }.split(art, enclosing, false)?;
+        let mut parts = Parts { symbols, undrawn, shown, at: 0, art: false, over_art: vec![] }.split(art, enclosing, false)?;
         let under = if parts.contains_key(&0) { None } else { parts.remove(&1) };
         let first = parts.keys().copied().find(|part| part % 2 == 1);
         let over = first.map(|first| parts.split_off(&first)).unwrap_or_default();
@@ -71,9 +72,43 @@ struct Parts<'a, 'd> {
     shown: ViewItems,
     /// The number of the part that holds the member reached last. Those of view items are odd.
     at: usize,
+    /// Whether a member that is no view item was reached.
+    art: bool,
+    /// The boxes of the view items reached so far that lie above such a member.
+    over_art: Vec<Rect>,
+}
+
+/// Can what `n` paints itself, its members left out, show what lies under it? An image, a placed file, a pattern
+/// and a brush count, since their art is not read here.
+fn shows_below(n: &Node) -> bool {
+    let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+    n.shows_own_transparency()
+        || n.visible
+            && (matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_))
+                || n.appearance.items.iter().any(|i| i.visible() && (matches!(i.paint(), Paint::Pattern { .. }) || brushed(i))))
 }
 
 impl Parts<'_, '_> {
+    /// The part number for the view item `c`, the next member. See [`Self::part_of`].
+    fn part_of_item(&mut self, c: &Node) -> Option<usize> {
+        let part = self.part_of(true)?;
+        if self.art {
+            self.over_art.extend(cull_bounds(self.symbols, c));
+        }
+        Some(part)
+    }
+
+    /// The part number for `c`, the next member, which is no view item. See [`Self::part_of`]. `None` also when
+    /// `c` can show a view item under it that lies above other members: the picture of the members alone
+    /// shows those there.
+    fn part_of_art(&mut self, c: &Node) -> Option<usize> {
+        let part = self.part_of(false)?;
+        self.art = true;
+        let meets = |b: Rect| self.over_art.iter().any(|o| o.x0 <= b.x1 && b.x0 <= o.x1 && o.y0 <= b.y1 && b.y0 <= o.y1);
+        let shows = || node_holds(self.symbols, "see-through art", c, shows_below) && cull_bounds(self.symbols, c).is_some_and(meets);
+        if !self.over_art.is_empty() && shows() { None } else { Some(part) }
+    }
+
     /// The part number for the next member, a view item when `item`. `None` if it needs a new part
     /// past [`LAST_PART`].
     fn part_of(&mut self, item: bool) -> Option<usize> {
@@ -110,7 +145,7 @@ impl Parts<'_, '_> {
                 let mut bare = Node::clone(clip);
                 bare.appearance = Appearance::default().into();
                 // The fill of the clipping path paints below what it clips.
-                (Some(Arc::new(bare)), Some(self.part_of(false)?))
+                (Some(Arc::new(bare)), Some(self.part_of_art(clip)?))
             }
             Some(_) => return None,
             None => (None, None),
@@ -129,7 +164,7 @@ impl Parts<'_, '_> {
                     members.entry(part).or_default().push(Arc::new(copy));
                 }
             } else {
-                let part = self.part_of(item)?;
+                let part = if item { self.part_of_item(c)? } else { self.part_of_art(c)? };
                 members.entry(part).or_default().push(c.clone());
             }
         }

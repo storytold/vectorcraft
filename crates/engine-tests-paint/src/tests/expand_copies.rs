@@ -1,8 +1,10 @@
 //! Expand of objects that a Transform effect copies: the copies keep their shadows, brushes and reshaped outlines.
 
+use craft_geom::{FillRule, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeKind, PatternDef};
 use vectorcraft_render::Rendered;
+use vectorcraft_render::effects::new_effect;
 
 use super::expand_knockout::{cast_shadow, differing, made, node, render, run, select, session, square};
 use crate::*;
@@ -413,6 +415,43 @@ fn a_member_expanded_alone_keeps_its_copies_together_for_group_effects() {
         let off = differing(&before, &render(&s));
         assert!(off < 20, "{effect}: {off} pixels off the canvas");
     }
+}
+
+/// The even-odd rule leaves a hole where the copies in the tile overlap. The Offset Path of the group is none of the tile's
+/// effects. Each look is drawn on a thread of its own, which has drawn no tile before.
+#[test]
+fn an_offset_around_a_patterned_object_leaves_the_copies_in_the_tile_alone() {
+    let look = |expand: bool| {
+        let drawn = std::thread::spawn(move || {
+            let mut s = session();
+            let id = red_object(&mut s, "path");
+            let group = made(&mut s, "object.group", json!({}));
+            s.edit("Pattern", |d, _| {
+                let fill = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+                let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 24.0, 40.0)), fill);
+                if let NodeKind::Path { rule, .. } = &mut art.kind {
+                    *rule = FillRule::EvenOdd;
+                }
+                let copies = new_effect("distort.transform", &json!({"moveH": 12, "copies": 1})).unwrap();
+                art.appearance.items[0].effects_mut().push(copies);
+                d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 40.0), ..PatternDef::new("Copies", vec![Arc::new(art)]) });
+                let pattern = Paint::Pattern { pattern: "Copies".into(), xf: Default::default() };
+                d.node_mut(id).unwrap().appearance = Appearance::basic(pattern, Paint::None, 0.0).into();
+                Ok(())
+            })
+            .unwrap();
+            apply_effect(&mut s, id, None, "blur.gaussian", json!({"radius": 1}));
+            apply_effect(&mut s, group, None, "path.offsetPath", json!({"offset": 6}));
+            if expand {
+                run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+                assert!(node(&s, id).appearance.effects.is_empty(), "the Blur is baked");
+            }
+            let shown = render(&s);
+            [46, 58, 70].map(|x| is_red(&shown.pixel(x, 60)))
+        });
+        drawn.join().unwrap()
+    };
+    assert_eq!([look(false), look(true)], [[true, false, true]; 2], "on the canvas and expanded");
 }
 
 #[test]

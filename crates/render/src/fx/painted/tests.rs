@@ -429,6 +429,21 @@ fn a_filtered_path_covers_the_guide_below_it() {
     assert_eq!(screen.pixel(50, 50), export.pixel(50, 50), "on the square");
 }
 
+/// The guide hides the square, so what shows through the half-transparent cover over it is the guide alone. The filter changes
+/// no pixel.
+#[test]
+fn a_see_through_cover_shows_the_guide_below_it_alone() {
+    let mut cover = cover();
+    cover.opacity = 0.5;
+    let members = [square(6.0, 10.0), middle_guide(), cover];
+    let filter = effect("sharpen.unsharpMask", json!({"amount": 1, "radius": 0.1, "threshold": 255}));
+    let [screen, _] = screen_and_export(&members, &filter, [0, 0, 255]);
+    for (x, wanted) in [(35, [0, 0, 255]), (65, [0, 0, 128])] {
+        let [r, g, b, _] = screen.pixel(x, 50);
+        assert!([r, g, b].iter().zip(wanted).all(|(is, wanted)| is.abs_diff(wanted) < 3), "at {x}: {:?}, not {wanted:?}", [r, g, b]);
+    }
+}
+
 /// Art is taken apart where it changes between guides and other members, when the parts can keep their order and coverage.
 #[test]
 fn guides_are_taken_out_of_the_art_around_them() {
@@ -465,6 +480,9 @@ fn guides_are_taken_out_of_the_art_around_them() {
     };
     let mut knockout = neutral();
     knockout.knockout = Knockout::On;
+    let above = Rect { y1: 40.0, ..SQUARE };
+    let mut faded = filled(SQUARE, Color::BLACK);
+    faded.appearance.fill_mut().unwrap().opacity = 0.5;
     let cases = [
         ("none", vec![art()], false, None),
         ("hidden", vec![art(), hidden()], false, None),
@@ -474,6 +492,10 @@ fn guides_are_taken_out_of_the_art_around_them() {
         ("between", vec![art(), line(), cover()], false, Some((false, 2))),
         ("below a Multiply cover", vec![art(), line(), multiply(vec![cover()])], false, None),
         ("below a Multiply cover alone", vec![line(), multiply(vec![cover()])], false, Some((true, 0))),
+        ("below a see-through cover", vec![art(), line(), translucent(vec![cover()])], false, None),
+        ("below a see-through cover alone", vec![line(), translucent(vec![cover()])], false, Some((true, 0))),
+        ("beside a see-through cover", vec![art(), line(), translucent(vec![filled(above, Color::BLACK)])], false, Some((false, 2))),
+        ("below the see-through fill of a clip", vec![art(), line(), group(21, true, vec![faded, art()])], false, None),
         ("in a group between", vec![group(21, false, vec![art(), line()]), cover()], false, Some((false, 2))),
         ("below and between", vec![line(), art(), line(), cover()], false, Some((true, 2))),
         ("at the part limit", alternating(LAST_PART + 1), false, Some((false, LAST_PART))),

@@ -5395,7 +5395,7 @@ fn art_holds(symbols: &SymbolBoxes, kind: &'static str, name: &str, test: fn(&No
 
 /// Whether `test` accepts `n` or an object in it, the art of the symbols its instances show included
 /// ([`art_holds`]).
-fn node_holds(symbols: &SymbolBoxes, kind: &'static str, n: &Node, test: fn(&Node) -> bool) -> bool {
+pub(super) fn node_holds(symbols: &SymbolBoxes, kind: &'static str, n: &Node, test: fn(&Node) -> bool) -> bool {
     test(n)
         || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if art_holds(symbols, kind, symbol, test))
         || n.children().is_some_and(|c| c.iter().any(|c| node_holds(symbols, kind, c, test)))
