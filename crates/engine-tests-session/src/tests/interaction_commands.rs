@@ -1396,8 +1396,8 @@ fn a_press_after_a_preview_that_removed_selected_art_keeps_the_selection_before_
 }
 
 /// What a command selected or deselected while a dialog's preview showed stays after the press that takes the preview
-/// off, in the session and in a replay of its journal: also when the preview removed other selected art, and when the
-/// command selected what the preview had left.
+/// off, in the session and in a replay of its journal: also when the preview removed other selected art, when the
+/// command selected what the preview had left, and when it selected art of the preview beside art of the document.
 #[test]
 fn a_press_after_a_preview_keeps_what_a_command_selected_during_it() {
     let both_selected = || {
@@ -1432,6 +1432,13 @@ fn a_press_after_a_preview_keeps_what_a_command_selected_during_it() {
     assert_eq!(s.doc().unwrap().selection.objects, [other], "the preview leaves the other square selected");
     s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
     assert_eq!(press(&mut s).objects, [other], "the square that was picked while it alone showed");
+
+    let (mut s, target, other) = both_selected();
+    s.preview("object.move", &json!({"dx": 50, "dy": 0, "copy": true})).unwrap();
+    let copy = s.doc().unwrap().selection.objects[0];
+    assert!(![target, other].contains(&copy), "the preview selects its copies");
+    s.execute("select.set", &json!({"ids": [other.0, copy.0]})).unwrap();
+    assert_eq!(press(&mut s).objects, [other], "the square that was picked beside a copy");
 
     let (mut s, target, other) = both_selected();
     let cleared_and_picked = json!({"commands": [

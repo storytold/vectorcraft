@@ -160,7 +160,8 @@ fn warnings_of_timers_and_plugin_handlers_go_after_the_notices() {
         };
         assert!(app.show_event_notices(vec![notice]));
     }
-    let cases: [(&str, fn(&mut VectorcraftApp)); 3] = [
+    type Give = fn(&mut VectorcraftApp);
+    let cases: [(&str, Give); 3] = [
         ("Couldn't save recovery data: the store can't be listed", recovery_round),
         ("Saving changes to the file automatically waits until the agent's request ends.", automatic_save),
         ("Example: nothing to measure", plugin_handler),
