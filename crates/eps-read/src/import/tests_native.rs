@@ -6557,6 +6557,88 @@ fn an_ai_file_read_as_its_pdf_part_keeps_its_artboard_layout() {
     }
 }
 
+/// The pages of a `.ai` read as its PDF part take the names of its artboards and stay in their row when the
+/// layout of the artboards, drawn at the scale of the pages, would put a page or art on one past the largest
+/// coordinate. Art that is past it in the row doesn't count.
+#[test]
+fn an_ai_file_read_as_its_pdf_part_stays_in_a_row_when_its_layout_leaves_the_canvas() {
+    use craft_geom::{Rect, shapes};
+    let board = |name: &str, x: i32| {
+        format!(
+            "%_/Dictionary :\n%_{x} 100 /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n%_{} 0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_({name}) /UnicodeString (Name) ,\n%_; ,\n",
+            x + 100
+        )
+    };
+    // The pages, ten times as large as the artboards: 1000 points wide and 200 apart, with a square on each and
+    // `art` on the second.
+    let pages = |art: Option<Node>| {
+        let mut pdf = in_points(two_pages(Some((10.0, 10.0))), 10.0);
+        if let Some(art) = art {
+            let (layer, art) = (pdf.layers[0].id, pdf.reid(&art));
+            pdf.insert(Some(layer), usize::MAX, art).unwrap();
+        }
+        pdf
+    };
+    // The left of the second page in the row, and a bar from there to `to`.
+    let row = 1200.0;
+    let id = vectorcraft_doc::NodeId(1);
+    let bar = |to: f64| {
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let look = vectorcraft_doc::Appearance::basic(black, vectorcraft_color::Paint::None, 0.0);
+        Node::path(id, shapes::rectangle(Rect::new(row, 500.0, to, 520.0)), look)
+    };
+    let clipped = |to: f64| {
+        let mut clip = bar(row + 50.0);
+        let NodeKind::Path { clipping, .. } = &mut clip.kind else { panic!("a path: {clip:?}") };
+        *clipping = true;
+        Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bar(to))], clip: true })
+    };
+    let on_sublayer = |to: f64| {
+        let mut sublayer = Node::layer(id, "Sub", LayerColor::Preset(0));
+        sublayer.children_mut().unwrap().push(Arc::new(bar(to)));
+        sublayer
+    };
+    // The largest coordinate is 4,000,000. The second artboard's left in the artboards' units, the art on its page
+    // and the left of the page as it opens.
+    for (what, x, art, left) in [
+        ("a layout on the canvas", 500, None, 5000.0),
+        ("an artboard on the edge", 399_900, Some(bar(row + 1000.0)), 3_999_000.0),
+        ("an artboard over the edge", 399_901, None, row),
+        ("art over the edge", 399_900, Some(bar(row + 1001.0)), row),
+        ("clipped art over the edge", 399_900, Some(clipped(row + 1001.0)), row),
+        ("art on a sublayer over the edge", 399_900, Some(on_sublayer(row + 1001.0)), row),
+        ("art past the edge in the row", 500, Some(bar(5_000_000.0)), 5000.0),
+    ] {
+        let boards = format!(
+            "%_/Document :\n%_/Dictionary :\n%_/Array :\n{}{}%_; (ArtboardArray) ,\n%_; /NotRecorded ,\n%_;\n",
+            board("First", 0),
+            board("Second", x)
+        );
+        // An operator this doesn't know, so the layers aren't read.
+        let in_units = native(&(boards + &layer("Art", true, &(square(10, 10) + "\n1 Zz"))));
+        let large_canvas = on_large_canvas(&in_units);
+        let pdf = pages(art);
+        for (data, unit) in [(&large_canvas, 1.0), (&in_units, 10.0)] {
+            let (d, w, read) = crate::layered_ai(&private(data), pdf.clone(), vec![], false, false, unit).unwrap();
+            assert!(!read && w.iter().any(|w| w.contains(LAYERS_UNREAD)), "{what}: {w:?}");
+            let boards: Vec<_> = d.artboards.iter().map(|a| (a.name.as_str(), a.rect)).collect();
+            assert_eq!(boards, [("First", Rect::new(0.0, 0.0, 1000.0, 1000.0)), ("Second", Rect::new(left, 0.0, left + 1000.0, 1000.0))], "{what}");
+            // Each object is as far from its page as before.
+            let lefts = |d: &Document| {
+                let mut lefts = vec![];
+                d.walk(|n| lefts.extend(n.geometric_bounds().filter(|_| matches!(n.kind, NodeKind::Path { .. })).map(|b| b.x0)));
+                lefts
+            };
+            let (opened, before) = (lefts(&d), lefts(&pdf));
+            assert_eq!(opened.len(), before.len(), "{what}");
+            for (n, (at, was)) in opened.iter().zip(&before).enumerate() {
+                let by = if n == 0 { 0.0 } else { left - row };
+                assert!((at - was - by).abs() < 1e-6, "{what}: object {n} from {was} to {at}");
+            }
+        }
+    }
+}
+
 /// A `.ai` read as its PDF part opens on the page of the artboard its editing data names as the
 /// active one (`CropAreaActive`), also when the reading stops before the artboards.
 #[test]

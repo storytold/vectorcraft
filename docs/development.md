@@ -1645,8 +1645,9 @@ The numbers in the table are those of a run on Linux, which is where the workflo
 and similar functions of the interpreter use the math library of the platform, so a run on Windows or macOS can
 give other numbers. When the workflow's numbers differ from yours, the table has to have those of the workflow.
 
-To see which of the runs are new, run the command on `main` as well and compare the two folders of reports in
-`target/test262/`.
+To see which of the runs are new, run the command on `main` as well and compare the reports of the two runs. The
+command prints the path of each report. The reports are in `target/test262/` of the checkout where the command
+runs or, for a commit without `xtask/test262-failures.txt`, in the folder of the suite in `corpus/test262/`.
 
 The table does not name the tests that fail. When a change fixes one run of a folder and breaks another run of
 the same folder, the numbers stay the same and the command passes.

@@ -1,6 +1,6 @@
 use super::writer::Writer;
 use super::{
-    Affine, Arc, AreaOptions, BezPath, CharAlign, CharPosition, CharStyle, Color, CompositeFont, Document, GlyphForm, Gradient, GradientKind,
+    Affine, Arc, AreaOptions, BezPath, CharAlign, CharPosition, CharStyle, Color, CompositeFont, Cow, Document, GlyphForm, Gradient, GradientKind,
     JAPANESE, LeadingModel, Paint, ParaDirection, ParaStyle, PathAlign, PathData, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write,
     japanese_code, latin, ps, stroke, with_selectors,
 };
@@ -104,6 +104,16 @@ pub(super) fn latin_string(name: &str) -> String {
 /// fonts, which a reader can't find by its name?
 pub(super) fn writable(doc: &Document, t: &TextObject) -> bool {
     holds_as_text(t) && !rotated(t) && !t.runs.iter().any(|r| CompositeFont::named(&doc.composite_fonts, &r.style.font_family).is_some())
+}
+
+/// Type `t` of document `doc` as a text object holds it, and whether it can be written as text that way
+/// ([`writable`]). A text object holds a story of its own, so a frame of threaded type is type that shows the
+/// same without the frames before it ([`vectorcraft_text::thread::alone`]).
+pub(super) fn own_story<'a>(doc: &Document, t: &'a TextObject) -> (Cow<'a, TextObject>, bool) {
+    let alone = vectorcraft_text::thread::alone(vectorcraft_text::FontDb::global(), t);
+    let own = alone.map_or(Cow::Borrowed(t), Cow::Owned);
+    let as_text = writable(doc, &own);
+    (own, as_text)
 }
 
 /// Has type `t` visible characters with Character Rotation? A legacy `.ai` text object's character

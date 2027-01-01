@@ -2572,37 +2572,55 @@ fn run_paste(
 }
 
 /// For the pasted objects `ids` and ruler guides `guides` of `d`, which reach past the coordinate limit: a move that takes
-/// all of them onto the canvas, next to the place `off` away, where the objects are centered. `None` when the objects are
-/// too large to fit anywhere.
+/// all of them onto the canvas, next to the place `off` away, where the objects are centered. `None` when the objects, or
+/// the objects and the guides along an axis, reach too far to fit anywhere.
 fn fitting_move(d: &Document, ids: &[NodeId], guides: &[NodeId], off: Vec2) -> Option<Vec2> {
     let limit = d.coord_limit();
+    // The guides move with the objects, so one along an axis has the same room there as they have.
+    let mut b = ids.iter().filter_map(|id| d.node(*id)?.geometric_bounds()).reduce(|a, b| a.union(b))?;
+    let mut slanted = vec![];
+    for guide in guides.iter().filter_map(|id| d.ruler_guide(*id)) {
+        let (normal, pos) = (guide.normal(), guide.pos);
+        if normal.y == 0.0 {
+            (b.x0, b.x1) = (b.x0.min(normal.x * pos), b.x1.max(normal.x * pos));
+        } else if normal.x == 0.0 {
+            (b.y0, b.y1) = (b.y0.min(normal.y * pos), b.y1.max(normal.y * pos));
+        } else {
+            slanted.push((normal, pos));
+        }
+    }
+    let settled = |margin: f64| {
+        // The move nearest to `by` along one direction that takes what reaches from `from` to `to` there between the
+        // limits, `margin` from them where there is room.
+        let fit = |from: f64, to: f64, by: f64| {
+            let room = limit - (to - from) / 2.0;
+            let edge = limit - margin.min(room);
+            (room >= 0.0).then(|| by.max(-edge - from).min(edge - to))
+        };
+        let mut by = off;
+        // A guide at an angle moves the objects along both axes, which can take them past the limit again, and each turn
+        // gets closer to where all of them fit. The objects go last, as they can have no margin. A guide almost along an
+        // edge and far from the objects can need more turns than these. The paste is refused then, as it is when they fit
+        // nowhere.
+        for _ in 0..1000 {
+            let was = by;
+            for &(normal, pos) in &slanted {
+                let along = normal.dot(by);
+                by += normal * (fit(pos, pos, along)? - along);
+            }
+            by = Vec2::new(fit(b.x0, b.x1, by.x)?, fit(b.y0, b.y1, by.y)?);
+            if within(by - was, 1e-6) {
+                break;
+            }
+        }
+        Some(by)
+    };
     // What the pixel grid moves can end up to a point further on after another move, so it is kept that far from the edge
     // where there is room. The rest is for rounding.
     let margin = if grid_moves(d, ids) == GridMoves::Nothing { ON_POINT } else { 1.0 + ON_POINT };
-    // The move nearest to `by` along one direction that takes what reaches from `from` to `to` there between the limits.
-    let fit = |from: f64, to: f64, by: f64| {
-        let room = limit - (to - from) / 2.0;
-        let edge = limit - margin.min(room);
-        (room >= 0.0).then(|| by.max(-edge - from).min(edge - to))
-    };
-    let b = ids.iter().filter_map(|id| d.node(*id)?.geometric_bounds()).reduce(|a, b| a.union(b))?;
-    let guides: Vec<_> = guides.iter().filter_map(|id| d.ruler_guide(*id)).collect();
-    let mut by = off;
-    // The guides move with the objects. One at an angle moves them along both axes, which can take them past the limit
-    // again, and each turn gets closer to where all of them fit. A guide almost along an edge and far from the objects can
-    // need more turns than these. The paste is refused then, as it is when they fit nowhere.
-    for _ in 0..1000 {
-        let was = by;
-        by = Vec2::new(fit(b.x0, b.x1, by.x)?, fit(b.y0, b.y1, by.y)?);
-        for guide in &guides {
-            let along = guide.normal().dot(by);
-            by += guide.normal() * (fit(guide.pos, guide.pos, along)? - along);
-        }
-        if within(by - was, 1e-6) {
-            break;
-        }
-    }
-    Some(by)
+    let by = settled(margin)?;
+    // The guides at an angle can have room for a smaller margin only.
+    if slanted.iter().all(|&(normal, pos)| (pos + normal.dot(by)).abs() <= limit) { Some(by) } else { settled(ON_POINT / 100.0) }
 }
 
 /// What a paste says when its objects are not on the point it was to center them on, next to the edge of the canvas for
