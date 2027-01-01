@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::history::RepeatBaseline;
 use crate::interaction::{BatchUndoStep, HistoryMove, JoinedScope, MovedState, NewTypeStart, RememberedPaints};
-use crate::{BatchStepGroups, History, HistoryEntry, HistorySteps, swatch_state::Delivery};
+use crate::{BatchStepGroups, History, HistoryEntry, swatch_state::Delivery};
 
 use super::{Arc, BatchSteps, Document, Selection, Session, UndoGroup, UndoScope, Value, cmd, deselect_hidden};
 
@@ -40,25 +40,21 @@ fn play_back_selections(mut selection: Selection, moves: &[MovedState], history:
         let mut places = (0..steps.len()).rev();
         for selection in kept.into_iter().rev() {
             let Some(i) = places.find(|&i| !steps[i].group_redo) else { break };
-            let selection = cmd::shared_selection(selection, Some(&steps[i]));
-            give_selection(steps, i, selection);
+            if !steps[i].has_selection(&selection) {
+                steps[i].selection = Arc::new(selection);
+            }
         }
     }
     selection
 }
 
 /// Gives the steps of `undo` the selections they had when `selections` was taken. The newest steps line
-/// up, as the history may have let go of its oldest ones.
-fn put_back_selections(undo: &mut HistorySteps, selections: Vec<Arc<Selection>>) {
+/// up, as the history may have let go of its oldest ones. A step that has its selection is left alone.
+fn put_back_selections(undo: &mut crate::HistorySteps, selections: Vec<Arc<Selection>>) {
     for (i, selection) in (0..undo.len()).rev().zip(selections.into_iter().rev()) {
-        give_selection(undo, i, selection);
-    }
-}
-
-/// Gives step `i` of `steps` the selection `selection`. A step that has it already is not copied.
-fn give_selection(steps: &mut HistorySteps, i: usize, selection: Arc<Selection>) {
-    if !Arc::ptr_eq(&steps[i].selection, &selection) {
-        steps[i].selection = selection;
+        if !Arc::ptr_eq(&undo[i].selection, &selection) {
+            undo[i].selection = selection;
+        }
     }
 }
 
@@ -1087,7 +1083,7 @@ mod tests {
         // The history has let go of the oldest step since the selections were taken.
         let kept = &selections[1..];
         for changed in [None, Some(0), Some(1), Some(2)] {
-            let mut undo = HistorySteps::default();
+            let mut undo = crate::HistorySteps::default();
             for (i, selection) in kept.iter().enumerate() {
                 let selection = if changed == Some(i) { Arc::default() } else { selection.clone() };
                 undo.push(HistoryEntry::kept("Edit".into(), doc.clone(), selection, &doc));

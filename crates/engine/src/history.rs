@@ -773,6 +773,12 @@ impl HistoryEntry {
             origin: self.origin,
         }
     }
+
+    /// Whether the step has `selection`, also with the same end of a path picked by the Pen, which the equality of two
+    /// selections leaves out.
+    pub(crate) fn has_selection(&self, selection: &Selection) -> bool {
+        *self.selection == *selection && self.selection.pen_endpoint.0 == selection.pen_endpoint.0
+    }
 }
 
 /// The longest side, in pixels, of the picture of the document the History panel shows for a
