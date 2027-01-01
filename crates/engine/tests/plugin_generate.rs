@@ -508,7 +508,9 @@ fn changed_generated_brush_art_is_reported_when_loading_rewrites_the_brush() {
     let warnings = reopen_bytes(&mut s, &file);
     let d = &s.doc().unwrap().doc;
     let key = vectorcraft_brush::DOC_KEY;
-    assert_ne!(d.unknown[key][0], stored["document"]["unknown"][key][0], "the brush entry was rewritten");
+    // The library's other entries are the brushes of a new document.
+    let entry = |brushes: &Value| brushes.as_array().unwrap().iter().find(|brush| brush["name"] == "Generated").unwrap().clone();
+    assert_ne!(entry(&d.unknown[key]), entry(&stored["document"]["unknown"][key]), "the brush entry was rewritten");
     let brush = vectorcraft_brush::find(d, "Generated").unwrap();
     let generated = brush.art()[0];
     let child = &generated.children().unwrap()[0];
