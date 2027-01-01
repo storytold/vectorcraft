@@ -243,10 +243,13 @@ fn with_3d_faces(mut member: Node) -> Node {
 #[test]
 fn art_in_an_envelope_or_in_3d_faces_has_no_effects_of_the_instance() {
     let art = square(911, 0.0, 0.0);
-    let places: [(&str, fn(Node) -> Node); 3] =
-        [("an envelope", in_envelope), ("a 3D effect on the group", in_3d_faces), ("a 3D effect on the instance", with_3d_faces)];
-    for (what, around) in places {
-        let object = around(instance(vec![offset(6.0)], vec![]));
+    let shown = || instance(vec![offset(6.0)], vec![]);
+    let objects = [
+        ("an envelope", in_envelope(shown())),
+        ("a 3D effect on the group", in_3d_faces(shown())),
+        ("a 3D effect on the instance", with_3d_faces(shown())),
+    ];
+    for (what, object) in objects {
         assert_eq!(changed_by_effects(&art, &object), 0, "{what} leaves the effect out");
         let check = |s: &Session, command: &str| {
             assert_eq!(live_objects(s).0, 0, "{what}: {command} makes art of the instance");
@@ -387,11 +390,12 @@ fn delete_symbol_keeps_the_look_of_an_instance_in_an_opacity_mask() {
     }
 }
 
-/// A document that shows `instance` of `Dot`, a symbol with a square and a placed document in its art.
-fn placing_document(instance: &Node) -> Session {
+/// A document that shows `instance` of `Dot`, a symbol with a square and a placed document in its art. The file
+/// of the placed document is read under `key`, one for each test.
+fn placing_document(key: &str, instance: &Node) -> Session {
     let placed = PlacedDocument {
-        link: LinkInfo::new("/art/break-link-card.vectorcraft"),
-        key: "break-link-card".into(),
+        link: LinkInfo::new("/art/card.vectorcraft"),
+        key: key.into(),
         bounding: false,
         page_box: Default::default(),
         width: 40.0,
@@ -401,10 +405,9 @@ fn placing_document(instance: &Node) -> Session {
     };
     let file = (Document::new(40.0, 30.0), Node::group(NodeId(0), vec![square(1, 0.0, 0.0)]), Rect::new(0.0, 0.0, 40.0, 30.0));
     placed_document::prime(&placed, Default::default(), file);
-    let key = placed.key.clone();
     let card = Node::new(NodeId(912), NodeKind::PlacedDocument(Box::new(placed)));
     let mut s = placing(&Node::group(NodeId(910), vec![square(911, 50.0, 0.0), Arc::new(card)]), instance);
-    Arc::make_mut(&mut s.doc_mut().unwrap().doc).images.insert(key, ImageBlob::new("application/json", vec![]));
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).images.insert(key.into(), ImageBlob::new("application/json", vec![]));
     s
 }
 
@@ -416,7 +419,7 @@ fn an_instance_drawn_with_a_placed_document_is_kept() {
     shaped.appearance.effects.push(offset(8.0));
     for n in [in_perspective(instance(vec![], vec![])), shaped] {
         for (command, params) in commands() {
-            let mut s = placing_document(&n);
+            let mut s = placing_document("break-link-drawn-card", &n);
             let (doc, steps) = (s.doc().unwrap().doc.clone(), undo_steps(&s));
             let error = s.execute(command, &params).unwrap_err().to_string();
             assert!(error.ends_with("shows a placed document: expand the placed document in the symbol first"), "{command}: {error}");
@@ -429,7 +432,7 @@ fn an_instance_drawn_with_a_placed_document_is_kept() {
 #[test]
 fn an_instance_in_perspective_keeps_a_hidden_placed_document_in_its_art() {
     for (command, params) in commands() {
-        let mut s = placing_document(&in_perspective(instance(vec![], vec![])));
+        let mut s = placing_document("break-link-hidden-card", &in_perspective(instance(vec![], vec![])));
         let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let members = Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap();
         Arc::make_mut(&mut members[1]).visible = false;
@@ -451,7 +454,7 @@ fn an_instance_in_perspective_keeps_a_hidden_placed_document_in_its_art() {
 fn an_instance_masked_by_a_placed_document_becomes_art_with_that_mask() {
     for (command, params) in commands() {
         for linked in [false, true] {
-            let mut s = placing_document(&in_perspective(instance(vec![], vec![])));
+            let mut s = placing_document("break-link-mask-card", &in_perspective(instance(vec![], vec![])));
             let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
             let card = doc.symbols[0].art.children().unwrap()[1].clone();
             doc.symbols[0].art = square(911, 0.0, 0.0);
@@ -475,7 +478,7 @@ fn a_placed_document_in_the_art_stays_one() {
         let on_fill = instance(vec![offset(4.0)], vec![]);
         let on_stroke = instance(vec![], vec![offset(4.0)]);
         for (n, taken, warning) in [(on_fill, [1, 0], Some(ROW_EFFECTS_LEFT_OUT)), (on_stroke, [0, 0], None)] {
-            let mut s = placing_document(&n);
+            let mut s = placing_document("break-link-member-card", &n);
             let reply = run(&mut s, command, params.clone());
             let members = s.doc().unwrap().doc.layers[0].children().unwrap()[0].children().unwrap();
             assert_eq!([0, 1].map(|i| row_effects(&members[i]).len()), taken, "{command}: only the square takes an effect");
