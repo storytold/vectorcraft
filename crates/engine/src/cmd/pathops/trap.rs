@@ -8,19 +8,20 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Document, Effect, Knockout, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{Document, Effect, Knockout, Node, NodeId, NodeKind};
 use vectorcraft_render::effects;
 use vectorcraft_render::effects::trap::{Cover, TrapFailure, TrapOptions, TrapPiece, TrapSource, can_trap, trap_appearance, try_traps_between};
 
 use super::{
     Clip, EngineError, Operands, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, has_points,
-    holds_uncombined, leaves, node_path, offsets_stay_outside, operated_leaves, shape_node, style_of, takes_offsets, too_complex,
+    holds_uncombined, leaves, node_path, offsets_stay_outside, operated_leaves, placed_style_of, shape_node, takes_offsets, too_complex,
 };
 
 /// An object on the way from a top-level layer down to a selected shape, the shape included.
 struct Step {
     id: NodeId,
-    /// The opacity it draws its members with; 1 for a shape, whose own opacity its traps don't take.
+    /// The opacity it draws its members with; 1 for an object that gives shapes of its own, which have its
+    /// opacity ([`TrapSource::opacity`]).
     opacity: f64,
     /// Whether it [`changes_members_look`].
     look: bool,
@@ -77,33 +78,10 @@ pub(super) fn stay_outside(n: &Node) -> bool {
         || n.appearance.effects.iter().any(reshapes)
 }
 
-/// Shape `n` of `d` as Trap takes it ([`TrapSource::of`]), its fill in document space (type keeps the
-/// place of its gradients and patterns in its own). A gradient is fixed to its place on the whole
-/// shape, whose outline is `path`, so it stays there where a clipping path cuts the shape.
-fn trap_source(d: &Document, n: &Node, (path, rule): (&PathData, FillRule)) -> TrapSource {
-    let mut source = TrapSource::of(PathData::default(), rule, n, &style_of(n).appearance, Some(d));
-    match (&n.kind, &mut source.fill) {
-        (NodeKind::Text(t), fill) => place_type_paint(t, fill),
-        (_, Paint::Gradient(g)) => {
-            if let Some(bounds) = path.bounds() {
-                g.pin(bounds);
-            }
-        }
-        _ => {}
-    }
-    source
-}
-
-/// Places the gradient or pattern of `paint`, which type `t` has, in document space.
-pub(super) fn place_type_paint(t: &TextObject, paint: &mut Paint) {
-    match paint {
-        Paint::Gradient(g) => {
-            g.pin(t.local_bounds());
-            g.transform(t.xf);
-        }
-        Paint::Pattern { xf, .. } => *xf = vectorcraft_doc::pattern::moved_placement(t.xf, *xf),
-        _ => {}
-    }
+/// Shape `n` of `d` as Trap takes it ([`TrapSource::of`]), but for its outline. A gradient is fixed to its
+/// place on the whole shape, so it stays there where a clipping path cuts the shape.
+fn trap_source(d: &Document, n: &Node, rule: FillRule) -> TrapSource {
+    TrapSource::of(PathData::default(), rule, n, &placed_style_of(d, n).appearance, Some(d))
 }
 
 /// An object that gives shapes to trap, or that lies among those that do.
@@ -262,7 +240,12 @@ impl TrapArt {
     /// The step of `n`, which holds a selected object and is directly in step `around`.
     fn holder(&mut self, d: &Document, n: &Node, around: Option<usize>) -> usize {
         let combined = self.combines(around) || operated_leaves(d, n).is_some();
-        self.step(n, combined)
+        let step = self.step(n, combined);
+        // The shapes of the selected object do not have the opacity of a blend or an envelope around it.
+        if let Some(step) = self.steps.get_mut(step) {
+            step.opacity = f64::from(n.opacity);
+        }
+        step
     }
 
     /// The step of `n`. `combined` is whether a live Pathfinder effect combines its members: a
@@ -406,7 +389,7 @@ impl TrapArt {
         for (i, shape) in self.shapes.iter().enumerate() {
             let Some(mut whole) = node_path(&shape.node) else { continue };
             let place = self.place(i);
-            let mut source = trap_source(d, &shape.node, (&whole.0, whole.1));
+            let mut source = trap_source(d, &shape.node, whole.1);
             if place.iter().filter_map(|s| self.steps.get(*s)).any(|s| s.clear) {
                 source.fill = Paint::None;
             }
@@ -496,9 +479,20 @@ impl TrapArt {
         Some((self.step_at(&top.place, at)?.id, top.place.get(..at)?))
     }
 
-    /// Adds `pieces`, which [`Self::traps`] gives, as one group for each place they go. A trap has the
-    /// opacity of the groups around the shape it spreads from that it is not inside. Gives the groups
-    /// in paint order.
+    /// The opacity of the objects around the shape at `shape` in `shapes`, without those among `around` and
+    /// without those whose opacity the shape itself has: for one that geometry effects moved, the objects
+    /// inside the step that has the effects.
+    fn opacity_outside(&self, shape: usize, around: &[usize]) -> f64 {
+        let place = self.place(shape);
+        let moved = self.shapes.get(shape).and_then(|s| s.moved);
+        let end = moved.and_then(|step| place.iter().position(|s| *s == step)).map_or(place.len(), |at| at + 1);
+        let outside = place.get(shared(place, around)..end).unwrap_or_default();
+        outside.iter().filter_map(|s| self.steps.get(*s)).map(|s| s.opacity).product()
+    }
+
+    /// Adds `pieces`, which [`Self::traps`] gives, as one group for each place they go. The fill of a trap has
+    /// the opacity of the shape it spreads from, and the trap that of the groups around the shape that it is
+    /// not inside. Gives the groups in paint order.
     pub(super) fn put(&self, d: &mut Document, pieces: Vec<TrapPiece>) -> Result<Vec<NodeId>> {
         // By how deep the objects they go above lie: none of one depth is inside another.
         let mut above: BTreeMap<Reverse<usize>, BTreeMap<NodeId, Vec<Arc<Node>>>> = BTreeMap::new();
@@ -506,8 +500,7 @@ impl TrapArt {
         for piece in pieces {
             let (Some(from), Some(into)) = (self.object(piece.from), self.object(piece.into)) else { continue };
             let Some((anchor, around)) = self.anchor(from, into) else { continue };
-            let outside = from.place.get(shared(&from.place, around)..).unwrap_or_default();
-            let opacity: f64 = outside.iter().filter_map(|s| self.steps.get(*s)).map(|s| s.opacity).product();
+            let opacity = self.opacity_outside(piece.from, around);
             paint_holders.extend(around.iter().filter_map(|s| self.steps.get(*s)).filter(|s| s.clip_paint).map(|s| s.id));
             let mut n = shape_node(d, piece.path, None);
             n.appearance = trap_appearance(piece.paint, piece.opacity).into();

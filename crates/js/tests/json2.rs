@@ -9,8 +9,8 @@
 //! The samples leave out U+2028 and U+2029: the polyfill escapes them, and section 15.12.3 does not
 //! escape them.
 //!
-//! The polyfill uses `Date`, `String.prototype.replace` and regular expression `test`. While the
-//! interpreter lacks any of them, the test prints that it skipped and passes.
+//! The polyfill uses `Date`, `String.prototype.replace` and regular expression `test`. The test
+//! fails when the interpreter lacks one of them.
 
 use std::path::{Path, PathBuf};
 

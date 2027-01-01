@@ -315,9 +315,11 @@ packages only; the 32-bit ones are built by hand with `-Arch x86`.
   that may copy later, for example after another program closes a file or disk space is freed,
   are listed in `VectorCraftData\.settings-copy\pending.json`. Each later start on that user
   profile tries them again, and a file that the portable copy has saved itself is never replaced.
-  Each file is first copied to `.settings-copy.part` in its new folder and then renamed. On a volume
-  without a rename that keeps an existing file (Windows always has one), the file isn't copied or
-  tried again, and it stays in the old profile. Only one start copies at a time: it locks
+  Each file is first copied to `.settings-copy.part` in its new folder and then renamed. Where there
+  is no rename that keeps an existing file (FreeBSD, some network folders; Windows always has one),
+  the file gets its name as a hard link. If the system reports that hard links are unsupported,
+  the file stays in the old profile and the app gives up on copying it. If the link is refused for
+  another reason, the app tries again at each later start. Only one start copies at a time: it locks
   `VectorCraftData\.settings-copy.lock`, and a start that finds it locked copies nothing. That file
   stays there and says that the first copy is over, so it isn't done again when `VectorCraftData`
   has no settings left.
