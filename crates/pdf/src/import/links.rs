@@ -249,7 +249,8 @@ impl Links {
         if !self.spend(bytes) {
             return None;
         }
-        let whole = self.base.as_ref()?.join(address).ok()?;
+        // `Url` drops tabs and line breaks that are not percent-encoded.
+        let whole = self.base.as_ref()?.join(&uri_bytes(address)).ok()?;
         Some(String::from(whole)).filter(|whole| opens(whole))
     }
 
@@ -453,7 +454,7 @@ fn base_address(pdf: &Pdf) -> Option<Url> {
         return None;
     }
     let (base, valid) = address_text(&base);
-    let base = Url::parse(base.trim()).ok().filter(|_| valid)?;
+    let base = Url::parse(&uri_bytes(&base)).ok().filter(|_| valid)?;
     matches!(base.scheme(), "http" | "https").then_some(base)
 }
 

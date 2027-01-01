@@ -545,6 +545,9 @@ fn a_relative_address_is_resolved_against_the_base_address_of_the_file() {
         ("(./g:h)".to_string(), "http://a/b/c/g:h"),
         ("(//example.com/g)".to_string(), "http://example.com/g"),
         (hex(&utf16), "http://a/b/c/%C3%A9"),
+        ("(a\\tb\\nc)".to_string(), "http://a/b/c/a%09b%0Ac"),
+        // A scheme has no tab in it.
+        ("(java\\tscript:x)".to_string(), "http://a/b/c/java%09script:x"),
         // An address that is whole stays as it is.
         ("(HTTPS://example.com/../g)".to_string(), "HTTPS://example.com/../g"),
     ] {
@@ -554,6 +557,8 @@ fn a_relative_address_is_resolved_against_the_base_address_of_the_file() {
             assert!(report.warnings.is_empty(), "{string}, {catalog}: {:?}", report.warnings);
         }
     }
+    let report = open_with_catalog("/URI << /Base ( http://a/b\\tc/ ) >> ", &link_to("(g)"));
+    assert_eq!(kinds(&report.document), [(false, "http://a/b%09c/g".to_string())], "a tab in the base address");
     let report = open_with_catalog(&direct, &link_to("(g)"));
     check_moved_links(report.document, 100.0);
 }
@@ -587,7 +592,6 @@ fn a_relative_address_without_a_base_address_is_left_out_with_a_warning() {
         (too_long, "(page.html)", true),
         (cut, "(page.html)", true),
         (web.clone(), "(//)", true),
-        (web.clone(), "(java\\tscript:x)", true),
         (web.clone(), "(javascript:x)", false),
         (web, "(file:///a/page.html)", false),
         (String::new(), "(javascript:x)", false),
