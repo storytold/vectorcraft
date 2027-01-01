@@ -84,6 +84,10 @@ impl Columns {
     /// The most columns that list the same bounds.
     const LONG: usize = 8;
 
+    /// The most bounds in a column that are all compared. Two searches among them take about as many
+    /// comparisons.
+    const SHORT: usize = 10;
+
     /// The columns of `bounds`: across the shorter side when long ones along the longer side make
     /// that the cheaper way.
     fn new(bounds: &[Option<Rect>]) -> Self {
@@ -154,18 +158,17 @@ impl Columns {
         let (from, to) = self.along_column(reach);
         let mut found = vec![];
         for list in self.lists.get(self.reached(reach)).into_iter().flatten() {
-            let mut there = list.as_slice();
-            // A list that is no longer than its two searches is compared as a whole.
-            let searches = 2 * (usize::BITS - list.len().leading_zeros()) as usize;
-            if searches < list.len() {
-                if !spend(work, searches) {
-                    return vec![];
-                }
+            let (mut there, mut searches) = (list.as_slice(), 0);
+            if list.len() > Self::SHORT {
+                let mut compared = |before: bool| {
+                    searches += 1;
+                    before
+                };
                 // Those before the first one end before `reach`, and those after the last one start after it.
-                let first = list.partition_point(|b| b.reach < from);
-                there = list.get(first..list.partition_point(|b| b.start <= to)).unwrap_or_default();
+                let first = list.partition_point(|b| compared(b.reach < from));
+                there = list.get(first..list.partition_point(|b| compared(b.start <= to))).unwrap_or_default();
             }
-            if !spend(work, there.len()) {
+            if !spend(work, searches + there.len()) {
                 return vec![];
             }
             found.extend(there.iter().map(|b| b.index).filter(meets));
@@ -1996,23 +1999,26 @@ mod tests {
     /// fewer, none are found.
     #[test]
     fn a_lookup_in_a_column_takes_all_of_its_comparisons() {
-        let check = |bounds: &[Option<Rect>], reach: Rect, count: usize, there: &[usize]| {
+        // How many comparisons it takes to find `there`, the bounds that meet `reach`.
+        let compared = |bounds: &[Option<Rect>], reach: Rect, there: &[usize]| {
             let columns = Columns::new(bounds);
-            for (given, found) in [(count, there), (count - 1, &[])] {
-                let mut work = given;
-                assert_eq!(columns.near(reach, bounds, &mut work), found, "{given} comparisons available at {reach:?}");
-                assert_eq!(work, 0, "{given} comparisons available at {reach:?}");
-            }
+            let near = |mut work: usize| (columns.near(reach, bounds, &mut work), work);
+            let (found, left) = near(1000);
+            assert_eq!(found, there, "{reach:?}");
+            let count = 1000 - left;
+            assert_eq!(near(count), (found, 0), "{count} comparisons available at {reach:?}");
+            assert_eq!(near(count - 1), (vec![], 0), "one fewer than {count} available at {reach:?}");
+            count
         };
         let bounds = [(0.0, 1.0), (10.0, 11.0), (12.0, 13.0), (19.0, 20.0)].map(|(lo, hi)| Some(Rect::new(lo, 0.0, hi, 1.0)));
-        check(&bounds, Rect::new(0.5, 0.5, 0.5, 0.5), 1, &[0]);
-        check(&bounds, Rect::new(12.5, 0.5, 12.5, 0.5), 3, &[2]);
+        assert_eq!(compared(&bounds, Rect::new(0.5, 0.5, 0.5, 0.5), &[0]), 1);
+        assert_eq!(compared(&bounds, Rect::new(12.5, 0.5, 12.5, 0.5), &[2]), 3);
 
-        // The first column lists 16 bounds, one above the other. A search among them takes five comparisons.
+        // The first column lists 17 bounds, one above the other.
         let bounds: Vec<_> =
-            (0..16).map(|y| Some(Rect::new(0.0, f64::from(y), 1.0, f64::from(y + 1)))).chain([Some(Rect::new(64.0, 0.0, 65.0, 1.0))]).collect();
-        check(&bounds, Rect::new(0.5, 0.0, 0.5, 16.0), 10 + 16, &(0..16).collect::<Vec<_>>());
-        check(&bounds, Rect::new(0.5, 3.5, 0.5, 3.5), 10 + 1, &[3]);
+            (0..17).map(|y| Some(Rect::new(0.0, f64::from(y), 1.0, f64::from(y + 1)))).chain([Some(Rect::new(64.0, 0.0, 65.0, 1.0))]).collect();
+        assert!(compared(&bounds, Rect::new(0.5, 0.0, 0.5, 17.0), &(0..17).collect::<Vec<_>>()) > 17);
+        assert!(compared(&bounds, Rect::new(0.5, 3.5, 0.5, 3.5), &[3]) < 17);
     }
 
     /// A way that no line meets is clear as a whole with just as many comparisons as it takes, and not
