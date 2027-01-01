@@ -164,7 +164,10 @@ pub fn put(tmp: &Path, target: &Path) -> io::Result<()> {
 /// for a file that is held open. A refusal is the error, and leaves `target` as it is and the new
 /// content in `tmp`.
 pub(crate) fn put_checked(tmp: &Path, target: &Path, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
-    writable(target)?;
+    if let Err(denied) = writable(target) {
+        // `target` can deny writing since `tmp` was written. The refusal of `check` has the reason.
+        return check().and(Err(denied));
+    }
     match take_over(target, tmp) {
         Ok(()) => check().and_then(|()| std::fs::rename(tmp, target)),
         Err(stopped) if stopped.only_at.is_some() => Err(stopped.into_error()),
@@ -442,6 +445,35 @@ mod tests {
         assert!(crate::read_only_location(&refused), "{refused:?}");
         assert_eq!((std::fs::read(&path).unwrap(), access(&path)), (b"old".to_vec(), own));
         assert_eq!(names(&dir), ["doc.vectorcraft"]);
+    }
+
+    /// A file that became read-only while its replacement was written is refused with the error of the
+    /// caller's check, and with the system's error when the check allows it.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn a_file_that_became_read_only_is_refused_with_the_reason_of_the_check() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-read-only-meanwhile");
+        let path = dir.join("doc.svg");
+        std::fs::write(&path, b"old").unwrap();
+        let writable = std::fs::metadata(&path).unwrap().permissions();
+        assert!(!writable.readonly(), "the file starts writable");
+        let save = |check: &dyn Fn() -> io::Result<()>| {
+            let saved = crate::write_atomic_with_check(
+                &path,
+                |f| {
+                    let mut read_only = writable.clone();
+                    read_only.set_readonly(true);
+                    std::fs::set_permissions(&path, read_only)?;
+                    f.write_all(b"new")
+                },
+                check,
+            );
+            std::fs::set_permissions(&path, writable.clone()).unwrap();
+            assert_eq!((std::fs::read(&path).unwrap(), names(&dir)), (b"old".to_vec(), vec!["doc.svg".to_string()]));
+            saved.unwrap_err()
+        };
+        assert_eq!(save(&|| Err(io::Error::other("it is read-only"))).to_string(), "it is read-only");
+        assert_eq!(save(&|| Ok(())).kind(), io::ErrorKind::PermissionDenied);
     }
 
     /// A name with a NUL in it is refused, and the file whose name is the part before the NUL stays as it is.

@@ -158,6 +158,37 @@ fn a_package_asks_before_its_save_replaces_a_changed_file() {
     }
 }
 
+/// Another app writes the document's file while the save before a package writes it. The package waits for the answer to
+/// the question about that version, and after Replace it follows the save.
+#[test]
+fn a_package_waits_when_its_save_finds_a_file_written_meanwhile() {
+    let dir = Folder::new("written-meanwhile");
+    let mut app = saved(&dir);
+    let (doc, out) = (dir.path("card.vectorcraft"), dir.path("out"));
+    let root = std::path::Path::new(&out).join("card Folder");
+    let written = std::sync::atomic::AtomicBool::new(false);
+    app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        if !written.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::write(p, OTHER).unwrap();
+        }
+        vectorcraft_engine::cmd::fileio::write_save_file(p, b).map_err(|e| e.to_string())
+    }));
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    package_dialog(&mut app, &out);
+    assert!(press_ok(&mut app), "OK closes the dialog");
+    background::wait_all(&mut app);
+    crate::io::save::wait_for_checks(&mut app);
+    background::wait_all(&mut app);
+    assert_eq!(std::fs::read(&doc).unwrap(), OTHER, "nothing is written before the answer");
+    assert!(!root.exists(), "no package before the answer: {}", app.ui.status);
+    answer_changed_file(&mut app, Some("proceed"));
+    background::wait_all(&mut app);
+    assert!(!app.session.active().unwrap().is_dirty(), "the document is saved: {}", app.ui.status);
+    let packaged = std::fs::read(root.join("card.vectorcraft")).unwrap_or_else(|e| panic!("no package: {e}, {}", app.ui.status));
+    let nodes = |bytes: &[u8]| vectorcraft_format::load(bytes).unwrap().node_count();
+    assert_eq!(nodes(&packaged), nodes(&std::fs::read(&doc).unwrap()), "the package holds the document that was saved");
+}
+
 /// After Replace, a save written in the background comes before its package, and a save that fails leaves no package.
 #[test]
 fn a_package_follows_the_background_save_that_replaces_a_changed_file() {

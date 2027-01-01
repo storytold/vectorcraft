@@ -35,6 +35,7 @@ use super::compose::{
 use super::fades::Fades;
 use super::files::{Files, Holds, unread_warning};
 use super::gradient_inks::{InkNotes, in_one_set, meshes_lose_inks, noting_inks};
+use super::kept_regions::kept_regions;
 use super::options::FlattenOptions;
 use super::place::{Below, Carried, Fit, Places};
 use super::reach::{ClipReach, MAX_LINES, beside};
@@ -545,7 +546,7 @@ fn darkened_nodes(plate: &Document, nodes: Vec<Node>) -> Vec<Node> {
 fn darkened_plate(plate: &Document) -> Document {
     let mut out = plate.clone();
     let symbols = out.symbols.iter_mut().map(|s| &mut s.art);
-    let tiles = out.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
+    let tiles = out.patterns.iter_mut().flat_map(|p| p.color_roots_mut());
     darken_plate_nodes(plate, out.layers.iter_mut().chain(symbols).chain(tiles));
     out
 }
@@ -3450,8 +3451,9 @@ fn mostly_colored(cells: &[bool], area: [Point; 4]) -> bool {
 /// document in CMYK with `cmyk`. The image has no spot plates and no profile of its own but the
 /// document's CMYK profile, unless the file converts the images that carry it
 /// ([`FlattenOptions::converts_profiled_images`]), or sRGB where the file has no RGB images
-/// ([`FlattenOptions::separates_images`]). Returns row-major color flags at the grid crossings for
-/// compatible images. The PDF writer can write gray RGB images with black ink alone.
+/// ([`FlattenOptions::separates_images`]) and the active RGB space is sRGB too. Returns row-major color
+/// flags at the grid crossings for compatible images. The PDF writer can write gray RGB images with
+/// black ink alone.
 fn colored_cells(blob: &ImageBlob, cmyk: bool, o: &FlattenOptions) -> Option<Vec<bool>> {
     /// How far apart the channels of a cell with a color are.
     const COLORED: u8 = 4;
@@ -3579,11 +3581,10 @@ fn flatten_group(
     let whole = o.balance <= 0.0 && !o.clip_complex_regions;
     // Nor does one that splits into more regions than the balance allows: the build stops at the
     // first region past the limit.
-    let (regions, over) = match o.region_limit().filter(|_| !every_region()) {
-        _ if whole => (vec![], false),
-        Some(limit) => po::regions_within(&b.shapes, limit).map_or((vec![], true), |r| (r, false)),
-        None => (po::regions(&b.shapes), false),
-    };
+    let limit = o.region_limit().filter(|_| !every_region());
+    let made = if whole { Some(Arc::default()) } else { kept_regions(&b.shapes, limit) };
+    let over = made.is_none();
+    let regions = made.unwrap_or_default();
     // An arrangement that failed (degenerate or too complex geometry) leaves only rasterizing. An
     // opaque image, or one `clip_art` clips, is then clipped to the art's outlines, and art without
     // an area paints nothing. The art that stays is not in the image.
@@ -5151,10 +5152,8 @@ pub fn coverage_document(doc: &Document, art: &[Node]) -> (Document, bool) {
     for n in &mut cover {
         opaque(n);
     }
-    for p in &mut coverage_doc.patterns {
-        for n in &mut p.art {
-            opaque(Arc::make_mut(n));
-        }
+    for n in coverage_doc.patterns.iter_mut().flat_map(|p| p.color_roots_mut()) {
+        opaque(Arc::make_mut(n));
     }
     (isolated_doc(&coverage_doc, cover), false)
 }

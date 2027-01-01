@@ -2819,6 +2819,17 @@ mod tests {
         assert_eq!(updated["color"], "#00ff00", "an edited color replaces the recorded one");
     }
 
+    /// The command reads inks above 1 as percent, and the Color row shows the color that it draws the dots in.
+    #[test]
+    fn vector_halftone_settings_show_the_color_that_the_command_draws() {
+        use craft::ui::patterns::form_dialogs::HostedParamDialog;
+
+        let (mut app, entry) = recorded_halftone(json!({ "frequency": 15.0, "color": { "model": "cmyk", "c": 50, "m": 0, "y": 0, "k": 0 } }));
+        let dialog = open_halftone(&mut app, entry);
+        let shown = app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(dialog).unwrap().fields().color("color"));
+        assert_eq!(shown, Some(crate::dialogs::row_color::shown(&Color::cmyk(0.5, 0.0, 0.0, 0.0))));
+    }
+
     #[test]
     fn record_on_start_menu_item_toggles_pref() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
