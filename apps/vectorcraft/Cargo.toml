@@ -156,7 +156,7 @@ libc = "0.2"
 # The display's color profile over D-Bus (src/display_profile.rs). MIT, already in the build through
 # accesskit. Pinned exactly: review the diff before bumping.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
-zbus = "=5.19.2"
+zbus = "=5.19.3"
 # Closes the app's X11 windows before quitting (src/quit_windows.rs), on the BSDs as on Linux.
 x11rb = { version = "0.13", default-features = false }
 
