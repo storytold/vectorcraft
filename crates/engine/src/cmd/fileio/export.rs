@@ -1447,7 +1447,7 @@ fn node_image_bytes_match(doc: &Document, n: &Node, filter: Option<&dyn Fn(&Node
 /// `check` is given the art over [`with_overlapping_art`]'s areas instead (the whole document if
 /// that list is empty), and its prepared images are checked over `regions`. The notes of
 /// [`contour_warnings_over`], or with a flattener [`flattened_contour_warnings_over`], follow when
-/// `prepare` drew a contour gradient that calls for one.
+/// `prepare` drew a contour gradient that calls for one. What `check` draws counts no cut brush stroke.
 /// Writers that prepare the raster effects of more art than they write use it to warn only about
 /// the art they write.
 pub(super) fn with_band_warning_over<R>(
@@ -1473,19 +1473,52 @@ pub(super) fn with_band_warning_over<R>(
         return (out, warnings);
     }
     let shared = shared(&out);
-    if drew {
-        let prepare_regions = shared.map_or_else(|| regions.to_vec(), |(ppi, omits)| with_overlapping_art(written, regions, ppi, omits));
-        if band_fallback_over(written, &prepare_regions, regions, hidden, Some(prepared), &check) {
-            warnings.push(RASTERIZE_BAND_FALLBACK);
+    // `check` can draw art that only overlaps the art over the regions.
+    vectorcraft_brush::without_counting_cuts(|| {
+        if drew {
+            let prepare_regions = shared.map_or_else(|| regions.to_vec(), |(ppi, omits)| with_overlapping_art(written, regions, ppi, omits));
+            if band_fallback_over(written, &prepare_regions, regions, hidden, Some(prepared), &check) {
+                warnings.push(RASTERIZE_BAND_FALLBACK);
+            }
         }
-    }
-    if drew_contours {
-        warnings.extend(match shared {
-            Some(flattener) => flattened_contour_warnings_over(written, regions, flattener, hidden, check),
-            None => contour_warnings_over(written, regions, hidden, check),
-        });
-    }
+        if drew_contours {
+            warnings.extend(match shared {
+                Some(flattener) => flattened_contour_warnings_over(written, regions, flattener, hidden, check),
+                None => contour_warnings_over(written, regions, hidden, check),
+            });
+        }
+    });
     (out, warnings)
+}
+
+/// What `prepare` returns, which prepares the raster effects of all of `doc`. The brush strokes it cuts at
+/// their limit ([`vectorcraft_brush::strokes_cut`]) count only when `again` cuts one too. `again` prepares
+/// the art of `doc` whose images can reach any of `regions`, with only the symbols and patterns that art
+/// uses, and runs only after a cut. A symbol, or a group with an effect, that reaches a region counts whole.
+/// An empty region list means the whole document. `hidden` says which hidden objects the file can hold.
+pub(crate) fn counting_cuts_over<R, T>(
+    doc: &Document,
+    regions: &[craft_geom::Rect],
+    hidden: HiddenArtwork,
+    prepare: impl FnOnce() -> R,
+    again: impl FnOnce(&Document) -> T,
+) -> R {
+    use vectorcraft_brush::{restore_strokes_cut, strokes_cut};
+
+    let before = strokes_cut();
+    let out = prepare();
+    if strokes_cut() == before || regions.is_empty() {
+        return out;
+    }
+    // The image of an effect goes past what the art paints by this room, 2 pt and part of a pixel.
+    let room = doc.raster_effects.add_around + 3.0;
+    let near: Vec<_> = regions.iter().map(|r| r.inflate(room, room)).collect();
+    // [`raster_art_over_any`] would keep groups with effects and symbol instances wherever they are.
+    let artwork = art_over_any(doc, &near);
+    let used = without_unused_resources(&artwork, hidden);
+    restore_strokes_cut(before);
+    vectorcraft_render::without_rasterize_band_fallbacks(|| without_lobe_fallback(|| again(used.as_ref().unwrap_or(&artwork))));
+    out
 }
 
 /// The notes for the contour gradients that `prepare` draws into images with their first stop or at a
@@ -1658,6 +1691,142 @@ fn flatten_warning_overlap_keeps_whole_groups_and_both_margins() {
     for (omits_clear, right) in [(true, 44.0), (false, 62.0)] {
         let areas = with_overlapping_art(&doc, &[region], 72.0, omits_clear);
         assert_eq!(areas, vec![region, Rect::new(9.75, 0.0, right, 10.0)], "{omits_clear}");
+    }
+}
+
+/// Looking for the art that reaches an exported region counts no cut of a brush stroke outside it.
+#[test]
+fn flatten_warning_overlap_counts_no_cut_brush_stroke() {
+    use craft_geom::Rect;
+
+    let doc = crate::cmd::webexport::scatter_stroke_at_limit();
+    // The stroke runs along y = 20.
+    let region = Rect::new(0.0, 50.0, 100.0, 100.0);
+    let before = vectorcraft_brush::strokes_cut();
+    let areas = with_overlapping_art(&doc, &[region], 72.0, true);
+    assert_eq!(areas, vec![region, region.inflate(1.0, 1.0)]);
+    assert_eq!(vectorcraft_brush::strokes_cut(), before);
+}
+
+/// Preparing all of a document counts a cut brush stroke only when the art over the regions has one, and
+/// prepares that art only after a cut. The art can be a path, a group with an effect or a symbol with one.
+#[test]
+fn prepared_brush_cuts_count_over_the_regions_only() {
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_brush::{restore_strokes_cut, strokes_cut};
+    use vectorcraft_doc::{Appearance, Effect};
+
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 1, "y": 1, "blur": 0}), visible: true };
+    let (on, off, beside) = (Rect::new(0.0, 0.0, 50.0, 50.0), Rect::new(60.0, 60.0, 90.0, 90.0), Rect::new(55.0, 20.0, 80.0, 40.0));
+    let counted = |kind: &str, add_around: f64, regions: &[Rect], cuts: bool| {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects.add_around = add_around;
+        let mut square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), Appearance::default_art());
+        let id = doc.alloc_id();
+        let art = if kind == "path" {
+            square.id = id;
+            square
+        } else {
+            let mut group = Node::group(id, vec![Arc::new(square)]);
+            group.appearance.effects.push(shadow.clone());
+            if kind == "symbol" {
+                group.id = doc.alloc_id();
+                doc.symbols.push(Symbol { name: "Art".into(), art: Arc::new(group), dynamic: false });
+                Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY })
+            } else {
+                group
+            }
+        };
+        doc.insert(doc.default_layer(), 0, art).unwrap();
+        let prepared = std::cell::Cell::new(0);
+        let draw = |d: &Document| {
+            prepared.set(prepared.get() + 1);
+            if cuts && d.node(id).is_some() {
+                restore_strokes_cut(strokes_cut() + 1);
+            }
+        };
+        let before = strokes_cut();
+        counting_cuts_over(&doc, regions, HiddenArtwork::Omitted, || draw(&doc), draw);
+        let cut = strokes_cut() - before;
+        restore_strokes_cut(before);
+        (cut, prepared.get())
+    };
+    for kind in ["path", "group", "symbol"] {
+        let counts = |regions: &[Rect], cuts: bool| counted(kind, 0.0, regions, cuts);
+        assert_eq!([counts(&[on], true), counts(&[off], true), counts(&[], true), counts(&[on], false)], [(1, 2), (0, 2), (1, 1), (0, 1)], "{kind}");
+        // The room that Document Raster Effects Settings adds around the art reaches the region.
+        assert_eq!([0.0, 20.0].map(|add_around| counted(kind, add_around, &[beside], true)), [(0, 2), (1, 2)], "{kind}");
+    }
+}
+
+/// Drawing the art over the regions again, to tell whether a warning is for it, counts no cut brush stroke.
+#[test]
+fn checking_an_export_warning_counts_no_cut_brush_stroke() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_brush::{restore_strokes_cut, strokes_cut};
+    use vectorcraft_color::{Color, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use vectorcraft_doc::{Appearance, Effect};
+
+    let mut doc = Document::new(200.0, 200.0);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let contour = Some(ContourGradient { distance: 80.0, ..Default::default() });
+    let paint = GradientPaint { contour, ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) };
+    let look = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+    let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), look);
+    let params = json!({"useDocumentResolution": false, "resolution": 72});
+    art.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+    doc.insert(doc.default_layer(), 0, art).unwrap();
+
+    let before = strokes_cut();
+    let checks = std::cell::Cell::new(0);
+    let flatten = crate::cmd::rasterfx::flatten_raster_effects;
+    let check = |art: &Document| {
+        checks.set(checks.get() + 1);
+        restore_strokes_cut(strokes_cut() + 1);
+        flatten(art)
+    };
+    let regions = [doc.artboards[0].rect];
+    let (_, warnings) = vectorcraft_render::with_contour_work_limit(1 << 14, || {
+        with_band_warning_over(&doc, &doc, &regions, HiddenArtwork::Omitted, || flatten(&doc), |_| None, check)
+    });
+    assert_eq!(warnings, [vectorcraft_render::effects::contour::ContourRaster::REDUCED_WARNING]);
+    assert_eq!((checks.get(), strokes_cut() - before), (1, 0));
+}
+
+/// A file of one artboard reports a cut brush stroke with a raster effect only when it is on that
+/// artboard, though some writers prepare the effects of the whole document.
+#[test]
+fn files_of_one_artboard_report_only_its_cut_brush_strokes_with_effects() {
+    use craft_geom::Rect;
+    use vectorcraft_doc::Effect;
+
+    // The stroke is on the first artboard.
+    let mut doc = crate::cmd::webexport::scatter_stroke_at_limit();
+    doc.raster_effects_ppi = 72.0;
+    let mut second = doc.artboards[0].clone();
+    second.id += 1;
+    second.rect = Rect::new(700.0, 0.0, 800.0, 100.0);
+    doc.artboards.push(second);
+    let layer = Arc::make_mut(&mut doc.layers[0]);
+    let stroke = Arc::make_mut(&mut layer.children_mut().unwrap()[0]);
+    stroke.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+
+    for (format, options) in [
+        ("pdf", json!({})),
+        ("pdf", json!({"compatibility": "1.3"})),
+        ("eps", json!({"previewFormat": "none", "thumbnails": false})),
+        ("emf", json!({})),
+        ("svg", json!({"preserveEditing": false})),
+        ("png", json!({})),
+        ("psd", json!({})),
+    ] {
+        let reports = [0, 1].map(|artboard| {
+            let mut params = options.clone();
+            params["artboard"] = json!(artboard);
+            let (_, warnings) = super::encode::encode_with_warnings(&doc, format, &params).unwrap();
+            warnings.iter().filter(|w| *w == vectorcraft_brush::STROKE_CUT).count()
+        });
+        assert_eq!(reports, [1, 0], "{format} {options}");
     }
 }
 

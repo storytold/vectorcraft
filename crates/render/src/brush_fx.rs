@@ -46,6 +46,15 @@ pub(crate) struct Entry {
     overprints: Option<Arc<DiscardWhite>>,
     /// Whether the art of an overprinting stroke holds one of those whites.
     knocks_out: bool,
+    /// The cuts at the stroke limit counted while the pieces were made. Each use of the entry counts
+    /// them again ([`add_brush_cuts`]).
+    brush_cuts: u64,
+}
+
+/// Counts `n` more brush strokes cut at the limit ([`vectorcraft_brush::strokes_cut`]), for art
+/// drawn from a cache.
+pub(crate) fn add_brush_cuts(n: u64) {
+    vectorcraft_brush::restore_strokes_cut(vectorcraft_brush::strokes_cut().wrapping_add(n));
 }
 
 /// What [`Renderer::brush_pieces`] gives.
@@ -499,7 +508,7 @@ pub(crate) fn art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     if !measures_brush_art(n) {
         return None;
     }
-    vectorcraft_brush::expand(symbols.document(), n)?.visual_bounds_with(symbols)
+    vectorcraft_brush::without_counting_cuts(|| vectorcraft_brush::expand(symbols.document(), n))?.visual_bounds_with(symbols)
 }
 
 /// Do the cull bounds of `n` depend on brush definitions: does it, or an object in it, have a
@@ -619,8 +628,8 @@ impl Renderer {
         {
             self.brushes.measured += 1;
         }
-        let BrushPieces { pieces, .. } = self.brush_pieces(f, n, bp, st, source)?;
-        // Drawing the art notes any stroke lobe fallback in it.
+        // Drawing the art counts its cuts at the stroke limit and notes any stroke lobe fallback in it.
+        let BrushPieces { pieces, .. } = vectorcraft_brush::without_counting_cuts(|| self.brush_pieces(f, n, bp, st, source))?;
         let area = crate::effects::stroke::without_lobe_fallback(|| {
             let bounds = crate::fx::pieces_bounds(f.symbols, &pieces)?;
             let outline = outlined.then(|| {
@@ -657,6 +666,7 @@ impl Renderer {
             && e.stroke == *st
             && e.path == *bp
         {
+            add_brush_cuts(e.brush_cuts);
             return Some(BrushPieces { pieces: e.pieces.clone(), kept: true, knocks_out: e.knocks_out });
         }
         #[cfg(test)]
@@ -666,7 +676,9 @@ impl Renderer {
         // Separations Preview has changed the stroke's paint to that of the visible plates, so the art is
         // made from the paint it had before and separated then.
         let own = st.plate_source.as_deref().filter(|_| separation.is_some()).map(|paint| StrokeLayer { paint: paint.clone(), ..st.clone() });
+        let cuts_before = vectorcraft_brush::strokes_cut();
         let mut made = vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, own.as_ref().unwrap_or(st));
+        let brush_cuts = vectorcraft_brush::strokes_cut().wrapping_sub(cuts_before);
         // Before the overprints: a paint whose mode becomes Normal overprints as any other.
         if crate::proof::shows_spot_plates_alone(f.opts) {
             made.iter_mut().for_each(crate::proof::blend_generated_on_spot_plates);
@@ -692,8 +704,18 @@ impl Renderer {
         let pieces = Arc::new(pieces);
         let inlines = if vectorcraft_brush::is_sized_by_type(&brush) { InlineSizes::of_all(f.doc, brush.art()) } else { InlineSizes::default() };
         let bytes = size_of::<Entry>() + lru::path_bytes(bp) + inlines.bytes() + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
-        let entry =
-            Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions, inlines, separation, overprints, knocks_out };
+        let entry = Entry {
+            path: bp.clone(),
+            stroke: st.clone(),
+            brush,
+            pieces: pieces.clone(),
+            definitions,
+            inlines,
+            separation,
+            overprints,
+            knocks_out,
+            brush_cuts,
+        };
         let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
         Some(BrushPieces { pieces, kept, knocks_out })
     }

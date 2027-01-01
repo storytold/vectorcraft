@@ -1832,12 +1832,14 @@ impl DecodeMark {
 }
 
 /// What drawing has counted on this thread for the warnings of an export ([`decode_failures`],
-/// [`rasterize_band_fallbacks`](crate::rasterize_band_fallbacks) and
-/// [`uncut_strokes`](crate::addons::halftone::uncut_strokes)) when art that may be discarded is started.
+/// [`rasterize_band_fallbacks`](crate::rasterize_band_fallbacks),
+/// [`uncut_strokes`](crate::addons::halftone::uncut_strokes) and
+/// [`strokes_cut`](vectorcraft_brush::strokes_cut)) before drawing art that may be discarded.
 pub struct DrawMark {
     decoded: DecodeMark,
     bands: u64,
     strokes: u64,
+    brush_cuts: u64,
 }
 
 /// The export warnings that a cached draw reports whenever its result is used.
@@ -1846,6 +1848,7 @@ pub(crate) struct DrawWarnings {
     decoded: DecodeFailures,
     bands: u64,
     strokes: u64,
+    brush_cuts: u64,
 }
 
 impl DrawWarnings {
@@ -1858,31 +1861,43 @@ impl DrawWarnings {
         self.decoded.has_more_room()
     }
 
+    /// Count the warnings from this draw again.
     pub(crate) fn replay(&self) {
         self.decoded.count_again();
         crate::fx::add_rasterize_band_fallbacks(self.bands);
         crate::addons::halftone::add_uncut_strokes(self.strokes);
+        crate::brush_fx::add_brush_cuts(self.brush_cuts);
     }
 
+    /// Combine the warnings from two draws.
     pub(crate) fn combine(self, other: Self) -> Self {
         Self {
             decoded: self.decoded.combine(other.decoded),
             bands: self.bands.wrapping_add(other.bands),
             strokes: self.strokes.wrapping_add(other.strokes),
+            brush_cuts: self.brush_cuts.wrapping_add(other.brush_cuts),
         }
     }
 }
 
 impl DrawMark {
+    /// Record the current drawing warning counts.
     pub fn now() -> Self {
-        Self { decoded: DecodeMark::now(), bands: crate::rasterize_band_fallbacks(), strokes: crate::addons::halftone::uncut_strokes() }
+        Self {
+            decoded: DecodeMark::now(),
+            bands: crate::rasterize_band_fallbacks(),
+            strokes: crate::addons::halftone::uncut_strokes(),
+            brush_cuts: vectorcraft_brush::strokes_cut(),
+        }
     }
 
+    /// The drawing warnings counted since this mark.
     pub(crate) fn warnings(&self) -> DrawWarnings {
         DrawWarnings {
             decoded: DecodeFailures::since(self.decoded.count),
             bands: crate::rasterize_band_fallbacks().wrapping_sub(self.bands),
             strokes: crate::addons::halftone::uncut_strokes().wrapping_sub(self.strokes),
+            brush_cuts: vectorcraft_brush::strokes_cut().wrapping_sub(self.brush_cuts),
         }
     }
 
@@ -1897,6 +1912,7 @@ impl DrawMark {
         self.decoded.restore();
         crate::fx::restore_rasterize_band_fallbacks(self.bands);
         crate::addons::halftone::restore_uncut_strokes(self.strokes);
+        vectorcraft_brush::restore_strokes_cut(self.brush_cuts);
     }
 }
 
