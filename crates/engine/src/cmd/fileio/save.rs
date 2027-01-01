@@ -2040,12 +2040,13 @@ impl SaveJob {
         false
     }
 
-    /// The files of a native save that other documents can place, under the names it wrote them to: the
-    /// document's own file, then the files of its artboards. None for a save in another format.
+    /// Lists the requested and resolved paths of the files of a native save. The document's requested
+    /// path comes first. A save in another format has no placeable files.
     fn placeable_files(&self) -> Vec<String> {
         let Some(own) = self.plan.path.as_ref().filter(|_| matches!(self.plan.format.id, "vectorcraft" | "template")) else { return vec![] };
         let written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
-        std::iter::once(own).chain(written.iter().map(|file| &file.named).filter(|file| *file != own)).cloned().collect()
+        let mut seen = std::collections::HashSet::new();
+        std::iter::once(own).chain(written.iter().flat_map(|file| [&file.named, &file.path])).filter(|path| seen.insert(*path)).cloned().collect()
     }
 
     /// Finish the save for document `uid` if it is still open. End its Data Recovery copy once

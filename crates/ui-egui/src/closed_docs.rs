@@ -294,6 +294,14 @@ fn read_again(app: &mut VectorcraftApp, uid: u64, path: &str, changed: bool) -> 
     r
 }
 
+/// Sets aside the closed documents being read from `path` while `open` runs.
+pub(crate) fn without_reading<T>(app: &mut VectorcraftApp, path: &str, open: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
+    let reading: Vec<_> = app.closed_docs.reading.extract_if(.., |read| read.path == path).collect();
+    let result = open(app);
+    app.closed_docs.reading.extend(reading);
+    result
+}
+
 /// A document has opened from a file in tab `index`: when it is a closed document being read again,
 /// it goes to that one's tab place and takes its view. While the file is still being read to open, the
 /// document comes from another request for it, such as one with import options, and stays where it is.

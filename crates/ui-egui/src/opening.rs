@@ -461,8 +461,7 @@ pub(crate) fn continue_read(
     track(app, path, Reading { version, ..reading }, scope, template, hidden, then)
 }
 
-/// The reads of a file that another program has replaced since they read it ([`take_outdated`]). They stop when this is
-/// dropped.
+/// Holds reads of one previous version of a file ([`take_outdated`]). They stop when this is dropped.
 #[derive(Default)]
 pub(crate) struct Outdated {
     pending: Vec<Pending>,
@@ -528,8 +527,20 @@ pub(crate) fn take_outdated(app: &mut VectorcraftApp, path: &str, canonical: Opt
     if pending.iter().any(|p| reads(p) && current(p.version)) || converting.iter().any(|c| converts(c) && current(noted(c))) {
         return None;
     }
-    let pending: Vec<_> = pending.extract_if(.., |p| reads(p)).collect();
-    let converting: Vec<_> = converting.extract_if(.., |c| converts(c)).collect();
+    let pending: Vec<_> = pending
+        .extract_if(.., |p| reads(p))
+        .map(|mut p| {
+            p.replaces = Outdated::default();
+            p
+        })
+        .collect();
+    let converting: Vec<_> = converting
+        .extract_if(.., |c| converts(c))
+        .map(|mut c| {
+            c.replaces = Outdated::default();
+            c
+        })
+        .collect();
     let stamps = converting.iter().filter_map(|c| Some((c.path.clone()?, noted(c)))).collect();
     let read: Vec<_> = pending.iter().map(|p| p.path.as_str()).chain(converting.iter().filter_map(|c| c.path.as_deref())).collect();
     let reopens = crate::closed_docs::follow_replacement(app, path, &read);

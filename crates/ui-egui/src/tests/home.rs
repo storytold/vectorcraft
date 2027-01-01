@@ -428,7 +428,7 @@ fn reopening_a_converted_file_replaced_while_its_options_were_asked_reads_it_aga
         if replaced {
             write_dated(&path, &replacement, 2);
         }
-        assert_eq!(crate::io::open_file(&mut app, &path, false).unwrap(), Value::Null);
+        assert_eq!(crate::io::open_file(&mut app, &path, false).unwrap(), json!(null));
         assert_eq!(reads.get(), 1);
         // All checks Import PDF Pages as Links, an import option; without it OK gives none.
         answer_dialog(&mut app, options, &[("linkPages", json!(false))], true);

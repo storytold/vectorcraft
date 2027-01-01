@@ -2428,7 +2428,8 @@ fn export_write_error(path: &str, error: String) -> String {
     if error.starts_with(vectorcraft_engine::CHANGED_ON_DISK) || error.contains(path) { error } else { format!("{path}: {error}") }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod staging_tests {
     use super::StagedFiles;
 
@@ -2524,7 +2525,7 @@ mod staging_tests {
         for (automated, late) in [(true, false), (true, true), (false, false)] {
             let dir = vectorcraft_testkit::TempDir::new("mesh-export-link");
             let folder = dir.to_string_lossy().into_owned();
-            let [own, first, link] = ["own.svg", "Solid.mtl", "Solid.obj"].map(|name| format!("{folder}/{name}"));
+            let [own, first, link] = ["own.svg", "Solid.mtl", "Solid.obj"].map(|name| dir.join(name).to_string_lossy().into_owned());
             let (before, place) = (first.clone(), link.clone());
             let write = move |path: &str, bytes: &[u8]| {
                 std::fs::write(path, bytes).map_err(|e| e.to_string())?;
@@ -2593,7 +2594,7 @@ mod staging_tests {
         for late in [false, true] {
             let dir = vectorcraft_testkit::TempDir::new("mesh-export-approved-link");
             let folder = dir.to_string_lossy();
-            let [own, first, link] = ["own.svg", "Solid.mtl", "Solid.obj"].map(|name| format!("{folder}/{name}"));
+            let [own, first, link] = ["own.svg", "Solid.mtl", "Solid.obj"].map(|name| dir.join(name).to_string_lossy().into_owned());
             let place = link.clone();
             let services = crate::Services {
                 exists: Some(Arc::new(|p| Path::new(p).exists())),
@@ -2653,11 +2654,11 @@ mod staging_tests {
         });
     }
 
-    /// Runs `export` for automation, which gets the folder, the paths of its two files and the document's file. The second
+    /// Runs `put` for automation, which gets the folder, the paths of its two files and the document's file. The second
     /// path was a link to that file when the export started and is free when it writes. Another program puts its file
     /// there once the first file is written: the export tells that the file changed and asks nothing.
     fn keeps_a_file_that_appears(
-        export: impl FnOnce(&mut super::VectorcraftApp, &str, &str, &str, super::OwnTarget) -> Result<serde_json::Value, String>,
+        put: impl FnOnce(&mut super::VectorcraftApp, &str, &str, &str, super::OwnTarget) -> Result<serde_json::Value, String>,
     ) {
         use super::*;
         use std::io::{ErrorKind, Write};
@@ -2666,7 +2667,7 @@ mod staging_tests {
         const OTHER: &[u8] = b"another program's version";
         let dir = vectorcraft_testkit::TempDir::new("export-exclusive-link");
         let folder = dir.to_string_lossy();
-        let [own, first, link] = ["own.svg", "Solid.mtl", "Solid.obj"].map(|name| format!("{folder}/{name}"));
+        let [own, first, link] = ["own.svg", "Solid.mtl", "Solid.obj"].map(|name| dir.join(name).to_string_lossy().into_owned());
         let (before, place) = (first.clone(), link.clone());
         let services = crate::Services {
             exists: Some(Arc::new(|p| Path::new(p).exists())),
@@ -2689,7 +2690,7 @@ mod staging_tests {
         let result = file_asks::as_automated(&mut app, true, |app| {
             let own_file = before_mesh_files(app, &json!({"folder": folder}));
             std::fs::remove_file(&link).unwrap();
-            export(app, &folder, &first, &link, own_file)
+            put(app, &folder, &first, &link, own_file)
         });
         assert!(result.is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)));
         assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());

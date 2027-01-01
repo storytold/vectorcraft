@@ -23,7 +23,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -5365,10 +5365,29 @@ fn stored_link(link: &LinkInfo) -> (String, Option<String>) {
     (link.path.clone(), link.relative.clone())
 }
 
-/// Whether `link` resolves to one of `paths` within the caller's read scope. On Windows the letter case of
-/// paths does not count ([`super::findfiles::same_path`]).
-fn leads_to(st: &crate::DocState, link: &LinkInfo, paths: &[String]) -> bool {
-    let is_one = |place: String| paths.iter().any(|path| super::findfiles::same_path(Path::new(&place), Path::new(path)));
+/// Indexes saved paths for exact stored names and for filesystem path comparisons.
+struct SavedPaths<'a> {
+    stored: HashSet<&'a str>,
+    paths: HashSet<&'a Path>,
+    keys: HashSet<Cow<'a, Path>>,
+}
+
+impl<'a> SavedPaths<'a> {
+    fn new(paths: impl IntoIterator<Item = &'a str>) -> Self {
+        let stored: HashSet<_> = paths.into_iter().collect();
+        let paths: HashSet<_> = stored.iter().copied().map(Path::new).collect();
+        let keys = if cfg!(windows) { stored.iter().copied().map(Path::new).map(super::findfiles::path_key).collect() } else { HashSet::new() };
+        Self { stored, paths, keys }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.paths.contains(path) || (cfg!(windows) && self.keys.contains(super::findfiles::path_key(path).as_ref()))
+    }
+}
+
+/// Whether `link` resolves to one of `paths` within the caller's read scope.
+fn leads_to(st: &crate::DocState, link: &LinkInfo, paths: &SavedPaths<'_>) -> bool {
+    let is_one = |place: String| paths.contains(Path::new(&place));
     let base = LinkBase::of(st);
     places(link, base).any(is_one) && as_caller(st, || located_path(link, base)).is_some_and(is_one)
 }
@@ -5383,10 +5402,10 @@ struct PlacedTargets {
 }
 
 /// The placements that store one of `paths` or resolve there, with those in the art of symbol variants.
-fn placed_targets(st: &crate::DocState, paths: &[String]) -> PlacedTargets {
+fn placed_targets(st: &crate::DocState, paths: &SavedPaths<'_>) -> PlacedTargets {
     let mut found = PlacedTargets::default();
     with_brush_art(&st.doc).visit_placed(|node, placed| {
-        let stores = paths.contains(&placed.link.path);
+        let stores = paths.stored.contains(placed.link.path.as_str());
         if stores || leads_to(st, &placed.link, paths) {
             found.found_elsewhere |= !stores;
             found.ids.push(node.id);
@@ -5405,13 +5424,14 @@ fn placed_targets(st: &crate::DocState, paths: &[String]) -> PlacedTargets {
 /// document's opener, may read ([`caller_roots`]), gives no warning.
 pub(crate) fn refresh_placed(s: &mut Session, saved: u64, paths: &[String]) -> Vec<String> {
     let paths: Vec<String> = paths.iter().map(|path| absolute_path(path)).collect();
+    let saved_paths = SavedPaths::new(paths.iter().map(String::as_str));
     let targets: Vec<_> = s
         .documents()
         .iter()
         .enumerate()
         .filter(|(_, st)| st.uid != saved)
         .filter_map(|(i, st)| {
-            let found = placed_targets(st, &paths);
+            let found = placed_targets(st, &saved_paths);
             (!found.ids.is_empty()).then_some((i, found))
         })
         .collect();
@@ -5428,9 +5448,9 @@ pub(crate) fn refresh_placed(s: &mut Session, saved: u64, paths: &[String]) -> V
         s.sync_front_profiles();
         let mut reasons = vec![];
         let refreshed = crate::file_access::confine(roots.as_ref(), || {
-            let readable: Vec<String> = paths.iter().filter(|path| crate::file_access::check_read(path).is_ok()).cloned().collect();
-            if readable.len() < paths.len() {
-                found = placed_targets(&s.documents()[i], &readable);
+            let readable: HashSet<&str> = saved_paths.stored.iter().copied().filter(|path| crate::file_access::check_read(path).is_ok()).collect();
+            if readable.len() < saved_paths.stored.len() {
+                found = placed_targets(&s.documents()[i], &SavedPaths::new(readable.iter().copied()));
             }
             if found.ids.is_empty() {
                 return Ok(());
@@ -5793,7 +5813,7 @@ fn refreshed_profile_note<'a>(d: &Document, g: &Group, read: &'a Read) -> Option
 fn update_where(
     s: &mut Session,
     ids: Option<Vec<NodeId>>,
-    files: Option<&[String]>,
+    files: Option<&HashSet<&str>>,
     matched: Option<Arc<StoredLinks>>,
     ahead: Option<UpdateRead>,
     unreadable: &mut Vec<String>,
@@ -5807,7 +5827,7 @@ fn update_where(
     let policies = fileio::ImagePolicies::of(&st.doc);
     let left_out = ahead.as_ref().map(UpdateRead::left_out).unwrap_or_default();
     let mut ahead = ahead.filter(|read| read.follows(st, &policies, ids.as_deref()));
-    let included = |g: &Group| files.is_none_or(|files| g.document.is_some() && files.contains(&g.link.path));
+    let included = |g: &Group| files.is_none_or(|files| g.document.is_some() && files.contains(g.link.path.as_str()));
     let places = match &mut ahead {
         Some(ahead) => ahead.take_places(),
         None => FilePlaces::find(&st.doc, ids.as_deref(), LinkBase::of(st), &included),
@@ -8218,6 +8238,19 @@ mod tests {
 
     use super::*;
     use crate::tests::links::{Folder, RED, png, session, write};
+
+    /// The saved-path index compares filesystem paths and retains their exact stored spellings.
+    #[test]
+    fn saved_paths_index_filesystem_paths_and_exact_link_names() {
+        let paths = SavedPaths::new(["/x/a.png", "/x/./a.png", r"\\?\C:\work\Σ.png", r"\\?\C:\work\report.ai."]);
+        assert_eq!(paths.stored.len(), 4);
+        assert_eq!(paths.paths.len(), 3);
+        assert!(paths.stored.contains("/x/./a.png"));
+        assert!(!paths.stored.contains("/x//a.png"));
+        assert!(paths.contains(Path::new("/x//a.png")));
+        assert_eq!(paths.contains(Path::new("c:/WORK/ς.PNG")), cfg!(windows));
+        assert!(!paths.contains(Path::new(r"C:\work\report.ai.")));
+    }
 
     /// A caller that may read no file sees a linked script by its file name, also where the path starts with a disk's
     /// name, and with no document open. A URL stays as it is.

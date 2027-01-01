@@ -228,7 +228,7 @@ fn a_document_being_read_keeps_its_place_when_its_file_is_read_again_by_another_
         (app.views[0].zoom, app.views[0].fitted) = (3.0, true);
         close(&mut app, 0);
         change_on_disk(&path);
-        let other = folder.join("sub/../a.vectorcraft").to_string_lossy().into_owned();
+        let other = folder.join("sub").join("..").join("a.vectorcraft").to_string_lossy().into_owned();
         crate::opening::tests::with_threads(|| {
             run(&mut app, LAST, json!({}));
             answer_changed(&mut app, PromptChoice::Alternate);
@@ -295,6 +295,61 @@ fn an_import_of_a_file_being_reopened_leaves_the_closed_tab_for_its_read() {
             assert_eq!(app.session.documents()[2].uid, imported);
         });
     }
+}
+
+/// A reopen in a profile question keeps its tab and view while another import of the path opens.
+#[test]
+fn a_reopen_waiting_for_its_profile_keeps_its_tab_and_view() {
+    use craft::color_ui::ui::ProfileMismatchDialog;
+
+    const CHILD: &str = "VECTORCRAFT_TEST_REOPEN_PROFILE";
+    if std::env::var_os(CHILD).is_none() {
+        // Color settings apply to the whole process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::reopen_closed::a_reopen_waiting_for_its_profile_keeps_its_tab_and_view", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed; 0 failed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+
+    let folder = TempDir::new("reopen-profile");
+    let mut app = app();
+    let path = saved(&mut app, &folder, "a.vectorcraft");
+    new_doc(&mut app, "B");
+    app.sync_views();
+    (app.views[0].zoom, app.views[0].fitted) = (3.0, true);
+    close(&mut app, 0);
+
+    let mut tagged = Session::new();
+    tagged.execute("file.new", &json!({"width": 80, "height": 60})).unwrap();
+    tagged.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    tagged.execute("edit.assignProfile", &json!({"rgb": vectorcraft_color::cms::WIDE_GAMUT_RGB})).unwrap();
+    std::fs::write(&path, vectorcraft_format::save_file(&tagged.doc().unwrap().doc)).unwrap();
+    run(&mut app, "edit.colorSettings", json!({"askMismatchOpen": true, "askMissingOpen": false, "rgbPolicy": "convert"}));
+
+    assert_eq!(run(&mut app, LAST, json!({})), json!({"pending": "reopenClosed"}));
+    answer_changed(&mut app, PromptChoice::Alternate);
+    assert!(app.pending_profile_open.is_some());
+    assert!(!crate::opening::reading_to_open(&app, &path));
+    assert_eq!(titles(&app), ["B"]);
+
+    std::fs::write(&path, crate::testing::clipboard::blue_png()).unwrap();
+    let imported = io::open_path_with(&mut app, &path, &json!({"textAs": "outlines"})).unwrap();
+    assert_eq!(imported["index"], 1);
+    assert_eq!(app.session.active_index(), Some(1));
+    assert_eq!(listed(&app), ["a.vectorcraft"]);
+    assert_ne!(app.views[1].zoom, 3.0);
+    let imported = app.session.active().unwrap().uid;
+
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(app.dialogs().unwrap().with(|h| h.confirm::<ProfileMismatchDialog>(&ctx)));
+    crate::dialogs::host::pump(&mut app, &ctx);
+    assert_eq!((app.session.active_index(), titles(&app).len(), listed(&app).len()), (Some(0), 3, 0));
+    assert_eq!(app.views[0].zoom, 3.0);
+    assert_eq!(app.session.documents()[2].uid, imported);
 }
 
 /// The records of a closed document's saves stay while it can be reopened, and go once it can't.

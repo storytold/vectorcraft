@@ -11071,6 +11071,14 @@ pub(crate) mod tests {
             d.placed_as_groups();
             assert!(!d.has_placed(), "a brush too: {with_brush}");
             let tile = d.pattern_edit.as_ref().and_then(|edit| edit.original.as_ref()).unwrap();
+            assert_eq!(tile.art[0].id, NodeId(14));
+            let mut ids = std::collections::HashSet::new();
+            for root in &tile.art {
+                crate::swatches::walk_with_masks(root, &mut |node| {
+                    assert!(ids.insert(node.id), "the original tile repeats object ID {:?}", node.id);
+                });
+            }
+            assert!(ids.len() > 1, "the placed artwork has its own objects");
             let art = tile.art.iter().chain(d.mounted_art.iter().map(|(n, _)| n));
             let groups: Vec<_> = art.map(|n| (matches!(n.kind, NodeKind::Group { .. }), n.knockout)).collect();
             assert_eq!(groups, [(true, Neutral), (true, Off)][..=usize::from(with_brush)]);

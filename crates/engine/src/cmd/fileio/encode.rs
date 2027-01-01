@@ -585,20 +585,36 @@ pub(super) fn art_page(
         return Ok(None);
     }
     let doc = &*doc.without_edit_modes();
-    let measure = |doc: &Document| bounds_without(&doc.with_open_fills_hidden().without_template_sublayers(), format, objects, &left_out);
-    let bounds = if prepares_its_files(format) { crate::cmd::place::document::measured_full(doc, base, measure) } else { measure(doc) };
-    let mut bounds = bounds.ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
-    if p.get(ART_PAGE_IS_ARTBOARD).and_then(Value::as_bool) == Some(true)
-        && let Some(artboard) = doc.artboards.first()
-    {
-        bounds = artboard.rect;
-    }
+    let bounds = art_page_region(cmd, format, doc, art_page_is_artboard(p), base, objects, left_out)?;
     let mut q = super::export::without_artboards(p);
     if let Some(o) = q.as_object_mut() {
         o.remove("useArtboards");
         o.remove(ART_PAGE_IS_ARTBOARD);
     }
     Ok(Some((single_artboard(doc, bounds, "Art"), q)))
+}
+
+fn art_page_is_artboard(p: &Value) -> bool {
+    p.get(ART_PAGE_IS_ARTBOARD).and_then(Value::as_bool) == Some(true)
+}
+
+/// Measures the visible art of a document outside editing modes and returns the export region.
+fn art_page_region(
+    cmd: &str,
+    format: &str,
+    doc: &Document,
+    artboard_region: bool,
+    base: LinkBase<'_>,
+    objects: bool,
+    left_out: impl Fn(&Node) -> bool,
+) -> Result<Rect> {
+    let measure = |doc: &Document| bounds_without(&doc.with_open_fills_hidden().without_template_sublayers(), format, objects, &left_out);
+    let bounds = if prepares_its_files(format) { crate::cmd::place::document::measured_full(doc, base, measure) } else { measure(doc) };
+    let mut bounds = bounds.ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
+    if artboard_region && let Some(artboard) = doc.artboards.first() {
+        bounds = artboard.rect;
+    }
+    Ok(bounds)
 }
 
 /// The bounds of the visible art of `doc` that a `format` file of the art's bounds draws, as
@@ -2093,17 +2109,33 @@ fn fitted_pixels(
     Ok((requested_scale, (width, height)))
 }
 
+/// Caches measured art page regions for the shared documents in a raster export.
+#[derive(Default)]
+pub(super) struct RasterArtPages(HashMap<(*const Document, bool), Rect>);
+
+impl RasterArtPages {
+    fn region(&mut self, doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Result<Rect> {
+        let artboard = art_page_is_artboard(p);
+        let key = (std::ptr::from_ref(doc), artboard);
+        if let Some(rect) = self.0.get(&key) {
+            return Ok(*rect);
+        }
+        let rect = crate::cmd::place::document::measured_full(doc, base, |full| {
+            art_page_region(C, f.id, &full.without_edit_modes(), artboard, base, false, |_| false)
+        })?;
+        self.0.insert(key, rect);
+        Ok(rect)
+    }
+}
+
 /// Refuses an export of `doc` in the raster format `f` with the params `p` when one of its images has a size
 /// that [`encode_all`] refuses, without drawing it. The files of the links are looked for from `base`.
-pub(super) fn check_raster_file(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Result<()> {
+pub(super) fn check_raster_file(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>, pages: &mut RasterArtPages) -> Result<()> {
     let o: RasterOptions = options(f, p)?;
     let (size, mut settings) = (o.pixel_size()?, o.settings(None, doc.raster_ppi())?);
     let regions = match raster_regions(doc, f, p)? {
         Some(regions) => regions,
-        None => {
-            let art = crate::cmd::place::document::measured_full(doc, base, |full| art_page(C, f.id, full, p, base, false, |_| false))?;
-            art.iter().flat_map(|(page, _)| &page.artboards).map(|board| board.rect).collect()
-        }
+        None => vec![pages.region(doc, f, p, base)?],
     };
     let mut held = 0;
     regions.into_iter().try_for_each(|region| fitted_pixels(f, region, size, &mut settings, &mut held).map(drop))

@@ -571,6 +571,31 @@ fn a_file_replaced_while_it_is_read_opens_as_it_is_now() {
     }
 }
 
+/// A replacement read keeps the preceding read and cancels the oldest one.
+#[test]
+fn repeated_replacement_reads_keep_one_fallback() {
+    let dir = crate::tests_folder::Folder::new("ui-opening-replaced-twice");
+    let file = dir.file("Poster.vectorcraft", &bytes("Old"));
+    let mut app = reading_app();
+    let mut read = || {
+        assert_eq!(crate::io::open_file(&mut app, &file, true).unwrap()["background"], true);
+        assert_eq!(app.opening.pending.len(), 1);
+        app.opening.pending[0].token.clone()
+    };
+    let oldest = read();
+    std::fs::write(&file, bytes("The intermediate poster")).unwrap();
+    let previous = read();
+    assert!(!oldest.is_cancelled(), "the first replacement keeps its predecessor");
+    std::fs::write(&file, bytes("The latest version of the poster")).unwrap();
+    read();
+
+    assert!(oldest.is_cancelled(), "the oldest read has stopped");
+    assert!(!previous.is_cancelled(), "the previous read can still finish");
+    let fallback = &app.opening.pending[0].replaces;
+    assert_eq!(fallback.pending.len(), 1);
+    assert!(fallback.pending[0].replaces.pending.is_empty());
+}
+
 /// A file that is asked for again by another path, and can't be opened by that path once it is decoded, opens as it was
 /// before, from the first path.
 #[cfg(unix)]

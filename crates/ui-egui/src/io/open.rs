@@ -1283,7 +1283,10 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         return Ok(r);
     }
     // A request with import options can open another document than the one being read.
-    if fileio::gives_import_options(p) || !being_read(app, path, canonical.as_deref()) {
+    if fileio::gives_import_options(p) {
+        return crate::closed_docs::without_reading(app, path, |app| read_to_open(app, path, background, p));
+    }
+    if !being_read(app, path, canonical.as_deref()) {
         return read_to_open(app, path, background, p);
     }
     // A file that was replaced since it was read is read again.

@@ -5093,7 +5093,7 @@ pub(super) struct WrittenFile {
     /// The path it was written to.
     pub(super) named: String,
     /// Its real path, or the path it was written to when that can't be found.
-    path: String,
+    pub(super) path: String,
     id: Option<(u64, u64)>,
 }
 
