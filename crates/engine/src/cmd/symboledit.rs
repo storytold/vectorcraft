@@ -134,7 +134,13 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
         if !crate::sanity::doc_sane(&trial, &sel) {
             return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));
         }
+        // In a batch, leaving a symbol that was only entered closes the batch's open edit. A new one takes the entry
+        // below and the steps after it, so that the batch is one undo step.
+        let batch = if s.batch_stash.is_some() { s.doc()?.interaction.as_ref().map(|it| it.label.clone()) } else { None };
         leave(s, &json!({}))?;
+        if let Some(label) = batch {
+            s.begin_interaction(&label)?;
+        }
     }
     if let Some(i) = s.doc()?.isolation {
         settle(s, true)?;
@@ -182,9 +188,9 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Keeps the edit in progress, such as a drag, as its own undo step before symbol editing is entered or left
-/// ([`super::settle_interaction`]). A batch goes on with its own step instead when the command makes an edit
-/// (`edits`) or the batch has made one, so that the whole batch is one undo step.
+/// Keeps the edit in progress, such as a drag, as its own undo step before isolation mode or symbol, pattern or opacity
+/// mask editing is entered or left ([`super::settle_interaction`]). A batch goes on with its own step instead when the
+/// command can make an edit (`edits`) or the batch has made one, so that the whole batch is one undo step.
 pub(crate) fn settle(s: &mut Session, edits: bool) -> Result<()> {
     let st = s.doc()?;
     let goes_on = |it: &crate::Interaction| edits || !it.swatch_edits.is_empty() || st.edited_apart_from_modes(&it.doc, &st.doc);
@@ -194,7 +200,8 @@ pub(crate) fn settle(s: &mut Session, edits: bool) -> Result<()> {
     super::settle_interaction(s)
 }
 
-/// [`settle`] before symbol editing is left. Leaving is an edit unless it takes the entering step back.
+/// [`settle`] before symbol, pattern or opacity mask editing is left. Leaving is an edit, except for symbol editing that
+/// was only entered: leaving then takes the entering step back.
 pub(crate) fn settle_to_leave(s: &mut Session) -> Result<()> {
     let edits = !only_entered(s.doc()?);
     settle(s, edits)

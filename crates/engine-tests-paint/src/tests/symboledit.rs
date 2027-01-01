@@ -544,6 +544,147 @@ fn a_batch_that_enters_and_redefines_or_deletes_the_symbol_is_one_undo_step() {
     }
 }
 
+/// A 400 × 300 document with the symbol "Box" made from a group of two squares and a third square beside it. → the
+/// session and the symbol's instance.
+fn instance_with_a_group() -> (Session, NodeId) {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    let [a, b, c] = [100, 150, 200].map(|x| id(&run(&mut s, "shape.rectangle", json!({"x": x, "y": 50, "width": 40, "height": 40}))).0);
+    run(&mut s, "select.set", json!({"ids": [a, b]}));
+    let group = id(&run(&mut s, "object.group", json!({})));
+    run(&mut s, "select.set", json!({"ids": [group.0, c]}));
+    let instance = id(&run(&mut s, "symbol.new", json!({"name": "Box"})));
+    (s, instance)
+}
+
+/// A batch that edits the symbol's art, isolates a group in it, edits the group and leaves is one undo step, whether the
+/// batch entered the mode or the mode was open before it. Its Undo gives the document from before the batch.
+#[test]
+fn a_batch_that_isolates_a_group_in_the_art_is_one_undo_step() {
+    for enters in [true, false] {
+        for leave in [&["symbol.exitEditing"][..], &["object.exitIsolation", "object.exitIsolation"]] {
+            let (mut s, instance) = instance_with_a_group();
+            let mut commands = vec![
+                json!({"command": "object.move", "params": {"dx": -10, "dy": 0}}),
+                json!({"command": "object.isolate"}),
+                json!({"command": "select.all"}),
+                json!({"command": "object.move", "params": {"dx": -10, "dy": 0}}),
+            ];
+            commands.extend(leave.iter().map(|command| json!({"command": command})));
+            if enters {
+                commands.insert(0, json!({"command": "symbol.edit", "params": {"id": instance.0}}));
+            } else {
+                run(&mut s, "symbol.edit", json!({"id": instance.0}));
+            }
+            let st = s.doc().unwrap();
+            let (before, steps) = (st.doc.clone(), st.history.undo.len());
+            run(&mut s, "command.batch", json!({"commands": commands}));
+            let st = s.doc().unwrap();
+            let after = st.doc.clone();
+            assert!(after.symbol_edit.is_none() && st.isolation.is_none(), "enters: {enters}, {leave:?}");
+            assert_eq!(st.history.undo.len(), steps + 1, "enters: {enters}, {leave:?}");
+            // The group is 20 further left and the square beside it 10.
+            assert!(close(bounds(&s, instance), Rect::new(80.0, 50.0, 230.0, 90.0)), "enters: {enters}, {leave:?}: {:?}", bounds(&s, instance));
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc().unwrap().doc, before, "enters: {enters}, {leave:?}: Undo");
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(s.doc().unwrap().doc, after, "enters: {enters}, {leave:?}: Redo");
+        }
+    }
+}
+
+/// A batch that isolates a group in the symbol's art and leaves without an edit adds no undo step. When the mode was open
+/// before the batch and the symbol only entered, leaving takes the entering step back.
+#[test]
+fn a_batch_that_isolates_a_group_in_the_art_without_an_edit_adds_no_undo_step() {
+    for enters in [true, false] {
+        for leave in [&["symbol.exitEditing"][..], &["object.exitIsolation", "object.exitIsolation"]] {
+            let (mut s, instance) = instance_with_a_group();
+            let st = s.doc().unwrap();
+            let (before, steps) = (st.doc.clone(), st.history.undo.len());
+            let mut commands = vec![json!({"command": "object.isolate"})];
+            commands.extend(leave.iter().map(|command| json!({"command": command})));
+            if enters {
+                commands.insert(0, json!({"command": "symbol.edit", "params": {"id": instance.0}}));
+            } else {
+                run(&mut s, "symbol.edit", json!({"id": instance.0}));
+            }
+            run(&mut s, "command.batch", json!({"commands": commands}));
+            let st = s.doc().unwrap();
+            assert_eq!((st.history.undo.len(), st.isolation), (steps, None), "enters: {enters}, {leave:?}");
+            assert_eq!(st.doc, before, "enters: {enters}, {leave:?}");
+        }
+    }
+}
+
+/// A batch that edits a symbol from an instance in an isolated group, leaves the mode and then leaves that group or
+/// isolates another object is one undo step. Its Undo gives the document from before the batch.
+#[test]
+fn a_batch_that_leaves_the_mode_and_the_isolated_group_around_it_is_one_undo_step() {
+    for isolates_another in [false, true] {
+        let (mut s, first, square) = instance_and_red_square();
+        let beside = id(&run(&mut s, "shape.rectangle", json!({"x": 10, "y": 100, "width": 20, "height": 20})));
+        run(&mut s, "select.set", json!({"ids": [first.0, beside.0]}));
+        let group = id(&run(&mut s, "object.group", json!({})));
+        run(&mut s, "object.isolate", json!({"id": group.0}));
+        let st = s.doc().unwrap();
+        let (before, steps) = (st.doc.clone(), st.history.undo.len());
+        let last = if isolates_another {
+            json!({"command": "object.isolate", "params": {"id": square.0}})
+        } else {
+            json!({"command": "object.exitIsolation"})
+        };
+        let commands = json!([
+            {"command": "symbol.edit", "params": {"id": first.0}},
+            {"command": "object.move", "params": {"dx": 10, "dy": 0}},
+            {"command": "symbol.exitEditing"},
+            last,
+        ]);
+        run(&mut s, "command.batch", json!({"commands": commands}));
+        let st = s.doc().unwrap();
+        let after = st.doc.clone();
+        assert_eq!(st.isolation, isolates_another.then_some(square));
+        assert_eq!(st.history.undo.len(), steps + 1, "isolates another: {isolates_another}");
+        assert!(close(bounds(&s, first), Rect::new(110.0, 50.0, 190.0, 90.0)), "isolates another: {isolates_another}: {:?}", bounds(&s, first));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, before, "isolates another: {isolates_another}: Undo");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, after, "isolates another: {isolates_another}: Redo");
+    }
+}
+
+/// A batch that goes on to edit another symbol is one undo step. Its Undo gives the document from before the batch, or
+/// the one from before the first symbol was entered when that symbol was only entered.
+#[test]
+fn a_batch_that_goes_on_to_edit_another_symbol_is_one_undo_step() {
+    for edited in [true, false] {
+        let (mut s, first, square) = instance_and_red_square();
+        run(&mut s, "select.set", json!({"ids": [square.0]}));
+        let dot = id(&run(&mut s, "symbol.new", json!({"name": "Dot"})));
+        let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let (mut before, mut steps) = state(&s);
+        run(&mut s, "symbol.edit", json!({"id": first.0}));
+        if edited {
+            run(&mut s, "object.move", json!({"dx": 10, "dy": 0}));
+            (before, steps) = state(&s);
+        }
+        let commands = json!([
+            {"command": "symbol.edit", "params": {"id": dot.0}},
+            {"command": "object.move", "params": {"dx": 0, "dy": 20}},
+            {"command": "symbol.exitEditing"},
+        ]);
+        run(&mut s, "command.batch", json!({"commands": commands}));
+        let (after, steps_after) = state(&s);
+        assert!(after.symbol_edit.is_none(), "edited: {edited}");
+        assert!(close(bounds(&s, dot), Rect::new(20.0, 220.0, 60.0, 260.0)), "edited: {edited}: {:?}", bounds(&s, dot));
+        assert_eq!(steps_after, steps + 1, "edited: {edited}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, before, "edited: {edited}: Undo");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, after, "edited: {edited}: Redo");
+    }
+}
+
 /// Leaving keeps the entering group's step when a joined scope commits a fill change or when
 /// canceling the scope restores a fill the group changed before the scope began.
 #[test]
