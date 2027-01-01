@@ -124,6 +124,9 @@ pub struct Session {
     /// The units the current workspace uses in place of Preferences ▸ Units ([`Session::unit`]);
     /// the UI sets them when a workspace becomes current. Never saved with the preferences.
     pub unit_overrides: units::UnitOverrides,
+    /// The Keyboard Increment the current workspace uses in place of Preferences ▸ General, in
+    /// points ([`Session::keyboard_increment`]), set and kept as [`Session::unit_overrides`] is.
+    pub keyboard_increment_override: Option<f64>,
     /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
     pub caps_lock: bool,
     /// Whether a `view.capsLock` call has set [`Session::caps_lock`]. The desktop app keeps a state set before its
@@ -851,8 +854,8 @@ pub use history::{
     BOOKMARK_THUMBNAIL_BYTES, BOOKMARK_THUMBNAIL_SIDE, Bookmark, History, HistoryEntry, NamedStep, SUBJECT_NAME_CHARS, StepSubject,
     default_history_budget,
 };
+pub use interaction::{ArtboardsAgain, Interaction, LastTransform, UndoGroup, UndoScope};
 pub(crate) use interaction::{HeldInteraction, PreviewCopies};
-pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
 pub use prefs::{
     CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference,
     UnreadPreference,
@@ -861,6 +864,6 @@ pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
-pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard, shell};
+pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard, session_files, shell};
 #[cfg(test)]
 mod tests;

@@ -620,7 +620,7 @@ fn a_chosen_glyph_needs_no_glyph_of_its_character() {
     let (db, face) = typed_db();
     let family = crate::test_fonts::TYPED_LIGATURES_FAMILY;
     let mut text = TextObject::point(Point::ZERO, "a\u{FFFD}b", style(family, &[]));
-    let lacking = |text: &TextObject| undrawn_in_runs(&text.runs, |st| db.style_face(st));
+    let lacking = |text: &TextObject| undrawn_in_text(text, |st| db.style_face(st));
     let plain = glyph_drawn_at(&db, &text, 1).expect("a glyph");
     assert_ne!(plain.0, face.id(), "another font has a glyph for it");
     assert_eq!(lacking(&text), ['\u{FFFD}']);
@@ -629,8 +629,7 @@ fn a_chosen_glyph_needs_no_glyph_of_its_character() {
     assert!(lacking(&text).is_empty());
     // The rest of a run that starts with it is read as before.
     let chosen = text.runs.iter().find(|r| r.style.glyph_alternate.is_some()).expect("the choice").style.clone();
-    let run = TextRun { text: "\u{FFFD}a\u{FFFD}".into(), style: chosen, inline: None };
-    assert_eq!(undrawn_in_runs(&[run], |st| db.style_face(st)), ['\u{FFFD}'], "the second one");
+    assert_eq!(lacking(&TextObject::point(Point::ZERO, "\u{FFFD}a\u{FFFD}", chosen)), ['\u{FFFD}'], "the second one");
     // Another version of the font does not draw the choice.
     edit::style_range(&mut text.runs, 1, 4, |st| {
         if let Some(choice) = &mut st.glyph_alternate {

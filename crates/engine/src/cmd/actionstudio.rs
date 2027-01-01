@@ -299,15 +299,28 @@ fn set_collapsed(s: &mut Session, p: &Value) -> Result<Value> {
 const STEP_FLAGS: [&str; 3] = ["standalonePaints", crate::cmd::fileio::RESTORED_SELECTION, crate::cmd::fileio::KEEP_NEW_ART_PAINTS];
 
 /// `command` with `params`, drawn by hand while Select Newly Drawn Objects is off, as the list
-/// records it with the preference on. The list leaves selection changes out, so the entries after a
-/// drawing act on the new art only when the drawing selects it. The `select: false` of a drawing
-/// and the steps that select the prior art again go, and a shape trail becomes the batch it was.
+/// records it with the preference on. The `select: false` of a drawing and the steps that restore
+/// the selection after it go, so later entries act on the new art. Restoring steps before the first
+/// drawing stay, since they can set up Draw Behind. With no drawing, all restoring steps go.
+/// A shape trail becomes the batch it was.
 pub(crate) fn selecting_new_art(command: &str, mut params: Value) -> (&str, Value) {
     let command = if command == "shape.drawTrail" { "command.batch" } else { command };
     if command != "command.batch" {
         crate::tooling::select_on_shape_draw(command, &mut params);
     } else if let Some(steps) = params.get_mut("commands").and_then(Value::as_array_mut) {
-        steps.retain(|step| step[crate::cmd::fileio::RESTORED_SELECTION] != true);
+        let mut before_draw = steps
+            .iter()
+            .position(|step| {
+                let command = step["command"].as_str().unwrap_or_default();
+                let draw = if command == "perspective.draw" { step["params"]["command"].as_str().unwrap_or_default() } else { command };
+                crate::tooling::draws_selectable_art(draw) || STROKES.contains(&command)
+            })
+            .unwrap_or_default();
+        steps.retain(|step| {
+            let keep = before_draw > 0 || step[crate::cmd::fileio::RESTORED_SELECTION] != true;
+            before_draw = before_draw.saturating_sub(1);
+            keep
+        });
         // A step of its own (`standalonePaints`) is a drawing on show or a command run on it. The
         // restoring steps put its selection back, so any `select: false` in it is the command's own.
         for step in steps.iter_mut().filter(|step| step["standalonePaints"] != true) {

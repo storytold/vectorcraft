@@ -2364,7 +2364,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     warnings.extend(links.warnings.iter().cloned());
     let index = s.add_document(doc, meta.path.clone());
     let st = s.doc_mut()?;
-    st.recovered = true;
+    st.mark_recovered();
     st.links_from = links_from;
     st.source_file = meta.source_file.clone();
     st.document_fonts = fonts;

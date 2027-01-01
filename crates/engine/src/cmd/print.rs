@@ -1107,6 +1107,7 @@ fn pages_by_artboards(doc: &Document, set: &PrintSettings) -> Result<Option<usiz
 /// Prepare the document of `request` and make its PDF or PostScript job.
 fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let PrintRequest {
         source,
         link_paths,

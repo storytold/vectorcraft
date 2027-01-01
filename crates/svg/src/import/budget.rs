@@ -562,12 +562,9 @@ impl<'a, 'i> Measure<'a, 'i> {
     fn with_sheets(xml: &'a roxmltree::Document<'i>, texts: impl Iterator<Item = &'a str>, cascade: css::Styles) -> Self {
         #[cfg(test)]
         USVG_TESTS.set((0, 0));
-        let mut ids = HashMap::new();
-        for n in xml.descendants() {
-            if let Some(id) = n.attribute("id") {
-                ids.entry(id).or_insert(n);
-            }
-        }
+        // Only a `<use>` and a `<tref>` ask for an element by its id.
+        let asks = xml.descendants().any(|n| matches!(svg_name(n), Some("use" | "tref")));
+        let ids = if asks { first_ids(xml) } else { HashMap::new() };
         let mut sheet = empty_sheet();
         for text in texts {
             sheet.parse_more(text);
@@ -585,6 +582,9 @@ impl<'a, 'i> Measure<'a, 'i> {
             tref_text: HashMap::new(),
             matching: true,
         };
+        if !asks {
+            return m;
+        }
         for u in xml.descendants().filter(|n| n.has_tag_name((SVG_NS, "use"))) {
             let Some(target) = m.target(u) else { continue };
             if u.ancestors().skip(1).any(|a| a == target) {
@@ -1238,6 +1238,35 @@ fn nests_past<'a, 'i>(m: &Measure<'a, 'i>, xml: &'a roxmltree::Document<'i>, dep
     false
 }
 
+/// The part of a [`Cost`] that [`walk_costs`] keeps for each element: the rest of it is 0 there.
+#[derive(Clone, Copy, Default)]
+struct Made {
+    elements: u64,
+    bytes: u64,
+    tests: u64,
+    rule_tests: u64,
+}
+
+impl Made {
+    fn of(Cost { elements, bytes, tests, rule_tests, .. }: Cost) -> Self {
+        Made { elements, bytes, tests, rule_tests }
+    }
+
+    fn cost(self) -> Cost {
+        let Made { elements, bytes, tests, rule_tests } = self;
+        Cost { elements, bytes, tests, rule_tests, ..Cost::default() }
+    }
+
+    fn add(self, other: Made) -> Self {
+        Made {
+            elements: self.elements.saturating_add(other.elements),
+            bytes: self.bytes.saturating_add(other.bytes),
+            tests: self.tests.saturating_add(other.tests),
+            rule_tests: self.rule_tests.saturating_add(other.rule_tests),
+        }
+    }
+}
+
 /// [`walk`], up to the first limit passed.
 fn walk_costs<'a, 'i>(m: &mut Measure<'a, 'i>, xml: &'a roxmltree::Document<'i>, left: Cost, depth: usize) -> Result<Cost, Past> {
     // First: its tests are bounded by what it finds, usvg's are not.
@@ -1250,65 +1279,75 @@ fn walk_costs<'a, 'i>(m: &mut Measure<'a, 'i>, xml: &'a roxmltree::Document<'i>,
     let past_rules = !m.sheet.rules.is_empty() && (reached(xml.root_element()) as u64).saturating_mul(m.sheet.rules.len() as u64) > left.rule_tests;
     m.matching = !past_rules;
     let (elements, bytes) = (left.elements, left.bytes);
-    let mut costs: HashMap<roxmltree::NodeId, Cost> = HashMap::new();
+    // Without an id that a `<use>` could show, each element is entered once: nothing is kept for another time.
+    let shows = !m.ids.is_empty();
+    let mut costs: HashMap<roxmltree::NodeId, Made> = HashMap::new();
     // The elements entered and not yet left: one entered again is a loop.
     let mut open: HashSet<roxmltree::NodeId> = HashSet::new();
+    // What the parts of each of them (its children, or what a `<use>` shows) left so far add up to.
+    let mut inside: Vec<Made> = vec![];
+    let mut whole = Made::default();
     enum Step<'a, 'i> {
         Enter(XNode<'a, 'i>),
-        /// An element, what its cost adds up (its children, or what a `<use>` shows), and the one
-        /// element a `<use>` shows alone.
-        Leave(XNode<'a, 'i>, Vec<XNode<'a, 'i>>, Option<XNode<'a, 'i>>),
+        /// An element, and the one element a `<use>` shows alone.
+        Leave(XNode<'a, 'i>, Option<XNode<'a, 'i>>),
     }
-    let root = xml.root_element();
-    let mut stack = vec![Step::Enter(root)];
+    let mut stack = vec![Step::Enter(xml.root_element())];
     while let Some(step) = stack.pop() {
         match step {
             Step::Enter(n) => {
-                if costs.contains_key(&n.id()) || svg_name(n).is_none_or(|name| name == "style") {
+                if let Some(cost) = costs.get(&n.id()) {
+                    let around = inside.last_mut().unwrap_or(&mut whole);
+                    *around = around.add(*cost);
                     continue;
                 }
-                if !open.insert(n.id()) {
+                if svg_name(n).is_none_or(|name| name == "style") {
+                    continue;
+                }
+                if shows && !open.insert(n.id()) {
                     // usvg copies a loop until it nests past what it reads.
                     return Err(Past::Depth);
                 }
+                inside.push(Made::default());
                 // The elements entered and not yet left are the ones it is nested in.
-                if open.len() > depth {
+                if inside.len() > depth {
                     return Err(Past::Depth);
                 }
                 let (parts, bare) = m.parts(n);
-                stack.push(Step::Leave(n, parts.clone(), bare));
+                stack.push(Step::Leave(n, bare));
                 stack.extend(parts.into_iter().map(Step::Enter));
             }
-            Step::Leave(n, parts, bare) => {
-                open.remove(&n.id());
-                let mut cost = match svg_name(n) {
+            Step::Leave(n, bare) => {
+                let mut cost = Made::of(match svg_name(n) {
                     Some("text") => m.text(n),
                     _ => m.own(n),
-                };
+                });
                 if let Some(link) = bare {
-                    cost = cost.add(m.own(link));
+                    cost = cost.add(Made::of(m.own(link)));
                 }
-                for part in parts {
-                    cost = cost.add(costs.get(&part.id()).copied().unwrap_or_default());
-                }
+                cost = cost.add(inside.pop().unwrap_or_default());
                 if cost.elements > elements {
                     return Err(Past::Elements);
                 }
                 if cost.bytes > bytes {
                     return Err(Past::Bytes);
                 }
-                if m.tests.past() || cost.tests_past(left) {
+                if m.tests.past() || cost.cost().tests_past(left) {
                     return Err(Past::Tests);
                 }
-                costs.insert(n.id(), cost);
+                if shows {
+                    open.remove(&n.id());
+                    costs.insert(n.id(), cost);
+                }
+                let around = inside.last_mut().unwrap_or(&mut whole);
+                *around = around.add(cost);
             }
         }
     }
     if past_rules {
         return Err(Past::Tests);
     }
-    let usvg = costs.get(&root.id()).copied().unwrap_or_default();
-    Ok(usvg.add(cascade))
+    Ok(whole.cost().add(cascade))
 }
 
 #[cfg(test)]

@@ -121,7 +121,7 @@ When the interface thread stays in one part of a frame for 3 s (VectorCraft's ow
 
 | Variable | Effect |
 |---|---|
-| `VECTORCRAFT_CONTROL_PORT` | Same as `--control <port>`, which overrides it; a value that isn't a port from 1 to 65535 stops the app |
+| `VECTORCRAFT_CONTROL_PORT` | Same as `--control <port>`, which overrides it; 0 picks a free port, and a value that isn't a port from 0 to 65535 stops the app. Both need a folder to read from and one to write to, or neither while the person lets agents use files outside their folders ([Confining file access](control-protocol.md#confining-file-access)) |
 | `VECTORCRAFT_IN_WINDOW_MENUS` | Any value but empty or `0`: same as `--in-window-menus` (see [macOS: the menu bar](#macos-the-menu-bar)) |
 | `VECTORCRAFT_PRESENT_MODE` | Same as `--present-mode`, which overrides it: `fifo`, `autovsync` or `novsync`; any other value stops the app (see [Desktop graphics processor](#desktop-graphics-processor)) |
 | `VECTORCRAFT_FRAME_LATENCY` | Same as `--frame-latency`, which overrides it: `1` to `3` frames; any other value stops the app (see [Desktop graphics processor](#desktop-graphics-processor)) |
@@ -239,9 +239,9 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   stack, which puts the UI language's faces after the interface face (ahead of it for a script
   that face lacks and that doesn't fit a Latin row, such as Georgian), then the other scripts'
   faces, then the installed fonts it finds for other scripts on the desktop. On the web the
-  `startup` and `demand` faces of `crates/text/web-fonts.txt` are served under `fonts/ui/`
-  instead (`cargo xtask web-fonts`, the Trunk hook, publishes them there): the stack fetches the UI
-  language's at once and the others the first time text needs them.
+  interface fetches the `startup`, `demand` and `background+interface` faces from their
+  `fonts/<sha16>/<file>` URLs. It fetches the UI language's faces at once and the others when
+  text needs them.
 - Document tab titles: desktop builds also embed the Noto Sans Condensed SemiBold row of the
   checkout's opt-in `fonts/latin-manifest.txt` (`Embed::tab_face` in `crates/text/build.rs`).
   By default, document tab titles use this face, scaled to the x-height of the
@@ -307,19 +307,26 @@ Desktop builds load craft-fonts' Arabic families into the document font database
 Arabic first, the fallback for Arabic text; the others are picked by name).
 
 The web build doesn't embed them (wasm size). Instead `crates/text/web-fonts.txt` lists the faces
-it fetches from beside the wasm, `startup` (before the app starts), `background` (after) or `demand`
-(only when the interface's text needs the face's script):
+it fetches from beside the wasm. `startup` faces load before the app starts, `background` faces
+load afterward for documents, and `demand` faces load when the interface needs them.
+`background+interface` faces such as NanumGothic load in the background for document fallback
+and can also be requested by the interface.
 
 - `crates/text/build.rs` turns the list into `vectorcraft_text::WEB_FONTS` (URL
   `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest) and `SERVED_FONTS` (the
-  `startup` and `demand` faces, with their URLs in `fonts/ui/`).
-- `cargo xtask web-fonts` (`xtask/src/web_fonts.rs`), the Trunk `post_build` hook, copies the files,
-  checking each one's SHA-256. The `startup` and `background` faces go to `fonts/<sha16>/`, and the
-  `startup` and `demand` faces to `fonts/ui/`. A listed face the checkout lacks is skipped with a
-  warning, as in `build.rs`, so an older craft-fonts just means fewer fonts.
-- `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, for documents from the URLs in
-  `WEB_FONTS` (without the `demand` faces) and for the interface from those in `SERVED_FONTS`. It logs
-  `web font …` for any document font that fails.
+  `startup`, `demand` and `background+interface` faces, with the same URLs).
+- `cargo xtask web-fonts` (`xtask/src/web_fonts.rs`), the Trunk `post_build` hook, copies each file
+  there once with its license, checking the font's SHA-256. A listed face the checkout lacks is
+  skipped with a warning, as in `build.rs`, so an older craft-fonts just means fewer fonts.
+- `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, for documents from `WEB_FONTS`
+  (without the `demand` faces) and for the interface from `SERVED_FONTS`. It logs
+  `web font …` for any document font that fails. A request that gets no bytes for 30 seconds is ended
+  (`font_download.rs`). When it brought at least 64 KiB, the app asks at once for the rest of the file
+  with a `Range` request; a server without byte ranges sends the whole file again. Otherwise the fetch
+  fails. The interface font stack fetches its faces again later and continues from the bytes that
+  arrived. The document font database does without a `startup`, `background` or
+  `background+interface` face until the page loads again. The app checks each complete file against its
+  SHA-256.
 
 Try it: `cd apps/vectorcraft-web && CRAFT_FONTS_DIR=$PWD/../../../craft-fonts trunk serve`. To serve
 another craft-fonts face on the web, add a line to `web-fonts.txt`.
@@ -853,6 +860,12 @@ Files keep the clipping path of a clip group or clipping layer first among its m
 A Transform effect with Random on takes its values by the id of its object. `settle_own` in `crates/doc/src/random_transform.rs` writes the values of that id into the effect, so that a copy with another id draws the same. The steps of a blend and the copies of a repeat are drawn with the effects of their keys and sources under id 0, so `settle_own` on a key or a source moves them.
 
 - `settled-copies` reports a call of `settle_own` in the code that ships when every object in some art gets it: a function that reads `children_mut` and calls itself, or a loop or a closure over `children_mut`. Call `random_transform::settle_for_new_ids` when the objects get other ids, or leave out what is in a blend or a repeat, as `effects::settle_random` does. The rule does not report a function that names both `Blend` and `Repeat`, or a call in an `if` or a `match`, such as one for objects with id 0. It does not know which objects the art can have. Where it can hold neither a blend nor a repeat, write `// test-lint: allow settled-copies <reason>` on the line above.
+
+### Numbers and switches of an effect
+
+A file can store a number of an effect as text, such as `"10 pt"`, and a switch as `1` or `0`. The effects draw with these values. They read them with the functions of `crates/doc/src/random_transform.rs`: `num` for a number with a default, `number` for one that can be missing, `flag` for a switch and `copies` for the copies of a Transform. Code that shows or compares all the parameters takes them from `effects::drawn_params`, which gives the numbers and switches that the effect draws with. Three numbers are not read from text, and the effect draws with their default instead: the `precision` of a Pathfinder effect, and `environmentRotation` and `environmentIntensity` of a 3D effect. The numbers in a list, such as the `corners` of a Free Distort, are not read from text either.
+
+- `effect-param-read` reports a number or a switch of `params` in the code that ships that is read with `as_f64`, `as_i64`, `as_u64` or `as_bool`, or compared with `true` or `false`. Such code works with another value than the one that is drawn. It reads the field `params` of any value but a command. In `crates/doc`, `crates/effects`, `crates/eps`, `crates/eps-read` and `crates/svg` it also reads a local with the name `params` or `p`. In every crate it reads a local of any name that a `let` gives the result of `merged_params` or `upgrade_params`. It does not report a local that a `let` without `mut` gives the result of `drawn_params`. One with `mut` can take other values later, so it counts as one of `merged_params`. The rule reads each use of a name as the binding in scope there. It does not follow another local, or a list or an object inside a parameter. The table `KEEPS` in `xtask/src/test_lint/effect_param_read.rs` lists the functions that keep a direct read, with the reason. For another one, write `// test-lint: allow effect-param-read <reason>` on the line above.
 
 ### Opacity masks inside other art
 

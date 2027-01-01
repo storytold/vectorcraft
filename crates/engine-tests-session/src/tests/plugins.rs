@@ -4369,6 +4369,44 @@ fn install_draw_rectangle_then_remove(s: &mut Session, id: &str) {
     run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
 }
 
+/// A command-calling filter that moves a path out and back leaves undo and redo alone.
+#[test]
+fn a_calling_filter_with_canceling_moves_keeps_redo() {
+    let mut s = session();
+    let path = run(&mut s, "path.create", json!({"d": "M 10 10 H 30 V 30 Z"}))["id"].as_u64().unwrap();
+    run(&mut s, "object.move", json!({"dx": 4, "dy": 0}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.none", json!({}));
+    let id = "test.engine.calls.cancelingmoves";
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let command = "object.transform";
+    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["{command}"]}}"#);
+    let mut imports = format!(
+        r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
+           (data (i32.const 0x2000) "{command}")"#
+    );
+    let mut calls = String::new();
+    for (at, dx) in [(0x2100, 8), (0x2200, -8)] {
+        let params = json!({"ids": [path], "matrix": [1, 0, 0, 1, dx, 0]}).to_string();
+        imports.push_str(&format!(r#" (data (i32.const {at}) "{}")"#, tpl::string(&params)));
+        calls.push_str(&format!(
+            " (drop (call $vc_call (i32.const 0x2000) (i32.const {}) (i32.const {at}) (i32.const {})))",
+            command.len(),
+            params.len()
+        ));
+    }
+    let wasm = wat::parse_str(tpl::with_imports(&manifest, &imports, &calls, r#"{"objects":[]}"#)).unwrap();
+    run(&mut s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
+    let st = s.doc().unwrap();
+    let (before, undo) = (st.doc.clone(), st.history.undo.len());
+    assert_eq!(st.history.redo.len(), 1);
+    run(&mut s, "plugin.run", json!({"id": id}));
+    let st = s.doc().unwrap();
+    assert!(st.same_content(&before));
+    assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo, 1));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
 /// A filter may return a gradient of its input, with a contour distance no command sets, once a
 /// command it called has repainted the object.
 #[test]

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::limits::FORMAT_VERSION;
+use crate::random_transform::num;
 use crate::style_libs::StyleLibrary;
 use crate::{Appearance, Document, Effect, Node, NodeKind, RepeatKind};
 
@@ -199,7 +200,7 @@ fn rescale(e: &mut Effect, k: f64) -> bool {
     if e.id != HALFTONE {
         return false;
     }
-    let pt = e.params.get(RADIUS).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(OLD_DEFAULT);
+    let pt = num(&e.params, RADIUS, OLD_DEFAULT);
     let px = pt.clamp(*RANGE.start(), *RANGE.end()) * k;
     if !e.params.is_object() {
         e.params = Value::Object(Default::default());
@@ -311,6 +312,11 @@ mod tests {
         // A radius left out drew at the old default, 8 pt.
         let mut e = halftone(None);
         rescale(&mut e, 300.0 / 72.0);
+        assert!((radius(&e) - 33.333333333333336).abs() < 1e-9);
+        // Text drew at the number it starts with.
+        let mut e = halftone(None);
+        e.params[RADIUS] = json!("16 pt");
+        rescale(&mut e, 150.0 / 72.0);
         assert!((radius(&e) - 33.333333333333336).abs() < 1e-9);
         // Other effects keep their parameters.
         let mut blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 8.0}), visible: true };

@@ -8,9 +8,9 @@
 //! workspace as saved. New Workspace… with the name of a user workspace saves the current layout
 //! as it.
 //!
-//! A workspace may also set its own Stroke and Type units (Workspace Options…),
-//! used in place of Preferences ▸ Units while it is current: type sizes can show in millimeters in
-//! one workspace and in points in another.
+//! A workspace may also set its own units (Workspace Options…), used in place of the document's
+//! units and Preferences ▸ Units while it is current: type sizes can show in millimeters in one
+//! workspace and in points in another. The dialog's other settings ([`options`]) work alike.
 //!
 //! Every `key` below is a workspace name (any case) or its id.
 
@@ -28,14 +28,17 @@ use craft::ui::rails::LastUsed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_engine::script::workspaces::{ScriptWorkspaces, WorkspaceCall, WorkspaceChange};
-use vectorcraft_engine::units::{Measure, UnitOverrides};
+use vectorcraft_engine::units::UnitOverrides;
 
+use self::options::WorkspaceOptions;
 use crate::VectorcraftApp;
 use crate::edit_toolbar;
 use crate::file_asks::{self, Owner};
 use crate::io::save::{WriteContext, write_named_in};
 use crate::layout_migration::Outcome;
 use crate::state::{CustomToolbar, DockTab, UiState};
+
+pub mod options;
 
 /// The most workspaces whose changes are remembered; the oldest go first.
 const MAX_REMEMBERED: usize = 64;
@@ -87,11 +90,15 @@ pub struct WorkspaceRecord {
     /// The toolbars made with New Toolbar in this workspace (built-in workspaces: none).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub toolbars: Vec<CustomToolbar>,
-    /// The Stroke and Type units used in place of Preferences ▸ Units while the
-    /// workspace is current (Workspace Options…; built-in workspaces, and workspaces saved without
-    /// this field: none, so every unit follows Preferences).
+    /// The General, Stroke and Type units used in place of the document's units and Preferences ▸
+    /// Units while the workspace is current (Workspace Options…; built-in workspaces, and
+    /// workspaces saved without this field: none, so every unit follows Preferences).
     #[serde(skip_serializing_if = "UnitOverrides::is_empty")]
     pub units: UnitOverrides,
+    /// The other settings of Workspace Options… (built-in workspaces, and workspaces saved without
+    /// this field: none, so every setting is the shared one).
+    #[serde(skip_serializing_if = "WorkspaceOptions::is_empty")]
+    pub options: WorkspaceOptions,
 }
 
 impl Default for WorkspaceRecord {
@@ -115,6 +122,7 @@ impl Default for WorkspaceRecord {
             tools_last_used: LastUsed::default(),
             toolbars: Vec::new(),
             units: UnitOverrides::default(),
+            options: WorkspaceOptions::default(),
         }
     }
 }
@@ -384,13 +392,13 @@ pub fn sync_touch_workspace(app: &mut VectorcraftApp, touch_screen: bool) {
                 app.ui.touch_workspace_restore = Some(current_name(&app.ui).to_string());
             }
             // Touch is built in, so the switch finds it.
-            crate::shortcuts::switches::end_views(app, &["view.rulers"]);
+            crate::shortcuts::switches::end_views(app, &options::KEPT_VIEWS);
             let _ = switch(app, TOUCH);
         }
     } else if app.ui.touch_workspace_restore.is_some() && is_current(&app.ui, TOUCH) {
         let back = app.ui.touch_workspace_restore.take().filter(|n| find(&app.ui, n).is_some()).unwrap_or_else(|| ESSENTIALS.to_string());
         // `back` names a workspace that exists (or Essentials), so the switch finds it.
-        crate::shortcuts::switches::end_views(app, &["view.rulers"]);
+        crate::shortcuts::switches::end_views(app, &options::KEPT_VIEWS);
         let _ = switch(app, &back);
     } else if !auto {
         app.ui.touch_workspace_restore = None;
@@ -450,16 +458,20 @@ pub fn record(ui: &UiState) -> WorkspaceRecord {
         tools_last_used: ui.tools_last_used.clone(),
         toolbars: ui.custom_toolbars.clone(),
         units: ui.workspace_units,
+        options: options::current(ui),
     }
 }
 
-/// Hand the session the current workspace's units ([`UiState::workspace_units`]), which it uses in
-/// place of Preferences ▸ Units. Run after each change of workspace and once per frame.
-pub fn sync_units(app: &mut VectorcraftApp) {
+/// Hand the session the current workspace's units ([`UiState::workspace_units`]) and Keyboard
+/// Increment, which it uses in place of the preferences, and put the workspace's shortcut set in
+/// use when it changed. Run after each change of workspace and once per frame.
+pub fn sync_options(app: &mut VectorcraftApp) {
     app.session.unit_overrides = app.ui.workspace_units;
+    app.session.keyboard_increment_override = app.ui.workspace_options.keyboard_increment;
+    options::settle_shortcut_set(app);
 }
 
-/// Apply a record's flags and units (brightness, prefs, shortcuts and the panel layout untouched).
+/// Apply a record's flags, units and options (brightness, prefs and the panel layout untouched).
 fn apply_record(ui: &mut UiState, w: &WorkspaceRecord) {
     ui.control_bar = w.control_bar;
     ui.control_bar_bottom = w.control_bar_bottom;
@@ -484,6 +496,7 @@ fn apply_record(ui: &mut UiState, w: &WorkspaceRecord) {
     ui.tools_last_used = w.tools_last_used.clone();
     ui.custom_toolbars = w.toolbars.clone();
     ui.workspace_units = w.units;
+    options::apply(ui, w.options.clone());
     crate::custom_toolbars::sanitize(&mut ui.custom_toolbars);
     // The drawer edits a toolbar of the workspace left: it closes.
     if ui.drawer_toolbar.take().is_some() {
@@ -527,7 +540,7 @@ pub fn switch(app: &mut VectorcraftApp, key: &str) -> Result<String, String> {
     if id != current {
         crate::panel_docking::end_float_growth(app);
     }
-    sync_units(app);
+    sync_options(app);
     crate::panel_docking::show_panels(app);
     Ok(name)
 }
@@ -556,63 +569,42 @@ pub fn reset(app: &mut VectorcraftApp) -> String {
     crate::panel_docking::reconcile_switched(app);
     close_stale_flyout(&mut app.ui);
     crate::panel_docking::end_float_growth(app);
-    sync_units(app);
+    sync_options(app);
     crate::panel_docking::show_panels(app);
     current_name(&app.ui).to_string()
 }
 
-/// Set the current workspace's units from `p` (`stroke`, `type`: a unit name, or null to follow
-/// Preferences ▸ Units; a key left out keeps its unit). A user workspace also saves
-/// them, so Reset keeps them; in a built-in workspace they are a change that Reset drops. An
-/// unknown key, a value that is not a string or null, or a unit the preference does not offer is
-/// an error, and nothing changes.
+/// Set the current workspace's `general`, `stroke` and `type` units from `p` as [`options::set`] does.
+/// Null follows Preferences ▸ Units for Stroke and Type. A cleared General unit follows the open
+/// document's units, or the General preference when no document is open. Another key is an error.
 pub fn set_units(app: &mut VectorcraftApp, p: &Value) -> Result<UnitOverrides, String> {
-    let Some(fields) = p.as_object() else { return Err("params must be an object".into()) };
-    let mut units = app.ui.workspace_units;
-    for (key, value) in fields {
-        let m = match key.as_str() {
-            "stroke" => Measure::Stroke,
-            "type" => Measure::Type,
-            _ => return Err(format!("unknown key `{key}` (one of stroke, type)")),
-        };
-        let name = match value {
-            Value::Null => None,
-            Value::String(s) => Some(s.as_str()),
-            _ => return Err(format!("`{key}` must be a unit name or null")),
-        };
-        units.set(m, name).map_err(|e| format!("`{key}`: {e}"))?;
+    let keys = options::UNIT_KEYS.map(|(key, _)| key);
+    if let Some(key) = p.as_object().and_then(|fields| fields.keys().find(|key| !keys.contains(&key.as_str()))) {
+        return Err(format!("unknown key `{key}` (one of {})", keys.join(", ")));
     }
-    if units == app.ui.workspace_units {
-        return Ok(units);
-    }
-    app.ui.workspace_units = units;
-    let id = app.ui.workspaces.set.current.clone();
-    if let Some(saved) = app.ui.workspaces.records.get_mut(&id) {
-        saved.units = units;
-    }
-    // A built-in workspace too: a script's reset would drop its units.
-    app.ui.workspace_saves.mark_units(&id);
-    sync_units(app);
-    Ok(units)
+    options::set(app, p)?;
+    Ok(app.ui.workspace_units)
 }
 
-/// Keep the toolbars made with New Toolbar, the live units and the Document Bar's setting in the current workspace's
-/// changes, and nothing else that its changes do not already hold.
-fn keep_toolbars_units_and_document_bar(ui: &mut UiState) {
+/// Keep the toolbars made with New Toolbar, the live units and options and the Document Bar's setting in the current
+/// workspace's changes, and nothing else that its changes do not already hold.
+fn keep_toolbars_options_and_document_bar(ui: &mut UiState) {
     let id = ui.workspaces.set.current.clone();
     let toolbars = ui.custom_toolbars.clone();
     let units = ui.workspace_units;
+    let options = options::current(ui);
     let document_bar = ui.document_bar;
     let w = &mut ui.workspaces;
     if let Some(left) = w.edited.get_mut(&id) {
         left.toolbars = toolbars;
         left.units = units;
+        left.options = options;
         left.document_bar = document_bar;
         return;
     }
     let saved = saved_record(w, &id);
-    if saved.toolbars != toolbars || saved.units != units || saved.document_bar != document_bar {
-        w.remember(&id, WorkspaceRecord { toolbars, units, document_bar, ..saved });
+    if saved.toolbars != toolbars || saved.units != units || saved.options != options || saved.document_bar != document_bar {
+        w.remember(&id, WorkspaceRecord { toolbars, units, options, document_bar, ..saved });
     }
 }
 
@@ -634,10 +626,10 @@ fn savable(set: &WorkspaceSet<String>, name: &str) -> Result<(String, Option<Str
 /// Save the current layout as `name` (replacing a user workspace of that name) and make it current.
 pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
     let (name, existing, _) = savable(&ui.workspaces.set, name)?;
-    // The workspace left keeps its toolbars, its units and its Document Bar setting, which the one saved starts with a
-    // copy of.
+    // The workspace left keeps its toolbars, its units and options and its Document Bar setting, which the one saved
+    // starts with a copy of.
     if existing.as_deref() != Some(ui.workspaces.set.current.as_str()) {
-        keep_toolbars_units_and_document_bar(ui);
+        keep_toolbars_options_and_document_bar(ui);
     }
     // A bar that shows because the workspace left is Touch stays on in the one saved from it.
     ui.document_bar = ui.document_bar.or(document_bar_on(ui).then_some(true));
@@ -698,7 +690,12 @@ fn import_workspace_bytes(ui: &mut UiState, bytes: &[u8]) -> Result<String, Stri
     if bytes.len() > WORKSPACE_FILE_LIMIT {
         return Err("This workspace file is too large".into());
     }
-    let mut file: WorkspaceFile = serde_json::from_slice(bytes).map_err(|_| "Invalid VectorCraft workspace file".to_string())?;
+    let invalid = || "Invalid VectorCraft workspace file".to_string();
+    let raw: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    let record = raw.get("record").filter(|record| record.is_object()).ok_or_else(invalid)?;
+    options::validate_file_options(record)?;
+    // The typed read also rejects duplicate fields in the original JSON.
+    let mut file: WorkspaceFile = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     if file.format != WORKSPACE_FORMAT {
         return Err("Invalid VectorCraft workspace file".into());
     }
@@ -799,15 +796,15 @@ pub fn rename(ui: &mut UiState, from: &str, to: &str) -> Result<(), String> {
 
 // ---------- scripts ----------
 
-/// The saves, imports, renames and changes of units of the workspaces in this window, numbered from
-/// 1: the number of the last one of each workspace, by id.
+/// The saves, imports, renames and changes of units and options of the workspaces in this window,
+/// numbered from 1: the number of the last one of each workspace, by id.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Saves {
     count: u64,
     /// The last save, import or rename.
     last: BTreeMap<String, u64>,
-    /// The last change of units.
-    units: BTreeMap<String, u64>,
+    /// The last change of units or options.
+    options: BTreeMap<String, u64>,
 }
 
 impl Saves {
@@ -816,23 +813,23 @@ impl Saves {
         self.last.insert(id.to_owned(), self.count);
     }
 
-    fn mark_units(&mut self, id: &str) {
+    fn mark_options(&mut self, id: &str) {
         self.count += 1;
-        self.units.insert(id.to_owned(), self.count);
+        self.options.insert(id.to_owned(), self.count);
     }
 
     fn forget(&mut self, id: &str) {
         self.last.remove(id);
-        self.units.remove(id);
+        self.options.remove(id);
     }
 
     /// The number of the last of them for `id` that `call` could undo; 0 when this window made none.
-    /// A switch keeps the units each workspace has, so a change of units does not count for it.
+    /// A switch checks only the target's save revision because it keeps the target's units and options.
     fn of(&self, id: &str, call: &WorkspaceCall) -> u64 {
         let last = self.last.get(id).copied().unwrap_or(0);
         match call {
             WorkspaceCall::Switch(_) => last,
-            WorkspaceCall::Save(_) | WorkspaceCall::Delete(_) | WorkspaceCall::Reset => last.max(self.units.get(id).copied().unwrap_or(0)),
+            WorkspaceCall::Save(_) | WorkspaceCall::Delete(_) | WorkspaceCall::Reset => last.max(self.options.get(id).copied().unwrap_or(0)),
         }
     }
 }
@@ -875,8 +872,35 @@ fn acts_on(set: &WorkspaceSet<String>, call: &WorkspaceCall) -> Result<(Option<S
     }
 }
 
+/// The current workspace's View switches and shortcut set, along with the shared values they override.
+#[derive(Clone, Debug)]
+pub(crate) struct ScriptOptions {
+    id: String,
+    current: WorkspaceOptions,
+    shared: WorkspaceOptions,
+}
+
+impl ScriptOptions {
+    fn read(app: &VectorcraftApp) -> Self {
+        let mut ui = app.ui.clone();
+        crate::shortcuts::switches::own_values(app, &mut ui);
+        let current = WorkspaceOptions { keyboard_increment: None, ..options::current(&ui) };
+        Self { id: ui.workspaces.set.current, current, shared: ui.shared_options }
+    }
+
+    fn changed(&self, app: &VectorcraftApp) -> bool {
+        if self.id != app.ui.workspaces.set.current {
+            return false;
+        }
+        let now = Self::read(app);
+        self.current != now.current || self.shared != now.shared
+    }
+}
+
 /// The workspaces the next script run may change, for [`vectorcraft_engine::Session::script_workspaces`].
-pub(crate) fn for_script(ui: &UiState) -> Box<dyn ScriptWorkspaces> {
+pub(crate) fn for_script(app: &mut VectorcraftApp) -> Box<dyn ScriptWorkspaces> {
+    app.ui.script_workspace_options = Some(ScriptOptions::read(app));
+    let ui = &app.ui;
     let set = &ui.workspaces.set;
     let bare = |list: &[NamedWorkspace<String>]| {
         list.iter().map(|w| NamedWorkspace::new(w.id.clone(), w.name.clone(), DockWorkspace::default()).titled(w.title())).collect()
@@ -889,26 +913,32 @@ pub(crate) fn for_script(ui: &UiState) -> Box<dyn ScriptWorkspaces> {
 
 /// Makes the changes the run that ended made to its copy, in order. The workspaces can have changed
 /// since the run started: the first change that can no longer be made, or that would act on another
-/// workspace or on one the person saved again, renamed or, unless the change is a switch, gave other
-/// units, or whose new workspace would get another id than in the copy, is left out with the ones
-/// after it, which may rest on it. The status bar and the run's report then show why. → that error.
+/// workspace, or on one the person saved again or renamed, is left out with the changes that follow it.
+/// The revision check also covers unit and option edits for saves, deletes and resets. A reset or
+/// switch checks the options of the workspace in use when the run started. A new save must get the
+/// same id as in the copy. The status bar and the run's report show the error.
 pub(crate) fn apply_script_changes(app: &mut VectorcraftApp) -> Option<String> {
     let changes = app.session.take_script_workspace_changes();
-    let error = changes.iter().find_map(|change| apply_script_change(app, change).err())?;
+    if changes.is_empty() {
+        return None;
+    }
+    let options_changed = app.ui.script_workspace_options.take().is_some_and(|opening| opening.changed(app));
+    let error = changes.iter().find_map(|change| apply_script_change(app, change, options_changed).err())?;
     app.session.report_script_workspace_error(&error);
     app.status(error.clone());
     Some(error)
 }
 
-fn apply_script_change(app: &mut VectorcraftApp, change: &WorkspaceChange) -> Result<(), String> {
+fn apply_script_change(app: &mut VectorcraftApp, change: &WorkspaceChange, options_changed: bool) -> Result<(), String> {
     let (id, new_id) = acts_on(&app.ui.workspaces.set, &change.call)?;
     let saved_again = id.as_ref().zip(change.saved).is_some_and(|(id, saved)| app.ui.workspace_saves.of(id, &change.call) != saved);
-    if id != change.id || new_id != change.new_id || saved_again {
+    let changed_options = options_changed && matches!(&change.call, WorkspaceCall::Reset | WorkspaceCall::Switch(_));
+    if id != change.id || new_id != change.new_id || saved_again || changed_options {
         return Err("The workspaces changed while the script ran, so its other changes to them were left out".into());
     }
     if !matches!(&change.call, WorkspaceCall::Delete(_)) {
-        // Restore the rulers setting before the workspace saves or replaces it.
-        crate::shortcuts::switches::end_views(app, &["view.rulers"]);
+        // Restore the settings a workspace keeps before the workspace saves or replaces them.
+        crate::shortcuts::switches::end_views(app, &options::KEPT_VIEWS);
     }
     match &change.call {
         WorkspaceCall::Save(name) => save_as(&mut app.ui, name),
@@ -1006,7 +1036,7 @@ fn open_new(app: &mut VectorcraftApp) {
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
     if let Some(answer) = dialogs.with(|host| host.take::<HostedNewWorkspace<String>>()).and_then(DialogResult::ok)
-        && let Err(e) = save_as(&mut app.ui, &answer.name)
+        && let Err(e) = save_from_dialog(app, &answer.name)
     {
         app.status(e);
     }
@@ -1027,6 +1057,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     }
 }
 
+/// [`save_as`] for a dialog's answer, with the settings' own values while a key inverts them.
+pub(crate) fn save_from_dialog(app: &mut VectorcraftApp, name: &str) -> Result<(), String> {
+    crate::shortcuts::switches::end_views(app, &options::KEPT_VIEWS);
+    save_as(&mut app.ui, name)
+}
+
 /// Apply a Manage Workspaces action, keeping the dialog available during file selection.
 fn run_choice(app: &mut VectorcraftApp, choice: &ListManagerChoice) -> Result<(), String> {
     let entry = choice.entry.as_deref().unwrap_or_default();
@@ -1034,7 +1070,7 @@ fn run_choice(app: &mut VectorcraftApp, choice: &ListManagerChoice) -> Result<()
         return rename(&mut app.ui, entry, &choice.name);
     }
     match choice.action.as_str() {
-        NEW => save_as(&mut app.ui, &choice.name),
+        NEW => save_from_dialog(app, &choice.name),
         DELETE => delete(&mut app.ui, entry),
         IMPORT => import_workspace(app, None).map(drop),
         EXPORT => export_workspace(app, entry, None).map(drop),
@@ -1060,6 +1096,9 @@ fn listed(ui: &UiState) -> Vec<Value> {
         .collect()
 }
 
+/// Run a workspace command, or `document.switchUnits` when a document is open and the workspace sets the General unit.
+/// Returns `None` for commands handled elsewhere. Switching, resetting, setting options and listing report
+/// `missingShortcutSet` with the requested set's name when the shared set is used in its place.
 pub fn run_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let path = || match p.get("path") {
@@ -1084,6 +1123,10 @@ pub fn run_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resu
             crate::dialogs::workspace_options::open(app).map(|_| json!({ "dialog": crate::dialogs::workspace_options::KIND }))
         }
         "window.workspace.setUnits" => set_units(app, p).map(|units| json!({"workspace": current_name(&app.ui), "units": units})),
+        "window.workspace.setOptions" => {
+            options::set(app, p).map(|()| json!({"workspace": current_name(&app.ui), "options": options::listed(&app.ui)}))
+        }
+        "document.switchUnits" => return options::switch_units(app),
         "window.workspace.delete" => delete(&mut app.ui, &s("name").unwrap_or_default()).map(|_| Value::Null),
         "window.workspace.rename" => rename(&mut app.ui, &s("name").unwrap_or_default(), &s("to").unwrap_or_default()).map(|_| Value::Null),
         "window.workspace.import" => path().and_then(|path| import_workspace(app, path)),
@@ -1091,12 +1134,19 @@ pub fn run_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resu
         "window.workspace.list" => Ok(json!({
             "current": current_name(&app.ui),
             "units": app.ui.workspace_units,
+            "options": options::listed(&app.ui),
             "workspaces": names(&app.ui),
             "custom": listed(&app.ui),
         })),
         _ => return None,
     };
-    Some(r)
+    let reports_missing = matches!(id, "window.workspace" | "window.workspace.reset" | "window.workspace.setOptions" | "window.workspace.list");
+    Some(r.map(|mut result| {
+        if reports_missing && let Some(name) = options::missing_shortcut_set(&app.ui) {
+            result["missingShortcutSet"] = json!(name);
+        }
+        result
+    }))
 }
 
 #[cfg(test)]
@@ -1156,6 +1206,41 @@ mod tests {
         assert!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&future).unwrap()).is_err());
         assert!(import_workspace_bytes(&mut editor.ui, b"{}").is_err());
         assert_eq!(editor.ui.workspaces, before);
+    }
+
+    #[test]
+    fn workspace_file_import_rejects_invalid_options_and_units() {
+        let mut editor = app();
+        save_as(&mut editor.ui, "Studio").unwrap();
+        let saved = find(&editor.ui, "Studio").unwrap();
+        let mut file = serde_json::to_value(WorkspaceFile {
+            format: WORKSPACE_FORMAT.into(),
+            version: 1,
+            toolbar_version: edit_toolbar::EDITS_VERSION,
+            name: "Imported".into(),
+            layout: saved.layout.clone(),
+            record: saved_record(&editor.ui.workspaces, &saved.id),
+        })
+        .unwrap();
+        let before = editor.ui.workspaces.clone();
+        for (section, key, value, error) in [
+            ("options", "keyboardIncrement", json!(0), "`keyboardIncrement` must be between 0.001 and 1296 (got 0)"),
+            ("options", "grid", json!("on"), "`grid` must be true, false or null"),
+            ("options", "shortcutSet", json!(1), "`shortcutSet` must be the name of a shortcut set or null"),
+            ("units", "general", json!("furlongs"), "`general`: unknown unit `furlongs`"),
+        ] {
+            let mut invalid = file.clone();
+            invalid["record"][section][key] = value;
+            assert_eq!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&invalid).unwrap()).unwrap_err(), error);
+            assert_eq!(editor.ui.workspaces, before);
+        }
+        file["record"]["options"]["shortcutSet"] = json!("Missing");
+        assert_eq!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&file).unwrap()).unwrap(), "Imported");
+        assert_eq!(current_name(&editor.ui), "Studio");
+        assert_eq!(
+            editor.run("window.workspace", json!({"name": "Imported"})).unwrap(),
+            json!({"workspace": "Imported", "missingShortcutSet": "Missing"})
+        );
     }
 
     #[test]

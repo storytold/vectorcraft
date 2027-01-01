@@ -331,7 +331,7 @@ pub fn type_as_outlines(n: &Node, t: &TextObject, strokes: TypeStrokes) -> Optio
     if strokes == TypeStrokes::Filled || crate::reshape::is_similarity(t.xf) || n.combines_letters() {
         return crate::outline_text_to_paint(n).map(TypePieces::from);
     }
-    let layout = vectorcraft_text::layout(FontDb::global(), t);
+    let layout = vectorcraft_text::laid_out(t);
     Some(type_beside_text(n, t, &layout, &n.appearance.items, &mut |_, _, _| false))
 }
 
@@ -598,7 +598,7 @@ impl Measure<'_> {
         }
         let doc = self.doc;
         let t = doc.inline_resolved(t);
-        let layout = vectorcraft_text::layout(FontDb::global(), &t);
+        let layout = vectorcraft_text::laid_out(&t);
         self.inlines += 1;
         let fits = layout.inlines.iter().all(|graphic| {
             let Some(inline) = t.runs.get(graphic.run).and_then(|r| r.inline.as_ref()) else { return true };

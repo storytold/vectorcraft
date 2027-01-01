@@ -21,7 +21,7 @@ use crate::import::ai::envelope::{Shared, Spent, WeighedStroke, aligns_dashes, s
 use crate::import::ai::style::{PartNames, transforms_copies};
 use crate::import::ai::type_places::{GradientLook, GradientPlaces, GradientRow, gradient_rows_to_place, type_gradient_places};
 use craft_geom::{PathData, Vec2};
-use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect, StrokeGradientMode};
+use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect, StrokeGradientMode, random_transform};
 use vectorcraft_effects::EffectWork;
 
 #[cfg(test)]
@@ -1395,7 +1395,9 @@ impl<'a> Reader<'a> {
         // proportionately, one with an Art brush under effects, and one with another brush under Zig Zag or
         // Pucker & Bloat, is compared as the pieces its brush draws along the outline that the effects
         // leave ([`brushed_as_look`]), within checks of its own ([`super::super::brush::ChecksLeft`]), and
-        // does not wait in a mask.
+        // does not wait in a mask. So is one with any brush that shows, under a Transform that makes
+        // copies. In a mask, in a compound path and in a brush's art such a stroke keeps its look.
+        let compares_brushes = !(in_mask || is_part || self.in_brush_art);
         let waits = slot_of(object.name.as_deref()).is_some() && !moved;
         let kept = &self.brushes_kept.kept;
         let (dashed, appearance) = if waits { waiting_type(appearance, &self.brush_drafts, kept) } else { (None, appearance) };
@@ -1427,7 +1429,11 @@ impl<'a> Reader<'a> {
                 });
                 alike.then_some(ap)
             }
-            Some(ap) if centered || aligns_dashes(&ap) || (makes_copies(object, &ap) && put_back.is_none()) => {
+            Some(ap)
+                if centered
+                    || aligns_dashes(&ap)
+                    || (makes_copies(object, &ap) && put_back.is_none() && !(compares_brushes && copies_brushes(object, &ap))) =>
+            {
                 let varied = centered.then(|| varied_stroke(object, &ap)).flatten();
                 let checked = varied.is_some() == centered
                     && take_checks(object, &ap, centered || aligns_dashes(&ap), &mut self.dash_checks, &mut self.copy_checks);
@@ -2559,12 +2565,12 @@ fn scales_retained_members(object: &Node, appearance: &Appearance, looks: &HashS
 /// file draws: an uneven scale, or one with Scale Strokes off?
 fn scales_strokes_apart(appearance: &Appearance) -> bool {
     appearance.effects.iter().any(|effect| {
-        if !effect.visible || effect.id != "distort.transform" || effect.params["objects"].as_bool() == Some(false) {
+        if !effect.visible || effect.id != "distort.transform" || !random_transform::flag(&effect.params, "objects", true) {
             return false;
         }
-        let scale = |axis| effect.params[axis].as_f64().unwrap_or(100.0).abs();
+        let scale = |axis| random_transform::num(&effect.params, axis, 100.0).abs();
         let (h, v) = (scale("scaleH"), scale("scaleV"));
-        h != v || (h != 100.0 && effect.params["strokes"].as_bool() != Some(true))
+        h != v || (h != 100.0 && !random_transform::flag(&effect.params, "strokes", false))
     })
 }
 
@@ -2849,13 +2855,14 @@ fn guides_reach_past(n: &Node) -> bool {
 }
 
 /// Do Transform params `p` scale, turn or reflect, so that where the object's bounds lie changes
-/// what they draw? Moving alone doesn't.
+/// what they draw? Moving alone doesn't. A value that is missing or can't be read counts as one that does.
 fn transform_measures(p: &serde_json::Value) -> bool {
-    p["scaleH"].as_f64() != Some(100.0)
-        || p["scaleV"].as_f64() != Some(100.0)
-        || p["rotate"].as_f64() != Some(0.0)
-        || p["reflectX"].as_bool() != Some(false)
-        || p["reflectY"].as_bool() != Some(false)
+    let turned_on = |key: &str| p.get(key).and_then(random_transform::read_switch) != Some(false);
+    random_transform::number(p, "scaleH") != Some(100.0)
+        || random_transform::number(p, "scaleV") != Some(100.0)
+        || random_transform::number(p, "rotate") != Some(0.0)
+        || turned_on("reflectX")
+        || turned_on("reflectY")
 }
 
 /// Do Free Distort params `p` move a corner of the box, so that where the object's bounds lie
@@ -2919,11 +2926,12 @@ fn moves_as_style(object: &Node, st: &crate::import::ai::style::ArtStyle, compar
         && all_outlines(object, 0)
         && st.effects.iter().all(|e| match e.id.as_str() {
             "distort.twist" => {
-                let within = |limit: f64| e.params["angle"].as_f64().is_some_and(|a| a.abs() <= limit);
+                let angle = random_transform::number(&e.params, "angle");
+                let within = |limit: f64| angle.is_some_and(|a| a.abs() <= limit);
                 (!stroked || (compared && e.visible))
                     && !placed_paints()
                     && if straight(object) {
-                        within(MAX_STRAIGHT_TWIST) && (e.params["angle"].as_f64() == Some(0.0) || !guides_reach_past(object))
+                        within(MAX_STRAIGHT_TWIST) && (angle == Some(0.0) || !guides_reach_past(object))
                     } else {
                         no_guides(object, 0) && within(MAX_TWIST)
                     }
@@ -2933,8 +2941,8 @@ fn moves_as_style(object: &Node, st: &crate::import::ai::style::ArtStyle, compar
                 // With Transform Objects off, no outline is placed from the bounds. A style read here
                 // paints with no pattern (`simple`), and what Transform Patterns does to a member's is
                 // checked against the drawn look (`moves_more`).
-                let placed = p["objects"].as_bool() != Some(false);
-                let copied = compared && placed && e.visible && p["copies"].as_i64().is_some_and(|n| n > 0);
+                let placed = random_transform::flag(p, "objects", true);
+                let copied = compared && e.visible && random_transform::copies(p) > 0;
                 !transform_measures(p) || ((!stroked || copied) && (!placed || !guides_reach_past(object)))
             }
             "distort.freeDistort" => {
@@ -3429,6 +3437,21 @@ fn brushes_apart<'a>(
     slot_of(object.name.as_deref()).is_none() && appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if apart(s)))
 }
 
+/// Do the Transforms of `appearance` make copies on `object` of a stroke that shows with a brush?
+/// [`crate::import::ai::CopyChecks`] have no room for such a stroke: its copies are compared as the
+/// pieces the brush draws ([`brushed_as_look`]). Not beside a stroke that shows with an arrowhead, which
+/// that comparison doesn't look for on each copy.
+fn copies_brushes(object: &Node, appearance: &Appearance) -> bool {
+    let strokes = || {
+        appearance.items.iter().filter_map(|i| match i {
+            AppearanceItem::Stroke(s) if i.visible() && !s.paint.is_none() => Some(s),
+            _ => None,
+        })
+    };
+    let heads = |s: &StrokeLayer| s.brush.is_none() && (s.start_arrow.is_some() || s.end_arrow.is_some());
+    makes_copies(object, appearance) && strokes().any(|s| s.brush.is_some()) && !strokes().any(heads)
+}
+
 /// Does `n`, an object of a drawn look, draw an image, or an object in it? `drawn` says which objects
 /// the look draws. Effects that paths don't draw, such as shadows and blurs, are images in a look.
 fn draws_image(n: &Node, drawn: &dyn Fn(&Node) -> bool) -> bool {
@@ -3438,9 +3461,10 @@ fn draws_image(n: &Node, drawn: &dyn Fn(&Node) -> bool) -> bool {
 /// Does `object` with `appearance`, whose stroke has a brush that is checked ([`brushes_apart`]), draw as
 /// `look`, its drawn look, with the pieces the brush draws ([`drawn_with_brushes`]), on a layer id no
 /// other node has? The look is `hidden` when it is on `%_` lines itself, with `ids` and `states` as
-/// [`look_alike`] takes them. What the effects make of the outline that the brush draws along, and what
-/// the brush draws, are taken from `left`; what other geometry effects make for the comparison, those in
-/// pattern tiles and in the look, is taken from `work`.
+/// [`look_alike`] takes them. Where Transforms make copies, the look has to hold each of them
+/// ([`crate::import::ai::envelope::copies_shown`]). What the effects make of the outline that the
+/// brush draws along, and what the brush draws, are taken from `left`; what other geometry effects make
+/// for the comparison, those in pattern tiles and in the look, is taken from `work`.
 fn brushed_as_look(
     (object, look, hidden): (&Node, &Node, bool),
     appearance: &Appearance,
@@ -3470,13 +3494,17 @@ fn brushed_as_look(
         // Where the look doesn't say which of its objects have a state of their own, the hidden objects in
         // a brush's art are shown in it once it is, so they are in its pieces too.
         if !holds_hidden(&shown) {
-            show_members(&mut live.group);
+            live.each_group(show_members);
         }
     }
     let weighed = live.weighed();
     let group = &live.group;
     let mut spent = Spent::with_work(*work);
-    let alike = look_alike(group, &group.appearance, &look, weighed.as_ref(), ids, states, hidden, layer, shared, &[], &mut spent);
+    let alike = look_alike(group, &group.appearance, &look, weighed.as_ref(), ids, states, hidden, layer, shared, &[], &mut spent)
+        && live.copies.as_ref().is_none_or(|parts| {
+            let (whole, plain) = to_compare(group, &group.appearance, &look, ids, states, hidden);
+            crate::import::ai::envelope::copies_shown(&whole, &plain, parts, weighed.as_ref(), layer, shared, &mut spent).is_some()
+        });
     *work = spent.work;
     alike
 }
@@ -3512,7 +3540,7 @@ fn drawn_with_brushes<'a>(
     if look.extras().mask.is_some()
         && let Some(mask) = &object.extras().mask
     {
-        live.group.extras_mut().mask = Some(mask.clone());
+        live.each_group(|group| group.extras_mut().mask = Some(mask.clone()));
     }
     Some(live)
 }
@@ -4784,7 +4812,7 @@ impl LookPaints {
 /// Is one of `effects` a shown Pucker & Bloat that moves the outline, read only on the objects
 /// [`reshapes_whole`] names?
 pub fn puckers_outline(effects: &[vectorcraft_doc::Effect]) -> bool {
-    effects.iter().any(|e| e.visible && e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0))
+    effects.iter().any(|e| e.visible && e.id == "distort.puckerBloat" && random_transform::number(&e.params, "amount") != Some(0.0))
 }
 
 /// Does everything `object` paints with `appearance` move with its outline under Zig Zag or Pucker &
@@ -5112,7 +5140,7 @@ impl Makes {
     /// bounded by the segments it is given counts as leaving their number.
     fn of(effects: &[Effect]) -> (Self, bool) {
         effects.iter().filter(|e| e.visible).fold((Self::NONE, true), |(made, known), e| {
-            let count = |key: &str, default: f64, max: f64| e.params[key].as_f64().unwrap_or(default).clamp(0.0, max) as usize;
+            let count = |key: &str, default: f64, max: f64| random_transform::num(&e.params, key, default).clamp(0.0, max) as usize;
             let times = |times| Self { times, kept: false, ..Self::NONE };
             let next = match e.id.as_str() {
                 "distort.zigZag" => times(count("ridges", 4.0, 100.0) + 1),
@@ -5120,7 +5148,7 @@ impl Makes {
                 "stylize.roundCorners" => times(2),
                 // Pieces a sixteenth of the diagonal long, shorter past half a turn.
                 "distort.twist" => {
-                    let turn = e.params["angle"].as_f64().unwrap_or(0.0).to_radians().abs();
+                    let turn = random_transform::num(&e.params, "angle", 0.0).to_radians().abs();
                     Self { split: Some((2.0 + 4.0 * turn).max(16.0)), ..times(1) }
                 }
                 "distort.freeDistort" => Self { split: Some(16.0), ..times(1) },
@@ -6818,6 +6846,64 @@ mod tests {
         }
     }
 
+    /// The Transform `distort.transform` that makes `copies` copies, each 20 pt to the right of the last.
+    fn copying(copies: usize) -> Effect {
+        Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20.0, "copies": copies}), visible: true }
+    }
+
+    /// The copies of a path are compared as what its brush draws when a brushed stroke of it shows, but not
+    /// beside another stroke that shows with an arrowhead.
+    #[test]
+    fn copies_beside_an_arrowhead_are_not_compared_as_brush_pieces() {
+        let object = square(1, Paint::None);
+        let plain = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        let brushed = StrokeLayer { brush: Some("Round".into()), ..plain.clone() };
+        let headed = StrokeLayer { end_arrow: Some(Arrowhead::Triangle), ..plain.clone() };
+        let hidden = |s: &StrokeLayer| StrokeLayer { visible: false, ..s.clone() };
+        let compared = |strokes: &[&StrokeLayer], copies: usize| {
+            let items = strokes.iter().map(|s| AppearanceItem::Stroke((*s).clone())).collect();
+            copies_brushes(&object, &Appearance { items, effects: vec![copying(copies)], ..Appearance::default() })
+        };
+        assert_eq!([compared(&[&brushed], 2), compared(&[&brushed], 0), compared(&[&plain], 2)], [true, false, false]);
+        assert_eq!([compared(&[&brushed, &plain], 2), compared(&[&brushed, &headed], 2)], [true, false], "another stroke");
+        assert_eq!([compared(&[&brushed, &hidden(&headed)], 2), compared(&[&hidden(&brushed)], 2)], [true, false], "a hidden stroke");
+    }
+
+    /// Copies that each have a shadow of their own can't be drawn as the pieces of a brush, and those of an
+    /// object with one shadow for all can.
+    #[test]
+    fn copies_with_a_shadow_each_are_not_drawn_with_brushes() {
+        use super::super::super::brush::ChecksLeft;
+
+        let object = square(1, Paint::solid(vectorcraft_color::Color::BLACK));
+        let shadow = || Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true };
+        let (sections, art) = (HashMap::new(), HashMap::new());
+        let drawn = |effects: Vec<Effect>| {
+            let appearance = Appearance { items: object.appearance.items.clone(), effects, ..Appearance::default() };
+            let mut left = ChecksLeft::all();
+            drawn_with_brushes((&object, &object), (&appearance, true), |_| None, (&sections, &art), NodeId(2), &mut left).is_some()
+        };
+        assert_eq!([drawn(vec![copying(1), shadow()]), drawn(vec![shadow(), copying(1)])], [true, false]);
+    }
+
+    /// Drawing an object with its copies is refused before any is made when they need more work than is left.
+    #[test]
+    fn copies_past_the_work_left_are_not_made() {
+        use super::super::super::brush::ChecksLeft;
+
+        let object = square(1, Paint::solid(vectorcraft_color::Color::BLACK));
+        let appearance = Appearance { items: object.appearance.items.clone(), effects: vec![copying(99)], ..Appearance::default() };
+        let (sections, art) = (HashMap::new(), HashMap::new());
+        // A square and its four anchors count 5, so it and 99 copies count 500.
+        let drawn = |work: usize| {
+            let mut left = ChecksLeft { work, ..ChecksLeft::all() };
+            let drawn = drawn_with_brushes((&object, &object), (&appearance, false), |_| None, (&sections, &art), NodeId(2), &mut left);
+            (drawn.is_some(), left.work == work)
+        };
+        assert_eq!(drawn(499), (false, true), "none is made");
+        assert_eq!(drawn(100_000), (true, false), "enough work");
+    }
+
     /// A look kept for an object in a mask holds none of the other objects with a look kept: each has its
     /// own look in its place, in a mask of the look or of such an object too, with the state the object has
     /// there and the mark of the art of a compact unlinked mask.
@@ -7438,6 +7524,19 @@ mod tests {
         // Pathfinder effects make pieces where members cross.
         let (makes, known) = Makes::of(&[effect("pathfinder.divide", serde_json::json!({})), zig_zag(1)]);
         assert_eq!((makes.times, known), (2, false));
+    }
+
+    /// Numbers that a document stores as text count as the effect draws them.
+    #[test]
+    fn numbers_stored_as_text_count_in_what_effects_make() {
+        let ridges = |ridges: serde_json::Value| Makes::of(&[effect("distort.zigZag", serde_json::json!({ "ridges": ridges }))]).0.times;
+        assert_eq!([ridges(serde_json::json!(7)), ridges(serde_json::json!("7"))], [8, 8]);
+        let split = |angle: &str| Makes::of(&[effect("distort.twist", serde_json::json!({ "angle": angle }))]).0.split.unwrap();
+        assert_eq!(split("10"), 16.0);
+        assert!((split("360 deg") - (2.0 + 4.0 * std::f64::consts::TAU)).abs() < 1e-9);
+        for (amount, moves) in [("0 %", false), ("20 %", true)] {
+            assert_eq!(puckers_outline(&[effect("distort.puckerBloat", serde_json::json!({ "amount": amount }))]), moves, "{amount}");
+        }
     }
 
     /// A group is checked with what the checks inside it worked out: each level of three nested Zig
@@ -8708,6 +8807,7 @@ mod tests {
 
     /// An effect that moves a gradient has an object in a mask compared with its pages, as a Transform's
     /// copies and an uneven scale of a group do. One that moves outlines alone doesn't, nor does a shadow.
+    /// Numbers stored as text and switches stored as numbers count as the effect draws them.
     #[test]
     fn objects_in_masks_are_compared_for_what_may_draw_apart() {
         let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
@@ -8717,13 +8817,25 @@ mod tests {
         let moved = || effect("distort.transform", serde_json::json!({"moveH": 20.0}));
         let copied = || effect("distort.transform", serde_json::json!({"moveH": 20.0, "copies": 1}));
         let shadow = || effect("stylize.dropShadow", serde_json::json!({}));
+        let transform = |params| effect("distort.transform", params);
+        let line = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+        let line = Arc::new(Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), line));
+        let stroked = || Arc::new(Node::group(NodeId(1), vec![line.clone()]));
+        let still = serde_json::json!({"scaleH": "100", "scaleV": "100 %", "rotate": "0", "reflectX": 0, "reflectY": 0, "moveH": 20.0});
         for (what, object, e, compared) in [
             ("a solid path moved", solid(), moved(), false),
             ("a solid path copied", solid(), copied(), true),
             ("a gradient moved", graded(), moved(), true),
             ("a gradient with a shadow", graded(), shadow(), false),
             ("a group moved", group(), moved(), false),
-            ("a group widened", group(), effect("distort.transform", serde_json::json!({"scaleH": 200.0})), true),
+            ("a group widened", group(), transform(serde_json::json!({"scaleH": 200.0})), true),
+            ("a group widened by text", group(), transform(serde_json::json!({"scaleH": "200"})), true),
+            ("a group with objects off as 0", group(), transform(serde_json::json!({"scaleH": 200.0, "objects": 0})), false),
+            ("a group with strokes on as 1", group(), transform(serde_json::json!({"scaleH": 200.0, "scaleV": 200.0, "strokes": 1})), false),
+            ("a stroked group turned", stroked(), transform(serde_json::json!({"rotate": 30.0})), true),
+            ("a stroked group moved, with text and 0", stroked(), transform(still), false),
+            ("a group twisted by text", group(), effect("distort.twist", serde_json::json!({"angle": "30"})), false),
+            ("a group twisted too far by text", group(), effect("distort.twist", serde_json::json!({"angle": "100"})), true),
             ("a group with a shadow", group(), shadow(), false),
         ] {
             let mut n = Node::clone(&object);

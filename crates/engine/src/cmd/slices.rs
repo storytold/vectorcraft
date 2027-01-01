@@ -738,12 +738,13 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &st.doc;
     // What the Object → Slice commands act on: the selected objects that are object slices too.
     let selected = selected_slices(d, &st.selection);
+    let name = st.title_file_stem();
     let slices: Vec<Value> = vectorcraft_render::encode::output_slice_layout(d)
         .iter()
         .map(|a| {
             let o = a.id.and_then(|id| d.slice_options(id)).cloned().unwrap_or_default();
             json!({
-                "number": a.number, "id": a.id.map(|i| i.0), "source": a.source.key(), "name": d.slice_name(a),
+                "number": a.number, "id": a.id.map(|i| i.0), "source": a.source.key(), "name": d.slice_name(a, &name),
                 "x": a.rect.x0, "y": a.rect.y0, "width": a.rect.width(), "height": a.rect.height(),
                 "options": options_json(&o), "selected": a.id.is_some_and(|id| selected.contains(&id)),
             })

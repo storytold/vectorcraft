@@ -83,5 +83,5 @@ const NESTED_PATTERNS: &str = "patterns nested too deeply are filled with mid-gr
 /// Deepest patterns and glyph procedures drawn inside each other's art.
 pub(crate) const MAX_APART: u32 = 8;
 const UNKNOWN_FUNCTIONS: &str = "shadings whose functions are of an unknown type are filled with their middle colour";
-const UNKNOWN_SHADINGS: &str = "shadings of an unknown type were left out";
+pub(super) const UNKNOWN_SHADINGS: &str = "shadings of an unknown type were left out";
 pub(super) const CURVES_CUT: &str = "gradients in several inks may differ in color between their stops";

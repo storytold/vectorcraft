@@ -169,6 +169,7 @@ mod unused;
 mod variablecmds;
 pub(crate) use variablecmds::csv_escape;
 pub mod find_replace_art;
+pub mod search_replace;
 pub(crate) mod views;
 pub mod wand;
 pub mod webexport;
@@ -437,6 +438,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(select::specs());
         v.extend(globaledit::specs());
         v.extend(find_replace_art::specs());
+        v.extend(search_replace::specs());
         v.extend(wand::specs());
         v.extend(paint::specs());
         // Split out of `paint` (M3.8); kept next to it so lists in registry order (the command
@@ -1084,6 +1086,7 @@ pub(crate) fn clock_date(s: &mut Session, key: &str, given: Option<Option<i64>>)
 /// The Transparency panel's state ([`Session::transparency_info`]).
 pub use opacitymask::TransparencyInfo;
 
+pub(crate) use xform::repeats_artboards;
 /// Eyedropper Options (`Prefs::eyedropper`).
 pub use xform::{AppearanceAttrs, EyedropperAttrs, EyedropperOptions, FillAttrs, StrokeAttrs};
 
@@ -1112,6 +1115,9 @@ pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};
 
 /// The Pathfinder Options a new Pathfinder effect takes (`effect.apply`).
 pub use effectcmd::pathfinder_effect_options;
+
+/// The offsets of a preview of the Offset Path effect, made off the UI thread.
+pub use effectcmd::OffsetRun;
 
 /// What the steps of an action editor need for an effect: the defaults of a new step, and the check of
 /// an effect's `params`.

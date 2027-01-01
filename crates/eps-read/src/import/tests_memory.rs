@@ -119,7 +119,7 @@ fn fax_rows_and_the_search_for_their_end_are_charged() {
 }
 
 /// Paints in a gradient of 2,050 stops (about 160 KB), the most a stitched shading gives.
-const GRADIENT: &str = "/F << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> def \
+pub(super) const GRADIENT: &str = "/F << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> def \
     /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] /Function << /FunctionType 3 /Domain [0 1] \
     /Functions [ 1025 { F } repeat ] /Bounds [ 1 1 1024 { 1025 div } for ] >> >> def \
     << /PatternType 2 /Shading S >> matrix makepattern setpattern";

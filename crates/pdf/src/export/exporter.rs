@@ -93,6 +93,7 @@ impl<'a> Exporter<'a> {
             art_parts: vec![],
             art_clips: vec![],
             brushes: Default::default(),
+            brush_effects: Default::default(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             brush_colors: None,
             mounted_origin: craft_geom::Vec2::ZERO,

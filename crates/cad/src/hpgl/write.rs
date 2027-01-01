@@ -1936,7 +1936,7 @@ fn cross(lines: &[Vec<Point>], area: Rect) -> bool {
 
 /// The box in the document of the laid-out glyphs of `t`, without their strokes; `None` for empty type.
 fn glyphs_box(t: &TextObject) -> Option<Rect> {
-    let glyphs = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+    let glyphs = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::laid_out(t).bounds);
     (glyphs.width() > 0.0 || glyphs.height() > 0.0).then(|| t.xf.transform_rect_bbox(glyphs))
 }
 

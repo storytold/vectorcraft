@@ -2252,8 +2252,24 @@ pub fn expanded_repeat_group_drawing(n: &Node, doc: &crate::Document, drawn: Vec
 /// Evaluate placed art with a work limit. Charge the greater of the work reserved by hooks
 /// and the caller's count of newly constructed nodes, even when placement is refused.
 pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
+    placement_work(left, false, build)
+}
+
+/// [`with_placement_work`] for the art that `build` makes of live objects, whose anchors come off
+/// `left` beside its objects, those of its opacity masks included.
+pub fn with_placement_size(left: &mut usize, build: impl FnOnce() -> Node) -> Option<Node> {
+    let made = placement_work(left, true, || {
+        let art = build();
+        let used = placement_size(&art);
+        (art, used)
+    });
+    made.map(|(art, _)| art)
+}
+
+/// [`with_placement_work`], whose limit counts anchors too with `anchors` ([`placement_counts_anchors`]).
+fn placement_work<T>(left: &mut usize, anchors: bool, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
     let limit = *left;
-    let _budget = PlacementBudget::enter(limit, false);
+    let _budget = PlacementBudget::enter(limit, anchors);
     let copies_refused = COPY_WORK_LEFT.get().is_some_and(|work| work.refused);
     let (art, used) = build();
     // A copy that is refused in this work refuses this limit, and not the one around it.
