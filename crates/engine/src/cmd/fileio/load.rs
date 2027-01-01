@@ -4249,9 +4249,12 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
         && !file.loaded.is_template()
         && file.opts.embedded_fonts == s.prefs.pdf_import_embedded_fonts
         && file.opts.load_document_fonts == s.prefs.load_document_fonts;
+    // Import options leave no source file: the document may hold only a part of the file.
+    let links_format = (file.as_template || file.source_file.is_some()).then_some(file.loaded.format.id);
     let source_file = file.source_file.take().filter(|_| as_file_open);
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, file.as_template, file.policy_changed)?;
     let st = s.doc_mut()?;
+    st.links_format = links_format;
     // A document that Save writes back to its file has that file as its own.
     if st.path.is_none() {
         st.source_file = source_file;
@@ -4762,8 +4765,7 @@ pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
 /// it left something out (hidden text, art or layers), unless `p` has `acknowledgeLoss: true`.
 /// Another name keeps the original file, with all it has.
 pub(crate) fn check_not_lossy_overwrite(st: &crate::DocState, target: &str, p: &Value, cmd: &str) -> Result<()> {
-    let Some(losses) = overwrite_losses(st, target, p) else { return Ok(()) };
-    Err(lossy_overwrite(target, losses, cmd))
+    lossy_source(st, p).map_or(Ok(()), |source| check_losses_kept(&source, [target], cmd))
 }
 
 /// The refusal to write `target`, a file the document was read from, when reading it left out `losses`.
@@ -4784,10 +4786,11 @@ fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
     }
 }
 
-/// The files the document was read from and what reading each left out, when a write to one of them
-/// needs `acknowledgeLoss` and `p` does not have it as `true` ([`overwrite_losses`]).
+/// The document's own file ([`LossySource::check_drawing`]) and any source losses that still need
+/// acknowledgment under `p` ([`overwrite_losses`]).
 pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<LossySource> {
-    if bool_or(p, "acknowledgeLoss", false) { None } else { LossySource::of(st, p) }
+    // test-lint: allow ignored-type the command checked it with `check_acknowledge_loss`
+    LossySource::of(st, p, bool_or(p, "acknowledgeLoss", false))
 }
 
 /// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: the
@@ -4797,13 +4800,34 @@ pub fn source_overwrite_losses<'a>(source: &'a LossySource, target: &str) -> Opt
     source.losses(target)
 }
 
-/// None of the files `targets` (every file a save writes, before any is written) is one of the
-/// `source` files that reading left something out of ([`lossy_source`]).
+/// None of the files `targets` (every file an export writes, before any is written) is one of the
+/// `source` files that reading left something out of ([`lossy_source`]), or replaces the document's
+/// own file with another format ([`check_drawing_kept`]).
 pub(crate) fn check_files_not_lossy_overwrite<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
+    targets.into_iter().try_for_each(|target| {
+        check_losses_kept(source, [target], cmd)?;
+        check_drawing_kept(source, [target], cmd)
+    })
+}
+
+/// The part of [`check_files_not_lossy_overwrite`] about the files that reading left something out of.
+pub(super) fn check_losses_kept<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
     match targets.into_iter().find_map(|t| Some((t, source.losses(t)?))) {
         Some((target, losses)) => Err(lossy_overwrite(target, losses, cmd)),
         None => Ok(()),
     }
+}
+
+/// None of the files `targets` is a link to the document's own file under a name of another format
+/// ([`LossySource::check_drawing`]). A target the file access in force does not let the command write
+/// gets that refusal.
+pub(super) fn check_drawing_kept<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
+    targets.into_iter().try_for_each(|target| {
+        let Err(refusal) = source.check_drawing(target) else { return Ok(()) };
+        #[cfg(not(target_arch = "wasm32"))]
+        super::may_write(target)?;
+        Err(bad(cmd, refusal))
+    })
 }
 
 /// What writing the file `target` for document `st` would lose for good: the notes of what reading
@@ -5020,7 +5044,7 @@ fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
 }
 
 /// The [`file_id`] of the file at `path` and how many names it has.
-fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
+pub(super) fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

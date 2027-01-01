@@ -133,7 +133,11 @@ fn automatic_threads(cpus: usize, usable: usize) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::Affine;
+    use vectorcraft_doc::Document;
+
     use super::{MAX_THREADS, automatic_threads, usable_of};
+    use crate::{RenderOptions, Renderer};
 
     /// Automatic gives one worker per logical processor the process may use, hardware threads
     /// included, up to the cap. A process that may run on one processor renders on the calling
@@ -157,5 +161,34 @@ mod tests {
         assert_eq!(usable_of(24, 0), 24);
         assert_eq!(usable_of(24, 6), 6);
         assert_eq!(usable_of(4, 16), 4);
+    }
+
+    /// Only a renderer for pictures rasterizes its small frames on the calling thread, and it still does
+    /// after a release. A supersampled frame counts with all its pixels.
+    #[test]
+    fn small_pictures_are_rasterized_on_the_calling_thread() {
+        let doc = Document::new(100.0, 100.0);
+        let plain = RenderOptions::default();
+        let supersampled = RenderOptions { supersample: true, ..Default::default() };
+        let mut r = Renderer::for_pictures();
+        r.threads = 2;
+        for (w, h, opts, threads) in
+            [(64, 32, &plain, 0), (1024, 1024, &plain, 0), (1025, 1024, &plain, 2), (32, 64, &plain, 0), (600, 600, &supersampled, 2)]
+        {
+            r.render(&doc, w, h, Affine::IDENTITY, opts);
+            assert_eq!(r.stats.threads, threads, "{w} × {h}");
+        }
+        r.release();
+        r.render(&doc, 64, 64, Affine::IDENTITY, &plain);
+        assert_eq!((r.threads, r.stats.threads), (2, 0));
+
+        let mut r = Renderer::new();
+        r.threads = 2;
+        r.render(&doc, 64, 64, Affine::IDENTITY, &plain);
+        assert_eq!(r.stats.threads, 2);
+        // The calling thread draws an object by itself.
+        let object = vectorcraft_doc::Node::group(vectorcraft_doc::NodeId(9), vec![]);
+        r.render_node(&doc, &std::sync::Arc::new(object), 64, 64, Affine::IDENTITY).unwrap();
+        assert_eq!(r.stats.threads, 0);
     }
 }

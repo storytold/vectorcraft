@@ -1524,17 +1524,25 @@ pub fn move_pattern_tiles<'a>(items: impl Iterator<Item = &'a mut AppearanceItem
 /// kept for its print plates, of the paints a graph or a symbol instance keeps, and the one its
 /// generated art is drawn again with.
 fn placements_finite(n: &Node) -> bool {
+    let finite = |p: &Paint| !matches!(p, Paint::Pattern { xf, .. } if !xf.is_finite());
+    let rows_finite = n.appearance.items.iter().all(|it| match it {
+        AppearanceItem::Fill(f) => finite(&f.paint) && f.plate_source.as_deref().is_none_or(finite),
+        AppearanceItem::Stroke(s) => finite(&s.paint) && s.plate_source.as_deref().is_none_or(finite),
+    });
+    // Most objects keep paints only in the rows of their appearance.
+    if !rows_finite || (n.extras.0.is_none() && !matches!(n.kind, NodeKind::Text(_))) {
+        return rows_finite;
+    }
     let (runs, type_path) = match &n.kind {
         NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
         _ => (&[][..], &[][..]),
     };
-    let plates = n.appearance.items.iter().chain(type_path).filter_map(|it| match it {
+    let plates = type_path.iter().filter_map(|it| match it {
         AppearanceItem::Fill(f) => f.plate_source.as_deref(),
         AppearanceItem::Stroke(s) => s.plate_source.as_deref(),
     });
     let characters = runs.iter().flat_map(|r| [r.style.fill_plate_source.as_deref(), r.style.stroke_plate_source.as_deref()]).flatten();
     let kept = swatches::graph_paints(n).chain(swatches::override_paints(n));
-    let finite = |p: &Paint| !matches!(p, Paint::Pattern { xf, .. } if !xf.is_finite());
     swatches::node_paints(n).chain(plates).chain(characters).chain(kept).all(finite)
         && n.extras().generated.as_deref().is_none_or(|g| g.pattern_transform.is_finite())
 }
@@ -5347,6 +5355,11 @@ mod tests {
             AppearanceItem::Stroke(crate::StrokeLayer { plate_source: Some(Box::new(source)), ..crate::StrokeLayer::new(Paint::None, 1.0) })
         };
         assert!(plain(&|n| n.appearance.items.push(plate())).breaks_pattern_placement(&before));
+        let fill_plate = plain(&|n| {
+            let AppearanceItem::Fill(fill) = &mut n.appearance.items[0] else { panic!("the square has a fill") };
+            fill.plate_source = Some(Box::new(Paint::Pattern { pattern: "Dots".into(), xf: infinite }));
+        });
+        assert!(fill_plate.breaks_pattern_placement(&before));
         let type_path = plain(&|n| {
             let mut t = crate::TextObject::point(Point::ZERO, "A", crate::CharStyle::default());
             t.type_path_paint = Some(Box::new(Appearance { items: vec![plate()], ..Default::default() }));

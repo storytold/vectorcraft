@@ -253,10 +253,6 @@ pub struct Session {
     replaying: bool,
     /// Set while a tool or its dialog draws ([`Session::set_drawn_by_hand`]).
     drawn_by_hand: bool,
-    /// The steps of the batch that the open interaction previews that give an SVG filter's origin: their index,
-    /// their params, and those with the origin relative to the object they ran on
-    /// ([`cmd::actionstudio::relative_effect_params`]). Dropped with that preview, and once its commit is recorded.
-    preview_effect_origins: Vec<(usize, Value, Value)>,
     /// Set while the `links.update` runs that a requested look at the linked files ends with
     /// ([`Session::ask_link_update`]), which Action Studio records as `links.updateChanged`.
     updating_changed_links: bool,
@@ -468,10 +464,19 @@ pub struct Session {
     pub(crate) action_art: Option<action_art::ActionArt>,
     /// The art that the steps of the last journaled batch made while an action records.
     pub(crate) step_art: Vec<action_art::BatchStepArt>,
-    /// Pre-rotation pivot of the last `object.rotate` with an explicit `origin`, normalized to
-    /// the target's oriented bounding box center and size: Action Studio records this as
+    /// The pivot of the last transform with an explicit `origin` or a matrix that has a fixed point,
+    /// relative to the bounding box the objects had before it: Action Studio records this as
     /// `originRel` instead of the artboard-space `origin`.
-    pub(crate) rotate_pivot_rel: Option<[f64; 2]>,
+    pub(crate) rotate_pivot_rel: Option<cmd::relative_point::RelativePoint>,
+    /// The origins that a command or its steps gave ([`cmd::actionstudio::StepOrigins`]), until
+    /// [`Session::preview`] keeps those of a previewed `command.batch` or
+    /// [`Session::record_action_studio_after`] records them.
+    pub(crate) step_origins: cmd::actionstudio::StepOrigins,
+    /// The effects whose replacement a frontend asks about ([`Session::watches_effect`]).
+    watched_effects: std::collections::HashSet<EffectSlot>,
+    /// The watched effects that the running command, its steps or a preview replaced, until
+    /// [`Session::note_replaced_effects`] stops watching them or [`Session::preview`] keeps them in its interaction.
+    replaced_effects: Vec<EffectSlot>,
     /// The documents closed last ([`Session::closed_documents`]).
     pub(crate) closed: session::closed::Closed,
     /// Selection commands to replay before a batch step switches documents. Present only
@@ -863,6 +868,7 @@ pub use prefs::{
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
+pub use session::effect_watch::{EffectSlot, effect_at};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
 pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard, session_files, shell};
 #[cfg(test)]

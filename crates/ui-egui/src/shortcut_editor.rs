@@ -2563,10 +2563,13 @@ fn write_text_file(
 ) -> Result<Value, String> {
     let bytes = export_text_file(format, keymap, name, page, &app.host)?;
     match path {
-        Some(path) => match app.services.write.as_mut() {
-            Some(w) => w(&path, &bytes).map(|_| json!({"path": path})),
-            None => Err("no file writer".into()),
-        },
+        Some(path) => {
+            vectorcraft_engine::cmd::fileio::check_data_file(&app.session, &path)?;
+            match app.services.write.as_mut() {
+                Some(w) => w(&path, &bytes).map(|_| json!({"path": path})),
+                None => Err("no file writer".into()),
+            }
+        }
         None => match app.services.download.as_mut() {
             Some(dl) => dl(&format.file_name(), &bytes).map(|()| Value::Null),
             None if format == TextFormat::Sheet => Ok(json!({"pdf": vectorcraft_svg::base64_encode(&bytes)})),

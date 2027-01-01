@@ -42,7 +42,7 @@ pub mod handles;
 pub mod hit;
 mod id_index;
 pub mod image_quad;
-pub use id_index::{path_copies, path_lookups, tree_walks};
+pub use id_index::{IdMap, IdSet, path_copies, path_lookups, tree_walks};
 pub mod ink_names;
 pub mod inks;
 mod inline;

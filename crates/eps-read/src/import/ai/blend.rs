@@ -55,7 +55,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
-use vectorcraft_color::{BlendMode, Color, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientPaint, GradientSpread, Paint};
 use vectorcraft_doc::blend::{
     Lerp, appearance_weight, blend_expand, blend_expand_within, blend_key_transforms, blend_steps, blend_steps_made, counts_by_color,
     depends_on_start, lies_on_a_line, member_pairs_of, pairs_read_to_count,
@@ -102,6 +102,8 @@ thread_local! {
 thread_local! {
     /// The text objects of blends measured on this thread.
     static TYPE_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The objects [`compared_gradient`] looked at on this thread.
+    static GRADIENTS_PLACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The points of subpaths [`run_line`] made on this thread.
     static RUN_POINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The key pairs prepared to measure step work on this thread.
@@ -1911,6 +1913,8 @@ const MAX_TYPE_COMPARED: usize = 4 * super::BLEND_BUDGET * OBJECT_WORK;
 struct Drawn<'a> {
     centre: Point,
     fill: Fill,
+    /// Its gradient fill, with the object's bounds ([`compared_gradient`]).
+    gradient: Option<PlacedGradient<'a>>,
     /// Its width and height.
     size: Point,
     /// The object, for its paths' outline ([`outline`]), which turning it moves.
@@ -1927,7 +1931,7 @@ fn drawn_as(n: &Node) -> Option<Drawn<'_>> {
     let mut texts = vec![];
     texts_in(n, &mut texts);
     let type_work = texts.iter().map(|t| text_work(t)).fold(0, usize::saturating_add);
-    Some(Drawn { centre: centre(n)?, fill: fill(n), size, node: n, texts, type_work })
+    Some(Drawn { centre: centre(n)?, fill: fill(n), gradient: compared_gradient(n), size, node: n, texts, type_work })
 }
 
 /// How far (pt; percent for scales) the size, leading and other lengths of two text objects may be
@@ -2781,13 +2785,17 @@ enum Fill {
 const GRADIENT_PLACES: [(f64, f64); 9] =
     [(0.07, 0.11), (0.46, 0.05), (0.91, 0.17), (0.13, 0.58), (0.53, 0.47), (0.86, 0.62), (0.04, 0.93), (0.39, 0.84), (0.95, 0.97)];
 
-/// An object's first fill.
-fn fill(n: &Node) -> Fill {
-    let first = n.appearance.items.iter().find_map(|i| match i {
+/// The paint of an object's first fill.
+fn first_fill(n: &Node) -> Option<&Paint> {
+    n.appearance.items.iter().find_map(|i| match i {
         AppearanceItem::Fill(f) => Some(&f.paint),
         _ => None,
-    });
-    match first {
+    })
+}
+
+/// An object's first fill.
+fn fill(n: &Node) -> Fill {
+    match first_fill(n) {
         None => Fill::None,
         Some(Paint::Gradient(g)) if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) => gradient_fill(g, n).unwrap_or(Fill::Other),
         Some(p) => paint(p),
@@ -2805,6 +2813,163 @@ fn gradient_fill(g: &GradientPaint, n: &Node) -> Option<Fill> {
         *at = [r, g, b, opacity];
     }
     Some(Fill::Gradient(colors))
+}
+
+/// A gradient, and the bounds of the object that it fills.
+type PlacedGradient<'a> = (&'a GradientPaint, craft_geom::Rect);
+
+/// The gradient that [`gradient_fill`] compares of path or compound path `n`, with the bounds of `n`.
+fn compared_gradient(n: &Node) -> Option<PlacedGradient<'_>> {
+    #[cfg(test)]
+    GRADIENTS_PLACED.set(GRADIENTS_PLACED.get() + 1);
+    match first_fill(n) {
+        Some(Paint::Gradient(g)) if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) => Some((g, n.geometric_bounds()?)),
+        _ => None,
+    }
+}
+
+/// The most work comparing gradients between their stops ([`same_stretches`]) takes in one check: 1 for
+/// each stop looked at, and [`STRETCH_WORK`] for each whose stretches are compared. Past it, a drawn
+/// object with a gradient fill matches none.
+const MAX_STRETCH_WORK: usize = 8_000_000;
+/// The work of finding and comparing the places in the stretches at one stop ([`stretch_places`]).
+const STRETCH_WORK: usize = 64;
+
+/// The most times the stops of a gradient that repeats are looked at: one of them can be cut off at
+/// each end.
+const MAX_RUNS_COMPARED: u8 = 3;
+
+/// Places on an object with `bounds`, as fractions of their width and height, where gradient `g` shows
+/// each stretch between two of its stops, before the first and after the last: a quarter and three
+/// quarters along it. A stretch that the bounds don't show has none.
+fn stretch_places(g: &GradientPaint, bounds: craft_geom::Rect) -> Vec<(f64, f64)> {
+    let (gradient, geom) = (&g.gradient, g.resolve(bounds));
+    let at = |place| geom.param_at(gradient.kind, place_in(bounds, place));
+    let between = |(ax, ay): (f64, f64), (bx, by): (f64, f64), t: f64| (ax + (bx - ax) * t, ay + (by - ay) * t);
+    // A way round the edge and through the least and the greatest parameter passes all that the bounds
+    // show, but for some of a conic gradient's where the turn starts over.
+    let sides = [((0.0, 0.0), (1.0, 0.0)), ((1.0, 0.0), (1.0, 1.0)), ((1.0, 1.0), (0.0, 1.0)), ((0.0, 1.0), (0.0, 0.0))];
+    let mut way: Vec<(f64, f64)> = sides.into_iter().flat_map(|(a, b)| (0..8).map(move |i| between(a, b, f64::from(i) / 8.0))).collect();
+    let within = |v: f64, from: f64, size: f64| if size > 0.0 { ((v - from) / size).clamp(0.0, 1.0) } else { 0.5 };
+    let start = (within(geom.start.x, bounds.x0, bounds.width()), within(geom.start.y, bounds.y0, bounds.height()));
+    let ends = way.iter().copied().chain(GRADIENT_PLACES).chain([start]).map(|place| (place, at(place)));
+    let ends: Vec<_> = ends.filter(|(_, t)| t.is_finite()).collect();
+    let by_param = |a: &&((f64, f64), f64), b: &&((f64, f64), f64)| a.1.total_cmp(&b.1);
+    let (Some(&(first, least)), Some(&(last, greatest))) = (ends.iter().min_by(by_param), ends.iter().max_by(by_param)) else { return vec![] };
+    way.extend([(0.0, 0.0), first, last]);
+    let way: Vec<_> = way.into_iter().map(|place| (place, at(place))).collect();
+    let find = |t: f64| {
+        way.windows(2).find_map(|pair| {
+            let &[(a, from), (b, to)] = pair else { return None };
+            if !(from.min(to)..=from.max(to)).contains(&t) {
+                return None;
+            }
+            let (mut low, mut high) = (0.0, 1.0);
+            for _ in 0..40 {
+                let middle = (low + high) / 2.0;
+                if (at(between(a, b, middle)) <= t) == (from <= to) { low = middle } else { high = middle }
+            }
+            let place = between(a, b, low);
+            ((at(place) - t).abs() <= 1e-6).then_some(place)
+        })
+    };
+    let mut offsets: Vec<f64> = gradient.stops.iter().map(|s| f64::from(s.offset)).filter(|o| o.is_finite()).chain([0.0, 1.0]).collect();
+    offsets.sort_by(f64::total_cmp);
+    let stretches = offsets.windows(2).filter_map(|w| match *w {
+        [a, b] if a < b => Some((a, b - a)),
+        _ => None,
+    });
+    let (spread, times) = gradient.painted_spread();
+    let times = f64::from(times);
+    let runs: Vec<f64> = match spread {
+        GradientSpread::Pad => vec![0.0],
+        _ => (0..MAX_RUNS_COMPARED).map(|i| (least * times).floor() + f64::from(i)).filter(|run| *run <= greatest * times).collect(),
+    };
+    let mut places = vec![];
+    for (from, length) in stretches {
+        places.extend(runs.iter().flat_map(|run| {
+            // Every other run of a reflected gradient is mirrored.
+            let mirrored = spread == GradientSpread::Reflect && run.rem_euclid(2.0) >= 1.0;
+            let from = if mirrored { 1.0 - from - length } else { from };
+            // Only a part of the stretch may be in the bounds.
+            let (from, to) = (((run + from) / times).max(least), ((run + from + length) / times).min(greatest));
+            let quarters = (from < to).then(|| [0.25, 0.75].map(|part| find(from + (to - from) * part)));
+            // One narrower than an object may be out of place isn't compared.
+            let wide = |a, b| 2.0 * (place_in(bounds, b) - place_in(bounds, a)).hypot() >= PLACE_TOLERANCE;
+            let quarters = quarters.filter(|q| !matches!(*q, [Some(a), Some(b)] if !wide(a, b)));
+            quarters.into_iter().flatten().flatten()
+        }));
+    }
+    places
+}
+
+/// Do gradients `a` and `b` have the same stops, mixed and repeated alike, and run alike over the bounds
+/// that each comes with? [`same_stretches`] doesn't look at the places in them then.
+fn same_ramp((a, of): PlacedGradient<'_>, (b, on): PlacedGradient<'_>) -> bool {
+    /// How far apart two offsets, midpoints or parameters may be.
+    const NEAR: f64 = 1e-5;
+    let near = |x: f32, y: f32| f64::from((x - y).abs()) <= NEAR;
+    let (g, h) = (&a.gradient, &b.gradient);
+    let stops = || {
+        g.stops.iter().zip(&h.stops).all(|(s, t)| {
+            near(s.offset, t.offset)
+                && near(s.midpoint, t.midpoint)
+                && (s.opacity - t.opacity).abs() <= COLOR_TOLERANCE
+                && same_fill(Fill::Solid(s.color.to_rgb()), Fill::Solid(t.color.to_rgb()))
+        })
+    };
+    let (from, to) = (a.resolve(of), b.resolve(on));
+    let alike = |place| (from.param_at(g.kind, place_in(of, place)) - to.param_at(h.kind, place_in(on, place))).abs() <= NEAR;
+    (g.kind, g.method, g.midpoints, g.painted_spread()) == (h.kind, h.method, h.midpoints, h.painted_spread())
+        && g.stops.len() == h.stops.len()
+        && GRADIENT_PLACES.into_iter().all(alike)
+        && stops()
+}
+
+/// The point at `(x, y)` in `bounds`, as fractions of their width and height.
+fn place_in(bounds: craft_geom::Rect, (x, y): (f64, f64)) -> Point {
+    Point::new(bounds.x0 + bounds.width() * x, bounds.y0 + bounds.height() * y)
+}
+
+/// Do the gradient fills of two objects ([`compared_gradient`]) show the same colors and opacities
+/// between their stops too, where [`GRADIENT_PLACES`] can miss a narrow band: at each of the
+/// [`stretch_places`] of one, does the other have its color there or within [`PLACE_TOLERANCE`]? The
+/// work is taken from `left` before it is done: `false` once that runs out. Objects without such a fill
+/// match.
+fn same_stretches(a: Option<PlacedGradient<'_>>, b: Option<PlacedGradient<'_>>, left: &Cell<usize>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else { return true };
+    let stops = a.0.gradient.stops.len().saturating_add(b.0.gradient.stops.len());
+    if !spend(left, stops) {
+        return false;
+    }
+    if same_ramp(a, b) {
+        return true;
+    }
+    if !spend(left, stops.saturating_mul(STRETCH_WORK)) {
+        return false;
+    }
+    let around = [0.0, 0.5, -0.5, 1.0, -1.0].map(|part| part * PLACE_TOLERANCE);
+    let across = around.into_iter().map(|x| kurbo::Vec2::new(x, 0.0));
+    let near: Vec<kurbo::Vec2> = across.chain(around.into_iter().skip(1).map(|y| kurbo::Vec2::new(0.0, y))).collect();
+    [(a, b), (b, a)].into_iter().all(|((g, bounds), (other, others))| {
+        let places = stretch_places(g, bounds);
+        let points: Vec<Point> = places.iter().map(|place| place_in(bounds, *place)).collect();
+        let moved: Vec<Point> = places.iter().flat_map(|place| near.iter().map(|by| place_in(others, *place) + *by)).collect();
+        let (Some(colors), Some(there)) = (g.colors_at(bounds, &points), other.colors_at(others, &moved)) else { return false };
+        // Each channel between its least and greatest nearby, as a steep ramp has any color between them there.
+        let channels = |(color, opacity): &(Color, f32)| {
+            let [r, g, b] = color.to_rgb();
+            [r, g, b, *opacity]
+        };
+        colors.iter().zip(there.chunks(near.len())).all(|(color, there)| {
+            let there: Vec<[f32; 4]> = there.iter().map(channels).collect();
+            channels(color).into_iter().enumerate().all(|(i, value)| {
+                let nearby = || there.iter().filter_map(|c| c.get(i).copied());
+                let (least, most) = (nearby().fold(f32::INFINITY, f32::min), nearby().fold(f32::NEG_INFINITY, f32::max));
+                (least - COLOR_TOLERANCE..=most + COLOR_TOLERANCE).contains(&value)
+            })
+        })
+    })
 }
 
 /// Paint `p` as the check compares it, whatever it is on: a gradient isn't compared.
@@ -2831,7 +2996,7 @@ fn same_fill(a: Fill, b: Fill) -> bool {
 /// farthest, each drawn object matched to a laid one of its own within the tolerance (each laid
 /// one matches one drawn one: the nearest still free; through a grid of cells the tolerance wide,
 /// so each finds its neighbours without looking at them all), when they are as many and each
-/// matches in place and fill, and with `turned` also in width and height and, for at most
+/// matches in place and fill (between the stops of a gradient too: [`same_stretches`]), and with `turned` also in width and height and, for at most
 /// [`MAX_OUTLINE_CHECKS`] drawn objects spread from the first to the last, in the outline of its
 /// paths (each within twice the tolerance), which turning an object changes, and where one of the drawn
 /// objects holds type, in the place and drawing of each part ([`same_parts`]) and in the order of those
@@ -2900,6 +3065,7 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
         type_compared.set(type_compared.get().saturating_add(*l_work).saturating_add(*d_work));
         type_compared.get() <= MAX_TYPE_COMPARED && same_parts(l, d, &anchor_pairs)
     };
+    let stretches_left = Cell::new(MAX_STRETCH_WORK);
     let mut used = vec![false; laid.len()];
     // The laid object that each drawn one matches.
     let mut order = Vec::with_capacity(drawn.len());
@@ -2918,7 +3084,10 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
             .filter(|(_, l)| {
                 #[cfg(any(test, feature = "work-count"))]
                 BLEND_WORK.with(|w| w.set((w.get().0, w.get().1.saturating_add(1))));
-                (l.centre - c).hypot() <= PLACE_TOLERANCE && same_fill(l.fill, f) && l.texts.len() == d.texts.len()
+                (l.centre - c).hypot() <= PLACE_TOLERANCE
+                    && same_fill(l.fill, f)
+                    && l.texts.len() == d.texts.len()
+                    && same_stretches(l.gradient, d.gradient, &stretches_left)
             });
         let (i, near) = if (turned && compare) || by_parts || !d.texts.is_empty() {
             // Outlines and type are tried nearest first, so that steps crowded in one place don't
@@ -5586,6 +5755,91 @@ mod tests {
         for (what, drawn, same) in cases {
             assert_eq!(matches(drawn), [same; 2], "{what}");
         }
+    }
+
+    /// Gradients with a narrow band match only where both have it in the same place, though none of the
+    /// nine places compared in every gradient is on a band. A placed gradient still matches a fitted one.
+    #[test]
+    fn gradient_steps_with_a_band_elsewhere_do_not_match() {
+        use vectorcraft_color::{Gradient, GradientKind, GradientStop};
+        let bounds = craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0);
+        let banded = |kind: GradientKind, spread: GradientSpread, from: f32| {
+            let white = Color::rgb(1.0, 1.0, 1.0);
+            let stops = [(0.0, Color::BLACK), (from, Color::BLACK), (from, white), (from + 0.05, white), (from + 0.05, Color::BLACK)];
+            let mut g = Gradient::new(kind, stops.into_iter().map(|(at, color)| GradientStop::new(at, color)).collect());
+            g.spread = spread;
+            GradientPaint::new(g)
+        };
+        let filled = |g: GradientPaint| {
+            let path = craft_geom::shapes::rectangle(bounds);
+            Node::path(NodeId(0), path, Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0))
+        };
+        let matches = |a: &GradientPaint, b: &GradientPaint| how_far(&[filled(a.clone())], &[drawn_as(&filled(b.clone())).unwrap()], true).is_some();
+        // The bands of the linear gradients lie between the nine places.
+        let [here, there] = [0.2, 0.65].map(|from| banded(GradientKind::Linear, GradientSpread::Pad, from));
+        assert!(same_fill(fill(&filled(here.clone())), fill(&filled(there))));
+        for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+            for spread in [GradientSpread::Pad, GradientSpread::Repeat, GradientSpread::Reflect] {
+                let [here, there] = [0.2, 0.65].map(|from| banded(kind, spread, from));
+                let mut placed = here.clone();
+                placed.pin(bounds);
+                assert!(matches(&here, &placed) && matches(&placed, &here), "{kind:?}, {spread:?}");
+                assert!(!matches(&here, &there) && !matches(&there, &placed), "{kind:?}, {spread:?}");
+            }
+        }
+        // Alike in what they show, though one has a stop more.
+        let mut split = here.clone();
+        split.gradient.stops.insert(1, GradientStop::new(0.1, Color::BLACK));
+        assert!(matches(&here, &split) && matches(&split, &here));
+        // Of a wide band only the end is on the object, where the gradient starts to its left.
+        let edge = |to: f32| {
+            let white = Color::rgb(1.0, 1.0, 1.0);
+            let stops = [(0.0, white), (to, white), (to, Color::BLACK), (1.0, Color::BLACK)];
+            let stops = stops.into_iter().map(|(at, color)| GradientStop::new(at, color)).collect();
+            let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+            g.pin(craft_geom::Rect::new(-60.0, 0.0, 40.0, 40.0));
+            g
+        };
+        // The band ends 1.5 points into the object, before the first of the nine places at 1.6, and
+        // outside the object.
+        let (shown, hidden) = (edge(0.615), edge(0.5));
+        assert!(same_fill(fill(&filled(shown.clone())), fill(&filled(hidden.clone()))));
+        assert!(matches(&shown, &shown) && !matches(&shown, &hidden) && !matches(&hidden, &shown));
+        // A band 1.6 points wide on a ramp of 20,000 points counts, however narrow its stops are.
+        let striped = |from: f32| {
+            let white = Color::rgb(1.0, 1.0, 1.0);
+            let stops = [(0.0, Color::BLACK), (from, Color::BLACK), (from, white), (from + 0.000_08, white), (from + 0.000_08, Color::BLACK)];
+            let stops = stops.into_iter().map(|(at, color)| GradientStop::new(at, color)).collect();
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20_000.0, 40.0));
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            Node::path(NodeId(0), path, Appearance::basic(fill, Paint::None, 0.0))
+        };
+        let work = Cell::new(MAX_STRETCH_WORK);
+        let same = |a: &Node, b: &Node, left: &Cell<usize>| same_stretches(compared_gradient(a), compared_gradient(b), left);
+        assert!(same(&striped(0.2), &striped(0.2), &work) && !same(&striped(0.2), &striped(0.3), &work));
+        // Gradients that are the same take only a look at their 502 stops, and others need more.
+        let stops = (0..=250u8).map(|i| GradientStop::new(f32::from(i) / 250.0, Color::rgb8(i, 0, 0))).collect();
+        let long = filled(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)));
+        assert!(same(&long, &long, &Cell::new(502)) && !same(&long, &long, &Cell::new(501)));
+        let banded = [filled(here), filled(split)];
+        assert!(same(&banded[0], &banded[1], &Cell::new(11 * (1 + STRETCH_WORK))));
+        assert!(!same(&banded[0], &banded[1], &Cell::new(11 * STRETCH_WORK)));
+    }
+
+    /// The gradient and the bounds of each step are found once, however many steps in the same place it is
+    /// compared with.
+    #[test]
+    fn crowded_gradient_steps_are_measured_once() {
+        let step = || {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0));
+            let gradient = GradientPaint::new(vectorcraft_color::Gradient::default());
+            Node::path(NodeId(0), path, Appearance::basic(Paint::Gradient(Box::new(gradient)), Paint::None, 0.0))
+        };
+        let steps: Vec<Node> = (0..20).map(|_| step()).collect();
+        let before = GRADIENTS_PLACED.get();
+        let drawn: Vec<Drawn> = steps.iter().map(|n| drawn_as(n).unwrap()).collect();
+        assert!(how_far(&steps, &drawn, false).is_some());
+        assert_eq!(GRADIENTS_PLACED.get() - before, 40);
     }
 
     /// Two drawn steps on one laid object don't both match it: each laid object matches one drawn

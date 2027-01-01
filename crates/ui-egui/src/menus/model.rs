@@ -90,6 +90,10 @@ pub(crate) struct Menus {
     catalog: Option<AppCatalog>,
     /// The rows `catalog` was made from, kept while what they are made from stays the same.
     rows: Option<CatalogRows>,
+    /// The answers the last rebuild got, for [`refreshed_checks`].
+    checks: Checks,
+    /// The active document's revision, a preview's included, when `checks` was answered.
+    checks_revision: Option<u64>,
 }
 
 impl Menus {
@@ -272,6 +276,25 @@ pub(crate) fn refresh_for_frame(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// [`refresh_for_frame`], before the frame's input.
 pub(crate) fn refresh(app: &mut VectorcraftApp, ctx: &egui::Context) {
     refresh_or_hold_back(app, ctx, false);
+}
+
+/// [`refresh`], with the answers of the commands' checks: all of them when this call rebuilt the model, else those of the
+/// last rebuild that read only the document and its selection ([`checks_the_selection`]), while the document is as it
+/// was then. Each rebuild's answers are given once. The caller asks the commands without an answer.
+pub(super) fn refreshed_checks(app: &mut VectorcraftApp, ctx: &egui::Context) -> Checks {
+    if app.menus.checks_revision == app.session.active().map(|d| d.revision) {
+        app.menus.checks.by_command.retain(|id, _| checks_the_selection(id));
+    } else {
+        app.menus.checks = Checks::default();
+    }
+    refresh(app, ctx);
+    std::mem::take(&mut app.menus.checks)
+}
+
+/// Whether the check of command `id` reads the selected objects and nothing that changes without a new revision or
+/// [`rows_key`]. These are the checks that take long with many objects selected.
+fn checks_the_selection(id: &str) -> bool {
+    id == "ui.expandDialog" || ["object.", "path.", "effect."].iter().any(|area| id.starts_with(area))
 }
 
 /// [`refresh`], or with `can_wait` and nothing that reads the states ([`nothing_reads_states`]), leaves states older
@@ -911,6 +934,8 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
     toolbar_item_states(app, &mut states, &mut checks);
     quick_action_item_states(app, &mut states, &mut checks);
 
+    app.menus.checks = checks;
+    app.menus.checks_revision = app.session.active().map(|d| d.revision);
     app.menus.rows = Some(rows);
     app.menus.tree = Some(tree);
     let (tree_built, laid) = match bar {
@@ -1143,13 +1168,14 @@ fn quick_action_item_states(app: &mut VectorcraftApp, states: &mut CommandStates
 /// not on the row's params, so the rows that share an id (Effect's dialogs, Window's panels, the interface languages)
 /// run their command's check once.
 #[derive(Default)]
-struct Checks {
+pub(super) struct Checks {
     by_command: std::collections::HashMap<String, Option<Option<String>>>,
     graph_selection: Option<bool>,
 }
 
 impl Checks {
-    fn why_off(&mut self, app: &VectorcraftApp, id: &str) -> Option<Option<String>> {
+    /// [`why_off`] for `id`, asked once.
+    pub(super) fn why_off(&mut self, app: &VectorcraftApp, id: &str) -> Option<Option<String>> {
         if let Some(why) = self.by_command.get(id) {
             return why.clone();
         }
