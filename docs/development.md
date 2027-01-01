@@ -1099,6 +1099,7 @@ The rule does not report a list inside a `format!`, which is a part of one sente
 | `n.extras().clip_intersect` and `n.clips_by_overlap()` of a clipping path | `n.holds_clip_overlap()`, which also finds an overlap in a group inside the clipping path, or `n.clip_area(…)` for the area it clips to |
 | A read of `doc.page_knockout` | `doc.in_knockout_page(id)`, or `doc.layers_in_knockout_page()` to ask about each top-level layer. Both leave out the art of an opacity mask or a pattern that is being edited, since it is drawn apart from the page. A setting of the page itself, and a document that has no such layer, are in `keeps` |
 | `vectorcraft_render::encode::held_placed_keys` in the engine | `placed_links(part)`, which also gives the links of equal files placed from other folders. Their keys have a copy number |
+| `app.any_dialog_open()` in `ui-egui`, for code that waits while something else has the keys or the pointer | `app.dialog_has_keys()`, which does not count a panel in the flyout of its icon column. Such a flyout can stay open all the time. The functions for which a flyout counts too are in `keeps` |
 
 The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
 
