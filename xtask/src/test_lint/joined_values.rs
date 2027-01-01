@@ -453,6 +453,8 @@ Err(bad(cmd, format!(\"{why}{others}\")))";
             (ENGINE, "read(path).map_err(|e| match e { A(e) => text(e), B(e) => { format!(\"{e}\") } C(e) => e })?;", alone("{e}")),
             (ENGINE, "read(path).map_err(|e| match e { A(e) => { text(e) } B(e) if e.long() => format!(\"{e}\"), _ => text(e) })?;", alone("{e}")),
             (ENGINE, "read(path).map_err(|e| { if e.gone() { return format!(\"{e}\"); } text(e) })?;", alone("{e}")),
+            // The comma in the type that the closure gives does not end it.
+            (ENGINE, "read(path).map_err(|e| -> Cow<'static, str> { if e.gone() { return format!(\"{e}\").into(); } text(e) })?;", alone("{e}")),
             (ENGINE, "fonts.first().ok_or_else(|| format!(\"{family:?}\"))?;", alone("{family:?}")),
         ] {
             assert_eq!(with_lists(LISTS, path, body), [(2, note)], "{body}");
