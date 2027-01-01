@@ -524,6 +524,9 @@ fn external_masks_and_patterns_used_to_draw_warn() {
         ("/Pattern cs /Tile scn 30 30 20 20 re f", true),
         ("20 0 0 20 30 30 cm /Raw Do", true),
         ("/Pattern cs /Bare scn 30 30 20 20 re f 50 50 20 20 re f", false),
+        // The fill color paints an image mask, and no other image.
+        ("/Pattern cs /Tile scn 20 0 0 20 30 30 cm BI /W 1 /H 1 /IM true /BPC 1 /F /AHx ID 00> EI", true),
+        ("/Pattern cs /Tile scn 20 0 0 20 30 30 cm BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID 80> EI", false),
         ("/GS gs", false),
         ("/Pattern cs /Tile scn", false),
     ] {

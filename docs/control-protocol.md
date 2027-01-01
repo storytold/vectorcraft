@@ -53,7 +53,8 @@ While the person lets agents use VectorCraft, the window serves this protocol wi
 loopback port of its own, and publishes the port, its process id and the token file in
 `agent-connection.json` in the settings folder. Agents may use it while *Edit › Preferences › AI Integrations*
 has **Let AI agents use this window** and **Allow Agent Control** on; it listens on **Control Port** (0 picks a free port).
-With the suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch decides instead. The window stops and removes the file when agents may no longer use it. Each connection must
+With the suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch decides instead. The window stops and removes the file when agents may no longer use it. A running script that a request
+started then stops at its next step, and the documents go back to their state before it. Files that it has written stay. Each connection must
 authenticate before anything else is answered, with the token in `agent-control.token` there (readable by
 the user only): `auth.challenge {clientNonce}` and then `auth {proof}`, which `vectorcraft-cli mcp` uses so the
 token never crosses the wire, or `auth {token}`. Every request on it runs inside the agent folders of
@@ -107,6 +108,8 @@ is `missing value` when the document was never saved or its file is outside the 
 while the app starts waits up to a minute for the control channel, the plug-ins and the startup scripts. `count`,
 `exists` and `get` do not wait for the startup scripts. Commands run in the order they arrive, so one behind a command
 that waits also waits. A started `do script` does not hold back the commands behind it. A command that has not started a minute after VectorCraft received it fails and does not run.
+While VectorCraft is not ready to run commands, it keeps at most 100 of them. The ones that come after those fail at once and do
+not run, and their error says to send them again later.
 
 Except for the dialogs of a script, a command does not wait for an answer in a dialog:
 
@@ -117,7 +120,13 @@ Except for the dialogs of a script, a command does not wait for an answer in a d
   changed the file, when opening the file left something out that a save would lose, and when files written beside the
   named one would replace others.
 - While a dialog is open, a drag goes on or a script runs, a command that opens, writes, closes or changes to a document fails.
+  The **Update available** and **Check for Updates** dialogs are the exception: while no other dialog or popup is open, the
+  command runs and they stay open.
 - `do script` waits while its script shows an `alert`, a `confirm` or another dialog, until a person answers it in the window.
+  The script's dialogs open once **Update available** and **Check for Updates** are closed.
+- When the settings no longer let other programs control the window while a `do script` runs, the script stops at its next
+  step, the documents go back to their state before it, and the command fails with error -10004. Files that the script has
+  written stay.
 
 `save` applies an edit waiting in the SVG Source panel first, as the window's Save does. When that edit cannot be applied, `save`
 writes the drawing without it and gives an error that says so. The edit stays in the panel, the document's `modified`
@@ -413,10 +422,10 @@ together, and an object with another effect there is left out. A dialog opened w
 dialogs included, adds neither the match nor that filter: it sends that index with the `item` and `aligned` its
 caller gave. When `item` is omitted and a row is active, it edits the effect in that row instead, and its match in
 each other object's equal row, else in its row at the same index (`aligned: true` and `itemFallback: true`), whatever
-`aligned` its caller gave. Apply SVG Filter, which `effect: "svg.filter"` opens, is the exception: it reads no
-`aligned` and keeps no row, and its OK runs `svgFilter.apply` on the selection with the filter's name. Opened with
-`index`, it also sends that index and the `item` its caller gave; with no `item`, `svgFilter.apply` reads the active
-row at OK. Opened without `index`, it sends the name alone, so a given `item` is not used.
+`aligned` its caller gave. Apply SVG Filter, which `effect: "svg.filter"` opens, is the exception: it keeps no row,
+and its OK runs `svgFilter.apply` on the selection with the filter's name. Opened with `index`, it also sends that
+index and the `item` and `aligned` its caller gave; with no `item`, `svgFilter.apply` reads the active row at OK.
+Opened without `index`, it sends the name alone, so a given `item` or `aligned` is not used.
 The Transform effect's dialog (`effect.dialog {effect: "distort.transform"}`) has Transform Each's controls: sliders
 for `scaleH`, `scaleV` (%) and `moveH`, `moveV` (pt), an angle dial for `rotate`, then `copies`, `stackOrder`
 (`"below"` or `"above"`, default `"below"`; omitting `stackOrder` behaves like `"below"` except on a brushed stroke,
@@ -1798,13 +1807,13 @@ hidden tab (whose frames the browser pauses) answers when it is shown again.
 
 ## Save location errors
 
-A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem, and a save over a
+A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem, and a save or an export over a
 read-only file, return `READ_ONLY_LOCATION: <reason>`. The reason retains the path and system message. This is a
 stable prefix within the existing error string, not a new response field or JSON-RPC code.
 An automation-root denial, an encoding failure, an error retaining recovery copies, and a
 file that another program holds open (on Windows) do not use this code. Choose a writable destination and explicitly save there; automation never
 opens the fallback Save As panel. Failed saves keep the original document path and modified
-state; multi-file saves may already have written other output files.
+state; multi-file saves and exports may already have written other output files.
 
 A save or an export over the document's own file returns `CHANGED_ON_DISK: <reason>` when another program
 changed that file since VectorCraft read or wrote it. The file is left as it is, and the document keeps its

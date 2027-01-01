@@ -67,8 +67,6 @@ impl Session {
     /// Keeps the text the person has selected, before the run's fresh tool ends the edit. `None`
     /// when the tool edits no text.
     pub(super) fn user_text(&mut self) -> Option<UserText> {
-        // The type tool behind a lent selection tool. The fresh tool ends the loan anyway.
-        let _ = self.give_back_tool(self.last_view);
         let (frame, ..) = cmd::selection_scope(self)?;
         let st = self.active()?;
         let uid = st.uid;

@@ -234,6 +234,7 @@ impl Reader<'_> {
             if self.trace.replace(PendingTrace { source: id, params, counts: None }).is_some() {
                 self.warn(DRAWN);
             }
+            self.leave_to_drawn_art(id);
         } else if let Some(statistics) = o.obj(&format!("{PREFIX}statistics"))
             && let Some(trace) = &mut self.trace
         {
