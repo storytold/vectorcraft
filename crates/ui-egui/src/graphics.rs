@@ -16,7 +16,7 @@
 //!   driver layer (#6374).
 
 use std::sync::{Arc, Mutex};
-use vectorcraft_ui_dialogs::graphics::{EPOCH, RENDERER, render_region};
+use vectorcraft_ui_dialogs::graphics::{EPOCH, render_region};
 pub(crate) use vectorcraft_ui_dialogs::graphics::{ShownPictures, TexCache, note_drawing, region_image_overprints};
 
 use craft::theme::ModeChoice;
@@ -120,14 +120,14 @@ impl VectorcraftApp {
     }
 }
 
-/// `region` of `doc` at `scale` pixels to the point, transparent where nothing paints and without template layers.
+/// `region` of `doc` at `scale` pixels to the point, transparent where nothing paints, without template layers and
+/// with pure CMYK black as the canvas shows it.
 pub(crate) fn art_region(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, scale: f64) -> egui::ColorImage {
-    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(doc, region, scale, false));
-    crate::canvas::color_image_owned(img)
+    render_region(doc, region, scale, &vectorcraft_render::RenderOptions::for_region_preview(false))
 }
 
-/// A small document of `size_pt` points rendered at `scale` pixels per point, transparent where
-/// nothing paints. Keeps brush stroke weights visually consistent across tile sizes and HiDPI.
+/// A small document of `size_pt` points rendered at `scale` pixels per point as [`art_region`] draws it. Keeps
+/// brush stroke weights visually consistent across tile sizes and HiDPI.
 pub(crate) fn scaled_doc_image(
     size_pt: [f64; 2],
     scale: f64,
@@ -135,10 +135,11 @@ pub(crate) fn scaled_doc_image(
 ) -> Option<egui::ColorImage> {
     let (w, h) = (size_pt[0].max(1.0), size_pt[1].max(1.0));
     let doc = build(w, h)?;
-    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(&doc, craft_geom::Rect::new(0.0, 0.0, w, h), scale.max(0.1), false));
-    Some(crate::canvas::color_image_owned(img))
+    Some(art_region(&doc, craft_geom::Rect::new(0.0, 0.0, w, h), scale.max(0.1)))
 }
 
+/// Draws `region` of `doc` at `scale` on a transparent background for the marks of a printed sheet.
+/// Pure CMYK black uses the color of its ink regardless of Appearance of Black › On Screen.
 pub(crate) fn transparent_region(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, scale: f64) -> egui::ColorImage {
     render_region(doc, region, scale, &vectorcraft_render::RenderOptions { background: None, ..Default::default() })
 }

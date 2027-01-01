@@ -326,8 +326,8 @@ file-filter	Action sets	مجموعه‌های کنش
 	Advanced Options	گزینه‌های پیشرفته
 	After First:	پس از نخستین:
 	Align	تراز
-	Align Bottom	تراز پایین
-	Align Center	تراز وسط
+	Align Text to Bottom	تراز پایین
+	Center Text Vertically	تراز وسط عمودی
 	Align New Objects to Pixel Grid	تراز شیءهای جدید با شبکهٔ پیکسلی
 	Align Objects:	تراز شیءها:
 	Align On:	تراز بر اساس:
@@ -336,7 +336,7 @@ file-filter	Action sets	مجموعه‌های کنش
 	Align Stroke to Outside	تراز ضربه در بیرون
 	Align Stroke:	تراز ضربه:
 	Align To:	تراز با:
-	Align Top	تراز بالا
+	Align Text to Top	تراز بالا
 	Align and Distribute	تراز و توزیع
 	Align and Distribute measure area type by the ink of its glyphs instead of its frame.	«تراز» و «توزیع»، متن ناحیه‌ای را به جای کادرش با جوهر گلیف‌هایش اندازه می‌گیرند.
 	Align and Distribute measure point type by the ink of its glyphs instead of its em box.	«تراز» و «توزیع»، متن نقطه‌ای را به جای کادر em آن با جوهر گلیف‌هایش اندازه می‌گیرند.
@@ -1121,7 +1121,7 @@ swatch	Chocolate	شکلاتی
 	Close Path:	بستن مسیر:
 	Close Path…	بستن مسیر…
 	Close or Join	بستن یا پیوستن
-	Close paths when ends are within:	بستن مسیرها وقتی فاصلهٔ دو سر کمتر از این باشد:
+	Close paths when ends are within	بستن مسیرها وقتی فاصلهٔ دو سر کمتر از این باشد
 	Close the circular ends of open profiles. Partial sweeps also close their cut sides.	دو سر دایره‌ای مقطع‌های باز را می‌بندد. گردش‌های ناقص نیز وجه‌های برش‌خوردهٔ خود را می‌بندند.
 	Closed	بسته
 	Closing bracket with no opening one	کروشهٔ بسته بدون کروشهٔ باز
@@ -2096,7 +2096,9 @@ digits	Devanagari	دیوناگری
 	Edit or Apply Color Group	ویرایش یا اعمال گروه رنگ
 	Edit or Apply Color Group…	ویرایش یا اعمال گروه رنگ…
 	Edit or Apply Colors	ویرایش یا اعمال رنگ‌ها
-	Edit selected paths within:	ویرایش مسیرهای انتخاب‌شده در فاصلهٔ:
+	Edit selected paths	ویرایش مسیرهای انتخاب‌شده
+	Edit selected paths within	ویرایش مسیرهای انتخاب‌شده در فاصلهٔ
+	Within:	در فاصلهٔ:
 	Edit the applied effect, or add another one?	جلوهٔ اعمال‌شده ویرایش شود، یا جلوهٔ دیگری اضافه شود؟
 	Edit the point	ویرایش نقطه
 	Edit the stop	ویرایش ایستگاه
@@ -3420,7 +3422,7 @@ mark-style	Japanese	ژاپنی
 	Justification	ترازبندی
 	Justification…	هم‌ترازی…
 	Justify	هم‌تراز
-	Justify Vertically	هم‌تراز کردن عمودی
+	Justify Text Vertically	هم‌تراز کردن عمودی
 	Justify all lines	هم‌تراز کردن همهٔ خطوط
 	Justify with last line aligned center	هم‌تراز با خط آخر در وسط
 	Justify with last line aligned left	هم‌تراز با خط آخر در چپ

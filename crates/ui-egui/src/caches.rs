@@ -414,7 +414,8 @@ pub struct CanvasCache {
     pub(crate) css_shown: Option<(crate::panels::css_properties::CssKey, Arc<crate::panels::css_properties::Shown>)>,
     /// The SVG Options dialog's SVG code, for every input it reads (compared with `==`).
     pub(crate) svg_code: Option<(crate::dialogs::svg_options::SvgCodeKey, Arc<str>)>,
-    /// The Export for Screens dialog's artboard thumbnails, by document uid, revision and stroke trimming key.
+    /// The Export for Screens dialog's artboard thumbnails, by
+    /// [`artboards_key`](vectorcraft_ui_dialogs::export_for_screens::artboards_key).
     pub artboard_thumbs: Option<ArtboardThumbsCache>,
     /// The families the document uses, for the document's fonts key.
     pub document_families: Option<(FontsKey, Arc<[String]>)>,

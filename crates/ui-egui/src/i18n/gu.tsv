@@ -179,15 +179,15 @@
 	Advanced Options	અદ્યતન વિકલ્પો
 	After First:	પ્રથમ પછી:
 	Align	સંરેખિત કરો
-	Align Bottom	નીચેથી સંરેખિત કરો
-	Align Center	કેન્દ્રમાં સંરેખિત કરો
+	Align Text to Bottom	નીચેથી સંરેખિત કરો
+	Center Text Vertically	ઊભું સંરેખણ: મધ્ય
 	Align Objects:	ઑબ્જેક્ટ સંરેખિત કરો:
 	Align Stroke to Center	સ્ટ્રોકને કેન્દ્રમાં સંરેખિત કરો
 	Align Stroke to Inside	સ્ટ્રોકને અંદરની બાજુએ સંરેખિત કરો
 	Align Stroke to Outside	સ્ટ્રોકને બહારની બાજુએ સંરેખિત કરો
 	Align Stroke:	સ્ટ્રોક સંરેખિત કરો:
 	Align To:	સંરેખિત કરો:
-	Align Top	ઉપરથી સંરેખિત કરો
+	Align Text to Top	ઉપરથી સંરેખિત કરો
 	Align center	કેન્દ્રમાં સંરેખિત કરો
 	Align left	ડાબે સંરેખિત કરો
 	Align right	જમણે સંરેખિત કરો
@@ -666,7 +666,7 @@
 	Close Path	પાથ બંધ કરો
 	Close Path…	પાથ બંધ કરો…
 	Close or Join	બંધ કરો અથવા જોડો
-	Close paths when ends are within:	છેડા આ અંતરમાં હોય ત્યારે પાથ બંધ કરો:
+	Close paths when ends are within	છેડા આ અંતરમાં હોય ત્યારે પાથ બંધ કરો
 	Close the circular ends of open profiles. Partial sweeps also close their cut sides.	ખુલ્લી પ્રોફાઇલના ગોળ છેડા બંધ કરો. આંશિક સ્વીપ તેમની કાપેલી બાજુઓ પણ બંધ કરે છે.
 	Closing bracket with no opening one	ખુલતા કૌંસ વગરનો બંધ થતો કૌંસ
 	Coincidence:	સંયોગ:
@@ -1273,7 +1273,9 @@ page-box	Trim	ટ્રિમ
 	Edit or Apply Color Group	કલર ગ્રૂપ સંપાદિત કરો અથવા લાગુ કરો
 	Edit or Apply Color Group…	કલર ગ્રૂપ સંપાદિત કરો અથવા લાગુ કરો…
 	Edit or Apply Colors	રંગો સંપાદિત કરો અથવા લાગુ કરો
-	Edit selected paths within:	પસંદ કરેલા પાથ આમાં સંપાદિત કરો:
+	Edit selected paths	પસંદ કરેલા પાથ સંપાદિત કરો
+	Edit selected paths within	પસંદ કરેલા પાથ આમાં સંપાદિત કરો
+	Within:	આ અંતરમાં:
 	Edit the applied effect, or add another one?	લાગુ ઇફેક્ટ સંપાદિત કરીએ, અથવા બીજી ઉમેરીએ?
 	Edit the point	પોઇન્ટ સંપાદિત કરો
 	Edit the stop	સ્ટોપ સંપાદિત કરો
@@ -2215,7 +2217,7 @@ page-box	Trim	ટ્રિમ
 	Join the lines of each paragraph	દરેક ફકરાની લાઇનો જોડો
 	Justification	જસ્ટિફિકેશન
 	Justification…	જસ્ટિફિકેશન…
-	Justify Vertically	ઊભું જસ્ટિફાય કરો
+	Justify Text Vertically	ઊભું જસ્ટિફાય કરો
 	Justify all lines	બધી લાઇન જસ્ટિફાય કરો
 	Justify with last line aligned left	છેલ્લી લાઇન ડાબે સંરેખિત સાથે જસ્ટિફાય કરો
 	Kana	કાના
