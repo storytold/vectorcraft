@@ -193,9 +193,10 @@ fn a_filter_on_a_fill_or_a_stroke_draws_it_the_same_with_any_miter_limit() {
     assert_same_pictures(WHOLE, &stroke(10.0), &[("stroke, limit 1.5", &stroke(1.5)), ("stroke, limit 40", &stroke(40.0))]);
 }
 
-/// The letter M in one color, from `x` on. Its coordinates are multiples of 1/16 point when `x` is one.
+/// The letter M in one color, which is dark enough for Stamp to print it, from `x` on. Its coordinates are multiples of
+/// 1/16 point when `x` is one.
 fn letter(x: f64) -> Node {
-    let style = CharStyle { size: 62.5, fill: Paint::solid(Color::rgb(0.75, 0.19, 0.16)), ..Default::default() };
+    let style = CharStyle { size: 62.5, fill: Paint::solid(Color::rgb(0.5, 0.13, 0.11)), ..Default::default() };
     Node::new(NodeId(10), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 75.0), "M", style))))
 }
 

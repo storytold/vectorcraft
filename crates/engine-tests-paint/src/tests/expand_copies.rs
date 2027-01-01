@@ -299,8 +299,9 @@ fn painted_item(s: &Session, id: NodeId, stroke: bool) -> usize {
 fn assert_expands_like_canvas(s: &mut Session, id: NodeId, before: &Rendered, what: &str) {
     for command in EXPAND {
         select(s, &[id]);
-        run(s, command, json!({}));
-        assert!(node(s, id).appearance.effects.is_empty(), "{what}: {command} leaves live object effects");
+        let made = run(s, command, json!({}))["ids"].as_array().unwrap().clone();
+        let live = |made: &Value| !node(s, NodeId(made.as_u64().unwrap())).appearance.effects.is_empty();
+        assert!(!made.is_empty() && !made.iter().any(live), "{what}: {command} leaves live object effects");
         let off = far_apart(before, &render(s));
         undo(s);
         assert!(off < 20, "{what}: {command}: {off} pixels off the canvas");
@@ -387,7 +388,8 @@ fn fill_and_stroke_effects_keep_the_look_of_joined_copies() {
     }
 }
 
-/// Outline and Vector Bevel take each path as a shape, so they would draw edges between two paths that overlap.
+/// Outline and Vector Bevel take each path as a shape, so they would draw edges between two paths that overlap. The own
+/// fill of a group paints the copies as well when a geometry effect of the group reshapes its members.
 #[test]
 fn a_member_expanded_alone_keeps_its_copies_together_for_group_effects() {
     let cases = [
@@ -403,6 +405,7 @@ fn a_member_expanded_alone_keeps_its_copies_together_for_group_effects() {
         let group = made(&mut s, "object.group", json!({}));
         copy(&mut s, id, 35, 0);
         let item = own_fill.then(|| {
+            apply_effect(&mut s, group, None, "distort.transform", json!({"moveH": 10}));
             run(&mut s, "appearance.addFill", json!({"ids": [group.0]}));
             let item = node(&s, group).appearance.items.iter().position(AppearanceItem::is_fill).unwrap();
             run(&mut s, "paint.setFill", json!({"ids": [group.0], "item": item, "color": "#0000ff"}));
@@ -410,6 +413,7 @@ fn a_member_expanded_alone_keeps_its_copies_together_for_group_effects() {
         });
         apply_effect(&mut s, group, item, effect, params);
         let before = render(&s);
+        assert!(!own_fill || count(&before, |p| p[2] > 240 && p[0] < 16) > 40 * 60, "{effect}: the fill paints both squares");
         run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
         assert!(node(&s, id).appearance.effects.is_empty(), "{effect}: the member's Transform is baked");
         let off = differing(&before, &render(&s));
