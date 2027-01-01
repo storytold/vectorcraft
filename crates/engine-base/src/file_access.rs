@@ -1120,7 +1120,22 @@ pub fn check_write_unrecorded(path: &str) -> Result<(), String> {
 /// which names are taken. The write itself is still checked by the guard.
 pub fn check_write_unguarded(path: &str) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path, Access::Write))?;
-    check_gate(path, Access::Write)
+    check_gate(path, Access::Write)?;
+    check_name(path)
+}
+
+/// On Windows, an error when the system would write `path` somewhere else than its name says
+/// ([`changed_by_windows`]). Every write is checked: [`check_write`] calls this, and a writer that does
+/// not call that one calls this itself.
+pub fn check_name(path: &str) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let absolute = std::path::absolute(path).ok();
+    match changed_by_windows(path, absolute.as_deref().and_then(Path::to_str)) {
+        Some(why) => Err(format!("{path}: {why}")),
+        None => Ok(()),
+    }
 }
 
 /// [`check_write_unrecorded`] for `real`, the path of a file in a folder whose links have been
@@ -1365,6 +1380,41 @@ fn windows_name_refusal(path: &str) -> Option<&'static str> {
         Component::Normal(n) if n.to_string_lossy().contains(':') => Some("alternate data streams are not allowed"),
         _ => None,
     })
+}
+
+/// Why Windows would not write a file at `path` under that name
+/// (<https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file>): a `:` starts the name of
+/// a stream of the file before it, a dot or a space at the end is dropped, and a device name leads to
+/// the device. A folder's name loses a single dot at its end; spaces and several dots stay
+/// (<https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats#trim-characters>).
+/// `absolute` is the full path the system gives for `path`: which names lead to a device
+/// depends on the version of Windows, and such a path begins with `\\.\`. A path that begins with
+/// `\\?\` names a file exactly, so only its `:` counts. With `/` in that prefix the names change as in
+/// other paths. (Judged by name alone, so it can be tested on any platform; [`check_name`] applies it
+/// on Windows only.)
+fn changed_by_windows(path: &str, absolute: Option<&str>) -> Option<&'static str> {
+    let exact = path.starts_with(r"\\?\");
+    let path = path.replace('/', "\\");
+    if !exact && [Some(path.as_str()), absolute].into_iter().flatten().any(|p| p.starts_with(r"\\.\")) {
+        return Some("Windows reserves this name for a device");
+    }
+    let prefixed = path.strip_prefix(r"\\?\");
+    let named = prefixed.unwrap_or(&path);
+    let named = if matches!(named.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) { named.get(2..).unwrap_or_default() } else { named };
+    if named.contains(':') {
+        return Some("a file name cannot contain a colon (:) on Windows");
+    }
+    if exact {
+        return None;
+    }
+    // `\\server\share`: these two names are taken as they are.
+    let before_names = if prefixed.is_none() && named.starts_with(r"\\") { 4 } else { 0 };
+    let names: Vec<&str> = named.split('\\').skip(before_names).collect();
+    let (last, folders) = names.split_last()?;
+    if folders.iter().any(|name| name.ends_with('.') && !name.ends_with("..") && *name != ".") {
+        return Some("a folder name cannot end with a dot on Windows");
+    }
+    (last.ends_with(['.', ' ']) && !matches!(*last, "." | "..")).then_some("a file name cannot end with a dot or a space on Windows")
 }
 
 /// The folders a running script's own files are read from: the files its `#include` lines name and
@@ -2268,6 +2318,64 @@ mod tests {
         }
         assert_eq!(windows_name_refusal("out/NUL"), Some("reserved device names are not allowed"));
         assert_eq!(windows_name_refusal("out/x.svg"), None);
+    }
+
+    #[test]
+    fn a_name_that_windows_would_change_is_refused() {
+        let refused = |path: &str, absolute: Option<&str>| changed_by_windows(path, absolute).is_some();
+        for path in [
+            r"C:\art\bad:name.svg",
+            "bad:name.svg",
+            r"C:\art\x.svg::$DATA",
+            r"\\?\C:\art\bad:name.svg",
+            r"C:\art\a.svg.",
+            r"C:\art\a.svg ",
+            "a.svg. .",
+            "art/...",
+            r"C:\art.\a.svg",
+            r"C:\art .\new\a.svg",
+            "C:art./a.svg",
+            r"\\server\share\art.\a.svg",
+            "//?/C:/art./a.svg",
+            "//?/C:/art/a.svg.",
+            "//?/C:/art/bad:name.svg",
+        ] {
+            assert!(refused(path, None), "{path}");
+        }
+        for path in [
+            r"C:\art\a.svg",
+            "C:a.svg",
+            r"C:\art.old\.hidden",
+            r"C:\",
+            r"C:\art\",
+            "..",
+            r"\\server\share\a.svg",
+            r"\\?\C:\art\a.svg",
+            r"\\?\UNC\server\share\a.svg",
+            r"\\?\C:\art\a.svg.",
+            r"\\?\C:\art.\a.svg",
+            "//?/C:/art/a.svg",
+            r"C:\art..\a.svg",
+            r"C:\art \a.svg",
+            r"C:\art\.\new\..\a.svg",
+            r"\\server.\share.\a.svg",
+        ] {
+            assert!(!refused(path, None), "{path}");
+        }
+        // The system decides which names lead to a device.
+        assert!(refused(r"C:\art\nul", Some(r"\\.\nul")));
+        assert!(refused("//./COM1", None));
+        assert!(!refused(r"C:\art\nul.vectorcraft", Some(r"C:\art\nul.vectorcraft")));
+    }
+
+    /// The check that every write passes refuses those names on Windows, without roots in force, and
+    /// takes them elsewhere.
+    #[test]
+    fn a_write_to_a_name_that_windows_would_change_is_refused_there() {
+        let folder = std::env::temp_dir();
+        let checked = |name: &str| check_write(&folder.join(name).to_string_lossy()).is_ok();
+        assert_eq!(["bad:name.svg", "a.svg.", "a.svg ", "nul", "art./a.svg"].map(checked), [!cfg!(windows); 5]);
+        assert!(checked("a.svg"));
     }
 
     /// A checked write to a real path passes a script gate only inside the gate's write folder, and

@@ -1186,10 +1186,10 @@ lighting	Light	Światło
 	Home	Strona startowa
 	Import Keyboard Shortcuts…	Importuj skróty klawiaturowe…
 	Justify all lines	Justuj wszystkie wiersze
-	Align Top	Wyrównaj do góry
-	Align Center	Wyrównaj pionowo do środka
-	Align Bottom	Wyrównaj do dołu
-	Justify Vertically	Justuj w pionie
+	Align Text to Top	Wyrównaj do góry
+	Center Text Vertically	Wyrównaj pionowo do środka
+	Align Text to Bottom	Wyrównaj do dołu
+	Justify Text Vertically	Justuj w pionie
 	Justify with last line aligned left	Justuj z ostatnim wierszem do lewej
 	Keyboard Shortcut Conflicts	Konflikty skrótów klawiaturowych
 	Keyboard Shortcut Set	Zestaw skrótów klawiaturowych
@@ -2830,8 +2830,10 @@ digits	Malayalam	Malajalam
 	Bevel	Ścięte
 	A lower value follows the stroke closely; a higher one gives fewer points and smoother curves.	Niższa wartość ściśle odwzorowuje pociągnięcie; wyższa daje mniej punktów i gładsze krzywe.
 	Accurate	Dokładnie
-	Close paths when ends are within:	Zamykaj ścieżki, gdy końce są w odległości:
-	Edit selected paths within:	Edytuj zaznaczone ścieżki w odległości:
+	Close paths when ends are within	Zamykaj ścieżki, gdy końce są w odległości
+	Edit selected paths	Edytuj zaznaczone ścieżki
+	Edit selected paths within	Edytuj zaznaczone ścieżki w odległości
+	Within:	W odległości:
 	Fidelity:	Wierność:
 	Fill new strokes	Wypełniaj nowe pociągnięcia
 	Alt key toggles to Smooth Tool	Klawisz Alt przełącza na narzędzie Wygładzanie

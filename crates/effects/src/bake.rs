@@ -25,7 +25,7 @@ pub(crate) mod gradient_meshes;
 mod graphics;
 mod left_clips;
 mod made;
-pub use brush_art::{BrushArtBaker, draws_live_brush_art};
+pub use brush_art::{BrushArtBaker, UNMEASURED_REACH, draws_live_brush_art};
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 pub(crate) use copies::{Mark as CopiesMark, Spent};
 pub use gradient_meshes::finding_gradient_meshes;
@@ -120,7 +120,9 @@ fn needs_own_reshaping(n: &Node) -> bool {
         || has_instance_row_raster(n)
 }
 
-fn geometry(n: &Node) -> Option<(PathData, FillRule)> {
+/// The outline of `n` and its fill rule: that of a path, or those of the paths of a compound path together. `None` for
+/// a guide and for other kinds of objects.
+pub(crate) fn geometry(n: &Node) -> Option<(PathData, FillRule)> {
     match &n.kind {
         NodeKind::Path { path, rule, guide: false, .. } => Some((path.clone(), *rule)),
         NodeKind::Compound { children, rule } => {

@@ -11,7 +11,8 @@
 //!
 //! An image of gray samples and the plates of a DCS or spot PSD file stay as they are. The RGB numbers
 //! of an image file without a profile that File › Place, Replace Image or a link brings in are read in
-//! the document's RGB space under every policy ([`RasterImage::untagged`]).
+//! the document's RGB space under every policy ([`RasterImage::untagged`]), unless the file says in
+//! another way which space they are in.
 //!
 //! A linked image has the colors an embedded one gets. When these differ from the ones the file's own
 //! pixels show, its link says how to make them ([`ImagePolicies::link_pixels`]), and each read of the
@@ -24,7 +25,6 @@
 use std::borrow::Borrow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 
 use craft_geom::FillRule;
@@ -32,6 +32,7 @@ use image::DynamicImage;
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::{self, Cms, CmykLut, ColorSettings, IccProfile, Intent, Policy, ProfileKind};
 use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc, untagged_cmyk_tiff, valid_icc};
+use vectorcraft_doc::named_space::{NamedSpace, named_rgb_space};
 use vectorcraft_doc::source::Source;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkedPixels, Node, NodeKind};
 
@@ -81,7 +82,8 @@ pub(crate) enum ImageProfile {
     /// There is nothing to ask. These are VectorCraft's own rules: an image of gray samples, or a
     /// BMP or PCX one whose palette holds only grays, has no gray working space to compare with, and
     /// an image that was, or may have been, read into other colors than its file stores, or without
-    /// the profile its file has, says nothing about that file.
+    /// the profile its file has, says nothing about that file. An image whose file says without a
+    /// profile that its numbers are sRGB lacks none.
     Unasked,
     /// The image has colors of this model and no profile that can be used for them.
     Missing(ColorMode),
@@ -94,7 +96,8 @@ impl ImageProfile {
     /// was read into: those of a layered file share one profile, and any with inks make it a CMYK
     /// one. `None` for a file without images. `stores_rgb` is what the reader of the file says
     /// ([`super::Reading::stores_rgb`]). Decodes no pixels. Without `stores_rgb`, a file on disk is one
-    /// of a format whose first bytes tell about its colors, or of which this reads the parts that do.
+    /// of a format whose first bytes tell about its colors, of which this reads the parts that do, or
+    /// whose image was read from the whole file.
     pub(super) fn of(d: &Document, format: &str, source: Source<'_>, stores_rgb: Option<bool>) -> Result<Option<Self>> {
         if d.images.is_empty() {
             return Ok(None);
@@ -122,8 +125,9 @@ impl ImageProfile {
         if embedded.is_some() {
             return Ok(embedded);
         }
-        let untagged = stores_untagged_rgb(format, source, stores_rgb)?;
-        Ok(Some(if untagged { Self::Missing(ColorMode::Rgb) } else { Self::Unasked }))
+        // Numbers in another space that the file names show as sRGB, so the image can be given its profile.
+        let missing = named_color_space(source)? != Some(NamedSpace::Srgb) && stores_untagged_rgb(format, source, stores_rgb)?;
+        Ok(Some(if missing { Self::Missing(ColorMode::Rgb) } else { Self::Unasked }))
     }
 
     /// The question about it under the working settings `working` (whether or not they ask it): none
@@ -164,40 +168,31 @@ fn stores_untagged_rgb(format: &str, source: Source<'_>, stores_rgb: Option<bool
 }
 
 /// Set [`RasterImage::untagged`] of `img`, which was read from `source`, a file of format `format`,
-/// with what its reader says in `stores_rgb`. A PNG file whose `sRGB` or `cICP` chunk names its color
-/// space is not untagged, nor is a BMP file whose header does.
+/// with what its reader says in `stores_rgb`. An image whose file names the space of its numbers is not
+/// untagged.
 pub(crate) fn note_untagged(img: &mut RasterImage, format: &str, source: Source<'_>, stores_rgb: Option<bool>) -> Result<()> {
     let blob = &img.blob;
     let no_profile = || rgb_icc(&blob.bytes).is_some_and(|icc| !usable_rgb(&icc).is_ok_and(|own| converts(&own)));
-    img.untagged =
-        !blob.is_cmyk() && !blob.is_separated() && no_profile() && !names_color_space(source) && stores_untagged_rgb(format, source, stores_rgb)?;
+    img.untagged = !blob.is_cmyk()
+        && !blob.is_separated()
+        && no_profile()
+        && named_color_space(source)?.is_none()
+        && stores_untagged_rgb(format, source, stores_rgb)?;
     Ok(())
 }
 
-/// Whether a PNG names a standard color space before its image data, or a BMP does in its header.
-fn names_color_space(source: Source<'_>) -> bool {
-    if source.head().starts_with(b"BM") {
-        return bmp_names_rgb_space(source.head());
+/// The space that the PNG, JPEG, WebP or BMP file `source` names for its RGB numbers without an ICC
+/// profile: a BMP in its header, the others as [`named_rgb_space`] says. `None` for a TIFF file, whose
+/// reader looks for it ([`super::tiffread::untagged_rgb`]).
+fn named_color_space(source: Source<'_>) -> Result<Option<NamedSpace>> {
+    use craft_image_codecs::Format;
+    let head = source.head();
+    if head.starts_with(b"BM") {
+        return Ok(bmp_rgb_space(head));
     }
-    if !source.head().starts_with(b"\x89PNG\r\n\x1a\n") {
-        return false;
-    }
-    let mut at = 8;
-    for _ in 0..4096 {
-        let mut header = [0; 8];
-        if source.reader(at).read_exact(&mut header).is_err() {
-            break;
-        }
-        let [a, b, c, d, kind @ ..] = header;
-        at += 12 + u64::from(u32::from_be_bytes([a, b, c, d]));
-        if at > source.len() || matches!(&kind, b"IDAT" | b"IEND") {
-            break;
-        }
-        if matches!(&kind, b"sRGB" | b"cICP") {
-            return true;
-        }
-    }
-    false
+    // A file of these formats on disk is in memory already: its image was read from all of it.
+    let held = matches!(craft_image_codecs::detect(head), Some(Format::Png | Format::Jpeg | Format::WebP));
+    Ok(if held { named_rgb_space(source.whole()?.head()) } else { None })
 }
 
 /// What the answer to the [`ProfileQuestion`] about an image file does with its image.
@@ -1051,11 +1046,15 @@ fn bmp_names_profile(file: &[u8]) -> bool {
     file.get(14..18) == Some(&124u32.to_le_bytes()[..]) && matches!(file.get(70..74), Some(b"DEBM" | b"KNIL"))
 }
 
-/// Does the header of BMP `file`, of 108 bytes or more, say that its colors are sRGB (the type `sRGB`,
-/// stored with its last letter first) or calibrated RGB (the type 0)?
-fn bmp_names_rgb_space(file: &[u8]) -> bool {
-    let Some(size) = file.get(14..18).and_then(|field| field.try_into().ok()).map(u32::from_le_bytes) else { return false };
-    size >= 108 && matches!(file.get(70..74), Some(b"BGRs" | b"\0\0\0\0"))
+/// The space that the header of BMP `file`, of 108 bytes or more, names for its colors: sRGB (the type
+/// `sRGB`, stored with its last letter first), or the calibrated RGB that it describes (the type 0).
+fn bmp_rgb_space(file: &[u8]) -> Option<NamedSpace> {
+    let size = u32::from_le_bytes(file.get(14..18)?.try_into().ok()?);
+    match file.get(70..74)? {
+        b"BGRs" if size >= 108 => Some(NamedSpace::Srgb),
+        b"\0\0\0\0" if size >= 108 => Some(NamedSpace::Other),
+        _ => None,
+    }
 }
 
 /// Is every color in the color table of BMP `file` a gray? The format has no gray type, so that is

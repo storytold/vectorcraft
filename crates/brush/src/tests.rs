@@ -5401,6 +5401,40 @@ fn reach_follows_the_strokes_own_brush_settings() {
     assert!((50.0..100.0).contains(&room), "{room}");
 }
 
+/// The room tells when the brush art can have live effects: visible ones on the art, on a fill, on an object
+/// in it or in a mask, or in the art of a symbol.
+#[test]
+fn room_tells_whether_the_brush_art_can_have_live_effects() {
+    use std::sync::Arc;
+
+    let effect = |visible| vec![vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 40}), visible }];
+    let plain = rect_art(10.0, 4.0);
+    let with = |visible| {
+        let mut n = plain.clone();
+        n.appearance.effects = effect(visible);
+        n
+    };
+    let mut on_fill = plain.clone();
+    *on_fill.appearance.items[0].effects_mut() = effect(true);
+    let masked = plain.clone().with_mask(Some(Box::new(OpacityMask::new(with(true), true))));
+    let stamp = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    let arts = [
+        ("plain art", plain.clone(), false),
+        ("a hidden effect", with(false), false),
+        ("an effect", with(true), true),
+        ("an effect on the fill", on_fill, true),
+        ("an effect in a group", Node::group(NodeId(0), vec![Arc::new(plain.clone()), Arc::new(with(true))]), true),
+        ("an effect in a mask", masked, true),
+        ("a symbol", stamp, true),
+    ];
+    for (what, art, can) in arts {
+        let brush = Brush { name: String::new(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+        let (d, n) = reach_scene(brush, &line(0.0, 0.0, 200.0, 0.0));
+        let boxes = d.symbol_boxes();
+        assert_eq!(reach_and_effects(&boxes, &n, Default::default()), (reach(&boxes, &n), can), "{what}");
+    }
+}
+
 /// A small brush, and one the document lacks, are given the least room; a stroke without a paint
 /// draws no brush art and is given none.
 #[test]

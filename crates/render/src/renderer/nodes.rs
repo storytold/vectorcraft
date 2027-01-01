@@ -740,13 +740,14 @@ impl Renderer {
     /// When a plug-in has been installed or removed since the last check
     /// ([`effects::plugin_revision`]), drop what the caches keep from plug-in effects: the effect
     /// geometry of paths with a plug-in effect, the cull bounds of objects that have one or hold one,
-    /// of symbol instances and placed documents and of the objects that hold them, the regions of clipping paths that
+    /// of objects measured by symbol or brush art ([`holds_named_art`]) and placed documents and of the
+    /// objects that hold them, the regions of clipping paths that
     /// have one or hold one, and the art drawn for the effects of
     /// objects that have a plug-in effect or hold one. Rasters of raster effects and evaluations of live objects hold
     /// the revision in their keys when what they draw has a plug-in effect (`fx::Inputs`,
     /// `live::resources_key`). Bounds kept for a pass over artboards are dropped for objects that
-    /// hold a plug-in effect, a symbol instance or a placed document, and all of those that hold
-    /// brush art are dropped ([`Self::let_go_of_pass_brush_art`]).
+    /// hold a plug-in effect, symbol or brush art or a placed document, and all the brush art kept for
+    /// it is dropped ([`Self::let_go_of_pass_brush_art`]).
     ///
     /// The same caches are dropped when a live-effect plug-in that paints its pieces is installed
     /// and the names of `doc`'s swatches or patterns have changed since the last check: whether its
@@ -766,17 +767,18 @@ impl Renderer {
             self.paint_names = names;
         }
         if stale {
-            self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !measures_symbol_art(&e.0) && !crate::holds_placed_document(&e.0));
+            // The art of symbols, brushes and placed documents can hold a plug-in effect.
+            let measures = |n: &Node| holds_plugin_effect(n) || holds_named_art(n) || crate::holds_placed_document(n);
+            self.pass_bounds.retain(|_, e| !measures(&e.0));
             self.let_go_of_pass_brush_art();
             self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !measures_symbol_art(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_geom.retain(|e| !effects::has_plugin_effect(&e.node));
             // The members of a group, symbol art and placed documents can hold a plug-in effect.
             self.fx_stages.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_reach.retain(|_, e| !holds_plugin_effect(&e.group));
-            self.shown_bounds
-                .retain(|_, e| e.0.upgrade().is_some_and(|n| !holds_plugin_effect(&n) && !holds_instance(&n) && !crate::holds_placed_document(&n)));
-            self.geom.retain(|_, e| !holds_plugin_effect(&e.node) && !holds_instance(&e.node) && !crate::holds_placed_document(&e.node));
-            self.forget_wide_layers(|n| holds_plugin_effect(n) || holds_instance(n) || crate::holds_placed_document(n));
+            self.shown_bounds.retain(|_, e| e.0.upgrade().is_some_and(|n| !measures(&n)));
+            self.geom.retain(|_, e| !measures(&e.node));
+            self.forget_wide_layers(measures);
             // The art of a group holds what its members' plug-in effects draw.
             self.fx_arts.retain(|(node, ..)| !holds_plugin_effect(node));
             // A clipping path's plug-in effects shape the region it clips to.

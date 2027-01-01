@@ -230,6 +230,7 @@ fn settings_put_back_can_be_taken_back_by_the_session_that_set_them() {
             "fontsFolder": folder.display().to_string(),
             "trimInnerStrokeLobes": trims,
             "renderThreads": threads,
+            "blackOnScreen": "accurate",
         });
         s.execute("prefs.set", &json!({ "values": values })).unwrap();
     };
@@ -239,6 +240,7 @@ fn settings_put_back_can_be_taken_back_by_the_session_that_set_them() {
             vectorcraft_text::user_font_dirs(),
             vectorcraft_render::effects::stroke::trims_inner_lobes_globally(),
             vectorcraft_render::default_threads_override(),
+            vectorcraft_render::rich_black_on_screen(),
         )
     };
     for outer_goes_first in [false, true] {

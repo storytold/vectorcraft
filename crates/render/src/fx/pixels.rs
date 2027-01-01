@@ -3,6 +3,7 @@ use super::entries::{
     Content, DocInputs, Drawn, Inputs, ItemGeom, KeptImage, KeptMode, Made, Reads, ShadowEntry, StackPart, feather_outline, fx_raster_budget,
     raster_bytes,
 };
+use super::painted::{AROUND_REACH, filter_art, spread_over, spread_over_paint};
 use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
@@ -371,12 +372,9 @@ impl Renderer {
         let source_ink = if plate.is_some() { plate_source_ink(f) } else { separated };
         let mut paint = |r: &mut Self, ctx: &mut RenderContext, frame: &Frame| r.paint_content(ctx, frame, source_ink, &mut *paint);
         let paint = &mut paint;
-        // Where the result can paint: each effect spreads what the ones before it painted.
-        let reach = chain.iter().fold(content.reach, |r, fx| {
-            let o = fx.outset(r);
-            r.inflate(o, o)
-        });
-        let full = f.view.transform_rect_bbox(reach).inflate(2.0, 2.0);
+        // Where the result can paint.
+        let reach = spread_over(&chain, content.reach);
+        let full = f.view.transform_rect_bbox(reach).inflate(AROUND_REACH, AROUND_REACH);
         if !(full.area().is_finite() && full.x1 > screen.x0 && full.y1 > screen.y0 && full.x0 < screen.x1 && full.y0 < screen.y1) {
             return;
         }
@@ -583,7 +581,8 @@ impl Renderer {
         // The Blur Center lies in the object's bounds; a split stack's later part spreads `reach`
         // evenly, so the centre stays the same.
         let size = content.object.size().to_vec2();
-        let space = effects::PixelSpace { to_doc, px: frame.own_px(), center, size, channels, line, extent };
+        let painted = chain.iter().any(|fx| matches!(fx, RasterFx::Pixel(_))).then(content.painted).flatten();
+        let space = effects::PixelSpace { to_doc, px: frame.own_px(), center, size, painted, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
         let charged = feathers_loose_art(content, &chain).then(|| (self.made_art(), self.draw_work()));
         // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id and effects.
@@ -1730,6 +1729,7 @@ impl Renderer {
         }
         let (wz, hz) = (usize::from(pm.width()), usize::from(pm.height()));
         let source_anti_alias = frame.opts.anti_alias != crate::AntiAlias::None && !hard_edged(chain, space.px);
+        let tight = space.painted.map(|painted| spread_over_paint(content, chain, painted));
         // What the content covers after the effects run so far: Rasterize makes its image over it.
         let mut bounds = content.bounds.unwrap_or(content.reach);
         let snapped = self.chain_letters_outline(frame, content, chain, space, &grid);
@@ -1766,7 +1766,7 @@ impl Renderer {
                     // An image on its own grid is drawn with soft edges whatever the edges of its source.
                     let softened = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if r.softens_edges(space));
                     let soft = source_anti_alias || own_pixels || chain.iter().take(i).any(softened);
-                    p.apply_to(pm.data_as_u8_slice_mut(), (wz, hz), space, Some(effects::ArtBounds { rect: before, soft }));
+                    filter_art(p, pm.data_as_u8_slice_mut(), (wz, hz), space, tight, effects::ArtBounds { rect: before, soft });
                 }
                 RasterFx::Rasterize(r) => {
                     let bitmap = transparent_bitmap(r);
@@ -2289,11 +2289,10 @@ impl Renderer {
                     None => plain(),
                 }
             });
-            // Without a Rasterize, De-Interlace takes the box of the item at any scale of the frame.
-            let bounds = bounds.or_else(|| {
-                let read = reads_bounds(&rfx);
-                read.then(|| art.as_ref().map(|art| art.bounds).or_else(|| painted_item_box(ig, item))).flatten()
-            });
+            // The box of what the item paints, at any scale of the frame: De-Interlace takes it without a
+            // Rasterize.
+            let painted = || art.as_ref().map(|art| art.bounds).or_else(|| painted_item_box(ig, item));
+            let bounds = bounds.or_else(|| reads_bounds(&rfx).then(painted).flatten());
             let reach = bounds.into_iter().chain(art.as_ref().map(|a| a.bounds)).fold(ib.inflate(outset, outset), |acc, b| acc.union(b));
             let brushed = art.as_ref().and_then(|a| a.outline.as_ref());
             let loose = brushed.is_some_and(|(_, loose)| *loose);
@@ -2305,6 +2304,7 @@ impl Renderer {
                 cache: Some((j + 1) * super::renderer::ITEM_SLOTS),
                 reach,
                 object: reach,
+                painted: &painted,
                 outline: brushed.map(|(g, _)| (&**g, FillRule::NonZero)).or(outline.as_ref().map(|g| (g, orule))),
                 letters: None,
                 loose,

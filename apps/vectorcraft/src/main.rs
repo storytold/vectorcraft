@@ -1005,11 +1005,11 @@ fn main() -> std::process::ExitCode {
     if control_port.is_none() && !(roots_args.read_roots.is_empty() && roots_args.write_roots.is_empty()) {
         log::warn!("--automation-read-root and --automation-write-root confine the control channel: ignored without --control");
     }
-    let (settings, settings_report) = open_store();
+    let (settings, settings_report, original_settings) = open_store();
     if settings_report.has_problems() {
         log::warn!("the preferences were not read as saved: {}", prefs::load_problems(&settings_report));
     }
-    let unsaved = prefs::Unsaved::new(&settings_report);
+    let unsaved = prefs::Unsaved::at_start(&settings_report, original_settings.as_deref());
     // An engine preference the window's start reads before the app exists.
     let engine_pref = |key: &str| settings.lock().get().ui.engine_prefs.get(key).cloned();
     #[cfg(feature = "wgpu")]
@@ -1446,7 +1446,7 @@ fn main() -> std::process::ExitCode {
                     single_instance::set_ui(&cc.egui_ctx);
                 }
                 // After the notices about an earlier session, which show only in an empty status bar.
-                prefs::tell_reset(&mut app, &settings_report);
+                prefs::tell_reset(&mut app, &settings_report, original_settings.as_deref());
                 #[cfg(all(target_os = "macos", feature = "wgpu"))]
                 tell_lost_files(&mut app, handoff_error.as_deref());
                 // The files and the scripts below write their own messages: the notices so far stay

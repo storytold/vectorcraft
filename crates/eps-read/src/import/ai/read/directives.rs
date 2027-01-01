@@ -74,15 +74,22 @@ impl<'a> Reader<'a> {
 
     /// Takes the header comment `c` when it is one that says how VectorCraft wrote the data.
     fn header_mark(&mut self, c: &[u8]) -> bool {
-        use crate::ai_editing::{PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, TEMPLATE_LAYERS_FLAGGED};
+        use crate::ai_editing::{PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, STRAIGHT_PREVIEWS, TEMPLATE_LAYERS_FLAGGED};
         let marks = [
             (PATTERN_RASTER_CANVAS, &mut self.pattern_raster_canvas),
             (TEMPLATE_LAYERS_FLAGGED, &mut self.template_layers_flagged),
             (SCRIBBLE_ANGLES, &mut self.scribble_angles_marked),
+            (STRAIGHT_PREVIEWS, &mut self.straight_previews_marked),
         ];
         let Some((_, mark)) = marks.into_iter().find(|(text, _)| c == text.as_bytes()) else { return false };
         *mark = true;
         true
+    }
+
+    /// Do the previews of placed files have straight alpha, by the header's own comment or by its creator? They
+    /// have colors multiplied by their alpha otherwise.
+    pub(super) fn previews_have_straight_alpha(&self) -> bool {
+        self.straight_previews_marked || self.straight_previews
     }
 
     /// Whether the comment `line` is a line of the hex record that follows a blend's or a brushed path's
@@ -377,7 +384,7 @@ impl<'a> Reader<'a> {
     /// same. What is left to read is searched once, up to the first layer or the end of the page,
     /// without the documents it includes (a placed file declares a scale of its own) and the
     /// sections whose comments [`Self::comment`] doesn't read.
-    fn scale_for_definitions(&mut self) -> f64 {
+    pub(super) fn scale_for_definitions(&mut self) -> f64 {
         if let Some(scale) = self.definitions_scale {
             return scale;
         }
@@ -1536,7 +1543,7 @@ impl<'a> Reader<'a> {
         self.placed_images.hold(std::mem::take(&mut self.doc.images));
         std::mem::swap(&mut sub.placed_images, &mut self.placed_images);
         std::mem::swap(&mut sub.placed_parts, &mut self.placed_parts);
-        sub.straight_previews = self.straight_previews;
+        sub.straight_previews = self.previews_have_straight_alpha();
     }
 
     /// Take back from `sub`, which read a definition (`read`), its count of the objects read, after
@@ -1889,20 +1896,22 @@ fn paints_pattern(n: &Node, placed: Option<&PlacedParts>, depth: usize) -> bool 
 
 /// Does the paint of a pattern's art `art`, strokes and effects included, stay within its tile
 /// `tile`? Hidden art counts as if shown, and guides are left out. A brushed stroke counts as reaching
-/// as far as its brush's definition says, and the least room left for brush art when `doc` does not
-/// have its brush yet.
+/// as far as its brush's definition and the live effects in the brush's art say, and the least room left for
+/// brush art when `doc` does not have its brush yet.
 fn within_tile(doc: &Document, art: &[Arc<Node>], tile: Rect) -> bool {
     let measure = Measure { preview: true, glyphs: false };
     let tolerance = TILE_TOLERANCE.min(1e-4 * tile.width().min(tile.height()));
     let room = tile.inflate(tolerance, tolerance);
     let symbols = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
+    let (brushes, brush_effects) = (vectorcraft_brush::BrushLookup::default(), vectorcraft_effects::BrushArtBaker::default());
     art.iter()
         .filter(|n| !n.is_guide())
         .filter_map(|n| {
             let mut shown = n.without_guides().unwrap_or_else(|| (**n).clone());
             shown.visible = true;
             show_members(&mut shown);
-            Some((bounds_in_with(&symbols, &shown, Affine::IDENTITY, measure)?, vectorcraft_brush::reach_within(&symbols, &shown)))
+            let brush = vectorcraft_brush::reach_within(&symbols, &shown) + brush_effects.reach(&symbols, &brushes, &shown);
+            Some((bounds_in_with(&symbols, &shown, Affine::IDENTITY, measure)?, brush))
         })
         .all(|(b, o)| b.x0 - o >= room.x0 && b.y0 - o >= room.y0 && b.x1 + o <= room.x1 && b.y1 + o <= room.y1)
 }

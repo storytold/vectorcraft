@@ -3616,6 +3616,64 @@ fn transform_rejects_moving_completely_off_drawing_area() {
     assert_eq!(s.doc().unwrap().doc, before_bend, "rejected bend leaves document unchanged");
 }
 
+/// A curve that lies off the drawing area bends wherever it is taken, back onto the area too.
+#[test]
+fn a_curve_off_the_drawing_area_bends_back_onto_it() {
+    let mut s = session();
+    let edge = s.doc().unwrap().doc.drawing_area().x1;
+    let made = s.execute("path.create", &json!({"d": "M 9000 0 C 9100 0 9100 100 9000 100"})).unwrap();
+    let curve = NodeId(made["id"].as_u64().unwrap());
+    s.execute("select.segments", &json!({"id": curve.0, "segments": [[0, 0]], "mode": "set"})).unwrap();
+    for (by, off_area) in [(50, true), (-3000, false)] {
+        s.execute("object.nudge", &json!({"dx": by, "dy": 0})).unwrap();
+        assert_eq!(bounds(&s, curve).x0 > edge, off_area, "bent by {by}: {:?}", bounds(&s, curve));
+    }
+}
+
+/// Moves object `id` right by `by`, which leaves it on the drawing area, and then checks that a move by `past`
+/// more is refused and changes nothing.
+fn check_edge_of_drawing_area(s: &mut Session, what: &str, id: NodeId, by: f64, past: f64) {
+    s.execute("object.move", &json!({"ids": [id.0], "dx": by, "dy": 0})).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let on_area = s.doc().unwrap().doc.clone();
+    let e = s.execute("object.move", &json!({"ids": [id.0], "dx": past, "dy": 0})).unwrap_err().to_string();
+    assert_eq!(e, crate::OFF_DRAWING_AREA_ERR, "{what}");
+    assert_eq!(s.doc().unwrap().doc, on_area, "{what}");
+}
+
+/// A symbol instance counts at the edge of the drawing area by the art it draws, and not by the square that
+/// stands for it, and area type counts by its frame.
+#[test]
+fn symbol_art_and_type_frames_count_at_the_edge_of_the_drawing_area() {
+    let mut s = symbol_session();
+    let da = s.doc().unwrap().doc.drawing_area();
+    // The art lies 200 to 300 pt to the right of the instance's origin, where the square is.
+    let right = add_node(&mut s, |d| symbol_instance(d, "Art", Vec2::new(da.x1 - 250.0, 0.0)));
+    check_edge_of_drawing_area(&mut s, "art past the right edge, its square on the area", right, 40.0, 20.0);
+    let left = add_node(&mut s, |d| symbol_instance(d, "Art", Vec2::new(da.x0 - 250.0, 0.0)));
+    check_edge_of_drawing_area(&mut s, "art across the left edge, its square off the area", left, -40.0, -20.0);
+
+    // The letter stands at the left end of the frame.
+    let area = json!({"x": da.x0, "y": 100, "text": "A", "size": 12, "area": {"width": 300, "height": 50}});
+    let frame = NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+    check_edge_of_drawing_area(&mut s, "a type frame across the left edge", frame, -290.0, -20.0);
+}
+
+/// A pixel-aligned path counts at the edge of the drawing area where the pixel grid puts it. This area ends at
+/// 8592, where a path that touches it is still on it.
+#[test]
+fn a_pixel_aligned_path_counts_at_the_edge_of_the_drawing_area_once_it_is_snapped() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 801, "height": 600})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.drawing_area().x1, 8592.0);
+    let path = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let past = json!({"ids": [path.0], "dx": 8492.3, "dy": 0});
+    assert_eq!(s.execute("object.move", &past).unwrap_err().to_string(), crate::OFF_DRAWING_AREA_ERR, "without the pixel grid");
+    s.execute("object.setPixelAligned", &json!({"ids": [path.0], "on": true})).unwrap();
+    check_edge_of_drawing_area(&mut s, "a pixel-aligned path", path, 8492.3, 0.6);
+    assert_eq!(bounds(&s, path).x0, 8592.0);
+}
+
 /// `object.transformEach`, `addon.arrange.offset` and `addon.cutting.nest` reject moving on-canvas
 /// objects completely outside the drawing area without modifying the document.
 #[test]

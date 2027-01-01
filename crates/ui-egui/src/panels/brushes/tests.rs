@@ -1374,6 +1374,29 @@ fn brush_preview_keys_follow_resolved_document_profiles() {
     assert_ne!(preview_key(&doc, &def, vec![]).0, profiled);
 }
 
+/// A brush's preview shows pure CMYK black as the canvas does.
+#[test]
+fn a_brush_preview_follows_the_black_on_screen() {
+    use crate::testing::black_on_screen;
+    use vectorcraft_brush::{ArtBrush, BrushKind, Colorization};
+
+    if !crate::testing::in_own_process("panels::brushes::tests::a_brush_preview_follows_the_black_on_screen") {
+        return;
+    }
+    let doc = black_on_screen::page();
+    let band = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 70.0, 20.0));
+    let art = Node::path(NodeId(0), band, Appearance::basic(black_on_screen::pure_black(), Paint::None, 0.0));
+    let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() });
+    let def = serde_json::to_value(Brush { name: "Black".into(), kind }).unwrap();
+    let (key, deps) = preview_key(&doc, &def, vec![]);
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(240.0, 50.0));
+    let (thumb, request) = (BrushThumb::of(key, rect, false), ThumbRequest::for_cell(240.0, 1.0));
+    black_on_screen::assert_followed(|| {
+        let pictures = BrushPictures { doc: &doc, def: &def, deps: &deps };
+        (pictures.revision(&thumb, &request), pictures.render(&thumb, &request))
+    });
+}
+
 /// Generated roots draw regardless of visibility, while their hidden descendants stay hidden.
 #[test]
 fn brush_preview_forces_generated_roots_and_preserves_hidden_descendants() {
