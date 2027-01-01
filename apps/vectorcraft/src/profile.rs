@@ -518,6 +518,7 @@ struct SettingsCopy {
 }
 
 /// Why an entry isn't copied.
+#[derive(Debug)]
 enum Skip {
     /// It may work later: a locked file, a full disk.
     Now(std::io::Error),
@@ -541,17 +542,27 @@ fn look_up(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
 }
 
 /// Rename the file `staged` to `dst` with `rename_no_replace`, or leave it when the portable copy has
-/// saved a file there in the meantime. A volume without such a rename doesn't get the file: a copy
-/// straight to `dst` that is cut short could not be told from a file that the portable copy saved.
-fn place_new(staged: &Path, dst: &Path, rename_no_replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Result<(), Skip> {
+/// saved a file there in the meantime. Where the system (FreeBSD) or the volume (a network folder) has
+/// no such rename, `link` gives the file `dst` as a second name, which fails when that is taken, and
+/// the caller removes the first one. A volume with neither doesn't get the file: a copy straight to
+/// `dst` that is cut short could not be told from a file that the portable copy saved.
+fn place_new(
+    staged: &Path,
+    dst: &Path,
+    rename_no_replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), Skip> {
     use std::io::ErrorKind;
-    match rename_no_replace(staged, dst) {
+    let renamed = rename_no_replace(staged, dst);
+    // Linux reports a volume without it as an invalid argument.
+    let linked = matches!(&renamed, Err(e) if matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput));
+    match if linked { link(staged, dst) } else { renamed } {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
-        // Linux reports a volume without it as an invalid argument.
-        Err(e) if matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) => {
-            Err(Skip::Always(format!("the volume has no rename that keeps an existing file ({e})")))
+        Err(e) if linked && e.kind() == ErrorKind::Unsupported => {
+            Err(Skip::Always(format!("the volume has neither a rename that keeps an existing file nor hard links ({e})")))
         }
+        // Linux reports some volumes without links like a folder or a sandbox that refuses one: that is tried again.
         Err(e) => Err(e.into()),
     }
 }
@@ -728,8 +739,8 @@ impl CopyRun<'_> {
     }
 
     /// A symbolic link is copied as what it points to, or skipped when that isn't a file. The file
-    /// is copied to the [`COPY_PART`] in its folder and then renamed ([`place_new`]), so a copy that
-    /// is cut short never passes for a setting that the portable copy has saved.
+    /// is copied to the [`COPY_PART`] in its folder and then put in place ([`place_new`]), so a copy
+    /// that is cut short never passes for a setting that the portable copy has saved.
     fn file(&self, entry: &Path) -> Result<(), Skip> {
         let (src, dst) = (self.from.join(entry), self.to.join(entry));
         if look_up(&dst)?.is_some() {
@@ -744,8 +755,13 @@ impl CopyRun<'_> {
         let folder = entry.parent().unwrap_or(Path::new(""));
         private_dir(&self.to.join(folder))?;
         let staged = self.to.join(folder).join(COPY_PART);
+        // One that could not be removed can be a second name of a setting that is in place.
+        if look_up(&staged)?.is_some() {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+        }
         let copied = (self.copy)(&src, &staged).map_err(Skip::from);
-        let placed = copied.and_then(|_| place_new(&staged, &dst, vectorcraft_format::rename_no_replace));
+        let link = |staged: &Path, dst: &Path| std::fs::hard_link(staged, dst);
+        let placed = copied.and_then(|_| place_new(&staged, &dst, vectorcraft_format::rename_no_replace, link));
         // Gone already when it was renamed.
         self.remove_part(folder);
         placed
@@ -1295,21 +1311,68 @@ mod tests {
         assert!(!data.join(COPY_DIR).exists());
     }
 
+    /// With the rename that replaces nothing, and with a link where the system or the volume has none.
     #[test]
-    fn without_a_rename_that_keeps_a_file_nothing_is_placed_or_tried_again() {
+    fn a_file_is_put_in_place_and_replaces_none() {
         use std::io::ErrorKind;
         let folder = temp("place-file");
         let (staged, dst) = (folder.join("staged"), folder.join("ui.json"));
-        std::fs::write(&staged, b"previous").unwrap();
-        for kind in [ErrorKind::Unsupported, ErrorKind::InvalidInput] {
-            let placed = place_new(&staged, &dst, |_, _| Err(kind.into()));
-            assert!(matches!(placed, Err(Skip::Always(_))), "{kind}");
-            assert!(!dst.exists(), "{kind}");
+        for lacks_rename in [None, Some(ErrorKind::Unsupported), Some(ErrorKind::InvalidInput)] {
+            let rename =
+                |from: &Path, to: &Path| lacks_rename.map_or_else(|| vectorcraft_format::rename_no_replace(from, to), |kind| Err(kind.into()));
+            let place = || place_new(&staged, &dst, rename, |from, to| std::fs::hard_link(from, to));
+            std::fs::write(&staged, b"previous").unwrap();
+            place().unwrap_or_else(|e| panic!("{lacks_rename:?}: {e:?}"));
+            assert_eq!(std::fs::read(&dst).unwrap(), b"previous", "{lacks_rename:?}");
+            let _ = std::fs::remove_file(&staged);
+
+            std::fs::write(&dst, b"portable").unwrap();
+            std::fs::write(&staged, b"previous").unwrap();
+            place().unwrap_or_else(|e| panic!("{lacks_rename:?}: {e:?}"));
+            assert_eq!(std::fs::read(&dst).unwrap(), b"portable", "{lacks_rename:?}");
+            std::fs::remove_file(&dst).unwrap();
         }
-        // Another failure can pass.
-        let placed = place_new(&staged, &dst, |_, _| Err(ErrorKind::StorageFull.into()));
-        assert!(matches!(placed, Err(Skip::Now(e)) if e.kind() == ErrorKind::StorageFull));
-        assert!(!dst.exists());
+    }
+
+    #[test]
+    fn a_file_that_is_not_put_in_place_is_tried_again_unless_the_volume_has_no_way() {
+        use std::io::{Error, ErrorKind};
+        let folder = temp("no-place-file");
+        let (staged, dst) = (folder.join("staged"), folder.join("ui.json"));
+        std::fs::write(&staged, b"previous").unwrap();
+        // Whether a later start tries again. A folder that allows no link may allow one then.
+        let not_permitted = || Error::from_raw_os_error(1);
+        let cases: [(Error, Error, bool); 5] = [
+            (ErrorKind::Unsupported.into(), ErrorKind::Unsupported.into(), false),
+            (ErrorKind::InvalidInput.into(), not_permitted(), true),
+            (ErrorKind::Unsupported.into(), ErrorKind::PermissionDenied.into(), true),
+            (ErrorKind::Unsupported.into(), ErrorKind::StorageFull.into(), true),
+            (ErrorKind::StorageFull.into(), ErrorKind::Unsupported.into(), true),
+        ];
+        for (rename, link, again) in cases {
+            let what = format!("{rename}, {link}");
+            let placed = place_new(&staged, &dst, |_, _| Err(rename), |_, _| Err(link));
+            assert!(!dst.exists(), "{what}");
+            assert!(if again { matches!(placed, Err(Skip::Now(_))) } else { matches!(placed, Err(Skip::Always(_))) }, "{what}");
+        }
+    }
+
+    /// A start that ends right after a setting got its name through a link leaves the other name.
+    #[test]
+    fn a_setting_is_not_written_through_its_second_name() {
+        let (from, to) = (temp("second-name-profile"), temp("second-name"));
+        std::fs::write(from.join("warm.ase"), b"previous").unwrap();
+        std::fs::write(to.join("ui.json"), b"portable").unwrap();
+        std::fs::hard_link(to.join("ui.json"), to.join(COPY_PART)).unwrap();
+        let run = CopyRun { from: &from, to: &to, copy: &plain_copy, done: SettingsCopy::default() };
+        let Err(Skip::Now(e)) = run.file(Path::new("warm.ase")) else { panic!("the file was copied, or is not tried again") };
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!(std::fs::read(to.join("ui.json")).unwrap(), b"portable");
+
+        run.remove_part(Path::new(""));
+        run.file(Path::new("warm.ase")).unwrap();
+        assert_eq!(std::fs::read(to.join("warm.ase")).unwrap(), b"previous");
+        assert_eq!(std::fs::read(to.join("ui.json")).unwrap(), b"portable");
     }
 
     /// `/dev/shm` is a volume of its own, so no rename leads there from the data folder.
