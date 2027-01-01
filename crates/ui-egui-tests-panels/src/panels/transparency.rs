@@ -151,8 +151,10 @@ mod tests {
     /// without a mask, for a masked object and while its mask is being edited.
     #[test]
     fn the_mask_row_draws_the_brackets_round_the_edited_thumbnail_whole() {
-        let rectangle =
-            |app: &mut VectorcraftApp, x| run_cmd(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}))["id"].clone();
+        type Change = fn(&mut VectorcraftApp);
+        fn rectangle(app: &mut VectorcraftApp, x: i32) -> Value {
+            run_cmd(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}))["id"].clone()
+        }
         let brackets = |panel: &mut Panel| {
             let row = panel.rect("Opacity mask thumbnails").expand(8.0);
             panel
@@ -163,17 +165,22 @@ mod tests {
                 .filter(|(_, bounds)| row.contains_rect(*bounds))
                 .collect::<Vec<_>>()
         };
-        let mut plain = new_app();
-        rectangle(&mut plain, 10);
-        let mut masked = new_app();
-        let object = rectangle(&mut masked, 10);
-        let art = rectangle(&mut masked, 12);
-        run_cmd(&mut masked, "transparency.makeOpacityMask", json!({"ids": [object, art]}));
-        run_cmd(&mut masked, "select.set", json!({"ids": [object]}));
-        let mut editing = new_app();
-        rectangle(&mut editing, 10);
-        run_cmd(&mut editing, "transparency.makeOpacityMask", json!({}));
-        for (case, app) in [("no mask", plain), ("a mask", masked), ("editing the mask", editing)] {
+        let cases: [(&str, Change); 3] = [
+            ("no mask", |app| _ = rectangle(app, 10)),
+            ("a mask", |app| {
+                let object = rectangle(app, 10);
+                let art = rectangle(app, 12);
+                run_cmd(app, "transparency.makeOpacityMask", json!({"ids": [object, art]}));
+                run_cmd(app, "select.set", json!({"ids": [object]}));
+            }),
+            ("editing the mask", |app| {
+                rectangle(app, 10);
+                run_cmd(app, "transparency.makeOpacityMask", json!({}));
+            }),
+        ];
+        for (case, prepare) in cases {
+            let mut app = new_app();
+            prepare(&mut app);
             let mut panel = Panel::new(app, show);
             panel.frame();
             let marks = brackets(&mut panel);

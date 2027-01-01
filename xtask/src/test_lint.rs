@@ -154,6 +154,8 @@
 //!   100 ns steps, which Windows rounds down ([`clock_step`]).
 //! - `deep-stack`: a test that nests its input 200 levels deep or more on the stack its thread
 //!   happens to have ([`deep_stack`]).
+//! - `app-table`: a table with a whole app in more than two of its rows, which takes a large part of
+//!   the stack of the test's thread ([`app_table`]).
 //! - `link-time`: a comparison of two whole documents that each link a file the test has just
 //!   written: a link read within 2 s of the write keeps no file time ([`link_time`]).
 //! - `path-word`: an assertion that looks for a word in a status or an error, when the path of the
@@ -501,6 +503,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod app_table;
 mod asserted;
 mod bare_decoder;
 mod bare_refusal;
@@ -727,6 +730,7 @@ pub enum Rule {
     StampRace,
     ClockStep,
     DeepStack,
+    AppTable,
     LinkTime,
     PathWord,
     SharedFolder,
@@ -884,6 +888,7 @@ impl Rule {
         Rule::StampRace,
         Rule::ClockStep,
         Rule::DeepStack,
+        Rule::AppTable,
         Rule::LinkTime,
         Rule::PathWord,
         Rule::SharedFolder,
@@ -1041,6 +1046,7 @@ impl Rule {
             Rule::StampRace => "stamp-race",
             Rule::ClockStep => "clock-step",
             Rule::DeepStack => "deep-stack",
+            Rule::AppTable => "app-table",
             Rule::LinkTime => "link-time",
             Rule::PathWord => "path-word",
             Rule::SharedFolder => "shared-folder",
@@ -1216,6 +1222,9 @@ impl Rule {
             }
             Rule::DeepStack => {
                 "run the walk on a thread with an explicit `stack_size`: the runner sets a test thread's stack, and frames are larger on Windows"
+            }
+            Rule::AppTable => {
+                "put a function in each row (`type Make = fn() -> VectorcraftApp;`) and call it in the loop: a debug build keeps the apps of all the rows on the stack of the test's thread"
             }
             Rule::LinkTime => {
                 "give each file an old modification time (`set_modified`) before the test links it: a link read within 2 s of the write keeps no time"
@@ -1827,6 +1836,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
+        hits.extend(app_table::all(&sources));
         hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
         hits.extend(unloaded);
         hits.extend(stale_path::all(root, &repo)?);
@@ -1842,6 +1852,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let mut found = hits_since(root, &base, &files, ci_env, &lints_off)?;
         // These also read files that the change does not have.
         found.counted.extend(test_only_fn::since(root, &base, &files, &lints_off)?);
+        found.counted.extend(app_table::since(root, &base, &files)?);
         found.counted.extend(dev_dependency::since(root, &base, &files)?);
         found.counted.extend(missing_field::since(root, &base)?);
         found.counted.extend(stale_path::since(root, &base, &repo)?);

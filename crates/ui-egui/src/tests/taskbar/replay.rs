@@ -50,34 +50,30 @@ fn rectangle(app: &mut VectorcraftApp, x: f64) -> u64 {
     id(app.run("shape.rectangle", json!({"x": x, "y": 80, "width": 80, "height": 60})).unwrap())
 }
 
-/// An app with one selection of each kind the bar has members for.
-fn selections() -> Vec<(&'static str, VectorcraftApp)> {
-    let with = |setup: fn(&mut VectorcraftApp)| {
-        let mut app = app();
-        app.run("tool.select", json!({"tool": "selection"})).unwrap();
-        setup(&mut app);
-        app
-    };
-    vec![
-        ("type", with(|app| _ = type_with_a_size_list(app))),
-        ("a rectangle", with(|app| _ = rectangle(app, 60.0))),
-        (
-            "two rectangles",
-            with(|app| {
-                let ids = [rectangle(app, 60.0), rectangle(app, 200.0)];
-                select(app, &ids);
-            }),
-        ),
-        (
-            "a path under the Smooth tool",
-            with(|app| {
-                let path = json!({"d": "M 60 80 L 100 120 L 160 90 L 220 140"});
-                let path = id(app.run("path.create", path).unwrap());
-                select(app, &[path]);
-                app.run("tool.select", json!({"tool": "smooth"})).unwrap();
-            }),
-        ),
-    ]
+type Change = fn(&mut VectorcraftApp);
+
+/// One selection of each kind the bar has members for, with the change that makes it.
+const SELECTIONS: [(&str, Change); 4] = [
+    ("type", |app| _ = type_with_a_size_list(app)),
+    ("a rectangle", |app| _ = rectangle(app, 60.0)),
+    ("two rectangles", |app| {
+        let ids = [rectangle(app, 60.0), rectangle(app, 200.0)];
+        select(app, &ids);
+    }),
+    ("a path under the Smooth tool", |app| {
+        let path = json!({"d": "M 60 80 L 100 120 L 160 90 L 220 140"});
+        let path = id(app.run("path.create", path).unwrap());
+        select(app, &[path]);
+        app.run("tool.select", json!({"tool": "smooth"})).unwrap();
+    }),
+];
+
+/// An app under the Selection tool, with one of the [`SELECTIONS`].
+fn app_with(selection: Change) -> VectorcraftApp {
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    selection(&mut app);
+    app
 }
 
 /// Shows `app`'s canvas `size` large.
@@ -95,8 +91,8 @@ fn on_canvas_of<R>(app: &mut VectorcraftApp, size: Vec2, f: impl FnOnce(&mut Rig
 /// Over 10 idle frames and 10 frames of a pan no member of the bar runs, and the bar moves with the art.
 #[test]
 fn idle_frames_and_a_pan_replay_the_bar() {
-    for (case, mut app) in selections() {
-        on_canvas_of(&mut app, vec2(1600.0, 700.0), |rig| {
+    for (case, selection) in SELECTIONS {
+        on_canvas_of(&mut app_with(selection), vec2(1600.0, 700.0), |rig| {
             rig.settle();
             // The art is in the middle, where the bar has room to move sideways.
             rig.app().view_mut().unwrap().center = Point::new(100.0, 100.0);
@@ -129,8 +125,8 @@ fn idle_frames_and_a_pan_replay_the_bar() {
 /// Options stays beside them, and the replayed members are where a run puts them.
 #[test]
 fn the_members_wrap_on_a_narrow_canvas() {
-    for (case, mut app) in selections() {
-        names_wrap_whole(case, &mut app);
+    for (case, selection) in SELECTIONS {
+        names_wrap_whole(case, &mut app_with(selection));
     }
 }
 
@@ -142,7 +138,8 @@ fn the_german_names_wrap_on_a_narrow_canvas() {
         return;
     }
     crate::i18n::set_current(crate::i18n::Lang::from_code("de").expect("de registered"));
-    let (case, mut app) = selections().swap_remove(0);
+    let (case, selection) = SELECTIONS[0];
+    let mut app = app_with(selection);
     app.session.prefs.interface_language = "de".into();
     names_wrap_whole(case, &mut app);
 }
@@ -186,7 +183,6 @@ fn names_wrap_whole(case: &str, app: &mut VectorcraftApp) {
 /// Each value the bar shows changes what it draws in the next frames, with the pointer and the keyboard elsewhere.
 #[test]
 fn every_value_the_bar_shows_brings_its_members_back() {
-    type Change = fn(&mut VectorcraftApp);
     fn run(app: &mut VectorcraftApp, command: &str, params: serde_json::Value) {
         app.run(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
     }
@@ -222,8 +218,7 @@ fn every_value_the_bar_shows_brings_its_members_back() {
     ];
     let cases = of_type.into_iter().map(|c| (0, c)).chain(of_shapes.into_iter().map(|c| (2, c))).chain(of_a_path.into_iter().map(|c| (3, c)));
     for (selection, (what, change)) in cases {
-        let (_, mut app) = selections().swap_remove(selection);
-        on_canvas(&mut app, |rig| {
+        on_canvas(&mut app_with(SELECTIONS[selection].1), |rig| {
             rig.settle();
             let before = drawn(rig);
             change(&mut rig.app());
@@ -245,7 +240,7 @@ fn a_tools_options_bring_its_members_back() {
         ("dimension", "mode", json!("linear"), json!("radial")),
     ];
     for (tool, key, before, after) in cases {
-        let (_, mut app) = selections().swap_remove(1);
+        let mut app = app_with(SELECTIONS[1].1);
         app.run("tool.select", json!({ "tool": tool })).unwrap();
         app.run("tool.setOption", json!({ "key": key, "value": before })).unwrap();
         on_canvas(&mut app, |rig| {
@@ -267,7 +262,7 @@ fn a_tools_options_bring_its_members_back() {
 /// A paint whose chip is turned off in Bar Actions runs no member when it changes.
 #[test]
 fn a_paint_without_its_chip_replays_the_members() {
-    let (_, mut app) = selections().swap_remove(0);
+    let mut app = app_with(SELECTIONS[0].1);
     for chip in ["fill", "stroke"] {
         app.run("window.taskBar.actions", json!({"action": chip, "visible": false})).unwrap();
     }
@@ -289,8 +284,8 @@ fn a_paint_without_its_chip_replays_the_members() {
 /// A zoom and a changed opacity, which the bar does not show, run no member.
 #[test]
 fn a_zoom_and_an_opacity_replay_the_members() {
-    for (case, mut app) in selections() {
-        on_canvas_of(&mut app, vec2(1600.0, 700.0), |rig| {
+    for (case, selection) in SELECTIONS {
+        on_canvas_of(&mut app_with(selection), vec2(1600.0, 700.0), |rig| {
             rig.settle();
             rig.app().view_mut().unwrap().center = Point::new(100.0, 100.0);
             let at_rest = runs_at_rest(rig);
@@ -381,7 +376,7 @@ fn an_open_shape_popover_stays_live() {
 /// changed outside it. Before the palette opens and once it closes, the bar replays.
 #[test]
 fn an_open_palette_stays_live() {
-    let (_, mut app) = selections().swap_remove(2);
+    let mut app = app_with(SELECTIONS[2].1);
     app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
     on_canvas_of(&mut app, vec2(1600.0, 900.0), |rig| {
         rig.settle();
@@ -435,8 +430,7 @@ fn the_interface_language_brings_the_members_back() {
     if !crate::testing::in_own_process("tests::taskbar::replay::the_interface_language_brings_the_members_back") {
         return;
     }
-    let (_, mut app) = selections().swap_remove(0);
-    on_canvas(&mut app, |rig| {
+    on_canvas(&mut app_with(SELECTIONS[0].1), |rig| {
         rig.settle();
         assert!(rig.target("Font Family").is_some(), "the English name");
         crate::i18n::set_current(crate::i18n::Lang::from_code("de").expect("de registered"));
