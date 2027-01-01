@@ -17,9 +17,9 @@ use super::{BezPath, FillRule, HashMap, Interp, Live, Obj, Op, Point, Rc, Rect, 
 
 /// The warning for an image whose transfer functions fail, or take too long.
 pub(crate) const TRANSFER_UNREAD: &str = "images whose transfer functions couldn't be read came in without them";
-/// Most elements of a path that [`Interp::covers_area`] measures. A clip without an area is measured again for
-/// each art in it.
-const MAX_MEASURED: usize = 16;
+/// Most elements of a path that [`Interp::covers_area`] measures, enough for the hull of a patch. A clip without
+/// an area is measured again for each art in it.
+const MAX_MEASURED: usize = 20;
 
 /// The transfer functions a program set.
 #[derive(Debug)]
@@ -83,6 +83,26 @@ fn function_of(space: &Space, i: usize) -> Option<(usize, bool)> {
     }
 }
 
+/// The sixteen control points of each patch of `mesh` as a bicubic surface, whose hull holds all that the patch
+/// paints. It can paint past the hull of its edges, and past an outline that folds over.
+fn control_points(mesh: &GradientMesh) -> Vec<Point> {
+    let mut points = vec![];
+    for r in 0..mesh.rows as usize {
+        for c in 0..mesh.cols as usize {
+            let [top, bottom, left, right] = [mesh.edge_u(r, c), mesh.edge_u(r + 1, c), mesh.edge_v(r, c), mesh.edge_v(r, c + 1)]
+                .map(|edge| [edge.p0, edge.p1, edge.p2, edge.p3].map(Point::to_vec2));
+            // As [`GradientMesh::eval`] adds the edges up, with its linear parts raised to cubic ones.
+            points.extend((0..16).map(|i| {
+                let (row, col) = (i / 4, i % 4);
+                let (v, u) = (row as f64 / 3.0, col as f64 / 3.0);
+                let corners = (top[0] * (1.0 - u) + top[3] * u) * (1.0 - v) + (bottom[0] * (1.0 - u) + bottom[3] * u) * v;
+                (top[col] * (1.0 - v) + bottom[col] * v + left[row] * (1.0 - u) + right[row] * u - corners).to_point()
+            }));
+        }
+    }
+    points
+}
+
 impl Interp<'_> {
     /// Are transfer functions in force that do anything and painted no art yet? On the null device they
     /// paint none.
@@ -111,34 +131,31 @@ impl Interp<'_> {
     }
 
     /// [`Self::note_art`] for `meshes`, which an image mask shows only within `mask`. They are art only where the
-    /// hull of the points of one of them shows: the bounds of them all hold more.
+    /// hull of the [`control_points`] of one of them shows: the bounds of them all hold more.
     pub(crate) fn note_meshes(&mut self, meshes: &[GradientMesh], mask: Option<Rect>) -> Res {
         if !self.awaits_first_art() {
             return Ok(());
         }
-        // The bounds of a mesh are those of its points and their four handles.
-        self.spend(meshes.iter().map(|mesh| 5 * mesh.points.len() as u64).sum())?;
-        let meshes: Vec<(&GradientMesh, Rect)> = meshes.iter().filter_map(|mesh| Some((mesh, mesh.bounds()?))).collect();
-        let Some(bounds) = meshes.iter().map(|(_, bounds)| *bounds).reduce(|a, b| a.union(b)) else { return Ok(()) };
+        // Each patch has sixteen control points.
+        self.spend(meshes.iter().map(|mesh| 16 * u64::from(mesh.rows) * u64::from(mesh.cols)).sum())?;
+        let hulls: Vec<BezPath> = meshes
+            .iter()
+            .map(|mesh| convex_hull(control_points(mesh)))
+            // Points on one line have no area between them, and the hull leaves out those that aren't finite.
+            .filter(|corners| corners.len() > 2)
+            .map(|corners| polygon(&corners))
+            .collect();
+        let Some(bounds) = hulls.iter().map(|hull| hull.bounding_box()).reduce(|a, b| a.union(b)) else { return Ok(()) };
         let area = mask.map_or(bounds, |mask| bounds.intersect(mask));
-        // Points too far away to measure, or that no number holds.
+        // Too far away to measure: where the lengths of the edges overflow, cutting them may not end.
         if !sane(bounds) {
             return self.note_art(area);
         }
         self.note_painted(false, area, |it, shown| {
-            for (mesh, _) in meshes.iter().filter(|(_, bounds)| bounds.overlaps(shown)) {
-                // Not the outline of the mesh: a patch that folds over paints past it.
-                let points: Vec<Point> =
-                    mesh.points.iter().flat_map(|p| std::iter::once(p.p).chain(p.handles.iter().map(move |h| p.p + *h))).collect();
-                it.spend_elements(points.len())?;
-                let corners = convex_hull(points);
-                // Points on one line have no area between them.
-                if corners.len() < 3 {
-                    continue;
-                }
-                let hull = Painted::new(polygon(&corners), FillRule::NonZero, shown);
-                it.spend(hull.work())?;
-                if hull.part_of(shown) != Part::Nothing && it.covers_area(&hull.path, hull.rule)? {
+            for hull in hulls {
+                let painted = Painted::new(hull, FillRule::NonZero, shown);
+                it.spend(painted.work())?;
+                if painted.part_of(shown) != Part::Nothing && it.covers_area(&painted.path, painted.rule)? {
                     return Ok(true);
                 }
             }

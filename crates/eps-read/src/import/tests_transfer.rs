@@ -172,16 +172,13 @@ fn masks_go_through_no_function() {
 /// A file can set functions for its whole page, for the press it was made for or to print as a negative. Its
 /// images keep their colors then, as its other art does: when the first art that the functions paint isn't
 /// an image. `erasepage` paints the whole page, whatever the clip is. A mesh that is left out because it is
-/// too large or reaches too far counts as painted, and so does a patch where it paints past its outline.
+/// too large or reaches too far counts as painted, and so does a patch where it paints past its edges.
 #[test]
 fn an_image_keeps_its_colors_under_the_functions_of_the_page() {
     let negative = "{1 exch sub} settransfer 1 0 0 setrgbcolor";
-    // Folded along a diagonal: its outline goes to 30 0 and to 0 30, and back to the origin from each.
-    let folded = "<< /ShadingType 6 /ColorSpace /DeviceGray \
-                  /DataSource [0 0 0 0 0 30 0 30 0 30 0 0 0 0 0 0 0 0 30 0 30 0 30 0 0 0 1 0 1] >>";
-    // No number holds the length of its domain, so none of its points is finite.
-    let endless = "<< /ShadingType 1 /ColorSpace /DeviceGray /Domain [-1e308 1e308 0 1] \
-                   /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >>";
+    // Its corners are 0 0, 0 100, 50 50 and 100 0, and all its edges bend to 50 50. It paints up to 56 56.
+    let patch = "<< /ShadingType 6 /ColorSpace /DeviceGray \
+                 /DataSource [0 0 0 50 50 50 50 0 100 50 50 50 50 50 50 50 50 50 50 100 0 50 50 50 50 0 1 0 1] >>";
     for first in [
         "0 0 5 5 rectfill",
         "gsave 0 0 5 5 rectfill grestore",
@@ -189,8 +186,8 @@ fn an_image_keeps_its_colors_under_the_functions_of_the_page() {
         "/Helvetica findfont 9 scalefont setfont 0 0 moveto (a) show",
         &format!("{} shfill", shading("0 0 9 0")),
         &format!("{} shfill", triangle(["0 0", "10 0", "0 10"])),
-        &format!("gsave 5 5 2 2 rectclip {folded} shfill grestore"),
-        &format!("gsave 45 rotate {endless} shfill grestore"),
+        &format!("gsave 53 53 1 1 rectclip {patch} shfill grestore"),
+        &format!("{} shfill", triangle(["0 0", "1e172 0", "0 1e172"])),
         "gsave 80 10 scale 8 1 true [8 0 0 1 0 0] <f0> imagemask grestore",
         "erasepage",
         "gsave newpath clip erasepage grestore",
@@ -289,8 +286,8 @@ fn a_shading_is_the_first_art_only_where_it_paints_what_shows() {
 
 /// What paints nothing isn't the first art that the functions paint: an image in the ink None or with clear
 /// pixels alone, an image mask without a bit that paints, a gradient that ends before the art or outside the
-/// clip, a fill, a mesh or a clip without an area, a line without length that has butt caps, art outside the
-/// clip, or art on the null device.
+/// clip, a fill, a mesh or a clip without an area, a mesh without a finite point, a line without length that has
+/// butt caps, art outside the clip, or art on the null device.
 #[test]
 fn what_paints_nothing_is_not_the_first_art_under_the_functions() {
     let past = shading("500 0 600 0");
@@ -302,19 +299,21 @@ fn what_paints_nothing_is_not_the_first_art_under_the_functions() {
     let line = "0 0 moveto 10 10 lineto";
     let twice = "2 {0 0 moveto 5 0 lineto 5 5 lineto 0 5 lineto closepath} repeat";
     let dot = "5 5 moveto 5 5 lineto stroke";
+    // No number holds the length of its domain, so none of its points is finite.
+    let endless = "<< /ShadingType 1 /ColorSpace /DeviceGray /Domain [-1e308 1e308 0 1] \
+                   /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >>";
     for (first, want) in [
         (format!("{line} fill"), INVERTED),
         ("gsave 45 rotate 0 0 10 0 rectfill grestore".into(), INVERTED),
         // The square covers nothing by the even-odd rule.
         (format!("{twice} eofill"), INVERTED),
         (format!("{twice} fill"), SAMPLES),
-        // A path of more than 16 elements isn't measured.
-        ("0 0 moveto 1 1 15 {dup lineto} for fill".into(), INVERTED),
-        ("0 0 moveto 1 1 16 {dup lineto} for fill".into(), SAMPLES),
+        // A path of more than 20 elements isn't measured.
+        ("0 0 moveto 1 1 19 {dup lineto} for fill".into(), INVERTED),
+        ("0 0 moveto 1 1 20 {dup lineto} for fill".into(), SAMPLES),
         (format!("gsave {} {line} fill grestore", pattern(&mesh)), INVERTED),
         (format!("{} shfill", triangle(["0 0", "10 10", "5 5"])), INVERTED),
-        // Turned, its corners are rounded off the line.
-        (format!("gsave 33 rotate {} shfill grestore", triangle(["0 0", "9 9", "3 3"])), INVERTED),
+        (format!("gsave 45 rotate {endless} shfill grestore"), INVERTED),
         (format!("gsave {line} clip newpath 0 0 5 5 rectfill grestore"), INVERTED),
         (dot.into(), INVERTED),
         (format!("gsave 1 setlinecap {dot} grestore"), SAMPLES),
