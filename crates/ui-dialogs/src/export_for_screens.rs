@@ -41,6 +41,7 @@
 //! name being typed to save a preset (absent when not saving). A value a field cannot hold is refused.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, OnceLock};
@@ -354,7 +355,7 @@ pub fn open(app: &mut VectorcraftApp) {
         doc_path: app.session().active().and_then(|st| st.path.clone()),
         doc_folder,
         web: io::is_web(app),
-        thumbs,
+        thumbs: RefCell::new(thumbs),
         presets: export_presets(app),
         pdf_presets: pdf::presets(app.session()),
         files: None,
@@ -878,7 +879,8 @@ pub fn artboard_thumb(app: &mut VectorcraftApp, ctx: &Context, i: usize) -> Opti
     cached_artboard_thumb(&doc, (uid, revision), ctx, i, app.canvas_artboard_thumbs_mut())
 }
 
-/// A cached artboard picture for a drawing snapshot and the current stroke trimming setting.
+/// A cached artboard picture for a drawing snapshot and the current stroke trimming setting. One without a CMYK image,
+/// for want of memory for its inks, is made again while it is asked for ([`crate::ink_retry`]).
 pub fn cached_artboard_thumb(
     doc: &Document,
     drawing: (u64, u64),
@@ -896,21 +898,25 @@ pub fn cached_artboard_thumb(
         *memo = (key, Vec::new());
     }
     memo.1.resize(doc.artboards.len(), None);
-    if let Some(tex) = memo.1.get(i).cloned().flatten() {
+    let kept = crate::ink_retry::KeptPicture::new(ctx, "artboard-thumbs", (key, i));
+    let tries = kept.tries();
+    if let Some((made, tex)) = memo.1.get(i).cloned().flatten()
+        && made == tries
+    {
         return Some(tex);
     }
-    let image = with_trim_inner_lobes(trim & 1 != 0, || crate::graphics::region_image(doc, rect, THUMB_PX));
+    let image = kept.draw_slow(|| with_trim_inner_lobes(trim & 1 != 0, || crate::graphics::region_image(doc, rect, THUMB_PX)));
     let tex = ctx.load_texture(format!("ab-thumb-{i}"), image, egui::TextureOptions::LINEAR);
     if let Some(slot) = memo.1.get_mut(i) {
-        *slot = Some(tex.clone());
+        *slot = Some((tries, tex.clone()));
     }
     Some(tex)
 }
 
 /// The active document as the dialog shows it (with its uid and revision) and its artboards'
 /// thumbnails.
-fn document_view(app: &mut VectorcraftApp, ctx: &Context) -> (Option<Shown>, Vec<Option<TextureHandle>>) {
-    let Some(st) = app.session().active() else { return (None, Vec::new()) };
+fn document_view(app: &mut VectorcraftApp, ctx: &Context) -> (Option<Shown>, Option<crate::caches::ArtboardThumbsCache>) {
+    let Some(st) = app.session().active() else { return (None, None) };
     let shown = Shown {
         key: (st.uid, st.revision, vectorcraft_render::effects::stroke::trim_key()),
         reverts: st.reverts,
@@ -920,8 +926,10 @@ fn document_view(app: &mut VectorcraftApp, ctx: &Context) -> (Option<Shown>, Vec
         assets: OnceLock::new(),
         layers: OnceLock::new(),
     };
-    let thumbs = (0..shown.doc.artboards.len()).map(|i| artboard_thumb(app, ctx, i)).collect();
-    (Some(shown), thumbs)
+    for i in 0..shown.doc.artboards.len() {
+        let _ = artboard_thumb(app, ctx, i);
+    }
+    (Some(shown), app.canvas_artboard_thumbs_mut().clone())
 }
 
 /// The document the dialog shows, as the pump last gave it.
@@ -1000,8 +1008,8 @@ pub struct ExportForScreensDialog {
     doc_folder: Option<String>,
     /// The web build: the files download.
     web: bool,
-    /// The artboards' thumbnails, from the pump.
-    thumbs: Vec<Option<TextureHandle>>,
+    /// The artboards' thumbnails, from the pump. One that is to be made again is made where it shows.
+    thumbs: RefCell<Option<crate::caches::ArtboardThumbsCache>>,
     /// The format presets (`[{name, builtIn, settings}]`), from the pump.
     presets: Value,
     /// The PDF preset names Format Settings offers, from the pump.
@@ -1396,9 +1404,15 @@ impl ExportForScreensDialog {
         let mut on = boards(doc.artboards.len(), fields);
         let items = shown.artboards.get_or_init(|| Items::new(doc.artboards.iter().map(|a| (u64::from(a.id), a.name.clone())).collect()));
         let caption = |at: usize| format!("{}  {}", at + 1, items.rows.get(at).map_or("", |(_, name)| name.as_str()));
-        let thumbs = &self.thumbs;
+        let (drawing, thumbs) = ((shown.key.0, shown.key.1), &self.thumbs);
         // The artboard keeps its proportions, centered in the tile or the row's thumbnail.
-        let paint = |at: usize, cx: &ContentPainterCx, rect: egui::Rect| match thumbs.get(at).cloned().flatten() {
+        let paint = |at: usize, cx: &ContentPainterCx, rect: egui::Rect| match cached_artboard_thumb(
+            doc,
+            drawing,
+            cx.painter.ctx(),
+            at,
+            &mut thumbs.borrow_mut(),
+        ) {
             Some(tex) => {
                 cx.picture(tex.id(), fit_rect(rect, tex.size_vec2()), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), 0.0)
             }
@@ -2137,7 +2151,7 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &Context) {
         let (doc, thumbs) = document_view(app, ctx);
         dialogs.with(|host| {
             if let Some(d) = host.get_mut_by_id::<ExportForScreensDialog>(id) {
-                (d.doc, d.thumbs) = (doc, thumbs);
+                (d.doc, d.thumbs) = (doc, RefCell::new(thumbs));
             }
         });
     }

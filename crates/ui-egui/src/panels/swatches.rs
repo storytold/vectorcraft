@@ -38,7 +38,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, GradientKind, Paint, Swatch};
 use vectorcraft_doc::pattern::PatternDef;
 use vectorcraft_doc::{ColorMode, Document, Node, inks};
-use vectorcraft_engine::cmd::clipboard::{ArtResources, art_resources};
+use vectorcraft_engine::cmd::clipboard::{ArtLookup, ArtResources};
 
 use super::color::printable_paint;
 use super::library_panel::{self, LibraryKind};
@@ -1213,19 +1213,21 @@ struct PatternUses {
     deps: ArtResources,
 }
 
-/// The resources the art of pattern `def` of `doc` uses, worked out once while that version of the document is shown.
+/// The resources the art of pattern `def` of `doc` uses, worked out once while that version of the document is shown. The
+/// patterns of the version share one lookup of its definitions.
 fn pattern_uses(doc: &Arc<Document>, def: &PatternDef) -> Arc<PatternUses> {
     type ByName = RefCell<HashMap<String, Arc<PatternUses>>>;
     thread_local! {
-        static MEMO: RefCell<Memo<Document, ByName>> = RefCell::new(Memo::default());
+        static MEMO: RefCell<Memo<Document, (ArtLookup, ByName)>> = RefCell::new(Memo::default());
     }
     // The memo's weak reference moves an edited document to another address, so the address alone names the version.
-    let by_name = MEMO.with(|m| m.borrow_mut().get(doc, 0, ByName::default));
+    let version = MEMO.with(|m| m.borrow_mut().get(doc, 0, Default::default));
+    let (lookup, by_name) = &*version;
     let mut by_name = by_name.borrow_mut();
     if let Some(uses) = by_name.get(&def.name) {
         return Arc::clone(uses);
     }
-    let deps = art_resources(doc, def.art.iter().map(|a| &**a));
+    let deps = lookup.resources(doc, def.art.iter().map(|a| &**a));
     let uses = Arc::new(PatternUses { art: def.art.iter().map(Arc::downgrade).collect(), deps });
     by_name.insert(def.name.clone(), Arc::clone(&uses));
     uses
