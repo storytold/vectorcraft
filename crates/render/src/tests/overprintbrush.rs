@@ -1,6 +1,8 @@
 //! The art of a brush on an overprinting stroke in Separations Preview and Overprint Preview: each paint of
 //! it overprints by itself, as on the printed plates.
 
+use std::collections::BTreeSet;
+
 use craft_geom::{Affine, FillRule, PathData, Point, Rect, SubPath, shapes};
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Calligraphic, Colorization, PatternBrush, Scatter};
 use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
@@ -300,11 +302,14 @@ fn simulated_overprints_darken_the_marks_of_a_brush() {
     let letters = Node::new(NodeId(905), NodeKind::Text(Box::new(text)));
     let marks = Node::group(NodeId(906), vec![Arc::new(filled(907, PAGE, Paint::None)), Arc::new(letters)]);
     let d = under_brush(|_| KINDS[1](marks.clone()), Paint::None);
-    let shown = Renderer::new().render(&simulated(d), 100, 100, Affine::IDENTITY, &opts);
-    let on_magenta = (0..100).flat_map(|y| (0..48).map(move |x| (x, y))).map(|(x, y)| shown.pixel(x, y));
-    // Without the green of the magenta below it the cyan letter would show its own.
-    let letter: Vec<u8> = on_magenta.filter(|pixel| pixel[0] < 30).map(|pixel| pixel[1]).collect();
-    assert!(!letter.is_empty() && letter.iter().all(|&green| green < 60), "the cyan letter leaves the magenta: {letter:?}");
+    // Without a preview the cyan letter covers the magenta. With the overprint simulated, those pixels show both inks. At an
+    // edge of the letter they can hold a little less of the cyan.
+    let [covering, shown] = [d.clone(), simulated(d)].map(|d| Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts));
+    let [cyan, both] = [0.0, 1.0].map(|magenta| Color::cmyk(1.0, magenta, 0.0, 0.0).to_rgba8(1.0));
+    let near = |a: [u8; 4], b: [u8; 4], most: u8| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= most);
+    let on_magenta = (0..100).flat_map(|y| (0..48).map(move |x| (x, y)));
+    let letter: BTreeSet<[u8; 4]> = on_magenta.filter(|&(x, y)| near(covering.pixel(x, y), cyan, 1)).map(|(x, y)| shown.pixel(x, y)).collect();
+    assert!(!letter.is_empty() && letter.iter().all(|&pixel| near(pixel, both, 8)), "the cyan letter leaves the magenta: {letter:?}, not {both:?}");
     assert!((0..100).any(|y| (52..100).any(|x| shown.pixel(x, y) == [255; 4])), "the white letter covers the spot color");
 }
 
