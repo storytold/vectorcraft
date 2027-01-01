@@ -30,6 +30,7 @@ mod sysclip_emf;
 mod sysclip_guides;
 mod sysclip_import;
 mod tab_focus_keys;
+mod tab_menu;
 mod tab_reorder;
 pub(crate) mod taskbar;
 mod toolescape;

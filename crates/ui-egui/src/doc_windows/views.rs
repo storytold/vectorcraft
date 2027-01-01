@@ -74,6 +74,21 @@ pub(crate) fn find(app: &VectorcraftApp, (u, n): (u64, u32)) -> Option<Win> {
     numbers(app, i).contains(&n).then_some((i, n))
 }
 
+/// An open window: its document's uid and its view's [`View::runtime_id`]. Both stay the same while the window is open,
+/// also when its document moves to another place and its view gets another number, which [`key`] holds.
+pub(crate) type TabId = (u64, u64);
+
+/// Window `w` as a [`TabId`].
+pub(crate) fn tab_id(app: &VectorcraftApp, w: Win) -> Option<TabId> {
+    uid(app, w.0).zip(view(app, w)).map(|(u, view)| (u, view.runtime_id))
+}
+
+/// The window `id` names, while it is open.
+pub(crate) fn find_tab(app: &VectorcraftApp, id: TabId) -> Option<Win> {
+    let i = app.session.documents().iter().position(|d| d.uid == id.0)?;
+    numbers(app, i).into_iter().map(|n| (i, n)).find(|w| tab_id(app, *w) == Some(id))
+}
+
 /// Window `w`'s view.
 pub(crate) fn view(app: &VectorcraftApp, (i, n): Win) -> Option<&View> {
     if n == shown(app, i) {

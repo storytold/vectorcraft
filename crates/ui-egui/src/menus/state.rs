@@ -493,6 +493,12 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
     if id == "path.join" {
         return vectorcraft_engine::cmd::can_join_selection(&app.session).err().map(Some);
     }
+    // The tabs are views of the documents, which the engine does not know of.
+    if let Some(close) = crate::unsaved::CloseBeside::of(id)
+        && app.session.active().is_some()
+    {
+        return close.off_reason(app).map(|why| Some(why.to_string()));
+    }
     // The paired export needs a native folder picker. Engine commands return before ui_enabled.
     if cfg!(target_arch = "wasm32") && id == crate::dialogs::paired_pdf::CMD {
         return Some(None);

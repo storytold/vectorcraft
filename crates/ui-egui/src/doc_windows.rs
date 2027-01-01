@@ -29,8 +29,8 @@ use crate::state::View;
 
 pub(crate) mod views;
 pub(crate) use views::{
-    Views, Win, close_current, close_window, current, find, label, new_window, retain as retain_views, show_window, unfit_all, view, view_by_id_mut,
-    view_mut, windows,
+    TabId, Views, Win, close_current, close_window, current, find, find_tab, label, new_window, retain as retain_views, show_window, tab_id,
+    unfit_all, view, view_by_id_mut, view_mut, windows,
 };
 use views::{key, window_param};
 

@@ -739,8 +739,8 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
             if id.starts_with("edit.undoGroup.") {
                 return Err(bad(C, action_step(index, id, "undo groups do not work with `placeInSameDocument`")));
             }
-            // Each would drop the undo step of the files placed so far, and the first two the files too.
-            if matches!(id, "file.revert" | "file.closeAll" | "edit.clearHistory") {
+            // Each would drop the undo step of the files placed so far, and all but the last the files too.
+            if matches!(id, "file.revert" | "file.closeAll" | "file.closeOthers" | "file.closeToTheRight" | "edit.clearHistory") {
                 return Err(bad(C, action_step(index, id, "it does not work with `placeInSameDocument`")));
             }
         }

@@ -2372,7 +2372,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.reveal",
         "Show in Folder",
         "",
-        "{} show the document's file in the system file manager (desktop; not over the control channel or MCP) → {path}",
+        "{index?: the document (default: the current one)} show the document's file in the system file manager (desktop; not over the control channel or MCP) → {path}",
     ),
     (
         "file.cancelExport",

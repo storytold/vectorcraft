@@ -520,7 +520,7 @@ fn answer_dialog_describes_the_save_changes_answers() {
     let tools = tool_definitions();
     let description = tools.iter().find(|t| t["name"] == "answer_dialog").unwrap()["description"].as_str().unwrap().to_string();
     for snippet in [
-        "app.quit, file.close or file.closeAll",
+        "app.quit, file.close, file.closeAll, file.closeOthers or file.closeToTheRight",
         r#"{set:[{field:"choice",value:"dontSave"}],action:"confirm"}"#,
         r#"{field:"applyToAll",value:true}"#,
     ] {

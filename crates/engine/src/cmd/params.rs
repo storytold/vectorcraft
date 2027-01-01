@@ -1351,6 +1351,9 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     if in_batch {
         crate::schemas::check(spec, params, false)?;
         match id {
+            "file.closeOthers" | "file.closeToTheRight" => {
+                super::edit::close_beside_params(params, id)?;
+            }
             crate::font_specimen::COMMAND => crate::font_specimen::check_explicit_options(params)?,
             "document.exportFont" => crate::font_export::check_explicit_options(params)?,
             "document.exportFontFeatures" => crate::font_export::check_feature_file_options(params)?,

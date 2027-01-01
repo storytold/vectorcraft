@@ -489,6 +489,8 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-clipping-mask-release.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Clipping Mask › Release, on a custom toolbar |
 | `assets/icons/dc-close-all.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Close All, on a custom toolbar |
 | `assets/icons/dc-close-document.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Close, on a custom toolbar |
+| `assets/icons/dc-close-others.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Close Others (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-close-to-the-right.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Close to the Right (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-collapse-panels.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Collapse Panels to Icons (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-collect-for-export.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Collect for Export (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-collect-multiple-assets.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Collect for Export › As Multiple Assets, on a custom toolbar |

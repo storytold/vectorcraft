@@ -80,6 +80,8 @@ const SWITCHES: &[Flip] = &[
             first.is_some_and(|e| matches!(e.kind, vectorcraft_doc::NodeKind::Envelope { editing: true, .. }))
         })
     }),
+    // The tabs after a tab are on its left where the strip runs from the right.
+    ("file.closeToTheRight", "Close to the Left", "Close to the Right", |app| app.ui_direction().is_rtl()),
 ];
 
 /// The [`FLIPS`] or [`SWITCHES`] entry of item `id`.
@@ -492,6 +494,8 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Stop Global Edit",
     "Resume Recording",
     "Pause Recording",
+    "Close to the Left",
+    "Close to the Right",
     "Undo",
     "Redo",
     "Unlock Grid",

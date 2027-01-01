@@ -1092,7 +1092,7 @@ impl BatchDocuments {
                     bring_front(open, Some(index));
                 }
             }
-            "document.move" | "file.close" if self.more => self.open = None,
+            "document.move" | "file.close" | "file.closeOthers" | "file.closeToTheRight" if self.more => self.open = None,
             "document.move" => {
                 if let (Some(from), Some(to)) = (given_or_front(open, "from"), index("to")) {
                     let doc = open.remove(from);
@@ -1108,6 +1108,18 @@ impl BatchDocuments {
                 }
             }
             "file.closeAll" => *self = Self::new([], None),
+            id @ ("file.closeOthers" | "file.closeToTheRight") => {
+                if let Some(at) = given_or_front(open, "index") {
+                    open.truncate(at + 1);
+                    if id == "file.closeOthers" {
+                        open.drain(..at);
+                    }
+                    if !open.iter().any(|doc| doc.front) {
+                        let last = open.len().checked_sub(1);
+                        bring_front(open, last);
+                    }
+                }
+            }
             "file.new"
             | "document.open"
             | "file.newFromTemplate"

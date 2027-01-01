@@ -115,6 +115,24 @@ fn close_all_lists_the_front_document_first() {
     assert_eq!(titles(&app), ["A", "B", "C"]);
 }
 
+/// Close Others lists the documents it closes as Close All does, and each goes back to its place beside the one that
+/// stayed.
+#[test]
+fn close_others_lists_the_front_document_first() {
+    let mut app = app();
+    for name in ["A", "B", "C", "D"] {
+        new_doc(&mut app, name);
+    }
+    app.session.set_active(2);
+    run(&mut app, "file.closeOthers", json!({"index": 1}));
+    assert_eq!(titles(&app), ["B"]);
+    assert_eq!(listed(&app).first().map(String::as_str), Some("C"), "the document in front when it began");
+    for _ in 0..3 {
+        run(&mut app, LAST, json!({}));
+    }
+    assert_eq!(titles(&app), ["A", "B", "C", "D"]);
+}
+
 #[test]
 fn a_document_whose_file_is_gone_reopens_and_says_so() {
     let folder = TempDir::new("reopen-missing");

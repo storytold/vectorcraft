@@ -156,8 +156,9 @@ pub(crate) fn before_command(app: &VectorcraftApp) -> LinkBefore {
 }
 
 /// Where the steps of a `command.batch` run, as far as the steps before each one show: new
-/// documents open after the others and become the active one, and Close and Move Document shift
-/// the documents after them.
+/// documents open after the others and become the active one, Close and Move Document shift
+/// the documents after them, and Close Others and Close to the Right leave the document they name
+/// last.
 struct BatchDocs {
     /// The tab index of the base's document, when known.
     base: Option<usize>,
@@ -209,6 +210,20 @@ impl BatchDocs {
                 self.len = len;
             }
             "file.closeAll" => self.closed = true,
+            "file.closeOthers" => {
+                let kept = index("index").or(self.active);
+                self.closed |= kept.zip(self.base).is_some_and(|(kept, base)| kept != base);
+                self.base = kept.zip(self.base).filter(|(kept, base)| kept == base).map(|_| 0);
+                (self.active, self.len) = (Some(0), Some(1));
+            }
+            "file.closeToTheRight" => {
+                let last = index("index").or(self.active);
+                self.closed |= last.zip(self.base).is_some_and(|(last, base)| base > last);
+                self.base = last.zip(self.base).filter(|(last, base)| base <= last).map(|(_, base)| base);
+                // The last document that stays takes the place of the active one when that closes.
+                self.active = last.zip(self.active).map(|(last, active)| active.min(last));
+                self.len = last.map(|last| last + 1);
+            }
             "document.move" => {
                 let moved = |x: usize, from: usize, to: usize| {
                     if x == from {
@@ -1826,6 +1841,21 @@ mod tests {
         assert_eq!(spot_name(&app).as_deref(), Some("Ink M"));
         app.run("swatch.edit", json!({"name": "Ink M", "newName": "Ink"})).unwrap();
         assert!(linked(&app, &ctx), "renamed back");
+        // [base, 1, 2] becomes [base, 1] with 1 in front, and then [base]: the steps in tab 1 leave the link alone.
+        let steps = json!([
+            {"command": "file.new"},
+            {"command": "file.closeToTheRight", "params": {"index": 1}},
+            {"command": "swatch.new", "params": {"name": "Ink", "color": "#123456", "spot": true}},
+            {"command": "swatch.delete", "params": {"name": "Ink"}},
+            {"command": "file.closeOthers", "params": {"index": 0}},
+            {"command": "swatch.edit", "params": {"name": "Ink", "newName": "Ink O"}},
+            {"command": "file.new"},
+            {"command": "document.activate", "params": {"index": 0}},
+        ]);
+        app.run("command.batch", json!({"commands": steps})).unwrap();
+        assert!(linked(&app, &ctx), "closed the tabs beside one");
+        assert_eq!(spot_name(&app).as_deref(), Some("Ink O"));
+        app.run("swatch.edit", json!({"name": "Ink O", "newName": "Ink"})).unwrap();
         // A batch that starts in another document follows the base's color group too.
         app.run("swatch.newGroup", json!({"name": "Held", "swatches": ["Ink"]})).unwrap();
         app.run("document.activate", json!({"index": 1})).unwrap();

@@ -258,8 +258,17 @@ pub fn waits_for_plugin_loads(id: &str) -> bool {
 /// `file.new…`, except `file.newProfiles.applyDefaults`, which edits the open document. A recovery
 /// copy, which is also made at once when the window's graphics are lost, says that the fonts had not
 /// been read, and is laid out again as it is restored.
-const SKIPS_FONT_SCAN: &[&str] =
-    &["document.open", "document.activate", "document.move", "file.close", "file.closeAll", "file.recovery.save", "app.toast"];
+const SKIPS_FONT_SCAN: &[&str] = &[
+    "document.open",
+    "document.activate",
+    "document.move",
+    "file.close",
+    "file.closeAll",
+    "file.closeOthers",
+    "file.closeToTheRight",
+    "file.recovery.save",
+    "app.toast",
+];
 
 /// Queries that wait for the installed fonts: they run other commands, write what a document looks
 /// like, or tell which fonts are missing. So do `clipboard.export…`, `clipboard.import…` (what they

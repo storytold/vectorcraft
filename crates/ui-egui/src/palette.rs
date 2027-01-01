@@ -3073,6 +3073,19 @@ mod tests {
         }
     }
 
+    /// The row of Close to the Right names the side that the tabs after the current one are on, also when the direction of
+    /// the interface changes after the palette was first opened.
+    #[test]
+    fn the_row_that_closes_the_tabs_after_the_current_one_names_their_side() {
+        let mut window = Window::new();
+        for (direction, label) in [("ltr", "Close to the Right"), ("rtl", "Close to the Left"), ("ltr", "Close to the Right")] {
+            window.app.session.prefs.ui_direction = direction.to_owned();
+            window.app.ui.palette_open = true;
+            window.frame(vec![]);
+            assert_eq!(entry(&window.built().rows, "file.closeToTheRight").label().as_str(), label, "{direction}");
+        }
+    }
+
     /// A Show or Hide command is found by the label its row has now also where that label is a word of two characters,
     /// which the search does not read in descriptions (Preview in Chinese, Simplified).
     #[test]
