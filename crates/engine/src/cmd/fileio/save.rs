@@ -1912,6 +1912,9 @@ impl SaveJob {
                 let is_drawing = self.plan.path.as_deref().is_some_and(|path| same_file(from, path));
                 st.links_format = is_drawing.then_some(self.plan.format.id);
             }
+            // A file written over is no longer the one the document was converted from: it can have
+            // another format.
+            st.source_file.take_if(|source| is_written(&source.path));
         }
         let retargets = self.plan.retargets();
         if let (true, Some(path)) = (retargets, self.plan.path) {
