@@ -9,7 +9,6 @@
 
 mod backdrop;
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
@@ -23,7 +22,7 @@ use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::inks::{freeform_pixels, ink_ramp, shown_gradient, shown_rgb8, shown_solid};
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, MAX_INLINE_DEPTH, Node, NodeId, NodeKind,
-    PatternDef, StrokeLayer, SymbolBoxes,
+    PatternDef, StrokeLayer, SymbolBoxes, WidthProfile,
 };
 use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, stroke};
@@ -139,6 +138,9 @@ pub(crate) enum Op {
         rgb: [u8; 3],
         /// The solid paint `rgb` comes from (`None`: a gradient's or pattern's one colour).
         paint: Option<Paint>,
+        /// The outline to invert in place of `path`, for a stroke that is too thin to show as an inversion
+        /// ([`Scene::widened`]).
+        wide: Option<BezPath>,
     },
     Stroke {
         path: BezPath,
@@ -186,7 +188,8 @@ impl Op {
     /// Place this operation, drawn in the space of a pattern's tile, by the tile's placement `m`.
     fn place(&mut self, m: Affine) {
         match self {
-            Op::Fill { path, .. } | Op::Invert { path, .. } | Op::Clip { path, .. } | Op::Unpainted { path } => path.apply_affine(m),
+            Op::Fill { path, wide, .. } => std::iter::once(path).chain(wide).for_each(|path| path.apply_affine(m)),
+            Op::Invert { path, .. } | Op::Clip { path, .. } | Op::Unpainted { path } => path.apply_affine(m),
             Op::Stroke { path, pen } => {
                 path.apply_affine(m);
                 let k = m.determinant().abs().sqrt();
@@ -216,7 +219,7 @@ fn white_inverts(mode: BlendMode) -> bool {
 /// `unit` points wide. `None` for an operation that paints another color or no area.
 fn white_area(op: &Op, unit: f64) -> Option<(BezPath, FillRule)> {
     match op {
-        Op::Fill { path, rule, rgb: WHITE, .. } => Some((path.clone(), *rule)),
+        Op::Fill { path, rule, rgb: WHITE, wide, .. } => Some((wide.as_ref().unwrap_or(path).clone(), *rule)),
         Op::Stroke { path, pen } if pen.rgb == WHITE && pen.width > 0.0 => {
             let width = pen.width.max(LEAST_INVERTED * unit);
             // As fine as the outline of a stroke that a PICT paints.
@@ -225,6 +228,13 @@ fn white_area(op: &Op, unit: f64) -> Option<(BezPath, FillRule)> {
         }
         _ => None,
     }
+}
+
+/// The widest that a stroke with profile `p` is at one of the points of the profile, as a multiple of its weight.
+/// [`WidthProfile::widest`] can be more than the stroke reaches, as it counts the widest of each side.
+fn widest_point(p: &WidthProfile) -> f64 {
+    let at_points = p.points.iter().map(|&(_, left, right)| (left.max(0.0) + right.max(0.0)) / 2.0);
+    at_points.reduce(f64::max).unwrap_or(1.0)
 }
 
 /// The area that `parts` cover together, and its fill rule. `None` for no parts, and for parts too
@@ -1125,7 +1135,7 @@ impl<'a> Scene<'a> {
             self.warn(BLENDING);
         }
         self.check_opacity(opacity * found.opacity);
-        self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: Some(found.paint) });
+        self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: Some(found.paint), wide: None });
     }
 
     /// Whether the file has room for `count` tiles of `def`, placed by `paint_xf`
@@ -1223,7 +1233,7 @@ impl<'a> Scene<'a> {
     fn flat_fill(&mut self, bp: &BezPath, rule: FillRule, paint: &Paint, opacity: f32) {
         let Some(rgb) = self.flat(paint) else { return };
         self.check_opacity(opacity);
-        self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: solid(paint) });
+        self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: solid(paint), wide: None });
     }
 
     /// One colour for a paint: a solid colour or the average of a gradient's stops. `None` for no
@@ -1320,27 +1330,25 @@ impl<'a> Scene<'a> {
         true
     }
 
-    /// Stroke `st` as its outline is filled. A white stroke that may be inverted is at least [`LEAST_INVERTED`] device
-    /// units wide at its widest point. In a tile that is stretched or slanted, a thinner one keeps its width and counts
-    /// as a change, so it is not inverted.
-    fn outlined<'s>(&mut self, st: &'s StrokeLayer) -> Cow<'s, StrokeLayer> {
+    /// Stroke `st` as it is inverted, when its outline is filled and too thin to show so: a white stroke that may be
+    /// inverted is at least [`LEAST_INVERTED`] device units wide at its widest point. In a tile that is stretched or
+    /// slanted, a thinner one has no one width on the page. It counts as a change, so it is not inverted.
+    fn widened(&mut self, st: &StrokeLayer) -> Option<StrokeLayer> {
         let inverting = self.inverting || white_inverts(st.blend);
-        let Some(device) = self.inverts.filter(|_| inverting && matches!(st.paint, Paint::Solid { .. })) else { return Cow::Borrowed(st) };
+        let device = self.inverts.filter(|_| inverting && matches!(st.paint, Paint::Solid { .. }))?;
         let least = LEAST_INVERTED * device.unit;
-        let widest = st.profile.as_ref().map_or(1.0, |p| p.widest());
+        let widest = st.profile.as_ref().map_or(1.0, widest_point);
         // The least that the tile widens a stroke in any direction.
         let scale = self.placed.determinant().abs() / max_stretch(self.placed);
         let too_thin = widest > 0.0 && st.width * widest * scale < least;
         if !too_thin || self.flat(&st.paint) != Some(WHITE) {
-            return Cow::Borrowed(st);
+            return None;
         }
-        match stroke::placed_width_scale(self.placed) {
-            Some(scale) => Cow::Owned(StrokeLayer { width: least / (widest * scale), ..st.clone() }),
-            None => {
-                self.changes += 1;
-                Cow::Borrowed(st)
-            }
-        }
+        let Some(scale) = stroke::placed_width_scale(self.placed) else {
+            self.changes += 1;
+            return None;
+        };
+        Some(StrokeLayer { width: least / (widest * scale), ..st.clone() })
     }
 
     fn stroke(&mut self, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect) {
@@ -1356,9 +1364,17 @@ impl<'a> Scene<'a> {
         let round = stroke::placed_width_scale(self.placed).is_some();
         let plain = round && if self.outline_pen { stroke::is_plain(st) } else { stroke::is_plain_along_placed(bp, st, self.placed) };
         if !plain || !flat_paint {
-            let region = stroke::outline_region_placed(&PathData::from_bezpath(bp), rule, &self.outlined(st), self.placed).to_bezpath();
+            let placed = self.placed;
+            let outline = |st: &StrokeLayer| stroke::outline_region_placed(&PathData::from_bezpath(bp), rule, st, placed).to_bezpath();
+            let region = outline(st);
             if !region.elements().is_empty() || !stroke::is_plain(st) || !flat_paint {
+                let at = self.ops.len();
                 self.fill(&region, FillRule::NonZero, &st.paint, st.opacity, st.paint_bounds(bounds));
+                if let Some(widened) = self.widened(st)
+                    && let Some(Op::Fill { wide, .. }) = self.ops.get_mut(at)
+                {
+                    *wide = Some(stroke::without_lobe_fallback(|| outline(&widened)));
+                }
                 return;
             }
             self.warn(STROKE_PEN);
@@ -1602,7 +1618,7 @@ fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
             let path = std::mem::take(path);
             match merged.get_mut(k) {
                 Some(Op::Fill { path: all, .. }) => all.extend(path),
-                _ => merged.push(Op::Fill { path, rule: *rule, rgb: *rgb, paint: None }),
+                _ => merged.push(Op::Fill { path, rule: *rule, rgb: *rgb, paint: None, wide: None }),
             }
         }
     }
@@ -1787,11 +1803,21 @@ mod merge_tests {
     #[test]
     fn a_clip_that_cuts_its_fill_is_kept() {
         let clip = Op::Clip { path: poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), rule: FillRule::NonZero };
-        let past =
-            Op::Fill { path: poly(&[(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]), rule: FillRule::NonZero, rgb: [255, 0, 0], paint: None };
+        let past = Op::Fill {
+            path: poly(&[(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]),
+            rule: FillRule::NonZero,
+            rgb: [255, 0, 0],
+            paint: None,
+            wide: None,
+        };
         assert!(plain_fills(&[clip.clone(), past, Op::Unclip]).is_none());
-        let within =
-            Op::Fill { path: poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), rule: FillRule::NonZero, rgb: [255, 0, 0], paint: None };
+        let within = Op::Fill {
+            path: poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]),
+            rule: FillRule::NonZero,
+            rgb: [255, 0, 0],
+            paint: None,
+            wide: None,
+        };
         assert_eq!(plain_fills(&[clip, within, Op::Unclip]), Some(1..2));
     }
 
@@ -1800,7 +1826,7 @@ mod merge_tests {
     #[test]
     fn tiles_merge_without_a_copy_of_their_outlines() {
         let square = |x: f64| poly(&[(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)]);
-        let fill = |x: f64, red: u8| Op::Fill { path: square(x), rule: FillRule::NonZero, rgb: [red, 0, 0], paint: None };
+        let fill = |x: f64, red: u8| Op::Fill { path: square(x), rule: FillRule::NonZero, rgb: [red, 0, 0], paint: None, wide: None };
         let clip = |x: f64| Op::Clip { path: square(x), rule: FillRule::NonZero };
         let paths = |ops: &[Op]| -> Vec<BezPath> {
             let path = |op: &Op| if let Op::Fill { path, .. } = op { Some(path.clone()) } else { None };
@@ -1820,7 +1846,7 @@ mod merge_tests {
         assert_eq!(outline(&one), before, "the outline is the same memory");
 
         // Another color, another fill rule and another number of fills.
-        let even_odd = Op::Fill { path: square(20.0), rule: FillRule::EvenOdd, rgb: [1, 0, 0], paint: None };
+        let even_odd = Op::Fill { path: square(20.0), rule: FillRule::EvenOdd, rgb: [1, 0, 0], paint: None, wide: None };
         for second in [vec![fill(20.0, 2)], vec![even_odd], vec![fill(20.0, 1), fill(40.0, 1)]] {
             let mut mixed = vec![fill(0.0, 1)];
             mixed.extend(second);

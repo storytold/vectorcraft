@@ -284,6 +284,16 @@ fn a_thin_stroke_on_one_side_of_its_path_is_inverted_wide_enough_to_show() {
     }
 }
 
+/// The left side of this stroke narrows while its right side widens, so the stroke is as wide as its weight all along.
+#[test]
+fn a_thin_stroke_whose_sides_are_widest_at_different_ends_is_inverted_wide_enough_to_show() {
+    let mut thin = line(0.001);
+    thin.appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points: vec![(0.0, 2.0, 0.0), (1.0, 0.0, 2.0)] });
+    let (ops, warnings) = written(&page(vec![ground(), difference(thin)]), true);
+    let widths = inverted_widths(&ops, 104.0);
+    assert!(widths.len() == 1 && (1.38..1.45).contains(&widths[0]) && warnings.is_empty(), "{widths:?}, {warnings:?}");
+}
+
 /// In a tile of half the size, the stroke gets its least width on the page. In a stretched tile, no stroke has one width
 /// on the page, so a thin one stays white.
 #[test]
@@ -447,7 +457,14 @@ fn other_art_in_a_blending_mode_stays_as_it_is_with_a_warning() {
     let mut squares = BezPath::new();
     (0..1000).for_each(|_| squares.extend(SHAPE.to_path(0.1)));
     let squares = path(PathData::from_bezpath(&squares), white(), Paint::None, 0.0);
+    // Its outline is filled, and would be inverted wider than it is.
+    let thin = || framed(SHAPE, 0.05, StrokeAlign::Inside);
+    let mut red_thin = thin();
+    red_thin.appearance.stroke_mut().unwrap().paint = red();
     stay_white([
+        ("a thin stroke over nothing", vec![difference(thin())]),
+        ("a thin stroke over the same stroke", vec![red_thin, difference(thin())]),
+        ("a thin stroke and a blue shape", vec![ground(), difference(group(vec![thin(), rect(half, blue())]))]),
         ("nothing below", vec![shape()]),
         ("a rectangle below half of it", vec![rect(half, red()), shape()]),
         ("a rectangle clipped to half of it", vec![clipped(half, ground()), shape()]),

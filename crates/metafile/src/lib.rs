@@ -271,7 +271,7 @@ fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, S
         let mut painted = Vec::with_capacity(ops.len());
         for op in ops {
             match op {
-                scene::Op::Fill { path, rule, rgb, paint } => painted.push(Painted::Fill { path, rule, rgb, paint }),
+                scene::Op::Fill { path, rule, rgb, paint, .. } => painted.push(Painted::Fill { path, rule, rgb, paint }),
                 // This scene has no inversions: it leaves the art that would be one white.
                 scene::Op::Invert { path, rule } => painted.push(Painted::Fill { path, rule, rgb: [255; 3], paint: None }),
                 scene::Op::Stroke { path, pen } => painted.push(Painted::Stroke {
