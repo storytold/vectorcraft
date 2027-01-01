@@ -40025,10 +40025,10 @@ fn copies_of_type_partly_written_as_outlines_have_no_text_variable() {
     ];
     put_stories(&mut doc, fit - 1);
     put(&mut doc, n);
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
-    assert!(out.warnings.iter().any(|w| w == writer::BINDINGS), "{:?}", out.warnings);
-    let back = read_back(&doc);
+    let (data, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w == writer::BINDINGS), "{warnings:?}");
+    let back = crate::ai_alone(&data.data).unwrap().0;
     assert_eq!(type_objects(&back).len(), fit, "one copy is type");
     assert_eq!(back.variables.objects_of("name"), []);
     let (held, outside) = leaves_shown(&back);

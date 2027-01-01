@@ -270,10 +270,11 @@ fn scalloped_ring() -> (Session, NodeId, PathData) {
 /// shape that covers the ring's spine and leaves its center open.
 #[test]
 fn a_thick_stroke_on_a_heavily_scalloped_ring_is_outlined_and_expanded() {
+    let (mut s, ring, spine) = scalloped_ring();
+    let anchors: usize = spine.subpaths.iter().map(|sp| sp.anchors.len()).sum();
+    assert!(anchors > 4000, "the ring is heavily scalloped: {anchors} anchors");
     for (command, params) in [("object.path.outlineStroke", json!({})), ("object.expand", json!({"object": false, "fill": false, "stroke": true}))] {
-        let (mut s, _, spine) = scalloped_ring();
-        let anchors: usize = spine.subpaths.iter().map(|sp| sp.anchors.len()).sum();
-        assert!(anchors > 4000, "the ring is heavily scalloped: {anchors} anchors");
+        s.execute("select.set", &json!({"ids": [ring.0]})).unwrap();
         let r = s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
         let id = NodeId(r["ids"][0].as_u64().unwrap());
         let n = s.doc().unwrap().doc.node(id).cloned().unwrap();
@@ -287,6 +288,9 @@ fn a_thick_stroke_on_a_heavily_scalloped_ring_is_outlined_and_expanded() {
             assert!(kurbo::Shape::contains(&shape, a.p), "{command}: the outline covers the spine at {:?}", a.p);
         }
         assert!(!kurbo::Shape::contains(&shape, (300.0, 300.0).into()), "{command}: the ring's center stays open");
+        s.execute("edit.undo", &json!({})).unwrap();
+        let back = s.doc().unwrap().doc.node(ring).and_then(|n| n.path_data().cloned());
+        assert!(back.as_ref() == Some(&spine), "{command}: undo gives the ring back");
     }
 }
 
