@@ -70,6 +70,7 @@ mod bounds;
 mod brush_reach;
 mod entries;
 mod overlays;
+mod painted;
 mod pixels;
 mod placement;
 mod predicates;

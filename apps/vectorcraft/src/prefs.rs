@@ -561,12 +561,12 @@ impl Unsaved {
         true
     }
 
-    /// Clear the displayed failure and keep any notice before it.
-    fn saved(&mut self, app: &mut VectorcraftApp) -> bool {
+    /// Clear the displayed failure and keep any notice before it. After a write (`written`), which makes the copy of the
+    /// original file that it needs, the notice of the start tells of that copy.
+    fn clear(&mut self, app: &mut VectorcraftApp, written: bool) -> bool {
         let shown = self.shown.take().is_some_and(|sets| sets == app.ui.status_sets);
-        // The notice of the start still tells the other things it is about, also before the message of a file that the
-        // start opened.
-        let reworded = start_notices::reword(app, NOT_KEPT, KEPT_LATER);
+        // That notice still tells the other things it is about, also before the message of a file that the start opened.
+        let reworded = written && start_notices::reword(app, NOT_KEPT, KEPT_LATER);
         let Some(message) = self.message.take().filter(|_| shown) else { return reworded };
         let remaining = if app.ui.status == message {
             ""
@@ -655,7 +655,7 @@ pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSett
             if let Some(message) = unsaved.write_error.clone() {
                 changed |= unsaved.failed(message);
             } else if !store.is_read_only() {
-                redraw = unsaved.saved(app);
+                redraw = unsaved.clear(app, false);
             }
         }
     }
@@ -664,7 +664,7 @@ pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSett
     match tick.status {
         SaveStatus::Saved => {
             unsaved.write_error = None;
-            redraw |= unsaved.rejected.is_none() && unsaved.saved(app);
+            redraw |= unsaved.rejected.is_none() && unsaved.clear(app, true);
         }
         SaveStatus::Failed(e) => {
             let message = Unsaved::error_message(&e);
@@ -1038,6 +1038,43 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
         }
     }
 
+    /// Corrected settings that still cannot be written, because the original file cannot be copied, leave the notice of
+    /// the start as it is. It tells of the copy once a write has made it.
+    #[test]
+    fn a_corrected_sample_does_not_tell_of_a_copy_before_it_is_made() {
+        let dir = temp();
+        for (file, text) in [("config.toml", "schema_version = 1\n[ui]\nhelp_bar = \"Client\"\n"), ("full", "")] {
+            std::fs::write(dir.path().join(file), text).unwrap();
+        }
+        let (store, report, files) = open_copying(OpenOptions::new(Location::Dir(dir.path().into())), copy_unless_full);
+        let original = keep_original(&report, &files);
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::at_start(&report, original.as_deref()));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui = (*store.lock().get().ui).clone();
+        tell_reset(&mut app, &report, original.as_deref());
+        start_notices::keep(&mut app);
+        let mut clock = SampleClock::new();
+        // TOML integers cannot hold an unsigned value above i64::MAX.
+        app.session.prefs.tool_settings.insert("pen".into(), serde_json::json!({"size": u64::MAX}).as_object().unwrap().clone());
+        save_tick(&mut app, &store, &mut unsaved, clock.now());
+        assert!(unsaved.rejected.is_some(), "the settings cannot be written");
+
+        app.session.prefs.tool_settings.remove("pen");
+        app.ui.help_bar = !app.ui.help_bar;
+        clock.advance(SAVE_EVERY);
+        save_tick(&mut app, &store, &mut unsaved, clock.now());
+        assert!(unsaved.rejected.is_none(), "the corrected settings are accepted");
+        assert!(kept_files(dir.path()).is_empty(), "there is no copy");
+        assert!(!start_notices::reword(&mut app, KEPT_LATER, KEPT_LATER), "no notice tells of one");
+        assert!(start_notices::reword(&mut app, NOT_KEPT, NOT_KEPT), "the notice says that there is none");
+
+        std::fs::remove_file(dir.path().join("full")).unwrap();
+        clock.advance(Duration::from_secs(3600));
+        save_tick(&mut app, &store, &mut unsaved, clock.now());
+        assert_eq!(kept_files(dir.path()).len(), 1);
+        assert!(start_notices::reword(&mut app, KEPT_LATER, KEPT_LATER), "the notice tells of the copy");
+    }
+
     /// An empty or damaged file stays while the backup used for it has unread settings and cannot be copied. So the next
     /// start reads that backup again, copies it and then writes the file.
     #[test]
@@ -1374,7 +1411,7 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
             if replace_status {
                 app.status("Opened");
             }
-            assert_eq!(unsaved.saved(&mut app), !replace_status);
+            assert_eq!(unsaved.clear(&mut app, true), !replace_status);
             assert_eq!(app.ui.status, if replace_status { "Opened" } else { &notice });
         }
     }

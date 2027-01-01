@@ -1848,6 +1848,14 @@ fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
         fileio::write_atomic(Path::new(path), bytes).map_err(|e| e.to_string())
     }
 
+    /// A link to the drawing takes an export in another format only when reading the drawing left something out
+    /// and the export accepts that loss.
+    fn left_out(app: &mut VectorcraftApp, own: &Path, what: &[&str]) {
+        let st = app.session.doc_mut().unwrap();
+        st.imported_from = Some(own.to_string_lossy().into_owned());
+        st.import_losses = what.iter().map(ToString::to_string).collect();
+    }
+
     let (mut app, tx, base) = confined("replaced-encoded-link");
     app.session.prefs.background_export = false;
     app.session.prefs.background_save = false;
@@ -1876,8 +1884,13 @@ fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
         ("file.export.pdf", json!({"path": at("link.pdf")}), at("link.pdf")),
         ("file.saveForWeb", json!({"path": at("link.gif")}), at("link.gif")),
         ("file.saveForWeb", json!({"path": at("page.html"), "output": "html"}), at("images/page.gif")),
-    ];
+    ]
+    .map(|(id, mut params, link)| {
+        params["acknowledgeLoss"] = json!(true);
+        (id, params, link)
+    });
     let mut replaced = Vec::new();
+    left_out(&mut app, &own, &["hidden layers"]);
     for (id, params, link) in &exports {
         let _ = std::fs::remove_file(link);
         std::fs::hard_link(&own, link).unwrap();
@@ -1896,11 +1909,13 @@ fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
         assert_eq!(std::fs::read(&own).unwrap(), saved, "{id} {params}");
     }
     assert_eq!(replaced, Vec::<String>::new(), "these exports replaced the file");
+    left_out(&mut app, &own, &[]);
     let reply = request(&mut app, &tx, "app.save", json!({"wait": true}));
     assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "an encoded save: {reply}");
     assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER, "an encoded save");
     close_messages(&mut app);
     std::fs::write(&own, &saved).unwrap();
+    left_out(&mut app, &own, &["hidden layers"]);
     for (id, params, link) in &exports {
         std::fs::remove_file(link).unwrap();
         std::fs::hard_link(&own, link).unwrap();

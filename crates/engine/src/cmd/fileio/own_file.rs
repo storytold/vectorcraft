@@ -803,7 +803,7 @@ mod tests {
         let before = std::fs::read(&own).unwrap();
         let refused = s.execute("document.export", &export).unwrap_err().to_string();
         assert!(refused.contains("would replace the drawing with another format"), "{refused}");
-        assert_eq!([&own, &link].map(|path| std::fs::read(path).unwrap()), [&before, &before], "the document's file stays");
+        assert_eq!([&own, &link].map(|path| std::fs::read(path).unwrap()), [before.clone(), before], "the document's file stays");
         s.execute("document.save", &json!({})).unwrap();
     }
 

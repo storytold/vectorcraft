@@ -3252,6 +3252,20 @@ fn scribble_keeps_its_outline_when_normalization_exceeds_the_budget() {
     assert_eq!(outline.winding(Point::new(-600.0, 100.0)), 0);
 }
 
+/// Measuring an object and then painting it cleans up the outline of its scribble, or of its outlined
+/// stroke, once.
+#[test]
+fn an_effect_cleans_up_the_same_outline_once() {
+    use vectorcraft_doc::stroke_geometry::regions_made;
+    for (id, params) in [("stylize.scribble", json!({"seed": 7103})), ("path.outlineStroke", json!({"width": 7.103}))] {
+        let before = regions_made();
+        let measured = run(id, params.clone(), &square());
+        assert_eq!(regions_made() - before, 1, "{id}");
+        assert_eq!(run(id, params, &square()), measured, "{id}");
+        assert_eq!(regions_made() - before, 1, "{id} again");
+    }
+}
+
 #[test]
 fn scribble_produces_filled_outline_inside_bounds() {
     let out = run("stylize.scribble", json!({}), &square());
@@ -3628,6 +3642,7 @@ fn rasterize_compose_leaves_the_raster_alone_when_the_sizes_do_not_fit() {
         px: 1.0,
         center: Point::new(1.0, 1.0),
         size: craft_geom::Vec2::new(2.0, 2.0),
+        painted: None,
         channels: pixel::Channels::Rgb,
         line: 1.0,
         extent: std::f64::consts::SQRT_2,
@@ -3677,6 +3692,7 @@ fn rasterize_compose_samples_the_grid_it_is_given() {
         px: 1.0,
         center: Point::new(0.5, 0.5),
         size: craft_geom::Vec2::new(1.0, 1.0),
+        painted: None,
         channels: pixel::Channels::Rgb,
         line: 1.0,
         extent: std::f64::consts::FRAC_1_SQRT_2,
@@ -3717,6 +3733,7 @@ fn rasterize_compose_reads_a_part_far_from_the_corner() {
             px: 1.0,
             center: Point::new(0.5, 0.5),
             size: craft_geom::Vec2::new(1.0, 1.0),
+            painted: None,
             channels: pixel::Channels::Rgb,
             line: 1.0,
             extent: std::f64::consts::FRAC_1_SQRT_2,
@@ -3748,6 +3765,7 @@ fn rasterize_bitmap_on_nothing_is_black_and_clear_at_any_zoom() {
             px,
             center: bounds.center(),
             size: bounds.size().to_vec2(),
+            painted: None,
             channels: pixel::Channels::Rgb,
             line: 1.0,
             extent: std::f64::consts::SQRT_2,
