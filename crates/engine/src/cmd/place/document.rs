@@ -2912,8 +2912,8 @@ mod tests {
     }
 
     /// The file that an output keeps has the time of its own read, for the document model and for the search
-    /// for a copy too. It has none when another file of the same size took its place before the read ended, on
-    /// Unix also when that file has the same time.
+    /// for a copy too. It has none when another file of the same size takes its place before the read ends,
+    /// also when that file has the same time.
     #[test]
     fn a_file_kept_for_an_output_has_the_time_of_its_read() {
         use vectorcraft_doc::placed_document::file_read_for_output;
@@ -2939,10 +2939,9 @@ mod tests {
             assert!(found.is_some(), "the copy has the same bytes");
         };
         let again = || assert_eq!(super::read_file_again(&placed).as_ref(), Some(&wanted));
-        let same_time = cfg!(unix).then_some((Some(1_000_000_000), None));
         for (what, read) in [("read again", &again as &dyn Fn()), ("a copy", &as_copy)] {
             // The time of the file that takes its place, when one does, and the time of the kept file.
-            for (other, time) in [(None, Some(1_000_000_000_000)), (Some(999_999_990), None)].into_iter().chain(same_time) {
+            for (other, time) in [(None, Some(1_000_000_000_000)), (Some(999_999_990), None), (Some(1_000_000_000), None)] {
                 write_at(&path, &wanted, 1_000_000_000);
                 if let Some(seconds) = other {
                     replace_during_the_next_read(&path, b"other", seconds);
@@ -2954,6 +2953,41 @@ mod tests {
                 assert_eq!((&kept.bytes, kept.modified), (&wanted, time), "{what}, replaced by a file of the time {other:?}");
             }
         }
+    }
+
+    /// Where only some folders may be read, a symbolic link that leads nowhere is refused. An output that read
+    /// the file through it before shows those bytes, and the next one does not find the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_read_through_a_link_stays_for_its_output_once_the_link_leads_nowhere() {
+        // A session registers how the document model asks what may be read.
+        let _session = crate::Session::new();
+        let dir = Folder::new("kept-through-link");
+        let target = dir.file("target.pdf");
+        let path = dir.file("card.pdf");
+        std::fs::write(&target, b"shown").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let placed = PlacedDocument {
+            link: LinkInfo::new(path.as_str()),
+            key: "kept-through-link".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        };
+        let roots = crate::file_access::AutomationRoots::new(&[dir.0.as_path()], &[]).unwrap();
+        crate::file_access::confine(roots.as_ref(), || {
+            let output = OutputReads::begin();
+            let bytes = super::read_file_again(&placed).unwrap();
+            assert_eq!(bytes.as_slice(), b"shown");
+            std::fs::remove_file(&target).unwrap();
+            assert!(crate::file_access::check_read(&path).is_err());
+            assert_eq!(super::read_file_again(&placed), Some(bytes));
+            drop(output);
+            assert_eq!(super::read_file_again(&placed), None);
+        });
     }
 
     /// Objects that show different pages of one linked file show one read of it in an output, also when the

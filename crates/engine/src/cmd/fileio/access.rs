@@ -1517,9 +1517,10 @@ pub(crate) fn file_stamp(path: &str) -> Option<(u64, Option<u64>)> {
 pub(crate) fn source_stamp(path: &str) -> Option<crate::SourceStamp> {
     let m = file_metadata(path).filter(std::fs::Metadata::is_file)?;
     let stamp = crate::SourceStamp::of(&m);
+    let file = cfg!(windows).then(|| vectorcraft_doc::source::file_id(std::path::Path::new(path))).flatten();
     // As [`file_stamp`] gives it, which links keep.
     let ms = stamp.modified.and_then(|(before, since)| (!before).then_some(since.as_millis() as u64));
-    Some(crate::SourceStamp { link_time: crate::cmd::links::settled(ms), ..stamp })
+    Some(crate::SourceStamp { link_time: crate::cmd::links::settled(ms), file, ..stamp })
 }
 
 #[cfg(target_arch = "wasm32")]

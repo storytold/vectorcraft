@@ -774,12 +774,13 @@ pub fn render(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result:
 }
 
 /// [`render`] for an image that [`image_files`] divides later: the slices of `doc` are laid out with the
-/// linked files as the image shows them, whatever becomes of those files.
+/// linked files as the image shows them, whatever becomes of those files. An export without slices
+/// ([`WebSettings::without_slices`]) has no layout.
 pub fn render_with_slices(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result::Result<WebRender, String> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let r = render(doc, s, rich_black)?;
-    Ok(WebRender { slices: Some(laid_out_slices(doc, &r)), ..r })
+    Ok(WebRender { slices: (!s.without_slices()).then(|| laid_out_slices(doc, &r)), ..r })
 }
 
 /// Draw `doc`, which has no template sublayers, with `renderer` as [`render`] does, over a region at a scale ([`region`]).
@@ -1623,6 +1624,29 @@ fn written_art_warnings(
         warnings.extend(without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| areas.iter().find_map(cut_in))));
     }
     warnings
+}
+
+/// The rendering includes a slice layout only when the export saves slices.
+#[cfg(test)]
+#[test]
+fn slices_are_laid_out_only_with_an_image_that_they_divide() {
+    use vectorcraft_doc::{Slice, SliceOptions};
+
+    let mut doc = Document::new(100.0, 100.0);
+    let id = doc.alloc_id();
+    doc.slices.push(Slice { id, rect: Rect::new(10.0, 10.0, 40.0, 40.0), options: SliceOptions::default() });
+
+    let all = WebSettings::default();
+    let none = WebSettings { slices: SliceScope::None, ..WebSettings::default() };
+    let background = WebSettings {
+        output: WebOutput::Html,
+        output_settings: OutputSettings { page_view: PageView::Background, ..OutputSettings::default() },
+        ..WebSettings::default()
+    };
+    let layout = |settings: &WebSettings| render_with_slices(&doc, settings, false).unwrap().slices;
+    assert!(layout(&all).is_some_and(|slices| slices.iter().any(|slice| slice.id == Some(id))));
+    assert!(layout(&none).is_none());
+    assert!(layout(&background).is_none());
 }
 
 /// A brush stroke cut at its limit is reported for the images that show it: not without an image, and not

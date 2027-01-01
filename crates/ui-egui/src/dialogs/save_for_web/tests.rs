@@ -283,10 +283,29 @@ fn forget_placed_nib(app: &VectorcraftApp) {
     assert!(vectorcraft_render::encode::output_bounds(&doc).unwrap().x0 > 195.0, "only the line's box is measured");
 }
 
+/// Removes the file of [`placed_nib`] at `path`, and leaves only its preview in the document.
+fn remove_placed_nib(app: &mut VectorcraftApp, path: &std::path::Path) {
+    std::fs::remove_file(path).unwrap();
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    for blob in doc.images.values_mut() {
+        blob.bytes = blob.proxy.clone().unwrap();
+    }
+    forget_placed_nib(app);
+}
+
 /// Checks that `slices` together cover what the nib paints.
 fn assert_cover_the_nib(slices: impl IntoIterator<Item = egui::Rect>) {
     let covered = slices.into_iter().reduce(egui::Rect::union).unwrap();
     assert!((covered.min - PLACED_NIB.min).length() < 1.0 && (covered.max - PLACED_NIB.max).length() < 1.0, "{covered:?}");
+}
+
+/// Checks that the files cut from `image` for `settings` together cover what the nib paints.
+fn assert_files_cover_the_nib(app: &VectorcraftApp, settings: &WebSettings, image: &WebRender) {
+    let files = webexport::image_files(app.session.active().unwrap(), settings, image).unwrap();
+    assert_cover_the_nib(files.iter().map(|px| {
+        let [x0, y0, x1, y1] = px.map(|edge| edge as f32);
+        egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+    }));
 }
 
 /// The dialog's image and slices hold the brush art of a placed file that has not been read when the
@@ -313,20 +332,26 @@ fn the_files_are_cut_by_the_slices_of_the_image_once_a_placed_file_is_gone() {
     let (_, image) = render_for(&mut app, &settings).unwrap();
     assert_eq!((image.width, image.height), (400, 300));
 
-    std::fs::remove_file(path).unwrap();
-    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
-    for blob in doc.images.values_mut() {
-        blob.bytes = blob.proxy.clone().unwrap();
-    }
-    forget_placed_nib(&app);
-    let st = app.session.active().unwrap();
-    let bottom = vectorcraft_render::encode::output_slice_layout(&st.doc).iter().map(|a| a.rect.y1).fold(0.0, f64::max);
+    remove_placed_nib(&mut app, &path);
+    let doc = &app.session.active().unwrap().doc;
+    let bottom = vectorcraft_render::encode::output_slice_layout(doc).iter().map(|a| a.rect.y1).fold(0.0, f64::max);
     assert!(bottom < 165.0, "without the file, the slices end with the line: {bottom}");
-    let files = webexport::image_files(st, &settings, &image).unwrap();
-    assert_cover_the_nib(files.iter().map(|px| {
-        let [x0, y0, x1, y1] = px.map(|edge| edge as f32);
-        egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
-    }));
+    assert_files_cover_the_nib(&app, &settings, &image);
+}
+
+/// An image that was drawn without slices is drawn again once they are saved: its files are cut by the
+/// slices laid out with it, also once the placed file has been removed.
+#[test]
+fn slices_saved_again_are_laid_out_with_the_image() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-slices-saved-again");
+    let (mut app, path) = placed_nib(&dir);
+    let single = WebSettings { slices: webexport::SliceScope::None, ..WebSettings::default() };
+    render_for(&mut app, &single).unwrap();
+    let settings = WebSettings::default();
+    let (_, image) = render_for(&mut app, &settings).unwrap();
+
+    remove_placed_nib(&mut app, &path);
+    assert_files_cover_the_nib(&app, &settings, &image);
 }
 
 /// The slices the dialog opens with are those of the art in its image. While the Dimension tool waits

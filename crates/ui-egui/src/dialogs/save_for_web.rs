@@ -549,7 +549,8 @@ fn temp_folder() -> Result<String, String> {
 }
 
 /// What the rendering for `s` depends on: the active document, its revision, `look`, the settings that
-/// change the image's pixels and the fonts now, while the document can't be laid out in them.
+/// change the image's pixels, whether the slices are laid out with the image, and the fonts now while
+/// the document can't be laid out in them.
 fn render_key(app: &VectorcraftApp, s: &WebSettings, look: Look) -> Option<String> {
     let st = app.session.active()?;
     Some(format!(
@@ -563,7 +564,7 @@ fn render_key(app: &VectorcraftApp, s: &WebSettings, look: Look) -> Option<Strin
         s.clip_to_artboard,
         s.artboard,
         s.include_artboard_fill,
-        (!s.clip_to_artboard && !s.without_slices()).then_some(s.slices),
+        (!s.without_slices()).then_some((!s.clip_to_artboard).then_some(s.slices)),
         app.session.fonts_not_laid_out_in()
     ))
 }

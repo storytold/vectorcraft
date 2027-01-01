@@ -8676,14 +8676,11 @@ mod tests {
             assert_eq!(time(stamp), None, "{name}: replaced since the read");
             let stamp = crate::SourceFile::stamp_of(&path);
             assert_eq!(time(stamp), Some(1_700_000_005_000), "{name}: read again");
-            // On other systems, a stamp has no identity.
-            if cfg!(unix) {
-                let other = dir.file("other");
-                write(&other, &bytes);
-                set_time(&other, 1_700_000_005, 0);
-                std::fs::rename(&other, &path).unwrap();
-                assert_eq!(time(stamp), None, "{name}: replaced by a file of the same size and time");
-            }
+            let other = dir.file("other");
+            write(&other, &bytes);
+            set_time(&other, 1_700_000_005, 0);
+            std::fs::rename(&other, &path).unwrap();
+            assert_eq!(time(stamp), None, "{name}: replaced by a file of the same size and time");
         }
     }
 
