@@ -19,6 +19,7 @@ use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_
 use kurbo::{Affine, BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape, Vec2};
 
 use super::expand::expand_lobes;
+use super::kept_region::kept_region;
 use super::width::{corner_outline, flatten, starts_along};
 use super::{
     StrokePieces, aligned_width, is_closed, line_outline, line_outline_pieces, line_outline_untrimmed, lobe_outline, note_lobe_fallback,
@@ -1050,7 +1051,7 @@ fn clean(outline: &BezPath) -> Result<PathData, TooComplex> {
     if outline.elements().is_empty() {
         return Ok(PathData::default());
     }
-    let region = craft_pathops::stroke_region(std::slice::from_ref(outline));
+    let region = kept_region(outline);
     if region.is_empty() {
         craft_pathops::try_normalize(&PathData::from_bezpath(outline), FillRule::NonZero).map_err(|_| TooComplex)?;
     }
