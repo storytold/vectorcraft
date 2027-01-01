@@ -2593,7 +2593,7 @@ fn fitting_move(d: &Document, ids: &[NodeId], guides: &[NodeId], off: Vec2) -> O
     let span = |from: f64, to: f64, margin: f64| {
         let room = limit - (to - from) / 2.0;
         let edge = limit - margin.min(room);
-        (room >= 0.0).then(|| (-edge - from, edge - to))
+        (room >= 0.0).then_some((-edge - from, edge - to))
     };
     let nearest = |margin: f64| {
         let ((x0, x1), (y0, y1)) = (span(b.x0, b.x1, margin)?, span(b.y0, b.y1, margin)?);
