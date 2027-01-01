@@ -26036,7 +26036,21 @@ dialog previews its values, the copy holds the document without the preview, and
 change. A copy also records the document's own file and the files it was read from. When a save changes those while
 edits stay unsaved, such as a `file.saveCopy` over an opened template, the next round writes the copy again. A copy
 goes when its document is saved, reverted or closed, so copies still there after the app quits were left
-by a crash. The copies live in the `recoveryFolder` preference's folder (default: `Data Recovery` beside the app's preferences;
+by a crash, with one exception. On macOS and Linux, when the folder of a saved file does not answer within two seconds,
+the save succeeds and the copy that the document has stays until that folder has been flushed to the disk, also after the
+document is closed or the app quits. The save does not make a copy: a document that was saved before the app started its
+first copy has none to keep. Changes made after such a save go into another copy beside the kept one. That copy goes when
+the document is reverted or closed without saving the changes, and the kept one stays. When no copy has been kept for the
+last save, the copy of the later changes is kept instead. A document that was changed while the save ran still needs its
+copy, and later changes go into that copy. `file.recovery.list` leaves a kept copy out, and restoring or discarding every
+copy does not include it. After a restart, each of these commands first looks at the files of the save in such folders,
+including linked images that the save left as they were, for two seconds at most for all the copies together. Files that
+were found as they were saved are not looked at again in that session, and no files are looked at while one of them has
+still not answered an earlier command. A copy whose files could not be read, or are not as they were saved, is listed
+like one that a crash left, for example when a power failure brought an older file back. A copy is also listed when the
+app could not note the saved files in it before it quit, whatever the files hold. A command that finds the files as they
+were saved starts the flush of their folders again, and a later command removes the copy once the flush has worked.
+The copies live in the `recoveryFolder` preference's folder (default: `Data Recovery` beside the app's preferences;
 none when the app runs with `VECTORCRAFT_NO_PREFS`) or, on the web, in browser storage. `prefs.set` returns an error
 and changes nothing when a new `recoveryFolder` is missing, is not a folder, can't be listed, or is a folder that a
 folder can't be created in. It does not check an empty value or the folder the preference already holds, and the web
@@ -36608,13 +36622,13 @@ refusing the request while playback is running. `actionStudio.play {id}` plays t
 
 ## Save location errors
 
-A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem, and a save over a
+A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem, and a save or an export over a
 read-only file, return `READ_ONLY_LOCATION: <reason>`. The reason retains the path and system message. This is a
 stable prefix within the existing error string, not a new response field or JSON-RPC code.
 An automation-root denial, an encoding failure, an error retaining recovery copies, and a
 file that another program holds open (on Windows) do not use this code. Choose a writable destination and explicitly save there; automation never
 opens the fallback Save As panel. Failed saves keep the original document path and modified
-state; multi-file saves may already have written other output files.
+state; multi-file saves and exports may already have written other output files.
 
 A save or an export over the document's own file (`save_file`, `export` and the commands behind them) returns
 `CHANGED_ON_DISK: <reason>` when another program changed that file since VectorCraft read or wrote it. The path can also
