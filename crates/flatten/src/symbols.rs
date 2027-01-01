@@ -222,13 +222,27 @@ fn drawn_instance(d: &mut Document, inst: &Node, solid: bool) -> Option<Node> {
     let mut art = d.reid_drawn(art);
     art.keep_connector_routes();
     art.extras_mut().perspective = inst.drawn_plane();
-    if inst.projection().is_none() {
-        art.bbox_angle = inst.bbox_angle;
-    }
+    place_drawn_boxes(&mut art, inst);
     art.stand_in_for(inst);
     d.mark_clipping_replacement(&[inst.id], &mut art);
     note_dropped(wrap_dropped);
     Some(art)
+}
+
+/// Turn the boxes of `art`, the art drawn for instance `inst`, to the box of `inst`, as
+/// [`Document::place_symbol_art_for_angle`] does. An object that the drawing made has an upright box,
+/// which stays, and so do the boxes in the art of an instance in perspective.
+fn place_drawn_boxes(art: &mut Node, inst: &Node) {
+    if inst.projection().is_some() {
+        return;
+    }
+    if let NodeKind::SymbolInstance { xf, .. } = &inst.kind {
+        let turn = vectorcraft_doc::orient::placed_turn(inst.bbox_angle, *xf);
+        if turn != 0.0 {
+            art.turn_non_upright_boxes(turn);
+        }
+    }
+    art.bbox_angle = inst.bbox_angle;
 }
 
 /// Give `art`, which [`expanded_instance`] made of `inst`, the text wrap options of `inst`
@@ -378,10 +392,10 @@ pub fn expand_in_place(d: &mut Document, id: NodeId) -> Result<bool> {
     Ok(true)
 }
 
-/// Whether symbol instance `inst` is on a perspective plane or has effects on its fills and
-/// strokes. [`expand_drawn_instance`] gives the art drawn for one that has either where it is drawn.
-pub fn expands_as_drawn(inst: &Node) -> bool {
-    inst.projection().is_some() || has_row_effects(inst)
+/// Whether [`expand_drawn_instance`] gives the art drawn for `inst` in `d`. It does for an instance
+/// on a perspective plane or with fill or stroke effects that it draws where it is.
+pub fn expands_as_drawn(d: &Document, inst: &Node) -> bool {
+    needs_live_instance(&with_drawn_row_effects(d, inst, InstancePlace::default()))
 }
 
 /// Symbol instance `id` of `d` replaced by the art it draws, which keeps the instance's id, place,
@@ -401,7 +415,7 @@ pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64, incom
     let Some(rest) = left.checked_sub(bound) else { return Ok(None) };
     *left = rest;
     let shown = with_drawn_row_effects(d, &inst, InstancePlace::default());
-    if !expands_as_drawn(&shown) {
+    if !needs_live_instance(&shown) {
         return expand_in_place(d, id).map(Some);
     }
     let faces = crate::analysis::shows_faces(d, &inst);
@@ -419,6 +433,7 @@ pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64, incom
     let Some(rest) = left.checked_sub(past_bound(&art, bound)) else { return Ok(None) };
     *left = rest;
     let mut art = d.reid_drawn_with_connectors(art, id);
+    place_drawn_boxes(&mut art, &inst);
     art.visible = inst.visible;
     art.locked = inst.locked;
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = art;

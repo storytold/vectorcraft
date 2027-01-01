@@ -404,14 +404,12 @@ fn replace_with_instance(d: &mut Document, ids: &[NodeId], name: &str, xf: Affin
     if separate(d, ids) {
         return Ok(d.wrap(ids, |_| instance)?);
     }
-    d.keep_template_sources(ids, |d| {
-        let (par, idx, _) = d.position(top).ok_or(EngineError::NoNode(top))?;
-        d.insert(par, idx + 1, instance)?;
-        for r in ids {
-            d.remove(*r)?;
-        }
-        Ok(id)
-    })
+    let (par, idx, _) = d.position(top).ok_or(EngineError::NoNode(top))?;
+    d.insert(par, idx + 1, instance)?;
+    for r in ids {
+        d.remove(*r)?;
+    }
+    Ok(id)
 }
 
 /// Refuses to make `what` of a clipping path among `ids`, or of art in one: a symbol instance gives

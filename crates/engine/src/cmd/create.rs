@@ -1046,13 +1046,15 @@ fn named_end(s: &Session, p: &Value, key: &str, at: Point, cmd: &str) -> Result<
 }
 
 /// Joins the open path to at least one of the given ends and selects the result in one undo step.
-/// A perspective preflight refuses the join before editing.
+/// A perspective preflight refuses the join before editing. Fails when a Template Repeater around
+/// either path then has no source to place, also when a part of its last source is left.
 fn joined(s: &mut Session, label: &str, path: &PathData, ends: (Option<OpenEnd>, Option<OpenEnd>), on_plane: bool) -> Result<Value> {
     if on_plane {
         refuse_perspective_join(s)?;
     }
     let sub = path.subpaths.first().ok_or_else(|| EngineError::Other("nothing to join".into()))?;
-    let id = s.edit(label, |d, sel| {
+    let ids: Vec<_> = [ends.0, ends.1].into_iter().flatten().map(|(id, _, _)| id).collect();
+    let id = s.edit_keeping_template_sources(label, &ids, |d, sel| {
         let id = super::path::join_arc(d, sub, ends.0, ends.1)?;
         sel.set([id]);
         Ok(id)

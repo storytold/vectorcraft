@@ -763,7 +763,6 @@ fn turning_a_templates_only_source_into_other_objects_is_refused() {
         (false, "addon.pathtools.centerline", json!({})),
         (false, "addon.pathtools.parallelOffset", json!({"distance": 2, "deleteOriginal": true})),
         (false, "shapeBuilder.merge", json!({"points": [[210, 5]]})),
-        (false, "symbol.new", json!({"name": "Square"})),
         (true, "imageTrace.make", json!({})),
         (true, "imageTrace.makeAndExpand", json!({})),
         (true, "object.createObjectMosaic", json!({"columns": 2, "rows": 2, "deleteRaster": true})),
@@ -784,19 +783,6 @@ fn turning_a_templates_only_source_into_other_objects_is_refused() {
     }
 }
 
-/// The instance that takes the object's place has no name of its own, so it is a source by its symbol's name.
-#[test]
-fn a_templates_only_source_can_become_an_instance_of_a_symbol_with_its_name() {
-    let mut s = session();
-    let source = rect(&mut s, 200.0, 0.0, 20.0, 20.0);
-    name(&mut s, source, "Tile");
-    let outer = tile_repeater(&mut s, &[source]);
-    s.execute("symbol.new", &json!({"ids": [source.0], "name": "Tile"})).unwrap();
-    let doc = &s.doc().unwrap().doc;
-    assert!(doc.node(source).is_none());
-    assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
-}
-
 #[test]
 fn the_shape_builder_can_delete_a_templates_only_source() {
     let mut s = session();
@@ -813,36 +799,43 @@ fn the_shape_builder_can_delete_a_templates_only_source() {
 /// Each of these commands makes one of two objects part of the other, which keeps its own name.
 #[test]
 fn joining_a_templates_only_source_to_another_object_is_refused() {
-    let lines = ["M200 0 L240 30", "M245 32 L290 60"].map(|d| ("path.create", json!({ "d": d })));
+    let paths = |lines: [&str; 2]| lines.map(|d| ("path.create", json!({"d": d})));
+    let lines = paths(["M200 0 L240 30", "M245 32 L290 60"]);
+    // The scrub runs over the end of each line that reaches past the other one.
+    let crossing = paths(["M200 30 L260 30", "M240 0 L244 50"]);
     let words =
         |y: i32| [(50, 100, "Left"), (110, y, "Right")].map(|(x, y, text)| ("text.create", json!({"x": x, "y": y, "text": text, "size": 20})));
-    // The two objects, which of them goes, and the command.
+    let line_join = json!({"x1": 240, "y1": 30, "x2": 245, "y2": 32, "join": true});
+    // The two objects, which of them goes, the command, and its parameters apart from the ids.
     let cases = [
-        (lines.clone(), 1, "path.join"),
-        (lines.clone(), 1, "path.averageJoin"),
-        (lines.clone(), 1, "path.joinScrub"),
-        (lines.clone(), 1, "path.freehand"),
-        (lines, 0, "addon.cleanup.rejoin"),
-        (words(100), 1, "addon.cleanup.combineText"),
-        (words(130), 1, "addon.cleanup.joinText"),
+        (lines.clone(), 1, "path.join", json!({})),
+        (lines.clone(), 1, "path.averageJoin", json!({"to": "corner"})),
+        (lines.clone(), 1, "path.joinScrub", json!({"points": [[238, 22], [250, 42]]})),
+        (crossing, 1, "path.joinScrub", json!({"points": [[256, 25], [232, 49]]})),
+        (lines.clone(), 1, "path.freehand", json!({"points": [[240, 30], [243, 33], [245, 32]]})),
+        (lines.clone(), 1, "shape.line", line_join.clone()),
+        (lines.clone(), 1, "shape.arc", line_join),
+        (lines.clone(), 1, "shape.threePointArc", json!({"start": [240, 30], "through": [242, 28], "end": [245, 32], "join": true})),
+        (lines, 0, "addon.cleanup.rejoin", json!({"gap": 6})),
+        (words(100), 1, "addon.cleanup.combineText", json!({})),
+        (words(130), 1, "addon.cleanup.joinText", json!({})),
     ];
-    for (objects, gone, command) in cases {
+    for (objects, gone, command, mut params) in cases {
         let mut s = session();
         let ids = objects.map(|(make, params)| id_of(&s.execute(make, &params).unwrap()));
         name(&mut s, ids[gone], "Tile");
         let outer = tile_repeater(&mut s, &ids);
         select(&mut s, &ids);
-        let both = json!(ids.map(|id| id.0));
-        let params = match command {
-            "path.averageJoin" => json!({"ids": both, "to": "corner"}),
-            "path.joinScrub" => json!({"points": [[238, 22], [250, 42]]}),
-            "path.freehand" => json!({
-                "points": [[240, 30], [243, 33], [245, 32]],
-                "extend": {"id": ids[0].0}, "connect": {"id": ids[1].0, "end": "start"}
-            }),
-            "addon.cleanup.rejoin" => json!({"ids": both, "gap": 6}),
-            _ => json!({ "ids": both }),
-        };
+        match command {
+            "path.freehand" => {
+                params["extend"] = json!({"id": ids[0].0});
+                params["connect"] = json!({"id": ids[1].0, "end": "start"});
+            }
+            "path.join" | "path.averageJoin" | "addon.cleanup.rejoin" | "addon.cleanup.combineText" | "addon.cleanup.joinText" => {
+                params["ids"] = json!(ids.map(|id| id.0));
+            }
+            _ => {}
+        }
         needs_a_spare_source(&mut s, outer, [ids[gone], ids[1 - gone]], command, &params);
     }
 }
@@ -906,17 +899,23 @@ fn making_a_templates_only_source_the_spine_of_a_blend_is_refused() {
     needs_a_spare_source(&mut s, outer, [source, spare], "object.blend.replaceSpine", &json!({}));
 }
 
-/// Break Path Text Apart puts the path and the text in place of their group, which has the name.
 #[test]
-fn breaking_apart_the_fitted_text_that_is_a_templates_only_source_is_refused() {
+fn retyping_outlined_letters_that_include_a_templates_only_source_is_refused() {
     let mut s = session();
+    let text =
+        id_of(&s.execute("text.create", &json!({"x": 40, "y": 200, "text": "ab", "size": 40, "font": "Source Sans 3", "style": "Regular"})).unwrap());
+    select(&mut s, &[text]);
+    let outlined = s.execute("type.createOutlines", &json!({})).unwrap();
+    let group = NodeId(outlined["ids"][0].as_u64().unwrap());
+    let [a, b] = &s.doc().unwrap().doc.node(group).unwrap().children().unwrap()[..] else { panic!("two outlined letters") };
+    let letters = [a.id, b.id];
+    s.execute("object.ungroup", &json!({"ids": [group.0]})).unwrap();
     let spare = rect(&mut s, 200.0, 50.0, 20.0, 20.0);
-    let path = id_of(&s.execute("path.create", &json!({"d": "M200 30 L300 60"})).unwrap());
-    let text = id_of(&s.execute("text.create", &json!({"x": 400, "y": 60, "text": "Along", "size": 12})).unwrap());
-    let group = id_of(&s.execute("type.fitTextToPath", &json!({"id": text.0, "path": path.0})).unwrap());
-    name(&mut s, group, "Tile");
-    let outer = tile_repeater(&mut s, &[spare, group]);
-    needs_a_spare_source(&mut s, outer, [group, spare], "type.breakPathText", &json!({"ids": [group.0]}));
+    name(&mut s, letters[0], "Tile");
+    let outer = tile_repeater(&mut s, &[letters[0], letters[1], spare]);
+    select(&mut s, &letters);
+    needs_a_spare_source(&mut s, outer, [letters[0], spare], "type.retype", &json!({"installed": false}));
+    assert!(s.doc().unwrap().doc.node(letters[1]).is_none());
 }
 
 #[test]

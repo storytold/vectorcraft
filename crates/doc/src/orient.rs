@@ -135,18 +135,22 @@ impl MaskScope {
     /// [`Node::turn_boxes`] of `n`, taken from this scope: the boxes that [`MaskScope::transform`]
     /// turns.
     pub fn turn_boxes(self, n: &mut Node, by: f64) {
+        self.turn_boxes_with(n, by, true);
+    }
+
+    fn turn_boxes_with(self, n: &mut Node, by: f64, turn_upright: bool) {
         let scope = self.at(n);
-        if !n.is_layer() {
+        if !n.is_layer() && (turn_upright || n.bbox_angle != 0.0) {
             let a = normalize_deg(n.bbox_angle + by);
             n.bbox_angle = if a.abs() <= EPS_DEG { 0.0 } else { a };
         }
         for c in n.children_mut().into_iter().flatten() {
-            scope.turn_boxes(Arc::make_mut(c), by);
+            scope.turn_boxes_with(Arc::make_mut(c), by, turn_upright);
         }
         if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
             && scope.moves(m)
         {
-            scope.mask_art().turn_boxes(Arc::make_mut(&mut m.art), by);
+            scope.mask_art().turn_boxes_with(Arc::make_mut(&mut m.art), by, turn_upright);
         }
     }
 }
@@ -157,6 +161,11 @@ impl Node {
     /// degrees counter-clockwise. Layers have no box.
     pub fn turn_boxes(&mut self, by: f64) {
         MaskScope::default().turn_boxes(self, by);
+    }
+
+    /// Turns the boxes that [`Self::turn_boxes`] would turn, leaving upright boxes as they are.
+    pub fn turn_non_upright_boxes(&mut self, by: f64) {
+        MaskScope::default().turn_boxes_with(self, by, false);
     }
 
     /// This object's center point (Attributes panel › Show Center), symbol instances measured by

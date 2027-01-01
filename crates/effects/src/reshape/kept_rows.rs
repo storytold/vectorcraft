@@ -89,19 +89,16 @@ impl KeptArt<'_> {
     /// stroke in that art takes some of the effects. An effect in the art that could not be applied in full is
     /// noted then ([`note_incomplete_effect`]). `n` stays, and its loss is noted
     /// ([`KeptRowEffects::left_out`]), when the art takes that of a placed document, and when the generation
-    /// budget refuses it.
+    /// budget refuses `n` or an object in it.
     fn draw(&mut self, n: &mut Node, frames: MarkedFrames) {
         let requests = art_requests();
         let refusals = generation_refusals();
         let (art, incomplete) = trial_effects(|| self.drawn(n, frames));
-        let Some(mut art) = art else {
-            self.done.left_out |= generation_refusals() != refusals;
-            return;
-        };
-        if art_requests() != requests {
+        if generation_refusals() != refusals || (art.is_some() && art_requests() != requests) {
             self.done.left_out = true;
             return;
         }
+        let Some(mut art) = art else { return };
         if incomplete {
             note_incomplete_effect();
         }

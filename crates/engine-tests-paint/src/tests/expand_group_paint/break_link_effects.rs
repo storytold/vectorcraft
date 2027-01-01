@@ -118,14 +118,30 @@ fn type_and_a_blend_become_art_only_when_they_take_an_effect() {
 #[test]
 fn a_blend_that_makes_too_many_objects_stays_one() {
     let art = blend(912, vec![square(913, 0.0, 40.0), square(914, 50.0, 40.0)]);
-    for (command, params) in commands() {
-        let mut s = placing(&art, &instance(vec![offset(4.0)], vec![]));
-        let reply = vectorcraft_doc::live::with_generation_budget(0, || run(&mut s, command, params));
-        let made = &s.doc().unwrap().doc.layers[0].children().unwrap()[0];
-        assert!(matches!(made.kind, NodeKind::Blend { .. }), "{command}");
-        assert!(row_effects(made).is_empty(), "{command}");
-        assert_eq!(reply["warning"].as_str(), Some(ROW_EFFECTS_LEFT_OUT), "{command}");
-        assert_eq!(reply["warningDetails"], json!([ROW_EFFECTS_LEFT_OUT]), "{command}");
+    let style = CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), size: 40.0, ..CharStyle::default() };
+    let mut text = TextObject::point(Point::new(0.0, 30.0), "HE", style.clone());
+    let graphic = vectorcraft_doc::InlineArt { bounds: art.geometric_bounds(), ..vectorcraft_doc::InlineArt::new("Inner") };
+    text.runs.push(vectorcraft_doc::TextRun::inline(graphic, style));
+    let text = Node::new(NodeId(911), NodeKind::Text(Box::new(text)));
+    let shown = instance(vec![offset(4.0)], vec![]);
+    for (what, source) in [("blend", &art), ("inline blend", &text)] {
+        for (command, params) in commands() {
+            let mut s = placing(source, &shown);
+            if matches!(source.kind, NodeKind::Text(_)) {
+                let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                d.symbols[1].art = Arc::new(art.clone());
+            }
+            let reply = vectorcraft_doc::live::with_generation_budget(0, || run(&mut s, command, params));
+            let made = &s.doc().unwrap().doc.layers[0].children().unwrap()[0];
+            match (&source.kind, &made.kind) {
+                (NodeKind::Blend { .. }, NodeKind::Blend { .. }) => {}
+                (NodeKind::Text(_), NodeKind::Text(t)) => assert!(t.runs.iter().any(|run| run.inline.is_some()), "{command}"),
+                _ => panic!("{what}: {command} changed the kind of art"),
+            }
+            assert!(row_effects(made).is_empty(), "{what}: {command}");
+            assert_eq!(reply["warning"].as_str(), Some(ROW_EFFECTS_LEFT_OUT), "{what}: {command}");
+            assert_eq!(reply["warningDetails"], json!([ROW_EFFECTS_LEFT_OUT]), "{what}: {command}");
+        }
     }
 }
 
@@ -154,6 +170,39 @@ fn shape_effects_on_the_instance_run_before_those_of_its_fill() {
     assert!(changed_by_effects(&art, &both) > 200, "the instance draws the effect on its fill");
     for made in art_made(&art, &both, "shape effects on the instance and its fill") {
         assert!(!matches!(made.kind, NodeKind::SymbolInstance { .. }));
+    }
+}
+
+/// Reset Bounding Box made the box of a turned instance upright. The box of a path in its art stands at the angle
+/// that it has in the symbol, also when the art is drawn.
+#[test]
+fn the_art_keeps_the_boxes_of_an_instance_whose_box_was_reset() {
+    let mut member = Node::clone(&square(911, 0.0, 0.0));
+    member.transform(craft_geom::rotate_deg(12.0), false);
+    let angle = member.bbox_angle;
+    assert_ne!(angle, 0.0);
+    let art = Node::group(NodeId(910), vec![Arc::new(member)]);
+    let mut bare = instance(vec![], vec![]);
+    let NodeKind::SymbolInstance { xf, .. } = &mut bare.kind else { panic!("symbol instance") };
+    *xf *= craft_geom::rotate_deg(30.0);
+    let mut shaped = bare.clone();
+    shaped.appearance.items[0].effects_mut().push(offset(4.0));
+    shaped.appearance.effects.push(offset(8.0));
+
+    for (what, n) in [("the symbol's art", bare), ("drawn art", shaped)] {
+        for (command, params) in commands() {
+            let mut s = placing(&art, &n);
+            run(&mut s, command, params);
+            let made = &s.doc().unwrap().doc.layers[0].children().unwrap()[0];
+            assert_eq!(made.bbox_angle, 0.0, "{what}: {command}");
+            let mut angles = vec![];
+            made.walk(&mut |c| {
+                if matches!(c.kind, NodeKind::Path { .. }) {
+                    angles.push(c.bbox_angle);
+                }
+            });
+            assert!(!angles.is_empty() && angles.iter().all(|a| (a - angle).abs() < 1e-6), "{what}: {command}: {angles:?}");
+        }
     }
 }
 

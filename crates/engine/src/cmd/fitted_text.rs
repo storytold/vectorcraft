@@ -281,7 +281,7 @@ fn set_text(d: &mut Document, id: NodeId, text: TextObject) -> Result<()> {
 }
 
 /// Puts the members of `group` in its place. A group with an appearance, an opacity or anything else
-/// of its own stays. Fails when that leaves a Template Repeater around the group without a source to place.
+/// of its own stays.
 fn ungroup(d: &mut Document, group: NodeId) -> Result<()> {
     let Some(n) = d.node(group) else { return Ok(()) };
     let NodeKind::Group { children, clip: false } = &n.kind else { return Ok(()) };
@@ -291,7 +291,7 @@ fn ungroup(d: &mut Document, group: NodeId) -> Result<()> {
         return Ok(());
     }
     let members = children.iter().map(|c| (**c).clone()).collect();
-    d.keep_template_sources(&[group], |d| d.insert_beside(vec![(group, members)], true))?;
+    d.insert_beside(vec![(group, members)], true)?;
     Ok(())
 }
 
