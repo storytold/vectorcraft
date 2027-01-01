@@ -73,6 +73,7 @@ const TRANSLATORS: &[&str] = &[
     "msg_keeping_script_name",
     "msg_list",
     "msg_print_parts",
+    "msg_sentences",
     "msg_with_reveal_error",
     "note",
     "numbered_label",
@@ -545,10 +546,7 @@ fn call_end(m: &[u8], at: usize) -> Option<usize> {
 /// [`drops_error`] for the `Result` at `from..end`: a call, or a local that holds the result of one.
 fn leaves_error(file: &File, m: &[u8], all: &[Callable], (from, mut end): Span) -> bool {
     let is_one = |method: usize, names: &[&str]| names.iter().any(|name| is_word(m, method, name.as_bytes()));
-    let ignored = |method: usize| {
-        let pipe = arguments(m, method).first().and_then(|&(from, _)| closure_pipe(m, from));
-        pipe.is_some_and(|pipe| is_word(m, skip_ws(m, pipe + 1), b"_"))
-    };
+    let ignored = |method: usize| arguments(m, method).first().is_some_and(|&closure| replaces_error(file, m, closure));
     loop {
         let next = skip_ws(m, end);
         if m.get(next) != Some(&b'.') {
@@ -562,6 +560,40 @@ fn leaves_error(file: &File, m: &[u8], all: &[Callable], (from, mut end): Span) 
         }
         let Some(close) = call_end(m, call) else { return false };
         end = close;
+    }
+}
+
+/// Whether the closure `span`, which gets an error, gives another value and only shows the error, as in
+/// `|why| { app.show(why); "Busy" }`. A closure that names the error and stores something, returns early, also by any
+/// `?`, or names it in its value can give the error on.
+fn replaces_error(file: &File, m: &[u8], (from, to): Span) -> bool {
+    let Some(pipe) = closure_pipe(m, from) else { return false };
+    let first = skip_ws(m, pipe + 1);
+    if is_word(m, first, b"_") {
+        return true;
+    }
+    let Some(end) = closure_params_end(m, pipe, to) else { return false };
+    // `mut` and `ref` are of one length.
+    let marked = is_word(m, first, b"mut") || is_word(m, first, b"ref");
+    let at = if marked { skip_ws(m, first + "mut".len()) } else { first };
+    let after = at + m[at..end].iter().take_while(|&&c| is_ident(c)).count();
+    let name = norm(&m[at..after]);
+    // Another pattern, such as `Error { why }`, is not read.
+    if !plain_local(&name) || !matches!(m[skip_ws(m, after)], b'|' | b':') {
+        return false;
+    }
+    let (from, to) = bare(m, (closure_body_start(m, end, to), to));
+    // The text of the file, because a format string can hold the name: `"Busy: {why}"`.
+    let uses = words(file.src, name.as_bytes(), from, to);
+    if uses.is_empty() {
+        return true;
+    }
+    let block = m.get(from) == Some(&b'{') && matching(m, from) == to.checked_sub(1);
+    let leaves = || m[from..to].contains(&b'?') || [&b"let"[..], b"return"].iter().any(|word| !words(m, word, from, to).is_empty());
+    let stores = |at: usize| (statement_start(m, from, at)..statement_end(m, at)).any(|at| is_assignment(m, at));
+    block && !leaves() && !passes_error(m, &name, (from, to)) && {
+        let tail = block_tail_start(m, from + 1, to - 1);
+        uses.into_iter().all(|at| at < tail && !stores(at))
     }
 }
 
@@ -722,6 +754,7 @@ mod tests {
             ("let reason = crate::i18n::fmt(tl!(\"{name} is open\"), &[]);\napp.status(reason.clone());", 2),
             ("let reason = tl!(\"No document\");\nlet shown = reason;\napp.status(shown);", 2),
             ("app.status(crate::i18n::msg(&error));", 2),
+            ("app.status(crate::i18n::msg_sentences(&parts));", 2),
             ("app.status(crate::i18n::tr_id(lang, id, name));", 2),
             ("app.status(crate::i18n::effect_name(lang, id).unwrap_or_default());", 2),
             ("app.status(crate::i18n::message(crate::i18n::current(), &error));", 2),
@@ -1058,6 +1091,33 @@ mod tests {
             "fn panel(app: &mut App) {\n    open(app, tl!(\"Busy\"));\n}\n",
         );
         assert_eq!(lines_in(src), [5], "{src}");
+    }
+
+    /// A closure that gets the error and gives another text leaves the error out, whatever its parameter is called.
+    #[test]
+    fn a_closure_that_replaces_the_error_leaves_it_out() {
+        for (closure, reported) in [
+            ("|why| { app.show(why); \"Busy\".to_owned() }", false),
+            ("|why: String| { if app.shows() { app.show(&why); } \"Busy\".to_owned() }", false),
+            ("|_why| \"Busy\".to_owned()", false),
+            ("|_: Box<dyn Iterator<Item = String>>| \"Busy\".to_owned()", false),
+            ("|ref why| { app.show(why); \"Busy\".to_owned() }", false),
+            ("|mut why| { why.push('!'); why }", true),
+            ("|Refusal { why }| why", true),
+            ("|why| { app.log(format!(\"{why}\"))?; \"Busy\".to_owned() }", true),
+            ("|why| { app.show(&why); why }", true),
+            ("|why| format!(\"Busy: {why}\")", true),
+            ("|why| { app.show(&why); format!(\"Busy: {why}\") }", true),
+            ("|why| { let text = why; app.show(1); text }", true),
+            ("|why| { if app.shows() { return why; } \"Busy\".to_owned() }", true),
+            ("|why| { text = why; text.clone() }", true),
+            ("|why| { app.refusal(id, why); \"Busy\".to_owned() }", true),
+        ] {
+            let src = format!(
+                "fn open(app: &mut App) {{ open_held(app, dialog, |app, name| check(app).map_err({closure})); }}\nfn check(app: &App) -> Result<(), String> {{ Err(tl!(\"Busy\").into()) }}"
+            );
+            assert_eq!(lines_in(&src), if reported { vec![2] } else { vec![] }, "{src}");
+        }
     }
 
     /// A local that holds a result gives its error on only where a use of the local does.
