@@ -64,8 +64,11 @@ struct Helper {
 }
 
 impl Places {
-    /// The lists in the tree at `root`.
+    /// The lists in the tree at `root`, or none when it has no folder for the translations.
     pub(super) fn read(root: &Path) -> Result<Places, String> {
+        if !root.join(I18N_TESTS).parent().is_some_and(Path::is_dir) {
+            return Ok(Places::default());
+        }
         let files = read_all(root, &[I18N_TESTS.to_owned()])?;
         files.first().map_or_else(|| Ok(Places::default()), |(_, src)| Places::of(src))
     }
