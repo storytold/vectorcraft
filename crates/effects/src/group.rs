@@ -38,6 +38,7 @@ use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::intertwine::{MarkRaised, tier_areas, without_raised_copies};
 use vectorcraft_doc::live::{PlacementCharges, RepeaterCharges, generation_left, generation_refusals, restore_generation, without_second_charge};
 use vectorcraft_doc::open_fills::{self, CLOSED_PARTS};
+use vectorcraft_doc::overprint::{DiscardWhite, is_white};
 use vectorcraft_doc::path_outline;
 use vectorcraft_doc::stroke_geometry::stretched::HAIRLINE;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer, TextObject, WovenPart};
@@ -2910,6 +2911,21 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
     Some(reshaped(&m, &m, doc))
 }
 
+/// Outline draws its edges in the paint of a stroke and not with the brush of that stroke. Where the paint is a
+/// white that Discard White Overprint knocks out, the edges of `sources` cover what is below them, also when the
+/// art of the brush shows overprinting ([`StrokeLayer::darkened`]). Where only some plates show, that is the paint
+/// the stroke had before they changed it ([`StrokeLayer::plate_source`]).
+fn cover_with_white_edges(op: PathfinderOp, doc: Option<&Document>, sources: &mut [Node]) {
+    let Some(doc) = doc.filter(|_| op == PathfinderOp::Outline) else { return };
+    for item in sources.iter_mut().flat_map(|source| &mut source.appearance.items) {
+        let AppearanceItem::Stroke(s) = item else { continue };
+        let own = s.plate_source.as_deref().unwrap_or(&s.paint);
+        if s.darkened && s.brush.is_some() && is_white(own) && DiscardWhite::of(doc).discards(own) {
+            (s.blend, s.darkened) = (BlendMode::Normal, false);
+        }
+    }
+}
+
 /// A result path styled like `src` (its appearance, opacity, blend mode and Isolate Blending).
 fn styled(src: &Node, path: PathData, outline: bool) -> Node {
     let mut appearance = Appearance { items: src.appearance.items.clone(), ..Default::default() };
@@ -3889,7 +3905,8 @@ fn pathfinder_pieces(doc: Option<&Document>, group: &Node, hook: Option<OutlineH
         let Ok(taken) = operand_shapes(op, all, front, options.precision) else {
             return past_budget(nodes, taken_in);
         };
-        let Some(taken) = taken else { return Some(vec![]) };
+        let Some(mut taken) = taken else { return Some(vec![]) };
+        cover_with_white_edges(op, doc, &mut taken.sources);
         let weaves = weaves_of_shapes(op, &raised, by_paint, &taken.shapes, &taken.sources);
         let Some(faces) = faces_of(e, op, taken, &weaves, own_fill, &style_of) else { return past_budget(nodes, taken_in) };
         stack = faces;

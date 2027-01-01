@@ -4263,8 +4263,8 @@ CMYK document, a page with such a mask is in a group that blends in CMYK, as a p
 path, except on a page where the flattener leaves transparency (images with see-through pixels, overprints on plates).
 Without masks, other fills and strokes are painted once for each part too, except those with one of the gradients just
 named, which stay whole. Opaque images and paths with plain fills and strokes are then drawn again for each part of a
-clipping path, up to 16,384 objects in all, those drawn again for long clipping paths inside it included, and a clipping
-path that has a fill or holds other art stays whole.
+clipping path, above its fill, up to 16,384 objects in all, those drawn again for long clipping paths inside it
+included, and a clipping path that holds other art stays whole.
 A path also stays whole when it needs more than 128 parts, when its detail is too dense to divide or a stroked contour
 has no segment to cut, when it is millions of points from the document's origin (a stroke is still drawn in several
 there when each holds whole contours), when it would need a mask inside a knockout group, and when a part is more than
@@ -13357,9 +13357,14 @@ for Multiply and Color Burn on paths, type and groups of them without effects or
 see-through group, or in type or a symbol instance with an opacity below 100%, overprinting fills, strokes and
 characters leave the ink below the group as solid as it is, unless the group isolates its blending. On an
 overprinting stroke with a brush, each fill and stroke of the brush's art overprints by itself, over the brush's own art
-too, and a paper white in it knocks out while `discardWhiteOverprint` is on. With it on, all the art of a stroke that is
-itself paper white knocks out. The art of a see-through stroke with such a white covers the ink below it as a whole
-where many blending groups are nested around it. An object in the art with a blend mode of its own keeps it, and the art of a stroke with
+too, and a paper white in it knocks out while `discardWhiteOverprint` is on. The art decides so on a stroke that is
+itself paper white too, in both previews, in PDF files and in composite print with Overprints set to Simulate. Art that
+paints only solid paper white there, such as tints of the stroke's paint, knocks out with such a stroke, and so does a
+calligraphic or bristle brush, which draws in the paint of the stroke. The steps of a blend in the art count as they are
+drawn. Simulate darkens the art of a stroke with a visible effect of its own as one picture, and so do both previews
+where the effect makes pixels of it, such as Gaussian Blur: a white in that art can leave the ink below it.
+Where many blending groups are nested around a see-through stroke, its art covers the ink below it as a whole when it
+has a paper white that knocks out. An object in the art with a blend mode of its own keeps it, and the art of a stroke with
 one blends as a whole. Both previews darken any other symbol, image or mesh in that art as one picture, and without such
 a white in it also any other type with its inline graphics, and object with a 3D effect or an effect
 that makes pixels, such as Gaussian Blur or Rasterize. An isolated or knockout group darkens as one picture in a brush
@@ -19345,8 +19350,9 @@ CMYK output intent are written as DeviceCMYK, and the profile is embedded once, 
 colors stay tagged. Where CMYK colors are DeviceCMYK, a gray is written as black ink alone (DeviceCMYK `0 0 0 k`), not
 tagged, and a gray image without a profile of its own is DeviceGray, so both print on the black plate only.
 A white in the art of a brush on an overprinting stroke is an exception with `discardWhiteOverprint` on, in every
-PDF but PDF/A: where the file blends in CMYK it is written as 0% of the `/All` colorant, which clears every plate,
-spot inks included, and a file opened without its editing data gives it as 0% of Registration.
+PDF but PDF/A: it is written as 0% of the `/All` colorant, which clears every plate, spot inks included, where the file
+blends in CMYK, where its own color is written in CMYK, or where the document has a spot color. A file opened without
+its editing data gives it as 0% of Registration.
 Images of RGB colors stay RGB, also where every pixel is gray, unless a CMYK `destination` converts them to CMYK.
 Grays and gray images in an opacity mask are written as before, and so are images there with only gray pixels. A gradient
 between a gray and a CMYK color that is written as an RGB image, as a Contour one or one with Dither is, has no black ink

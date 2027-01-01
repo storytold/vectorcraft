@@ -14,6 +14,7 @@
 mod calli;
 mod colorize;
 mod defaults;
+mod ink;
 mod reach;
 pub mod stored_art;
 pub mod track;
@@ -41,6 +42,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, L
 
 pub use colorize::{TileColors, art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
+pub use ink::has_ink;
 pub use serde_json;
 pub use vectorcraft_doc::live::type_size;
 
@@ -850,13 +852,12 @@ impl Brush {
 
     /// The numbered brush tiles that `stroke` of `n` can draw. For a Pattern brush, `path` supplies
     /// the outline when the stroke's path is drawn as stored. Closed paths use no start or end tiles,
-    /// and paths without corners use no corner tiles. All tiles count when no path is supplied,
-    /// the stroke follows a mounted path or has dashes, or the object or stroke has effects.
+    /// and paths without corners use no corner tiles. A Pattern brush does not draw the dashes of its
+    /// stroke, so they change nothing here. All tiles count when no path is supplied, the stroke
+    /// follows a mounted path, or the object or stroke has effects.
     pub fn drawn_art(&self, n: &Node, stroke: &StrokeLayer, path: impl FnOnce() -> Option<BezPath>) -> Vec<(usize, &Node)> {
         let BrushKind::Pattern(p) = &self.kind else { return self.numbered_art() };
-        let follows_path =
-            n.appearance.effects.is_empty() && stroke.effects.is_empty() && stroke.dash.is_none() && n.extras().mounted_stroke_path.is_none();
-        let path = if follows_path { path() } else { None };
+        let path = if follows_own_path(n, stroke) { path() } else { None };
         let drawn = path.map_or([true; 5], |path| warp::drawn_pattern_tiles(p, &path_in_file(stroke, &path)));
         self.numbered_art().into_iter().filter(|(i, _)| drawn[*i]).collect()
     }
@@ -865,6 +866,42 @@ impl Brush {
     /// leaves in its own colors? Calligraphic and Bristle brushes draw with the stroke's paint.
     pub fn has_art(&self) -> bool {
         !self.art().is_empty()
+    }
+
+    /// Whether the marks of this brush decide how an overprinting `stroke` of `n` prints whose paint is a white that
+    /// Discard White Overprint knocks out (`discards_white`): whether the art that the stroke can draw
+    /// ([`Self::drawn_art`], [`drawn_tile`], or its copies as [`Self::copies_have_ink`] tells) has ink in the colors the
+    /// stroke gives it ([`has_ink`]). Each paint of the art then overprints or knocks out by itself. A brush that draws in
+    /// the paint of the stroke, or only such whites, knocks out with the stroke.
+    pub fn marks_overprint(&self, doc: &Document, n: &Node, stroke: &StrokeLayer, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
+        if let Some(inked) = self.copies_have_ink(doc, n, stroke, discards_white) {
+            return inked;
+        }
+        let colors = TileColors::of(self, stroke);
+        self.drawn_art(n, stroke, || n.stroke_path()).into_iter().filter_map(|(_, tile)| drawn_tile(doc, tile)).any(|mut tile| {
+            if let Some(colors) = &colors {
+                colors.apply(&mut tile);
+            }
+            has_ink(doc, [&tile], discards_white)
+        })
+    }
+
+    /// Whether the copies of its art that this brush draws for `stroke` along the path of `n` have ink ([`has_ink`]), for
+    /// art where the size and the angle of a copy can change that: a blend with Specified Distance, also in a symbol, can
+    /// have more or fewer steps in a copy than in its tile. Copies of more than 10,000 objects, anchors and bytes of type
+    /// count as ink. `None` when the tiles have to tell: where no tile that the stroke can draw ([`Self::drawn_art`]) has
+    /// such a blend, and where these copies have no ink but effects or a mounted path can give the stroke others.
+    pub fn copies_have_ink(&self, doc: &Document, n: &Node, stroke: &StrokeLayer, discards_white: &mut dyn FnMut(&Paint) -> bool) -> Option<bool> {
+        let mut spaced = ink::SpacedBlends::of(doc);
+        let any_tile = self.art().into_iter().any(|tile| spaced.are_in(tile));
+        if !any_tile || !self.drawn_art(n, stroke, || n.stroke_path()).into_iter().any(|(_, tile)| spaced.are_in(tile)) {
+            return None;
+        }
+        let path = n.stroke_path()?;
+        let mut left = ink::MAX_OBJECTS;
+        let copies = without_counting_cuts(|| stroke_pieces_within(doc, self, &path, stroke, &mut left));
+        let inked = left == 0 || has_ink(doc, &copies, discards_white);
+        (inked || follows_own_path(n, stroke)).then_some(inked)
     }
 
     /// What the brush draws of its own art for `stroke`: its pieces along `path`, taken off `left`
@@ -1360,6 +1397,11 @@ impl BrushLookup {
     /// Look up the brush the stroke draws with.
     pub fn stroke(&self, doc: &Document, stroke: &StrokeLayer) -> Option<Arc<Brush>> {
         self.resolved_stroke(doc, stroke).map(|(brush, _)| brush)
+    }
+
+    /// [`Brush::marks_overprint`] for the brush that `stroke` of `n` draws with. False when it has no known brush.
+    pub fn marks_overprint(&self, doc: &Document, n: &Node, stroke: &StrokeLayer, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
+        self.resolved_stroke(doc, stroke).is_some_and(|(brush, stroke)| brush.marks_overprint(doc, n, &stroke, discards_white))
     }
 
     /// [`Brush::art_along`] for the stroke's brush; `None` without one.
@@ -2479,6 +2521,12 @@ fn random_reach_measured(
         BrushKind::Scatter(s) => warp::random_reach(s, bp, w, stroke, doc, left, art_box),
         BrushKind::Art(_) | BrushKind::Pattern(_) => None,
     }
+}
+
+/// Whether `stroke` of `n` is drawn along the path of `n` as it is stored: it follows no mounted path, and neither the
+/// object nor the stroke has effects, which can change the path.
+fn follows_own_path(n: &Node, stroke: &StrokeLayer) -> bool {
+    n.appearance.effects.is_empty() && stroke.effects.is_empty() && n.extras().mounted_stroke_path.is_none()
 }
 
 /// The brush a stroke draws with: the stroke's own brush settings replace the brush's values,
