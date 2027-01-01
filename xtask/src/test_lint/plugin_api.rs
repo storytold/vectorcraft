@@ -449,6 +449,7 @@ mod tests {
             ("fn old() -> Text { let text = OLD; text }", "assert!(install(old()).is_err());"),
             // The error is beside it, or comes after other calls.
             ("", "match install(OLD) { Ok(_) => panic!(\"no error\"), Err(e) => assert_eq!(e, \"level 8\") }"),
+            ("", "if let Ok(_) = install(OLD) { panic!(\"no error\"); }"),
             ("", "assert!(matches!(install(OLD), Err(_)));"),
             ("", "assert_eq! { install(OLD), Err(\"level 8\") }"),
             ("", "[OLD].into_iter().map(install).collect::<Result<Vec<_>, _>>().unwrap_err();"),
@@ -466,6 +467,9 @@ mod tests {
             ("", "for old in [OLD] { install(old).unwrap(); assert!(unrelated().is_err()); }"),
             ("", "for old in [OLD] { install(old).unwrap(); let e = unrelated(); assert!(e.is_err()); }"),
             ("", "[OLD].iter().for_each(|old| { install(old).unwrap(); assert!(unrelated().is_err()); });"),
+            // The error fails the test.
+            ("", "match install(OLD) { Ok(_) => {} Err(e) => { panic!(\"{e}\") } }"),
+            ("", "if let Err(e) = install(OLD) { panic!(\"{e}\"); }"),
             // In the same statement, and in the blocks after it.
             ("", "assert!(install(OLD).is_ok() && unrelated().is_err());"),
             ("", "assert_eq!((install(OLD).is_ok(), unrelated().is_err()), (true, true));"),

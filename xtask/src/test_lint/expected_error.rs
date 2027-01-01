@@ -7,7 +7,8 @@
 //! - the code around a block or a closure that gives it, and the calls of the helper that holds it.
 //!
 //! The test expects an error when the code at one of these places calls one of the [`REFUSALS`] on what it makes from the
-//! value, or has an `Err` beside it. A test with `#[should_panic]` expects one too.
+//! value, or has an `Err` beside it. A test with `#[should_panic]` expects one too. A variant whose code only fails the test
+//! tells the opposite: `Err(e) => panic!("{e}")` takes the value without an error, and `Ok(_) => panic!()` expects one.
 //!
 //! An error of something else leaves a doubt: one that a loop or a helper with the value also names, and one of a local
 //! that the code uses with the value, as in `store.add(text); assert!(store.load().is_err());`. In doubt the test counts
@@ -22,7 +23,9 @@ use super::command_params::block_start;
 use super::double_borrow::{holds_fields, is_labeled, last_word, statement};
 use super::flow::{Callable, Span, arguments, binding, callables, called, holder, is_declared, is_method, locals, plain_let, receiver, unnamed};
 use super::name_scopes::binders;
-use super::{File, block_like_close, enclosing_open, matching, name_at, pattern_names, should_panic_attr, skip_turbofish, skip_ws, words};
+use super::{
+    File, block_like_close, conditional_body, enclosing_open, matching, name_at, pattern_names, should_panic_attr, skip_turbofish, skip_ws, words,
+};
 
 /// The methods that take the error of a result, or tell that it has one.
 const REFUSALS: &[&[u8]] = &[b"err", b"expect_err", b"is_err", b"is_err_and", b"unwrap_err"];
@@ -122,7 +125,8 @@ impl Search<'_> {
     fn is_refused(&self, code: &Code, at: usize) -> bool {
         let test = self.file.tests.iter().find(|t| t.open < at && at < t.close);
         code.calls.iter().any(|call| REFUSALS.contains(&call.name))
-            || self.has_variant(code, at, b"Err")
+            || self.has_variant(code, at, b"Err", false)
+            || self.has_variant(code, at, b"Ok", true)
             || test.is_some_and(|t| should_panic_attr(&self.file.m, t.attr, t.fn_at))
     }
 
@@ -130,20 +134,20 @@ impl Search<'_> {
     /// error, as in `with_plugin(text, || assert!(load().is_err())).unwrap()`.
     fn is_taken(&self, code: &Code, at: usize) -> bool {
         let mut plain = code.calls.iter().take_while(|call| !call.writes() && !names_error(&self.file.m, call.args));
-        plain.any(|call| ACCEPTED.contains(&call.name)) || self.has_variant(code, at, b"Ok")
+        plain.any(|call| ACCEPTED.contains(&call.name)) || self.has_variant(code, at, b"Ok", false) || self.has_variant(code, at, b"Err", true)
     }
 
     /// Whether the statement has the `variant` of a result for the value at `at`, as in `install(text) == Err(…)` and
     /// `let Ok(_) = install(text)`. One in another block is for something else, and so is one in a macro without the
-    /// value: `matches!(other(), Err(_))`.
-    fn has_variant(&self, code: &Code, at: usize, variant: &[u8]) -> bool {
+    /// value: `matches!(other(), Err(_))`. `fails` asks for one whose code only fails the test, or for one of the others.
+    fn has_variant(&self, code: &Code, at: usize, variant: &[u8], fails: bool) -> bool {
         let m = &self.file.m[..];
         let (from, to) = code.statement;
         let holds = |open: usize| open < at && matching(m, open).is_some_and(|close| at < close);
         let is_other = |open: usize| is_macro(m, open) && !holds(open);
         words(m, variant, from, to).into_iter().any(|own| {
             let mut around = std::iter::successors(enclosing_open(m, own), |&open| enclosing_open(m, open)).take_while(|&open| open >= from);
-            block_around(m, own) == code.block && !around.any(is_other)
+            block_around(m, own) == code.block && !around.any(is_other) && fails_the_test(m, own, own + variant.len()) == fails
         })
     }
 
@@ -329,6 +333,25 @@ fn gives(m: &[u8], code: &Code, value: Span, by: usize) -> bool {
 fn names_error(m: &[u8], (from, to): Span) -> bool {
     let is_called = |at: usize| [&b"."[..], b"::"].into_iter().any(|before| m[..at].trim_ascii_end().ends_with(before));
     REFUSALS.iter().any(|name| words(m, name, from, to).into_iter().any(is_called)) || !words(m, b"Err", from, to).is_empty()
+}
+
+/// Whether the variant with the name in `from..to` is the pattern of code that starts with a panic: `Err(e) => panic!("{e}")`,
+/// or `if let Err(e) = install(text) { panic!("{e}") }`.
+fn fails_the_test(m: &[u8], from: usize, to: usize) -> bool {
+    let open = skip_ws(m, to);
+    let Some(close) = matching(m, open).filter(|_| m[open] == b'(') else { return false };
+    let next = skip_ws(m, close + 1);
+    let is_if_let = || m[..from].trim_ascii_end().strip_suffix(b"let").is_some_and(|head| last_word(head.trim_ascii_end()) == b"if");
+    let body = if m[next..].starts_with(b"=>") {
+        Some(next + "=>".len())
+    } else if m.get(next) == Some(&b'=') && is_if_let() {
+        conditional_body(m, next + 1)
+    } else {
+        None
+    };
+    let Some(start) = body.map(|at| skip_ws(m, at)) else { return false };
+    let first = if m.get(start) == Some(&b'{') { skip_ws(m, start + 1) } else { start };
+    [&b"panic!"[..], b"unreachable!"].into_iter().any(|call| m[first..].starts_with(call))
 }
 
 /// The `{` of the innermost block of code around `at`. The pattern of a `match` arm is in the block around the `match`.

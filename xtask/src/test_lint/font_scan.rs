@@ -27,7 +27,7 @@
 use std::collections::HashSet;
 
 use super::document_date::{Code, Source, Span};
-use super::flow::{Callable, callables, path_start};
+use super::flow::{Callable, callables, is_declared, path_start};
 use super::{
     File, Hit, Rule, TestFn, calls_at, contains, enclosing_open, in_regions, in_stringify, is_ident, let_pattern_end, matching, norm, skip_ws,
     split_args, statement_end, statement_start, words,
@@ -78,7 +78,8 @@ fn way(
     seen: &mut HashSet<usize>,
 ) -> Option<Vec<(Code, usize)>> {
     let own = find(source, code).map(|at| vec![(code, at)]);
-    let called = calls_at(source.m, code.body.0, code.body.1).into_iter().filter(|(_, _, method)| !method).find_map(|(at, name, _)| {
+    let mut calls = calls_at(source.m, code.body.0, code.body.1).into_iter().filter(|&(at, _, method)| !method && !is_declared(source.m, at));
+    let called = calls.find_map(|(at, name, _)| {
         let [(helper, _)] = source.functions.get(&name)?[..] else { return None };
         if !in_regions(&file.regions, helper.body.0) || !seen.insert(helper.body.0) {
             return None;
