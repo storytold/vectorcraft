@@ -1511,11 +1511,17 @@ fn find_preset(s: &Session, name: &str) -> Option<ScreenExportPreset> {
         .or_else(|| builtin_presets().into_iter().find(|p| p.name == name))
 }
 
-/// `p` over the settings of its `exportPreset`, when it names one (its own keys win).
+/// `p`, less its `exportPreset`, over the settings of that preset when it names one (its own keys win).
 pub(super) fn with_preset(s: &Session, p: &Value) -> Result<Value> {
-    let Some(name) = crate::cmd::recorded_text(p, "exportPreset", C)? else { return Ok(p.clone()) };
-    let preset = find_preset(s, name).ok_or_else(|| bad(C, format!("no export preset `{name}` (see document.exportPresets.list)")))?;
-    Ok(over_settings(preset.settings, p))
+    let settings = match crate::cmd::recorded_text(p, "exportPreset", C)? {
+        Some(name) => {
+            let preset = find_preset(s, name);
+            preset.ok_or_else(|| bad(C, format!("no export preset `{name}` (see document.exportPresets.list)")))?.settings
+        }
+        None if p.get("exportPreset").is_none() => return Ok(p.clone()),
+        None => Map::new(),
+    };
+    Ok(over_settings(settings, p))
 }
 
 /// `p`, less its `exportPreset`, over the `settings` of a preset.
