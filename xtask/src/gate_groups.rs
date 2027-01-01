@@ -276,7 +276,7 @@ fn workflow(workflow: &str, groups: &[GateGroup]) -> Result<(), String> {
         for text in [
             groups_line.as_str(),
             "command: cargo xtask ci group ${{ github.job }} build",
-            "command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests",
+            "command: ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'group/')) && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests",
         ] {
             if !steps.iter().any(|l| l.trim() == text) {
                 return Err(format!("{WHERE}: the `{first}` job has no `{text}`"));
