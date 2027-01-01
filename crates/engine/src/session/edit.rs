@@ -2377,6 +2377,7 @@ impl Session {
             preview_removed_point: None,
             appearance_item_baseline,
             appearance_rows_changed: false,
+            symbol_entered: None,
             resumed_rollbacks: 0,
             kept_rollbacks: Arc::new(Interaction::NOT_KEPT.into()),
             revision: st.revision,
@@ -2870,6 +2871,7 @@ impl Session {
         let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
             it.note_not_kept();
             st.history.follow_current(&st.doc);
+            st.note_edit_after_entry(&it.doc);
             st.history.join_swatch_edits(it.swatch_edits);
             return Ok(());
         };
