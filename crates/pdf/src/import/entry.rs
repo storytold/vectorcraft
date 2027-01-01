@@ -10,6 +10,7 @@ use vectorcraft_text::with_deep_stack;
 
 use super::cid::drawn_paths;
 use super::layer_clips::clip_layers;
+use super::links::{Links, PageRects};
 use super::reshaped::KeptFonts;
 use super::state::{Builder, OutlinedLines};
 use super::turns::{GroupArt, Turns, paint_turns};
@@ -26,9 +27,9 @@ pub(super) const WHITE_KEY: u128 = 0x7717_e000_a1fa;
 /// Mixed into an image's cache key when a DeviceCMYK image there takes the output intent's profile.
 pub(super) const INTENT_KEY: u128 = 0x1e7e_0c3c_0b5a;
 
-/// Mixed into the cache key of an image's decoded samples when they leave out its soft mask, which is then
-/// the opacity mask of the image.
-pub(super) const SOFT_MASK_KEY: u128 = 0x50f7_3a5c_00a9;
+/// Mixed into the cache key of an image's decoded samples when they leave out its mask, which is then the
+/// opacity mask of the image.
+pub(super) const MASK_APART_KEY: u128 = 0x50f7_3a5c_00a9;
 
 /// Mixed into an image's cache key for the grayscale image of its alpha.
 pub(super) const ALPHA_KEY: u128 = 0x5_3a5c;
@@ -48,9 +49,6 @@ pub(super) const OVERPRINT_ZERO_MODE: &str =
 
 /// The deepest soft masks, patterns and type 3 glyphs are read within each other.
 pub(super) const MAX_NESTED: u32 = 8;
-
-/// A tiling pattern read this many times with the same art is taken to always draw it.
-pub(super) const PATTERN_REUSE: u32 = 16;
 
 /// About the memory an object of an import takes with its path, in bytes.
 pub(super) const OBJECT_MEMORY: u64 = 1 << 10;
@@ -925,6 +923,7 @@ fn read_pages(
     b.line_outlines = opts.line_outlines;
     b.intent_cmyk = crate::import_image::output_intent_cmyk(pdf);
     b.written_here = crate::file_info::written_here(original);
+    b.pdf_a_here = b.written_here && crate::file_info::is_pdf_a(original);
     let any_picked = |has: fn(&craft::pdf::syntax::page::Page<'_>) -> bool| picked.iter().filter_map(|&n| pages.get(n)).any(has);
     b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && any_picked(crate::pages::has_private_data);
     // The page's art can come in beside art of the editing data, in the profile that has.
@@ -945,6 +944,7 @@ fn read_pages(
     let mut turns = Turns::default();
     // The empty layers of the pages of a `.ai` that draw nothing.
     let mut blank_pages = HashSet::new();
+    let mut links = Links::new(opts, route);
     let mut bounding_source = None;
     let mut first_trim_transform = Affine::IDENTITY;
     // The top-level groups in the order the pages mark them, bottom first.
@@ -1063,6 +1063,7 @@ fn read_pages(
             ab = Rect::new(ab.x0 + dx, ab.y0, ab.x1 + dx, ab.y1);
             art_right = art.x1 + dx;
         }
+        let moved = Affine::translate((ab.x0 - x, 0.0));
         let children: Vec<Arc<Node>> = parts.iter().flat_map(|(_, v)| v.iter().cloned()).collect();
         only_text &= ai && is_only_text(&children);
         art_boxes |= only_text && crate::pages::states_art(page);
@@ -1125,6 +1126,8 @@ fn read_pages(
             }
         }
         turns.add_page(i, page_turns, &page_layers);
+        let place = PageRects::new(&doc.setup, moved.transform_rect_bbox(shown), ab, picked.len() == 1);
+        links.read_page(page, &ocgs, moved * xf, place, slots.last());
     }
     #[cfg(test)]
     if let Some(token) = tests::CANCEL_PAGE_READ.take() {
@@ -1207,6 +1210,9 @@ fn read_pages(
     warn_missing_fonts(&mut b, &doc);
     doc.fix_next_id();
     doc.reserve_ids(b.next);
+    let art_pages = crate::ArtPages::new(std::mem::take(&mut b.pages.starts), art_end);
+    // Before the fonts of the file are bound below, which drops the boxes the type was measured with.
+    let links = links.add_to(&mut doc, &mut b, &art_pages, opts.links);
     doc.recenter_canvas();
     // The layers and groups made of what the pages draw need memory too.
     if b.out_of_memory() {
@@ -1248,7 +1254,8 @@ fn read_pages(
         user_unit,
         srgb_but,
         apart,
-        art_pages: crate::ArtPages::new(b.pages.starts, art_end),
+        art_pages,
+        links,
     })))
 }
 

@@ -2207,19 +2207,128 @@ fn what_the_reader_doesnt_read_opens_as_before_with_a_warning() {
     assert!(r["warnings"].to_string().contains("symbols") && r["warnings"].to_string().contains("PDF part"), "{r}");
 }
 
-/// A `.ai` whose PDF part's art goes on the layers of its editing data keeps those layers when its type
-/// comes in as the outlines that the default for a `.ai` asks for.
-#[test]
-fn the_layers_keep_the_pdf_parts_art_when_its_type_opens_as_outlines() {
-    // The page has the type in the box on the second layer, and nothing of the look of the group on the
-    // first layer.
+/// A `.ai` of 200 × 100 pt whose PDF part's art goes on the layers of its editing data, "Dots" and "Label". The
+/// page has the type in the box on the second layer, and nothing of the look of the group on the first layer.
+/// `entries`: more of the page's dictionary.
+fn dots_and_label(entries: &str) -> Vec<u8> {
     let symbol = format!("%AI14_BeginSymbol\n(Dot) 0 Ae\n0 0 0 1 k\n{}f\n%AI10_EndSymbol\n", ai::rect(0.0, 0.0, 10.0, 10.0));
     let group = "0 Ae\nu\n/SymbolInstance :\n(Dot) /SymbolRef ,\n[1 0 0 1 10 10] /Matrix ,\n;\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n";
     let boxed = format!("0 0 0 0.1 k\n{}f\n", ai::rect(100.0, 10.0, 190.0, 60.0));
     let data = ai::editing_data(200.0, 100.0, &(symbol + &ai::layer("Dots", group) + &ai::layer("Label", &boxed)));
     let page = "0 g 10 10 10 10 re f 0.9 g 100 10 90 50 re f 0 g BT /F1 14 Tf 110 30 Td (Hi) Tj ET";
-    let file = ai::ai(&compressed(data.as_bytes()), page);
-    for (params, texts) in [(json!({}), 1), (json!({"textAsDefault": "outlines", "textAsDefaultForAi": true}), 0)] {
+    ai::ai_with(&compressed(data.as_bytes()), page, entries)
+}
+
+/// The params that open the type of a `.ai` as type and as the outlines that the default for a `.ai` asks for.
+fn type_and_outlines() -> [Value; 2] {
+    [json!({}), json!({"textAsDefault": "outlines", "textAsDefaultForAi": true})]
+}
+
+/// A link annotation over `rect` to the page `name`.
+fn link(rect: &str, name: &str) -> String {
+    format!("<< /Subtype /Link /Rect [{rect}] /A << /S /URI /URI (https://example.com/{name}) >> >> ")
+}
+
+/// A link annotation over `rect` whose address is too long for an import.
+fn link_left_out(rect: &str) -> String {
+    link(rect, &"x".repeat(40_000))
+}
+
+/// The name of each layer, with the URLs of the objects in it.
+fn urls_by_layer(doc: &Document) -> Vec<(String, Vec<String>)> {
+    doc.layers
+        .iter()
+        .map(|layer| {
+            let mut urls = vec![];
+            layer.walk(&mut |n| urls.extend(n.url().map(String::from)));
+            (layer.name.clone().unwrap_or_default(), urls)
+        })
+        .collect()
+}
+
+/// The web links of the PDF part of a `.ai` come in with its art: on the object that one covers, and on a
+/// layer above those of the editing data where one covers no object. The warning for one that is left out is
+/// given once, also when the PDF part is read again for its type as outlines.
+#[test]
+fn the_layers_keep_the_web_links_of_the_pdf_part() {
+    let links = [link("100 10 190 60", "box"), link("20 70 80 90", "area"), link_left_out("20 30 60 50")].concat();
+    let file = dots_and_label(&format!("/Annots [{links}]"));
+    for params in type_and_outlines() {
+        let mut s = Session::new();
+        let r = open(&mut s, "label.ai", &file, params.clone()).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let links = urls_by_layer(doc);
+        let [(dots, no_links), (label, on_label), (_, above)] = links.as_slice() else { panic!("{params}: {links:?}, {r}") };
+        assert_eq!((dots.as_str(), label.as_str(), no_links.len()), ("Dots", "Label", 0), "{params}");
+        assert_eq!(on_label, &["https://example.com/box"], "{params}");
+        assert_eq!(above, &["https://example.com/area"], "{params}");
+        let losses = |r: &Value| r["warnings"].as_array().unwrap().iter().filter(|w| vectorcraft_pdf::is_loss(w.as_str().unwrap())).count();
+        let without_links = open(&mut Session::new(), "label.ai", &dots_and_label(""), params.clone()).unwrap();
+        assert_eq!(losses(&r), losses(&without_links) + 1, "{params}: {r}");
+    }
+}
+
+/// A `.ai` that opens from its editing data has the URLs of that data alone. The web links of its PDF part, one on the
+/// same square and one over an empty area, stay out.
+#[test]
+fn a_file_that_opens_from_its_editing_data_has_the_urls_of_that_data() {
+    let square = format!("0 g\n{}f\n/AdobeURL (https://example.com/data) XT\n", ai::rect(20.0, 20.0, 60.0, 60.0));
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Editing Art", &square));
+    let entries = format!("/Annots [{}{}]", link("20 20 60 60", "page"), link("100 20 140 60", "area"));
+    let file = ai::ai_with(&compressed(data.as_bytes()), "0 g 20 20 40 40 re f", &entries);
+    let loaded = load_with("linked.ai", &file, &LoadOptions::default()).unwrap();
+    assert!(loaded.editing_data, "{:?}", loaded.warnings);
+    assert!(!loaded.warnings.iter().any(|w| w.contains("PDF part")), "{:?}", loaded.warnings);
+    assert_eq!(urls_by_layer(&loaded.doc), [("Editing Art".to_string(), vec!["https://example.com/data".to_string()])]);
+}
+
+/// What the editing data of a `.ai` takes from the page, the type of a text object and the art of an object that can't
+/// be read, comes in without the web link that the page has on it. The object has the URL of that data, or none. A link
+/// of the page that an import leaves out is a loss only when the page opens alone.
+#[test]
+fn art_from_the_page_has_no_web_link_of_the_page_in_the_editing_data() {
+    let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n".to_string();
+    let unread = format!("u\n0 0 1 0 k\n{}f\nZZ\nU\n", ai::rect(150.0, 40.0, 166.0, 56.0));
+    for (what, object, drawn) in
+        [("type", text, "0 g BT /F1 12 Tf 100 50 Td (Hi) Tj ET"), ("an object that can't be read", unread, "0 0 1 0 k 150 40 16 16 re f")]
+    {
+        let load = |tag: &str, entries: &str, editing_data: bool| {
+            let art = format!("0 g\n{}f\n{object}{tag}", ai::rect(10.0, 10.0, 50.0, 50.0));
+            let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &art));
+            let file = ai::ai_with(&compressed(data.as_bytes()), &format!("0 g 10 10 40 40 re f {drawn}"), entries);
+            load_with("linked.ai", &file, &LoadOptions { editing_data, ..LoadOptions::default() }).unwrap()
+        };
+        // The link is over the second object that the page draws, which has its address when the page opens alone.
+        let page = load("", "", false).doc;
+        let on_page = page.layers[0].children().unwrap().last().unwrap().visual_bounds().unwrap();
+        let over = link(&format!("{} {} {} {}", on_page.x0, 100.0 - on_page.y1, on_page.x1, 100.0 - on_page.y0), "page");
+        let entries = format!("/Annots [{over}]");
+        let page = load("", &entries, false).doc;
+        let urls: Vec<Option<&str>> = page.layers[0].children().unwrap().iter().map(|n| n.url()).collect();
+        assert_eq!(urls, [None, Some("https://example.com/page")], "{what}: the page alone");
+
+        for (tag, expected) in [("", vec![]), ("/AdobeURL (https://example.com/data) XT\n", vec!["https://example.com/data".to_string()])] {
+            let loaded = load(tag, &entries, true);
+            assert!(loaded.editing_data, "{what}: {:?}", loaded.warnings);
+            assert_eq!(urls_by_layer(&loaded.doc), [("Art".to_string(), expected)], "{what}");
+        }
+
+        let left_out = format!("/Annots [{}]", link_left_out("10 10 50 50"));
+        let losses = |warnings: &[String]| warnings.iter().filter(|w| vectorcraft_pdf::is_loss(w)).count();
+        for (editing_data, more) in [(false, 1), (true, 0)] {
+            let (without_link, loaded) = (load("", "", editing_data), load("", &left_out, editing_data));
+            assert_eq!(loaded.editing_data, editing_data, "{what}: {:?}", loaded.warnings);
+            assert_eq!(losses(&loaded.warnings), losses(&without_link.warnings) + more, "{what}, {editing_data}: {:?}", loaded.warnings);
+        }
+    }
+}
+
+/// A `.ai` whose PDF part's art goes on the layers of its editing data keeps those layers when its type
+/// comes in as the outlines that the default for a `.ai` asks for.
+#[test]
+fn the_layers_keep_the_pdf_parts_art_when_its_type_opens_as_outlines() {
+    let file = dots_and_label("");
+    for (params, texts) in type_and_outlines().into_iter().zip([1, 0]) {
         let mut s = Session::new();
         let r = open(&mut s, "label.ai", &file, params.clone()).unwrap();
         assert!(r["warnings"].to_string().contains("they hold the art of its PDF part"), "{params}: {r}");
@@ -2842,20 +2951,21 @@ fn an_ai_file_whose_pdf_part_draws_nothing_opens_from_its_editing_data() {
 }
 
 /// Editing data with an operator the reader doesn't know in one group opens with the rest of its art,
-/// and a note that names the operator, where the PDF part is a notice or an empty page. A PDF part of
-/// text is the art instead.
+/// and a note that names the operator, where the PDF part is a notice or an empty page. A web link on
+/// that page is no art, also one that an import leaves out. A PDF part of text is the art instead.
 #[test]
 fn editing_data_with_art_that_cant_be_read_opens_without_it_where_no_page_has_it() {
     let mut data = ai::sample_data();
     let group = b"0 Ae\nu\n";
     let at = data.windows(group.len()).position(|w| w == group).unwrap() + group.len();
     data.splice(at..at, *b"ZZ\n");
-    for page in [PLACEHOLDER, ""] {
+    let linked = format!("/Annots [{}{}]", link("20 20 60 60", "page"), link_left_out("100 20 140 60"));
+    for (page, entries) in [(PLACEHOLDER, ""), ("", ""), ("", linked.as_str())] {
         let mut s = Session::new();
-        let r = open(&mut s, "art.ai", &ai::ai(&compressed(&data), page), json!({})).unwrap();
+        let r = open(&mut s, "art.ai", &ai::ai_with(&compressed(&data), page, entries), json!({})).unwrap();
         check_sample(&s);
         let told = r["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("(`ZZ`)")).count();
-        assert_eq!(told, 1, "{page:?}: {r}");
+        assert_eq!(told, 1, "{page:?}, {} bytes of links: {r}", entries.len());
     }
     let mut s = Session::new();
     open(&mut s, "text.ai", &ai::ai_with(&compressed(&data), TEXT_ART, "/ArtBox [0 0 200 100]"), json!({})).unwrap();

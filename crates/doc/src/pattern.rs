@@ -3338,7 +3338,12 @@ impl RepeatSpec {
     /// it draws when the sources are drawn apart ([`Self::draws_sources_apart`]). An instance without an index
     /// draws all of them.
     pub fn transforms_by_source(&self, doc: Option<&Document>) -> Vec<(Affine, Option<usize>)> {
-        self.placed_instances(doc).into_iter().map(|instance| (instance.transform, instance.source)).collect()
+        self.first_transforms_by_source(doc, usize::MAX)
+    }
+
+    /// The first `most` of the [`Self::transforms_by_source`]. Only a Repeater lays out the others.
+    pub fn first_transforms_by_source(&self, doc: Option<&Document>, most: usize) -> Vec<(Affine, Option<usize>)> {
+        self.first_instances(doc, most).into_iter().map(|instance| (instance.transform, instance.source)).collect()
     }
 
     /// Whether copies can lie at another angle than the sources, other than a mirror image across a
@@ -6735,6 +6740,22 @@ mod tests {
         assert_eq!(grid.drawn_bounds_in(m, &NestedCount::new(None), &interrupted), boxes);
         assert!(!interrupted.get());
         assert_eq!(GENERATED_PLACEMENTS.with(Cell::get), once);
+    }
+
+    /// Where the first copies of a grid go is found without placing the others.
+    #[test]
+    fn the_first_copies_of_a_grid_are_placed_alone() {
+        let doc = Document::new(200.0, 200.0);
+        let mut grid = RepeatSpec::grid(vec![sq(0.0, 0.0, 10.0)], 5.0, 5.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (20, 30);
+        let all = grid.transforms_by_source(Some(&doc));
+        assert_eq!(all.len(), 600);
+        for (most, placed) in [(0, 0), (45, 45), (600, 600), (601, 600)] {
+            GENERATED_PLACEMENTS.set(0);
+            assert_eq!(grid.first_transforms_by_source(Some(&doc), most), all[..placed], "the first {most}");
+            assert_eq!(GENERATED_PLACEMENTS.get(), placed, "the first {most}");
+        }
     }
 
     #[test]

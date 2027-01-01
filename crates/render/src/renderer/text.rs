@@ -104,7 +104,7 @@ impl Renderer {
     /// `draw` an inline graphic or a color glyph of type, which has paints of its own. In the art of a brush on an
     /// overprinting stroke it darkens what is below it as one picture, as a symbol instance in that art does.
     fn draw_type_picture(&mut self, ctx: &mut RenderContext, f: &Frame, draw: &mut crate::group::Content) {
-        if self.brush_overprints && proof::overprints(f.opts) {
+        if self.brush_overprints {
             let darken = crate::group::Composite { blend: vectorcraft_color::BlendMode::Darken, ..Default::default() };
             self.group(ctx, f, darken, draw);
         } else {
@@ -341,7 +341,7 @@ impl Renderer {
         let tb = t.xf.transform_rect_bbox(g.bounds);
         // Overprinting characters darken per draw, like overprinting fills and strokes
         // ([`proof`]); the object blend mode is Normal here or applied by an enclosing layer.
-        let overprints = f.brush_plate.is_some() || proof::overprints(f.opts);
+        let overprints = f.brush_plate.is_some() || self.brush_overprints || proof::overprints(f.opts);
         let source_doc = f.unseparated.map(crate::SymbolBoxes::document).unwrap_or(f.doc);
         let white = self.proof_art.as_ref().and_then(|prepared| prepared.discard_white_for(source_doc));
         // The type of a brush can have the id of the object it was made from, whose characters overprint or not on

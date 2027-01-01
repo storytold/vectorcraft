@@ -457,7 +457,10 @@ fn pdf_part_again(
         let layers = vectorcraft_eps::AiLayers::decoded(copy).with_page_widths(widths());
         beside_pages(layers, Some(opened), imported.graphic_style_trim_transform, imported.art_pages)
     });
-    vectorcraft_eps::ai_pdf_part_again(layers, imported.document, warnings, imported.user_unit, opts.legacy_names).map_err(|_| EngineError::Cancelled)
+    let (mut doc, mut warnings) = vectorcraft_eps::ai_pdf_part_again(layers, imported.document, warnings, imported.user_unit, opts.legacy_names)
+        .map_err(|_| EngineError::Cancelled)?;
+    imported.links.add_to(&mut doc, &mut warnings);
+    Ok((doc, warnings))
 }
 
 /// A `.ai` saved without PDF compatibility (its PDF part is a placeholder page), `opened`, from the
@@ -2405,7 +2408,8 @@ fn loaded(
                         // pages that draw nothing at all: there is no page art to check the layers
                         // against, and the empty page would lose all of it.
                         // A page is empty only when nothing on it was skipped (an image that can't be
-                        // decoded draws nothing either): its notes are at most the page's own.
+                        // decoded draws nothing either): its notes are at most the page's own. A link is no
+                        // art, and the warning for those left out is in `r.links`.
                         let copy_alone = || {
                             let private = private.as_ref().or_else(|| layers.as_ref().map(vectorcraft_eps::AiLayers::data))?;
                             let fonts = vectorcraft_eps::PageFonts::of(&r.document);
@@ -2418,7 +2422,7 @@ fn loaded(
                             .and_then(|read| read.ok())
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts));
                         vectorcraft_doc::cancel::check()?;
-                        let (doc, warnings, read, mismatch) = match alone {
+                        let (mut doc, mut warnings, read, mismatch) = match alone {
                             Some((mut doc, mut warnings)) => {
                                 PdfCmyk::of(&r.document, &r.warnings).give(&mut doc, &mut warnings);
                                 (doc, warnings, true, false)
@@ -2443,6 +2447,11 @@ fn loaded(
                         };
                         visual_mismatch = mismatch;
                         editing_data = read;
+                        // The objects of the editor's copy have their own links as URLs, also those that
+                        // take type or art from the pages. Links left out of the pages are no loss to them.
+                        if !read {
+                            r.links.add_to(&mut doc, &mut warnings);
+                        }
                         Ok((doc, warnings))
                     }
                     // Saved without its PDF part: the editing copy is all the file has (`pages` that
