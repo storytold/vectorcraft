@@ -730,6 +730,24 @@ fn an_incomplete_effect_in_brush_art_gives_a_warning() {
         }
         assert_eq!(pdf_warnings(&mut s), want, "pdf, {brush}");
     }
+    // An EPS and a legacy .ai hold the brush art as art made before they are written. They tell only of the
+    // strokes that they show: not of one off the artboard, and not of a hidden one that the file leaves out.
+    let eps = json!({"format": "eps", "useArtboards": true});
+    let ai = |hidden: &str| json!({"format": "ai", "aiVersion": "7", "hiddenObjects": hidden});
+    let cases =
+        [("Stamps", true, 0.0, [1, 1, 1]), ("Stamps", false, 0.0, [0, 1, 0]), ("Stamps", true, 300.0, [0, 0, 0]), ("Other", true, 0.0, [0, 0, 0])];
+    for (brush, visible, moved, want) in cases {
+        s.edit("Set Up", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            n.transform(Affine::translate((moved, 0.0)), false);
+            n.visible = visible;
+            n.appearance = brushed(brush).into();
+            Ok(())
+        })
+        .unwrap();
+        let got = [&eps, &ai("layer"), &ai("omit")].map(|params| export_warnings(&mut s, params));
+        assert_eq!(got, want, "{brush}, visible: {visible}, moved by {moved}: EPS, then .ai with hidden objects kept and left out");
+    }
 
     let line = s.execute("shape.line", &json!({"x1": 120, "y1": 50, "x2": 121, "y2": 50})).unwrap();
     let line = NodeId(line["id"].as_u64().unwrap());

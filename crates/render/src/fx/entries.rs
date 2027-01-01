@@ -45,6 +45,9 @@ pub(super) struct Content<'a> {
     /// `reach` before the effects of an earlier part of a split stack spread it: the bounds Radial
     /// Blur's Blur Center is placed in, so the center stays put wherever the stack splits.
     pub(super) object: Rect,
+    /// Measures the box of what the object paints before these effects, without the room in `object`
+    /// that nothing paints ([`effects::PixelSpace::painted`]). `None` stands for `object`.
+    pub(super) painted: &'a dyn Fn() -> Option<Rect>,
     /// Its silhouette: Feather and Inner Glow clip to it (without one, Feather only blurs and
     /// Inner Glow is skipped).
     pub(super) outline: Option<(&'a BezPath, FillRule)>,

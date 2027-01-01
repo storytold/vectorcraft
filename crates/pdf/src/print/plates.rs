@@ -5000,8 +5000,8 @@ mod mask_tests {
         let larger = ("distort.transform", serde_json::json!({"scaleH": 150.0, "scaleV": 150.0}));
         let stamp = |effect: Option<&(&str, serde_json::Value)>| {
             let red = vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), Paint::None, 0.0);
-            // The 4 pt stroke draws it at 20 x 20 pt.
-            let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), red);
+            // The 4 pt stroke draws it at 20 x 20 pt. It lies around its origin, by which a brush places a symbol.
+            let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(-2.5, -2.5, 2.5, 2.5)), red);
             n.appearance.effects =
                 effect.map(|(id, params)| vectorcraft_doc::Effect { id: (*id).into(), params: params.clone(), visible: true }).into_iter().collect();
             n

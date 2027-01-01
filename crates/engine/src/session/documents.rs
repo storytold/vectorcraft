@@ -1181,6 +1181,7 @@ impl Session {
         st.also_imported_from = old.also_imported_from.clone();
         st.import_losses = old.import_losses.clone();
         st.source_file = old.source_file.clone();
+        st.own_file = old.own_file.clone();
         st.other_losses = old.other_losses.clone();
         st.view = old.view.clone();
         st.new_type_attrs.clone_from(old.chosen_new_type_attrs());

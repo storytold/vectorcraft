@@ -42,6 +42,8 @@ pub struct Room {
     corner: f64,
     /// [`Self::corner`] at the sharpest corner that brush art covers.
     corner_most: f64,
+    /// Can the art have live effects, which the other parts leave out ([`can_draw_effects`])?
+    effects: bool,
 }
 
 impl Room {
@@ -52,6 +54,7 @@ impl Room {
             length: self.length.max(other.length),
             corner: self.corner.max(other.corner),
             corner_most: self.corner_most.max(other.corner_most),
+            effects: self.effects || other.effects,
         }
     }
 
@@ -80,12 +83,18 @@ impl Room {
             length: self.length * weight * stretch,
             corner: if even { self.corner } else { self.corner_most } * weight,
             corner_most: self.corner_most * weight,
+            effects: self.effects,
         }
     }
 
     /// The room in objects that do `around` to the corners of the art in them.
     pub fn inside(self, around: Reshaping) -> Room {
         if around == Reshaping::Keeps { self } else { Room { corner: self.corner_most, ..self } }
+    }
+
+    /// Can the brush art have live effects? They can paint past the room, which leaves them out.
+    pub fn can_have_effects(self) -> bool {
+        self.effects
     }
 
     /// Does a part of the room follow the turns of corners in the path?
@@ -123,15 +132,24 @@ impl Room {
 /// [`brush_room::room`] of the widest stroke of `n` ([`StrokeLayer::brush_weight`]), at the corners
 /// its brushed strokes turn at ([`brush_room::tip`]). 0 when it has none, as a brushed stroke
 /// without a paint draws no brush art. Drawable type-path strokes count too. A brush the document
-/// lacks draws a plain stroke, so only the least room is left for it. This is the room the renderer
-/// and the exports leave for brush art when they cull.
+/// lacks draws a plain stroke, so only the least room is left for it. Live effects in the brush art can
+/// paint farther ([`reach_and_effects`] tells when it can have them): the renderer and the exports add
+/// their reach when they cull.
 pub fn reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
     reach_inside(symbols, n, Reshaping::Keeps)
 }
 
 /// [`reach`] of `n` in objects that do `around` to the corners of the art in them.
 pub fn reach_inside(symbols: &SymbolBoxes, n: &Node, around: Reshaping) -> f64 {
-    widest_painted(n).map_or(0.0, |w| room(symbols, n).inside(around).reach(w, around.tip(brush_room::tip(n))))
+    reach_and_effects(symbols, n, around).0
+}
+
+/// [`reach_inside`], and whether the brush art can have live effects ([`Room::can_have_effects`]).
+pub fn reach_and_effects(symbols: &SymbolBoxes, n: &Node, around: Reshaping) -> (f64, bool) {
+    widest_painted(n).map_or((0.0, false), |w| {
+        let room = room(symbols, n).inside(around);
+        (room.reach(w, around.tip(brush_room::tip(n))), room.can_have_effects())
+    })
 }
 
 /// [`reach`] of `n` without the room for the points brush art runs to at corners.
@@ -280,6 +298,8 @@ impl Tile {
 /// copies little.
 struct Measured {
     brush: Brush,
+    /// Can the art have live effects ([`can_draw_effects`])?
+    effects: bool,
     /// The art of a scatter or art brush, or a pattern brush's side tile.
     main: Option<Tile>,
     /// The other tiles of a pattern brush.
@@ -308,11 +328,27 @@ impl Measured {
                 ],
             ),
         };
+        let effects = brush.art().into_iter().any(can_draw_effects);
         for art in brush.art_mut() {
             *art = Node::group(art.id, Vec::new());
         }
-        Measured { brush, main, outer_corner, inner_corner, start, end }
+        Measured { brush, effects, main, outer_corner, inner_corner, start, end }
     }
+}
+
+/// Can brush art `art` draw live effects? True for a visible effect on it, on an object in it, on their
+/// fills and strokes or in their masks, and for any object that can show other art or draws live.
+fn can_draw_effects(art: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+        let mut effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects()));
+        let plain = matches!(
+            n.kind,
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Image(_)
+        );
+        found = found || !plain || effects.any(|e| e.visible);
+    });
+    found
 }
 
 /// The brush `stroke` names, measured once for `symbols` and the boxes made from them.
@@ -357,13 +393,14 @@ fn own_room(symbols: &SymbolBoxes, along: Along, stroke: &StrokeLayer) -> Room {
     let Some(m) = found.as_ref() else { return Room::default() };
     let brush = with_stroke_settings(&m.brush, stroke);
     let w = stroke_weight(stroke) * if brush.kind.takes_width_profile() { widening(stroke) } else { 1.0 };
-    match &brush.kind {
+    let room = match &brush.kind {
         BrushKind::Calligraphic(c) => Room { fixed: nib_radius(c) * w, ..Default::default() },
         BrushKind::Bristle(b) => Room { fixed: bristle_radius(b, w), ..Default::default() },
         BrushKind::Art(a) => m.main.map_or(Room::default(), |tile| art_room(a, tile, w, along)),
         BrushKind::Scatter(s) => m.main.map_or(Room::default(), |tile| Room { fixed: scatter_radius(s, tile) * w, ..Default::default() }),
         BrushKind::Pattern(p) => m.main.map_or(Room::default(), |side| pattern_room(p, m, side, (w, stroke.brush_uses_width_profile), along)),
-    }
+    };
+    Room { effects: m.effects, ..room }
 }
 
 /// Half the largest size the nib of `c` takes at a 1 pt stroke.
