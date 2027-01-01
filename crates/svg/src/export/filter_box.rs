@@ -64,6 +64,60 @@ pub(super) fn raster_paint_box(symbols: &SymbolBoxes, brushes: &BrushLookup, n: 
     bounds
 }
 
+/// The box of the brush art that type `n` draws along its letters, along its type path or frame, and in
+/// its inline graphics, with the raster effects of `n`. `None` when it draws none. A brush that varies at
+/// random can draw the def that inline graphics share differently from the canvas, so a graphic with brush
+/// art gets the room that [`instance_brush_box`] gives a symbol instance. Hidden type is measured as it is
+/// drawn when shown.
+pub(super) fn type_brush_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if !vectorcraft_render::can_hold_brush(symbols, n) {
+        return None;
+    }
+    let mut shown = n.clone();
+    shown.visible = true;
+    let drawn = vectorcraft_render::brush_art_bounds_with(symbols, &shown);
+    let mut graphics = with_inline_art(symbols, &shown);
+    let brushed = |c: &Node| matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if symbols.instance_brush_width(c, symbol).is_some());
+    let any = graphics.children_mut().is_some_and(|members| {
+        members.retain(|c| brushed(c));
+        !members.is_empty()
+    });
+    craft_geom::union_opt(drawn, any.then(|| vectorcraft_render::painted_bounds_with(symbols, &graphics)).flatten())
+}
+
+/// The box that holds the brush art of `n`, an instance of the symbol named `symbol`: the room the canvas
+/// leaves for brush art, and the art itself when the symbol shows type with inline graphics, whose brushes
+/// that room leaves out.
+pub(super) fn instance_brush_box(symbols: &SymbolBoxes, n: &Node, symbol: &str) -> Option<Rect> {
+    let room = vectorcraft_render::painted_bounds_with(symbols, n);
+    let inline = shows_inline_graphics(symbols, symbol).then(|| vectorcraft_render::brush_art_bounds_with(symbols, n)).flatten();
+    craft_geom::union_opt(room, inline)
+}
+
+/// Does the art of the symbol named `name`, or the art of a symbol shown in it, hold type with inline
+/// graphics? The art of each symbol is searched once for `symbols`.
+fn shows_inline_graphics(symbols: &SymbolBoxes, name: &str) -> bool {
+    const KIND: &str = "type with inline graphics";
+    let kept = |name: &str| symbols.kept_width(KIND, name).map(|known| known.is_some());
+    if let Some(known) = kept(name) {
+        return known;
+    }
+    let found = vectorcraft_doc::search_shown(name, kept, |name, shown| {
+        let Some(symbol) = symbols.symbol(name) else { return false };
+        let mut holds = false;
+        symbol.art.walk(&mut |c| match &c.kind {
+            NodeKind::Text(t) => holds = holds || t.runs.iter().any(|r| r.inline.is_some()),
+            NodeKind::SymbolInstance { symbol, .. } => shown.push(symbol.as_str()),
+            _ => {}
+        });
+        holds
+    });
+    for (name, holds) in &found {
+        symbols.measured_width(KIND, name, || holds.then_some(1.0));
+    }
+    found.get(name).copied().unwrap_or_default()
+}
+
 /// Give visible type's inline graphics their own instances so their raster effects can be measured.
 /// Recurse through plain containers and keep their clipping paths as they are.
 fn with_inline_art(symbols: &SymbolBoxes, n: &Node) -> Node {

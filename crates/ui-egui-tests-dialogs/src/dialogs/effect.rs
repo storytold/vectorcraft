@@ -225,6 +225,74 @@ mod tests {
         }
     }
 
+    /// In a drawing whose working space is wider than sRGB, the color row shows the color that the effect draws. An edit
+    /// of another row keeps the stored color, and a picked color is stored in the numbers that show as it. Last Effect
+    /// shows and applies the last color the same way.
+    #[test]
+    fn a_color_row_shows_and_keeps_the_color_that_the_effect_draws() {
+        use vectorcraft_color::{cms, value::color_value};
+
+        if !crate::testing::in_own_process("dialogs::effect::tests::a_color_row_shows_and_keeps_the_color_that_the_effect_draws") {
+            return;
+        }
+        let (effect, stored) = ("stylize.outerGlow", json!("#2a7b9d"));
+        let drawn = |color: &Value| {
+            let [r, g, b, _] = color_value(color).expect("a color").to_rgba8(1.0);
+            [r, g, b]
+        };
+        let shown = |app: &VectorcraftApp| fields(app, id(app)).color("color").expect("a color row").map(|v| (v * 255.0).round() as u8);
+        let mut app = app();
+        app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        assert_ne!(drawn(&stored), [0x2a, 0x7b, 0x9d], "the stored numbers are not the numbers of the color on screen");
+        let node = rect(&mut app, 10);
+        app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null, "params": {"color": stored}})).unwrap();
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+
+        app.run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+        assert_eq!(shown(&app), drawn(&stored));
+        set(&mut app, "opacity", json!(40));
+        ok(&mut app);
+        let edited = params(&app, node);
+        assert_eq!((edited["opacity"].as_f64(), &edited["color"]), (Some(40.0), &stored));
+
+        app.run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+        set(&mut app, "color", json!([0.2, 0.4, 0.6]));
+        ok(&mut app);
+        assert_eq!(drawn(&params(&app, node)["color"]), [0x33, 0x66, 0x99], "the effect draws the picked color");
+
+        let other = rect(&mut app, 120);
+        app.last_effect = Some((effect.into(), json!({"color": stored})));
+        app.run("effect.last", json!({})).unwrap();
+        assert_eq!(shown(&app), drawn(&stored));
+        set(&mut app, "opacity", json!(30));
+        ok(&mut app);
+        let applied = params(&app, other);
+        assert_eq!((applied["opacity"].as_f64(), &applied["color"]), (Some(30.0), &stored), "Last Effect applies the last color");
+    }
+
+    /// OK keeps a color that nobody edits, also when the drawing got another RGB profile while the dialog was open.
+    #[test]
+    fn a_new_rgb_profile_under_the_dialog_keeps_an_unedited_color() {
+        use vectorcraft_color::cms;
+
+        if !crate::testing::in_own_process("dialogs::effect::tests::a_new_rgb_profile_under_the_dialog_keeps_an_unedited_color") {
+            return;
+        }
+        let (effect, stored) = ("stylize.outerGlow", json!("#2a7b9d"));
+        let mut app = app();
+        app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        let node = rect(&mut app, 10);
+        app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null, "params": {"color": stored}})).unwrap();
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        app.run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+        effect_frame(&mut app);
+        set(&mut app, "opacity", json!(40));
+        ok(&mut app);
+        let edited = params(&app, node);
+        assert_eq!((edited["opacity"].as_f64(), &edited["color"]), (Some(40.0), &stored));
+    }
+
     /// Chooses `effect` as the Effect menu does, with nothing but the effect's ID, and answers Edit to the question.
     fn edit_from_the_menu(app: &mut VectorcraftApp, effect: &str) {
         assert_eq!(app.run("effect.dialog", json!({"effect": effect})).unwrap(), json!({"pending": "effectExists"}));

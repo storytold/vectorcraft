@@ -199,7 +199,7 @@ pub struct HollowCorners {
 
 impl HollowCorners {
     fn new(widgets: Vec<(Point, DataColor)>) -> Self {
-        HollowCorners { common: Common::new(), widgets }.label("Live Corners not picked")
+        HollowCorners { common: Common::new(), widgets }.label(tl!("Live Corners not picked"))
     }
 }
 
@@ -243,7 +243,7 @@ impl Component for HollowCorners {
     }
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
-        access.description("Live Corners not picked");
+        access.description(tl!("Live Corners not picked"));
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> Response {
@@ -467,7 +467,7 @@ pub struct CornerHover {
 
 impl CornerHover {
     fn new(cut: craft_geom::BezPath, color: DataColor) -> Self {
-        CornerHover { common: Common::new(), cut, color }.label("Corner highlight")
+        CornerHover { common: Common::new(), cut, color }.label(tl!("Corner highlight"))
     }
 }
 
@@ -505,7 +505,7 @@ impl Component for CornerHover {
     }
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
-        access.description("Corner highlight");
+        access.description(tl!("Corner highlight"));
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> Response {
@@ -535,7 +535,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &craft::u
             CornerHover::new(cut, color).show_at(ui, rect);
         }
         for (at, (color, xf, targets)) in corners(app, tool, space.view.zoom).into_iter().flatten().enumerate() {
-            CornerWidgets::new("Live Corners", Bind::given(targets))
+            CornerWidgets::new(tl!("Live Corners"), Bind::given(targets))
                 .id_salt(at)
                 .reach(TransformReach::Shown)
                 .color(color)
@@ -571,7 +571,7 @@ pub(super) fn show_hollow_corners(app: &VectorcraftApp, ui: &mut egui::Ui, space
 fn show_box(ui: &mut egui::Ui, rect: egui::Rect, b: &ShownBox, handle_side: f32) {
     let state = BoxState::new(b.obox.corners().map(doc_point), doc_point(b.obox.center()));
     let r = b.obox.rect;
-    TransformBox::new("Bounding box", Bind::given(state), Rect::new(r.x0, r.y0, r.x1, r.y1), 0.0)
+    TransformBox::new(tl!("Bounding box"), Bind::given(state), Rect::new(r.x0, r.y0, r.x1, r.y1), 0.0)
         .reach(TransformReach::Shown)
         .reference_point(false)
         .color(b.color)

@@ -8,6 +8,7 @@ use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Scatter};
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
+use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
 use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{
@@ -112,7 +113,8 @@ fn type_in_symbols_becomes_outlines_once_in_the_definition() {
 }
 
 /// Type in a pattern's tile, a graph design, a brush's art and an envelope in a symbol becomes
-/// outlines, and each definition keeps its name and its size.
+/// outlines, and each definition keeps its name and its size, and the brush what this version can't read
+/// of it.
 #[test]
 fn type_in_patterns_designs_brushes_and_envelopes_becomes_outlines() {
     let mut d = Document::new(200.0, 200.0);
@@ -125,9 +127,23 @@ fn type_in_patterns_designs_brushes_and_envelopes_becomes_outlines() {
     d.patterns.push(PatternDef { tile: back, ..PatternDef::new("Words", vec![Arc::new(tile)]) });
     let art = Arc::new(card(&mut d));
     d.graph_designs.push(GraphDesign { name: "Coin".into(), art });
-    let scatter = Scatter { art: card(&mut d), ..Scatter::default() };
+    let mut under = square(&mut d, back, Color::WHITE);
+    // A copy of a connector is attached to nothing.
+    under.extras_mut().connector = Some(Connector {
+        route: Route::Straight,
+        start: Some(Binding { object: d.alloc_id(), port: Port::Left }),
+        end: None,
+        keep_copied_route: false,
+    });
+    let over = label(&mut d, "Hi", (20.0, 60.0), Color::BLACK);
+    let scatter = Scatter { art: group(&mut d, vec![under, over]), ..Scatter::default() };
     let brush = Brush { name: "Stamp".into(), kind: BrushKind::Scatter(scatter) };
-    d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), json!([brush]));
+    // Its entry, its art and the connector in the art have a field that this version doesn't have.
+    let mut entry = json!(brush);
+    entry["later"] = json!(1);
+    entry["art"]["later"] = json!(2);
+    entry["art"]["kind"]["children"][0]["later"] = json!(3);
+    d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), json!([entry]));
     let word = label(&mut d, "Hi", (0.0, 40.0), Color::BLACK);
     let envelope = bent(&mut d, word);
     add_symbol(&mut d, "Bent", envelope);
@@ -139,9 +155,12 @@ fn type_in_patterns_designs_brushes_and_envelopes_becomes_outlines() {
     assert_eq!(warnings, Vec::<String>::new());
     assert_eq!(count(&out, is_type), 0, "no type left");
     assert_eq!(count(&out, |n| matches!(n.kind, NodeKind::Envelope { .. })), 1, "the envelope stays live");
-    let library = vectorcraft_brush::parse_library(&out.unknown[vectorcraft_brush::DOC_KEY]);
+    let stored = &out.unknown[vectorcraft_brush::DOC_KEY];
+    let library = vectorcraft_brush::parse_library(stored);
     let [stamp] = &library[..] else { panic!("one brush: {library:?}") };
     assert_eq!(stamp.name, "Stamp");
+    assert_eq!([&stored[0]["later"], &stored[0]["art"]["later"]], [&json!(1), &json!(2)]);
+    assert_eq!(stored[0]["art"]["kind"]["children"][0]["later"], json!(3));
     let mut kinds = BTreeMap::new();
     for art in stamp.art() {
         assert_eq!(art.geometric_bounds(), Some(back));

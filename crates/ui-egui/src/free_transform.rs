@@ -81,12 +81,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -
     let at = canvas.min + Vec2::splat(Env::of(ui).tokens.space.gap.section);
     let mut set: Option<(&str, Value)> = None;
     let mut shown_at = None;
-    let _ = Popover::new("Free Transform", Bind::given(true))
+    let _ = Popover::new(tl!("Free Transform"), Bind::given(true))
         .content_surface()
         .overlay(|_| Overlay::floating().modeless().bounds(canvas).placed_at(at))
         .show(ui, |ui, _| {
-            let bar =
-                Bar::new("Free Transform", BarKind::Tool).surface(SurfaceKind::Floating).rows(NonZeroU8::MIN.saturating_add(3)).show(ui, |ui, _| {
+            let bar = Bar::new(tl!("Free Transform"), BarKind::Tool).surface(SurfaceKind::Floating).rows(NonZeroU8::MIN.saturating_add(3)).show(
+                ui,
+                |ui, _| {
                     if let Some(on) = constrain_toggle(ui, constrain, &mode) {
                         set = Some(("constrain", json!(on)));
                     }
@@ -94,7 +95,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -
                     if let Some(picked) = mode_buttons(ui, &mode) {
                         set = Some(("mode", json!(picked)));
                     }
-                });
+                },
+            );
             shown_at = Some(bar.output.response.rect);
         });
     if let Some((key, value)) = set

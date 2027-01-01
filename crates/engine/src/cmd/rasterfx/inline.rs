@@ -13,7 +13,7 @@ use vectorcraft_doc::depth::MAX_DEPTH;
 use vectorcraft_doc::{Document, InlinePlacement, Node, NodeKind};
 use vectorcraft_render::effects;
 
-use super::report::FlattenReport;
+use super::report::{FlattenReport, KeptPlates};
 use super::{hidden, holds_raster_clip, reserve_stage_images, staged};
 
 /// The symbols that staging has made for inline graphics.
@@ -79,8 +79,7 @@ struct Key {
     /// The symbols whose placed art is around the type.
     around: Vec<String>,
     placement: [u64; 6],
-    /// Whether the images keep spot inks on plates, which those in opacity masks do not.
-    plates: bool,
+    plates: KeptPlates,
     groups_live: bool,
 }
 
@@ -121,7 +120,7 @@ pub(super) fn staged_graphics(out: &mut Document, n: &mut Node, report: &mut Fla
             symbol: symbol.to_owned(),
             around: report.placed_symbols.clone(),
             placement: effects::inline_placement_key(placement, moves),
-            plates: !report.spot_plates.is_empty(),
+            plates: report.kept_plates(),
             groups_live: report.groups_live,
         };
         let places = report.live_raster.placements;
@@ -200,7 +199,7 @@ fn staged_symbol_art(
     let mut budget = report.live_raster;
     let mut art = source.clone();
     placement.place(&mut art);
-    if objects > report.live_left || reserve_stage_images(out, &art, 1, Some(&report.spot_plates), &mut budget).is_none() {
+    if objects > report.live_left || reserve_stage_images(out, &art, 1, report.spot_plates.as_ref(), &mut budget).is_none() {
         report.record_staging_fallback(n);
         return None;
     }
