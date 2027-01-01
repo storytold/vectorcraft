@@ -310,11 +310,11 @@ fn strings(source: &Source, regions: &[Span]) -> Vec<String> {
     found
 }
 
-/// The names and the texts of the constants outside the test code in `regions` that are strings.
+/// The names and the texts of each `const` and `static` outside the test code in `regions` that is a string.
 fn constants(source: &Source, regions: &[Span]) -> Vec<(String, String)> {
     let m = &source.m;
-    let read = |at: usize| {
-        let from = skip_ws(m, at + "const".len());
+    let read = |after: usize| {
+        let from = skip_ws(m, after);
         let to = from + m[from..].iter().take_while(|&&c| is_ident(c)).count();
         let end = statement_end(m, to);
         let equals = to + m[to..end].iter().position(|&c| c == b'=')?;
@@ -326,7 +326,8 @@ fn constants(source: &Source, regions: &[Span]) -> Vec<(String, String)> {
             _ => None,
         }
     };
-    words(m, b"const", 0, m.len()).into_iter().filter(|&at| !in_regions(regions, at)).filter_map(read).collect()
+    let declared = |keyword: &'static [u8]| words(m, keyword, 0, m.len()).into_iter().map(move |at| at + keyword.len());
+    declared(b"const").chain(declared(b"static")).filter(|&after| !in_regions(regions, after)).filter_map(read).collect()
 }
 
 /// The places in `expected` of the messages that `text`, a string of `krate`, gives.
@@ -663,6 +664,12 @@ mod pdf {
         let (declared, used) = constant.split_at(constant.find("fn f").unwrap());
         assert!(gives(FROM_PDF, &[(EPS, used), ("crates/eps-read/src/notes.rs", declared)]), "a constant of the crate");
         assert!(!gives(FROM_PDF, &[(EPS, used), ("crates/eps/src/notes.rs", declared)]), "a constant of another crate");
+        for (declaration, given) in
+            [("static FROM_PDF_PART: &str", true), ("static FROM_PDF_PART: &'static str", true), ("static mut FROM_PDF_PART: &str", false)]
+        {
+            let src = constant.replace("const FROM_PDF_PART: &str", declaration);
+            assert_eq!(gives(FROM_PDF, &[(EPS, &src)]), given, "{src}");
+        }
         for src in [
             "const NOTE: &str = concat!(\"the file's layers weren't read ({why}): \", \"they come from its PDF part\");\n",
             "const NOTE: &str = \"the file's layers weren't read ({why}): \\\n    they come from its PDF part\";\n",

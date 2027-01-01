@@ -19,13 +19,16 @@
 //! counts only while the fonts stay the same. In the crates of the interface, the rule also reports a
 //! test that sends the event of a pointer move ([`MOVES`]) and then asks a tool for that object
 //! ([`ASKS`]), itself or through functions of its file, when nothing waits for the scan before the
-//! first move.
+//! first move. A move that the test compares with something, as in `matches!(kind, PointerKind::Move)`, is none that it
+//! sends.
 //!
 //! A test that calls a function of another file with `settle` or `steady` in its name
 //! (`settled_app()`) is not reported.
 
 use super::document_date::{Code, Source, Span};
+use super::double_borrow::last_word;
 use super::flow::{Callable, callables, path_start};
+use super::name_scopes::binders;
 use super::{
     File, Hit, Rule, TestFn, calls_at, contains, enclosing_open, in_regions, in_stringify, is_ident, let_pattern_end, matching, norm, skip_ws,
     split_args, statement_end, statement_start, words,
@@ -126,7 +129,36 @@ fn asks(source: &Source, all: &[Callable], mut after: Vec<Code>) -> bool {
     run.iter().any(|code| calls_at(m, code.body.0, code.body.1).iter().any(|(_, name, _)| ASKS.contains(&name.as_str())))
 }
 
-/// The first place where `code` names the event of a pointer move, by its path or after a `use`.
+/// Whether the code from `from` on compares something with the event at `at`, and does not send it: the event is in the
+/// pattern of a `let`, of a `match` arm or of a `matches!`, beside a `==` or a `!=`, or a value of an `assert_eq!`.
+fn is_compared(m: &[u8], from: usize, at: usize) -> bool {
+    let is_operator = |code: &[u8]| code.starts_with(b"==") || code.starts_with(b"!=");
+    let head = m[..path_start(m, at)].trim_ascii_end();
+    let name = at + m[at..].iter().take_while(|&&c| is_ident(c)).count();
+    let end = matching(m, name).filter(|_| m[name] == b'(').map_or(name, |close| close + 1);
+    if is_operator(&m[head.len().saturating_sub(2)..head.len()]) || is_operator(&m[skip_ws(m, end)..]) {
+        return true;
+    }
+    let in_let = words(m, b"let", from, at).into_iter().any(|own| at < let_pattern_end(m, own + "let".len()));
+    if in_let || binders(m).arms().iter().any(|arm| arm.start <= at && at < arm.arrow) {
+        return true;
+    }
+    let mut is_sent = false;
+    for open in std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).take_while(|&open| open >= from) {
+        let head = m[..open].trim_ascii_end();
+        let is_macro = head.ends_with(b"!");
+        let name = last_word(head.strip_suffix(b"!").unwrap_or(head));
+        let in_first = || split_args(m, open + 1, matching(m, open).unwrap_or(m.len())).first().is_some_and(|&(_, to)| at < to);
+        if is_macro && (name == b"matches" && !in_first() || !is_sent && (name.ends_with(b"assert_eq") || name.ends_with(b"assert_ne"))) {
+            return true;
+        }
+        // `Some(…)` holds the event, and a function gets it.
+        is_sent |= !is_macro && name.first().is_some_and(u8::is_ascii_lowercase);
+    }
+    false
+}
+
+/// The first place where `code` names the event of a pointer move to send it, by its path or after a `use`.
 fn moves(source: &Source, code: Code) -> Option<usize> {
     let m = source.m;
     let (from, to) = code.body;
@@ -135,7 +167,7 @@ fn moves(source: &Source, code: Code) -> Option<usize> {
         let paths = words(m, name.as_bytes(), from, to).into_iter().map(|at| (at, &m[path_start(m, at)..at]));
         paths.filter(|(_, path)| path.is_empty() || path.ends_with(of.as_bytes())).map(|(at, _)| at)
     });
-    named.filter(|&at| !in_regions(&imports, at) && !in_stringify(m, from, to, at)).min()
+    named.filter(|&at| !in_regions(&imports, at) && !in_stringify(m, from, to, at) && !is_compared(m, from, at)).min()
 }
 
 /// The counters: a field of the menus, or a function without arguments.
@@ -413,6 +445,14 @@ mod tests {
                 "let hovered = |app: &mut App| outline_box(app, at).is_some();\nsend(&mut app, &[PointerKind::Move], at);\nassert!(hovered(&mut app));",
                 5,
             ),
+            // A move that the test sends after it compared one, or while it compares something else.
+            (
+                "assert!(matches!(kind, PointerKind::Move));\nsend(&mut app, &[PointerKind::Move], at);\nassert!(outline_box(&mut app, at).is_some());",
+                5,
+            ),
+            ("assert!(matches!(sent(&mut app, PointerKind::Move), Some(_)));\nassert!(outline_box(&mut app, at).is_some());", 4),
+            ("assert_eq!(sent(&mut app, PointerKind::Move), 1);\nassert!(outline_box(&mut app, at).is_some());", 4),
+            ("match kind {\nKind::Mouse => send(&mut app, &[PointerKind::Move], at),\n_ => {}\n}\nassert!(outline_box(&mut app, at).is_some());", 5),
         ] {
             assert_eq!(hovered(CANVAS, body, ""), [line], "{body}");
         }
@@ -431,6 +471,14 @@ mod tests {
             "send(&mut app, &[PointerKind::Move], at);\nassert!(app.session.active().is_some());",
             "assert!(outline_box(&mut app, at).is_none());\nsend(&mut app, &[PointerKind::Move], at);\nassert!(app.session.active().is_some());",
             "app.run_tool(Tool::Move);\nassert!(outline_box(&mut app, at).is_some());",
+            // The test compares an event with a move, and sends none.
+            "assert!(matches!(event.kind, PointerKind::Move));\nassert!(outline_box(&mut app, at).is_some());",
+            "assert!(matches!(events.last(), Some(Event::PointerMoved(_))));\nassert!(outline_box(&mut app, at).is_some());",
+            "assert!(event.kind == PointerKind::Move);\nassert!(outline_box(&mut app, at).is_some());",
+            "assert!(PointerKind::Move != event.kind);\nassert!(outline_box(&mut app, at).is_some());",
+            "assert_eq!(kinds.last(), Some(&PointerKind::Move));\nassert!(outline_box(&mut app, at).is_some());",
+            "if let Some(Event::PointerMoved(to)) = events.last() {\nassert!(outline_box(&mut app, *to).is_some());\n}",
+            "match event.kind {\nPointerKind::Down | PointerKind::Move => {}\n_ => panic!(),\n}\nassert!(outline_box(&mut app, at).is_some());",
         ] {
             assert!(hovered(CANVAS, body, "").is_empty(), "{body}");
         }

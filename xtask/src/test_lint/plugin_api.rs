@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::expected_error::{expects_error, statement_around};
+use super::expected_error::{statement_around, taken_by};
 use super::flow::{Span, unborrowed};
 use super::loops::test_only;
 use super::{
@@ -108,11 +108,16 @@ pub(super) fn hits(file: &File, module_cfgs: &[String], levels: &Levels) -> Vec<
         let Some(note) = Manifest::of(text).and_then(|manifest| manifest.fault(levels)) else { continue };
         // The test can change a manifest in a `let mut` before it installs the plug-in.
         let first = skip_ws(&file.m, statement_around(&file.m, at).0);
-        if file.m[first..].starts_with(b"let mut ") || expects_error(file, (at, end + 1)) {
+        if file.m[first..].starts_with(b"let mut ") {
             continue;
         }
+        let Some(statements) = taken_by(file, (at, end + 1)) else { continue };
         let mut hit = file.hit(at, Rule::PluginApi, file.test_at(at), note);
         hit.last = file.lines.of(end);
+        // A change to one of them can take out the error that the test expected.
+        for (from, to) in statements {
+            hit.gates.extend(file.lines.of(skip_ws(&file.m, from))..=file.lines.of(to));
+        }
         hits.push(hit);
     }
     hits
@@ -275,7 +280,7 @@ fn entries(text: &str, m: &[u8], parts: &[Span]) -> Entries {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Ctx, lint_file};
+    use super::super::{Ctx, lint_file, touches};
     use super::{Hit, Levels, Rule, SOURCES};
 
     /// The hits of a file at `path` whose module inherits `cfgs`, with the levels of the app.
@@ -451,6 +456,17 @@ mod tests {
             ("", "assert_eq! { install(OLD), Err(\"level 8\") }"),
             ("", "[OLD].into_iter().map(install).collect::<Result<Vec<_>, _>>().unwrap_err();"),
             ("", "let caught = catch_unwind(|| { install(OLD).unwrap(); }); assert!(caught.is_err());"),
+            // It is said not to be taken.
+            ("", "assert!(!install(OLD).is_ok());"),
+            ("", "assert!(!(install(OLD).is_ok()));"),
+            ("", "assert!(install(OLD).is_ok() == false);"),
+            ("", "assert!(!!install(OLD).is_err());"),
+            ("", "assert_eq!(install(OLD).is_ok(), false);"),
+            ("", "assert_ne!(install(OLD).is_ok(), true, \"{says}\");"),
+            ("", "assert_eq!((1, install(OLD).is_ok()), (1, false));"),
+            ("", "assert!(!matches!(install(OLD), Ok(_)));"),
+            ("", "if !install(OLD).is_ok() { return; }"),
+            ("", "assert!(![OLD].iter().any(|old| install(old).is_ok()));"),
         ] {
             assert_eq!(hits_of_old(before, body), 0, "{before}\n{body}");
         }
@@ -483,9 +499,28 @@ mod tests {
             // Names that are no calls.
             ("", "install(OLD).unwrap_or_else(|err| panic!(\"{err}\"));"),
             ("", "let r = install(OLD); r.unwrap(); assert!(parse(r#\"{}\"#).is_err());"),
+            // It is said to give no error.
+            ("", "assert!(!install(OLD).is_err());"),
+            ("", "assert!(!(install(OLD).is_err()), \"{says}\");"),
+            ("", "assert!(install(OLD).is_err() == false);"),
+            ("", "assert_eq!(install(OLD).is_err(), false);"),
+            ("", "assert!(!matches!(install(OLD), Err(_)));"),
+            ("", "let done = install(OLD); assert!(!done.is_err());"),
+            ("", "assert!([OLD].iter().all(|old| install(old).is_ok()));"),
         ] {
             assert_eq!(hits_of_old(before, body), 1, "{before}\n{body}");
         }
+    }
+
+    #[test]
+    fn a_change_of_the_check_after_a_manifest_counts() {
+        const OLD: &str = r##"r#"{"id":"a","kind":"tool","api":7}"#"##;
+        let helper = "fn installs(old: &str) {\n    install(old).unwrap();\n}\n";
+        let src = format!("{helper}{}", in_test(&format!("let old = {OLD};\n    prepare();\n    installs(old);\n    finish();")));
+        let found = hits(&src);
+        assert_eq!(found.iter().map(|hit| hit.line).collect::<Vec<_>>(), [6]);
+        let counted: Vec<usize> = (1..=11).filter(|&line| touches(&found[0], Some(&[line].into()))).collect();
+        assert_eq!(counted, [2, 6, 8], "the manifest, the call and the line of the helper that takes it");
     }
 
     #[test]
@@ -497,6 +532,10 @@ mod tests {
             // The code does not tell whether the manifest or something else gives the error.
             ("fn refused(old: &str) { install(old); assert!(last().is_err()); }", "refused(OLD);"),
             ("fn refusal(says: &str) -> Installed { Err(says.to_owned()) }", "assert_eq!(install(OLD), refusal(\"level 8\"));"),
+            ("", "for (old, says) in [(OLD, false)] { assert_eq!(install(old).is_ok(), says); }"),
+            ("fn installs(old: &str) -> bool { install(old).is_ok() }", "assert!(!installs(OLD));"),
+            ("", "let done = install(OLD).is_ok(); assert!(!done);"),
+            ("", "assert!(install(OLD).is_ok() || is_old());"),
             ("", "with_plugin(OLD, || assert!(load().is_err())).unwrap();"),
             // Other code reads it from a file.
             ("", "let path = dir.join(\"a\"); std::fs::write(&path, OLD).unwrap(); assert!(load(&dir).is_err());"),
