@@ -1208,6 +1208,58 @@ fn art_at_no_opacity_is_left_out() {
     assert!(!art.images && art.warnings.is_empty(), "{:?}", art.warnings);
 }
 
+/// The art tells of a group when paths of it are written: also when only its brush art reaches the
+/// region, and not when it is the unpainted clipping path of a clip group, or when the clipping path
+/// around it encloses no area.
+#[test]
+fn the_painted_layers_tell_of_a_group_whose_paths_are_written() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    const RECT: Rect = Rect::new(20.0, 20.0, 80.0, 80.0);
+    let square = |fill: Paint| path(shapes::rectangle(RECT), fill, Paint::None, 0.0);
+    let line = |points: [(f64, f64); 3]| {
+        let mut p = craft_geom::BezPath::new();
+        p.move_to(points[0]);
+        p.line_to(points[1]);
+        p.line_to(points[2]);
+        PathData::from_bezpath(&p)
+    };
+    // Ids of their own, since the walk finds a group by its id.
+    let ids = std::cell::Cell::new(100);
+    let group = |children: Vec<Node>, clip: bool| {
+        let with_id = |mut n: Node| {
+            if n.id == NodeId(0) {
+                ids.set(ids.get() + 1);
+                n.id = NodeId(ids.get());
+            }
+            Arc::new(n)
+        };
+        let group = Node::new(NodeId(0), NodeKind::Group { children: children.into_iter().map(with_id).collect(), clip });
+        Arc::unwrap_or_clone(with_id(group))
+    };
+    let mut brushed = path(line([(-7.0, 20.0), (-7.0, 50.0), (-7.0, 80.0)]), Paint::None, red(), 1.0);
+    let mut look = Appearance::basic(Paint::None, red(), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Dots".into());
+    brushed.appearance = look.into();
+    let mut unpainted = group(vec![square(Paint::None), square(Paint::None)], false);
+    unpainted.extras_mut().clip_intersect = true;
+    let clip_by = |middle: f64| path(line([(10.0, 40.0), (50.0, middle), (90.0, 60.0)]), Paint::None, Paint::None, 0.0);
+    let art = path(shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), red(), Paint::None, 0.0);
+    for (what, node, written, told) in [
+        ("a group", group(vec![square(red())], false), true, true),
+        ("a path", square(red()), true, false),
+        ("brush art of a path left of the region", group(vec![brushed], false), true, true),
+        ("a group as the clipping path", group(vec![unpainted, square(red())], true), true, false),
+        ("a group in a bent clipping path", group(vec![clip_by(80.0), group(vec![square(red())], false)], true), true, true),
+        ("a group in a straight clipping path", group(vec![clip_by(50.0), group(vec![square(red())], false)], true), false, false),
+    ] {
+        let mut d = doc_with(100.0, 100.0, vec![node]);
+        store(&mut d, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art: art.clone(), ..Default::default() }) }]);
+        let art = painted_layers(&d, d.artboards[0].rect).unwrap();
+        assert_eq!(art.layers.iter().any(|(_, painted)| !painted.is_empty()), written, "{what}: {:?}", art.layers);
+        assert_eq!(art.groups, told, "{what}");
+    }
+}
+
 /// A brushed stroke without a paint writes no brush art, on a path and on type, and the blending
 /// mode of a fill or stroke without a paint gives no warning. With a paint the art is written.
 #[test]

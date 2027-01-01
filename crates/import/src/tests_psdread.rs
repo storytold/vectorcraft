@@ -80,6 +80,68 @@ fn a_profile_too_large_to_use_stays_on_disk() {
     }
 }
 
+/// A merged image that ends early, in its last channel here, is told in the image's note. A file whose
+/// merged image is whole, or that ends before it, has none.
+#[test]
+fn a_merged_image_cut_short_is_noted() {
+    use super::psdread::{MERGED_CUT_SHORT, merged_cut_short};
+    let plain = raw(&[&[200; 4], &[100; 4], &[50; 4], &[255; 4]]);
+    // PackBits: the length of each of the 8 rows, then each row as one run.
+    let mut packed = vec![0, 1];
+    packed.extend([0, 2].repeat(8));
+    [200, 100, 50, 255].iter().for_each(|v| packed.extend([255, *v].repeat(2)));
+    // Zipped, with bytes that don't compress, so that a cut near the end leaves the colors whole.
+    use std::io::Write as _;
+    let mut encoder = flate2::write::ZlibEncoder::new(vec![0, 2], flate2::Compression::none());
+    encoder.write_all(&plain[2..]).unwrap();
+    encoder.flush().unwrap();
+    // Without the end of the stream, whose checksum isn't a part of the picture.
+    let mut zipped = encoder.get_ref().clone();
+    zipped.truncate(zipped.windows(4).rposition(|w| w == [255; 4]).unwrap() + 4);
+    for (what, image) in [("raw", &plain), ("PackBits", &packed), ("zip", &zipped)] {
+        let whole = psd(1, 4, (2, 2), 8, 3, &[], &[], &[], image);
+        assert_eq!(raster_image(&whole).unwrap().note, None, "{what}");
+        let cut = &whole[..whole.len() - 1];
+        assert_eq!(raster_image(cut).unwrap().note.as_deref(), Some(MERGED_CUT_SHORT), "{what}");
+        assert!(super::load::is_loss(MERGED_CUT_SHORT));
+        let none = &whole[..whole.len() - image.len()];
+        assert!(!merged_cut_short(none).unwrap(), "{what}");
+    }
+    // Zipped data that ends early in a picture larger than decoding may take, which is not decoded.
+    let huge = psd(1, 4, (30_000, 30_000), 8, 3, &[], &[], &[], &zipped);
+    assert!(u64::from(30_000u32).pow(2) * 4 > PsdSource::from(&huge).raster_allowance());
+    assert!(merged_cut_short(&huge).unwrap());
+
+    // Cut inside the row lengths.
+    let whole = psd(1, 4, (2, 2), 8, 3, &[], &[], &[], &packed);
+    assert!(merged_cut_short(&whole[..whole.len() - packed.len() + 6]).unwrap());
+
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    let zipped = psd(1, 4, (2, 2), 8, 3, &[], &[], &[], &zipped);
+    let file = PsdSource::from(&zipped);
+    token.cancel();
+    let result = vectorcraft_doc::cancel::scope(&token, None, || merged_cut_short(&file));
+    assert!(matches!(result, Err(vectorcraft_doc::cancel::Cancelled)));
+    assert!(matches!(file.check(), Err(vectorcraft_doc::source::SourceError::Cancelled)));
+}
+
+#[test]
+fn packbits_psb_reports_a_cut_in_the_last_row() {
+    use super::psdread::{MERGED_CUT_SHORT, merged_cut_short};
+
+    let mut image = 1u16.to_be_bytes().to_vec();
+    image.extend(2u32.to_be_bytes().repeat(8));
+    for v in [200, 100, 50, 255] {
+        image.extend([255, v].repeat(2));
+    }
+    let whole = psd(2, 4, (2, 2), 8, 3, &[], &[], &[], &image);
+    let cut = &whole[..whole.len() - 1];
+    assert!(!merged_cut_short(whole.as_slice()).unwrap());
+    assert!(merged_cut_short(cut).unwrap());
+    assert_eq!(raster_image(&whole).unwrap().note, None);
+    assert_eq!(raster_image(cut).unwrap().note.as_deref(), Some(MERGED_CUT_SHORT));
+}
+
 #[test]
 fn cmyk_psd_native_budget_keeps_the_rgba_fallback_available() {
     let bytes = psd(1, 4, (2, 1), 16, 4, &[], &[], &[], &raw(&[&[0xff; 4], &[0xff; 4], &[0xff; 4], &[0; 4]]));

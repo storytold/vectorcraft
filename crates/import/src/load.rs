@@ -15,7 +15,7 @@ use vectorcraft_render::effects::pixel::LoadedTexture;
 use super::pcraftread::is_pcraft;
 use super::ppi::pt_per_px;
 use super::psdsource::PsdSource;
-use super::{EngineError, Result, in_order, jxlread, psdread};
+use super::{EngineError, Result, cut_short, in_order, jxlread, psdread};
 
 /// Can [`raster_image`] read the pixels of `kind`, an image format craft-image-codecs tells?
 pub(crate) fn reads_kind(kind: ImageFormat) -> bool {
@@ -43,8 +43,10 @@ pub struct RasterImage {
     /// the ICC profile of a PSD or PSB file that can't be used ([`psdread::samples_profile`],
     /// [`psdread::ink_profile_note`]), the extra channels of a TIFF besides its alpha
     /// ([`vectorcraft_doc::cmyk::tiff_channels_left_out`]), the strips or tiles of a TIFF whose file is
-    /// cut short, or the layer transparency of one past the limit ([`super::large_tiff::note`]). Also
-    /// that the resolution of a JPEG XL file was not looked for in all of it.
+    /// cut short, or the layer transparency of one past the limit ([`super::large_tiff::note`]), and that
+    /// a PNG, JPEG or GIF file ([`super::cut_short`]) or the merged image of a PSD or PSB file
+    /// ([`psdread::MERGED_CUT_SHORT`]) ends early. Also that the resolution of a JPEG XL file was not
+    /// looked for in all of it.
     pub note: Option<String>,
     /// An image of RGB or CMYK samples whose file embeds an ICC profile that `blob`, written again
     /// from those samples, doesn't carry: it is damaged, or a profile of other colors
@@ -257,17 +259,38 @@ fn box_image(bytes: &[u8], ppi: Option<(f64, f64)>, allowance: u64) -> Result<Ra
 pub(super) fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64) -> Result<RasterImage> {
     let mut img = decode_raster(bytes, shared, most)?;
     if img.note.is_none() {
-        img.note = tiff_channels_note(bytes);
+        img.note = cut_short::note(bytes).map(str::to_string).or_else(|| tiff_channels_note(bytes));
     }
     Ok(img)
 }
+
+/// Does `note` ([`RasterImage::note`]) say that part of the picture is missing or was left out, so that
+/// writing the document over the file loses it?
+pub fn is_loss(note: &str) -> bool {
+    [
+        cut_short::PNG,
+        cut_short::JPEG,
+        cut_short::GIF,
+        psdread::MERGED_CUT_SHORT,
+        super::large_tiff::CUT_SHORT,
+        super::large_tiff::LAYERS_LEFT_OUT,
+        TIFF_CHANNEL,
+        TIFF_CHANNELS,
+    ]
+    .iter()
+    .any(|part| note.contains(part))
+}
+
+/// The note of a TIFF with one extra channel, and the end of that of one with more.
+const TIFF_CHANNEL: &str = "an extra channel of this TIFF image isn't shown";
+const TIFF_CHANNELS: &str = " extra channels of this TIFF image aren't shown";
 
 /// Describe the extra channels left out of a TIFF.
 pub(super) fn tiff_channels_note(bytes: &[u8]) -> Option<String> {
     match vectorcraft_doc::cmyk::tiff_channels_left_out(bytes) {
         0 => None,
-        1 => Some("an extra channel of this TIFF image isn't shown".into()),
-        n => Some(format!("{n} extra channels of this TIFF image aren't shown")),
+        1 => Some(TIFF_CHANNEL.into()),
+        n => Some(format!("{n}{TIFF_CHANNELS}")),
     }
 }
 
@@ -692,7 +715,9 @@ pub fn psd_image(file: &PsdSource<'_>) -> Result<RasterImage> {
 /// [`psd_image`] within `most` bytes when the file's [`PsdSource::raster_allowance`] is more.
 fn psd_image_within(file: &PsdSource<'_>, most: u64) -> Result<RasterImage> {
     let allowance = file.raster_allowance().min(most);
-    match psd_spot_image_within(file, &cms::active(), allowance) {
+    let spot = psd_spot_image_within(file, &cms::active(), allowance);
+    vectorcraft_doc::cancel::check()?;
+    match spot {
         Ok(Some(img)) => Ok(img),
         Ok(None) => psd_composite_within(file, allowance),
         Err(SpotError::Unavailable(error) | SpotError::Damaged(error)) if !file.is_readable() => Err(err(error)),
@@ -730,7 +755,8 @@ fn psd_spot_image_within(file: &PsdSource<'_>, cms: &cms::Cms, allowance: u64) -
         .ok_or_else(|| SpotError::Unavailable("the plates couldn't be stored".into()))?;
     let had_clip = path.is_some();
     let clip = path.filter(|_| blob.separated_clip().is_some());
-    let notes = [(had_clip && clip.is_none()).then_some(PSD_CLIP_LEFT_OUT), profile_note];
+    let cut_short = psdread::merged_cut_short(file).map_err(|e| SpotError::Unavailable(e.to_string()))?.then_some(psdread::MERGED_CUT_SHORT);
+    let notes = [cut_short, (had_clip && clip.is_none()).then_some(PSD_CLIP_LEFT_OUT), profile_note];
     let note = notes.into_iter().flatten().collect::<Vec<_>>().join(". ");
     Ok(Some(RasterImage {
         key: blob.content_key(),
@@ -752,8 +778,18 @@ pub fn psd_composite<'a>(file: impl Into<PsdSource<'a>>) -> Result<RasterImage> 
 }
 
 /// [`psd_composite`] within `most` bytes when the file's [`PsdSource::raster_allowance`] is more.
-/// Opaque CMYK whose inks don't fit is read in RGB within [`MAX_RASTER_ALLOC`] at most.
+/// Its note says when the file ends inside the merged image.
 fn psd_composite_within(file: &PsdSource<'_>, most: u64) -> Result<RasterImage> {
+    let mut img = psd_merged_within(file, most)?;
+    if psdread::merged_cut_short(file)? {
+        img.note = Some(std::iter::once(psdread::MERGED_CUT_SHORT.to_string()).chain(img.note.take()).collect::<Vec<_>>().join(". "));
+    }
+    Ok(img)
+}
+
+/// [`psd_composite_within`] without a look for the end of the file. Opaque CMYK whose inks don't fit is
+/// read in RGB within [`MAX_RASTER_ALLOC`] at most.
+fn psd_merged_within(file: &PsdSource<'_>, most: u64) -> Result<RasterImage> {
     let allowance = file.raster_allowance().min(most);
     let ppi = super::ppi::psd_resolution(file);
     if let Some(psdread::InkImage { image: mut native, note }) = psdread::decode_cmyk(file, allowance).map_err(err)? {
