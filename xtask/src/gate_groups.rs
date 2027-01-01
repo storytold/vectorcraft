@@ -503,9 +503,9 @@ mod tests {
                 "interface",
                 "ci group ${{ github.job }} tests\n",
                 "ci group ${{ github.job }}\n",
-                "the `interface` job has no `command: ${{ github.event_name",
+                "the `interface` job has no `command: ${{ (github.event_name",
             ),
-            ("interface", "}}cargo xtask ci group", "}}echo cargo xtask ci group", "the `interface` job has no `command: ${{ github.event_name"),
+            ("interface", "}}cargo xtask ci group", "}}echo cargo xtask ci group", "the `interface` job has no `command: ${{ (github.event_name"),
             ("engine", "\n  engine:\n", "\n  motor:\n", "missing `engine` job"),
             (
                 "engine",
