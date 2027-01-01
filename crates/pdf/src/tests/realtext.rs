@@ -632,9 +632,260 @@ fn numbers_at_a_deeper_list_level_are_written_as_text_where_the_canvas_draws_the
     assert_markers_in_place(&d, &back, &["1.", "1.", "2.", "2."], 0.1);
 }
 
+/// The glyphs of the type of `d` in the order drawn: each one's face and id, and where its origin is.
+fn drawn_glyphs(d: &Document) -> Vec<((u32, u32), Point)> {
+    let mut out = vec![];
+    d.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            out.extend(vectorcraft_text::layout(FontDb::global(), t).glyphs.iter().map(|g| ((g.font_id, g.gid), t.xf * g.xf * Point::ORIGIN)));
+        }
+    });
+    out
+}
+
+/// The type of `back`, the export of `d` reopened, draws the glyphs of `d` in their places.
+fn assert_same_glyphs(d: &Document, back: &Document, what: &str) {
+    let (want, got) = (drawn_glyphs(d), drawn_glyphs(back));
+    let ids = |glyphs: &[((u32, u32), Point)]| glyphs.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    assert_eq!(ids(&got), ids(&want), "{what}");
+    for ((id, at), (_, wanted)) in got.iter().zip(&want) {
+        assert!(at.distance(*wanted) < 0.1, "{what}: glyph {id:?} at {at:?} for {wanted:?}");
+    }
+}
+
+/// The text of the type of `d` in stretches of the same OpenType features, each with them.
+fn featured(d: &Document) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    d.walk(|n| {
+        let NodeKind::Text(t) = &n.kind else { return };
+        for run in &t.runs {
+            let features = run.style.features.join(" ");
+            match out.last_mut() {
+                Some((text, last)) if *last == features => text.push_str(&run.text),
+                _ => out.push((run.text.clone(), features)),
+            }
+        }
+    });
+    out
+}
+
+/// Old style figures, small capitals, a fraction, an ordinal and a discretionary ligature open as live
+/// type that draws the same glyphs in the same places, with the feature on the words that had it. The
+/// same figures without it in the same line have none. Standard ligatures stay disabled when they
+/// would prevent the discretionary ligature from forming. A ligature of small capitals keeps both
+/// features. The first glyph can identify its face even when an OpenType feature supplies its form.
+#[test]
+fn opentype_forms_come_back_with_their_features() {
+    use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, TYPED_LIGATURES_FAMILY, substitutions_in_text_font, typed_ligatures_font};
+    type Row = (&'static str, &'static [(&'static str, &'static str)]);
+    const SANS: &str = "Source Sans 3";
+    FontDb::global().add_font(substitutions_in_text_font().unwrap());
+    FontDb::global().add_font(typed_ligatures_font(TYPED_LIGATURES_FAMILY).unwrap());
+    let rows: [Row; _] = [
+        (SANS, &[("1984", "onum")]),
+        (SANS, &[("1984 ", ""), ("1984", "onum")]),
+        (SANS, &[("Hello World", "smcp")]),
+        (SANS, &[("1/2", "frac"), (" cup", "")]),
+        (SANS, &[("2a", "ordn")]),
+        (SANS, &[("plain 1/2", "")]),
+        (SUBSTITUTIONS_IN_TEXT_FAMILY, &[("xfiy", "dlig")]),
+        (SUBSTITUTIONS_IN_TEXT_FAMILY, &[("xcbiy", "-liga dlig")]),
+        (SUBSTITUTIONS_IN_TEXT_FAMILY, &[("ab", "")]),
+        (TYPED_LIGATURES_FAMILY, &[("xbb", "dlig smcp")]),
+    ];
+    for (family, runs) in rows {
+        let set = |features: &str| CharStyle {
+            font_family: family.into(),
+            features: features.split_whitespace().map(str::to_string).collect(),
+            ..style(24.0)
+        };
+        let mut t = TextObject::point(Point::new(20.0, 80.0), "", style(24.0));
+        t.runs = runs.iter().map(|(text, features)| TextRun::new(*text, set(features))).collect();
+        let d = doc(vec![t]);
+        let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+        let found = featured(&back);
+        let found: Vec<(&str, &str)> = found.iter().map(|(text, features)| (text.as_str(), features.as_str())).collect();
+        assert_eq!(found, runs);
+        assert_same_glyphs(&d, &back, &format!("{runs:?}"));
+    }
+}
+
+/// A discretionary ligature and the glyphs around it keep their positions when the ligature
+/// has its own tracking.
+#[test]
+fn a_ligature_keeps_its_own_tracking() {
+    use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+    let db = FontDb::global();
+    db.add_font(substitutions_in_text_font().unwrap());
+    let plain = CharStyle { font_family: SUBSTITUTIONS_IN_TEXT_FAMILY.into(), features: vec!["dlig".into()], ..style(24.0) };
+    let mut t = TextObject::point(Point::new(20.0, 80.0), "", plain.clone());
+    let tracked = CharStyle { tracking: 100.0, ..plain.clone() };
+    t.runs = vec![TextRun::new("x", plain.clone()), TextRun::new("fi", tracked), TextRun::new("y", plain)];
+    let d = doc(vec![t]);
+    let face = db.face(SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").unwrap();
+    let glyphs = drawn_glyphs(&d);
+    assert_eq!(glyphs.len(), 3);
+    assert_eq!(glyphs[1].0, (face.id(), face.glyph_for('W')));
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    assert_eq!(texts(&back), ["xfiy"]);
+    assert_same_glyphs(&d, &back, "tracking after a discretionary ligature");
+}
+
+/// A form that no OpenType feature of a character style gives, such as the small capital of a capital,
+/// opens as the glyph chosen for its character, each in a run of its own.
+#[test]
+fn a_form_without_a_style_feature_comes_back_as_the_glyph_of_its_character() {
+    let plain = CharStyle { font_family: "Source Sans 3".into(), ..style(24.0) };
+    let face = FontDb::global().face(&plain.font_family, &plain.font_style).unwrap();
+    let small = face.feature_glyphs(&[face.glyph_for('H')]).into_iter().find(|g| g.features == [(*b"c2sc", 1)]).unwrap();
+    let chosen = CharStyle { glyph_alternate: Some(face.choice('H', small.gid)), ..plain.clone() };
+    let mut t = TextObject::point(Point::new(20.0, 80.0), "", plain.clone());
+    t.runs = vec![TextRun::new("H", chosen.clone()), TextRun::new("H", chosen), TextRun::new("ot", plain)];
+    let d = doc(vec![t]);
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    assert_eq!(texts(&back), ["HHot"]);
+    assert_same_glyphs(&d, &back, "two small capitals for capitals");
+    let mut glyphs = vec![];
+    back.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            glyphs.extend(t.runs.iter().filter_map(|run| Some((run.text.clone(), run.style.glyph_alternate.as_ref()?.gid))));
+        }
+    });
+    assert_eq!(glyphs, [("H".to_string(), small.gid), ("H".to_string(), small.gid)]);
+}
+
+/// The marks of a vertical column open in their vertical forms, as vertical type, also next to a
+/// character of the column that has none and in a font whose cells are taller than an em. In level type
+/// of the same font they keep their usual glyphs.
+#[test]
+fn marks_of_vertical_type_come_back_in_their_vertical_forms() {
+    use vectorcraft_text::test_fonts::{TALL_PUNCTUATION_FAMILY, VERTICAL_PUNCTUATION_FAMILY, tall_punctuation_font, vertical_punctuation_font};
+    for font in [vertical_punctuation_font(true), tall_punctuation_font()] {
+        FontDb::global().add_font(font.unwrap());
+    }
+    for (family, text, vertical, mark) in [
+        (VERTICAL_PUNCTUATION_FAMILY, "！", true, 'I'),
+        (VERTICAL_PUNCTUATION_FAMILY, "！？", true, 'I'),
+        (VERTICAL_PUNCTUATION_FAMILY, "！L？", true, 'I'),
+        (VERTICAL_PUNCTUATION_FAMILY, "！？", false, '！'),
+        (TALL_PUNCTUATION_FAMILY, "！？", true, 'I'),
+    ] {
+        let st = CharStyle { font_family: family.into(), ..style(24.0) };
+        let face = FontDb::global().face(&st.font_family, &st.font_style).unwrap();
+        let t = TextObject { vertical, ..TextObject::point(Point::new(200.0, 60.0), text, st) };
+        let what = format!("{text} in {family}, vertical: {vertical}");
+        let d = doc(vec![t]);
+        assert_eq!(drawn_glyphs(&d).first().map(|((_, gid), _)| *gid), Some(face.glyph_for(mark)), "{what}: the form of the first mark");
+        let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+        assert_eq!(texts(&back).concat(), text, "{what}");
+        assert_same_glyphs(&d, &back, &what);
+        let mut upright = vec![];
+        back.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind
+                && t.plain_text().contains(['！', '？'])
+            {
+                upright.push(t.vertical);
+            }
+        });
+        upright.dedup();
+        assert_eq!(upright, [vertical], "{what}: how the marks are set");
+    }
+}
+
+/// A vertical glyph choice stays on a horizontal baseline at the start, middle, or end of a line.
+#[test]
+fn vertical_forms_stay_on_a_horizontal_baseline() {
+    use vectorcraft_text::test_fonts::{VERTICAL_PUNCTUATION_FAMILY, vertical_punctuation_font};
+    let db = FontDb::global();
+    db.add_font(vertical_punctuation_font(true).unwrap());
+    let plain = CharStyle { font_family: VERTICAL_PUNCTUATION_FAMILY.into(), ..style(24.0) };
+    let face = db.face(VERTICAL_PUNCTUATION_FAMILY, "Regular").unwrap();
+    let gid = face.glyph_for('I');
+    let chosen = CharStyle { glyph_alternate: Some(face.choice('！', gid)), ..plain.clone() };
+    for text in ["L！L", "！L", "L！"] {
+        let mut t = TextObject::point(Point::new(20.0, 80.0), "", plain.clone());
+        t.runs = text.chars().map(|c| TextRun::new(c, if c == '！' { chosen.clone() } else { plain.clone() })).collect();
+        let d = doc(vec![t]);
+        assert!(drawn_glyphs(&d).iter().any(|(id, _)| *id == (face.id(), gid)), "{text}");
+        let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+        assert_eq!(texts(&back), [text]);
+        back.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                assert!(!t.vertical, "{text}");
+            }
+        });
+        assert_same_glyphs(&d, &back, text);
+    }
+}
+
+/// The marks of a column that are not evenly apart stay where they are.
+#[test]
+fn a_column_keeps_its_uneven_spaces() {
+    use vectorcraft_text::test_fonts::{VERTICAL_PUNCTUATION_FAMILY, vertical_punctuation_font};
+    FontDb::global().add_font(vertical_punctuation_font(true).unwrap());
+    let set = |tracking: f64| CharStyle { font_family: VERTICAL_PUNCTUATION_FAMILY.into(), tracking, ..style(24.0) };
+    let mut t = TextObject { vertical: true, ..TextObject::point(Point::new(200.0, 60.0), "", style(24.0)) };
+    t.runs = vec![TextRun::new("！", set(500.0)), TextRun::new("！？", set(0.0))];
+    let d = doc(vec![t]);
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    assert_eq!(texts(&back), ["！！？"]);
+    assert_same_glyphs(&d, &back, "a column with a wider space after its first mark");
+}
+
+/// An import looks for the forms of a limited number of glyphs. The characters of the glyphs past it open
+/// with their usual ones, and a note tells of them.
+#[test]
+fn forms_past_the_limit_of_an_import_are_noted() {
+    use crate::import_forms::{LOST_FORMS_NOTE, TEST_MAX_FORM_SEARCHES};
+    let figures = CharStyle { font_family: "Source Sans 3".into(), features: vec!["onum".into()], ..style(24.0) };
+    let bytes = pdf(&doc(vec![TextObject::point(Point::new(20.0, 80.0), "H1984", figures)]), false).bytes;
+    for (limit, runs, notes) in [(4, vec![("H1984", "onum")], 0), (3, vec![("H198", "onum"), ("4", "")], 1)] {
+        let old = TEST_MAX_FORM_SEARCHES.replace(limit);
+        // The import uses this thread's search limit.
+        let read = crate::import::read(&bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() });
+        TEST_MAX_FORM_SEARCHES.set(old);
+        let report = read.unwrap();
+        let found = featured(&report.document);
+        let found: Vec<(&str, &str)> = found.iter().map(|(text, features)| (text.as_str(), features.as_str())).collect();
+        assert_eq!(found, runs, "{limit} glyphs looked for");
+        let noted = report.warnings.iter().filter(|note| *note == LOST_FORMS_NOTE).count();
+        assert_eq!(noted, notes, "{limit} glyphs looked for: {:?}", report.warnings);
+    }
+}
+
+/// A ligature that live type cannot draw opens as its characters with one import note.
+#[test]
+fn an_unavailable_ligature_is_noted() {
+    use crate::import_forms::LOST_FORMS_NOTE;
+    use craft::pdf::write::backend as krilla;
+    use krilla::geom::Point as KPoint;
+    use krilla::page::PageSettings;
+    use krilla::text::{Font, GlyphId, KrillaGlyph};
+    use vectorcraft_text::test_fonts::{TYPED_LIGATURES_FAMILY, source_sans_gid, typed_ligatures_font};
+
+    let db = FontDb::global();
+    let bytes = typed_ligatures_font(TYPED_LIGATURES_FAMILY).unwrap();
+    db.add_font(bytes.clone());
+    let face = db.face(TYPED_LIGATURES_FAMILY, "Regular").unwrap();
+    let glyph = |gid, range| {
+        let advance = face.advance(gid) / face.units_per_em();
+        KrillaGlyph::new(GlyphId::new(gid), advance as f32, 0.0, 0.0, 0.0, range, None)
+    };
+    let glyphs = [glyph(face.glyph_for('x'), 0..1), glyph(u32::from(source_sans_gid('T').unwrap()), 1..3)];
+    let mut pdf = krilla::Document::new();
+    let mut page = pdf.start_page_with(PageSettings::from_wh(400.0, 300.0).unwrap());
+    let mut surface = page.surface();
+    surface.draw_glyphs(KPoint::from_xy(20.0, 80.0), &glyphs, Font::new(bytes.into(), 0).unwrap(), "xzz", 24.0, false);
+    surface.finish();
+    page.finish();
+    let bytes = pdf.finish().unwrap();
+    let report = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+    assert_eq!(texts(&report.document), ["xzz"]);
+    assert_eq!(report.warnings.iter().filter(|note| *note == LOST_FORMS_NOTE).count(), 1, "{:?}", report.warnings);
+}
+
 /// A number set in oldstyle figures (the first character's OpenType features) is written as its
-/// digits, though the character map gives the digits other glyphs. The reopened type has no
-/// OpenType features and sets lining figures, so only where each number starts is compared.
+/// digits, though the character map gives the digits other glyphs, and opens in the same figures.
 #[test]
 fn a_number_in_oldstyle_figures_is_written_as_its_digits() {
     let number = Some(ParaList::numbered(NumberStyle::Arabic));
@@ -654,6 +905,8 @@ fn a_number_in_oldstyle_figures_is_written_as_its_digits() {
     for (origins, digit) in marker_origins(&d).iter().zip(['1', '2']) {
         assert!(got.iter().any(|(c, p)| *c == digit && p.distance(origins[0]) < 0.1), "{digit} at {:?}: {got:?}", origins[0]);
     }
+    let figures = drawn_glyphs(&back).into_iter().filter(|(id, _)| *id == (one.font_id, one.gid)).count();
+    assert_eq!(figures, 1, "the oldstyle 1 of the first number");
 }
 
 /// A run shifted two billion points off its baseline is left out, as real text or outlines, and

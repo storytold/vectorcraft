@@ -7,6 +7,7 @@ use super::entry::{
     STROKES_KNOCK_OUT, TOO_MANY_OBJECTS, TYPE_STROKES_SHOW_FILLS,
 };
 use super::turns::is_layer_order_note;
+use crate::import_forms::LOST_FORMS_NOTE;
 use crate::import_image::{EXTERNAL_DATA, INCOMPLETE_INDEXED};
 use crate::import_transfer::TRANSFER_NOTE;
 use vectorcraft_doc::stroke_geometry::stretched::{MEAN_WEIGHTS, MEAN_WEIGHTS_MEMORY};
@@ -55,6 +56,7 @@ const LOSSES: &[&str] = &[
     EXTERNAL_DATA,
     IMAGE_SKIPPED,
     FONT_SKIPPED,
+    LOST_FORMS_NOTE,
     ACTUAL_TEXT_LIMIT,
     DEEP_MASKS,
     OVERPRINT_UNREAD,
@@ -96,6 +98,7 @@ mod tests {
             IMAGE_SKIPPED,
             INVISIBLE_TEXT_NOTE,
             FONT_SKIPPED,
+            LOST_FORMS_NOTE,
             ACTUAL_TEXT_LIMIT,
             "tiling patterns nested too deeply are imported as a flat grey",
             OVERPRINT_ZERO_MODE,

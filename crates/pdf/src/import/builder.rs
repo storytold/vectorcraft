@@ -27,6 +27,7 @@ use super::{
 };
 use crate::import_color::weighing;
 use crate::import_fonts::{FileProgram, program_facts};
+use crate::import_forms::{DrawnForm, FormSearch};
 use crate::import_reach::GlyphInk;
 use crate::import_scan::MAX_NESTING;
 use crate::import_text::{ApartLine, LineFacts, LineStrokes, StrokeOver, outlines_glyph, same_opacity};
@@ -178,6 +179,7 @@ impl<'p> Builder<'p> {
             matched: HashMap::new(),
             undecided: HashMap::new(),
             identified: HashMap::new(),
+            forms: FormSearch::new(),
             versions: HashMap::new(),
             mask: None,
             masked: Default::default(),
@@ -4471,17 +4473,41 @@ impl<'p> Builder<'p> {
         c
     }
 
-    /// The installed face that draws the PDF glyph for `c` in font `key`, whose name is that of `face`
-    /// ([`matching_face`]); `None` when none does. It is kept for the font once a glyph tells it. After
-    /// [`MAX_UNSURE_GLYPHS`] that told nothing it is the one nearest to any of them.
+    /// The form that glyph `o` of font `key` draws `text` in, when a feature of the installed face that
+    /// draws the font (the face of its name until its glyphs tell one) gives it.
+    fn glyph_form(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, text: &str) -> Option<Arc<DrawnForm>> {
+        if !DrawnForm::may_be_of(text) {
+            return None;
+        }
+        let face = match self.matched.get(&key) {
+            Some(face) => face.clone(),
+            None => self.font_name(key, o).face,
+        }?;
+        self.forms.find((key, o.glyph_id().to_u32()), &face, text, || o.outline())
+    }
+
+    /// The characters `text` of glyph `o` of font `key` as the glyph draws them ([`as_drawn`]), if it is
+    /// `level` on its line. A bracket drawn in its own form for vertical type keeps its character:
+    /// that form points up or down.
+    fn drawn_text(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, text: String, level: bool) -> String {
+        let drawn = as_drawn(text.clone(), || level.then(|| o.outline()));
+        let keeps = drawn != text && self.glyph_form(key, o, &text).is_some_and(|form| form.is_vertical());
+        if keeps { text } else { drawn }
+    }
+
+    /// The installed face that draws the PDF glyph `glyph` for `c` in font `key`, whose name is that of
+    /// `face` ([`matching_face`]); `None` when none does. It is kept for the font once a glyph tells it.
+    /// After [`MAX_UNSURE_GLYPHS`] that told nothing it is the one nearest to any of them.
     fn match_face(
         &mut self,
-        key: u128,
+        (key, glyph): (u128, u32),
         face: &Arc<vectorcraft_text::FontFace>,
         c: char,
         outline: &BezPath,
     ) -> Option<Arc<vectorcraft_text::FontFace>> {
-        let matched = match matching_face(face, c, outline) {
+        let in_form =
+            |face: &Arc<vectorcraft_text::FontFace>| self.forms.find((key, glyph), face, c.encode_utf8(&mut [0; 4]), || outline.clone()).is_some();
+        let matched = match matching_face(face, c, outline, in_form) {
             FaceMatch::Face(face) => Some(face),
             FaceMatch::Blank => {
                 self.undecided.entry(key).or_default();
@@ -4775,7 +4801,7 @@ impl<'p> Builder<'p> {
         let horizontal = self.fonts.get(&key).is_some_and(|f| f.vertical.is_none());
         let upright = !horizontal && width.is_some_and(|w| w.abs() <= 1.0);
         // Inside a span with replacement text, the glyph keeps the character of the file's map, to compare the two.
-        let text = as_drawn(text, || (!authored && !upright).then(|| o.outline()));
+        let text = self.drawn_text(key, o, text, !authored && !upright);
         let mut info = self.font_name(key, o);
         // A font the file doesn't carry is drawn with a stand-in: its glyphs can't tell which
         // style of the installed family it is, so the name decides.
@@ -4789,7 +4815,7 @@ impl<'p> Builder<'p> {
                 // shows nothing (invisible text) decides nothing: it takes the face of its name
                 // until one that can be compared does.
                 None => match comparable(&text, upright).filter(|_| paint.is_some()) {
-                    Some(c) => self.match_face(key, face, c, &o.outline()),
+                    Some(c) => self.match_face((key, glyph), face, c, &o.outline()),
                     None => {
                         self.undecided.entry(key).or_default();
                         Some(face.clone())
@@ -4816,6 +4842,7 @@ impl<'p> Builder<'p> {
             None if self.matched.contains_key(&key) => self.versions.entry(key).or_insert_with(|| named(&info.face)).clone(),
             None => named(&info.face),
         };
+        let form = (embedded && paint.is_some()).then(|| self.glyph_form(key, o, &text)).flatten();
         let (paint, opacity) = match paint {
             Some(p) => {
                 let (paint, opacity) = self.paint(p, stroke.is_some(), self.walked(true));
@@ -4841,7 +4868,7 @@ impl<'p> Builder<'p> {
         self.settle_face(&look);
         if authored {
             let stroke = drawn.and_then(|(_, stroke)| stroke);
-            self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: text, stroke, ctm, overprint, upright });
+            self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: text, stroke, ctm, overprint, upright, form });
             return true;
         }
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
@@ -4850,7 +4877,9 @@ impl<'p> Builder<'p> {
         // the column's centre (ISO 32000-1 §9.7.4.3); vertical type centres each glyph on the
         // column. Half an em only for a full-width glyph (#722).
         let vx = upright.then(|| self.fonts.get(&key).and_then(|f| f.vertical.as_ref()).map_or(500.0, |v| v.centre(glyph)));
-        let top = vx.map(|vx| m * kurbo::Point::new(vx, 880.0));
+        // A glyph in a vertical form can belong to a column even when the file uses horizontal advances.
+        let top =
+            vx.map(|vx| Upright { top: m * kurbo::Point::new(vx, 880.0), advance: None }).or_else(|| form.as_ref()?.upright(m, at.size, advance));
         // A horizontal line is gathered in visual order and put back in logical order as a whole:
         // a ligature's characters (lam-alef, lam-lam-heh) go in visual order too (#6072).
         // A font kept with the document shapes them in logical order.
@@ -4861,7 +4890,7 @@ impl<'p> Builder<'p> {
         let place = |line: &mut TextLine| {
             line.operator = operator;
             match top {
-                Some(top) => line.push_upright(&look, at, opacity, Upright { top }, &text),
+                Some(top) => line.push_upright(&look, at, opacity, top, &text),
                 None => line.push(&look, at, opacity, advance, &text),
             }
         };
@@ -4938,6 +4967,7 @@ impl<'p> Builder<'p> {
             ink.apply_affine(m);
             line.add_ink(&ink);
             line.has_painted_ink |= painted;
+            line.note_form(form);
         }
         true
     }
@@ -5541,6 +5571,7 @@ mod tests {
     use super::super::entry::TEST_MAX_KEPT_LENGTH;
     use super::super::state::rgba_png;
     use super::*;
+    use crate::import_forms::TEST_MAX_FORM_SEARCHES;
     use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
 
     #[test]
@@ -5562,7 +5593,7 @@ mod tests {
         with_builder(16, usize::MAX, |b| {
             let blank = BezPath::new();
             for _ in 0..MAX_UNSURE_GLYPHS {
-                let used = b.match_face(1, &face, ' ', &blank).expect("the named face stays in use");
+                let used = b.match_face((1, 1), &face, ' ', &blank).expect("the named face stays in use");
                 assert_eq!(used.id(), face.id());
                 assert!(!b.matched.contains_key(&1), "a blank glyph settled the style");
                 assert_eq!(b.undecided.get(&1).map(|(compared, _)| *compared), Some(0));
@@ -5570,9 +5601,27 @@ mod tests {
             let scale = 1000.0 / face.units_per_em();
             let ink = Affine::scale_non_uniform(scale, -scale) * db.outline(&face, face.glyph_for('H')).as_ref().clone();
             assert!(!ink.elements().is_empty());
-            b.match_face(1, &face, 'H', &ink).expect("the letter matches");
+            b.match_face((1, 2), &face, 'H', &ink).expect("the letter matches");
             assert_eq!(b.matched.get(&1).and_then(Option::as_ref).map(|f| f.id()), Some(face.id()));
         });
+    }
+
+    /// Matching a glyph's form identifies its face and caches the form for setting its character.
+    #[test]
+    fn the_form_that_tells_a_face_is_looked_for_once() {
+        let db = vectorcraft_text::FontDb::global();
+        let face = db.face("Source Sans 3", "Regular").unwrap();
+        let figure = face.feature_glyphs(&[face.glyph_for('1')]).into_iter().find(|g| g.features == [(*b"onum", 1)]).unwrap();
+        let scale = 1000.0 / face.units_per_em();
+        let ink = Affine::scale_non_uniform(scale, -scale) * db.outline(&face, figure.gid).as_ref().clone();
+        let old = TEST_MAX_FORM_SEARCHES.replace(1);
+        let (used, form, cut_short) = with_builder(16, usize::MAX, |b| {
+            let used = b.match_face((1, 5), &face, '1', &ink).map(|face| face.id());
+            let form = b.forms.find((1, 5), &face, "1", || panic!("the face match caches the form"));
+            (used, form.is_some(), b.forms.is_cut_short())
+        });
+        TEST_MAX_FORM_SEARCHES.set(old);
+        assert_eq!((used, form, cut_short), (Some(face.id()), true, false));
     }
 
     /// What `f` gives of a builder that has begun a page, with `objects` left and at most `length`

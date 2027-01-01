@@ -59,6 +59,7 @@ mod import;
 mod import_color;
 pub use import_color::RgbNumbers;
 mod import_fonts;
+mod import_forms;
 mod import_image;
 mod import_lines;
 mod import_mask;

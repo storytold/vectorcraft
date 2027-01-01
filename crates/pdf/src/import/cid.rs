@@ -176,10 +176,17 @@ pub(super) enum FaceMatch {
 /// The face of `face`'s family that draws the PDF glyph for `c`: `face` itself (or another version
 /// of it), or the style [`closest_face`] prefers (a variable font's named instances, or a family
 /// whose PostScript names don't tell its styles apart, draw a character differently in each style).
-pub(super) fn matching_face(face: &Arc<vectorcraft_text::FontFace>, c: char, embedded: &BezPath) -> FaceMatch {
+/// A glyph that a face gives for `c` with its OpenType features (an old style figure, a small
+/// capital), which `in_form` tells, is that face's too.
+pub(super) fn matching_face(
+    face: &Arc<vectorcraft_text::FontFace>,
+    c: char,
+    embedded: &BezPath,
+    in_form: impl Fn(&Arc<vectorcraft_text::FontFace>) -> bool,
+) -> FaceMatch {
     let matched = |face| if embedded.elements().is_empty() { FaceMatch::Blank } else { FaceMatch::Face(face) };
     let own = glyph_deviation(face, c, embedded);
-    if own == Some(0.0) {
+    if own == Some(0.0) || in_form(face) {
         return matched(face.clone());
     }
     let db = vectorcraft_text::FontDb::global();
@@ -192,7 +199,8 @@ pub(super) fn matching_face(face: &Arc<vectorcraft_text::FontFace>, c: char, emb
         if db.is_document_face(f.id()) {
             return None;
         }
-        glyph_deviation(&f, c, embedded).map(|d| (d, f))
+        let off = if in_form(&f) { Some(0.0) } else { glyph_deviation(&f, c, embedded) };
+        off.map(|d| (d, f))
     };
     let told = |(off, face)| (off, (off, face));
     let own = own.map(|off| told((off, face.clone())));
@@ -231,7 +239,7 @@ pub(crate) fn identify_glyph(face: &vectorcraft_text::FontFace, embedded: &BezPa
 
 /// Do outlines `a` and `b` draw the same segments, every point within `reach` (closing commands
 /// aside)?
-pub(super) fn same_shape(a: &BezPath, b: &BezPath, reach: f64) -> bool {
+pub(crate) fn same_shape(a: &BezPath, b: &BezPath, reach: f64) -> bool {
     let drawn = |p: &BezPath| p.elements().iter().filter(|e| !matches!(e, PathEl::ClosePath)).copied().collect::<Vec<_>>();
     let (a, b) = (drawn(a), drawn(b));
     let near = |p: kurbo::Point, q: kurbo::Point| (p - q).hypot() <= reach;
