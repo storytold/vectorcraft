@@ -222,7 +222,6 @@ swatch	[Registration]	[التسجيل]
 @msg	`anchor` needs `id`, the path the point is on	`anchor` يحتاج إلى `id`، وهو المسار الذي تقع عليه النقطة
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` يجب أن تكون صفيفة من أزواج [subpath, anchor]
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` يجب أن تسرد فهارس نقاط الإرساء (0، 1، 2…)، وليس {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` يجب أن تسرد فهارس نقاط الإرساء (0، 1، 2…)، وليس {v}
 @msg	`angle` cannot be {angle}: ±90 and ±270 degrees have no shear	`angle` لا يمكن أن تكون {angle}: الزاويتان ±90 و±270 درجة لا تنتجان أي إمالة
 @msg	`angle` must be a number	`angle` يجب أن تكون رقمًا
 @msg	`angle` must be from -180 to 180 degrees	`angle` يجب أن تكون من -180 إلى 180 درجة
@@ -230,7 +229,6 @@ swatch	[Registration]	[التسجيل]
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	`answer` لمربع حوار ملف البرنامج النصي يجب أن يكون أحد: once، always، deny، stop
 @msg	`answer` for the print question must be one of: print, cancel	`answer` لسؤال الطباعة يجب أن يكون أحد: print، cancel
 @msg	`answer` for this {_1} dialog must be one of: {_2}	`answer` لمربع الحوار {_1} هذا يجب أن يكون أحد: {_2}
-@msg	`answer` for this {kind} dialog must be one of: {_1}	`answer` لمربع الحوار {kind} هذا يجب أن يكون أحد: {_1}
 @msg	`answers[{i}]` {e}	`answers[{i}]` {e}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` تحتوي على أكثر من {MAX_ANSWERS} إجابة
 @msgplural	`answers` has {n} answer the script did not use|`answers` has {n} answers the script did not use	`answers` تحتوي على {n} إجابة لم يستخدمها البرنامج النصي|`answers` تحتوي على {n} إجابة لم يستخدمها البرنامج النصي|`answers` تحتوي على {n} إجابتين لم يستخدمهما البرنامج النصي|`answers` تحتوي على {n} إجابات لم يستخدمها البرنامج النصي|`answers` تحتوي على {n} إجابةً لم يستخدمها البرنامج النصي|`answers` تحتوي على {n} إجابة لم يستخدمها البرنامج النصي
@@ -385,7 +383,6 @@ swatch	[Registration]	[التسجيل]
 @msg	`fidelity` must be from {lo} to {hi} pt	يجب أن تكون قيمة `fidelity` من {lo} إلى {hi} pt
 @msg	`field` is not a string	`field` ليس سلسلة نصية
 @msg	`fields` holds {_1} items; at most {MAX_DIALOG_FIELDS}	يحتوي `fields` على {_1} عنصرًا؛ والحد الأقصى {MAX_DIALOG_FIELDS}
-@msg	`fields` holds {_1} items; at most {most}	يحتوي `fields` على {_1} عنصرًا؛ والحد الأقصى {most}
 @msg	`fields` is not a list	`fields` ليس قائمة
 @msg	`fields` takes the place of `field` and `value`	يحل `fields` محل `field` و`value`
 @msg	`file` must be a file plugin.list's failed names	يجب أن يكون `file` ملفًا من الأسماء التي فشلت في plugin.list
@@ -536,7 +533,6 @@ swatch	[Registration]	[التسجيل]
 @msg	`match` must be distance or channels	يجب أن تكون قيمة `match` distance أو channels
 @msg	`material` must be an object holding only `roughness` and `metallic`, each a number from 0 to 1	يجب أن يكون `material` كائنًا لا يحتوي إلا على `roughness` و`metallic`، وكل منهما رقم من 0 إلى 1
 @msg	`max` must be 1 to {MAX_SUGGESTIONS}	يجب أن تكون قيمة `max` من 1 إلى {MAX_SUGGESTIONS}
-@msg	`max` must be 1 to {MAX_WORDS}	يجب أن تكون قيمة `max` من 1 إلى {MAX_WORDS}
 @msg	`maxFuel` must be a whole number from 1 to {_1}	يجب أن يكون `maxFuel` عددًا صحيحًا من 1 إلى {_1}
 @msg	`maxLength` must be 1-{MAX_TEXT}, and the default no longer	يجب أن تكون قيمة `maxLength` بين 1 و{MAX_TEXT}، وألا تكون القيمة الافتراضية أطول منها
 @msg	`message` has {chars} characters; at most {MAX_CHARS} are allowed	يحتوي `message` على {chars} حرفًا؛ والحد الأقصى المسموح به {MAX_CHARS}
@@ -777,7 +773,6 @@ swatch	[Registration]	[التسجيل]
 @msg	`values` names a kind twice	تسمي `values` نوعًا مرتين
 @msg	`variations` must list different style ids of job {job}	يجب أن تسرد `variations` معرّفات أنماط مختلفة للمهمة {job}
 @msg	`version` must be 0 or {_1}	يجب أن تكون قيمة `version` إما 0 أو {_1}
-@msg	`version` must be 0 or {newest}	يجب أن تكون قيمة `version` إما 0 أو {newest}
 @msg	`version`, `description` or `author` is too long	`version` أو `description` أو `author` طويل جدًا
 @msg	`view` is smallThumb, mediumThumb, largeThumb, smallList or largeList	قيمة `view` هي smallThumb أو mediumThumb أو largeThumb أو smallList أو largeList
 @msg	`view` must be one of {_1}	يجب أن تكون قيمة `view` إحدى القيم {_1}
@@ -828,7 +823,6 @@ swatch	[Registration]	[التسجيل]
 @msg	`{_1}`: U+{_2} is a control character or past U+FFFF	`{_1}`: U+{_2} حرف تحكم أو بعد U+FFFF
 @msg	`{_1}`: {_2} is set in `{font}`, a composite font	`{_1}`: {_2} مضبوط بالخط `{font}`، وهو خط مركب
 @msg	`{_1}`: {msg}	`{_1}`: {msg}
-@msg	`{action}` is no save command	`{action}` ليس أمر حفظ
 @msg	`{area}` is no recovery area name	`{area}` ليس اسم منطقة استرداد
 @msg	`{base}` is larger than {_1} MB	`{base}` أكبر من {_1} ميغابايت
 @msg	`{base}` is not in the DCS file's folder	`{base}` ليس في مجلد ملف DCS
@@ -860,7 +854,6 @@ swatch	[Registration]	[التسجيل]
 @msg	`{GRAPHICS}` takes at most {MAX_GRAPHICS} graphics	يأخذ `{GRAPHICS}` {MAX_GRAPHICS} رسم كحد أقصى
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	يجب أن تكون قيمة {key} في `{GRAPHICS}` رقمًا من {lo} إلى {hi}
 @msg	`{GROUP_ACTION}` must be "save", "new" or "delete", not {action}	يجب أن يكون `{GROUP_ACTION}` إحدى القيم "save" أو "new" أو "delete"، وليس {action}
-@msg	`{GROUP_STORAGE}` must be true or false	يجب أن يكون `{GROUP_STORAGE}` إما true أو false
 @msg	`{id}` has no envelope dialog	لا يحتوي `{id}` على مربع حوار للظرف
 @msg	`{id}` is a tool: toolbar.addTool adds tools	`{id}` أداة: يضيف toolbar.addTool الأدوات
 @msg	`{id}` is finished (see learn.resetProgress)	تم إنهاء `{id}` (انظر learn.resetProgress)
@@ -909,7 +902,6 @@ swatch	[Registration]	[التسجيل]
 @msg	`{key}` must be a #rrggbb colour	يجب أن يكون `{key}` لونًا بصيغة #rrggbb
 @msg	`{key}` must be a color or {_1}	يجب أن يكون `{key}` لونًا أو {_1}
 @msg	`{KEY}` must be a list	يجب أن يكون `{KEY}` قائمة
-@msg	`{key}` must be a list	يجب أن يكون `{key}` قائمة
 @msg	`{key}` must be a list of artboard indices	يجب أن يكون `{key}` قائمة من فهارس ألواح التصميم
 @msg	`{key}` must be a list of words	يجب أن يكون `{key}` قائمة من الكلمات
 @msg	`{key}` must be a list, not {v}	يجب أن يكون `{key}` قائمة، وليس {v}
@@ -919,7 +911,6 @@ swatch	[Registration]	[التسجيل]
 @msg	`{key}` must be a number from 0 to 1	يجب أن يكون `{key}` رقمًا من 0 إلى 1
 @msg	`{key}` must be a number from 1 to 10, not {v}	يجب أن يكون `{key}` رقمًا من 1 إلى 10، وليس {v}
 @msg	`{key}` must be a number from {_1} to {_2}	يجب أن يكون `{key}` رقمًا من {_1} إلى {_2}
-@msg	`{key}` must be a number from {lo} to {hi}	يجب أن يكون `{key}` رقمًا من {lo} إلى {hi}
 @msg	`{key}` must be a number not below 0	يجب أن يكون `{key}` رقمًا لا يقل عن 0
 @msg	`{key}` must be a number or null, not {v}	يجب أن يكون `{key}` رقمًا أو null، وليس {v}
 @msg	`{key}` must be a number {_1}..{_2}	يجب أن يكون `{key}` رقمًا ضمن {_1}..{_2}
@@ -929,14 +920,11 @@ swatch	[Registration]	[التسجيل]
 @msg	`{key}` must be a string	يجب أن يكون `{key}` سلسلة نصية
 @msg	`{key}` must be a whole number	يجب أن يكون `{key}` عددًا صحيحًا
 @msg	`{key}` must be a whole number between {min} and {max} (got {n})	يجب أن يكون `{key}` عددًا صحيحًا بين {min} و {max} (القيمة المستلمة {n})
-@msg	`{key}` must be a whole number between {min} and {max} (got {x})	يجب أن يكون `{key}` عددًا صحيحًا بين {min} و {max} (القيمة المستلمة {x})
 @msg	`{key}` must be a whole number from 1 to {MAX_CELLS}	يجب أن يكون `{key}` عددًا صحيحًا من 1 إلى {MAX_CELLS}
 @msg	`{key}` must be a whole number of 0 or more	يجب أن يكون `{key}` عددًا صحيحًا يساوي 0 أو أكثر
 @msg	`{key}` must be a whole number of at least 0, not {n}	يجب أن يكون `{key}` عددًا صحيحًا لا يقل عن 0، وليس {n}
-@msg	`{key}` must be a whole number of at least 0, not {v}	يجب أن يكون `{key}` عددًا صحيحًا لا يقل عن 0، وليس {v}
 @msg	`{key}` must be a whole number of pixels from {lo} to {hi}	يجب أن يكون `{key}` عددًا صحيحًا من البكسلات من {lo} إلى {hi}
 @msg	`{key}` must be an appearance item index (paint order) or null	يجب أن يكون `{key}` فهرس عنصر مظهر (ترتيب الرسم) أو null
-@msg	`{key}` must be an array	يجب أن يكون `{key}` صفيفة
 @msg	`{key}` must be an array of asset ids (see assets.list)	يجب أن يكون `{key}` صفيفة من معرّفات الأصول (انظر assets.list)
 @msg	`{key}` must be an array of at most {MAX_ITEMS} entries	يجب أن يكون `{key}` صفيفة تحتوي على {MAX_ITEMS} إدخال كحد أقصى
 @msg	`{key}` must be an array of these names: {_1}	يجب أن يكون `{key}` صفيفة من هذه الأسماء: {_1}
@@ -947,22 +935,17 @@ swatch	[Registration]	[التسجيل]
 @msg	`{key}` must be from 0 to 100	يجب أن يكون `{key}` من 0 إلى 100
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	يجب أن يكون `{key}` من 0 إلى 180 درجة، وليس {a}
 @msg	`{key}` must be from 0 to {MAX_DISTANCE} pt	يجب أن يكون `{key}` من 0 إلى {MAX_DISTANCE} pt
-@msg	`{key}` must be from 0 to {max} pt	يجب أن يكون `{key}` من 0 إلى {max} pt
 @msg	`{key}` must be from 0 to {max}, not {n}	يجب أن يكون `{key}` من 0 إلى {max}، وليس {n}
 @msg	`{key}` must be from 0.01 to 1000 pt	يجب أن يكون `{key}` من 0.01 إلى 1000 pt
 @msg	`{key}` must be from {_1} to {_2}	يجب أن يكون `{key}` من {_1} إلى {_2}
-@msg	`{key}` must be from {_1} to {shift_max}	يجب أن يكون `{key}` من {_1} إلى {shift_max}
-@msg	`{key}` must be from {lo} to {hi}	يجب أن يكون `{key}` من {lo} إلى {hi}
 @msg	`{key}` must be from {lo} to {hi} pt	يجب أن يكون `{key}` من {lo} إلى {hi} pt
 @msg	`{key}` must be from {lo} to {hi}, not {v}	يجب أن يكون `{key}` من {lo} إلى {hi}، وليس {v}
 @msg	`{key}` must be of the type its default {d} has	يجب أن يكون `{key}` من نوع قيمته الافتراضية {d} نفسه
 @msg	`{key}` must be one of "{_1}"	يجب أن يكون `{key}` إحدى القيم "{_1}"
 @msg	`{key}` must be one of auto, always, never	يجب أن يكون `{key}` إحدى القيم auto أو always أو never
 @msg	`{key}` must be one of miter, round, bevel	يجب أن يكون `{key}` إحدى القيم miter أو round أو bevel
-@msg	`{key}` must be one of {_1}	يجب أن يكون `{key}` إحدى القيم {_1}
 @msg	`{key}` must be one word of at most {_1} characters	يجب أن يكون `{key}` كلمة واحدة لا تتجاوز {_1} حرفًا
 @msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	يجب أن يكون `{key}` ستة أرقام محدودة ضمن ±{MAX_COORD} لا تسطّح الكائن
-@msg	`{key}` must be true or false	يجب أن يكون `{key}` إما true أو false
 @msg	`{key}` must be {_1} or {_2}	يجب أن يكون `{key}` إما {_1} أو {_2}
 @msg	`{key}` must contain whole numbers	يجب أن يحتوي `{key}` على أعداد صحيحة
 @msg	`{key}` must hold 1 to {max} entries (it holds {n})	يجب أن يحتوي `{key}` على 1 إلى {max} إدخال (يحتوي حاليًا على {n})
@@ -984,25 +967,16 @@ swatch	[Registration]	[التسجيل]
 @msg	`{k}` is true or false	قيمة `{k}` هي true أو false
 @msg	`{k}` isn't an export setting: {_1}	`{k}` ليس إعداد تصدير: {_1}
 @msg	`{k}` isn't an export setting: {_1}, openLocation	`{k}` ليس إعداد تصدير: {_1}, openLocation
-@msg	`{k}` must be [x, y]	يجب أن يكون `{k}` بالصيغة [x, y]
 @msg	`{k}` must be a byte offset	يجب أن يكون `{k}` إزاحة بالبايت
-@msg	`{k}` must be a number	يجب أن يكون `{k}` رقمًا
 @msg	`{k}` must be a number of points	يجب أن يكون `{k}` عددًا من النقاط
-@msg	`{k}` must be a string	يجب أن يكون `{k}` سلسلة نصية
-@msg	`{k}` must be a whole number	يجب أن يكون `{k}` عددًا صحيحًا
 @msg	`{k}` must be at most {max_length} characters	يجب ألا يتجاوز `{k}` {max_length} حرفًا
 @msg	`{k}` must be from {lo} to {hi} for {key}	يجب أن يكون `{k}` من {lo} إلى {hi} لـ {key}
-@msg	`{k}` must be from {min} to {max}	يجب أن يكون `{k}` من {min} إلى {max}
-@msg	`{k}` must be one of {_1}	يجب أن يكون `{k}` واحدًا من {_1}
-@msg	`{k}` must be true or false	يجب أن يكون `{k}` إما true أو false
 @msg	`{k}` must be {what}	يجب أن يكون `{k}` {what}
 @msg	`{k}` must be {what}, not {v}	يجب أن يكون `{k}` {what}، وليس {v}
 @msg	`{l}` isn't a global or spot colour	`{l}` ليس لونًا شاملًا أو موضعيًا
 @msg	`{MAP_ART}` entries take surface, symbol, x, y, scaleX, scaleY and rotation, not `{k}`	تأخذ إدخالات `{MAP_ART}` القيم surface و symbol و x و y و scaleX و scaleY و rotation، وليس `{k}`
 @msg	`{MAP_ART}` maps surface {_1} more than once	يربط `{MAP_ART}` السطح {_1} أكثر من مرة
-@msg	`{MAP_ART}` must be an array	يجب أن يكون `{MAP_ART}` صفيفة
 @msg	`{MAP_ART}` takes at most {MAX_MAPS} maps	يأخذ `{MAP_ART}` {MAX_MAPS} ربطًا على الأكثر
-@msg	`{MAP_ART}` {key} must be a number from {lo} to {hi}	يجب أن يكون {key} في `{MAP_ART}` رقمًا من {lo} إلى {hi}
 @msg	`{min_key}` is greater than `{max_key}`	`{min_key}` أكبر من `{max_key}`
 @msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	`{m}` ليس صورة نقطية: استخدم clipboard.importSvg أو importPdf أو importText
 @msg	`{name}` already carries the {_1} role	يحمل `{name}` الدور {_1} بالفعل
@@ -1014,7 +988,6 @@ swatch	[Registration]	[التسجيل]
 @msg	`{name}` can't name a folder	لا يصلح `{name}` اسمًا لمجلد
 @msg	`{name}` has no `params`	لا يحتوي `{name}` على `params`
 @msg	`{name}` has no art (only scatter, art and pattern brushes do)	ليس لـ `{name}` عمل فني (فرش التبعثر والعمل الفني والنقشة وحدها لها عمل فني)
-@msg	`{name}` has no art to place	لا يحتوي `{name}` على رسم لإدراجه
 @msg	`{name}` has no options	لا توجد خيارات لـ `{name}`
 @msg	`{name}` has no text to place	لا يحتوي `{name}` على نص لإدراجه
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	`{name}` في مستند Word ليس نصًا بترميز UTF-8 أو UTF-16
@@ -1038,7 +1011,6 @@ swatch	[Registration]	[التسجيل]
 @msg	`{name}` isn't a colour swatch	`{name}` ليس عينة لون
 @msg	`{name}` isn't a global or spot color	`{name}` ليس لونًا شاملًا أو موضعيًا
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	يأخذ `{name}` طلاءً من نوعه (لون أو تدرج أو نقشة)
-@msg	`{name}`: a character set keeps at most {CUSTOM_CHARS_MAX} characters	`{name}`: تحتفظ مجموعة الأحرف بـ {CUSTOM_CHARS_MAX} حرف على الأكثر
 @msg	`{name}`: a composite font keeps at most {CUSTOM_SETS_MAX} character sets	`{name}`: يحتفظ الخط المركب بـ {CUSTOM_SETS_MAX} مجموعة أحرف على الأكثر
 @msg	`{name}`: custom must be a list of character sets	`{name}`: يجب أن تكون custom قائمة بمجموعات أحرف
 @msg	`{name}`: from must be text	`{name}`: يجب أن تكون from نصًا
@@ -1048,7 +1020,6 @@ swatch	[Registration]	[التسجيل]
 @msg	`{name}`: inseparable: at most {KINSOKU_CATEGORY_MAX} characters in all	`{name}`: inseparable: {KINSOKU_CATEGORY_MAX} حرف على الأكثر إجمالًا
 @msg	`{name}`: Minimum must not exceed Desired, nor Desired Maximum	`{name}`: يجب ألا يتجاوز الحد الأدنى القيمة المطلوبة، ولا تتجاوز القيمة المطلوبة الحد الأقصى
 @msg	`{name}`: parts must be an object	`{name}`: يجب أن تكون parts كائنًا
-@msg	`{name}`: U+{code} is a control character or past U+FFFF	`{name}`: U+{code} حرف تحكم أو يقع بعد U+FFFF
 @msg	`{name}`: U+{code} is listed twice	`{name}`: U+{code} مدرج مرتين
 @msg	`{name}`: unknown class `{k}`; the classes are kanji, kana, punctuation, symbols, roman and numerals	`{name}`: فئة غير معروفة `{k}`؛ الفئات هي kanji و kana و punctuation و symbols و roman و numerals
 @msg	`{name}`: unknown key `{k}` in {_1}	`{name}`: مفتاح غير معروف `{k}` في {_1}
@@ -1062,8 +1033,6 @@ swatch	[Registration]	[التسجيل]
 @msg	`{name}`: {k}: only kana, roman and numerals can be scaled	`{name}`: {k}: لا يمكن تحجيم إلا الكانا والأحرف الرومانية والأرقام
 @msg	`{name}`: {k}: scale must be {_1} to {_2}%	`{name}`: {k}: يجب أن يكون scale من {_1} إلى {_2}%
 @msg	`{name}`: {k}: size must be {_1} to {_2}%	`{name}`: {k}: يجب أن يكون size من {_1} إلى {_2}%
-@msg	`{name}`: {msg}	`{name}`: {msg}
-@msg	`{n}` can't be deleted	لا يمكن حذف `{n}`
 @msg	`{n}` can't be merged	لا يمكن دمج `{n}`
 @msg	`{n}` can't be moved	لا يمكن نقل `{n}`
 @msg	`{n}` is a built-in preset: only saved presets are exported	`{n}` إعداد مسبق مضمّن: لا تُصدَّر إلا الإعدادات المسبقة المحفوظة
@@ -1077,16 +1046,13 @@ swatch	[Registration]	[التسجيل]
 @msg	`{path}` is nested too deeply	`{path}` متداخل بعمق مفرط
 @msg	`{path}` must be a bool or an object of bools	يجب أن يكون `{path}` قيمة منطقية أو كائنًا من القيم المنطقية
 @msg	`{path}` must be one of {_1}, not {got}	يجب أن يكون `{path}` أحد {_1}، لا {got}
-@msg	`{path}` must be {expected}, not {got}	يجب أن يكون `{path}` {expected}، وليس {got}
 @msg	`{pid}` does not make vector art	لا يُنشئ `{pid}` رسومًا متجهة
 @msg	`{pid}` does not take an image	لا يأخذ `{pid}` صورة
 @msg	`{pid}` takes no prompt	لا يأخذ `{pid}` مطالبة
 @msg	`{pid}` takes no prompt and makes vector art only	لا يأخذ `{pid}` مطالبة ولا يُنشئ إلا رسومًا متجهة
 @msg	`{raw}` can't name a character set (1 to {COMPOSITE_NAME_MAX} characters, no control characters)	لا يصلح `{raw}` اسمًا لمجموعة أحرف (من 1 إلى {COMPOSITE_NAME_MAX} حرف، دون أحرف تحكم)
 @msg	`{raw}` can't name a composite font (1 to {COMPOSITE_NAME_MAX} characters, no control characters)	لا يصلح `{raw}` اسمًا لخط مركب (من 1 إلى {COMPOSITE_NAME_MAX} حرف، دون أحرف تحكم)
-@msg	`{raw}` can't name a Kinsoku set (1 to {KINSOKU_NAME_MAX} characters, no control characters, not None, Hard or Soft)	لا يصلح `{raw}` اسمًا لمجموعة Kinsoku (من 1 إلى {KINSOKU_NAME_MAX} حرف، دون أحرف تحكم، وليس None أو Hard أو Soft)
 @msg	`{swatch}` needs a global or spot base swatch `{base}`	يحتاج `{swatch}` إلى عينة أساسية شاملة أو موضعية `{base}`
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` ليس لونًا (#rrggbb أو اسم إعداد مسبق)
 @msg	`{s}`: the step's references copy in more than {_1} MB of values	`{s}`: تنسخ مراجع الخطوة أكثر من {_1} MB من القيم
 @msg	`{tag}` is not an axis tag: a tag is four characters, such as "wght"	`{tag}` ليس وسم محور: يتكون الوسم من أربعة أحرف، مثل "wght"
 @msg	`{tag}` is not an OpenType feature the panel sets	`{tag}` ليست ميزة OpenType تضبطها اللوحة
@@ -1097,7 +1063,6 @@ swatch	[Registration]	[التسجيل]
 @msg	`{to}` is empty or already used	`{to}` فارغ أو مستخدم بالفعل
 @msg	`{to}` is not an available name	`{to}` ليس اسمًا متاحًا
 @msg	`{u}` is no Unicode character	`{u}` ليس حرف Unicode
-@msg	`{var_key}` must be from {_1} to {most}	يجب أن يكون `{var_key}` من {_1} إلى {most}
 @msg	`{what}` closes nothing	لا يُغلق `{what}` أي شيء
 @msg	`{what}` closes something it didn't open	يُغلق `{what}` شيئًا لم يفتحه
 @msg	`{what}` is longer than {MAX_TEXT} bytes	يتجاوز طول `{what}` {MAX_TEXT} بايت
@@ -1347,14 +1312,11 @@ swatch	[Registration]	[التسجيل]
 @msg	a preference's key must have a length of 1 to {MAX_KEY_UNITS} (UTF-16 code units, as `length` counts)	يجب أن يتراوح طول مفتاح التفضيل بين 1 و{MAX_KEY_UNITS} (وحدات ترميز UTF-16، كما يحسبها `length`)
 @msg	a preference's text has at most {MAX_STRING_BYTES} bytes	لا يتجاوز نص التفضيل {MAX_STRING_BYTES} بايت
 @msg	a preset named `{_1}` exists	يوجد إعداد مسبق باسم `{_1}`
-@msg	a preset named `{name}` exists	يوجد إعداد مسبق باسم `{name}`
-@msg	a preset named `{n}` exists	يوجد إعداد مسبق باسم `{n}`
 @msg	A preset with this name already exists.	يوجد إعداد مسبق بهذا الاسم بالفعل.
 @msg	A print job from an earlier script still waits for approval	لا تزال مهمة طباعة من برنامج نصي سابق تنتظر الموافقة
 @msg	a print presets file with over {_1} presets	ملف إعدادات طباعة مسبقة يحتوي على أكثر من {_1} إعداد مسبق
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	لا يمكن للون المعالجة تلوين صورة بتدرج الرمادي تحتوي على شفافية: استخدم لونًا موضعيًا أو الأسود أو الأبيض
 @msg	a profile is already called {n}	يوجد ملف تعريف باسم {n} بالفعل
-@msg	a profile is already called {to}	يوجد ملف تعريف باسم {to} بالفعل
 @msg	A profile supports one Revolve effect. Edit the existing effect's options instead.	يدعم المقطع الجانبي تأثير دوران واحدًا. حرّر خيارات التأثير الموجود بدلًا من ذلك.
 @msg	a property descriptor cannot have both a value or writable and a get or set	لا يمكن أن يحتوي واصف الخاصية على value أو writable وعلى get أو set معًا
 @msg	a property descriptor must be an object	يجب أن يكون واصف الخاصية كائنًا
@@ -1426,9 +1388,7 @@ swatch	[Registration]	[التسجيل]
 @msg	a style name must not be empty	يجب ألا يكون اسم النمط فارغًا
 @msg	a style name must not hold control characters	يجب ألا يحتوي اسم النمط على أحرف تحكم
 @msg	a style named `{name}` already exists	يوجد نمط باسم `{name}` بالفعل
-@msg	a style named `{to}` already exists	يوجد نمط باسم `{to}` بالفعل
 @msg	a style named {name} already exists	يوجد نمط باسم {name} بالفعل
-@msg	a style named {to} already exists	يوجد نمط باسم {to} بالفعل
 @msg	a swatch exchange block is too long	كتلة في ملف تبادل عينات الألوان طويلة جدًا
 @msg	a swatch exchange name is too long	اسم في ملف تبادل عينات الألوان طويل جدًا
 @msg	a swatch needs a colour, gradient or pattern	تحتاج عينة اللون إلى لون أو تدرج أو نقشة
@@ -1453,7 +1413,6 @@ swatch	[Registration]	[التسجيل]
 @msg	a variable cannot be given the kind VariableKind.Unknown	لا يمكن إعطاء المتغير النوع VariableKind.Unknown
 @msg	a variable of unknown kind can't be bound to objects	لا يمكن ربط متغير من نوع غير معروف بالكائنات
 @msg	a view named `{_1}` exists	توجد طريقة عرض باسم `{_1}`
-@msg	a view named `{name}` exists	توجد طريقة عرض باسم `{name}`
 @msg	a WebAssembly module's manifest leaves `runtime` out: "js" is for a JavaScript plug-in	يجب أن يحذف بيان وحدة WebAssembly الحقل `runtime`: القيمة "js" مخصصة لمكون JavaScript الإضافي
 @msg	a word's `id` must be a type object's id	يجب أن يكون `id` الخاص بالكلمة معرّف كائن نصي
 @msg	a word's `{k}` must be a whole number	يجب أن يكون `{k}` الخاص بالكلمة عددًا صحيحًا
@@ -1702,11 +1661,9 @@ swatch	Amber	كهرماني
 @msg	an image of {_1} MB, at most {_2} MB	صورة بحجم {_1} MB، والحد الأقصى {_2} MB
 @msg	an image of {declared_w} × {declared_h} pixels is too large to draw	صورة بحجم {declared_w} × {declared_h} بكسل كبيرة جدًا لرسمها
 @msg	an image of {sw} × {sh} pixels is too large to resample	صورة بأبعاد {sw} × {sh} بكسل كبيرة جدًا لإعادة التشكيل
-@msg	an image of {width} × {height} pixels is too large to draw	صورة بأبعاد {width} × {height} بكسل كبيرة جدًا بحيث يتعذر رسمها
 @msg	an image of {w} × {h} pixels is shown at reduced size	صورة بحجم {w} × {h} بكسل تُعرض بحجم مصغّر
 @msg	an image of {w} × {h} pixels is too large to change	صورة بأبعاد {w} × {h} بكسل كبيرة جدًا بحيث يتعذر تغييرها
 @msg	an image of {w} × {h} pixels is too large to convert (at most {_1} pixels)	صورة بأبعاد {w} × {h} بكسل كبيرة جدًا بحيث يتعذر تحويلها (الحد الأقصى {_1} بكسل)
-@msg	an image of {w} × {h} pixels is too large to draw	صورة بأبعاد {w} × {h} بكسل كبيرة جدًا بحيث يتعذر رسمها
 @msg	an image that couldn't be read was left out	استُبعدت صورة تعذرت قراءتها
 @msg	an image VectorCraft can't read was left out	استُبعدت صورة لا يستطيع VectorCraft قراءتها
 @msg	an image whose data is cut short was left out	استُبعدت صورة بياناتها مقطوعة
@@ -2062,7 +2019,6 @@ swatch	Aqua	أزرق مائي
 	Axis Angle	زاوية المحور
 @msg	axis must be "horizontal", "vertical" or an angle in degrees {range}, not `{given}`	يجب أن تكون axis إما "horizontal" أو "vertical" أو زاوية بالدرجات {range}، وليست `{given}`
 @msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	يجب أن تكون axis إما "vertical" أو "horizontal" أو زاوية بالدرجات، وليست `{given}`
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{v}`	يجب أن يكون axis قيمة "vertical" أو "horizontal" أو زاوية بالدرجات، لا `{v}`
 	Axis side	جانب المحور
 	Axis:	المحور:
 swatch	Azure	لازوردي
@@ -2085,7 +2041,6 @@ swatch	Azure	لازوردي
 @msg	bad arrowScale	arrowScale غير صالحة
 @msg	bad base64	base64 غير صالح
 @msg	bad color {c}	لون غير صالح {c}
-@msg	bad color {v}	لون غير صالح {v}
 @msg	bad colour	لون غير صالح
 @msg	bad colour `{hex}` (#rrggbb)	لون غير صالح `{hex}` (#rrggbb)
 @msg	bad colour in `colors`	لون غير صالح في `colors`
@@ -2386,13 +2341,11 @@ swatch	Brown	بني
 @msg	can't linearise the PDF: {why}	تعذر تحويل ملف PDF إلى بنية خطية: {why}
 @msg	can't open `{_1}`: not a PDF	تعذر فتح `{_1}`: ليس ملف PDF
 @msg	can't open `{_1}`: {_2}	تعذر فتح `{_1}`: {_2}
-@msg	can't open `{_1}`: {e}	تعذر فتح `{_1}`: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	تعذر فتح `{name}`: ليس تنسيقًا يقرؤه VectorCraft (انظر document.formats)
 	Can't open “{name}”.	تعذر فتح “{name}”.
 @msg	can't open “{name}”: {e}	تعذر فتح “{name}”: {e}
 @msg	can't parse shortcut `{c}`	تتعذر قراءة الاختصار `{c}`
 @msg	can't parse shortcut `{s}` for `{k}`	تعذر تحليل الاختصار `{s}` لـ `{k}`
-@msg	can't parse shortcut `{text}`	تعذر تحليل الاختصار `{text}`
 @msg	can't place `{_1}`: {e}	تعذر إدراج `{_1}`: {e}
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	تعذر إدراج `{name}`: ليس تنسيقًا يقرؤه VectorCraft (انظر document.formats)
 	Can't print these settings: see the Summary	تعذرت الطباعة بهذه الإعدادات: انظر الملخص
@@ -2425,7 +2378,6 @@ swatch	Brown	بني
 @msg	cannot align zip entries to {align} bytes	لا يمكن محاذاة إدخالات zip إلى {align} بايت
 @msg	cannot apply brush `{name}`: path has no stroke	لا يمكن تطبيق الفرشاة `{name}`: المسار ليس له حد
 @msg	cannot assign to property '{key}': {why}	لا يمكن التعيين إلى الخاصية '{key}': {why}
-@msg	cannot assign to property '{name}': {why}	لا يمكن التعيين إلى الخاصية '{name}': {why}
 @msg	Cannot change GroupItem {_1}: it is hidden or locked	لا يمكن تغيير GroupItem {_1}: إنه مخفي أو مقفل
 @msg	Cannot change guides on PathItem {_1}: guides are locked	لا يمكن تغيير خطوط الإرشاد في PathItem {_1}: خطوط الإرشاد مقفلة
 @msg	Cannot clip GroupItem {_1}: its topmost object {_2} is hidden or locked	لا يمكن قطع GroupItem {_1}: الكائن العلوي فيه {_2} مخفي أو مقفل
@@ -2439,7 +2391,6 @@ swatch	Brown	بني
 @msg	cannot define property '{name}' of a typed array	لا يمكن تعريف الخاصية '{name}' لصفيفة محددة النوع
 @msg	cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {list}	لا يمكن حذف مسار قطع ما دامت مجموعته أو طبقته تحتوي على كائنات أخرى؛ حرر قناع القطع أولًا: {list}
 @msg	cannot delete hidden or locked objects: {_1}	لا يمكن حذف كائنات مخفية أو مقفلة: {_1}
-@msg	cannot delete hidden or locked objects: {list}	لا يمكن حذف كائنات مخفية أو مقفلة: {list}
 @msg	cannot delete hidden or locked paths: {list}	لا يمكن حذف مسارات مخفية أو مقفلة: {list}
 @msg	cannot delete hidden or locked symbol instances: {list}	لا يمكن حذف مثيلات رموز مخفية أو مقفلة: {list}
 @msg	cannot delete hidden or locked type: {list}	لا يمكن حذف نص مخفي أو مقفل: {list}
@@ -3107,7 +3058,6 @@ swatch	Copper	نحاسي
 	Corners selected: {count}	الزوايا المحددة: {count}
 	Corners…	الزوايا…
 @msg	could not decode image: {0}	تعذّر فك ترميز الصورة: {0}
-@msg	could not decode image: {_1}	تعذّر فك ترميز الصورة: {_1}
 	Couldn't copy to the system clipboard: {e}	تعذر النسخ إلى حافظة النظام: {e}
 @msg	Couldn't copy to the system clipboard: {e}	تعذّر النسخ إلى حافظة النظام: {e}
 	Couldn't get the list of Language packs: {error}	تعذّر الحصول على قائمة حزم اللغات: {error}
@@ -3329,7 +3279,6 @@ swatch	Cyan Green	أخضر سماوي
 @msg	data set `{name}` is declared twice	تم الإعلان عن مجموعة البيانات `{name}` مرتين
 @msg	data set `{name}` starts or ends with white space, which a variable library can't hold	تبدأ مجموعة البيانات `{name}` أو تنتهي بمسافة بيضاء، ولا يمكن لمكتبة المتغيرات الاحتفاظ بها
 @msg	data set `{set}` holds a graph value for `{var}` longer than {MAX_GRAPH_CSV} bytes	تحتوي مجموعة البيانات `{set}` على قيمة رسم بياني لـ `{var}` أطول من {MAX_GRAPH_CSV} بايت
-@msg	data set `{set}` holds a graph value for `{var}` with {_1}	تحتوي مجموعة البيانات `{set}` على قيمة رسم بياني لـ `{var}` مع {_1}
 @msg	data set `{set}` holds a value for `{_1}` that isn't {what}	تحتوي مجموعة البيانات `{set}` على قيمة لـ `{_1}` ليست {what}
 @msg	data set `{set}` holds a value for `{var}` that isn't a graph's `data` element	تحتوي مجموعة البيانات `{set}` على قيمة لـ `{var}` ليست عنصر `data` لرسم بياني
 	Data Set Name	اسم مجموعة البيانات
@@ -3338,7 +3287,6 @@ swatch	Cyan Green	أخضر سماوي
 @msg	data the program reads is damaged or cut short, or the program asks for a position in a file that has none	البيانات التي يقرؤها البرنامج تالفة أو مقطوعة، أو يطلب البرنامج موضعًا في ملف لا يحتوي عليه
 @msg	dataBase64 is not base64	قيمة dataBase64 ليست بترميز base64
 @msg	dataset `{name}` already exists	مجموعة البيانات `{name}` موجودة بالفعل
-@msg	dataset `{to}` already exists	مجموعة البيانات `{to}` موجودة بالفعل
 @msg	DataView must be called with new	يجب استدعاء DataView باستخدام new
 @msg	DataView.prototype.{name} was called on a value that is not a DataView	تم استدعاء DataView.prototype.{name} على قيمة ليست DataView
 	Data…	البيانات…
@@ -3831,9 +3779,7 @@ digits	Devanagari	الديفاناغارية
 @msg	each of `words` takes id, start and end, not `{k}`	يأخذ كل عنصر في `words` القيم id وstart وend، وليس `{k}`
 @msg	each of `{GRAPHICS}` must be an object	يجب أن يكون كل عنصر في `{GRAPHICS}` كائنًا
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	يحتاج كل عنصر في `{GRAPHICS}` إلى `symbol`، وهو اسم رمز
-@msg	each of `{MAP_ART}` must be an object	يجب أن يكون كل عنصر في `{MAP_ART}` كائنًا
 @msg	each of `{MAP_ART}` needs `surface`, a whole number from 1 to {MAX_MAP_SURFACE}	يحتاج كل عنصر في `{MAP_ART}` إلى `surface`، وهو عدد صحيح من 1 إلى {MAX_MAP_SURFACE}
-@msg	each of `{MAP_ART}` needs `symbol`, the name of a symbol	يحتاج كل عنصر في `{MAP_ART}` إلى `symbol`، وهو اسم رمز
 	Each page prints as one image, at the document's raster effects resolution.	تُطبع كل صفحة كصورة واحدة بدقة التأثيرات النقطية للمستند.
 @msg	each path chunk must contain 1 to 4096 points	يجب أن يحتوي كل جزء من المسار على 1 إلى 4096 نقطة
 @msg	each pick is {{at: [x, y]}} or {{rect: [x0, y0, x1, y1]}} (got {v})	كل اختيار هو {{at: [x, y]}} أو {{rect: [x0, y0, x1, y1]}} (تم تلقي {v})
@@ -4190,7 +4136,6 @@ file-filter	Export presets	الإعدادات المسبقة للتصدير
 	Exported {path}	تم تصدير {path}
 @msg	Exported {path}	تم تصدير {path}
 	Exported {what}	تم تصدير {what}
-@msg	Exported {what}	تم تصدير {what}
 @msgplural	Exported {what} with {n} note: {first}|Exported {what} with {n} notes: {first}	تم تصدير {what} مع {n} ملاحظة: {first}|تم تصدير {what} مع {n} ملاحظة: {first}|تم تصدير {what} مع {n} ملاحظتين: {first}|تم تصدير {what} مع {n} ملاحظات: {first}|تم تصدير {what} مع {n} ملاحظةً: {first}|تم تصدير {what} مع {n} ملاحظة: {first}
 @msg	exportForScreens has nothing to export: itemToExport names no artboards, no assets and not the document	لا يوجد لدى exportForScreens ما يصدّره: لا يحدد itemToExport أي ألواح تصميم أو أصول ولا المستند
 @msg	exportForScreens needs a Folder	يحتاج exportForScreens إلى Folder
@@ -4290,7 +4235,6 @@ arrowhead	Feather	ريشة
 	File Name	اسم الملف
 	File Name and Date	اسم الملف والتاريخ
 @msg	file name too long to zip: {_1}	اسم الملف أطول من أن يُضغط بتنسيق zip: {_1}
-@msg	file name too long to zip: {name}	اسم الملف أطول من أن يُضغط بتنسيق zip: {name}
 	File Name:	اسم الملف:
 	File or URL:	الملف أو URL:
 	File SHA-256: {hash}	SHA-256 للملف: {hash}
@@ -4494,15 +4438,12 @@ file-filter	Flattener presets	الإعدادات المسبقة للمسطِّح
 	Folder Name	اسم المجلد
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none أو rows أو format أو item أو itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	مجلدات أعمق من {MAX_BATCH_DEPTH} مستويات
-@msg	folders deeper than {MAX_DEPTH} levels	مجلدات أعمق من {MAX_DEPTH} مستويات
 	Folders:	المجلدات:
 	Font	الخط
 	Font Details	تفاصيل الخط
 	Font Family	عائلة الخط
 	Font Family & Style	عائلة الخط ونمطه
 @msg	font family `{family}` is not available	عائلة الخط `{family}` غير متاحة
-@msg	font family `{f}` is not available	عائلة الخط `{f}` غير متاحة
-@msg	font family `{tf}` is not available	عائلة الخط `{tf}` غير متاحة
 	Font Family, Style & Size	عائلة الخط ونمطه وحجمه
 	Font Family:	عائلة الخط:
 	Font List	قائمة الخطوط
@@ -5332,7 +5273,6 @@ effect	Horizontal	أفقي
 @msg	id {_1} is on a locked artboard	المعرّف {_1} على لوح تصميم مقفل
 @msg	id {_1} is part of a compound path or another object; give that object's id	المعرّف {_1} جزء من مسار مركب أو كائن آخر؛ حدد معرّف ذلك الكائن
 @msg	id {_1} {message}	المعرّف {_1} {message}
-@msg	id {value} is a layer, not an object	المعرّف {value} طبقة، وليس كائنًا
 @msg	id {value} is a layer, not an object; move layers with layer.move	المعرّف {value} طبقة، وليس كائنًا؛ انقل الطبقات باستخدام layer.move
 @msg	id {value} is a ruler guide, not an object	المعرّف {value} خط توجيه مسطرة، وليس كائنًا
 	ID: {id}	المعرّف: {id}
@@ -5582,7 +5522,6 @@ swatch	Indigo	نيلي
 @msg	invalid image data for `{0}`	بيانات صورة غير صالحة لـ `{0}`
 @msg	Invalid measured point	نقطة مقيسة غير صالحة
 @msg	invalid object id {value}: expected a non-negative integer	معرّف كائن غير صالح {value}: المتوقع عدد صحيح غير سالب
-@msg	invalid object id {v}: expected a non-negative integer	معرّف كائن غير صالح {v}: المتوقع عدد صحيح غير سالب
 	Invalid panel layout; restored the default dock	تخطيط اللوحات غير صالح؛ تمت استعادة منطقة إرساء اللوحات الافتراضية
 @msg	Invalid panel layout; restored the default dock	تخطيط لوحات غير صالح؛ تمت استعادة الإرساء الافتراضي
 @msg	invalid parameter name {k}	اسم معامل غير صالح {k}
@@ -6210,7 +6149,6 @@ digits	Malayalam	المالايالامية
 @msg	manifest is not UTF-8	البيان ليس بترميز UTF-8
 @msg	manifest is too long (limit {MAX_MANIFEST_BYTES} bytes)	البيان طويل جدًا (الحد {MAX_MANIFEST_BYTES} بايت)
 @msg	manifest is {_1} bytes (limit {MAX_MANIFEST_BYTES})	حجم البيان {_1} بايت (الحد {MAX_MANIFEST_BYTES})
-@msg	manifest is {size} bytes (limit {MAX_MANIFEST_BYTES})	حجم البيان {size} بايت (الحد {MAX_MANIFEST_BYTES})
 	Manifest name: {name}	اسم البيان: {name}
 @msg	manifest: {e}	البيان: {e}
 @msg	manifest: {e} at line {line} column {column}	manifest: {e} في السطر {line} العمود {column}
@@ -6417,8 +6355,6 @@ liquify-kind	meshes	الشبكات
 @msg	missing `value`	`value` مفقود
 @msg	missing `word`	`word` مفقود
 @msg	missing `{key}`	`{key}` مفقود
-@msg	missing `{k}`	`{k}` مفقود
-@msg	missing `{path}`	`{path}` مفقود
 @msg	missing anchor	نقطة الإرساء مفقودة
 @msg	missing anchors	نقاط الإرساء مفقودة
 @msg	missing anchors [[subpath, anchor]…]	نقاط الإرساء مفقودة [[subpath, anchor]…]
@@ -6770,8 +6706,6 @@ liquify-kind	meshes	الشبكات
 @msg	no artboard	لا يوجد لوح تصميم
 @msg	no artboard {_1}	لا يوجد لوح التصميم {_1}
 @msg	no artboard {artboard} (0-based; the document has {_1})	لا يوجد لوح التصميم {artboard} (يبدأ العد من 0؛ يحتوي المستند على {_1})
-@msg	no artboard {i} (0-based; the document has {_1})	لا يوجد لوح التصميم {i} (يبدأ العد من 0؛ يحتوي المستند على {_1})
-@msg	no artboard {i} (0-based; the document has {count})	لا يوجد لوح التصميم {i} (يبدأ العد من 0؛ يحتوي المستند على {count})
 	No artboards match.	لا توجد ألواح تصميم مطابقة.
 @msg	no artboards named	لم يتم ذكر أسماء ألواح تصميم
 @msg	no artwork	لا يوجد عمل فني
@@ -6790,7 +6724,6 @@ liquify-kind	meshes	الشبكات
 @msg	no brush `{n}` in `{_1}`	لا توجد فرشاة `{n}` في `{_1}`
 @msg	no brush library `{key}` (see brush.libraries)	لا توجد مكتبة فرش `{key}` (انظر brush.libraries)
 @msg	no brush named `{name}`	لا توجد فرشاة باسم `{name}`
-@msg	no brush named `{n}`	لا توجد فرشاة باسم `{n}`
 @msg	no brush selected	لم يتم تحديد فرشاة
 	No brushes	لا توجد فرش
 @msg	no catalog	لا يوجد كتالوج
@@ -6808,9 +6741,6 @@ liquify-kind	meshes	الشبكات
 	No colors to recolor (preserved colors are left out).	لا توجد ألوان لإعادة تلوينها (تُستثنى الألوان المحفوظة).
 @msg	no colour	لا يوجد لون
 @msg	no colour group `{group}`	لا توجد مجموعة ألوان `{group}`
-@msg	no colour group `{g}`	لا توجد مجموعة ألوان `{g}`
-@msg	no colour group `{name}`	لا توجد مجموعة ألوان `{name}`
-@msg	no colour group `{n}`	لا توجد مجموعة ألوان `{n}`
 @msg	no composite font	لا يوجد خط مركب
 @msg	no composite font named `{n}`	لا يوجد خط مركب باسم `{n}`
 @msg	no composite fonts to export	لا توجد خطوط مركبة لتصديرها
@@ -6832,11 +6762,8 @@ liquify-kind	meshes	الشبكات
 	no data set to rename	لا توجد مجموعة بيانات لإعادة تسميتها
 @msg	no data sets	لا توجد مجموعات بيانات
 @msg	no dataset named `{from}`	لا توجد مجموعة بيانات باسم `{from}`
-@msg	no dataset named `{name}`	لا توجد مجموعة بيانات باسم `{name}`
 @msg	no datasets	لا توجد مجموعات بيانات
 @msg	no design named `{name}`	لا يوجد تصميم باسم `{name}`
-@msg	no design named `{n}`	لا يوجد تصميم باسم `{n}`
-@msg	no design named `{old}`	لا يوجد تصميم باسم `{old}`
 @msg	no dialog open	لا يوجد مربع حوار مفتوح
 	No Dither	بلا ترقيش
 	No Document	لا يوجد مستند
@@ -6856,7 +6783,6 @@ liquify-kind	meshes	الشبكات
 @msg	no end record	لا يوجد سجل نهاية
 	No equivalent	لا يوجد مكافئ
 @msg	no export preset `{name}` (see document.exportPresets.list)	لا يوجد إعداد مسبق للتصدير `{name}` (انظر document.exportPresets.list)
-@msg	no export preset `{n}` (see document.exportPresets.list)	لا يوجد إعداد مسبق للتصدير `{n}` (انظر document.exportPresets.list)
 @msg	no field {field}	لا يوجد الحقل {field}
 @msg	no fields	لا توجد حقول
 @msg	no file manager here	لا يوجد مدير ملفات هنا
@@ -6889,7 +6815,6 @@ liquify-kind	meshes	الشبكات
 	No gradient swatches	لا توجد عينات تدرج
 	No gradient to save	لا يوجد تدرج لحفظه
 @msg	no graphic style `{name}`	لا يوجد نمط رسومي `{name}`
-@msg	no graphic style `{n}`	لا يوجد نمط رسومي `{n}`
 @msg	no graphic style `{n}` in `{_1}`	لا يوجد نمط رسومي `{n}` في `{_1}`
 @msg	no graphic style library `{key}` (see graphicStyle.libraries)	لا توجد مكتبة أنماط رسومية `{key}` (انظر graphicStyle.libraries)
 	No Group	بلا مجموعة
@@ -6909,7 +6834,6 @@ liquify-kind	meshes	الشبكات
 @msg	no interaction in progress	لا يوجد تفاعل قيد التقدم
 	No issues found.	لم يتم العثور على أي مشكلات.
 @msg	no item at index {_1}	لا يوجد عنصر عند الفهرس {_1}
-@msg	no item at index {from}	لا يوجد عنصر عند الفهرس {from}
 @msg	no item at one of the indices {idx}	لا يوجد عنصر عند أحد الفهارس {idx}
 	No items in this library match “{query}”.	لا توجد عناصر في هذه المكتبة تطابق “{query}”.
 	No JavaScript files linked	لا توجد ملفات JavaScript مرتبطة
@@ -6926,7 +6850,6 @@ liquify-kind	meshes	الشبكات
 @msg	no layers to export	لا توجد طبقات لتصديرها
 	No Legend	بلا وسيلة إيضاح
 @msg	no library `{id}`	لا توجد مكتبة `{id}`
-@msg	no library `{key}`	لا توجد مكتبة `{key}`
 @msg	no library `{key}` (see {list})	لا توجد مكتبة `{key}` (انظر {list})
 	No limit	بلا حد
 @msg	No line breaks to remove	لا توجد فواصل أسطر لإزالتها
@@ -6953,7 +6876,6 @@ liquify-kind	meshes	الشبكات
 	No objects are selected.	لا توجد كائنات محددة.
 	No OpenType feature draws this glyph here, so it replaces the character's glyph and may not join its neighbors.	لا توجد ميزة OpenType ترسم هذا المحرف هنا، لذلك يحل محل محرف الحرف وقد لا يتصل بالأحرف المجاورة له.
 @msg	no option class {class}	لا توجد فئة خيارات {class}
-@msg	no option class {c}	لا توجد فئة خيارات {c}
 	No options	لا توجد خيارات
 @msg	no options	لا توجد خيارات
 @msg	no Package dialog open	لا يوجد مربع حوار «تجميع الحزمة» مفتوح
@@ -6965,35 +6887,27 @@ liquify-kind	meshes	الشبكات
 @msg	no path painted with a brush is selected	لم يتم تحديد أي مسار مرسوم بفرشاة
 @msg	no Pathfinder operation applied yet	لم يتم تطبيق أي عملية من مستكشف المسارات بعد
 @msg	no pattern `{name}`	لا توجد نقشة `{name}`
-@msg	no pattern `{pat}`	لا توجد نقشة `{pat}`
 @msg	no pattern named `{choice}`	لا توجد نقشة باسم `{choice}`
 @msg	no pattern swatch `{name}`	لا توجد عينة نقشة `{name}`
 @msg	no PDF preset named `{n}`	لا يوجد إعداد PDF مسبق باسم `{n}`
 @msg	no perspective grid preset called {name}	لا يوجد إعداد مسبق لشبكة المنظور باسم {name}
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	لا يوجد إعداد مسبق لشبكة المنظور باسم `{b}` (انظر perspective.presets.list)
 @msg	no perspective grid preset named `{name}`	لا يوجد إعداد مسبق لشبكة المنظور باسم `{name}`
-@msg	no perspective grid preset named `{n}`	لا يوجد إعداد مسبق لشبكة المنظور باسم `{n}`
 @msg	no plug-in effect is deferred	لا يوجد تأثير مكون إضافي مؤجل
 	No plug-in failed to load	لم يفشل تحميل أي مكون إضافي
 @msg	no plug-in filter to repeat: run one from Object › Plug-ins first	لا يوجد فلتر مكون إضافي لتكراره: شغّل أحدها من كائن › المكونات الإضافية أولًا
 @msg	no plug-in {0} is installed	المكون الإضافي {0} غير مثبت
-@msg	no plug-in {id} is installed	المكون الإضافي {id} غير مثبت
 	No plug-ins are disabled.	لا توجد مكونات إضافية معطلة.
 @msg	no PNG encoder	لا يوجد مرمّز PNG
 @msg	no point selected (give `index`)	لم تُحدد أي نقطة (أعطِ `index`)
 @msg	no point {i} (the gradient has {_1})	لا توجد نقطة {i} (يحتوي التدرج على {_1})
 @msg	no preset called `{from}` (see file.newPresets)	لا يوجد إعداد مسبق باسم `{from}` (راجع file.newPresets)
-@msg	no preset called `{name}` (see file.newPresets)	لا يوجد إعداد مسبق باسم `{name}` (انظر file.newPresets)
 @msg	no preset named `{name}`	لا يوجد إعداد مسبق باسم `{name}`
-@msg	no preset named `{n}`	لا يوجد إعداد مسبق باسم `{n}`
 @msg	no preset named {from}	لا يوجد إعداد مسبق باسم {from}
 @msg	no previous transform	لا يوجد تحويل سابق
 @msg	no print preset named `{base}`	لا يوجد إعداد طباعة مسبق باسم `{base}`
 @msg	no print preset named `{b}` (see print.presets.list)	لا يوجد إعداد طباعة مسبق باسم `{b}` (انظر print.presets.list)
-@msg	no print preset named `{key}`	لا يوجد إعداد طباعة مسبق باسم `{key}`
-@msg	no print preset named `{name}`	لا يوجد إعداد طباعة مسبق باسم `{name}`
 @msg	no print preset named `{name}` (presets: {_1})	لا يوجد إعداد طباعة مسبق باسم `{name}` (الإعدادات المسبقة: {_1})
-@msg	no print preset named `{n}`	لا يوجد إعداد طباعة مسبق باسم `{n}`
 @msg	no print service	لا توجد خدمة طباعة
 @msg	no profile named `{name}`	لا يوجد ملف تعريف باسم `{name}`
 @msg	no random numbers ({e})	لا تتوفر أرقام عشوائية ({e})
@@ -7015,7 +6929,6 @@ liquify-kind	meshes	الشبكات
 @msg	no saved preset called `{name}`	لا يوجد إعداد مسبق محفوظ باسم `{name}`
 @msg	no saved preset named `{name}`	لا يوجد إعداد مسبق محفوظ باسم `{name}`
 @msg	no saved preset named `{name}` to rename	لا يوجد إعداد مسبق محفوظ باسم `{name}` لإعادة تسميته
-@msg	no saved preset named `{n}`	لا يوجد إعداد مسبق محفوظ باسم `{n}`
 @msg	no saved presets	لا توجد إعدادات مسبقة محفوظة
 @msg	no saved presets to export (name [Default] in `names` to export it)	لا توجد إعدادات مسبقة محفوظة لتصديرها (اذكر [Default] في `names` لتصديره)
 @msg	no saved presets to export (name built-in ones in `names`)	لا توجد إعدادات مسبقة محفوظة لتصديرها (اذكر الإعدادات المضمنة في `names`)
@@ -7068,7 +6981,6 @@ liquify-kind	meshes	الشبكات
 @msg	no such Kinsoku set	لا توجد مجموعة Kinsoku كهذه
 @msg	no such layer or object	لا توجد طبقة أو كائن كهذا
 @msg	no such object id {_1}	لا يوجد كائن بالمعرّف {_1}
-@msg	no such object id {value}	لا يوجد كائن بالمعرّف {value}
 @msg	no such object {0}	لا يوجد كائن {0}
 @msg	no such objects	لا توجد كائنات كهذه
 @msg	no such path anchor, or the path would reach past the canvas	لا توجد نقطة إرساء كهذه للمسار، أو سيمتد المسار إلى ما بعد مساحة الرسم
@@ -7088,15 +7000,11 @@ liquify-kind	meshes	الشبكات
 	No Suggestions	لا توجد اقتراحات
 @msg	no SVG filter at index {k}	لا يوجد فلتر SVG عند الفهرس {k}
 @msg	no swatch `{keep}`	لا توجد عينة لون `{keep}`
-@msg	no swatch `{name}`	لا توجد عينة لون `{name}`
-@msg	no swatch `{n}`	لا توجد عينة لون `{n}`
 @msg	no swatch `{n}` (swatches and colour groups move separately)	لا توجد عينة لون `{n}` (تُنقل عينات الألوان ومجموعات الألوان كلٌّ على حدة)
 @msg	no swatch library `{key}` (see swatch.library.list)	لا توجد مكتبة عينات ألوان `{key}` (انظر swatch.library.list)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	لا توجد مكتبة عينات ألوان `{key}` (انظر swatch.library.list؛ "document": عينات ألوان المستند)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	لا توجد مكتبة عينات ألوان `{key}` (انظر swatch.library.list؛ "{DOCUMENT_SWATCHES}": عينات ألوان المستند)
-@msg	no swatch library `{l}` (see swatch.library.list)	لا توجد مكتبة عينات ألوان `{l}` (انظر swatch.library.list)
 @msg	no swatch named `{name}`	لا توجد عينة لون باسم `{name}`
-@msg	no swatch named `{n}`	لا توجد عينة لون باسم `{n}`
 @msg	no swatch or colour group `{n}`	لا توجد عينة لون أو مجموعة ألوان `{n}`
 @msg	no swatch or colour group `{n}` in `{_1}`	لا توجد عينة لون أو مجموعة ألوان `{n}` في `{_1}`
 @msg	no symbol `{n}`	لا يوجد رمز `{n}`
@@ -7104,9 +7012,7 @@ liquify-kind	meshes	الشبكات
 @msg	no symbol instances selected	لم تُحدد أي مثيلات رموز
 @msg	no symbol library `{key}` (see symbol.libraries)	لا توجد مكتبة رموز `{key}` (انظر symbol.libraries)
 @msg	no symbol named `{_1}`	لا يوجد رمز باسم `{_1}`
-@msg	no symbol named `{name}`	لا يوجد رمز باسم `{name}`
 @msg	no symbol named `{name}` in the document it came from	لا يوجد رمز باسم `{name}` في المستند الذي جاء منه
-@msg	no symbol named `{n}`	لا يوجد رمز باسم `{n}`
 @msg	no symbol set selected	لم تُحدد أي مجموعة رموز
 	No symbols in this document	لا توجد رموز في هذا المستند
 @msg	no tab stop to delete	لا توجد علامة جدولة لحذفها
@@ -7123,8 +7029,6 @@ liquify-kind	meshes	الشبكات
 	No timed recovery copies are made of documents with more than 20,000 objects.	لا تُنشأ نسخ استرداد دورية للمستندات التي تحتوي على أكثر من 20,000 كائن.
 @msg	No tool is named "{name}"	لا توجد أداة باسم "{name}"
 @msg	no toolbar named `{_1}`	لا يوجد شريط أدوات باسم `{_1}`
-@msg	no toolbar named `{bar}`	لا يوجد شريط أدوات باسم `{bar}`
-@msg	no toolbar named `{name}`	لا يوجد شريط أدوات باسم `{name}`
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	لا يوجد إعداد تتبع مسبق `{preset}` (انظر imageTrace.presets)
 @msg	no two circles are within reach: raise the reach	لا توجد دائرتان ضمن المدى: زد المدى
 	No unused symbols	لا توجد رموز غير مستخدمة
@@ -7133,9 +7037,6 @@ liquify-kind	meshes	الشبكات
 @msg	no user library folder here (save with a path, or without one to get the data)	لا يوجد مجلد مكتبة مستخدم هنا (احفظ مع مسار، أو بدونه للحصول على البيانات)
 @msg	no user workspace `{from}`	لا توجد مساحة عمل مستخدم `{from}`
 @msg	no variable named `{from}`	لا يوجد متغير باسم `{from}`
-@msg	no variable named `{name}`	لا يوجد متغير باسم `{name}`
-@msg	no variable named `{var}`	لا يوجد متغير باسم `{var}`
-@msg	no variable named `{v}`	لا يوجد متغير باسم `{v}`
 	no variable to rename	لا يوجد متغير لإعادة تسميته
 @msg	no view named `{name}`	لا توجد طريقة عرض باسم `{name}`
 @msg	no width profile called {name} (see stroke.widthProfile.list)	لا يوجد ملف تعريف عرض باسم {name} (انظر stroke.widthProfile.list)
@@ -7363,7 +7264,6 @@ liquify-kind	meshes	الشبكات
 @msg	object {_1}: surface {surface} has no map: give `symbol`	الكائن {_1}: ليس للسطح {surface} تعيين: حدّد `symbol`
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	الكائن {_1}: بعمق 0 يكون للكائن وجه واحد: عيّن رسوماته على الوجه الأمامي
 @msg	object {_1}: {_2}	الكائن {_1}: {_2}
-@msg	object {_1}: {e}	الكائن {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	الكائن {_1}: ليس لـ {name} عند الفهرس {index} إعدادات إضاءة مسبقة؛ اضبط أضواءه باستخدام effect.setParams
 @msg	object {id} has anchors 0–{_1} for `corners`, not {past}	للكائن {id} نقاط الإرساء 0–{_1} لـ `corners`، وليس {past}
 @msg	object {id} has {n} anchors, so no anchor {past}	للكائن {id} عدد {n} من نقاط الإرساء، لذا لا توجد نقطة الإرساء {past}
@@ -7371,7 +7271,6 @@ liquify-kind	meshes	الشبكات
 @msg	object {id} is not a selected top-level object	الكائن {id} ليس كائنًا محددًا في المستوى الأعلى
 @msg	object {k} must be in exactly one layer	يجب أن يكون الكائن {k} في طبقة واحدة بالضبط
 @msg	object {value} fills no area	لا يملأ الكائن {value} أي مساحة
-@msg	object {value} is not a closed path or compound path	الكائن {value} ليس مسارًا مغلقًا أو مسارًا مركبًا
 @msg	object {value} is not a path or compound path	الكائن {value} ليس مسارًا أو مسارًا مركبًا
 @msg	object {value} is not the stored path: it changed, or the document is another one	الكائن {value} ليس المسار المخزّن: لقد تغيّر، أو أن المستند مستند آخر
 @msg	object {value} is too complex to measure	الكائن {value} معقد جدًا بحيث يتعذر قياسه
@@ -7624,7 +7523,6 @@ swatch	Orange	برتقالي
 swatch	Orange Red	أحمر برتقالي
 	Orbit Lines	خطوط مدارية
 @msg	order is a whole number from 0 to {_1}, not `{v}`	قيمة order عدد صحيح من 0 إلى {_1}، وليست `{v}`
-@msg	order is a whole number from 0 to {others}, not `{v}`	order عدد صحيح من 0 إلى {others}، لا `{v}`
 @msg	order must be leftToRight or rightToLeft	يجب أن تكون قيمة order إما leftToRight أو rightToLeft
 	Order:	الترتيب:
 	Ordinals	أرقام ترتيبية
@@ -7753,7 +7651,6 @@ imageTrace	Outline	مخطط تفصيلي
 @msg	page {0} does not exist (the PDF has {1})	الصفحة {0} غير موجودة (يحتوي ملف PDF على {1})
 @msg	page {page} of the PDF has no objects	لا تحتوي الصفحة {page} من ملف PDF على أي كائنات
 @msg	page {page}: `{file}` has {n} {artboards}	الصفحة {page}: يحتوي `{file}` على {n} {artboards}
-@msg	page {page}: `{name}` has {n} {pages}	الصفحة {page}: يحتوي `{name}` على {n} {pages}
 	Pages	الصفحات
 @msg	pages must be a range such as "2-3" or a page number, not {v}	يجب أن تكون الصفحات نطاقًا مثل "2-3" أو رقم صفحة، وليس {v}
 @msg	pages: {e}	الصفحات: {e}
@@ -7794,7 +7691,6 @@ imageTrace	Outline	مخطط تفصيلي
 	Paragraph Symbol	رمز الفقرة
 	Paragraph:	الفقرة:
 @msg	parameter `{k}`: {what}	المعامل `{k}`: {what}
-@msg	parameter `{name}`: {what}	المعامل `{name}`: {what}
 @msg	parameters must be an object	يجب أن تكون المعاملات كائنًا
 	Parametric Shape	شكل بارامتري
 	Parametric Shape Tool	أداة الشكل البارامتري
@@ -9148,11 +9044,9 @@ swatch	Sand	رملي
 	Saved View 9	العرض المحفوظ 9
 	Saved Views	طرق العرض المحفوظة
 @msg	Saved {_1}	تم حفظ {_1}
-@msg	Saved {name}	تم حفظ {name}
 	Saved {n} files beside {path}	تم حفظ {n} ملفات بجانب {path}
 @msg	Saved {n} files beside {path}	تم حفظ {n} من الملفات بجانب {path}
 	Saved {path}	تم حفظ {path}
-@msg	Saved {path}	تم حفظ {path}
 @msgplural	Saved {path} with {n} note: {first}|Saved {path} with {n} notes: {first}	تم حفظ {path} مع {n} ملاحظة: {first}|تم حفظ {path} مع {n} ملاحظة: {first}|تم حفظ {path} مع {n} ملاحظتين: {first}|تم حفظ {path} مع {n} ملاحظات: {first}|تم حفظ {path} مع {n} ملاحظةً: {first}|تم حفظ {path} مع {n} ملاحظة: {first}
 @msg	savedPreset: {e}	savedPreset: {e}
 	Save…	حفظ…
@@ -9175,7 +9069,6 @@ swatch	Sand	رملي
 	Scale mode	وضع التحجيم
 @msg	scale must be a number above 0, at most 64	يجب أن تكون قيمة scale رقمًا أكبر من 0، وبحد أقصى 64
 @msg	scale must be a number from {_1} to {_2}, not {_3}	يجب أن تكون قيمة scale رقمًا من {_1} إلى {_2}، وليس {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	يجب أن تكون قيمة scale رقمًا من {_1} إلى {_2}، وليس {s}
 @msg	Scale must be drawing:real, for example 1:10	يجب أن يكون المقياس بالصيغة drawing:real، مثل 1:10
 @msg	scale must be non-zero	يجب ألا تكون قيمة scale صفرًا
 	Scale Presets	الإعدادات المسبقة للمقياس
@@ -9238,7 +9131,6 @@ liquify-tool	Scallop	تسنن
 @msg	Script file access denied	تم رفض وصول البرنامج النصي إلى الملف
 @msg	Script file access denied: {_1}	تم رفض وصول البرنامج النصي إلى الملف: {_1}
 @msg	Script file access denied: {_1} isn't valid text	تم رفض وصول البرنامج النصي إلى الملف: {_1} ليس نصًا صالحًا
-@msg	Script file access denied: {path}	تم رفض وصول البرنامج النصي إلى الملف: {path}
 @msg	Script file access is unavailable on the web	وصول البرامج النصية إلى الملفات غير متاح على الويب
 @msg	Script file access revoked	تم إلغاء وصول البرنامج النصي إلى الملفات
 @msg	Script file access to the app's own folders is not allowed	لا يُسمح للبرامج النصية بالوصول إلى مجلدات التطبيق نفسه
@@ -9851,8 +9743,6 @@ antiAlias	Sharp	حاد
 	Side 1	الجانب 1
 	Side 2	الجانب 2
 @msg	side is left or right, not `{other}`	قيمة side هي left أو right، وليس `{other}`
-@msg	side is left or right, not `{s}`	قيمة side هي left أو right، وليس `{s}`
-@msg	side is left or right, not `{v}`	قيمة side هي left أو right، وليس `{v}`
 	Side Length	طول الضلع
 	Side Tile	تجانب الجانب
 	Sides	الأضلاع
@@ -10676,7 +10566,6 @@ file-filter	Templates	القوالب
 @msg	the document has no patterns	لا يحتوي المستند على نقشات
 @msg	the document has no slices	لا يحتوي المستند على شرائح
 @msg	the document has no SVG filter named {name}	لا يحتوي المستند على مرشح SVG باسم {name}
-@msg	the document has no SVG filter named {r}	لا يحتوي المستند على مرشح SVG باسم {r}
 @msg	the document has no swatch {n}	لا يحتوي المستند على عينة اللون {n}
 @msg	the document has no symbols	لا يحتوي المستند على رموز
 @msg	the document has no symbols to save	لا يحتوي المستند على رموز لحفظها
@@ -10797,7 +10686,6 @@ file-filter	Templates	القوالب
 @msg	the guide is on a hidden or locked layer	خط التوجيه على طبقة مخفية أو مقفلة
 @msg	the guide would reach past the edge of the canvas	سيمتد خط التوجيه إلى ما بعد حافة مساحة الرسم
 @msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	سيُقرأ العنوان `{cell}` الخاص بـ `{name}` عند إعادة القراءة على أنه المتغير `{other}`: أعد تسمية أحدهما
-@msg	the header `{header}` for `{name}` would read back as the variable `{other}`: rename one of them	سيُقرأ العنوان `{header}` الخاص بـ `{name}` مرة أخرى على أنه المتغير `{other}`: أعد تسمية أحدهما
 @msg	the HEIC or HEIF file can't be read	تتعذر قراءة ملف HEIC أو HEIF
 @msg	the HEIC or HEIF file holds a kind of image that can't be read	يضم ملف HEIC أو HEIF نوعًا من الصور تتعذر قراءته
 @msg	the hem is too deep for the banner	عمق الحافة كبير جدًا بالنسبة إلى اللافتة
@@ -10859,7 +10747,6 @@ file-filter	Templates	القوالب
 @msg	the iterator's {name} is not a function	{name} الخاص بالمكرِّر ليس دالة
 @msg	the Japanese layout rules of legacy type were left out	استُبعدت قواعد التخطيط الياباني للنص القديم
 @msg	the job would print more than {_1} pages	ستطبع المهمة أكثر من {_1} صفحة
-@msg	the job would print more than {MAX_PAGES} pages	ستطبع المهمة أكثر من {MAX_PAGES} صفحة
 @msg	the JPEG 2000 file can't be read	تتعذر قراءة ملف JPEG 2000
 @msg	the JPEG 2000 file has an unsupported color space or JPX content	يستخدم ملف JPEG 2000 فضاء ألوان أو محتوى JPX غير مدعوم
 @msg	the JPEG XL container is too large to read	حاوية JPEG XL أكبر من أن تُقرأ
@@ -10899,7 +10786,6 @@ file-filter	Templates	القوالب
 @msg	the library has another item of that kind named `{name}`	تحتوي المكتبة على عنصر آخر من هذا النوع باسم `{name}`
 @msg	the library has no group `{name}`	لا تحتوي المكتبة على مجموعة `{name}`
 @msg	the library has no item `{item}`	لا تحتوي المكتبة على العنصر `{item}`
-@msg	the library has no item `{other}`	لا تحتوي المكتبة على العنصر `{other}`
 @msg	the library holds {MAX_GROUPS} groups already	تضم المكتبة {MAX_GROUPS} مجموعة بالفعل
 @msg	the library holds {MAX_ITEMS} items of this kind already	تضم المكتبة {MAX_ITEMS} عنصرًا من هذا النوع بالفعل
 @msg	the library item is damaged	عنصر المكتبة تالف
@@ -11384,7 +11270,6 @@ file-filter	Templates	القوالب
 @msg	The {name} profile could not be read, so the new document has the default settings: {reason}	تعذّرت قراءة ملف التعريف {name}، لذا يستخدم المستند الجديد الإعدادات الافتراضية: {reason}
 @msg	the {name} profile's [Normal Character Style] has attributes charStyle.new does not take	يحتوي [Normal Character Style] في ملف التعريف {name} على سمات لا يقبلها charStyle.new
 @msg	the {tab} tab has no button for `action` {action}	لا تحتوي علامة التبويب {tab} على زر لـ `action` {action}
-@msg	the {tool} tool has no options	لا توجد خيارات لأداة {tool}
 @msg	the {what} is too long	{what} طويل جدًا
 	Theme	السمة
 	Theme colors	ألوان السمة
@@ -11392,9 +11277,7 @@ file-filter	Templates	القوالب
 @msg	there are no objects to release	لا توجد كائنات لتحريرها
 @msg	there are no printer settings to open here	لا توجد إعدادات طابعة لفتحها هنا
 @msg	there is already a design named `{name}`	يوجد تصميم باسم `{name}` بالفعل
-@msg	there is already a design named `{to}`	يوجد تصميم باسم `{to}` بالفعل
 @msg	there is already a toolbar named `{name}`	يوجد شريط أدوات باسم `{name}` بالفعل
-@msg	there is already a toolbar named `{to}`	يوجد بالفعل شريط أدوات باسم `{to}`
 @msg	there is no action set “{_1}”	لا توجد مجموعة إجراءات «{_1}»
 @msg	there is no artboard for the sheet	لا يوجد لوح تصميم للورقة
 @msg	there is no artboard {i}	لا يوجد لوح التصميم {i}
@@ -11476,11 +11359,6 @@ file-filter	Templates	القوالب
 @msg	this is not a TextFrame	هذا ليس TextFrame
 @msg	this is not a View	هذا ليس View
 @msg	this is not a {_1}	هذا ليس {_1}
-@msg	this is not a {class}	هذا ليس {class}
-@msg	this is not a {cls}	هذا ليس {cls}
-@msg	this is not a {c}	هذا ليس {c}
-@msg	this is not a {name}	هذا ليس {name}
-@msg	this is not a {what}	هذا ليس {what}
 @msg	this is not an HP-GL export	هذا ليس تصدير HP-GL
 @msg	this isn't a flat-colour logo ({_1}% of its solid areas match a few flat colours), so Flat Logo mode would turn its gradients into patches: use Color mode instead	هذا ليس شعارًا بألوان مسطحة ({_1}% من مناطقه المصمتة تطابق بضعة ألوان مسطحة)، لذا سيحوّل وضع «شعار مسطح» تدرجاته إلى رقع: استخدم وضع «اللون» بدلًا من ذلك
 @msg	this library cannot add items to a drawing	لا يمكن لهذه المكتبة إضافة عناصر إلى رسم
@@ -11912,8 +11790,6 @@ variable-kind	Unknown	غير معروف
 @msg	unknown arrowhead {v}	رأس سهم غير معروف {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, rows, spacing, rightToLeft)	مفتاح artboardLayout غير معروف `{k}` (layout أو columns أو rows أو spacing أو rightToLeft)
 @msg	unknown attribute `{attribute}`	سمة غير معروفة `{attribute}`
-@msg	unknown attribute `{key}`	سمة غير معروفة `{key}`
-@msg	unknown attribute `{k}`	سمة غير معروفة `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	محور غير معروف `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	وضع مزج غير معروف `{b}`
 @msg	unknown blend mode {b}	وضع مزج غير معروف {b}
@@ -11930,12 +11806,9 @@ variable-kind	Unknown	غير معروف
 @msg	unknown colour profile: {0}	ملف تعريف ألوان غير معروف: {0}
 @msg	unknown command `{0}`	أمر غير معروف `{0}`
 @msg	unknown command `{0}`; did you mean `{1}`?	أمر غير معروف `{0}`؛ هل تقصد `{1}`؟
-@msg	unknown command `{cmd}`	أمر غير معروف `{cmd}`
-@msg	unknown command `{id}`	أمر غير معروف `{id}`
 @msg	unknown command ui.character.{other}	أمر غير معروف ui.character.{other}
 @msg	unknown command {FLOOD_FILL}	أمر غير معروف {FLOOD_FILL}
 @msg	Unknown command {id}	أمر غير معروف {id}
-@msg	unknown command {SET_FOLD_ANGLE}	أمر غير معروف {SET_FOLD_ANGLE}
 @msg	unknown control `{name}`: fillStroke, coloring, drawMode or screenMode	عنصر تحكم غير معروف `{name}`: fillStroke أو coloring أو drawMode أو screenMode
 @msg	Unknown dimension mode	وضع بُعد غير معروف
 @msg	Unknown dimension option {k}	خيار بُعد غير معروف {k}
@@ -11944,12 +11817,9 @@ variable-kind	Unknown	غير معروف
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	ترقيش غير معروف `{d}` (diffusion أو pattern أو noise أو none)
 @msg	unknown docking command `{id}`	أمر إرساء غير معروف `{id}`
 @msg	unknown effect `{effect}`	تأثير غير معروف `{effect}`
-@msg	unknown effect `{e}`	تأثير غير معروف `{e}`
-@msg	unknown effect `{id}`	تأثير غير معروف `{id}`
 @msg	unknown effect {_1}	تأثير غير معروف {_1}
 @msg	unknown end {e}	طرف غير معروف {e}
 @msg	unknown field `{field}`	حقل غير معروف `{field}`
-@msg	unknown field `{key}`	حقل غير معروف `{key}`
 @msg	unknown File Info field `{k}`	حقل «معلومات الملف» غير معروف `{k}`
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	قيمة flattenerPreset غير معروفة `{name}` (High Resolution أو Medium Resolution أو Low Resolution أو إعداد محفوظ: انظر flattener.presets.list)
 	Unknown format	تنسيق غير معروف
@@ -11965,18 +11835,14 @@ variable-kind	Unknown	غير معروف
 @msg	unknown grid colours `{name}` (one of {_1})	ألوان شبكة غير معروفة `{name}` (واحدة من {_1})
 @msg	unknown gridType `{t}`	قيمة gridType غير معروفة `{t}`
 @msg	unknown highlight `{h}`	تمييز غير معروف `{h}`
-@msg	unknown highlight `{v}`	تمييز غير معروف `{v}`
 @msg	unknown intent `{intent}`	غرض غير معروف `{intent}`
-@msg	unknown intent `{i}`	غرض غير معروف `{i}`
 @msg	unknown issue kind {id}	نوع مشكلة غير معروف {id}
-@msg	unknown issue kind {v}	نوع مشكلة غير معروف {v}
 @msg	unknown key '{k}'	مفتاح غير معروف '{k}'
 @msg	unknown key `{k}`; a font takes name, parts and custom	مفتاح غير معروف `{k}`؛ يأخذ الخط name و parts و custom
 @msg	unknown key `{k}`; a set takes {_1}	مفتاح غير معروف `{k}`؛ تأخذ المجموعة {_1}
 @msg	unknown key `{k}`; the keys here are {_1}	مفتاح غير معروف `{k}`؛ المفاتيح هنا هي {_1}
 @msg	unknown knockout state {k}	حالة تفريغ غير معروفة {k}
 @msg	unknown language `{language}` (one of {_1})	لغة غير معروفة `{language}` (واحدة من {_1})
-@msg	unknown language `{l}` (one of {_1})	لغة غير معروفة `{l}` (واحدة من {_1})
 @msg	unknown light setting: use color, intensity, rotation, height, softness or behind	إعداد إضاءة غير معروف: استخدم color أو intensity أو rotation أو height أو softness أو behind
 @msg	unknown Live Paint option `{key}`	خيار الطلاء المباشر `{key}` غير معروف
 @msg	unknown method `{m}` ({_1})	طريقة غير معروفة `{m}` ({_1})
@@ -11995,10 +11861,8 @@ variable-kind	Unknown	غير معروف
 @msg	unknown option `{path}.{k}`	خيار غير معروف `{path}.{k}`
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	ترتيب غير معروف `{o}`: toggle أو front أو forward أو backward أو back
 @msg	unknown overprints `{o}` (preserve, simulate or discard)	قيمة overprints غير معروفة `{o}` (preserve أو simulate أو discard)
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	قيمة overprints غير معروفة `{v}` (preserve أو simulate أو discard)
 @msg	unknown panel	لوحة غير معروفة
 @msg	unknown panel `{panel}`	لوحة غير معروفة `{panel}`
-@msg	unknown panel `{raw}`	لوحة غير معروفة `{raw}`
 @msg	unknown paragraph command {id}	أمر فقرة غير معروف {id}
 @msg	unknown paragraph option {key}	خيار فقرة غير معروف {key}
 @msg	unknown parameter `{key}`	معلمة غير معروفة `{key}`
@@ -12006,8 +11870,6 @@ variable-kind	Unknown	غير معروف
 @msg	unknown parameter `{key}`; did you mean `{near}`?	معلمة غير معروفة `{key}`؛ هل تقصد `{near}`؟
 @msg	unknown parameter `{key}`; the command takes no parameters	معلمة غير معروفة `{key}`؛ لا يأخذ الأمر أي معلمات
 @msg	unknown parameter `{key}`; the command takes: {_1}	معلمة غير معروفة `{key}`؛ يأخذ الأمر: {_1}
-@msg	unknown parameter `{key}`; the command takes: {keys}	معلمة غير معروفة `{key}`؛ يأخذ الأمر: {keys}
-@msg	unknown parameter `{key}`; the command takes: {only}	معلمة غير معروفة `{key}`؛ يأخذ الأمر: {only}
 @msg	unknown parameter `{key}`; {why_not}	معلمة غير معروفة `{key}`؛ {why_not}
 @msg	unknown parameter `{path}`; it takes: {keys}	معلمة غير معروفة `{path}`؛ يأخذ: {keys}
 @msg	unknown parameter `{path}`; the object takes no keys	معلمة غير معروفة `{path}`؛ لا يأخذ الكائن أي مفاتيح
@@ -12018,7 +11880,6 @@ variable-kind	Unknown	غير معروف
 @msg	unknown pieSort `{v}` (none, all or first)	قيمة pieSort غير معروفة `{v}` (none أو all أو first)
 @msg	unknown plate `{n}`	لوح طباعة غير معروف `{n}`
 @msg	unknown preference `{key}`	تفضيل غير معروف `{key}`
-@msg	unknown preference `{k}`	تفضيل غير معروف `{k}`
 @msg	unknown preset (one of {_1})	إعداد مسبق غير معروف (واحد من {_1})
 @msg	unknown preset `{name}` (high, medium, low or a saved one: see flattener.presets.list)	إعداد مسبق غير معروف `{name}` (high أو medium أو low أو إعداد محفوظ: انظر flattener.presets.list)
 @msg	unknown preset `{name}` (see flattener.presets.list)	إعداد مسبق غير معروف `{name}` (انظر flattener.presets.list)
@@ -12026,7 +11887,6 @@ variable-kind	Unknown	غير معروف
 @msg	unknown preset `{name}`: not a built-in or saved preset (see imageTrace.presets)	إعداد مسبق غير معروف `{name}`: ليس إعدادًا مسبقًا مضمّنًا أو محفوظًا (انظر imageTrace.presets)
 @msg	unknown profile {id} (see stroke.widthProfile.list)	ملف تعريف غير معروف {id} (انظر stroke.widthProfile.list)
 @msg	unknown proof target `{target}`	هدف معاينة طباعية غير معروف `{target}`
-@msg	unknown proof target `{t}`	هدف معاينة طباعية غير معروف `{t}`
 @msg	unknown quotes key `{k}` (double, single)	مفتاح quotes غير معروف `{k}` (double أو single)
 @msg	unknown reduction `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform or document)	طريقة تقليل غير معروفة `{reduction}` (selective أو perceptual أو adaptive أو web أو gray أو blackWhite أو uniform أو document)
 @msg	unknown resolution `{v}`	دقة غير معروفة `{v}`
@@ -12043,7 +11903,6 @@ variable-kind	Unknown	غير معروف
 @msg	unknown style `{v}` (custom|grid|gridAngle|gridDots|gridDotsAngle)	نمط غير معروف `{v}` (custom|grid|gridAngle|gridDots|gridDotsAngle)
 @msg	unknown tileType `{t}` ({_1})	قيمة tileType غير معروفة `{t}` ({_1})
 @msg	unknown tool `{tool}`	أداة غير معروفة `{tool}`
-@msg	unknown tool `{t}`	أداة غير معروفة `{t}`
 @msg	unknown tool or command `{key}`	أداة أو أمر غير معروف `{key}`
 @msg	unknown tutorial `{id}` (see learn.list)	برنامج تعليمي غير معروف `{id}` (انظر learn.list)
 	unknown type	نوع غير معروف
@@ -12198,7 +12057,6 @@ font-technology	Variable	متغير
 @msg	variable `{_1}` starts or ends with white space or holds a control character, which a variable library can't hold	يبدأ المتغير `{_1}` أو ينتهي بمسافة بيضاء أو يحتوي على حرف تحكم، ولا يمكن لمكتبة المتغيرات الاحتفاظ بذلك
 @msg	variable `{name}` can't be saved in a variable library: rename it to start with a letter or `_`, without spaces or symbols other than `-`, `_` and `.`	لا يمكن حفظ المتغير `{name}` في مكتبة متغيرات: أعد تسميته ليبدأ بحرف أو `_`، دون مسافات أو رموز غير `-` و`_` و`.`
 @msg	variable `{name}` is a {_1} variable, and this slot takes a {_2} variable	المتغير `{name}` من نوع {_1}، وهذه الخانة تقبل متغيرًا من نوع {_2}
-@msg	variable `{name}` is already defined	المتغير `{name}` معرّف بالفعل
 @msg	variable `{name}` is declared twice	تم الإعلان عن المتغير `{name}` مرتين
 @msg	variable `{to}` already exists	المتغير `{to}` موجود بالفعل
 	Variable Font	خط متغير
@@ -12536,7 +12394,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{_1} cannot hold objects	لا يمكن أن يحتوي {_1} على كائنات
 @msg	{_1} clashes with a built-in profile name	يتعارض {_1} مع اسم ملف تعريف مضمّن
 @msg	{_1} different from {_2} is not available yet	{_1} المختلف عن {_2} غير متاح بعد
-@msg	{_1} failed: {e}	فشل {_1}: {e}
 @msg	{_1} files	{_1} ملفات
 @msg	{_1} files are written by file.saveAsTemplate	تُكتب ملفات {_1} بواسطة file.saveAsTemplate
 @msg	{_1} files can be opened but not written (see document.formats)	يمكن فتح ملفات {_1} ولكن لا يمكن كتابتها (انظر document.formats)
@@ -12616,19 +12473,15 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{class}.{key} must be a number	يجب أن يكون {class}.{key} رقمًا
 @msg	{class}.{key} must be from {min} to {max}	يجب أن يكون {class}.{key} من {min} إلى {max}
 @msg	{class}.{name} is not available yet	{class}.{name} غير متاح بعد
-@msg	{code}: {0}	{code}: {0}
 @msg	{command} didn't create an object	لم ينشئ {command} كائنًا
 	{count} more	{count} أخرى
 	{count} of {total} artboards	{count} من {total} لوح تصميم
 @msg	{count} presets are more than one file holds ({TRACE_PRESET_MAX_COUNT}): export fewer with `names`	{count} إعدادًا مسبقًا أكثر مما يتسع له ملف واحد ({TRACE_PRESET_MAX_COUNT}): صدّر عددًا أقل باستخدام `names`
 @msg	{C}: no effect at index {from}	{C}: لا يوجد تأثير عند الفهرس {from}
-@msg	{C}: no effect at index {list}	{C}: لا يوجد تأثير عند الفهرس {list}
 @msg	{C}: {_1}: {e}: nothing was installed	{C}: {_1}: {e}: لم يُثبَّت شيء
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} محمي ويبقى
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} محمي: احفظ الإعدادات باسم آخر
 @msg	{depth}-bit PSD files in this colour mode can't be read	تتعذر قراءة ملفات PSD بعمق {depth} بت في وضع الألوان هذا
-@msg	{dest}: {e}	{dest}: {e}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{doc} has no folder	لا يوجد مجلد لـ {doc}
 	{dropped}, {cut}	{dropped}، {cut}
 	{effect} is already applied	{effect} مطبّق بالفعل
@@ -12636,10 +12489,8 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{EXTERNAL_SCRIPT_WARNING} is set with setBooleanPreference	يُضبط {EXTERNAL_SCRIPT_WARNING} باستخدام setBooleanPreference
 @msg	{e} (these files stay written: {paths})	{e} (تبقى هذه الملفات مكتوبة: {paths})
 @msg	{e} ({sent} of {_1} print jobs were sent)	{e} (تم إرسال {sent} من {_1} مهمة طباعة)
-@msg	{e}.{m} is not available yet	{e}.{m} غير متاح بعد
 @msg	{e}; its editing data couldn't be read either ({why})	{e}؛ وتعذرت قراءة بيانات التحرير الخاصة به أيضًا ({why})
 @msg	{field} takes text	يقبل {field} نصًا
-@msg	{field}: {e}	{field}: {e}
 @msg	{file} is not a plug-in that failed to load (see plugin.list's failed)	{file} ليس مكونًا إضافيًا فشل تحميله (انظر failed في plugin.list)
 @msg	{file} isn't linked	{file} غير مرتبط
 @msg	{file} names more than one linked JavaScript file	يسمّي {file} أكثر من ملف JavaScript مرتبط واحد
@@ -12650,8 +12501,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 	{folders} and {files} searched	تم البحث في {folders} و{files}
 @msg	{folder} is not a package folder	{folder} ليس مجلد حزمة
 @msg	{folder}: more than {max} files and folders	{folder}: أكثر من {max} ملف ومجلد
-@msg	{folder}: the folder's path is not valid Unicode	{folder}: مسار المجلد ليس Unicode صالحًا
-@msg	{folder}: {e}	{folder}: {e}
 	{format} Options	خيارات {format}
 	{format}; {size}; {detail}	{format}؛ {size}؛ {detail}
 	{glyph} belongs to {base} (U+{base_code}) {place}; your selection is {sel} (U+{code}).	ينتمي {glyph} إلى {base} (U+{base_code}) {place}؛ تحديدك هو {sel} (U+{code}).
@@ -12686,8 +12535,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{key} must be a paint object (color, none, swatch or gradient), got {v}	يجب أن يكون {key} كائن طلاء (color أو none أو swatch أو gradient)، والقيمة المعطاة {v}
 @msg	{key} must be a percentage {min}..100	يجب أن يكون {key} نسبة مئوية {min}..100
 @msg	{key} must be a positive number, not {n}	يجب أن يكون {key} رقمًا موجبًا، لا {n}
-@msg	{key} must be a positive number, not {v}	يجب أن يكون {key} رقمًا موجبًا، وليس {v}
-@msg	{key} must be a string	يجب أن يكون {key} سلسلة نصية
 @msg	{key} must be an array of non-negative integer object ids	يجب أن يكون {key} صفيفة من معرّفات كائنات بأعداد صحيحة غير سالبة
 @msg	{key} must be more than 0 and at most 3999856 points	يجب أن يكون {key} أكبر من 0 وبحد أقصى 3999856 نقطة
 @msg	{key} must be one of {_1}	يجب أن يكون {key} أحد {_1}
@@ -12707,7 +12554,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{kind} files have no transparency, and the file would have {what}: flatten it first (object.flattenTransparency)	لا تدعم ملفات {kind} الشفافية، والملف سيحتوي على {what}: قم بتسطيحه أولًا (object.flattenTransparency)
 	{kind} Gradient	تدرج {kind}
 @msg	{kind} images can't be opened (see document.formats)	يتعذر فتح صور {kind} (انظر document.formats)
-@msg	{kind} options: {e}	خيارات {kind}: {e}
 @msg	{kind} scale must be a positive number up to {_1}, not {scale}	يجب أن يكون مقياس {kind} رقمًا موجبًا حتى {_1}، وليس {scale}
 	{kind} Style Options…	خيارات نمط {kind}…
 @msg	{kind} {field} `{s}`: {allowed}	{kind} {field} `{s}`: {allowed}
@@ -12720,9 +12566,7 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k} طويل جدًا ({MAX_TEXT} حرف على الأكثر)
 @msg	{k} must be > 0	يجب أن يكون {k} > 0
 @msg	{k} must be a number (pt) or a length such as "210 mm"	يجب أن يكون {k} رقمًا (pt) أو طولًا مثل "210 mm"
-@msg	{k} must be a number from {min} to {max}	يجب أن يكون {k} رقمًا من {min} إلى {max}
 @msg	{k} must be a number or "auto"	يجب أن يكون {k} رقمًا أو "auto"
-@msg	{k} must be a string	يجب أن يكون {k} سلسلة نصية
 @msg	{k} must be text	يجب أن يكون {k} نصًا
 @msg	{k} must be true or false	يجب أن يكون {k} true أو false
 @msg	{k} must be {{size?, position?}}	يجب أن يكون {k} بالشكل {{size?, position?}}
@@ -12742,7 +12586,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{label} currently requires a path, compound path, type, group, blend or symbol instance. Expand other objects first.	يتطلب {label} حاليًا مسارًا أو مسارًا مركبًا أو نصًا أو مجموعة أو مزجًا أو مثيل رمز. وسّع الكائنات الأخرى أولًا.
 @msg	{label} draws no faces for this object	لا يرسم {label} أي أوجه لهذا الكائن
 @msg	{label} draws the source art for this object instead of its 3D surface	يرسم {label} الرسم المصدر لهذا الكائن بدلًا من سطحه ثلاثي الأبعاد
-@msg	{label} failed: {e}	فشل {label}: {e}
 @msg	{label} files hold real numbers up to {max}, and the page of artboard {n}, {side} pt long, needs larger ones: choose PDF 1.6 or later without a PDF/X standard, or a smaller artboard	تحمل ملفات {label} أعدادًا حقيقية حتى {max}، وصفحة لوح التصميم {n}، بطول {side} pt، تحتاج إلى أعداد أكبر: اختر PDF 1.6 أو أحدث دون معيار PDF/X، أو لوح تصميم أصغر
 @msg	{label} keeps 1 of the document's {n} artboards: the file reopens with one. Turn on Preserve Editing Capabilities to keep them all.	يحتفظ {label} بلوح تصميم واحد من ألواح التصميم الـ {n} في المستند: يُعاد فتح الملف بلوح واحد. شغّل الحفاظ على إمكانات التحرير للاحتفاظ بها كلها.
 @msg	{label} must be a number	يجب أن يكون {label} رقمًا
@@ -12750,7 +12593,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{label} must be a number at most {max}	يجب أن يكون {label} رقمًا لا يزيد على {max}
 @msg	{label} must be a number from -1296 to 1296	يجب أن يكون {label} رقمًا من -1296 إلى 1296
 @msg	{label} must be a number from 1 to 10000	يجب أن يكون {label} رقمًا من 1 إلى 10000
-@msg	{label} must be a number from {min} to {max}	يجب أن يكون {label} رقمًا من {min} إلى {max}
 @msg	{label} must be a number of at least 0.1	يجب أن يكون {label} رقمًا لا يقل عن 0.1
 @msg	{label} must be a whole number from {min} to {max}	يجب أن يكون {label} عددًا صحيحًا من {min} إلى {max}
 @msg	{label} must be at most {max} characters	يجب ألا يزيد {label} على {max} حرف
@@ -12758,7 +12600,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{label} on a group needs paths, compound paths, type, groups, clipping groups, blends and symbol instances: release or expand its {what} first.	يحتاج {label} على مجموعة إلى مسارات أو مسارات مركبة أو نصوص أو مجموعات أو مجموعات قص أو كائنات مزج أو مثيلات رموز: حرّر {what} أو وسّعها أولًا.
 @msg	{label} on a group takes at most {MAX_MEMBERS} objects	يقبل {label} على مجموعة {MAX_MEMBERS} كائن على الأكثر
 @msg	{LABEL} produced an empty result	أنتج {LABEL} نتيجة فارغة
-@msg	{label} produced an empty result	أنتج {label} نتيجة فارغة
 @msg	{label} produced an empty result: a line or other open path encloses no area; to include it, apply Object › Path › Outline Stroke to it first	أنتج {label} نتيجة فارغة: الخط أو أي مسار مفتوح آخر لا يحيط بأي مساحة؛ لتضمينه، طبّق عليه كائن › مسار › تحويل الحد إلى مخطط أولًا
 @msg	{label} requires a group holding a shape with at least two anchors	يتطلب {label} مجموعة تحتوي على شكل بنقطتي إرساء على الأقل
 @msg	{label} requires a shape with at least two anchors	يتطلب {label} شكلًا بنقطتي إرساء على الأقل
@@ -12772,13 +12613,10 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{len} bytes is over the {MAX_CATALOG_BYTES}-byte limit	{len} بايت يتجاوز حد {MAX_CATALOG_BYTES} بايت
 @msg	{MAX_WAITING} script palette events already wait; this one was not kept	هناك {MAX_WAITING} حدث في لوحة البرنامج النصي قيد الانتظار بالفعل؛ لم يُحتفظ بهذا الحدث
 @msg	{message} (no window to ask in)	{message} (لا توجد نافذة للسؤال فيها)
-@msg	{message}: {path}	{message}: {path}
 @msg	{method} needs a File	يحتاج {method} إلى File
-@msg	{METRICS} is not available now	{METRICS} غير متاح الآن
 @msg	{mode_key} is one of {ERASER_MODES}, not `{id}`	يجب أن يكون {mode_key} أحد {ERASER_MODES}، وليس `{id}`
 @msg	{mode_key} is one of {ERASER_MODES}, not {other}	يجب أن يكون {mode_key} أحد {ERASER_MODES}، وليس {other}
 	{ms} ms	{ms} مللي ثانية
-@msg	{m}: {path}	{m}: {path}
 	{name} (document)	{name} (المستند)
 	{name} (spot)	{name} (موضعي)
 @msg	{name} already has that name	يحمل {name} هذا الاسم بالفعل
@@ -12791,9 +12629,7 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{name} is not an RGB profile	{name} ليس ملف تعريف RGB
 @msg	{name} Iterator.prototype.next was called on a value that is not a {name} Iterator	تم استدعاء {name} Iterator.prototype.next على قيمة ليست {name} Iterator
 @msg	{name} must be a finite number	يجب أن يكون {name} رقمًا منتهيًا
-@msg	{name} must be a number	يجب أن يكون {name} رقمًا
 @msg	{name} must be a TextFrame or null	يجب أن يكون {name} TextFrame أو null
-@msg	{name} must be called with new	يجب استدعاء {name} مع new
 @msg	{name} must be from -1296 to 1296 points	يجب أن يكون {name} من -1296 إلى 1296 نقطة
 @msg	{name} must be from 1 to 10000 percent	يجب أن يكون {name} من 1 إلى 10000 بالمئة
 @msg	{name} must be {range} (got {v})	يجب أن يكون {name} {range} (القيمة المعطاة {v})
@@ -12804,7 +12640,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{name}: CRC or size mismatch	{name}: عدم تطابق CRC أو الحجم
 @msg	{name}: give a message	{name}: أعطِ رسالة
 @msg	{name}: give the text the field starts with	{name}: أعطِ النص الذي يبدأ به الحقل
-@msg	{name}: larger than {MAX_FILE} bytes	{name}: أكبر من {MAX_FILE} بايت
 @msg	{name}: line {line}, column {column} of {file}: {e} (internal)	{name}: السطر {line}، العمود {column} من {file}: {e} (داخلي)
 @msg	{name}: line {line}, column {column} of {file}: {e} (limit)	{name}: السطر {line}، العمود {column} من {file}: {e} (حد)
 @msg	{name}: line {line}, column {column} of {file}: {e} (syntax)	{name}: السطر {line}، العمود {column} من {file}: {e} (بناء الجملة)
@@ -12824,12 +12659,8 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{name}: the text the field starts with is longer than 16 KiB	{name}: النص الذي يبدأ به الحقل أطول من 16 KiB
 @msg	{name}: the title is longer than 256 bytes	{name}: العنوان أطول من 256 بايت
 @msg	{name}: the two frames are in different documents	{name}: الإطاران في مستندين مختلفين
-@msg	{name}: {_1}	{name}: {_1}
-@msg	{name}: {err}	{name}: {err}
-@msg	{name}: {e}	{name}: {e}
 @msg	{name}: {e} (internal)	{name}: {e} (داخلي)
 @msg	{name}: {e} (thrown)	{name}: {e} (مُطلَق)
-@msg	{name}: {m}	{name}: {m}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}؛ وتتعذر قراءة معاينته المضمنة أيضًا ({e})
 @msg	{none} (give ids, id or item to edit an object's)	{none} (أعطِ ids أو id أو item لتحرير ما يخص كائنًا)
 @msgplural	{notice}. Opened with {n} note: {first}|{notice}. Opened with {n} notes: {first}	{notice}. تم الفتح مع {n} ملاحظة: {first}|{notice}. تم الفتح مع {n} ملاحظة: {first}|{notice}. تم الفتح مع {n} ملاحظتين: {first}|{notice}. تم الفتح مع {n} ملاحظات: {first}|{notice}. تم الفتح مع {n} ملاحظةً: {first}|{notice}. تم الفتح مع {n} ملاحظة: {first}
@@ -12900,7 +12731,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{n} type layers came in as pixels: the text isn't editable	أُدرجت {n} طبقات نص كبكسلات: النص غير قابل للتحرير
 @plural	{n} unnamed object left out: name it, or turn on Unnamed Objects in the panel menu.|{n} unnamed objects left out: name them, or turn on Unnamed Objects in the panel menu.	تم استبعاد {n} كائن غير مسمى: سمّها، أو شغّل الكائنات غير المسماة في قائمة اللوحة.|تم استبعاد {n} كائن غير مسمى: سمّه، أو شغّل الكائنات غير المسماة في قائمة اللوحة.|تم استبعاد {n} كائنين غير مسميين: سمّهما، أو شغّل الكائنات غير المسماة في قائمة اللوحة.|تم استبعاد {n} كائنات غير مسماة: سمّها، أو شغّل الكائنات غير المسماة في قائمة اللوحة.|تم استبعاد {n} كائنًا غير مسمى: سمّها، أو شغّل الكائنات غير المسماة في قائمة اللوحة.|تم استبعاد {n} كائن غير مسمى: سمّها، أو شغّل الكائنات غير المسماة في قائمة اللوحة.
 @plural	{n} use|{n} uses	{n} استخدام|{n} استخدام|{n} استخدامان|{n} استخدامات|{n} استخدامًا|{n} استخدام
-@msg	{ON_LOCKED_ARTBOARD}: {list}	{ON_LOCKED_ARTBOARD}: {list}
 @msg	{note}) ({more}	{note}) ({more}
 	{pages} in all, {count} per copy	{pages} إجمالًا، {count} لكل نسخة
 	{page} of {count}	{page} من {count}
@@ -12914,9 +12744,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{path}: no file system here (pass dataBase64 to open; omit the path to get dataBase64)	{path}: لا يوجد نظام ملفات هنا (مرّر dataBase64 للفتح؛ احذف المسار للحصول على dataBase64)
 @msg	{path}: not a file	{path}: ليس ملفًا
 @msg	{path}: not a PNG, JPEG, WebP, TIFF or BMP image	{path}: ليست صورة PNG أو JPEG أو WebP أو TIFF أو BMP
-@msg	{path}: {error}	{path}: {error}
-@msg	{path}: {e}	{path}: {e}
-@msg	{path}: {SCRIPT_OPEN_TOO_LARGE}	{path}: {SCRIPT_OPEN_TOO_LARGE}
 	{percent}% opacity	عتامة {percent}%
 	{pos} of {total}: {name}	{pos} من {total}: {name}
 	{ready} of {total} ready	{ready} من {total} جاهزة
@@ -12940,7 +12767,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{target} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway	{target} هو الملف الذي قُرئ منه هذا المستند، وقد أغفلت قراءته بعض العناصر ({what}): الكتابة فوقه ستفقدها نهائيًا. اكتب إلى ملف آخر بدلًا من ذلك، أو مرّر acknowledgeLoss: true لاستبداله على أي حال
 	{time}, {calls}	{time}، {calls}
 	{title} (selection)	{title} (التحديد)
-@msg	{title}: not saved, so not closed	{title}: لم يُحفظ، لذا لم يُغلق
 	{toolbar}, in the {tool} group	{toolbar}، في مجموعة {tool}
 @msg	{tool} isn't in a toolbar group of several tools	{tool} ليست ضمن مجموعة من عدة أدوات في شريط الأدوات
 	{tool} Options	خيارات {tool}
@@ -12963,7 +12789,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{what} is larger than {_1} MiB	{what} أكبر من {_1} MiB
 @msg	{what} is longer than 255 bytes	{what} أطول من 255 بايت
 @msg	{what} is longer than {MAX_NAME_BYTES} bytes	{what} أطول من {MAX_NAME_BYTES} بايت
-@msg	{what} is not a function	{what} ليس دالة
 @msg	{what} is not available yet	{what} غير متاح بعد
 @msg	{what} is not iterable	{what} غير قابل للتكرار
 @msg	{what} is outside the canvas	{what} خارج مساحة الرسم
@@ -12971,25 +12796,18 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{what} must be 0 or from {MIN_PAPER} to {MAX_PAPER}	يجب أن يكون {what} 0 أو من {MIN_PAPER} إلى {MAX_PAPER}
 @msg	{what} must be a color object	يجب أن يكون {what} كائن لون
 @msg	{what} must be a File	يجب أن يكون {what} من النوع File
-@msg	{what} must be a finite number	يجب أن يكون {what} رقمًا منتهيًا
 @msg	{what} must be a Matrix	يجب أن يكون {what} من النوع Matrix
-@msg	{what} must be a number	يجب أن يكون {what} رقمًا
 @msg	{what} must be a number above 0	يجب أن يكون {what} رقمًا أكبر من 0
-@msg	{what} must be a string	يجب أن يكون {what} سلسلة نصية
 @msg	{what} must be a string or a number	يجب أن يكون {what} سلسلة نصية أو رقمًا
 @msg	{what} must be a whole number from 0 to {_1}	يجب أن يكون {what} عددًا صحيحًا من 0 إلى {_1}
 @msg	{what} must be a whole number from 1 or a range	يجب أن يكون {what} عددًا صحيحًا بدءًا من 1 أو نطاقًا
-@msg	{what} must be a whole number from {lo} to {hi}	يجب أن يكون {what} عددًا صحيحًا من {lo} إلى {hi}
-@msg	{what} must be a whole number from {min} to {max}	يجب أن يكون {what} عددًا صحيحًا من {min} إلى {max}
 @msg	{what} must be a {c}	يجب أن يكون {what} {c}
 @msg	{what} must be a {enumeration} value	يجب أن يكون {what} قيمة من {enumeration}
-@msg	{what} must be a {e} value	يجب أن يكون {what} قيمة من {e}
 @msg	{what} must be an array of asset ids	يجب أن يكون {what} صفيفة من معرّفات الأصول
 @msg	{what} must be an array of four numbers	يجب أن يكون {what} صفيفة من أربعة أرقام
 @msg	{what} must be an array of lengths	يجب أن يكون {what} صفيفة من الأطوال
 @msg	{what} must be an array of two numbers	يجب أن يكون {what} صفيفة من رقمين
 @msg	{what} must be an integer from 0 to 2^53 - 1	يجب أن يكون {what} عددًا صحيحًا من 0 إلى 2^53 - 1
-@msg	{what} must be an object	يجب أن يكون {what} كائنًا
 @msg	{what} must be an RGBColor	يجب أن يكون {what} من النوع RGBColor
 @msg	{what} must be an RGBColor, CMYKColor, GrayColor or LabColor	يجب أن يكون {what} من النوع RGBColor أو CMYKColor أو GrayColor أو LabColor
 @msg	{what} must be at least 0.0001 and at most 1000	يجب ألا يقل {what} عن 0.0001 ولا يزيد على 1000
@@ -12998,13 +12816,10 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{what} must be at most 3999856 points wide and tall	يجب ألا يزيد عرض {what} وارتفاعه على 3999856 نقطة
 @msg	{what} must be from 0 to 3999856 points	يجب أن يكون {what} من 0 إلى 3999856 نقطة
 @msg	{what} must be from {lo} to {hi}	يجب أن يكون {what} من {lo} إلى {hi}
-@msg	{what} must be more than 0 and at most 3999856 points	يجب أن يكون {what} أكبر من 0 وألا يزيد على 3999856 نقطة
-@msg	{what} must be true or false	يجب أن يكون {what} true أو false
 @msg	{what} must have its right side right of its left side and its bottom below its top	يجب أن يكون الجانب الأيمن لـ {what} على يمين جانبه الأيسر، وأن يكون أسفله تحت أعلاه
 @msg	{what} must name a {kind}	يجب أن يسمي {what} {kind}
 @msg	{what} named {new} already exists	يوجد بالفعل {what} باسم {new}
 @msg	{what} names no {kind}: {name}	لا يسمي {what} أي {kind}: {name}
-@msg	{what} needs a File	يحتاج {what} إلى كائن File
 @msg	{what} needs a length that is not 0	يحتاج {what} إلى طول لا يساوي 0
 @msg	{what} points outside memory	يشير {what} إلى خارج الذاكرة
 @msg	{what} takes at most {MAX_DASHES} lengths	يقبل {what} {MAX_DASHES} من الأطوال كحد أقصى
@@ -13036,7 +12851,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	{what}: this is not a list item	{what}: هذا ليس عنصر قائمة
 @msg	{what}: this is not a ScriptUI window	{what}: هذه ليست نافذة ScriptUI
 @msg	{what}: this is not a ScriptUI window or control	{what}: هذه ليست نافذة ScriptUI أو عنصر تحكم
-@msg	{what}: {m}	{what}: {m}
 @msg	{what}: {name} is not a language alternative array	{what}: {name} ليست صفيفة بدائل لغوية
 @msg	{what}: {name} is not a simple property	{what}: {name} ليست خاصية بسيطة
 @msg	{what}: {name} is not a valid property name	{what}: {name} ليس اسم خاصية صالحًا
@@ -13051,7 +12865,6 @@ variable-list-two	{0}, {1}	{0}، {1}
 	{x} × {y} ppi	{x} × {y} ppi
 @msg	“{_1}” asks for a heavy budget (each run up to {minutes} minutes and {times} times the usual instructions): a person has to approve it in the desktop app, or pass `allowHeavy: true` in a session started with --allow-plugin-grants	يطلب “{_1}” ميزانية ثقيلة (كل تشغيل حتى {minutes} دقيقة و{times} أضعاف التعليمات المعتادة): يجب أن يوافق عليها شخص في تطبيق سطح المكتب، أو مرّر `allowHeavy: true` في جلسة بدأت مع --allow-plugin-grants
 	“{name}” already exists. Replace it?	“{name}” موجود بالفعل. هل تريد استبداله؟
-@msg	“{name}” asks for a heavy budget (each run up to {minutes} minutes and {times} times the usual instructions): a person has to approve it in the desktop app, or pass `allowHeavy: true` in a session started with --allow-plugin-grants	“{name}” يطلب ميزانية كبيرة (كل تشغيل يصل إلى {minutes} دقيقة و{times} أضعاف التعليمات المعتادة): يجب أن يوافق عليه شخص في تطبيق سطح المكتب، أو مرّر `allowHeavy: true` في جلسة بدأت بـ --allow-plugin-grants
 @msg	“{name}” asks for the permissions {asked}: a person has to approve them in the desktop app, or pass `grant` in a session started with --allow-plugin-grants	“{name}” يطلب الأذونات {asked}: يجب أن يوافق عليها شخص في تطبيق سطح المكتب، أو مرّر `grant` في جلسة بدأت بـ --allow-plugin-grants
 @msg	“{name}” is another module than the plug-in with id {_1} and would get the settings and cache kept for it: install it with `replace: true` once the user agrees	“{name}” وحدة مختلفة عن المكون الإضافي ذي المعرّف {_1}، وستحصل على الإعدادات وذاكرة التخزين المؤقت المحفوظة له: ثبّتها باستخدام `replace: true` بعد موافقة المستخدم
 @msg	“{name}” is not a file	“{name}” ليس ملفًا

@@ -468,7 +468,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	hvert element i `{GRAPHICS}` kræver `symbol`, navnet på et symbol
 @msg	`{GRAPHICS}` face must be front, back or side	`{GRAPHICS}`: face skal være front, back eller side
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	`{GRAPHICS}`: {key} skal være et tal fra {lo} til {hi}
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` skal være et array
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	Grafik kortlægges på objekttyperne Plan, Ekstrudér, Omdrej og Pust op
 @msg	Revolve maps graphics onto its side: map them onto the front	Omdrej kortlægger grafik på siden: kortlæg den på forsiden
 @msg	Inflate maps graphics onto its front and back, not onto a side	Pust op kortlægger grafik på forsiden og bagsiden, ikke på en side
@@ -566,7 +565,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} parameters	en funktionstype overskrider grænsen på {MAX_FUNC_TYPE_VALUES} parametre
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} results	en funktionstype overskrider grænsen på {MAX_FUNC_TYPE_VALUES} resultater
 @msg	parameter `{k}`: {what}	parameteren `{k}`: {what}
-@msg	parameter `{name}`: {what}	parameteren `{name}`: {what}
 @msg	plug-in parameters must be a JSON object	plug-in-parametrene skal være et JSON-objekt
 @msg	the module must export its linear memory as `memory`	modulet skal eksportere sin lineære hukommelse som `memory`
 @msg	the module must export `{name}` with the type {signature}	modulet skal eksportere `{name}` med typen {signature}
@@ -839,7 +837,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	the window's {what} ({points} points × {scale} DPI) cannot size a screenshot	vinduets {what} ({points} punkter × {scale} DPI) kan ikke give et skærmbillede en størrelse
 @msg	{label} must be a number	{label} skal være et tal
 @msg	{label} must be a number of at least 0.1	{label} skal være et tal på mindst 0,1
-@msg	{label} must be a number from {min} to {max}	{label} skal være et tal fra {min} til {max}
 @msg	{label} must be a whole number from {min} to {max}	{label} skal være et heltal fra {min} til {max}
 @msg	features lists at most {max} tags	features angiver højst {max} tags
 @msg	unknown OpenType feature `{t}`	ukendt OpenType-funktion `{t}`
@@ -1208,7 +1205,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	`anchor` needs `id`, the path the point is on	`anchor` kræver `id`, den kurve, punktet ligger på
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` skal være et array af [subpath, anchor]-par
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` skal angive ankerindekser (0, 1, 2…), ikke {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` skal angive ankerindekser (0, 1, 2…), ikke {v}
 @msg	`answer` for this {kind} dialog must be one of: {_1}	`answer` til denne {kind}-dialog skal være en af: {_1}
 @msg	`artboard` must be a whole number	`artboard` skal være et heltal
 @msg	`artboard` must be an artboard's index	`artboard` skal være en tegneflades indeks
@@ -1423,7 +1419,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	`values` must name hex, rgb, cmyk, lab or gray	`values` skal angive hex, rgb, cmyk, lab eller gray
 @msg	`values` names a kind twice	`values` angiver en type to gange
 @msg	`version` must be 0 or {_1}	`version` skal være 0 eller {_1}
-@msg	`version` must be 0 or {newest}	`version` skal være 0 eller {newest}
 @msg	`view` is smallThumb, mediumThumb, largeThumb, smallList or largeList	`view` er smallThumb, mediumThumb, largeThumb, smallList eller largeList
 @msg	`warichuAlign` must be one of {_1}	`warichuAlign` skal være en af {_1}
 @msg	`warichuLines` must be a whole number from {_1} to {_2}	`warichuLines` skal være et heltal fra {_1} til {_2}
@@ -1489,7 +1484,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	`{key}` must be an array of asset ids (see assets.list)	`{key}` skal være et array af aktiv-id’er (se assets.list)
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	`{key}` skal være fra 0 til 180 grader, ikke {a}
 @msg	`{key}` must be from 0 to {MAX_DISTANCE} pt	`{key}` skal være fra 0 til {MAX_DISTANCE} pt
-@msg	`{key}` must be from 0 to {max} pt	`{key}` skal være fra 0 til {max} pt
 @msg	`{key}` must be from 0.01 to 1000 pt	`{key}` skal være fra 0.01 til 1000 pt
 @msg	`{key}` must be from {_1} to {shift_max}	`{key}` skal være fra {_1} til {shift_max}
 @msg	`{key}` must be from {lo} to {hi}, not {v}	`{key}` skal være fra {lo} til {hi}, ikke {v}
@@ -1511,7 +1505,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	`{k}` must be a string	`{k}` skal være en streng
 @msg	`{k}` must be a whole number	`{k}` skal være et heltal
 @msg	`{k}` must be from {lo} to {hi} for {key}	`{k}` skal være fra {lo} til {hi} for {key}
-@msg	`{k}` must be {what}, not {v}	`{k}` skal være {what}, ikke {v}
 @msg	`{l}` isn't a global or spot colour	`{l}` er ikke en global farve eller spotfarve
 @msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	`{m}` er ikke en bitmap: brug clipboard.importSvg, importPdf eller importText
 @msg	`{name}` can't be deleted	`{name}` kan ikke slettes
@@ -1521,7 +1514,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	`{name}` can't be renamed	`{name}` kan ikke omdøbes
 @msg	`{name}` can't name a character set	`{name}` kan ikke navngive et tegnsæt
 @msg	`{name}` can't name a folder	`{name}` kan ikke navngive en mappe
-@msg	`{name}` has no art to place	`{name}` har ingen grafik at placere
 @msg	`{name}` has no text to place	`{name}` har ingen tekst at placere
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	`{name}` i Word-dokumentet er ikke UTF-8- eller UTF-16-tekst
 @msg	`{name}` in the Word document is not well-formed XML: {e}	`{name}` i Word-dokumentet er ikke velformet XML: {e}
@@ -1534,13 +1526,10 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	`{name}` is a working space: choose another with edit.colorSettings first	`{name}` er et arbejdsfarverum: vælg først et andet med edit.colorSettings
 @msg	`{name}` is built in and stays	`{name}` er indbygget og bliver
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` tager en maling af sin egen type (farve, gradient eller mønster)
-@msg	`{name}`: U+{code} is a control character or past U+FFFF	`{name}`: U+{code} er et kontroltegn eller ligger efter U+FFFF
 @msg	`{name}`: U+{code} is listed twice	`{name}`: U+{code} er angivet to gange
-@msg	`{name}`: a character set keeps at most {CUSTOM_CHARS_MAX} characters	`{name}`: et tegnsæt rummer højst {CUSTOM_CHARS_MAX} tegn
 @msg	`{name}`: a composite font keeps at most {CUSTOM_SETS_MAX} character sets	`{name}`: en sammensat skrifttype rummer højst {CUSTOM_SETS_MAX} tegnsæt
 @msg	`{name}`: custom must be a list of character sets	`{name}`: custom skal være en liste over tegnsæt
 @msg	`{name}`: {_1}: {e}	`{name}`: {_1}: {e}
-@msg	`{n}` can't be deleted	`{n}` kan ikke slettes
 @msg	`{n}` can't be merged	`{n}` kan ikke flettes
 @msg	`{n}` can't be moved	`{n}` kan ikke flyttes
 @msg	`{n}` is not a colour swatch	`{n}` er ikke en farveprøve
@@ -1626,7 +1615,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	a string holds an escape sequence JSON does not have	en streng indeholder en escapesekvens, som JSON ikke har
 @msg	a string is not closed	en streng er ikke lukket
 @msg	a style named `{name}` already exists	der findes allerede et format med navnet `{name}`
-@msg	a style named `{to}` already exists	der findes allerede et format med navnet `{to}`
 @msg	a swatch exchange block is too long	en blok i farveprøveudvekslingsfilen er for lang
 @msg	a swatch exchange name is too long	et navn i farveprøveudvekslingsfilen er for langt
 @msg	a swatch needs a colour, gradient or pattern	en farveprøve kræver en farve, en gradient eller et mønster
@@ -1634,7 +1622,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	a theme has 1 to {THEME_SIZE} colours	et tema har 1 til {THEME_SIZE} farver
 @msg	a theme is already called {name} (replace: "{name}" overwrites it)	et tema hedder allerede {name} (replace: "{name}" overskriver det)
 @msg	a view named `{_1}` exists	der findes allerede en visning med navnet `{_1}`
-@msg	a view named `{name}` exists	der findes allerede en visning med navnet `{name}`
 @msg	a {_1} series can't go in a {_2} graph	en {_1}-serie kan ikke indgå i et {_2}-diagram
 @msg	a {sw} × {sh} image can't be resized to {width} × {height} pixels	et billede på {sw} × {sh} kan ikke ændres til {width} × {height} pixels
 @msg	a {width} × {height} image is too large	et billede på {width} × {height} er for stort
@@ -1662,7 +1649,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	an image is too large for DXF and was left out	et billede er for stort til DXF og blev udeladt
 @msg	an image of {_1} MB, at most {_2} MB	et billede på {_1} MB, højst {_2} MB
 @msg	an image of {declared_w} × {declared_h} pixels is too large to draw	et billede på {declared_w} × {declared_h} pixels er for stort til at tegne
-@msg	an image of {width} × {height} pixels is too large to draw	et billede på {width} × {height} pixels er for stort til at tegne
 @msg	an image of {w} × {h} pixels is too large to convert (at most {_1} pixels)	et billede på {w} × {h} pixels er for stort til at konvertere (højst {_1} pixels)
 @msg	an image that couldn't be read was left out	et billede, der ikke kunne læses, blev udeladt
 @msg	an index must be a whole number	et indeks skal være et heltal
@@ -1755,7 +1741,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	can't linearise the PDF: {why}	kan ikke linearisere PDF’en: {why}
 @msg	can't open `{_1}`: not a PDF	kan ikke åbne `{_1}`: ikke en PDF
 @msg	can't open `{_1}`: {_2}	kan ikke åbne `{_1}`: {_2}
-@msg	can't open `{_1}`: {e}	kan ikke åbne `{_1}`: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	kan ikke åbne `{name}`: ikke et format, VectorCraft læser (se document.formats)
 @msg	can't open “{name}”: {e}	kan ikke åbne »{name}«: {e}
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	kan ikke placere `{name}`: ikke et format, VectorCraft læser (se document.formats)
@@ -1828,12 +1813,10 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	data set `{name}` holds two values for `{var}`	datasættet `{name}` indeholder to værdier for `{var}`
 @msg	data set `{name}` is declared twice	datasættet `{name}` er erklæret to gange
 @msg	data set `{set}` holds a graph value for `{var}` longer than {MAX_GRAPH_CSV} bytes	datasættet `{set}` indeholder en diagramværdi for `{var}`, der er længere end {MAX_GRAPH_CSV} byte
-@msg	data set `{set}` holds a graph value for `{var}` with {_1}	datasættet `{set}` indeholder en diagramværdi for `{var}` med {_1}
 @msg	data set `{set}` holds a value for `{_1}` that isn't {what}	datasættet `{set}` indeholder en værdi for `{_1}`, der ikke er {what}
 @msg	data set `{set}` holds a value for `{var}` that isn't a graph's `data` element	datasættet `{set}` indeholder en værdi for `{var}`, der ikke er et diagrams `data`-element
 @msg	data takes at most {MAX_DATA} keys at once	data tager højst {MAX_DATA} nøgler ad gangen
 @msg	dataset `{name}` already exists	datasættet `{name}` findes allerede
-@msg	dataset `{to}` already exists	datasættet `{to}` findes allerede
 @msg	date `{d}`: YYYY-MM-DD	dato `{d}`: YYYY-MM-DD
 @msg	decoded data is too large	de afkodede data er for store
 @msg	define a variable first	definér først en variabel
@@ -1880,7 +1863,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	features must be a list of tags	features skal være en liste over mærker
 @msg	fidelity must be 0..100	fidelity skal være 0..100
 @msg	file name too long to zip: {_1}	filnavnet er for langt til zip: {_1}
-@msg	file name too long to zip: {name}	filnavnet er for langt til zip: {name}
 @msg	files must be {{name, dataBase64}}	files skal være {{name, dataBase64}}
 @msg	finally table {t} out of range	finally-tabel {t} uden for området
 @msg	fit must be none|autoHeight|shrinkText|block, got {id}	fit skal være none|autoHeight|shrinkText|block, fik {id}
@@ -1890,9 +1872,7 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	flipProfile must be along|across, got {o}	flipProfile skal være along|across, fik {o}
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none, rows, format, item eller itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	mapper dybere end {MAX_BATCH_DEPTH} niveauer
-@msg	folders deeper than {MAX_DEPTH} levels	mapper dybere end {MAX_DEPTH} niveauer
 @msg	font family `{family}` is not available	skrifttypefamilien `{family}` er ikke tilgængelig
-@msg	font family `{tf}` is not available	skrifttypefamilien `{tf}` er ikke tilgængelig
 @msg	format `{f}`: pdf or postscript	format `{f}`: pdf eller postscript
 @msg	format `{f}`: text or json	format `{f}`: text eller json
 @msg	format is `{format}`	formatet er `{format}`
@@ -2124,8 +2104,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	missing `type`	`type` mangler
 @msg	missing `value`	`value` mangler
 @msg	missing `word`	`word` mangler
-@msg	missing `{key}`	`{key}` mangler
-@msg	missing `{k}`	`{k}` mangler
 @msg	missing anchor	anker mangler
 @msg	missing anchors	ankre mangler
 @msg	missing anchors [[subpath, anchor]…]	ankre [[subpath, anchor]…] mangler
@@ -2201,15 +2179,11 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	no character set	intet tegnsæt
 @msg	no colour	ingen farve
 @msg	no colour group `{group}`	ingen farvegruppe `{group}`
-@msg	no colour group `{name}`	ingen farvegruppe `{name}`
 @msg	no custom arrowhead {name} (see stroke.arrowheads.list)	ingen brugerdefineret pilespids {name} (se stroke.arrowheads.list)
 @msg	no data sets	ingen datasæt
 @msg	no dataset named `{from}`	intet datasæt med navnet `{from}`
-@msg	no dataset named `{name}`	intet datasæt med navnet `{name}`
 @msg	no datasets	ingen datasæt
 @msg	no design named `{name}`	intet design med navnet `{name}`
-@msg	no design named `{n}`	intet design med navnet `{n}`
-@msg	no design named `{old}`	intet design med navnet `{old}`
 @msg	no encoder for {_1} yet	endnu ingen koder til {_1}
 @msg	no export preset `{name}` (see document.exportPresets.list)	ingen eksportforudindstilling `{name}` (se document.exportPresets.list)
 @msg	no file to open	ingen fil at åbne
@@ -2225,7 +2199,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	no images in the folder	ingen billeder i mappen
 @msg	no instructions	ingen instruktioner
 @msg	no item at index {_1}	intet element ved indeks {_1}
-@msg	no item at index {from}	intet element ved indeks {from}
 @msg	no item at one of the indices {idx}	intet element ved et af indekserne {idx}
 @msg	no layer	intet lag
 @msg	no layer to rename	intet lag at omdøbe
@@ -2242,7 +2215,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	no perspective grid preset named `{n}`	ingen forudindstilling for perspektivgitter med navnet `{n}`
 @msg	no point selected (give `index`)	intet punkt markeret (angiv `index`)
 @msg	no preset called `{from}` (see file.newPresets)	ingen forudindstilling hedder `{from}` (se file.newPresets)
-@msg	no preset called `{name}` (see file.newPresets)	ingen forudindstilling hedder `{name}` (se file.newPresets)
 @msg	no preset named `{n}`	ingen forudindstilling med navnet `{n}`
 @msg	no print preset named `{b}` (see print.presets.list)	ingen udskriftsforudindstilling med navnet `{b}` (se print.presets.list)
 @msg	no print preset named `{name}` (presets: {_1})	ingen udskriftsforudindstilling med navnet `{name}` (forudindstillinger: {_1})
@@ -2278,7 +2250,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	no such path anchor, or the path would reach past the canvas	intet sådant kurveanker, eller kurven ville gå ud over lærredet
 @msg	no such rows	ingen sådanne rækker
 @msg	no swatch `{keep}`	ingen farveprøve `{keep}`
-@msg	no swatch `{n}`	ingen farveprøve `{n}`
 @msg	no swatch `{n}` (swatches and colour groups move separately)	ingen farveprøve `{n}` (farveprøver og farvegrupper flyttes hver for sig)
 @msg	no swatch library `{key}` (see swatch.library.list)	intet farveprøvebibliotek `{key}` (se swatch.library.list)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	intet farveprøvebibliotek `{key}` (se swatch.library.list; "document": dokumentets farveprøver)
@@ -2287,15 +2258,11 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	no swatch or colour group `{n}`	ingen farveprøve eller farvegruppe `{n}`
 @msg	no swatch or colour group `{n}` in `{_1}`	ingen farveprøve eller farvegruppe `{n}` i `{_1}`
 @msg	no symbol named `{_1}`	intet symbol med navnet `{_1}`
-@msg	no symbol named `{name}`	intet symbol med navnet `{name}`
 @msg	no text objects selected	ingen tekstobjekter markeret
 @msg	no toolbar named `{_1}`	ingen værktøjslinje med navnet `{_1}`
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	ingen sporingsforudindstilling `{preset}` (se imageTrace.presets)
 @msg	no user library folder here (save with a path, or without one to get the data)	ingen brugerbiblioteksmappe her (gem med en sti eller uden en for at få dataene)
 @msg	no variable named `{from}`	ingen variabel med navnet `{from}`
-@msg	no variable named `{name}`	ingen variabel med navnet `{name}`
-@msg	no variable named `{var}`	ingen variabel med navnet `{var}`
-@msg	no variable named `{v}`	ingen variabel med navnet `{v}`
 @msg	no view named `{name}`	ingen visning med navnet `{name}`
 @msg	node {_1} already has the text variable `{_2}`	node {_1} har allerede tekstvariablen `{_2}`
 @msg	node {_1} is not a graph	node {_1} er ikke et diagram
@@ -2363,7 +2330,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	object {_1}: a hollow Extrude & Bevel has no caps: turn on Cap to map a graphic	objekt {_1}: en hul Ekstrudér og facet har ingen afslutninger: slå Afslutning til for at kortlægge en grafik
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	objekt {_1}: med en dybde på 0 har objektet én flade: kortlæg dets grafik på forsiden
 @msg	object {_1}: {_2}	objekt {_1}: {_2}
-@msg	object {_1}: {e}	objekt {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	objekt {_1}: {name} ved indeks {index} har ingen belysningsforudindstillinger; angiv dens lyskilder med effect.setParams
 @msg	object {id} has anchors 0–{_1} for `corners`, not {past}	objekt {id} har ankrene 0–{_1} til `corners`, ikke {past}
 @msg	object {id} has {n} anchors, so no anchor {past}	objekt {id} har {n} ankre, så intet anker {past}
@@ -2409,7 +2375,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	page thumbnail: {e}	sideminiature: {e}
 @msg	page {page} of the PDF has no objects	side {page} i PDF’en har ingen objekter
 @msg	page {page}: `{file}` has {n} {artboards}	side {page}: `{file}` har {n} {artboards}
-@msg	page {page}: `{name}` has {n} {pages}	side {page}: `{name}` har {n} {pages}
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages skal være et interval som "2-3" eller et sidetal, ikke {v}
 @msg	pages: {e}	pages: {e}
 @msg	panel position must be finite	panelets position skal være endelig
@@ -2665,7 +2630,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	the document already has an SVG filter named {name}	dokumentet har allerede et SVG-filter med navnet {name}
 @msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	dokumentet har et andet SVG-filter med navnet {name}: brug svgFilter.apply eller svgFilter.define med `replace` for at redigere det
 @msg	the document has no SVG filter named {name}	dokumentet har intet SVG-filter med navnet {name}
-@msg	the document has no SVG filter named {r}	dokumentet har intet SVG-filter med navnet {r}
 @msg	the document has no color swatches	dokumentet har ingen farveprøver
 @msg	the document's swatches hold {_1} colors; the document reduction takes at most 255	dokumentets farveprøver indeholder {_1} farver; dokumentreduktionen tager højst 255
 @msg	the editing data's hash has no place	redigeringsdataenes hash har ingen plads
@@ -2700,13 +2664,11 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	the image's pixels can't be read: {e}	billedets pixels kan ikke læses: {e}
 @msg	the image's transparency doesn't fit it	billedets gennemsigtighed passer ikke til det
 @msg	the job would print more than {MAX_PAGES} pages	jobbet ville udskrive mere end {MAX_PAGES} sider
-@msg	the job would print more than {_1} pages	jobbet ville udskrive mere end {_1} sider
 @msg	the layers hold no art to mask	lagene indeholder ingen grafik at maskere
 @msg	the layout moved	layoutet flyttede sig
 @msg	the library has a group `{name}` already	biblioteket har allerede en gruppe `{name}`
 @msg	the library has no group `{name}`	biblioteket har ingen gruppe `{name}`
 @msg	the library has no item `{item}`	biblioteket har intet element `{item}`
-@msg	the library has no item `{other}`	biblioteket har intet element `{other}`
 @msg	the library holds {MAX_GROUPS} groups already	biblioteket indeholder allerede {MAX_GROUPS} grupper
 @msg	the library holds {MAX_ITEMS} items of this kind already	biblioteket indeholder allerede {MAX_ITEMS} elementer af denne type
 @msg	the library's file is outside the read roots	bibliotekets fil ligger uden for læserødderne
@@ -2805,7 +2767,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	the {_1} plate lies outside the file	{_1}-pladen ligger uden for filen
 @msg	there are no colour swatches to draw	der er ingen farveprøver at tegne
 @msg	there is already a design named `{name}`	der findes allerede et design med navnet `{name}`
-@msg	there is already a design named `{to}`	der findes allerede et design med navnet `{to}`
 @msg	there is no artboard for the sheet	der er ingen tegneflade til arket
 @msg	there is no artboard {i}	der er ingen tegneflade {i}
 @msg	there is no banner to mark	der er intet banner at mærke
@@ -2864,7 +2825,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	unknown arrowhead {v}	ukendt pilespids {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	ukendt artboardLayout-nøgle `{k}` (layout, columns, spacing, rightToLeft)
 @msg	unknown attribute `{attribute}`	ukendt attribut `{attribute}`
-@msg	unknown attribute `{k}`	ukendt attribut `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	ukendt akse `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	ukendt blandingstilstand `{b}`
 @msg	unknown blend mode {b}	ukendt blandingstilstand {b}
@@ -2886,11 +2846,9 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	unknown highlight `{v}`	ukendt fremhævning `{v}`
 @msg	unknown intent `{i}`	ukendt intent `{i}`
 @msg	unknown issue kind {id}	ukendt problemtype {id}
-@msg	unknown issue kind {v}	ukendt problemtype {v}
 @msg	unknown key `{k}`; a font takes name, parts and custom	ukendt nøgle `{k}`; en skrifttype tager name, parts og custom
 @msg	unknown knockout state {k}	ukendt knockout-tilstand {k}
 @msg	unknown language `{language}` (one of {_1})	ukendt sprog `{language}` (en af {_1})
-@msg	unknown language `{l}` (one of {_1})	ukendt sprog `{l}` (en af {_1})
 @msg	unknown method `{m}` ({_1})	ukendt metode `{m}` ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	ukendt tilstand `{other}` (gray, rgb, hsb, lab, cmyk eller web)
 @msg	unknown mode `{other}` (mono|cmyk)	ukendt tilstand `{other}` (mono|cmyk)
@@ -2940,7 +2898,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	value for `{var}` must match its variable kind	værdien for `{var}` skal passe til variablens type
 @msg	variable `{_1}` is already defined	variablen `{_1}` er allerede defineret
 @msg	variable `{_1}` starts or ends with white space or holds a control character, which a variable library can't hold	variablen `{_1}` starter eller slutter med mellemrum eller indeholder et kontroltegn, som et variabelbibliotek ikke kan rumme
-@msg	variable `{name}` is already defined	variablen `{name}` er allerede defineret
 @msg	variable `{name}` is declared twice	variablen `{name}` er erklæret to gange
 @msg	variable `{to}` already exists	variablen `{to}` findes allerede
 @msg	view is required	view er påkrævet
@@ -2993,22 +2950,17 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	{_1}: not a folder of its own	{_1}: ikke en selvstændig mappe
 @msg	{_1}: not a plain file	{_1}: ikke en almindelig fil
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: {_2} og {_3} er i vejen
-@msg	{code}: {0}	{code}: {0}
-@msg	{dest}: {e}	{dest}: {e}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{doc} has no folder	{doc} har ingen mappe
 @msg	{file} isn't linked	{file} er ikke linket
 @msg	{file} names more than one linked JavaScript file	{file} angiver mere end én linket JavaScript-fil
 @msg	{folder} is not a package folder	{folder} er ikke en pakkemappe
 @msg	{folder}: more than {max} files and folders	{folder}: mere end {max} filer og mapper
-@msg	{folder}: {e}	{folder}: {e}
 @msg	{g} is not a Live Paint group	{g} er ikke en live-malingsgruppe
 @msg	{id} is not a slice	{id} er ikke et udsnit
 @msg	{key} must be 0–{MAX_ADD_AROUND} pt	{key} skal være 0–{MAX_ADD_AROUND} pt
 @msg	{key} must be [x,y]	{key} skal være [x,y]
 @msg	{key} must be a percentage {min}..100	{key} skal være en procentdel {min}..100
 @msg	{key} must be a positive number, not {n}	{key} skal være et positivt tal, ikke {n}
-@msg	{key} must be a positive number, not {v}	{key} skal være et positivt tal, ikke {v}
 @msg	{key} must be one of {_1}	{key} skal være en af {_1}
 @msg	{key} must be {_1}, got {s}	{key} skal være {_1}, fik {s}
 @msg	{key} must name a floating panel	{key} skal angive et flydende panel
@@ -3021,9 +2973,7 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k} er for lang (højst {MAX_TEXT} tegn)
 @msg	{k} must be > 0	{k} skal være > 0
 @msg	{k} must be a number (pt) or a length such as "210 mm"	{k} skal være et tal (pt) eller en længde som "210 mm"
-@msg	{k} must be a number from {min} to {max}	{k} skal være et tal fra {min} til {max}
 @msg	{k} must be a number or "auto"	{k} skal være et tal eller "auto"
-@msg	{k} must be a string	{k} skal være en streng
 @msg	{k} must be text	{k} skal være tekst
 @msg	{k} must be true or false	{k} skal være true eller false
 @msg	{k} must be {{size?, position?}}	{k} skal være {{size?, position?}}
@@ -3032,7 +2982,6 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	{k}: bad custom arrowhead: {e}	{k}: ugyldig brugerdefineret pilespids: {e}
 @msg	{k}: can't read `{s}` as a length	{k}: kan ikke læse `{s}` som en længde
 @msg	{k}: custom must be a name	{k}: custom skal være et navn
-@msg	{label} failed: {e}	{label} mislykkedes: {e}
 @msg	{label} must be a number at most {max}	{label} skal være et tal på højst {max}
 @msg	{label} must be a number from -1296 to 1296	{label} skal være et tal fra -1296 til 1296
 @msg	{label} must be a number from 1 to 10000	{label} skal være et tal fra 1 til 10000
@@ -3043,10 +2992,8 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	{name} is built in and can't be deleted	{name} er indbygget og kan ikke slettes
 @msg	{name} is not a CMYK profile	{name} er ikke en CMYK-profil
 @msg	{name} is not an RGB profile	{name} er ikke en RGB-profil
-@msg	{name} must be a number	{name} skal være et tal
 @msg	{name}: CRC or size mismatch	{name}: CRC eller størrelse passer ikke
 @msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}: kun denne Affinity-fils indlejrede forhåndsvisning kunne læses; brug Filer › Åbn for at se den med dens advarsel, eller eksportér SVG eller PDF fra Affinity før placering
-@msg	{name}: {e}	{name}: {e}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}; dens indlejrede forhåndsvisning kan heller ikke læses ({e})
 @msg	{path}: copy takes a DCS file only when its plates are inside it; relink to it where its plate files are	{path}: copy tager kun en DCS-fil, når dens plader ligger i den; genlink til den, hvor dens pladefiler ligger
 @msg	{path}: could not be read	{path}: kunne ikke læses
@@ -7961,7 +7908,6 @@ imageTrace	Outline	Kontur
 @plural	{n} star|{n} stars	{n} stjerne|{n} stjerner
 @plural	{n} step|{n} steps	{n} trin|{n} trin
 @plural	{n} stroke|{n} strokes	{n} kontur|{n} konturer
-@msg	no library `{id}`	intet bibliotek `{id}`
 @msg	the library has another item of that kind named `{name}`	biblioteket har allerede et andet element af den type med navnet `{name}`
 @msg	select some type first	markér først noget tekst
 @msg	kerning must be a number, "auto", or "optical"	kerning skal være et tal, „auto“ eller „optical“
@@ -8113,14 +8059,10 @@ imageTrace	Outline	Kontur
 @msg	`{keep}` is not a side of this axis	`{keep}` er ikke en side af denne akse
 @msg	`{key}` must be `auto` or a language code such as `en` or `zh-hant`	`{key}` skal være `auto` eller en sprogkode som `en` eller `zh-hant`
 @msg	`{key}` must be a #rrggbb colour	`{key}` skal være en #rrggbb-farve
-@msg	`{key}` must be a number	`{key}` skal være et tal
 @msg	`{key}` must be a number, not {v}	`{key}` skal være et tal, ikke {v}
 @msg	{key} must be Unix seconds (an integer) or null	{key} skal være Unix-tid i sekunder (et heltal) eller null
-@msg	`{key}` must be a string	`{key}` skal være en streng
-@msg	`{key}` must be a whole number	`{key}` skal være et heltal
 @msg	`{key}` must be a whole number between {min} and {max} (got {x})	`{key}` skal være et heltal mellem {min} og {max} (fik {x})
 @msg	`{key}` must be between {min} and {max} (got {x})	`{key}` skal være mellem {min} og {max} (fik {x})
-@msg	`{key}` must be one of {_1}	`{key}` skal være en af {_1}
 @msg	`{path}` must be one of {_1}, not {got}	`{path}` skal være en af {_1}, ikke {got}
 @msg	`{key}` must be true or false	`{key}` skal være true eller false
 @msg	`{k}` must be [x, y]	`{k}` skal være [x, y]
@@ -8130,7 +8072,6 @@ imageTrace	Outline	Kontur
 @msg	`{name}` is no recovery entry name	`{name}` er ikke et navn på en gendannelsespost
 @msg	`{name}` isn't a colour swatch	`{name}` er ikke en farveprøve
 @msg	`{path}` must be a bool or an object of bools	`{path}` skal være en bool eller et objekt med bool-værdier
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` er ikke en farve (#rrggbb eller et forudindstillingsnavn)
 @msg	`{tool}` isn't a Liquify tool	`{tool}` er ikke et Liquidgør-værktøj
 @msg	`{tool}` isn't a freehand tool	`{tool}` er ikke et frihåndsværktøj
 @msg	`{to}` is not an available name	`{to}` er ikke et tilgængeligt navn
@@ -8173,7 +8114,6 @@ imageTrace	Outline	Kontur
 @msg	a page tree kid isn't a reference	et barn i sidetræet er ikke en reference
 @msg	a page tree node has no kids	en node i sidetræet har ingen børn
 @msg	a page's placement is not finite	en sides placering er ikke endelig
-@msg	a preset named `{_1}` exists	der findes en forudindstilling med navnet `{_1}`
 @msg	a swatch or color group named `{n}` exists	der findes en farveprøve eller farvegruppe med navnet `{n}`
 @msg	a slice size must be a positive number of points	en udsnitsstørrelse skal være et positivt antal punkter
 @msg	a stream runs past the end	en strøm løber forbi slutningen
@@ -8186,9 +8126,7 @@ imageTrace	Outline	Kontur
 @msg	antiAlias `{id}`: none, art or type	antiAlias `{id}`: none, art eller type
 @msg	artboard {0} does not exist	tegneflade {0} findes ikke
 @msg	at this scale the drawing is {w} × {h} pt, more than the canvas holds: choose a smaller scale or fit it to the artboard	ved denne skala er tegningen {w} × {h} pt, mere end lærredet rummer: vælg en mindre skala, eller tilpas den til tegnefladen
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{v}`	axis skal være "vertical", "horizontal" eller en vinkel i grader, ikke `{v}`
 @msg	background {other}: transparent, white, black or a colour such as "#ff8800"	baggrund {other}: gennemsigtig, hvid, sort eller en farve som "#ff8800"
-@msg	bad color {v}	ugyldig farve {v}
 @msg	videoRulerPixelAspectRatio must be a number from 0.1 to 10	videoRulerPixelAspectRatio skal være et tal fra 0,1 til 10
 @msg	bad colour `{hex}` (#rrggbb)	ugyldig farve `{hex}` (#rrggbb)
 @msg	bad page tree	ugyldigt sidetræ
@@ -8288,19 +8226,15 @@ imageTrace	Outline	Kontur
 @msg	give `at` only with `toward`	angiv kun `at` sammen med `toward`
 @msg	no app to open files here	ingen app til at åbne filer her
 @msg	no artboard	ingen tegneflade
-@msg	no artboard {i} (0-based; the document has {_1})	ingen tegneflade {i} (0-baseret; dokumentet har {_1})
-@msg	no artboard {i} (0-based; the document has {count})	ingen tegneflade {i} (0-baseret; dokumentet har {count})
 @msg	no artboards named	ingen navngivne tegneflader
 @msg	no artwork	ingen grafik
 @msg	no blend options	ingen blandingsindstillinger
 @msg	no bounds	ingen grænser
-@msg	no brush named `{name}`	ingen pensel med navnet `{name}`
 @msg	no brush selected	ingen pensel er markeret
 @msg	brushes move only within their type	pensler kan kun flyttes inden for deres egen type
 @msg	no catalog	intet katalog
 @msg	no changes since the last save	ingen ændringer siden sidste gemning
 @msg	no clock to keep a heartbeat by	intet ur at holde hjerteslag efter
-@msg	no colour group `{g}`	ingen farvegruppe `{g}`
 @msg	no cross-reference table	ingen krydsreferencetabel
 @msg	no current layer	intet aktuelt lag
 @msg	no data	ingen data
@@ -8321,23 +8255,17 @@ imageTrace	Outline	Kontur
 @msg	no free recovery area	intet ledigt gendannelsesområde
 @msg	no gradient stop or freeform point is selected	intet gradientstop eller freeform-punkt er markeret
 @msg	no graphic style `{name}`	ingen grafisk stil `{name}`
-@msg	no graphic style `{n}`	ingen grafisk stil `{n}`
 @msg	no interaction in progress	ingen interaktion i gang
 @msg	no key object	intet nøgleobjekt
 @msg	Align to Key Object isn't available with the Artboard tool	Juster til nøgleobjekt er ikke tilgængelig med tegnebrætværktøjet
 @msg	no library `{key}` (see {list})	intet bibliotek `{key}` (se {list})
 @msg	no native format	intet indbygget format
 @msg	no pages	ingen sider
-@msg	no pattern `{name}`	intet mønster `{name}`
 @msg	art painted with `{name}` can't be its tile	grafik malet med `{name}` kan ikke være dens flise
-@msg	no perspective grid preset named `{name}`	ingen perspektivgitterforudindstilling med navnet `{name}`
 @msg	no plug-in {0} is installed	plug-in'et {0} er ikke installeret
-@msg	no plug-in {id} is installed	plug-in'et {id} er ikke installeret
 @msg	no point {i} (the gradient has {_1})	intet punkt {i} (gradienten har {_1})
 @msg	no preset editor	ingen forudindstillingseditor
 @msg	no previous transform	ingen tidligere transformering
-@msg	no print preset named `{base}`	ingen printforudindstilling med navnet `{base}`
-@msg	no print preset named `{name}`	ingen printforudindstilling med navnet `{name}`
 @msg	no print service	ingen printservice
 @msg	no revert command	ingen gendannelseskommando
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	ingen gemt PDF-forudindstilling med navnet `{name}` (indbyggede forudindstillinger er skrivebeskyttede: opret en ny ud fra dem)
@@ -8383,8 +8311,6 @@ imageTrace	Outline	Kontur
 @msg	`single` must be `incoming` or `outgoing`	`single` skal være `incoming` eller `outgoing`
 @msg	`index` and `outIndex` must be the two halves of one discontinuous width point	`index` og `outIndex` skal være de to halvdele af ét diskontinuert breddepunkt
 @msg	a discontinuous width point keeps its place	et diskontinuert breddepunkt bevarer sin placering
-@msg	no swatch `{name}`	ingen farveprøve `{name}`
-@msg	no swatch library `{l}` (see swatch.library.list)	intet farveprøvebibliotek `{l}` (se swatch.library.list)
 @msg	no symbol instances selected	ingen symbolforekomster markeret
 @msg	no target object has an opacity mask: select one or give `id`	intet målobjekt har en opacitetsmaske: markér ét, eller angiv `id`
 @msg	no threaded text selected	ingen sammenkædet tekst markeret
@@ -8454,7 +8380,6 @@ imageTrace	Outline	Kontur
 @msg	objects can't be nested more than 32 deep	objekter kan ikke indlejres mere end 32 niveauer dybt
 @msg	the SVG's elements are nested more than {0} deep	SVG'ens elementer er indlejret mere end {0} niveauer dybt
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale skal være et tal fra {_1} til {_2}, ikke {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale skal være et tal fra {_1} til {_2}, ikke {s}
 @msg	select (or target) objects whose appearance isn't basic	markér (eller målret) objekter, hvis udseende ikke er grundlæggende
 @msg	select a Live Paint group	markér en Live Paint-gruppe
 @msg	select a blend	markér en blanding
@@ -8571,18 +8496,13 @@ imageTrace	Outline	Kontur
 @msg	truncated	afkortet
 @msg	unknown command `{0}`	ukendt kommando `{0}`
 @msg	unknown command `{0}`; did you mean `{1}`?	ukendt kommando `{0}`; mente du `{1}`?
-@msg	unknown effect `{id}`	ukendt effekt `{id}`
 @msg	unknown format	ukendt format
 @msg	unknown format `{f}` (Save writes {_1})	ukendt format `{f}` (Gem skriver {_1})
 @msg	unknown freeform mode `{m}` (points, lines)	ukendt freeform-tilstand `{m}` (points, lines)
 @msg	unknown gradient kind `{k}` (linear, radial, conic, diamond, freeform)	ukendt gradienttype `{k}` (linear, radial, conic, diamond, freeform)
-@msg	unknown highlight `{h}`	ukendt fremhævning `{h}`
 @msg	unknown option `{path}.{k}`	ukendt indstilling `{path}.{k}`
-@msg	unknown overprints `{o}` (preserve, simulate or discard)	ukendt overprint `{o}` (preserve, simulate eller discard)
-@msg	unknown panel `{raw}`	ukendt panel `{raw}`
 @msg	`{panel}` has no display sizes to cycle	`{panel}` har ingen visningsstørrelser at skifte mellem
 @msg	the panels are not shown	panelerne vises ikke
-@msg	unknown preference `{key}`	ukendt præference `{key}`
 @msg	Preferences imported.	Præferencerne er importeret.
 @msg	not a preferences file: {e}	ikke en præferencefil: {e}
 @msg	not a preferences file: no JSON object	ikke en præferencefil: intet JSON-objekt
@@ -8603,15 +8523,12 @@ imageTrace	Outline	Kontur
 @msg	unknown preset `{name}` (see webExport.presets.list)	ukendt forudindstilling `{name}` (se webExport.presets.list)
 @msg	unknown side `{other}` (left|right|top|bottom)	ukendt side `{other}` (left|right|top|bottom)
 @msg	unknown tool `{tool}`	ukendt værktøj `{tool}`
-@msg	unknown tool `{t}`	ukendt værktøj `{t}`
 @msg	unknown tool or command `{key}`	ukendt værktøj eller kommando `{key}`
 @msg	unknown workspace (one of {_1})	ukendt arbejdsområde (ét af {_1})
 @msg	unsupported: {0}	ikke understøttet: {0}
 @msg	version {0} files can't be compressed: only version {COMPRESSED_SINCE} and later open compressed files	filer i version {0} kan ikke komprimeres: kun version {COMPRESSED_SINCE} og senere kan åbne komprimerede filer
 @msg	width and height are at least 1 pixel	bredde og højde er mindst 1 pixel
 @msg	workspace name can't be empty	arbejdsområdets navn må ikke være tomt
-@msg	{C}: no effect at index {from}	{C}: ingen effekt ved indeks {from}
-@msg	{_1} failed: {e}	{_1} mislykkedes: {e}
 @msg	{_1} files can be opened but not written (see document.formats)	{_1}-filer kan åbnes, men ikke skrives (se document.formats)
 @msg	{_1} files are written by file.saveAsTemplate	{_1}-filer skrives af file.saveAsTemplate
 @msg	{_1} font families available	{_1} skrifttypefamilier tilgængelige
@@ -8621,7 +8538,6 @@ imageTrace	Outline	Kontur
 @msg	{_1}: not saved, so not closed	{_1}: ikke gemt, derfor ikke lukket
 @msg	{bpp}-bit bitmaps can't be read	{bpp}-bit bitmaps kan ikke læses
 @msg	{command} didn't create an object	{command} oprettede ikke et objekt
-@msg	{label} produced an empty result	{label} gav et tomt resultat
 @msg	{label}: lost track of a shape's style	{label}: mistede styr på en forms stil
 @msg	{label}: select paths	{label}: markér stier
 @msg	{label}: select paths, compound paths, groups or text	{label}: markér stier, sammensatte stier, grupper eller tekst
@@ -8634,14 +8550,12 @@ imageTrace	Outline	Kontur
 @msg	{path} can't be found: relink it first	{path} blev ikke fundet: link den igen først
 @msg	{path}: no file system here (pass dataBase64 to open; omit the path to get dataBase64)	{path}: intet filsystem her (giv dataBase64 for at åbne; udelad stien for at få dataBase64)
 @msg	{path}: not a file	{path}: ikke en fil
-@msg	{path}: {e}	{path}: {e}
 @msg	{status} ({e})	{status} ({e})
 @msg	Couldn't place {name}: {e}	Kunne ikke placere {name}: {e}
 @msg	Couldn't paste from the clipboard: {e}	Kunne ikke indsætte fra udklipsholderen: {e}
 @msg	Couldn't paste: the document it was pasted in was closed	Kunne ikke indsætte: dokumentet, der blev indsat i, var lukket
 @msg	Saved {path} with {_1} note(s): {first}	Gemte {path} med {_1} note(r): {first}
 @msg	Exported {what} with {_1} note(s): {first}	Eksporterede {what} med {_1} note(r): {first}
-@msg	Exported {what}	Eksporterede {what}
 @msg	Saved {n} files beside {path}	Gemte {n} filer ved siden af {path}
 @msg	Saving	Gemmer
 @msg	Saving {_1}	Gemmer {_1}
@@ -8711,7 +8625,6 @@ imageTrace	Outline	Kontur
 @msg	`{what}` closes nothing	`{what}` lukker intet
 @msg	`{what}` closes something it didn't open	`{what}` lukker noget, den ikke åbnede
 @msg	`exportPreset` is the name of a preset of document.exportPresets.list	`exportPreset` er navnet på en forudindstilling fra document.exportPresets.list
-@msg	no export preset `{n}` (see document.exportPresets.list)	ingen eksportforudindstilling `{n}` (se document.exportPresets.list)
 @msg	no saved export presets to export (name built-in ones in `names`)	ingen gemte eksportforudindstillinger at eksportere (angiv de indbyggede i `names`)
 @msg	not an export presets file (format `{_1}`)	ikke en fil med eksportforudindstillinger (format `{_1}`)
 @msg	not an export presets file: {e}	ikke en fil med eksportforudindstillinger: {e}
@@ -8772,7 +8685,6 @@ imageTrace	Outline	Kontur
 @msg	`{text}`: there is no step {i} before this one (steps count from 0; write $$ for a literal $)	`{text}`: der findes intet trin {i} før dette (trin nummereres fra 0; skriv $$ for at få et bogstaveligt $)
 @msg	object ids are non-negative integers, not {v}	objekt-id'er er ikke-negative heltal, ikke {v}
 @msg	{key} must be an array of non-negative integer object ids	{key} skal være et array af objekt-id'er, der er ikke-negative heltal
-@msg	invalid object id {value}: expected a non-negative integer	ugyldigt objekt-id {value}: et ikke-negativt heltal var forventet
 @msg	`{key}` entry {index} is {value}, not a non-negative integer object id	element {index} i `{key}` er {value}, ikke et objekt-id (et ikke-negativt heltal)
 @msg	no such object id {value}	der findes intet objekt med id {value}
 @msg	id {value} is a ruler guide, not an object	id {value} er en hjælpelinje, ikke et objekt
@@ -9250,7 +9162,6 @@ mark-style	Japanese	Japansk
 @msg	raster effects on object {object}: requested {requested} ppi, achieved {achieved} ppi due to the 64 million pixel cap	rastereffekter på objekt {object}: anmodet om {requested} ppi, opnåede {achieved} ppi på grund af grænsen på 64 millioner pixel
 @msg	unknown parameter `{key}`; the command takes: {keys}	ukendt parameter `{key}`; kommandoen tager: {keys}
 	Load EPS into Clipboard	Indlæs EPS i udklipsholderen
-@msg	an image of {w} × {h} pixels is too large to draw	et billede på {w} × {h} pixels er for stort til at tegne
 @msg	an image of {w} × {h} pixels is shown at reduced size	et billede på {w} × {h} pixels vises i reduceret størrelse
 	Fill and Stroke Controls	Styring af fyld og streg
 	Coloring Controls	Styring af farvelægning
@@ -9454,7 +9365,6 @@ variable-list-middle	{0}, {1}	{0}, {1}
 variable-list-end	{0}, {1}	{0} og {1}
 @msg	a new document won't read these variables back with their kind: {names}	et nyt dokument læser ikke disse variabler tilbage med deres type: {names}
 @msg	a new document refuses this file because of these variables: {names}	et nyt dokument afviser denne fil på grund af disse variabler: {names}
-@msg	the header `{header}` for `{name}` would read back as the variable `{other}`: rename one of them	overskriften `{header}` for `{name}` ville blive læst som variablen `{other}`: omdøb en af dem
 	Make Graph Dynamic	Gør diagram dynamisk
 	Batch…	Batch…
 	Source Folder:	Kildemappe:
@@ -9657,7 +9567,6 @@ swatch	Bright Violet	Kraftig violet
 @msg	{_1} cannot be used on Windows	{_1} kan ikke bruges i Windows
 @msg	more than one action is named “{_1}”	mere end én handling hedder »{_1}«
 @msg	the action “{_1}” sets the folder preference {_2}; delete that step to save the set	handlingen »{_1}« angiver mappeindstillingen {_2}; slet det trin for at gemme sættet
-@msg	no symbol named `{n}`	intet symbol med navnet `{n}`
 	Remove Color Profile…	Fjern farveprofil…
 	Color wheel	Farvehjul
 	First Artboard	Første kunstplade
@@ -10587,7 +10496,6 @@ anchor	Points:	Punkter:
 @msg	the shape's numbers are out of range	formens værdier er uden for området
 @msg	`kind` must be one of: rectangle, ellipse, polygon, star, ring, arrow, cross, heart, gear, bubble	`kind` skal være en af: rectangle, ellipse, polygon, star, ring, arrow, cross, heart, gear, bubble
 @msg	`count` must be a whole number from 3 to 1000	`count` skal være et heltal fra 3 til 1000
-@msg	`{key}` must be from {lo} to {hi}	`{key}` skal være fra {lo} til {hi}
 # Smart Pen add-on (Object › Plug-ins › Smart Pen): its tool, panel, commands and messages.
 	Smart Pen	Smart pen
 	Smart Pen Tool	Smart pen-værktøj
@@ -10609,7 +10517,6 @@ anchor	Points:	Punkter:
 @msg	`t` must be from 0 to 1	`t` skal være fra 0 til 1
 @msg	`segment` must be "straight" or "curved"	`segment` skal være "straight" eller "curved"
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode` skal være "free", "keepAngles" eller "symmetric"
-@msg	`{key}` must be [x, y]	`{key}` skal være [x, y]
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	Enhedsomregner
@@ -11076,14 +10983,11 @@ breakText	Glyphs	Glyffer
 	Align New Objects to Pixel Grid	Juster nye objekter efter pixelgitter
 	Not Aligned to Pixel Grid	Ikke justeret efter pixelgitter
 @msg	side is left or right, not `{s}`	side er left eller right, ikke `{s}`
-@msg	side is left or right, not `{v}`	side er left eller right, ikke `{v}`
 @msg	order is a whole number from 0 to {others}, not `{v}`	order er et heltal fra 0 til {others}, ikke `{v}`
 @msg	toolbar (a toolbar's name) must be a string	toolbar (navnet på en værktøjslinje) skal være en streng
-@msg	no toolbar named `{name}`	ingen værktøjslinje med navnet `{name}`
 @msg	toolbar name can't be empty	navnet på en værktøjslinje må ikke være tomt
 @msg	a toolbar name has at most {MAX_NAME} characters	navnet på en værktøjslinje har højst {MAX_NAME} tegn
 @msg	there is already a toolbar named `{name}`	der findes allerede en værktøjslinje med navnet `{name}`
-@msg	there is already a toolbar named `{to}`	der findes allerede en værktøjslinje med navnet `{to}`
 @msg	a workspace keeps at most {MAX} toolbars	et arbejdsområde gemmer højst {MAX} værktøjslinjer
 @msg	name (a toolbar's name) must be a string	name (navnet på en værktøjslinje) skal være en streng
 @msg	name (a toolbar's name) is required	name (navnet på en værktøjslinje) er påkrævet

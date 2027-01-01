@@ -1980,12 +1980,11 @@ fn separations(s: &mut Session, p: &Value) -> Result<Value> {
         if all.iter().any(|a| a == n) {
             return Ok(n.to_string());
         }
-        let note = match (scan_complete, read_files) {
-            (true, _) => "",
-            (false, true) => " (a placed file could not be read)",
-            (false, false) => " (a placed file has not been read, and `readFiles` is false)",
-        };
-        Err(bad(C, format!("unknown plate `{n}`{note}")))
+        Err(match (scan_complete, read_files) {
+            (true, _) => bad(C, format!("unknown plate `{n}`")),
+            (false, true) => bad(C, format!("unknown plate `{n}` (a placed file could not be read)")),
+            (false, false) => bad(C, format!("unknown plate `{n}` (a placed file has not been read, and `readFiles` is false)")),
+        })
     };
     if v.every_plate {
         v.show_every_plate(&all);

@@ -5192,7 +5192,6 @@ liquify-list-end	{0}, {1}	{0} ve {1}
 @msg	`{name}` isn't a colour swatch	`{name}` bir renk örneği değil
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	proses renk, saydamlık içeren gri tonlamalı bir görüntüyü renklendiremez: spot renk, siyah veya beyaz kullanın
 @msg	`{path}` must be a bool or an object of bools	`{path}` bir bool veya bool nesnesi olmalıdır
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` bir renk değildir (#rrggbb veya önceden ayarlanmış bir ad)
 @msg	`{tool}` isn't a Liquify tool	`{tool}` bir Sıvılaştırma aracı değil
 @msg	`{tool}` isn't a freehand tool	`{tool}` serbest bir araç değil
 @msg	`{to}` is not an available name	`{to}` mevcut bir ad değil
@@ -5369,7 +5368,6 @@ liquify-list-end	{0}, {1}	{0} ve {1}
 @msg	no app to open files here	burada dosyaları açacak uygulama yok
 @msg	no artboard	çalışma yüzeyi yok
 @msg	no artboard {i} (0-based; the document has {_1})	çalışma yüzeyi yok {i} (0 tabanlı; belgede {_1} var)
-@msg	no artboard {i} (0-based; the document has {count})	çalışma yüzeyi yok {i} (0 tabanlı; belgede {count} var)
 @msg	no artboards named	adlandırılmış çalışma yüzeyi yok
 @msg	no artwork	sanat eseri yok
 @msg	no blend options	karışım seçeneği yok
@@ -5401,7 +5399,6 @@ liquify-list-end	{0}, {1}	{0} ve {1}
 @msg	no free recovery area	ücretsiz kurtarma alanı yok
 @msg	no gradient stop or freeform point is selected	degrade durağı veya serbest biçim noktası seçili değil
 @msg	no graphic style `{name}`	grafik stili yok `{name}`
-@msg	no graphic style `{n}`	grafik stili yok `{n}`
 @msg	no interaction in progress	herhangi bir etkileşim devam etmiyor
 @msg	no key object	anahtar nesne yok
 @msg	Align to Key Object isn't available with the Artboard tool	Anahtar Nesneye Hizala, Çalışma Yüzeyi Aracı ile kullanılamaz
@@ -5412,12 +5409,10 @@ liquify-list-end	{0}, {1}	{0} ve {1}
 @msg	art painted with `{name}` can't be its tile	`{name}` ile boyanmış resim onun döşemesi olamaz
 @msg	no perspective grid preset named `{name}`	`{name}` adında perspektif ızgarası ön ayarı yok
 @msg	no plug-in {0} is installed	{0} eklentisi kurulu değil
-@msg	no plug-in {id} is installed	{id} eklentisi kurulu değil
 @msg	no point {i} (the gradient has {_1})	{i} noktası yok (gradyan {_1}'ye sahiptir)
 @msg	no preset editor	önceden ayarlanmış düzenleyici yok
 @msg	no previous transform	önceki dönüşüm yok
 @msg	no print preset named `{base}`	`{base}` adlı yazdırma ön ayarı yok
-@msg	no print preset named `{name}`	`{name}` adlı yazdırma ön ayarı yok
 @msg	no print service	baskı hizmeti yok
 @msg	no revert command	geri alma komutu yok
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	`{name}` adında kayıtlı bir PDF hazır ayarı yok (yerleşik hazır ayarlar salt okunurdur: onlardan yeni bir tane başlatın)
@@ -5576,7 +5571,6 @@ liquify-list-end	{0}, {1}	{0} ve {1}
 @msg	the SVG's style sheets take too long to match	SVG'nin stil sayfalarının eşleştirilmesi çok uzun sürüyor
 @msg	the SVG's styles expand to more than {0} MB	SVG'nin stilleri genişletildiğinde {0} MB'tan fazla yer kaplıyor
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale {_1} ile {_2} arasında bir sayı olmalıdır, {_3} değil
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale {_1} ile {_2} arasında bir sayı olmalıdır, {s} değil
 @msg	select (or target) objects whose appearance isn't basic	Görünümü temel olmayan nesneleri seçin (veya hedefleyin)
 @msg	select a Live Paint group	bir Canlı Boyama grubu seçin
 @msg	select a blend	bir karışım seç
@@ -5750,7 +5744,6 @@ liquify-list-end	{0}, {1}	{0} ve {1}
 @msg	unknown preset `{name}`: not a built-in or saved preset (see imageTrace.presets)	bilinmeyen ön ayar `{name}`: yerleşik ya da kayıtlı bir ön ayar değil (bkz. imageTrace.presets)
 @msg	unknown side `{other}` (left|right|top|bottom)	bilinmeyen taraf `{other}` (left|right|top|bottom)
 @msg	unknown tool `{tool}`	bilinmeyen araç `{tool}`
-@msg	unknown tool `{t}`	bilinmeyen araç `{t}`
 @msg	unknown tool or command `{key}`	bilinmeyen araç veya komut `{key}`
 @msg	unknown workspace (one of {_1})	bilinmeyen çalışma alanı ({_1}'den biri)
 @msg	unsupported: {0}	desteklenmeyen: {0}
@@ -5759,7 +5752,6 @@ liquify-list-end	{0}, {1}	{0} ve {1}
 @msg	width and height are at least 1 pixel	genişlik ve yükseklik en az 1 pikseldir
 @msg	workspace name can't be empty	çalışma alanı adı boş olamaz
 @msg	{C}: no effect at index {from}	{C}: {from} endeksinde etkisi yok
-@msg	{_1} failed: {e}	{_1} başarısız oldu: {e}
 @msg	{saving} failed: {e}	{saving} başarısız oldu: {e}
 @msg	{_1} files can be opened but not written (see document.formats)	{_1} dosyaları açılabilir ancak yazılamaz (bkz. document.formats)
 @msg	{_1} font families available	{_1} yazı tipi aileleri mevcut
@@ -5788,7 +5780,6 @@ liquify-list-end	{0}, {1}	{0} ve {1}
 @msg	Couldn't paste: the document it was pasted in was closed	Yapıştırılamadı: yapıştırıldığı belge kapatıldı
 @msg	Saved {path} with {_1} note(s): {first}	{path}, {_1} notlarıyla kaydedildi: {first}
 @msg	Exported {what} with {_1} note(s): {first}	{_1} notlarıyla birlikte dışa aktarılan {what}: {first}
-@msg	Exported {what}	Dışa aktarılan {what}
 @msg	Saved {n} files beside {path}	{path}'nin yanında kaydedilen {n} dosyaları
 @msg	Saving	Kaydediliyor
 @msg	Saving {_1}	{_1} kaydediliyor
@@ -5986,7 +5977,6 @@ liquify-list-end	{0}, {1}	{0} ve {1}
 @msg	cannot open the automation {kind} root `{_1}`: {e}	otomasyon {kind} kökü `{_1}` açılamıyor: {e}
 @msg	cannot align zip entries to {align} bytes	zip girdileri {align} bayta hizalanamıyor
 @msg	file name too long to zip: {_1}	dosya adı zip için çok uzun: {_1}
-@msg	file name too long to zip: {name}	dosya adı zip için çok uzun: {name}
 @msg	can't open “{name}”: {e}	“{name}” açılamıyor: {e}
 @msg	{path}: could not be read	{path}: okunamadı
 @msg	the request may not read the New Document profiles folder	isteğin Yeni Belge profilleri klasörünü okuma izni yok
@@ -6446,7 +6436,6 @@ lighting	Light	Işık
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	`{GRAPHICS}` içindeki her öğe, bir sembolün adı olan `symbol` gerektirir
 @msg	`{GRAPHICS}` face must be front, back or side	`{GRAPHICS}` face değeri front, back veya side olmalıdır
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	`{GRAPHICS}` {key} değeri {lo} ile {hi} arasında bir sayı olmalıdır
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` bir dizi olmalıdır
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	Grafikler Düzlem, Ekstrüzyon, Eksen Etrafında Döndür ve Şişir nesne türlerine eşlenir
 @msg	Revolve maps graphics onto its side: map them onto the front	Eksen Etrafında Döndür grafikleri yan yüzeyine eşler: onları ön yüze eşle
 @msg	Inflate maps graphics onto its front and back, not onto a side	Şişir grafikleri ön ve arka yüze eşler, yan yüze eşlemez
@@ -7627,7 +7616,6 @@ axis	Y Axis	Y ekseni
 @msg	`name` must be 1-64 printable characters	`name` 1-64 yazdırılabilir karakter olmalıdır
 @msg	`version`, `description` or `author` is too long	`version`, `description` veya `author` çok uzun
 @msg	`warnings` must be a list of strings	`warnings` bir dize listesi olmalıdır
-@msg	`{k}` must be one of {_1}	`{k}` şunlardan biri olmalıdır: {_1}
 @msg	`{k}` must be {what}	`{k}` şu olmalıdır: {what}
 @msg	an exporter declares 1 to {MAX_EXTENSIONS} `extensions`	dışa aktarma eklentisi 1 ile {MAX_EXTENSIONS} arasında `extensions` bildirir
 @msg	at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`	gruplar dışında en fazla {MAX_UNGROUPED} parametre olabilir: diğerlerine bir `group` verin
@@ -7649,7 +7637,6 @@ axis	Y Axis	Y ekseni
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} parameters	bir işlev türü {MAX_FUNC_TYPE_VALUES} parametre sınırını aşıyor
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} results	bir işlev türü {MAX_FUNC_TYPE_VALUES} sonuç sınırını aşıyor
 @msg	parameter `{k}`: {what}	`{k}` parametresi: {what}
-@msg	parameter `{name}`: {what}	`{name}` parametresi: {what}
 @msg	plug-in parameters must be a JSON object	eklenti parametreleri bir JSON nesnesi olmalıdır
 @msg	the module must export its linear memory as `memory`	modül doğrusal belleğini `memory` olarak dışa aktarmalıdır
 @msg	the module must export `{name}` with the type {signature}	modül `{name}` öğesini {signature} türüyle dışa aktarmalıdır
@@ -7672,7 +7659,6 @@ axis	Y Axis	Y ekseni
 @msg	{_1} is not a file	{_1} bir dosya değil
 @msg	{_1} is {_2} bytes (limit {_3})	{_1} {_2} bayt (sınır {_3})
 @msg	{_1} objects (limit {MAX_OBJECTS})	{_1} nesne (sınır {MAX_OBJECTS})
-@msg	{at}: {msg}	{at}: {msg}
 @msg	{what} points outside memory	{what} bellek dışını gösteriyor
 @msg	`angle` must be a number	`angle` bir sayı olmalıdır
 @msg	`aspect` must be from 0.01 to 100	`aspect` 0.01 ile 100 arasında olmalıdır
@@ -8059,7 +8045,6 @@ axis	Y Axis	Y ekseni
 @msg	`target` must be an object of the same Objects on Path group as `member`	`target`, `member` ile aynı Yol Üzerindeki Nesneler grubundaki bir nesne olmalıdır
 @msg	`tolerance` must be from 0 to 100 pt	`tolerance` 0 ile 100 pt arasında olmalıdır
 @msg	`version` must be 0 or {_1}	`version` 0 veya {_1} olmalıdır
-@msg	`version` must be 0 or {newest}	`version` 0 veya {newest} olmalıdır
 @msg	`warichuAlign` must be one of {_1}	`warichuAlign` şunlardan biri olmalıdır: {_1}
 @msg	`warichuLines` must be a whole number from {_1} to {_2}	`warichuLines` {_1} ile {_2} arasında bir tam sayı olmalıdır
 @msg	`weight` must be from 0.01 to 1000 pt	`weight` 0.01 ile 1000 pt arasında olmalıdır
@@ -8182,7 +8167,6 @@ axis	Y Axis	Y ekseni
 @msg	instruction {pc} reached with stack depths {seen} and {d}	{pc} numaralı yönergeye {seen} ve {d} yığın derinlikleriyle ulaşıldı
 @msg	invalid array length	geçersiz dizi uzunluğu
 @msg	invalid group	geçersiz grup
-@msg	invalid object id {v}: expected a non-negative integer	geçersiz nesne kimliği {v}: negatif olmayan bir tam sayı bekleniyordu
 @msg	invalid regular expression flag '{_1}'	geçersiz düzenli ifade bayrağı '{_1}'
 @msg	invalid regular expression: {m}	geçersiz düzenli ifade: {m}
 @msg	invalid time value	geçersiz zaman değeri
@@ -8230,7 +8214,6 @@ axis	Y Axis	Y ekseni
 @msg	no random numbers ({e})	rastgele sayı yok ({e})
 @msg	no selected or given object has a visible 3D effect	seçili veya verilen nesnelerin hiçbirinde görünür bir 3D efekti yok
 @msg	no such artboard {v}	böyle bir çalışma yüzeyi yok: {v}
-@msg	no symbol named `{_1}`	`{_1}` adlı bir sembol yok
 @msg	node {_1} already has the text variable `{_2}`	{_1} düğümünde `{_2}` metin değişkeni zaten var
 @msg	not a DCS file	bir DCS dosyası değil
 @msg	not a RegExp object	bir RegExp nesnesi değil
@@ -8242,7 +8225,6 @@ axis	Y Axis	Y ekseni
 @msg	object {_1}: a hollow Extrude & Bevel has no caps: turn on Cap to map a graphic	nesne {_1}: içi boş bir Ekstrüzyon ve Eğim efektinin kapakları yoktur: bir grafik eşlemek için Kapak seçeneğini açın
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	nesne {_1}: derinlik 0 olduğunda nesnenin tek yüzü vardır: grafiklerini ön yüze eşleyin
 @msg	object {_1}: {_2}	nesne {_1}: {_2}
-@msg	object {_1}: {e}	nesne {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	nesne {_1}: {index} dizinindeki {name} için ışık ön ayarı yok; ışıklarını effect.setParams ile ayarlayın
 @msg	opacity must be a number	opacity bir sayı olmalıdır
 @msg	operand too large	işlenen çok büyük
@@ -8297,7 +8279,6 @@ axis	Y Axis	Y ekseni
 @msg	the document already has an SVG filter named {name}	belgede {name} adlı bir SVG filtresi zaten var
 @msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	belgede {name} adlı başka bir SVG filtresi var: svgFilter.apply kullanın veya düzenlemek için svgFilter.define komutunu `replace` ile kullanın
 @msg	the document has no SVG filter named {name}	belgede {name} adlı bir SVG filtresi yok
-@msg	the document has no SVG filter named {r}	belgede {r} adlı bir SVG filtresi yok
 @msg	the document has no color swatches	belgede renk örneği yok
 @msg	the document's swatches hold {_1} colors; the document reduction takes at most 255	belgenin renk örnekleri {_1} renk içeriyor; belge azaltması en fazla 255 renk alır
 @msg	the file isn't valid SVG: {e}	dosya geçerli bir SVG değil: {e}
@@ -8354,7 +8335,6 @@ axis	Y Axis	Y ekseni
 @msg	too many quantifiers	çok fazla niceleyici
 @msg	unknown OpenType feature `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt, hkna, ital; prefix - to turn off; swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take an alternate's number as `tag=N` with N from 0 to {_1}, as `salt=2`)	bilinmeyen OpenType özelliği `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt, hkna, ital; kapatmak için başına - koyun; swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom ve aalt bir alternatifin numarasını `tag=N` biçiminde alır, N 0 ile {_1} arasındadır, örneğin `salt=2`)
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	bilinmeyen renk taklidi `{d}` (diffusion, pattern, noise veya none)
-@msg	unknown panel `{panel}`	bilinmeyen panel `{panel}`
 @msg	unknown parameter `{key}`	bilinmeyen parametre `{key}`
 @msg	unknown reduction `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform or document)	bilinmeyen azaltma `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform veya document)
 @msg	unmatched ')'	eşleşmeyen ')'
@@ -8366,8 +8346,6 @@ axis	Y Axis	Y ekseni
 @msg	{GRANT_NOT_REMOVED}, and its settings and cache can't be moved back from {_1} to {_2}: {e}	{GRANT_NOT_REMOVED}; ayrıca ayarları ve önbelleği {_1} konumundan {_2} konumuna geri taşınamıyor: {e}
 @msg	{_1} is not a folder: {e}	{_1} bir klasör değil: {e}
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: {_2} ve {_3} engel oluyor
-@msg	{code}: {0}	{code}: {0}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{file} names more than one linked JavaScript file	{file} birden fazla bağlantılı JavaScript dosyası belirtiyor
 @msg	{k}: a custom arrowhead's path needs an area to fill and at most {most} anchors and {most} subpaths, each anchor within {far} head units of its tip	{k}: özel bir ok ucunun yolunda doldurulacak bir alan, en fazla {most} bağlantı noktası ve {most} alt yol olmalı, her bağlantı noktası ucundan en fazla {far} ok ucu birimi uzakta bulunmalıdır
 @msg	{k}: bad custom arrowhead path: {e}	{k}: hatalı özel ok ucu yolu: {e}
@@ -8437,7 +8415,6 @@ axis	Y Axis	Y ekseni
 @msg	`align` is start, center or end	`align` start, center veya end olur
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors`, [subpath, anchor] çiftlerinden oluşan bir dizi olmalıdır
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` bağlantı noktası dizinlerini (0, 1, 2…) listelemelidir, {k} değil
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` bağlantı noktası dizinlerini (0, 1, 2…) listelemelidir, {v} değil
 @msg	`artboards` must be a list of artboard indices	`artboards` bir çalışma yüzeyi dizinleri listesi olmalıdır
 @msg	`asset` is the asset id (see assets.list)	`asset` varlık kimliğidir (bkz. assets.list)
 @msg	`at` must be a byte offset	`at` bir bayt konumu olmalıdır
@@ -8621,12 +8598,8 @@ axis	Y Axis	Y ekseni
 @msg	`{k}` is true or false	`{k}` true veya false olur
 @msg	`{k}` isn't an export setting: {_1}	`{k}` bir dışa aktarma ayarı değil: {_1}
 @msg	`{k}` must be a byte offset	`{k}` bir bayt konumu olmalıdır
-@msg	`{k}` must be a number	`{k}` bir sayı olmalıdır
 @msg	`{k}` must be a number of points	`{k}` punto cinsinden bir sayı olmalıdır
-@msg	`{k}` must be a string	`{k}` bir dize olmalıdır
-@msg	`{k}` must be a whole number	`{k}` bir tam sayı olmalıdır
 @msg	`{k}` must be from {lo} to {hi} for {key}	{key} için `{k}` {lo} ile {hi} arasında olmalıdır
-@msg	`{k}` must be {what}, not {v}	`{k}` {what} olmalıdır, {v} değil
 @msg	`{l}` isn't a global or spot colour	`{l}` genel veya spot bir renk değil
 @msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	`{m}` bir bitmap değil: clipboard.importSvg, importPdf veya importText kullanın
 @msg	`{name}` can't be deleted	`{name}` silinemez
@@ -8635,7 +8608,6 @@ axis	Y Axis	Y ekseni
 @msg	`{name}` can't be edited this way	`{name}` bu şekilde düzenlenemez
 @msg	`{name}` can't be renamed	`{name}` yeniden adlandırılamaz
 @msg	`{name}` can't name a folder	`{name}` bir klasörü belirtemez
-@msg	`{name}` has no art to place	`{name}` içinde yerleştirilecek resim yok
 @msg	`{name}` has no text to place	`{name}` içinde yerleştirilecek metin yok
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	Word belgesindeki `{name}`, UTF-8 veya UTF-16 metni değil
 @msg	`{name}` in the Word document is not well-formed XML: {e}	Word belgesindeki `{name}` iyi biçimlendirilmiş bir XML değil: {e}
@@ -8647,7 +8619,6 @@ axis	Y Axis	Y ekseni
 @msg	`{name}` is a working space: choose another with edit.colorSettings first	`{name}` bir çalışma alanıdır: önce edit.colorSettings ile başka birini seçin
 @msg	`{name}` is built in and stays	`{name}` yerleşiktir ve kalır
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` kendi türünde bir boya alır (renk, degrade veya desen)
-@msg	`{n}` can't be deleted	`{n}` silinemez
 @msg	`{n}` can't be merged	`{n}` birleştirilemez
 @msg	`{n}` can't be moved	`{n}` taşınamaz
 @msg	`{n}` is not a colour swatch	`{n}` bir renk örneği değil
@@ -8690,21 +8661,18 @@ axis	Y Axis	Y ekseni
 @msg	a pattern layer's colors hold something else	bir desen katmanının renkleri başka bir şey içeriyor
 @msg	a pattern named `{n}` exists	`{n}` adlı bir desen var
 @msg	a plug-in with id {_1} is already installed	{_1} kimlikli bir eklenti zaten kurulu
-@msg	a preset named `{n}` exists	`{n}` adlı bir ön ayar var
 @msg	a print presets file with over {_1} presets	{_1} taneden fazla ön ayar içeren bir yazdırma ön ayarları dosyası
 @msg	a profile is already called {n}	{n} adlı bir profil zaten var
 @msg	a row can't go into itself	bir satır kendi içine giremez
 @msg	a series goes on the left or the right value axis	bir seri sol veya sağ değer eksenine yerleşir
 @msg	a start must be an anchor index ≥ 0 or null	bir başlangıç, ≥ 0 olan bir bağlantı noktası dizini veya null olmalıdır
 @msg	a style named `{name}` already exists	`{name}` adlı bir stil zaten var
-@msg	a style named `{to}` already exists	`{to}` adlı bir stil zaten var
 @msg	a swatch needs a colour, gradient or pattern	bir renk örneği için renk, degrade veya desen gerekir
 @msg	a symbol named `{n}` already exists	`{n}` adlı bir sembol zaten var
 @msg	a theme has 1 to {THEME_SIZE} colours	bir temada 1 ile {THEME_SIZE} arasında renk bulunur
 @msg	a theme is already called {name} (replace: "{name}" overwrites it)	{name} adlı bir tema zaten var (replace: "{name}" üzerine yazar)
 @msg	a toolbar name has at most {MAX_NAME} characters	bir araç çubuğu adı en fazla {MAX_NAME} karakter içerir
 @msg	a view named `{_1}` exists	`{_1}` adlı bir görünüm var
-@msg	a view named `{name}` exists	`{name}` adlı bir görünüm var
 @msg	a workspace keeps at most {MAX} toolbars	bir çalışma alanı en fazla {MAX} araç çubuğu tutar
 @msg	a {_1} series can't go in a {_2} graph	{_1} türünde bir seri {_2} türünde bir grafiğe konulamaz
 @msg	aiVersion {v}: "pdf" (PDF-compatible, the default) or "7" (legacy .ai, version 7)	aiVersion {v}: "pdf" (PDF uyumlu, varsayılan) veya "7" (eski .ai, sürüm 7)
@@ -8715,8 +8683,6 @@ axis	Y Axis	Y ekseni
 @msg	an empty artboard has no width or height to scale to	boş bir çalışma yüzeyinin ölçeklenecek genişliği veya yüksekliği yoktur
 @msg	an image is too large for DXF and was left out	bir görüntü DXF için çok büyük olduğundan dışarıda bırakıldı
 @msg	an image of {_1} MB, at most {_2} MB	{_1} MB'lık bir görüntü, en fazla {_2} MB
-@msg	an image of {declared_w} × {declared_h} pixels is too large to draw	{declared_w} × {declared_h} piksellik bir görüntü çizilemeyecek kadar büyük
-@msg	an image of {width} × {height} pixels is too large to draw	{width} × {height} piksellik bir görüntü çizilemeyecek kadar büyük
 @msg	an index must be a whole number	bir dizin tam sayı olmalıdır
 @msg	an inline graphic has no glyphs	satır içi bir grafikte glif yok
 @msg	an invisible text form can't be read	görünmez bir metin formu okunamıyor
@@ -8760,13 +8726,11 @@ axis	Y Axis	Y ekseni
 @msg	automation path rejected: the folder's name isn't valid text	otomasyon yolu reddedildi: klasörün adı geçerli bir metin değil
 @msg	automation path rejected: {_1} isn't valid text	otomasyon yolu reddedildi: {_1} geçerli bir metin değil
 @msg	automation path rejected: {why}: {path}	otomasyon yolu reddedildi: {why}: {path}
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	axis "vertical", "horizontal" veya derece cinsinden bir açı olmalıdır, `{given}` değil
 @msg	backgroundContents must be transparent or white	backgroundContents transparent veya white olmalıdır
 @msg	bad AES key	hatalı AES anahtarı
 @msg	bad `runs`: {e}	hatalı `runs`: {e}
 @msg	bad arrowScale	hatalı arrowScale
 @msg	bad base64	hatalı base64
-@msg	bad color {c}	hatalı renk {c}
 @msg	bad colour	hatalı renk
 @msg	bad colour in `colors`	`colors` içinde hatalı renk
 @msg	bad colour {v}	hatalı renk {v}
@@ -8799,7 +8763,6 @@ axis	Y Axis	Y ekseni
 @msg	can't encrypt the PDF: {why}	PDF şifrelenemiyor: {why}
 @msg	can't linearise the PDF: {why}	PDF doğrusallaştırılamıyor: {why}
 @msg	can't open `{_1}`: {_2}	`{_1}` açılamıyor: {_2}
-@msg	can't open `{_1}`: {e}	`{_1}` açılamıyor: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	`{name}` açılamıyor: VectorCraft'ın okuduğu bir biçim değil (bkz. document.formats)
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	`{name}` yerleştirilemiyor: VectorCraft'ın okuduğu bir biçim değil (bkz. document.formats)
 @msg	can't read back the written PDF: {e}	yazılan PDF geri okunamıyor: {e}
@@ -8865,7 +8828,6 @@ axis	Y Axis	Y ekseni
 @msg	data set `{name}` is declared twice	`{name}` veri kümesi iki kez bildirilmiş
 @msg	data takes at most {MAX_DATA} keys at once	data bir seferde en fazla {MAX_DATA} anahtar alır
 @msg	dataset `{name}` already exists	`{name}` veri kümesi zaten var
-@msg	dataset `{to}` already exists	`{to}` veri kümesi zaten var
 @msg	date `{d}`: YYYY-MM-DD	tarih `{d}`: YYYY-MM-DD
 @msg	decoded data is too large	kodu çözülen veri çok büyük
 @msg	define a variable first	önce bir değişken tanımlayın
@@ -8914,9 +8876,7 @@ axis	Y Axis	Y ekseni
 @msg	flipProfile must be along|across, got {o}	flipProfile along|across olmalıdır, verilen: {o}
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none, rows, format, item veya itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	{MAX_BATCH_DEPTH} düzeyden daha derin klasörler
-@msg	folders deeper than {MAX_DEPTH} levels	{MAX_DEPTH} düzeyden daha derin klasörler
 @msg	font family `{family}` is not available	`{family}` yazı tipi ailesi kullanılamıyor
-@msg	font family `{tf}` is not available	`{tf}` yazı tipi ailesi kullanılamıyor
 @msg	format `{f}`: pdf or postscript	format `{f}`: pdf veya postscript
 @msg	format `{f}`: text or json	format `{f}`: text veya json
 @msg	format is `{format}`	format `{format}`
@@ -9079,8 +9039,6 @@ axis	Y Axis	Y ekseni
 @msg	missing `to`: a non-negative integer	`to` eksik: negatif olmayan bir tam sayı
 @msg	missing `type`	`type` eksik
 @msg	missing `value`	`value` eksik
-@msg	missing `{key}`	`{key}` eksik
-@msg	missing `{k}`	`{k}` eksik
 @msg	missing anchor	bağlantı noktası eksik
 @msg	missing anchors	bağlantı noktaları eksik
 @msg	missing anchors [[subpath, anchor]…]	anchors [[subpath, anchor]…] eksik
@@ -9138,25 +9096,17 @@ axis	Y Axis	Y ekseni
 @msg	no active data set	etkin veri kümesi yok
 @msg	no appearance item {index}	{index} numaralı görünüm öğesi yok
 @msg	no artboard {_1}	{_1} numaralı çalışma yüzeyi yok
-@msg	no artboard {artboard} (0-based; the document has {_1})	{artboard} numaralı çalışma yüzeyi yok (0 tabanlı; belgede {_1} tane var)
 @msg	no asset {id}	{id} kimlikli varlık yok
 @msg	no asset {id} (see assets.list)	{id} kimlikli varlık yok (bkz. assets.list)
 @msg	no assets to export	dışa aktarılacak varlık yok
 @msg	no assets yet: collect art for export first (assets.add)	henüz varlık yok: önce dışa aktarılacak resmi toplayın (assets.add)
-@msg	no brush named `{n}`	`{n}` adlı bir fırça yok
 @msg	no character at byte {start}	{start} numaralı baytta karakter yok
 @msg	no colour	renk yok
-@msg	no colour group `{group}`	`{group}` renk grubu yok
-@msg	no colour group `{name}`	`{name}` renk grubu yok
 @msg	no data sets	veri kümesi yok
 @msg	no dataset named `{from}`	`{from}` adlı bir veri kümesi yok
-@msg	no dataset named `{name}`	`{name}` adlı bir veri kümesi yok
 @msg	no datasets	veri kümesi yok
 @msg	no design named `{name}`	`{name}` adlı bir tasarım yok
-@msg	no design named `{n}`	`{n}` adlı bir tasarım yok
-@msg	no design named `{old}`	`{old}` adlı bir tasarım yok
 @msg	no encoder for {_1} yet	{_1} için henüz bir kodlayıcı yok
-@msg	no export preset `{name}` (see document.exportPresets.list)	`{name}` adında dışa aktarma ön ayarı yok (bkz. document.exportPresets.list)
 @msg	no folder: pass `path` or set Preferences › Plug-ins & Scratch Disks › Additional Plug-ins Folder	klasör yok: `path` verin veya Tercihler › Eklentiler ve Çalışma Diskleri › Ek Eklentiler Klasörü ayarını yapın
 @msg	no fonts to look for: they are all available	aranacak yazı tipi yok: tümü kullanılabilir
 @msg	no formats to export	dışa aktarılacak biçim yok
@@ -9168,25 +9118,20 @@ axis	Y Axis	Y ekseni
 @msg	no guide {i}	{i} numaralı kılavuz yok
 @msg	no images in the folder	klasörde görüntü yok
 @msg	no item at index {_1}	{_1} dizininde öğe yok
-@msg	no item at index {from}	{from} dizininde öğe yok
 @msg	no item at one of the indices {idx}	{idx} dizinlerinden birinde öğe yok
 @msg	no layer	katman yok
 @msg	no layer {id} (see layer.list)	{id} kimlikli katman yok (bkz. layer.list)
 @msg	no layers to export	dışa aktarılacak katman yok
-@msg	no library `{key}`	`{key}` kütüphanesi yok
 @msg	no metafile format	meta dosya biçimi yok
 @msg	no object {_1}	{_1} nesnesi yok
 @msg	no objects	nesne yok
 @msg	no parent layer	üst katman yok
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	`{b}` adlı bir perspektif ızgarası ön ayarı yok (bkz. perspective.presets.list)
-@msg	no perspective grid preset named `{n}`	`{n}` adlı bir perspektif ızgarası ön ayarı yok
 @msg	no point selected (give `index`)	seçili nokta yok (`index` verin)
 @msg	no preset called `{from}` (see file.newPresets)	`{from}` adlı bir ön ayar yok (bkz. file.newPresets)
-@msg	no preset called `{name}` (see file.newPresets)	`{name}` adlı bir ön ayar yok (bkz. file.newPresets)
 @msg	no preset named `{n}`	`{n}` adlı bir ön ayar yok
 @msg	no print preset named `{b}` (see print.presets.list)	`{b}` adlı bir yazdırma ön ayarı yok (bkz. print.presets.list)
 @msg	no print preset named `{name}` (presets: {_1})	`{name}` adlı bir yazdırma ön ayarı yok (ön ayarlar: {_1})
-@msg	no print preset named `{n}`	`{n}` adlı bir yazdırma ön ayarı yok
 @msg	no profile named `{name}`	`{name}` adlı bir profil yok
 @msg	no readable files in the folder	klasörde okunabilir dosya yok
 @msg	no recovery copy `{f}` (see file.recovery.list)	`{f}` kurtarma kopyası yok (bkz. file.recovery.list)
@@ -9213,25 +9158,17 @@ axis	Y Axis	Y ekseni
 @msg	no such objects	böyle nesneler yok
 @msg	no such path anchor, or the path would reach past the canvas	böyle bir yol bağlantı noktası yok veya yol tuvalin dışına taşardı
 @msg	no such rows	böyle satırlar yok
-@msg	no swatch `{keep}`	`{keep}` renk örneği yok
-@msg	no swatch `{n}`	`{n}` renk örneği yok
 @msg	no swatch `{n}` (swatches and colour groups move separately)	`{n}` renk örneği yok (renk örnekleri ve renk grupları ayrı ayrı taşınır)
-@msg	no swatch library `{key}` (see swatch.library.list)	`{key}` renk örneği kütüphanesi yok (bkz. swatch.library.list)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	`{key}` renk örneği kütüphanesi yok (bkz. swatch.library.list; "document": belgenin renk örnekleri)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	`{key}` renk örneği kütüphanesi yok (bkz. swatch.library.list; "{DOCUMENT_SWATCHES}": belgenin renk örnekleri)
 @msg	no swatch named `{n}`	`{n}` adlı bir renk örneği yok
 @msg	no swatch or colour group `{n}`	`{n}` adlı bir renk örneği veya renk grubu yok
 @msg	no swatch or colour group `{n}` in `{_1}`	`{_1}` içinde `{n}` adlı bir renk örneği veya renk grubu yok
-@msg	no symbol named `{name}`	`{name}` adlı bir sembol yok
 @msg	no text objects selected	seçili metin nesnesi yok
 @msg	no toolbar named `{_1}`	`{_1}` adlı bir araç çubuğu yok
-@msg	no toolbar named `{name}`	`{name}` adlı bir araç çubuğu yok
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	`{preset}` izleme ön ayarı yok (bkz. imageTrace.presets)
 @msg	no user library folder here (save with a path, or without one to get the data)	burada kullanıcı kütüphanesi klasörü yok (bir yolla kaydedin veya verileri almak için yol vermeden kaydedin)
 @msg	no variable named `{from}`	`{from}` adlı bir değişken yok
-@msg	no variable named `{name}`	`{name}` adlı bir değişken yok
-@msg	no variable named `{var}`	`{var}` adlı bir değişken yok
-@msg	no variable named `{v}`	`{v}` adlı bir değişken yok
 @msg	no view named `{name}`	`{name}` adlı bir görünüm yok
 @msg	node {_1} is not a graph	{_1} düğümü bir grafik değil
 @msg	node {_1} is not an image	{_1} düğümü bir görüntü değil
@@ -9324,7 +9261,6 @@ axis	Y Axis	Y ekseni
 @msg	page thumbnail: {e}	sayfa küçük resmi: {e}
 @msg	page {page} of the PDF has no objects	PDF'nin {page} numaralı sayfasında nesne yok
 @msg	page {page}: `{file}` has {n} {artboards}	sayfa {page}: `{file}` içinde {n} {artboards} var
-@msg	page {page}: `{name}` has {n} {pages}	sayfa {page}: `{name}` içinde {n} {pages} var
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages "2-3" gibi bir aralık veya bir sayfa numarası olmalıdır, {v} değil
 @msg	pages: {e}	pages: {e}
 @msg	panel position must be finite	panel konumu sonlu olmalıdır
@@ -9529,7 +9465,6 @@ axis	Y Axis	Y ekseni
 @msg	the graphic is empty	grafik boş
 @msg	the graphic's data is damaged	grafiğin verileri hasarlı
 @msg	the graphic's document has no artboard	grafiğin belgesinde çalışma yüzeyi yok
-@msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	`{name}` için `{cell}` başlığı `{other}` değişkeni olarak geri okunurdu: birini yeniden adlandırın
 @msg	the image `{path}` isn't followed: {r}	`{path}` görüntüsü izlenmiyor: {r}
 @msg	the image has no embedded pixels	görüntüde gömülü piksel yok
 @msg	the image is empty	görüntü boş
@@ -9540,13 +9475,11 @@ axis	Y Axis	Y ekseni
 @msg	the image's pixels can't be read: {e}	görüntünün pikselleri okunamıyor: {e}
 @msg	the image's transparency doesn't fit it	görüntünün saydamlığı görüntüye uymuyor
 @msg	the job would print more than {MAX_PAGES} pages	iş {MAX_PAGES} sayfadan fazla yazdırırdı
-@msg	the job would print more than {_1} pages	iş {_1} sayfadan fazla yazdırırdı
 @msg	the layers hold no art to mask	katmanlarda maskelenecek resim yok
 @msg	the layout moved	düzen taşındı
 @msg	the library has a group `{name}` already	kütüphanede `{name}` grubu zaten var
 @msg	the library has no group `{name}`	kütüphanede `{name}` grubu yok
 @msg	the library has no item `{item}`	kütüphanede `{item}` öğesi yok
-@msg	the library has no item `{other}`	kütüphanede `{other}` öğesi yok
 @msg	the library holds {MAX_GROUPS} groups already	kütüphanede zaten {MAX_GROUPS} grup var
 @msg	the library holds {MAX_ITEMS} items of this kind already	kütüphanede bu türden zaten {MAX_ITEMS} öğe var
 @msg	the name is empty	ad boş
@@ -9603,9 +9536,7 @@ axis	Y Axis	Y ekseni
 @msg	the written PDF's metadata can't be edited	yazılan PDF'nin meta verileri düzenlenemiyor
 @msg	there are no colour swatches to draw	çizilecek renk örneği yok
 @msg	there is already a design named `{name}`	`{name}` adlı bir tasarım zaten var
-@msg	there is already a design named `{to}`	`{to}` adlı bir tasarım zaten var
 @msg	there is already a toolbar named `{name}`	`{name}` adlı bir araç çubuğu zaten var
-@msg	there is already a toolbar named `{to}`	`{to}` adlı bir araç çubuğu zaten var
 @msg	there is no library: create one first	kütüphane yok: önce bir tane oluşturun
 @msg	these paths are too degenerate for Shaper	bu yollar Şekillendirici için fazla yozlaşmış
 @msg	thumbnail: no page {v} (the {what} has {count})	thumbnail: {v} numaralı sayfa yok ({what} içinde {count} tane var)
@@ -9639,7 +9570,6 @@ axis	Y Axis	Y ekseni
 @msg	unknown arrowhead {v}	bilinmeyen ok ucu {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	bilinmeyen artboardLayout anahtarı `{k}` (layout, columns, spacing, rightToLeft)
 @msg	unknown attribute `{attribute}`	bilinmeyen öznitelik `{attribute}`
-@msg	unknown attribute `{k}`	bilinmeyen öznitelik `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	bilinmeyen eksen `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	bilinmeyen karıştırma modu `{b}`
 @msg	unknown blend mode {b}	bilinmeyen karıştırma modu {b}
@@ -9648,7 +9578,6 @@ axis	Y Axis	Y ekseni
 @msg	unknown category `{c}` ({_1})	bilinmeyen kategori `{c}` ({_1})
 @msg	unknown character `{c}`	bilinmeyen karakter `{c}`
 @msg	unknown character style number field	bilinmeyen karakter stili sayı alanı
-@msg	unknown effect `{e}`	bilinmeyen efekt `{e}`
 @msg	unknown end {e}	bilinmeyen uç {e}
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	bilinmeyen flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution veya kayıtlı bir ön ayar: bkz. flattener.presets.list)
 @msg	unknown format `{f}` (vcswatches, gpl, ase or css)	bilinmeyen biçim `{f}` (vcswatches, gpl, ase veya css)
@@ -9656,13 +9585,10 @@ axis	Y Axis	Y ekseni
 @msg	unknown graph type `{t}`	bilinmeyen grafik türü `{t}`
 @msg	unknown grid colours `{name}` (one of {_1})	bilinmeyen ızgara renkleri `{name}` (şunlardan biri: {_1})
 @msg	unknown gridType `{t}`	bilinmeyen gridType `{t}`
-@msg	unknown highlight `{v}`	bilinmeyen vurgu `{v}`
 @msg	unknown intent `{i}`	bilinmeyen amaç `{i}`
 @msg	unknown issue kind {id}	bilinmeyen sorun türü {id}
-@msg	unknown issue kind {v}	bilinmeyen sorun türü {v}
 @msg	unknown knockout state {k}	bilinmeyen nakavt durumu {k}
 @msg	unknown language `{language}` (one of {_1})	bilinmeyen dil `{language}` (şunlardan biri: {_1})
-@msg	unknown language `{l}` (one of {_1})	bilinmeyen dil `{l}` (şunlardan biri: {_1})
 @msg	unknown method `{m}` ({_1})	bilinmeyen yöntem `{m}` ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	bilinmeyen mod `{other}` (gray, rgb, hsb, lab, cmyk veya web)
 @msg	unknown mode `{other}` (mono|cmyk)	bilinmeyen mod `{other}` (mono|cmyk)
@@ -9674,13 +9600,11 @@ axis	Y Axis	Y ekseni
 @msg	unknown model `{other}` (keep, new or document)	bilinmeyen model `{other}` (keep, new veya document)
 @msg	unknown op {o}	bilinmeyen op {o}
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	bilinmeyen order `{o}`: toggle, front, forward, backward veya back
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	bilinmeyen overprints `{v}` (preserve, simulate veya discard)
 @msg	unknown panel	bilinmeyen panel
 @msg	unknown pieLegend `{v}` (none, standard or wedges)	bilinmeyen pieLegend `{v}` (none, standard veya wedges)
 @msg	unknown piePosition `{v}` (even, ratio or stacked)	bilinmeyen piePosition `{v}` (even, ratio veya stacked)
 @msg	unknown pieSort `{v}` (none, all or first)	bilinmeyen pieSort `{v}` (none, all veya first)
 @msg	unknown plate `{n}`	bilinmeyen kalıp `{n}`
-@msg	unknown preference `{k}`	bilinmeyen tercih `{k}`
 @msg	unknown profile {id} (see stroke.widthProfile.list)	bilinmeyen profil {id} (bkz. stroke.widthProfile.list)
 @msg	unknown proof target `{t}`	bilinmeyen prova hedefi `{t}`
 @msg	unknown quotes key `{k}` (double, single)	bilinmeyen quotes anahtarı `{k}` (double, single)
@@ -9706,7 +9630,6 @@ axis	Y Axis	Y ekseni
 @msg	value for `{var}` must match its variable kind	`{var}` değeri değişkeninin türüyle eşleşmelidir
 @msg	variable `{_1}` is already defined	`{_1}` değişkeni zaten tanımlı
 @msg	variable `{name}` has no `trait`	`{name}` değişkeninde `trait` yok
-@msg	variable `{name}` is already defined	`{name}` değişkeni zaten tanımlı
 @msg	variable `{name}` is declared twice	`{name}` değişkeni iki kez bildirilmiş
 @msg	variable `{to}` already exists	`{to}` değişkeni zaten var
 @msg	view is required	view gereklidir
@@ -9721,10 +9644,8 @@ axis	Y Axis	Y ekseni
 @msg	x and y must be given together	x ve y birlikte verilmelidir
 @msg	zone needs an anchor: dock beside a panel with anchor, or in a new dock column with side (Start or End)	zone için bir anchor gerekir: anchor ile bir panelin yanına veya side (Start ya da End) ile yeni bir yerleştirme sütununa yerleştirin
 @msg	zoom must be positive	zoom pozitif olmalıdır
-@msg	{C}: no effect at index {list}	{C}: {list} dizininde efekt yok
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} korumalıdır ve kalır
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} korumalıdır: ayarları başka bir adla kaydedin
-@msg	{LABEL} produced an empty result	{LABEL} boş bir sonuç üretti
 @msg	{_1} MB of document, at most {_2} MB	{_1} MB belge, en fazla {_2} MB
 @msg	{_1} MB of images, at most {_2} MB	{_1} MB görüntü, en fazla {_2} MB
 @msg	{_1} bytes of RGBA data for a {width} × {height} image	{width} × {height} boyutlu bir görüntü için {_1} bayt RGBA verisi
@@ -9747,19 +9668,16 @@ axis	Y Axis	Y ekseni
 @msg	{_1}: belongs to another account	{_1}: başka bir hesaba ait
 @msg	{_1}: not a folder of its own	{_1}: kendine ait bir klasör değil
 @msg	{_1}: not a plain file	{_1}: düz bir dosya değil
-@msg	{dest}: {e}	{dest}: {e}
 @msg	{doc} has no folder	{doc} belgesinin klasörü yok
 @msg	{file} isn't linked	{file} bağlantılı değil
 @msg	{folder} is not a package folder	{folder} bir paket klasörü değil
 @msg	{folder}: more than {max} files and folders	{folder}: {max} taneden fazla dosya ve klasör
-@msg	{folder}: {e}	{folder}: {e}
 @msg	{g} is not a Live Paint group	{g} bir Canlı Boyama grubu değil
 @msg	{id} is not a slice	{id} bir dilim değil
 @msg	{key} must be 0–{MAX_ADD_AROUND} pt	{key} 0–{MAX_ADD_AROUND} pt olmalıdır
 @msg	{key} must be [x,y]	{key} [x,y] olmalıdır
 @msg	{key} must be a percentage {min}..100	{key} {min}..100 aralığında bir yüzde olmalıdır
 @msg	{key} must be a positive number, not {n}	{key} pozitif bir sayı olmalıdır, {n} değil
-@msg	{key} must be a positive number, not {v}	{key} pozitif bir sayı olmalıdır, {v} değil
 @msg	{key} must be one of {_1}	{key} şunlardan biri olmalıdır: {_1}
 @msg	{key} must be {_1}, got {s}	{key} {_1} olmalıdır, verilen: {s}
 @msg	{key} must name a floating panel	{key} yüzen bir paneli belirtmelidir
@@ -9772,9 +9690,7 @@ axis	Y Axis	Y ekseni
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k} çok uzun (en fazla {MAX_TEXT} karakter)
 @msg	{k} must be > 0	{k} > 0 olmalıdır
 @msg	{k} must be a number (pt) or a length such as "210 mm"	{k} bir sayı (pt) veya "210 mm" gibi bir uzunluk olmalıdır
-@msg	{k} must be a number from {min} to {max}	{k} {min} ile {max} arasında bir sayı olmalıdır
 @msg	{k} must be a number or "auto"	{k} bir sayı veya "auto" olmalıdır
-@msg	{k} must be a string	{k} bir dize olmalıdır
 @msg	{k} must be text	{k} metin olmalıdır
 @msg	{k} must be true or false	{k} true veya false olmalıdır
 @msg	{k} must be {{size?, position?}}	{k} {{size?, position?}} olmalıdır
@@ -9786,7 +9702,6 @@ axis	Y Axis	Y ekseni
 @msg	{name} is built in and can't be deleted	{name} yerleşiktir ve silinemez
 @msg	{name}: CRC or size mismatch	{name}: CRC veya boyut uyuşmazlığı
 @msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}: bu Affinity dosyasının yalnızca gömülü önizlemesi okunabildi; uyarısıyla birlikte görmek için Dosya › Aç komutunu kullanın veya yerleştirmeden önce Affinity'den SVG ya da PDF olarak dışa aktarın
-@msg	{name}: {e}	{name}: {e}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}; gömülü önizlemesi de okunamıyor ({e})
 @msg	{std} files are CMYK, and the file would have colours in {_1}	{std} dosyaları CMYK'dir ve dosyada {_1} renkleri olurdu
 @msg	{std} files embed their fonts, and the file would have one that isn't	{std} dosyaları yazı tiplerini gömer ve dosyada gömülmemiş bir yazı tipi olurdu
@@ -10384,7 +10299,6 @@ anchor	Points:	Noktalar:
 @msg	the shape's numbers are out of range	şeklin değerleri aralığın dışında
 @msg	`kind` must be one of: rectangle, ellipse, polygon, star, ring, arrow, cross, heart, gear, bubble	`kind` şunlardan biri olmalıdır: rectangle, ellipse, polygon, star, ring, arrow, cross, heart, gear, bubble
 @msg	`count` must be a whole number from 3 to 1000	`count` 3 ile 1000 arasında bir tam sayı olmalıdır
-@msg	`{key}` must be from {lo} to {hi}	`{key}` {lo} ile {hi} arasında olmalıdır
 # Smart Pen add-on (Object › Plug-ins › Smart Pen): its tool, panel, commands and messages.
 	Smart Pen	Akıllı Kalem
 	Smart Pen Tool	Akıllı Kalem Aracı
@@ -10406,7 +10320,6 @@ anchor	Points:	Noktalar:
 @msg	`t` must be from 0 to 1	`t` 0 ile 1 arasında olmalıdır
 @msg	`segment` must be "straight" or "curved"	`segment` "straight" veya "curved" olmalıdır
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode` "free", "keepAngles" veya "symmetric" olmalıdır
-@msg	`{key}` must be [x, y]	`{key}` [x, y] olmalıdır
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	Birim Dönüştürücü
@@ -10427,14 +10340,12 @@ anchor	Points:	Noktalar:
 	Dot Color from Art	Nokta Rengini Sanattan Al
 	Basic Character Formats	Temel karakter biçimleri
 	Case	Büyük küçük harf
-@msg	{label} must be a number	{label} bir sayı olmalıdır
 @msg	{label} must be a number of at least 0.1	{label} en az 0,1 olan bir sayı olmalıdır
 	Advanced Character Formats	Gelişmiş karakter biçimleri
 	Basic Paragraph Formats	Temel paragraf biçimleri
 	Composition	Dizgi
 	Horizontal Scale	Yatay Ölçek
 	Vertical Scale	Dikey Ölçek
-@msg	{label} must be a number from {min} to {max}	{label} {min} ile {max} arasında bir sayı olmalıdır
 @msg	{label} must be a whole number from {min} to {max}	{label} {min} ile {max} arasında bir tam sayı olmalıdır
 	Character Color	Karakter Rengi
 	OpenType Features	OpenType Özellikleri
@@ -10932,7 +10843,6 @@ breakText	Glyphs	Glifler
 	Align New Objects to Pixel Grid	Yeni Nesneleri Piksel Izgarasına Hizala
 	Not Aligned to Pixel Grid	Piksel Izgarasına Hizalanmamış
 @msg	only paths and compound paths can be aligned to the pixel grid	piksel ızgarasına yalnızca yollar ve bileşik yollar hizalanabilir
-@msg	side is left or right, not `{s}`	side left veya right olmalıdır, `{s}` değil
 	Ignore All	Tümünü Yoksay
 	Add to Dictionary	Sözlüğe Ekle
 	No Suggestions	Öneri Yok

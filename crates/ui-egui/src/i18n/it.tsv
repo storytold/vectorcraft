@@ -5502,7 +5502,6 @@ liquify-list-end	{0}, {1}	{0} e {1}
 @msg	`{name}` isn't a colour swatch	`{name}` non è un campione di colore
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	un colore quadricromia non può colorare un'immagine in scala di grigi con trasparenza: usa un colore spot, il nero o il bianco
 @msg	`{path}` must be a bool or an object of bools	`{path}` deve essere un booleano o un oggetto di booleani
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` non è un colore (#rrggbb o il nome di un preset)
 @msg	`{tool}` isn't a Liquify tool	`{tool}` non è uno strumento Fluidifica
 @msg	`{tool}` isn't a freehand tool	`{tool}` non è uno strumento a mano libera
 @msg	`{to}` is not an available name	`{to}` non è un nome disponibile
@@ -5694,7 +5693,6 @@ liquify-list-end	{0}, {1}	{0} e {1}
 @msg	no app to open files here	nessuna app per aprire file qui
 @msg	no artboard	nessuna tavola da disegno
 @msg	no artboard {i} (0-based; the document has {_1})	nessuna tavola da disegno {i} (a partire da 0; il documento ne ha {_1})
-@msg	no artboard {i} (0-based; the document has {count})	nessuna tavola da disegno {i} (a partire da 0; il documento ne ha {count})
 @msg	no artboards named	nessuna tavola da disegno indicata
 @msg	no artwork	nessuna grafica
 @msg	no blend options	nessuna opzione di fusione
@@ -5728,7 +5726,6 @@ liquify-list-end	{0}, {1}	{0} e {1}
 @msg	no free recovery area	nessuna area di recupero libera
 @msg	no gradient stop or freeform point is selected	nessun cursore colore o punto a forma libera selezionato
 @msg	no graphic style `{name}`	nessuno stile grafico `{name}`
-@msg	no graphic style `{n}`	nessuno stile grafico `{n}`
 @msg	no interaction in progress	nessuna interazione in corso
 @msg	no key object	nessun oggetto chiave
 @msg	Align to Key Object isn't available with the Artboard tool	«Allinea all'oggetto chiave» non è disponibile con lo strumento Tavola da disegno
@@ -5739,12 +5736,10 @@ liquify-list-end	{0}, {1}	{0} e {1}
 @msg	art painted with `{name}` can't be its tile	una grafica dipinta con `{name}` non può esserne la porzione
 @msg	no perspective grid preset named `{name}`	nessun preset di griglia prospettica denominato `{name}`
 @msg	no plug-in {0} is installed	nessun plug-in {0} installato
-@msg	no plug-in {id} is installed	nessun plug-in {id} installato
 @msg	no point {i} (the gradient has {_1})	nessun punto {i} (la sfumatura ne ha {_1})
 @msg	no preset editor	nessun editor di preset
 @msg	no previous transform	nessuna trasformazione precedente
 @msg	no print preset named `{base}`	nessun preset di stampa denominato `{base}`
-@msg	no print preset named `{name}`	nessun preset di stampa denominato `{name}`
 @msg	no print service	nessun servizio di stampa
 @msg	no revert command	nessun comando Ripristina
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	nessun preset PDF salvato denominato `{name}` (i preset integrati sono di sola lettura: creane uno nuovo a partire da essi)
@@ -5882,7 +5877,6 @@ liquify-list-end	{0}, {1}	{0} e {1}
 @msg	objects can't be nested more than 32 deep	gli oggetti non possono essere nidificati oltre 32 livelli
 @msg	the SVG's elements are nested more than {0} deep	gli elementi dell'SVG sono nidificati oltre {0} livelli
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale deve essere un numero da {_1} a {_2}, non {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale deve essere un numero da {_1} a {_2}, non {s}
 @msg	select (or target) objects whose appearance isn't basic	seleziona (o imposta come destinazione) oggetti con un aspetto non di base
 @msg	select a Live Paint group	seleziona un gruppo di pittura dinamica
 @msg	select a blend	seleziona una fusione
@@ -6064,7 +6058,6 @@ liquify-list-end	{0}, {1}	{0} e {1}
 @msg	unknown preset `{name}`: not a built-in or saved preset (see imageTrace.presets)	preset sconosciuto `{name}`: né integrato né salvato (vedi imageTrace.presets)
 @msg	unknown side `{other}` (left|right|top|bottom)	lato sconosciuto `{other}` (left|right|top|bottom)
 @msg	unknown tool `{tool}`	strumento sconosciuto `{tool}`
-@msg	unknown tool `{t}`	strumento sconosciuto `{t}`
 @msg	unknown tool or command `{key}`	strumento o comando sconosciuto `{key}`
 @msg	unknown workspace (one of {_1})	area di lavoro sconosciuta (una delle seguenti: {_1})
 @msg	unsupported: {0}	non supportato: {0}
@@ -6088,7 +6081,6 @@ variable-list-end	{0}, {1}	{0} e {1}
 @msg	workspace name can't be empty	il nome dell'area di lavoro non può essere vuoto
 @msg	x and y must be finite	x e y devono essere finiti
 @msg	{C}: no effect at index {from}	{C}: nessun effetto all'indice {from}
-@msg	{_1} failed: {e}	errore in {_1}: {e}
 @msg	{_1} files can be opened but not written (see document.formats)	i file {_1} possono essere aperti ma non scritti (vedi document.formats)
 @msg	{_1} files are written by file.saveAsTemplate	i file {_1} vengono scritti da file.saveAsTemplate
 @msg	{_1} font families available	{_1} famiglie di font disponibili
@@ -6120,7 +6112,6 @@ variable-list-end	{0}, {1}	{0} e {1}
 @msg	Couldn't paste: the document it was pasted in was closed	Impossibile incollare: il documento in cui si incollava è stato chiuso
 @msg	Saved {path} with {_1} note(s): {first}	Salvato {path} con {_1} nota/e: {first}
 @msg	Exported {what} with {_1} note(s): {first}	Esportato {what} con {_1} nota/e: {first}
-@msg	Exported {what}	Esportato {what}
 @msg	Saved {n} files beside {path}	Salvati {n} file accanto a {path}
 @msg	Saving	Salvataggio
 @msg	Saving {_1}	Salvataggio di {_1}
@@ -6766,7 +6757,6 @@ lighting	Light	Luce
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	ogni voce di `{GRAPHICS}` richiede `symbol`, il nome di un simbolo
 @msg	`{GRAPHICS}` face must be front, back or side	face di `{GRAPHICS}` deve essere front, back o side
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	{key} di `{GRAPHICS}` deve essere un numero da {lo} a {hi}
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` deve essere un array
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	Le grafiche si applicano ai tipi di oggetto Piano, Estrusione, Rivoluzione e Gonfia
 @msg	Revolve maps graphics onto its side: map them onto the front	Rivoluzione applica le grafiche sul suo lato: applicatele sulla faccia anteriore
 @msg	Inflate maps graphics onto its front and back, not onto a side	Gonfia applica le grafiche sulla faccia anteriore e sul retro, non su un lato
@@ -7174,7 +7164,6 @@ axis	Y Axis	Asse Y
 @msg	`name` must be 1-64 printable characters	`name` deve avere 1-64 caratteri stampabili
 @msg	`version`, `description` or `author` is too long	`version`, `description` o `author` è troppo lungo
 @msg	`warnings` must be a list of strings	`warnings` deve essere un elenco di stringhe
-@msg	`{k}` must be one of {_1}	`{k}` deve essere uno dei seguenti: {_1}
 @msg	`{k}` must be {what}	`{k}` deve essere {what}
 @msg	an exporter declares 1 to {MAX_EXTENSIONS} `extensions`	un plug-in di esportazione dichiara da 1 a {MAX_EXTENSIONS} `extensions`
 @msg	at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`	al massimo {MAX_UNGROUPED} parametri fuori dai gruppi: assegna agli altri un `group`
@@ -7196,7 +7185,6 @@ axis	Y Axis	Asse Y
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} parameters	un tipo di funzione supera il limite di {MAX_FUNC_TYPE_VALUES} parametri
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} results	un tipo di funzione supera il limite di {MAX_FUNC_TYPE_VALUES} risultati
 @msg	parameter `{k}`: {what}	parametro `{k}`: {what}
-@msg	parameter `{name}`: {what}	parametro `{name}`: {what}
 @msg	plug-in parameters must be a JSON object	i parametri del plug-in devono essere un oggetto JSON
 @msg	the module must export its linear memory as `memory`	il modulo deve esportare la sua memoria lineare come `memory`
 @msg	the module must export `{name}` with the type {signature}	il modulo deve esportare `{name}` con il tipo {signature}
@@ -7219,7 +7207,6 @@ axis	Y Axis	Asse Y
 @msg	{_1} is not a file	{_1} non è un file
 @msg	{_1} is {_2} bytes (limit {_3})	{_1} occupa {_2} byte (limite {_3})
 @msg	{_1} objects (limit {MAX_OBJECTS})	{_1} oggetti (limite {MAX_OBJECTS})
-@msg	{at}: {msg}	{at}: {msg}
 @msg	{what} points outside memory	{what} punta fuori dalla memoria
 @msg	`angle` must be a number	`angle` deve essere un numero
 @msg	`aspect` must be from 0.01 to 100	`aspect` deve essere compreso tra 0.01 e 100
@@ -8169,7 +8156,6 @@ arrowhead	Target	Bersaglio
 @msg	`t` must be from 0 to 1	`t` deve essere compreso tra 0 e 1
 @msg	`segment` must be "straight" or "curved"	`segment` deve essere "straight" o "curved"
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode` deve essere "free", "keepAngles" o "symmetric"
-@msg	`{key}` must be [x, y]	`{key}` deve essere [x, y]
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	Convertitore di unità
@@ -8197,7 +8183,6 @@ arrowhead	Target	Bersaglio
 	Composition	Composizione
 	Horizontal Scale	Scala orizzontale
 	Vertical Scale	Scala verticale
-@msg	{label} must be a number from {min} to {max}	{label} deve essere un numero da {min} a {max}
 @msg	{label} must be a whole number from {min} to {max}	{label} deve essere un numero intero da {min} a {max}
 	Character Color	Colore carattere
 	OpenType Features	Funzioni OpenType
@@ -8887,7 +8872,6 @@ breakText	Glyphs	Glifi
 @msg	`target` must be an object of the same Objects on Path group as `member`	`target` deve essere un oggetto dello stesso gruppo Oggetti su tracciato di `member`
 @msg	`tolerance` must be from 0 to 100 pt	`tolerance` deve essere compreso tra 0 e 100 pt
 @msg	`version` must be 0 or {_1}	`version` deve essere 0 o {_1}
-@msg	`version` must be 0 or {newest}	`version` deve essere 0 o {newest}
 @msg	`warichuAlign` must be one of {_1}	`warichuAlign` deve essere uno tra {_1}
 @msg	`warichuLines` must be a whole number from {_1} to {_2}	`warichuLines` deve essere un numero intero compreso tra {_1} e {_2}
 @msg	`weight` must be from 0.01 to 1000 pt	`weight` deve essere compreso tra 0.01 e 1000 pt
@@ -9010,7 +8994,6 @@ breakText	Glyphs	Glifi
 @msg	instruction {pc} reached with stack depths {seen} and {d}	istruzione {pc} raggiunta con profondità dello stack {seen} e {d}
 @msg	invalid array length	lunghezza dell'array non valida
 @msg	invalid group	gruppo non valido
-@msg	invalid object id {v}: expected a non-negative integer	id di oggetto non valido {v}: previsto un intero non negativo
 @msg	invalid regular expression flag '{_1}'	flag di espressione regolare non valido '{_1}'
 @msg	invalid regular expression: {m}	espressione regolare non valida: {m}
 @msg	invalid time value	valore di tempo non valido
@@ -9058,7 +9041,6 @@ breakText	Glyphs	Glifi
 @msg	no random numbers ({e})	nessun numero casuale ({e})
 @msg	no selected or given object has a visible 3D effect	nessun oggetto selezionato o indicato ha un effetto 3D visibile
 @msg	no such artboard {v}	tavola da disegno {v} inesistente
-@msg	no symbol named `{_1}`	nessun simbolo chiamato `{_1}`
 @msg	node {_1} already has the text variable `{_2}`	il nodo {_1} ha già la variabile di testo `{_2}`
 @msg	not a DCS file	non è un file DCS
 @msg	not a RegExp object	non è un oggetto RegExp
@@ -9070,7 +9052,6 @@ breakText	Glyphs	Glifi
 @msg	object {_1}: a hollow Extrude & Bevel has no caps: turn on Cap to map a graphic	oggetto {_1}: un'estrusione e smussatura cava non ha tappi: attiva Tappo per applicare una grafica
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	oggetto {_1}: con una profondità di 0 l'oggetto ha una sola faccia: applica le sue grafiche sulla faccia anteriore
 @msg	object {_1}: {_2}	oggetto {_1}: {_2}
-@msg	object {_1}: {e}	oggetto {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	oggetto {_1}: {name} all'indice {index} non ha predefiniti di illuminazione; imposta le sue luci con effect.setParams
 @msg	opacity must be a number	opacity deve essere un numero
 @msg	operand too large	operando troppo grande
@@ -9091,7 +9072,6 @@ breakText	Glyphs	Glifi
 @msg	select one layer, group or object to rename	seleziona un livello, un gruppo o un oggetto da rinominare
 @msg	select the art to weed	seleziona la grafica da spellicolare
 @msg	select type on a path or area type	seleziona un testo su tracciato o un testo in area
-@msg	side is left or right, not `{v}`	side è left o right, non `{v}`
 @msg	source text transform is collapsed or unrepresentable	la trasformazione del testo di origine è degenere o non rappresentabile
 @msg	table must be true or false	table deve essere true o false
 @msg	takes one name	accetta un solo nome
@@ -9124,7 +9104,6 @@ breakText	Glyphs	Glifi
 @msg	the document already has an SVG filter named {name}	il documento ha già un filtro SVG chiamato {name}
 @msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	il documento ha un altro filtro SVG chiamato {name}: usa svgFilter.apply, oppure svgFilter.define con `replace` per modificarlo
 @msg	the document has no SVG filter named {name}	il documento non ha alcun filtro SVG chiamato {name}
-@msg	the document has no SVG filter named {r}	il documento non ha alcun filtro SVG chiamato {r}
 @msg	the document has no color swatches	il documento non ha campioni di colore
 @msg	the document's swatches hold {_1} colors; the document reduction takes at most 255	i campioni del documento contengono {_1} colori; la riduzione al documento ne accetta al massimo 255
 @msg	the file isn't valid SVG: {e}	il file non è un SVG valido: {e}
@@ -9177,7 +9156,6 @@ breakText	Glyphs	Glifi
 @msg	too many quantifiers	troppi quantificatori
 @msg	unknown OpenType feature `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt, hkna, ital; prefix - to turn off; swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take an alternate's number as `tag=N` with N from 0 to {_1}, as `salt=2`)	funzione OpenType sconosciuta `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt, hkna, ital; anteponi - per disattivarla; swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom e aalt accettano il numero di un'alternativa come `tag=N` con N da 0 a {_1}, ad esempio `salt=2`)
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	dithering sconosciuto `{d}` (diffusion, pattern, noise o none)
-@msg	unknown panel `{panel}`	pannello sconosciuto `{panel}`
 @msg	unknown parameter `{key}`	parametro sconosciuto `{key}`
 @msg	unknown reduction `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform or document)	riduzione sconosciuta `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform o document)
 @msg	unmatched ')'	')' senza corrispondenza
@@ -9189,14 +9167,11 @@ breakText	Glyphs	Glifi
 @msg	{GRANT_NOT_REMOVED}, and its settings and cache can't be moved back from {_1} to {_2}: {e}	{GRANT_NOT_REMOVED}, e le sue impostazioni e la sua cache non possono essere spostate di nuovo da {_1} a {_2}: {e}
 @msg	{_1} is not a folder: {e}	{_1} non è una cartella: {e}
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: {_2} e {_3} sono d'intralcio
-@msg	{code}: {0}	{code}: {0}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{file} names more than one linked JavaScript file	{file} indica più di un file JavaScript collegato
 @msg	{k}: a custom arrowhead's path needs an area to fill and at most {most} anchors and {most} subpaths, each anchor within {far} head units of its tip	{k}: il tracciato di una punta di freccia personalizzata richiede un'area da riempire e al massimo {most} punti di ancoraggio e {most} sottotracciati, ciascun punto entro {far} unità della punta dal suo vertice
 @msg	{k}: bad custom arrowhead path: {e}	{k}: tracciato della punta di freccia personalizzata non valido: {e}
 @msg	{k}: bad custom arrowhead: {e}	{k}: punta di freccia personalizzata non valida: {e}
 @msg	{k}: custom must be a name	{k}: custom deve essere un nome
-@msg	{name} must be a number	{name} deve essere un numero
 @msg	{path}: copy takes a DCS file only when its plates are inside it; relink to it where its plate files are	{path}: copy accetta un file DCS solo quando le sue lastre sono al suo interno; ricollegalo dove si trovano i file delle sue lastre
 @msg	{path}: larger than {_1} MB	{path}: supera {_1} MB
 @msg	{shown} is not an XPath 1.0 function	{shown} non è una funzione XPath 1.0
@@ -9260,7 +9235,6 @@ breakText	Glyphs	Glifi
 @msg	`align` is start, center or end	`align` è start, center o end
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` deve essere un array di coppie [subpath, anchor]
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` deve elencare indici di punti di ancoraggio (0, 1, 2…), non {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` deve elencare indici di punti di ancoraggio (0, 1, 2…), non {v}
 @msg	`artboards` must be a list of artboard indices	`artboards` deve essere un elenco di indici di tavole da disegno
 @msg	`asset` is the asset id (see assets.list)	`asset` è l'id della risorsa (vedi assets.list)
 @msg	`at` must be a byte offset	`at` deve essere un offset in byte
@@ -9437,19 +9411,14 @@ breakText	Glyphs	Glifi
 @msg	`{key}` must be an appearance item index (paint order) or null	`{key}` deve essere un indice di voce dell'aspetto (ordine di pittura) o null
 @msg	`{key}` must be an array of asset ids (see assets.list)	`{key}` deve essere un array di id di risorse (vedi assets.list)
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	`{key}` deve essere compreso tra 0 e 180 gradi, non {a}
-@msg	`{key}` must be from {_1} to {shift_max}	`{key}` deve essere compreso tra {_1} e {shift_max}
 @msg	`{key}`: not a colour: {v}	`{key}`: non è un colore: {v}
 @msg	`{k}.family` is required	`{k}.family` è obbligatorio
 @msg	`{k}` is a number 0..1	`{k}` è un numero 0..1
 @msg	`{k}` is true or false	`{k}` è true o false
 @msg	`{k}` isn't an export setting: {_1}	`{k}` non è un'impostazione di esportazione: {_1}
 @msg	`{k}` must be a byte offset	`{k}` deve essere un offset in byte
-@msg	`{k}` must be a number	`{k}` deve essere un numero
 @msg	`{k}` must be a number of points	`{k}` deve essere un numero di punti
-@msg	`{k}` must be a string	`{k}` deve essere una stringa
-@msg	`{k}` must be a whole number	`{k}` deve essere un numero intero
 @msg	`{k}` must be from {lo} to {hi} for {key}	`{k}` deve essere compreso tra {lo} e {hi} per {key}
-@msg	`{k}` must be {what}, not {v}	`{k}` deve essere {what}, non {v}
 @msg	`{l}` isn't a global or spot colour	`{l}` non è un colore globale o spot
 @msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	`{m}` non è una bitmap: usa clipboard.importSvg, importPdf o importText
 @msg	`{name}` can't be deleted	`{name}` non può essere eliminato
@@ -9458,7 +9427,6 @@ breakText	Glyphs	Glifi
 @msg	`{name}` can't be edited this way	`{name}` non può essere modificato in questo modo
 @msg	`{name}` can't be renamed	`{name}` non può essere rinominato
 @msg	`{name}` can't name a folder	`{name}` non può essere il nome di una cartella
-@msg	`{name}` has no art to place	`{name}` non ha grafica da inserire
 @msg	`{name}` has no text to place	`{name}` non ha testo da inserire
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	`{name}` nel documento Word non è testo UTF-8 o UTF-16
 @msg	`{name}` in the Word document is not well-formed XML: {e}	`{name}` nel documento Word non è XML ben formato: {e}
@@ -9470,7 +9438,6 @@ breakText	Glyphs	Glifi
 @msg	`{name}` is a working space: choose another with edit.colorSettings first	`{name}` è uno spazio di lavoro: scegline prima un altro con edit.colorSettings
 @msg	`{name}` is built in and stays	`{name}` è incorporato e rimane
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` accetta una pittura del proprio tipo (colore, sfumatura o motivo)
-@msg	`{n}` can't be deleted	`{n}` non può essere eliminato
 @msg	`{n}` can't be merged	`{n}` non può essere unito
 @msg	`{n}` can't be moved	`{n}` non può essere spostato
 @msg	`{n}` is not a colour swatch	`{n}` non è un campione di colore
@@ -9513,21 +9480,18 @@ breakText	Glyphs	Glifi
 @msg	a pattern layer's colors hold something else	i colori di un livello di motivo contengono qualcos'altro
 @msg	a pattern named `{n}` exists	esiste un motivo chiamato `{n}`
 @msg	a plug-in with id {_1} is already installed	un plug-in con id {_1} è già installato
-@msg	a preset named `{n}` exists	esiste un predefinito chiamato `{n}`
 @msg	a print presets file with over {_1} presets	un file di predefiniti di stampa con più di {_1} predefiniti
 @msg	a profile is already called {n}	esiste già un profilo chiamato {n}
 @msg	a row can't go into itself	una riga non può entrare in se stessa
 @msg	a series goes on the left or the right value axis	una serie va sull'asse dei valori sinistro o destro
 @msg	a start must be an anchor index ≥ 0 or null	un inizio deve essere un indice di punto di ancoraggio ≥ 0 o null
 @msg	a style named `{name}` already exists	esiste già uno stile chiamato `{name}`
-@msg	a style named `{to}` already exists	esiste già uno stile chiamato `{to}`
 @msg	a swatch needs a colour, gradient or pattern	un campione richiede un colore, una sfumatura o un motivo
 @msg	a symbol named `{n}` already exists	esiste già un simbolo chiamato `{n}`
 @msg	a theme has 1 to {THEME_SIZE} colours	un tema ha da 1 a {THEME_SIZE} colori
 @msg	a theme is already called {name} (replace: "{name}" overwrites it)	esiste già un tema chiamato {name} (replace: "{name}" lo sovrascrive)
 @msg	a toolbar name has at most {MAX_NAME} characters	il nome di una barra degli strumenti ha al massimo {MAX_NAME} caratteri
 @msg	a view named `{_1}` exists	esiste una vista chiamata `{_1}`
-@msg	a view named `{name}` exists	esiste una vista chiamata `{name}`
 @msg	a workspace keeps at most {MAX} toolbars	un'area di lavoro conserva al massimo {MAX} barre degli strumenti
 @msg	a {_1} series can't go in a {_2} graph	una serie {_1} non può andare in un grafico {_2}
 @msg	aiVersion {v}: "pdf" (PDF-compatible, the default) or "7" (legacy .ai, version 7)	aiVersion {v}: "pdf" (compatibile PDF, il valore predefinito) o "7" (.ai legacy, versione 7)
@@ -9538,8 +9502,6 @@ breakText	Glyphs	Glifi
 @msg	an empty artboard has no width or height to scale to	una tavola da disegno vuota non ha larghezza o altezza a cui adattarsi
 @msg	an image is too large for DXF and was left out	un'immagine è troppo grande per DXF ed è stata esclusa
 @msg	an image of {_1} MB, at most {_2} MB	un'immagine di {_1} MB, al massimo {_2} MB
-@msg	an image of {declared_w} × {declared_h} pixels is too large to draw	un'immagine di {declared_w} × {declared_h} pixel è troppo grande da disegnare
-@msg	an image of {width} × {height} pixels is too large to draw	un'immagine di {width} × {height} pixel è troppo grande da disegnare
 @msg	an index must be a whole number	un indice deve essere un numero intero
 @msg	an inline graphic has no glyphs	una grafica in linea non ha glifi
 @msg	an invisible text form can't be read	impossibile leggere un form di testo invisibile
@@ -9582,13 +9544,11 @@ breakText	Glyphs	Glifi
 @msg	automation path rejected: the folder's name isn't valid text	percorso di automazione rifiutato: il nome della cartella non è testo valido
 @msg	automation path rejected: {_1} isn't valid text	percorso di automazione rifiutato: {_1} non è testo valido
 @msg	automation path rejected: {why}: {path}	percorso di automazione rifiutato: {why}: {path}
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	axis deve essere "vertical", "horizontal" o un angolo in gradi, non `{given}`
 @msg	backgroundContents must be transparent or white	backgroundContents deve essere transparent o white
 @msg	bad AES key	chiave AES non valida
 @msg	bad `runs`: {e}	`runs` non valido: {e}
 @msg	bad arrowScale	arrowScale non valido
 @msg	bad base64	base64 non valido
-@msg	bad color {c}	colore non valido {c}
 @msg	bad colour	colore non valido
 @msg	bad colour in `colors`	colore non valido in `colors`
 @msg	bad colour {v}	colore non valido {v}
@@ -9621,7 +9581,6 @@ breakText	Glyphs	Glifi
 @msg	can't encrypt the PDF: {why}	impossibile crittografare il PDF: {why}
 @msg	can't linearise the PDF: {why}	impossibile linearizzare il PDF: {why}
 @msg	can't open `{_1}`: {_2}	impossibile aprire `{_1}`: {_2}
-@msg	can't open `{_1}`: {e}	impossibile aprire `{_1}`: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	impossibile aprire `{name}`: non è un formato che VectorCraft legge (vedi document.formats)
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	impossibile inserire `{name}`: non è un formato che VectorCraft legge (vedi document.formats)
 @msg	can't read back the written PDF: {e}	impossibile rileggere il PDF scritto: {e}
@@ -9688,7 +9647,6 @@ breakText	Glyphs	Glifi
 @msg	data set `{name}` is declared twice	il set di dati `{name}` è dichiarato due volte
 @msg	data takes at most {MAX_DATA} keys at once	data accetta al massimo {MAX_DATA} chiavi alla volta
 @msg	dataset `{name}` already exists	il set di dati `{name}` esiste già
-@msg	dataset `{to}` already exists	il set di dati `{to}` esiste già
 @msg	date `{d}`: YYYY-MM-DD	data `{d}`: YYYY-MM-DD
 @msg	decoded data is too large	i dati decodificati sono troppo grandi
 @msg	define a variable first	definisci prima una variabile
@@ -9737,9 +9695,7 @@ breakText	Glyphs	Glifi
 @msg	flipProfile must be along|across, got {o}	flipProfile deve essere along|across, ricevuto {o}
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none, rows, format, item o itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	cartelle più profonde di {MAX_BATCH_DEPTH} livelli
-@msg	folders deeper than {MAX_DEPTH} levels	cartelle più profonde di {MAX_DEPTH} livelli
 @msg	font family `{family}` is not available	la famiglia di font `{family}` non è disponibile
-@msg	font family `{tf}` is not available	la famiglia di font `{tf}` non è disponibile
 @msg	format `{f}`: pdf or postscript	formato `{f}`: pdf o postscript
 @msg	format `{f}`: text or json	formato `{f}`: text o json
 @msg	format is `{format}`	il formato è `{format}`
@@ -9903,8 +9859,6 @@ breakText	Glyphs	Glifi
 @msg	missing `to`: a non-negative integer	`to` mancante: un intero non negativo
 @msg	missing `type`	`type` mancante
 @msg	missing `value`	`value` mancante
-@msg	missing `{key}`	`{key}` mancante
-@msg	missing `{k}`	`{k}` mancante
 @msg	missing anchor	punto di ancoraggio mancante
 @msg	missing anchors	punti di ancoraggio mancanti
 @msg	missing anchors [[subpath, anchor]…]	anchors mancanti [[subpath, anchor]…]
@@ -9962,25 +9916,17 @@ breakText	Glyphs	Glifi
 @msg	no active data set	nessun set di dati attivo
 @msg	no appearance item {index}	nessuna voce dell'aspetto {index}
 @msg	no artboard {_1}	nessuna tavola da disegno {_1}
-@msg	no artboard {artboard} (0-based; the document has {_1})	nessuna tavola da disegno {artboard} (a partire da 0; il documento ne ha {_1})
 @msg	no asset {id}	nessuna risorsa {id}
 @msg	no asset {id} (see assets.list)	nessuna risorsa {id} (vedi assets.list)
 @msg	no assets to export	nessuna risorsa da esportare
 @msg	no assets yet: collect art for export first (assets.add)	ancora nessuna risorsa: raccogli prima la grafica da esportare (assets.add)
-@msg	no brush named `{n}`	nessun pennello chiamato `{n}`
 @msg	no character at byte {start}	nessun carattere al byte {start}
 @msg	no colour	nessun colore
-@msg	no colour group `{group}`	nessun gruppo di colori `{group}`
-@msg	no colour group `{name}`	nessun gruppo di colori `{name}`
 @msg	no data sets	nessun set di dati
 @msg	no dataset named `{from}`	nessun set di dati chiamato `{from}`
-@msg	no dataset named `{name}`	nessun set di dati chiamato `{name}`
 @msg	no datasets	nessun set di dati
 @msg	no design named `{name}`	nessun design chiamato `{name}`
-@msg	no design named `{n}`	nessun design chiamato `{n}`
-@msg	no design named `{old}`	nessun design chiamato `{old}`
 @msg	no encoder for {_1} yet	ancora nessun codificatore per {_1}
-@msg	no export preset `{name}` (see document.exportPresets.list)	nessun predefinito di esportazione `{name}` (vedi document.exportPresets.list)
 @msg	no folder: pass `path` or set Preferences › Plug-ins & Scratch Disks › Additional Plug-ins Folder	nessuna cartella: passa `path` o imposta Preferenze › Plug-in & Dischi di memoria virtuale › Cartella plug-in aggiuntivi
 @msg	no fonts to look for: they are all available	nessun font da cercare: sono tutti disponibili
 @msg	no formats to export	nessun formato da esportare
@@ -9992,25 +9938,20 @@ breakText	Glyphs	Glifi
 @msg	no guide {i}	nessuna guida {i}
 @msg	no images in the folder	nessuna immagine nella cartella
 @msg	no item at index {_1}	nessun elemento all'indice {_1}
-@msg	no item at index {from}	nessun elemento all'indice {from}
 @msg	no item at one of the indices {idx}	nessun elemento in uno degli indici {idx}
 @msg	no layer	nessun livello
 @msg	no layer {id} (see layer.list)	nessun livello {id} (vedi layer.list)
 @msg	no layers to export	nessun livello da esportare
-@msg	no library `{key}`	nessuna libreria `{key}`
 @msg	no metafile format	nessun formato metafile
 @msg	no object {_1}	nessun oggetto {_1}
 @msg	no objects	nessun oggetto
 @msg	no parent layer	nessun livello padre
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	nessun predefinito di griglia prospettica chiamato `{b}` (vedi perspective.presets.list)
-@msg	no perspective grid preset named `{n}`	nessun predefinito di griglia prospettica chiamato `{n}`
 @msg	no point selected (give `index`)	nessun punto selezionato (indica `index`)
 @msg	no preset called `{from}` (see file.newPresets)	nessun predefinito chiamato `{from}` (vedi file.newPresets)
-@msg	no preset called `{name}` (see file.newPresets)	nessun predefinito chiamato `{name}` (vedi file.newPresets)
 @msg	no preset named `{n}`	nessun predefinito chiamato `{n}`
 @msg	no print preset named `{b}` (see print.presets.list)	nessun predefinito di stampa chiamato `{b}` (vedi print.presets.list)
 @msg	no print preset named `{name}` (presets: {_1})	nessun predefinito di stampa chiamato `{name}` (predefiniti: {_1})
-@msg	no print preset named `{n}`	nessun predefinito di stampa chiamato `{n}`
 @msg	no profile named `{name}`	nessun profilo chiamato `{name}`
 @msg	no readable files in the folder	nessun file leggibile nella cartella
 @msg	no recovery copy `{f}` (see file.recovery.list)	nessuna copia di ripristino `{f}` (vedi file.recovery.list)
@@ -10037,25 +9978,17 @@ breakText	Glyphs	Glifi
 @msg	no such objects	oggetti inesistenti
 @msg	no such path anchor, or the path would reach past the canvas	punto di ancoraggio del tracciato inesistente, oppure il tracciato supererebbe l'area di lavoro
 @msg	no such rows	righe inesistenti
-@msg	no swatch `{keep}`	nessun campione `{keep}`
-@msg	no swatch `{n}`	nessun campione `{n}`
 @msg	no swatch `{n}` (swatches and colour groups move separately)	nessun campione `{n}` (campioni e gruppi di colori si spostano separatamente)
-@msg	no swatch library `{key}` (see swatch.library.list)	nessuna libreria campioni `{key}` (vedi swatch.library.list)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	nessuna libreria campioni `{key}` (vedi swatch.library.list; "document": i campioni del documento)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	nessuna libreria campioni `{key}` (vedi swatch.library.list; "{DOCUMENT_SWATCHES}": i campioni del documento)
 @msg	no swatch named `{n}`	nessun campione chiamato `{n}`
 @msg	no swatch or colour group `{n}`	nessun campione o gruppo di colori `{n}`
 @msg	no swatch or colour group `{n}` in `{_1}`	nessun campione o gruppo di colori `{n}` in `{_1}`
-@msg	no symbol named `{name}`	nessun simbolo chiamato `{name}`
 @msg	no text objects selected	nessun oggetto di testo selezionato
 @msg	no toolbar named `{_1}`	nessuna barra degli strumenti chiamata `{_1}`
-@msg	no toolbar named `{name}`	nessuna barra degli strumenti chiamata `{name}`
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	nessun predefinito di ricalco `{preset}` (vedi imageTrace.presets)
 @msg	no user library folder here (save with a path, or without one to get the data)	nessuna cartella delle librerie utente qui (salva con un percorso, o senza per ottenere i dati)
 @msg	no variable named `{from}`	nessuna variabile chiamata `{from}`
-@msg	no variable named `{name}`	nessuna variabile chiamata `{name}`
-@msg	no variable named `{var}`	nessuna variabile chiamata `{var}`
-@msg	no variable named `{v}`	nessuna variabile chiamata `{v}`
 @msg	no view named `{name}`	nessuna vista chiamata `{name}`
 @msg	node {_1} is not a graph	il nodo {_1} non è un grafico
 @msg	node {_1} is not an image	il nodo {_1} non è un'immagine
@@ -10149,7 +10082,6 @@ breakText	Glyphs	Glifi
 @msg	page thumbnail: {e}	miniatura della pagina: {e}
 @msg	page {page} of the PDF has no objects	la pagina {page} del PDF non ha oggetti
 @msg	page {page}: `{file}` has {n} {artboards}	pagina {page}: `{file}` ha {n} {artboards}
-@msg	page {page}: `{name}` has {n} {pages}	pagina {page}: `{name}` ha {n} {pages}
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages deve essere un intervallo come "2-3" o un numero di pagina, non {v}
 @msg	pages: {e}	pagine: {e}
 @msg	panel position must be finite	la posizione del pannello deve essere finita
@@ -10356,7 +10288,6 @@ breakText	Glyphs	Glifi
 @msg	the graphic is empty	la grafica è vuota
 @msg	the graphic's data is damaged	i dati della grafica sono danneggiati
 @msg	the graphic's document has no artboard	il documento della grafica non ha tavole da disegno
-@msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	l'intestazione `{cell}` per `{name}` verrebbe riletta come la variabile `{other}`: rinomina una delle due
 @msg	the image `{path}` isn't followed: {r}	l'immagine `{path}` non viene seguita: {r}
 @msg	the image has no embedded pixels	l'immagine non ha pixel incorporati
 @msg	the image is empty	l'immagine è vuota
@@ -10367,13 +10298,11 @@ breakText	Glyphs	Glifi
 @msg	the image's pixels can't be read: {e}	impossibile leggere i pixel dell'immagine: {e}
 @msg	the image's transparency doesn't fit it	la trasparenza dell'immagine non corrisponde all'immagine
 @msg	the job would print more than {MAX_PAGES} pages	il lavoro stamperebbe più di {MAX_PAGES} pagine
-@msg	the job would print more than {_1} pages	il lavoro stamperebbe più di {_1} pagine
 @msg	the layers hold no art to mask	i livelli non contengono grafica da mascherare
 @msg	the layout moved	il layout si è spostato
 @msg	the library has a group `{name}` already	la libreria ha già un gruppo `{name}`
 @msg	the library has no group `{name}`	la libreria non ha alcun gruppo `{name}`
 @msg	the library has no item `{item}`	la libreria non ha alcun elemento `{item}`
-@msg	the library has no item `{other}`	la libreria non ha alcun elemento `{other}`
 @msg	the library holds {MAX_GROUPS} groups already	la libreria contiene già {MAX_GROUPS} gruppi
 @msg	the library holds {MAX_ITEMS} items of this kind already	la libreria contiene già {MAX_ITEMS} elementi di questo tipo
 @msg	the name is empty	il nome è vuoto
@@ -10430,9 +10359,7 @@ breakText	Glyphs	Glifi
 @msg	the written PDF's metadata can't be edited	i metadati del PDF scritto non possono essere modificati
 @msg	there are no colour swatches to draw	non ci sono campioni di colore da disegnare
 @msg	there is already a design named `{name}`	esiste già un design chiamato `{name}`
-@msg	there is already a design named `{to}`	esiste già un design chiamato `{to}`
 @msg	there is already a toolbar named `{name}`	esiste già una barra degli strumenti chiamata `{name}`
-@msg	there is already a toolbar named `{to}`	esiste già una barra degli strumenti chiamata `{to}`
 @msg	there is no library: create one first	non c'è alcuna libreria: creane prima una
 @msg	these paths are too degenerate for Shaper	questi tracciati sono troppo degeneri per Shaper
 @msg	thumbnail: no page {v} (the {what} has {count})	miniatura: nessuna pagina {v} ({what} ne ha {count})
@@ -10466,7 +10393,6 @@ breakText	Glyphs	Glifi
 @msg	unknown arrowhead {v}	punta di freccia sconosciuta {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	chiave di artboardLayout sconosciuta `{k}` (layout, columns, spacing, rightToLeft)
 @msg	unknown attribute `{attribute}`	attributo sconosciuto `{attribute}`
-@msg	unknown attribute `{k}`	attributo sconosciuto `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	asse sconosciuto `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	metodo di fusione sconosciuto `{b}`
 @msg	unknown blend mode {b}	metodo di fusione sconosciuto {b}
@@ -10475,7 +10401,6 @@ breakText	Glyphs	Glifi
 @msg	unknown category `{c}` ({_1})	categoria sconosciuta `{c}` ({_1})
 @msg	unknown character `{c}`	carattere sconosciuto `{c}`
 @msg	unknown character style number field	campo numerico dello stile di carattere sconosciuto
-@msg	unknown effect `{e}`	effetto sconosciuto `{e}`
 @msg	unknown end {e}	estremità sconosciuta {e}
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	flattenerPreset sconosciuto `{name}` (High Resolution, Medium Resolution, Low Resolution o uno salvato: vedi flattener.presets.list)
 @msg	unknown format `{f}` (vcswatches, gpl, ase or css)	formato sconosciuto `{f}` (vcswatches, gpl, ase o css)
@@ -10483,13 +10408,10 @@ breakText	Glyphs	Glifi
 @msg	unknown graph type `{t}`	tipo di grafico sconosciuto `{t}`
 @msg	unknown grid colours `{name}` (one of {_1})	colori della griglia sconosciuti `{name}` (uno tra {_1})
 @msg	unknown gridType `{t}`	gridType sconosciuto `{t}`
-@msg	unknown highlight `{v}`	evidenziazione sconosciuta `{v}`
 @msg	unknown intent `{i}`	intento sconosciuto `{i}`
 @msg	unknown issue kind {id}	tipo di problema sconosciuto {id}
-@msg	unknown issue kind {v}	tipo di problema sconosciuto {v}
 @msg	unknown knockout state {k}	stato di foratura sconosciuto {k}
 @msg	unknown language `{language}` (one of {_1})	lingua sconosciuta `{language}` (una tra {_1})
-@msg	unknown language `{l}` (one of {_1})	lingua sconosciuta `{l}` (una tra {_1})
 @msg	unknown method `{m}` ({_1})	metodo sconosciuto `{m}` ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	metodo sconosciuto `{other}` (gray, rgb, hsb, lab, cmyk o web)
 @msg	unknown mode `{other}` (mono|cmyk)	metodo sconosciuto `{other}` (mono|cmyk)
@@ -10501,13 +10423,11 @@ breakText	Glyphs	Glifi
 @msg	unknown model `{other}` (keep, new or document)	modello sconosciuto `{other}` (keep, new o document)
 @msg	unknown op {o}	op sconosciuto {o}
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	ordine sconosciuto `{o}`: toggle, front, forward, backward o back
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	overprints sconosciuto `{v}` (preserve, simulate o discard)
 @msg	unknown panel	pannello sconosciuto
 @msg	unknown pieLegend `{v}` (none, standard or wedges)	pieLegend sconosciuto `{v}` (none, standard o wedges)
 @msg	unknown piePosition `{v}` (even, ratio or stacked)	piePosition sconosciuto `{v}` (even, ratio o stacked)
 @msg	unknown pieSort `{v}` (none, all or first)	pieSort sconosciuto `{v}` (none, all o first)
 @msg	unknown plate `{n}`	lastra sconosciuta `{n}`
-@msg	unknown preference `{k}`	preferenza sconosciuta `{k}`
 @msg	unknown profile {id} (see stroke.widthProfile.list)	profilo sconosciuto {id} (vedi stroke.widthProfile.list)
 @msg	unknown proof target `{t}`	destinazione di prova sconosciuta `{t}`
 @msg	unknown quotes key `{k}` (double, single)	chiave di quotes sconosciuta `{k}` (double, single)
@@ -10533,7 +10453,6 @@ breakText	Glyphs	Glifi
 @msg	value for `{var}` must match its variable kind	il valore per `{var}` deve corrispondere al tipo della sua variabile
 @msg	variable `{_1}` is already defined	la variabile `{_1}` è già definita
 @msg	variable `{name}` has no `trait`	la variabile `{name}` non ha un `trait`
-@msg	variable `{name}` is already defined	la variabile `{name}` è già definita
 @msg	variable `{name}` is declared twice	la variabile `{name}` è dichiarata due volte
 @msg	variable `{to}` already exists	la variabile `{to}` esiste già
 @msg	view is required	view è obbligatorio
@@ -10548,10 +10467,8 @@ breakText	Glyphs	Glifi
 @msg	x and y must be given together	x e y devono essere indicati insieme
 @msg	zone needs an anchor: dock beside a panel with anchor, or in a new dock column with side (Start or End)	zone richiede un ancoraggio: ancora accanto a un pannello con anchor, o in una nuova colonna di ancoraggio con side (Start o End)
 @msg	zoom must be positive	zoom deve essere positivo
-@msg	{C}: no effect at index {list}	{C}: nessun effetto all'indice {list}
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} è protetto e rimane
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} è protetto: salva le impostazioni con un altro nome
-@msg	{LABEL} produced an empty result	{LABEL} ha prodotto un risultato vuoto
 @msg	{_1} MB of document, at most {_2} MB	{_1} MB di documento, al massimo {_2} MB
 @msg	{_1} MB of images, at most {_2} MB	{_1} MB di immagini, al massimo {_2} MB
 @msg	{_1} bytes of RGBA data for a {width} × {height} image	{_1} byte di dati RGBA per un'immagine di {width} × {height}
@@ -10574,19 +10491,16 @@ breakText	Glyphs	Glifi
 @msg	{_1}: belongs to another account	{_1}: appartiene a un altro account
 @msg	{_1}: not a folder of its own	{_1}: non è una cartella propria
 @msg	{_1}: not a plain file	{_1}: non è un file normale
-@msg	{dest}: {e}	{dest}: {e}
 @msg	{doc} has no folder	{doc} non ha una cartella
 @msg	{file} isn't linked	{file} non è collegato
 @msg	{folder} is not a package folder	{folder} non è una cartella di pacchetto
 @msg	{folder}: more than {max} files and folders	{folder}: più di {max} file e cartelle
-@msg	{folder}: {e}	{folder}: {e}
 @msg	{g} is not a Live Paint group	{g} non è un gruppo Pittura dinamica
 @msg	{id} is not a slice	{id} non è una sezione
 @msg	{key} must be 0–{MAX_ADD_AROUND} pt	{key} deve essere 0–{MAX_ADD_AROUND} pt
 @msg	{key} must be [x,y]	{key} deve essere [x,y]
 @msg	{key} must be a percentage {min}..100	{key} deve essere una percentuale {min}..100
 @msg	{key} must be a positive number, not {n}	{key} deve essere un numero positivo, non {n}
-@msg	{key} must be a positive number, not {v}	{key} deve essere un numero positivo, non {v}
 @msg	{key} must be one of {_1}	{key} deve essere uno tra {_1}
 @msg	{key} must be {_1}, got {s}	{key} deve essere {_1}, ricevuto {s}
 @msg	{key} must name a floating panel	{key} deve indicare un pannello mobile
@@ -10601,9 +10515,7 @@ breakText	Glyphs	Glifi
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k} è troppo lungo (al massimo {MAX_TEXT} caratteri)
 @msg	{k} must be > 0	{k} deve essere > 0
 @msg	{k} must be a number (pt) or a length such as "210 mm"	{k} deve essere un numero (pt) o una lunghezza come "210 mm"
-@msg	{k} must be a number from {min} to {max}	{k} deve essere un numero compreso tra {min} e {max}
 @msg	{k} must be a number or "auto"	{k} deve essere un numero o "auto"
-@msg	{k} must be a string	{k} deve essere una stringa
 @msg	{k} must be text	{k} deve essere testo
 @msg	{k} must be true or false	{k} deve essere true o false
 @msg	{k} must be {{size?, position?}}	{k} deve essere {{size?, position?}}
@@ -10615,7 +10527,6 @@ breakText	Glyphs	Glifi
 @msg	{name} is built in and can't be deleted	{name} è incorporato e non può essere eliminato
 @msg	{name}: CRC or size mismatch	{name}: CRC o dimensione non corrispondente
 @msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}: è stato possibile leggere solo l'anteprima incorporata di questo file Affinity; usa File › Apri per vederla con il relativo avviso, oppure esporta un SVG o un PDF da Affinity prima di inserirlo
-@msg	{name}: {e}	{name}: {e}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}; nemmeno la sua anteprima incorporata può essere letta ({e})
 @msg	{std} files are CMYK, and the file would have colours in {_1}	i file {std} sono CMYK, e il file avrebbe colori in {_1}
 @msg	{std} files embed their fonts, and the file would have one that isn't	i file {std} incorporano i loro font, e il file ne avrebbe uno non incorporato
@@ -10690,7 +10601,6 @@ breakText	Glyphs	Glifi
 @msg	color book version {version} isn't supported (only 1)	la versione {version} del libro colori non è supportata (solo 1)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	i libri colori nello spazio colore {other} non sono supportati (solo RGB, CMYK e Lab)
 @msg	file name too long to zip: {_1}	nome file troppo lungo per un archivio zip: {_1}
-@msg	file name too long to zip: {name}	nome file troppo lungo per un archivio zip: {name}
 @msg	freeform line {i}: {e}	linea libera {i}: {e}
 @msg	freeform point {i}: {e}	punto libero {i}: {e}
 @msg	give `{key}` or `{other}`, not both	indica `{key}` o `{other}`, non entrambi

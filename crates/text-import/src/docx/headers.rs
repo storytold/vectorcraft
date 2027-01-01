@@ -252,8 +252,11 @@ impl Headers {
             warnings.push("the headers and footers of section breaks deleted from the Word document were left out".to_string());
         }
         if let Some(why) = &self.unread {
-            let some = if placed { "some of " } else { "" };
-            warnings.push(format!("{some}the Word document's headers and footers were left out: {why}"));
+            warnings.push(if placed {
+                format!("some of the Word document's headers and footers were left out: {why}")
+            } else {
+                format!("the Word document's headers and footers were left out: {why}")
+            });
         }
         warnings
     }

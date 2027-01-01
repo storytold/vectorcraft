@@ -413,6 +413,9 @@
 //! `spliced-plural` also reads code that ships: a message that puts the singular or the plural form of a
 //! word into a sentence, which a translation cannot match as a whole ([`spliced_plural`]).
 //!
+//! `optional-part` also reads code that ships: a warning, a status or an error with a part that is empty in some
+//! cases, which no translation matches then ([`optional_part`]).
+//!
 //! `english-label` also reads code that ships: a menu or a radio row of the interface that shows the English
 //! `label()` of its choices without `tl!` ([`english_label`]).
 //!
@@ -458,6 +461,10 @@
 //! One rule reads the Markdown files:
 //! - `stale-path`: a page that names a file or a crate which the repository does not have
 //!   ([`stale_path`]).
+//!
+//! One rule reads the translation catalogs:
+//! - `short-row`: a new message row of one or two common words, which also translates a name that a user gave
+//!   ([`short_row`]).
 //!
 //! Two rules read all the code at every run, and fail on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
@@ -590,6 +597,7 @@ mod name_scan;
 mod name_scopes;
 mod nested_mask;
 mod next_version;
+mod optional_part;
 mod os_paths;
 mod paired_search;
 mod panel_dialog;
@@ -617,6 +625,7 @@ mod shared_process;
 mod shared_state;
 mod shared_test;
 mod short_limit;
+mod short_row;
 mod silent_cut;
 mod spliced_plural;
 mod split_canvas;
@@ -823,6 +832,7 @@ pub enum Rule {
     JoinedWarning,
     ForeignHref,
     SplicedPlural,
+    OptionalPart,
     EnglishLabel,
     TranslatedStatus,
     ClearedCache,
@@ -845,6 +855,7 @@ pub enum Rule {
     NameClash,
     UnloadedFile,
     StalePath,
+    ShortRow,
     RemovedMessage,
     UnwalkedChunk,
     RolePick,
@@ -980,6 +991,7 @@ impl Rule {
         Rule::JoinedWarning,
         Rule::ForeignHref,
         Rule::SplicedPlural,
+        Rule::OptionalPart,
         Rule::EnglishLabel,
         Rule::TranslatedStatus,
         Rule::ClearedCache,
@@ -1002,6 +1014,7 @@ impl Rule {
         Rule::NameClash,
         Rule::UnloadedFile,
         Rule::StalePath,
+        Rule::ShortRow,
         Rule::RemovedMessage,
         Rule::UnwalkedChunk,
         Rule::RolePick,
@@ -1137,6 +1150,8 @@ impl Rule {
             Rule::JoinedWarning => "joined-warning",
             Rule::ForeignHref => "foreign-href",
             Rule::SplicedPlural => "spliced-plural",
+            Rule::OptionalPart => "optional-part",
+            Rule::ShortRow => "short-row",
             Rule::EnglishLabel => "english-label",
             Rule::TranslatedStatus => "translated-status",
             Rule::ClearedCache => "cleared-cache",
@@ -1492,6 +1507,12 @@ impl Rule {
             Rule::ForeignHref => {
                 "take the link from `link` or `link_of` in `crates/svg/src/import/budget.rs`, or look for an `href` whose `namespace()` is `None` first and for the XLink one after it"
             }
+            Rule::OptionalPart => {
+                "write one whole message for each case, as in `match boards { 1 => format!(\"the plot is empty\"), _ => format!(\"the plot of artboard {n} is empty\") }`. A catalog row matches no message in which the text of a placeholder is empty, and a part that starts with a separator has no row of its own"
+            }
+            Rule::ShortRow => {
+                "give the row a context of its own, as `word-story` has in `crates/ui-egui/src/i18n.rs`, and look the word up with that context where the message is shown. To keep a row that no name can meet, write `# test-lint: allow short-row <reason>` on the line above it"
+            }
             Rule::SplicedPlural => {
                 "write two whole sentences, one for 1 and one for other counts, both with the count: `if n == 1 { format!(\"{n} page was left out\") } else { format!(\"{n} pages were left out\") }`. A catalog translates a message as a whole"
             }
@@ -1680,7 +1701,7 @@ fn route_gate_changed(
 /// `bent-closing-edge`, `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `unsettled-look`,
 /// `effect-param-read`, `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `data-link`,
 /// `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `kept-box`, `joined-warning`,
-/// `foreign-href`, `spliced-plural`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and
+/// `foreign-href`, `spliced-plural`, `optional-part`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and
 /// `lost-symbol-size`, and of `cleared-cache` when the function starts to make textures, which read the code that ships too, of
 /// `hex-alpha`, whose check or caller can be on another line, and of `unchecked-row` and `dropped-range`,
 /// whose hit is on the row or the field while a later call or statement can lead to it.
@@ -1733,6 +1754,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::JoinedWarning
             | Rule::ForeignHref
             | Rule::SplicedPlural
+            | Rule::OptionalPart
             | Rule::EnglishLabel
             | Rule::ClearedCache
             | Rule::LinkOnUi
@@ -1829,6 +1851,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
         hits.extend(unloaded);
         hits.extend(stale_path::all(root, &repo)?);
+        hits.extend(short_row::all(root, &repo));
         hits.sort();
         print!("{}", report(&hits, sources.len()));
         for problems in tree_problems(root, &repo, &files) {
@@ -1844,6 +1867,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         found.counted.extend(dev_dependency::since(root, &base, &files)?);
         found.counted.extend(missing_field::since(root, &base)?);
         found.counted.extend(stale_path::since(root, &base, &repo)?);
+        found.counted.extend(short_row::since(root, &base, &repo)?);
         found.counted.extend(removed_message::since(root, &base, &files)?);
         found.counted.extend(unloaded);
         found.counted.sort();
@@ -4572,6 +4596,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(joined_warning::hits(&file, inherited_cfgs));
     hits.extend(foreign_href::hits(&file, inherited_cfgs));
     hits.extend(spliced_plural::hits(&file, inherited_cfgs));
+    hits.extend(optional_part::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(dropped_edit::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));

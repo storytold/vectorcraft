@@ -5488,7 +5488,6 @@ liquify-list-end	{0}, {1}	{0} і {1}
 @msg	`{name}` isn't a colour swatch	`{name}` не є колірним зразком
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	складовий колір не може розфарбувати зображення у відтінках сірого з прозорістю: використайте плашковий колір, чорний або білий
 @msg	`{path}` must be a bool or an object of bools	`{path}` має бути логічним значенням чи об’єктом логічних значень
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	`{s}` не є кольором (#rrggbb або ім’ям набору)
 @msg	`{tool}` isn't a Liquify tool	`{tool}` не є інструментом пластики
 @msg	`{tool}` isn't a freehand tool	`{tool}` не є інструментом малювання від руки
 @msg	`{to}` is not an available name	`{to}` не є доступним ім’ям
@@ -5680,7 +5679,6 @@ liquify-list-end	{0}, {1}	{0} і {1}
 @msg	no app to open files here	тут немає програми для відкриття файлів
 @msg	no artboard	немає монтажної області
 @msg	no artboard {i} (0-based; the document has {_1})	немає монтажної області {i} (рахунок з 0; у документі {_1})
-@msg	no artboard {i} (0-based; the document has {count})	немає монтажної області {i} (рахунок з 0; у документі {count})
 @msg	no artboards named	монтажні області не вказані
 @msg	no artwork	немає малюнка
 @msg	no blend options	немає параметрів переходу
@@ -5714,7 +5712,6 @@ liquify-list-end	{0}, {1}	{0} і {1}
 @msg	no free recovery area	немає вільної області відновлення
 @msg	no gradient stop or freeform point is selected	не виділено ні точку переходу градієнта, ні довільну точку
 @msg	no graphic style `{name}`	немає графічного стилю `{name}`
-@msg	no graphic style `{n}`	немає графічного стилю `{n}`
 @msg	no interaction in progress	немає взаємодії у процесі
 @msg	no key object	немає ключового об’єкта
 @msg	Align to Key Object isn't available with the Artboard tool	«Вирівняти за ключовим об’єктом» недоступно з інструментом «Монтажна область»
@@ -5725,12 +5722,10 @@ liquify-list-end	{0}, {1}	{0} і {1}
 @msg	art painted with `{name}` can't be its tile	графіка, зафарбована візерунком `{name}`, не може бути його плиткою
 @msg	no perspective grid preset named `{name}`	немає набору сітки перспективи з ім’ям `{name}`
 @msg	no plug-in {0} is installed	модуль {0} не встановлений
-@msg	no plug-in {id} is installed	модуль {id} не встановлений
 @msg	no point {i} (the gradient has {_1})	немає точки {i} (в градієнті {_1})
 @msg	no preset editor	немає редактора наборів
 @msg	no previous transform	немає попереднього перетворення
 @msg	no print preset named `{base}`	немає набору друку з ім’ям `{base}`
-@msg	no print preset named `{name}`	немає набору друку з ім’ям `{name}`
 @msg	no print service	немає служби друку
 @msg	no revert command	немає команди повернення
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	немає збереженого набору PDF з ім’ям `{name}` (вбудовані набори доступні лише для читання: створіть новий на їх основі)
@@ -5868,7 +5863,6 @@ liquify-list-end	{0}, {1}	{0} і {1}
 @msg	objects can't be nested more than 32 deep	об’єкти не можна вкладати глибше ніж на 32 рівні
 @msg	the SVG's elements are nested more than {0} deep	елементи SVG вкладено глибше ніж на {0} рівнів
 @msg	scale must be a number from {_1} to {_2}, not {_3}	scale має бути числом від {_1} до {_2}, а не {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	scale має бути числом від {_1} до {_2}, а не {s}
 @msg	select (or target) objects whose appearance isn't basic	виділіть (або вкажіть як об’єкт) об’єкти, оформлення яких не є основним
 @msg	select a Live Paint group	виділіть групу швидкої заливки
 @msg	select a blend	виділіть перехід
@@ -6050,7 +6044,6 @@ liquify-list-end	{0}, {1}	{0} і {1}
 @msg	unknown preset `{name}`: not a built-in or saved preset (see imageTrace.presets)	невідомий набір `{name}`: не вбудований і не збережений (див. imageTrace.presets)
 @msg	unknown side `{other}` (left|right|top|bottom)	невідома сторона `{other}` (left|right|top|bottom)
 @msg	unknown tool `{tool}`	невідомий інструмент `{tool}`
-@msg	unknown tool `{t}`	невідомий інструмент `{t}`
 @msg	unknown tool or command `{key}`	невідомий інструмент або команда `{key}`
 @msg	unknown workspace (one of {_1})	невідоме робоче середовище (одна з: {_1})
 @msg	unsupported: {0}	не підтримується: {0}
@@ -6074,7 +6067,6 @@ variable-list-end	{0}, {1}	{0} і {1}
 @msg	workspace name can't be empty	ім’я робочого середовища не може бути порожнім
 @msg	x and y must be finite	x і y мають бути скінченними
 @msg	{C}: no effect at index {from}	{C}: немає ефекту з індексом {from}
-@msg	{_1} failed: {e}	{_1} завершився з помилкою: {e}
 @msg	{_1} files can be opened but not written (see document.formats)	файли {_1} можна відкрити, але не записати (див. document.formats)
 @msg	{_1} files are written by file.saveAsTemplate	файли {_1} записує file.saveAsTemplate
 @msg	{_1} font families available	доступно сімейства шрифтів: {_1}
@@ -6106,7 +6098,6 @@ variable-list-end	{0}, {1}	{0} і {1}
 @msg	Couldn't paste: the document it was pasted in was closed	Не вдалося вставити: документ, у який виконувалося вставлення, було закрито
 @msg	Saved {path} with {_1} note(s): {first}	Збережено: {path} з примітками ({_1}) : {first}
 @msg	Exported {what} with {_1} note(s): {first}	Експортовано: {what} з примітками ({_1}) : {first}
-@msg	Exported {what}	Експортовано: {what}
 @msg	Saved {n} files beside {path}	Збережено файлів: {n} поруч із {path}
 @msg	Saving	Збереження
 @msg	Saving {_1}	Збереження {_1}
@@ -6748,7 +6739,6 @@ lighting	Light	Світло
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	кожному елементу `{GRAPHICS}` потрібен `symbol`, назва символу
 @msg	`{GRAPHICS}` face must be front, back or side	face у `{GRAPHICS}` має бути front, back або side
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	{key} у `{GRAPHICS}` має бути числом від {lo} до {hi}
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` має бути масивом
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	Графіка наноситься на об’єкти типів «Площина», «Видавлювання», «Обертання» та «Надування»
 @msg	Revolve maps graphics onto its side: map them onto the front	«Обертання» наносить графіку на свою бічну поверхню: розміщуйте її на передній стороні
 @msg	Inflate maps graphics onto its front and back, not onto a side	«Надування» наносить графіку на передній і задній боки, а не на бічну поверхню
@@ -7158,7 +7148,6 @@ axis	Y Axis	Вісь Y
 @msg	`name` must be 1-64 printable characters	`name` має містити 1-64 друковані символи
 @msg	`version`, `description` or `author` is too long	`version`, `description` або `author` задовге
 @msg	`warnings` must be a list of strings	`warnings` має бути списком рядків
-@msg	`{k}` must be one of {_1}	`{k}` має бути одним з: {_1}
 @msg	`{k}` must be {what}	`{k}` має бути: {what}
 @msg	an exporter declares 1 to {MAX_EXTENSIONS} `extensions`	модуль експорту оголошує від 1 до {MAX_EXTENSIONS} `extensions`
 @msg	at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`	поза групами може бути не більше {MAX_UNGROUPED} параметрів: задайте решті `group`
@@ -7180,7 +7169,6 @@ axis	Y Axis	Вісь Y
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} parameters	тип функції має більше параметрів, ніж дозволяє межа ({MAX_FUNC_TYPE_VALUES})
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} results	тип функції має більше результатів, ніж дозволяє межа ({MAX_FUNC_TYPE_VALUES})
 @msg	parameter `{k}`: {what}	параметр `{k}`: {what}
-@msg	parameter `{name}`: {what}	параметр `{name}`: {what}
 @msg	plug-in parameters must be a JSON object	параметри модуля мають бути об’єктом JSON
 @msg	the module must export its linear memory as `memory`	модуль має експортувати свою лінійну пам’ять як `memory`
 @msg	the module must export `{name}` with the type {signature}	модуль має експортувати `{name}` з типом {signature}
@@ -7203,7 +7191,6 @@ axis	Y Axis	Вісь Y
 @msg	{_1} is not a file	{_1} не є файлом
 @msg	{_1} is {_2} bytes (limit {_3})	{_1} займає {_2} байтів (межа {_3})
 @msg	{_1} objects (limit {MAX_OBJECTS})	об’єктів: {_1} (межа {MAX_OBJECTS})
-@msg	{at}: {msg}	{at}: {msg}
 @msg	{what} points outside memory	{what} вказує за межі пам’яті
 @msg	`angle` must be a number	`angle` має бути числом
 @msg	`aspect` must be from 0.01 to 100	`aspect` має бути від 0.01 до 100
@@ -8153,7 +8140,6 @@ arrowhead	Target	Мішень
 @msg	`t` must be from 0 to 1	`t` має бути від 0 до 1
 @msg	`segment` must be "straight" or "curved"	`segment` має бути "straight" або "curved"
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode` має бути "free", "keepAngles" або "symmetric"
-@msg	`{key}` must be [x, y]	`{key}` має бути [x, y]
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	Конвертер одиниць
@@ -8181,7 +8167,6 @@ arrowhead	Target	Мішень
 	Composition	Компонування
 	Horizontal Scale	Масштаб по горизонталі
 	Vertical Scale	Масштаб за вертикаллю
-@msg	{label} must be a number from {min} to {max}	{label} має бути числом від {min} до {max}
 @msg	{label} must be a whole number from {min} to {max}	{label} має бути цілим числом від {min} до {max}
 	Character Color	Колір символів
 	OpenType Features	Функції OpenType
@@ -8717,7 +8702,6 @@ breakText	Glyphs	Гліфи
 @msg	color book version {version} isn't supported (only 1)	версія книги кольорів {version} не підтримується (лише 1)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	книги кольорів у колірному просторі {other} не підтримуються (лише RGB, CMYK і Lab)
 @msg	file name too long to zip: {_1}	назва файлу задовга для архіву zip: {_1}
-@msg	file name too long to zip: {name}	назва файлу задовга для архіву zip: {name}
 @msg	freeform line {i}: {e}	довільна лінія {i}: {e}
 @msg	freeform point {i}: {e}	довільна точка {i}: {e}
 @msg	give `{key}` or `{other}`, not both	укажіть `{key}` або `{other}`, але не обидва
@@ -8981,7 +8965,6 @@ breakText	Glyphs	Гліфи
 @msg	`align` must be a string	`align` має бути рядком
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` має бути масивом пар [subpath, anchor]
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` має містити індекси опорних точок (0, 1, 2…), а не {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` має містити індекси опорних точок (0, 1, 2…), а не {v}
 @msg	`answer` for this {kind} dialog must be one of: {_1}	`answer` для цього діалогового вікна ({kind}) має бути одним з: {_1}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` містить понад {MAX_ANSWERS} відповідей
 @msg	{MAX_WAITING} script palette events already wait; this one was not kept	уже очікують {MAX_WAITING} подій палітр скриптів; цю подію не збережено
@@ -9196,7 +9179,6 @@ breakText	Glyphs	Гліфи
 @msg	`values` must name hex, rgb, cmyk, lab or gray	`values` має вказувати hex, rgb, cmyk, lab або gray
 @msg	`values` names a kind twice	`values` указує один вид двічі
 @msg	`version` must be 0 or {_1}	`version` має бути 0 або {_1}
-@msg	`version` must be 0 or {newest}	`version` має бути 0 або {newest}
 @msg	`weight` must be from 0.01 to 1000 pt	`weight` має бути від 0.01 до 1000 pt
 @msg	`weights` must be a list of {_1} numbers, one per row (got {v})	`weights` має бути списком із {_1} чисел, по одному на рядок (отримано {v})
 @msg	`xml` must be a string	`xml` має бути рядком
@@ -9247,7 +9229,6 @@ breakText	Glyphs	Гліфи
 @msg	`{key}` must be an array of asset ids (see assets.list)	`{key}` має бути масивом ідентифікаторів ресурсів (див. assets.list)
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	`{key}` має бути від 0 до 180 градусів, а не {a}
 @msg	`{key}` must be from 0 to {MAX_DISTANCE} pt	`{key}` має бути від 0 до {MAX_DISTANCE} pt
-@msg	`{key}` must be from {_1} to {shift_max}	`{key}` має бути від {_1} до {shift_max}
 @msg	`{key}` must be from {lo} to {hi}, not {v}	`{key}` має бути від {lo} до {hi}, а не {v}
 @msg	`{key}` must be one of auto, always, never	`{key}` має бути одним з: auto, always, never
 @msg	`{key}` must be one of miter, round, bevel	`{key}` має бути одним з: miter, round, bevel
@@ -9261,12 +9242,8 @@ breakText	Glyphs	Гліфи
 @msg	`{k}` is true or false	`{k}` — це true або false
 @msg	`{k}` isn't an export setting: {_1}	`{k}` не є параметром експорту: {_1}
 @msg	`{k}` must be a byte offset	`{k}` має бути зміщенням у байтах
-@msg	`{k}` must be a number	`{k}` має бути числом
 @msg	`{k}` must be a number of points	`{k}` має бути числом пунктів
-@msg	`{k}` must be a string	`{k}` має бути рядком
-@msg	`{k}` must be a whole number	`{k}` має бути цілим числом
 @msg	`{k}` must be from {lo} to {hi} for {key}	`{k}` має бути від {lo} до {hi} для {key}
-@msg	`{k}` must be {what}, not {v}	`{k}`: потрібно {what}, а не {v}
 @msg	`{l}` isn't a global or spot colour	`{l}` не є глобальним або плашковим кольором
 @msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	`{m}` не є растровим зображенням: скористайтеся clipboard.importSvg, importPdf або importText
 @msg	`{name}` can't be deleted	`{name}` не можна видалити
@@ -9275,7 +9252,6 @@ breakText	Glyphs	Гліфи
 @msg	`{name}` can't be edited this way	`{name}` не можна редагувати в такий спосіб
 @msg	`{name}` can't be renamed	`{name}` не можна перейменувати
 @msg	`{name}` can't name a folder	`{name}` не може вказувати папку
-@msg	`{name}` has no art to place	`{name}` не містить графіки для розміщення
 @msg	`{name}` has no text to place	`{name}` не містить тексту для розміщення
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	`{name}` у документі Word не є текстом UTF-8 або UTF-16
 @msg	`{name}` in the Word document is not well-formed XML: {e}	`{name}` у документі Word не є правильно сформованим XML: {e}
@@ -9289,7 +9265,6 @@ breakText	Glyphs	Гліфи
 @msg	`{name}` is built in and stays	`{name}` є вбудованим і залишається
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` приймає фарбу лише свого виду (колір, градієнт або візерунок)
 @msg	`{name}`: {_1}: {e}	`{name}`: {_1}: {e}
-@msg	`{n}` can't be deleted	`{n}` не можна видалити
 @msg	`{n}` can't be merged	`{n}` не можна об’єднати
 @msg	`{n}` can't be moved	`{n}` не можна перемістити
 @msg	`{n}` is not a colour swatch	`{n}` не є зразком кольору
@@ -9350,7 +9325,6 @@ breakText	Glyphs	Гліфи
 @msg	a pattern layer's colors hold something else	кольори шару візерунка містять щось інше
 @msg	a pattern named `{n}` exists	візерунок з іменем `{n}` уже існує
 @msg	a plug-in with id {_1} is already installed	модуль з ідентифікатором {_1} уже встановлено
-@msg	a preset named `{n}` exists	набір з іменем `{n}` уже існує
 @msg	a print presets file with over {_1} presets	файл наборів друку, що містить понад {_1} наборів
 @msg	a profile is already called {n}	профіль з іменем {n} уже існує
 @msg	a property descriptor cannot have both a value or writable and a get or set	дескриптор властивості не може мати одночасно value або writable і get або set
@@ -9364,14 +9338,12 @@ breakText	Glyphs	Гліфи
 @msg	a string holds an escape sequence JSON does not have	рядок містить екрановану послідовність, якої немає в JSON
 @msg	a string is not closed	рядок не закрито
 @msg	a style named `{name}` already exists	стиль з іменем `{name}` уже існує
-@msg	a style named `{to}` already exists	стиль з іменем `{to}` уже існує
 @msg	a swatch needs a colour, gradient or pattern	зразку потрібен колір, градієнт або візерунок
 @msg	a symbol named `{n}` already exists	символ з іменем `{n}` уже існує
 @msg	a theme has 1 to {THEME_SIZE} colours	тема містить від 1 до {THEME_SIZE} кольорів
 @msg	a theme is already called {name} (replace: "{name}" overwrites it)	тема з іменем {name} уже існує (replace: "{name}" перезаписує її)
 @msg	a toolbar name has at most {MAX_NAME} characters	ім’я панелі інструментів містить не більше {MAX_NAME} символів
 @msg	a view named `{_1}` exists	вигляд з іменем `{_1}` уже існує
-@msg	a view named `{name}` exists	вигляд з іменем `{name}` уже існує
 @msg	a workspace keeps at most {MAX} toolbars	робоче середовище зберігає не більше {MAX} панелей інструментів
 @msg	a {_1} series can't go in a {_2} graph	ряд типу {_1} не можна помістити в діаграму типу {_2}
 @msg	aiVersion {v}: "pdf" (PDF-compatible, the default) or "7" (legacy .ai, version 7)	aiVersion {v}: "pdf" (сумісний із PDF, за замовчуванням) або "7" (застарілий .ai, версія 7)
@@ -9395,8 +9367,6 @@ breakText	Glyphs	Гліфи
 @msg	an image couldn't be decoded and is missing from the picture	не вдалося декодувати зображення, тому його немає на малюнку
 @msg	an image is too large for DXF and was left out	зображення завелике для DXF, тому його пропущено
 @msg	an image of {_1} MB, at most {_2} MB	зображення розміром {_1} МБ, дозволено не більше {_2} МБ
-@msg	an image of {declared_w} × {declared_h} pixels is too large to draw	зображення розміром {declared_w} × {declared_h} пікселів завелике для малювання
-@msg	an image of {width} × {height} pixels is too large to draw	зображення розміром {width} × {height} пікселів завелике для малювання
 @msg	an image of {w} × {h} pixels is too large to convert (at most {_1} pixels)	зображення розміром {w} × {h} пікселів завелике для перетворення (не більше {_1} пікселів)
 @msg	an index must be a whole number	індекс має бути цілим числом
 @msg	an inline graphic has no glyphs	вбудована в рядок графіка не має гліфів
@@ -9445,13 +9415,11 @@ breakText	Glyphs	Гліфи
 @msg	automation path rejected: the folder's name isn't valid text	шлях автоматизації відхилено: ім’я папки не є припустимим текстом
 @msg	automation path rejected: {_1} isn't valid text	шлях автоматизації відхилено: {_1} не є припустимим текстом
 @msg	automation path rejected: {why}: {path}	шлях автоматизації відхилено: {why}: {path}
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	axis має бути "vertical", "horizontal" або кутом у градусах, а не `{given}`
 @msg	backgroundContents must be transparent or white	backgroundContents має бути transparent або white
 @msg	bad AES key	неправильний ключ AES
 @msg	bad `runs`: {e}	неправильний `runs`: {e}
 @msg	bad arrowScale	неправильний arrowScale
 @msg	bad base64	неправильний base64
-@msg	bad color {c}	неправильний колір {c}
 @msg	bad colour	неправильний колір
 @msg	bad colour in `colors`	неправильний колір у `colors`
 @msg	bad colour {v}	неправильний колір {v}
@@ -9486,7 +9454,6 @@ breakText	Glyphs	Гліфи
 @msg	can't encrypt the PDF: {why}	не вдалося зашифрувати PDF: {why}
 @msg	can't linearise the PDF: {why}	не вдалося лінеаризувати PDF: {why}
 @msg	can't open `{_1}`: {_2}	не вдалося відкрити `{_1}`: {_2}
-@msg	can't open `{_1}`: {e}	не вдалося відкрити `{_1}`: {e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	не вдалося відкрити `{name}`: VectorCraft не читає цей формат (див. document.formats)
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	не вдалося помістити `{name}`: VectorCraft не читає цей формат (див. document.formats)
 @msg	can't read back the written PDF: {e}	не вдалося прочитати записаний PDF: {e}
@@ -9559,7 +9526,6 @@ breakText	Glyphs	Гліфи
 @msg	data set `{name}` is declared twice	набір даних `{name}` оголошено двічі
 @msg	data takes at most {MAX_DATA} keys at once	data приймає не більше {MAX_DATA} ключів за раз
 @msg	dataset `{name}` already exists	набір даних `{name}` уже існує
-@msg	dataset `{to}` already exists	набір даних `{to}` уже існує
 @msg	date `{d}`: YYYY-MM-DD	date `{d}`: YYYY-MM-DD
 @msg	decoded data is too large	декодовані дані завеликі
 @msg	define a variable first	спочатку визначте змінну
@@ -9613,9 +9579,7 @@ breakText	Glyphs	Гліфи
 @msg	flipProfile must be along|across, got {o}	flipProfile має бути along|across, отримано {o}
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`: none, rows, format, item або itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	вкладеність папок понад {MAX_BATCH_DEPTH} рівнів
-@msg	folders deeper than {MAX_DEPTH} levels	вкладеність папок понад {MAX_DEPTH} рівнів
 @msg	font family `{family}` is not available	гарнітура `{family}` недоступна
-@msg	font family `{tf}` is not available	гарнітура `{tf}` недоступна
 @msg	format `{f}`: pdf or postscript	format `{f}`: pdf або postscript
 @msg	format `{f}`: text or json	format `{f}`: text або json
 @msg	format is `{format}`	формат: `{format}`
@@ -9732,7 +9696,6 @@ breakText	Glyphs	Гліфи
 @msg	invalid colour {c}	неприпустимий колір {c}
 @msg	invalid delta	неприпустима дельта
 @msg	invalid group	неприпустима група
-@msg	invalid object id {v}: expected a non-negative integer	неприпустимий ідентифікатор об’єкта {v}: очікується невід’ємне ціле число
 @msg	invalid point	неприпустима точка
 @msg	invalid regular expression flag '{_1}'	неприпустимий прапорець регулярного виразу '{_1}'
 @msg	invalid regular expression: {m}	неприпустимий регулярний вираз: {m}
@@ -9829,8 +9792,6 @@ breakText	Glyphs	Гліфи
 @msg	missing `type`	відсутній `type`
 @msg	missing `value`	відсутній `value`
 @msg	missing `word`	відсутній `word`
-@msg	missing `{key}`	відсутній `{key}`
-@msg	missing `{k}`	відсутній `{k}`
 @msg	missing anchor	відсутня опорна точка
 @msg	missing anchors	відсутні опорні точки
 @msg	missing anchors [[subpath, anchor]…]	відсутні anchors [[subpath, anchor]…]
@@ -9903,27 +9864,19 @@ breakText	Glyphs	Гліфи
 @msg	no appearance item {index}	немає елемента оформлення {index}
 @msg	no arrowheads file here	тут немає файлу стрілок
 @msg	no artboard {_1}	немає монтажної області {_1}
-@msg	no artboard {artboard} (0-based; the document has {_1})	немає монтажної області {artboard} (нумерація з 0; у документі їх {_1})
 @msg	no asset {id}	немає ресурсу {id}
 @msg	no asset {id} (see assets.list)	немає ресурсу {id} (див. assets.list)
 @msg	no assets to export	немає ресурсів для експорту
 @msg	no assets yet: collect art for export first (assets.add)	ресурсів ще немає: спочатку зберіть графіку для експорту (assets.add)
-@msg	no brush named `{n}`	немає пензля з іменем `{n}`
 @msg	no character at byte {start}	немає символу в байті {start}
 @msg	no character has code {code}	жоден символ не має коду {code}
 @msg	no colour	немає кольору
-@msg	no colour group `{group}`	немає групи кольорів `{group}`
-@msg	no colour group `{name}`	немає групи кольорів `{name}`
 @msg	no custom arrowhead {name} (see stroke.arrowheads.list)	немає користувацької стрілки {name} (див. stroke.arrowheads.list)
 @msg	no data sets	немає наборів даних
 @msg	no dataset named `{from}`	немає набору даних з іменем `{from}`
-@msg	no dataset named `{name}`	немає набору даних з іменем `{name}`
 @msg	no datasets	немає наборів даних
 @msg	no design named `{name}`	немає дизайну з назвою `{name}`
-@msg	no design named `{n}`	немає дизайну з назвою `{n}`
-@msg	no design named `{old}`	немає дизайну з назвою `{old}`
 @msg	no encoder for {_1} yet	кодувальника для {_1} ще немає
-@msg	no export preset `{name}` (see document.exportPresets.list)	немає набору експорту `{name}` (див. document.exportPresets.list)
 @msg	no file to open	немає файлу для відкриття
 @msg	no folder: pass `path` or set Preferences › Plug-ins & Scratch Disks › Additional Plug-ins Folder	немає папки: передайте `path` або задайте Налаштування › Модулі та робочі диски › Додаткова папка модулів
 @msg	no fonts to look for: they are all available	немає шрифтів для пошуку: усі вони доступні
@@ -9937,26 +9890,21 @@ breakText	Glyphs	Гліфи
 @msg	no images in the folder	у папці немає зображень
 @msg	no instructions	немає інструкцій
 @msg	no item at index {_1}	немає елемента з індексом {_1}
-@msg	no item at index {from}	немає елемента з індексом {from}
 @msg	no item at one of the indices {idx}	немає елемента з одним з індексів {idx}
 @msg	no layer	немає шару
 @msg	no layer to rename	немає шару для перейменування
 @msg	no layer {id} (see layer.list)	немає шару {id} (див. layer.list)
 @msg	no layers to export	немає шарів для експорту
-@msg	no library `{key}`	немає бібліотеки `{key}`
 @msg	no metafile format	немає формату метафайлу
 @msg	no object {_1}	немає об’єкта {_1}
 @msg	no objects	немає об’єктів
 @msg	no parent layer	немає батьківського шару
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	немає набору сітки перспективи з іменем `{b}` (див. perspective.presets.list)
-@msg	no perspective grid preset named `{n}`	немає набору сітки перспективи з іменем `{n}`
 @msg	no point selected (give `index`)	не виділено жодної точки (укажіть `index`)
 @msg	no preset called `{from}` (see file.newPresets)	немає набору з іменем `{from}` (див. file.newPresets)
-@msg	no preset called `{name}` (see file.newPresets)	немає набору з іменем `{name}` (див. file.newPresets)
 @msg	no preset named `{n}`	немає набору з іменем `{n}`
 @msg	no print preset named `{b}` (see print.presets.list)	немає набору друку з іменем `{b}` (див. print.presets.list)
 @msg	no print preset named `{name}` (presets: {_1})	немає набору друку з іменем `{name}` (набори: {_1})
-@msg	no print preset named `{n}`	немає набору друку з іменем `{n}`
 @msg	no profile named `{name}`	немає профілю з іменем `{name}`
 @msg	no random numbers ({e})	немає випадкових чисел ({e})
 @msg	no readable files in the folder	у папці немає файлів, які можна прочитати
@@ -9986,26 +9934,17 @@ breakText	Glyphs	Гліфи
 @msg	no such objects	таких об’єктів немає
 @msg	no such path anchor, or the path would reach past the canvas	такої опорної точки контуру немає або контур вийшов би за межі полотна
 @msg	no such rows	таких рядків немає
-@msg	no swatch `{keep}`	немає зразка `{keep}`
-@msg	no swatch `{n}`	немає зразка `{n}`
 @msg	no swatch `{n}` (swatches and colour groups move separately)	немає зразка `{n}` (зразки та групи кольорів переміщуються окремо)
-@msg	no swatch library `{key}` (see swatch.library.list)	немає бібліотеки зразків `{key}` (див. swatch.library.list)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	немає бібліотеки зразків `{key}` (див. swatch.library.list; "document": зразки документа)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	немає бібліотеки зразків `{key}` (див. swatch.library.list; "{DOCUMENT_SWATCHES}": зразки документа)
 @msg	no swatch named `{n}`	немає зразка з іменем `{n}`
 @msg	no swatch or colour group `{n}`	немає зразка або групи кольорів `{n}`
 @msg	no swatch or colour group `{n}` in `{_1}`	немає зразка або групи кольорів `{n}` у `{_1}`
-@msg	no symbol named `{_1}`	немає символу з іменем `{_1}`
-@msg	no symbol named `{name}`	немає символу з іменем `{name}`
 @msg	no text objects selected	не виділено жодного текстового об’єкта
 @msg	no toolbar named `{_1}`	немає панелі інструментів з іменем `{_1}`
-@msg	no toolbar named `{name}`	немає панелі інструментів з іменем `{name}`
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	немає набору трасування `{preset}` (див. imageTrace.presets)
 @msg	no user library folder here (save with a path, or without one to get the data)	тут немає папки користувацьких бібліотек (збережіть зі шляхом або без нього, щоб отримати дані)
 @msg	no variable named `{from}`	немає змінної з іменем `{from}`
-@msg	no variable named `{name}`	немає змінної з іменем `{name}`
-@msg	no variable named `{var}`	немає змінної з іменем `{var}`
-@msg	no variable named `{v}`	немає змінної з іменем `{v}`
 @msg	no view named `{name}`	немає вигляду з іменем `{name}`
 @msg	node {_1} already has the text variable `{_2}`	вузол {_1} уже має текстову змінну `{_2}`
 @msg	node {_1} is not a graph	вузол {_1} не є діаграмою
@@ -10068,7 +10007,6 @@ breakText	Glyphs	Гліфи
 @msg	object {_1}: a hollow Extrude & Bevel has no caps: turn on Cap to map a graphic	об’єкт {_1}: порожнисте «Видавлювання та фаска» не має торців: увімкніть «Торець», щоб накласти графіку
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	об’єкт {_1}: за глибини 0 об’єкт має одну грань: накладіть його графіку на передню грань
 @msg	object {_1}: {_2}	об’єкт {_1}: {_2}
-@msg	object {_1}: {e}	об’єкт {_1}: {e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	об’єкт {_1}: {name} з індексом {index} не має наборів освітлення; задайте його джерела світла за допомогою effect.setParams
 @msg	object {id} has anchors 0–{_1} for `corners`, not {past}	об’єкт {id} має для `corners` опорні точки 0–{_1}, а не {past}
 @msg	object {id} has {n} anchors, so no anchor {past}	об’єкт {id} має опорних точок: {n}, тому точки {past} немає
@@ -10115,7 +10053,6 @@ breakText	Glyphs	Гліфи
 @msg	page thumbnail: {e}	мініатюра сторінки: {e}
 @msg	page {page} of the PDF has no objects	сторінка {page} файлу PDF не містить об’єктів
 @msg	page {page}: `{file}` has {n} {artboards}	сторінка {page}: `{file}` має {n} {artboards}
-@msg	page {page}: `{name}` has {n} {pages}	сторінка {page}: `{name}` має {n} {pages}
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages має бути діапазоном на зразок "2-3" або номером сторінки, а не {v}
 @msg	pages: {e}	pages: {e}
 @msg	panel position must be finite	положення панелі має бути скінченним
@@ -10255,7 +10192,6 @@ breakText	Glyphs	Гліфи
 @msg	settings must be an object	settings має бути об’єктом
 @msg	show `{show}`: all, missing, modified or embedded	show `{show}`: all, missing, modified або embedded
 @msg	show must be true or false	show має бути true або false
-@msg	side is left or right, not `{v}`	side — це left або right, а не `{v}`
 @msg	size must be "small", "medium", "large" or a number of points over 0 up to {_1}	size має бути "small", "medium", "large" або числом пунктів більше 0 і не більше {_1}
 @msg	size must be positive	size має бути додатним
 @msg	sizeMode is "fixed" or "pressure", not `{other}`	sizeMode — це "fixed" або "pressure", а не `{other}`
@@ -10354,7 +10290,6 @@ breakText	Glyphs	Гліфи
 @msg	the document already has an SVG filter named {name}	документ уже має фільтр SVG з іменем {name}
 @msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	документ має інший фільтр SVG з іменем {name}: скористайтеся svgFilter.apply або svgFilter.define із `replace`, щоб змінити його
 @msg	the document has no SVG filter named {name}	документ не має фільтра SVG з іменем {name}
-@msg	the document has no SVG filter named {r}	документ не має фільтра SVG з іменем {r}
 @msg	the document has no color swatches	документ не має зразків кольору
 @msg	the document's swatches hold {_1} colors; the document reduction takes at most 255	зразки документа містять кольорів: {_1}; скорочення кольорів document приймає не більше 255
 @msg	the editing data's hash has no place	для хешу даних редагування немає місця
@@ -10376,7 +10311,6 @@ breakText	Glyphs	Гліфи
 @msg	the graphic's data is damaged	дані графіки пошкоджено
 @msg	the graphic's document has no artboard	документ графіки не має монтажної області
 @msg	the guide is hidden or locked	напрямну приховано або заблоковано
-@msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	заголовок `{cell}` для `{name}` під час читання дав би змінну `{other}`: перейменуйте одну з них
 @msg	the image `{path}` isn't followed: {r}	перехід до зображення `{path}` не виконується: {r}
 @msg	the image has no embedded pixels	зображення не має вбудованих пікселів
 @msg	the image is empty	зображення порожнє
@@ -10387,13 +10321,11 @@ breakText	Glyphs	Гліфи
 @msg	the image's pixels can't be read: {e}	не вдалося прочитати пікселі зображення: {e}
 @msg	the image's transparency doesn't fit it	прозорість зображення не відповідає йому
 @msg	the job would print more than {MAX_PAGES} pages	завдання надрукувало б понад {MAX_PAGES} сторінок
-@msg	the job would print more than {_1} pages	завдання надрукувало б понад {_1} сторінок
 @msg	the layers hold no art to mask	шари не містять графіки для маскування
 @msg	the layout moved	макет змістився
 @msg	the library has a group `{name}` already	бібліотека вже має групу `{name}`
 @msg	the library has no group `{name}`	бібліотека не має групи `{name}`
 @msg	the library has no item `{item}`	бібліотека не має елемента `{item}`
-@msg	the library has no item `{other}`	бібліотека не має елемента `{other}`
 @msg	the library holds {MAX_GROUPS} groups already	бібліотека вже містить груп: {MAX_GROUPS}
 @msg	the library holds {MAX_ITEMS} items of this kind already	бібліотека вже містить елементів цього виду: {MAX_ITEMS}
 @msg	the library's file is outside the read roots	файл бібліотеки розташований поза кореневими папками читання
@@ -10475,9 +10407,7 @@ breakText	Glyphs	Гліфи
 @msg	the {_1} plate lies outside the file	форма {_1} лежить поза файлом
 @msg	there are no colour swatches to draw	немає зразків кольору для малювання
 @msg	there is already a design named `{name}`	дизайн з назвою `{name}` уже існує
-@msg	there is already a design named `{to}`	дизайн з назвою `{to}` уже існує
 @msg	there is already a toolbar named `{name}`	панель інструментів з іменем `{name}` уже існує
-@msg	there is already a toolbar named `{to}`	панель інструментів з іменем `{to}` уже існує
 @msg	there is no library: create one first	бібліотеки немає: спочатку створіть її
 @msg	these paths are too degenerate for Shaper	ці контури занадто вироджені для формоутворення
 @msg	this is a binary DXF file, which can't be read: save it from the CAD app as an ASCII DXF and open that	це двійковий файл DXF, який не можна прочитати: збережіть його з програми САПР як ASCII DXF і відкрийте отриманий файл
@@ -10528,7 +10458,6 @@ breakText	Glyphs	Гліфи
 @msg	unknown arrowhead {v}	невідома стрілка {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	невідомий ключ artboardLayout `{k}` (layout, columns, spacing, rightToLeft)
 @msg	unknown attribute `{attribute}`	невідомий атрибут `{attribute}`
-@msg	unknown attribute `{k}`	невідомий атрибут `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	невідома вісь `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	невідомий режим накладання `{b}`
 @msg	unknown blend mode {b}	невідомий режим накладання {b}
@@ -10538,7 +10467,6 @@ breakText	Glyphs	Гліфи
 @msg	unknown character `{c}`	невідомий символ `{c}`
 @msg	unknown character style number field	невідоме числове поле стилю символу
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	невідомий dither `{d}` (diffusion, pattern, noise або none)
-@msg	unknown effect `{e}`	невідомий ефект `{e}`
 @msg	unknown end {e}	невідомий кінець {e}
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	невідомий flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution або збережений набір: див. flattener.presets.list)
 @msg	unknown format `{f}` (vcswatches, gpl, ase or css)	невідомий формат `{f}` (vcswatches, gpl, ase або css)
@@ -10546,13 +10474,10 @@ breakText	Glyphs	Гліфи
 @msg	unknown graph type `{t}`	невідомий тип діаграми `{t}`
 @msg	unknown grid colours `{name}` (one of {_1})	невідомі кольори сітки `{name}` (одне з: {_1})
 @msg	unknown gridType `{t}`	невідомий gridType `{t}`
-@msg	unknown highlight `{v}`	невідомий highlight `{v}`
 @msg	unknown intent `{i}`	невідомий intent `{i}`
 @msg	unknown issue kind {id}	невідомий вид проблеми {id}
-@msg	unknown issue kind {v}	невідомий вид проблеми {v}
 @msg	unknown knockout state {k}	невідомий стан вирізування {k}
 @msg	unknown language `{language}` (one of {_1})	невідома мова `{language}` (одна з: {_1})
-@msg	unknown language `{l}` (one of {_1})	невідома мова `{l}` (одна з: {_1})
 @msg	unknown method `{m}` ({_1})	невідомий метод `{m}` ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	невідомий режим `{other}` (gray, rgb, hsb, lab, cmyk або web)
 @msg	unknown mode `{other}` (mono|cmyk)	невідомий режим `{other}` (mono|cmyk)
@@ -10564,15 +10489,12 @@ breakText	Glyphs	Гліфи
 @msg	unknown model `{other}` (keep, new or document)	невідома модель `{other}` (keep, new або document)
 @msg	unknown op {o}	невідомий op {o}
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	невідомий order `{o}`: toggle, front, forward, backward або back
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	невідомий overprints `{v}` (preserve, simulate або discard)
 @msg	unknown panel	невідома панель
-@msg	unknown panel `{panel}`	невідома панель `{panel}`
 @msg	unknown parameter `{key}`	невідомий параметр `{key}`
 @msg	unknown pieLegend `{v}` (none, standard or wedges)	невідомий pieLegend `{v}` (none, standard або wedges)
 @msg	unknown piePosition `{v}` (even, ratio or stacked)	невідомий piePosition `{v}` (even, ratio або stacked)
 @msg	unknown pieSort `{v}` (none, all or first)	невідомий pieSort `{v}` (none, all або first)
 @msg	unknown plate `{n}`	невідома форма `{n}`
-@msg	unknown preference `{k}`	невідоме налаштування `{k}`
 @msg	unknown profile {id} (see stroke.widthProfile.list)	невідомий профіль {id} (див. stroke.widthProfile.list)
 @msg	unknown proof target `{t}`	невідома ціль проби `{t}`
 @msg	unknown quotes key `{k}` (double, single)	невідомий ключ quotes `{k}` (double, single)
@@ -10602,7 +10524,6 @@ breakText	Glyphs	Гліфи
 @msg	value for `{var}` must match its variable kind	значення `{var}` має відповідати типу її змінної
 @msg	variable `{_1}` is already defined	змінну `{_1}` уже визначено
 @msg	variable `{name}` has no `trait`	змінна `{name}` не має `trait`
-@msg	variable `{name}` is already defined	змінну `{name}` уже визначено
 @msg	variable `{name}` is declared twice	змінну `{name}` оголошено двічі
 @msg	variable `{to}` already exists	змінна `{to}` уже існує
 @msg	view is required	view є обов’язковим
@@ -10620,11 +10541,9 @@ breakText	Glyphs	Гліфи
 @msg	xpath needs the expression as a string	для xpath вираз має бути рядком
 @msg	zone needs an anchor: dock beside a panel with anchor, or in a new dock column with side (Start or End)	для zone потрібен anchor: закріпіть поруч із панеллю за допомогою anchor або в новому стовпці закріплення за допомогою side (Start або End)
 @msg	zoom must be positive	zoom має бути додатним
-@msg	{C}: no effect at index {list}	{C}: немає ефекту з індексом {list}
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} захищено, він залишається
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} захищено: збережіть параметри під іншим іменем
 @msg	{GRANT_NOT_REMOVED}, and its settings and cache can't be moved back from {_1} to {_2}: {e}	{GRANT_NOT_REMOVED}, а його параметри й кеш не вдалося перемістити назад із {_1} до {_2}: {e}
-@msg	{LABEL} produced an empty result	{LABEL}: отримано порожній результат
 @msg	{_1} MB of document, at most {_2} MB	обсяг документа {_1} МБ, дозволено не більше {_2} МБ
 @msg	{_1} MB of images, at most {_2} MB	обсяг зображень {_1} МБ, дозволено не більше {_2} МБ
 @msg	{_1} bytes of RGBA data for a {width} × {height} image	{_1} байтів даних RGBA для зображення {width} × {height}
@@ -10649,22 +10568,17 @@ breakText	Glyphs	Гліфи
 @msg	{_1}: not a folder of its own	{_1}: не є власною папкою
 @msg	{_1}: not a plain file	{_1}: не є звичайним файлом
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: заважають {_2} і {_3}
-@msg	{code}: {0}	{code}: {0}
-@msg	{dest}: {e}	{dest}: {e}
-@msg	{dir}: {e}	{dir}: {e}
 @msg	{doc} has no folder	{doc} не має папки
 @msg	{file} isn't linked	{file} не пов’язано
 @msg	{file} names more than one linked JavaScript file	{file} указує більше одного пов’язаного файлу JavaScript
 @msg	{folder} is not a package folder	{folder} не є папкою пакета
 @msg	{folder}: more than {max} files and folders	{folder}: понад {max} файлів і папок
-@msg	{folder}: {e}	{folder}: {e}
 @msg	{g} is not a Live Paint group	{g} не є групою швидкої заливки
 @msg	{id} is not a slice	{id} не є фрагментом
 @msg	{key} must be 0–{MAX_ADD_AROUND} pt	{key} має бути 0–{MAX_ADD_AROUND} pt
 @msg	{key} must be [x,y]	{key} має бути [x,y]
 @msg	{key} must be a percentage {min}..100	{key} має бути відсотком {min}..100
 @msg	{key} must be a positive number, not {n}	{key} має бути додатним числом, а не {n}
-@msg	{key} must be a positive number, not {v}	{key} має бути додатним числом, а не {v}
 @msg	{key} must be one of {_1}	{key} має бути одним з: {_1}
 @msg	{key} must be {_1}, got {s}	{key} має бути {_1}, отримано {s}
 @msg	{key} must name a floating panel	{key} має вказувати плаваючу панель
@@ -10677,9 +10591,7 @@ breakText	Glyphs	Гліфи
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k} задовгий (не більше {MAX_TEXT} символів)
 @msg	{k} must be > 0	{k} має бути > 0
 @msg	{k} must be a number (pt) or a length such as "210 mm"	{k} має бути числом (pt) або довжиною на зразок "210 mm"
-@msg	{k} must be a number from {min} to {max}	{k} має бути числом від {min} до {max}
 @msg	{k} must be a number or "auto"	{k} має бути числом або "auto"
-@msg	{k} must be a string	{k} має бути рядком
 @msg	{k} must be text	{k} має бути текстом
 @msg	{k} must be true or false	{k} має бути true або false
 @msg	{k} must be {{size?, position?}}	{k} має бути {{size?, position?}}
@@ -10695,7 +10607,6 @@ breakText	Glyphs	Гліфи
 @msg	{name} is built in and can't be deleted	{name} є вбудованим, його не можна видалити
 @msg	{name}: CRC or size mismatch	{name}: невідповідність CRC або розміру
 @msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}: вдалося прочитати лише вбудований попередній перегляд цього файлу Affinity; скористайтеся командою Файл › Відкрити, щоб побачити його з попередженням, або перед розміщенням експортуйте SVG чи PDF з Affinity
-@msg	{name}: {e}	{name}: {e}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}; його вбудований попередній перегляд теж не вдалося прочитати ({e})
 @msg	{path}: copy takes a DCS file only when its plates are inside it; relink to it where its plate files are	{path}: copy приймає файл DCS, лише коли його форми містяться в ньому самому; зв’яжіть його повторно там, де розташовані файли його форм
 @msg	{path}: larger than {_1} MB	{path}: більший за {_1} МБ
@@ -10725,7 +10636,6 @@ breakText	Glyphs	Гліфи
 @msg	the line is too long, or the paths it passes too many, to check	лінія задовга або проходить через забагато контурів, щоб її можна було перевірити
 @msg	the paths are too many or too tangled to find where they cross	контурів забагато або вони занадто заплутані, щоб знайти місця їх перетину
 @msg	the rectangle or line reaches too many paths to check	прямокутник або лінія охоплює забагато контурів для перевірки
-@msg	{name} must be a number	{name} має бути числом
 @msg	`{key}` must be from 0.01 to 1000 pt	`{key}` має бути від 0.01 до 1000 pt
 @msg	select the banner, or mark every artboard	виділіть банер або розмітьте всі монтажні області
 @msg	the banner has no width or height	банер не має ширини або висоти

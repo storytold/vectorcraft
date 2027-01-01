@@ -2263,7 +2263,6 @@ file-filter	Templates	範本
 @msg	at this scale the drawing is {w} × {h} pt, more than the canvas holds: choose a smaller scale or fit it to the artboard	以此比例，圖面為 {w} × {h} pt，超過畫布所能容納：請選擇較小的比例，或使其符合工作區域
 @msg	the scale is not a usable number	比例不是可用的數字
 @msg	the drawing is too large to open	圖面過大，無法開啟
-@msg	scale must be a number from {_1} to {_2}, not {_3}	scale 必須是 {_1} 到 {_2} 之間的數字，而非 {_3}
 @msg	an image has no pixels and was left out	已略過沒有像素的影像
 @msg	object {0} cannot have children	物件 {0} 不能有子物件
 @msg	range `{s}` is empty	範圍 `{s}` 是空的
@@ -2577,7 +2576,6 @@ file-filter	Templates	範本
 @msg	colorTable.shifted: `{k}` names a color another key names	colorTable.shifted：`{k}` 與另一個鍵指的是同一種顏色
 @msg	colorTable.{what}: `{h}` is not a colour such as "#ff8800"	colorTable.{what}：`{h}` 不是像 "#ff8800" 這樣的顏色
 @msg	colorTable.{what}: at most {MAX_TABLE} colours	colorTable.{what}：最多 {MAX_TABLE} 種顏色
-@msg	no artboard {i} (0-based; the document has {_1})	沒有工作區域 {i} (從 0 起算；文件有 {_1} 個)
 @msg	no selected slice in the image: select slices, or save all of them	影像中沒有已選取的切片：請選取切片，或全部儲存
 @msg	nothing to save: the document has no visible art	沒有可儲存的內容：文件中沒有可見的圖稿
 @msg	percent must be above 0 and at most 6400, not {p}	percent 必須大於 0 且不超過 6400，而非 {p}
@@ -2770,7 +2768,6 @@ file-filter	Templates	範本
 @msg	this trace would make more than {max} anchor points, more than the document can show smoothly: raise Noise, lower Paths or Colors, or pick a lower-fidelity preset	此描圖會產生超過 {max} 個錨點，超過文件可流暢顯示的數量：請提高「雜訊」、降低「路徑」或「顏色」，或選擇精確度較低的預設集
 @msg	internal error: {msg} (please report this bug)	內部錯誤：{msg} (請回報此錯誤)
 @msg	the background worker stopped	背景處理程序已停止
-@msg	{_1} failed: {e}	{_1} 失敗：{e}
 @msg	{label}…	{label}…
 @msg	no blend options	沒有漸變選項
 @msg	bad color {v}	顏色 {v} 無效
@@ -2801,7 +2798,6 @@ file-filter	Templates	範本
 @msg	`{tool}` isn't a freehand tool	`{tool}` 不是手繪工具
 @msg	bad colour `{hex}` (#rrggbb)	顏色 `{hex}` 無效 (#rrggbb)
 @msg	no gradient stop or freeform point is selected	未選取漸層色標或任意形狀點
-@msg	no graphic style `{n}`	沒有繪圖樣式 `{n}`
 @msg	select two or more graphic styles to merge	請選取兩個以上要合併的繪圖樣式
 @msg	the PDF is no longer loaded	此 PDF 已不再載入
 @msg	no such layer or object	沒有這個圖層或物件
@@ -2822,7 +2818,6 @@ file-filter	Templates	範本
 @msg	give `at` or `clear`, not both	請提供 `at` 或 `clear`，不能同時提供兩者
 @msg	plane must be left, right or ground	plane 必須是 left、right 或 ground
 @msg	missing `id` (see plugin.list)	未提供 `id` (請參閱 plugin.list)
-@msg	no plug-in {id} is installed	未安裝增效模組 {id}
 @msg	{_1} is a live effect (Effect › Plug-ins)	{_1} 是即時效果 (效果 › 增效模組)
 @msg	{_1} is an exporter (File › Export › Export As…)	{_1} 是匯出增效模組 (檔案 › 匯出 › 匯出為…)
 @msg	`documentData` is {size} bytes (limit {MAX_DOCUMENT_DATA})	`documentData` 為 {size} 位元組（上限 {MAX_DOCUMENT_DATA}）
@@ -2833,7 +2828,6 @@ file-filter	Templates	範本
 @msg	`{name}` is a built-in preset and stays	`{name}` 是內建預設集，無法刪除
 @msg	a swatch or color group named `{n}` exists	名為 `{n}` 的色票或顏色群組已存在
 @msg	no print preset named `{base}`	沒有名為 `{base}` 的列印預設集
-@msg	no print preset named `{name}`	沒有名為 `{name}` 的列印預設集
 @msg	no saved print preset named `{name}` ({DEFAULT_PRESET} is protected: start a new one from it)	沒有名為 `{name}` 的已儲存列印預設集 ({DEFAULT_PRESET} 受保護：請以它為基礎新增一個)
 @msg	print settings are not an object	列印設定不是物件
 @msg	no colour group `{g}`	沒有顏色群組 `{g}`
@@ -2867,7 +2861,6 @@ file-filter	Templates	範本
 @msg	choice must be "merge" or "add", not `{choice}`	choice 必須是 "merge" 或 "add"，而非 `{choice}`
 @msg	`{name}` has no options	`{name}` 沒有選項
 @msg	no swatch `{name}`	沒有色票 `{name}`
-@msg	`{color}` is not a colour (#rrggbb or a preset name)	`{color}` 不是顏色 (#rrggbb 或預設集名稱)
 @msg	give the path `id` and the width point `index`	請提供路徑的 `id` 和寬度點的 `index`
 @msg	no such width point	沒有這個寬度點
 @msg	`single` must be `incoming` or `outgoing`	`single` 必須是 `incoming` 或 `outgoing`
@@ -3185,7 +3178,6 @@ liquify-list-end	{0}, {1}	{0}和{1}
 @msg	Only the person at the keyboard can allow a script's file access	只有鍵盤前的人才能允許指令碼存取檔案
 @msg	A script is given at most 2,048 files: the files picked after them were left out	指令碼最多取得 2,048 個檔案：之後選擇的檔案已略去
 @msg	Copied the link info	已複製連結資訊
-@msg	Exported {path}	已匯出 {path}
 @msg	no CSS to copy: select objects with CSS of their own	沒有可複製的 CSS：請選取有自己 CSS 的物件
 @msg	unknown highlight `{h}`	未知的反白顯示 `{h}`
 @msg	unknown overprints `{o}` (preserve, simulate or discard)	未知的疊印方式 `{o}` (preserve、simulate 或 discard)
@@ -3282,7 +3274,6 @@ liquify-list-end	{0}, {1}	{0}和{1}
 @msg	the active fill or stroke is drawn through an opacity mask: give `color`	作用中的填色或筆畫透過不透明度遮色片繪製：請提供 `color`
 @msg	nothing selected is in a group	選取的物件都不在群組中
 @msg	the {tool} tool has no options	{tool} 工具沒有選項
-@msg	unknown tool `{tool}`	未知的工具 `{tool}`
 @msg	{tool} isn't in a toolbar group of several tools	{tool} 不在包含多個工具的工具列群組中
 @msg	Presentation Mode hides the toolbars: change the screen mode to show them	簡報模式會隱藏工具列：請變更螢幕模式以顯示工具列
 @msg	Tab has hidden the toolbars: press Tab to show them	Tab 已隱藏工具列：請按 Tab 以顯示工具列
@@ -6864,7 +6855,6 @@ lighting	Light	光源
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	`{GRAPHICS}` 的每個項目都需要 `symbol`，也就是符號的名稱
 @msg	`{GRAPHICS}` face must be front, back or side	`{GRAPHICS}` 的 face 必須是 front、back 或 side
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	`{GRAPHICS}` 的 {key} 必須是介於 {lo} 到 {hi} 之間的數字
-@msg	`{GRAPHICS}` must be an array	`{GRAPHICS}` 必須是陣列
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	圖形會對應到「平面」、「突出」、「迴轉」與「膨脹」物件類型
 	Graphics map onto the Plane, Extrude, Revolve and Inflate object types.	圖形會對應到「平面」、「突出」、「迴轉」與「膨脹」物件類型。
 @msg	Revolve maps graphics onto its side: map them onto the front	迴轉會將圖形對應到其側面：請將圖形對應到正面
@@ -7219,7 +7209,6 @@ axis	Y Axis	Y 軸
 @msg	`name` must be 1-64 printable characters	`name` 必須是 1-64 個可列印字元
 @msg	`version`, `description` or `author` is too long	`version`、`description` 或 `author` 太長
 @msg	`warnings` must be a list of strings	`warnings` 必須是字串清單
-@msg	`{k}` must be one of {_1}	`{k}` 必須是 {_1} 其中之一
 @msg	`{k}` must be {what}	`{k}` 必須是 {what}
 @msg	an exporter declares 1 to {MAX_EXTENSIONS} `extensions`	匯出增效模組宣告 1 到 {MAX_EXTENSIONS} 個 `extensions`
 @msg	at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`	群組外最多 {MAX_UNGROUPED} 個參數：請為其餘參數指定 `group`
@@ -7241,7 +7230,6 @@ axis	Y Axis	Y 軸
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} parameters	函式型別的參數數目超過上限（{MAX_FUNC_TYPE_VALUES} 個）
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} results	函式型別的結果數目超過上限（{MAX_FUNC_TYPE_VALUES} 個）
 @msg	parameter `{k}`: {what}	參數 `{k}`：{what}
-@msg	parameter `{name}`: {what}	參數 `{name}`：{what}
 @msg	plug-in parameters must be a JSON object	增效模組參數必須是 JSON 物件
 @msg	the module must export its linear memory as `memory`	模組必須將其線性記憶體匯出為 `memory`
 @msg	the module must export `{name}` with the type {signature}	模組必須以類型 {signature} 匯出 `{name}`
@@ -7264,7 +7252,6 @@ axis	Y Axis	Y 軸
 @msg	{_1} is not a file	{_1} 不是檔案
 @msg	{_1} is {_2} bytes (limit {_3})	{_1} 為 {_2} 位元組（上限 {_3}）
 @msg	{_1} objects (limit {MAX_OBJECTS})	{_1} 個物件（上限 {MAX_OBJECTS}）
-@msg	{at}: {msg}	{at}：{msg}
 @msg	{what} points outside memory	{what} 指向記憶體之外
 @msg	`angle` must be a number	`angle` 必須是數字
 @msg	`aspect` must be from 0.01 to 100	`aspect` 必須介於 0.01 到 100 之間
@@ -8213,7 +8200,6 @@ arrowhead	Feather	羽毛
 @msg	`t` must be from 0 to 1	`t` 必須介於 0 到 1
 @msg	`segment` must be "straight" or "curved"	`segment` 必須是 "straight" 或 "curved"
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	`mode` 必須是 "free"、"keepAngles" 或 "symmetric"
-@msg	`{key}` must be [x, y]	`{key}` 必須是 [x, y]
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	單位換算器
@@ -8241,7 +8227,6 @@ arrowhead	Feather	羽毛
 	Composition	排版
 	Horizontal Scale	水平縮放
 	Vertical Scale	垂直縮放
-@msg	{label} must be a number from {min} to {max}	{label} 必須是 {min} 到 {max} 之間的數字
 @msg	{label} must be a whole number from {min} to {max}	{label} 必須是 {min} 到 {max} 之間的整數
 	Character Color	字元顏色
 	OpenType Features	OpenType 功能
@@ -8922,7 +8907,6 @@ breakText	Glyphs	字符
 @msg	color book version {version} isn't supported (only 1)	不支援色票簿版本 {version} (僅支援 1)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	不支援色彩空間為 {other} 的色票簿 (僅支援 RGB、CMYK 和 Lab)
 @msg	file name too long to zip: {_1}	檔案名稱過長，無法壓縮為 ZIP：{_1}
-@msg	file name too long to zip: {name}	檔案名稱過長，無法壓縮為 ZIP：{name}
 @msg	freeform line {i}: {e}	任意形狀線條 {i}：{e}
 @msg	freeform point {i}: {e}	任意形狀點 {i}：{e}
 @msg	give `{key}` or `{other}`, not both	請提供 `{key}` 或 `{other}`，不能同時提供兩者
@@ -9061,7 +9045,6 @@ breakText	Glyphs	字符
 @msg	`target` must be an object of the same Objects on Path group as `member`	`target` 必須是與 `member` 屬於同一個「路徑上的物件」群組的物件
 @msg	`tolerance` must be from 0 to 100 pt	`tolerance` 必須介於 0 到 100 pt 之間
 @msg	`version` must be 0 or {_1}	`version` 必須是 0 或 {_1}
-@msg	`version` must be 0 or {newest}	`version` 必須是 0 或 {newest}
 @msg	`warichuAlign` must be one of {_1}	`warichuAlign` 必須是 {_1} 其中之一
 @msg	`warichuLines` must be a whole number from {_1} to {_2}	`warichuLines` 必須是 {_1} 到 {_2} 之間的整數
 @msg	`weight` must be from 0.01 to 1000 pt	`weight` 必須介於 0.01 到 1000 pt 之間
@@ -9185,7 +9168,6 @@ breakText	Glyphs	字符
 @msg	instruction {pc} reached with stack depths {seen} and {d}	到達指令 {pc} 時的堆疊深度有 {seen} 和 {d} 兩種
 @msg	invalid array length	陣列長度無效
 @msg	invalid group	群組無效
-@msg	invalid object id {v}: expected a non-negative integer	物件 ID {v} 無效：應為非負整數
 @msg	invalid regular expression flag '{_1}'	無效的正規表示式旗標 '{_1}'
 @msg	invalid regular expression: {m}	正規表示式無效：{m}
 @msg	invalid time value	時間值無效
@@ -9233,7 +9215,6 @@ breakText	Glyphs	字符
 @msg	no random numbers ({e})	沒有亂數 ({e})
 @msg	no selected or given object has a visible 3D effect	所選或指定的物件都沒有可見的 3D 效果
 @msg	no such artboard {v}	沒有這個工作區域 {v}
-@msg	no symbol named `{_1}`	沒有名為 `{_1}` 的符號
 @msg	node {_1} already has the text variable `{_2}`	節點 {_1} 已有文字變數 `{_2}`
 @msg	not a DCS file	不是 DCS 檔案
 @msg	not a RegExp object	不是 RegExp 物件
@@ -9245,7 +9226,6 @@ breakText	Glyphs	字符
 @msg	object {_1}: a hollow Extrude & Bevel has no caps: turn on Cap to map a graphic	物件 {_1}：空心的「突出與斜角」沒有端面：請開啟「端點」才能對應圖形
 @msg	object {_1}: with a depth of 0 the object has one face: map its graphics onto the front	物件 {_1}：深度為 0 時物件只有一個面：請將圖形對應到正面
 @msg	object {_1}: {_2}	物件 {_1}：{_2}
-@msg	object {_1}: {e}	物件 {_1}：{e}
 @msg	object {_1}: {name} at index {index} has no lighting presets; set its lights with effect.setParams	物件 {_1}：索引 {index} 的 {name} 沒有光源預設集；請以 effect.setParams 設定其光源
 @msg	opacity must be a number	opacity 必須是數字
 @msg	operand too large	運算元過大
@@ -9267,7 +9247,6 @@ breakText	Glyphs	字符
 @msg	select the art to weed	請選取要除廢的圖稿
 @msg	select the banner, or mark every artboard	請選取橫幅，或標記每個工作區域
 @msg	select type on a path or area type	請選取路徑文字或區域文字
-@msg	side is left or right, not `{v}`	side 是 left 或 right，而非 `{v}`
 @msg	source text transform is collapsed or unrepresentable	來源文字變形已塌陷或無法表示
 @msg	table must be true or false	table 必須是 true 或 false
 @msg	takes one name	接受一個名稱
@@ -9301,7 +9280,6 @@ breakText	Glyphs	字符
 @msg	the document already has an SVG filter named {name}	文件中已有名為 {name} 的 SVG 濾鏡
 @msg	the document has another SVG filter named {name}: use svgFilter.apply, or svgFilter.define with `replace` to edit it	文件中有另一個名為 {name} 的 SVG 濾鏡：請使用 svgFilter.apply，或以帶有 `replace` 的 svgFilter.define 編輯它
 @msg	the document has no SVG filter named {name}	文件中沒有名為 {name} 的 SVG 濾鏡
-@msg	the document has no SVG filter named {r}	文件中沒有名為 {r} 的 SVG 濾鏡
 @msg	the document has no color swatches	文件中沒有顏色色票
 @msg	the document's swatches hold {_1} colors; the document reduction takes at most 255	文件的色票包含 {_1} 種顏色；文件縮減最多接受 255 種
 @msg	the file isn't valid SVG: {e}	檔案不是有效的 SVG：{e}
@@ -9359,7 +9337,6 @@ breakText	Glyphs	字符
 @msg	turn on at least one side	請至少開啟一側
 @msg	unknown OpenType feature `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt, hkna, ital; prefix - to turn off; swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take an alternate's number as `tag=N` with N from 0 to {_1}, as `salt=2`)	未知的 OpenType 功能 `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom, aalt, hkna, ital；加上前置的 - 可關閉；swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom 和 aalt 可用 `tag=N` 指定替代字的編號，N 為 0 到 {_1}，例如 `salt=2`)
 @msg	unknown dither `{d}` (diffusion, pattern, noise or none)	未知的仿色 `{d}` (diffusion、pattern、noise 或 none)
-@msg	unknown panel `{panel}`	未知的面板 `{panel}`
 @msg	unknown parameter `{key}`	未知的參數 `{key}`
 @msg	unknown reduction `{reduction}` (selective, perceptual, adaptive, web, gray, blackWhite, uniform or document)	未知的縮減 `{reduction}` (selective、perceptual、adaptive、web、gray、blackWhite、uniform 或 document)
 @msg	unmatched ')'	不成對的 ')'
@@ -9372,14 +9349,11 @@ breakText	Glyphs	字符
 @msg	{GRANT_NOT_REMOVED}, and its settings and cache can't be moved back from {_1} to {_2}: {e}	{GRANT_NOT_REMOVED}，而且其設定和快取無法從 {_1} 移回 {_2}：{e}
 @msg	{_1} is not a folder: {e}	{_1} 不是資料夾：{e}
 @msg	{_1}: {_2} and {_3} are in the way	{_1}：{_2} 和 {_3} 擋住了
-@msg	{code}: {0}	{code}：{0}
-@msg	{dir}: {e}	{dir}：{e}
 @msg	{file} names more than one linked JavaScript file	{file} 指定了多個連結的 JavaScript 檔案
 @msg	{k}: a custom arrowhead's path needs an area to fill and at most {most} anchors and {most} subpaths, each anchor within {far} head units of its tip	{k}：自訂箭頭的路徑需要有可填色的區域，最多 {most} 個錨點和 {most} 個子路徑，且每個錨點與箭頭尖端的距離在 {far} 個箭頭單位以內
 @msg	{k}: bad custom arrowhead path: {e}	{k}：自訂箭頭路徑無效：{e}
 @msg	{k}: bad custom arrowhead: {e}	{k}：自訂箭頭無效：{e}
 @msg	{k}: custom must be a name	{k}：custom 必須是名稱
-@msg	{name} must be a number	{name} 必須是數字
 @msg	{path}: copy takes a DCS file only when its plates are inside it; relink to it where its plate files are	{path}：只有當 DCS 檔案的色版位於檔案內時才能複製它；請在其色版檔案所在位置重新連結
 @msg	{path}: larger than {_1} MB	{path}：大於 {_1} MB
 @msg	{saving} failed: {e}	{saving} 失敗：{e}
@@ -9444,7 +9418,6 @@ breakText	Glyphs	字符
 @msg	`align` is start, center or end	`align` 是 start、center 或 end
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` 必須是 [subpath, anchor] 配對的陣列
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` 必須列出錨點索引 (0, 1, 2…)，而非 {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` 必須列出錨點索引 (0, 1, 2…)，而非 {v}
 @msg	`artboards` must be a list of artboard indices	`artboards` 必須是工作區域索引的清單
 @msg	`asset` is the asset id (see assets.list)	`asset` 是資產 ID (請參閱 assets.list)
 @msg	`at` must be a byte offset	`at` 必須是位元組偏移
@@ -9621,19 +9594,14 @@ breakText	Glyphs	字符
 @msg	`{key}` must be an appearance item index (paint order) or null	`{key}` 必須是外觀項目索引 (繪製順序) 或 null
 @msg	`{key}` must be an array of asset ids (see assets.list)	`{key}` 必須是資產 ID 的陣列 (請參閱 assets.list)
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	`{key}` 必須介於 0 到 180 度之間，而非 {a}
-@msg	`{key}` must be from {_1} to {shift_max}	`{key}` 必須介於 {_1} 到 {shift_max} 之間
 @msg	`{key}`: not a colour: {v}	`{key}`：不是顏色：{v}
 @msg	`{k}.family` is required	必須提供 `{k}.family`
 @msg	`{k}` is a number 0..1	`{k}` 是 0..1 的數字
 @msg	`{k}` is true or false	`{k}` 是 true 或 false
 @msg	`{k}` isn't an export setting: {_1}	`{k}` 不是匯出設定：{_1}
 @msg	`{k}` must be a byte offset	`{k}` 必須是位元組偏移
-@msg	`{k}` must be a number	`{k}` 必須是數字
 @msg	`{k}` must be a number of points	`{k}` 必須是以點為單位的數字
-@msg	`{k}` must be a string	`{k}` 必須是字串
-@msg	`{k}` must be a whole number	`{k}` 必須是整數
 @msg	`{k}` must be from {lo} to {hi} for {key}	對 {key} 而言，`{k}` 必須介於 {lo} 到 {hi} 之間
-@msg	`{k}` must be {what}, not {v}	`{k}` 必須是 {what}，而非 {v}
 @msg	`{l}` isn't a global or spot colour	`{l}` 不是全域色或特別色
 @msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	`{m}` 不是點陣圖：請使用 clipboard.importSvg、importPdf 或 importText
 @msg	`{name}` can't be deleted	`{name}` 無法刪除
@@ -9642,7 +9610,6 @@ breakText	Glyphs	字符
 @msg	`{name}` can't be edited this way	`{name}` 無法以這種方式編輯
 @msg	`{name}` can't be renamed	`{name}` 無法重新命名
 @msg	`{name}` can't name a folder	`{name}` 不能作為資料夾名稱
-@msg	`{name}` has no art to place	`{name}` 沒有可置入的圖稿
 @msg	`{name}` has no text to place	`{name}` 沒有可置入的文字
 @msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	Word 文件中的 `{name}` 不是 UTF-8 或 UTF-16 文字
 @msg	`{name}` in the Word document is not well-formed XML: {e}	Word 文件中的 `{name}` 不是格式正確的 XML：{e}
@@ -9654,7 +9621,6 @@ breakText	Glyphs	字符
 @msg	`{name}` is a working space: choose another with edit.colorSettings first	`{name}` 是工作色域：請先以 edit.colorSettings 選擇其他色域
 @msg	`{name}` is built in and stays	`{name}` 是內建項目，會保留
 @msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` 只接受同類型的上色 (顏色、漸層或圖樣)
-@msg	`{n}` can't be deleted	`{n}` 無法刪除
 @msg	`{n}` can't be merged	`{n}` 無法合併
 @msg	`{n}` can't be moved	`{n}` 無法移動
 @msg	`{n}` is not a colour swatch	`{n}` 不是顏色色票
@@ -9697,21 +9663,18 @@ breakText	Glyphs	字符
 @msg	a pattern layer's colors hold something else	有一個圖樣圖層的顏色包含其他內容
 @msg	a pattern named `{n}` exists	已有名為 `{n}` 的圖樣
 @msg	a plug-in with id {_1} is already installed	已安裝 ID 為 {_1} 的增效模組
-@msg	a preset named `{n}` exists	已有名為 `{n}` 的預設集
 @msg	a print presets file with over {_1} presets	列印預設集檔案包含超過 {_1} 個預設集
 @msg	a profile is already called {n}	已有名為 {n} 的描述檔
 @msg	a row can't go into itself	列不能移入其本身
 @msg	a series goes on the left or the right value axis	數列只能放在左側或右側的數值軸上
 @msg	a start must be an anchor index ≥ 0 or null	起點必須是 ≥ 0 的錨點索引或 null
 @msg	a style named `{name}` already exists	已有名為 `{name}` 的樣式
-@msg	a style named `{to}` already exists	已有名為 `{to}` 的樣式
 @msg	a swatch needs a colour, gradient or pattern	色票需要顏色、漸層或圖樣
 @msg	a symbol named `{n}` already exists	已有名為 `{n}` 的符號
 @msg	a theme has 1 to {THEME_SIZE} colours	一個主題有 1 到 {THEME_SIZE} 種顏色
 @msg	a theme is already called {name} (replace: "{name}" overwrites it)	已有名為 {name} 的主題 (replace: "{name}" 會覆寫它)
 @msg	a toolbar name has at most {MAX_NAME} characters	工具列名稱最多 {MAX_NAME} 個字元
 @msg	a view named `{_1}` exists	已有名為 `{_1}` 的檢視
-@msg	a view named `{name}` exists	已有名為 `{name}` 的檢視
 @msg	a workspace keeps at most {MAX} toolbars	一個工作區最多保留 {MAX} 個工具列
 @msg	a {_1} series can't go in a {_2} graph	{_1} 數列不能放在 {_2} 圖表中
 @msg	aiVersion {v}: "pdf" (PDF-compatible, the default) or "7" (legacy .ai, version 7)	aiVersion {v}："pdf" (PDF 相容，預設值) 或 "7" (舊版 .ai，第 7 版)
@@ -9722,8 +9685,6 @@ breakText	Glyphs	字符
 @msg	an empty artboard has no width or height to scale to	空的工作區域沒有可供縮放的寬度或高度
 @msg	an image is too large for DXF and was left out	有一個影像對 DXF 而言過大，已略過
 @msg	an image of {_1} MB, at most {_2} MB	影像為 {_1} MB，上限為 {_2} MB
-@msg	an image of {declared_w} × {declared_h} pixels is too large to draw	{declared_w} × {declared_h} 像素的影像過大，無法繪製
-@msg	an image of {width} × {height} pixels is too large to draw	{width} × {height} 像素的影像過大，無法繪製
 @msg	an index must be a whole number	索引必須是整數
 @msg	an inline graphic has no glyphs	行內圖形沒有字符
 @msg	an invisible text form can't be read	有一個不可見文字表單無法讀取
@@ -9766,13 +9727,11 @@ breakText	Glyphs	字符
 @msg	automation path rejected: the folder's name isn't valid text	已拒絕自動化路徑：資料夾名稱不是有效的文字
 @msg	automation path rejected: {_1} isn't valid text	已拒絕自動化路徑：{_1} 不是有效的文字
 @msg	automation path rejected: {why}: {path}	已拒絕自動化路徑：{why}：{path}
-@msg	axis must be "vertical", "horizontal" or an angle in degrees, not `{given}`	axis 必須是 "vertical"、"horizontal" 或以度為單位的角度，而非 `{given}`
 @msg	backgroundContents must be transparent or white	backgroundContents 必須是 transparent 或 white
 @msg	bad AES key	AES 金鑰無效
 @msg	bad `runs`: {e}	`runs` 無效：{e}
 @msg	bad arrowScale	arrowScale 無效
 @msg	bad base64	base64 無效
-@msg	bad color {c}	顏色 {c} 無效
 @msg	bad colour	顏色無效
 @msg	bad colour in `colors`	`colors` 中有無效的顏色
 @msg	bad colour {v}	顏色 {v} 無效
@@ -9805,7 +9764,6 @@ breakText	Glyphs	字符
 @msg	can't encrypt the PDF: {why}	無法加密 PDF：{why}
 @msg	can't linearise the PDF: {why}	無法將 PDF 線性化：{why}
 @msg	can't open `{_1}`: {_2}	無法開啟 `{_1}`：{_2}
-@msg	can't open `{_1}`: {e}	無法開啟 `{_1}`：{e}
 @msg	can't open `{name}`: not a format VectorCraft reads (see document.formats)	無法開啟 `{name}`：不是 VectorCraft 可讀取的格式 (請參閱 document.formats)
 @msg	can't place `{name}`: not a format VectorCraft reads (see document.formats)	無法置入 `{name}`：不是 VectorCraft 可讀取的格式 (請參閱 document.formats)
 @msg	can't read back the written PDF: {e}	無法讀回已寫入的 PDF：{e}
@@ -9871,7 +9829,6 @@ breakText	Glyphs	字符
 @msg	data set `{name}` is declared twice	資料集 `{name}` 宣告了兩次
 @msg	data takes at most {MAX_DATA} keys at once	data 一次最多接受 {MAX_DATA} 個鍵
 @msg	dataset `{name}` already exists	資料集 `{name}` 已存在
-@msg	dataset `{to}` already exists	資料集 `{to}` 已存在
 @msg	date `{d}`: YYYY-MM-DD	日期 `{d}`：應為 YYYY-MM-DD
 @msg	decoded data is too large	解碼後的資料過大
 @msg	define a variable first	請先定義變數
@@ -9920,9 +9877,7 @@ breakText	Glyphs	字符
 @msg	flipProfile must be along|across, got {o}	flipProfile 必須是 along|across，收到 {o}
 @msg	folders `{f}`: none, rows, format, item or itemFormat	folders `{f}`：應為 none、rows、format、item 或 itemFormat
 @msg	folders deeper than {MAX_BATCH_DEPTH} levels	資料夾深度超過 {MAX_BATCH_DEPTH} 層
-@msg	folders deeper than {MAX_DEPTH} levels	資料夾深度超過 {MAX_DEPTH} 層
 @msg	font family `{family}` is not available	無法使用字體系列 `{family}`
-@msg	font family `{tf}` is not available	無法使用字體系列 `{tf}`
 @msg	format `{f}`: pdf or postscript	format `{f}`：應為 pdf 或 postscript
 @msg	format `{f}`: text or json	format `{f}`：應為 text 或 json
 @msg	format is `{format}`	format 為 `{format}`
@@ -10086,8 +10041,6 @@ breakText	Glyphs	字符
 @msg	missing `to`: a non-negative integer	未提供 `to`：應為非負整數
 @msg	missing `type`	未提供 `type`
 @msg	missing `value`	未提供 `value`
-@msg	missing `{key}`	未提供 `{key}`
-@msg	missing `{k}`	未提供 `{k}`
 @msg	missing anchor	未提供錨點
 @msg	missing anchors	未提供 anchors
 @msg	missing anchors [[subpath, anchor]…]	未提供 anchors [[subpath, anchor]…]
@@ -10145,25 +10098,17 @@ breakText	Glyphs	字符
 @msg	no active data set	沒有使用中的資料集
 @msg	no appearance item {index}	沒有外觀項目 {index}
 @msg	no artboard {_1}	沒有工作區域 {_1}
-@msg	no artboard {artboard} (0-based; the document has {_1})	沒有工作區域 {artboard} (從 0 起算；文件有 {_1} 個)
 @msg	no asset {id}	沒有資產 {id}
 @msg	no asset {id} (see assets.list)	沒有資產 {id} (請參閱 assets.list)
 @msg	no assets to export	沒有可匯出的資產
 @msg	no assets yet: collect art for export first (assets.add)	尚無資產：請先收集要匯出的圖稿 (assets.add)
-@msg	no brush named `{n}`	沒有名為 `{n}` 的筆刷
 @msg	no character at byte {start}	位元組 {start} 處沒有字元
 @msg	no colour	沒有顏色
-@msg	no colour group `{group}`	沒有顏色群組 `{group}`
-@msg	no colour group `{name}`	沒有顏色群組 `{name}`
 @msg	no data sets	沒有資料集
 @msg	no dataset named `{from}`	沒有名為 `{from}` 的資料集
-@msg	no dataset named `{name}`	沒有名為 `{name}` 的資料集
 @msg	no datasets	沒有資料集
 @msg	no design named `{name}`	沒有名為 `{name}` 的設計
-@msg	no design named `{n}`	沒有名為 `{n}` 的設計
-@msg	no design named `{old}`	沒有名為 `{old}` 的設計
 @msg	no encoder for {_1} yet	尚無 {_1} 的編碼器
-@msg	no export preset `{name}` (see document.exportPresets.list)	沒有匯出預設集 `{name}` (請參閱 document.exportPresets.list)
 @msg	no folder: pass `path` or set Preferences › Plug-ins & Scratch Disks › Additional Plug-ins Folder	沒有資料夾：請傳入 `path`，或設定「偏好設定 › 增效模組 & 暫存磁碟 › 額外的增效模組資料夾」
 @msg	no fonts to look for: they are all available	沒有需要尋找的字體：所有字體都可使用
 @msg	no formats to export	沒有可匯出的格式
@@ -10175,25 +10120,20 @@ breakText	Glyphs	字符
 @msg	no guide {i}	沒有參考線 {i}
 @msg	no images in the folder	資料夾中沒有影像
 @msg	no item at index {_1}	索引 {_1} 處沒有項目
-@msg	no item at index {from}	索引 {from} 處沒有項目
 @msg	no item at one of the indices {idx}	索引 {idx} 中有一個沒有對應的項目
 @msg	no layer	沒有圖層
 @msg	no layer {id} (see layer.list)	沒有圖層 {id} (請參閱 layer.list)
 @msg	no layers to export	沒有可匯出的圖層
-@msg	no library `{key}`	沒有資料庫 `{key}`
 @msg	no metafile format	沒有中繼檔格式
 @msg	no object {_1}	沒有物件 {_1}
 @msg	no objects	沒有物件
 @msg	no parent layer	沒有父圖層
 @msg	no perspective grid preset named `{b}` (see perspective.presets.list)	沒有名為 `{b}` 的透視格點預設集 (請參閱 perspective.presets.list)
-@msg	no perspective grid preset named `{n}`	沒有名為 `{n}` 的透視格點預設集
 @msg	no point selected (give `index`)	未選取任何點 (請提供 `index`)
 @msg	no preset called `{from}` (see file.newPresets)	沒有名為 `{from}` 的預設集 (請參閱 file.newPresets)
-@msg	no preset called `{name}` (see file.newPresets)	沒有名為 `{name}` 的預設集 (請參閱 file.newPresets)
 @msg	no preset named `{n}`	沒有名為 `{n}` 的預設集
 @msg	no print preset named `{b}` (see print.presets.list)	沒有名為 `{b}` 的列印預設集 (請參閱 print.presets.list)
 @msg	no print preset named `{name}` (presets: {_1})	沒有名為 `{name}` 的列印預設集 (預設集：{_1})
-@msg	no print preset named `{n}`	沒有名為 `{n}` 的列印預設集
 @msg	no profile named `{name}`	沒有名為 `{name}` 的描述檔
 @msg	no readable files in the folder	資料夾中沒有可讀取的檔案
 @msg	no recovery copy `{f}` (see file.recovery.list)	沒有復原副本 `{f}` (請參閱 file.recovery.list)
@@ -10220,25 +10160,17 @@ breakText	Glyphs	字符
 @msg	no such objects	沒有這些物件
 @msg	no such path anchor, or the path would reach past the canvas	沒有這個路徑錨點，或路徑會超出畫布
 @msg	no such rows	沒有這些列
-@msg	no swatch `{keep}`	沒有色票 `{keep}`
-@msg	no swatch `{n}`	沒有色票 `{n}`
 @msg	no swatch `{n}` (swatches and colour groups move separately)	沒有色票 `{n}` (色票和顏色群組要分開移動)
-@msg	no swatch library `{key}` (see swatch.library.list)	沒有色票資料庫 `{key}` (請參閱 swatch.library.list)
 @msg	no swatch library `{key}` (see swatch.library.list; "document": the document's swatches)	沒有色票資料庫 `{key}` (請參閱 swatch.library.list；"document"：文件的色票)
 @msg	no swatch library `{key}` (see swatch.library.list; "{DOCUMENT_SWATCHES}": the document's swatches)	沒有色票資料庫 `{key}` (請參閱 swatch.library.list；"{DOCUMENT_SWATCHES}"：文件的色票)
 @msg	no swatch named `{n}`	沒有名為 `{n}` 的色票
 @msg	no swatch or colour group `{n}`	沒有色票或顏色群組 `{n}`
 @msg	no swatch or colour group `{n}` in `{_1}`	`{_1}` 中沒有色票或顏色群組 `{n}`
-@msg	no symbol named `{name}`	沒有名為 `{name}` 的符號
 @msg	no text objects selected	未選取文字物件
 @msg	no toolbar named `{_1}`	沒有名為 `{_1}` 的工具列
-@msg	no toolbar named `{name}`	沒有名為 `{name}` 的工具列
 @msg	no tracing preset `{preset}` (see imageTrace.presets)	沒有描圖預設集 `{preset}` (請參閱 imageTrace.presets)
 @msg	no user library folder here (save with a path, or without one to get the data)	這裡沒有使用者資料庫資料夾 (請以路徑儲存，或不提供路徑以取得資料)
 @msg	no variable named `{from}`	沒有名為 `{from}` 的變數
-@msg	no variable named `{name}`	沒有名為 `{name}` 的變數
-@msg	no variable named `{var}`	沒有名為 `{var}` 的變數
-@msg	no variable named `{v}`	沒有名為 `{v}` 的變數
 @msg	no view named `{name}`	沒有名為 `{name}` 的檢視
 @msg	node {_1} is not a graph	節點 {_1} 不是圖表
 @msg	node {_1} is not an image	節點 {_1} 不是影像
@@ -10332,7 +10264,6 @@ breakText	Glyphs	字符
 @msg	page thumbnail: {e}	頁面縮圖：{e}
 @msg	page {page} of the PDF has no objects	PDF 的第 {page} 頁沒有物件
 @msg	page {page}: `{file}` has {n} {artboards}	第 {page} 頁：`{file}` 有 {n} {artboards}
-@msg	page {page}: `{name}` has {n} {pages}	第 {page} 頁：`{name}` 有 {n} {pages}
 @msg	pages must be a range such as "2-3" or a page number, not {v}	pages 必須是 "2-3" 這類範圍或頁碼，而非 {v}
 @msg	pages: {e}	pages：{e}
 @msg	panel position must be finite	面板位置必須是有限值
@@ -10539,7 +10470,6 @@ breakText	Glyphs	字符
 @msg	the graphic is empty	圖形為空
 @msg	the graphic's data is damaged	圖形的資料已損毀
 @msg	the graphic's document has no artboard	圖形的文件沒有工作區域
-@msg	the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them	`{name}` 的標題 `{cell}` 讀回時會成為變數 `{other}`：請重新命名其中一個
 @msg	the image `{path}` isn't followed: {r}	未跟隨影像 `{path}` 的連結：{r}
 @msg	the image has no embedded pixels	影像沒有內嵌的像素
 @msg	the image is empty	影像為空
@@ -10550,13 +10480,11 @@ breakText	Glyphs	字符
 @msg	the image's pixels can't be read: {e}	無法讀取影像的像素：{e}
 @msg	the image's transparency doesn't fit it	影像的透明度資料與影像不相符
 @msg	the job would print more than {MAX_PAGES} pages	此工作會列印超過 {MAX_PAGES} 頁
-@msg	the job would print more than {_1} pages	此工作會列印超過 {_1} 頁
 @msg	the layers hold no art to mask	圖層中沒有可套用遮色片的圖稿
 @msg	the layout moved	版面已移動
 @msg	the library has a group `{name}` already	資料庫中已有群組 `{name}`
 @msg	the library has no group `{name}`	資料庫中沒有群組 `{name}`
 @msg	the library has no item `{item}`	資料庫中沒有項目 `{item}`
-@msg	the library has no item `{other}`	資料庫中沒有項目 `{other}`
 @msg	the library holds {MAX_GROUPS} groups already	資料庫已有 {MAX_GROUPS} 個群組
 @msg	the library holds {MAX_ITEMS} items of this kind already	資料庫已有 {MAX_ITEMS} 個這類項目
 @msg	the name is empty	名稱為空
@@ -10613,9 +10541,7 @@ breakText	Glyphs	字符
 @msg	the written PDF's metadata can't be edited	無法編輯已寫入 PDF 的中繼資料
 @msg	there are no colour swatches to draw	沒有可繪製的顏色色票
 @msg	there is already a design named `{name}`	已有名為 `{name}` 的設計
-@msg	there is already a design named `{to}`	已有名為 `{to}` 的設計
 @msg	there is already a toolbar named `{name}`	已有名為 `{name}` 的工具列
-@msg	there is already a toolbar named `{to}`	已有名為 `{to}` 的工具列
 @msg	there is no library: create one first	沒有資料庫：請先建立一個
 @msg	these paths are too degenerate for Shaper	這些路徑過於退化，Shaper 無法處理
 @msg	thumbnail: no page {v} (the {what} has {count})	thumbnail：沒有頁面 {v} ({what} 有 {count})
@@ -10649,7 +10575,6 @@ breakText	Glyphs	字符
 @msg	unknown arrowhead {v}	未知的箭頭 {v}
 @msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	未知的 artboardLayout 鍵 `{k}` (layout、columns、spacing、rightToLeft)
 @msg	unknown attribute `{attribute}`	未知的屬性 `{attribute}`
-@msg	unknown attribute `{k}`	未知的屬性 `{k}`
 @msg	unknown axis `{other}` (vertical|horizontal|free)	未知的軸 `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	未知的混合模式 `{b}`
 @msg	unknown blend mode {b}	未知的混合模式 {b}
@@ -10658,7 +10583,6 @@ breakText	Glyphs	字符
 @msg	unknown category `{c}` ({_1})	未知的類別 `{c}` ({_1})
 @msg	unknown character `{c}`	未知的字元 `{c}`
 @msg	unknown character style number field	未知的字元樣式數字欄位
-@msg	unknown effect `{e}`	未知的效果 `{e}`
 @msg	unknown end {e}	未知的端點 {e}
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	未知的 flattenerPreset `{name}` (High Resolution、Medium Resolution、Low Resolution 或已儲存的預設集：請參閱 flattener.presets.list)
 @msg	unknown format `{f}` (vcswatches, gpl, ase or css)	未知的格式 `{f}` (vcswatches、gpl、ase 或 css)
@@ -10666,13 +10590,10 @@ breakText	Glyphs	字符
 @msg	unknown graph type `{t}`	未知的圖表類型 `{t}`
 @msg	unknown grid colours `{name}` (one of {_1})	未知的格點顏色 `{name}` (應為 {_1} 其中之一)
 @msg	unknown gridType `{t}`	未知的 gridType `{t}`
-@msg	unknown highlight `{v}`	未知的 highlight `{v}`
 @msg	unknown intent `{i}`	未知的色彩比對方式 `{i}`
 @msg	unknown issue kind {id}	未知的問題種類 {id}
-@msg	unknown issue kind {v}	未知的問題種類 {v}
 @msg	unknown knockout state {k}	未知的去底狀態 {k}
 @msg	unknown language `{language}` (one of {_1})	未知的語言 `{language}` (應為 {_1} 其中之一)
-@msg	unknown language `{l}` (one of {_1})	未知的語言 `{l}` (應為 {_1} 其中之一)
 @msg	unknown method `{m}` ({_1})	未知的方法 `{m}` ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	未知的模式 `{other}` (gray、rgb、hsb、lab、cmyk 或 web)
 @msg	unknown mode `{other}` (mono|cmyk)	未知的模式 `{other}` (mono|cmyk)
@@ -10684,13 +10605,11 @@ breakText	Glyphs	字符
 @msg	unknown model `{other}` (keep, new or document)	未知的 model `{other}` (keep、new 或 document)
 @msg	unknown op {o}	未知的 op {o}
 @msg	unknown order `{o}`: toggle, front, forward, backward or back	未知的 order `{o}`：應為 toggle、front、forward、backward 或 back
-@msg	unknown overprints `{v}` (preserve, simulate or discard)	未知的 overprints `{v}` (preserve、simulate 或 discard)
 @msg	unknown panel	未知的面板
 @msg	unknown pieLegend `{v}` (none, standard or wedges)	未知的 pieLegend `{v}` (none、standard 或 wedges)
 @msg	unknown piePosition `{v}` (even, ratio or stacked)	未知的 piePosition `{v}` (even、ratio 或 stacked)
 @msg	unknown pieSort `{v}` (none, all or first)	未知的 pieSort `{v}` (none、all 或 first)
 @msg	unknown plate `{n}`	未知的色版 `{n}`
-@msg	unknown preference `{k}`	未知的偏好設定 `{k}`
 @msg	unknown profile {id} (see stroke.widthProfile.list)	未知的描述檔 {id} (請參閱 stroke.widthProfile.list)
 @msg	unknown proof target `{t}`	未知的校樣目標 `{t}`
 @msg	unknown quotes key `{k}` (double, single)	未知的 quotes 鍵 `{k}` (double、single)
@@ -10716,7 +10635,6 @@ breakText	Glyphs	字符
 @msg	value for `{var}` must match its variable kind	`{var}` 的值必須符合其變數種類
 @msg	variable `{_1}` is already defined	變數 `{_1}` 已定義
 @msg	variable `{name}` has no `trait`	變數 `{name}` 沒有 `trait`
-@msg	variable `{name}` is already defined	變數 `{name}` 已定義
 @msg	variable `{name}` is declared twice	變數 `{name}` 宣告了兩次
 @msg	variable `{to}` already exists	變數 `{to}` 已存在
 @msg	view is required	必須提供 view
@@ -10731,10 +10649,8 @@ breakText	Glyphs	字符
 @msg	x and y must be given together	x 和 y 必須一起提供
 @msg	zone needs an anchor: dock beside a panel with anchor, or in a new dock column with side (Start or End)	zone 需要 anchor：請以 anchor 停駐在面板旁，或以 side (Start 或 End) 停駐在新的停駐欄
 @msg	zoom must be positive	zoom 必須是正值
-@msg	{C}: no effect at index {list}	{C}：索引 {list} 處沒有效果
 @msg	{DEFAULT_PRESET} is protected and stays	{DEFAULT_PRESET} 受到保護，會保留
 @msg	{DEFAULT_PRESET} is protected: save the settings under another name	{DEFAULT_PRESET} 受到保護：請以其他名稱儲存設定
-@msg	{LABEL} produced an empty result	{LABEL} 產生了空的結果
 @msg	{_1} MB of document, at most {_2} MB	文件為 {_1} MB，上限為 {_2} MB
 @msg	{_1} MB of images, at most {_2} MB	影像為 {_1} MB，上限為 {_2} MB
 @msg	{_1} bytes of RGBA data for a {width} × {height} image	{width} × {height} 影像的 RGBA 資料為 {_1} 位元組
@@ -10757,19 +10673,16 @@ breakText	Glyphs	字符
 @msg	{_1}: belongs to another account	{_1}：屬於另一個帳戶
 @msg	{_1}: not a folder of its own	{_1}：不是獨立的資料夾
 @msg	{_1}: not a plain file	{_1}：不是一般檔案
-@msg	{dest}: {e}	{dest}：{e}
 @msg	{doc} has no folder	{doc} 沒有資料夾
 @msg	{file} isn't linked	{file} 不是連結的檔案
 @msg	{folder} is not a package folder	{folder} 不是封裝資料夾
 @msg	{folder}: more than {max} files and folders	{folder}：超過 {max} 個檔案和資料夾
-@msg	{folder}: {e}	{folder}：{e}
 @msg	{g} is not a Live Paint group	{g} 不是即時上色群組
 @msg	{id} is not a slice	{id} 不是切片
 @msg	{key} must be 0–{MAX_ADD_AROUND} pt	{key} 必須是 0–{MAX_ADD_AROUND} pt
 @msg	{key} must be [x,y]	{key} 必須是 [x,y]
 @msg	{key} must be a percentage {min}..100	{key} 必須是 {min}..100 的百分比
 @msg	{key} must be a positive number, not {n}	{key} 必須是正數，而非 {n}
-@msg	{key} must be a positive number, not {v}	{key} 必須是正數，而非 {v}
 @msg	{key} must be one of {_1}	{key} 必須是 {_1} 其中之一
 @msg	{key} must be {_1}, got {s}	{key} 必須是 {_1}，收到 {s}
 @msg	{key} must name a floating panel	{key} 必須指定浮動面板
@@ -10782,9 +10695,7 @@ breakText	Glyphs	字符
 @msg	{k} is too long (at most {MAX_TEXT} characters)	{k} 過長 (最多 {MAX_TEXT} 個字元)
 @msg	{k} must be > 0	{k} 必須 > 0
 @msg	{k} must be a number (pt) or a length such as "210 mm"	{k} 必須是數字 (pt) 或 "210 mm" 這類長度
-@msg	{k} must be a number from {min} to {max}	{k} 必須是 {min} 到 {max} 之間的數字
 @msg	{k} must be a number or "auto"	{k} 必須是數字或 "auto"
-@msg	{k} must be a string	{k} 必須是字串
 @msg	{k} must be text	{k} 必須是文字
 @msg	{k} must be true or false	{k} 必須是 true 或 false
 @msg	{k} must be {{size?, position?}}	{k} 必須是 {{size?, position?}}
@@ -10796,7 +10707,6 @@ breakText	Glyphs	字符
 @msg	{name} is built in and can't be deleted	{name} 是內建項目，無法刪除
 @msg	{name}: CRC or size mismatch	{name}：CRC 或大小不相符
 @msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}：只能讀取此 Affinity 檔案的內嵌預視；請使用「檔案 › 開啟」查看它及其警告，或在置入前先從 Affinity 匯出 SVG 或 PDF
-@msg	{name}: {e}	{name}：{e}
 @msg	{native}; its embedded preview can't be read either ({e})	{native}；其內嵌預視也無法讀取 ({e})
 @msg	{std} files are CMYK, and the file would have colours in {_1}	{std} 檔案為 CMYK，而檔案中會有 {_1} 的顏色
 @msg	{std} files embed their fonts, and the file would have one that isn't	{std} 檔案會內嵌字體，而檔案中會有一個未內嵌的字體

@@ -3187,7 +3187,6 @@ liquify-list-end	{0}, {1}	{0} και {1}
 @msg	`{name}` isn't a colour swatch	Το `{name}` δεν είναι δείγμα χρώματος
 @msg	a process color can't colorize a grayscale image with transparency: use a spot color, black or white	ένα χρώμα τετραχρωμίας δεν μπορεί να χρωματίσει εικόνα κλίμακας του γκρι με διαφάνεια: χρησιμοποιήστε πλακάτο χρώμα, μαύρο ή λευκό
 @msg	`{path}` must be a bool or an object of bools	Το `{path}` πρέπει να είναι λογική τιμή ή αντικείμενο λογικών τιμών
-@msg	`{s}` is not a colour (#rrggbb or a preset name)	Το `{s}` δεν είναι χρώμα (#rrggbb ή όνομα προεπιλογής)
 @msg	`{tool}` isn't a Liquify tool	Το `{tool}` δεν είναι εργαλείο ρευστοποίησης
 @msg	`{tool}` isn't a freehand tool	Το `{tool}` δεν είναι εργαλείο ελεύθερης σχεδίασης
 @msg	`{to}` is not an available name	Το `{to}` δεν είναι διαθέσιμο όνομα
@@ -5617,7 +5616,6 @@ digits	Malayalam	Μαλαγιάλαμ
 @msg	no app to open files here	δεν υπάρχει εφαρμογή για άνοιγμα αρχείων εδώ
 @msg	no artboard	δεν υπάρχει πίνακας σχεδίασης
 @msg	no artboard {i} (0-based; the document has {_1})	δεν υπάρχει πίνακας σχεδίασης {i} (αρίθμηση από 0· το έγγραφο περιέχει {_1})
-@msg	no artboard {i} (0-based; the document has {count})	δεν υπάρχει πίνακας σχεδίασης {i} (αρίθμηση από 0· το έγγραφο περιέχει {count})
 @msg	no artboards named	δεν υπάρχουν ονομασμένοι πίνακες σχεδίασης
 @msg	no artwork	δεν υπάρχει σχέδιο
 @msg	no blend options	δεν υπάρχουν επιλογές ανάμειξης
@@ -5629,7 +5627,6 @@ digits	Malayalam	Μαλαγιάλαμ
 @msg	no catalog	δεν υπάρχει κατάλογος
 @msg	no changes since the last save	δεν υπάρχουν αλλαγές μετά την τελευταία αποθήκευση
 @msg	no clock to keep a heartbeat by	δεν υπάρχει ρολόι για τον παλμό διατήρησης σύνδεσης
-@msg	no colour group `{g}`	δεν υπάρχει ομάδα χρωμάτων `{g}`
 @msg	no cross-reference table	δεν υπάρχει πίνακας διασταυρούμενων αναφορών
 @msg	no current layer	δεν υπάρχει τρέχον επίπεδο
 @msg	no data	δεν υπάρχουν δεδομένα
@@ -5651,7 +5648,6 @@ digits	Malayalam	Μαλαγιάλαμ
 @msg	no free recovery area	δεν υπάρχει ελεύθερη περιοχή ανάκτησης
 @msg	no gradient stop or freeform point is selected	δεν έχει επιλεγεί σημείο χρώματος ντεγκραντέ ή σημείο ελεύθερης μορφής
 @msg	no graphic style `{name}`	δεν υπάρχει στυλ γραφικών `{name}`
-@msg	no graphic style `{n}`	δεν υπάρχει στυλ γραφικών `{n}`
 @msg	no interaction in progress	δεν υπάρχει αλληλεπίδραση σε εξέλιξη
 @msg	no key object	δεν υπάρχει βασικό αντικείμενο
 @msg	Align to Key Object isn't available with the Artboard tool	η «Στοίχιση ως προς το βασικό αντικείμενο» δεν είναι διαθέσιμη με το εργαλείο πίνακα σχεδίασης
@@ -5662,12 +5658,10 @@ digits	Malayalam	Μαλαγιάλαμ
 @msg	art painted with `{name}` can't be its tile	σχέδιο βαμμένο με `{name}` δεν μπορεί να είναι το πλακίδιό του
 @msg	no perspective grid preset named `{name}`	δεν υπάρχει προεπιλογή πλέγματος προοπτικής με όνομα `{name}`
 @msg	no plug-in {0} is installed	δεν είναι εγκατεστημένο το πρόσθετο {0}
-@msg	no plug-in {id} is installed	δεν είναι εγκατεστημένο το πρόσθετο {id}
 @msg	no point {i} (the gradient has {_1})	δεν υπάρχει σημείο {i} (το ντεγκραντέ περιέχει {_1})
 @msg	no preset editor	δεν υπάρχει επεξεργαστής προεπιλογών
 @msg	no previous transform	δεν υπάρχει προηγούμενος μετασχηματισμός
 @msg	no print preset named `{base}`	δεν υπάρχει προεπιλογή εκτύπωσης με όνομα `{base}`
-@msg	no print preset named `{name}`	δεν υπάρχει προεπιλογή εκτύπωσης με όνομα `{name}`
 @msg	no print service	δεν υπάρχει υπηρεσία εκτύπωσης
 @msg	no revert command	δεν υπάρχει εντολή επαναφοράς
 @msg	no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)	δεν υπάρχει αποθηκευμένη προεπιλογή PDF με όνομα `{name}` (οι ενσωματωμένες προεπιλογές είναι μόνο για ανάγνωση: δημιουργήστε νέα από αυτές)
@@ -5809,7 +5803,6 @@ digits	Malayalam	Μαλαγιάλαμ
 @msg	the SVG's style sheets take too long to match	η αντιστοίχιση των φύλλων στυλ του SVG διαρκεί πολύ
 @msg	the SVG's styles expand to more than {0} MB	τα στυλ του SVG επεκτείνονται σε περισσότερα από {0} MB
 @msg	scale must be a number from {_1} to {_2}, not {_3}	το scale πρέπει να είναι αριθμός από {_1} έως {_2}, όχι {_3}
-@msg	scale must be a number from {_1} to {_2}, not {s}	το scale πρέπει να είναι αριθμός από {_1} έως {_2}, όχι {s}
 @msg	select (or target) objects whose appearance isn't basic	επιλέξτε (ή στοχεύστε) αντικείμενα των οποίων η εμφάνιση δεν είναι βασική
 @msg	select a Live Paint group	επιλέξτε ομάδα δυναμικής βαφής
 @msg	select a blend	επιλέξτε ανάμειξη
@@ -5984,7 +5977,6 @@ digits	Malayalam	Μαλαγιάλαμ
 @msg	unknown preset `{name}`: not a built-in or saved preset (see imageTrace.presets)	άγνωστη προεπιλογή `{name}`: δεν είναι ενσωματωμένη ούτε αποθηκευμένη (δείτε imageTrace.presets)
 @msg	unknown side `{other}` (left|right|top|bottom)	άγνωστη πλευρά `{other}` (left|right|top|bottom)
 @msg	unknown tool `{tool}`	άγνωστο εργαλείο `{tool}`
-@msg	unknown tool `{t}`	άγνωστο εργαλείο `{t}`
 @msg	unknown tool or command `{key}`	άγνωστο εργαλείο ή εντολή `{key}`
 @msg	unknown workspace (one of {_1})	άγνωστος χώρος εργασίας (ένας από τους {_1})
 @msg	unsupported: {0}	δεν υποστηρίζεται: {0}
@@ -6008,7 +6000,6 @@ variable-list-end	{0}, {1}	{0} και {1}
 @msg	workspace name can't be empty	το όνομα χώρου εργασίας δεν μπορεί να είναι κενό
 @msg	x and y must be finite	τα x και y πρέπει να είναι πεπερασμένα
 @msg	{C}: no effect at index {from}	{C}: δεν υπάρχει εφέ στον δείκτη {from}
-@msg	{_1} failed: {e}	η ενέργεια {_1} απέτυχε: {e}
 @msg	{_1} files can be opened but not written (see document.formats)	τα αρχεία {_1} μπορούν να ανοιχτούν αλλά όχι να αποθηκευτούν (δείτε document.formats)
 @msg	{_1} files are written by file.saveAsTemplate	τα αρχεία {_1} αποθηκεύονται με το file.saveAsTemplate
 @msg	{_1} font families available	{_1} διαθέσιμες οικογένειες γραμματοσειρών
@@ -6040,7 +6031,6 @@ variable-list-end	{0}, {1}	{0} και {1}
 @msg	Couldn't paste: the document it was pasted in was closed	Δεν ήταν δυνατή η επικόλληση: το έγγραφο στο οποίο γινόταν η επικόλληση έκλεισε
 @msg	Saved {path} with {_1} note(s): {first}	Αποθηκεύτηκε το {path} με {_1} σημειώσεις: {first}
 @msg	Exported {what} with {_1} note(s): {first}	Εξήχθη το {what} με {_1} σημειώσεις: {first}
-@msg	Exported {what}	Εξήχθη: {what}
 @msg	Saved {n} files beside {path}	Αποθηκεύτηκαν {n} αρχεία δίπλα στο {path}
 @msg	Saving	Αποθήκευση σε εξέλιξη
 @msg	Saving {_1}	Αποθήκευση {_1}
@@ -6538,7 +6528,6 @@ variable-list-end	{0}, {1}	{0} και {1}
 @msg	each of `{GRAPHICS}` needs `symbol`, the name of a symbol	κάθε στοιχείο του `{GRAPHICS}` χρειάζεται `symbol`, το όνομα ενός συμβόλου
 @msg	`{GRAPHICS}` face must be front, back or side	το face του `{GRAPHICS}` πρέπει να είναι front, back ή side
 @msg	`{GRAPHICS}` {key} must be a number from {lo} to {hi}	το {key} του `{GRAPHICS}` πρέπει να είναι αριθμός από {lo} έως {hi}
-@msg	`{GRAPHICS}` must be an array	το `{GRAPHICS}` πρέπει να είναι πίνακας
 @msg	Graphics map onto the Plane, Extrude, Revolve and Inflate object types	Τα γραφικά αντιστοιχίζονται στους τύπους αντικειμένου Επίπεδο, Εξώθηση, Περιστροφή γύρω από άξονα και Φούσκωμα
 @msg	Revolve maps graphics onto its side: map them onto the front	Η Περιστροφή γύρω από άξονα αντιστοιχίζει τα γραφικά στην πλευρική της επιφάνεια: αντιστοιχίστε τα στην μπροστινή όψη
 @msg	Inflate maps graphics onto its front and back, not onto a side	Το Φούσκωμα αντιστοιχίζει τα γραφικά στην μπροστινή και την πίσω όψη, όχι σε πλευρική επιφάνεια
@@ -7547,7 +7536,6 @@ axis	Y Axis	Άξονας Y
 @msg	`name` must be 1-64 printable characters	το `name` πρέπει να έχει 1-64 εκτυπώσιμους χαρακτήρες
 @msg	`version`, `description` or `author` is too long	το `version`, το `description` ή το `author` είναι πολύ μεγάλο
 @msg	`warnings` must be a list of strings	το `warnings` πρέπει να είναι λίστα συμβολοσειρών
-@msg	`{k}` must be one of {_1}	το `{k}` πρέπει να είναι ένα από τα {_1}
 @msg	`{k}` must be {what}	το `{k}` πρέπει να είναι {what}
 @msg	an exporter declares 1 to {MAX_EXTENSIONS} `extensions`	ένα πρόσθετο εξαγωγής δηλώνει 1 έως {MAX_EXTENSIONS} `extensions`
 @msg	at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`	το πολύ {MAX_UNGROUPED} παράμετροι εκτός ομάδων: δώστε στις υπόλοιπες ένα `group`
@@ -7569,7 +7557,6 @@ axis	Y Axis	Άξονας Y
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} parameters	ένας τύπος συνάρτησης υπερβαίνει το όριο των {MAX_FUNC_TYPE_VALUES} παραμέτρων
 @msg	a function type exceeds the limit of {MAX_FUNC_TYPE_VALUES} results	ένας τύπος συνάρτησης υπερβαίνει το όριο των {MAX_FUNC_TYPE_VALUES} αποτελεσμάτων
 @msg	parameter `{k}`: {what}	παράμετρος `{k}`: {what}
-@msg	parameter `{name}`: {what}	παράμετρος `{name}`: {what}
 @msg	plug-in parameters must be a JSON object	οι παράμετροι του προσθέτου πρέπει να είναι αντικείμενο JSON
 @msg	the module must export its linear memory as `memory`	η λειτουργική μονάδα πρέπει να εξάγει τη γραμμική της μνήμη ως `memory`
 @msg	the module must export `{name}` with the type {signature}	η λειτουργική μονάδα πρέπει να εξάγει το `{name}` με τον τύπο {signature}
@@ -7592,7 +7579,6 @@ axis	Y Axis	Άξονας Y
 @msg	{_1} is not a file	το {_1} δεν είναι αρχείο
 @msg	{_1} is {_2} bytes (limit {_3})	το {_1} έχει {_2} byte (όριο {_3})
 @msg	{_1} objects (limit {MAX_OBJECTS})	{_1} αντικείμενα (όριο {MAX_OBJECTS})
-@msg	{at}: {msg}	{at}: {msg}
 @msg	{what} points outside memory	το {what} δείχνει εκτός μνήμης
 @msg	`angle` must be a number	το `angle` πρέπει να είναι αριθμός
 @msg	`aspect` must be from 0.01 to 100	το `aspect` πρέπει να είναι από 0.01 έως 100
@@ -8503,7 +8489,6 @@ anchor	Points:	Σημεία:
 @msg	`t` must be from 0 to 1	Το `t` πρέπει να είναι από 0 έως 1
 @msg	`segment` must be "straight" or "curved"	Το `segment` πρέπει να είναι "straight" ή "curved"
 @msg	`mode` must be "free", "keepAngles" or "symmetric"	Το `mode` πρέπει να είναι "free", "keepAngles" ή "symmetric"
-@msg	`{key}` must be [x, y]	Το `{key}` πρέπει να είναι [x, y]
 
 # Unit Converter add-on (Object › Plug-ins › Unit Converter): its panel.
 	Unit Converter	Μετατροπέας μονάδων
@@ -8531,7 +8516,6 @@ anchor	Points:	Σημεία:
 	Composition	Σύνθεση
 	Horizontal Scale	Οριζόντια κλίμακα
 	Vertical Scale	Κατακόρυφη κλίμακα
-@msg	{label} must be a number from {min} to {max}	Το {label} πρέπει να είναι αριθμός από {min} έως {max}
 @msg	{label} must be a whole number from {min} to {max}	Το {label} πρέπει να είναι ακέραιος αριθμός από {min} έως {max}
 	Character Color	Χρώμα χαρακτήρων
 	OpenType Features	Χαρακτηριστικά OpenType
@@ -9031,14 +9015,12 @@ breakText	Glyphs	Γλύφοι
 	Not Aligned to Pixel Grid	Μη στοιχισμένα στο πλέγμα εικονοστοιχείων
 @msg	only paths and compound paths can be aligned to the pixel grid	μόνο διαδρομές και σύνθετες διαδρομές μπορούν να στοιχιστούν στο πλέγμα εικονοστοιχείων
 @msg	side is left or right, not `{s}`	το side είναι left ή right, όχι `{s}`
-@msg	side is left or right, not `{v}`	το side είναι left ή right, όχι `{v}`
 @msg	order is a whole number from 0 to {others}, not `{v}`	το order είναι ακέραιος αριθμός από 0 έως {others}, όχι `{v}`
 @msg	toolbar (a toolbar's name) must be a string	το toolbar (το όνομα μιας γραμμής εργαλείων) πρέπει να είναι συμβολοσειρά
 @msg	no toolbar named `{name}`	δεν υπάρχει γραμμή εργαλείων με όνομα `{name}`
 @msg	toolbar name can't be empty	το όνομα της γραμμής εργαλείων δεν μπορεί να είναι κενό
 @msg	a toolbar name has at most {MAX_NAME} characters	ένα όνομα γραμμής εργαλείων έχει το πολύ {MAX_NAME} χαρακτήρες
 @msg	there is already a toolbar named `{name}`	υπάρχει ήδη γραμμή εργαλείων με όνομα `{name}`
-@msg	there is already a toolbar named `{to}`	υπάρχει ήδη γραμμή εργαλείων με όνομα `{to}`
 @msg	a workspace keeps at most {MAX} toolbars	ένας χώρος εργασίας κρατά το πολύ {MAX} γραμμές εργαλείων
 @msg	name (a toolbar's name) must be a string	το name (το όνομα μιας γραμμής εργαλείων) πρέπει να είναι συμβολοσειρά
 @msg	name (a toolbar's name) is required	απαιτείται το name (το όνομα μιας γραμμής εργαλείων)
@@ -9225,7 +9207,6 @@ breakText	Glyphs	Γλύφοι
 @msg	color book version {version} isn't supported (only 1)	η έκδοση {version} του βιβλίου χρωμάτων δεν υποστηρίζεται (μόνο 1)
 @msg	color books in color space {other} aren't supported (only RGB, CMYK and Lab)	τα βιβλία χρωμάτων στον χρωματικό χώρο {other} δεν υποστηρίζονται (μόνο RGB, CMYK και Lab)
 @msg	file name too long to zip: {_1}	το όνομα αρχείου είναι πολύ μεγάλο για συμπίεση zip: {_1}
-@msg	file name too long to zip: {name}	το όνομα αρχείου είναι πολύ μεγάλο για συμπίεση zip: {name}
 @msg	freeform line {i}: {e}	γραμμή ελεύθερης μορφής {i}: {e}
 @msg	freeform point {i}: {e}	σημείο ελεύθερης μορφής {i}: {e}
 @msg	give `{key}` or `{other}`, not both	δώστε `{key}` ή `{other}`, όχι και τα δύο

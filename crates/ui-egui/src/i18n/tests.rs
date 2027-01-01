@@ -323,6 +323,12 @@ fn russian_messages_translate_with_and_without_their_optional_parts() {
     );
     let (skipped, skipped_ru) = ("; installed fonts not fully compared: 2", "; установленные шрифты, сравненные не полностью: 2");
     for (english, russian) in [
+        ("unknown plate `Gold`", "неизвестная пластина `Gold`"),
+        ("unknown plate `Gold` (a placed file could not be read)", "неизвестная пластина `Gold` (не удалось прочитать размещённый файл)"),
+        (
+            "unknown plate `Gold` (a placed file has not been read, and `readFiles` is false)",
+            "неизвестная пластина `Gold` (размещённый файл не прочитан, а `readFiles` имеет значение false)",
+        ),
         ("the plot is empty", "чертёж для плоттера пуст"),
         ("the plot of artboard 2 is empty", "чертёж монтажной области 2 для плоттера пуст"),
         (
@@ -386,6 +392,37 @@ fn russian_messages_translate_with_and_without_their_optional_parts() {
         (format!("{no_match}{limit}{skipped}").as_str(), format!("{no_match_ru}{limit_ru}{skipped_ru}").as_str()),
     ] {
         assert_eq!(message(lang("ru"), english), russian);
+    }
+}
+
+/// The warning for an external reference that is left out shows in Russian for each reason, and the reference and its
+/// path stay as the drawing names them, also when the path reads like a message.
+#[test]
+fn the_reasons_for_a_left_out_external_reference_translate() {
+    let changed = vectorcraft_doc::source::SourceError::Changed.to_string();
+    for (path, why, russian) in [
+        ("plan.dxf", " wasn't found", "внешняя ссылка `Plan` (plan.dxf) не найдена: она пропущена"),
+        ("plan (2).dxf", " wasn't found", "внешняя ссылка `Plan` (plan (2).dxf) не найдена: она пропущена"),
+        ("nothing is selected", " wasn't found", "внешняя ссылка `Plan` (nothing is selected) не найдена: она пропущена"),
+        ("plan.dxf", " is past the 256 MB allowance", "внешняя ссылка `Plan` (plan.dxf) превышает допустимый объём 256 МБ: она пропущена"),
+        ("plan.dwg", " needs more memory than is free", "внешней ссылке `Plan` (plan.dwg) нужно больше памяти, чем свободно: она пропущена"),
+        (
+            "plan.dwg",
+            " isn't a drawing that can be read",
+            "внешняя ссылка `Plan` (plan.dwg) не является чертежом, который можно прочитать: она пропущена",
+        ),
+        (
+            "plan.dwg",
+            ": the drawing can't be read: os error 5",
+            "внешняя ссылка `Plan` (plan.dwg): невозможно прочитать чертёж: os error 5: она пропущена",
+        ),
+        (
+            "plan.dwg",
+            format!(": {changed}").as_str(),
+            "внешняя ссылка `Plan` (plan.dwg): файл был изменён или удалён во время чтения: откройте его снова: она пропущена",
+        ),
+    ] {
+        assert_eq!(message(lang("ru"), &format!("the external reference `Plan` ({path}){why}: it is left out")), russian);
     }
 }
 

@@ -61,7 +61,8 @@ commands:
                   command needs and a test leaves out, on an id that a test runs and no command has,
                   and on a params text that cannot be read
   catalog-rows    check the language catalogs for the rows that tests need: fail on a string in a list such as
-                  UI_STRINGS that a catalog has no row for (xtask/src/test_lint/catalog_rows.rs)
+                  UI_STRINGS that a catalog has no row for, and on a message row that differs from an earlier
+                  one only in the names of its placeholders (xtask/src/test_lint/catalog_rows.rs)
   icons           check the icons of the command buttons a toolbar can hold, the panels, the effects and the option
                   buttons: fail on a button without one, on an icon that is missing, unused or shared, and on a
                   drawing in assets/icons that is too small or larger than its box (xtask/src/test_lint/icons.rs)
