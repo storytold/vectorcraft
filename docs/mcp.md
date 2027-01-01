@@ -3636,6 +3636,7 @@ SVG writes pattern fills and strokes as repeating `<pattern>` definitions, or wa
 tile art (gray when it cannot pick a color) when nesting goes too deep, finding the copies for one period needs
 more tiles than a fill places, or writing the tiles would take the file past 10,000,000 objects and points in them.
 A period with at most 36 copies of the art doesn't count toward that number unless other tiles hold the pattern.
+The color is the one that the art has without its raster effects, which are images in the file.
 Such a pattern whose art paints nothing is written as `none`, with the warning only when hidden layers are kept.
 
 Symbols export as one `<symbol>` with a `<use>` per instance. An instance the def can't stand for is written as its
@@ -4179,7 +4180,8 @@ A `security` password encrypts the file (RC4 40-bit at PDF 1.3, RC4 128-bit at 1
 Pattern fills and strokes are written as their tiles clipped to the area they paint (a stroke's outline, with its
 dashes, caps, profile, arrowheads and alignment). PDF export warns and uses one color from the tile art (gray
 when it cannot pick a color) when patterns are nested past the limit, need more tiles than a fill places, or
-would take the page past 10,000,000 objects and points in the tiles. When the object that the color comes from, or a group
+would take the page past 10,000,000 objects and points in the tiles. That color is the one that the art has without its
+raster effects, which are images in the file. When the object that the color comes from, or a group
 around it in the tile, has Isolate Blending on, the blend mode of its fills and strokes does not reach the art below that
 color. Neither does their overprint, except in PDF 1.3 and on flattened pages that keep overprinting as a setting. A
 pattern written as a PDF tiling pattern whose period holds at most 36 copies of the art doesn't count toward that
@@ -15403,9 +15405,10 @@ objects, and those with raster effects while `preserveSpotColors` of `document.r
 document's. Flattening gives that warning: a file or print job that keeps its transparency live makes the images of
 raster effects by the same settings without one. PDF export warns when an image with spot plates that have a spot swatch
 of their ink's name is written without them, in a PDF/A file, in a file whose colors are converted to RGB, or because
-the image has a color profile of its own, is written with its opacity mask as its alpha (a mask that is not inverted and
-is a grayscale image on the same pixels), can't be read, holds more inks than a DeviceN color space, or takes more than
-2 GB (512 MB in the web app) at one byte a pixel for each ink it is written in.
+the image has a color profile of its own, has plates that can't be read, holds more inks than a DeviceN color space, or
+takes more than 2 GB (512 MB in the web app) at one byte a pixel for each ink it is written in. An image that can't be
+decoded at all is left out with the warning for that alone. An image in the art of an opacity mask is written in its
+composite colors, whose brightness masks, without a warning.
 A region and the image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
 the edges they share in viewers that antialias. A region stops 0.25 pt inside the outer edge of those over it, and the
 image stops one of its pixels inside when that is more. Where two objects meet inside a pixel of the image, on an
@@ -23822,10 +23825,11 @@ inks of objects that shadows, glows, Feather, nonlinear Gaussian Blur, Radial Bl
 ([Spot colors and transparency](https://helpx.adobe.com/illustrator/using/effects.html)). Each ink becomes an image
 colorized with its swatch, multiplied over an image of the process colors, in one group, with an opacity mask where the
 object is see-through. An object in one solid spot ink
-is that ink's image alone in the group. VectorCraft makes one process-color image instead when the object has another
-raster effect (including linear Gaussian Blur), a 3D effect, a color adjustment, a brush stroke, a color mask or a placed
-document, or a blending mode other than Normal, Multiply, Darken or Color Burn inside it. Print separations make
-no exception for the blending mode when every spot ink of the object prints on a plate of its own; the other
+is that ink's image alone in the group. The spot plates of an image, such as a placed DCS file, count as art in their inks
+when those have a spot swatch of the same name, but in an opacity mask the image shows its composite colors. VectorCraft
+makes one process-color image instead when the object has another raster effect (including linear Gaussian Blur), a 3D
+effect, a color adjustment, a brush stroke, a color mask or a placed document, or a blending mode other than Normal,
+Multiply, Darken or Color Burn inside it. Print separations make no exception for the blending mode when every spot ink of the object prints on a plate of its own; the other
 exceptions stay. The images of such an object show its overprints: an overprinting fill, stroke or character leaves the
 spot inks below it, and one without process ink leaves the process colors below it. A solid tint of a spot ink still
 replaces the tint of that ink below it, and process colors the process colors below them. When a symbol instance
@@ -23839,7 +23843,8 @@ blend whose steps and copies do not all fit is past the limits as a whole, and l
 A partial stain past the limits mixes the amounts of each ink, so a spot ink can print where the mixed color has none; PDF
 export and print warn about it when the image is on a page. Opacity masks inside the
 rasterized art that use symbols, patterns, brush strokes or placed documents also use this fallback. Shadows and outer
-glows under vector art, and the images in SVG, are in process colors. With it off, every image is in process colors.
+glows under vector art, and the images in SVG, EMF, WMF and PICT files, are in process colors. With it off, every image is
+in process colors.
 
 PDF export renders the raster effects of every kind of object this way (paths, groups, layers, type,
 images, symbol instances, live objects, and those in enabled opacity masks, symbols and pattern tiles; a disabled opacity mask is not drawn, so its art keeps its effects and makes no image): shadows and outer glows

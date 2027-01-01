@@ -267,7 +267,7 @@ pub(super) fn in_rip_document(doc: &Document, set: &PrintSettings) -> Document {
     let mut brush_symbols = BTreeMap::new();
     let layers = d.layers.iter_mut().map(|n| (None, n));
     let symbols = d.symbols.iter_mut().map(|s| (Some(s.name.as_str()), &mut s.art));
-    let tiles = d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()).map(|n| (None, n));
+    let tiles = d.patterns.iter_mut().flat_map(|p| p.color_roots_mut()).map(|n| (None, n));
     for (symbol, n) in layers.chain(symbols).chain(tiles).chain(placed.iter_mut().map(|(_, n)| (None, n))) {
         keep_mask_pixels(n, &mut masks);
         let stamped = symbol.filter(|_| keep_stamp_symbols);
@@ -924,7 +924,7 @@ impl<'m, 'a> IsolatedCopies<'m, 'a> {
             return false;
         }
         if self.spot_ink {
-            for n in &mut tile.art {
+            for n in tile.color_roots_mut() {
                 tree_blends_on_spot_ink(Arc::make_mut(n));
             }
         }
@@ -1528,7 +1528,7 @@ impl<'a> Separator<'a> {
         if spot_ink {
             // Before the isolated copies and the overprints: paint whose mode becomes Normal overprints
             // as any other.
-            let definitions = d.symbols.iter_mut().map(|s| &mut s.art).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()));
+            let definitions = d.symbols.iter_mut().map(|s| &mut s.art).chain(d.patterns.iter_mut().flat_map(|p| p.color_roots_mut()));
             for n in d.layers.iter_mut().chain(definitions).chain(placed.iter_mut().map(|(_, art)| art)) {
                 tree_blends_on_spot_ink(Arc::make_mut(n));
             }
@@ -1557,7 +1557,7 @@ impl<'a> Separator<'a> {
             .chain(d.symbols.iter_mut().enumerate().map(|(i, s)| (Some(s.name.as_str()), &mut s.art, (false, false), i >= symbol_count)))
             .chain(d.patterns.iter_mut().enumerate().flat_map(|(i, p)| {
                 let (copy, overprints) = (i >= pattern_count, copies.contains(p.name.as_str()));
-                p.art.iter_mut().map(move |n| (None, n, (true, overprints), copy))
+                p.color_roots_mut().map(move |n| (None, n, (true, overprints), copy))
             }))
             .chain(placed.iter_mut().enumerate().map(|(i, (key, n))| (None, n, (false, files.contains(key)), i >= placed_count)));
         for (symbol, n, (tile, overprinted), inside) in nodes {
@@ -1859,9 +1859,9 @@ fn keep_mask_pixels(n: &mut Arc<Node>, masks: &mut MaskArt<'_>) {
 
 /// Keeps opacity masks drawing with the original art of definitions affected by simulation.
 pub(super) fn keep_mask_definitions(source: &Document, d: &mut Document) {
-    let unchanged = |a: &[Arc<Node>], b: &[Arc<Node>]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b));
+    let unchanged = |a: &PatternDef, b: &PatternDef| a.color_roots().map(Arc::as_ptr).eq(b.color_roots().map(Arc::as_ptr));
     let symbols = source.symbols.iter().zip(&d.symbols).filter(|(a, b)| !Arc::ptr_eq(&a.art, &b.art)).map(|(a, _)| a.name.clone());
-    let patterns = source.patterns.iter().zip(&d.patterns).filter(|(a, b)| !unchanged(&a.art, &b.art)).map(|(a, _)| a.name.clone());
+    let patterns = source.patterns.iter().zip(&d.patterns).filter(|(a, b)| !unchanged(a, b)).map(|(a, _)| a.name.clone());
     let source_placed = source.placed_art();
     let replaced: BTreeSet<_> = d.replaced_placed_art().into_iter().map(|(key, _)| key).collect();
     let files = source_placed.iter().filter(|(key, art)| replaced.contains(key) && art.has_overprint()).map(|(key, _)| key.clone());
@@ -2399,7 +2399,7 @@ impl<'a> MaskArt<'a> {
                 copy_symbol_metadata(self.doc, d, &source, &symbol.name);
                 d.symbols.push(symbol);
             } else if let Some(mut pattern) = self.pending_patterns.pop() {
-                for art in &mut pattern.art {
+                for art in pattern.color_roots_mut() {
                     self.prepare_copy(art);
                 }
                 d.patterns.push(pattern);
@@ -3098,6 +3098,48 @@ mod mask_tests {
         assert!(cyan.overprint && matches!(cyan.paint, Paint::Solid { .. }), "{cyan:?}");
         let magenta = stand_in("Magenta").unwrap();
         assert!(magenta.overprint && magenta.paint.is_none(), "{magenta:?}");
+    }
+
+    /// The paint kept for a pattern whose art became an image separates as the art it is from does: with its
+    /// inks on their plates, those that a gradient stop mixes too, and still overprinting on the others, also
+    /// where a gradient starts in the white that Discard White Overprint knocks out of a solid paint.
+    #[test]
+    fn plates_separate_the_stand_in_paint_kept_for_a_pattern() {
+        use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop, Swatch};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let plates = |tile: &PatternDef| {
+            let mut d = Document::new(100.0, 100.0);
+            d.color_mode = ColorMode::Cmyk;
+            d.setup.discard_white_overprint = true;
+            let orange = Paint::solid(Color::cmyk(0.0, 0.6, 1.0, 0.0));
+            d.swatches.push(Swatch { name: "Ink".into(), paint: orange, global: true, spot: true });
+            d.patterns.push(tile.clone());
+            let separator = Separator::new(&d, &PrintSettings::default(), false);
+            ["Cyan", "Magenta", "Ink"].map(|plate| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true, &|_| false).unwrap())
+        };
+        let (swatch, plated) = (Some("Ink".into()), Some([0.5, 0.0, 0.0, 0.0]));
+        let mix = GradientStop { swatch, tint: 0.5, plates: plated, ..GradientStop::new(0.0, Color::cmyk(0.5, 0.3, 0.5, 0.0)) };
+        let ramp = |stops: Vec<GradientStop>| Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let mixed = ramp(vec![mix.clone(), GradientStop { offset: 1.0, ..mix }]);
+        let [white, magenta] = [0.0, 1.0].map(|m| GradientStop::new(m, Color::cmyk(0.0, m, 0.0, 0.0)));
+        for (paint, inked) in [
+            (Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.0)), [true, false, false]),
+            (mixed, [true, false, true]),
+            (ramp(vec![white, magenta]), [false, true, false]),
+        ] {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut square = Node::path(NodeId(901), shape, Appearance::basic(paint, Paint::None, 0.0));
+            square.appearance.fill_mut().unwrap().overprint = true;
+            let drawn = PatternDef::new("Tile", vec![Arc::new(square)]);
+            let mut kept = drawn.clone();
+            kept.stand_in_art = drawn.art_to_stand_in(&|_| false);
+            kept.art.clear();
+            let expected = plates(&drawn);
+            let looks = expected.each_ref().map(|found| (!found.paint.is_none(), found.overprint));
+            assert_eq!(looks, inked.map(|ink| (ink, true)), "{expected:?}");
+            assert_eq!(plates(&kept), expected);
+        }
     }
 
     /// The overprinting fill of a clipping path counts on the plates it puts no ink on too, before the
@@ -3898,6 +3940,32 @@ mod mask_tests {
         assert_eq!((blend(symbol), blend("Chip")), (BlendMode::Normal, BlendMode::Darken));
         assert!(!art(symbol).has_overprint());
         assert_eq!(art(symbol).id, art("Chip").id, "random effects in the copy draw as in its source");
+    }
+
+    /// The paint kept for a pattern whose art became an image simulates its overprint on the page, and is
+    /// plain in the copy of the pattern for an opacity mask.
+    #[test]
+    fn simulated_overprints_leave_the_paint_kept_for_the_pattern_of_a_mask() {
+        let mut tile = PatternDef::new("Tile", vec![square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), true)]);
+        tile.stand_in_art = tile.art_to_stand_in(&|_| false);
+        tile.art.clear();
+        let mut doc = Document::new(100.0, 100.0);
+        doc.patterns.push(tile);
+        let tiled = |at| {
+            let mut fill = (*square(at, Color::BLACK, false)).clone();
+            let paint = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY };
+            *fill.appearance.fill_mut().unwrap() = vectorcraft_doc::FillLayer::new(paint);
+            fill
+        };
+        let owner = tiled((10.0, 10.0)).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(tiled((20.0, 20.0)), true))));
+        let id = doc.insert(doc.default_layer(), 0, owner).unwrap();
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"advanced": {"overprints": "simulate"}})).unwrap();
+        let printed = super::super::printed_document(&doc, &settings);
+        let mask = &printed.node(id).unwrap().extras().mask.as_ref().unwrap().art;
+        let Paint::Pattern { pattern: copy, .. } = &mask.appearance.fill().unwrap().paint else { panic!("the pattern of the mask") };
+        let kept = |name: &str| printed.pattern(name).unwrap().stand_in_art.as_ref().unwrap().appearance.fill().unwrap();
+        assert_eq!((kept(copy).blend, kept("Tile").blend), (BlendMode::Normal, BlendMode::Darken));
+        assert!(!kept(copy).overprint);
     }
 
     #[test]
