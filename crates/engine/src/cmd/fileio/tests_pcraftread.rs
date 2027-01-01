@@ -412,6 +412,10 @@ fn placing_a_pcraft_composite_that_names_srgb_keeps_it_untagged() {
     use vectorcraft_color::cms;
     use vectorcraft_render::encode::png::with_srgb;
 
+    // An assigned profile becomes the process-wide active one: assign it in a separate test process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_pcraftread::placing_a_pcraft_composite_that_names_srgb_keeps_it_untagged") {
+        return;
+    }
     let full = png(300, 200, [0, 200, 0, 255]);
     let p3 = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
     for (full, expected) in [(with_srgb(full.clone()), &[][..]), (full, p3.as_ref())] {
