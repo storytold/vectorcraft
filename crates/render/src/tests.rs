@@ -62,7 +62,7 @@ mod typeedges;
 mod typeitemfx;
 mod viewraster;
 mod weightlessrows;
-mod widelayer;
+pub(crate) mod widelayer;
 mod widenedcull;
 mod widthzoom;
 mod words;

@@ -614,6 +614,7 @@ impl Scratch {
         let mut around = ancestry.iter().filter(|id| **id != root).filter_map(|id| source.node(*id));
         self.in_shapes = around.clone().fold(source.in_knockout_page(root), |knockout, a| a.knocks_out(knockout)) || around.any(draws_member_shapes);
         let _shapes = effects::TypeOnOnePath::under_ancestors_of(source, root);
+        let _copies = effects::JoinedCopies::under_ancestors_of(source, root);
         let area = OnceCell::new();
         let plain = self.plain_in(n, output.map(|o| OutlineOutput { root_area: Some(&area), ..o }));
         (self.ancestor_opacity, self.parent_knockout, self.in_shapes, self.faces) = previous;

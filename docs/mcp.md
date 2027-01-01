@@ -17097,7 +17097,11 @@ a group of its fills and strokes stays locked as that group, and the pieces insi
 inner glow replaces an object or a group with an image, the image replaces its copies and members, locked ones included. Geometry effects are baked; raster effects become an embedded image at
 the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
-glow replaces the object with the image). When a group, layer or blend whose members knock each other out has such a
+glow replaces the object with the image). When each copy that a Transform effect makes has the shadow or glow, of the
+object or of a fill or stroke, each copy gets an image of it under itself, and the image lies on the copies below. With a white
+raster effects background, the shadows and glows of a path, compound path, type, image or symbol instance, and those of
+its fills and strokes, stay in one image under all the copies, unless they all use Multiply, all use Darken or all use
+Color Burn. When a group, layer or blend whose members knock each other out has such a
 shadow or glow of its own, its members go in a knockout group of their own above the image, except in a layer with
 sublayers or with a clipping path that paints, and in a live group such as a graph or a Live Paint group: there the
 image is one of the members that knock each other out. The pieces of any other object never knock each other out, so the object
@@ -17208,7 +17212,8 @@ Expand and legacy `.ai` export report this reason too.
 A path's strokes stay strokes, as the
 [Expand objects](https://helpx.adobe.com/illustrator/desktop/manage-objects/arrange-objects/expand-objects.html) help
 page's two steps imply (Expand Appearance first, then Expand, whose Stroke option outlines strokes): `object.expand`
-or `object.path.outlineStroke` outline them (#3089). Object → Expand… in the menus is dimmed while the selection has
+or `object.path.outlineStroke` outline them (#3089). Expand Appearance and Object → Expand keep Transform copies on
+one path when a later geometry effect reshapes the copies together. Object → Expand… in the menus is dimmed while the selection has
 an appearance Expand Appearance expands (`object.expand.info`'s `appearance`), and while `object.expand.info` reports
 `object`, `fill` and `stroke` all false; `object.expand` itself still bakes
 effects and outlines strokes in one step. When a path's stroke is too complex to outline, `object.path.outlineStroke` and

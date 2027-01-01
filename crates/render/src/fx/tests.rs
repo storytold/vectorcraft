@@ -8480,10 +8480,10 @@ fn symbol_editing_filters_the_whole_object_raster_again_after_a_pan() {
     assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "symbol editing draws as a new renderer does");
 }
 
-/// Hiding or skipping template layers filters the whole-object raster of a layer with effects
-/// that holds a template sublayer again after a pan by whole pixels.
+/// A layer whose filter makes a raster of the whole object draws without its template sublayer, which lies beside
+/// the filtered picture, as soon as template layers are hidden or skipped, also after a pan by whole pixels.
 #[test]
-fn hiding_templates_filters_the_whole_object_raster_again_after_a_pan() {
+fn hiding_templates_beside_a_whole_object_raster_shows_after_a_pan() {
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let mut square =
@@ -8508,9 +8508,9 @@ fn hiding_templates_filters_the_whole_object_raster_again_after_a_pan() {
         let kept = r.pixel_fx.values().next().unwrap();
         assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
         let fresh = Renderer::new().render(&d, 1280, 800, view(40.0), &left_out).pixels;
-        assert!(fresh != Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "the template shows through the effect");
+        assert!(fresh != Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "the template shows before {what}");
         let pixels = r.render(&d, 1280, 800, view(40.0), &left_out).pixels;
-        assert!(pixels == fresh, "{what} templates filters the content again");
+        assert!(pixels == fresh, "{what} templates draws as a new renderer does");
     }
 }
 
@@ -8624,11 +8624,11 @@ fn separations_preview_keeps_3d_art_between_frames() {
     assert_eq!(built_again, 0, "no solid is built again");
 }
 
-/// A new guide color or style, or turning the Layer Options' screen look on or off, filters the
-/// whole-object raster of a layer with effects that holds a guide and a sublayer with Preview
-/// off again after a pan by whole pixels.
+/// A layer whose filter makes a raster of the whole object shows a new guide color or style, and the Layer
+/// Options' screen look turned off, at once, also after a pan by whole pixels. Its guide lies beside the filtered
+/// picture, and its sublayer with Preview off lies in it.
 #[test]
-fn guide_style_and_layer_options_filter_the_whole_object_raster_again_after_a_pan() {
+fn guide_style_and_layer_options_with_a_whole_object_raster_show_after_a_pan() {
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let mut square =
@@ -8663,9 +8663,9 @@ fn guide_style_and_layer_options_filter_the_whole_object_raster_again_after_a_pa
         let kept = r.pixel_fx.values().next().unwrap();
         assert!(kept.k < 1.0 && kept.view.is_none(), "a raster of the whole object at a lower resolution");
         let fresh = Renderer::new().render(&d, 1280, 800, view(40.0), &changed).pixels;
-        assert!(fresh != unchanged, "{what} changes the effect's pixels");
+        assert!(fresh != unchanged, "{what} changes the drawing");
         let pixels = r.render(&d, 1280, 800, view(40.0), &changed).pixels;
-        assert!(pixels == fresh, "{what} filters the content again");
+        assert!(pixels == fresh, "{what}: the next frame draws as a new renderer does");
     }
 }
 
