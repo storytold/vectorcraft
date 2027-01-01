@@ -4,8 +4,9 @@ use craft_geom::{Point, Rect, shapes};
 use vectorcraft_doc::{AreaOptions, MAX_COORD_INFINITE, Node, NodeKind, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, decorations, laid_out};
 
-/// The length in points of a frame or path that has room for the characters that another one leaves out.
-const ROOMY_LENGTH: f64 = 1e6;
+/// The length in points of a frame or path that has room for the characters that another one leaves out: the largest
+/// that holds text, because each of many lines can be thousands of points below the one before it.
+const ROOMY_LENGTH: f64 = MAX_COORD_INFINITE;
 
 /// The least length of the lines of a frame with room for its characters, in heights of the tallest of them: a line has
 /// to be longer than its characters rise above the baseline.
@@ -73,8 +74,10 @@ fn with_room(t: &TextObject) -> Option<TextObject> {
             let indents = t.para_styles().map(|para| para.laid_out_left_indent() + para.first_line_indent.max(0.0) + para.right_indent);
             // A frame with a larger coordinate holds no text at all.
             let line = own_line.max(ROOMY_LINE * tallest + indents.fold(0.0, f64::max)).min(MAX_COORD_INFINITE);
-            let (width, height) = if t.vertical { (ROOMY_LENGTH, line) } else { (line, ROOMY_LENGTH) };
-            TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, width, height)) }
+            // The first line is at the origin, where coordinates are the most precise. The lines of vertical type follow each
+            // other from right to left.
+            let roomy = if t.vertical { Rect::new(-ROOMY_LENGTH, 0.0, 0.0, line) } else { Rect::new(0.0, 0.0, line, ROOMY_LENGTH) };
+            TextKind::Area { frame: shapes::rectangle(roomy) }
         }
         TextKind::Point => return None,
     };
@@ -304,6 +307,26 @@ mod tests {
         ];
         for (row, (text, place, change, want)) in cases.into_iter().enumerate() {
             assert_eq!(ink(&type_of(text, place, change)), want, "row {row}: {text:?}, {place:?}");
+        }
+    }
+
+    /// White space that draws counts after hundreds of empty lines with the largest leading too.
+    #[test]
+    fn type_after_many_empty_lines_is_not_empty() {
+        fn far_apart(t: &mut TextObject) {
+            t.runs[0].style.leading = Some(5000.0);
+        }
+        for lines in [199, 201] {
+            let empty = "\n".repeat(lines);
+            let bar = type_of(&format!("{empty}  "), Place::Area(2.0), |t| {
+                underline(t);
+                far_apart(t);
+            });
+            let marker = type_of(&format!("{empty} "), Place::VerticalArea(2.0), |t| {
+                list(t);
+                far_apart(t);
+            });
+            assert_eq!((ink(&bar), ink(&marker)), (Ink::LeftOut, Ink::LeftOut), "{lines} empty lines");
         }
     }
 
