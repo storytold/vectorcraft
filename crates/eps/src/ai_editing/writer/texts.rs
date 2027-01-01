@@ -1420,6 +1420,40 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
     }
 }
 
+/// `doc` with the type that is written as a story of its own, and that holds what a frame of a thread has from the
+/// frames before it ([`vectorcraft_text::thread::holds_frame_state`]), as type that shows the same without them
+/// ([`vectorcraft_text::thread::alone`]). This includes type in symbols and pattern tiles regardless of its
+/// id, and type elsewhere that no thread lists, such as an opacity mask made from a frame. It returns
+/// `None` when there is no such type.
+pub(in crate::ai_editing) fn with_frames_apart(doc: &Document) -> Option<Document> {
+    use vectorcraft_doc::{edit_branches_where, swatches::walk_with_masks};
+    use vectorcraft_text::thread::{alone, holds_frame_state};
+
+    let threaded: HashSet<NodeId> = doc.text_threads.iter().flatten().copied().collect();
+    let frame = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if holds_frame_state(t));
+    let unlisted = |n: &Node| frame(n) && !threaded.contains(&n.id);
+    let mut any = doc.any_node(unlisted);
+    for art in doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| &p.art)) {
+        walk_with_masks(art, &mut |n| any |= frame(n));
+    }
+    if !any {
+        return None;
+    }
+    let mut apart = |n: &mut Node| {
+        if let NodeKind::Text(t) = &mut n.kind
+            && let Some(own) = alone(vectorcraft_text::FontDb::global(), t)
+        {
+            **t = own;
+        }
+    };
+    let mut out = doc.clone();
+    for art in out.symbols.iter_mut().map(|s| &mut s.art).chain(out.patterns.iter_mut().flat_map(|p| &mut p.art)) {
+        edit_branches_where(art, &frame, &mut apart);
+    }
+    out.edit_nodes_where(unlisted, apart);
+    Some(out)
+}
+
 /// `doc` with the stroke that the characters of a type object in one run have inside or outside their outlines
 /// as a stroke of the object's own ([`with_own_stroke`]): an art style holds its side, and the text
 /// document has no place for it. That is type on the layers, in their groups too, outside threads and
