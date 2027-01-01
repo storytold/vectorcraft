@@ -1500,6 +1500,51 @@ fn a_shape_that_cannot_join_its_line_for_lack_of_comparisons_is_reported() {
 }
 
 #[test]
+fn a_bar_that_starts_no_line_for_lack_of_comparisons_is_reported() {
+    use kurbo::Shape;
+    use vectorcraft_text::{
+        FontDb,
+        retype::{GlyphMatch, NEAR_WORK},
+    };
+    let mut s = session();
+    let (t, ..) = traced_t_and_y(&mut s);
+    let asked = super::Asked::new(&json!({"fonts": ["Source Sans 3"]})).unwrap();
+    let db = FontDb::with_font_dirs(vec![]);
+    let serif = db.face("Source Serif 4", "Regular").unwrap();
+    let scanned: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
+    let d = &s.doc().unwrap().doc;
+    // A bar to the left of the T, as high as the T and in the proportion of the I of its font.
+    let bounds = t.path.bounding_box();
+    let height = bounds.height();
+    let right = bounds.x0 - 0.2 * height;
+    let path = kurbo::Rect::new(right - 0.127 * height, bounds.y0, right, bounds.y1).to_path(0.1);
+    let bar = super::Piece { id: NodeId(1_000_000), path, ..t.clone() };
+    // Whether the result names the limit, and how many shapes become no type, with `work` comparisons
+    // left to look the bar up in the font of the T.
+    let read = |work: u64| {
+        let handed = super::installed::Installed { scanned: scanned.clone(), ..Default::default() };
+        let mut m = super::match_shapes(&db, d, (vec![bar.clone(), t.clone()], false, vec![]), &asked, Some(handed), false).unwrap();
+        assert_eq!((m.pieces.len(), m.truncated), (2, false));
+        // The bar matches the combining macron of another font, and nothing else.
+        m.found[0] = vec![vec![GlyphMatch {
+            face: serif.clone(),
+            gid: serif.glyph_for('\u{304}'),
+            ch: '\u{304}',
+            exact: false,
+            contours: 1,
+            alts: vec![],
+            alt_residuals: vec![],
+            ..m.found[1][0][0].clone()
+        }]];
+        m.indexes = m.indexes.into_iter().map(|ix| ix.with_near_work(work)).collect();
+        let retyped = m.set_in_lines(&asked, false);
+        (retyped.truncated, retyped.letters_unmatched)
+    };
+    assert_eq!(read(NEAR_WORK), (false, 0), "the bar is a letter of the font of the T");
+    assert_eq!(read(0), (true, 1), "the bar starts no line, and the result names the limit");
+}
+
+#[test]
 fn outlines_that_use_up_the_shared_face_retry_leave_an_image_letter_its_share() {
     use vectorcraft_text::{
         FontDb,

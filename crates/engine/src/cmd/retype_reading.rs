@@ -269,8 +269,8 @@ impl<'a> Part<'a> {
         votes.most.filter(|face| self.solid && self.matches.iter().all(|m| m.face.id() != *face))
     }
 
-    /// Does the part start a line ([`Held::start`]) without glyphs of the font most letters fit for lack
-    /// of comparisons?
+    /// Do the comparisons run out before [`Held::start`] finds the part's glyphs in the font most letters
+    /// fit? The answer is the same whether or not a line starts with the part.
     pub(super) fn starts_cut_short(&self, votes: &Votes) -> bool {
         self.left_out(votes).is_some_and(|face| self.is_cut_short_in(face))
     }

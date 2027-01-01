@@ -3178,8 +3178,8 @@ struct Retyped {
     letters_unmatched: usize,
     /// The selected images that are not read.
     not_read: Vec<NodeId>,
-    /// Whether a limit left shapes out or unread, kept a shape from joining its line, or kept a bar that
-    /// starts a line from being compared with the font most letters fit.
+    /// Whether a limit left shapes out or unread, kept a shape from joining its line, or kept a bar at
+    /// the start of a line from being compared with the font most letters fit.
     truncated: bool,
     installed: installed::Installed,
 }
@@ -3243,7 +3243,9 @@ impl Matched {
                     joined
                 });
                 if !joined {
-                    let Some(l) = held.start(part, &choice, slack) else {
+                    let line = held.start(part, &choice, slack);
+                    truncated |= part.starts_cut_short(votes);
+                    let Some(l) = line else {
                         // Only combining marks: no line starts with one, so the shape stays an
                         // outline (a shape of several glyphs then is not whole type, see
                         // `partial_lines`) and the glyph after it starts the next line.
@@ -3251,7 +3253,6 @@ impl Matched {
                         open = false;
                         continue;
                     };
-                    truncated |= part.starts_cut_short(votes);
                     lines.push(l);
                 }
                 open = true;
