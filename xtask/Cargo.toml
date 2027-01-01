@@ -12,6 +12,8 @@ workspace = true
 serde_json = { workspace = true }
 # Builds the desktop font folder. The text build script generates the web interface table.
 craft-fonts-build = { workspace = true }
+# `cargo xtask design-lint` reads the interface's sources with the suite's checker.
+craft-design-lint = { workspace = true }
 # Temporary staging for font-folder generation and test fixtures.
 tempfile = "3"
 # `cargo xtask icons` renders the app's icons to measure them. Already in Cargo.lock (craft-svg uses it).

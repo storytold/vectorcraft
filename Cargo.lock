@@ -1543,6 +1543,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-design-lint"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=abf9c8b926ce51c7e581d50cc338745b5088f04e#abf9c8b926ce51c7e581d50cc338745b5088f04e"
+dependencies = [
+ "dunce",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "toml",
+ "toml_edit",
+]
+
+[[package]]
 name = "craft-develop-model"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abf9c8b926ce51c7e581d50cc338745b5088f04e#abf9c8b926ce51c7e581d50cc338745b5088f04e"
@@ -11649,6 +11664,7 @@ checksum = "9440ea3e5aeabb0ac63af70daf835274065238cdd0cec83418f417eae38bacee"
 name = "xtask"
 version = "0.28.0-dev"
 dependencies = [
+ "craft-design-lint",
  "craft-fonts-build",
  "resvg",
  "serde_json",

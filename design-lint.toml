@@ -1,0 +1,7 @@
+# What `cargo xtask design-lint` reads with the suite's checker (craft-design-lint in craft-libs): the sources that
+# draw the interface. Their widgets, colours, sizes and tooltips come from craft-ui; a finding that must stay, such as
+# a colour of the document, carries a `// design: allow(<reason>)` marker.
+[lint]
+paths = ["crates/ui-egui/src", "crates/ui-dialogs/src", "apps/vectorcraft-web/src"]
+include-tests = false
+deny-unused = true
