@@ -799,13 +799,17 @@ fn a_repeated_character_is_drawn_in_the_place_of_its_mark() {
         }
     }
     // Centered across the column, the narrower glyph of 時 starts farther right than that of 々 by half the difference
-    // in their widths. A baseline shift takes it back, and nothing else changes.
+    // in their widths. A baseline shift takes it back. The font sets す closer to 時 than to 々, so before す a manual
+    // kerning of 0 keeps 時 as wide as the mark. It sets あ alike after both, and there nothing else changes.
     let half = half_width(&db, &plain);
-    let t = after_lead('時', TextObject { vertical: true, ..frame(0.0) }, "々す", &plain);
-    let held = alone(&db, &t).expect("changed").runs[0].clone();
-    assert_eq!((held.text.as_str(), held.style.kerning, held.style.kerning_before), ("時", None, 0.0));
     assert!(half('時') < half('々') - 0.1, "{} {}", half('時'), half('々'));
-    assert!((held.style.baseline_shift - (half('時') - half('々'))).abs() < 1e-5, "{}", held.style.baseline_shift);
+    for (text, kerning) in [("々す", Some(0.0)), ("々あ", None)] {
+        let t = after_lead('時', TextObject { vertical: true, ..frame(0.0) }, text, &plain);
+        let held = alone(&db, &t).expect("changed").runs[0].clone();
+        assert_eq!((held.text.as_str(), held.style.kerning, held.style.kerning_before), ("時", kerning, 0.0), "{text}");
+        let shift = held.style.baseline_shift;
+        assert!((shift - (half('時') - half('々'))).abs() < 1e-5, "{text}: {shift}");
+    }
 }
 
 /// Half the width of the glyph of a character in style `style`, in points.
@@ -840,9 +844,9 @@ fn a_repeated_character_alone_on_an_aligned_line_stays_in_place() {
 fn a_repeated_character_after_a_wrap_holds_the_space_that_its_place_needs() {
     let (db, plain) = repeat_mark_type();
     let style = CharStyle { rotation: 30.0, ..plain };
-    // One character fits in a column.
+    // One character fits in a column, and it is centered there.
     let mut t = after_lead('時', sized(0.0, 200.0, 25.0), "ゝ々す", &style);
-    (t.vertical, t.para.kinsoku) = (true, vectorcraft_doc::Kinsoku::Soft);
+    (t.vertical, t.para.kinsoku, t.para.justify) = (true, vectorcraft_doc::Kinsoku::Soft, Justify::Center);
     let own = alone(&db, &t).expect("changed");
     assert_eq!(own.plain_text(), "ゝ時す");
     let at = "ゝ".len();
@@ -850,7 +854,11 @@ fn a_repeated_character_after_a_wrap_holds_the_space_that_its_place_needs() {
     let half = half_width(&db, &style);
     let gap = craft_geom::rotate_deg(-style.rotation) * craft_geom::Point::new(half('時') - half('々'), 0.0);
     let held = style_at(&own.runs, at + "時".len());
-    assert_eq!(held.kerning, None);
+    // The font sets す closer to 時 than to 々. A manual kerning of 0 keeps 時 as wide as the mark, so its column starts
+    // where the mark's does. It takes nothing back for the space before 時, which isn't set here.
+    let pen = |t: &TextObject| glyph_at(&layout(&db, t), at).expect("drawn").origin;
+    assert!((pen(&own) - pen(&t)).hypot() < 1e-6, "{:?} {:?}", pen(&own), pen(&t));
+    assert_eq!(held.kerning, Some(0.0));
     assert!((held.baseline_shift - gap.x).abs() < 1e-5, "{} {gap:?}", held.baseline_shift);
     assert!((held.kerning_before - gap.y / style.size * 1000.0).abs() < 1e-3, "{} {gap:?}", held.kerning_before);
     let off = place_at(&db, &t, at).expect("drawn") - place_at(&db, &own, at).expect("drawn");

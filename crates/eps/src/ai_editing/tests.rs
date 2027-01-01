@@ -16707,30 +16707,42 @@ fn a_pattern_with_type_that_nothing_uses_is_left_out() {
     assert!(!text_document(&text).contains("Unused"));
 }
 
-/// Threaded type, type in a painted frame and type painted with a pattern in a pattern's tile, and type
-/// in the tiles of a large canvas, are written as their outlines with a warning.
+/// The frames of a thread in a pattern's tile come back as type of their own, each in its place with the text it
+/// shows, and nothing is reported: a tile has no threads. The thread can end before its last frame, which is empty then.
 #[test]
-fn type_the_reader_doesnt_make_in_a_patterns_tile_is_written_as_its_outlines() {
-    let area = |r| {
-        let mut t = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "Flows on", style(12.0, Color::BLACK));
-        (t.kind, t.xf) = (vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(r) }, Affine::IDENTITY);
-        t
-    };
-    let threaded = {
+fn the_frames_of_a_thread_in_a_patterns_tile_come_back_as_type_of_their_own() {
+    for words in [["Flows ", "on"], ["Flows on", ""]] {
+        let what = format!("{words:?}");
         let mut thread = vec![];
         let mut doc = typed_pattern(|doc| {
-            let first = area(Rect::new(12.0, 12.0, 60.0, 28.0));
-            let mut second = area(Rect::new(12.0, 30.0, 60.0, 48.0));
-            second.runs = vec![vectorcraft_doc::TextRun::new("", style(12.0, Color::BLACK))];
-            let art = vec![text_node(doc, first), text_node(doc, second)];
-            thread = art.iter().map(|n| n.id).collect();
-            art
+            let frame = |y: f64| vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(12.0, y, 66.0, y + 18.0)) };
+            let first = type_of(doc, words[0], frame(10.0));
+            let mut second = type_of(doc, words[1], frame(32.0));
+            let NodeKind::Text(t) = &mut second.kind else { panic!("type") };
+            t.first_para_continues = true;
+            thread = vec![first.id, second.id];
+            vec![first, second]
         });
         doc.text_threads.push(thread);
-        doc
-    };
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.is_empty(), "{what}: {:?}", out.warnings);
+        assert_eq!(program(&doc).matches("/AI11Text :").count(), 2, "{what}");
+        let back = read_back(&doc);
+        let want = type_in_tile(&doc);
+        assert_eq!(want.iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>(), words);
+        same_type(&type_in_tile(&back), &want, &what);
+        assert!(back.text_threads.is_empty(), "{what}: {:?}", back.text_threads);
+        same_picture(&back, &doc, &what);
+    }
+}
+
+/// Type in a painted frame and type painted with a pattern in a pattern's tile, and type in the tiles of a
+/// large canvas, are written as their outlines with a warning.
+#[test]
+fn type_the_reader_doesnt_make_in_a_patterns_tile_is_written_as_its_outlines() {
     let framed = typed_pattern(|doc| {
-        let mut t = area(Rect::new(12.0, 12.0, 66.0, 48.0));
+        let mut t = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "Flows on", style(12.0, Color::BLACK));
+        (t.kind, t.xf) = (vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(12.0, 12.0, 66.0, 48.0)) }, Affine::IDENTITY);
         t.type_path_paint = Some(Box::new(Appearance::basic(solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0)));
         vec![text_node(doc, t)]
     });
@@ -16745,7 +16757,7 @@ fn type_the_reader_doesnt_make_in_a_patterns_tile_is_written_as_its_outlines() {
         vec![text_node(doc, t)]
     });
     let large = on_large_canvas(typed_pattern(|doc| vec![black_type(doc, (12.0, 40.0), "Large")]));
-    for (what, doc) in [("a thread", threaded), ("a painted frame", framed), ("pattern paint", patterned), ("a large canvas", large)] {
+    for (what, doc) in [("a painted frame", framed), ("pattern paint", patterned), ("a large canvas", large)] {
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
         assert_eq!(program(&doc).matches("/AI11Text :").count(), 0, "{what}");
