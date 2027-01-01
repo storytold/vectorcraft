@@ -382,12 +382,14 @@ fn form(code: Code, function: &Function) -> Option<Form> {
     Some(Form { text: format!("{} {{ {} }}", signature.join(" "), body_words.join(" ")), free: free_names(&body, &bound) })
 }
 
-/// The names among `words` that a file can give a meaning, in their order: no member, and none of `bound`.
+/// The names among `words` that a file can give a meaning, in their order: no member, no label in front of a
+/// `:`, and none of `bound`.
 fn free_names(words: &[String], bound: &HashSet<String>) -> Vec<String> {
     let mut free: Vec<String> = vec![];
     for (i, word) in words.iter().enumerate() {
         let member = i > 0 && matches!(words[i - 1].as_str(), "." | "::");
-        if is_name(word) && !member && !bound.contains(word) && !PRIMITIVES.contains(&word.as_str()) && !free.contains(word) {
+        let label = words.get(i + 1).is_some_and(|after| after == ":");
+        if is_name(word) && !member && !label && !bound.contains(word) && !PRIMITIVES.contains(&word.as_str()) && !free.contains(word) {
             free.push(word.clone());
         }
     }
@@ -949,6 +951,9 @@ mod tests {
         let local = |src: &str| src.replace("= 100;", "= {\n    let width = 10;\n    width * 2\n};");
         let unrelated = format!("{}\nfn width() {{}}\n", local(&copy));
         assert_eq!(notes(CALLS, &local(shared), UNIT, &unrelated).len(), 1, "a local with the name of a function");
+        let field = |src: &str| src.replace("= 100;", "= Page { width: 10 }.width;");
+        let unrelated = format!("{}\nfn width() {{}}\n", field(&copy));
+        assert_eq!(notes(CALLS, &field(shared), UNIT, &unrelated).len(), 1, "a field with the name of a function");
         assert_eq!(notes(CALLS, shared, UNIT, &copy.replace("const SIZE: u32 = 100;", "use super::SIZE;")), [""; 0], "a size from elsewhere");
         let import = |path: &str| shared.replace("const SIZE: u32 = 100;", &format!("use {path};"));
         for (ours, theirs, same) in [
