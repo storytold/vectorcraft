@@ -484,22 +484,23 @@ fn a_panic_closes_the_flyout_of_an_icon_column() {
     assert!(!app.any_dialog_open(), "the flyout does not open again");
 }
 
-/// A panic ends the pass of the window's shell. A command that runs before the next pass takes the Tools panel, which
-/// Shift+Tab keeps in view while the window draws, for hidden with the other panels, as it does after a whole pass.
+/// A panic ends the pass of the window's shell. A command that runs before the next pass takes Properties at a revealed window
+/// edge, which is in view while the window draws, for hidden with the other panels, as it does after a whole pass.
 #[test]
 fn a_panic_ends_the_pass_of_the_shell() {
     use crate::panel_docking::{begin_shell_pass, visible};
     let (mut app, mut frame) = crate::opening::tests::with_panel_in_flyout();
     app.run("window.panels", serde_json::json!({})).unwrap();
     (0..2).for_each(|_| frame(&mut app));
+    app.run("window.panels.peek", serde_json::json!({"side": "right"})).unwrap();
+    (0..3).for_each(|_| frame(&mut app));
     let ctx = app.ui_ctx().clone().expect("the window has drawn");
-    let tools = crate::toolbar::TOOLS;
-    assert!(!visible(&app, tools), "after a whole pass");
+    assert!(!visible(&app, "properties"), "after a whole pass");
     begin_shell_pass(&mut app, &ctx);
-    assert!(visible(&app, tools), "while the window draws");
+    assert!(visible(&app, "properties"), "while the window draws");
     let ((), caught) = expect_caught_panics(|| app.recover_pass(&ctx, "the dock failed"));
     assert_eq!(caught, ["the dock failed"]);
-    assert!(!visible(&app, tools), "after the panic");
+    assert!(!visible(&app, "properties"), "after the panic");
 }
 
 /// While everything in the window panics, it shows the error, and closing it asks about the unsaved document.

@@ -563,21 +563,37 @@ pub(crate) fn show_panels(app: &mut VectorcraftApp) {
     }
 }
 
+/// Whether Shift+Tab hides the panels beside the canvas, where it leaves the tool rails on the screen.
+fn rails_alone(app: &VectorcraftApp) -> bool {
+    chrome(app).panels_hidden && !tab_hidden(app) && !app.ui.screen_mode().body_only()
+}
+
 /// Whether Tab and Shift+Tab leave the place of `panel` in view: its dock, its floating window or the space beside the
-/// canvas. While they hide the panels, a command that runs as the main window draws finds the docks of a revealed window
-/// edge and the tool rails that Shift+Tab keeps in view; outside the pass none is.
+/// canvas. Shift+Tab leaves the tool rails in view ([`rails_alone`]). While they hide the panels, a command that runs as the
+/// main window draws also finds the docks of a revealed window edge in view; outside the pass no other panel is.
 fn place_in_view(app: &VectorcraftApp, panel: &str) -> bool {
     let bars_alone = bars_alone(app);
-    if panels_shown(app) && !bars_alone {
+    if (panels_shown(app) && !bars_alone) || (is_rail(panel) && rails_alone(app)) {
         return true;
     }
     (bars_alone || app.dock_rt.pass_chrome.is_some()) && app.dock_rt.shell.as_ref().is_some_and(|shell| place_shown(layout_of(&app.ui), shell, panel))
 }
 
-/// Ends Tab and Shift+Tab hiding the panels ([`show_panels`]) when they hide the place of `panel` ([`place_in_view`]), so a
-/// command run from a revealed window edge or from a tool rail leaves the other panels hidden when its panel is there too.
-fn show_panels_for(app: &mut VectorcraftApp, panel: &str) {
-    if app.dock_rt.visibility_pending || !place_in_view(app, panel) {
+/// Whether `panel` is a tool rail that Shift+Tab leaves on the screen: any of them beside the canvas, and over the full-screen
+/// canvas one that is docked at the start edge.
+fn shift_tab_keeps_rail(app: &VectorcraftApp, panel: &str) -> bool {
+    is_rail(panel)
+        && (!app.ui.screen_mode().body_only()
+            || matches!(column_of(layout_of(&app.ui), panel).and_then(|(slot, _)| slot), Some((DockEdge::Start, _))))
+}
+
+/// Ends Tab and Shift+Tab hiding the panels ([`show_panels`]) when they hide the place of `panel` ([`place_in_view`]), or
+/// when a toggle still queued can hide it. A command that shows a tool rail which Shift+Tab leaves on the screen, or a panel
+/// at the revealed window edge that runs it, leaves the other panels hidden.
+pub(crate) fn show_panels_for(app: &mut VectorcraftApp, panel: &str) {
+    let only_tab = shift_tab_keeps_rail(app, panel);
+    let pending = if only_tab { app.dock_rt.tab_pending } else { app.dock_rt.visibility_pending };
+    if pending || !place_in_view(app, panel) {
         show_panels(app);
     }
 }
@@ -611,9 +627,11 @@ fn tab_reveals(shell: &ShellCx) -> bool {
     shell.body_mode() == BodyMode::Only && shell.dock_visible(PaneEdge::Top) != shell.dock_flipped()
 }
 
-/// A Tab that the next shell pass applies was queued: until then [`show_bars`] does not trust the last pass.
+/// A Tab that the next shell pass applies was queued: until then [`show_bars`] and [`show_panels_for`] do not trust what the
+/// last pass showed.
 pub(crate) fn note_tab(app: &mut VectorcraftApp) {
     app.dock_rt.tab_pending = true;
+    invalidate_visibility(app);
 }
 
 /// A command queued a visibility change that the next shell pass will apply.
@@ -1182,11 +1200,12 @@ fn opened_by(action: &Action<String>) -> Option<&str> {
     }
 }
 
-/// `window.panel {panel}`: show a panel. One in an icon column opens (or puts away) its flyout;
+/// `window.panel {panel, toggle?}`: show a panel. One in an icon column opens (or puts away) its flyout;
 /// one in front of its floating window hides; one in a group comes to the front; one closed with a remembered place comes back there; a
 /// library panel or a panel the dock has no place for floats. A flyout or floating panel is put
 /// away only while it can be seen ([`visible`]): with the dock hidden by Tab or Shift+Tab, the
-/// dock shows again with the panel where it was, and the toolbar and Control bar stay as they are.
+/// dock shows again with the panel where it was, and so do the toolbars and the Control bar that Tab hid.
+/// With `toggle` false the panel comes into view and is never put away ([`reveal_panel`]).
 /// Presentation Mode hides every panel, so there the command fails and changes nothing.
 fn show_panel(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
     let raw = params.get("panel").and_then(Value::as_str).unwrap_or_default();
@@ -1199,7 +1218,12 @@ fn show_panel(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String>
     if app.ui.screen_mode >= 3 {
         return Err("panels can't be shown in Presentation Mode".into());
     }
-    place_panel(app, panel)
+    if params.get("toggle") == Some(&Value::Bool(false)) { reveal_panel(app, panel) } else { place_panel(app, panel) }
+}
+
+/// The command of a row or a button whose label says that it shows `panel`: it brings the panel into view and never hides it.
+pub(crate) fn show_command(panel: &str) -> CommandRef {
+    CommandRef::with_params("window.panel", json!({"panel": panel, "toggle": false}))
 }
 
 /// [`show_panel`] for a known panel, in any screen mode.
@@ -1377,7 +1401,7 @@ fn flyout_covers(app: &VectorcraftApp, panel: &str) -> bool {
 }
 
 /// Expand the group holding `panel` if it is minimized.
-pub(crate) fn expand_group(app: &mut VectorcraftApp, panel: &str) -> Result<(), String> {
+fn expand_group(app: &mut VectorcraftApp, panel: &str) -> Result<(), String> {
     if group_minimized(layout_of(&app.ui), panel) {
         let ctx = app.ui_ctx.clone();
         apply(app, ctx.as_ref(), vec![Action::set_minimized(panel.to_owned(), false)])?;

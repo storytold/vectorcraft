@@ -199,13 +199,14 @@ fn named_panel_default_chords_toggle_their_panels() {
 }
 
 /// A click on the task bar's More Options › Show Properties Panel, a menu row that runs `window.panel {panel:
-/// "properties"}`, leaves a showing docked Properties panel showing: it does not take the toggle of Window › Properties.
+/// "properties", toggle: false}`, leaves a showing Properties panel showing, docked or floating: it does not take the toggle
+/// of Window › Properties.
 #[test]
 fn the_task_bar_show_properties_row_keeps_properties_showing() {
     use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
     let mut app = new_app();
     let ctx = ready(&mut app);
-    let row = craft::keymap::CommandRef::with_params("window.panel", json!({ "panel": "properties" }));
+    let row = craft::keymap::CommandRef::with_params("window.panel", json!({ "panel": "properties", "toggle": false }));
     let click = |app: &mut VectorcraftApp| {
         crate::shortcuts::run_fired(app, &ctx, &Fired::new(row.clone(), FireSource::Menu, FirePhase::Press, 0.0));
         key_frame(app, &ctx, vec![]);
@@ -213,6 +214,8 @@ fn the_task_bar_show_properties_row_keeps_properties_showing() {
     };
     assert!(click(&mut app), "the first click shows Properties");
     assert!(click(&mut app), "a second click leaves Properties showing");
+    app.run("window.panel.float", json!({ "panel": "properties" })).unwrap();
+    assert!(click(&mut app), "a click leaves a floating Properties showing");
 }
 
 #[test]

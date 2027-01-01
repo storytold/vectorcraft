@@ -350,8 +350,9 @@
 //! `bare-decoder` also reads code that ships: a decoder that gets the bytes of an image file as they are, though
 //! a TIFF can hold several images or ask for too much memory ([`bare_decoder`]).
 //!
-//! `unseen-panel` also reads code that ships: a panel opened by the flyout of its icon alone, and a read of what Tab
-//! and Shift+Tab hide that is wrong while the window draws ([`unseen_panel`]).
+//! `unseen-panel` also reads code that ships: a panel opened by the flyout of its icon alone, a read of what Tab
+//! and Shift+Tab hide that is wrong while the window draws, and the command that shows a panel run without saying
+//! whether it may hide the panel ([`unseen_panel`]).
 //!
 //! Two more rules read code that ships, for memory:
 //! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
@@ -1401,7 +1402,7 @@ impl Rule {
                 "take the settings from the session, with `default_print_settings`, or with `first_print_settings` for a document that was never set up for printing: both are on the paper of the system's region. If only options other than the paper are read, say so in an allow comment"
             }
             Rule::UnseenPanel => {
-                "show the panel with `panel_docking::reveal_panel`, which brings it into view wherever it is, and read what is hidden from `panel_docking::chrome`, which also answers while the window draws. If the panel is always in a column of icons, or the code always runs outside the pass of the window's shell, say so in an allow comment"
+                "show the panel with `panel_docking::reveal_panel`, which brings it into view wherever it is, and read what is hidden from `panel_docking::chrome`, which also answers while the window draws. Give a row or a button that shows a panel `panel_docking::show_command`, and a row that shows and hides one `\"toggle\": true`. If the panel is always in a column of icons, or the code always runs outside the pass of the window's shell, say so in an allow comment"
             }
             Rule::BareDecoder => {
                 "take the reader from `vectorcraft_doc::cmyk::image_reader`, or give a decoder `vectorcraft_doc::cmyk::shown_image(bytes)?`: both read the image of a TIFF that the app shows, and refuse one that asks for too much memory. Where the bytes are always of one other format, name it: `ImageReader::with_format(…, ImageFormat::Png)`"

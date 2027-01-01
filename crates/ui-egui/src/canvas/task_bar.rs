@@ -508,7 +508,7 @@ fn more_rows(offer: &Offer) -> Vec<PanelRow> {
         PanelRow::Submenu(Label::from(tl!("Bar Actions")), actions),
         PanelRow::Command(CommandRef::new("window.taskBar.resetActions")),
         PanelRow::Separator,
-        PanelRow::Command(CommandRef::with_params("window.panel", json!({"panel": "properties"}))),
+        PanelRow::Labelled(tl!("Show Properties Panel").into(), crate::panel_docking::show_command("properties")),
     ]
 }
 

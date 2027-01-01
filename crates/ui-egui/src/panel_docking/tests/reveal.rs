@@ -229,6 +229,123 @@ fn revealing_a_panel_cancels_a_queued_hide() {
     }
 }
 
+/// Show or Hide Panels, with and without the tools, picked from a menu hides the panels in the next frame. A command that
+/// shows a panel before that frame keeps them in view.
+#[test]
+fn a_show_command_cancels_a_hide_picked_from_a_menu() {
+    use craft::ui::runtime::commands::{ChromeCommand, CommandSet as _, FireSource, fire};
+
+    for hide in ChromeCommand::ALL {
+        for show in [false, true] {
+            let mut h = Harness::new();
+            h.time += 0.05;
+            let input = egui::RawInput { time: Some(h.time), screen_rect: Some(h.screen), ..Default::default() };
+            crate::testing::part_frame(&mut h.app, &h.ctx, input, |app, ui| {
+                fire(ui.ctx(), CommandRef::new(hide.id()), FireSource::Menu);
+                app.tick(ui.ctx());
+                app.ui(ui);
+            });
+            assert!(panels_shown(&h.app), "{hide:?}: the panels hide in the next frame");
+            if show {
+                let command = show_command("properties");
+                h.app.run(&command.id, command.params).unwrap();
+            }
+            h.frames(3);
+            assert_eq!(panels_shown(&h.app), show, "{hide:?}");
+        }
+    }
+}
+
+/// The command of a row that says Show leaves its panel in view: a floating panel comes in front of the one that covers it,
+/// an open flyout stays open, and a closed panel opens.
+#[test]
+fn a_show_command_never_hides_its_panel() {
+    let show = |h: &mut Harness, panel: &str| {
+        let command = show_command(panel);
+        h.app.run(&command.id, command.params).unwrap();
+        h.frames(3);
+        assert!(panel_body_shown(&h.app, panel), "{panel} is in view");
+    };
+    let mut h = Harness::new();
+    let window = float_over_point(&mut h, INSPECTOR);
+    assert_ne!(float_over_point(&mut h, "swatches"), window, "Swatches covers the Anchor Inspector");
+    for _ in 0..2 {
+        show(&mut h, INSPECTOR);
+        assert_eq!(h.ctx.layer_id_at(POINT), Some(window), "the Anchor Inspector is in front");
+    }
+    open_flyout(&mut h, "color");
+    show(&mut h, "color");
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("color"), "the flyout stays open");
+    h.app.run("window.panel.close", json!({"panel": INSPECTOR})).unwrap();
+    h.frames(3);
+    assert!(!visible(&h.app, INSPECTOR));
+    show(&mut h, INSPECTOR);
+}
+
+/// A row of Object › Plug-ins that is named after its panel hides the panel while its check mark shows, also a docked one,
+/// and shows it again.
+#[test]
+fn an_add_on_row_shows_and_hides_its_panel() {
+    const UNITS: &str = crate::addons::units::ID;
+    let mut h = Harness::new();
+    dock_in_front(&mut h, UNITS);
+    for shown in [true, false] {
+        let rows = crate::menus::menu_entries(&h.app);
+        let row = rows.iter().find(|row| row.label == "Unit Converter Panel").expect("the row is in the menu");
+        let command = row.command.as_deref().expect("the row runs a command");
+        assert_eq!(crate::menus::checked(&h.app, command, &row.params), Some(shown), "the check mark");
+        h.app.run(command, row.params.clone()).unwrap();
+        h.frames(3);
+        assert_eq!(visible(&h.app, UNITS), !shown);
+    }
+}
+
+/// A strip torn off the toolbar, which Shift+Tab leaves on the screen, comes in front of the Tools panel that covers it when
+/// Learn marks a tool on it. The panels stay hidden.
+#[test]
+fn a_covered_strip_comes_to_the_front_while_shift_tab_hides_the_panels() {
+    let mut h = Harness::new();
+    h.app.run("window.floatTools", json!({"tool": "pen"})).unwrap();
+    h.frames(3);
+    let strip = crate::toolbar::strip_id(&crate::toolbar::Owner::Tools, "pen");
+    let corner = floating_window(&h.layout(), &strip).expect("the strip floats").rect.min;
+    let on_the_strip = corner + vec2(12.0, 40.0);
+    let window = h.ctx.layer_id_at(on_the_strip);
+    h.app.run("window.panel.float", json!({"panel": crate::toolbar::TOOLS, "x": corner.x, "y": corner.y})).unwrap();
+    h.frames(3);
+    assert_ne!(h.ctx.layer_id_at(on_the_strip), window, "the Tools panel covers the strip");
+    h.hide_panels(ChromeToggle::PanelsKeepTools);
+    h.app.run("learn.locateTool", json!({"tool": "addAnchor"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.ctx.layer_id_at(on_the_strip), window, "the strip is in front");
+    assert!(!panels_shown(&h.app), "the panels stay hidden");
+}
+
+/// Over the full-screen canvas Shift+Tab hides a floating strip with the panels and leaves the docked Tools panel. Marking a
+/// tool on the Tools panel leaves them hidden, and marking one on the strip shows them again with the strip.
+#[test]
+fn a_strip_that_shift_tab_hides_in_full_screen_shows_with_the_panels() {
+    let strip = crate::toolbar::strip_id(&crate::toolbar::Owner::Tools, "pen");
+    for (tool, shown) in [("gradient", false), ("addAnchor", true)] {
+        for applied in [false, true] {
+            let mut h = Harness::new();
+            h.app.run("window.floatTools", json!({"tool": "pen"})).unwrap();
+            for (command, params) in [("view.screenMode", json!({"mode": 2})), ("window.dock", json!({}))] {
+                h.app.run(command, params).unwrap();
+                h.frames(3);
+            }
+            h.app.run("window.panels", json!({})).unwrap();
+            if applied {
+                h.frames(3);
+            }
+            h.app.run("learn.locateTool", json!({"tool": tool})).unwrap();
+            h.frames(3);
+            assert_eq!(visible(&h.app, &strip), shown, "{tool} (Shift+Tab applied before locate: {applied}): the strip");
+            assert_eq!(inspect(&h.app, &h.ctx)["panelsShown"], json!(shown), "{tool} (Shift+Tab applied before locate: {applied}): the panels");
+        }
+    }
+}
+
 /// In Full Screen Mode Tab shows the bars and the panels, and Shift+Tab then hides the panels beside the bars. No window edge
 /// shows them there. A command shows them again with its own in view, and Window › Learn takes a floating panel hidden this
 /// way for hidden.

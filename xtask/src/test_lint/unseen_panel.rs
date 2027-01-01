@@ -2,7 +2,8 @@
 //! shows.
 //!
 //! A panel can be docked behind a tab, in a column collapsed to icons, floating or closed, and Tab and Shift+Tab hide
-//! the panels. `panel_docking::reveal_panel` of `crates/ui-egui` brings a panel into view wherever it is.
+//! the panels. `panel_docking::reveal_panel` of `crates/ui-egui` brings a panel into view wherever it is, and
+//! `panel_docking::show_command` is the command of a row or a button that does so.
 //! `panel_docking::chrome` tells what is hidden, also to a command that a bar or a panel runs while the window draws.
 //!
 //! The rule reads the code of `crates/ui-egui/src` that ships, except `panel_docking.rs`, which holds these functions. It
@@ -10,12 +11,17 @@
 //!
 //! - a field `open_panel` that gets `Some(…)`, which opens the flyout of a column collapsed to icons and shows nothing for a
 //!   panel that is elsewhere. `workspaces.rs`, which gives the built-in workspaces their flyouts, is not read for this;
-//! - a call of `chrome_state`, which reads nothing as hidden while the shell of the window draws.
+//! - a call of `chrome_state`, which reads nothing as hidden while the shell of the window draws;
+//! - the command `"window.panel"` with a `json!` object whose only key is `panel`. It hides a panel that floats or whose
+//!   flyout is open. With `"toggle": false` the command never hides the panel, and with `"toggle": true` it shows and hides
+//!   it wherever it is. `keymap.rs`, which gives the panels their shortcuts, is not read for this.
 //!
-//! It does not find a flyout that another expression opens, as in `ui.open_panel = front;`.
+//! It does not find a flyout that another expression opens, as in `ui.open_panel = front;`, or a command whose parameters
+//! are not written beside its id.
 
+use super::command_params::object;
 use super::loops::shipped;
-use super::{File, Hit, Rule, contains, is_ident, skip_ws, words};
+use super::{File, Hit, Rule, contains, find, is_ident, matching, skip_ws, words};
 
 /// The app whose panels the rule is about.
 const APP: &str = "crates/ui-egui/src/";
@@ -25,6 +31,12 @@ const DOCK: &str = "crates/ui-egui/src/panel_docking.rs";
 
 /// The file with the built-in workspaces.
 const WORKSPACES: &str = "crates/ui-egui/src/workspaces.rs";
+
+/// The file with the command of each panel's shortcut, which shows and hides the panel.
+const KEYS: &str = "crates/ui-egui/src/keymap.rs";
+
+/// The command that shows a panel, as the code writes its id.
+const SHOW: &[u8] = b"\"window.panel\"";
 
 /// The field that names the open flyout.
 const FLYOUT: &[u8] = b"open_panel";
@@ -52,9 +64,31 @@ fn calls_chrome_state(m: &[u8], at: usize) -> bool {
     m.get(skip_ws(m, at + STATE.len())) == Some(&b'(') && !before.ends_with(b".") && &before[word_start..] != b"fn"
 }
 
+/// Whether the `json!` at `at` holds an object whose only key is `panel`. `m` is the masked code of `src`.
+fn only_names_a_panel(src: &[u8], m: &[u8], at: usize) -> bool {
+    let end = find(m, b"(", at).and_then(|open| matching(m, open));
+    let params = end.and_then(|end| object(src, m, (at, end + 1), false));
+    params.is_some_and(|params| params.unread.is_none() && matches!(&params.fields[..], [key] if key.name == "panel"))
+}
+
+/// Where the masked code `m` of `src` runs [`SHOW`] without saying whether it hides the panel. A comment, a longer string
+/// and a test have no quote at the id's place in `m`.
+fn bare_shows(src: &[u8], m: &[u8]) -> Vec<usize> {
+    let mut found = vec![];
+    let mut from = 0;
+    while let Some(at) = find(src, SHOW, from) {
+        from = at + SHOW.len();
+        let comma = skip_ws(m, from);
+        if m[at] == b'"' && m.get(comma) == Some(&b',') && only_names_a_panel(src, m, skip_ws(m, comma + 1)) {
+            found.push(at);
+        }
+    }
+    found
+}
+
 /// The hits of the rule in the code of `file` that ships. `module_cfgs` holds the `cfg`s that its modules have in other files.
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
-    let named = contains(&file.m, FLYOUT) || contains(&file.m, STATE);
+    let named = contains(&file.m, FLYOUT) || contains(&file.m, STATE) || contains(file.src, SHOW);
     if !named || !file.path.starts_with(APP) || file.path == DOCK {
         return vec![];
     }
@@ -67,13 +101,17 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         .into_iter()
         .filter(|&at| calls_chrome_state(&m, at))
         .map(|at| (at, "nothing reads as hidden while the shell of the window draws"));
-    flyouts.chain(states).map(|(at, note)| file.hit(at, Rule::UnseenPanel, "", note.to_owned())).collect()
+    let shows = bare_shows(file.src, &m)
+        .into_iter()
+        .filter(|_| file.path != KEYS)
+        .map(|at| (at, "the command hides a panel that floats or whose flyout is open"));
+    flyouts.chain(states).chain(shows).map(|(at, note)| file.hit(at, Rule::UnseenPanel, "", note.to_owned())).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{Ctx, finish, lint_file, touches};
-    use super::{DOCK, Hit, WORKSPACES};
+    use super::{DOCK, Hit, KEYS, WORKSPACES};
 
     const FILE: &str = "crates/ui-egui/src/panels/preview.rs";
 
@@ -82,6 +120,9 @@ mod tests {
 
     /// A command that reads whether its panel is hidden.
     const STATE: &str = "fn hidden(ctx: &Context) -> bool {\n    chrome_state(ctx, ViewportId::ROOT).panels_hidden\n}\n";
+
+    /// A menu whose row runs the command that shows its panel.
+    const ROW: &str = "fn menu() -> Vec<Node> {\n    vec![cp(\"Preview\", \"window.panel\", json!({ \"panel\": ID }))]\n}\n";
 
     fn hits_in(path: &str, src: &str) -> Vec<Hit> {
         lint_file(path, src, &Ctx::default()).into_iter().filter(|h| h.rule.id() == "unseen-panel").collect()
@@ -127,14 +168,47 @@ mod tests {
     }
 
     #[test]
+    fn a_panel_command_that_does_not_say_whether_it_hides_the_panel_is_reported() {
+        assert_eq!(lines(FILE, ROW), [2]);
+        for (from, to) in [
+            ("cp(\"Preview\", ", "CommandRef::with_params("),
+            ("json!(", "serde_json::json!("),
+            ("ID }", "\"color\", }"),
+            (", json!", ",\n        json!"),
+        ] {
+            let src = ROW.replace(from, to);
+            assert_ne!(src, ROW);
+            assert_eq!(lines(FILE, &src), [2], "{to}");
+        }
+    }
+
+    #[test]
+    fn a_panel_command_that_says_so_is_not_reported() {
+        for (from, to) in [
+            ("ID }", "ID, \"toggle\": true }"),
+            ("ID }", "ID, \"toggle\": false }"),
+            ("ID }", "ID, SETTING: key }"),
+            ("\"window.panel\"", "\"window.panel.activate\""),
+            ("json!({ \"panel\": ID })", "params"),
+            ("    vec!", "    // vec!"),
+        ] {
+            let src = ROW.replace(from, to);
+            assert_ne!(src, ROW);
+            assert_eq!(hits_in(FILE, &src), [], "{to}");
+        }
+        assert_eq!(hits_in(KEYS, ROW), [], "the shortcut of a panel shows and hides it");
+    }
+
+    #[test]
     fn the_dock_the_workspaces_and_tests_are_not_read() {
         for path in [DOCK, "crates/ui-egui/src/panels/preview/tests.rs", "crates/ui-egui-tests-panels/src/preview.rs", "crates/engine/src/panel.rs"] {
             assert_eq!(hits_in(path, FLYOUT), [], "{path}");
             assert_eq!(hits_in(path, STATE), [], "{path}");
+            assert_eq!(hits_in(path, ROW), [], "{path}");
         }
         assert_eq!(hits_in(WORKSPACES, FLYOUT), []);
         assert_eq!(lines(WORKSPACES, STATE), [2]);
-        for src in [FLYOUT, STATE] {
+        for src in [FLYOUT, STATE, ROW] {
             assert_eq!(hits_in(FILE, &format!("#[cfg(test)]\nmod tests {{\n{src}}}\n")), []);
         }
     }

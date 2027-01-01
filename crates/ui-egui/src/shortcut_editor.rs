@@ -1198,6 +1198,7 @@ pub(crate) const UI_ANSWERS: [&str; 16] = [
 /// on a saved toolbar button: Set Workspace Units and Set Workspace Options open Workspace Options; Toolbar: Show Controls
 /// opens the All Tools drawer, whose Show section has the controls; and the settings of the Layers, Color, Color Wheel and Retype panels show their panel.
 pub(crate) fn stand_in(id: &str) -> Option<craft::keymap::CommandRef> {
+    use crate::panel_docking::show_command;
     let (command, params) = match id {
         "swatch.library.save" => ("ui.saveSwatchLibrary", Value::Null),
         "graphicStyle.saveLibrary" => ("ui.saveGraphicStyleLibrary", Value::Null),
@@ -1234,14 +1235,14 @@ pub(crate) fn stand_in(id: &str) -> Option<craft::keymap::CommandRef> {
         "document.exportEps" => ("file.exportAs", json!({"format": "eps"})),
         "css.export" => ("css.exportFile", Value::Null),
         "document.save" => ("file.save", Value::Null),
-        "object.mockup.set" => ("window.panel", json!({"panel": crate::panels::mockup::ID})),
+        "object.mockup.set" => return Some(show_command(crate::panels::mockup::ID)),
         "eyedropper.setOptions" => ("tool.options", json!({"tool": "eyedropper"})),
         "window.workspace.setUnits" | "window.workspace.setOptions" => ("window.workspace.options", Value::Null),
         "toolbar.show" => ("window.editToolbar", Value::Null),
-        "ui.layersFilter" => ("window.panel", json!({"panel": "layers"})),
-        "ui.colorPanel" => ("window.panel", json!({"panel": "color"})),
-        "ui.colorWheel" => ("window.panel", json!({"panel": crate::panels::color_wheel::ID})),
-        "retype.preview" => ("window.panel", json!({"panel": crate::panels::retype::ID})),
+        "ui.layersFilter" => return Some(show_command("layers")),
+        "ui.colorPanel" => return Some(show_command("color")),
+        "ui.colorWheel" => return Some(show_command(crate::panels::color_wheel::ID)),
+        "retype.preview" => return Some(show_command(crate::panels::retype::ID)),
         _ => return None,
     };
     Some(craft::keymap::CommandRef::with_params(command, params))
@@ -3862,7 +3863,7 @@ mod tests {
             assert!(stand_in(id).is_some(), "{id}");
         }
         let panel = stand_in("object.mockup.set").expect("Edit Mockup shows its panel");
-        assert_eq!((panel.id.as_str(), panel.params), ("window.panel", json!({"panel": "mockup"})));
+        assert_eq!(panel, crate::panel_docking::show_command(crate::panels::mockup::ID), "Edit Mockup uses the command that shows the Mockup panel.");
         let saved = keymap_with(overrides(json!({"transparency.set": "Cmd+Alt+Shift+F10"})));
         assert!(entry("transparency.set").is_some_and(|e| listed(&saved, &e)));
         let (mut app, _ctx) = app();
@@ -3889,6 +3890,28 @@ mod tests {
         assert_eq!(menu_target("edit.findReplace").map(|(id, _)| id).as_deref(), Some("ui.paramDialog"));
         assert_eq!(menu_target("object.align"), None, "seven items, each with its own params");
         assert_eq!(menu_target("edit.undo"), None, "runs without params");
+    }
+
+    /// Running a panel stand-in repeatedly keeps its floating panel visible.
+    #[test]
+    fn panel_stand_ins_keep_their_floating_panels_visible() {
+        use crate::panels::{color_wheel, mockup, retype};
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        for (id, panel) in [
+            ("object.mockup.set", mockup::ID),
+            ("ui.layersFilter", "layers"),
+            ("ui.colorPanel", "color"),
+            ("ui.colorWheel", color_wheel::ID),
+            ("retype.preview", retype::ID),
+        ] {
+            app.run("window.panel.float", json!({"panel": panel})).unwrap();
+            let command = stand_in(id).unwrap_or_else(|| panic!("{id} has no stand-in."));
+            for run in 1..=2 {
+                app.run(&command.id, command.params.clone()).unwrap();
+                assert!(crate::panel_docking::visible(&app, panel), "{panel} stays visible after run {run} of {id}.");
+            }
+        }
     }
 
     /// The menu bar items a shortcut or a command search pick reads leave out items that list an

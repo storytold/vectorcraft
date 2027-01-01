@@ -87,11 +87,15 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         app.status(why);
         return;
     }
-    // Tab's Panels toggle fired from the palette, a menu or automation: the framework toggles the panels itself, in the
-    // next pass. The key's toggle ran in the pass its key went down.
+    // The toggle of Tab or Shift+Tab fired from the palette, a menu or automation: the framework toggles the panels itself,
+    // in the next pass. The key's toggle ran in the pass its key went down.
     if let Some(chrome) = ChromeCommand::from_ref(command) {
-        if chrome == ChromeCommand::TogglePanels && fired.source != FireSource::Key {
-            crate::panel_docking::note_tab(app);
+        if fired.source != FireSource::Key {
+            if chrome == ChromeCommand::TogglePanels {
+                crate::panel_docking::note_tab(app);
+            } else {
+                crate::panel_docking::invalidate_visibility(app);
+            }
         }
         if picked {
             crate::palette::record_pick(app, command);

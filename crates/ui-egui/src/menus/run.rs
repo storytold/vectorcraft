@@ -1000,7 +1000,6 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 let hidden = crate::panel_docking::tab_hidden(app);
                 request_chrome_toggle(&ctx, egui::ViewportId::ROOT, if hidden { ChromeToggle::ShowPanels } else { ChromeToggle::Panels });
                 crate::panel_docking::note_tab(app);
-                crate::panel_docking::invalidate_visibility(app);
                 Ok(json!(hidden))
             }
             None => Err("no window".into()),

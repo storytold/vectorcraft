@@ -1,5 +1,5 @@
 //! Smart Pen in the interface: its submenu (Object › Plug-ins › Smart Pen), which selects the
-//! Smart Pen Tool and opens the Smart Pen panel; and the panel: whether a click with the tool adds
+//! Smart Pen Tool and shows or hides the Smart Pen panel; and the panel: whether a click with the tool adds
 //! a straight or a curved segment, and the point and path edits it shares with the tool. Everything
 //! acts through `addon.pen.*` and the `addon.pathtools.*` anchor edits.
 
@@ -28,7 +28,10 @@ const SEGMENT: PartKey = PartKey::new("segment");
 
 /// Object › Plug-ins › Smart Pen.
 pub fn menu() -> Vec<Node> {
-    vec![cp("Smart Pen Tool", "tool.select", json!({ "tool": smart_pen::ID })), cp("Smart Pen Panel", "window.panel", json!({ "panel": ID }))]
+    vec![
+        cp("Smart Pen Tool", "tool.select", json!({ "tool": smart_pen::ID })),
+        cp("Smart Pen Panel", "window.panel", json!({ "panel": ID, "toggle": true })),
+    ]
 }
 
 /// The panel's point and path edits: (label, command, params).

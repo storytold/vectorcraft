@@ -550,9 +550,11 @@ fn refresh_quick_actions(app: &mut VectorcraftApp) {
     app.ui.properties_panel.quick_actions = Some((key, actions));
 }
 
-/// The ellipsis button that shows the panel `panel` for the section's further options.
+/// The ellipsis button that shows the panel `panel` for the section's further options. Its tooltip names the panel's
+/// shortcuts.
 fn more_options(ui: &mut Ui, panel: &str, tip: &'static str) {
-    IconButton::command(IconId::new("ellipsis"), CommandRef::with_params("window.panel", json!({ "panel": panel }))).label(tip).show(ui);
+    let named = super::with_key(ui.ctx(), tip, &format!("panel:{panel}"));
+    IconButton::command(IconId::new("ellipsis"), crate::panel_docking::show_command(panel)).label(tip).tooltip(named).show(ui);
 }
 
 /// The Quick Actions the selection offers, in order.
