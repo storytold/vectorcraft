@@ -2523,6 +2523,14 @@ pub fn two_script_font() -> Option<Vec<u8>> {
     remapped_source_sans(TWO_SCRIPT_FAMILY, "MihonGothic-Regular", &[('A', 'A'), ('カ', 'T'), ('日', 'V')])
 }
 
+/// The family of [`inked_space_font`].
+pub const INKED_SPACE_FAMILY: &str = "Inkedspacetest Sans";
+
+/// A face that draws its space: it maps the space to the bundled Source Sans 3 `-` outline, and § to its own.
+pub fn inked_space_font() -> Option<Vec<u8>> {
+    remapped_source_sans(INKED_SPACE_FAMILY, "InkedspacetestSans-Regular", &[(' ', '-'), ('§', '§')])
+}
+
 /// A face named `family` that maps only the characters of `mapping` to the bundled Source Sans 3
 /// outlines of their letters, with no `GPOS` or `kern` table.
 pub(crate) fn remapped_source_sans(family: &str, postscript: &str, mapping: &[(char, char)]) -> Option<Vec<u8>> {

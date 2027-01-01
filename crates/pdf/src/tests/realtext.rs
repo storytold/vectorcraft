@@ -1049,6 +1049,190 @@ fn a_column_keeps_its_uneven_spaces() {
     assert_same_glyphs(&d, &back, "a column with a wider space after its first mark");
 }
 
+/// Vertical type at 24 pt, each of `runs` a font family, a text and its tracking. The families of the fonts with
+/// vertical forms of marks can be among them.
+fn column_of(runs: &[(&str, &str, f64)]) -> TextObject {
+    use vectorcraft_text::test_fonts::{tall_punctuation_font, vertical_punctuation_font};
+    for font in [vertical_punctuation_font(true), tall_punctuation_font()] {
+        FontDb::global().add_font(font.unwrap());
+    }
+    let set = |family: &str, tracking: f64| CharStyle { font_family: family.into(), tracking, ..style(24.0) };
+    let mut t = TextObject { vertical: true, ..TextObject::point(Point::new(200.0, 40.0), "", style(24.0)) };
+    t.runs = runs.iter().map(|(family, text, tracking)| TextRun::new(*text, set(family, *tracking))).collect();
+    t
+}
+
+/// The text of each type object of `d`, and whether it is vertical type.
+fn directions(d: &Document) -> Vec<(String, bool)> {
+    let mut out = vec![];
+    d.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            out.push((t.plain_text(), t.vertical));
+        }
+    });
+    out
+}
+
+/// A column with marks in their vertical forms and with characters that have none opens as one vertical type
+/// object. It draws the same glyphs in the same places and has the column's letterspacing, also when the column is
+/// turned and when the cells of one of its fonts are deeper than an em.
+#[test]
+fn a_column_in_fonts_with_horizontal_writing_opens_as_one_vertical_object() {
+    use vectorcraft_text::test_fonts::{TALL_PUNCTUATION_FAMILY as TALL, VERTICAL_PUNCTUATION_FAMILY as MARKS};
+    type Row = (f64, &'static [(&'static str, &'static str, f64)]);
+    const SANS: &str = "Source Sans 3";
+    let rows: [Row; _] = [
+        (0.0, &[(MARKS, "！", 0.0), (SANS, "§×", 0.0), (MARKS, "？", 0.0)]),
+        (0.0, &[(SANS, "§", 0.0), (MARKS, "！？", 0.0), (SANS, "×", 0.0)]),
+        (30.0, &[(MARKS, "！", 0.0), (SANS, "§×", 0.0)]),
+        (0.0, &[(MARKS, "！", 200.0), (SANS, "§×", 200.0), (MARKS, "？", 200.0)]),
+        (0.0, &[(MARKS, "！", -100.0), (SANS, "§×", -100.0)]),
+        (0.0, &[(MARKS, "！", 500.0), (SANS, "§", 0.0), (SANS, "×", 300.0), (MARKS, "？", 300.0)]),
+        (0.0, &[(TALL, "！", 0.0), (SANS, "§", 0.0), (TALL, "？", 0.0)]),
+    ];
+    for (turn, runs) in rows {
+        let what = format!("{runs:?} turned by {turn} degrees");
+        let mut t = column_of(runs);
+        t.xf *= craft_geom::rotate_deg(turn);
+        let text = t.plain_text();
+        let d = doc(vec![t]);
+        let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+        assert_eq!(directions(&back), [(text, true)], "{what}");
+        assert_same_glyphs(&d, &back, &what);
+        let mut found = vec![];
+        back.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                found.extend(t.runs.iter().map(|run| (run.style.font_family.clone(), run.text.clone(), run.style.tracking.round())));
+            }
+        });
+        let found: Vec<(&str, &str, f64)> = found.iter().map(|(family, text, tracking)| (family.as_str(), text.as_str(), *tracking)).collect();
+        assert_eq!(found, runs, "{what}");
+    }
+}
+
+/// A letter and a digit that stand upright in a column open with the option that sets them so, and the
+/// characters that stand upright anyway open without it.
+#[test]
+fn letters_that_stand_upright_in_a_column_open_with_their_option() {
+    use vectorcraft_text::test_fonts::VERTICAL_PUNCTUATION_FAMILY as MARKS;
+    let mut t = column_of(&[(MARKS, "！", 0.0), ("Source Sans 3", "A7", 0.0), ("Source Sans 3", "§", 0.0)]);
+    t.runs[1].style.standard_vertical_roman = true;
+    let d = doc(vec![t]);
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    assert_eq!(directions(&back), [("！A7§".to_string(), true)]);
+    let mut options = vec![];
+    back.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            options.extend(t.runs.iter().map(|run| (run.text.clone(), run.style.standard_vertical_roman)));
+        }
+    });
+    assert_eq!(options, [("！".to_string(), false), ("A7".to_string(), true), ("§".to_string(), false)]);
+    assert_same_glyphs(&d, &back, "a letter and a digit in a column");
+}
+
+/// An em left out between a mark and a character without a vertical form reads as a space, and the characters
+/// after it stay in their places.
+#[test]
+fn a_gap_of_an_em_between_two_fonts_of_a_column_reads_as_a_space() {
+    use vectorcraft_text::test_fonts::VERTICAL_PUNCTUATION_FAMILY as MARKS;
+    let d = doc(vec![column_of(&[(MARKS, "！", 1000.0), ("Source Sans 3", "§", 0.0), (MARKS, "？", 0.0)])]);
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    assert_eq!(directions(&back), [("！ §？".to_string(), true)]);
+    let want = drawn_glyphs(&d);
+    // The space is a glyph too.
+    let characters: Vec<_> = drawn_glyphs(&back).into_iter().filter(|(id, _)| want.iter().any(|(wanted, _)| wanted == id)).collect();
+    assert_glyphs_near(&characters, &want, 0.1, "a column with a space");
+}
+
+/// The same gap after a character of a font that draws its space adds no space, which would show a mark that
+/// the file doesn't have.
+#[test]
+fn a_gap_in_a_column_adds_no_space_that_its_font_draws() {
+    use vectorcraft_text::test_fonts::{INKED_SPACE_FAMILY as INKED, VERTICAL_PUNCTUATION_FAMILY as MARKS, inked_space_font};
+    FontDb::global().add_font(inked_space_font().unwrap());
+    let d = doc(vec![column_of(&[(MARKS, "！", 0.0), (INKED, "§", 1000.0), (INKED, "§", 0.0)])]);
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    assert_eq!(texts(&back).concat().replace('\n', ""), "！§§");
+    assert_same_glyphs(&d, &back, "a gap in a font that draws its space");
+}
+
+/// Each column of point type with two of them opens as a vertical type object of its own.
+#[test]
+fn two_columns_side_by_side_open_as_two_vertical_objects() {
+    use vectorcraft_text::test_fonts::VERTICAL_PUNCTUATION_FAMILY as MARKS;
+    let d = doc(vec![column_of(&[(MARKS, "！", 0.0), ("Source Sans 3", "§\n§", 0.0), (MARKS, "？", 0.0)])]);
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    assert_eq!(directions(&back), [("！§".to_string(), true), ("§？".to_string(), true)]);
+    assert_same_glyphs(&d, &back, "two columns");
+}
+
+/// A character right below a mark is in one column with it. One that is beside the center line of the column, too far
+/// below it, turned, smaller or paler stays an object of its own. So does each character of a column in which
+/// none has a vertical form, as level type.
+#[test]
+fn a_character_that_does_not_go_on_with_a_column_stays_apart() {
+    use vectorcraft_text::test_fonts::VERTICAL_PUNCTUATION_FAMILY as MARKS;
+    const SANS: &str = "Source Sans 3";
+    let section = |x: f64, y: f64| TextObject { xf: Affine::translate((x, y)), ..column_of(&[(SANS, "§", 0.0)]) };
+    let turned = TextObject { xf: section(200.0, 64.0).xf * craft_geom::rotate_deg(10.0), ..section(200.0, 64.0) };
+    let [mut smaller, mut paler] = [section(200.0, 64.0), section(200.0, 64.0)];
+    smaller.runs[0].style.size = 12.0;
+    paler.runs[0].style.fill_opacity = 0.5;
+    for (what, character, joins) in [
+        ("right below", section(200.0, 64.0), true),
+        ("beside the center line", section(203.0, 64.0), false),
+        ("two ems below", section(200.0, 112.0), false),
+        ("turned", turned, false),
+        ("smaller", smaller, false),
+        ("paler", paler, false),
+    ] {
+        let back = import_as(&pdf(&doc(vec![column_of(&[(MARKS, "！", 0.0)]), character]), false).bytes, TextAs::Text);
+        let want = if joins { vec![("！§".to_string(), true)] } else { vec![("！".to_string(), true), ("§".to_string(), false)] };
+        assert_eq!(directions(&back), want, "{what}");
+    }
+    let back = import_as(&pdf(&doc(vec![column_of(&[(SANS, "§×§", 0.0)])]), false).bytes, TextAs::Text);
+    assert_eq!(texts(&back).concat().replace('\n', ""), "§×§");
+    let mut vertical: Vec<bool> = directions(&back).into_iter().map(|(_, vertical)| vertical).collect();
+    vertical.dedup();
+    assert_eq!(vertical, [false], "a column without a vertical form");
+}
+
+/// See-through characters of a column that are clear of each other open as one type object. Where two of them
+/// overlap, the file paints one over the other, so the characters of that column stay apart.
+#[test]
+fn see_through_characters_of_a_column_that_overlap_stay_apart() {
+    use craft_geom::Shape;
+    use vectorcraft_text::test_fonts::VERTICAL_PUNCTUATION_FAMILY as MARKS;
+    const SANS: &str = "Source Sans 3";
+    let rows: [(f64, &[(&str, bool)]); _] = [(24.0, &[("！†§", true)]), (17.0, &[("！", true), ("†", false), ("§", false)])];
+    for (step, want) in rows {
+        let characters = [(MARKS, "！", 40.0), (SANS, "†", 64.0), (SANS, "§", 64.0 + step)].map(|(family, text, y)| {
+            let mut t = TextObject { xf: Affine::translate((200.0, y)), ..column_of(&[(family, text, 0.0)]) };
+            t.runs[0].style.fill_opacity = 0.5;
+            t
+        });
+        let [_, dagger, section] =
+            characters.each_ref().map(|t| (t.xf * vectorcraft_text::layout(FontDb::global(), t).glyphs[0].outline.clone()).bounding_box());
+        assert_eq!(dagger.y1 > section.y0, want.len() > 1, "{step} points apart: whether the two overlap");
+        let back = import_as(&pdf(&doc(characters.into()), false).bytes, TextAs::Text);
+        let found = directions(&back);
+        let found: Vec<(&str, bool)> = found.iter().map(|(text, vertical)| (text.as_str(), *vertical)).collect();
+        assert_eq!(found, want, "{step} points apart");
+    }
+}
+
+/// A column with a character that the edge of the page cuts is one object too, in one clip group.
+#[test]
+fn a_column_that_the_edge_of_the_page_cuts_is_clipped_once() {
+    use vectorcraft_text::test_fonts::VERTICAL_PUNCTUATION_FAMILY as MARKS;
+    let mut d = doc(vec![column_of(&[(MARKS, "！", 0.0), ("Source Sans 3", "§", 0.0)])]);
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 400.0, 80.0);
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    let mut clips = 0;
+    back.walk(|n| clips += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. })));
+    assert_eq!((clips, directions(&back)), (1, vec![("！§".to_string(), true)]));
+}
+
 /// An import looks for the forms of a limited number of glyphs. The characters of the glyphs past it open
 /// with their usual ones, and a note tells of them.
 #[test]

@@ -948,8 +948,8 @@ pub(crate) struct LineFacts {
     /// Horizontal point type: it ended in a space (as a line an editor wrapped in a frame does), or
     /// it [runs on](Self::runs_on).
     pub wraps: bool,
-    /// Horizontal point type: the next line goes on with the ActualText it ends in, which holds
-    /// what is between them and has no line break there.
+    /// Point type: the next line, or the next piece of a column, goes on with the ActualText it ends
+    /// in, which holds what is between them and has no line break there.
     pub runs_on: bool,
     /// Horizontal point type: how long the file set it, from its first glyph's origin to the end
     /// of its last glyph that isn't a space (points, along the baseline).
@@ -1200,6 +1200,13 @@ const CURVE_TURN_COS: f64 = 0.94;
 /// How far above its origin the cell of a WMode 1 glyph starts, in ems: the default of a font's `DW2`
 /// (ISO 32000-1 §9.7.4.3), and where layout starts the em box of a font without vertical metrics.
 const EM_TOP: f64 = 0.88;
+
+/// How far below the foot of the last cell of a column the cell of a glyph that goes on with it may start (in
+/// ems). A cell that starts above that foot is at a distance below 0.
+pub(crate) const COLUMN_GAP: std::ops::Range<f64> = -0.3..1.2;
+
+/// A gap between two cells of a column that is longer than this (in ems) reads as a space.
+pub(crate) const COLUMN_SPACE: f64 = 0.9;
 
 /// Where a level line ends ([`TextLine::level_step`]).
 #[derive(Clone, Copy)]
@@ -1555,7 +1562,7 @@ impl TextLine {
         // Letter-spaced Japanese is common: a gap reads as a space only when a whole em of the smaller of
         // the two glyphs is left out (the tracking set in `finish` keeps narrower gaps).
         let em = self.last_at.size.min(at.size);
-        if content.reads_gap() && gap > em * 0.9 && !run.is_empty() && !run.ends_with(is_space) && !text.starts_with(is_space) {
+        if content.reads_gap() && gap > em * COLUMN_SPACE && !run.is_empty() && !run.ends_with(is_space) && !text.starts_with(is_space) {
             run.push(' ');
             self.slots.push(None);
             // The space is in the run of the glyph before it, whose stroke may be raised.
@@ -1595,12 +1602,8 @@ impl TextLine {
         // Only glyphs set vertically (WMode 1, or in a form for vertical type) come here, so a second one
         // below the first, where its cell ends or letter-spaced up to another em, makes a column.
         let follows = self.column || (gap > -size * 0.05 && gap < size);
-        let in_column = follows
-            && opacity == self.opacity
-            && at.dir.dot(self.at.dir) > 0.9995
-            && beside.abs() < size * 0.6
-            && gap > -size * 0.3
-            && gap < size * 1.2;
+        let in_column =
+            follows && opacity == self.opacity && at.dir.dot(self.at.dir) > 0.9995 && beside.abs() < size * 0.6 && COLUMN_GAP.contains(&(gap / size));
         // Within a hair of the center line (rounding in the file) is on it.
         let shift = if beside.abs() > size * 0.01 { beside } else { 0.0 };
         let next = at.origin + down * (upright.depth(at.size) + lower);
@@ -2918,11 +2921,11 @@ impl TextLine {
         let path = if self.curved() { self.baseline_path() } else { None };
         let actual_advance = if path.is_none() && self.upright.is_none() { self.apply_actual_starts() } else { 0.0 };
         if path.is_none()
-            && self.upright.is_none()
             && let Some((.., last)) = self.runs.last()
         {
             facts.runs_on = self.runs_on && !last.ends_with('\n');
-            facts.wraps = facts.runs_on || last.ends_with(' ');
+            // Only horizontal type is read as lines that wrap in a frame.
+            facts.wraps = self.upright.is_none() && (facts.runs_on || last.ends_with(' '));
         }
         if !self.authored.last().copied().unwrap_or(false)
             && let Some((.., last)) = self.runs.last_mut()
@@ -3418,6 +3421,36 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
     if let Some(apart) = apart {
         t.runs = apart.left_to_tracking(std::mem::take(&mut t.runs));
     }
+}
+
+/// Spaces `t`, vertical type whose characters have no tracking, as [`space_line`] does, from glyphs that the
+/// file draws one by one. `glyphs`: the bytes of each one's characters in the text of `t`, and how far down the
+/// column from the first one's origin its own is. The characters that belong to none of them are spaces.
+/// `length`: from the top of the first glyph's cell to the foot of the last one's.
+pub(crate) fn space_column(t: &mut TextObject, glyphs: &[(std::ops::Range<usize>, f64)], length: f64) {
+    let chars: Vec<usize> = t.plain_text().char_indices().map(|(byte, _)| byte).collect();
+    let index = |byte: usize| chars.partition_point(|&start| start < byte);
+    let mut slots = vec![None; chars.len()];
+    for (glyph, (bytes, _)) in glyphs.iter().enumerate() {
+        let (start, end) = (index(bytes.start), index(bytes.end));
+        if let Some(slot) = slots.get_mut(start) {
+            *slot = Some(Slot { glyph, advance: None, characters: end.saturating_sub(start) });
+        }
+    }
+    let drawn = glyphs.last().map_or(0, |(bytes, _)| index(bytes.end));
+    let s = Spacing {
+        undrawn: chars.len().saturating_sub(drawn),
+        runs: t.runs.clone(),
+        slots,
+        along: Some(glyphs.iter().map(|(_, along)| *along).collect()),
+        slant: 0.0,
+        size: t.first_style().size,
+        length,
+        gaps: vec![],
+        syllables: None,
+        back: Affine::IDENTITY,
+    };
+    space_line(t, &s);
 }
 
 /// The runs of column `t` that draw its glyphs where the file does, with spacing of its own after some of

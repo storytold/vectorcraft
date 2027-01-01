@@ -4501,6 +4501,9 @@ Horizontal type in an installed font opens with `-liga` among its `features` whe
 PDF drew one by one, unless its letterspacing already turns the ligatures off.
 A column of vertical writing with characters of several sizes opens as one type object. Baseline shift keeps each
 character on the column's center line, or beside it where the PDF sets it there.
+A PDF can set a column character by character in fonts with horizontal writing. Characters of one size in such a column
+open as one vertical type object when at least one of them has the form that its font has for vertical type. A letter or
+digit that stands upright in the column has `standardVerticalRoman` on.
 If the retained font cannot store a glyph, the importer keeps the affected text as outlines and reports a glyph
 conflict. Editable `.ai` text uses a substitute font when a character mapped only as a ligature component remains
 separate after shaping. SVG export writes text that depends on the retained PDF font's glyph boundaries as outlines.
