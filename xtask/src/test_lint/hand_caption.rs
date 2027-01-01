@@ -19,11 +19,11 @@
 //! When a statement gives a local another value and shows it, the rule uses the value from before the statement.
 
 use super::double_borrow::has_left;
-use super::flow::{arguments, path_start, plain_let, receiver, unborrowed};
+use super::flow::{arguments, arm_arrow, path_start, plain_let, receiver, unborrowed};
 use super::os_paths::grouping_paren;
 use super::{
-    block_statement_close, closure_body_end, closure_body_start, closure_params_end, contains, enclosing_block, enclosing_open, is_assignment,
-    is_ident, let_pattern_end, matching, name_at, name_scopes, norm, norm_words, pattern_binds, shadow_binding, skip_turbofish, skip_ws, split_args,
+    block_statement_close, closure_body_end, closure_body_start, closure_params_end, enclosing_block, enclosing_open, is_assignment, is_ident,
+    let_pattern_end, matching, name_at, name_scopes, norm, norm_words, pattern_binds, shadow_binding, skip_turbofish, skip_ws, split_args,
     stamp_after_attrs, statement_end, turbofish_head, words,
 };
 
@@ -59,8 +59,8 @@ fn is_closure_body(m: &[u8], from: usize, block: usize) -> bool {
     let leads = |pipe: usize| {
         let Some(end) = closure_params_end(m, pipe, block) else { return false };
         let body = closure_body_start(m, end, m.len());
-        // The `|` between the patterns of a match arm starts no closure, and the `=>` comes before the block.
-        let in_expression = || !has_left(m, pipe) && !contains(&m[body..block], b"=>");
+        // The `|` between the patterns of a match arm starts no closure, and the block comes after the `=>` of the arm.
+        let in_expression = || !has_left(m, pipe) && arm_arrow(m, body, block).is_none();
         body == block || body < block && in_expression() && closure_body_end(m, pipe, m.len()).is_some_and(|last| block < last)
     };
     // The attribute of a parameter (`|#[expect(unused, reason = "…")] ui, _|`) ends the search of its list.
@@ -749,8 +749,10 @@ mod tests {
             "|ui, _| if enabled {\nCELL\n}",
             "|ui, _| if rows.iter().any(|row| row.on) {\nCELL\n}",
             "|ui, _| if enabled { ui.separator(); } else {\nCELL\n}",
+            "|ui, _| if match kind { A => true, _ => false } {\nCELL\n}",
             "|ui, _| match kind { A | B | C => {\nCELL\n} _ => {} }",
             "|ui, _| match kind { | A | B => {\nCELL\n} _ => {} }",
+            "|ui, _| match kind { | A | B if match size { C => true, _ => false } => {\nCELL\n} _ => {} }",
             "move |ui, _| unsafe {\nCELL\n}",
         ] {
             assert_eq!(shown(shape, "Grid::new(&WIDTHS)"), [0; 0], "{shape}");
