@@ -3075,6 +3075,114 @@ fn ai_area_type_fits_its_original_frame_in_the_embedded_font() {
     assert!((height(media) - 8.0).abs() < 1e-6, "the embedded font fits when the editing copy opens after PDF import");
 }
 
+/// Editing data with `count` area type objects "Hi", each in a frame that it fits in its own font, where
+/// it is 11.2 pt wide ([`narrow_font`]), and not in the substitute, where it is wider.
+fn narrow_frames_document(count: u32) -> String {
+    let frame = |i: u32| {
+        let (x, y) = (8191.5 - f64::from(i % 4) * 16.0, 8191.5 - f64::from(i / 4) * 22.0);
+        let corners = [(x, y), (x, y + 20.0), (x + 12.5, y + 20.0), (x + 12.5, y), (x, y)];
+        let segments: Vec<String> = corners.windows(2).map(|w| format!("{0} {1} {0} {1} {2} {3} {2} {3}", w[0].0, w[0].1, w[1].0, w[1].1)).collect();
+        ((x, y), format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", segments.join(" ")))
+    };
+    typed_document_in_frames("Zyxwvu-Serif", &(0..count).map(frame).collect::<Vec<_>>())
+}
+
+/// The ids of the type in the open document whose text goes past its frame.
+fn overset(s: &Session) -> Vec<u64> {
+    let mut over = vec![];
+    s.doc().unwrap().doc.walk(|n| match &n.kind {
+        NodeKind::Text(t) if vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).overflow => over.push(n.id.0),
+        _ => {}
+    });
+    over
+}
+
+/// The warnings of the reply `r` that text is hidden.
+fn hidden_notes(r: &Value) -> Vec<&str> {
+    r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|w| w.contains("is hidden")).collect()
+}
+
+/// Opening type that no longer fits its frame, in a substitute font, says which text object hides text
+/// (#6332).
+#[test]
+fn an_ai_file_whose_type_no_longer_fits_its_frame_opens_with_a_warning() {
+    let file = built_carried_font_ai(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]), &narrow_frames_document(1), &['H', 'i']);
+    for (embedded, hidden) in [(true, false), (false, true)] {
+        let mut s = Session::new();
+        let r = open(&mut s, "narrow.ai", &file, json!({"embeddedFonts": embedded})).unwrap();
+        let over = overset(&s);
+        assert_eq!(over.len(), usize::from(hidden), "embedded fonts {embedded}: {r}");
+        let notes = hidden_notes(&r);
+        assert_eq!(notes.len(), over.len(), "{r}");
+        // The id is the one the open document has.
+        assert!(notes.iter().zip(&over).all(|(note, id)| note.ends_with(&format!("(id {id})"))), "{over:?}: {r}");
+        assert!(s.doc().unwrap().doc.text_shown.is_empty(), "what the file showed isn't kept");
+    }
+}
+
+#[test]
+fn the_warning_on_hidden_text_names_twenty_text_objects_and_counts_the_rest() {
+    for (count, more) in [(2, None), (20, None), (23, Some(3))] {
+        // With a page that draws nothing, the editing data alone is the art.
+        let file = ai::ai(&compressed(narrow_frames_document(count).as_bytes()), "");
+        let mut s = Session::new();
+        let r = open(&mut s, "many.ai", &file, json!({})).unwrap();
+        let (over, notes) = (overset(&s), hidden_notes(&r));
+        assert_eq!((over.len(), notes.len()), (count as usize, 1), "{r}");
+        let ids = over.iter().take(20).map(u64::to_string).collect::<Vec<_>>().join(", ");
+        let list = more.map_or(format!("(ids {ids})"), |more| format!("(ids {ids} and {more} more)"));
+        assert!(notes[0].starts_with(&format!("{count} text objects ")) && notes[0].ends_with(&list), "{notes:?}");
+    }
+}
+
+/// An EPS file whose type no longer fits its frame, placed or pasted: the objects get new ids, and those
+/// in a linked file aren't in the document, so the warning names none (#6332).
+#[test]
+fn placing_or_pasting_type_that_no_longer_fits_warns_without_ids() {
+    let page = "0 setgray /Helvetica findfont 14 scalefont setfont 50 50 moveto (Hi) show\n";
+    let eps = String::from_utf8(ai::eps(narrow_frames_document(1).as_bytes(), page)).unwrap().replace("0 0 200 100", "0 0 100 100");
+    let dir = vectorcraft_testkit::TempDir::new("place-hidden-text");
+    let path = dir.join("narrow.eps");
+    std::fs::write(&path, &eps).unwrap();
+    const NOTE: &str = "1 text object no longer fits its frame: text that the file shows at the end of the frame is hidden";
+    // Opened, the warning has the id.
+    let mut s = Session::new();
+    let r = s.execute("document.open", &json!({"path": path})).unwrap();
+    assert_eq!(hidden_notes(&r), [format!("{NOTE} (id {})", overset(&s)[0])], "{r}");
+
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for link in [false, true] {
+        let r = s.execute("file.place", &json!({"path": path, "link": link})).unwrap();
+        assert_eq!(hidden_notes(&r), [NOTE], "link {link}: {r}");
+        assert_eq!(overset(&s).len(), 1, "only the copy is type of the document");
+    }
+    let r = s.execute("clipboard.importEps", &json!({"dataBase64": vectorcraft_format::base64_encode(eps.as_bytes())})).unwrap();
+    assert_eq!(hidden_notes(&r), [NOTE], "{r}");
+}
+
+/// Type that fits its frame in its own font, which the folder `Fonts` beside the file has: the file
+/// opens without a warning that its text is hidden, which it would be in the substitute (#6332).
+#[test]
+fn type_that_fits_in_a_font_beside_the_ai_file_opens_without_a_warning() {
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::type_that_fits_in_a_font_beside_the_ai_file_opens_without_a_warning") {
+        return;
+    }
+    let dir = vectorcraft_testkit::TempDir::new("ai-hidden-text-beside-font");
+    std::fs::create_dir(dir.join("Fonts")).unwrap();
+    std::fs::write(dir.join("Fonts").join("Narrow.ttf"), narrow_font(&['H', 'i'])).unwrap();
+    let path = dir.join("narrow.ai");
+    std::fs::write(&path, ai::ai(&compressed(narrow_frames_document(1).as_bytes()), PLACEHOLDER)).unwrap();
+    crate::tests::stop_font_search_clock();
+    for load in [false, true] {
+        let mut s = Session::new();
+        s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": load})).unwrap();
+        let r = s.execute("document.open", &json!({"path": path})).unwrap();
+        let fonts = s.execute("text.documentFonts", &json!({})).unwrap();
+        assert_eq!(fonts["fonts"].as_array().map_or(0, Vec::len), usize::from(load), "{fonts}");
+        assert_eq!((overset(&s).len(), hidden_notes(&r).len()), (usize::from(!load), usize::from(!load)), "fonts beside the file {load}: {r}");
+    }
+}
+
 /// Type asked for as outlines on a page that draws nothing: the editing data's type, outlined (the
 /// page has none to give).
 #[test]

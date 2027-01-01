@@ -1793,18 +1793,24 @@ pub(crate) fn recode_cmyk(
 /// Ink amounts (four bytes a pixel) and their alpha (one byte a pixel), if any.
 type InksAndAlpha = (Vec<u8>, Option<Vec<u8>>);
 
+/// Whether resampling an image of `dims` pixels to `to` as `r` says blends neighboring pixels, so that
+/// their alpha has to weigh their inks.
+fn weighs_alpha(r: &Rule, dims: (u32, u32), to: (u32, u32)) -> bool {
+    to != dims && resampling(r) != Resample::Filter(FilterType::Nearest)
+}
+
 /// Ink amounts `inks` and their `alpha` (one sample a pixel) resampled to `to` as `r` says. The
 /// inks under clear pixels don't count where neighbors blend: they are multiplied by the alpha
 /// before resampling and divided by the resampled alpha after. `Err` with the warning when they
 /// can't be read.
 fn resampled_inks(inks: Inks, alpha: Option<Vec<u8>>, r: &Rule, to: (u32, u32)) -> Result<InksAndAlpha, Option<&'static str>> {
     let dims = (inks.width, inks.height);
-    let weighted = to != dims && resampling(r) != Resample::Filter(FilterType::Nearest);
+    let weighted = weighs_alpha(r, dims, to);
     let mut data = inks.data;
     let alpha = match alpha.map(|a| image::GrayImage::from_raw(dims.0, dims.1, a)) {
         Some(Some(a)) => {
             if weighted {
-                premultiply(&mut data, a.as_raw());
+                premultiply::<4>(&mut data, a.as_raw());
             }
             Some(resample(DynamicImage::ImageLuma8(a), r, to).into_luma8().into_raw())
         }
@@ -1815,35 +1821,61 @@ fn resampled_inks(inks: Inks, alpha: Option<Vec<u8>>, r: &Rule, to: (u32, u32)) 
     let img = image::RgbaImage::from_raw(dims.0, dims.1, data).ok_or(Some(CMYK_RGB))?;
     let mut inks = resample_channels(DynamicImage::ImageRgba8(img), r, to).into_rgba8().into_raw();
     if let Some(a) = alpha.as_deref().filter(|_| weighted) {
-        unpremultiply(&mut inks, a);
+        unpremultiply::<4>(&mut inks, a);
     }
     Ok((inks, alpha))
 }
 
-/// An image's width and height, its ink amounts (four bytes a pixel) and its spot plates (one byte
-/// a pixel each).
-type InksAndPlates = (u32, u32, Vec<u8>, Vec<Vec<u8>>);
+/// The pixels of a separated image as they are written ([`plates_sized`]).
+pub(crate) struct SizedPlates {
+    /// The width in pixels after resampling, shared by the process inks, spot plates and soft mask.
+    pub width: u32,
+    /// The height in pixels after resampling, shared by the process inks, spot plates and soft mask.
+    pub height: u32,
+    /// The amounts of the process inks, four bytes a pixel.
+    pub inks: Vec<u8>,
+    /// The spot plates, one byte a pixel each.
+    pub spots: Vec<Vec<u8>>,
+    /// The soft mask, one byte a pixel, when the image has one.
+    pub alpha: Option<Vec<u8>>,
+}
 
 /// The spot plates `kept` of separated image `image` placed `size` points wide and high, and its
 /// process inks with its other spot plates in them, resampled as the Compression settings `c` ask
-/// for color images. `None` when they can't be read or are more pixels than are written
-/// ([`MAX_EMBED_PIXELS`]).
-pub(crate) fn plates_sized(image: &Separated, kept: &[&InkPlate], size: (f64, f64), c: &CompressionSettings) -> Option<InksAndPlates> {
+/// for color images, with its `alpha` (one sample a pixel) as [`resampled_inks`] does. `None` when
+/// they can't be read or are more pixels than are written ([`MAX_EMBED_PIXELS`]).
+pub(crate) fn plates_sized(
+    image: &Separated,
+    kept: &[&InkPlate],
+    alpha: Option<&[u8]>,
+    size: (f64, f64),
+    c: &CompressionSettings,
+) -> Option<SizedPlates> {
     let rule = rule(c, Kind::Color);
-    let to = sized(&rule, (image.width, image.height), size);
+    let dims = (image.width, image.height);
+    let to = sized(&rule, dims, size);
     if u64::from(to.0) * u64::from(to.1) > max_embed_pixels() {
         return None;
     }
     let own = |name: &str| kept.iter().any(|p| p.name == name);
     let [c, m, y, k] = PROCESS_PLATES.map(|plate| image.coverage(plate, &own));
     let inks = c.into_iter().zip(m).zip(y).zip(k).flat_map(|(((c, m), y), k)| [c, m, y, k]).collect();
-    let (inks, _) = resampled_inks(Inks::new(image.width, image.height, inks)?, None, &rule, to).ok()?;
+    let (inks, sized_alpha) = resampled_inks(Inks::new(image.width, image.height, inks)?, alpha.map(<[u8]>::to_vec), &rule, to).ok()?;
+    let weights = alpha.zip(sized_alpha.as_deref()).filter(|_| weighs_alpha(&rule, dims, to));
     let plate = |p: &&InkPlate| {
-        let gray = image::GrayImage::from_raw(image.width, image.height, p.data.clone())?;
-        Some(resample(DynamicImage::ImageLuma8(gray), &rule, to).into_luma8().into_raw())
+        let mut data = p.data.clone();
+        if let Some((alpha, _)) = weights {
+            premultiply::<1>(&mut data, alpha);
+        }
+        let gray = image::GrayImage::from_raw(image.width, image.height, data)?;
+        let mut plate = resample(DynamicImage::ImageLuma8(gray), &rule, to).into_luma8().into_raw();
+        if let Some((_, alpha)) = weights {
+            unpremultiply::<1>(&mut plate, alpha);
+        }
+        Some(plate)
     };
-    let plates = kept.iter().map(plate).collect::<Option<Vec<_>>>()?;
-    Some((to.0, to.1, inks, plates))
+    let spots = kept.iter().map(plate).collect::<Option<Vec<_>>>()?;
+    Some(SizedPlates { width: to.0, height: to.1, inks, spots, alpha: sized_alpha })
 }
 
 /// The most one image read here may allocate (bytes), as the image reader allows by default.
@@ -2444,6 +2476,27 @@ mod tests {
             assert_eq!((inks.as_chunks::<4>().0.len(), alpha.len()), (4, 4), "{method}");
             for (p, &a) in inks.as_chunks::<4>().0.iter().zip(&alpha) {
                 assert!(a > 0 && p.iter().zip([40, 80, 120, 160]).all(|(&c, want)| m(c, a).abs_diff(m(want, a)) <= 1), "{method}: {p:?} at {a}");
+            }
+        }
+    }
+
+    /// The plates of a separated image with alpha, resampled, keep the amounts of the opaque pixels too:
+    /// its spot plate as its process inks.
+    #[test]
+    fn resampled_plates_keep_the_amounts_beside_clear_pixels() {
+        let plate = |name: &str, amount| InkPlate { name: name.into(), cmyk: [0.0; 4], data: [amount, 0].repeat(8) };
+        let image = Separated::new(16, 1, vec![plate("Cyan", 80), plate("Ink", 160)]).unwrap();
+        let alpha = [255, 0].repeat(8);
+        for method in ["average", "bicubic"] {
+            let c: CompressionSettings = serde_json::from_value(serde_json::json!({"color": {"downsample": method}})).unwrap();
+            let sized = plates_sized(&image, &[&image.plates[1]], Some(&alpha), (1.0, 1.0), &c).unwrap();
+            let (alpha, inks) = (sized.alpha.unwrap(), sized.inks.as_chunks::<4>().0);
+            let pixels = alpha.len();
+            assert!((1..16).contains(&pixels) && (inks.len(), sized.spots[0].len()) == (pixels, pixels), "{method}: {pixels} pixels");
+            let shown = |c: u8, a: u8| (u16::from(c) * u16::from(a) / 255) as u8;
+            for ((ink, &spot), &a) in inks.iter().zip(&sized.spots[0]).zip(&alpha) {
+                let amounts = [(ink[0], 80), (spot, 160)];
+                assert!(a > 0 && amounts.iter().all(|&(c, want)| shown(c, a).abs_diff(shown(want, a)) <= 1), "{method}: {amounts:?} at {a}");
             }
         }
     }

@@ -72,6 +72,7 @@ impl Drop for Drawing {
 }
 
 /// The documents being read on a thread.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(super) struct NestedReads {
     resolving: Vec<String>,
@@ -79,11 +80,13 @@ pub(super) struct NestedReads {
 }
 
 /// The documents being read on this thread.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn nested_reads() -> NestedReads {
     NestedReads { resolving: RESOLVING.with_borrow(Clone::clone), drawing: DRAWING.get() }
 }
 
 /// Counts the documents of `reads` as being read on this thread.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn set_nested_reads(reads: &NestedReads) {
     RESOLVING.with_borrow_mut(|r| r.clone_from(&reads.resolving));
     DRAWING.set(reads.drawing);

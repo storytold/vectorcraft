@@ -27,12 +27,14 @@ mod paint;
 mod path;
 mod state;
 mod strips;
+mod transfer;
 
 #[cfg(test)]
 pub(crate) use paint::{TILINGS_COMPARED, tilings_compared};
-pub(crate) use paint::{collapse, spot_bytes};
-pub(crate) use state::{GState, Out, Space, paint_bytes, process};
+pub(crate) use paint::{collapse, ends_key, spot_bytes};
+pub(crate) use state::{ColorCounts, GState, Out, Space, Table, paint_bytes, process};
 pub(crate) use strips::merge_strips;
+pub(crate) use transfer::{Shown, TRANSFER_UNREAD, Tones};
 
 /// Most objects each chunk of a file makes ([`Chunks::of_art`](vectorcraft_doc::source::Chunks::of_art)).
 const MAX_NODES: usize = 1 << 20;
@@ -60,6 +62,9 @@ const SHADING_SAMPLES: usize = 32;
 /// What one file's gradients in several inks may spend on the colours between their stops, apart
 /// from the budget of the program: past it, they keep only their own stops, with a warning.
 const CURVE_BUDGET: Spare = Spare { ops: 5_000_000, memory: 1 << 26 };
+/// What the transfer functions of one file's images may spend, apart from the budget of the program:
+/// past it, the images keep the values of their samples, with a warning.
+const TRANSFER_BUDGET: Spare = Spare { ops: 10_000_000, memory: 1 << 26 };
 /// Most bounds of a stitched linear function that become a gradient's stops (two where the pieces
 /// don't meet): past it, the function is sampled like any other (each stop evaluates the whole
 /// function).

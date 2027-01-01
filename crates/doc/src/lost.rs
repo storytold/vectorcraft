@@ -83,11 +83,13 @@ pub fn counting<T>(read: impl FnOnce() -> T) -> (T, Lost) {
 }
 
 /// What [`counting`] has counted on this thread, `None` outside it ([`crate::depth::with_deep_stack`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn counted() -> Option<Lost> {
     LOST.get()
 }
 
 /// Sets what [`counted`] gives on this thread.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn set_counted(lost: Option<Lost>) {
     LOST.set(lost);
 }

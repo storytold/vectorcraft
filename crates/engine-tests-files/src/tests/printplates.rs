@@ -8,6 +8,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
+use vectorcraft_flatten::testing::regions_made;
 use vectorcraft_render::{Rendered, Renderer};
 
 use crate::tests_links::{Folder, save};
@@ -736,6 +737,28 @@ fn the_plates_of_a_job_share_one_transparency_warning() {
     assert_eq!(v["pages"], 5);
     let flattened = v["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("flattened into opaque art")).count();
     assert_eq!(flattened, 1, "{v}");
+}
+
+/// The plates hold the same outlines in other colors, so the regions that these cut each other into are made
+/// for the first plate only.
+#[test]
+fn the_plates_of_a_job_share_the_regions_of_their_art() {
+    // Jobs that print at the same time share the regions that they keep, so the art of each lies in another place.
+    let made = |start: f64, printed: &[&str]| {
+        let mut s = session();
+        for x in [start, start + 42.25] {
+            square(&mut s, x, 57.5, json!({"color": {"c": 80, "m": 40, "y": 20, "k": 10}}));
+            run(&mut s, "transparency.set", json!({"opacity": 50}));
+        }
+        let inks: Vec<Value> = INKS.iter().map(|name| json!({"name": name, "print": printed.contains(name)})).collect();
+        let before = regions_made();
+        let v = run(&mut s, "file.print", json!({"format": "postscript", "settings": {"output": {"mode": "separations", "inks": inks}}}));
+        (v["pages"].as_u64(), regions_made() - before)
+    };
+    let (pages, times) = made(41.375, &["Cyan"]);
+    assert_eq!(pages, Some(1));
+    assert_ne!(times, 0, "the squares cut each other into regions");
+    assert_eq!(made(37.625, &INKS), (Some(5), times));
 }
 
 /// Checks the ink of the plates of a PDF job whose composite page is flattened first, at `points`
