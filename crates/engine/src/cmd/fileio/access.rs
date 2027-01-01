@@ -887,8 +887,18 @@ impl From<EngineError> for WriteFailed {
 }
 
 /// [`write_file`], with what a failed write left at `path`.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_file_leaving(path: &str, bytes: &[u8]) -> std::result::Result<(), WriteFailed> {
+    write_file_leaving_if(path, bytes, None)
+}
+
+/// [`write_file_leaving`] for a file that another program can change meanwhile. `still` is asked once the
+/// new content is flushed, right before it is put in place: an error from it leaves the file at `path` as it is.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_file_leaving_if(
+    path: &str,
+    bytes: &[u8],
+    still: Option<&dyn Fn() -> std::io::Result<()>>,
+) -> std::result::Result<(), WriteFailed> {
     // Work that stops early for a cancel can leave a truncated result: none of it is written.
     vectorcraft_doc::cancel::check().map_err(EngineError::from)?;
     may_write(path)?;
@@ -905,7 +915,15 @@ pub(crate) fn write_file_leaving(path: &str, bytes: &[u8]) -> std::result::Resul
         return Err(WriteFailed { left, error: EngineError::Other(format!("{path}: the write left {left:?}")) });
     }
     // Never a half-written file: see [`vectorcraft_format::write_atomic`].
-    write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| {
+    let fill = |f: &mut std::fs::File| {
+        std::io::Write::write_all(f, bytes)?;
+        let Some(still) = still else { return Ok(()) };
+        // The writer has no step for a check after its own flush. With one here first, its flush has nothing left to
+        // write, and another program has little time to change the file after the check.
+        vectorcraft_format::sync_file(f)?;
+        still()
+    };
+    write_checked(path, fill).map_err(|e| {
         let left = match &e {
             e if vectorcraft_format::put_in_place(e) => Left::Written,
             e if vectorcraft_format::overwrite_cut_short(e) => Left::Damaged,
@@ -1499,8 +1517,9 @@ pub(crate) fn write_file(path: &str, _: &[u8]) -> Result<()> {
     Err(no_fs(path))
 }
 
+/// File writes fail because the web app has no file system.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn write_file_leaving(path: &str, _: &[u8]) -> std::result::Result<(), WriteFailed> {
+pub(crate) fn write_file_leaving_if(path: &str, _: &[u8], _: Option<&dyn Fn() -> std::io::Result<()>>) -> std::result::Result<(), WriteFailed> {
     Err(no_fs(path).into())
 }
 

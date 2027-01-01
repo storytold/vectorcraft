@@ -3381,7 +3381,7 @@ fn a_library_file_and_its_links_are_one_library() {
     }
     let mut left: Vec<String> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     left.sort();
-    assert_eq!(left, ["Alias 2.vclibrary", "Client.vclibrary", "Gone 2.vclibrary", "Gone.vclibrary"]);
+    assert_eq!(left, ["Alias 2.vclibrary", "Client.vclibrary", "Gone 2.vclibrary", "Gone.vclibrary", "libraries.lock"]);
     assert!(elsewhere.join("Shared.vclibrary").is_file());
 }
 
@@ -3440,6 +3440,7 @@ fn items_do_not_go_to_a_library_that_shares_the_file() {
     let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0), ("B", 2.0)])}));
     let to = import(&mut s, "To", json!({"charStyles": styles(&[("C", 3.0)])}));
     let file = |id: &str| dir.join(format!("{id}.vclibrary"));
+    let shared = std::fs::read(file(&to)).unwrap();
     std::fs::remove_file(file(&to)).unwrap();
     std::os::unix::fs::symlink(file(&from), file(&to)).unwrap();
     let before = std::fs::read(file(&from)).unwrap();
@@ -3457,7 +3458,7 @@ fn items_do_not_go_to_a_library_that_shares_the_file() {
     let own = vectorcraft_testkit::TempDir::new("library-own-file");
     std::fs::remove_file(file(&to)).unwrap();
     std::os::unix::fs::symlink(own.join("Shared.vclibrary"), file(&to)).unwrap();
-    std::fs::write(own.join("Shared.vclibrary"), &before).unwrap();
+    std::fs::write(own.join("Shared.vclibrary"), &shared).unwrap();
     run(&mut s, "library.moveItems", json!({"library": from, "items": item("A"), "to": to}));
     assert_eq!(names_in(&mut s, &to, "charStyles"), ["C", "A"]);
 }
