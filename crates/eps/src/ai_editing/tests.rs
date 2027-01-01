@@ -16219,10 +16219,15 @@ fn a_first_baseline_by_the_font_comes_back_and_keeps_its_lines_without_its_comme
     centered.area.vertical_align = VerticalAlign::Center;
     centered.area.line_shift = Some(LineShift { vertical_align: VerticalAlign::Center, first: -0.25, ..LineShift::default() });
     vertical.vertical = true;
+    // The minimum is lower than either measure puts the line.
+    let mut tall_box = framed(&[("Area", &serif)], FirstBaseline::EmBoxHeight);
+    tall_box.area.first_baseline_min = 18.5;
     let in_ellipse = |first_baseline, min| {
         let mut t = framed(&[("Area", &sans)], first_baseline);
         t.kind = TextKind::Area { frame: shapes::ellipse(Rect::new(20.0, 20.0, 140.0, 60.0)) };
         (t.area.vertical_align, t.area.first_baseline_min) = (VerticalAlign::Center, min);
+        // The lines of type from a file are as wide as its frame is across their cap height.
+        t.cap_height_lines = true;
         t
     };
     let mut columns = framed(&[("One\nTwo\n", &sans), ("Big", &large)], FirstBaseline::Ascent);
@@ -16243,11 +16248,10 @@ fn a_first_baseline_by_the_font_comes_back_and_keeps_its_lines_without_its_comme
         ("a minimum", lowest, Some(18.5)),
         ("a line shift", shifted, Some(9.0)),
         ("an Em Box Height", framed(&[("Area", &serif)], FirstBaseline::EmBoxHeight), Some(0.88 * 12.0)),
-        ("an Em Box Height of a font with an em box", framed(&[("Area", &sans)], FirstBaseline::EmBoxHeight), None),
-        // Centered in a curved frame, a line has its place by its ascent.
-        ("an Ascent centered in an ellipse", in_ellipse(FirstBaseline::Ascent, 0.0), Some(12.0)),
-        ("a minimum centered in an ellipse", in_ellipse(FirstBaseline::Ascent, 18.5), Some(12.0)),
-        ("an Em Box Height centered in an ellipse", in_ellipse(FirstBaseline::EmBoxHeight, 0.0), Some(12.0)),
+        ("an Em Box Height at its minimum", tall_box, None),
+        ("a minimum centered in an ellipse", in_ellipse(FirstBaseline::Ascent, 18.5), Some(18.5)),
+        // Either measure puts the first baseline at the minimum, and each centers the line at a place of its own.
+        ("an Em Box Height at its minimum centered in an ellipse", in_ellipse(FirstBaseline::EmBoxHeight, 18.5), Some(18.5)),
         ("two distances", columns, None),
         ("a centered line with a line shift", centered, None),
         ("vertical type", vertical, None),
@@ -16269,7 +16273,7 @@ fn a_first_baseline_by_the_font_comes_back_and_keeps_its_lines_without_its_comme
             let without = text.replace("%%VectorCraftFontBaseline: ", "%%Other: ");
             assert_ne!(without, text, "{what}");
             let other = only_text(&crate::ai_alone(without.as_bytes()).unwrap().0);
-            let (kind, min) = fixed.map_or((t.area.first_baseline, 0.0), |at| (FirstBaseline::Fixed, at));
+            let (kind, min) = fixed.map_or((t.area.first_baseline, t.area.first_baseline_min), |at| (FirstBaseline::Fixed, at));
             assert_eq!(options(&other), (kind, FirstBaselineMeasure::Letters, r3(min)), "{what}");
             assert!(fixed.is_none() || stays(&other, &t), "{what}: {:?} for {:?}", place(&other), place(&t));
         }

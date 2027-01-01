@@ -28749,10 +28749,9 @@ a placed text file and a swatch legend included, or that sets `ascent` or `emBox
 `fontEmBoxHeight`. A frame that `text.thread.add` makes beside area type has the First Baseline of that type, and the
 step records no measure. `type.retype` sets its lines on the outlines, with `ascent`, and records no measure. `.ai`
 files keep every value. For other apps, the first baseline of horizontal type with `fontAscent` or `fontEmBoxHeight` is
-written as a fixed one where its first lines are, when all of them are at one distance. For lines centered in a frame
-that isn't a rectangle, it can be fixed at the ascent of the first line instead, which keeps them in place. A
-`fontEmBoxHeight` whose lines `emBoxHeight` leaves in place is written as Em Box Height. Type aligned other than to the
-top whose `lineShift` counts is written with its own First Baseline.
+written as a fixed one where its first lines are, when all of them are at one distance. A `fontEmBoxHeight` whose lines
+`emBoxHeight` leaves in place is written as Em Box Height. Type aligned other than to the top whose `lineShift` counts
+is written with its own First Baseline.
 
 Area type opened from an `.ai` file keeps the file's First Baseline and vertical alignment. Where the file has the
 lines a little higher or lower than these two put them, the type's area options have a `lineShift` with the difference:

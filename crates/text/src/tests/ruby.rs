@@ -339,11 +339,11 @@ fn low_ruby_over_a_first_line_with_room_above_it_moves_nothing() {
     for (align, moves) in [(VerticalAlign::Top, true), (VerticalAlign::Center, false), (VerticalAlign::Bottom, false)] {
         let laid = |ruby: bool| {
             let mut t = TextObject::point(Point::ZERO, "HO", style(20.0));
-            // The large x gives the line an ascent higher than the reading over the small capitals.
-            t.runs.push(vectorcraft_doc::TextRun::new("x", style(40.0)));
+            // The reading over the small capitals ends between the large font's letter d and its ascent.
+            t.runs.push(vectorcraft_doc::TextRun::new("x", style(34.0)));
             t.ruby = if ruby { vec![RubySpan::new(0, 2, "ho")] } else { vec![] };
             t.set_measured_frame(frame.clone(), Letters);
-            (t.area.first_baseline, t.area.vertical_align) = (vectorcraft_doc::FirstBaseline::XHeight, align);
+            t.area.vertical_align = align;
             layout(db(), &t)
         };
         let (plain, lay) = (laid(false), laid(true));

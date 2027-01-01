@@ -1942,6 +1942,7 @@ fn a_larger_character_with_a_lower_em_box_top_still_moves_a_graphic() {
     glyphs[1].inline = Some(crate::shape::InlineBox { art: None, xf: Affine::IDENTITY, reach: (30.0, 0.0), align: 1.0 });
     // An em of 40 pt whose top is 2 pt above the baseline. That of the others is 8.8 pt above it.
     glyphs[2].sy = 40.0 / low.units_per_em();
+    glyphs[2].box_top = 0.05;
     glyphs[2].face = low;
     let frame = BezPath::from_vec(vec![
         PathEl::MoveTo((0.0, 0.0).into()),

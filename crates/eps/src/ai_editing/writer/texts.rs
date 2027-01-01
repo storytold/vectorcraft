@@ -1030,51 +1030,36 @@ fn first_lines_at(lines: &[vectorcraft_text::LineInfo]) -> Option<f64> {
 }
 
 /// The First Baseline by the letters, and its minimum, that leaves the lines of area type `t`, whose own
-/// is by the font's metrics, nearest to where they are: its own Em Box Height, or a Fixed one where its
-/// first lines are. Centered lines in a frame that isn't a rectangle have their place by the height of
-/// the first line too, so for those it can be a Fixed one at the first line's ascent. `None` without
-/// lines, or when the first lines of its rows and columns aren't all at one distance.
-fn nearest_by_letters(t: &TextObject) -> Option<(FirstBaseline, f64)> {
+/// is by the font's metrics, where they are: its own Em Box Height when that does, and otherwise a Fixed
+/// one where its first lines are. The two can differ for lines with one first baseline, as the letters'
+/// measure centers lines in a frame that isn't a rectangle by another height than the font's, which Fixed
+/// has too. `None` without lines, or when the first lines of its rows and columns aren't all at one
+/// distance.
+fn placed_by_letters(t: &TextObject) -> Option<(FirstBaseline, f64)> {
     let lines_of = |t: &TextObject| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines;
     let lines = lines_of(t);
-    let fixed = (FirstBaseline::Fixed, first_lines_at(&lines)?);
-    let own = Some((t.area.first_baseline, t.area.first_baseline_min)).filter(|own| own.0 == FirstBaseline::EmBoxHeight);
-    let by_ascent = lines.first().filter(|_| t.area.vertical_align == VerticalAlign::Center).map(|line| (FirstBaseline::Fixed, line.ascent));
-    if own.is_none() && by_ascent.is_none() {
-        return Some(fixed);
-    }
-    // How far the line that goes farthest is then from its place.
-    let farthest = |(kind, min): (FirstBaseline, f64)| {
-        let mut other = t.clone();
-        (other.area.first_baseline, other.area.first_baseline_min) = (kind, min);
-        other.area.first_baseline_measure = FirstBaselineMeasure::Letters;
-        let other = lines_of(&other);
-        let alike = other.len() == lines.len() && other.iter().zip(&lines).all(|(a, b)| a.region == b.region);
-        if alike { other.iter().zip(&lines).map(|(a, b)| (a.baseline - b.baseline).abs()).fold(0.0, f64::max) } else { f64::INFINITY }
-    };
-    let (mut nearest, mut least) = (fixed, f64::INFINITY);
-    for way in own.into_iter().chain([fixed]).chain(by_ascent) {
-        let by = farthest(way);
-        if by + 0.01 < least {
-            (nearest, least) = (way, by);
-        }
-        if least < 0.01 {
-            break;
+    let at = first_lines_at(&lines)?;
+    if t.area.first_baseline == FirstBaseline::EmBoxHeight {
+        let mut by_letters = t.clone();
+        by_letters.area.first_baseline_measure = FirstBaselineMeasure::Letters;
+        let other = lines_of(&by_letters);
+        if other.len() == lines.len() && other.iter().zip(&lines).all(|(a, b)| a.region == b.region && (a.baseline - b.baseline).abs() < 0.01) {
+            return Some((FirstBaseline::EmBoxHeight, t.area.first_baseline_min));
         }
     }
-    Some(nearest)
+    Some((FirstBaseline::Fixed, at))
 }
 
 /// Key 10 of the frame of area type `t`, at `scale` document points to a unit of the text document: the
 /// kind of its First Baseline and its minimum. `None` for an Ascent, which files leave out. One that
-/// the text document has no option for ([`font_baseline`]) is written as [`nearest_by_letters`] says.
+/// the text document has no option for ([`font_baseline`]) is written as [`placed_by_letters`] says.
 /// Vertical type's is its own kind, as its columns go by the font's metrics with either measure. So is
 /// that of type aligned other than to the top with a line shift in use, which leads from the alignment
 /// here to where the file the type came from, with the same kind, had the lines.
 fn first_baseline_entry(t: &TextObject, scale: f64) -> Option<V> {
     let o = &t.area;
     let shifted = o.vertical_align != VerticalAlign::Top && t.lines_lower() != (0.0, 0.0);
-    let other = if t.vertical || shifted { None } else { font_baseline(o, scale).and_then(|_| nearest_by_letters(t)) };
+    let other = if t.vertical || shifted { None } else { font_baseline(o, scale).and_then(|_| placed_by_letters(t)) };
     let (first_baseline, min) = other.unwrap_or((o.first_baseline, o.first_baseline_min));
     let kind = match first_baseline {
         FirstBaseline::Ascent => return None,
