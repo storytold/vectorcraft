@@ -663,27 +663,32 @@ fn letter_spaced_type_writes_the_ligatures_it_is_drawn_with() {
     assert_eq!(svg.matches("liga").count(), 1, "{svg}");
 }
 
-/// Live text preserves separate letters from the source layout.
+/// Live text preserves separate letters from the source layout, also where a Character Direction that a Standard
+/// composer doesn't use is left out of it.
 #[test]
 fn source_layout_keeps_letters_apart_in_live_text() {
-    let st = CharStyle { features: vec!["liga".into(), "dlig".into()], ..tracked("Source Serif 4", 0.0) };
-    let mut t = TextObject::point(Point::new(20.0, 50.0), "fi", st);
-    let db = vectorcraft_text::FontDb::global();
-    assert_eq!(vectorcraft_text::layout(db, &t).glyphs.len(), 1);
-    t.keep_source_spacing(None, true);
+    use vectorcraft_doc::{Composer, ParaDirection};
+    for (composer, direction) in [(Composer::default(), None), (Composer::StandardEveryLine, Some(ParaDirection::RightToLeft))] {
+        let st = CharStyle { features: vec!["liga".into(), "dlig".into()], char_direction: direction, ..tracked("Source Serif 4", 0.0) };
+        let mut t = TextObject::point(Point::new(20.0, 50.0), "fi", st);
+        t.para.composer = composer;
+        let db = vectorcraft_text::FontDb::global();
+        assert_eq!(vectorcraft_text::layout(db, &t).glyphs.len(), 1, "{composer:?}");
+        t.keep_source_spacing(None, true);
 
-    let mut doc = Document::new(300.0, 200.0);
-    let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
-    doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
-    let svg = export(&doc, &ExportOptions::default());
-    assert!(svg.contains("<text"), "{svg}");
-    for tag in ["liga", "clig", "dlig"] {
-        assert!(svg.contains(&format!("&quot;{tag}&quot; 0")), "{svg}");
-        assert!(!svg.contains(&format!("&quot;{tag}&quot; 1")), "{svg}");
+        let mut doc = Document::new(300.0, 200.0);
+        let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        let svg = export(&doc, &ExportOptions::default());
+        assert!(svg.contains("<text"), "{composer:?}: {svg}");
+        for tag in ["liga", "clig", "dlig"] {
+            assert!(svg.contains(&format!("&quot;{tag}&quot; 0")), "{composer:?}: {svg}");
+            assert!(!svg.contains(&format!("&quot;{tag}&quot; 1")), "{composer:?}: {svg}");
+        }
+        let opened = the_text(&vectorcraft_svg::import(&svg).unwrap());
+        assert_eq!(opened.plain_text(), "fi", "{composer:?}");
+        assert_eq!(vectorcraft_text::layout(db, &opened).glyphs.len(), 2, "{composer:?}: {svg}");
     }
-    let opened = the_text(&vectorcraft_svg::import(&svg).unwrap());
-    assert_eq!(opened.plain_text(), "fi");
-    assert_eq!(vectorcraft_text::layout(db, &opened).glyphs.len(), 2, "{svg}");
 }
 
 /// Type in a font with contextual ligatures (`clig`) and no standard ones opens with the ligatures it

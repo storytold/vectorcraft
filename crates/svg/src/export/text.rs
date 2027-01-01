@@ -2295,7 +2295,14 @@ fn without_unused_directions(t: &TextObject) -> Option<TextObject> {
         }
         first += breaks;
     }
-    changed.then_some(undirected)
+    if !changed {
+        return None;
+    }
+    // The source spacing is kept for type with that direction, and holds without it.
+    if let Some(spacing) = t.source_spacing_in_use() {
+        undirected.keep_source_spacing(spacing.optical.clone(), spacing.separate);
+    }
+    Some(undirected)
 }
 
 /// Whether a paragraph of `t` with a Standard composer holds a right-to-left letter. The composer sets it
