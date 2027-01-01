@@ -2352,8 +2352,6 @@ impl Session {
         // so the snapshot the interaction previews from and goes back to holds it.
         if !self.in_interaction() {
             self.finish_tool_edit_later()?;
-            // Those of an interaction that ended without a commit or a cancel.
-            self.preview_effect_origins.clear();
         }
         self.clear_deferred_overlay_cache();
         let paint = self.paint.clone();
@@ -2391,6 +2389,8 @@ impl Session {
             tool_targets_lost: false,
             tool_start_doc: None,
             preview_commands: Vec::new(),
+            origins: Vec::new(),
+            replaced_effects: Vec::new(),
             preview_run: 0,
             screen_exports_written: Default::default(),
             preview_selection_changed: false,
@@ -2468,12 +2468,7 @@ impl Session {
         let place = self.preview_text_place();
         let had_place = self.has_preview_text_place();
         self.move_dialog_text_place_to_base();
-        self.preview_effect_origins.clear();
         let r = self.apply_preview(cmd, params, stored_snap_warning);
-        if r.is_err() {
-            // A failed preview is taken off, with what its steps noted.
-            self.preview_effect_origins.clear();
-        }
         if let Some(it) = self.active_mut().and_then(|st| {
             let shown = &st.doc;
             st.interaction.as_mut().filter(|it| Arc::ptr_eq(shown, &it.doc))
@@ -2629,6 +2624,8 @@ impl Session {
         // A selected object's converted appearance must not replace the current paints while
         // this tentative color-mode preview is still cancellable.
         let color_mode_paint = matches!(cmd, "file.documentColorMode" | "object.convertDocumentColorMode").then(|| self.paint.clone());
+        // The command that this preview runs in, if any, keeps what its own steps replaced.
+        let replaced_before = self.replaced_effects.len();
         let outer = std::mem::replace(&mut self.previewing, true);
         let rewrite_failed = rewrite_error.is_some();
         let r = if let Some(error) = rewrite_error {
@@ -2670,6 +2667,8 @@ impl Session {
         }
         let after_paint = r.is_ok().then(|| (base, self.paint.clone()));
         let after_item = self.active_appearance_item.clone();
+        let origins = self.take_preview_origins(cmd, &params);
+        let replaced_effects = self.replaced_effects.split_off(replaced_before);
         // A preview advances rollbacks when it discards an earlier preview that allocated node IDs, or
         // fails after discarding an earlier preview's document change, even when the command activates
         // another document.
@@ -2704,6 +2703,8 @@ impl Session {
             it.preview_queued = false;
             it.tool_preview = by_tool;
             it.clear_preview_commands();
+            it.note_preview_origins(origins);
+            it.replaced_effects = replaced_effects;
             if r.is_err() {
                 it.swatch_edits.clear();
                 it.delivered_swatch_edits.clear();
@@ -2733,6 +2734,13 @@ impl Session {
         r
     }
 
+    /// The origins that the preview `cmd`, which just ran with `params`, gave for the Action Studio list. They
+    /// are kept while recording is paused too, as it can be on again when the preview is committed.
+    fn take_preview_origins(&mut self, cmd: &str, params: &Value) -> cmd::actionstudio::StepOrigins {
+        let steps = std::mem::take(&mut self.step_origins);
+        if cmd == "command.batch" { steps } else { cmd::actionstudio::take_origin(self, cmd, params).map(|origin| (0, origin)).into_iter().collect() }
+    }
+
     pub fn commit_interaction(&mut self) -> Result<()> {
         // The interaction is taken below, so its starting state is read first: the commit is what
         // the previews that came before it changed.
@@ -2740,9 +2748,6 @@ impl Session {
         // Plug-in events wait for an open interaction only: a commit with none open ends nothing.
         let open = self.in_interaction() || self.holds_interaction();
         let r = self.commit_interaction_unwatched();
-        if !self.in_interaction() {
-            self.preview_effect_origins.clear();
-        }
         if let Some(before) = before {
             self.reveal_since(&before);
         }
@@ -2913,6 +2918,8 @@ impl Session {
         );
         let stroke_before = cmd::actionstudio::StrokeSelectionSnapshot::capture(st, &it.doc, &it.selection, &preview.0);
         let stroke_art = it.preview_stroke_art;
+        let origins = std::mem::take(&mut it.origins);
+        let replaced_effects = std::mem::take(&mut it.replaced_effects);
         st.keep_interaction(it);
         // The drag drew an object on, or attached one to, the plane Automatic Plane Positioning
         // held: the plane is back in its place now, as view state (undoing the drag holds it again).
@@ -2957,6 +2964,7 @@ impl Session {
             self.repeater_last = repeater_last;
         }
         self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
+        self.unwatch_effects(&replaced_effects);
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let mut entry = preview_with_direct(preview, direct);
         if repeat_preview_transform && entry.0 == "command.batch" {
@@ -2971,6 +2979,7 @@ impl Session {
         // The Action Studio list records the committed edit too: the journal block in
         // `execute` was skipped while the preview's interaction was open.
         let outer = self.set_drawn_by_hand(self.drawn_by_hand | by_tool);
+        self.step_origins = origins;
         let live = self.record_action_studio_after(&entry.0, &entry.1, stroke_before, stroke_art, &art_before, Vec::new());
         self.set_drawn_by_hand(outer);
         self.keep_take_back(live);
@@ -3136,7 +3145,6 @@ impl Session {
         if journal_dropped {
             self.journal_dropped_preview_commands();
         }
-        self.preview_effect_origins.clear();
         self.restore_preview_appearance_item();
         self.restore_preview_removed_point();
         self.clear_deferred_overlay_cache();

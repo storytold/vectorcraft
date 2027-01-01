@@ -27,11 +27,11 @@
 //! left out. An `object.repeater.make` step with non-null `createMode` uses version 13, also in excluded
 //! steps and recorded batches, since older builds would fill another object. A step that paints or fades
 //! art and has `meshPoints` ([`names_painted_points`]) uses version 14 in the same places, since older
-//! builds don't read that list. So does an effect step with an SVG filter's origin from Action Studio
-//! ([`names_a_filter_origin`]), which older builds would leave out. A step that applies a Pucker &
-//! Bloat with an amount past 100% either way, or an effect edit whose angle or amount counts as it
-//! does now ([`effect_values::needs_current_values`]), uses version 15 in the same places, since older
-//! builds would play it another way.
+//! builds don't read that list. So does a step from Action Studio with an SVG filter's origin, or with
+//! the pivot of a transform beside a line ([`names_a_four_number_origin`]), which older builds would
+//! leave out or refuse. A step that applies a Pucker & Bloat with an amount past 100% either way, or an
+//! effect edit whose angle or amount counts as it does now ([`effect_values::needs_current_values`]),
+//! uses version 15 in the same places, since older builds would play it another way.
 //! The file holds a new Scribble's angle clockwise and a new Pucker & Bloat's amount doubled, as
 //! earlier builds play them, and says how the angle and the amount of an effect edit count
 //! ([`super::effect_values`]).
@@ -308,17 +308,18 @@ fn names_painted_points(command: &str, params: &Value) -> bool {
     vectorcraft_engine::action_art::PAINTS_MESH_POINTS.contains(&command) && params.get("meshPoints").is_some_and(|points| !points.is_null())
 }
 
-/// Whether an effect step gives an SVG filter's origin in the four numbers that Action Studio records. Earlier builds
-/// read two and leave the origin out otherwise.
-fn names_a_filter_origin(params: &Value) -> bool {
-    params.pointer("/params/originRel").and_then(Value::as_array).is_some_and(|numbers| numbers.len() == 4)
+/// Whether an effect step gives an SVG filter's origin, or a transform its pivot, in the four numbers that Action Studio
+/// records. Earlier builds read two: they leave another origin out, or refuse the step.
+fn names_a_four_number_origin(params: &Value) -> bool {
+    let four = |at: &str| params.pointer(at).and_then(Value::as_array).is_some_and(|numbers| numbers.len() == 4);
+    four("/params/originRel") || four("/originRel")
 }
 
 /// The version a step requires, including steps in recorded batches and recorded Batch runs (`action.batch`).
 fn step_version(command: &str, params: &Value) -> u32 {
     match command {
         _ if effect_values::needs_current_values(command, params) => 15,
-        _ if names_painted_points(command, params) || names_a_filter_origin(params) => 14,
+        _ if names_painted_points(command, params) || names_a_four_number_origin(params) => 14,
         "object.repeater.make" if params.get("createMode").is_some_and(|mode| !mode.is_null()) => 13,
         _ if names_a_resize_choice(command, params) => 12,
         "object.align" if params.get("to").and_then(Value::as_str) == Some("auto") => 7,
