@@ -16,7 +16,7 @@ use crate::node_checks::may_draw;
 use crate::placed_document::{LayerMode, enter_layer};
 use crate::view_items::ViewItems;
 use craft_geom::union_opt;
-use vectorcraft_doc::Appearance;
+use vectorcraft_doc::{Appearance, color::BlendMode};
 use vectorcraft_effects::preview::clip_region_box;
 
 /// How many device pixels the raster of a chain of effects goes past what they can paint.
@@ -50,6 +50,11 @@ impl ShownItems {
         let under = if parts.contains_key(&0) { None } else { parts.remove(&1) };
         let first = parts.keys().copied().find(|part| part % 2 == 1);
         let over = first.map(|first| parts.split_off(&first)).unwrap_or_default();
+        // View items in the isolated overlay lose the picture as a backdrop, and cover parts in the
+        // picture lose the view items under them.
+        if over.len() > 1 && over.values().any(|n| n.blends_through_in(symbols)) {
+            return None;
+        }
         if under.is_none() && over.is_empty() {
             return None;
         }
@@ -128,9 +133,11 @@ impl Parts<'_, '_> {
                 members.entry(part).or_default().push(c.clone());
             }
         }
-        // The outer opacity and mask apply to the filtered picture and the view items together.
-        let see_through = nested && (n.opacity < 1.0 || n.extras().mask.as_deref().is_some_and(|mask| !mask.disabled));
-        if members.len() > 1 && (knockout || see_through) {
+        // The outer transparency group applies opacity, blend mode, isolation and mask to the picture
+        // and view items together.
+        let composites_together =
+            nested && (n.opacity < 1.0 || n.blend != BlendMode::Normal || n.isolate || n.extras().mask.as_deref().is_some_and(|mask| !mask.disabled));
+        if members.len() > 1 && (knockout || composites_together) {
             return None;
         }
         let mut empty = n.clone();

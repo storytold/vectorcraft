@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Point, Rect, Vec2, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::text::CharStyle;
 use vectorcraft_doc::{Appearance, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, Symbol, TextObject};
 
@@ -442,6 +442,18 @@ fn guides_are_taken_out_of_the_art_around_them() {
         n.opacity = 0.5;
         n
     };
+    let multiply = |members| {
+        let mut n = group(21, false, members);
+        n.blend = BlendMode::Multiply;
+        n
+    };
+    let mut isolated = group(21, false, vec![art(), line()]);
+    isolated.isolate = true;
+    let mut template = layer(21, vec![cover()], true);
+    template.blend = BlendMode::Multiply;
+    if let NodeKind::Layer { template, .. } = &mut template.kind {
+        *template = true;
+    }
     let neutral = || group(21, false, vec![line(), art()]);
     let masked = |disabled| {
         let mask = OpacityMask { disabled, ..OpacityMask::new(filled(SQUARE, Color::WHITE), true) };
@@ -456,11 +468,18 @@ fn guides_are_taken_out_of_the_art_around_them() {
         ("below", vec![line(), art()], false, Some((true, 0))),
         ("above", vec![art(), line()], false, Some((false, 1))),
         ("between", vec![art(), line(), cover()], false, Some((false, 2))),
+        ("below a Multiply cover", vec![art(), line(), multiply(vec![cover()])], false, None),
         ("in a group between", vec![group(21, false, vec![art(), line()]), cover()], false, Some((false, 2))),
         ("below and between", vec![line(), art(), line(), cover()], false, Some((true, 2))),
         ("at the part limit", alternating(LAST_PART + 1), false, Some((false, LAST_PART))),
         ("past the part limit", alternating(LAST_PART + 2), false, None),
         ("in a translucent group", vec![translucent(vec![line(), art()]), cover()], false, None),
+        ("in a Multiply group", vec![multiply(vec![art(), line()])], false, None),
+        ("in an isolated group", vec![isolated], false, None),
+        ("in a Multiply group above", vec![art(), multiply(vec![line()])], false, Some((false, 1))),
+        ("in a Multiply group between", vec![art(), multiply(vec![line()]), cover()], false, None),
+        ("Multiply template between", vec![art(), template.clone(), cover()], false, None),
+        ("Multiply template above", vec![art(), template], false, Some((false, 1))),
         ("in a masked group", vec![masked(false), cover()], false, None),
         ("in a group whose mask is disabled", vec![masked(true), cover()], false, Some((true, 0))),
         ("alone in a translucent group", vec![art(), translucent(vec![line()]), cover()], false, Some((false, 2))),
