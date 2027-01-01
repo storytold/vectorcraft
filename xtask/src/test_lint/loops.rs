@@ -202,12 +202,18 @@ pub(super) fn goes_on(m: &[u8], end: usize, of: &Loop, all: &[Loop]) -> bool {
     if !is_word(m, next, b"break") {
         return !is_word(m, next, b"return");
     }
-    let left = match label(m, skip_ws(m, next + "break".len())) {
+    left_by(m, next, all).is_none_or(|left| left.start > of.start)
+}
+
+/// The loop that the `break` at `at` ends, or whose pass the `continue` at `at` ends. `all` is every loop
+/// of the file. `None` when a `break` names the label of a block.
+pub(super) fn left_by<'a>(m: &[u8], at: usize, all: &'a [Loop]) -> Option<&'a Loop> {
+    let word = m[at..].iter().take_while(|&&c| is_ident(c)).count();
+    match label(m, skip_ws(m, at + word)) {
         // `break 'rows` leaves every loop inside the one with the label too.
-        Some(name) => all.iter().rfind(|l| l.repeats(end) && l.label(m) == Some(name)),
-        None => all.iter().rfind(|l| l.repeats(end)),
-    };
-    left.is_none_or(|left| left.start > of.start)
+        Some(name) => all.iter().rfind(|l| l.repeats(at) && l.label(m) == Some(name)),
+        None => all.iter().rfind(|l| l.repeats(at)),
+    }
 }
 
 /// The label at `at`: `rows` of `'rows`.

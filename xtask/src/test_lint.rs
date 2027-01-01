@@ -10694,8 +10694,9 @@ fn exclusive_execution(m: &[u8], open: usize, left: &[usize], right: &[usize], m
 }
 
 /// Whether a function runs only one of the places `a` and `b`: they are in two branches of an `if` or a `match`, or
-/// the block of the first one returns before the second one. With `may_repeat`, a loop around the two places can
-/// run both. The function's body opens at `open`, for a closure the `|` after its parameters.
+/// the block of the first one leaves before the second one. It leaves with a `return`, or with a `break` or a
+/// `continue` of a loop that has the second place in it too. With `may_repeat`, a loop around the two places can run
+/// both. The function's body opens at `open`, for a closure the `|` after its parameters.
 fn runs_instead(m: &[u8], open: usize, a: usize, b: usize, may_repeat: bool) -> bool {
     let (first, second) = (a.min(b), a.max(b));
     if first <= open || first == second || second >= m.len() {
@@ -10705,18 +10706,29 @@ fn runs_instead(m: &[u8], open: usize, a: usize, b: usize, may_repeat: bool) -> 
     if exclusive_execution(m, body, &[first], &[second], may_repeat) {
         return true;
     }
-    let mut at = first;
-    while let Some(block) = enclosing_open(m, at).filter(|&block| block > body) {
-        let Some(close) = matching(m, block).filter(|&close| close < second) else { return false };
-        let returns =
-            |ret| enclosing_open(m, ret) == Some(block) && !m[..ret].ends_with(b"r#") && !exclusive_execution(m, body, &[first], &[ret], false);
-        // A `return` in a closure leaves only the closure.
-        if m[block] == b'{' && !opens_closure_or_fn(m, body, block) && words(m, b"return", block + 1, close).into_iter().any(returns) {
-            return !(may_repeat && in_shared_loop(m, body, first, second));
+    let all = OnceCell::new();
+    let skips_second = |exit| loops::left_by(m, exit, all.get_or_init(|| loops::loops(m))).is_some_and(|left| second < left.close);
+    let leaves = |block: usize, close: usize| {
+        [b"return".as_slice(), b"break", b"continue"].into_iter().any(|word| {
+            words(m, word, block + 1, close).into_iter().any(|exit| {
+                enclosing_open(m, exit) == Some(block)
+                    && !m[..exit].ends_with(b"r#")
+                    && !exclusive_execution(m, body, &[first], &[exit], false)
+                    && (word == b"return" || skips_second(exit))
+            })
+        })
+    };
+    let (mut at, mut left) = (first, false);
+    while let Some(block) = enclosing_open(m, at).filter(|&block| block > body)
+        && let Some(close) = matching(m, block).filter(|&close| close < second)
+    {
+        if m[block] == b'{' {
+            // A `return` in a closure leaves only the closure.
+            left = !opens_closure_or_fn(m, body, block) && (left || leaves(block, close));
         }
         at = block;
     }
-    false
+    left && !(may_repeat && in_shared_loop(m, body, first, second))
 }
 
 type StampSiteReaches<'a> = dyn Fn(&[usize], usize, &[usize], bool) -> bool + 'a;
@@ -23659,17 +23671,22 @@ mod tests {
         }
     }
 
-    /// A problem of the whole tree does not hide the others, nor the hits in the changed lines.
+    /// A problem of the whole tree does not hide the others, nor the hits in the changed lines and in a test that did
+    /// not change.
     #[test]
     fn one_run_reports_what_every_rule_finds() {
-        let (tests, reader) = ("crates/x/src/tests.rs", "crates/import/src/new.rs");
+        let (tests, reader, suite) = ("crates/x/src/tests.rs", "crates/import/src/new.rs", "crates/js/tests/test262.rs");
         let test = |compared: &str| format!("#[test]\nfn t() {{\n    let x = f();\n    assert_eq!({compared});\n}}\n");
+        // No workflow runs the command that the message names.
+        let skips = "#[test]\nfn suite() {\n    let Some(root) = suite_root() else {\n        println!(\"SKIPPED (run cargo xtask test262)\");\n        \
+                     return;\n    };\n    assert!(root.exists());\n}\n";
         let repo = TempRepo::new("every-rule");
         // There is no configuration with the fixed seed.
         for (path, text) in [
             ("xtask/src/test_lint/whole_file.rs", String::new()),
             (reader, "fn f(p: &Path) {\n    std::fs::read(p);\n}\n".to_owned()),
             (tests, test("x, 1")),
+            (suite, skips.to_owned()),
         ] {
             let path = repo.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -23683,7 +23700,12 @@ mod tests {
 
         let problems = run(&repo, &["--base", "HEAD"]).unwrap_err();
 
-        for expected in [".cargo/config.toml: `[env]` has no line", &format!("{reader}: 1 calls of"), &format!("{tests}:4: ")] {
+        for expected in [
+            ".cargo/config.toml: `[env]` has no line",
+            &format!("{reader}: 1 calls of"),
+            &format!("{tests}:4: "),
+            &format!("{suite}:4: [never-fetched] "),
+        ] {
             assert!(problems.contains(expected), "{expected} is not in {problems}");
         }
     }

@@ -13,7 +13,7 @@
 //! ignored with a reason, because a person or a command starts it.
 //!
 //! `cargo xtask test-lint` reads all tests and all workflows on every run ([`all`]), so a change that takes
-//! the command out of a workflow is reported at the test that needs it. The rule does not know the commands
+//! the command out of a workflow is reported at the test that needs it. The rule does not read the commands
 //! that a script or `cargo xtask ci` runs inside itself, and it does not read a message that a constant holds.
 //! It takes each line of a here-document for a command.
 
@@ -558,6 +558,13 @@ mod tests {
              if root.exists() {\n    read_suite(&root);\n} else {\n    println!(\"run cargo xtask test262\");\n}",
             "for root in roots() {\n    if root.exists() {\n        assert_eq!(failures(&root), 0);\n    } else {\n        \
              println!(\"run cargo xtask test262\");\n    }\n}",
+            "for root in roots() {\n    if root.exists() {\n        assert_eq!(failures(&root), 0);\n        continue;\n    }\n    \
+             println!(\"run cargo xtask test262\");\n}",
+            "for root in roots() {\n    if root.exists() {\n        assert_eq!(failures(&root), 0);\n        break;\n    }\n    \
+             println!(\"run cargo xtask test262\");\n}",
+            "'roots: for root in roots() {\n    for folder in folders(&root) {\n        if folder.exists() {\n            \
+             assert_eq!(failures(&folder), 0);\n            continue 'roots;\n        }\n    }\n    \
+             println!(\"run cargo xtask test262\");\n}",
         ] {
             assert_eq!(in_test(body, &["ci checks", "test26", "corpus --affinity test262"]), ["cargo xtask test262"], "{body}");
             assert_eq!(in_test(body, &["ci checks", "test262"]), [""; 0], "{body}");
@@ -599,6 +606,14 @@ mod tests {
             "assert!(root.exists());\nprintln!(\"to write the table, run cargo xtask tables\");",
             "if failures > 0 {\n    eprintln!(\"run cargo xtask test262\");\n}\nassert_eq!(failures, 0);",
             "println!(\"run cargo xtask test262\");\nfor root in roots() {\n    if !root.exists() { continue; }\n    read_suite(&root);\n}",
+            // The message comes after the check too.
+            "for root in roots() {\n    if root.exists() {\n        assert_eq!(failures(&root), 0);\n        break;\n    }\n}\n\
+             println!(\"run cargo xtask test262\");",
+            "for root in roots() {\n    for folder in folders(&root) {\n        if folder.exists() {\n            \
+             assert_eq!(failures(&folder), 0);\n            continue;\n        }\n        missing += 1;\n    }\n    \
+             println!(\"run cargo xtask test262\");\n}",
+            "roots().for_each(|root| {\n    if root.exists() {\n        assert_eq!(failures(&root), 0);\n        return;\n    }\n});\n\
+             println!(\"run cargo xtask test262\");",
         ] {
             assert_eq!(in_test(body, &[]), [""; 0], "{body}");
         }

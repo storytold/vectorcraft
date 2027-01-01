@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::{Location, ParamsPlace};
 use vectorcraft_engine::{Session, check_params, command_specs, find_command};
 use vectorcraft_testkit::catch_quiet;
-use vectorcraft_testkit::fixtures::Fixture;
+use vectorcraft_testkit::fixtures::{self, Fixture};
 use vectorcraft_testkit::invariants::{check_all, check_session, doc_json};
 use vectorcraft_testkit::strategies::{command_param_keys, junk_params_for_command, junk_values, param_keys, safe_value_for_command};
 
@@ -29,17 +29,22 @@ fn no_panic(r: Result<Value, vectorcraft_engine::EngineError>) -> Result<Value, 
     r
 }
 
+/// A function that gives back the answer of a run, or panics: [`no_panic`], or the one in
+/// `vectorcraft_testkit::fixtures`, which also panics when the run has an unknown id or an unknown key.
+type Checked = fn(Result<Value, vectorcraft_engine::EngineError>) -> Result<Value, vectorcraft_engine::EngineError>;
+
 /// Run one call; returns a failure description or None.
 fn probe(fx: Fixture, id: &str, params: &Value) -> Option<String> {
-    probe_and_compare(fx, id, params, false).0
+    probe_and_compare(fx, id, params, no_panic, false).0
 }
 
-/// Run one call as [`probe`] does, returning its failure description, and with `compare`, also
-/// `id params [fixture]` when the call changed the session's [`tool_edit_state`], panic or not.
-fn probe_and_compare(fx: Fixture, id: &str, params: &Value, compare: bool) -> (Option<String>, Option<String>) {
+/// Run one call as [`probe`] does, with `checked` for its answer, returning its failure description, and
+/// with `compare`, also `id params [fixture]` when the call changed the session's [`tool_edit_state`], panic
+/// or not.
+fn probe_and_compare(fx: Fixture, id: &str, params: &Value, checked: Checked, compare: bool) -> (Option<String>, Option<String>) {
     let mut s = fx.session();
     let before = compare.then(|| tool_edit_state(&s));
-    let r = catch_quiet(|| no_panic(s.execute(id, params)));
+    let r = catch_quiet(|| checked(s.execute(id, params)));
     let changed = before.filter(|b| tool_edit_state(&s) != *b).map(|_| format!("{id} {params} [{fx:?}]"));
     let failure = match r {
         Err(msg) => Some(format!("PANIC {id} {params} [{fx:?}]: {msg}")),
@@ -254,7 +259,7 @@ fn every_command_with_junk_params() {
             let cases = junk_cases(c, &path);
             for p in &cases {
                 calls += 1;
-                let (failure, change) = probe_and_compare(fx, c.id, p, compare);
+                let (failure, change) = probe_and_compare(fx, c.id, p, no_panic, compare);
                 failures.extend(failure);
                 changed.extend(change);
             }
@@ -1201,9 +1206,8 @@ fn structured_junk() {
     let mut failures = vec![];
     for fx in Fixture::ALL {
         for (id, p) in &cases {
-            if let Some(f) = probe(fx, id, p) {
-                failures.push(f);
-            }
+            // `perspective.draw` refuses a key of its shape only when it runs.
+            failures.extend(probe_and_compare(fx, id, p, fixtures::no_panic, false).0);
         }
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));

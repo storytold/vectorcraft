@@ -18,10 +18,10 @@
 //! a command whose text leaves its keys open.
 //!
 //! The other commands refuse such a key before they read anything. When the code drops that refusal
-//! ([`drops_refusal`]), as in `let _ = no_panic(s.execute("document.psdInfo", &p))`, the test passes and
-//! the command never ran. The rule reports the key there too, also one in a local or a parameter that the
-//! code gives to a command that takes the key as well. It does not report a key that the function gives to
-//! that command instead of this one, or a run whose refusal the tests expect as the `None` of a function.
+//! ([`drops_refusal`]), as in `let _ = s.execute("document.psdInfo", &p);`, the test passes and the command
+//! never ran. The rule reports the key there too, also one in a local or a parameter that the code gives to
+//! a command that takes the key as well. It does not report a key that the function gives to that command
+//! instead of this one, or a run whose refusal the tests expect as the `None` of a function.
 //!
 //! The `params` of `effect.apply` are the parameters of the effect that its `effect` names. When the
 //! test writes the id of a built-in effect, the rule checks their keys against the effect's declaration
@@ -1420,9 +1420,12 @@ pub fn specs() -> Vec<CommandSpec> {
         let repeated_return = "    for kind in kinds() {\n        if kind == 0 {\n            \
                                let _ = s.execute(\"text.setStyle\", &p);\n            return;\n        }\n        \
                                let _ = s.execute(\"text.setFormat\", &p);\n    }";
+        let repeated_continue = repeated_return.replace("return;", "continue;");
         // The `return` leaves only the closure.
         let closure_return = "    kinds().for_each(|_| {\n        let _ = s.execute(\"text.setStyle\", &p);\n        return;\n    });\n    \
                               let _ = s.execute(\"text.setFormat\", &p);";
+        let closure_if = "    kinds().for_each(|kind| {\n        if kind == 0 {\n            let _ = s.execute(\"text.setStyle\", &p);\n            \
+                          return;\n        }\n    });\n    let _ = s.execute(\"text.setFormat\", &p);";
         for body in [
             format!("let _ = {run};"),
             format!("{run}.ok();"),
@@ -1447,7 +1450,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ] {
             assert_eq!(notes(&body), [DROPPED], "{body}");
         }
-        for body in [conditional, repeated, repeated_return, closure_return] {
+        for body in [conditional, repeated, repeated_return, repeated_continue.as_str(), closure_return, closure_if] {
             let src = format!("let both = |s: &mut Session, p: Value| {{\n{body}\n}};\nboth(&mut s, json!({{\"tracking\": 1}}));");
             assert_eq!(notes(&src), [DROPPED], "{src}");
         }

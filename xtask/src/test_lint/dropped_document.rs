@@ -1,6 +1,6 @@
 //! The `dropped-document` rule: type that a test lays out after the document it comes from is gone.
 //!
-//! The fonts that a file carries stay in the font list only as long as a document has them. In
+//! The fonts in a file stay in the font list only as long as a document has them. In
 //! `let t = texts(&import(&bytes).unwrap());` the document ends with the statement, and `t` keeps the type
 //! alone. `layout(db, &t[0])` then sets it in another font, with other advances, so the test checks glyphs
 //! that the file does not give.
@@ -56,16 +56,26 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         given.extend(arguments(m, at).into_iter().map(|arg| (vec![file.lines.of(at)], arg)));
     }
     let mut dropped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    while let Some((mut lines, arg)) = given.pop() {
-        match origin(file, &all, arg, &mut lines) {
-            Some(Origin::Dropped(start)) => dropped.entry(start).or_default().extend(lines),
-            Some(Origin::Param(own, index)) if seen.insert((own, index)) => {
-                for (at, args) in calls_of(file, &all, own) {
-                    given.extend(args.get(index).map(|&arg| ([&lines[..], &[file.lines.of(at)]].concat(), arg)));
-                }
+    // The lines that the calls of a function already have, each with the function and its parameter.
+    let mut passed = BTreeSet::new();
+    while !given.is_empty() {
+        let mut params: BTreeMap<(usize, usize), BTreeSet<usize>> = BTreeMap::new();
+        for (mut lines, arg) in std::mem::take(&mut given) {
+            match origin(file, &all, arg, &mut lines) {
+                Some(Origin::Dropped(start)) => dropped.entry(start).or_default().extend(lines),
+                Some(Origin::Param(own, index)) => params.entry((own, index)).or_default().extend(lines),
+                None => {}
             }
-            _ => {}
+        }
+        for ((own, index), mut lines) in params {
+            lines.retain(|&line| passed.insert((own, index, line)));
+            if lines.is_empty() {
+                continue;
+            }
+            for (at, args) in calls_of(file, &all, own) {
+                let lines: Vec<usize> = lines.iter().copied().chain([file.lines.of(at)]).collect();
+                given.extend(args.get(index).map(|&arg| (lines, arg)));
+            }
         }
     }
     dropped.into_iter().filter_map(|(start, lines)| hit(file, start, lines)).collect()
@@ -351,10 +361,22 @@ mod tests {
         }
         let failed = finish(&found, 0, 1, "main").unwrap_err();
         assert!(failed.contains("dropped-document: keep the document in a local"), "{failed}");
-        let allowed = src.replace("    let t =", "    // test-lint: allow dropped-document the file carries no font\n    let t =");
+        let allowed = src.replace("    let t =", "    // test-lint: allow dropped-document the file has no font\n    let t =");
         assert_ne!(src, allowed);
         assert!(hits(&allowed).is_empty());
-        let bare = allowed.replace(" the file carries no font", "");
+        let bare = allowed.replace(" the file has no font", "");
         assert_eq!(hits(&bare).len(), 1, "an allow comment without a reason");
+    }
+
+    #[test]
+    fn every_layout_of_a_parameter_leads_to_the_hit() {
+        let src = "#[test]\nfn t() {\n    let t = the_text(&open(&bytes));\n    assert_eq!(pens(&t), 3);\n}\n\
+            fn pens(t: &TextObject) -> usize {\n    let laid = layout(db(), t);\n    let again = layout(db(), t);\n    check(&laid, &again);\n    \
+            let first = rows(t);\n    first + rows(t)\n}\n\
+            fn rows(t: &TextObject) -> usize {\n    layout(db(), t).lines.len()\n}\n";
+        let found = hits(src);
+        assert_eq!(found.len(), 1);
+        let touched: Vec<usize> = (1..=15).filter(|&line| touches(&found[0], Some(&[line].into()))).collect();
+        assert_eq!(touched, [3, 4, 7, 8, 10, 11, 14], "the local, the layouts and the calls that lead to them");
     }
 }
