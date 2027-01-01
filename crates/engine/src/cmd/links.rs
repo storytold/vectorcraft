@@ -3839,10 +3839,8 @@ impl<'a> LinkColors<'a> {
 fn give_back_colors(d: &mut Document, restored: &[(NodeId, &Node)]) {
     for (id, was) in restored {
         let color = &was.extras().colorize;
-        if stored(d, *id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize != *color)
-            && let Some(n) = d.stored_node_mut(*id)
-        {
-            n.extras_mut().colorize.clone_from(color);
+        if stored(d, *id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize != *color) {
+            d.change_stored(*id, |n| n.extras_mut().colorize.clone_from(color));
         }
     }
 }
@@ -7430,20 +7428,17 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                     install_with(d, &ids, (None, img), Some(Preserve::Bounds), None, &BTreeMap::new(), false)?;
                 }
                 for id in &done {
-                    if let Some(n) = d.stored_node_mut(*id)
-                        && let NodeKind::Image(im) = &mut n.kind
-                    {
+                    d.change_stored(*id, |n| {
+                        let NodeKind::Image(im) = &mut n.kind else { return };
                         im.link = None;
                         if let Some(img) = recolored.get(&im.key) {
                             im.key.clone_from(&img.key);
                             show_as_read(n, img);
                         }
-                    }
+                    });
                 }
                 for (id, colors) in hidden {
-                    if let Some(n) = d.stored_node_mut(id) {
-                        super::set_hidden_colors(n, colors);
-                    }
+                    d.change_stored(id, |n| super::set_hidden_colors(n, colors.clone()));
                 }
                 for (old, img) in recolored {
                     if old != img.key {
@@ -7685,10 +7680,8 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Unembed", |d, _| {
         editing_brush_art(d, |d| {
             unembed_as(d, id, &link, img)?;
-            if let Some(colors) = hidden
-                && let Some(n) = d.stored_node_mut(id)
-            {
-                super::set_hidden_colors(n, colors);
+            if let Some(colors) = hidden {
+                d.change_stored(id, |n| super::set_hidden_colors(n, colors.clone()));
             }
             Ok(())
         })
@@ -8146,9 +8139,11 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Placement Options", |d, _| {
         editing_brush_art(d, |d| {
             for id in &ids {
-                if let Some(o) = d.stored_node_mut(*id).and_then(placement_mut) {
-                    set(o);
-                }
+                d.change_stored(*id, |n| {
+                    if let Some(o) = placement_mut(n) {
+                        set(o);
+                    }
+                });
             }
         });
         Ok(())

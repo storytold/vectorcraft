@@ -1477,10 +1477,8 @@ impl crate::Document {
         }
         stored.sort_by_key(|(depth, ..)| std::cmp::Reverse(*depth));
         for (_, id, source) in stored {
-            if self.stored_node(id).is_some_and(|(n, _)| kept_options(n, source).is_some())
-                && let Some(n) = self.stored_node_mut(id)
-            {
-                keep_envelope_source(n, Some(source));
+            if self.stored_node(id).is_some_and(|(n, _)| kept_options(n, source).is_some()) {
+                self.change_stored(id, |n| keep_envelope_source(n, Some(source)));
             }
         }
         made

@@ -1297,6 +1297,30 @@ mod tests {
         }
     }
 
+    /// Replacing an object in an opacity mask that two objects share keeps the box of the envelope around it for
+    /// both of them.
+    #[test]
+    fn replacing_an_object_in_a_shared_mask_keeps_the_box_of_its_envelope_for_each_owner() {
+        let path = |id, r: Rect| Node::path(NodeId(id), craft_geom::shapes::rectangle(r), crate::Appearance::default_art());
+        let (had, art) = (Rect::new(10.0, 20.0, 110.0, 70.0), Rect::new(40.0, 30.0, 60.0, 45.0));
+        let mask = crate::OpacityMask::new(flat_envelope(21, path(20, had), Affine::IDENTITY, EnvelopeOptions::NEW), true);
+        let mut doc = crate::Document::new(200.0, 200.0);
+        let layer = doc.layers[0].id;
+        for id in [10, 11] {
+            let masked = path(id, Rect::new(0.0, 0.0, 30.0, 30.0)).with_mask(Some(Box::new(mask.clone())));
+            doc.insert(Some(layer), 0, masked).unwrap();
+        }
+        let replaced = doc.keep_envelope_sources(&[NodeId(20)], |doc| doc.change_stored(NodeId(20), |n| *n = path(20, art)));
+        assert!(replaced, "the mask holds the object");
+        for id in [10, 11] {
+            let envelope = &doc.node(NodeId(id)).unwrap().extras().mask.as_ref().unwrap().art;
+            let content = envelope.children().unwrap()[0].geometric_bounds().unwrap();
+            assert!(side_distance(content, art) < 1e-6, "the mask of object {id} has the new object: {content:?}");
+            let got = source_bounds(envelope);
+            assert!(side_distance(got, had) < 1e-6, "the envelope in the mask of object {id}: {got:?}");
+        }
+    }
+
     /// An envelope in a replaced object goes where the edit puts it, with what it holds.
     #[test]
     fn replacing_an_object_leaves_the_envelopes_in_it_to_the_edit() {

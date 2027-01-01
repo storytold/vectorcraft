@@ -10,7 +10,7 @@ use super::art_trees::replace_mask_art;
 use super::limits::MAX_NEXT_ID;
 use super::placed_document::RESOURCE_PREFIX;
 use super::random_transform::{settle_own, takes_own_shares};
-use super::{Document, Node, NodeId, NodeKind, OpacityMask, VariantLookup, is_symbol_set};
+use super::{ChangedMasks, Document, Node, NodeId, NodeKind, OpacityMask, VariantLookup, is_symbol_set};
 
 /// The art a stored object belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +178,31 @@ fn at_mut<'a>(mut n: &'a mut Arc<Node>, steps: &[Step]) -> Option<&'a mut Node> 
         };
     }
     Some(Arc::make_mut(n))
+}
+
+/// `n` after `change` ran on the objects `id` in it, those in opacity masks too. `None` when it has none. Only the
+/// nodes on the way to one are copied. `masks` has the opacity masks changed so far.
+fn with_changed(n: &Arc<Node>, id: NodeId, masks: &mut ChangedMasks, change: &mut dyn FnMut(&mut Node)) -> Option<Arc<Node>> {
+    if n.id == id {
+        let mut new = Node::clone(n);
+        change(&mut new);
+        return Some(Arc::new(new));
+    }
+    let mut new: Option<Node> = None;
+    if let Some(mask) = &n.extras().mask
+        && let Some(art) = masks.changed(&mask.art, |art, masks| with_changed(art, id, masks, change))
+        && let Some(mask) = new.get_or_insert_with(|| Node::clone(n)).extras_mut().mask.as_mut()
+    {
+        mask.art = art;
+    }
+    for (i, child) in n.children().into_iter().flatten().enumerate() {
+        if let Some(changed) = with_changed(child, id, masks, change)
+            && let Some(slot) = new.get_or_insert_with(|| Node::clone(n)).children_mut().and_then(|children| children.get_mut(i))
+        {
+            *slot = changed;
+        }
+    }
+    new.map(Arc::new)
 }
 
 /// Gives every node from `root` down that `fresh` names, by its place in [`visit`] order, a new id
@@ -983,10 +1008,32 @@ impl Document {
         Some((at(root, &steps)?, place))
     }
 
-    /// [`Self::stored_node`] to change; the nodes on the way are copied when shared.
+    /// [`Self::stored_node`] to change; the nodes on the way are copied when shared. An object in an opacity mask
+    /// that several objects have changes for the first of them only: [`Self::change_stored`] changes it for all.
     pub fn stored_node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
         let (place, steps) = self.stored_path(id)?;
         at_mut(self.stored_root_mut(place.root)?, &steps)
+    }
+
+    /// Run `change` on stored object `id` ([`Self::stored_node`]). Objects that have it in an opacity mask they
+    /// share each get the changed one, and go on sharing the mask. Returns whether the object was found.
+    pub fn change_stored(&mut self, id: NodeId, mut change: impl FnMut(&mut Node)) -> bool {
+        if self.node(id).is_some() {
+            let Some(n) = self.stored_node_mut(id) else { return false };
+            change(n);
+            return true;
+        }
+        let variants = VariantLookup::default();
+        let roots: Vec<StoredRoot> = self.stored_roots().map(|(_, r)| r).filter(|r| !variants.is_variant_art(self, *r)).collect();
+        let (mut masks, mut found) = (ChangedMasks::default(), false);
+        for r in roots {
+            let Some(root) = self.stored_root_mut(r) else { continue };
+            if let Some(changed) = with_changed(root, id, &mut masks, &mut change) {
+                *root = changed;
+                found = true;
+            }
+        }
+        found
     }
 
     /// Whether stored object `id` ([`Self::stored_node`]) is the clipping path of a clip group or
@@ -1373,6 +1420,52 @@ mod tests {
         assert_eq!(before.graph_designs[0].art.name, None, "the earlier document is unchanged");
         d.stored_node_mut(NodeId(11)).unwrap().name = Some("mask".into());
         assert_eq!(d.stored_node(NodeId(11)).unwrap().0.name.as_deref(), Some("mask"));
+    }
+
+    /// An object in an opacity mask that objects share changes once for all of them, in the layers and in a
+    /// pattern, also one in a mask within that mask. They go on sharing the mask, and other art is not copied.
+    #[test]
+    fn an_object_in_a_shared_mask_changes_for_every_object_that_has_the_mask() {
+        let with_art = |id: u64, art: &Arc<Node>| {
+            rect(id).with_mask(Some(Box::new(OpacityMask { art: art.clone(), clip: true, invert: false, disabled: false, linked: true })))
+        };
+        let mask_of = |n: &Node| n.extras().mask.as_ref().unwrap().art.clone();
+        let inner = Arc::new(rect(23));
+        let art = Arc::new(Node::group(NodeId(20), [21, 22].map(|id| Arc::new(with_art(id, &inner))).into()));
+        let mut d = doc([12, 13, 14]);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, with_art(15, &art)).unwrap();
+        d.patterns[0].art = [30, 31].map(|id| Arc::new(with_art(id, &art))).into();
+        let before = d.clone();
+        let mut runs = vec![];
+        for id in [21, 23] {
+            let found = d.change_stored(NodeId(id), |n| {
+                n.name = Some("changed".into());
+                runs.push(n.id.0);
+            });
+            assert!(found, "object {id}");
+        }
+        assert_eq!(runs, [21, 23], "each changes once");
+        let masks = [15, 30, 31].map(|id| mask_of(d.stored_node(NodeId(id)).unwrap().0));
+        assert!(Arc::ptr_eq(&masks[0], &masks[1]) && Arc::ptr_eq(&masks[0], &masks[2]), "the three objects share one mask");
+        let [first, second] = &masks[0].children().unwrap()[..] else { panic!("two objects in the mask") };
+        assert_eq!([first, second].map(|n| n.name.as_deref()), [Some("changed"), None]);
+        let nested = [first, second].map(|n| mask_of(n));
+        assert!(Arc::ptr_eq(&nested[0], &nested[1]), "the two objects in it share one too");
+        assert_eq!(nested[0].name.as_deref(), Some("changed"));
+        assert_eq!((art.children().unwrap()[0].name.as_deref(), inner.name.as_deref()), (None, None), "the earlier document is unchanged");
+        assert!(Arc::ptr_eq(&d.symbols[0].art, &before.symbols[0].art), "other art is not copied");
+    }
+
+    /// An object in the layers, in the mask of one object and in a symbol changes by its id, and an id that the
+    /// document does not have changes nothing.
+    #[test]
+    fn a_stored_object_that_nothing_shares_changes_by_its_id() {
+        let mut d = doc([12, 13, 14]);
+        let found = [10, 11, 12, 99].map(|id| d.change_stored(NodeId(id), |n| n.opacity = 0.5));
+        assert_eq!(found, [true, true, true, false]);
+        let opacity = [10, 11, 12, 13, 14].map(|id| d.stored_node(NodeId(id)).unwrap().0.opacity);
+        assert_eq!(opacity, [0.5, 0.5, 0.5, 1.0, 1.0]);
     }
 
     /// An object in a symbol or a graph design may be drawn in a knockout group unless a group of the

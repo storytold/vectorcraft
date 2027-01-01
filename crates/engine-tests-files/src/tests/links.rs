@@ -1067,6 +1067,45 @@ fn links_commands_act_on_images_outside_the_layers_by_id() {
     assert_eq!(relinked, both, "{r}");
 }
 
+/// Placement Options and Embed change an image in an opacity mask that two objects share for both of them, each
+/// command in one undo step.
+#[test]
+fn an_image_in_a_shared_opacity_mask_changes_for_both_objects() {
+    let dir = Folder::new("shared-mask");
+    let photo = dir.file("photo.png");
+    write(&photo, &png(20, 10, RED));
+    let mut s = session();
+    let first = super::rect(&mut s, 10.0, 10.0, 60.0, 60.0);
+    let second = super::rect(&mut s, 90.0, 10.0, 60.0, 60.0);
+    let mask = place(&mut s, &photo);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [first.0, mask.0]})).unwrap();
+    s.edit("Share the mask", |d, _| {
+        let shared = d.node(first).unwrap().extras().mask.clone();
+        d.node_mut(second).unwrap().extras_mut().mask = shared;
+        Ok(())
+    })
+    .unwrap();
+    // Whether the image in the mask of each object has a link, and how it keeps its size.
+    let images = |s: &Session| {
+        [first, second].map(|id| {
+            let mut found = vec![];
+            s.doc().unwrap().doc.node(id).unwrap().extras().mask.as_ref().unwrap().art.walk(&mut |n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    found.push((im.link.is_some(), im.placement.preserve.id()));
+                }
+            });
+            found
+        })
+    };
+    s.execute("links.placementOptions", &json!({"ids": [mask.0], "preserve": "fit"})).unwrap();
+    assert_eq!(images(&s), [[(true, "fit")]; 2]);
+    let r = s.execute("links.embed", &json!({"ids": [mask.0]})).unwrap();
+    assert_eq!(r["embedded"], json!([mask.0]), "{r}");
+    assert_eq!(images(&s), [[(false, "fit")]; 2]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(images(&s), [[(true, "fit")]; 2], "one undo step for both objects");
+}
+
 /// Opening a document reports missing and modified files that only art outside the layers shows,
 /// by their objects' ids, and those ids stay the same after the document is saved and opened again.
 #[test]

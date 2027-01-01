@@ -5328,6 +5328,37 @@ fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelop
     }
 }
 
+/// Embed puts the art of a file placed in an opacity mask that two objects share into the mask of both.
+#[test]
+fn embedding_a_placed_document_in_a_shared_opacity_mask_changes_both_masks() {
+    let dir = Folder::new("placed-in-shared-mask");
+    let src = dir.file("badge.vectorcraft");
+    star_source(&src, "placed-in-shared-mask");
+    let mut s = session();
+    let id = place(&mut s, &src);
+    s.edit("Put it in a shared mask", |d, _| {
+        let mask = vectorcraft_doc::OpacityMask::new(Node::clone(&d.remove(id)?), true);
+        for x in [0.0, 100.0] {
+            let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 80.0, 80.0)), look(RED));
+            d.insert(Some(d.layers[0].id), 0, square.with_mask(Some(Box::new(mask.clone()))))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["embedded"], json!([id.0]), "{r}");
+    let doc = &s.doc().unwrap().doc;
+    assert!(!doc.has_placed(), "neither mask shows the file");
+    // The file shows one symbol instance.
+    let mut shown = vec![];
+    for mask in doc.layers[0].children().unwrap().iter().filter_map(|n| n.extras().mask.as_ref()) {
+        let mut instances = 0;
+        mask.art.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+        shown.push(instances);
+    }
+    assert_eq!(shown, [1, 1]);
+}
+
 /// New values for a Transform effect whose random results an expansion kept make it a plain one, also
 /// when the values it had, `randomSettled` included, are given with them. Hiding it, or giving it the
 /// values it has, does not, also when a file stores a number as text and a switch as a number.
