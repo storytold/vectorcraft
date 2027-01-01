@@ -659,6 +659,44 @@ fn outlined_clipping_type_keeps_the_outside_contour_for_its_hidden_stroke() {
     }
 }
 
+/// A group's Warp measures the outlines of its members also with stroke bounds, so clipping type with an effect of its
+/// own clips the same region live and outlined, whatever its stroke.
+#[test]
+fn offset_clipping_type_keeps_its_region_under_a_group_warp_with_stroke_bounds() {
+    let _adding = adding_fonts();
+    let mut images = vec![];
+    for (stroke_width, measured) in [(0.0, true), (24.0, true), (24.0, false)] {
+        let stroked = CharStyle { stroke_width, ..style(StrokeOf::Characters) };
+        let text = vectorcraft_text::test_fonts::crossed_type(ORIGIN, false, stroked).unwrap();
+        let mut s = placed(text, StrokeOf::Characters, 1.0);
+        let open = s.doc_mut().unwrap();
+        let d = Arc::make_mut(&mut open.doc);
+        let (group, art) = (d.alloc_id(), d.alloc_id());
+        let art = Node::path(art, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::basic(fill(), Paint::None, 0.0));
+        let text = d.node_mut(open.selection.objects[0]).unwrap();
+        text.visible = false;
+        text.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 3}), visible: true });
+        let mut holder = Node::new(group, NodeKind::Group { children: vec![Arc::new(text.clone()), Arc::new(art)], clip: true });
+        let warp = json!({"bend": 50, "version": 1, "strokeBounds": measured});
+        holder.appearance.effects.push(Effect { id: "warp.arc".into(), params: warp, visible: true });
+        *text = holder;
+        open.selection.objects = vec![group];
+        images.push((format!("{stroke_width} pt, {measured}, live"), render_artboard(&s.doc().unwrap().doc)));
+        s.execute("type.createOutlines", &json!({})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(types(d), 0);
+        images.push((format!("{stroke_width} pt, {measured}, outlined"), render_artboard(d)));
+    }
+    let pixels: Vec<(u32, u32)> = (0..200).step_by(2).flat_map(|y| (0..200).step_by(2).map(move |x| (x, y))).collect();
+    let shown = |image: &vectorcraft_testkit::raster::Image| pixels.iter().filter(|(x, y)| image.over_white(*x, *y)[2] < 150).count();
+    let (_, first) = &images[0];
+    assert!(shown(first) > 300, "the clip shows the art");
+    for (what, image) in &images[1..] {
+        let off = pixels.iter().filter(|(x, y)| image.over_white(*x, *y)[2].abs_diff(first.over_white(*x, *y)[2]) > 40).count();
+        assert_eq!(off, 0, "{what}: {} pixels shown, {} without a stroke", shown(image), shown(first));
+    }
+}
+
 /// A round cap draws a dot on a contour of one point, in a letter with contours that overlap too,
 /// on the canvas and in outlined type.
 #[test]
