@@ -335,7 +335,7 @@ fn save(app: &mut VectorcraftApp, fields: &DialogFields) {
     ask(app, request, Owner::Free, move |app, picked| {
         let Picked::Saved { path, .. } = picked else { return Ok(Value::Null) };
         let path = path.to_string_lossy().into_owned();
-        replaces_unasked(app, &path, &path, move |app, path| {
+        replaces_unasked(app, &path, &path, false, move |app, path| {
             let write = move |app: &mut VectorcraftApp, path: &str| {
                 let mut p = p.clone();
                 if let Some(o) = p.as_object_mut() {

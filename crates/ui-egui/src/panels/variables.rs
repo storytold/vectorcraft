@@ -724,7 +724,7 @@ fn ask_save(app: &mut VectorcraftApp, name: &str, filters: &[(&str, &[&str])], c
         return file_asks::ask(app, request, Owner::Document, move |app, picked| {
             let Some(path) = picked.first_path() else { return Ok(Value::Null) };
             let path = path.to_string_lossy().into_owned();
-            save::replaces_unasked(app, &path, &path, move |app, path| {
+            save::replaces_unasked(app, &path, &path, false, move |app, path| {
                 let drawing = app.session.active().map(|st| (st.uid, st.reverts));
                 let source = app.session.active().and_then(|st| lossy_source(st, &Value::Null));
                 let write = move |app: &mut VectorcraftApp, path: &str| {

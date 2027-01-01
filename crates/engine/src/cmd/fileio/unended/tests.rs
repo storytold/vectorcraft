@@ -98,8 +98,12 @@ fn the_file_of_a_job_given_up_on_is_written_by_nobody_else() {
 #[test]
 fn the_file_of_a_job_given_up_on_is_refused_without_a_lookup() {
     use super::super::{check_replaceable, write_file};
+    use crate::file_access::{AutomationRoots, confine};
 
-    let dir = TempDir::new("unended-no-lookup");
+    let (dir, elsewhere) = (TempDir::new("unended-no-lookup"), TempDir::new("unended-no-lookup-roots"));
+    // Its refusal of another folder would come from the check that looks the path up.
+    let roots = AutomationRoots::new(&[], &[&elsewhere]).unwrap();
+    let create = |path: &str| write_new_file_with(path, |f| f.write_all(b"new")).map_err(|e| EngineError::Other(e.to_string()));
     let [first, path] = ["first.svg", "drawing.svg"].map(|name| dir.join(name).to_str().unwrap().to_owned());
     for file in [&first, &path] {
         std::fs::write(file, b"old").unwrap();
@@ -117,6 +121,7 @@ fn the_file_of_a_job_given_up_on_is_refused_without_a_lookup() {
         ("bytes", write_file(&path, b"new")),
         ("an export", write_file_with(&path, &mut |w| w.write_all(b"new"))),
         ("a save", write_save_file(&path, b"new")),
+        ("a new file", confine(roots.as_ref(), || create(&path))),
     ];
     for file in [&first, &path] {
         std::fs::set_permissions(file, writable.clone()).unwrap();
@@ -246,6 +251,76 @@ fn a_file_that_the_path_leads_to_later_is_refused() {
         assert!(refused.contains(UNENDED_WRITE), "{name}: {refused}");
         assert!(matches!(stuck.end(), Err(EngineError::Cancelled)), "{name}");
         assert!(!Path::new(&at("a/x.svg")).exists() && !Path::new(&at("b/x.svg")).exists(), "{name}");
+    }
+}
+
+/// The path of a write given up on is refused as it is given, without a look at where it leads by now.
+#[cfg(unix)]
+#[test]
+fn the_path_of_a_job_given_up_on_is_refused_wherever_it_leads() {
+    let dir = TempDir::new("unended-path-leads-elsewhere");
+    let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let lead_to = |folder: &str| {
+        let _ = std::fs::remove_file(at("folder"));
+        std::os::unix::fs::symlink(at(folder), at("folder")).unwrap();
+    };
+    for folder in ["a", "b"] {
+        std::fs::create_dir(at(folder)).unwrap();
+    }
+    lead_to("a");
+    let stuck = Stuck::replacing(&at("folder/x.svg"));
+    assert!(stuck.job.give_up(stuck.job.begun()));
+    lead_to("b");
+    let refused = begin(Path::new(&at("folder/x.svg"))).err().map(|e| e.to_string());
+    let elsewhere = begin(Path::new(&at("b/x.svg"))).err().map(|e| e.to_string());
+    lead_to("a");
+    assert!(matches!(stuck.end(), Err(EngineError::Cancelled)));
+    assert_eq!((refused.as_deref(), elsewhere), (Some(UNENDED_WRITE), None));
+}
+
+/// A writer that copies the content into an open file writes that file wherever another program moves it. It is refused
+/// there until the write ends, also when the job is given up on right before the copy.
+#[test]
+fn the_open_file_of_a_copy_is_refused_where_it_was_moved_to() {
+    use super::super::access::BeforeCreate;
+    use super::super::own_file::BeforeReplace;
+    use vectorcraft_format::Replacing;
+
+    type Copies = fn(&dyn Replacing, &std::fs::File) -> std::io::Result<()>;
+    let created: Copies = |writer, open| {
+        writer.created(open);
+        Ok(())
+    };
+    // Whether the writer is the one of new files, and what it is told of the open file.
+    let rows: [(&str, bool, Copies); 3] = [
+        ("a file that was there", false, |writer, open| writer.writes_into(open)),
+        ("a missing file", false, created),
+        ("a new file", true, created),
+    ];
+    for (case, creates, copies) in rows {
+        let dir = TempDir::new("unended-copy-moved");
+        let [path, moved, other] = ["drawing.svg", "moved.svg", "other.svg"].map(|name| dir.join(name));
+        let job = WriteJob::unique();
+        let begun = job.run(|| begin(&path)).unwrap();
+        // Another program puts this file there after the writer has looked the path up, and moves it once it is open.
+        std::fs::write(&path, b"old").unwrap();
+        let open = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        assert!(job.give_up(1));
+        let (committed, copied) = (RefCell::new(None), Cell::new(None));
+        let create = BeforeCreate { path: &path, committed: &committed, begun: &begun };
+        let replace = BeforeReplace::new(|| Ok(()), false, &copied, &begun);
+        let writer: &dyn Replacing = if creates { &create } else { &replace };
+        copies(writer, &open).unwrap();
+
+        let refused = write_save_file(moved.to_str().unwrap(), b"new").unwrap_err().to_string();
+        assert!(refused.contains(UNENDED_WRITE), "{case}: {refused}");
+        // A write of another path that has the same file open.
+        let refused = begin(&other).unwrap().writes_into(&open).unwrap_err().to_string();
+        assert_eq!(refused, UNENDED_WRITE, "{case}");
+        drop((open, begun));
+        write_save_file(moved.to_str().unwrap(), b"new").unwrap();
+        assert_eq!(std::fs::read(&moved).unwrap(), b"new", "{case}");
     }
 }
 

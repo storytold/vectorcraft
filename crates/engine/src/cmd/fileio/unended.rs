@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use vectorcraft_doc::cancel::Cancelled;
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::load::open_file_id;
 use super::load::{entry_identity, file_id};
 use super::save::created_file_key;
 use crate::{EngineError, Result};
@@ -159,7 +161,12 @@ pub fn with_given_up<T>(note: impl FnOnce(bool) -> T) -> T {
 
 /// Whether a job given up on still writes the file at this very `path`. Nothing is looked up on disk.
 pub fn is_unended(path: &str) -> bool {
-    jobs().values().flat_map(Writes::unended).any(|file| file.path == Path::new(path))
+    names_unended(Path::new(path))
+}
+
+/// [`is_unended`] for a path that need not be UTF-8.
+fn names_unended(path: &Path) -> bool {
+    jobs().values().flat_map(Writes::unended).any(|file| file.path == path)
 }
 
 /// Whether a job given up on still writes a file.
@@ -227,6 +234,44 @@ impl BegunWrite {
         self.note(target, false)
     }
 
+    /// Notes the file that is open as `destination`, which the write copies its content into, wherever another program
+    /// moved it since [`Self::goes_to`]. An error while another job given up on can still write that file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn writes_into(&self, destination: &std::fs::File) -> std::io::Result<()> {
+        let there = open_file_id(destination);
+        let mut jobs = jobs();
+        let of_another_job = jobs
+            .iter()
+            .filter(|(number, _)| Some(**number) != self.job)
+            .flat_map(|(_, writes)| writes.unended())
+            .any(|unended| there.is_some() && unended.there == there);
+        if of_another_job {
+            return Err(std::io::Error::other(UNENDED_WRITE));
+        }
+        self.note_open(&mut jobs, there);
+        Ok(())
+    }
+
+    /// Notes the new file that is open as `destination`, which the write has created to copy its content into, as
+    /// [`Self::writes_into`] does. A job given up on right before that writes the file all the same.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn created(&self, destination: &std::fs::File) {
+        let there = open_file_id(destination);
+        self.note_open(&mut jobs(), there);
+    }
+
+    /// Notes the open file with the identity `there` among the files of this write's job in `jobs`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn note_open(&self, jobs: &mut BTreeMap<u64, Writes>, there: Option<(u64, u64)>) {
+        let Some(writes) = self.job.and_then(|job| jobs.get_mut(&job)) else { return };
+        let mut files = self.files.borrow_mut();
+        let opened = files.last().map(|file| WrittenFile { there, ..file.clone() });
+        if let Some(opened) = opened.filter(|opened| !files.contains(opened)) {
+            writes.files.push(opened.clone());
+            files.push(opened);
+        }
+    }
+
     /// Notes the file at `path` for this write, which `begins` with it or goes on.
     fn note(&self, path: &Path, begins: bool) -> std::io::Result<()> {
         if self.job.is_none() && !any_unended() {
@@ -235,6 +280,9 @@ impl BegunWrite {
         // Without a lookup, which can take long in a network folder.
         if self.job.is_some_and(given_up) {
             return Err(std::io::Error::other(Cancelled));
+        }
+        if names_unended(path) {
+            return Err(std::io::Error::other(UNENDED_WRITE));
         }
         let target = WrittenFile::at(path);
         let mut jobs = jobs();

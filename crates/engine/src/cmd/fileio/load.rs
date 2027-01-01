@@ -5191,6 +5191,25 @@ pub(super) fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
     file_identity(path).map(|(id, _)| id)
 }
 
+/// The [`file_id`] of the open file `file`, whatever its path is by now.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open_file_id(file: &std::fs::File) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().ok().map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        winapi_util::file::information(file).ok().map(|info| (info.volume_serial_number(), info.file_index()))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
 /// The [`file_id`] of the file at `path` and how many names it has.
 pub(super) fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
     identity(path, true)

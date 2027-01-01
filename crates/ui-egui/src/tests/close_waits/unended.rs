@@ -336,6 +336,26 @@ fn an_export_to_the_picked_file_of_a_write_given_up_on_asks_nothing() {
     }
 }
 
+/// The refusal of a picked file says whether it was a save or an export, and comes before the file is looked up.
+#[test]
+fn the_picked_file_of_a_write_given_up_on_is_refused_without_a_lookup() {
+    for (export, title) in [(false, "Can't save"), (true, "Can't export")] {
+        let mut stuck = Stuck::new();
+        stuck.give_up_on(At::Filled, |stuck| stuck.run("file.saveCopy", NEW));
+        let (picked, file) = (stuck.path("new"), stuck.path(NEW));
+        let mut looked = false;
+        let there = || {
+            looked = true;
+            true
+        };
+        let refused = io::save::replaces_found(&mut stuck.app, &picked, &file, export, there, |_, path| Ok(path.into()));
+        stuck.end();
+        assert_eq!((refused, looked), (Err(UNENDED_WRITE.into()), false), "export: {export}");
+        let told = &stuck.app.told.0;
+        assert!(matches!(&told[..], [(message, _)] if message.starts_with(title)), "export: {export}: {told:?}");
+    }
+}
+
 /// A request's export over the document's own file waits for the canceled save of that file, and is refused once the app
 /// gives up on that save.
 #[test]

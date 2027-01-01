@@ -1383,10 +1383,35 @@ pub(crate) fn write_new_file(path: &str, bytes: &[u8]) -> Result<()> {
 /// Create a complete new file without replacing an existing destination. Uses the same
 /// open-directory confinement checks as the replacing writer and preserves `AlreadyExists`. A
 /// file put in place is given to the thread's write record ([`crate::file_access::with_write_record`]).
+/// A file that a background job given up on still writes is refused before it is looked up ([`super::is_unended`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_new_file_with(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    if super::is_unended(path) {
+        return Err(std::io::Error::other(super::UNENDED_WRITE));
+    }
     crate::file_access::check_write(path).map_err(std::io::Error::other)?;
     create_checked(path, fill)
+}
+
+/// The last check of a new file for `path`, which is created at `committed` once its folder is opened. `begun` notes the
+/// file there ([`super::unended::BegunWrite::goes_to`]), and the new file that the content is copied into
+/// ([`super::unended::BegunWrite::created`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct BeforeCreate<'a> {
+    pub(super) path: &'a std::path::Path,
+    pub(super) committed: &'a std::cell::RefCell<Option<std::path::PathBuf>>,
+    pub(super) begun: &'a super::unended::BegunWrite,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl vectorcraft_format::Replacing for BeforeCreate<'_> {
+    fn check(&self) -> std::io::Result<()> {
+        self.begun.goes_to(self.committed.borrow().as_deref().unwrap_or(self.path))
+    }
+
+    fn created(&self, destination: &std::fs::File) {
+        self.begun.created(destination);
+    }
 }
 
 /// [`write_new_file_with`] for `path`, which [`may_write`] allowed. A file put in place settles its
@@ -1398,7 +1423,7 @@ fn create_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::
     let path = std::path::Path::new(path);
     let begun = super::unended::begin(path)?;
     let committed = std::cell::RefCell::new(None::<std::path::PathBuf>);
-    let before_create = || begun.goes_to(committed.borrow().as_deref().unwrap_or(path));
+    let before_create = BeforeCreate { path, committed: &committed, begun: &begun };
     let written = if !crate::file_access::writes_checked() {
         vectorcraft_format::write_new_with_check(path, fill, before_create)
     } else {

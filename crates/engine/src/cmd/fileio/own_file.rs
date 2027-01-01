@@ -441,7 +441,8 @@ pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 
 /// The last `check` of a write, whose path leads or led to the document's own file when `own`
 /// ([`may_replace`]), and the metadata of that file once the content is `copied` into it. After that check,
-/// `begun` notes the file that the writer replaces ([`super::unended::BegunWrite::goes_to`]).
+/// `begun` notes the file that the writer replaces ([`super::unended::BegunWrite::goes_to`]), and the open file that it
+/// copies the content into ([`super::unended::BegunWrite::writes_into`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct BeforeReplace<'a, C> {
     check: C,
@@ -467,6 +468,14 @@ impl<C: Fn() -> std::io::Result<()>> vectorcraft_format::Replacing for BeforeRep
     fn check(&self) -> std::io::Result<()> {
         (self.check)()?;
         self.begun.goes_to(&self.target.borrow())
+    }
+
+    fn writes_into(&self, destination: &std::fs::File) -> std::io::Result<()> {
+        self.begun.writes_into(destination)
+    }
+
+    fn created(&self, destination: &std::fs::File) {
+        self.begun.created(destination);
     }
 
     fn copied(&self, destination: &std::fs::File) {

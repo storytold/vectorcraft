@@ -1794,7 +1794,7 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
         }
         Ok(r)
     };
-    file_asks::as_picked(app, unasked, |app| replaces_unasked(app, &answered, &path, write))
+    file_asks::as_picked(app, unasked, |app| replaces_unasked(app, &answered, &path, false, write))
 }
 
 /// Makes document `uid` the active one; an error when it is closed.
@@ -2217,22 +2217,12 @@ pub(crate) fn write_named_in(
     let WriteContext { owner, over } = context;
     let ext = fileio::extension(name);
     let (_, folder) = suggested(app, "");
-    ask_path(
-        app,
-        owner,
-        path,
-        name.to_string(),
-        folder,
-        filters,
-        ext,
-        |_| false,
-        move |app, path| {
-            let write = move |app: &mut VectorcraftApp, path: &str| {
-                write_data_to(app, path, &bytes).inspect_err(|e| report_write_error_over(app, over, false, path, e))
-            };
-            write_asking(app, path, write, move |app, path, ()| then(app, path))
-        },
-    )
+    ask_path(app, owner, path, name.to_string(), folder, filters, PickedName::with_extension(ext, false), move |app, path| {
+        let write = move |app: &mut VectorcraftApp, path: &str| {
+            write_data_to(app, path, &bytes).inspect_err(|e| report_write_error_over(app, over, false, path, e))
+        };
+        write_asking(app, path, write, move |app, path, ()| then(app, path))
+    })
 }
 
 /// Where a file goes when no path was given: the suggested name on the web (a download), else the
@@ -2248,26 +2238,43 @@ fn ask_path(
     name: String,
     folder: Option<String>,
     filters: Vec<FileFilter>,
-    ext: String,
-    keeps: impl Fn(&Format) -> bool + 'static,
+    made: PickedName<impl Fn(&Format) -> bool + 'static>,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     if let Some(p) = path {
         return then(app, p);
     }
     if is_web(app) {
-        return then(app, with_written_extension(&name, &ext, &keeps));
+        return then(app, with_written_extension(&name, &made.ext, &made.keeps));
     }
     let mut request = PickRequest::save("export").file_name(name);
     request.filters = filters;
     if let Some(folder) = folder {
         request = request.directory(folder);
     }
-    Ok(ask_save_path(app, request, owner, (ext, keeps), |path| Ok(path.to_string_lossy().into_owned()), None::<fn(&mut VectorcraftApp, &str)>, then))
+    Ok(ask_save_path(app, request, owner, made, |path| Ok(path.to_string_lossy().into_owned()), None::<fn(&mut VectorcraftApp, &str)>, then))
+}
+
+/// How [`ask_save_path`] makes the file's path from the name picked, and what a refusal of that file calls the work.
+pub(crate) struct PickedName<K> {
+    /// The extension that the file gets ([`with_written_extension`]).
+    pub(crate) ext: String,
+    /// The formats whose extension stays as it was typed.
+    pub(crate) keeps: K,
+    /// Whether the work is an export, and no save ([`refuse_unended`]).
+    pub(crate) export: bool,
+}
+
+impl PickedName<fn(&Format) -> bool> {
+    /// A file that always gets the extension `ext`.
+    pub(crate) fn with_extension(ext: impl Into<String>, export: bool) -> Self {
+        Self { ext: ext.into(), keeps: |_| false, export }
+    }
 }
 
 /// Asks for a save path, settles its extension and confirms replacement if the settled path exists.
-/// `on_failure` sees picker, path-name and continuation errors before they go to the status bar.
+/// `on_failure` sees picker, path-name and continuation errors before they go to the status bar, and the refusal of a
+/// file that a save or export given up on can still replace ([`refuse_unended`]).
 /// With [`Owner::Document`], `then` runs on the document that was active when asked, also when another
 /// one was made active while the replace question was open; when that document was closed or reverted
 /// meanwhile, `then` does not run.
@@ -2275,7 +2282,7 @@ pub(crate) fn ask_save_path(
     app: &mut VectorcraftApp,
     request: PickRequest,
     owner: Owner,
-    (ext, keeps): (String, impl Fn(&Format) -> bool + 'static),
+    PickedName { ext, keeps, export }: PickedName<impl Fn(&Format) -> bool + 'static>,
     path_name: impl Fn(&Path) -> Result<String, String> + 'static,
     on_failure: Option<impl FnOnce(&mut VectorcraftApp, &str) + 'static>,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
@@ -2302,9 +2309,15 @@ pub(crate) fn ask_save_path(
         if let Some((name, folder)) = portal_ask_again(app, &picked, &path) {
             let mut request = request.file_name(name);
             request.directory = folder;
-            return Ok(ask_save_path(app, request, owner, (ext, keeps), path_name, on_failure, then));
+            return Ok(ask_save_path(app, request, owner, PickedName { ext, keeps, export }, path_name, on_failure, then));
         }
-        replaces_unasked(app, &picked, &path, move |app, path| {
+        if let Err(error) = refuse_unended(app, export, &path) {
+            if let Some(on_failure) = on_failure {
+                on_failure(app, &error);
+            }
+            return Err(error);
+        }
+        replaces_unasked(app, &picked, &path, export, move |app, path| {
             // A control request can make another document active, or close this one, while the question is open.
             if let Some(why) = source.and_then(|source| file_asks::return_to(app, source).err()) {
                 // The requester gets the English text and translates it where it draws it.
@@ -2370,27 +2383,33 @@ fn with_written_extension(path: &str, ext: &str, keeps: impl Fn(&Format) -> bool
 /// `then` on `path`, the file the save panel's answer `picked` was made into. When a file is there
 /// that the panel did not ask about, a question asks before replacing it and `then` runs on its OK
 /// (the reply is `{pending: "replaceFile"}`): the answer's name was changed (an extension added or
-/// replaced), or the file was created after the panel closed ([`file_asks::as_picked`]). In place of that
-/// question a file that a save or export given up on can still replace is refused ([`refuse_unended`]).
-/// When no file is there, `path` is written only while that is so ([`fileio::expect_new`]).
+/// replaced), or the file was created after the panel closed ([`file_asks::as_picked`]). A file that a
+/// save or export given up on can still replace is refused before it is looked up ([`refuse_unended`], with
+/// `export`), and nothing is asked. When no file is there, `path` is written only while that is so
+/// ([`fileio::expect_new`]).
 pub(crate) fn replaces_unasked(
     app: &mut VectorcraftApp,
     picked: &str,
     path: &str,
+    export: bool,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     let Some(exists) = app.services.exists.clone().filter(|_| !is_web(app)) else { return then(app, path.to_string()) };
-    replaces_found(app, picked, path, exists(path), then)
+    replaces_found(app, picked, path, export, || exists(path), then)
 }
 
-/// [`replaces_unasked`] where the caller looked whether a file is at `path` (`there`).
+/// [`replaces_unasked`] where `there` looks whether a file is at `path`.
 pub(crate) fn replaces_found(
     app: &mut VectorcraftApp,
     picked: &str,
     path: &str,
-    there: bool,
+    export: bool,
+    there: impl FnOnce() -> bool,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    // The lookup can take forever in the folder that such a write waits for.
+    refuse_unended(app, export, path)?;
+    let there = there();
     // The document portal can put an empty file at the name it answers with.
     let portal = fileio::in_document_portal(path);
     if there || portal {
@@ -2403,7 +2422,6 @@ pub(crate) fn replaces_found(
     if !there || asked {
         return then(app, path.to_string());
     }
-    refuse_unended(app, false, path)?;
     let path = path.to_string();
     Ok(file_asks::ask_replace(app, &path.clone(), picked, move |app| then(app, path)))
 }
@@ -2483,7 +2501,7 @@ pub(crate) fn made_file_path(
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     let (name, folder) = suggested(app, ext);
-    ask_path(app, Owner::MadeFile, None, name, folder, file_types(ext), ext.to_string(), |_| false, then)
+    ask_path(app, Owner::MadeFile, None, name, folder, file_types(ext), PickedName::with_extension(ext, true), then)
 }
 
 /// [`target_path`] for an export in format `f` (Export As's OK and [`export`]): a name typed with
@@ -2510,7 +2528,8 @@ pub(crate) fn export_path(
         let stem: String = stem.chars().take(HOST_FILE_NAME_LIMIT.saturating_sub(suffix.chars().count())).collect();
         name = format!("{stem}{suffix}");
     }
-    ask_path(app, Owner::Document, path, name, folder, file_types(ext), ext.to_string(), move |g| id == "svg" && g.id == "svgz", then)
+    let made = PickedName { ext: ext.to_string(), keeps: move |g: &Format| id == "svg" && g.id == "svgz", export: true };
+    ask_path(app, Owner::Document, path, name, folder, file_types(ext), made, then)
 }
 
 /// [`target_path`], keeping a typed extension of a format `keeps` takes.
@@ -2522,7 +2541,7 @@ pub(super) fn target_path_keeping(
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     let (name, folder) = suggested(app, ext);
-    ask_path(app, Owner::Document, path, name, folder, file_types(ext), ext.to_string(), keeps, then)
+    ask_path(app, Owner::Document, path, name, folder, file_types(ext), PickedName { ext: ext.to_string(), keeps, export: true }, then)
 }
 
 /// Keep the active document's saved view current before a save (native files reopen at it), and
@@ -4764,7 +4783,7 @@ mod tests {
 
     #[test]
     fn save_path_picker_reports_failure_and_keeps_cancellation_silent() {
-        use super::{Owner, PickRequest, ask_save_path, file_asks};
+        use super::{Owner, PickRequest, PickedName, ask_save_path, file_asks};
 
         let mut app = VectorcraftApp::new(Session::new(), Services::default());
         let picker = crate::tests::picks::scripted(&mut app);
@@ -4774,7 +4793,7 @@ mod tests {
                 app,
                 PickRequest::save("font specimen").file_name("Proof.pdf"),
                 Owner::Document,
-                ("pdf".into(), |_| false),
+                PickedName::with_extension("pdf", true),
                 |path| Ok(path.to_string_lossy().into_owned()),
                 None::<fn(&mut VectorcraftApp, &str)>,
                 |_, _| panic!("the picker returned no path"),
