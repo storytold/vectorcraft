@@ -3545,8 +3545,9 @@ lists every option with its default. If `decimals` would round a positive dimens
 a warning). Clipping paths, patterns and type on a path are written as in SVG 1.1, each with a warning, since SVG
 Tiny 1.2 does not define them. `embedFonts: true` embeds the fonts type uses as `@font-face` rules subset to the characters used; a
 font whose licence (OS/2 `fsType`) forbids subsetting is embedded whole, one that forbids embedding is left out
-with a warning. A font that sets the vowel, tone or joining marks of Thai, Lao, Khmer, Myanmar, Tibetan or an Indic script, or
-Mongolian or Phags-pa letters, is embedded whole too, since a subset has no layout features to place the marks and join the letters. Indic,
+with a warning. A font that sets the vowel, tone or joining marks of a script written from left to right (Thai, Khmer, Tibetan, Javanese, the
+Indic scripts and others), Mongolian or Phags-pa letters, an accent or another combining mark on a letter it has no composed form for (`x` and
+U+0301, but not `e` and U+0301 in a font with `é`), or an old Korean syllable in jamo is embedded whole too, since a subset has no layout features to place the marks and join the letters. Indic,
 Mongolian and Phags-pa type in a Standard composer, which doesn't use those features, takes a subset, or gets a warning when its font is embedded with those features for another reason. A font used from a document's own Fonts folder that can only be embedded whole is also left out with a
 warning when its file is outside the automation read roots; one that is whole only for such marks and letters is then embedded as a subset, with a
 warning, if its license and outlines allow it. Type drawn in a font only the document carries (kept from an opened file and not installed) is
@@ -3614,7 +3615,8 @@ out, each with a warning. Only the first 256 text variables and the first 1,000 
 data larger than 8 MiB or holding more than 2,000,000 XML nodes is left out (the limits `variable.loadLibrary`
 reads), each with a warning. With `outlineText`, the bound type is written as outlines, so its text variables open
 unbound (with a warning). Type that an effect moves once keeps its binding; type that effects draw more than once is
-several objects, and its text variables open unbound (with a warning). `document.open` reads the variable data of an SVG back (unless the SVG reopens from
+several objects, and its text variables open unbound (with a warning). A variable bound to an object that is not in
+the file, such as type without characters, has no `docRef`. `document.open` reads the variable data of an SVG back (unless the SVG reopens from
 Preserve Editing): its text variables and data sets, no active data set, and each text variable bound to the type
 object its `docRef` names; the art stays as the file draws it. Variables of other kinds are left out with one warning
 that names each kind once, in the order it first comes, with its count: ``variables that aren't text were left out:
@@ -3634,6 +3636,7 @@ SVG writes pattern fills and strokes as repeating `<pattern>` definitions, or wa
 tile art (gray when it cannot pick a color) when nesting goes too deep, finding the copies for one period needs
 more tiles than a fill places, or writing the tiles would take the file past 10,000,000 objects and points in them.
 A period with at most 36 copies of the art doesn't count toward that number unless other tiles hold the pattern.
+The color is the one that the art has without its raster effects, which are images in the file.
 Such a pattern whose art paints nothing is written as `none`, with the warning only when hidden layers are kept.
 
 Symbols export as one `<symbol>` with a `<use>` per instance. An instance the def can't stand for is written as its
@@ -3775,8 +3778,13 @@ already has runs nothing, and the other model's profile stays as it is.
 
 SVG import keeps what the canvas edits live. `<pattern>` becomes a pattern swatch. A `<symbol>` with `<use>` becomes a
 symbol (named after its `data-name`, else its id) with an instance per `<use>`; a `<use>` that shows it differently
-(paint inherited from the `<use>`, a viewport that cuts the art) or that the canvas would draw otherwise (a scaled
-symbol with strokes) stays art. `feGaussianBlur`, `feDropShadow` and the usual shadow chains (offset, blur, flood or
+(paint inherited from the `<use>`, a viewport or a clip path that cuts the art or an effect in it) or that the canvas
+would draw otherwise (a scaled symbol with strokes) stays art. A text's positions, `textLength` and stroke lengths in
+percent are of the viewport around it, also in a nested `<svg>` and in a `<symbol>` that a `<use>` sizes. In a
+`<symbol>` with a `viewBox`, a nested `<svg>` or a `<use>` of another `<symbol>` takes a size in percent, or a size
+that it leaves out, from that `viewBox`. A top-level `<use>` of a text goes into the layer below it, as a top-level
+`<text>` does, also when it has an `id`.
+`feGaussianBlur`, `feDropShadow` and the usual shadow chains (offset, blur, flood or
 colour matrix, composite, merge) become Gaussian Blur, Drop Shadow, Outer Glow, Inner Glow and Feather effects; another
 filter, such as one with a primitive that cuts its result to an `x`, `y`, `width` or `height` of its own, one whose
 colour matrix multiplies partly transparent alpha by more than 1, one that moves a solid silhouette of partly transparent
@@ -4172,7 +4180,8 @@ A `security` password encrypts the file (RC4 40-bit at PDF 1.3, RC4 128-bit at 1
 Pattern fills and strokes are written as their tiles clipped to the area they paint (a stroke's outline, with its
 dashes, caps, profile, arrowheads and alignment). PDF export warns and uses one color from the tile art (gray
 when it cannot pick a color) when patterns are nested past the limit, need more tiles than a fill places, or
-would take the page past 10,000,000 objects and points in the tiles. When the object that the color comes from, or a group
+would take the page past 10,000,000 objects and points in the tiles. That color is the one that the art has without its
+raster effects, which are images in the file. When the object that the color comes from, or a group
 around it in the tile, has Isolate Blending on, the blend mode of its fills and strokes does not reach the art below that
 color. Neither does their overprint, except in PDF 1.3 and on flattened pages that keep overprinting as a setting. A
 pattern written as a PDF tiling pattern whose period holds at most 36 copies of the art doesn't count toward that
@@ -4287,7 +4296,9 @@ the image settings of the export, when one rectangle around all the art over it 
 clipping paths of the image, with room for the pixels at its edge, and has at most half the area of the image's bounds:
 only the parts under that art are flattened with it. This needs an image whose colors the file writes as it writes the flattened art: one without
 an ICC profile of its own (or with the document's CMYK profile, unless the file keeps CMYK numbers in a destination of
-another CMYK profile, which that image is converted to, or sRGB in a file that converts to CMYK), without spot
+another CMYK profile, which that image is converted to, or with an sRGB one in a file that converts to CMYK when the
+active RGB space is sRGB too: the profile assigned to the document, or the working RGB space when the document has
+none or that profile is not available), without spot
 plates, a color mask or a colorize paint, and for an RGB one, with color in at least half of the samples under that art.
 The samples are a grid of 64 by 64 cells over the image, and one whose channels are less than 4 of 255 apart counts as gray. A
 CMYK image stays in a CMYK document, and an RGB one also there when the export converts it to the document's CMYK
@@ -15394,9 +15405,10 @@ objects, and those with raster effects while `preserveSpotColors` of `document.r
 document's. Flattening gives that warning: a file or print job that keeps its transparency live makes the images of
 raster effects by the same settings without one. PDF export warns when an image with spot plates that have a spot swatch
 of their ink's name is written without them, in a PDF/A file, in a file whose colors are converted to RGB, or because
-the image has a color profile of its own, is written with its opacity mask as its alpha (a mask that is not inverted and
-is a grayscale image on the same pixels), can't be read, holds more inks than a DeviceN color space, or takes more than
-2 GB (512 MB in the web app) at one byte a pixel for each ink it is written in.
+the image has a color profile of its own, has plates that can't be read, holds more inks than a DeviceN color space, or
+takes more than 2 GB (512 MB in the web app) at one byte a pixel for each ink it is written in. An image that can't be
+decoded at all is left out with the warning for that alone. An image in the art of an opacity mask is written in its
+composite colors, whose brightness masks, without a warning.
 A region and the image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
 the edges they share in viewers that antialias. A region stops 0.25 pt inside the outer edge of those over it, and the
 image stops one of its pixels inside when that is more. Where two objects meet inside a pixel of the image, on an
@@ -17995,16 +18007,22 @@ deviation more than 512. The `dx` and `dy` of an `feOffset` or `feDropShadow` mo
 filter runs on. On pixels coarser than the view's, the result is cut to the filter region, and to the last primitive's
 own `x` and `width` and `y` and `height` (not an `feOffset`'s or an `feImage`'s, and not when one of them is a percentage or in em or
 ex), at the view's pixels; the sides of another primitive's (not an `feOffset`'s or an `feImage`'s) go to the nearest of
-the filter's own pixels, except in a turned view. A side on the edge that the result is cut to, or past it, goes outward to the end of the pixel it lies in,
+the filter's own pixels. A side on the edge that the result is cut to, or past it, goes outward to the end of the pixel it lies in,
 and a subregion that rounding would leave without a size covers one pixel. The input of an `feTile` has its width and
 height rounded to the nearest whole pixels instead of each side, at least one, and the tiles repeat at that size; an
 input at least as large as the filter region covers every pixel it touches. A filter is cut at its own pixels alone when it is one with an `feImage`, with
 `primitiveUnits="objectBoundingBox"`, with an `feTurbulence` whose `stitchTiles` is `stitch`, with a primitive that
 has only one of `x` and `width` or of `y` and `height`, or whose region has a value with a space in it or, in the
-object's bounding box, a unit. With `axes`, the filter runs on pixels lined up with its own axes, so offsets, blurs and the
-region run along them, and the result is drawn onto the object's pixels through `axes`; those pixels are about as fine
+object's bounding box, a unit. With `axes`, and in a view that is turned or mirrored, the filter runs on pixels lined up
+with its own axes, so offsets, blurs, the region and the subregions run along them, and the result is drawn onto the
+object's pixels. The pixels that the filter runs on are about as fine
 along each axis as the object's and coarser when there would be more than 4 times as many, or when a radius, kernel
-unit or standard deviation would span more than 32 or 512 of them. The object's box is then
+unit or standard deviation would span more than 32 or 512 of them. In a turned or mirrored view, a filter without `axes`
+runs on pixels along the view's rows and columns instead, with the same directions in the document, when its region holds
+the whole object, none of its primitives has an `x`, `y`, `width` or `height`, and each of them only changes colors,
+floods, merges, moves the object itself or blurs the object itself evenly. An `feDropShadow` must not both blur and move for that, a filter that
+blurs needs a view that isn't stretched or skewed, and the filters named above that are cut at their own pixels alone always run along
+their own axes. With `axes`, the object's box is
 its box in that user space: a region measured against it, and a region or primitive lengths in `objectBoundingBox`
 units, are measured against that box. Moving, turning, scaling or skewing the object moves `origin` with it and
 leaves `axes` as they are, and `scale` too unless Scale Strokes & Effects scales it. An effect whose XML or `axes` these rules refuse (from a file or a script) is not drawn or exported. The
@@ -23807,10 +23825,11 @@ inks of objects that shadows, glows, Feather, nonlinear Gaussian Blur, Radial Bl
 ([Spot colors and transparency](https://helpx.adobe.com/illustrator/using/effects.html)). Each ink becomes an image
 colorized with its swatch, multiplied over an image of the process colors, in one group, with an opacity mask where the
 object is see-through. An object in one solid spot ink
-is that ink's image alone in the group. VectorCraft makes one process-color image instead when the object has another
-raster effect (including linear Gaussian Blur), a 3D effect, a color adjustment, a brush stroke, a color mask or a placed
-document, or a blending mode other than Normal, Multiply, Darken or Color Burn inside it. Print separations make
-no exception for the blending mode when every spot ink of the object prints on a plate of its own; the other
+is that ink's image alone in the group. The spot plates of an image, such as a placed DCS file, count as art in their inks
+when those have a spot swatch of the same name, but in an opacity mask the image shows its composite colors. VectorCraft
+makes one process-color image instead when the object has another raster effect (including linear Gaussian Blur), a 3D
+effect, a color adjustment, a brush stroke, a color mask or a placed document, or a blending mode other than Normal,
+Multiply, Darken or Color Burn inside it. Print separations make no exception for the blending mode when every spot ink of the object prints on a plate of its own; the other
 exceptions stay. The images of such an object show its overprints: an overprinting fill, stroke or character leaves the
 spot inks below it, and one without process ink leaves the process colors below it. A solid tint of a spot ink still
 replaces the tint of that ink below it, and process colors the process colors below them. When a symbol instance
@@ -23824,7 +23843,8 @@ blend whose steps and copies do not all fit is past the limits as a whole, and l
 A partial stain past the limits mixes the amounts of each ink, so a spot ink can print where the mixed color has none; PDF
 export and print warn about it when the image is on a page. Opacity masks inside the
 rasterized art that use symbols, patterns, brush strokes or placed documents also use this fallback. Shadows and outer
-glows under vector art, and the images in SVG, are in process colors. With it off, every image is in process colors.
+glows under vector art, and the images in SVG, EMF, WMF and PICT files, are in process colors. With it off, every image is
+in process colors.
 
 PDF export renders the raster effects of every kind of object this way (paths, groups, layers, type,
 images, symbol instances, live objects, and those in enabled opacity masks, symbols and pattern tiles; a disabled opacity mask is not drawn, so its art keeps its effects and makes no image): shadows and outer glows
@@ -24794,8 +24814,9 @@ a stroke that would lose a lobe also rules out this format. A later preference c
 the pending copy. The stored `copyAicb` and `aicbMode` choices remain unused.
 On Windows, Copy and Cut put SVG, PDF, eligible legacy paths, EMF and PNG on the clipboard in that order and the text last, after
 VectorCraft's own copy and the Craft apps' objects. A program that pastes the first format it knows finds the EMF
-before the bitmap. The EMF writes partly transparent solid fills and strokes opaque and leaves out blending modes and
-opacity masks, which the PNG keeps; fills and strokes at 0% opacity are left out of both. When the EMF can't show the
+before the bitmap. The EMF writes partly transparent solid fills and strokes opaque and leaves out opacity masks and
+blending modes (except for white art that inverts the art below it, see [EMF and WMF](#emf-and-wmf)), which the PNG
+keeps; fills and strokes at 0% opacity are left out of both. When the EMF can't show the
 copied art as it looks for one of these reasons or another the status bar notes, such as inline graphics left out of
 type, the PNG goes before it. Type written as outlines and patterns written as their tiles are noted too, but look the
 same, so the EMF stays first. Art wider or taller than 409,600 pt, VectorCraft's own limit, gets no PNG, and the status
@@ -25006,7 +25027,9 @@ straight paths become polylines (an open path of one straight segment becomes a 
 before 2000), curved ones cubic splines through every anchor, fills their outlines followed by
 solid hatches (laser and cutter software reads the outlines and skips hatches; R12 has no hatches: the outlines
 alone; an open path's fill outline is closed, as the fill is, and the overlaps of a non-zero fill are united in every
-version when possible, with all of the fill's outlines and a warning written if the union fails), strokes lines with
+version when possible, with all of the fill's outlines and a warning written if the union fails; R12 also writes a line
+of a united fill that encloses no area, cut to the parts outside the filled area, or writes it or leaves it out as a
+whole with a warning when it is too complex to cut, and writes such a line of an even-odd fill whole), strokes lines with
 their lineweight and a linetype per dash pattern, and placed images image entities linked
 to PNG or JPEG files (`rasterFormat`) written next to the drawing (`linked` in the result). `includeImages: false`
 leaves placed images out, with no image entity, no linked file and no decoding of their pixels, and `includeHatches:
@@ -26013,7 +26036,21 @@ dialog previews its values, the copy holds the document without the preview, and
 change. A copy also records the document's own file and the files it was read from. When a save changes those while
 edits stay unsaved, such as a `file.saveCopy` over an opened template, the next round writes the copy again. A copy
 goes when its document is saved, reverted or closed, so copies still there after the app quits were left
-by a crash. The copies live in the `recoveryFolder` preference's folder (default: `Data Recovery` beside the app's preferences;
+by a crash, with one exception. On macOS and Linux, when the folder of a saved file does not answer within two seconds,
+the save succeeds and the copy that the document has stays until that folder has been flushed to the disk, also after the
+document is closed or the app quits. The save does not make a copy: a document that was saved before the app started its
+first copy has none to keep. Changes made after such a save go into another copy beside the kept one. That copy goes when
+the document is reverted or closed without saving the changes, and the kept one stays. When no copy has been kept for the
+last save, the copy of the later changes is kept instead. A document that was changed while the save ran still needs its
+copy, and later changes go into that copy. `file.recovery.list` leaves a kept copy out, and restoring or discarding every
+copy does not include it. After a restart, each of these commands first looks at the files of the save in such folders,
+including linked images that the save left as they were, for two seconds at most for all the copies together. Files that
+were found as they were saved are not looked at again in that session, and no files are looked at while one of them has
+still not answered an earlier command. A copy whose files could not be read, or are not as they were saved, is listed
+like one that a crash left, for example when a power failure brought an older file back. A copy is also listed when the
+app could not note the saved files in it before it quit, whatever the files hold. A command that finds the files as they
+were saved starts the flush of their folders again, and a later command removes the copy once the flush has worked.
+The copies live in the `recoveryFolder` preference's folder (default: `Data Recovery` beside the app's preferences;
 none when the app runs with `VECTORCRAFT_NO_PREFS`) or, on the web, in browser storage. `prefs.set` returns an error
 and changes nothing when a new `recoveryFolder` is missing, is not a folder, can't be listed, or is a folder that a
 folder can't be created in. It does not check an empty value or the folder the preference already holds, and the web
@@ -26199,6 +26236,25 @@ mode, clipping, shadows or blurs. The art of a brush draws under such a gradient
 a paint is left out in the same way, with its brush art. An SVG filter or a Rasterize with a white background, which
 paint without art, still give a warning.
 
+Blending modes are left out with a warning, except for opaque white paths and type in Difference or Exclusion, such as
+an inverted shape of an opened PICT. Both formats write such art as an inversion of the colors below it (the mix mode
+`R2_NOT`), without a warning, when each path of the art lies wholly over one opaque fill in its transparency group. That
+fill is one of the group's 64 largest filled polygons with at most 32 corners and no dents, or it has the same outline
+as a filled path over it, with at most 4,000 points once its curves are flattened to within a quarter of a device unit. A
+fill with a gradient or a pattern, partial opacity, an opacity mask or a raster effect does not count, and neither does an
+image or art in a knockout group. Each repeat of a pattern's tile counts as a transparency group of its own, in which only
+art of a single filled path is inverted. All other white art is written white, as it shows over nothing, with the warning.
+An inverted stroke is at least 1.4 device units wide where it is widest. In a tile that is stretched or slanted, a
+thinner one is written white too. A CMYK document inverts each ink, which gives other colors than the
+picture's inversion, so a warning comes with it. WMF leaves out an inversion of more than 65,535 points in one outline or
+2,000,000 in all, with a warning. `document.open` reads the inverted shapes of an EMF or WMF as white ones.
+
+Some white art over such a fill is written white too, with the warning. The points of a path are rounded to whole device
+units (0.01 mm in an EMF, 1/1440 inch or more in a WMF), so a path over one of the filled polygons has to stay at least 2
+device units inside its slanted sides. It can reach the sides that are level or upright in the picture. In a WMF, no
+slanted side of the polygon may go past the coordinates, which end 32,767 units from the left and top edges of the
+artboard. A clipping path in the art has to clip all of it: a group of two clipping groups is not inverted.
+
 The symbol instances of one picture, those inside symbols included, are written with at most 16,000,000 objects in all. An
 instance whose art could pass the limit is left out, with a warning, and later instances that fit are still written. Instances
 whose art is expanded first for the live effects in it are counted apart, with a limit of their own. The same limits and
@@ -26346,8 +26402,13 @@ the frame within 16-bit coordinates. The writer follows the opcodes and data lay
   Each figure counts two points more than its outline holds. A fill of several figures that still counts more than
   8,189 points after that is written as several polygons; a figure of more than 8,187 points keeps that many points,
   evenly spaced, so a fill of one such figure stays one polygon. Each of these adds a warning.
-- Strokes are their filled outlines, with their caps, joins, miter limit and dashes; a stroke thinner than a device unit
-  is written one unit wide.
+- White art is inverted as in an EMF, by the device units of the PICT, with a polygon (`InvertPoly`) that opens as a white
+  shape in Difference. Its curves are not flattened more coarsely. Several figures that count more than 8,189 points are
+  written as several polygons, without a warning: an area in two of them is inverted twice, which leaves it as it was, so
+  holes stay open. A figure of more than 8,187 points keeps that many points, and a non-zero fill too complex to resolve
+  is filled even-odd, each with its warning.
+- Strokes are their filled outlines, with their caps, joins, miter limit and dashes. A painted stroke thinner than a
+  device unit is written one unit wide. An inverted stroke is written at least 1.4 device units wide.
 - Images are `DirectBitsRect` pixel maps of 24-bit color in tiles of at most 1,024 pixels on a side, each row packed
   with PackBits. Mirrored images and images turned by quarter turns keep their placement; other turns and skews are
   written upright, filling their bounds, with a warning. PICT has no transparency: images are written over white, with
@@ -28158,11 +28219,17 @@ more stops where its tint transform doesn't mix the colors of two stops linearly
 masks (data in the file through ASCII85, hex, run-length, Flate, LZW or DCT filters, or from procedures; an image of two or more
 inks in a DeviceN space over DeviceCMYK opens as one separated image with a plate per ink and a swatch per spot ink, or as a CMYK image when
 its inks are all process inks, if its plates fit in the import's memory and its tint transform operates only on its own operands and shows the inks printed over one another or added up, else in RGB; an image
-of one ink opens in RGB; an image whose data source is a DCT filter (a JPEG) opens in the JPEG's own gray, RGB or CMYK colors, whatever its color space, and keeps no plates), and type as
-point type in the font the file names (embedded Type 1 and Type 42 fonts' characters and widths come from the font program they carry, and the show operators' spacing along the baseline is kept as tracking, a character more than ten ems past the end of the one before it, or more than one em back from it, starting a text object of its own, while spacing that moves characters off the baseline (`yshow`, `xyshow`) makes a text object per character; CID-keyed fonts draw the glyphs of the Type 0 and Type 2 CIDFonts the file carries, CIDFonts in a FontSet's Compact Font Format data included; a CID-keyed font whose CIDFont the file only names, over a predefined CMap such as `UniJIS-UCS2-H`, `90ms-RKSJ-H` or `GBK-EUC-H`, sets the characters its codes stand for as type in the font of the CIDFont's name, as vertical type over a `-V` CMap, and type in a predefined CMap that can't be read is left out with a warning; over `Identity-H`, `Identity-V` or a CMap the file defines, it sets the characters its CIDs stand for in the character collection Adobe-Japan1, GB1, CNS1 or Korea1 that the CIDFont's `CIDSystemInfo` gives, else the CMap's unless that is Adobe-Identity, else the CIDFont's name, else the installed CID-keyed OpenType (CFF) font of that name; a CID with no character, or with only a private-use one, is left out with a warning and moves the point one em, and type whose collection is another or unknown is left out with a warning; a CMap of the file that extends such a predefined CMap (`usecmap`) reads the codes it doesn't map itself by the predefined CMap, whose collection it takes when it gives none, or when it gives Adobe-Identity and the CIDFont's name tells none, and codes from a Unicode CMap such as `UniJIS-UTF16-H` set their characters whatever the collection, except that those from a `UniHojo` or `UniAKR` CMap take the file's notdef mapping, else CID 0, with a warning). In a file in Illustrator's own format
+of one ink opens as a grayscale image colorized by the ink (a spot swatch, or Registration for the ink `All`), opaque where it has no ink and clear only where a mask hides it, and an image in the ink `None` is left out;
+an `Indexed` image is read in the color space of its table and keeps the same inks; an image whose data source is a DCT filter (a JPEG)
+opens in the JPEG's own gray, RGB or CMYK colors when its color space has another number of components than the JPEG; a CMYK image opens in RGB, with a warning, when its ink amounts don't fit in the import's memory;
+the functions that `settransfer` or `setcolortransfer` set change the colors of images, unless they painted other art inside the clip, or `erasepage` ran, before their first image; fills, strokes, type and shadings keep their colors), and type as
+point type in the font the file names (embedded Type 1 and Type 42 fonts' characters and widths come from the font program they carry, and the show operators' spacing along the baseline is kept as tracking, a character more than ten ems past the end of the one before it, or more than one em back from it, starting a text object of its own, while spacing that moves characters off the baseline (`yshow`, `xyshow`), or a `kshow` procedure that changes the color, the transform or the clip, makes a text object per character; CID-keyed fonts draw the glyphs of the Type 0 and Type 2 CIDFonts the file carries, CIDFonts in a FontSet's Compact Font Format data included; a CID-keyed font whose CIDFont the file only names, over a predefined CMap such as `UniJIS-UCS2-H`, `90ms-RKSJ-H` or `GBK-EUC-H`, sets the characters its codes stand for as type in the font of the CIDFont's name, as vertical type over a `-V` CMap, and type in a predefined CMap that can't be read is left out with a warning; over `Identity-H`, `Identity-V` or a CMap the file defines, it sets the characters its CIDs stand for in the character collection Adobe-Japan1, GB1, CNS1 or Korea1 that the CIDFont's `CIDSystemInfo` gives, else the CMap's unless that is Adobe-Identity, else the CIDFont's name, else the installed CID-keyed OpenType (CFF) font of that name; a CID with no character, or with only a private-use one, is left out with a warning and moves the point one em, and type whose collection is another or unknown is left out with a warning; a CMap of the file that extends such a predefined CMap (`usecmap`) reads the codes it doesn't map itself by the predefined CMap, whose collection it takes when it gives none, or when it gives Adobe-Identity and the CIDFont's name tells none, and codes from a Unicode CMap such as `UniJIS-UTF16-H` set their characters whatever the collection, except that those from a `UniHojo` or `UniAKR` CMap take the file's notdef mapping, else CID 0, with a warning). In a file in Illustrator's own format
 (Illustrator 3–8 `.ai` and their EPS, written with the prolog that defines its operators) the groups it writes (`u` …
 `U`) come in as groups, nested as they were; clips and groups nest at most 128 deep. The artboard is the `%%HiResBoundingBox`
-(else `%%BoundingBox`; a letter page without one). A program the interpreter can't run (an operator it doesn't know,
+(else `%%BoundingBox`; a letter page without one). The document opens in CMYK when more of the process colors of its
+fills, strokes and type are CMYK than RGB, else in RGB. A gradient or a mesh counts as one color, also where it paints an
+image mask. In art without process colors, its spot inks and images decide, each by the process colors it is shown in.
+Gray, Registration and other image masks don't count. A program the interpreter can't run (an operator it doesn't know,
 an error, a runaway loop) or that draws nothing comes in as its TIFF preview (palette previews with an alpha channel
 too; a preview with several image directories shows its first full-size page, turned upright by that page's
 orientation; when the image decoder can't read that page for a reason other than its size, an uncompressed 8-bit
@@ -30687,10 +30754,14 @@ layout adds, or has lines that no single base direction puts in order. With `emb
 it uses a font that is left out of the SVG (its license forbids embedding, or it is a font of the document's own, from its
 Fonts folder or its file, that can only be embedded whole and whose file is outside the automation read roots), and when one of its lines with right-to-left characters or several style runs has characters that the font draws joined,
 combined, mirrored, as ligatures, with its own kerning or as marks placed on their letters, or has no glyph for, and the
-font is embedded without its layout features (a subset, or an instance of a variable font). A left-to-right line of one
-style run stays live, as left-to-right type does: a viewer draws it without the font's own kerning, so characters inside
-that line can move by the kerning. A static font embedded whole
-keeps the type live, and so does `tiny12`, which embeds no fonts. The export checks the type and the fonts it is laid out
+font is embedded without its layout features (a subset, or an instance of a variable font whose features the type doesn't need) or
+with features that differ (an instance of a variable font whose features change along its axes, which is embedded with those of
+the default instance). It is outlined as well when another font draws a character on such a line that the run's own font lacks,
+is embedded with its layout features, for this type or for other type of the document, and needs a feature or axis setting that
+the type is written without, such as capital forms for All Caps that the own font doesn't have. A left-to-right line of one
+style run stays live, as left-to-right type does. In a font embedded without its layout features, a viewer draws that line
+without the font's own kerning, so characters inside it can move by the kerning. In all other cases a font embedded whole with its
+layout features keeps the type live, and so does `tiny12`, which embeds no fonts. The export checks the type and the fonts it is laid out
 with, not the viewer: without `embedFonts`, a viewer that lacks a font draws the live text in another one. Area type opens
 again from the SVG as point type, a line for each of its lines. Character Direction is Default until set and is saved only
 when set, and character styles captured from type carry it. Each command is one undo step.
@@ -36557,13 +36628,13 @@ refusing the request while playback is running. `actionStudio.play {id}` plays t
 
 ## Save location errors
 
-A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem, and a save over a
+A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem, and a save or an export over a
 read-only file, return `READ_ONLY_LOCATION: <reason>`. The reason retains the path and system message. This is a
 stable prefix within the existing error string, not a new response field or JSON-RPC code.
 An automation-root denial, an encoding failure, an error retaining recovery copies, and a
 file that another program holds open (on Windows) do not use this code. Choose a writable destination and explicitly save there; automation never
 opens the fallback Save As panel. Failed saves keep the original document path and modified
-state; multi-file saves may already have written other output files.
+state; multi-file saves and exports may already have written other output files.
 
 A save or an export over the document's own file (`save_file`, `export` and the commands behind them) returns
 `CHANGED_ON_DISK: <reason>` when another program changed that file since VectorCraft read or wrote it. The path can also

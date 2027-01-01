@@ -554,6 +554,40 @@ fn a_file_changed_during_the_comparison_is_asked_about_again_after_cancel() {
     assert!(kept, "the other app's file is left as it is");
 }
 
+/// Another app writes the file while an automatic save writes it: that version stays there and is asked about, and after
+/// Cancel the timer does not ask about it again.
+#[test]
+fn a_file_written_while_an_automatic_save_writes_it_is_asked_about_once() {
+    const OTHER: &[u8] = b"another app wrote this meanwhile";
+    let d = dir("written-while-writing");
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    let written = std::sync::atomic::AtomicBool::new(false);
+    app.services.save_stream = Some(std::sync::Arc::new(move |path, fill| {
+        vectorcraft_engine::cmd::fileio::write_save_file_with(path, &mut |w| {
+            fill(w)?;
+            if written.swap(true, std::sync::atomic::Ordering::SeqCst) { Ok(()) } else { std::fs::write(path, OTHER) }
+        })
+    }));
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    tick(&mut app, 60.0);
+    // The file is compared again once the write has ended.
+    io::save::wait_for_checks(&mut app);
+    let asked = super::picks::open_dialogs(&app);
+    for top in asked.iter().rev() {
+        super::picks::cancel_dialog(&mut app, top.id);
+    }
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    io::save::pump(&mut app, &ctx);
+    let again = round_asks_and_cancel(&mut app, 120.0, false);
+    let kept = std::fs::read(&path).unwrap() == OTHER;
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(asked.len(), 1, "the changed-on-disk question opens: {}", app.ui.status);
+    assert!(!again, "the next round does not ask about the same version");
+    assert!(kept && dirty(&app), "the other app's file is left as it is, and the document keeps its changes");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_permissions_change_keeps_a_canceled_question_from_coming_back() {

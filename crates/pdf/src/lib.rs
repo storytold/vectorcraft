@@ -285,6 +285,8 @@ pub struct ImportReport {
     /// The first imported page's unrotated trim frame in points, mapped into the document.
     /// Absent when the imported pages use different rotations or scales for their art.
     pub graphic_style_trim_transform: Option<kurbo::Affine>,
+    /// Whether the trim box is at another place in one of the imported pages than in the first.
+    pub trims_apart: bool,
     /// The size in points of a unit of the first page read's user space: the `UserUnit` the PDF
     /// reader applies to that page (1 for a page without one). The page came in at its size in
     /// points, its numbers times this.

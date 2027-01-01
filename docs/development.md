@@ -308,9 +308,13 @@ Arabic first, the fallback for Arabic text; the others are picked by name).
 
 The web build doesn't embed them (wasm size). Instead `crates/text/web-fonts.txt` lists the faces
 it fetches from beside the wasm. `startup` faces load before the app starts, `background` faces
-load afterward for documents, and `demand` faces load when the interface needs them.
+load afterward for documents, and `demand` faces load when the interface or a document needs them.
 `background+interface` faces such as NanumGothic load in the background for document fallback
-and can also be requested by the interface.
+and can also be requested by the interface. Type in a document needs a `demand` face when it names
+the face as its font, or when its own font lacks a character of one of the face's scripts and no
+other loaded font draws and shapes it, alone or with its marks. A loaded font that layout prefers to
+the face is kept although it does not shape the script. Until the face arrives, the type is drawn in
+the loaded fonts.
 
 - `crates/text/build.rs` turns the list into `vectorcraft_text::WEB_FONTS` (URL
   `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest) and `SERVED_FONTS` (the
@@ -318,15 +322,20 @@ and can also be requested by the interface.
 - `cargo xtask web-fonts` (`xtask/src/web_fonts.rs`), the Trunk `post_build` hook, copies each file
   there once with its license, checking the font's SHA-256. A listed face the checkout lacks is
   skipped with a warning, as in `build.rs`, so an older craft-fonts just means fewer fonts.
-- `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, for documents from `WEB_FONTS`
-  (without the `demand` faces) and for the interface from `SERVED_FONTS`. It logs
-  `web font …` for any document font that fails. A request that gets no bytes for 30 seconds is ended
+- `crates/text/src/fontdb/demand.rs` collects the `demand` faces of `SERVED_FONTS` that documents need
+  while their type is laid out (`FontDb::take_demand_faces`).
+- `apps/vectorcraft-web/src/fonts.rs` fetches and registers them. Documents get the `startup`,
+  `background` and `background+interface` faces of `WEB_FONTS` and the `demand` faces that
+  `FontDb::take_demand_faces` lists, and the interface gets the faces of `SERVED_FONTS`. A `demand`
+  face that both need at the same time is fetched once. The app logs `web font …` for any document font
+  that fails. A request that gets no bytes for 30 seconds is ended
   (`font_download.rs`). When it brought at least 64 KiB, the app asks at once for the rest of the file
   with a `Range` request; a server without byte ranges sends the whole file again. Otherwise the fetch
-  fails. The interface font stack fetches its faces again later and continues from the bytes that
-  arrived. The document font database does without a `startup`, `background` or
-  `background+interface` face until the page loads again. The app checks each complete file against its
-  SHA-256.
+  fails. The interface font stack fetches its faces again later, as the app does with the `demand` faces
+  of documents, and both continue from the bytes that arrived. The document font database does without a
+  `startup`, `background` or `background+interface` face until the page loads again. The app checks each
+  complete file against its SHA-256. It adds a fetched face beside a loaded font of the same family, style
+  and version when that font lacks some of its characters (`FontDb::add_served_font`).
 
 Try it: `cd apps/vectorcraft-web && CRAFT_FONTS_DIR=$PWD/../../../craft-fonts trunk serve`. To serve
 another craft-fonts face on the web, add a line to `web-fonts.txt`.
@@ -477,6 +486,8 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   The web build compiles in BIZ UDPGothic Regular and fetches Noto Sans CJK SC (16.4 MB) for either Chinese
   interface, or when interface text such as a layer name has a Han character that BIZ UDPGothic lacks.
   Traditional Chinese then shows the mainland forms of its characters. The web does not offer Chinese without that face.
+  The web build also fetches the face when type in a document needs it (see
+  [Arabic fonts and the web build](#arabic-fonts-and-the-web-build)).
   The language names in Preferences › User Interface and the Language menu do not fetch it, nor the 2 MB Korean face:
   `crates/text/build.rs` cuts the characters of 简体中文 and 한국어 that BIZ UDPGothic lacks from Noto Sans CJK SC into a
   face of a few kilobytes (`crates/text/build/language_names.rs`), and the web build compiles that face in. A language
@@ -988,7 +999,7 @@ To build for `wasm32-unknown-unknown`, a program must select a `getrandom` sourc
 - A value made from `SystemTime::now()`, `now_unix()` or `std::process::id()`. The value goes into a name with the word `entropy`, `guid`, `id`, `key`, `nonce`, `salt`, `secret`, `seed`, `token` or `uuid`, such as `let salt = …` or `seed_from_u64(…)`, or into a hash, such as `h.write_u32(std::process::id())`. The time and the process id can be the same in two runs, and a hash of them is then the same too.
 - A call of `getrandom` or a `try_fill_bytes` whose error is dropped (`let _ = getrandom::fill(&mut salt);`) or replaced with another value (`getrandom::u64().unwrap_or_default()`).
 
-The rule follows the locals of one function, also into the text of `format!("{now}")`. A parameter of a closure, a loop or a match arm hides a local of its name. A default is allowed for an `Option`, as in `getrandom::u64().map(Some).unwrap_or_default()`, because it gives no other value. The rule does not follow the time into another function or a field, does not read `Instant::now()`, and does not find an error that a `match` or an `if` drops. When the value may repeat, write `// test-lint: allow random-source <reason>` on the line above it.
+The rule follows the locals of one function, also into the text of `format!("{now}")`. A parameter of a closure, a loop or a match arm has the time when the method, the loop or the `match` gives it the time, as in `now.map(|since| since.as_nanos())`, and it hides a local of its name. What the closure of a `filter` or a `find` compares gives no value, and the value of a `map` is only what its closure gives. The error of a `Result` is followed on its own: a `map` keeps it, an `ok_or` or a `map_err` gives another one, and a name gets it from `Err(e)`, `unwrap_err()` or the closure of an `unwrap_or_else`. A default is allowed for an `Option`, as in `getrandom::u64().map(Some).unwrap_or_default()`, because it gives no other value. A fallback is allowed when it stops the work, or when it gives an error, no value or a second answer of the system. The rule does not follow the time into another function or a field, does not read `Instant::now()`, and does not find an error that a `match` or an `if` drops. When the value may repeat, write `// test-lint: allow random-source <reason>` on the line above it.
 
 `shared-method` below reports `RandomState::new()` and `RandomState::default()`.
 

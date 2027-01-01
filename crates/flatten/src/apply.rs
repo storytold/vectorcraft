@@ -545,7 +545,7 @@ fn darkened_nodes(plate: &Document, nodes: Vec<Node>) -> Vec<Node> {
 fn darkened_plate(plate: &Document) -> Document {
     let mut out = plate.clone();
     let symbols = out.symbols.iter_mut().map(|s| &mut s.art);
-    let tiles = out.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
+    let tiles = out.patterns.iter_mut().flat_map(|p| p.color_roots_mut());
     darken_plate_nodes(plate, out.layers.iter_mut().chain(symbols).chain(tiles));
     out
 }
@@ -3450,8 +3450,9 @@ fn mostly_colored(cells: &[bool], area: [Point; 4]) -> bool {
 /// document in CMYK with `cmyk`. The image has no spot plates and no profile of its own but the
 /// document's CMYK profile, unless the file converts the images that carry it
 /// ([`FlattenOptions::converts_profiled_images`]), or sRGB where the file has no RGB images
-/// ([`FlattenOptions::separates_images`]). Returns row-major color flags at the grid crossings for
-/// compatible images. The PDF writer can write gray RGB images with black ink alone.
+/// ([`FlattenOptions::separates_images`]) and the active RGB space is sRGB too. Returns row-major color
+/// flags at the grid crossings for compatible images. The PDF writer can write gray RGB images with
+/// black ink alone.
 fn colored_cells(blob: &ImageBlob, cmyk: bool, o: &FlattenOptions) -> Option<Vec<bool>> {
     /// How far apart the channels of a cell with a color are.
     const COLORED: u8 = 4;
@@ -5151,10 +5152,8 @@ pub fn coverage_document(doc: &Document, art: &[Node]) -> (Document, bool) {
     for n in &mut cover {
         opaque(n);
     }
-    for p in &mut coverage_doc.patterns {
-        for n in &mut p.art {
-            opaque(Arc::make_mut(n));
-        }
+    for n in coverage_doc.patterns.iter_mut().flat_map(|p| p.color_roots_mut()) {
+        opaque(Arc::make_mut(n));
     }
     (isolated_doc(&coverage_doc, cover), false)
 }

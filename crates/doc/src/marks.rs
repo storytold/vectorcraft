@@ -46,11 +46,13 @@ impl Drop for MarkedFramesLeftOut {
 }
 
 /// Whether [`MarkedFramesLeftOut`] is in effect on this thread ([`crate::depth::with_deep_stack`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn marked_frames_left_out() -> bool {
     MARKED_FRAMES_LEFT_OUT.get()
 }
 
 /// Sets [`marked_frames_left_out`] on this thread.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn set_marked_frames_left_out(on: bool) {
     MARKED_FRAMES_LEFT_OUT.set(on);
 }

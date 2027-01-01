@@ -15,30 +15,31 @@ use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::coarse_images::NEAREST_SIZE;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
+use super::data::LOST_CMYK;
 use super::import;
 use super::tests::{all, eps, fastest_png, fill, objects, read};
 use super::tests_generators::pixel;
 
 /// Each pixel of the first image, row by row.
-fn pixels(r: &crate::Imported, w: u32, h: u32) -> Vec<[u8; 4]> {
+pub(super) fn pixels(r: &crate::Imported, w: u32, h: u32) -> Vec<[u8; 4]> {
     assert!(!r.preview && r.warnings.is_empty(), "{:?}", r.warnings);
     (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| pixel(&r.document, x, y)).collect()
 }
 
 /// The first image object.
-fn first_image(r: &crate::Imported) -> Arc<Node> {
+pub(super) fn first_image(r: &crate::Imported) -> Arc<Node> {
     assert!(!r.preview && r.warnings.is_empty(), "{:?}", r.warnings);
     all(&r.document).into_iter().find(|n| matches!(n.kind, NodeKind::Image(_))).expect("an image")
 }
 
 /// The blob of image object `n`.
-fn blob<'d>(r: &'d crate::Imported, n: &Node) -> &'d ImageBlob {
+pub(super) fn blob<'d>(r: &'d crate::Imported, n: &Node) -> &'d ImageBlob {
     let NodeKind::Image(im) = &n.kind else { panic!("an image: {n:?}") };
     &r.document.images[&im.key]
 }
 
 /// The ink amounts of the first image, a CMYK TIFF.
-fn inks(r: &crate::Imported) -> Inks {
+pub(super) fn inks(r: &crate::Imported) -> Inks {
     let b = blob(r, &first_image(r));
     assert_eq!(b.mime, "image/tiff");
     b.cmyk().expect("CMYK samples")
@@ -79,14 +80,16 @@ fn separate_sources_keep_their_planes() {
     assert_eq!(pixels(&r, 3, 2), [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [16, 64, 112, 255], [32, 80, 128, 255], [48, 96, 144, 255]]);
 }
 
-/// An image of indexes into a table of ink tints takes the colors of the tint transform.
+/// An image of indexes into a table of tints of inks without plates takes the colors of the tint transform,
+/// with a warning about the spot inks.
 #[test]
 fn an_indexed_image_over_inks_goes_through_the_tint_transform() {
     let r = read(
         "[/Indexed [/DeviceN [/One /Two] /DeviceRGB { 0 }] 1 <ff0000ff>] setcolorspace 30 20 scale \
          << /ImageType 1 /Width 2 /Height 1 /BitsPerComponent 8 /Decode [0 255] /ImageMatrix [2 0 0 -1 0 1] /DataSource <0001> >> image",
     );
-    assert_eq!(pixels(&r, 2, 1), [[255, 0, 0, 255], [0, 255, 0, 255]]);
+    assert!(matches!(&r.warnings[..], [w] if w.contains("mix spot inks")), "{:?}", r.warnings);
+    assert_eq!([0, 1].map(|x| pixel(&r.document, x, 0)), [[255, 0, 0, 255], [0, 255, 0, 255]]);
 }
 
 /// A program run from a file (`filter cvx exec`, as Ghostscript's `eps2write` runs each page's
@@ -1092,7 +1095,7 @@ fn a_jpeg_with_a_huge_header_is_refused_before_it_is_decoded() {
 }
 
 /// The gray samples of image `n` (a grayscale PNG), row by row.
-fn gray_samples(r: &crate::Imported, n: &Node) -> Vec<u8> {
+pub(super) fn gray_samples(r: &crate::Imported, n: &Node) -> Vec<u8> {
     let img = craft_image_codecs::decode(&blob(r, n).bytes).expect("an image");
     assert_eq!(img.layout(), craft_image_codecs::ChannelLayout::Gray, "a grayscale image");
     img.into_data()
@@ -1799,7 +1802,7 @@ fn a_swatch_kept_from_a_cell_not_used_keeps_its_colors_and_warnings() {
              1 0 0 0 setcmykcolor 20 0 8 8 rectfill \
              P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill {then}"
         );
-        super::tests::run_looking(&body, |it| ((it.out.cmyk, it.out.rgb), it.out.warnings.len()))
+        super::tests::run_looking(&body, |it| (it.out.colors.paints, it.out.warnings.len()))
     };
     let set = "Q matrix makepattern setpattern";
     let own = format!("0 0 1 setrgbcolor 0 0 1 1 rectfill {FAR}");
@@ -1890,6 +1893,25 @@ fn a_mask_stops_counting_once_its_image_has_it() {
     }
 }
 
+/// The samples of an image stop counting before its mask's data is read, so the two fit where the image fits
+/// alone, with transfer functions too unless a procedure gives that data.
+#[test]
+fn the_samples_of_an_image_stop_counting_before_its_mask_is_read() {
+    const PIXELS: usize = 512 * 512;
+    let masked = "/DeviceRGB setcolorspace gsave 80 80 scale << /ImageType 3 /InterleaveType 3 \
+         /DataDict << /ImageType 1 /Width 512 /Height 512 /BitsPerComponent 16 /Decode [0 1 0 1 0 1] /ImageMatrix [512 0 0 -512 0 512] \
+         /DataSource <ffff00000000> >> \
+         /MaskDict << /ImageType 1 /Width 512 /Height 512 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [512 0 0 -512 0 512] \
+         /DataSource <00> >> >> image grestore ";
+    for set in ["", "{0 add} settransfer"] {
+        // A pixel takes 6 bytes of samples and 4 of RGBA. The mask's sample, one byte more, doesn't fit besides them.
+        let (used, image, warnings) = run_with_memory(&format!("{set} {masked}"), 10 * PIXELS + PIXELS / 2);
+        assert_eq!(image.mime, "image/png", "{set}");
+        assert!(warnings.is_empty(), "{set}: {warnings:?}");
+        assert!((4 * PIXELS..4 * PIXELS + PIXELS / 2).contains(&used), "{set}: {used} bytes");
+    }
+}
+
 /// An image that fails while it is read stops counting the buffers it was read into, so the
 /// program goes on with the memory it had.
 #[test]
@@ -1907,12 +1929,20 @@ fn an_image_that_fails_stops_counting_its_buffers() {
         format!("1000 1000 8 {M} {{ stop }} image"),
         masked(1, "{ stop }", "<00>"),
         masked(2, "{ stop }", "<00>"),
-        // The mask's own source fails once the image is read.
+        // The mask's own source fails once the image is read, or once its samples are when it has transfer
+        // functions, which wait for the data that a procedure gives.
         masked(3, "<c0>", "{ stop }"),
+        format!("{{1 exch sub}} settransfer {}", masked(3, "<c0>", "{ stop }")),
         // The tint transform fails once the pixels are counted.
         format!(
             "[/DeviceN [/A /B] /DeviceGray {{ bad {{ stop }} if pop }}] setcolorspace /bad true def \
              << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1 0 1] /ImageMatrix {M} /DataSource <c0> >> image"
+        ),
+        // The same with transfer functions, once the mask's samples, which a procedure gives, are counted too.
+        format!(
+            "{{1 exch sub}} settransfer /s 1000 string def [/DeviceN [/A /B] /DeviceGray {{ bad {{ stop }} if pop }}] setcolorspace \
+             /bad true def {}",
+            masked(3, "<c0>", "{ s }")
         ),
         // The same once the image's ink amounts are counted too: no ink at all fails, each ink alone
         // doesn't.
@@ -2120,6 +2150,94 @@ fn a_devicen_image_of_process_inks_is_a_cmyk_image() {
     assert!(!blob(&r, &first_image(&r)).is_separated());
 }
 
+/// A spot ink as a color space.
+const ONE_INK: &str = "[/Separation (Spot Red) /DeviceCMYK {0 exch dup 0.91 mul exch 0.76 mul 0}]";
+
+/// An image in one ink comes in as a grayscale image colorized by all of the ink, the paint of a fill in it:
+/// its spot swatch stays and the overprint in force goes with it. The image is black in all of the ink and
+/// white without it, where it shows paper. It came in as RGB, the ink lost.
+#[test]
+fn an_image_in_one_ink_comes_in_colorized_by_the_ink() {
+    let devicen = ONE_INK.replace("/Separation (Spot Red)", "/DeviceN [(Spot Red) cvn]");
+    let indexed = format!("[/Indexed {ONE_INK} 2 <0080ff>]");
+    for (space, decode, data) in
+        [(ONE_INK, "0 1", "0080ff"), (&*devicen, "0 1", "0080ff"), (ONE_INK, "1 0", "ff7f00"), (&*indexed, "0 255", "000102")]
+    {
+        let image = devicen_image(space, 1, (3, 1), "", data).replace("/Decode [0 1 ]", &format!("/Decode [{decode}]"));
+        let r = read(&format!("true setoverprint {image} {ONE_INK} setcolorspace 1 setcolor 0 0 5 5 rectfill"));
+        let image = first_image(&r);
+        let square = all(&r.document).into_iter().find(|n| matches!(n.kind, NodeKind::Path { .. })).expect("the square");
+        let look = image.extras();
+        assert_eq!(look.colorize.as_deref(), fill(&square), "{space}");
+        assert!(look.colorize_opaque && look.colorize_overprint && look.mask.is_none(), "{space}: {look:?}");
+        assert_eq!(gray_samples(&r, &image), [255, 127, 0], "{space} {decode}");
+        assert!(r.document.swatch("Spot Red").is_some_and(|s| s.spot), "{space}");
+    }
+}
+
+/// The clear pixels of an image in one ink become its opacity mask.
+#[test]
+fn an_image_in_one_ink_with_clear_pixels_has_a_mask() {
+    let r = read(&devicen_image(ONE_INK, 1, (3, 1), "/MaskColor [128]", "0080ff").replace("/ImageType 1", "/ImageType 4"));
+    let n = first_image(&r);
+    assert_eq!(gray_samples(&r, &n), [255, 127, 0]);
+    assert_eq!(gray_samples(&r, &n.extras().mask.as_ref().expect("an opacity mask").art), [255, 0, 255]);
+}
+
+/// An image in the ink None paints nothing, as a fill in it does, and one in All is colorized by Registration.
+#[test]
+fn an_image_in_a_reserved_ink_paints_what_a_fill_in_it_does() {
+    let image = |ink: &str| devicen_image(&format!("[/Separation /{ink} /DeviceCMYK {{dup dup dup}}]"), 1, (2, 1), "", "00ff");
+    let r = read(&format!("0 0 5 5 rectfill {}", image("None")));
+    assert_eq!(all(&r.document).len(), 1, "the square alone: {:?}", all(&r.document));
+    assert!(r.document.images.is_empty());
+    let r = read(&image("All"));
+    let colorize = first_image(&r).extras().colorize.clone();
+    assert!(
+        matches!(colorize.as_deref(), Some(Paint::Solid { swatch: Some(s), .. }) if s == vectorcraft_color::swatch::REGISTRATION),
+        "{colorize:?}"
+    );
+}
+
+/// An image of indexes into a table of CMYK colors keeps their ink amounts at any bit depth, and one into a
+/// table of tints of several inks keeps a plate for each. An index past the last one has the last color.
+#[test]
+fn an_indexed_image_keeps_the_inks_of_its_table() {
+    let image = |space: &str, bits: u32, decode: &str, data: &str| {
+        read(&format!(
+            "{space} setcolorspace 20 10 scale << /ImageType 1 /Width 2 /Height 1 /BitsPerComponent {bits} /Decode [{decode}] \
+             /ImageMatrix [2 0 0 -1 0 1] /DataSource <{data}> >> image"
+        ))
+    };
+    for (bits, decode, data) in [(8, "0 255", "0001"), (1, "0 1", "40"), (2, "0 3", "30")] {
+        let r = image("[/Indexed /DeviceCMYK 1 <0a141e2800667f08>]", bits, decode, data);
+        assert_eq!(inks(&r).data, [10, 20, 30, 40, 0, 102, 127, 8], "{bits} bits");
+    }
+    let r = image(&format!("[/Indexed {BLACK_AND_S} 1 <ff408000>]"), 8, "0 255", "0001");
+    let plates: Vec<_> = blob(&r, &first_image(&r)).separated().expect("a separated image").plates.iter().map(|p| p.data.clone()).collect();
+    assert_eq!(plates, [vec![0xff, 0x80], vec![0x40, 0]]);
+}
+
+/// The samples of a JPEG with a channel for each component of the image's color space are in that space, read
+/// through the Decode array: the tints of an ink here, and gray the other way around.
+#[test]
+fn a_jpeg_is_read_in_the_color_space_of_the_image() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    let gray = Image::from_raw(8, 8, ChannelLayout::Gray, SampleType::U8, vec![64; 64]).unwrap();
+    let jpeg = hex(&encode(&gray, Format::Jpeg, &EncodeOptions::default()).unwrap());
+    for (space, decode, shown, one_ink) in
+        [("/DeviceGray", "0 1", 64u8, false), ("/DeviceGray", "1 0", 191, false), (ONE_INK, "0 1", 191, true), (ONE_INK, "1 0", 64, true)]
+    {
+        let r = read(&format!(
+            "{space} setcolorspace 30 30 scale << /ImageType 1 /Width 8 /Height 8 /BitsPerComponent 8 /Decode [{decode}] \
+             /ImageMatrix [8 0 0 -8 0 8] /DataSource currentfile /ASCIIHexDecode filter /DCTDecode filter >> image\n{jpeg}>"
+        ));
+        let [shade, ..] = pixels(&r, 1, 1)[0];
+        assert!(shade.abs_diff(shown) <= 2, "{space} {decode}: {shade}");
+        assert_eq!(first_image(&r).extras().colorize.is_some(), one_ink, "{space} {decode}");
+    }
+}
+
 /// An image whose tint transform doesn't show its inks mixed, gives a spot ink another color than
 /// the program gave it before, or cannot be probed opens in its pixel colors with a warning.
 /// The program keeps its operand stack and reads the art after the image.
@@ -2205,40 +2323,78 @@ fn the_plates_of_a_devicen_image_are_counted_while_it_keeps_them() {
     }
 }
 
-/// An image falls back to RGB when two sets of plate bytes cannot fit together.
-#[test]
-fn a_devicen_image_stays_rgb_when_its_temporary_planes_do_not_fit() {
+/// The memory a program has.
+const MEMORY_LIMIT: usize = 1 << 30;
+
+/// What `program` leaves when it has `left` bytes of its memory: the bytes it uses, its image and the warnings.
+fn run_with_memory(program: &str, left: usize) -> (usize, ImageBlob, Vec<String>) {
     use craft_geom::{Affine, Rect};
 
     use super::graphics::{GState, Out};
     use super::interp::Interp;
 
+    let charged = MEMORY_LIMIT - left;
+    let page = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
+    let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut it = Interp::new(program.as_bytes(), GState::default(), Out::new(Document::new(100.0, 100.0), page, frame));
+    it.alloc(charged).unwrap();
+    it.run().unwrap();
+    let used = it.used().0 - charged;
+    let image = it.out.doc.images.values().next().expect("an image").clone();
+    let warnings = std::mem::take(&mut it.out.warnings);
+    it.release();
+    (used, image, warnings)
+}
+
+/// An image falls back to RGB when two sets of plate bytes cannot fit together.
+#[test]
+fn a_devicen_image_stays_rgb_when_its_temporary_planes_do_not_fit() {
     const SIDE: u32 = 512;
     const PIXELS: usize = SIDE as usize * SIDE as usize;
-    const MEMORY_LIMIT: usize = 1 << 30;
     let program = devicen_image(BLACK_AND_S, 2, (SIDE, SIDE), "", "55").replace("/BitsPerComponent 8", "/BitsPerComponent 1");
-    let run = |charged| {
-        let page = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
-        let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
-        let mut it = Interp::new(program.as_bytes(), GState::default(), Out::new(Document::new(100.0, 100.0), page, frame));
-        it.alloc(charged).unwrap();
-        it.run().unwrap();
-        let used = it.used().0 - charged;
-        let image = it.out.doc.images.values().next().expect("an image");
-        let separated = image.is_separated();
-        assert!(separated || image.mime == "image/png");
-        let warnings = std::mem::take(&mut it.out.warnings);
-        it.release();
-        (used, separated, warnings)
-    };
-    let (with_plates, separated, warnings) = run(0);
-    assert!(separated && warnings.is_empty(), "{warnings:?}");
+    let (with_plates, image, warnings) = run_with_memory(&program, MEMORY_LIMIT);
+    assert!(image.is_separated() && warnings.is_empty(), "{warnings:?}");
 
     // Decoding needs 4 RGBA bytes, 2 ink bytes, and 1/4 sample byte per pixel.
     // Splitting the plates needs 8 bytes per pixel, beyond the 7 left here.
-    let (rgb_only, separated, warnings) = run(MEMORY_LIMIT - 7 * PIXELS);
-    assert!(!separated);
+    let (rgb_only, image, warnings) = run_with_memory(&program, 7 * PIXELS);
+    assert_eq!(image.mime, "image/png");
     assert!(matches!(&warnings[..], [w] if w.contains("mix spot inks")), "{warnings:?}");
     // Only the image with plates lists the spot ink.
     assert_eq!(with_plates - rgb_only, 2 * PIXELS + super::graphics::spot_bytes("S"));
+}
+
+/// A CMYK image falls back to RGB when its inks exceed the import memory or raster size limit. The color
+/// settings that the RGB comes from are noted then, and aren't for an image that keeps its inks.
+#[test]
+fn a_cmyk_image_stays_rgb_when_its_ink_amounts_do_not_fit() {
+    use vectorcraft_doc::source_icc::{InkSource, watch_inks};
+
+    const SIDE: u32 = 512;
+    const PIXELS: usize = SIDE as usize * SIDE as usize;
+    let left = 6 * PIXELS;
+    let through_settings = |noted: Option<InkSource>| noted.is_some_and(|inks| inks.settings().is_some());
+    for (space, components) in [("[/Indexed /DeviceCMYK 1 <0a141e2800667f08>]", 1), ("/DeviceCMYK", 4)] {
+        let program = devicen_image(space, components, (SIDE, SIDE), "", "55").replace("/BitsPerComponent 8", "/BitsPerComponent 1");
+        let ((with_inks, image, warnings), noted) = watch_inks(|| run_with_memory(&program, MEMORY_LIMIT));
+        assert!(image.is_cmyk() && warnings.is_empty(), "{space}: {warnings:?}");
+        assert!(noted.is_none(), "{space}: {noted:?}");
+
+        let ((rgb_only, image, warnings), noted) = watch_inks(|| run_with_memory(&program, left));
+        assert_eq!(image.mime, "image/png", "{space}");
+        assert_eq!(warnings, [LOST_CMYK], "{space}");
+        assert!(through_settings(noted), "{space}");
+        // Decoding holds 4 RGBA bytes per pixel and one sample bit per component.
+        let samples = PIXELS * components / 8;
+        assert!(rgb_only + samples <= left && with_inks + samples > left, "{space}");
+        assert_eq!(with_inks - rgb_only, 4 * PIXELS, "{space}");
+
+        let raster_limit = 4 * (PIXELS as u64 - 1);
+        let ((rgb_only, image, warnings), noted) =
+            watch_inks(|| vectorcraft_doc::with_max_raster_alloc(raster_limit, || run_with_memory(&program, MEMORY_LIMIT)));
+        assert_eq!(image.mime, "image/png", "{space} at the raster limit");
+        assert_eq!(warnings, [LOST_CMYK], "{space} at the raster limit");
+        assert!(through_settings(noted), "{space} at the raster limit");
+        assert_eq!(with_inks - rgb_only, 4 * PIXELS, "{space} at the raster limit");
+    }
 }

@@ -1,10 +1,13 @@
 use super::paint::Ends;
+use super::transfer::Transfer;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, Counted, DefaultHasher, DictRef, Document, Drawn, ELEMENT_MEMORY,
     FAR_AWAY, FillLayer, FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST,
     MAX_NODES, MISSING_CID_FONT, NEAR_CMAP, NO_MEMORY_FOR_ART, NO_NOTDEF, NODE_MEMORY, Node, NodeId, NodeKind, OTHER_OUTLINES, Obj, Paint, PathData,
-    PatternDef, Point, Range, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, UNMAPPED_CMAP, UNREAD_CMAP, Unsure,
+    PatternDef, Point, REGISTRATION, Range, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, TRANSFER_BUDGET, UNMAPPED_CMAP,
+    UNREAD_CMAP, Unsure,
 };
+use vectorcraft_doc::ColorMode;
 use vectorcraft_doc::coarse_images::SampleSizes;
 use vectorcraft_doc::source::{Chunks, Room};
 use vectorcraft_doc::stroke_geometry::stretched::{MEAN_WEIGHTS, MEAN_WEIGHTS_MEMORY};
@@ -27,6 +30,8 @@ pub(crate) enum Space {
     Indexed {
         base: Rc<Space>,
         table: Rc<Counted<Table>>,
+        /// The last index.
+        hival: usize,
     },
     /// Patterns; an uncoloured one paints in a colour of the underlying space.
     Pattern(Option<Rc<Space>>),
@@ -42,14 +47,17 @@ pub(crate) enum Table {
 }
 
 impl Table {
-    /// The `n` components of entry `i`; `None` past the end of the table.
-    pub(super) fn color(&self, i: usize, n: usize) -> Option<Vec<f64>> {
-        let at = i.checked_mul(n)?;
-        let entry = at..at.checked_add(n)?;
+    /// Read the color of index `index` into `color`, its components. An index that isn't a whole number
+    /// from 0 to `hival` is the nearest that is (PLRM 3rd ed., §4.8.4). `None` past the end of the table.
+    pub(crate) fn read(&self, index: f64, hival: usize, color: &mut [f64]) -> Option<()> {
+        let i = (index.round().max(0.0) as usize).min(hival);
+        let at = i.checked_mul(color.len())?;
+        let entry = at..at.checked_add(color.len())?;
         match self {
-            Self::Bytes(b) => b.get(entry).map(|c| c.iter().map(|v| f64::from(*v) / 255.0).collect()),
-            Self::Nums(v) => v.get(entry).map(<[f64]>::to_vec),
+            Self::Bytes(b) => color.iter_mut().zip(b.get(entry)?).for_each(|(c, v)| *c = f64::from(*v) / 255.0),
+            Self::Nums(v) => color.iter_mut().zip(v.get(entry)?).for_each(|(c, v)| *c = *v),
         }
+        Some(())
     }
 }
 
@@ -70,6 +78,18 @@ impl Space {
             Self::Cmyk => vec![0.0, 0.0, 0.0, 1.0],
             Self::Inks { names, .. } => vec![1.0; names.len().max(1)],
             s => vec![0.0; s.n()],
+        }
+    }
+
+    /// The color mode its colors are in: that of the alternate space for inks, and of the base for indexed
+    /// colors. `None` for gray, which both modes have, and for patterns.
+    pub(crate) fn mode(&self) -> Option<ColorMode> {
+        match self {
+            Self::Rgb => Some(ColorMode::Rgb),
+            Self::Cmyk => Some(ColorMode::Cmyk),
+            Self::Inks { alt, .. } => alt.mode(),
+            Self::Indexed { base, .. } => base.mode(),
+            Self::Gray | Self::Pattern(_) => None,
         }
     }
 }
@@ -134,6 +154,8 @@ pub(crate) struct GState {
     /// The clips `clipsave` saved, for `cliprestore`.
     pub saved_clips: Vec<Rc<[Arc<Clip>]>>,
     pub overprint: bool,
+    /// The transfer functions set last. `None` for the device's own.
+    pub transfer: Option<Rc<Transfer>>,
     pub font: Option<DictRef>,
     /// `nulldevice`: painting draws nothing.
     pub null: bool,
@@ -169,6 +191,7 @@ impl Default for GState {
             clips: vec![],
             saved_clips: vec![],
             overprint: false,
+            transfer: None,
             font: None,
             null: false,
             mesh: None,
@@ -277,11 +300,10 @@ pub(crate) struct Out {
     /// Each [`LINE_OUTLINE`] as a stroke of the line's mean weight with round joins, with the id and
     /// name of the outline: along the whole path, over the fill under it ([`STROKED_FILL`]).
     pub line_strokes: HashMap<NodeId, Arc<Node>>,
-    /// Process colours painted, by model (the document opens in CMYK when most are).
-    pub cmyk: usize,
-    pub rgb: usize,
-    /// How many of them (CMYK, RGB) are in the cells of the pattern swatches.
-    swatch_colors: (usize, usize),
+    /// The colors painted, for the color mode the document opens in.
+    pub colors: ColorCounts,
+    /// How many of them are in the cells of the pattern swatches.
+    swatch_colors: ColorCounts,
     /// Spot inks used: name and colour at full tint.
     pub spots: Vec<(String, Color)>,
     /// The color at full tint of each spot ink in [`Self::spots`], by name.
@@ -293,6 +315,8 @@ pub(crate) struct Out {
     pub(super) ends: Option<Ends>,
     /// What is left of [`CURVE_BUDGET`].
     pub(super) curve_budget: Spare,
+    /// What is left of [`TRANSFER_BUDGET`].
+    pub(in super::super) transfer_budget: Spare,
     /// Tiling patterns made into pattern swatches. Each list holds the patterns of one
     /// [`tiling_hash`]; a pattern whose cell has a NaN corner is left out.
     pub(super) tilings: HashMap<u64, Vec<Tiling>>,
@@ -322,9 +346,8 @@ pub(crate) struct Out {
 pub(super) struct OutMark {
     elements: usize,
     in_swatches: usize,
-    /// [`Out::cmyk`] and [`Out::rgb`].
-    colors: (usize, usize),
-    swatch_colors: (usize, usize),
+    colors: ColorCounts,
+    swatch_colors: ColorCounts,
     patterns: usize,
     listed: usize,
     spots: usize,
@@ -340,9 +363,75 @@ pub(super) struct Warned {
     swatches: Vec<String>,
 }
 
-/// `now` with what was counted from `from` to `to` added, for each of two counts.
-fn plus_since(now: (usize, usize), from: (usize, usize), to: (usize, usize)) -> (usize, usize) {
-    (now.0 + to.0.saturating_sub(from.0), now.1 + to.1.saturating_sub(from.1))
+/// How many colors were painted in CMYK, and how many in RGB. Gray counts as neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ColorCounts {
+    /// The process colors of fills, strokes and type, with each gradient and mesh as one.
+    pub(in super::super) paints: (usize, usize),
+    /// The spot inks, each by the process color that stands for it, and the images.
+    pub(in super::super) others: (usize, usize),
+}
+
+impl ColorCounts {
+    /// Those of an object in paint `p`. The stops of a gradient are all in the color space of its shading, so
+    /// the first one tells. The colors of a pattern count as its cell is drawn.
+    pub(in super::super) fn of_paint(p: &Paint) -> Self {
+        let (color, swatch) = match p {
+            Paint::Solid { color, swatch, .. } => (Some(color), swatch.as_deref()),
+            Paint::Gradient(g) => g.gradient.stops.first().map_or((None, None), |stop| (Some(&stop.color), stop.swatch.as_deref())),
+            Paint::None | Paint::Pattern { .. } => (None, None),
+        };
+        let mode = match color {
+            Some(Color::Cmyk { .. }) => Some(ColorMode::Cmyk),
+            Some(Color::Rgb { .. }) => Some(ColorMode::Rgb),
+            _ => None,
+        };
+        match swatch {
+            None => Self { paints: one_in(mode), ..Self::default() },
+            // It prints on every plate, in either mode.
+            Some(REGISTRATION) => Self::default(),
+            Some(_) => Self { others: one_in(mode), ..Self::default() },
+        }
+    }
+
+    /// Those of a mesh whose colors are in `mode`.
+    pub(in super::super) fn of_mesh(mode: Option<ColorMode>) -> Self {
+        Self { paints: one_in(mode), ..Self::default() }
+    }
+
+    /// Those of an image whose colors are in `mode`.
+    pub(in super::super) fn of_image(mode: Option<ColorMode>) -> Self {
+        Self { others: one_in(mode), ..Self::default() }
+    }
+
+    /// Does the document open in CMYK: were most of the process colors painted in it? The spot inks and the
+    /// images say where no process color was painted.
+    pub(in super::super) fn mostly_cmyk(self) -> bool {
+        let (cmyk, rgb) = if self.paints == (0, 0) { self.others } else { self.paints };
+        cmyk > rgb
+    }
+
+    /// These and `more`.
+    fn plus(self, more: Self) -> Self {
+        self.plus_since(Self::default(), more)
+    }
+
+    /// These with what was counted from `from` to `to` added.
+    fn plus_since(self, from: Self, to: Self) -> Self {
+        let add = |now: (usize, usize), from: (usize, usize), to: (usize, usize)| {
+            (now.0 + to.0.saturating_sub(from.0), now.1 + to.1.saturating_sub(from.1))
+        };
+        Self { paints: add(self.paints, from.paints, to.paints), others: add(self.others, from.others, to.others) }
+    }
+}
+
+/// One color in `mode`, as a count of those in CMYK and one of those in RGB.
+fn one_in(mode: Option<ColorMode>) -> (usize, usize) {
+    match mode {
+        Some(ColorMode::Cmyk) => (1, 0),
+        Some(ColorMode::Rgb) => (0, 1),
+        None => (0, 0),
+    }
 }
 
 pub(super) fn sane(r: Rect) -> bool {
@@ -479,14 +568,14 @@ impl Out {
             last_clip: None,
             repeated: None,
             line_strokes: HashMap::new(),
-            cmyk: 0,
-            rgb: 0,
-            swatch_colors: (0, 0),
+            colors: ColorCounts::default(),
+            swatch_colors: ColorCounts::default(),
             spots: vec![],
             spot_colors: HashMap::new(),
             shadings: HashSet::new(),
             ends: None,
             curve_budget: CURVE_BUDGET,
+            transfer_budget: TRANSFER_BUDGET,
             tilings: HashMap::new(),
             listed: vec![],
             apart: 0,
@@ -537,7 +626,7 @@ impl Out {
         OutMark {
             elements: self.elements,
             in_swatches: self.in_swatches,
-            colors: (self.cmyk, self.rgb),
+            colors: self.colors,
             swatch_colors: self.swatch_colors,
             patterns: self.doc.patterns.len(),
             listed: self.listed.len(),
@@ -572,7 +661,7 @@ impl Out {
     pub(super) fn add_pattern(&mut self, def: PatternDef, mark: OutMark, warned: &Warned) {
         // With what the swatches made for the cell itself have: it was drawn since then too.
         self.in_swatches = mark.in_swatches + self.elements.saturating_sub(mark.elements);
-        self.swatch_colors = plus_since(mark.swatch_colors, mark.colors, (self.cmyk, self.rgb));
+        self.swatch_colors = mark.swatch_colors.plus_since(mark.colors, self.colors);
         self.warn_in_swatches(&warned.all);
         self.doc.patterns.push(def);
     }
@@ -580,7 +669,7 @@ impl Out {
     /// Count the colors of a pattern's cell that was drawn again since `mark` only in the swatches
     /// made for it: the pattern's first swatch has the cell's own.
     pub(super) fn count_colors_once(&mut self, mark: OutMark) {
-        (self.cmyk, self.rgb) = plus_since(mark.colors, mark.swatch_colors, self.swatch_colors);
+        self.colors = mark.colors.plus_since(mark.swatch_colors, self.swatch_colors);
     }
 
     /// Take back what a pattern's cell that isn't used left since `mark`: its share of the elements
@@ -749,6 +838,14 @@ impl Out {
         Some(id)
     }
 
+    /// [`Self::push`] for an object in the colors `colors`, which count toward the color mode the document
+    /// opens in ([`Self::colors`]) unless it was left out.
+    pub(in super::super) fn push_colored(&mut self, node: Node, clips: &[Arc<Clip>], colors: ColorCounts) -> Option<NodeId> {
+        let id = self.push(node, clips)?;
+        self.colors = self.colors.plus(colors);
+        Some(id)
+    }
+
     /// Replace the path a stroke can join and return the previous path.
     pub fn swap_merge(&mut self, path: Option<BezPath>) -> Option<BezPath> {
         std::mem::replace(&mut self.merge, path)
@@ -794,25 +891,16 @@ impl Out {
         self.ends.as_ref().and_then(|e| e.clip.as_ref()).map(|(c, _)| c.clone())
     }
 
-    /// Count a paint's colour model.
-    fn count(&mut self, p: &Paint) {
-        match p {
-            Paint::Solid { color: Color::Cmyk { .. }, swatch: None, .. } => self.cmyk += 1,
-            Paint::Solid { color: Color::Rgb { .. }, swatch: None, .. } => self.rgb += 1,
-            _ => {}
-        }
-    }
-
     /// Fill `bp` with `paint`; `false` when it was left out.
     #[must_use]
     pub(super) fn fill(&mut self, bp: BezPath, rule: FillRule, paint: Paint, overprint: bool, clips: &[Arc<Clip>]) -> bool {
-        self.count(&paint);
+        let colors = ColorCounts::of_paint(&paint);
         let item = AppearanceItem::Fill(FillLayer { overprint, ..FillLayer::new(paint) });
         let mut n = Node::path(NodeId(0), PathData::from_bezpath(&bp), Appearance { items: vec![item], ..Appearance::default() });
         if let NodeKind::Path { rule: r, .. } = &mut n.kind {
             *r = rule;
         }
-        let added = self.push(n, clips).is_some();
+        let added = self.push_colored(n, clips, colors).is_some();
         if added {
             self.merge = Some(bp);
         }
@@ -849,19 +937,20 @@ impl Out {
     /// clips (`gsave fill grestore stroke`). `false` when it was left out.
     #[must_use]
     pub(super) fn stroke(&mut self, bp: BezPath, st: StrokeLayer, clips: &[Arc<Clip>]) -> bool {
-        self.count(&st.paint);
+        let colors = ColorCounts::of_paint(&st.paint);
         if self.merge.as_ref() == Some(&bp) {
             let here = self.chain(clips);
             if let Some((chain, last)) = self.drawn.last_mut()
                 && chain.iter().map(|c| c.id).eq(here.iter().map(|c| c.id))
             {
                 last.appearance.items.push(AppearanceItem::Stroke(st));
+                self.colors = self.colors.plus(colors);
                 self.merge = None;
                 return true;
             }
         }
         let n = Node::path(NodeId(0), PathData::from_bezpath(&bp), Appearance { items: vec![AppearanceItem::Stroke(st)], ..Appearance::default() });
-        self.push(n, clips).is_some()
+        self.push_colored(n, clips, colors).is_some()
     }
 
     /// Does a clip to `path` repeat the one just made, a path with an open subpath, with nothing

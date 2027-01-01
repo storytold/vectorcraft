@@ -74,7 +74,8 @@ pub struct EmbeddedFont {
     /// CFF outlines (`font/otf`) rather than TrueType ones (`font/ttf`).
     pub cff: bool,
     /// Only the glyphs of the characters asked for; false: the whole face, as its licence asks,
-    /// for its layout features ([`FontFace::needs_layout_for`]) or as it can't be subset.
+    /// for its layout features ([`FontFace::needs_layout_for`], [`FontFace::needs_layout_for_cluster`])
+    /// or as it can't be subset.
     pub subset: bool,
 }
 
@@ -85,10 +86,14 @@ const GDEF: Tag = Tag::new(b"GDEF");
 const GPOS: Tag = Tag::new(b"GPOS");
 const GSUB: Tag = Tag::new(b"GSUB");
 /// The tables of a font for Apple systems that take the place of `GSUB` and `GPOS`, and those they read.
+/// `mort` is the older form of `morx`.
 const MORX: Tag = Tag::new(b"morx");
+const MORT: Tag = Tag::new(b"mort");
 const KERX: Tag = Tag::new(b"kerx");
 const ANKR: Tag = Tag::new(b"ankr");
 const FEAT: Tag = Tag::new(b"feat");
+/// The tables with a font's layout features.
+const LAYOUT_FEATURES: [Tag; 5] = [GSUB, GPOS, MORX, MORT, KERX];
 /// The length of a version 0 `OS/2` table.
 const OS2_LEN: usize = 78;
 /// The length of the header of a `post` table.
@@ -138,17 +143,42 @@ impl FontFace {
         self.embed_with(chars, false)
     }
 
+    /// [`Self::embed`] for type that needs the face's layout features whatever `chars` are
+    /// ([`Self::needs_layout_for_cluster`]): the whole face, or a subset where its licence allows one
+    /// and the whole face can't be written.
+    pub fn embed_with_layout(&self, chars: &[char]) -> Option<EmbeddedFont> {
+        self.embed_with(chars, true)
+    }
+
+    /// Whether the whole face can be embedded with its layout features.
+    pub fn can_embed_with_layout(&self) -> bool {
+        self.embed_with_layout(&[]).is_some_and(|font| !font.subset)
+    }
+
     /// Whether the face has one of the characters in `chars` that fonts set by layout features
     /// ([`is_set_by_layout`]), and such features: without them, tone marks and the vowels above and
     /// below overlap the consonant or one another, and consonants don't form conjuncts. A font kept
     /// with a document has just some of its font's glyphs and doesn't count.
     pub fn needs_layout_for(&self, chars: &[char]) -> bool {
-        if self.partial || !chars.iter().any(|c| is_set_by_layout(*c)) {
+        if !chars.iter().any(|c| is_set_by_layout(*c)) || !self.has_layout_features() {
             return false;
         }
-        let Some(font) = self.skrifa() else { return false };
-        let map = CharacterMap::new(&font);
-        [GSUB, GPOS, MORX, KERX].iter().any(|t| font.table_data(*t).is_some()) && chars.iter().any(|c| is_set_by_layout(*c) && map.map(*c).is_some())
+        let Some(map) = self.character_map() else { return false };
+        chars.iter().any(|c| is_set_by_layout(*c) && map.map(*c).is_some())
+    }
+
+    /// Whether the face draws `cluster`, a grapheme cluster in the numeral system and case it is drawn in
+    /// ([`crate::cased_text`]), with a part beside its letter that layout features put in its place, and has
+    /// such features. An accent is such a part where the face has no letter composed with it, as on an `x`,
+    /// and so are the jamo of an old Korean syllable. A font kept with a document doesn't count, as in
+    /// [`Self::needs_layout_for`].
+    pub fn needs_layout_for_cluster(&self, cluster: &str) -> bool {
+        self.leaves_parts_apart(cluster) && self.has_layout_features()
+    }
+
+    /// Whether the face has layout features that an embedded copy can keep.
+    fn has_layout_features(&self) -> bool {
+        !self.partial && self.skrifa().is_some_and(|font| LAYOUT_FEATURES.iter().any(|t| font.table_data(*t).is_some()))
     }
 
     /// Whether the static font that [`Self::embed`] makes of the face, a named instance of a variable
@@ -220,47 +250,58 @@ fn post_is_whole(post: &[u8], glyphs: u16) -> bool {
     count >= glyphs && indices.len() >= 2 * usize::from(count)
 }
 
-/// Whether a font sets `c`, a character of a script written from left to right, by its layout features:
-/// a combining mark of Thai, Lao, Khmer, Myanmar, Tibetan or an Indic script (a vowel or tone mark, or
-/// the sign that joins two consonants), or a letter of one of those scripts that decomposes
-/// canonically into parts that include a mark. The shaper can use features such as `nukt` to form
-/// the letter from those parts. Thai and Lao sara am also count because their compatibility
-/// decompositions start with a mark. Letters of Mongolian and Phags-pa count because they join.
+/// Whether a font sets `c`, a character of a script written from left to right, by its layout features
+/// wherever it stands: a combining mark of the script ([`is_mark_of_script`]), such as a vowel or tone mark
+/// or the sign that joins two consonants, or a letter that decomposes canonically into parts that include
+/// one. The shaper can use features such as `nukt` to form the letter from those parts. Thai and Lao sara am
+/// also count because their compatibility decompositions start with a mark, and so do the controls that join
+/// Egyptian hieroglyphs. Letters of Mongolian and Phags-pa count because they join.
 /// An Inherited or Common combining mark counts when its script extensions explicitly include
-/// Devanagari.
+/// Devanagari. An accent is another such mark, and it counts only on a letter that it doesn't compose with
+/// ([`FontFace::needs_layout_for_cluster`]).
 pub fn is_set_by_layout(c: char) -> bool {
     match c.script() {
-        Script::Thai
-        | Script::Lao
-        | Script::Khmer
-        | Script::Myanmar
-        | Script::Tibetan
-        | Script::Devanagari
-        | Script::Bengali
-        | Script::Gurmukhi
-        | Script::Gujarati
-        | Script::Oriya
-        | Script::Tamil
-        | Script::Telugu
-        | Script::Kannada
-        | Script::Malayalam
-        | Script::Sinhala => {
-            if is_combining_mark(c) || matches!(c, '\u{0e33}' | '\u{0eb3}') {
-                return true;
-            }
-            let mut has_mark = false;
-            if c.is_alphabetic() {
-                decompose_canonical(c, |part| has_mark |= is_combining_mark(part));
-            }
-            has_mark
-        }
-        Script::Mongolian | Script::Phags_Pa => c.is_alphabetic(),
+        Script::Mongolian | Script::Phags_Pa if c.is_alphabetic() => true,
         Script::Inherited | Script::Common if is_combining_mark(c) => {
             let extensions = c.script_extension();
             !extensions.is_inherited() && !extensions.is_common() && extensions.contains_script(Script::Devanagari)
         }
-        _ => false,
+        _ => {
+            let mut set = matches!(c, '\u{0e33}' | '\u{0eb3}' | '\u{13430}'..='\u{1343f}');
+            // A character without a decomposition is its own only part.
+            decompose_canonical(c, |part| set |= is_mark_of_script(part));
+            set
+        }
     }
+}
+
+/// Whether `c` is a combining mark of one script, written from left to right: not a mark of the
+/// right-to-left scripts that have some, nor one that scripts share (Inherited, Common) or whose script
+/// isn't known.
+fn is_mark_of_script(c: char) -> bool {
+    is_combining_mark(c)
+        && !matches!(
+            c.script(),
+            Script::Inherited
+                | Script::Common
+                | Script::Unknown
+                | Script::Adlam
+                | Script::Arabic
+                | Script::Garay
+                | Script::Hanifi_Rohingya
+                | Script::Hebrew
+                | Script::Kharoshthi
+                | Script::Mandaic
+                | Script::Manichaean
+                | Script::Mende_Kikakui
+                | Script::Nko
+                | Script::Old_Uyghur
+                | Script::Samaritan
+                | Script::Sogdian
+                | Script::Syriac
+                | Script::Thaana
+                | Script::Yezidi
+        )
 }
 
 /// `face`, a named instance of the variable font `font`, as a static font with every glyph, keeping
@@ -273,7 +314,7 @@ fn whole_instance(face: &FontFace, font: &skrifa::FontRef<'_>, layout: bool) -> 
     }
     let instance = skrifa::FontRef::new(&data).ok()?;
     let mut with_layout = tables(&instance);
-    for tag in [GDEF, GPOS, GSUB, MORX, KERX, ANKR, FEAT] {
+    for tag in [GDEF, GPOS, GSUB, MORX, MORT, KERX, ANKR, FEAT] {
         if let Some(table) = font.table_data(tag) {
             put(&mut with_layout, tag, Cow::Owned(static_layout_table(tag, table.as_bytes())));
         }

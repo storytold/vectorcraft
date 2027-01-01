@@ -946,7 +946,7 @@ fn read_pages(
     let mut blank_pages = HashSet::new();
     let mut links = Links::new(opts, route);
     let mut bounding_source = None;
-    let mut first_trim_transform = Affine::IDENTITY;
+    let (mut first_trim_transform, mut trims_apart) = (None, false);
     // The top-level groups in the order the pages mark them, bottom first.
     let (mut order, mut known) = (vec![], HashSet::new());
     // Those listed under another one, in the order the pages mark them in its layer.
@@ -969,12 +969,12 @@ fn read_pages(
         let (init, frame) = crate::pages::frame(page, opts.crop);
         let mut ab = Rect::new(x, 0.0, x + frame.width(), frame.height());
         let xf = Affine::translate((x - frame.x0, -frame.y0)) * init;
-        if i == 0 {
-            let trim = crate::pages::page_box(page, CropTo::Trim);
-            let unit = f64::from(page.user_unit());
-            let into_trim = Affine::new([unit, 0.0, 0.0, -unit, -trim.x0 * unit, trim.y1 * unit]);
-            first_trim_transform = xf * into_trim.inverse();
-        }
+        let trim = crate::pages::page_box(page, CropTo::Trim);
+        let unit = f64::from(page.user_unit());
+        let into_trim = Affine::new([unit, 0.0, 0.0, -unit, -trim.x0 * unit, trim.y1 * unit]);
+        let trim_transform = Affine::translate((-x, 0.0)) * xf * into_trim.inverse();
+        let first: Affine = *first_trim_transform.get_or_insert(trim_transform);
+        trims_apart |= (trim_transform.translation() - first.translation()).hypot() > 0.5;
         // A PDF-compatible `.ai` (the editor's private data next to the PDF art).
         let ai = crate::pages::has_private_data(page);
         let shown = xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop));
@@ -1236,7 +1236,7 @@ fn read_pages(
         let rotation = std::mem::discriminant(&first.rotation());
         picked_pages.all(|page| std::mem::discriminant(&page.rotation()) == rotation && f64::from(page.user_unit()) == user_unit)
     });
-    let graphic_style_trim_transform = same_axes.then_some(first_trim_transform);
+    let graphic_style_trim_transform = first_trim_transform.filter(|_| same_axes);
     let apart = srgb_but.as_ref().filter(|numbers| numbers.any_moved()).map(|numbers| {
         let apart = Box::new(doc.clone());
         doc.art_roots_mut().for_each(|n| numbers.move_back(Arc::make_mut(n)));
@@ -1251,6 +1251,7 @@ fn read_pages(
         only_text,
         bounding_source,
         graphic_style_trim_transform,
+        trims_apart,
         user_unit,
         srgb_but,
         apart,
