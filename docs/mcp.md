@@ -2574,7 +2574,8 @@ the gradient stop options, Layer Options and the tones of Duotone cannot be a he
 
 A color row in the dialog of a command, an effect or a plug-in shows and takes `[r, g, b]` from 0 to 1 in display sRGB.
 The dialog gives the command, the effect or the plug-in the same color in the numbers that it takes, which for a command
-or an effect are those of the document's RGB space. Where a parameter holds `#rrggbb` text, it gets the nearest color that
+or an effect are those of the document's RGB space. Remove Background and Color Mask (`addon.image.removeBackground` and
+`addon.image.colorMask`) take display sRGB instead. Where a parameter holds `#rrggbb` text, it gets the nearest color that
 256 steps a channel of that space give, which can differ from the picked color by a step or two. These color fields hold
 another form:
 

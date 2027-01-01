@@ -2259,12 +2259,27 @@ fn the_custom_shading_color_shows_and_changes_through_the_working_space() {
     let picker = press_well(&mut panel, "Color");
     let shown = panel.app().color_dialogs.pickers.last().unwrap().start.to_hex();
     close_picker(&mut panel, picker, &shown, true);
-    let app = panel.app();
-    let color = |id: u64| {
-        let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
-        node.appearance.effects[0].params["shadingCustom"].clone()
+    let colors = |app: &VectorcraftApp| {
+        let doc = &app.session.active().unwrap().doc;
+        [first, second].map(|id| doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params["shadingCustom"].clone())
     };
-    assert_eq!([first, second].map(color), [json!(shown), json!(shown)]);
+    assert_eq!(colors(&panel.app()), [json!(shown), json!(shown)]);
+
+    // Text in another letter case is the same color, so OK on the color that the picker opened with keeps both texts.
+    let texts = [json!("#2A7B9D"), json!("#2a7b9d")];
+    for (id, text) in [first, second].into_iter().zip(&texts) {
+        panel.app().run("effect.setParams", json!({"ids": [id], "index": 0, "item": null, "params": {"shadingCustom": text}})).unwrap();
+    }
+    assert_eq!(colors(&panel.app()), texts);
+    panel.frame();
+    let picker = press_well(&mut panel, "Color");
+    let opened = panel.app().color_dialogs.pickers.last().unwrap().start.to_hex();
+    panel.app().run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    panel.frame();
+    let history = undo_len(&panel.app());
+    close_picker(&mut panel, picker, &opened, true);
+    let app = panel.app();
+    assert_eq!((colors(&app), undo_len(&app)), (texts, history));
 }
 
 /// A material's Base Color swatch sets the material's color in one undo step and keeps its opacity. An OK after the

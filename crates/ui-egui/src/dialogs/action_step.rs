@@ -214,8 +214,14 @@ pub(crate) fn open(
         ParamDialog::new(KEY, title.clone(), params).tabs(tabs).collection_body(false).values(Bind::bound(fields))
     });
     let options = HeldOptions { cancel: Some(Box::new(cancel)), ..Default::default() };
-    // OK reads both sets of fields under the opening document's profiles.
+    // The rows hold display colors. OK writes the numbers that show as them in the opening document, through the profiles
+    // that it has by then.
+    let document = app.session.active().map(|st| st.uid);
     let profiles = OwnerProfiles::of_active(app);
-    let confirm = move |app: &mut VectorcraftApp, answer: &ParamResult| ok(app, profiles.scoped(|| rows.edited(&step, &opened, &answer.fields)));
+    let confirm = move |app: &mut VectorcraftApp, answer: &ParamResult| {
+        profiles.follow(app.session.documents().iter().find(|st| Some(st.uid) == document).map(|st| &*st.doc));
+        let edited = profiles.scoped(|| rows.edited(&step, &opened, &answer.fields));
+        ok(app, edited)
+    };
     open_held_with(app, dialog, confirm, options).ok_or_else(|| "no window".into())
 }

@@ -571,7 +571,9 @@ pub(crate) fn answer_color(app: &mut VectorcraftApp, row: &ColorRow, color: Srgb
             let stored: Vec<Value> =
                 targets.iter().filter_map(|(_, t)| vectorcraft_effects::merged_params(&t.effect, &t.params).get(key).cloned()).collect();
             let unedited = opened.is_some_and(|opened| same_color(opened.to_rgb_array(), rgb));
-            let alike = stored.windows(2).all(|pair| pair[0] == pair[1]);
+            // Hex text in another letter case is the same color.
+            let read = |value: &Value| value.as_str().and_then(revolve::parse_rgb_hex);
+            let alike = stored.windows(2).all(|pair| pair[0] == pair[1] || read(&pair[0]).is_some_and(|color| read(&pair[1]) == Some(color)));
             if (unedited && alike) || stored.iter().all(|value| value.as_str().is_some_and(is_picked)) {
                 return Ok(());
             }

@@ -18,10 +18,11 @@ use craft::ui::value_drag::SliderScale;
 use serde_json::{Value, json};
 use vectorcraft_effects::addons::halftone::{INKS, MAX_SEED, MIN_DOT_DEFAULT, MIN_DOT_RANGE, SPREAD_DEFAULT, SPREAD_RANGE, ink_keys};
 
-use super::form::{RecordedColors, fields_of, json_of};
+use super::form::{RecordedColors, fields_in, json_of};
 use super::halftone_pictures;
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
+use super::row_color::ColorForm;
 use crate::VectorcraftApp;
 
 /// The command Vector Halftone runs, and the key of its dialog.
@@ -229,7 +230,7 @@ fn open_with(app: &mut VectorcraftApp, action_studio_entry: Option<u64>, seed: O
         canonical_choices(&mut defaults);
     }
     let rows = screen_params(false, &DialogFields::new());
-    let initial = fields_of(&rows, &defaults);
+    let initial = fields_in(ColorForm::Command, &rows, &defaults);
     let recorded = seed.clone().map(|seed| RecordedColors::new(&rows, seed, &initial)).unwrap_or_default();
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let keep_last = action_studio_entry.is_none();
