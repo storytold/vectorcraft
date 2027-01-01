@@ -1246,12 +1246,12 @@ impl VectorcraftApp {
         // had there.
         chrome::status_readouts(self, ui);
         crate::font_studio::show(self, ui);
-        let body_start = application_frame::body_start(self, ui);
-        chrome::keep_control_bar_place(&mut self.ui, &ctx, body_start, control_bar_drawn, control_bar_place);
-        chrome::close_hidden_bar_popovers(self);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
         }
+        let body_start = application_frame::body_start(self, ui);
+        chrome::keep_control_bar_place(&mut self.ui, &ctx, body_start, control_bar_drawn, control_bar_place);
+        chrome::close_hidden_bar_popovers(self);
         // The shell's current visibility is available only after its pass, including Tab hiding.
         panels::properties::cancel_hidden_focus(self);
         crate::addons::options_focus::drop_unmet(self);

@@ -123,6 +123,31 @@ fn the_control_bar_first_floats_at_one_place_wherever_the_body_starts() {
     }
 }
 
+/// A floating Control bar that was never moved asks for a redraw on the frame that reports a system exit from full screen.
+#[test]
+fn a_system_exit_from_full_screen_redraws_the_floating_control_bar() {
+    let mut h = window_with_bar("float");
+    h.app.run("view.screenMode", json!({ "mode": 2 })).unwrap();
+    let mut input = egui::RawInput { screen_rect: Some(h.screen), ..Default::default() };
+    input.viewports.entry(ViewportId::ROOT).or_default().fullscreen = Some(true);
+    h.run(input.clone());
+    assert_eq!(h.app.ui.screen_mode, 2);
+    assert_eq!(h.app.ui.control_bar_float_pos, None);
+
+    h.ctx.options_mut(|options| options.max_passes = std::num::NonZeroUsize::MIN);
+    input.viewports.entry(ViewportId::ROOT).or_default().fullscreen = Some(false);
+    h.run(input.clone());
+    assert_eq!(h.app.ui.screen_mode, 0);
+
+    // An empty pass reads the exit frame's repaint causes without drawing the app again.
+    let mut causes = Vec::new();
+    let _ = h.ctx.run_ui(input, |ui| causes = ui.ctx().repaint_causes());
+    assert!(
+        causes.iter().any(|cause| std::path::Path::new(cause.file).ends_with("control_bar.rs")),
+        "the floating Control bar asks for a redraw on exit: {causes:?}"
+    );
+}
+
 /// A workspace picked in the app bar puts the Control bar where the workspace has it: the built-in ones dock it at the
 /// top.
 #[test]
