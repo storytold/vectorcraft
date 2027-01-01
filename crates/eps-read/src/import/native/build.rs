@@ -2240,6 +2240,8 @@ struct LiveArt {
     /// Those of each object that the page can draw as several, each smaller than it: a symbol instance,
     /// type, a blend, an object with effects. What the effects draw has bounds of its own, and so has each of the copies.
     in_pieces: Vec<Rect>,
+    /// How many copies have bounds of their own in both, the first place of each object not counted.
+    copies: usize,
 }
 
 impl LiveArt {
@@ -2275,20 +2277,22 @@ fn shows_any(effects: &[vectorcraft_doc::Effect]) -> bool {
     effects.iter().any(|e| e.visible)
 }
 
-/// The most copies of an object that [`copy_bounds`] gives bounds of their own.
-const MAX_COPIES_BOUNDED: usize = 256;
+/// The most places of one object that get bounds of their own ([`copy_bounds`]).
+const MAX_PLACES_BOUNDED: usize = 256;
+/// The most copies of all live objects that get bounds of their own ([`LiveArt::copies`]).
+const MAX_COPIES_BOUNDED: usize = 1 << 16;
 
 /// The bounds of `node` at each place where its Transform effects draw it, without room for the images of its other
 /// effects (`symbols` as in [`collect_live`]). `None` when an effect of it that shows draws more than such an image, when one
-/// is on a fill or stroke, when there are more than [`MAX_COPIES_BOUNDED`] places, or when they can't be told apart
+/// is on a fill or stroke, when there are more than `most` places, or when they can't be told apart
 /// ([`vectorcraft_effects::transform_places`]).
-fn copy_bounds(node: &Node, symbols: &SymbolBoxes<'_>) -> Option<Vec<Rect>> {
+fn copy_bounds(node: &Node, symbols: &SymbolBoxes<'_>, most: usize) -> Option<Vec<Rect>> {
     let only_moves = |e: &vectorcraft_doc::Effect| !e.visible || e.id == "distort.transform" || vectorcraft_effects::is_raster(&e.id);
     if has_item_effects(node) || !node.appearance.effects.iter().all(only_moves) {
         return None;
     }
     let own = node.visual_bounds_with(symbols)?;
-    let places = vectorcraft_effects::transform_places(node, MAX_COPIES_BOUNDED)?;
+    let places = vectorcraft_effects::transform_places(node, most)?;
     Some(places.into_iter().map(|(at, _)| at.transform_rect_bbox(own)).collect())
 }
 
@@ -2321,7 +2325,10 @@ fn collect_live(node: &Node, symbols: &SymbolBoxes<'_>, unread: &BTreeSet<NodeId
     }
     if has_effects(node) {
         let (own, all) = (own(), vectorcraft_render::effect_bounds(symbols, node));
-        if let Some((copies, all)) = copy_bounds(node, symbols).zip(all) {
+        // Each object has a place that is no copy.
+        let most = MAX_COPIES_BOUNDED.saturating_sub(live.copies).saturating_add(1).min(MAX_PLACES_BOUNDED);
+        if let Some((copies, all)) = copy_bounds(node, symbols, most).zip(all) {
+            live.copies = live.copies.saturating_add(copies.len().saturating_sub(1));
             live.in_pieces.extend(with_room(&copies, all));
             live.objects.extend(copies.into_iter().filter(|copy| Some(*copy) != own));
         } else {
@@ -9592,6 +9599,23 @@ mod candidate_tests {
         assert_eq!(live.in_pieces, [SQUARE, with_shadow, second, third]);
     }
 
+    /// The live objects share the copies that get bounds of their own. All the places of an object with more copies than are
+    /// left have one box, and none of them counts.
+    #[test]
+    fn the_copies_of_live_objects_past_the_most_have_one_box() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut object = filled_rect(&mut doc, SQUARE, vectorcraft_color::Color::BLACK);
+        let params = serde_json::json!({"moveH": 30.0, "copies": 2});
+        object.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        let [second, third] = [30.0, 60.0].map(|x| SQUARE + craft_geom::Vec2::new(x, 0.0));
+        let mut live = LiveArt { copies: MAX_COPIES_BOUNDED - 3, ..LiveArt::default() };
+        for _ in 0..2 {
+            collect_live(&object, &doc.symbol_boxes(), &BTreeSet::new(), false, &mut live);
+            assert_eq!(live.copies, MAX_COPIES_BOUNDED - 1);
+        }
+        assert_eq!(live.in_pieces, [SQUARE, SQUARE, second, third, SQUARE, SQUARE.union(third)]);
+    }
+
     /// The boxes of the paths in the group of [`group_with_file`] when it comes in as the art of a page with a square on each
     /// of `squares`. A live object on `from` is over it, with a Transform effect from `put` that copies it 30 points to the
     /// right when the effect `shows`.
@@ -9893,7 +9917,7 @@ mod candidate_tests {
         let page = page_of_squares(&[below, FILE]);
         let pages = [Rect::new(0.0, 0.0, 100.0, 100.0)];
         let (art, by_x) = page_art(&Frame::alone(&page, pages[0]), &[Affine::IDENTITY]);
-        let live = LiveArt { objects: vec![below], in_pieces: vec![] };
+        let live = LiveArt { objects: vec![below], ..LiveArt::default() };
         let page_boxes = MemberArt { doc: &doc, pages: &pages, live: &live, art: &art, by_x: &by_x, owners: &[] };
         let object = Node::group(NodeId(7), vec![]);
         let found = [4, 3, 2, 0].map(|checks| {
@@ -9990,7 +10014,7 @@ mod candidate_tests {
         let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
         let (art, by_x) = page_art(&frame, &[Affine::IDENTITY]);
         // One live object is below the other box.
-        let live = LiveArt { objects: vec![at(60.0, 80.0)], in_pieces: vec![] };
+        let live = LiveArt { objects: vec![at(60.0, 80.0)], ..LiveArt::default() };
         let file = NodeId(7);
         let members = [MemberBox { id: file, own: FILE, other: ELSEWHERE }];
         let found = [5, 4, 3, 2].map(|checks| {
