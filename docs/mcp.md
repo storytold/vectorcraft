@@ -3506,8 +3506,9 @@ lists every option with its default. If `decimals` would round a positive dimens
 a warning). Clipping paths, patterns and type on a path are written as in SVG 1.1, each with a warning, since SVG
 Tiny 1.2 does not define them. `embedFonts: true` embeds the fonts type uses as `@font-face` rules subset to the characters used; a
 font whose licence (OS/2 `fsType`) forbids subsetting is embedded whole, one that forbids embedding is left out
-with a warning. A font that sets the vowel, tone or joining marks of Thai, Lao, Khmer, Myanmar, Tibetan or an Indic script, or
-Mongolian or Phags-pa letters, is embedded whole too, since a subset has no layout features to place the marks and join the letters. Indic,
+with a warning. A font that sets the vowel, tone or joining marks of a script written from left to right (Thai, Khmer, Tibetan, Javanese, the
+Indic scripts and others), Mongolian or Phags-pa letters, an accent or another combining mark on a letter it has no composed form for (`x` and
+U+0301, but not `e` and U+0301 in a font with `é`), or an old Korean syllable in jamo is embedded whole too, since a subset has no layout features to place the marks and join the letters. Indic,
 Mongolian and Phags-pa type in a Standard composer, which doesn't use those features, takes a subset, or gets a warning when its font is embedded with those features for another reason. A font used from a document's own Fonts folder that can only be embedded whole is also left out with a
 warning when its file is outside the automation read roots; one that is whole only for such marks and letters is then embedded as a subset, with a
 warning, if its license and outlines allow it. Type drawn in a font only the document carries (kept from an opened file and not installed) is
@@ -3737,7 +3738,12 @@ already has runs nothing, and the other model's profile stays as it is.
 SVG import keeps what the canvas edits live. `<pattern>` becomes a pattern swatch. A `<symbol>` with `<use>` becomes a
 symbol (named after its `data-name`, else its id) with an instance per `<use>`; a `<use>` that shows it differently
 (paint inherited from the `<use>`, a viewport that cuts the art) or that the canvas would draw otherwise (a scaled
-symbol with strokes) stays art. `feGaussianBlur`, `feDropShadow` and the usual shadow chains (offset, blur, flood or
+symbol with strokes) stays art. A text's positions, `textLength` and stroke lengths in percent are of the viewport
+around it, also in a nested `<svg>` and in a `<symbol>` that a `<use>` sizes. In a `<symbol>` with a `viewBox`, a
+nested `<svg>` or a `<use>` of another `<symbol>` takes a size in percent, or a size that it leaves out, from that
+`viewBox`. A top-level `<use>` of a text goes into the layer below it, as a top-level `<text>` does, also when it has
+an `id`.
+`feGaussianBlur`, `feDropShadow` and the usual shadow chains (offset, blur, flood or
 colour matrix, composite, merge) become Gaussian Blur, Drop Shadow, Outer Glow, Inner Glow and Feather effects; another
 filter, such as one with a primitive that cuts its result to an `x`, `y`, `width` or `height` of its own, one whose
 colour matrix multiplies partly transparent alpha by more than 1, one that moves a solid silhouette of partly transparent
@@ -17815,16 +17821,22 @@ deviation more than 512. The `dx` and `dy` of an `feOffset` or `feDropShadow` mo
 filter runs on. On pixels coarser than the view's, the result is cut to the filter region, and to the last primitive's
 own `x` and `width` and `y` and `height` (not an `feOffset`'s or an `feImage`'s, and not when one of them is a percentage or in em or
 ex), at the view's pixels; the sides of another primitive's (not an `feOffset`'s or an `feImage`'s) go to the nearest of
-the filter's own pixels, except in a turned view. A side on the edge that the result is cut to, or past it, goes outward to the end of the pixel it lies in,
+the filter's own pixels. A side on the edge that the result is cut to, or past it, goes outward to the end of the pixel it lies in,
 and a subregion that rounding would leave without a size covers one pixel. The input of an `feTile` has its width and
 height rounded to the nearest whole pixels instead of each side, at least one, and the tiles repeat at that size; an
 input at least as large as the filter region covers every pixel it touches. A filter is cut at its own pixels alone when it is one with an `feImage`, with
 `primitiveUnits="objectBoundingBox"`, with an `feTurbulence` whose `stitchTiles` is `stitch`, with a primitive that
 has only one of `x` and `width` or of `y` and `height`, or whose region has a value with a space in it or, in the
-object's bounding box, a unit. With `axes`, the filter runs on pixels lined up with its own axes, so offsets, blurs and the
-region run along them, and the result is drawn onto the object's pixels through `axes`; those pixels are about as fine
+object's bounding box, a unit. With `axes`, and in a view that is turned or mirrored, the filter runs on pixels lined up
+with its own axes, so offsets, blurs, the region and the subregions run along them, and the result is drawn onto the
+object's pixels; those pixels are about as fine
 along each axis as the object's and coarser when there would be more than 4 times as many, or when a radius, kernel
-unit or standard deviation would span more than 32 or 512 of them. The object's box is then
+unit or standard deviation would span more than 32 or 512 of them. In a turned or mirrored view, a filter without `axes`
+runs on pixels along the view's rows and columns instead, with the same directions in the document, when its region holds
+the whole object, none of its primitives has an `x`, `y`, `width` or `height`, and each of them only changes colors,
+floods, merges, moves the object itself or blurs the object itself evenly. An `feDropShadow` must not both blur and move for that, a filter that
+blurs needs a view that isn't stretched or skewed, and the filters named above that are cut at their own pixels alone always run along
+their own axes. With `axes`, the object's box is
 its box in that user space: a region measured against it, and a region or primitive lengths in `objectBoundingBox`
 units, are measured against that box. Moving, turning, scaling or skewing the object moves `origin` with it and
 leaves `axes` as they are, and `scale` too unless Scale Strokes & Effects scales it. An effect whose XML or `axes` these rules refuse (from a file or a script) is not drawn or exported. The
@@ -30480,9 +30492,13 @@ layout adds, or has lines that no single base direction puts in order. With `emb
 it uses a font that is left out of the SVG (its license forbids embedding, or it is a font of the document's own, from its
 Fonts folder or its file, that can only be embedded whole and whose file is outside the automation read roots), and when one of its lines with right-to-left characters or several style runs has characters that the font draws joined,
 combined, mirrored, as ligatures, with its own kerning or as marks placed on their letters, or has no glyph for, and the
-font is embedded without its layout features (a subset, or an instance of a variable font). A left-to-right line of one
-style run stays live, as left-to-right type does: a viewer draws it without the font's own kerning, so characters inside
-that line can move by the kerning. A static font embedded whole
+font is embedded without its layout features (a subset, or an instance of a variable font whose features the type doesn't need) or
+with features that differ (an instance of a variable font whose features change along its axes, which is embedded with those of
+the default instance). It is outlined as well when another font draws a character on such a line that the run's own font lacks,
+is embedded with its layout features, for this type or for other type of the document, and needs a feature or axis setting that
+the type is written without, such as capital forms for All Caps that the own font doesn't have. A left-to-right line of one
+style run stays live, as left-to-right type does. In a font embedded without its layout features, a viewer draws that line
+without the font's own kerning, so characters inside it can move by the kerning. A font embedded whole with its layout features
 keeps the type live, and so does `tiny12`, which embeds no fonts. The export checks the type and the fonts it is laid out
 with, not the viewer: without `embedFonts`, a viewer that lacks a font draws the live text in another one. Area type opens
 again from the SVG as point type, a line for each of its lines. Character Direction is Default until set and is saved only

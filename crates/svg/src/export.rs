@@ -330,6 +330,8 @@ fn write(
         inline_graphic: None,
         fonts: Vec::new(),
         font_places: HashMap::new(),
+        layout_fonts: Default::default(),
+        whole_fonts: Default::default(),
         face_names: HashMap::new(),
         carried: Vec::new(),
         images: ImageLog::default(),
@@ -958,6 +960,12 @@ struct Writer<'a> {
     fonts: Vec<FontUse>,
     /// Where each face and description is in [`Self::fonts`].
     font_places: HashMap<FontPlace, usize>,
+    /// The ids of the fonts whose layout features some type of the document needs, once one is looked up
+    /// ([`Writer::fonts_with_layout`]).
+    layout_fonts: std::cell::OnceCell<BTreeSet<u32>>,
+    /// Whether the file can hold each font whole, by font id, once it has been tried
+    /// ([`Writer::can_hold_whole_font`]).
+    whole_fonts: std::cell::RefCell<HashMap<u32, bool>>,
     /// How each font that type names is written ([`Writer::face_names`]).
     face_names: HashMap<FaceKey, Arc<css::FaceNames>>,
     /// The fonts only the document carries that draw the type being written.
