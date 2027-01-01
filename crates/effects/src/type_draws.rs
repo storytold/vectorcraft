@@ -323,7 +323,9 @@ mod tests {
         assert_eq!(drawn_runs(&t), [false, false, false]);
         leader(&mut t);
         assert_eq!(drawn_runs(&t), [false, true, false], "the tab draws its leader");
+        // The text after the marker starts at the first stop, so its tab goes to the second one.
         list(&mut t);
+        t.para.tabs.push(TabStop { position: 200.0, ..t.para.tabs[0].clone() });
         assert_eq!(drawn_runs(&t), [true, true, false], "the marker stands before the graphic");
     }
 }
