@@ -36,6 +36,8 @@ mod expand_incomplete_effects;
 mod exportwork;
 mod eyedropper;
 mod file;
+#[cfg(not(target_arch = "wasm32"))]
+mod file_sets;
 mod fileinfo;
 mod flatten;
 mod fontfiles;

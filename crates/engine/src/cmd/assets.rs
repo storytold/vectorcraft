@@ -15,10 +15,10 @@ use vectorcraft_render::effects::{SolidMesh, exports_three_d};
 
 use super::edit::{refuse_symbol_part, roots_in_paint_order, selected_roots};
 use super::fileio::{
-    DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, OutputCrops, OwnFiles, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget,
-    TextureReads, check_files_not_lossy_overwrite, check_screen_settings, create_dir, export_screens, first_screen_folders, image_maps, lossy_source,
-    may_match_larger, mesh_file_names, mesh_files_in, readable_screen_settings, replaced, replaces_reply, safe_file_name, screen_file_names_of,
-    store_screen_settings, textures, with_screen_export_preset,
+    DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, OutputCrops, OwnFiles, ReadyFiles, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, Texture,
+    TextureBudget, TextureReads, check_files_not_lossy_overwrite, check_screen_settings, export_screens, first_screen_folders, image_maps,
+    lossy_source, may_match_larger, mesh_file_names, mesh_files_in, readable_screen_settings, replaced, replaces_reply, safe_file_name,
+    screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
 };
 use super::{
     CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, has_doc, ok, recorded_switch_or, str_param, switch_or, text_param,
@@ -416,21 +416,22 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let own = OwnFiles::of(s);
     paths.iter().try_for_each(|path| own.check(path))?;
-    // A cancel during the checks makes no folder, and one while the folder is made writes no file.
-    cancel::check()?;
-    create_dir(dir)?;
-    cancel::check()?;
     // The files belong together: a cancel stops the first one until it is put in place, and none
     // of the others.
     let token = cancel::CancelToken::new();
-    for (i, (path, (_, bytes))) in paths.iter().zip(&made.files).enumerate() {
+    let mut started = false;
+    let files = ReadyFiles::new(paths.iter().zip(&made.files).map(|(path, (_, bytes))| (path.as_str(), bytes.as_slice(), ())));
+    let taken = files.write(&[dir], |path, bytes, ()| {
         let write = || super::fileio::write_export_file(path, bytes, s.replace_check.as_ref(), lossy.as_ref().map(|source| (source, C)));
         let write = || own.replacing(path, bytes, write);
-        if !(if i == 0 { write() } else { cancel::scope(&token, None, write) })? {
-            return Ok(replaces_reply(std::slice::from_ref(path)));
+        if started {
+            return cancel::scope(&token, None, write);
         }
-    }
-    Ok(made.written(dir))
+        cancel::check()?;
+        started = write()?;
+        Ok(started)
+    })?;
+    Ok(taken.map_or_else(|| made.written(dir), |path| replaces_reply(&[path.to_string()])))
 }
 
 /// What a step of a [`MeshExport`] is called in its progress reports ([`cancel::progress`]): one

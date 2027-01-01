@@ -108,11 +108,11 @@ pub(crate) fn naming_refused(e: EngineError, real: &std::path::Path) -> EngineEr
 }
 
 /// `msg` with `path` given as `name` where it begins a path the message is about: at the start of
-/// `msg` (`<path>: <reason>`), after a `: ` (`... outside the write root <root>: <path>`) or after
-/// `cannot resolve `, followed by the end, a separator, a `:` or a space. A root the message names
-/// stays whole, even one inside `path`.
+/// `msg` (`<path>: <reason>`), after a `: ` (`... outside the write root <root>: <path>`), after the `, ` of a
+/// list (`... replaced: <path>, <path>`) or after `cannot resolve `, followed by the end, a separator, a `:` or
+/// a space. A root the message names stays whole, even one inside `path`.
 pub(crate) fn naming_in_message(msg: &str, path: &str, name: &str) -> String {
-    const BEFORE: [&str; 2] = [": ", "cannot resolve "];
+    const BEFORE: [&str; 3] = [": ", ", ", "cannot resolve "];
     let mut out = String::with_capacity(msg.len());
     let mut rest = msg;
     loop {
@@ -1112,7 +1112,7 @@ fn own_unchanged(path: &str, now: &str, own: bool) -> Result<()> {
 /// Preserves cancellation, changed-file and read-only file errors. Other errors include the path and
 /// reason.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_error(path: &str, error: std::io::Error) -> EngineError {
+pub(super) fn write_error(path: &str, error: std::io::Error) -> EngineError {
     if error.get_ref().is_some_and(|e| e.is::<vectorcraft_doc::cancel::Cancelled>()) {
         return EngineError::Cancelled;
     }
@@ -1308,16 +1308,6 @@ pub(super) fn write_save_file_noted(
 pub(crate) fn create_dir(path: &str) -> Result<()> {
     may_write(path)?;
     std::fs::create_dir_all(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))
-}
-
-/// [`create_dir`], and whether this call made the folder itself in an existing one. `false` for a
-/// folder that was there already or whose parent folder was missing too.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn create_dir_noted(path: &str) -> Result<bool> {
-    may_write(path)?;
-    let made = std::fs::create_dir(path).is_ok();
-    create_dir(path)?;
-    Ok(made)
 }
 
 /// Write `bytes` to a new file at `path`. A file already at `path` is an error and is never
@@ -1693,11 +1683,6 @@ pub fn write_file_with(path: &str, _: &mut dyn FnMut(&mut dyn std::io::Write) ->
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn create_dir(path: &str) -> Result<()> {
-    Err(no_fs(path))
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn create_dir_noted(path: &str) -> Result<bool> {
     Err(no_fs(path))
 }
 

@@ -124,13 +124,17 @@ fn an_export_of_several_files_keeps_another_programs_version_of_an_open_document
         ("assets.export", "folder", json!({"formats": rows})),
         ("assets.export3D", "folder", json!({})),
         ("css.export", "path", json!({"scope": "all", "rasterize": true})),
+        ("file.package", "folder", json!({"name": "package"})),
     ] {
         let dir = TempDir::new("own-file-exports");
         let out = dir.join("out");
         std::fs::create_dir(&out).unwrap();
         params[key] = if key == "path" { json!(out.join("page.css")) } else { json!(out) };
         let mut s = session_with_assets();
-        let own = last_file(&exec(&mut s, id, params.clone()));
+        exec(&mut s, "document.save", json!({"path": dir.join("poster.vectorcraft")}));
+        let reply = exec(&mut s, id, params.clone());
+        // A package gives the names of its files without their folder.
+        let own = if id == "file.package" { out.join("package").join("poster.vectorcraft") } else { last_file(&reply) };
         let written = files_under(&out).len();
         assert!(written > 1 && own.starts_with(&out), "{id}: {written} files, the last one {}", own.display());
 

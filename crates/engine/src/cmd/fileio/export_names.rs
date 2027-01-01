@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use super::access::write_file;
-use super::{Encoded, EngineError, Result, Session, Value, json};
+use super::{Encoded, EngineError, ReadyFiles, Result, Session, Value, json};
 
 /// File-name parts for artboards `boards` of `doc`: the artboard's name with unsafe characters as
 /// `-`, `Artboard-N` when unnamed, and `-2`, `-3`… after a name already used (compared without
@@ -127,9 +127,9 @@ fn reply_fits(files: u64, again: u64, memory: Option<u64>) -> Result<()> {
 /// → the same with `dataBase64` and `{name, dataBase64}` rows, named after `name`. Every path is
 /// checked against the file access in force before the first file is written, so a path that
 /// check refuses writes none of them, and so does another program's version of the document's own
-/// file among them ([`super::own_file::may_replace`]). A write that fails after that check leaves the files
-/// written before it, and so does the refusal of a path that has come to lead to a file in
-/// `lossy` (as in [`super::access::write_export_file`]).
+/// file among them ([`super::own_file::may_replace`]). A write that fails after that check ends the export as
+/// [`ReadyFiles::write`] says, and so does the refusal of a path that has come to lead to a file in `lossy` (as in
+/// [`super::access::write_export_file`]).
 pub(super) fn write_encoded(
     path: Option<&str>,
     name: &str,
@@ -207,17 +207,18 @@ fn planned_writes<'a>(
 /// Write only the planned files, checking for a changed destination at each write.
 fn commit_writes(writes: Vec<PlannedWrite<'_>>, lossy: Option<(&super::LossySource, &str)>) -> Result<()> {
     let by_name = lossy.map(|(source, cmd)| (source.clone().writing(None), cmd));
-    for (path, bytes, linked, main) in writes {
+    let files = ReadyFiles::new(writes.into_iter().map(|(path, bytes, linked, main)| (path, bytes, (linked, main))));
+    let write = |path: &str, bytes: &[u8], (linked, main): (bool, bool)| {
         let lossy = if main { lossy } else { by_name.as_ref().map(|(source, cmd)| (source, *cmd)) };
         let write = || super::access::write_export_file(path, bytes, None, lossy);
-        if linked {
-            write_image_again(path, bytes, write)?;
-            note_image(path, bytes);
-        } else {
-            write()?;
+        if !linked {
+            return write();
         }
-    }
-    Ok(())
+        let written = write_image_again(path, bytes, write)?;
+        note_image(path, bytes);
+        Ok(written)
+    };
+    files.write(&[], write).map(drop)
 }
 
 /// Whether the file at `path` holds `bytes` already: a plain file of their size that is not

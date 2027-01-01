@@ -9,6 +9,7 @@ use crate::{DocState, EngineError, Session};
 /// The own files of the open documents, for a command that writes another kind of file to a path from its
 /// params. The documents share the versions they know of their files with it, so a command can write
 /// while it changes another part of the session.
+#[derive(Default)]
 pub(crate) struct OwnFiles(Vec<OwnFileCell>);
 
 impl OwnFiles {
