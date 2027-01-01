@@ -70,6 +70,33 @@ fn guides_follow_the_objects_a_paste_centers_on_a_point() {
     }
 }
 
+/// Guides pasted with an object have to fit within the largest coordinate too. When the object has room around the point
+/// and its guide does not, both go to the nearest place where they fit, as far apart as they were, and the reply has a
+/// warning.
+#[test]
+fn a_paste_at_a_point_keeps_its_guides_within_the_largest_coordinate() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 120}));
+    let rect = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [rect]}));
+    run(&mut s, "guide.select", json!({"indexes": [0], "toggle": true}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    let st = s.doc().unwrap();
+    let (limit, steps) = (st.doc.coord_limit(), st.history.undo.len());
+    // The guide is 100 pt right of the object's center.
+    let reply = run(&mut s, "edit.paste", json!({"center": [limit - 50.0, 150]}));
+    assert_eq!(reply["warnings"], json!([PASTE_NOT_CENTERED]));
+    let st = s.doc().unwrap();
+    let center = st.doc.bounds_of(&[NodeId(reply["ids"][0].as_u64().unwrap())], false).unwrap().center();
+    assert!((center.x - (limit - 100.0)).abs() < 0.01 && (center.y - 150.0).abs() < 1e-6, "{center:?}");
+    let at = guides(&s);
+    assert_eq!(at.len(), 1);
+    assert!(at[0].0 && (at[0].1 - center.x - 100.0).abs() < 1e-6 && at[0].1 <= limit, "{at:?}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+}
+
 #[test]
 fn guides_paste_in_place_onto_another_artboard_and_cut_removes_them() {
     let mut s = Session::new();
