@@ -2256,13 +2256,15 @@ pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: 
 }
 
 /// What `encode` makes of `doc` in the format `f`, with the warnings about what drawing it left out
-/// or drew another way. The document's links are looked for from `base`.
+/// or drew another way. Uses the drawing warnings reported by the format encoder when available.
+/// The document's links are looked for from `base`.
 fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: impl FnOnce() -> Result<Encoded>) -> Result<Encoded> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = crate::cmd::rasterfx::contour_counts();
     let left_out = crate::cmd::rasterfx::LeftOut::so_far();
     let uncut_before = uncut_strokes();
+    let cut_before = vectorcraft_brush::strokes_cut();
     let ((encoded, fallback), opened_clips) = crate::cmd::rasterfx::with_opened_clip_warning(|| with_lobe_fallback(encode));
     let mut enc = encoded?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
@@ -2305,6 +2307,9 @@ fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: im
         && !enc.warnings.iter().any(|note| note == w)
     {
         enc.warnings.push(w.into());
+    }
+    if !matches!(f.id, "vectorcraft" | "template" | "ai" | "ait" | "pdf" | "eps" | "svg" | "svgz") {
+        enc.add_warnings(crate::cmd::rasterfx::cut_brush_warning(cut_before));
     }
     // Formats that draw type: missing fonts come out in the fallback font. The encoders of PSD, PDF,
     // SVG, EPS and legacy .ai check the type they write themselves.

@@ -1306,7 +1306,7 @@ pub(super) fn editor_data(
 }
 
 /// [`encode_carrying`] modified at `modified` (Unix seconds) when given, instead of the time of
-/// writing, warning about art that stops short of the bleed when `bleed_check` is true.
+/// writing. Reports cuts in drawn brush strokes and checks the bleed when `bleed_check` is true.
 fn encode_carrying_at(
     cmd: &str,
     doc: &Document,
@@ -1316,6 +1316,7 @@ fn encode_carrying_at(
     native: impl FnOnce(&mut Vec<Note>) -> Result<Option<Vec<u8>>>,
     private: impl FnOnce(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
+    let cut_before = vectorcraft_brush::strokes_cut();
     // The pages and the editing copy draw no fill in an open path when Document Setup says so; the
     // native document keeps it.
     let hidden = doc.with_open_fills_hidden();
@@ -1480,6 +1481,9 @@ fn encode_carrying_at(
     if let Some(w) = uncut {
         super::encode::add_note(&mut notes, Note::loss(w));
     }
+    if let Some(w) = super::super::rasterfx::cut_brush_warning(cut_before) {
+        super::encode::add_note(&mut notes, Note::loss(w));
+    }
     notes.extend(r.setting_notes.into_iter().map(Note::setting));
     notes.extend(substituted.into_iter().map(Note::loss));
     Ok((r.bytes, notes))
@@ -1503,11 +1507,14 @@ fn write_pages(
     let doc = &*doc.without_template_sublayers();
     // The transparency flattener can extend an opaque image and its clip past the source art.
     // Select the artwork for raster effects after those edges have been generated.
-    let ((moved, flat), fallback) = with_lobe_fallback(|| {
+    let flatten = |doc: &Document| {
         let moved = moved_images(doc, &opts.settings);
         let flat = flatten_for(cmd, moved.as_ref().map_or(doc, |m| &m.doc), &opts.settings, p, regions);
         (moved, flat)
-    });
+    };
+    // The pages write the objects within 1 pt of their area.
+    let shown: Vec<_> = regions.iter().map(|r| r.inflate(1.0, 1.0)).collect();
+    let ((moved, flat), fallback) = with_lobe_fallback(|| super::export::counting_cuts_over(doc, &shown, hidden, || flatten(doc), flatten));
     let (flat, flattened, flat_notes) = flat?;
     vectorcraft_doc::cancel::check()?;
     let unflattened = moved.as_ref().map_or(doc, |m| &m.doc);

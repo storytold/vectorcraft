@@ -357,8 +357,8 @@ pub struct Raster {
     /// The outline of the pixels the art paints. It replaces `clip` only when `clip` outlines all the
     /// art, has more than [`MAX_GROWN_CONTOURS`] contours, and has at least as many anchors as this
     /// outline. A gapped image can have both outlines. The pixel outline can also clip an ink image.
-    /// It is `None` when the pixel outline has too many corners or more anchors than the `clip` it would
-    /// replace, and for an image that needs no pixel outline.
+    /// It is `None` when the pixel outline has too many corners, when it would replace `clip` but is empty
+    /// or has more anchors than `clip`, and for an image that needs no pixel outline.
     painted: Option<PathData>,
     /// Whether it holds art in a spot ink as process colors.
     mixed_spots: bool,
@@ -4322,8 +4322,9 @@ fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Aroun
     let dense_anchors = clip.as_ref().filter(|c| around.outlines_art && c.subpaths.len() > MAX_GROWN_CONTOURS).map(PathData::anchor_count);
     let left_out = vectorcraft_render::made_art_left_out();
     let (mut raster, coverage_bands) = draw_image(doc, art, rect, ppi, around, o)?;
-    // The painted pixels of all the art lie in its outline, so the simpler of the two clips the image.
-    let replaces_clip = |painted: &PathData| dense_anchors.is_some_and(|anchors| painted.anchor_count() <= anchors);
+    // The painted pixels of all the art lie in its outline, so the simpler of the two clips the image. Parts
+    // smaller than a pixel that run in opposite directions can cancel out, and then the art paints no pixel.
+    let replaces_clip = |painted: &PathData| dense_anchors.is_some_and(|anchors| (1..=anchors).contains(&painted.anchor_count()));
     if gapped {
         raster.painted = painted_pixels(doc, art, rect, ppi, coverage_bands, OUTLINE_CORNERS, o)?;
     } else if let Some(anchors) = dense_anchors
@@ -12523,6 +12524,29 @@ mod tests {
         let clip = r.clip.unwrap().to_bezpath();
         let clips_in = |x: f64, y: f64| craft_geom::Shape::winding(&clip, Point::new(x, y)) != 0;
         assert_eq!([clips_in(1.0, 1.0), clips_in(8.5, 8.5)], [true, false], "in a triangle and between four");
+    }
+
+    /// The bars across and down run in opposite directions, which cancel out in each pixel. The art then
+    /// paints no pixel, and its image keeps the clip.
+    #[test]
+    fn a_dense_clip_stays_when_the_art_paints_no_pixel() {
+        let bars = (0..1100).flat_map(|i| {
+            let at = f64::from(i) * 0.5;
+            let mut down = shapes::rectangle(Rect::new(at, 0.0, at + 0.25, 550.0));
+            down.reverse();
+            shapes::rectangle(Rect::new(0.0, at, 550.0, at + 0.25)).subpaths.into_iter().chain(down.subpaths)
+        });
+        let path = PathData::new(bars.collect());
+        assert!(path.subpaths.len() > MAX_GROWN_CONTOURS);
+        let rect = path.bounds().unwrap();
+        let mut d = Document::new(rect.width(), rect.height());
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(d.alloc_id(), path.clone(), look);
+        let around = Around { clip: Some(path), outlines_art: true, ..Default::default() };
+
+        let r = render_raster(&d, &[art], rect, 72.0, Some(around), &FlattenOptions::default()).unwrap();
+
+        assert_eq!((r.painted.is_none(), r.clip.is_some()), (true, true));
     }
 
     /// Two plates that take the name of one swatch become one plate with the ink of both.
