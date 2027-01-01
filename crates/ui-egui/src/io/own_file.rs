@@ -90,7 +90,7 @@ impl OwnTarget {
     fn unchecked(app: &VectorcraftApp, uid: u64, path: &str, answered: bool) -> Self {
         let target = Self::capture(app, uid, answered);
         // A write of the document still in progress may put the app's own file at `path` first.
-        if app.background.writes_for(uid) { Self { reached: Vec::new(), ..target } } else { target.reaching(path) }
+        if app.background.writes_for(uid) { target } else { target.reaching(path) }
     }
 
     /// The target for a write to `path` that is encoded next: when `path` leads to the document's file now,
@@ -399,28 +399,44 @@ mod tests {
     use super::*;
 
     /// Another program puts its file in the place of a hard link to the document's file while an export
-    /// through that link is encoded: automation's export is refused, and a person's goes on.
+    /// through that link is encoded, or after a person agreed to replace the link and before an export that starts while
+    /// another write of the document waits: automation's export is refused, and a person's goes on.
     #[test]
     fn an_export_compares_the_file_in_the_place_of_a_hard_link() {
+        use crate::background::{Kind, Waits, queue_for};
+
         let folder = vectorcraft_testkit::TempDir::new("own-target-hard-link");
         let (own, link) = (folder.join("own.svg"), folder.join("link.svg"));
         let path = link.to_string_lossy().into_owned();
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
         app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
         app.run("document.save", json!({"path": own.to_string_lossy()})).unwrap();
-        let uid = app.session.active().map(|st| st.uid);
-        for automated in [true, false] {
+        let uid = app.session.active().unwrap().uid;
+        let replace = || {
+            std::fs::remove_file(&link).unwrap();
+            std::fs::write(&link, "another program's version").unwrap();
+        };
+        for (automated, agreed) in [(true, false), (false, false), (true, true), (false, true)] {
             let _ = std::fs::remove_file(&link);
             std::fs::hard_link(&own, &link).unwrap();
             let target = crate::file_asks::as_automated(&mut app, automated, |app| {
-                let reached = before_export(app, uid, Some(&path));
-                std::fs::remove_file(&link).unwrap();
-                std::fs::write(&link, "another program's version").unwrap();
-                for_export(app, uid, &path, reached.as_ref()).map(drop)
+                if agreed {
+                    return approving(app, &path, |app| {
+                        replace();
+                        queue_for(app, uid, Waits::Document, Kind::Export, String::new(), |_| Ok(json!({})));
+                        let reached = before_export(app, Some(uid), Some(&path));
+                        let target = for_export(app, Some(uid), &path, reached.as_ref()).map(drop);
+                        assert!(app.background.writes_for(uid), "the other write still waits, automated: {automated}");
+                        target
+                    });
+                }
+                let reached = before_export(app, Some(uid), Some(&path));
+                replace();
+                for_export(app, Some(uid), &path, reached.as_ref()).map(drop)
             });
             match target {
-                Ok(()) => assert!(!automated, "automation's export replaces the file"),
-                Err(e) => assert!(automated && e.contains(vectorcraft_engine::CHANGED_ON_DISK), "automated: {automated}, {e}"),
+                Ok(()) => assert!(!automated, "automation's export replaces the file, agreed: {agreed}"),
+                Err(e) => assert!(automated && e.contains(vectorcraft_engine::CHANGED_ON_DISK), "automated: {automated}, agreed: {agreed}, {e}"),
             }
         }
     }
@@ -585,6 +601,40 @@ mod tests {
         assert!(target().is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)));
     }
 
+    /// The drawing that another program writes to the document's file.
+    const OTHER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="9" height="9"/></svg>"#;
+
+    /// A save in the background tells what it wrote only after a Revert has read the file. Its end decides which of the
+    /// two versions is the document's: the save's when it is there then, and else the one that was read. The other one
+    /// counts as another program's when it is there later.
+    #[test]
+    fn the_end_of_a_save_decides_between_its_version_and_the_one_read_meanwhile() {
+        let saved = "the save's version";
+        // What is in the file at the end of the save, and the version that is the document's from then on.
+        for (at_the_end, known) in [(OTHER, OTHER), (saved, saved), ("a third version", OTHER)] {
+            let folder = vectorcraft_testkit::TempDir::new("own-target-end-of-save");
+            let own = folder.join("own.svg");
+            let path = own.to_string_lossy().into_owned();
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+            app.run("document.save", json!({"path": path})).unwrap();
+            let uid = app.session.active().unwrap().uid;
+            let began = FileMoment::now();
+            std::fs::write(&own, OTHER).unwrap();
+            app.run("file.revert", json!({"confirmed": true})).unwrap();
+            std::fs::write(&own, saved).unwrap();
+            let wrote = OwnFile::just_written(&path, craft::platform::watch::content_digest(saved.as_bytes())).unwrap();
+            std::fs::write(&own, at_the_end).unwrap();
+            app.session.note_own_file(uid, &path, wrote, began);
+            app.session.settle_own_file(uid);
+            let changed = [OTHER, saved].map(|later| {
+                std::fs::write(&own, later).unwrap();
+                app.session.active().unwrap().own_file().unwrap().changed()
+            });
+            assert_eq!(changed, [known != OTHER, known != saved], "at the end: {at_the_end}");
+        }
+    }
+
     /// The app knows what a save in the background wrote only once its writer returns. A Revert meanwhile reads
     /// the version that another program put in the place of the save's, or the one before the save puts its own
     /// in place. Either way the next save replaces the version that came last, and no later one.
@@ -592,7 +642,6 @@ mod tests {
     fn a_save_and_a_revert_meanwhile_count_in_the_order_of_the_file() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        const OTHER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="9" height="9"/></svg>"#;
         for (writes_first, automated) in [(true, false), (true, true), (false, false), (false, true)] {
             let about = format!("the save writes first: {writes_first}, automated: {automated}");
             let folder = vectorcraft_testkit::TempDir::new("own-target-revert-meanwhile");
@@ -735,9 +784,12 @@ mod tests {
     const THEIRS: &str = "another program's version";
     const LATER: &str = "a later version of the other program";
 
+    /// What a helper of these tests gives, or the error that stopped it.
+    type Made<T> = Result<T, Box<dyn std::error::Error>>;
+
     /// An app whose save panels the test answers, with a document that has its file at `own`. Another program writes
     /// [`LATER`] to the file `late` just before the app writes there.
-    fn picking(own: &std::path::Path, late: Option<&std::path::Path>) -> (VectorcraftApp, crate::testing::picks::Picker) {
+    fn picking(own: &std::path::Path, late: Option<&std::path::Path>) -> Made<(VectorcraftApp, crate::testing::picks::Picker)> {
         let late = late.map(std::path::Path::to_path_buf);
         let write: crate::background::SharedWriteFn = std::sync::Arc::new(move |path: &str, bytes: &[u8]| {
             let path = std::path::Path::new(path);
@@ -757,17 +809,18 @@ mod tests {
         app.session.prefs.background_export = true;
         app.session.prefs.background_save = true;
         let picker = crate::testing::picks::scripted(&mut app);
-        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
-        app.run("shape.rectangle", json!({"x": 5, "y": 5, "width": 20, "height": 20})).unwrap();
-        app.run("document.save", json!({"path": own.to_string_lossy()})).unwrap();
-        (app, picker)
+        app.run("file.new", json!({"width": 50, "height": 50}))?;
+        app.run("shape.rectangle", json!({"x": 5, "y": 5, "width": 20, "height": 20}))?;
+        app.run("document.save", json!({"path": own.to_string_lossy()}))?;
+        Ok((app, picker))
     }
 
     /// The document was read from its file `own`, and reading it left something out.
-    fn read_with_losses(app: &mut VectorcraftApp, own: &std::path::Path) {
-        let st = app.session.doc_mut().unwrap();
+    fn read_with_losses(app: &mut VectorcraftApp, own: &std::path::Path) -> Made<()> {
+        let st = app.session.doc_mut()?;
         st.imported_from = Some(own.to_string_lossy().into_owned());
         st.import_losses = vec!["hidden layers".into()];
+        Ok(())
     }
 
     /// Presses OK in the one dialog that is open, as automation or as a person, and ends what it starts.
@@ -780,16 +833,17 @@ mod tests {
 
     /// Automation runs `id`, which opens a save panel, and a person answers the panel with `path`. Automation also
     /// presses OK in Export As, which comes before the panel.
-    fn answer_panel(app: &mut VectorcraftApp, picker: &crate::testing::picks::Picker, id: &str, params: &Value, path: &std::path::Path) {
+    fn answer_panel(app: &mut VectorcraftApp, picker: &crate::testing::picks::Picker, id: &str, params: &Value, path: &std::path::Path) -> Made<()> {
         let reply = crate::file_asks::as_automated(app, true, |app| app.run(id, params.clone()));
         if id == "file.exportAs" {
             press_ok(app, true, id);
         }
         assert_eq!(picker.requests().len(), 1, "{id} {params} opens a save panel: {reply:?}, {}", app.ui.status);
         picker.answer_saved(&path.to_string_lossy(), None);
-        let ctx = app.ui_ctx.clone().unwrap();
+        let ctx = app.ui_ctx.clone().ok_or("the app has no window")?;
         crate::testing::picks::poll(app, &ctx);
         crate::background::wait_all(app);
+        Ok(())
     }
 
     /// A person agrees in the save panel of automation's export or save to replace the document's file, which another
@@ -809,15 +863,15 @@ mod tests {
             for later in [false, true] {
                 let folder = vectorcraft_testkit::TempDir::new("own-target-panel");
                 let (own, file) = (folder.join("own.svg"), folder.join(name));
-                let (mut app, picker) = picking(&own, later.then_some(file.as_path()));
+                let (mut app, picker) = picking(&own, later.then_some(file.as_path())).unwrap();
                 if file != own {
                     // An export in another format replaces the drawing only when reading it left something out.
                     std::fs::hard_link(&own, &file).unwrap();
-                    read_with_losses(&mut app, &own);
+                    read_with_losses(&mut app, &own).unwrap();
                 }
                 // In place, so that the link leads to it too.
                 std::fs::write(&own, THEIRS).unwrap();
-                answer_panel(&mut app, &picker, id, &params, &file);
+                answer_panel(&mut app, &picker, id, &params, &file).unwrap();
                 let there = std::fs::read(&file).unwrap();
                 let found = (there == LATER.as_bytes(), there == THEIRS.as_bytes());
                 assert_eq!(found, (later, false), "{id} {params}, a later version: {later}: {}", app.ui.status);
@@ -839,14 +893,15 @@ mod tests {
     }
 
     /// Leaves an earlier file at the name of the image that an SVG export of the drawing writes beside `own`.
-    fn leave_an_image(app: &mut VectorcraftApp, own: &std::path::Path) {
-        app.run("object.rasterize", json!({"ppi": 72})).unwrap();
+    fn leave_an_image(app: &mut VectorcraftApp, own: &std::path::Path) -> Made<()> {
+        app.run("object.rasterize", json!({"ppi": 72}))?;
         let copies = own.with_file_name("copies");
-        std::fs::create_dir(&copies).unwrap();
-        let copy = json!({"path": copies.join(own.file_name().unwrap()).to_string_lossy(), "images": "link"});
-        let copy = app.session.execute("document.export", &copy).unwrap();
-        let image = std::path::PathBuf::from(copy["linked"][0].as_str().unwrap());
-        std::fs::write(own.with_file_name(image.file_name().unwrap()), "an earlier file").unwrap();
+        std::fs::create_dir(&copies)?;
+        let copy = json!({"path": copies.join("own.svg").to_string_lossy(), "images": "link"});
+        let copy = app.session.execute("document.export", &copy)?;
+        let image = copy["linked"][0].as_str().and_then(|image| std::path::Path::new(image).file_name()).ok_or("the copy has no linked image")?;
+        std::fs::write(own.with_file_name(image), "an earlier file")?;
+        Ok(())
     }
 
     /// Another program writes the document's file again while an export asks something after the save panel. That version
@@ -874,18 +929,18 @@ mod tests {
                 let folder = vectorcraft_testkit::TempDir::new("own-target-question");
                 let own = folder.join(if answer == "own.pdf" { "own.pdf" } else { "own.svg" });
                 let file = if answer == "own" { own.clone() } else { folder.join(answer) };
-                let (mut app, picker) = picking(&own, None);
+                let (mut app, picker) = picking(&own, None).unwrap();
                 if file != own {
                     std::fs::hard_link(&own, &file).unwrap();
                 }
                 if asks.contains(&Asks::Losses) {
-                    read_with_losses(&mut app, &own);
+                    read_with_losses(&mut app, &own).unwrap();
                 }
                 if asks == [Asks::Image] {
-                    leave_an_image(&mut app, &own);
+                    leave_an_image(&mut app, &own).unwrap();
                 }
                 std::fs::write(&own, THEIRS).unwrap();
-                answer_panel(&mut app, &picker, id, &params, &folder.join(answer));
+                answer_panel(&mut app, &picker, id, &params, &folder.join(answer)).unwrap();
                 assert_eq!(std::fs::read_to_string(&file).unwrap(), THEIRS, "{what}: nothing is written before the question");
                 if changed {
                     // A new file in the place of the one there, which can be a link: most programs save so.

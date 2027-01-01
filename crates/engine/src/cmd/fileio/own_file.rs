@@ -331,8 +331,9 @@ impl OwnFileCell {
         self.read = Known::new(file, began);
     }
 
-    /// Ends the overlap of the version read and the one written: the one that is there now counts as read or
-    /// written now. When the other one is there again later, another program put it there.
+    /// Ends the overlap of the version read and the one written. The one written counts as written now when it is
+    /// there, and else the one that the art was read from as read now. When the other one is there later, another
+    /// program put it there.
     fn settle(&mut self) {
         let now = FileMoment::now();
         let written = self.written().clone();
@@ -341,12 +342,11 @@ impl OwnFileCell {
         }
         // Also where automation may not write, which would count either version as there.
         let is_there = |known: &Known| crate::file_access::unconfined(|| known.is_there());
-        if is_there(&self.read) {
-            self.note_read(self.read.file.clone(), now);
-        } else if is_there(&written)
-            && let Some(file) = written.file
-        {
+        let wrote_later = !is_there(&self.read) && is_there(&written);
+        if let Some(file) = written.file.filter(|_| wrote_later) {
             self.set(file, now);
+        } else if self.read.file.is_some() {
+            self.note_read(self.read.file.clone(), now);
         }
     }
 }
@@ -381,8 +381,8 @@ impl Session {
         st.own_file.set(OwnFile { path: own, ..written }, began);
     }
 
-    /// Ends a write of document `uid` in the background. When the app read the document's file meanwhile, the
-    /// version that is there now is the later one from now on.
+    /// Ends a write of document `uid` in the background. When the app read the document's file meanwhile, this
+    /// decides for good which of the two versions came later ([`OwnFileCell::get`]).
     pub fn settle_own_file(&mut self, uid: u64) {
         if let Some(st) = self.document_mut(uid) {
             st.own_file.settle();
