@@ -2011,6 +2011,22 @@ fn profile_names_are_checked_and_editing_needs_the_folder() {
     assert!(r.get("profile").is_none() && r.get("profileError").is_none(), "{r}");
 }
 
+/// A profile is opened by its path as text. Where the folder's path is not valid Unicode, editing one writes
+/// nothing and says why.
+#[test]
+fn editing_a_profile_needs_a_folder_whose_path_is_text() {
+    #[cfg(unix)]
+    let name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(b"Profiles-\xff".to_vec());
+    #[cfg(windows)]
+    let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+    let root = vectorcraft_testkit::TempDir::new("newdoc-profiles-not-text");
+    let mut s = Session::new();
+    s.attach_new_doc_profiles(root.join(name));
+    let e = s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap_err().to_string();
+    assert!(e.contains("not valid Unicode"), "{e}");
+    assert_eq!(std::fs::read_dir(&*root).unwrap().count(), 0, "no folder is made");
+}
+
 #[test]
 fn a_new_document_keeps_the_cmyk_profile_its_profile_document_carried() {
     // Opening it registers a profile, which changes the generation other tests read.

@@ -160,7 +160,7 @@ pub fn templates_dialog_folder(prefs: &Prefs) -> Option<String> {
     if !folder.is_dir() {
         // Best effort: a folder that can't be made (or automation may not write) leaves the
         // nearest one that exists.
-        let _ = super::create_dir(&folder.to_string_lossy());
+        let _ = super::create_dir(&folder);
     }
     folder.ancestors().find(|a| a.is_dir()).map(|a| a.to_string_lossy().into_owned()).or_else(home_folder)
 }

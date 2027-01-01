@@ -678,7 +678,8 @@ fn read_linked_file(path: &str) -> Option<FileRead> {
     }
     // When the file has another stamp now, it was changed or replaced during the read, and its time may not be
     // that of these bytes.
-    let unchanged = |stamp: &crate::SourceStamp| stamp.size == bytes.len() as u64 && fileio::source_stamp(path) == Some(*stamp);
+    let unchanged =
+        |stamp: &crate::SourceStamp| stamp.size == bytes.len() as u64 && fileio::source_stamp(path).is_some_and(|now| now.unchanged_since(stamp));
     let modified = stamp.filter(unchanged).and_then(|stamp| stamp.link_time);
     Some(FileRead { bytes: Arc::new(bytes), hash: OnceCell::new(), modified })
 }
@@ -2904,11 +2905,14 @@ mod tests {
         file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)).unwrap();
     }
 
-    /// Once the bytes of the next linked file have been read, writes `bytes` to the file at `path`, with a time
-    /// before that of the files of these tests.
-    fn write_during_the_next_read(path: &str, bytes: &[u8]) {
-        let (path, bytes) = (path.to_owned(), bytes.to_vec());
-        super::DURING_LINKED_READ.set(Some(Box::new(move || write_at(&path, &bytes, 999_999_990))));
+    /// Once the bytes of the next linked file have been read, puts another file in its place at `path`: one
+    /// that holds `bytes` and has the time `seconds` after the Unix epoch.
+    fn replace_during_the_next_read(path: &str, bytes: &[u8], seconds: u64) {
+        let (path, other, bytes) = (path.to_owned(), format!("{path}.new"), bytes.to_vec());
+        super::DURING_LINKED_READ.set(Some(Box::new(move || {
+            write_at(&other, &bytes, seconds);
+            std::fs::rename(&other, &path).unwrap();
+        })));
     }
 
     /// A placed document in an output links to the file that was read for it with the time that the file had
@@ -2943,7 +2947,7 @@ mod tests {
             drop(output);
 
             write_at(&path, &bytes, 1_000_000_000);
-            write_during_the_next_read(&path, &other);
+            replace_during_the_next_read(&path, &other, 999_999_990);
             let _output = OutputReads::begin();
             let replaced = prepared();
             assert_eq!(std::fs::read(&path).unwrap(), other, "the file was replaced during the read");
@@ -2952,7 +2956,8 @@ mod tests {
     }
 
     /// The file that an output keeps has the time of its own read, for the document model and for the search
-    /// for a copy too. It has none when another file of the same size took its place before the read ended.
+    /// for a copy too. It has none when another file of the same size took its place before the read ended, on
+    /// Unix also when that file has the same time.
     #[test]
     fn a_file_kept_for_an_output_has_the_time_of_its_read() {
         use vectorcraft_doc::placed_document::file_read_for_output;
@@ -2978,17 +2983,19 @@ mod tests {
             assert!(found.is_some(), "the copy has the same bytes");
         };
         let again = || assert_eq!(super::read_file_again(&placed).as_ref(), Some(&wanted));
+        let same_time = cfg!(unix).then_some((Some(1_000_000_000), None));
         for (what, read) in [("read again", &again as &dyn Fn()), ("a copy", &as_copy)] {
-            for (during, time) in [(None, Some(1_000_000_000_000)), (Some(b"other"), None)] {
+            // The time of the file that takes its place, when one does, and the time of the kept file.
+            for (other, time) in [(None, Some(1_000_000_000_000)), (Some(999_999_990), None)].into_iter().chain(same_time) {
                 write_at(&path, &wanted, 1_000_000_000);
-                if let Some(other) = during {
-                    write_during_the_next_read(&path, other);
+                if let Some(seconds) = other {
+                    replace_during_the_next_read(&path, b"other", seconds);
                 }
                 let _output = OutputReads::begin();
                 read();
                 let at = crate::cmd::fileio::document_path(&path, None).unwrap();
                 let kept = file_read_for_output(&at).expect("the output keeps the file");
-                assert_eq!((&kept.bytes, kept.modified), (&wanted, time), "{what}, replaced: {}", during.is_some());
+                assert_eq!((&kept.bytes, kept.modified), (&wanted, time), "{what}, replaced by a file of the time {other:?}");
             }
         }
     }

@@ -98,6 +98,12 @@ impl SourceStamp {
         let id = None;
         Self { id, ..Self::new(metadata.len(), metadata.modified().ok()) }
     }
+
+    /// Whether the file is still the one that had the stamp `earlier`, without a change. On Unix, this also
+    /// tells another file of the same size and time.
+    pub(crate) fn unchanged_since(&self, earlier: &Self) -> bool {
+        self == earlier && self.id == earlier.id
+    }
 }
 
 impl SourceFile {

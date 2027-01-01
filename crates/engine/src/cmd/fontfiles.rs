@@ -424,9 +424,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     for f in &files {
         crate::file_access::check_read(f).map_err(EngineError::Other)?;
     }
-    // VectorCraft's own Fonts folder: no automation root applies to it.
-    crate::file_access::unconfined(|| super::fileio::create_dir(&dir.to_string_lossy()))?;
-    let report = copy_into(&files, dir);
+    let report = copy_into_own(&files, dir)?;
     // The caller sees the Fonts folder and the copies in it only where its read roots reach.
     let readable = |p: &Path| crate::file_access::current().is_none() || p.to_str().is_some_and(|p| crate::file_access::check_read(p).is_ok());
     let pairs = |v: &[(PathBuf, PathBuf)]| v.iter().map(|(from, to)| json!({ "from": from.to_string_lossy(), "to": shown(to) })).collect::<Vec<_>>();
@@ -482,6 +480,13 @@ fn add_font_files_includes_the_rescan_warning_in_the_copy_report() {
         include_rescan_result(&mut out, &scan);
         assert!(out.get("warning").is_none());
     }
+}
+
+/// [`copy_into`] VectorCraft's own Fonts folder `dir`, which is made when it isn't there. No automation root
+/// applies to making it.
+pub(crate) fn copy_into_own(files: &[PathBuf], dir: &Path) -> Result<CopyReport> {
+    crate::file_access::unconfined(|| super::fileio::create_dir(dir))?;
+    Ok(copy_into(files, dir))
 }
 
 /// Copy `files` into `dir`, never replacing a file there ([`super::fileio::copy_new`]): the names

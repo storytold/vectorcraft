@@ -385,7 +385,7 @@ impl Libraries {
                 return Err(EngineError::Other(e.to_string()).into());
             }
             if let Some(dir) = std::path::Path::new(&path).parent() {
-                fileio::create_dir(&dir.to_string_lossy())?;
+                fileio::create_dir(dir)?;
             }
             match fileio::write_file_leaving(&path, &bytes, None) {
                 Err(e) if e.left == fileio::Left::Written => log::warn!("{}", e.error),

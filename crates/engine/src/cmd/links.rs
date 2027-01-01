@@ -871,7 +871,8 @@ pub(crate) fn keep_time_read(link: &mut LinkInfo, read: Option<crate::SourceStam
 
 fn keep_time_read_with(link: &mut LinkInfo, read: Option<crate::SourceStamp>, current: impl FnOnce(&str) -> Option<crate::SourceStamp>) {
     let time = read.filter(|stamp| link.size == Some(stamp.size)).and_then(|stamp| stamp.link_time);
-    if link.modified.is_some() && (link.modified != time || current(&link.path) != read) {
+    let unchanged = |path: &str| current(path).zip(read).is_some_and(|(now, read)| now.unchanged_since(&read));
+    if link.modified.is_some() && (link.modified != time || !unchanged(&link.path)) {
         link.modified = None;
     }
 }
@@ -8646,7 +8647,16 @@ mod tests {
             }
             set_time(&path, 1_700_000_005, 0);
             assert_eq!(time(stamp), None, "{name}: replaced since the read");
-            assert_eq!(time(crate::SourceFile::stamp_of(&path)), Some(1_700_000_005_000), "{name}: read again");
+            let stamp = crate::SourceFile::stamp_of(&path);
+            assert_eq!(time(stamp), Some(1_700_000_005_000), "{name}: read again");
+            // On other systems, a stamp has no identity.
+            if cfg!(unix) {
+                let other = dir.file("other");
+                write(&other, &bytes);
+                set_time(&other, 1_700_000_005, 0);
+                std::fs::rename(&other, &path).unwrap();
+                assert_eq!(time(stamp), None, "{name}: replaced by a file of the same size and time");
+            }
         }
     }
 

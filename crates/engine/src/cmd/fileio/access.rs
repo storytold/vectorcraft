@@ -842,16 +842,20 @@ pub(crate) fn same_contents(_: &str, _: vectorcraft_doc::source::Source<'_>) -> 
     Ok(false)
 }
 
-/// The first `max` bytes of the file at `path` (all of it when it is shorter). Anything but a
-/// regular file (a folder, a pipe, a device) is refused, also through a link.
+/// The first `max` bytes of the file at `path` (all of it when it is shorter), in a buffer without spare
+/// room. Anything but a regular file (a folder, a pipe, a device) is refused, also through a link.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>> {
     use std::io::Read;
     may_read(path)?;
-    if !std::fs::metadata(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?.is_file() {
+    let metadata = std::fs::metadata(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    if !metadata.is_file() {
         return Err(EngineError::Other(format!("{path}: not a file")));
     }
+    // Reading grows the buffer only when the file is longer than its size says.
+    let len = usize::try_from(metadata.len()).map_or(max, |len| len.min(max));
     let mut out = vec![];
+    out.try_reserve_exact(len).map_err(|_| EngineError::Other(format!("{path}: {}", SourceError::Memory)))?;
     std::fs::File::open(path).and_then(|f| f.take(max as u64).read_to_end(&mut out)).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     Ok(out)
 }
@@ -1305,9 +1309,10 @@ pub(super) fn write_save_file_noted(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn create_dir(path: &str) -> Result<()> {
+pub(crate) fn create_dir(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Result<()> {
     may_write(path)?;
-    std::fs::create_dir_all(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    let path = path.as_ref();
+    std::fs::create_dir_all(path).map_err(|e| EngineError::Other(format!("{}: {e}", path.display())))
 }
 
 /// [`create_dir`], and whether this call made the folder itself in an existing one. `false` for a
@@ -1703,8 +1708,8 @@ pub fn write_file_with(path: &str, _: &mut dyn FnMut(&mut dyn std::io::Write) ->
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn create_dir(path: &str) -> Result<()> {
-    Err(no_fs(path))
+pub(crate) fn create_dir(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Result<()> {
+    Err(no_fs(&path.as_ref().to_string_lossy()))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1763,6 +1768,19 @@ mod tests {
         assert_eq!(read(0, 16, 16, 18, b"ab").as_deref(), Ok(b"xxxxxxxxxxxxxxxxab".as_slice()));
         assert_eq!(read(0, 16, 4, 16, b"abcdefghijkl").as_deref(), Ok(b"xxxxabcdefghijkl".as_slice()));
         assert_eq!(read(0, 16, 16, 16, b"").as_deref(), Ok(b"xxxxxxxxxxxxxxxx".as_slice()));
+    }
+
+    /// The start of a file, or all of it, is read into a buffer of its length.
+    #[test]
+    fn the_start_of_a_file_is_read_without_spare_room() {
+        let dir = vectorcraft_testkit::TempDir::new("access-file-head");
+        let path = dir.join("art.bin");
+        std::fs::write(&path, [7_u8; 100]).unwrap();
+        let read = |max| {
+            let bytes = read_file_head(path.to_str().unwrap(), max).unwrap();
+            (bytes.len(), bytes.capacity())
+        };
+        assert_eq!([read(1_000), read(100), read(50)], [(100, 100), (100, 100), (50, 50)]);
     }
 
     /// A file another app puts at the path as soon as a save is in place is not described as the

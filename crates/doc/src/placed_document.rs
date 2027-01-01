@@ -1230,7 +1230,7 @@ pub struct ReadForOutput {
     files: HashMap<String, LinkedFile>,
     /// The addresses of the buffers of `files`: one that several paths share counts once.
     buffers: HashSet<usize>,
-    /// The size of the buffers.
+    /// The size of the buffers, with their spare room.
     bytes: usize,
 }
 
@@ -1252,7 +1252,7 @@ impl ReadForOutput {
             return;
         }
         let buffer = Arc::as_ptr(&file.bytes) as usize;
-        let added = if self.buffers.contains(&buffer) { 0 } else { file.bytes.len() };
+        let added = if self.buffers.contains(&buffer) { 0 } else { file.bytes.capacity() };
         let bytes = self.bytes.saturating_add(added);
         if bytes <= most {
             self.bytes = bytes;
@@ -1720,7 +1720,7 @@ struct Keeping {
     files: BTreeMap<(String, String), Arc<Vec<u8>>>,
     /// The counted buffers. Weak references keep their allocation addresses reserved.
     buffers: HashMap<*const Vec<u8>, Weak<Vec<u8>>>,
-    /// The total size of the buffers and the art of each kept read.
+    /// The total size of the buffers, with their spare room, and the art of each kept read.
     bytes: usize,
 }
 
@@ -1730,7 +1730,7 @@ impl Keeping {
         let entry = self.buffers.entry(Arc::as_ptr(buffer));
         let mut bytes = self.bytes.saturating_add(art_bytes);
         if matches!(&entry, std::collections::hash_map::Entry::Vacant(_)) {
-            bytes = bytes.saturating_add(buffer.len());
+            bytes = bytes.saturating_add(buffer.capacity());
         }
         if bytes > KEPT_BYTES {
             return false;
@@ -6627,19 +6627,26 @@ pub(crate) mod tests {
         assert_eq!(std::thread::scope(|threads| threads.spawn(there).join()).unwrap(), (first, Some(7)));
     }
 
-    /// The files kept for an output take at most the bytes given for them. Paths whose files share one
-    /// buffer count it once.
+    /// The files kept for an output take at most the bytes given for them, with the spare room of their buffers,
+    /// and there are at most [`MAX_UNREADABLE`]. Paths whose files share one buffer count it once.
     #[test]
     fn the_files_kept_for_an_output_are_limited() {
         let file = |size: usize| LinkedFile { bytes: Arc::new(vec![0; size]), hash: String::new(), modified: None };
         let shared = file(4);
+        let roomy = LinkedFile { bytes: Arc::new(Vec::with_capacity(7)), ..file(0) };
         let mut kept = ReadForOutput::default();
-        for (path, file) in [("a", shared.clone()), ("b", file(7)), ("c", shared), ("d", file(6)), ("e", file(1))] {
+        for (path, file) in [("a", shared.clone()), ("b", file(7)), ("c", shared), ("roomy", roomy), ("d", file(6)), ("e", file(1))] {
             kept.keep(10, path, file);
         }
         let mut paths: Vec<&str> = kept.files.keys().map(String::as_str).collect();
         paths.sort_unstable();
         assert_eq!((paths, kept.bytes), (vec!["a", "c", "d"], 10));
+
+        let mut many = ReadForOutput::default();
+        for i in 0..=MAX_UNREADABLE {
+            many.keep(10, &format!("file-{i}"), file(0));
+        }
+        assert_eq!(many.files.len(), MAX_UNREADABLE);
     }
 
     /// Run `work` on another thread while this one holds the turn to read file `key`, until `work` waits
@@ -10686,11 +10693,11 @@ pub(crate) mod tests {
         files.iter().for_each(|(p, _)| cache().remove(&p.key, false));
     }
 
-    /// A measurement stops holding files once they take [`KEPT_BYTES`].
+    /// A measurement stops holding files once they take [`KEPT_BYTES`], with the spare room of their buffers.
     #[test]
     fn a_measurement_holds_at_most_so_many_bytes() {
         let buffer = Arc::new(vec![0; 2]);
-        let other = Arc::new(vec![0; 2]);
+        let other = Arc::new(Vec::with_capacity(2));
         for [first, second] in [[0, 1], [1, 0]] {
             let mut keeping = Keeping { bytes: KEPT_BYTES - 4, ..Keeping::default() };
             assert!(keeping.take(&buffer, first));

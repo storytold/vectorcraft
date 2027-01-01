@@ -100,6 +100,20 @@ fn copying_never_replaces_a_file() {
     assert!(!dest.join("huge.otf").exists() && !dest.join("folder.otf").exists());
 }
 
+/// The Fonts folder is made at its own path, also when that is not valid UTF-8, and the fonts are copied there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fonts_folder_whose_name_is_not_text_is_made() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (_dir, root) = folder("not-text");
+    let file = root.join("a.otf");
+    std::fs::write(&file, b"font").unwrap();
+    let fonts = root.join(std::ffi::OsStr::from_bytes(b"Fonts-\xff"));
+    let r = fontfiles::copy_into_own(std::slice::from_ref(&file), &fonts).unwrap();
+    assert_eq!((r.copied, r.skipped), (vec![(file, fonts.join("a.otf"))], vec![]));
+    assert_eq!(std::fs::read(fonts.join("a.otf")).unwrap(), b"font");
+}
+
 /// A copy asks the write guard for its own path, as each other write does.
 #[test]
 fn a_write_guard_keeps_a_font_out_of_the_folder() {

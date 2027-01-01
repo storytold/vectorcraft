@@ -66,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Profile",
             [],
             None,
-            "{name: a built-in category of file.newPresets (not Recent or Saved)} open the category's New Document profile as a document to edit (File › Save keeps the changes for the next file.new); a category without a profile file gets the shipped profile written first; an error when its file is a link or a folder, which file.new does not read either; under automation roots it needs write and read access to the file, and an error names the file by its file name outside the read roots → document.open's result",
+            "{name: a built-in category of file.newPresets (not Recent or Saved)} open the category's New Document profile as a document to edit (File › Save keeps the changes for the next file.new); a category without a profile file gets the shipped profile written first; an error when its file is a link or a folder, which file.new does not read either, or when the folder's path is not valid Unicode; under automation roots it needs write and read access to the file, and an error names the file by its file name outside the read roots → document.open's result",
             always,
             edit_profile
         ),
@@ -1358,8 +1358,11 @@ fn edit_profile(s: &mut Session, p: &Value) -> Result<Value> {
     let name = profile_name(p.get("name").unwrap_or(&Value::Null), C)?;
     let file = writable_profile(s, name, C)?;
     let path = file.to_string_lossy().to_string();
-    // document.open reads it next: a profile it can't open is not written either.
+    // document.open reads it next, by its path as text: a profile it can't open is not written either.
     crate::file_access::check_read(&file).map_err(|e| profile_error(e, &path))?;
+    if file.to_str().is_none() {
+        return Err(profile_error(format!("{path}: the folder's path is not valid Unicode"), &path));
+    }
     match profile_file(&file) {
         ProfileFile::Plain => {}
         // file.new does not read a link or a folder, so it is not opened as the profile either.
