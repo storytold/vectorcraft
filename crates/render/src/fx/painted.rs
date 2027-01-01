@@ -1,13 +1,14 @@
 //! What the raster effects around the art of an object go by besides its pixels: the room that the art
 //! takes, and the box of what it paints.
 
-use super::bounds::{cull_bounds, dotted, drawn_box, draws_in_outline, holds_outlined_layer, node_bezpath, tight_bounds_each};
-use super::brush_reach::brush_art_bounds_before_raster;
+use super::bounds::{cull_bounds, dotted, drawn_box, draws_in_outline, holds_outlined_layer, holds_view_items, node_bezpath, tight_bounds_each};
+use super::brush_reach::{before_raster, brush_art_bounds_each};
 use super::entries::Content;
 use super::predicates::{has_object_fx, is_container, keeps_undrawn};
 use super::{Affine, Arc, Node, NodeKind, PixelFx, RasterFx, Rect, SymbolBoxes, effects};
 use crate::node_checks::may_draw;
 use crate::placed_document::{LayerMode, enter_layer};
+use crate::view_items::ViewItems;
 use craft_geom::union_opt;
 use vectorcraft_effects::preview::clip_region_box;
 
@@ -15,24 +16,25 @@ use vectorcraft_effects::preview::clip_region_box;
 pub(super) const AROUND_REACH: f64 = 2.0;
 
 /// `n`, a group or layer, without the members that paint nothing in it and in the groups and layers in
-/// it: those that are hidden, `left_out` of the frame, at 0% opacity or without paint ([`may_draw`]). In a
+/// it: those that are hidden, ruler guides, and those at 0% opacity or without paint ([`may_draw`]). In a
 /// group with effects or paint of its own, and where a layer with its Preview off draws outlines, which
-/// need no paint, only the first two go. `None` when `n` keeps all of them, as one whose own effects read
-/// them does ([`keeps_undrawn`]).
-pub(super) fn without_idle(symbols: &SymbolBoxes, n: &Node, left_out: &impl Fn(&Node) -> bool) -> Option<Node> {
+/// need no paint, only the first two go. Paths made into guides and template layers stay, also where the
+/// frame leaves them out, so that an export draws the patterns as the screen does. `None` when `n` keeps
+/// all members, as one whose own effects read them does ([`keeps_undrawn`]).
+pub(super) fn without_idle(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     if !is_container(n) || n.is_compound_shape() || n.extras().trace.is_some() || keeps_undrawn(n) {
         return None;
     }
     let _mode = enter_layer(n);
     let (clip, all) = (n.clipping_path_index(), has_object_fx(n) || draws_in_outline());
     let outlined = |c: &Node| LayerMode::now().is_some_and(|m| m.options) && holds_outlined_layer(symbols, c);
-    let idle = |c: &Node| if all || outlined(c) { !c.visible || left_out(c) } else { !may_draw(c, false, left_out) };
+    let idle = |c: &Node| if all || outlined(c) { !c.visible || c.is_ruler_guide() } else { !may_draw(c, false, &Node::is_ruler_guide) };
     let members = n.children()?;
     // The members kept so far, from the first one that goes or changes on.
     let mut kept: Option<Vec<Arc<Node>>> = None;
     for (i, c) in members.iter().enumerate() {
         let goes = Some(i) != clip && idle(c);
-        let part = if goes || Some(i) == clip { None } else { without_idle(symbols, c, left_out) };
+        let part = if goes || Some(i) == clip { None } else { without_idle(symbols, c) };
         if goes || part.is_some() {
             kept.get_or_insert_with(|| members[..i].to_vec());
         }
@@ -76,17 +78,27 @@ fn lone_path_room(a: &Node, art: &Node) -> Option<Rect> {
 }
 
 /// The box of what `art` paints, as far as its clips show it, with type measured by its letters, strokes
-/// by the spikes and corners they draw, and brush art as it is made.
+/// by the spikes and corners they draw, and brush art as it is made. Guides and template layers count with
+/// their room: the screen shows them in the picture, and an export draws the rest of it the same.
 pub(super) fn painted_box(symbols: &SymbolBoxes, art: &Node) -> Option<Rect> {
-    let plain = crate::brush_fx::without_brush_art(|| tight_bounds_each(&symbols.unmeasured(), |measure| box_in_clips(measure, art)));
-    union_opt(plain, brush_art_bounds_before_raster(symbols, art))
+    let plain = crate::brush_fx::without_brush_art(|| tight_bounds_each(&symbols.unmeasured(), |measure| box_in_clips(measure, art, None)));
+    let brushed = brush_art_bounds_each(symbols, |measure| box_in_clips(measure, &before_raster(art), None));
+    let holds_view_items = |n: &Node| holds_view_items(symbols, n, ViewItems::EXPORT);
+    let room = |n: &Node| if holds_view_items(n) { cull_bounds(symbols, n) } else { None };
+    let view_items = if holds_view_items(art) { box_in_clips(&room, art, None) } else { None };
+    [plain, brushed, view_items].into_iter().flatten().reduce(|a, b| a.union(b))
 }
 
-/// The box that `measure` ([`tight_bounds_each`]) gives for `n`, with each member of the clips in it as far
-/// as those show it.
-fn box_in_clips(measure: &dyn Fn(&Node) -> Option<Rect>, n: &Node) -> Option<Rect> {
+/// The box that `measure` gives for `n` as far as it lies in `shown`, the box of the clips around it, and as
+/// far as the clips in it show their members.
+fn box_in_clips(measure: &dyn Fn(&Node) -> Option<Rect>, n: &Node, shown: Option<Rect>) -> Option<Rect> {
+    let in_clips = |n: &Node| {
+        let b = measure(n)?;
+        shown.map_or(Some(b), |shown| Some(b.intersect(shown)).filter(|b| b.area() > 0.0))
+    };
     let _mode = enter_layer(n);
     let plain = is_container(n)
+        && !ViewItems::EXPORT.hold(n)
         && !has_object_fx(n)
         && !effects::has_pathfinder(n)
         && !n.is_compound_shape()
@@ -95,16 +107,19 @@ fn box_in_clips(measure: &dyn Fn(&Node) -> Option<Rect>, n: &Node) -> Option<Rec
         // Outline view draws the members of a clip whole.
         && !draws_in_outline();
     if !plain {
-        return measure(n);
+        return in_clips(n);
     }
-    let clip = n.clipping_path_index();
-    let members = n.children()?.iter().enumerate().filter(|(i, _)| Some(*i) != clip);
-    let boxes = members.filter_map(|(_, c)| box_in_clips(measure, c));
-    let Some(path) = n.clipping_path() else { return boxes.reduce(|a, b| a.union(b)) };
-    let shown = effects::measuring_effects(|| clip_region_box(path))
-        .and_then(|region| boxes.map(|b| b.intersect(region)).filter(|b| b.area() > 0.0).reduce(|a, b| a.union(b)));
-    let paint = if path.visible { path.clip_paint() } else { Default::default() };
-    [paint.background, paint.fill, paint.stroke].iter().flatten().fold(shown, |acc, part| union_opt(acc, measure(part)))
+    let (at, clip) = (n.clipping_path_index(), n.clipping_path());
+    // A clip without a region shows none of its members.
+    let region = clip.map(|clip| effects::measuring_effects(|| clip_region_box(clip)).unwrap_or(Rect::ZERO));
+    let inside = match (shown, region) {
+        (Some(shown), Some(region)) => Some(shown.intersect(region)),
+        (shown, region) => shown.or(region),
+    };
+    let members = n.children()?.iter().enumerate().filter(|(i, c)| Some(*i) != at && c.visible);
+    let boxes = members.filter_map(|(_, c)| box_in_clips(measure, c, inside)).reduce(|a, b| a.union(b));
+    let paint = clip.filter(|clip| clip.visible).map(|clip| clip.clip_paint()).unwrap_or_default();
+    [paint.background, paint.fill, paint.stroke].iter().flatten().fold(boxes, |acc, part| union_opt(acc, in_clips(part)))
 }
 
 /// Where the effects `chain` can paint over content that reaches `reach`: each one spreads what the ones

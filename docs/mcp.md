@@ -23899,8 +23899,10 @@ bounds counts as white paper.
 
 Filters that spread an object's tones, count the empty part of its bounds as white paper, or draw along its sides use
 its painted bounds: the box of what it paints, with the corners that its strokes draw. The box leaves out the room for
-longer miters that a miter limit allows, and the group members that are hidden, at 0% opacity or without paint. Blur
-Center of Radial Blur (`blur.radial`) is a place in the bounds with both.
+longer miters that a miter limit allows, and the group members that are hidden, at 0% opacity or without paint. Paths
+made into guides and template layers count as large as they are, also in an export, which does not draw them. In a layer
+with its Preview off, the members at 0% opacity or without paint count too, because the canvas draws their outlines.
+Blur Center of Radial Blur (`blur.radial`) is a place in the bounds with all of these.
 
 ## Glass textures
 

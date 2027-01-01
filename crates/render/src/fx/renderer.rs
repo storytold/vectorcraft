@@ -1509,8 +1509,7 @@ impl Renderer {
         let measured = group.then(|| self.placed_reach(f, a, cache, clipped));
         // The pixel filters go by the art without its members that paint nothing.
         let filters = rfx.iter().any(|fx| matches!(fx, RasterFx::Pixel(_)));
-        let left_out = |c: &Node| crate::node_checks::copy_left_out(f.opts, c);
-        let shown = filters.then(|| without_idle(f.symbols, art, &left_out)).flatten();
+        let shown = filters.then(|| without_idle(f.symbols, art)).flatten();
         let shown = shown.as_ref().unwrap_or(art);
         let placing: &Node = if centers_on_all(&rfx) { art } else { shown };
         let (reach, outline) = match &measured {

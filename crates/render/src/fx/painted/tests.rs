@@ -73,6 +73,16 @@ fn group(id: u64, clips: bool, members: Vec<Node>) -> Node {
     group
 }
 
+/// A layer of `members`, whose Preview is on when `shown`.
+fn layer(id: u64, members: Vec<Node>, shown: bool) -> Node {
+    let mut layer = Node::layer(NodeId(id), "", LayerColor::Preset(0));
+    if let NodeKind::Layer { children, preview, .. } = &mut layer.kind {
+        *children = members.into_iter().map(Arc::new).collect();
+        *preview = shown;
+    }
+    layer
+}
+
 /// A rectangle without paint.
 fn frame(r: Rect) -> Node {
     Node::path(NodeId(11), shapes::rectangle(r), Appearance::default())
@@ -219,13 +229,6 @@ fn a_filter_draws_a_group_the_same_with_members_that_paint_nothing() {
     let hidden = || far(|n| n.visible = false);
     let clear = || far(|n| n.opacity = 0.0);
     let unpainted = || far(|n| n.appearance = Appearance::default().into());
-    let guide = || {
-        far(|n| {
-            if let NodeKind::Path { guide, .. } = &mut n.kind {
-                *guide = true;
-            }
-        })
-    };
     let art = || square(6.0, 10.0);
     let filtered = |members: Vec<Node>, filter: &Effect| with_effects(group(20, false, members), &[filter]);
     let filters: Vec<_> = filters().into_iter().filter(|f| f.id != "blur.radial").collect();
@@ -237,10 +240,35 @@ fn a_filter_draws_a_group_the_same_with_members_that_paint_nothing() {
             ("hidden", &|f| filtered(vec![art(), hidden()], f)),
             ("at 0%", &|f| filtered(vec![clear(), art()], f)),
             ("without paint", &|f| filtered(vec![art(), unpainted()], f)),
-            ("a guide", &|f| filtered(vec![guide(), art()], f)),
             ("hidden in a group", &|f| filtered(vec![group(21, false, vec![hidden(), art()])], f)),
         ],
     );
+}
+
+/// The screen shows the guide and the template layer in white, as the paper is, and off the page. The
+/// sketch filters are not among these: they spread the tones of all that is drawn, white included.
+#[test]
+fn a_filter_draws_art_beside_a_guide_or_a_template_as_an_export_does() {
+    let far = Rect::new(125.0, 125.0, 165.0, 165.0);
+    let mut guide = frame(far);
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let white = Node::path(NodeId(12), shapes::rectangle(far), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    let mut template = layer(21, vec![white], true);
+    if let NodeKind::Layer { template, .. } = &mut template.kind {
+        *template = true;
+    }
+    let screen = RenderOptions { skip_templates: false, guide: ([255; 3], false), ..on_white() };
+    let mut found = vec![];
+    for filter in filters().into_iter().filter(|f| !f.id.starts_with("sketch.")) {
+        for (name, beside) in [("guide", &guide), ("template", &template)] {
+            let d = page(with_effects(layer(20, vec![beside.clone(), square(6.0, 10.0)], true), &[&filter]));
+            let picture = |opts: &RenderOptions| Renderer::new().render(&d, SIDE, SIDE, Affine::IDENTITY, opts);
+            found.extend(apart(&picture(&screen), (0, 0), &picture(&on_white())).map(|apart| format!("{}, {name}: {apart}", filter.id)));
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
 }
 
 /// The clips leave the art whole, and the larger one reaches past the page.
@@ -251,38 +279,57 @@ fn a_filter_draws_clipped_art_the_same_with_a_larger_clip() {
     assert_same_pictures(WHOLE, &clipped(10.0), &[("room 300", &clipped(300.0))]);
 }
 
-/// Each member counts as far as the clip shows it, and not at all beside the clip.
+/// The box of the paint of `n` is `wanted`.
+fn assert_painted_box(n: &Node, wanted: Rect) {
+    let found = painted_box(&page(frame(SQUARE)).symbol_boxes(), n).unwrap();
+    let apart = [found.x0 - wanted.x0, found.y0 - wanted.y0, found.x1 - wanted.x1, found.y1 - wanted.y1];
+    assert!(apart.iter().all(|d| d.abs() < 1e-6), "{found:?}, not {wanted:?}");
+}
+
+/// Each member counts as far as the clips around it show it, and not at all beside them.
 #[test]
-fn the_box_of_clipped_art_leaves_out_what_the_clip_hides() {
+fn the_box_of_clipped_art_leaves_out_what_the_clips_hide() {
     let bar = |x0: f64, x1: f64| stroked(shapes::rectangle(Rect::new(x0 + 1.0, 21.0, x1 - 1.0, 29.0)), 2.0, 10.0);
     let clip = || frame(Rect::new(10.0, 10.0, 80.0, 80.0));
     let is = |members: Vec<Node>, x1: f64| {
-        let found = painted_box(&page(frame(SQUARE)).symbol_boxes(), &group(20, true, members)).unwrap();
-        let wanted = Rect::new(20.0, 20.0, x1, 30.0);
-        let apart = [found.x0 - wanted.x0, found.y0 - wanted.y0, found.x1 - wanted.x1, found.y1 - wanted.y1];
-        assert!(apart.iter().all(|d| d.abs() < 1e-6), "{found:?}, not {wanted:?}");
+        let members = [vec![clip(), bar(20.0, 32.0)], members].concat();
+        assert_painted_box(&group(20, true, members), Rect::new(20.0, 20.0, x1, 30.0));
     };
-    is(vec![clip(), bar(20.0, 32.0)], 32.0);
-    is(vec![clip(), bar(20.0, 32.0), bar(84.0, 96.0)], 32.0);
-    is(vec![clip(), bar(20.0, 32.0), bar(70.0, 96.0)], 80.0);
+    is(vec![], 32.0);
+    is(vec![bar(84.0, 96.0)], 32.0);
+    is(vec![bar(70.0, 96.0)], 80.0);
+    is(vec![group(21, false, vec![bar(-20.0, 0.0), bar(90.0, 110.0)])], 32.0);
+    is(vec![group(21, false, vec![bar(-20.0, 0.0), bar(40.0, 52.0), bar(90.0, 110.0)])], 52.0);
+    let narrow = || frame(Rect::new(10.0, 10.0, 60.0, 80.0));
+    is(vec![group(21, true, vec![narrow(), bar(50.0, 96.0)])], 60.0);
+    is(vec![group(21, true, vec![frame(Rect::new(84.0, 10.0, 99.0, 80.0)), bar(50.0, 96.0)])], 32.0);
+}
+
+/// The brush draws wider than its stroke of 1 pt.
+#[test]
+fn brush_art_counts_as_far_as_a_clip_shows_it() {
+    let look = |brush: Option<&str>| {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = brush.map(str::to_string);
+        look
+    };
+    let line = |brush: Option<&str>| Node::path(NodeId(10), shapes::line(Point::new(20.0, 50.0), Point::new(80.0, 50.0)), look(brush));
+    let box_of = |n: &Node| painted_box(&page(frame(SQUARE)).symbol_boxes(), n).unwrap();
+    let (plain, brushed) = (box_of(&line(None)), box_of(&line(Some("10 pt. Oval"))));
+    assert!(brushed.y0 < plain.y0 - 1.0 && brushed.y1 > plain.y1 + 1.0, "{brushed:?} around {plain:?}");
+    let clipped = |clip: Rect| group(20, true, vec![frame(clip), line(Some("10 pt. Oval"))]);
+    assert_painted_box(&clipped(Rect::new(0.0, 0.0, 100.0, 100.0)), brushed);
+    assert_painted_box(&clipped(Rect::new(30.0, 50.0, 60.0, 100.0)), Rect::new(30.0, 50.0, 60.0, brushed.y1));
 }
 
 /// A layer whose Preview is off draws the outlines of paths without paint too, where Layer Options apply.
 #[test]
 fn a_layer_that_draws_outlines_stays_without_paint() {
-    let layer = |id: u64, members: Vec<Node>, shown: bool| {
-        let mut layer = Node::layer(NodeId(id), "", LayerColor::Preset(0));
-        if let NodeKind::Layer { children, preview, .. } = &mut layer.kind {
-            *children = members.into_iter().map(Arc::new).collect();
-            *preview = shown;
-        }
-        layer
-    };
     let outlined = layer(21, vec![frame(SQUARE)], false);
     let art = layer(20, vec![square(6.0, 10.0), layer(22, vec![outlined], true)], true);
     let kept = |options: bool| {
         let _mode = LayerMode { options, outline: false, images: false }.enter();
-        without_idle(&page(frame(SQUARE)).symbol_boxes(), &art, &|_| false)
+        without_idle(&page(frame(SQUARE)).symbol_boxes(), &art)
     };
     assert!(kept(true).is_none(), "all of it stays on screen");
     assert_eq!(kept(false).unwrap().children().unwrap().len(), 1);
