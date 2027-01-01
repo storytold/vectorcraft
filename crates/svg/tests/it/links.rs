@@ -120,12 +120,13 @@ fn linked_layers_come_back_as_layers_with_their_links() {
     }
 }
 
-/// An `<a>` around a group without the layer mark is a linked group in one layer with the other art. Text
-/// beside a linked layer stays outside of the link, with that layer as a sublayer.
+/// An `<a>` around a group without the layer mark is a linked group in one layer with the other art, and so
+/// is an `<a>` with an id. Text beside a linked layer stays outside of the link, with that layer as a sublayer.
 #[test]
 fn a_link_adds_no_layer_and_takes_no_text_beside_it() {
     for (art, want) in [
         (r#"<g id="A"><rect width="9" height="9"/></g><a xlink:href="u/b"><g id="B"><rect width="9" height="9"/></g></a>"#, "L[G[o] G(b)[o]]"),
+        (r#"<a id="A" xlink:href="u/a"><rect width="9" height="9"/><rect x="20" width="9" height="9"/></a>"#, "L[G(a)[o o]]"),
         (r#"<a xlink:href="u/a"><g id="A" data-vc-layer="layer"><rect width="9" height="9"/></g></a><text y="20">T</text>"#, "L[L(a)[o] o]"),
     ] {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="99" height="99">{art}</svg>"#);
