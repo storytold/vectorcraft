@@ -448,7 +448,10 @@ fn a_library_gradient_keeps_its_aspect_ratio_and_focal_point() {
     for (library, what) in [(&lib, "the library"), (&copy, "its exported file")] {
         for (item, want) in [("Oval", fitted), ("Placed", placed)] {
             run(&mut s, "library.use", json!({"library": library, "kind": "fillGradient", "item": item}));
-            assert_eq!(gradient(&paint_of(&s, &b, false)).geom, None, "{item} from {what} fits the object");
+            // The object is 80 by 90 points, with its center at (140, 145).
+            let fit = gradient(&paint_of(&s, &b, false)).geom.expect("a placement on the object");
+            assert!(fit.start.distance(craft_geom::Point::new(140.0, 145.0)) < 1e-6, "{item} from {what} is centered: {fit:?}");
+            assert!((fit.start.distance(fit.end) - 45.0).abs() < 1e-6, "{item} from {what} fits the object: {fit:?}");
             let (got, focal, want_focal) = (shape(&s, &b), shape(&s, &b).focal.unwrap(), want.focal.unwrap());
             assert!((got.aspect - want.aspect).abs() < 1e-6, "{item} from {what}: {} is not {}", got.aspect, want.aspect);
             assert!(focal.distance(want_focal) < 1e-6, "{item} from {what}: {focal:?} is not {want_focal:?}");

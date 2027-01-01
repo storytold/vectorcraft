@@ -9708,17 +9708,18 @@ mod tests {
     /// others are in use.
     #[test]
     fn the_previews_of_a_linked_image_are_made_in_the_settings_they_are_kept_for() {
-        let mut d = Document::new(300.0, 300.0);
-        d.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
-        let through = super::super::colormgmt::doc_cms(&d);
+        // A document without a CMYK profile shows inks through the working one.
+        let d = Document::new(300.0, 300.0);
+        let working = |cmyk: &str| Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+        let in_use = || super::super::colormgmt::doc_cms(&d);
         // Each call reads another copy of the file, so no preview that is kept answers for it.
         let made = |through: &Arc<cms::Cms>| previews_in_settings(&d, through, &inks_tiff().1).map(|blob| blob.proxy.expect("a preview"));
-        let previews = made(&through);
-        let settings = cms::ColorSettings { intent: cms::Intent::AbsoluteColorimetric, ..Default::default() };
-        let (again, others) = cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
-            let others = super::super::colormgmt::doc_cms(&d);
-            (made(&through), made(&others))
+        let (through, previews) = cms::with_active(working(cms::GENERIC_CMYK), || {
+            let through = in_use();
+            let previews = made(&through);
+            (through, previews)
         });
+        let (again, others) = cms::with_active(working(cms::FOGRA51_CMYK), || (made(&through), made(&in_use())));
         assert_eq!(again, previews, "the same settings show the inks in the same colors");
         assert_ne!(others, previews, "the settings in use show them in other colors");
     }
