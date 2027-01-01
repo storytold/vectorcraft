@@ -50,6 +50,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageBlob};
+use web_time::Instant;
 
 use super::fileio::{self, SAVE_FORMATS, SaveJob, SaveMode, SavePlan};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, text_param};
@@ -76,7 +77,7 @@ const KEEPS: &str = "keeps-";
 mod kept;
 #[cfg(not(target_arch = "wasm32"))]
 mod ownership;
-pub(crate) use kept::{FileVersion, UnflushedFile, saved};
+pub(crate) use kept::{FileVersion, Rewrite, UnflushedFile, note_rewrites, saved};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use ownership::BEFORE_RECEIPT;
 
@@ -835,9 +836,31 @@ struct CopySlot {
     made: AtomicU64,
     /// The number of the last job that stored it.
     stored: AtomicU64,
-    /// The document needs the copy no more ([`kept::retire`]). Its jobs then write nothing more, and a newer
-    /// job writes a copy with another name.
+    /// The document needs the copy no more ([`kept::retire`]). Its jobs then write nothing more, except the one of
+    /// `saved_job`, and a newer job writes a copy with another name.
     retired: AtomicBool,
+    /// While the retired copy is kept for a save: the number of the last job that has the saved work, which the
+    /// copy in the store may lack. 0 when there is none.
+    saved_job: AtomicU64,
+    /// The files of that save, which the copy's details name ([`Meta::saved_files`]).
+    saved_files: Mutex<Vec<FileVersion>>,
+    /// The documents that its jobs write, by the jobs' numbers.
+    snapshots: Mutex<Vec<(u64, Weak<Document>)>>,
+}
+
+impl CopySlot {
+    /// The details of the copy name `files` when a job writes it from now on.
+    fn name_saved_files(&self, files: &[FileVersion]) {
+        files.clone_into(&mut self.saved_files.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// The number of the last job not done yet whose document has the content that `st` was saved with; 0 when
+    /// there is none.
+    fn job_with_saved_work(&self, st: &DocState) -> u64 {
+        let snapshots = self.snapshots.lock().unwrap_or_else(PoisonError::into_inner);
+        let saved = |(order, doc): &(u64, Weak<Document>)| doc.upgrade().is_some_and(|doc| st.is_saved(&doc)).then_some(*order);
+        snapshots.iter().rev().find_map(saved).unwrap_or(0)
+    }
 }
 
 impl Recovery {
@@ -1412,15 +1435,17 @@ const TURN_POLL: Duration = Duration::from_millis(5);
 
 /// The turn to write ([`WRITES`]), or an error when another writer still has it after about `wait`.
 fn turn_within(wait: Duration) -> std::result::Result<MutexGuard<'static, ()>, String> {
-    let mut waited = Duration::ZERO;
+    let start = Instant::now();
     loop {
         match WRITES.try_lock() {
             Ok(turn) => return Ok(turn),
             Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
-            Err(TryLockError::WouldBlock) if waited >= wait => return Err("an earlier recovery copy is still being written".into()),
             Err(TryLockError::WouldBlock) => {
-                std::thread::sleep(TURN_POLL);
-                waited += TURN_POLL;
+                let remaining = wait.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Err("an earlier recovery copy is still being written".into());
+                }
+                std::thread::sleep(remaining.min(TURN_POLL));
             }
         }
     }
@@ -1581,15 +1606,18 @@ pub struct RecoveryJob {
 }
 
 impl RecoveryJob {
-    /// Has a job made later stored the copy already, or does the document need it no more?
+    /// Has a job made later stored the copy already, or does the document need it no more? A copy kept for a save
+    /// still gets the work of that save.
     fn superseded(&self) -> bool {
-        self.slot.retired.load(Ordering::SeqCst) || self.slot.stored.load(Ordering::SeqCst) > self.order
+        let given_up = self.slot.retired.load(Ordering::SeqCst) && self.slot.saved_job.load(Ordering::SeqCst) != self.order;
+        given_up || self.slot.stored.load(Ordering::SeqCst) > self.order
     }
 
     /// Encode the snapshot and store it with its details and the images the area doesn't have
     /// yet, in the store the job was made for → `{file, title, bytes (the document's), imageBytes
     /// (images written now)}`. When a job made later has stored the copy already, or the document was
-    /// saved or closed since, the copy stays as it is → `{file, title, superseded: true}`.
+    /// saved or closed since, the copy stays as it is → `{file, title, superseded: true}`. A copy that is kept
+    /// for that save ([`kept::retire`]) is written all the same by a job that has the saved work.
     pub fn write(&self) -> std::result::Result<Value, String> {
         self.write_in(|| Ok(WRITES.lock().unwrap_or_else(PoisonError::into_inner)))
     }
@@ -1642,6 +1670,7 @@ impl RecoveryJob {
         bytes: &[u8],
     ) -> std::result::Result<Value, String> {
         let image_bytes = store_images(store, area, &mut meta, images)?;
+        meta.saved_files.clone_from(&self.slot.saved_files.lock().unwrap_or_else(PoisonError::into_inner));
         let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
         let meta_name = format!("{}{META_EXT}", self.file);
         // The details name the images, so a crash between writing the document and its details
@@ -1893,8 +1922,18 @@ fn jobs_skipping(
             }
         };
         let slot = slots.iter().find(|slot| slot.uid == st.uid && slot.file == file).cloned().unwrap_or_else(|| {
-            let (made, stored, retired) = Default::default();
-            Arc::new(CopySlot { uid: st.uid, file: file.clone(), location: location.clone(), made, stored, retired })
+            let (made, stored, retired, saved_job, saved_files, snapshots) = Default::default();
+            Arc::new(CopySlot {
+                uid: st.uid,
+                file: file.clone(),
+                location: location.clone(),
+                made,
+                stored,
+                retired,
+                saved_job,
+                saved_files,
+                snapshots,
+            })
         });
         let order = slot.made.fetch_add(1, Ordering::SeqCst) + 1;
         // Written as a save writes it, links relative to the document's own file.
@@ -1917,6 +1956,11 @@ fn jobs_skipping(
         // Read before the copy is laid out: the fonts may be read meanwhile.
         let before_installed_fonts = st.awaits_fonts();
         let save = fileio::job_for(s, st, plan)?;
+        {
+            let mut snapshots = slot.snapshots.lock().unwrap_or_else(PoisonError::into_inner);
+            snapshots.retain(|(_, doc)| doc.strong_count() > 0);
+            snapshots.push((order, Arc::downgrade(save.snapshot())));
+        }
         // The images are filled in as the copy is written.
         let meta = Meta { saved, unresolved_fonts: save.doc().unresolved_fonts.clone(), before_installed_fonts, ..details_of(st) };
         let hold = s.recovery.own.as_ref().and_then(|own| own.hold.as_ref()).map(Arc::downgrade);
