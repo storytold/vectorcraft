@@ -35,6 +35,7 @@ use vectorcraft_pdf::{APP, ActiveProfiles, PdfSettings, check_tagged, default_pr
 
 use super::host::{HeldOptions, open_held_with};
 use crate::background::JobReply;
+use crate::io::own_file::PickedOwn;
 use crate::menus::opt_text;
 use crate::{VectorcraftApp, file_asks, io};
 
@@ -50,6 +51,8 @@ pub(crate) struct SavePdfOpen {
     pub(crate) id: DialogId,
     /// The save job; `None` in the preset editor.
     pub(crate) job: Option<SavePdfJob>,
+    /// What the answer of the save panel before this dialog allows the PDF to replace.
+    picked: PickedOwn,
     /// The saved preset the editor edits (empty: a new one).
     editing: String,
     /// The document check, with the key and file-access scope it was computed under.
@@ -241,6 +244,7 @@ fn open_dialog(app: &mut VectorcraftApp, dialog: HostedPdfExport, job: Option<Sa
     app.save_pdf = Some(SavePdfOpen {
         id,
         job,
+        picked: PickedOwn::of(app),
         editing,
         checked: None,
         checking: None,
@@ -418,7 +422,10 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         let reply = match &open.job {
             Some(job) => {
                 let question = io::save::SaveQuestion::Options(id);
-                io::save::run_answered(app, question, true, |app| check_source(app, open).and_then(|()| write(app, job, &answer)))
+                let picked = open.picked.clone();
+                io::save::run_answered(app, question, true, |app| {
+                    check_source(app, open).and_then(|()| picked.run(app, |app| write(app, job, &answer)))
+                })
             }
             None => save_preset(app, &open.editing, &answer),
         };

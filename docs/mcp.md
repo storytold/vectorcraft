@@ -36357,6 +36357,8 @@ it encodes the files, so a file that replaces a link meanwhile is kept too. In a
 finds no links, and such a file is written over. With the error, the file is left as it is, and the document keeps its path
 and modified state. Write to another file to keep both versions.
 A save or an export that writes several files compares them before it writes the first one.
+When a command opens a save panel or asks whether it may replace the file, and a person agrees, it replaces the version
+that is there at the answer, also one of another program. A version written after the answer is left as it is.
 When VectorCraft may not read the file or it was larger than 64 MiB when opened, it counts as changed if its size, its
 modification time or, on macOS and Linux, the file itself differs. The same bytes with another modification time then count as
 changed, and an edit in place that keeps the size and the modification time is not noticed. Export for Screens, font
