@@ -78,7 +78,7 @@ fn selects_blend_without_spine(app: &VectorcraftApp) -> bool {
 /// The options in which the selected blends differ, and whether Type and Ramp can be set. All are `false` with no blend
 /// selected.
 #[derive(Clone, Copy, Debug, Default)]
-struct Compared {
+pub(super) struct Compared {
     /// The spacing modes differ.
     mode: bool,
     /// The spacing modes differ, or the steps or distances of the one mode do.
@@ -153,7 +153,7 @@ fn percent_slider(app: &mut VectorcraftApp, ui: &mut Ui, target: &EditTarget, sl
 /// to no blend, as the Blend commands require. A field drops an unfinished value when this key
 /// changes, even when the new target shows the same value. The fields share this key, which is
 /// reused until the document or selection changes.
-type EditTarget = Option<((u64, u64, u64, u64), Arc<Vec<(NodeId, Option<NodeId>)>>)>;
+pub(super) type EditTarget = Option<((u64, u64, u64, u64), Arc<Vec<(NodeId, Option<NodeId>)>>)>;
 
 /// The resolved objects also hold the selection's ids, so checking the cache copies no selection.
 struct TargetCache {
@@ -168,7 +168,7 @@ struct TargetCache {
 /// selected id with its resolved blend id, then how the options of those blends compare. Resolution
 /// uses the same nearest-node finder and symbol-part guard as the Blend commands. Unchanged document
 /// revisions and selections reuse the resolved objects and the comparison between passes.
-fn edit_target(app: &VectorcraftApp, ctx: &egui::Context) -> (EditTarget, Compared) {
+pub(super) fn edit_target(app: &VectorcraftApp, ctx: &egui::Context) -> (EditTarget, Compared) {
     let Some(st) = app.session.active() else { return Default::default() };
     let document = (st.uid, st.reverts, st.history_restores, st.rollbacks);
     let key = egui::Id::unique("blend-edit-target");

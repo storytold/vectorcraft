@@ -32,7 +32,7 @@ fn the_edit_target_is_reused_until_the_document_or_selection_changes() {
         app.run("select.set", json!({"ids": [ids[0].0, blend.0, ids[1].0]})).unwrap();
         (ids, blend)
     };
-    let resolved = |app: &VectorcraftApp| edit_target(app, &ctx).unwrap().1;
+    let resolved = |app: &VectorcraftApp| edit_target(app, &ctx).0.unwrap().1;
     let (ids, blend) = art(&mut app);
     let first = resolved(&app);
     assert_eq!(*first, vec![(ids[0], Some(blend)), (blend, Some(blend)), (ids[1], Some(blend))]);
