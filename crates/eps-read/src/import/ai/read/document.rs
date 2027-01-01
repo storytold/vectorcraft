@@ -1519,7 +1519,10 @@ fn split_kinds<'n>(
         if other.color == color {
             alike = true;
         } else {
-            let color = OneOfTwo { own: tints_of(other, tint_sources), other: tints_of(keeps, tint_sources) };
+            // The palette can give the swatch another color than the art has for the name.
+            let kept = super::Named { color, rgb: keeps.rgb.filter(|_| keeps.color == color), ..keeps.clone() };
+            alike |= keeps.color == other.color;
+            let color = OneOfTwo { own: tints_of(other, tint_sources), other: tints_of(&kept, tint_sources) };
             alike |= color.alike();
             others.push((other, color));
         }

@@ -1511,6 +1511,22 @@ fn a_palettes_two_swatches_of_one_name_are_told_apart() {
     assert_eq!(names, ["Brand", "Brand 2"]);
 }
 
+/// Where the palette has another color for a name than the art, which uses one color for the name both as a spot ink
+/// and as a process color, the art is linked to the process swatch that has its color, and a warning tells of it.
+#[test]
+fn art_in_another_color_than_the_palettes_swatch_of_its_name_has_its_own_swatch() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let palette = "%AI5_BeginPalette\n0 0 Pb\n0 1 0 (Brand) 0 1 Xx\n(Brand)\nPc\nPB\n%AI5_EndPalette\n";
+    let body = format!("1 0 0 (Brand) 0 1 Xx\n{square}f\n1 0 0 (Brand) 0 1 Xk\n{square}f\n");
+    let r = read_ok(&format!("{palette}{}", layer(&body)));
+    let brand = r.doc.swatch("Brand").expect("the palette's swatch");
+    assert_eq!((brand.spot, brand.paint.color()), (true, Some(Color::rgb(0.0, 1.0, 0.0))));
+    let red = ("Brand 2".to_string(), 1.0, Color::rgb(1.0, 0.0, 0.0), false);
+    let got: Vec<_> = art(&r.doc).iter().map(|n| linked(&r.doc, &fill(n))).collect();
+    assert_eq!(got, [red.clone(), red]);
+    assert!(r.warnings.iter().any(|w| w.contains("share one swatch")), "{:?}", r.warnings);
+}
+
 /// A spot ink and a global process color with the same name and values keep the one swatch of the first,
 /// and a warning tells of it.
 #[test]
