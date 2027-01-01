@@ -306,6 +306,30 @@ impl<'a> Unpacked<'a> {
         self.max_blobs.all
     }
 
+    /// The length of the data after the JSON. A compressed file is unpacked to its end, where its
+    /// checksum is, without keeping the data. Errors: the compressed data is damaged, or there is
+    /// more of it than the entries may have together.
+    pub(crate) fn data_len(self) -> Result<u64, FormatError> {
+        Ok(match self.tail {
+            Tail::Slice { bytes, .. } => bytes.len() as u64,
+            Tail::Whole(at) => match &self.json {
+                Json::Whole { buf, .. } => buf.len().saturating_sub(at) as u64,
+                _ => 0,
+            },
+            Tail::Parts { file, at } => file.len().saturating_sub(at),
+            Tail::Stream { read, rest, .. } => {
+                let most = self.max_blobs.all;
+                let mut data = io::Cursor::new(read).chain(rest).take(most.saturating_add(1));
+                let len = io::copy(&mut data, &mut io::sink()).map_err(damaged)?;
+                if len > most {
+                    return Err(FormatError::TooBig);
+                }
+                len
+            }
+            Tail::None => 0,
+        })
+    }
+
     /// The entries `[offset, length]` of the data after the JSON → each one's bytes, `None` for
     /// one that isn't there (the data ends before it). Entries naming the same bytes (only in
     /// hand-made files) share one buffer. Errors: the compressed data is damaged, or the entries
@@ -944,7 +968,8 @@ mod tests {
     }
 
     /// A file on disk is read by the rules of the same bytes in memory, whichever way its JSON ends,
-    /// and only a marker away from where the writer puts it takes the whole file.
+    /// and only a marker away from where the writer puts it takes the whole file. The data after the
+    /// JSON has the same length either way.
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn a_file_on_disk_reads_as_the_same_bytes_in_memory() {
@@ -976,6 +1001,11 @@ mod tests {
                 let (read, same) = (file.entries(wanted), memory.entries(wanted));
                 assert_eq!(read.map_err(|e| e.to_string()), same.map_err(|e| e.to_string()), "{what}: {wanted:?}");
                 assert_eq!(open.is_held_whole(), *whole, "{what}");
+            }
+            let open = OpenFile::open(&path).unwrap();
+            for source in [Source::File(&open), Source::Borrowed(bytes)] {
+                let length = if what.ends_with("no data") { 0 } else { n };
+                assert_eq!(Unpacked::of(source).unwrap().data_len().unwrap(), length, "{what}");
             }
         }
         // Entries naming the same bytes share them.

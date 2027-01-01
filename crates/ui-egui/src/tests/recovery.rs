@@ -309,6 +309,90 @@ fn a_document_left_out_of_a_round_and_written_during_the_next_is_copied_afterwar
     assert!(app.recovery.left_out.is_empty());
 }
 
+/// The document of the copy that an app left in the recovery folder `root` when it crashed.
+fn crashed_in(root: &std::path::Path) -> std::path::PathBuf {
+    let mut app = app_in_folder(&root.to_string_lossy(), Services::default());
+    app.run("file.recovery.save", json!({})).unwrap();
+    root.join(app.session.recovery.own_area().unwrap()).join("Untitled-1-1.vectorcraft")
+}
+
+/// An app that has started over the recovery folder `root`, with its first question open and timed saves off.
+fn started_in(root: &std::path::Path) -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.session.recovery.set_default_folder(Some(root.to_string_lossy().into_owned()));
+    app.session.prefs.autosave_recovery = false;
+    app.adopt_context(&crate::testing::ui_context());
+    recovery::frame(&mut app, 0.0);
+    frame(&mut app);
+    app
+}
+
+/// Cut the file at `path` in half.
+fn cut_short(path: &std::path::Path) {
+    let bytes = std::fs::read(path).unwrap();
+    std::fs::write(path, &bytes[..bytes.len() / 2]).unwrap();
+}
+
+/// A damaged copy is asked about after the whole ones: Recover is refused, and Discard deletes it, so the next start does
+/// not ask again. A damaged copy that Discard can't delete is not asked about, and the status bar names its file.
+#[test]
+fn a_damaged_copy_is_discarded_at_the_start() {
+    for deletable in [true, false] {
+        let root = scratch("damaged-recovery");
+        // The damaged copy is the first of the list.
+        let mut files = [crashed_in(&root), crashed_in(&root)];
+        files.sort();
+        let [damaged, whole] = files;
+        cut_short(&damaged);
+        if !deletable {
+            std::fs::remove_file(damaged.with_file_name(".vectorcraft-recovery-area")).unwrap();
+        }
+        let mut app = started_in(&root);
+        let asked: Vec<bool> = app.recovery.offered.iter().map(|c| c["damaged"] == true).collect();
+        assert_eq!(asked, if deletable { vec![false, true] } else { vec![false] });
+        answer::<RecoveryDialog>(&mut app, Some("discard"));
+        assert!(!whole.exists() && damaged.exists());
+        if deletable {
+            frame(&mut app);
+            for (command, params) in [("ui.dialog.set", json!({"field": "choice", "value": "recover"})), ("ui.dialog.confirm", json!({}))] {
+                assert_eq!(crate::testing::control_reply(&mut app, command, params)["ok"], false, "{command}");
+            }
+            answer::<RecoveryDialog>(&mut app, Some("discard"));
+        }
+        assert_eq!(damaged.exists(), !deletable);
+        assert!(app.session.documents().is_empty());
+        drop(app);
+        let app = started_in(&root);
+        assert!(app.recovery.offered.is_empty() && !is_open::<RecoveryDialog>(&app));
+        let area = damaged.parent().unwrap().file_name().unwrap().to_string_lossy();
+        let name = damaged.file_name().unwrap().to_string_lossy();
+        let warning = format!(
+            "The file {area}/{name} in the Data Recovery folder can't be opened. Move it to another folder, or delete it if you don't need it."
+        );
+        assert_eq!(app.ui.status == warning, !deletable, "{}", app.ui.status);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A copy whose details were cut short is asked about with Recover and Discard. Recover opens a copy of it and leaves its
+/// files, and Discard deletes them.
+#[test]
+fn a_copy_with_damaged_details_is_recovered_or_discarded_at_the_start() {
+    for (choice, opened) in [("recover", true), ("discard", false)] {
+        let root = scratch("damaged-details");
+        let document = crashed_in(&root);
+        let details = document.with_extension("json");
+        cut_short(&details);
+        let mut app = started_in(&root);
+        answer::<RecoveryDialog>(&mut app, Some(choice));
+        assert_eq!(app.session.documents().len(), usize::from(opened), "{choice}");
+        assert_eq!([&document, &details].map(|f| f.exists()), [opened; 2], "{choice}");
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// Exercise the real startup caller and the dialog host, with timed saves off. A copy-only
 /// draft is not a destructive choice, including for automation and in a mixed recovery queue.
 #[test]

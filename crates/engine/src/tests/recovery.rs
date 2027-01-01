@@ -12,6 +12,19 @@ use crate::*;
 
 include!("support/recovery.rs");
 
+/// The damage check accepts a read only when it matches the expected length.
+#[test]
+fn a_damage_check_reads_only_a_file_of_the_expected_length() {
+    let scratch = crate::tests_links::Folder::new("recovery-read-length");
+    let path = scratch.0.join("copy");
+    let bytes = b"draft";
+    std::fs::write(&path, bytes).unwrap();
+    for (len, expected) in [(4, None), (5, Some(bytes.as_slice())), (6, None)] {
+        let file = std::fs::File::open(&path).unwrap();
+        assert_eq!(FolderStore::read_if_length(&file, len).unwrap().as_deref(), expected, "{len}");
+    }
+}
+
 /// A copy written before the installed fonts had been read has the names its file gave the fonts.
 #[test]
 fn a_restored_copy_looks_up_the_font_names_still_as_its_file_gave_them() {
