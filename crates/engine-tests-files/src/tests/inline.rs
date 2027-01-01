@@ -660,6 +660,40 @@ fn saved_documents_keep_inline_graphics() {
     assert_eq!(t.cached_bounds, obj(&s, id).cached_bounds);
 }
 
+/// Inserting a graphic with an image into type with a 3D effect, editing the effect, exporting the solid and
+/// expanding it each warn that the graphic is left out, and so does applying an effect to type that has the graphic.
+/// A graphic that is built gives no warning.
+#[test]
+fn commands_warn_when_a_solid_leaves_out_an_inline_graphic() {
+    const LEFT_OUT: &str = "An inline graphic is left out of the solid.";
+    for (symbol, left_out) in [("Dot", false), ("Photo", true)] {
+        let mut s = session();
+        circle_symbol(&mut s, "Dot", 10.0);
+        let image = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+        let instance = s.execute("symbol.new", &json!({"name": "Photo", "ids": [image.0]})).unwrap()["id"].clone();
+        s.execute("edit.clear", &json!({"ids": [instance]})).unwrap();
+        let id = text(&mut s, "H");
+        let extrude = json!({"ids": [id.0], "effect": "threeD.extrude", "item": null, "params": {"depth": 20}});
+        let applied = s.execute("effect.apply", &extrude).unwrap();
+        assert!(!applied.to_string().contains(LEFT_OUT), "type without graphics: {applied}");
+        for (command, params) in [
+            ("text.insertInline", json!({"id": id.0, "at": 1, "symbol": symbol})),
+            ("effect.setParams", json!({"ids": [id.0], "index": 0, "item": null, "params": {"depth": 10}})),
+            ("assets.add3D", json!({"ids": [id.0]})),
+            ("assets.export3D", json!({})),
+            ("effect.expandAppearance", json!({"ids": [id.0]})),
+        ] {
+            let reply = s.execute(command, &params).unwrap_or_else(|e| panic!("{command}, {symbol}: {e}"));
+            let warned = [&reply["warning"], &reply["warnings"]].iter().any(|text| text.to_string().contains(LEFT_OUT));
+            assert_eq!(warned, left_out && command != "assets.add3D", "{command}, {symbol}: {}, {}", reply["warning"], reply["warnings"]);
+        }
+        let id = text(&mut s, "H");
+        s.execute("text.insertInline", &json!({"id": id.0, "at": 1, "symbol": symbol})).unwrap();
+        let applied = s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "item": null, "params": {"depth": 20}})).unwrap();
+        assert_eq!(applied["warning"].to_string().contains(LEFT_OUT), left_out, "effect.apply, {symbol}: {applied}");
+    }
+}
+
 #[test]
 fn create_outlines_turns_inline_graphics_into_symbol_instances() {
     let mut s = session();

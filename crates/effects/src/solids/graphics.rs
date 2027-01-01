@@ -1488,9 +1488,23 @@ pub(crate) fn surface_art<F: SurfaceFace>(
     copies: &mut usize,
     layered: bool,
 ) -> Option<SurfaceArt> {
+    surface_art_over(symbols, id, (graphics, face), faces, shade, copies, layered.then_some(0))
+}
+
+/// [`surface_art`] over the `below` layers of art that `faces` have already, and without layers of its own
+/// when that is `None`. The limits on layers count both.
+pub(crate) fn surface_art_over<F: SurfaceFace>(
+    symbols: &mut SymbolArt<'_>,
+    id: NodeId,
+    (graphics, face): (&[MappedGraphic], PlanarFace),
+    faces: &[F],
+    shade: &dyn Fn(&F, vectorcraft_doc::color::Color) -> Paint,
+    copies: &mut usize,
+    below: Option<usize>,
+) -> Option<SurfaceArt> {
     let Some(mut listed) = Listed::new(unrolled(symbols, graphics, face)?) else { return Some(SurfaceArt::default()) };
     let overlapping = || layers::overlapping(&faces.iter().filter(|face| drawn_cell(*face).is_some()).map(outline).collect::<Vec<_>>());
-    let plan = if layered { layers::Plan::of(&mut listed.pieces, faces.len(), symbols.document(), &overlapping) } else { None };
+    let plan = below.and_then(|below| layers::Plan::of(&mut listed.pieces, (faces.len(), below), symbols.document(), &overlapping));
     let mut spent = Spent { patches: lap::PatchWork::with_paints(symbols.tint_bytes), ..Spent::default() };
     let out = draw_surface_parts((&mut listed, plan.as_ref()), id, faces, shade, copies, &mut spent);
     symbols.tint_bytes = spent.patches.paints();
@@ -1637,11 +1651,12 @@ fn draw_surface_parts<F: SurfaceFace>(
                     continue;
                 }
                 let coverage = plan.and_then(|plan| plan.coverage(k));
-                if !copies_paints(copies, piece, coverage) {
+                if !copies_paints(copies, piece, coverage) || plan.is_some_and(|plan| !plan.reserve_backing(k, &piece.paint, copies)) {
                     return None;
                 }
                 let part = |(path, rule, map): (PathData, FillRule, Affine)| layers::Part {
                     face: index,
+                    piece: k,
                     coverage: coverage.map(|paint| Arc::new(layers::coverage(id, paint, (path.clone(), rule), map * piece.place))),
                     node: Arc::new(surface_piece(id, piece, (path, rule), (map, reaches), face, shade)),
                 };
@@ -1735,21 +1750,17 @@ fn levels(near: Vec<&Unrolled>) -> Vec<(&Unrolled, Option<usize>)> {
 /// The pieces `near` of `pieces`, each with the lap it takes on a face: [`levels`] without a plan. With
 /// one, 0 for a piece drawn right after the face, `on_layers` for one on a layer, and `None` for one whose
 /// parts end at the edges ([`layers::Plan::laps`]).
-fn planned_levels<'p>(
-    pieces: &'p [Unrolled],
-    near: &[usize],
-    plan: Option<&layers::Plan>,
-    on_layers: usize,
-) -> Vec<(&'p Unrolled, Option<usize>)> {
+fn planned_levels<'p>(pieces: &'p [Unrolled], near: &[usize], plan: Option<&layers::Plan>, on_layers: usize) -> Vec<(&'p Unrolled, Option<usize>)> {
     let near = near.iter().filter_map(|k| Some((*k, pieces.get(*k)?)));
     let Some(plan) = plan else { return levels(near.map(|(_, piece)| piece).collect()) };
     near.map(|(k, piece)| (piece, plan.laps(k).then(|| if plan.layer(k).is_some() { on_layers } else { 0 }))).collect()
 }
 
-/// Counts the copies of the paint of `piece` and of its `coverage` in one of its parts. `false` when
-/// they take `copies` past the allowance.
+/// Counts the copies of the paint of `piece` and of its `coverage` in one of its parts. A part with a
+/// coverage has a stroke in the paint of `piece` too. `false` when they take `copies` past the allowance.
 fn copies_paints(copies: &mut usize, piece: &Unrolled, coverage: Option<&Paint>) -> bool {
-    std::iter::once(&piece.paint).chain(coverage).all(|paint| crate::revolve::paint_copies_add(copies, 1, paint))
+    let rim = coverage.map(|_| &piece.paint);
+    std::iter::once(&piece.paint).chain(rim).chain(coverage).all(|paint| crate::revolve::paint_copies_add(copies, 1, paint))
 }
 
 /// A region far larger than the face on the side of the line through `a` and `b` that `toward` is

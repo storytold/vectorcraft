@@ -263,6 +263,7 @@ impl Document {
         InlineBounds {
             doc: self,
             cycles: OnceCell::new(),
+            known: InlineMeasured::default(),
             measured: Measured::default(),
             shared: RefCell::default(),
             kept_shared: RefCell::default(),
@@ -426,6 +427,8 @@ impl Document {
 pub struct InlineBounds<'a> {
     doc: &'a Document,
     cycles: OnceCell<Cycles>,
+    /// The measurements of an earlier pass ([`Self::knowing`]).
+    known: InlineMeasured,
     measured: Measured,
     /// What [`Self::measure_within`] has measured of the art that the inline graphics show.
     shared: RefCell<SharedArt>,
@@ -434,6 +437,23 @@ pub struct InlineBounds<'a> {
 }
 
 impl InlineBounds<'_> {
+    /// These bounds with the measurements of an earlier pass over the same symbols.
+    pub fn knowing(self, known: InlineMeasured) -> Self {
+        Self { known, ..self }
+    }
+
+    /// The bounds measured so far, for the next pass over the same symbols ([`Self::knowing`]).
+    pub fn into_measured(self) -> InlineMeasured {
+        let mut known = self.known;
+        known.0.extend(self.measured.0.into_inner());
+        known
+    }
+
+    /// The measurements of the earlier pass alone ([`Self::knowing`]).
+    pub fn into_known(self) -> InlineMeasured {
+        self.known
+    }
+
     /// Resolve inline graphics in one tree, sharing this pass's symbol measurements. `masks` is for all
     /// the trees resolved with these bounds and the same `layout`.
     pub fn resolve_tree_with(&self, art: &mut Arc<Node>, layout: &mut dyn FnMut(&mut TextObject), masks: &mut ChangedMasks) {
@@ -443,6 +463,9 @@ impl InlineBounds<'_> {
     /// Measure the named symbol for inline placement using its own placement budget.
     /// Return `None` if the symbol is cyclic or has no usable bounds.
     pub fn bounds(&self, name: &str) -> Option<Rect> {
+        if let Some(&bounds) = self.known.0.get(name) {
+            return bounds;
+        }
         self.measured.get(name, || {
             if let Some(kept) = self.doc.kept_inline_sizes.get(name) {
                 return kept.bounds();
@@ -461,7 +484,7 @@ impl InlineBounds<'_> {
     pub fn measure_within(&self, t: &TextObject, room: u64) -> Option<u64> {
         let mut spent = 0;
         for name in t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|a| a.symbol.as_str()) {
-            if self.measured.0.borrow().contains_key(name) {
+            if self.known.0.contains_key(name) || self.measured.0.borrow().contains_key(name) {
                 continue;
             }
             let left = room - spent;

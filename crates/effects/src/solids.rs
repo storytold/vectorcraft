@@ -26,18 +26,20 @@ pub use classic::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, ROTATE_SURFACES, SHADING_COLO
 
 pub(crate) mod bent_type;
 mod source;
-pub use source::{any_placed_document, left_out_graphics, shows_placed_document, solids_leave_out, solids_take_graphics, three_d_document};
+pub use source::{
+    any_placed_document, left_out_graphics, left_out_where_drawn, shows_placed_document, solids_leave_out, solids_take_graphics, three_d_document,
+};
 pub(crate) use source::{
     placing_work, resolve, resolve_for, resolves, resolves_live, spend_art_anchors, spend_sliced_anchors, spend_symbol_anchors,
     without_idle_pathfinder,
 };
 
 pub(crate) mod graphics;
+use graphics::layers::{self, Over, SurfaceArt};
 pub use graphics::map_art::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MAX_RUN_SURFACES, MeshMap, SIDE_STAYS_WHOLE,
     SurfaceMap, maps_runs, surface_maps, takes_map_art, validate as validate_map_art, with_surface_map,
 };
-use graphics::layers::{self, Over, SurfaceArt};
 use graphics::map_art::{MapArt, MapBudget, MapSource, MeshMaps, SolidEnds, SolidLayout};
 pub use graphics::{
     GRAPHICS, GraphicFrame, MAX_GRAPHICS, MappedGraphic, MeshGraphics, SymbolArt, graphic_symbols, mapped_graphics, mesh_graphics_art,
@@ -682,7 +684,7 @@ fn graphics_refusal(built: bool) -> String {
 /// Check mapped graphics using the same placements the renderer produces. The front and back
 /// caps can draw separate copies for groups of solids with different opacity or blending modes.
 /// Extrude & Bevel also checks the pieces cut to carry graphics on its side. Classic Map Art
-/// checks its unrolled walls and bevels.
+/// checks its unrolled walls and bevels, and the art that all its maps draw together.
 fn check_mapped_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &Value, shapes: &[Profile]) -> Result<(), String> {
     if symbols.document().is_none() || wireframe::wireframe_params(id, p) {
         return Ok(());
@@ -699,7 +701,16 @@ fn check_mapped_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &Va
             })
             .map(|s| (!matches!(s.kind, SurfaceKind::End(_))).then(|| graphics::map_art::flat_center(&s)))
             .collect();
-        return graphics::validate_unrolled_symbols(symbols, p, &|surface| surface.checked_sub(1).and_then(|k| unrolled.get(k).copied().flatten()));
+        graphics::validate_unrolled_symbols(symbols, p, &|surface| surface.checked_sub(1).and_then(|k| unrolled.get(k).copied().flatten()))?;
+        // The art of all the maps is drawn once: together it can be past limits that each map fits.
+        let fx = Effect { id: id.into(), params: p.clone(), visible: true };
+        let mut dropped = false;
+        let built = surfaces_with(symbols, n, &fx, shapes, false, false, &mut dropped);
+        return if dropped && built.is_some() {
+            Err("The mapped art is too complex for this surface: simplify the symbols' art".into())
+        } else {
+            Ok(())
+        };
     }
     if !matches!(id, EXTRUDE | ROTATE) {
         return Ok(());
@@ -1233,7 +1244,8 @@ fn membrane_art(
     let mut out = SurfaceArt::on(facets.len());
     for face in [PlanarFace::Front, PlanarFace::Back].into_iter().filter(|face| graphics.iter().any(|g| g.face == *face)) {
         let on: Vec<graphics::OnFace<'_>> = facets.iter().map(|facet| graphics::OnFace { facet, face }).collect();
-        out.add(graphics::surface_art(symbols, id, (graphics, face), &on, &shade, copies, layered)?);
+        let below = layered.then(|| out.layer_count());
+        out.add(graphics::surface_art_over(symbols, id, (graphics, face), &on, &shade, copies, below)?);
     }
     Some(out.drawn())
 }
@@ -2946,7 +2958,7 @@ fn surfaces_for(doc: Option<&Document>, n: &Node, fx: &Effect, shapes: &[Profile
 
 /// [`surfaces_for`], with `membrane` building Inflate's solids with their front and puffed back
 /// carrying the graphics ([`built_solids_cast`]), and setting `dropped` when those graphics, or the
-/// graphics on Extrude & Bevel's side or a planar cap, are past their limits and are omitted, or
+/// graphics on Extrude & Bevel's side or a planar cap, or mapped art, are past their limits and are omitted, or
 /// when the painted surfaces that carry them can't be built. `None` with `dropped` left as it was
 /// means that nothing is painted.
 fn surfaces_with(
@@ -3154,8 +3166,9 @@ fn surfaces_with(
             (arts, dropped)
         };
         let mut used = paint_bytes;
-        let (arts, dropped) = draw(map_art.is_some(), &mut used);
-        if dropped { draw(false, &mut paint_bytes).0 } else { arts }
+        let (arts, left_out) = draw(map_art.is_some(), &mut used);
+        *dropped |= left_out;
+        if left_out { draw(false, &mut paint_bytes).0 } else { arts }
     } else {
         vec![]
     }
@@ -3652,7 +3665,7 @@ pub fn graphic_side_size(doc: Option<&Document>, n: &Node, item: Option<usize>, 
 
 /// The 3D effect `pick` finds in the effects of `n` or its `item`, and the shapes it builds from.
 fn frame_shapes(doc: Option<&Document>, n: &Node, item: Option<usize>, pick: &Pick<'_>) -> Option<(Effect, Vec<Profile>)> {
-    let n = &*resolve(doc, n, "").ok()?;
+    let n = &*source::resolve_at(doc, n, item).ok()?;
     let (fx, shapes) = picked(n, item, pick)?;
     Some((fx.clone(), shapes))
 }
@@ -4017,7 +4030,7 @@ fn numbered_map_surfaces(
     index: usize,
     place_caps: bool,
 ) -> Option<Result<Vec<NumberedMapSurface>, String>> {
-    let n = &*resolve(doc, n, "").ok()?;
+    let n = &*source::resolve_at(doc, n, item).ok()?;
     let (fx, shapes) = picked(n, item, &|fx: &[Effect]| fx.get(index).filter(|e| takes_map_art(&e.id)).map(|e| (index, e)))?;
     let p = crate::merged_params(&fx.id, &fx.params);
     let b = union_bounds(&shapes)?;
@@ -4200,7 +4213,7 @@ fn revolve_map_options(p: &Value, shapes: &[Profile]) -> Result<vectorcraft_thre
 pub fn split_side_map(doc: Option<&Document>, n: &Node, at: (Option<usize>, Option<usize>), p: &Value) -> Result<Value, String> {
     const NO_ART: &str = "Only the side of a Revolve (Classic) with mapped art can be split";
     let (n, index) = with_effect(n, at, crate::CLASSIC_REVOLVE, p).ok_or(NO_ART)?;
-    let n = &*resolve(doc, &n, "")?;
+    let n = &*source::resolve_at(doc, &n, at.0)?;
     let found = picked(n, at.0, &|fx: &[Effect]| fx.get(index).filter(|e| e.id == crate::CLASSIC_REVOLVE).map(|e| (index, e)));
     let (_, shapes) = found.ok_or(NO_ART)?;
     let p = crate::merged_params(crate::CLASSIC_REVOLVE, p);
@@ -4801,6 +4814,9 @@ mod tests_mesh;
 
 #[cfg(test)]
 mod tests_sources;
+
+#[cfg(test)]
+mod tests_inline_graphics;
 
 #[cfg(test)]
 mod tests_shadow;

@@ -7,12 +7,13 @@
 //! the transparent gradient stops of the piece. A layer shows no art on a face where a later face covers
 //! it ([`drawn_over`]), and a material's highlight lies over the layers.
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use craft_geom::kurbo::PathEl;
 use craft_geom::{Affine, FillRule, PathData, Point, Rect};
-use vectorcraft_doc::color::{BlendMode, Color, Paint};
+use vectorcraft_doc::color::{BlendMode, Color, GradientMethod, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_three_d::{Highlight, spend_geometry_work};
 
@@ -31,11 +32,12 @@ const MAX_SIDE_BY_SIDE: usize = 256;
 /// How far the straight pieces of an [`Outline`] may stray from its curves, in points.
 const OUTLINE_TOLERANCE: f64 = 0.002;
 
-/// The share of the smaller of two faces that one covers of the other at most when they lie side by side.
-const SIDE_BY_SIDE: f64 = 1e-3;
-
 /// The width, in points, of the strip that two faces side by side may share along an edge.
 const HAIRLINE: f64 = 0.01;
+
+/// The width, in points, of the stroke in its own paint under each part of a layer whose parts have a
+/// coverage ([`under_parts`]).
+const RIM: f64 = 4.0;
 
 /// Does a surface painted with `paint` take its mapped art on layers? One in a pattern, or in a
 /// gradient with a stop or a point that is not opaque, does not: what its faces cover shows through them.
@@ -69,8 +71,10 @@ struct Place {
     layer: Option<usize>,
     /// Whether they reach past the edges of their faces.
     laps: bool,
-    /// White with the opacities of the piece's gradient, when one of its stops or points is not opaque.
+    /// The opacities of the piece's gradient as [`shades`], when one of its stops or points is not opaque.
     coverage: Option<Paint>,
+    /// Whether the first drawable part has paid for the shared backing.
+    backing_reserved: Cell<bool>,
 }
 
 /// Where each piece of the art on a surface goes.
@@ -82,13 +86,19 @@ pub(super) struct Plan {
 impl Plan {
     /// The plan for `pieces`, the art on a surface with `faces` faces in drawing order, with the patterns
     /// of `doc`. The pieces that go on a layer are made opaque. `None`, and no piece changed, when every
-    /// piece is opaque, past [`MAX_LAYERS`] and [`MAX_LAYER_FACES`], and when a pattern would go on a
-    /// layer of a surface whose faces cover one another, as `overlapping` tells.
-    pub(super) fn of(pieces: &mut [Unrolled], faces: usize, doc: Option<&Document>, overlapping: &dyn Fn() -> bool) -> Option<Self> {
+    /// piece is opaque, when its layers and the `below` layers that those faces have already are past
+    /// [`MAX_LAYERS`] or [`MAX_LAYER_FACES`], and when a pattern would go on a layer of a surface whose
+    /// faces cover one another, as `overlapping` tells.
+    pub(super) fn of(
+        pieces: &mut [Unrolled],
+        (faces, below): (usize, usize),
+        doc: Option<&Document>,
+        overlapping: &dyn Fn() -> bool,
+    ) -> Option<Self> {
         if pieces.iter().all(takes_lap) {
             return None;
         }
-        let plan = Self::laid_out(pieces, MAX_LAYERS.min(MAX_LAYER_FACES / faces.max(1)), doc)?;
+        let plan = Self::laid_out(pieces, MAX_LAYERS.min(MAX_LAYER_FACES / faces.max(1)).saturating_sub(below), doc)?;
         let on_layer = |(piece, place): (&Unrolled, &Place)| place.layer.is_some() && matches!(piece.paint, Paint::Pattern { .. });
         if pieces.iter().zip(&plan.places).any(on_layer) && overlapping() {
             return None;
@@ -115,10 +125,10 @@ impl Plan {
                 Paint::Pattern { pattern, .. } => *tiles.entry(pattern).or_insert_with(|| has_opaque_tile(doc, pattern)),
                 _ => true,
             };
-            let coverage = crate::lighting::opaque_paint(&piece.paint).1;
+            let coverage = crate::lighting::opaque_paint(&piece.paint).1.map(shades);
             let look = Look { opacity: piece.opacity.min(1.0), blend: piece.blend, fades: coverage.is_some() };
             if plan.looks.is_empty() && look.is_plain() && laps {
-                plan.places.push(Place { layer: None, laps, coverage });
+                plan.places.push(Place { layer: None, laps, coverage, backing_reserved: Cell::default() });
                 continue;
             }
             if plan.looks.last() != Some(&look) || !top.takes(piece.bounds, laps, look) {
@@ -129,7 +139,7 @@ impl Plan {
                 return None;
             }
             top.add(piece.bounds, laps);
-            plan.places.push(Place { layer: Some(plan.looks.len() - 1), laps, coverage });
+            plan.places.push(Place { layer: Some(plan.looks.len() - 1), laps, coverage, backing_reserved: Cell::default() });
         }
         Some(plan)
     }
@@ -147,6 +157,13 @@ impl Plan {
     /// The paint of the coverage of piece `k`, when it has one.
     pub(super) fn coverage(&self, k: usize) -> Option<&Paint> {
         self.places.get(k).and_then(|place| place.coverage.as_ref())
+    }
+
+    /// Reserve the rectangle under fading piece `k` when its first drawable part is found.
+    pub(super) fn reserve_backing(&self, k: usize, paint: &Paint, copies: &mut usize) -> bool {
+        self.places.get(k).is_none_or(|place| {
+            place.coverage.is_none() || place.backing_reserved.replace(true) || crate::revolve::paint_copies_add(copies, 1, paint)
+        })
     }
 
     /// The layers, without their parts.
@@ -197,6 +214,8 @@ fn has_opaque_tile(doc: Option<&Document>, name: &str) -> bool {
 pub(crate) struct Part {
     /// The index of the face it lies on.
     pub(super) face: usize,
+    /// The index of the piece it is a part of.
+    pub(super) piece: usize,
     pub(super) node: Arc<Node>,
     /// The coverage of the part: its paint's opacities as shades from black to white.
     pub(super) coverage: Option<Arc<Node>>,
@@ -224,9 +243,14 @@ impl SurfaceArt {
         Self { parts: vec![vec![]; faces], layers: vec![] }
     }
 
+    /// The number of layers.
+    pub(crate) fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
     /// Adds the layers of `plan` over those that are there, and returns how many were there.
     pub(super) fn add_layers(&mut self, plan: Option<&Plan>) -> usize {
-        let before = self.layers.len();
+        let before = self.layer_count();
         self.layers.extend(plan.into_iter().flat_map(Plan::layers));
         before
     }
@@ -309,11 +333,6 @@ impl Outline {
         Self { highlight, ..self }
     }
 
-    /// Twice the area inside the contours.
-    fn area(&self) -> f64 {
-        self.contours.iter().map(|contour| lap::turn(contour)).sum::<f64>().abs()
-    }
-
     fn points(&self) -> usize {
         self.contours.iter().map(Vec::len).sum()
     }
@@ -324,18 +343,19 @@ impl Outline {
         let convex_one = |cut: &'_ [Vec<Point>], by: &'_ [Vec<Point>]| {
             let [window] = by else { return None };
             let turn = convex(window)?;
-            Some(cut.iter().map(|contour| lap::turn(&clip_convex(contour, window, turn))).sum::<f64>())
+            let shared: Vec<Vec<Point>> = cut.iter().map(|contour| clip_convex(contour, window, turn)).collect();
+            let bounds = shared.iter().flatten().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)).unwrap_or(Rect::ZERO);
+            Some((shared.iter().map(|contour| lap::turn(contour)).sum::<f64>(), bounds.width().max(bounds.height())))
         };
-        let Some(shared) = convex_one(&self.contours, &under.contours).or_else(|| convex_one(&under.contours, &self.contours)) else { return true };
-        let reach = |face: &Outline| face.bounds.width().max(face.bounds.height());
-        shared.abs() > SIDE_BY_SIDE * self.area().min(under.area()) + 2.0 * HAIRLINE * reach(self).min(reach(under))
+        let shared = convex_one(&self.contours, &under.contours).or_else(|| convex_one(&under.contours, &self.contours));
+        // Twice the area in common, against that of a hairline as long as the area.
+        shared.is_none_or(|(area, length)| area.abs() > 2.0 * HAIRLINE * length)
     }
 
     /// The face in black, with the stroke over its seams.
     fn black(&self, id: NodeId) -> Node {
         let black = Paint::solid(Color::BLACK);
-        let items =
-            vec![AppearanceItem::Fill(FillLayer::new(black.clone())), AppearanceItem::Stroke(crate::lighting::seam_stroke(black, self.seam))];
+        let items = vec![AppearanceItem::Fill(FillLayer::new(black.clone())), AppearanceItem::Stroke(crate::lighting::seam_stroke(black, self.seam))];
         Node::path(id, self.path.clone(), Appearance { items, ..Default::default() })
     }
 }
@@ -473,8 +493,7 @@ fn listed<'s>(surfaces: &'s [Over], order: &[(usize, usize)], none: &'s Outline)
 /// that draws each face with art right after it as late as the faces that cover it let it be. The strokes
 /// over the seams of the faces beside it then lie below its art. The faces without art keep their order.
 pub(crate) fn around_art(surfaces: &[Over], order: &[(usize, usize)]) -> Vec<usize> {
-    let carries: Vec<bool> =
-        order.iter().map(|(surface, face)| surfaces.get(*surface).and_then(|s| s.carries.get(*face)) == Some(&true)).collect();
+    let carries: Vec<bool> = order.iter().map(|(surface, face)| surfaces.get(*surface).and_then(|s| s.carries.get(*face)) == Some(&true)).collect();
     let mut places: Vec<usize> = (0..order.len()).collect();
     if !carries.contains(&true) {
         return places;
@@ -520,7 +539,8 @@ pub(crate) fn drawn_over(id: NodeId, surfaces: &[Over], order: &[(usize, usize)]
         .into_iter()
         .filter(|(_, parts)| !parts.is_empty())
         .map(|(look, parts)| {
-            let mut group = Node::group(id, parts.iter().map(|(_, part)| Arc::clone(&part.node)).collect());
+            let under = if look.fades { under_parts(id, &parts) } else { vec![] };
+            let mut group = Node::group(id, under.into_iter().chain(parts.iter().map(|(_, part)| Arc::clone(&part.node))).collect());
             group.opacity = look.opacity;
             group.blend = look.blend;
             if let Some(art) = mask_art(id, look, &parts, &covers, &black) {
@@ -531,6 +551,41 @@ pub(crate) fn drawn_over(id: NodeId, surfaces: &[Over], order: &[(usize, usize)]
         .collect();
     out.extend(highlights(id, &faces).map(Arc::new));
     out
+}
+
+/// What lies under `parts`, those of a layer whose parts have a coverage, so that their edges are
+/// antialiased in the coverage alone at every zoom: for each piece a rectangle around its parts in the
+/// paint of its largest one, and over the rectangles the [`rim`] of each part. The mask of the layer hides
+/// all of it past the edges of the parts.
+fn under_parts(id: NodeId, parts: &[(usize, &Part)]) -> Vec<Arc<Node>> {
+    // By piece: the bounds of its parts, the area of the bounds of the largest one, and its paint.
+    let mut pieces: BTreeMap<usize, (Rect, f64, &Paint)> = BTreeMap::new();
+    for (_, part) in parts {
+        let bounds = shape(&part.node).and_then(|(path, _)| path.bounds());
+        let (Some(bounds), Some(item)) = (bounds, part.node.appearance.items.first()) else { continue };
+        let (around, most, paint) = pieces.entry(part.piece).or_insert((bounds, 0.0, item.paint()));
+        *around = around.union(bounds);
+        if bounds.area() > *most {
+            (*most, *paint) = (bounds.area(), item.paint());
+        }
+    }
+    let back = |(around, _, paint): (Rect, f64, &Paint)| {
+        let past = RIM.max(around.width().max(around.height()) / 4.0);
+        filled(id, craft_geom::shapes::rectangle(around.inflate(past, past)), FillRule::NonZero, paint.clone(), Affine::IDENTITY)
+    };
+    pieces.into_values().map(back).chain(parts.iter().filter_map(|(_, part)| rim(&part.node))).map(Arc::new).collect()
+}
+
+/// The stroke under the part `node` of a layer whose parts have a coverage, [`RIM`] wide in the paint of
+/// the part. `None` for a part that is no path.
+fn rim(node: &Node) -> Option<Node> {
+    if !matches!(node.kind, NodeKind::Path { .. }) {
+        return None;
+    }
+    let paint = node.appearance.items.first()?.paint().clone();
+    let mut rim = node.clone();
+    rim.appearance.items = vec![AppearanceItem::Stroke(crate::lighting::seam_stroke(paint, RIM))];
+    Some(rim)
 }
 
 /// The art of the opacity mask of a layer with the parts `parts`, each with the place of its face, in
@@ -545,7 +600,7 @@ fn mask_art(id: NodeId, look: Look, parts: &[(usize, &Part)], covers: &Covers, b
     if !look.fades {
         let bounds = parts.iter().filter_map(|(_, part)| shape(&part.node)?.0.bounds()).reduce(|a, b| a.union(b)).unwrap_or(Rect::ZERO);
         let whole = craft_geom::shapes::rectangle(bounds.inflate(1.0, 1.0));
-        art.push(Arc::new(filled(id, whole, FillRule::NonZero, vec![Paint::solid(Color::WHITE)], Affine::IDENTITY)));
+        art.push(Arc::new(filled(id, whole, FillRule::NonZero, Paint::solid(Color::WHITE), Affine::IDENTITY)));
     }
     let start = parts.first().map_or(0, |(at, _)| *at);
     let mut covering = black.iter().enumerate().skip(start).filter(|_| covered).filter_map(|(at, face)| Some((at, face.as_ref()?))).peekable();
@@ -558,7 +613,7 @@ fn mask_art(id: NodeId, look: Look, parts: &[(usize, &Part)], covers: &Covers, b
         if look.fades {
             art.extend(part.coverage.clone());
         } else if covering_any {
-            let white = |(path, rule): (&PathData, FillRule)| filled(id, path.clone(), rule, vec![Paint::solid(Color::WHITE)], Affine::IDENTITY);
+            let white = |(path, rule): (&PathData, FillRule)| filled(id, path.clone(), rule, Paint::solid(Color::WHITE), Affine::IDENTITY);
             art.extend(shape(&part.node).map(white).map(Arc::new));
         }
     }
@@ -570,16 +625,15 @@ fn mask_art(id: NodeId, look: Look, parts: &[(usize, &Part)], covers: &Covers, b
 /// path its face's lit art is clipped to.
 fn shape(node: &Node) -> Option<(&PathData, FillRule)> {
     match &node.kind {
-        NodeKind::Group { children, clip: true } => shape(children.first()?),
+        NodeKind::Group { children, clip: true } => shape(vectorcraft_doc::split_clipping_path(children)?.0),
         NodeKind::Path { path, rule, .. } => Some((path, *rule)),
         _ => None,
     }
 }
 
-/// `path` under `rule`, filled with each of `paints` in turn, their gradients placed through `map`.
-fn filled(id: NodeId, path: PathData, rule: FillRule, paints: Vec<Paint>, map: Affine) -> Node {
-    let items = paints.into_iter().map(|paint| AppearanceItem::Fill(FillLayer::new(paint))).collect();
-    let mut appearance = Appearance { items, ..Default::default() };
+/// `path` under `rule`, filled with `paint`, whose gradient is placed through `map`.
+fn filled(id: NodeId, path: PathData, rule: FillRule, paint: Paint, map: Affine) -> Node {
+    let mut appearance = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(paint))], ..Default::default() };
     appearance.transform_gradients(map);
     let mut node = Node::path(id, path, appearance);
     if let NodeKind::Path { rule: own, .. } = &mut node.kind {
@@ -588,10 +642,26 @@ fn filled(id: NodeId, path: PathData, rule: FillRule, paints: Vec<Paint>, map: A
     node
 }
 
-/// The coverage of a part with the outline `path` under `rule`: `paint`, white with the opacities of the
-/// part's gradient ([`Plan::coverage`]), over black, placed through `map` as the part's own gradient is.
+/// The gradient `paint` with its opacities as opaque shades, from black where it is clear to white where it
+/// is opaque. Parts that overlap in these shades add up to the same opacity, also along their edges.
+fn shades(mut paint: Paint) -> Paint {
+    let shade = |opacity: f32| Color::from_display_rgb([opacity.clamp(0.0, 1.0); 3]);
+    if let Paint::Gradient(g) = &mut paint {
+        g.gradient.method = GradientMethod::Classic;
+        for stop in &mut g.gradient.stops {
+            (stop.color, stop.opacity) = (shade(stop.opacity), 1.0);
+        }
+        for point in g.freeform.iter_mut().flat_map(|f| &mut f.points) {
+            (point.color, point.opacity) = (shade(point.opacity), 1.0);
+        }
+    }
+    paint
+}
+
+/// The coverage of a part with the outline `path` under `rule`: `paint`, the opacities of the part's
+/// gradient ([`Plan::coverage`]), placed through `map` as the part's own gradient is.
 pub(super) fn coverage(id: NodeId, paint: &Paint, (path, rule): (PathData, FillRule), map: Affine) -> Node {
-    filled(id, path, rule, vec![Paint::solid(Color::BLACK), paint.clone()], map)
+    filled(id, path, rule, paint.clone(), map)
 }
 
 /// The material highlights of `faces`, in their drawing order, as one group over the layers: each face in

@@ -22,13 +22,13 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::{BrushOwners, KnownFiles};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, FillLayer, MAX_INLINE_DEPTH, Node, NodeId, NodeKind, PlacedDocument, SymbolBoxes, TextObject,
-    fewest_solid_members,
+    Appearance, AppearanceItem, Document, FillLayer, InlineBounds, InlineMeasured, MAX_INLINE_DEPTH, Node, NodeId, NodeKind, PlacedDocument,
+    SymbolBoxes, TextObject, fewest_solid_members,
 };
 use vectorcraft_three_d::{spend_boolean_work, spend_face_work, spend_geometry_work};
 
 use super::{
-    Adrift, MAX_MEMBERS, Room, Scope, bent_type, built_label, builds_revolve, carried, is_container, members_apart, mesh_paint, profile, region,
+    Adrift, MAX_MEMBERS, Room, Scope, bent_type, builds_revolve, built_label, carried, is_container, members_apart, mesh_paint, profile, region,
     solid_paints,
 };
 use crate::geometry::ANCHOR_WORK;
@@ -270,6 +270,12 @@ pub(super) fn resolve_for_item<'a>(doc: Option<&Document>, n: &'a Node, label: &
     if shows_graphics(n) { Ok(recolored(doc, n, false)) } else { resolve_for(doc, n, label, Some(fx)) }
 }
 
+/// [`resolve`] for the 3D effects of `n` itself (`item` `None`), or for those on its fill or stroke `item`,
+/// which build from the letters of type alone, as [`resolve_for_item`] does.
+pub(super) fn resolve_at<'a>(doc: Option<&Document>, n: &'a Node, item: Option<usize>) -> Result<Cow<'a, Node>, String> {
+    if item.is_some() && shows_graphics(n) { Ok(recolored(doc, n, false)) } else { resolve(doc, n, "") }
+}
+
 /// The plain art of `n` for its Revolve (`revolves`) or its other 3D effect, with the object's own color
 /// adjustments applied.
 pub(super) fn resolve_recolored<'a>(doc: Option<&Document>, n: &'a Node, revolves: bool) -> Result<Cow<'a, Node>, String> {
@@ -283,14 +289,38 @@ pub fn left_out_graphics(doc: &Document, n: &Node) -> Option<String> {
     if doc.symbols.is_empty() || !makes_solid(n) {
         return None;
     }
+    graphics_left_out(doc, n).ok().flatten().filter(|_| draws_solid(doc, n))
+}
+
+/// [`left_out_graphics`] for an object that `around` ends with, after the objects around it from the
+/// outermost one in. The outermost of them whose solids can be built draws them, so an effect that can't
+/// build leaves the answer to the next one.
+pub fn left_out_where_drawn(doc: &Document, around: &[&Node]) -> Option<String> {
+    if doc.symbols.is_empty() {
+        return None;
+    }
+    let solids: Vec<&Node> = around.iter().copied().filter(|n| makes_solid(n)).collect();
+    let (last, outer) = solids.split_last()?;
+    let drawn = outer.iter().find_map(|n| graphics_left_out(doc, n).ok().filter(|_| draws_solid(doc, n)));
+    drawn.unwrap_or_else(|| left_out_graphics(doc, last))
+}
+
+/// Do the solids of `n`, an object with a 3D effect, build within the limits, so that they are drawn?
+fn draws_solid(doc: &Document, n: &Node) -> bool {
+    super::rendered::three_d_bounds_art_in(Some(doc), n).is_some()
+}
+
+/// [`left_out_graphics`] for `n`, an object with a 3D effect. An error when its solids can't be built
+/// from its art.
+fn graphics_left_out(doc: &Document, n: &Node) -> Result<Option<String>, String> {
     if builds_letters(n, None) {
-        return shows_graphics(n).then(|| LETTERS_ALONE.into());
+        return Ok(shows_graphics(n).then(|| LETTERS_ALONE.into()));
     }
     let revolves = builds_revolve(n);
     let fx = if revolves { None } else { carried_solid(n) };
     let mut left_out = None;
-    resolve_with(Some(doc), n, built_label(n, revolves), fx, (false, false), &mut left_out).ok()?;
-    left_out.map(|why| format!("An inline graphic is left out of the solid. {why}"))
+    resolve_with(Some(doc), n, built_label(n, revolves), fx, (false, false), &mut left_out)?;
+    Ok(left_out.map(|why| format!("An inline graphic is left out of the solid. {why}")))
 }
 
 /// Do the solids of type leave out an inline graphic of the symbol of `doc` named `symbol`, as they do one with an
@@ -375,6 +405,7 @@ fn resolve_plain<'a>(
         shown: None,
         file: None,
         inlines: 0,
+        measured: Default::default(),
         left_out: None,
     };
     let room = Room::of(n, fx.map_or(crate::REVOLVE, |(id, _)| id));
@@ -496,8 +527,20 @@ struct Resolver<'a> {
     file: Option<String>,
     /// How many inline graphics, one inside another, hold the art being listed.
     inlines: u32,
+    /// The bounds of the symbols that inline graphics show, measured once for all the type in the art.
+    measured: InlineMeasured,
     /// Why the first inline graphic left out builds no solid ([`Self::graphic`]).
     left_out: Option<String>,
+}
+
+/// The inline graphics of one text ([`Resolver::placed_graphics`]).
+struct PlacedGraphics {
+    /// The art of each, in a group with the id of the text.
+    graphics: Vec<Arc<Node>>,
+    /// How many objects were read and copied for them.
+    made: usize,
+    /// The text with the current sizes of the graphics, when it holds other ones.
+    resolved: Option<TextObject>,
 }
 
 /// The clipping paths around the art being listed, outermost first, with the box of what they
@@ -522,6 +565,7 @@ impl Resolver<'_> {
     fn mount(&mut self) {
         if std::mem::take(&mut self.unmounted) {
             self.mounted = self.host.and_then(Document::with_read_resources);
+            self.measured = InlineMeasured::default();
         }
     }
 
@@ -823,22 +867,28 @@ impl Resolver<'_> {
     /// The parts that the solids of type `n` (`t`) are built from: its letters ([`letters_alone`]) and, after
     /// them, the group of each of its inline graphics ([`Self::placed_graphics`]).
     fn type_parts(&mut self, n: &Node, t: &TextObject) -> Result<Vec<Arc<Node>>, String> {
-        let (graphics, made) = self.placed_graphics(n, t)?;
-        match made {
-            Some(made) => self.spend(made)?,
-            None => self.note_left_out(self.too_much_work()),
-        }
-        Ok(std::iter::once(Arc::new(letters_alone(n))).chain(graphics).collect())
+        let known = std::mem::take(&mut self.measured);
+        let Some(doc) = self.doc().filter(|_| self.inlines < MAX_INLINE_DEPTH) else {
+            // Type in inline graphics nested as deep as type draws them has none.
+            self.measured = known;
+            return Ok(vec![Arc::new(letters_alone(n, None))]);
+        };
+        let bounds = doc.inline_bounds().knowing(known);
+        let placed = self.placed_graphics(n, t, doc, &bounds);
+        self.measured = if matches!(&placed, Ok(Some(_))) { bounds.into_measured() } else { bounds.into_known() };
+        let Some(placed) = placed? else {
+            self.note_left_out(self.too_much_work());
+            return Ok(vec![Arc::new(letters_alone(n, None))]);
+        };
+        self.spend(placed.made)?;
+        Ok(std::iter::once(Arc::new(letters_alone(n, placed.resolved))).chain(placed.graphics).collect())
     }
 
-    /// The art of the inline graphics of type `n` (`t`), each where the type shows it, in a group with the id of
-    /// `n`, and how many objects that read and copied. Without the art and `None` when those are more than
-    /// [`MAX_WORK`] has left. Type in inline graphics nested as deep as type draws them has none.
-    fn placed_graphics(&self, n: &Node, t: &TextObject) -> Result<(Vec<Arc<Node>>, Option<usize>), String> {
-        let Some(doc) = self.doc().filter(|_| self.inlines < MAX_INLINE_DEPTH) else { return Ok((vec![], Some(0))) };
+    /// The inline graphics of type `n` (`t`), each where the type shows it with the `bounds` of `doc`. `None` when
+    /// reading and copying them takes more objects than [`MAX_WORK`] has left.
+    fn placed_graphics(&self, n: &Node, t: &TextObject, doc: &Document, bounds: &InlineBounds<'_>) -> Result<Option<PlacedGraphics>, String> {
         let room = MAX_WORK.saturating_sub(self.work);
-        let bounds = doc.inline_bounds();
-        let Some(measured) = bounds.measure_within(t, room as u64) else { return Ok((vec![], None)) };
+        let Some(measured) = bounds.measure_within(t, room as u64) else { return Ok(None) };
         let t = bounds.resolve(t);
         // Counted before the art is copied, so graphics past the limit are never copied.
         let mut made = Some(usize::try_from(measured).unwrap_or(room));
@@ -856,7 +906,11 @@ impl Resolver<'_> {
             graphic.extras_mut().inline_art = true;
             Ok::<_, String>(Some(Arc::new(graphic)))
         })?;
-        Ok(if made.is_some() { (graphics, made) } else { (vec![], None) })
+        let resolved = match t {
+            Cow::Owned(t) => Some(t),
+            Cow::Borrowed(_) => None,
+        };
+        Ok(made.map(|made| PlacedGraphics { graphics, made, resolved }))
     }
 
     /// Keep `why`, the reason an inline graphic builds no solid, when it is the first.
@@ -1107,12 +1161,16 @@ impl Resolver<'_> {
 }
 
 /// The letters of type `n` with its fills, strokes and type path, and without its inline graphics, which
-/// keep their room in the lines. The group of the letters and the graphics has the transparency and the
+/// keep their room in the lines. `resolved` is the text of `n` with the current sizes of its graphics, when
+/// `n` holds other ones. The group of the letters and the graphics has the transparency and the
 /// effects of `n`. The letters keep the Pathfinder effects that combine them, and a 3D effect, which tells that
 /// the solid is that of the flat type ([`carried::plane_of`]).
-fn letters_alone(n: &Node) -> Node {
+fn letters_alone(n: &Node, resolved: Option<TextObject>) -> Node {
     let combined = n.combines_letters();
     let mut letters = n.clone();
+    if let Some(t) = resolved {
+        letters.kind = NodeKind::Text(Box::new(t));
+    }
     (letters.opacity, letters.blend) = (1.0, BlendMode::Normal);
     if let Some(extras) = letters.extras_if_any() {
         extras.mask = None;
@@ -1380,4 +1438,63 @@ fn wrap(n: &Node, children: Vec<Arc<Node>>) -> Node {
 fn with_effects(mut g: Node, n: &Node) -> Node {
     g.appearance = n.appearance.clone();
     g
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::{Affine, Point, shapes};
+    use vectorcraft_doc::{CharStyle, InlineArt, Symbol, TextRun, color::Color};
+
+    #[test]
+    fn rejected_inline_placements_keep_earlier_measurements() {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = Arc::new(Node::path(
+            NodeId(1),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        ));
+        let group = Node::group(NodeId(2), vec![square.clone(), square]);
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "B".into(), xf: Affine::IDENTITY });
+        for (name, art) in [("A", instance), ("B", group)] {
+            doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let text = |name| {
+            let style = CharStyle::default();
+            let mut t = TextObject::point(Point::new(20.0, 40.0), "H", style.clone());
+            t.runs.push(TextRun::inline(InlineArt::new(name), style));
+            t
+        };
+        let (a, b) = (text("A"), text("B"));
+        let node = |t: &TextObject| Node::new(NodeId(4), NodeKind::Text(Box::new(t.clone())));
+        let mut r = Resolver {
+            host: Some(&doc),
+            unmounted: false,
+            mounted: None,
+            label: "Extrude",
+            every_fill: false,
+            place: false,
+            room: Room::of(&node(&a), super::super::EXTRUDE),
+            leaves: 0,
+            work: 0,
+            nodes: Default::default(),
+            cuts: 0,
+            apart: false,
+            shown: None,
+            file: None,
+            inlines: 0,
+            measured: Default::default(),
+            left_out: None,
+        };
+        let places = |r: &mut Resolver<'_>, t| r.type_parts(&node(t), t).unwrap().iter().any(|n| is_graphic(n));
+        assert!(places(&mut r, &a));
+        let charged = r.measured.clone();
+        // There is room to place the instance once its bounds are known, but measuring
+        // them again needs to read B's art, and placing B itself cannot fit either.
+        r.work = MAX_WORK - 1;
+        assert!(doc.inline_bounds().measure_within(&a, 1).is_none());
+        assert!(!places(&mut r, &b));
+        assert_eq!(r.measured, charged);
+        assert!(places(&mut r, &a));
+    }
 }

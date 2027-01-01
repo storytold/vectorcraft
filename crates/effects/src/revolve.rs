@@ -3033,9 +3033,7 @@ mod tests {
                         let (paint, opacity, blend) = paint_of(surface_item(&s.items).unwrap());
                         let cast = casts(&fx, opacity * s.opacity);
                         let copies = &mut Copies::default();
-                        surface(None, &g, &s.path, b, options, &fx, paint, opacity, blend, false, copies, cast, None, false, &mut false)
-                            .unwrap()
-                            .2
+                        surface(None, &g, &s.path, b, options, &fx, paint, opacity, blend, false, copies, cast, None, false, &mut false).unwrap().2
                     })
                     .collect();
                 assert_eq!(kept.len(), 2, "{id} {params}");

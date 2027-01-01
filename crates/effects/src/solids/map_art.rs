@@ -28,8 +28,8 @@ use vectorcraft_three_d::{Extrude, FaceMap, Facet, MapCell, MeshFace, PlanarFace
 
 use super::layers::{self, SurfaceArt};
 use super::{
-    MAX_ELEMENTS, MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, NotMapped, SURFACE_TOLERANCE, SymbolArt, Unrolled, anchors, copies_paints,
-    counterclockwise, lap, map_front, outline, planned_levels, straight_pieces, takes_lap, triangle_map,
+    MAX_ELEMENTS, MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, NotMapped, SURFACE_TOLERANCE, SymbolArt, Unrolled, anchors, copies_paints, counterclockwise,
+    lap, map_front, outline, planned_levels, straight_pieces, takes_lap, triangle_map,
 };
 
 /// The effect parameter that holds the maps.
@@ -333,8 +333,20 @@ struct Flat {
     edges: Option<CellEdges>,
 }
 
-/// The [`cell_edges`] of a solid's facets.
-type CellEdges = (lap::Edges, Vec<Option<usize>>);
+/// The [`cell_edges`] of a solid's facets, with the index there of each facet that has a cell, by the
+/// index of the facet.
+type CellEdges = (lap::Edges, HashMap<usize, usize>);
+
+/// The indices of the facets that carry the art of each numbered surface of `facets`, in drawing order.
+fn facets_by_surface(facets: &[Facet]) -> HashMap<usize, Vec<usize>> {
+    let mut out: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (index, f) in facets.iter().enumerate().filter(|(_, f)| !f.away && f.end.is_none()) {
+        if let Some(cell) = f.cell.as_deref() {
+            out.entry(cell.surface).or_default().push(index);
+        }
+    }
+    out
+}
 
 impl<'a> MapArt<'a> {
     /// The maps of 3D effect `id` with parameters `p`. `None` without a document, for an effect
@@ -374,8 +386,8 @@ impl<'a> MapArt<'a> {
     ) -> Option<SurfaceArt> {
         // Without the facets drawn, the art on one shows through the art on a nearer one.
         let carries = |f: &&Facet| !f.away && (f.cell.is_some() || f.end.is_some());
-        let layered =
-            self.layered && !(self.invisible && layers::overlapping(&facets.iter().filter(carries).map(outline).collect::<Vec<_>>()));
+        let layered = self.layered && !(self.invisible && layers::overlapping(&facets.iter().filter(carries).map(outline).collect::<Vec<_>>()));
+        let by_surface = if layered { facets_by_surface(facets) } else { HashMap::new() };
         let mut out = SurfaceArt::on(facets.len());
         let mut flat: HashMap<usize, Flat> = HashMap::new();
         let mut edges = None;
@@ -406,15 +418,16 @@ impl<'a> MapArt<'a> {
                         return None;
                     }
                     let node = clip_end_art(id, f, Arc::clone(&art.node));
-                    out.draw(None, std::iter::once(layers::Part { face: index, node, coverage: None }));
+                    out.draw(None, std::iter::once(layers::Part { face: index, piece: 0, node, coverage: None }));
                 }
             } else if let Some(cell) = f.cell.as_deref() {
                 let (Some(m), Some(surface)) = (self.map_of(layout.first + cell.surface), layout.surfaces.get(cell.surface)) else { continue };
                 if let Entry::Vacant(e) = flat.entry(cell.surface) {
-                    e.insert(self.flat(m, (cell.surface, surface), (facets, layered), budget, &mut out)?);
+                    let on = by_surface.get(&cell.surface).map(Vec::as_slice);
+                    e.insert(self.flat(m, surface, (facets, on), budget, &mut out)?);
                 }
                 let Some(on) = flat.get(&cell.surface).filter(|on| !on.pieces.is_empty()) else { continue };
-                let edges = edges.get_or_insert_with(|| cell_edges(facets, None));
+                let edges = edges.get_or_insert_with(|| cell_edges(facets, 0..facets.len()));
                 let clear = on.plan.is_none() && !on.pieces.iter().all(takes_lap);
                 let mut reaching = self.reaching((f, cell, index), edges, (&on.pieces, clear), budget);
                 if let Some(edges) = &on.edges {
@@ -442,22 +455,24 @@ impl<'a> MapArt<'a> {
         self.art_on(id, facets, layout, shade, budget, copies).map(|art| art.parts)
     }
 
-    /// The art of map `m` on `surface`, number `number` of the solid with the facets `facets`. When it is
-    /// `layered`, its layers are added to `out`. `None` past the limit of [`MapArt::unrolled`].
+    /// The art of map `m` on `surface` of the solid with the facets `facets`. With `on`, the indices of the
+    /// facets that carry the surface, the art goes on layers, which are added to `out`. The layers of all
+    /// the maps of the solid share the limits. `None` past the limit on cutting the symbol into pieces.
     fn flat(
         &self,
         m: &SurfaceMap,
-        (number, surface): (usize, &SolidSurface),
-        (facets, layered): (&[Facet], bool),
+        surface: &SolidSurface,
+        (facets, on): (&[Facet], Option<&[usize]>),
         budget: &mut MapBudget,
         out: &mut SurfaceArt,
     ) -> Option<Flat> {
         let mut pieces = self.unrolled(m, surface, budget)?;
-        let of_surface = |f: &&Facet| !f.away && f.end.is_none() && f.cell.as_deref().is_some_and(|cell| cell.surface == number);
-        let overlapping = || layers::overlapping(&facets.iter().filter(of_surface).map(outline).collect::<Vec<_>>());
         let doc = self.symbols.borrow().document();
-        let plan = if layered { layers::Plan::of(&mut pieces, facets.len(), doc, &overlapping) } else { None };
-        let edges = plan.as_ref().map(|_| cell_edges(facets, Some(number)));
+        let plan = on.and_then(|on| {
+            let overlapping = || layers::overlapping(&on.iter().filter_map(|k| facets.get(*k)).map(outline).collect::<Vec<_>>());
+            layers::Plan::of(&mut pieces, (facets.len(), out.layer_count()), doc, &overlapping)
+        });
+        let edges = on.filter(|_| plan.is_some()).map(|on| cell_edges(facets, on.iter().copied()));
         let below = out.add_layers(plan.as_ref());
         Some(Flat { pieces, plan, below, edges })
     }
@@ -479,7 +494,7 @@ impl<'a> MapArt<'a> {
         let own = lap::Face { surface: cell.surface, uv: &cell.uv, page: &cell.page, outline: outline.as_ref(), highlighted };
         let mut reaching = edges.reach(own, seam);
         let laps = lap::Laps::of(seam, highlighted, &reaching);
-        let at = ids.get(index).copied().flatten().filter(|_| !budget.patches.spent());
+        let at = ids.get(&index).copied().filter(|_| !budget.patches.spent());
         let strips = at.and_then(|at| edges.strips(at, laps[0]));
         let patched = at.filter(|_| strips.is_some_and(|strips| budget.takes_patch(&strips, pieces)));
         let patches = patched.and_then(|at| {
@@ -844,20 +859,21 @@ fn paint_map(cell: &MapCell, regions: &[(Vec<Point>, Mapper)]) -> Affine {
     regions.first().zip(box_of(&cell.uv)).map_or(Affine::IDENTITY, |((_, mapper), area)| mapper.local(area))
 }
 
-/// The edges of the cells of `facets` that are turned toward the viewer, or only those on surface `on`
-/// of the solid, with the maps of their regions, and the index there of each facet with such a cell.
-fn cell_edges(facets: &[Facet], on: Option<usize>) -> CellEdges {
+/// The edges of the cells of those of `facets` that `of` lists and that are turned toward the viewer, with
+/// the maps of their regions, and the index there of each facet with such a cell.
+fn cell_edges(facets: &[Facet], of: impl Iterator<Item = usize>) -> CellEdges {
     let mut edges = lap::Edges::default();
-    let add = |f: &Facet| {
-        let cell = f.cell.as_deref().filter(|cell| !f.away && f.end.is_none() && on.is_none_or(|on| on == cell.surface))?;
+    let add = |index: usize| {
+        let f = facets.get(index).filter(|f| !f.away && f.end.is_none())?;
+        let cell = f.cell.as_deref()?;
         let outline = own_outline(f, cell);
         let face = lap::Face { surface: cell.surface, uv: &cell.uv, page: &cell.page, outline: outline.as_ref(), highlighted: false };
         let regions = regions(cell);
         let paint = paint_map(cell, &regions);
         let part = |(number, (uv, map))| lap::Part { number, uv, place: lap::Place { map, paint } };
-        Some(edges.add_mapped(face, regions.into_iter().enumerate().map(part).collect(), &f.cuts))
+        Some((index, edges.add_mapped(face, regions.into_iter().enumerate().map(part).collect(), &f.cuts)))
     };
-    let ids = facets.iter().map(add).collect();
+    let ids = of.filter_map(add).collect();
     (edges, ids)
 }
 
@@ -1168,11 +1184,12 @@ fn draw_cell(
             continue;
         }
         let coverage = plan.and_then(|plan| plan.coverage(k));
-        if !copies_paints(copies, piece, coverage) {
+        if !copies_paints(copies, piece, coverage) || plan.is_some_and(|plan| !plan.reserve_backing(k, &piece.paint, copies)) {
             return None;
         }
         let part = |(path, rule, map): (PathData, FillRule, Affine)| layers::Part {
             face: index,
+            piece: k,
             coverage: coverage.map(|paint| Arc::new(layers::coverage(id, paint, (path.clone(), rule), map * piece.place))),
             node: Arc::new(piece_node(id, piece.paint.clone(), (piece.opacity, piece.blend), (path, rule), map * piece.place, recolor)),
         };

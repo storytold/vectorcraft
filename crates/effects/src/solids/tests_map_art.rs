@@ -503,10 +503,10 @@ fn cells_at_two_scales(collapsed: bool) -> [Facet; 2] {
 
 /// The strips beside the first of `facets`, if it has any, and how far its art reaches, with its patch.
 fn patched_reach(facets: &[Facet]) -> (Option<lap::Strips>, [lap::Reach; 2]) {
-    let (edges, ids) = cell_edges(facets, None);
+    let (edges, ids) = cell_edges(facets, 0..facets.len());
     let cell = facets[0].cell.as_deref().unwrap();
     let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: facets[0].outline.as_ref(), highlighted: false };
-    let (at, mut reaching) = (ids[0].unwrap(), edges.reach(face, 0.75));
+    let (at, mut reaching) = (ids[&0], edges.reach(face, 0.75));
     let [laps, _] = lap::Laps::of(0.75, false, &reaching);
     let strips = edges.strips(at, laps);
     let patches = edges.patches(at, None, [Some(laps), None], &mut lap::PatchWork::default());
@@ -641,19 +641,27 @@ fn art_past_the_shared_limits_leaves_out_the_mapped_art_of_every_solid() {
     d.symbols.push(Symbol { dynamic: false, name: "Half".into(), art: Arc::new(half) });
     let gray = Color::rgb(0.5, 0.5, 0.5);
     // A group of two squares: the first solid's front is surface 1, the second's surface 7.
-    let art = |maps: Value, invisible: bool| {
+    let group = || {
         let members =
             vec![Arc::new(square(8, Rect::new(0.0, 0.0, 100.0, 100.0), gray)), Arc::new(square(9, Rect::new(200.0, 0.0, 300.0, 100.0), gray))];
-        let mut g = Node::group(NodeId(7), members);
-        let p = json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "surface": "none", "mapInvisible": invisible, "mapArt": maps});
-        g.appearance.effects.push(crate::new_effect(CLASSIC_EXTRUDE, &p).unwrap());
+        Node::group(NodeId(7), members)
+    };
+    let params = |maps: Value, invisible: bool| json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "surface": "none", "mapInvisible": invisible, "mapArt": maps});
+    let art = |maps: Value, invisible: bool| {
+        let mut g = group();
+        g.appearance.effects.push(crate::new_effect(CLASSIC_EXTRUDE, &params(maps, invisible)).unwrap());
         solid_art_in(Some(&d), &g).unwrap()
     };
+    let check = |maps: Value| validate_three_d_in(Some(&d), &group(), CLASSIC_EXTRUDE, &params(maps, false));
     // One solid's art fits.
-    assert!(!filled(&art(json!([{"surface": 1, "symbol": "Half"}]), false), RED).is_empty());
-    // Both together are past the limit: no solid draws its art, and with Invisible Geometry every
-    // solid's faces draw.
+    let one = json!([{"surface": 1, "symbol": "Half"}]);
+    assert_eq!(check(one.clone()), Ok(()));
+    assert!(!filled(&art(one, false), RED).is_empty());
+    // Both together are past the limit: commands refuse them, no solid draws its art, and with Invisible
+    // Geometry every solid's faces draw.
     let both = json!([{"surface": 1, "symbol": "Half"}, {"surface": 7, "symbol": "Half"}]);
+    let refused = check(both.clone()).unwrap_err();
+    assert!(refused.contains("too complex for this surface"), "{refused}");
     assert!(filled(&art(both.clone(), false), RED).is_empty());
     let hidden = art(both, true);
     assert!(filled(&hidden, RED).is_empty());
@@ -1040,6 +1048,100 @@ fn art_past_the_paint_copies_allowance_leaves_the_allowance_to_later_art() {
     assert!(filled(&draw(&mut copies, &mut budget), RED).is_empty());
     assert_eq!(copies, full);
     assert_eq!(budget, MapBudget::default());
+}
+
+struct FadingMappedArt {
+    doc: Document,
+    faces: [Facet; 2],
+    layout: SolidLayout,
+    paint_bytes: usize,
+}
+
+impl FadingMappedArt {
+    fn draw(&self, classic: bool, with_clipped_piece: bool, copies: &mut usize) -> Option<SurfaceArt> {
+        use super::super::{mapped_graphics, surface_art};
+
+        // The second piece shifts the symbol's center, so offset it to keep the first in place.
+        let (symbol, x) = if with_clipped_piece { ("Fade with extra", 50.0) } else { ("Fade", 0.0) };
+        let id = NodeId(0);
+        if classic {
+            let mut map = MapArt::of(Some(&self.doc), CLASSIC_EXTRUDE, &json!({"mapArt": [{"surface": 1, "symbol": symbol, "x": x}]})).unwrap();
+            map.layered = true;
+            map.art_on(id, &self.faces, &self.layout, &|_, c| c, &mut MapBudget::default(), copies)
+        } else {
+            let graphics = mapped_graphics(&json!({"graphics": [{"symbol": symbol, "face": "side", "x": 10.0 + x, "y": 5.0}]}));
+            surface_art(&mut SymbolArt::new(Some(&self.doc)), id, (&graphics, PlanarFace::Side), &self.faces, &|_, c| Paint::solid(c), copies, true)
+        }
+    }
+
+    fn layers(&self, mut art: SurfaceArt) -> Vec<Arc<Node>> {
+        let over = art.over(self.faces.iter().map(outline).collect());
+        layers::drawn_over(NodeId(0), &[over], &[(0, 0), (0, 1)])
+    }
+}
+
+fn fading_mapped_art() -> FadingMappedArt {
+    use vectorcraft_three_d::SurfaceCell;
+
+    let stops = [(0.0, 1.0), (1.0, 0.0)].map(|(at, opacity)| GradientStop { opacity, ..GradientStop::new(at, RED) });
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))));
+    let paint_bytes = crate::revolve::paint_bytes(&paint);
+    let mut doc = Document::new(100.0, 100.0);
+    let piece =
+        |x| Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 8.0)), Appearance::basic(paint.clone(), Paint::None, 0.0)));
+    doc.symbols.push(Symbol { dynamic: false, name: "Fade".into(), art: piece(0.0) });
+    let both = Node::group(NodeId(0), vec![piece(0.0), piece(100.0)]);
+    doc.symbols.push(Symbol { dynamic: false, name: "Fade with extra".into(), art: Arc::new(both) });
+
+    // Both facets carry the same piece, and the gap between them needs no seam strips.
+    let faces = [Rect::new(0.0, 0.0, 9.0, 10.0), Rect::new(11.0, 0.0, 20.0, 10.0)].map(|rect| {
+        let mut face = side_face(rect, [0.0, 0.0, 1.0], 0.0);
+        face.contours[0].truncate(3);
+        let page = face.contours[0].clone();
+        face.cell = Some(Box::new(MapCell { surface: 0, page: page.clone(), uv: page.clone() }));
+        face.surface = Some(SurfaceCell { surface: 0, uv: page.clone(), page, outward: true });
+        face
+    });
+    let wall = SolidSurface { kind: SurfaceKind::Wall, width: 20.0, height: 10.0, center: None };
+    let layout = SolidLayout { first: 0, surfaces: vec![wall], ends: None };
+    FadingMappedArt { doc, faces, layout, paint_bytes }
+}
+
+#[test]
+fn fading_mapped_art_reserves_one_backing_paint_across_its_faces() {
+    let fixture = fading_mapped_art();
+    for classic in [false, true] {
+        let mut copies = 0;
+        let draw = |copies: &mut usize| fixture.draw(classic, false, copies);
+        let layers = fixture.layers(draw(&mut copies).unwrap());
+        let [layer] = layers.as_slice() else { panic!("one fading layer") };
+        let mask = layer.extras().mask.as_ref().unwrap();
+        let parts = mask.art.children().unwrap().len();
+        assert!(parts >= 2, "both faces contribute coverage");
+        let expected = (3 * parts + 1) * fixture.paint_bytes;
+        assert_eq!(copies, expected, "one fill, rim and coverage per part and one backing per piece");
+        let mut tight = crate::revolve::MAX_PAINT_COPIES - expected;
+        assert!(draw(&mut tight).is_some());
+        let mut short = crate::revolve::MAX_PAINT_COPIES - expected + 1;
+        assert!(draw(&mut short).is_none());
+    }
+}
+
+#[test]
+fn clipped_fading_mapped_art_leaves_the_budget_for_visible_parts() {
+    let fixture = fading_mapped_art();
+    let limit = crate::revolve::MAX_PAINT_COPIES;
+    for classic in [false, true] {
+        let mut visible_bytes = 0;
+        let visible = fixture.layers(fixture.draw(classic, false, &mut visible_bytes).unwrap());
+        assert_eq!(visible.len(), 1);
+        let mut copies = limit - visible_bytes;
+        let drawn = fixture.draw(classic, true, &mut copies).expect("the clipped piece has no backing to charge");
+        let layers = fixture.layers(drawn);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].children().map(Vec::len), visible[0].children().map(Vec::len));
+        assert_eq!(copies, limit);
+    }
 }
 
 fn missing(d: &Document, p: &Value) -> Option<String> {

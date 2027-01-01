@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Insert Inline Symbol",
         ["Type"],
         None,
-        "{id?: text id (default: the text the Type tool edits), at?: byte offset (omit to replace the Type tool's selection in the text being edited or append to another target; a live call rejects an offset past the end of the frame; a saved step uses the end of the frame), symbol?: symbol name (default: the Symbols panel's current symbol), scale?: art height ÷ font size = 1 (0 < scale ≤ 100), shift?: pt raise = 0} Place a document symbol inline as one character (U+FFFC). When typing is in progress in a frame of the target's thread, the command commits the typing before checking an explicit offset. The art is `scale` × the font size tall. Its vertical center is at the middle of the cap height plus `shift`. Typing, Backspace and Delete over it remove it whole → {id, caret}",
+        "{id?: text id (default: the text the Type tool edits), at?: byte offset (omit to replace the Type tool's selection in the text being edited or append to another target; a live call rejects an offset past the end of the frame; a saved step uses the end of the frame), symbol?: symbol name (default: the Symbols panel's current symbol), scale?: art height ÷ font size = 1 (0 < scale ≤ 100), shift?: pt raise = 0} Place a document symbol inline as one character (U+FFFC). When typing is in progress in a frame of the target's thread, the command commits the typing before checking an explicit offset. The art is `scale` × the font size tall. Its vertical center is at the middle of the cap height plus `shift`. Typing, Backspace and Delete over it remove it whole → {id, caret, warning? (the 3D effect of the type, or of an object around it, leaves the graphic out of its solid, and why)}",
         has_doc,
         insert_inline
     )]
@@ -175,12 +175,12 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Why a 3D effect leaves an inline graphic of the type `frames` out of its solids. The effect that draws a frame is
-/// its own or that of an object around it, the outermost one that has any.
+/// its own or that of an object around it, the outermost one whose solids can be built.
 fn left_out_of_solid(d: &Document, frames: &[NodeId]) -> Option<String> {
     let solid = |n: &&Node| effects::has_solid(n) || effects::has_revolve(n);
-    let drawn_by = |frame: &NodeId| d.ancestry(*frame)?.into_iter().filter_map(|id| d.node(id)).find(solid);
-    let mut solids: Vec<&Node> = frames.iter().filter_map(drawn_by).collect();
-    solids.dedup_by_key(|n| n.id);
-    let within = effects::three_d_document(d, solids.iter().copied());
-    solids.into_iter().find_map(|n| effects::left_out_graphics(&within, n))
+    let around = |frame: &NodeId| -> Vec<&Node> { d.ancestry(*frame).into_iter().flatten().filter_map(|id| d.node(id)).filter(solid).collect() };
+    let mut solids: Vec<Vec<&Node>> = frames.iter().map(around).collect();
+    solids.dedup_by(|a, b| a.iter().map(|n| n.id).eq(b.iter().map(|n| n.id)));
+    let within = effects::three_d_document(d, solids.iter().flatten().copied());
+    solids.iter().find_map(|around| effects::left_out_where_drawn(&within, around))
 }

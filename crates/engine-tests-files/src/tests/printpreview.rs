@@ -1343,8 +1343,8 @@ fn a_solid_names_no_type_of_the_brushes_in_it() {
     }
 }
 
-/// A 3D effect builds the solid of type from its characters alone, also when the effect is on an object
-/// that shows the type. The type and the damaged image of an inline graphic are named only without it.
+/// A 3D effect leaves an inline graphic that holds an image out of the solid, also when the effect is on an
+/// object that shows the type. The type and the damaged image of the graphic are named only without it.
 #[test]
 fn a_solid_names_no_type_or_image_of_the_inline_graphics_in_it() {
     let [live, ..] = print_jobs();
@@ -1384,8 +1384,8 @@ fn a_solid_names_no_type_or_image_of_the_inline_graphics_in_it() {
     }
 }
 
-/// A Vector Bevel after a 3D effect draws the object with its brushes and inline graphics, so their type
-/// is named.
+/// A Vector Bevel after a 3D effect draws the object with its brushes, so their type is named. The solid
+/// leaves out the brushes, and shows an inline graphic of type, whose type is named with and without the bevel.
 #[test]
 fn a_vector_bevel_after_a_3d_effect_names_the_type_that_the_solid_leaves_out() {
     for kind in ["path", "group", "inline graphic"] {
@@ -1406,7 +1406,8 @@ fn a_vector_bevel_after_a_3d_effect_names_the_type_that_the_solid_leaves_out() {
                 _ => path,
             }
         };
-        for (effect, params, named) in [("threeD.extrude", json!({"depth": 20}), 0), ("stylize.vectorBevel", json!({}), 1)] {
+        let in_solid = usize::from(kind == "inline graphic");
+        for (effect, params, named) in [("threeD.extrude", json!({"depth": 20}), in_solid), ("stylize.vectorBevel", json!({}), 1)] {
             s.edit("Add an effect", |d, _| {
                 let effect = vectorcraft_doc::Effect { id: effect.into(), params: params.clone(), visible: true };
                 d.node_mut(id).unwrap().appearance.effects.push(effect);

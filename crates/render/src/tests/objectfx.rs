@@ -2949,6 +2949,45 @@ fn a_gradient_past_a_corner_changes_color_at_its_place() {
     }
 }
 
+/// Translucent art on the round side of a solid is one color all over: no line shows where two faces meet.
+/// That holds for art in one color and in a gradient with clear stops, on both kinds of Extrude & Bevel.
+#[test]
+fn translucent_art_on_a_round_side_shows_no_lines_between_the_faces() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let clear = |at: f32| {
+        let mut stop = GradientStop::new(at, red);
+        stop.opacity = 0.5;
+        stop
+    };
+    let fade = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    let all_sides: Vec<Value> = (3..=6).map(|k| json!({"surface": k, "symbol": "Plate", "scaleX": 200})).collect();
+    let on_side = json!({"graphics": [{"symbol": "Plate", "face": "side"}], "shade": false});
+    let on_walls = json!({"mapArt": all_sides, "surface": "none"});
+    for (paint, opacity) in [(Paint::solid(red), 0.5), (fade, 1.0)] {
+        for (id, params) in [("threeD.extrude", &on_side), ("threeD.classicExtrude", &on_walls)] {
+            let what = format!("{id}, opacity {opacity}");
+            let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(0), shapes::ellipse(Rect::new(50.0, 50.0, 150.0, 150.0)), blue);
+            let mut view = json!({"rotationX": -90, "rotationY": 0, "rotationZ": 0, "depth": 100});
+            view.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+            n.appearance.effects.push(fx(id, view));
+            let mut d = Document::new(200.0, 200.0);
+            let mut plate =
+                Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 240.0)), Appearance::basic(paint.clone(), Paint::None, 0.0));
+            plate.appearance.fill_mut().unwrap().opacity = opacity;
+            d.symbols.push(Symbol { dynamic: false, name: "Plate".into(), art: Arc::new(plate) });
+            let options = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+            // From 60 to 95 across the side, which reaches from 50 to 150, between two anchors of the outline.
+            let img = Renderer::new().render(&doc_with(d, n), 280, 80, Affine::scale(8.0) * Affine::translate((-60.0, -95.0)), &options);
+            let pixels: Vec<[u8; 4]> = (0..80).flat_map(|y| (0..280).map(move |x| (x, y))).map(|(x, y)| img.pixel(x, y)).collect();
+            let want = pixels[40 * 280 + 140];
+            assert!(want[0] > 90 && want[2] > 90 && want[1] < 20, "{what}: the red art over the blue side is {want:?}");
+            let lines = pixels.iter().filter(|color| color.iter().zip(want).any(|(have, want)| have.abs_diff(want) > 3)).count();
+            assert_eq!(lines, 0, "{what}: pixels unlike {want:?}");
+        }
+    }
+}
+
 /// Each copy of the Transform effect of a symbol instance in perspective draws the drop shadow
 /// listed before the effect under itself, scaled with it. The projection draws the instance at 38 to
 /// 57 across with its shadow 10 pt to its right, and its copy scaled 150 % about the center of the

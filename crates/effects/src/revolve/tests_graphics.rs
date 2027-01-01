@@ -523,8 +523,10 @@ fn opaque_parts_that_reach_over_each_other_stay_on_the_surface() {
     assert!(wide.x0 < -49.5 && wide.x1 > 49.5, "{wide:?}");
 }
 
+/// Clear art lies on a layer over all the faces, so the opaque parts under it reach as far as without it.
+/// On a surface in a pattern it lies on each face, and the opaque parts under it reach less far.
 #[test]
-fn an_opaque_part_under_clear_art_covers_less_of_the_face_before() {
+fn an_opaque_part_under_clear_art_on_the_faces_covers_less_of_the_face_before() {
     use craft_geom::kurbo::Shape;
     let mut d = document();
     let base = bar(Rect::new(0.0, 0.0, 60.0, 10.0), Color::rgb(1.0, 0.0, 0.0));
@@ -535,13 +537,19 @@ fn an_opaque_part_under_clear_art_covers_less_of_the_face_before() {
     d.symbols.push(Symbol { dynamic: false, name: "Base".into(), art: Arc::new(base.clone()) });
     let both = Node::group(NodeId(0), vec![Arc::new(base), Arc::new(clear)]);
     d.symbols.push(Symbol { dynamic: false, name: "Both".into(), art: Arc::new(both) });
-    let area = |symbol: &str| {
-        let art = revolve_art_in(Some(&d), &revolved(&CYLINDER, json!({"graphics": [{"symbol": symbol}]}))).unwrap();
-        parts(&art, false).iter().map(|(p, _)| p.to_bezpath().area().abs()).sum::<f64>()
-    };
     let whole = 2.0 * 50.0 * 0.6f64.sin() * 10.0;
-    let (alone, under) = (area("Base") - whole, area("Both") - whole);
-    assert!(under > 5.0 && under < alone * 0.8, "{under} {alone}");
+    let past = |symbol: &str, patterned: bool| {
+        let mut n = revolved(&CYLINDER, json!({"graphics": [{"symbol": symbol}]}));
+        if patterned {
+            n.appearance.set_fill(Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY });
+        }
+        let art = revolve_art_in(Some(&d), &n).unwrap();
+        parts(&art, false).iter().map(|(p, _)| p.to_bezpath().area().abs()).sum::<f64>() - whole
+    };
+    let (alone, under) = (past("Base", false), past("Both", false));
+    assert!(alone > 5.0 && (under - alone).abs() < 1e-6, "{under} {alone}");
+    let (alone, under) = (past("Base", true), past("Both", true));
+    assert!(under > 5.0 && under < alone * 0.8, "in a pattern: {under} {alone}");
 }
 
 /// A face with corners `page`, whose unrolled surface is the page.
