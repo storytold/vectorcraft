@@ -233,11 +233,13 @@ fn a_repeat_in_an_action_repeats_a_transform_made_between_its_batches() {
     assert_eq!(bounds(&replayed(&s), id), bounds(&s, id));
 }
 
-/// With Transform Again Follows Undo History, an Undo of the batch's steps also takes back what they made it repeat.
+/// With Transform Again Follows Undo History, an Undo in a batch also takes back what the batch's steps made it repeat.
+/// The Undo goes back to before the last step that the history had when the batch began: here the move by 5.
 #[test]
 fn an_undo_in_a_batch_that_transform_again_follows_forgets_the_undone_transform() {
-    for (follows, left) in [(true, 114.0), (false, 127.0)] {
+    for (follows, left) in [(true, 107.0 + 7.0), (false, 107.0 + 20.0)] {
         let (mut s, id) = moved_square();
+        s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
         let steps = [
             step("object.move", &json!({"dx": 20, "dy": 0})),
             step("edit.undo", &json!({"transformAgainFollowsHistory": follows})),

@@ -1925,17 +1925,48 @@ pub(crate) fn export_feature_file(session: &mut crate::Session, p: &Value) -> cr
         return Ok(json!({"source": source, "bytes": bytes}));
     };
     let path = path.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(CMD, "Choose a feature file destination."))?;
-    crate::file_access::check_write_unrecorded(path).map_err(crate::EngineError::Other)?;
-    if session.documents().iter().flat_map(|doc| [doc.path.as_deref(), doc.links_from.as_deref()]).flatten().any(|open| fileio::same_file(open, path))
-    {
-        return Err(bad(CMD, "Choose a feature file destination other than an open drawing."));
-    }
-    for doc in session.documents() {
-        fileio::check_not_lossy_overwrite(doc, path, p, CMD)?;
-    }
-    let result = fileio::write_or_return(Some(path), source.as_bytes(), json!({}))?;
+    let destination = Destination { path: Some(path), params: p, cmd: CMD, refusal: "Choose a feature file destination other than an open drawing." };
+    let result = destination.write(session, source.as_bytes(), json!({}))?;
     session.journal_query();
     Ok(result)
+}
+
+/// The refusal to write a font over the file of an open drawing.
+pub(crate) const NOT_OVER_A_DRAWING: &str = "Choose a font destination other than an open drawing.";
+
+/// Where a font export writes its file.
+pub(crate) struct Destination<'a> {
+    /// The file. With none, the reply has the bytes.
+    pub(crate) path: Option<&'a str>,
+    /// The command's params, whose `acknowledgeLoss` allows replacing a file that reading left something
+    /// out of.
+    pub(crate) params: &'a Value,
+    /// The command that the errors name.
+    pub(crate) cmd: &'static str,
+    /// The refusal of the file of an open drawing.
+    pub(crate) refusal: &'static str,
+}
+
+impl Destination<'_> {
+    /// Refuses a path that the command may not write, or that would replace the file of a drawing open
+    /// in `session`.
+    pub(crate) fn check(&self, session: &crate::Session) -> crate::Result<()> {
+        let Some(path) = self.path else { return Ok(()) };
+        crate::file_access::check_write_unrecorded(path).map_err(crate::EngineError::Other)?;
+        // A drawing saved under a new name keeps the file it was read from in `links_from`.
+        let mut open = session.documents().iter().flat_map(|doc| [doc.path.as_deref(), doc.links_from.as_deref()]).flatten();
+        if open.any(|file| fileio::same_file(file, path)) {
+            return Err(bad(self.cmd, self.refusal));
+        }
+        session.documents().iter().try_for_each(|doc| fileio::check_not_lossy_overwrite(doc, path, self.params, self.cmd))
+    }
+
+    /// Writes `bytes`, or returns them in the reply, with the fields of `reply`. The path is checked
+    /// again: it can have become a link to an open drawing while the font was made.
+    pub(crate) fn write(&self, session: &crate::Session, bytes: &[u8], reply: Value) -> crate::Result<Value> {
+        self.check(session)?;
+        fileio::write_or_return(self.path, bytes, reply)
+    }
 }
 
 pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
@@ -2093,22 +2124,8 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     let st = session.doc()?;
     let saved = st.doc.unknown.get(KEY);
     let path = p.get("path").map(|v| v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(cmd, "Specify a nonempty path."))).transpose()?;
-    if let Some(dest) = path {
-        crate::file_access::check_write_unrecorded(dest).map_err(crate::EngineError::Other)?;
-        // A drawing saved under a new name keeps the file it was read from in `links_from`.
-        if session
-            .documents()
-            .iter()
-            .flat_map(|doc| [doc.path.as_deref(), doc.links_from.as_deref()])
-            .flatten()
-            .any(|path| fileio::same_file(path, dest))
-        {
-            return Err(bad(cmd, "Choose a font destination other than an open drawing."));
-        }
-        for doc in session.documents() {
-            fileio::check_not_lossy_overwrite(doc, dest, p, cmd)?;
-        }
-    }
+    let destination = Destination { path, params: p, cmd, refusal: NOT_OVER_A_DRAWING };
+    destination.check(session)?;
     let FontOptions { family, sequence, pairs, sample, baseline, auto_space, margin, mut features } =
         parse_font_options(p, saved, cmd, false, suggest || matches!(format, "png" | "csv" | "web"))?;
     if suggest && p.get("features").is_none() {
@@ -2166,7 +2183,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             let files = web_package_files(&letters, family, pairs, sample).map_err(|e| bad(cmd, e))?;
             let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
             let zip = fileio::zip::store(&files).map_err(|e| bad(cmd, e))?;
-            return fileio::write_or_return(path, &zip, json!({"format":format,"glyphs":letters.len()+letters.named_glyphs.len(),"files":names}));
+            return destination.write(session, &zip, json!({"format":format,"glyphs":letters.len()+letters.named_glyphs.len(),"files":names}));
         }
         let ttf = proof_font(&letters, family, pairs).map_err(|e| bad(cmd, e))?;
         let bytes = if format == "csv" {
@@ -2183,7 +2200,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     if !warnings.is_empty() {
         result["warnings"] = json!(warnings);
     }
-    fileio::write_or_return(path, &bytes, result)
+    destination.write(session, &bytes, result)
 }
 
 /// Why the font settings saved in a drawing cannot be used.

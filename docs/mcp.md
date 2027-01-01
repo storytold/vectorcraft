@@ -4802,7 +4802,8 @@ up to 4,096 images and 1,024 megapixels for raster effects, Vector Halftone and 
 discarded art, and all the pixels of a Rasterize image that is drawn in bands. An instance past one of these limits, in
 a blend, repeat or other live object, or with a random Transform effect left in its art is written without its art's effects and without all of its fills and strokes, and a warning says
 so. The art of pattern tiles, that of the symbols in them included, is written with its geometry effects and color
-adjustments applied and with the fills and strokes of its groups. Apart from these limits, one file keeps up to 1,024 images and 256 megapixels of raster effects, those of its layers
+adjustments applied and with the fills and strokes of its groups. The effects, fills and strokes of a group that holds a
+template layer are left out, with a warning, where the art of that layer can't be kept apart from the group's other art. Apart from these limits, one file keeps up to 1,024 images and 256 megapixels of raster effects, those of its layers
 included. An object whose raster effect goes past that is left unexpanded with its members, with a warning, and the
 instance's other objects are still expanded. The raster effects (shadows, glows, blurs, feathering) on art in pattern
 tiles, blends, envelopes, repeats and other live objects are left out, with a warning. Another warning says when art more than 8 deep in symbols and live objects is left out. The symbol instances that remain
@@ -5830,6 +5831,27 @@ link, say) while the export writes is refused when its turn comes, and the files
 `acknowledgeLoss`. In the desktop app, the question about that file says what replacing it loses, and Save for Web and
 CSS export ask it for a file confirmed by the save panel too. With `acknowledgeLoss: true`, that file is asked about only
 as any other output file is. `file.package` never writes over that file.
+The document saves, `document.export`, `document.exportSelection`, `document.exportPdf`, `document.exportEps`,
+`document.exportDxf`, `document.exportForOffice`, `document.exportForScreens`, `document.exportForWeb`, `assets.export`,
+`assets.export3D`, `css.export`, `cut.export` and `file.print` do not replace the open document's own file with another
+format through another name: when a file they would write is a link to the file the document was opened from or saved to,
+and the written format or the link's name differs from that file's format, it is refused before anything is written. This
+covers the files an export names itself, such as `out-<artboard>.svg`. A file that comes to lead to the document's file
+while the export writes is refused when its turn comes, and the files written before it stay. The images that a DXF or
+DWG file of Export for Screens links to are checked when their turn comes too. `acknowledgeLoss: true` allows
+such a write only when reading the document's file left things out. A link that gets the format of the document's file
+may be written, and so may the file's own path, also in other letter case where the folder takes both spellings for one
+file. PNG-8 and PNG-24 count as PNG. For a file opened with import options
+that Save does not write back to, such as an image, a link is refused in every format. The file the document was opened
+from is covered only until a save gives the document a file of its own; after that, this check covers only the saved
+file.
+The commands that write something else than the drawing refuse a link to the file of any open document, whatever its
+extension is: libraries, presets, settings, shortcuts, actions, variables, data sets, File Info templates, color tables,
+composite fonts, reports, extracted images, comparison pictures, `ui.render` and `ui.screenshot`. They also refuse a file
+that an open document was read from when reading it left things out, for the last 100 such files of a document, and they
+do not take `acknowledgeLoss`. The own path of a document that was read whole may be written. The font exports refuse the
+file of an open document by any path, also when a link to it appears while the font is made. They take `acknowledgeLoss`
+for another file whose reading left things out.
 Screen exports and the Asset Export panel reject outputs that resolve to the same file before writing them.
 Export for Screens remembers settings after a successful write, including a background write; cancellation and write errors keep the last successful settings.
 Replacement confirmation retains prepared artwork and collected package files. OK resumes only unwritten outputs.
@@ -27205,8 +27227,11 @@ For a CMYK file, the plates keep their ink amounts and source profile together. 
 CMYK policy would otherwise discard or convert that profile. Separations with Preserve Numbers off use the
 document's CMYK space when no CMYK printer profile is selected.
 
-A Multichannel file, at 8 or 16 bits per channel, opens and places as an opaque RGB image: its spot channels printed
-over white in channel order, each in its color, over the ones before it as its
+An 8-bit Multichannel file keeps its inks as plates when it stores a name record and an RGB, HSB, CMYK, Lab or
+grayscale display color for each printing channel, no name is repeated, and the plates fit the limits for an image's size
+and number of plates. A channel named Cyan, Magenta, Yellow or Black in that pure process color goes on its process
+plate, and the others are spot plates. Another Multichannel file, at 8 or 16 bits per channel, opens and places as an
+opaque RGB image, so read `warnings` before you rely on its separations: its spot channels printed over white in channel order, each in its color, over the ones before it as its
 [solidity](https://helpx.adobe.com/photoshop/desktop/adjust-color/color-effects-techniques/work-with-spot-color-channels.html)
 says (0% multiplies, 100% covers). The inks do not keep plates of their own: `warnings` says so, and exporting over
 the opened file needs `acknowledgeLoss: true`. The rest are VectorCraft's own rules: an
@@ -29274,7 +29299,8 @@ filter inside them, is an error. A `text` action replaces the text that the cond
 runs that meet the style conditions, or the whole text for an object that other conditions match. A query with only
 text conditions applies a style replacement to the whole text object. An `and` group that has both text and style
 conditions applies a style replacement only to the runs its accepted text hits touch. `shape`
-takes a template node id and fits a copy into each matched object's bounds; the template itself is left
+takes a template node id and fits a copy into each matched object's bounds; for a horizontal or vertical line, the copy
+is centered on the line and as long as it, and a line template across it is skipped. The template itself is left
 unchanged, and matches inside or containing the template are skipped and counted. Targets that are clipping paths,
 graphs, graph-owned marks, or groups with graphs or locked or hidden descendants are skipped and counted. Children of
 a compound path are skipped when the template is not a plain path. A request whose estimated copies exceed 250,000
@@ -36231,7 +36257,7 @@ The Action Studio panel records eligible journaled commands run on the active do
 - `actionStudio.group {id, target}` → `{group}`: drop entry `id` onto `target` to create or join a group.
 - `actionStudio.setCollapsed {id, collapsed?}` → `{id, collapsed}`: collapse or expand a group.
 - `actionStudio.play {id}`: replay the entry or group as one batch (one undo step, never recorded back into Action Studio; refused inside `command.batch`).
-- `actionStudio.steps {id}` → `{name, steps}`: the flattened playback steps (`origin` on rotations and SVG filter origins are converted to/from object-relative `originRel`, and explicit effect `ids`/`id` are stripped so playback targets the current selection). A step with `typeSelection` leaves its text out, unless an earlier entry of the same group made that text: then it formats the same characters of the text that this playback makes, and the two steps carry `madeArt` and `pickedArt`.
+- `actionStudio.steps {id}` → `{name, steps}`: the flattened playback steps (`origin` on rotations, scales, reflections and shears and SVG filter origins are converted to/from object-relative `originRel`: `[rx, ry]` in parts of the box's width and height from its center, or `[rx, ry, dx, dy]` with the distance in points along an axis on which the object has no size, such as a point beside a horizontal line, measured from the object without its stroke and effects, and null along the other axis of a transform. An `origin` at the center of the box is left out without an `originRel`, and the step plays back about the center of the selection. An `originRel` that the command was given stays, also `[0, 0]`. With Use Preview Bounds on, the box of a transform includes strokes and effects. A recorded SVG filter origin always has four numbers, relative to the box without strokes and effects, and `dx` or `dy` is 0, not null, along an axis without a distance. A filter origin of two numbers, from `actionStudio.setParams` or an earlier version, is returned unchanged and plays back relative to the same box as a transform; and explicit effect `ids`/`id` are stripped so playback targets the current selection). A step with `typeSelection` leaves its text out, unless an earlier entry of the same group made that text: then it formats the same characters of the text that this playback makes, and the two steps carry `madeArt` and `pickedArt`.
 - `actionStudio.setRecording {paused?}` → `{recordingPaused}`: pause or resume recording.
 - `actionStudio.setLimit {limit}` → `{limit}`: set the history limit (`0..=100000`). Entries protected by locks or ticked pause fields are exempt, even at a limit of `0`.
 - `actionStudio.setHotkey {id, hotkey?}` → `{id, hotkey}`: assign or clear a function key (`F9`, `F10`, `F11`, `F12`; default shortcuts `F1`..=`F8` are rejected).

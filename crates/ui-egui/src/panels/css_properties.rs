@@ -263,13 +263,13 @@ fn write_export(app: &mut VectorcraftApp, p: &Value, r: Value, path: String, app
     let beside = |name: &str| folder.map_or_else(|| name.to_string(), |f| f.join(name).to_string_lossy().into_owned());
     let asking = io::ReplaceAsk::for_params(app, if approved { &path } else { "" }, p);
     let mut batch = io::export::OutputBatch::default();
-    batch.push(&path, r["data"].as_str().unwrap_or_default().as_bytes())?;
+    batch.push_in_format(&path, r["data"].as_str().unwrap_or_default().as_bytes(), Some("css"))?;
     let mut images = Vec::new();
     for im in r["images"].as_array().into_iter().flatten() {
         let (Some(name), Some(data)) = (im["name"].as_str(), im["dataBase64"].as_str()) else { continue };
         let bytes = vectorcraft_format::base64_decode(data).ok_or("the export returned unreadable data")?;
         let at = beside(name);
-        batch.push(&at, &bytes)?;
+        batch.push_in_format(&at, &bytes, Some("png"))?;
         images.push(at);
     }
     batch.write(app, asking, Box::new(move |app| report_export(app, r, path, images)))

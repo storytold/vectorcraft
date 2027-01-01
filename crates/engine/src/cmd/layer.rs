@@ -1252,8 +1252,8 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     let rows = if copy { vec![] } else { Placed::leaving(d, &ids, parent) };
     let left = if copy { vec![] } else { super::intertwine::groups_of(d, &ids) };
     // For each copy, whether its original stays in a live object or compound path that it leaves.
-    let freed = |id: &NodeId| d.parent_of(*id).is_some_and(|from| super::textwrap::leaves_live_object(d, from, parent));
-    let copies: Vec<bool> = if copy { ids.iter().map(freed).collect() } else { vec![] };
+    let mut leaving = super::textwrap::Leaving::new(d, parent);
+    let copies: Vec<bool> = if copy { ids.iter().map(|id| leaving.live_from(*id).is_some()).collect() } else { vec![] };
     let before = (Placed::needs_before(&rows, &left) || copies.contains(&true)).then(|| Arc::clone(d));
     let move_rows = |d: &mut Document, sel: &mut Selection| {
         // A copy takes nothing from where it is.
@@ -1265,11 +1265,13 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
                     rows.push(Arc::new(row_to_copy(d, *id)?));
                 }
                 let mut nodes = vec![];
+                let mut outlines = Default::default();
                 // A copied layer's ruler guides are copied with it, and a copied connector is attached to
                 // the objects copied with it.
-                for (id, mut n) in ids.iter().zip(d.reid_connector_parts(&rows)) {
+                for ((id, mut n), freed) in ids.iter().zip(d.reid_connector_parts(&rows)).zip(&copies) {
                     // A copy outside the live object or compound path the row is in has its text wrap.
-                    if let Some(wrap) = d.parent_of(*id).and_then(|from| super::textwrap::wrap_to_take_along(d, *id, from, parent)) {
+                    let from = d.parent_of(*id).filter(|_| *freed);
+                    if let Some(wrap) = from.and_then(|from| super::textwrap::wrap_to_take_along_among(d, *id, from, parent, &mut outlines)) {
                         n.extras_mut().wrap = Some(wrap);
                     }
                     // A copy of a path of a compound path has the compound path's look.

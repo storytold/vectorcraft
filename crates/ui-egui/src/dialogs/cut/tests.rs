@@ -428,7 +428,7 @@ fn a_send_failure_warns_only_after_a_program_write_was_attempted() {
         let mut app = opened();
         let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
         let p = params(&catalog, &fields(&app));
-        let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, None).unwrap();
+        let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p).unwrap();
         let control = Arc::new(Control::default());
         let mut port = FailedWrite { drain, delivered: 0 };
         let result = send(
@@ -886,6 +886,61 @@ fn send_does_not_write_a_file_outside_the_folders_automation_may_write() {
     assert!(started.is_err(), "the send started");
     assert!(app.cut_dialog.as_ref().unwrap().sending.is_none(), "nothing was started");
     assert!(!target.exists());
+}
+
+/// The Send worker refuses a link created after planning, even when the destination is named PDF.
+#[test]
+fn send_refuses_a_late_link_to_the_drawing() {
+    use vectorcraft_cut::device::Connection;
+    use vectorcraft_cut::send::{Control, SendError, send};
+
+    const REPLACES_DRAWING: &str = "would replace the drawing with another format";
+    const ORIGINAL: &[u8] = b"the open drawing";
+
+    for (losses, refusal) in [(vec![], REPLACES_DRAWING), (vec!["hidden layers".to_string()], "hidden layers")] {
+        let mut app = opened();
+        let dir = vectorcraft_testkit::TempDir::new("cut-send-drawing");
+        let (drawing, target) = (dir.join("drawing.pdf"), dir.join("job.pdf"));
+        std::fs::write(&drawing, ORIGINAL).unwrap();
+        let st = app.session.doc_mut().unwrap();
+        st.imported_from = Some(drawing.to_string_lossy().into_owned());
+        st.import_losses = losses;
+        let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &json!({})).unwrap();
+        let source = fileio::lossy_source(app.session.doc().unwrap(), &json!({}));
+        std::fs::hard_link(&drawing, &target).unwrap();
+
+        let connection = Connection::File { path: target };
+        let sent = send(|| open_send_connection(&connection, source, plan.language), plan.language, &program, &Control::default());
+        assert!(matches!(sent, Err(SendError::Open(ref e)) if e.to_string().contains(refusal)), "{refusal}: {sent:?}");
+        assert_eq!(std::fs::read(&drawing).unwrap(), ORIGINAL, "{refusal}");
+    }
+}
+
+/// Finding the document's files can wait for a folder that does not answer, so the press starts the
+/// send, and the send's own thread refuses a link to one of them.
+#[test]
+fn a_link_to_the_drawing_is_refused_by_the_send_s_own_thread() {
+    const ORIGINAL: &[u8] = b"the open drawing";
+
+    for (losses, refusal) in [(vec![], "would replace the drawing with another format"), (vec!["hidden layers".to_string()], "hidden layers")] {
+        let mut app = opened();
+        let dir = vectorcraft_testkit::TempDir::new("cut-send-linked-drawing");
+        let (drawing, target) = (dir.join("drawing.pdf"), dir.join("job.plt"));
+        std::fs::write(&drawing, ORIGINAL).unwrap();
+        std::fs::hard_link(&drawing, &target).unwrap();
+        let st = app.session.doc_mut().unwrap();
+        st.imported_from = Some(drawing.to_string_lossy().into_owned());
+        st.import_losses = losses;
+        set(&mut app, "connection", json!("file"));
+        set(&mut app, "devicePath", json!(target.to_string_lossy()));
+        assert_eq!(start_send(&mut app), Ok(()), "{refusal}");
+        wait_for_send(&mut app);
+        frame(&mut app);
+        let sent = reply(&app, SENT);
+        assert_eq!(sent["ok"], false, "{sent}");
+        assert!(sent["message"].as_str().is_some_and(|m| m.contains(refusal)), "{sent}");
+        assert_eq!(std::fs::read(&drawing).unwrap(), ORIGINAL, "{refusal}");
+    }
 }
 
 #[test]

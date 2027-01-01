@@ -29,7 +29,7 @@ use super::super::flatten::{
 use super::super::links::{LinkBase, LinkPaths};
 use super::super::rasterfx::MovedImages;
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, recorded_switch_or, str_param, switch_or, text_param};
-use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
+use super::{ArtboardPick, FormatOption, Note, note_texts, write_kept_or_return};
 use crate::EngineError;
 
 const C: &str = "document.exportPdf";
@@ -1595,7 +1595,7 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
     let areas = vectorcraft_pdf::page_areas(doc, opts)?;
     let art = pdf_art(doc, &opts.settings);
     let doc = &*art;
-    let mut r = vectorcraft_render::Renderer::new();
+    let mut r = vectorcraft_render::Renderer::for_pictures();
     let render_opts = RenderOptions {
         background: Some([255; 4]),
         skip_templates: true,
@@ -1665,6 +1665,7 @@ fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(path) = str_param(p, "path") {
         super::check_not_lossy_overwrite(s.doc()?, path, p, C)?;
     }
+    let lossy = super::lossy_source(s.doc()?, p).map(|source| source.writing(Some("pdf")));
     let expanded = expand_preset(s, C, p)?;
     let p = &*expanded;
     let st = s.doc()?;
@@ -1685,7 +1686,7 @@ fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         Some(encoded) => encoded,
         None => encode_with_base(C, &doc, &q, base)?,
     };
-    write_or_return(str_param(p, "path"), &bytes, json!({ "warnings": note_texts(&notes) }))
+    write_kept_or_return(str_param(p, "path"), &bytes, json!({ "warnings": note_texts(&notes) }), lossy.as_ref(), C)
 }
 
 /// `(path, value)` for every leaf of `v` that differs from `default` (`compression.color.ppi`).

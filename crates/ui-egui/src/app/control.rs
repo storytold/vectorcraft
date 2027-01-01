@@ -3,7 +3,9 @@ use craft::automation::screenshot::{DocumentId, Finished, settle_ms};
 use craft::ui::dialog::{DialogId, HeldOk};
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
+use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::ParamsPlace;
+use vectorcraft_engine::cmd::fileio::check_data_file;
 use vectorcraft_engine::cmd::links::is_url;
 use vectorcraft_engine::file_access::AutomationRoots;
 use vectorcraft_ui_dialogs::control::{file_url_path, path_member};
@@ -14,8 +16,10 @@ use crate::services::WriteFn;
 
 /// Writes a capture's PNG where the app's file authority allows: through the host's writer, inside
 /// the automation roots. An error shows the `path` sent as its file name only when it lies outside
-/// the read root, as every reply does (`hiding`).
+/// the read root, as every reply does (`hiding`). A link to the file of a document open in `session` is
+/// refused.
 fn write_automation_file(
+    session: &Session,
     roots: Option<&std::sync::Arc<AutomationRoots>>,
     write: &mut Option<WriteFn>,
     hiding: &control::Hiding,
@@ -24,7 +28,7 @@ fn write_automation_file(
 ) -> Result<(), String> {
     file_access::confine(roots, || {
         let written = match write {
-            Some(write) => write(path, png),
+            Some(write) => check_data_file(session, path).and_then(|()| write(path, png)),
             None => Err("no writer configured".to_owned()),
         };
         written.map_err(|error| hiding.hide_error(&error, &json!({"path": path})))
@@ -821,9 +825,9 @@ impl VectorcraftApp {
         }
         let hiding = control::deferred_hiding(self);
         let roots = self.automation_roots.clone();
-        let write = &mut self.services.write;
+        let (session, write) = (&self.session, &mut self.services.write);
         if let Some(channel) = self.channel.as_mut() {
-            channel.finish_captures(finished, &mut |path, png| write_automation_file(roots.as_ref(), write, &hiding, path, png));
+            channel.finish_captures(finished, &mut |path, png| write_automation_file(session, roots.as_ref(), write, &hiding, path, png));
         }
     }
 
@@ -837,6 +841,24 @@ impl VectorcraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A screenshot does not replace the drawing that is open, through a link that was made after the request.
+    #[test]
+    fn a_capture_keeps_the_open_drawing_behind_a_link() {
+        let dir = vectorcraft_testkit::TempDir::new("capture-link");
+        let (own, link) = (dir.join("drawing.svg"), dir.join("shot.png"));
+        std::fs::write(&own, b"the original").unwrap();
+        std::fs::hard_link(&own, &link).unwrap();
+        let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
+        app.session.add_document(crate::testing::two_stacks(), Some(own.to_string_lossy().into_owned()));
+        let hiding = control::deferred_hiding(&app);
+        let mut write: Option<WriteFn> = Some(Box::new(|path, png| std::fs::write(path, png).map_err(|e| e.to_string())));
+        let mut capture = |path: &std::path::Path| write_automation_file(&app.session, None, &mut write, &hiding, &path.to_string_lossy(), b"png");
+        let error = capture(&link).unwrap_err();
+        assert!(error.contains("the file of an open document"), "{error}");
+        assert_eq!(std::fs::read(&own).unwrap(), b"the original");
+        assert_eq!(capture(&dir.join("other.png")), Ok(()));
+    }
 
     /// A dialog that opened since the last look holds a path of automation's only when the request that ran sent it, as
     /// a path or a `file:` URL at any depth. In a dialog known before, every new path is of whoever acted.

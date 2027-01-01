@@ -151,6 +151,7 @@ pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_los
 pub(crate) use load::{
     PSD_KEEP_SPOTS, PSD_LAYERS_UNREAD, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image,
 };
+use load::{check_drawing_kept, check_losses_kept};
 pub(crate) use load::{image_to_place, listed_losses, page_to_place, psd_image, recognized};
 pub use load::{losses_summary, lossy_source, overwrite_losses, same_file, source_overwrite_losses};
 pub use losses::{FileLosses, LossySource, MAX_ACKNOWLEDGED, MAX_OTHER_FILES, OtherLosses, check_acknowledge_loss};
@@ -231,9 +232,13 @@ pub(super) fn psd_comp_cancelled(error: &str) -> Option<EngineError> {
 
 mod access;
 mod commands;
+mod data_file;
 mod export_names;
 mod formats;
 mod new_names;
+
+pub use data_file::check_data_file;
+pub(crate) use data_file::{DataFiles, write_data_file};
 
 pub use new_names::{NewNames, asking_if_taken, asks_about_taken, expect_new, expects_new, settle_new};
 
@@ -286,7 +291,7 @@ pub use export_names::{
     ReplaceCheck, artboard_file_names, export_destination_key, in_document_portal, portal_grants_only, replaced, with_black_output,
 };
 pub(crate) use export_names::{
-    artboard_file_names_keeping_dots, default_name, merge, replaces_reply, unique_file_names_keeping_dots, write_or_return,
+    artboard_file_names_keeping_dots, default_name, merge, replaces_reply, unique_file_names_keeping_dots, write_kept_or_return, write_or_return,
 };
 use export_names::{distinct_names_by, write_encoded};
 use formats::{ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, import_name, writable};

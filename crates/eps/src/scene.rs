@@ -2154,16 +2154,24 @@ impl<'a> Scene<'a> {
 
     /// The art of the symbols that type `n` shows as inline graphics, where the type places it
     /// ([`vectorcraft_effects::inline_graphics_art`]). When a limit leaves some of it out, none of the
-    /// graphics of `n` are written, with a warning.
+    /// graphics of `n` are written, with a warning. The fills and strokes of the groups in them, such as
+    /// the steps of a blend, are written as paths ([`vectorcraft_effects::expand_painted`]).
     fn inline_graphics(&mut self, n: &Node) {
         if vectorcraft_effects::inline_symbols(n).next().is_none() {
             return;
         }
         let doc = self.doc;
         let art = vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::inline_graphics_art(doc, n));
-        match art {
-            Some(graphics) => graphics.iter().for_each(|graphic| self.node(graphic, false)),
-            None => self.warn(TYPE_GRAPHICS),
+        let Some(graphics) = art else {
+            self.warn(TYPE_GRAPHICS);
+            return;
+        };
+        for graphic in graphics {
+            let (graphic, painted) = vectorcraft_effects::expand_painted(doc, || graphic);
+            if !painted {
+                self.warn(vectorcraft_effects::GROUP_PAINT_LEFT_OUT);
+            }
+            self.node(&graphic, false);
         }
     }
 
