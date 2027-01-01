@@ -706,6 +706,10 @@ fn smooth_bitmaps_is_off_by_default_and_a_saved_on_is_turned_off_once() {
 /// leaves `smoothBitmaps`, which version 1 updated, as it was saved.
 #[test]
 fn appearance_of_black_is_rich_by_default_and_a_saved_accurate_becomes_rich_once() {
+    // Other tests draw previews with `blackOnScreen`.
+    if !super::in_own_process("tests::toolsettings::appearance_of_black_is_rich_by_default_and_a_saved_accurate_becomes_rich_once") {
+        return;
+    }
     let load = |saved: Value| {
         let mut next = session();
         next.apply_prefs(serde_json::from_value(saved).unwrap());
@@ -751,6 +755,10 @@ fn defaults_version() -> u32 {
 /// so does an off saved before version 3 of the defaults, once. Turned off after that, it stays off at the next launch.
 #[test]
 fn add_tool_submenus_is_on_by_default_and_a_saved_off_is_turned_on_once() {
+    // Other tests draw previews with `blackOnScreen`.
+    if !super::in_own_process("tests::toolsettings::add_tool_submenus_is_on_by_default_and_a_saved_off_is_turned_on_once") {
+        return;
+    }
     let load = |saved: Value| {
         let mut next = session();
         next.apply_prefs(serde_json::from_value(saved).unwrap());

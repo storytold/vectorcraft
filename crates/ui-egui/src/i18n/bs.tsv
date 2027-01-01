@@ -1229,10 +1229,10 @@ lighting	Light	Svjetlo
 	Home	Početna
 	Import Keyboard Shortcuts…	Uvezi prečice na tastaturi…
 	Justify all lines	Obostrano poravnaj sve redove
-	Align Top	Poravnaj gore
-	Align Center	Poravnaj u sredinu
-	Align Bottom	Poravnaj dolje
-	Justify Vertically	Obostrano poravnaj okomito
+	Align Text to Top	Poravnaj gore
+	Center Text Vertically	Poravnaj u sredinu
+	Align Text to Bottom	Poravnaj dolje
+	Justify Text Vertically	Obostrano poravnaj okomito
 	Justify with last line aligned left	Obostrano s posljednjim redom lijevo
 	Keyboard Shortcut Conflicts	Konflikti prečica na tastaturi
 	Keyboard Shortcut Set	Skup prečica na tastaturi
@@ -2834,8 +2834,10 @@ digits	Malayalam	Malajalam
 	Bevel	Zakošenje
 	A lower value follows the stroke closely; a higher one gives fewer points and smoother curves.	Niža vrijednost blisko prati potez; viša daje manje tačaka i glađe krive.
 	Accurate	Precizno
-	Close paths when ends are within:	Zatvori putanje kad su krajevi unutar:
-	Edit selected paths within:	Uređuj odabrane putanje unutar:
+	Close paths when ends are within	Zatvori putanje kad su krajevi unutar
+	Edit selected paths	Uređuj odabrane putanje
+	Edit selected paths within	Uređuj odabrane putanje unutar
+	Within:	Unutar:
 	Fidelity:	Vjernost:
 	Fill new strokes	Ispunjavaj nove poteze
 	Alt key toggles to Smooth Tool	Tipka Alt prebacuje na alat za zaglađivanje

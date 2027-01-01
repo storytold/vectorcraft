@@ -1886,10 +1886,10 @@ lighting	Light	Licht
 	Home	Home
 	Import Keyboard Shortcuts…	Sneltoetsen importeren…
 	Justify all lines	Alle regels uitvullen
-	Align Top	Boven uitlijnen
-	Align Center	Midden uitlijnen
-	Align Bottom	Onder uitlijnen
-	Justify Vertically	Verticaal uitvullen
+	Align Text to Top	Boven uitlijnen
+	Center Text Vertically	Midden uitlijnen
+	Align Text to Bottom	Onder uitlijnen
+	Justify Text Vertically	Verticaal uitvullen
 	Justify with last line aligned left	Uitvullen met laatste regel links uitgelijnd
 	Keyboard Shortcut Conflicts	Sneltoetsconflicten
 	Keyboard Shortcut Set	Sneltoetsset
@@ -3431,8 +3431,10 @@ digits	Malayalam	Malayalam
 	Bevel	Schuine aansluiting
 	A lower value follows the stroke closely; a higher one gives fewer points and smoother curves.	Een lagere waarde volgt de lijn nauwkeurig; een hogere geeft minder punten en vloeiender curves.
 	Accurate	Nauwkeurig
-	Close paths when ends are within:	Paden sluiten wanneer de einden binnen:
-	Edit selected paths within:	Geselecteerde paden bewerken binnen:
+	Close paths when ends are within	Paden sluiten wanneer de einden binnen
+	Edit selected paths	Geselecteerde paden bewerken
+	Edit selected paths within	Geselecteerde paden bewerken binnen
+	Within:	Binnen:
 	Fidelity:	Nauwkeurigheid:
 	Fill new strokes	Nieuwe lijnen vullen
 	Alt key toggles to Smooth Tool	Alt-toets schakelt over naar Gladmaken-gereedschap
