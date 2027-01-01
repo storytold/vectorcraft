@@ -540,11 +540,17 @@ fn picker_of_new_freeform_points_rejects_changed_selection_with_the_same_first_o
 }
 
 /// The picker writes to the gradients that were selected when it opened. When others are selected behind the same first
-/// object, it previews and writes nothing. When the same ones are selected again, it recolors the stop of each.
+/// object, it previews and writes nothing. When the same ones are selected again, in any order behind the first one, it
+/// recolors the stop of each.
 #[test]
 fn a_gradient_picker_leaves_gradients_selected_later_unchanged() {
-    let (none, both) = (Vec::<usize>::new(), vec![0, 1]);
-    for (later, recolored) in [(vec![0, 2], &none), (vec![0], &none), (vec![0, 1, 2], &none), (vec![0, 1], &both)] {
+    for (opened, later, recolored) in [
+        (vec![0, 1], vec![0, 2], vec![]),
+        (vec![0, 1], vec![0], vec![]),
+        (vec![0, 1], vec![0, 1, 2], vec![]),
+        (vec![0, 1], vec![0, 1], vec![0, 1]),
+        (vec![0, 1, 2], vec![0, 2, 1], vec![0, 1, 2]),
+    ] {
         let (mut app, ctx) = app();
         let ids = [10, 60, 110].map(|x| {
             let id = app.run("shape.rectangle", json!({"x": x, "y": 70, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
@@ -563,16 +569,16 @@ fn a_gradient_picker_leaves_gradients_selected_later_unchanged() {
             };
             (0..ids.len()).filter(|i| first_stop(ids[*i]) == "#008000").collect()
         };
-        select(&mut app, &both);
+        select(&mut app, &opened);
         app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
         frame(&mut app, &ctx);
         select(&mut app, &later);
         assert_eq!(app.session.proxy_source_id(false), Some((NodeId(ids[0]), None)), "the same gradient shows: {later:?}");
         let steps = undo_len(&app);
         set_hex(&mut app, &ctx, "#008000");
-        assert_eq!(&green(&app), recolored, "the preview: {later:?}");
+        assert_eq!(green(&app), recolored, "the preview: {later:?}");
         ok(&mut app, &ctx);
-        assert_eq!(&green(&app), recolored, "OK: {later:?}");
+        assert_eq!(green(&app), recolored, "OK: {later:?}");
         assert_eq!(undo_len(&app) - steps, usize::from(!recolored.is_empty()), "undo steps: {later:?}");
     }
 }
@@ -1810,6 +1816,26 @@ fn a_point_picker_detects_a_point_deleted_from_the_second_frame() {
     app.run("select.typePath", both).unwrap();
     assert_eq!(app.session.proxy_freeform(false).unwrap().0.points.len(), index + 1);
     assert!(target.paint_row_problem(&app).is_some());
+}
+
+/// A picker for a stop or a point of several type frames stays valid when the same frames are selected again in another
+/// order behind the first one. It does not when another frame comes first.
+#[test]
+fn a_frame_picker_accepts_its_frames_in_another_order() {
+    for kind in ["linear", "freeform"] {
+        let (mut app, _) = app();
+        let [a, b, c] = [(); 3].map(|()| area_type(&mut app)["ids"][0].as_u64().unwrap());
+        app.run("select.typePath", json!({"ids": [a, b, c]})).unwrap();
+        app.run("paint.editGradient", json!({"kind": kind, "stroke": false, "stops": paired_picker_stops(0.6)})).unwrap();
+        let (target, _, _) = proxy_target(&app, false, None);
+        assert_eq!(matches!(target, Target::FreeformPoint { .. }), kind == "freeform", "{target:?}");
+
+        for (later, accepted) in [([a, b, c], true), ([a, c, b], true), ([b, a, c], false)] {
+            app.run("select.typePath", json!({"ids": later})).unwrap();
+            assert_eq!(app.session.doc().unwrap().selection.objects, later.map(NodeId), "{kind}");
+            assert_eq!(target.paint_row_problem(&app).is_none(), accepted, "{kind}: {later:?}");
+        }
+    }
 }
 
 #[test]
