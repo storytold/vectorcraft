@@ -32,12 +32,15 @@
   `crates/engine/src/cmd/rasterfx/spots_tests.rs`.
 - A gradient whose aspect ratio is past what an edit can set, as stretched art or a file can have one, keeps it
   when the gradient is dragged onto other art or made into a swatch. The edits of a gradient hold the ratio to
-  0.5% to 32,767%. Test: `an_aspect_past_the_limits_of_an_edit_round_trips_through_params` in
-  `crates/engine-tests-paint/src/tests/focal.rs`.
+  0.5% to 32,767%. The map that places a radial gradient has finite numbers at any ratio. Tests:
+  `an_aspect_past_the_limits_of_an_edit_round_trips_through_params` in
+  `crates/engine-tests-paint/src/tests/focal.rs` and `a_radial_is_squashed_by_finite_numbers_at_any_aspect` in
+  `crates/color/src/gradient/tests.rs`.
 - Update Link for all modified links, as from a menu or a shortcut, leaves an image as it is that was linked to
   another file while the files were read, also when that file changed after the relink. An update of named
-  images does the same for an image in a symbol, a pattern or an opacity mask whose new file another image of
-  the update shows. Tests: `an_update_leaves_an_image_that_was_relinked_while_its_files_were_read` and
+  images does the same for an image in a symbol, a pattern or an opacity mask, named or not, whose new file
+  another image of the update shows. Tests:
+  `an_update_leaves_an_image_that_was_relinked_while_its_files_were_read` and
   `an_update_has_no_targets_once_every_image_lost_its_link` in
   `crates/engine-tests-files/src/tests/links.rs`, and
   `an_update_leaves_an_image_that_was_relinked_while_its_file_was_read` in

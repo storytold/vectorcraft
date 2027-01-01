@@ -147,23 +147,22 @@ pub(super) enum Updated {
 /// command ([`Session::prepare_update`]).
 pub struct UpdateJob {
     ids: Option<Vec<NodeId>>,
-    /// The links that the objects the first job was given had then, or all linked objects when it was given
-    /// none. `None` until that job is read.
-    links: Option<EmbedLinks>,
+    /// The links that the objects had when the first job was made. `None` until that job is read.
+    links: Option<FirstLinks>,
     doc: Arc<Document>,
     paths: LinkPaths,
     policies: fileio::ImagePolicies,
 }
 
 impl UpdateJob {
-    fn new(st: &crate::DocState, ids: Option<Vec<NodeId>>, links: Option<EmbedLinks>) -> Self {
+    fn new(st: &crate::DocState, ids: Option<Vec<NodeId>>, links: Option<FirstLinks>) -> Self {
         Self { ids, links, doc: Arc::clone(&st.doc), paths: LinkPaths::of(st), policies: fileio::ImagePolicies::of(&st.doc) }
     }
 
     /// The names of the files, by their stored paths.
     fn names(&self) -> BTreeMap<String, String> {
         let ids = self.ids.as_deref();
-        let lost = self.links.as_ref().map(|links| lost(links, &self.doc, ids)).unwrap_or_default();
+        let lost = self.links.as_ref().map(|links| links.lost(&self.doc, ids)).unwrap_or_default();
         let files = groups_apart(&self.doc, ids, &lost, &Places::new());
         files.into_iter().map(|g| (g.link.path.clone(), g.link.name().to_owned())).collect()
     }
@@ -189,14 +188,11 @@ impl UpdateJob {
     /// Finds, reads and decodes the files. The command reports those that are missing.
     pub fn read(self) -> Result<UpdateRead> {
         let Self { ids, links, doc, paths, policies } = self;
-        let links = links.unwrap_or_else(|| {
-            let art = with_brush_art(&doc);
-            ids.as_ref().map_or_else(|| EmbedLinks::all(&art), |ids| EmbedLinks::of(&art, ids.iter().copied()))
-        });
+        let links = links.unwrap_or_else(|| FirstLinks::of(&doc, ids.as_deref()));
         let (places, files) = cms::with_active(Arc::clone(policies.color_settings()), || {
             let include = |_: &Group| true;
             let places = FilePlaces::find(&doc, ids.as_deref(), paths.base(), &include);
-            let files = FileToUpdate::all(&doc, ids.as_deref(), &lost(&links, &doc, ids.as_deref()), &places, &policies, &include);
+            let files = FileToUpdate::all(&doc, ids.as_deref(), &links.lost(&doc, ids.as_deref()), &places, &policies, &include);
             // The files are read without keeping the document as it was.
             drop(doc);
             let mut reads = ImageReads::new();
@@ -207,26 +203,44 @@ impl UpdateJob {
             let files = files.into_iter().map(read).collect::<Result<BTreeMap<_, _>>>()?;
             Ok::<_, EngineError>((places, files))
         })?;
-        Ok(UpdateRead { links, named: ids.is_some(), places, files, paths, policies, left_out: BTreeSet::new() })
+        Ok(UpdateRead { links, places, files, paths, policies, left_out: BTreeSet::new() })
     }
 }
 
-/// The objects of `links` that were deleted from `doc` or linked there to other files since. The objects
-/// `ids` that a call names now are left out.
-fn lost(links: &EmbedLinks, doc: &Document, ids: Option<&[NodeId]>) -> BTreeSet<u64> {
-    let mut lost = links.lost(&with_brush_art(doc));
-    for id in ids.unwrap_or_default() {
-        lost.remove(&id.0);
+/// The links that the objects of a document had when the first job of an update was made.
+#[derive(Clone)]
+struct FirstLinks {
+    /// Those of the objects that the call names. `None` for a call that names none and is for all of them.
+    named: Option<EmbedLinks>,
+    /// Those of all linked objects. One in a symbol, a pattern or an opacity mask can follow a named object.
+    all: EmbedLinks,
+}
+
+impl FirstLinks {
+    fn of(doc: &Document, ids: Option<&[NodeId]>) -> Self {
+        let art = with_brush_art(doc);
+        Self { named: ids.map(|ids| EmbedLinks::of(&art, ids.iter().copied())), all: EmbedLinks::all(&art) }
     }
-    lost
+
+    /// The links of the objects that the call is for.
+    fn of_call(&self) -> &EmbedLinks {
+        self.named.as_ref().unwrap_or(&self.all)
+    }
+
+    /// The objects that were deleted from `doc` or linked there to other files since. The objects `ids`
+    /// that a call names now are left out.
+    fn lost(&self, doc: &Document, ids: Option<&[NodeId]>) -> BTreeSet<u64> {
+        let mut lost = self.all.lost(&with_brush_art(doc));
+        for id in ids.unwrap_or_default() {
+            lost.remove(&id.0);
+        }
+        lost
+    }
 }
 
 /// What an [`UpdateJob`] read, for the `links.update` that follows ([`Session::hand_in_update`]).
 pub struct UpdateRead {
-    /// The links that the objects of the call had when the first job was made.
-    links: EmbedLinks,
-    /// Whether the call names its objects. One that names none is for all linked objects.
-    named: bool,
+    links: FirstLinks,
     places: FilePlaces,
     files: BTreeMap<UpdateOf, (FileToUpdate, Vec<Updated>)>,
     paths: LinkPaths,
@@ -247,28 +261,31 @@ impl UpdateRead {
         &self.left_out
     }
 
-    /// The objects of the call that were deleted from the document of `st` or linked there to other files
-    /// since the first job was made, without the objects `ids` that it names now. The call leaves them as
-    /// they are.
+    /// The objects that were deleted from the document of `st` or linked there to other files since the
+    /// first job was made, without the objects `ids` that the call names now. The call leaves them as they
+    /// are.
     pub(super) fn lost(&self, st: &crate::DocState, ids: Option<&[NodeId]>) -> BTreeSet<u64> {
-        lost(&self.links, &st.doc, ids)
+        self.links.lost(&st.doc, ids)
     }
 
     /// The links the objects named by the call had when the first job was made. `None` when it named none.
     pub fn links(&self) -> Option<&EmbedLinks> {
-        self.named.then_some(&self.links)
+        self.links.named.as_ref()
     }
 
     /// Whether the call still updates something in `st`: one of the objects it is for still has its link.
     pub fn has_targets(&self, st: &crate::DocState) -> bool {
         let lost = self.lost(st, None);
-        self.links.0.iter().any(|(id, _)| !lost.contains(&id.0))
+        self.links.of_call().0.iter().any(|(id, _)| !lost.contains(&id.0))
     }
 
     /// Whether the files were looked for and read as a call for objects `ids` in the document of `st`
     /// does now, whose policies are `policies`.
     pub(super) fn follows(&self, st: &crate::DocState, policies: &fileio::ImagePolicies, ids: Option<&[NodeId]>) -> bool {
-        self.named == ids.is_some() && self.paths == LinkPaths::of(st) && self.policies.same_as(policies) && self.places.cover(&st.doc, ids)
+        self.links().is_some() == ids.is_some()
+            && self.paths == LinkPaths::of(st)
+            && self.policies.same_as(policies)
+            && self.places.cover(&st.doc, ids)
     }
 
     /// The places the links lead to, for the one call that uses what was read.
@@ -297,8 +314,8 @@ impl UpdateRead {
 
     /// [`Self::again`] without the objects of `left_out`, when the call named its objects.
     pub fn again_except(&self, st: &crate::DocState, left_out: &BTreeSet<u64>) -> Option<UpdateJob> {
-        let left = || self.links.left_in(st).into_iter().filter(|id| !left_out.contains(&id.0)).collect::<Vec<_>>();
-        let ids = self.named.then(left);
+        let left = |links: &EmbedLinks| links.left_in(st).into_iter().filter(|id| !left_out.contains(&id.0)).collect::<Vec<_>>();
+        let ids = self.links().map(left);
         if !self.has_targets(st) || ids.as_ref().is_some_and(Vec::is_empty) {
             return None;
         }

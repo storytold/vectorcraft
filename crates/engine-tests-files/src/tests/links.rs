@@ -4930,18 +4930,19 @@ fn an_update_read_retries_only_targets_that_keep_their_links() {
 }
 
 /// An image that is linked to another file while the files of an update are read keeps what the relink gave it,
-/// although that file changed since. So does an image in a symbol, and one whose new file another image of the
-/// update shows. The files of the other images are read again. An update of all links does as one of named
-/// images.
+/// although that file changed since. So does an image in a symbol, also one that the update does not name, and one
+/// whose new file another image of the update shows. The files of the other images are read again. An update of
+/// all links does as one of named images.
 #[test]
 fn an_update_leaves_an_image_that_was_relinked_while_its_files_were_read() {
     let width = |s: &Session, id: NodeId| match &s.doc().unwrap().doc.stored_node(id).unwrap().0.kind {
         NodeKind::Image(im) => im.width,
         kind => panic!("no image: {kind:?}"),
     };
-    let cases = [(true, true, true), (true, false, true), (false, true, true), (false, false, true), (false, false, false)];
+    // How many images the update names, if it names any: two without the relinked one.
+    let cases = [(Some(2), true, true), (Some(3), true, true), (Some(3), false, true), (None, true, true), (None, false, true), (None, false, false)];
     for (named, in_symbol, shared) in cases {
-        let case = format!("named: {named}, in a symbol: {in_symbol}, a file of another image: {shared}");
+        let case = format!("named: {named:?}, in a symbol: {in_symbol}, a file of another image: {shared}");
         let dir = Folder::new("update-ahead-relinked");
         let [first, kept, shown, apart] = ["first.png", "kept.png", "shown.png", "apart.png"].map(|name| dir.file(name));
         for (path, width) in [(&first, 20), (&kept, 21), (&shown, 22), (&apart, 23)] {
@@ -4956,8 +4957,8 @@ fn an_update_leaves_an_image_that_was_relinked_while_its_files_were_read() {
         let [kept_id, shown_id] = [&kept, &shown].map(|path| place(&mut s, path));
         write(&first, &png(30, 20, RED));
         write(&kept, &png(31, 20, RED));
-        let call = |ids: &[NodeId]| if named { json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}) } else { json!({}) };
-        let read = s.prepare_update(&call(&[moved, kept_id, shown_id])).unwrap().read().unwrap();
+        let call = |ids: &[NodeId]| named.map_or(json!({}), |n| json!({"ids": ids.iter().take(n).map(|id| id.0).collect::<Vec<_>>()}));
+        let read = s.prepare_update(&call(&[kept_id, shown_id, moved])).unwrap().read().unwrap();
 
         let target = if shared { &shown } else { &apart };
         s.execute("links.relink", &json!({"ids": [moved.0], "path": target})).unwrap();
@@ -4971,7 +4972,7 @@ fn an_update_leaves_an_image_that_was_relinked_while_its_files_were_read() {
         let read = again.read().unwrap();
         assert!(read.again(s.doc().unwrap()).is_none(), "{case}: the files are read again once");
         let lost = read.links().map(|links| s.links_lost(links));
-        assert_eq!(lost, named.then(|| [moved.0].into()), "{case}");
+        assert_eq!(lost, named.map(|n| (n == 3).then_some(moved.0).into_iter().collect()), "{case}");
         s.hand_in_update(Some(read));
         let r = s.execute("links.update", &call(&[kept_id, shown_id])).unwrap();
         let (relinked, other) = if shared { (22, 50) } else { (23, 22) };
