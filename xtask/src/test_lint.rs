@@ -172,7 +172,7 @@
 //!   that wait ([`font_scan`]).
 //! - `shared-state`: a test that changes a setting of the whole process, other than the color
 //!   settings, without a lock or a process of its own, or the fonts or Language packs in an engine
-//!   crate without a process of its own ([`shared_state`]).
+//!   crate or the interface without a process of its own ([`shared_state`]).
 //! - `render-origin`: a part of a view drawn from an origin of its own, compared exactly with the
 //!   whole view ([`render_origin`]).
 //! - `value-skip`: a return with only a comment to explain it, when a value the test computed does
