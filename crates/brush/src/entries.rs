@@ -145,9 +145,10 @@ pub fn update_entry(entry: &mut Value, was: &Brush, now: &Brush) {
     update_entry_inner(entry, was, now, false);
 }
 
-/// [`update_entry`] for `now`, the brush `was` with a copy of its art whose objects have other ids
-/// ([`Document::reid`]). Each object keeps the fields of the one at its place, also when the copy
-/// lost a setting, such as what a connector is attached to.
+/// [`update_entry`] for `now`, the brush `was` with the same art under other ids, as
+/// [`Document::reid`] and [`Document::number_mounted_art`] give them. Each object keeps the fields of
+/// the one at its place, also when it lost a setting with its id, such as what a connector is attached
+/// to or the matched points of a blend.
 pub fn update_entry_with_copy(entry: &mut Value, was: &Brush, now: &Brush) {
     update_entry_inner(entry, was, now, true);
 }
@@ -222,12 +223,11 @@ const IDENTITY: [&str; 3] = ["id", "kind", "type"];
 /// that the edit did not change stays as it is in `raw`.
 ///
 /// An object keeps the fields of `raw` that `base` leaves out, and loses those that `base` has and `new`
-/// leaves out. When its [`IDENTITY`] changed it is another object, which keeps nothing, unless only ids
-/// changed in it ([`same_but_ids`]). `renumbered` tells that this is so for an object around this part, or
-/// that the part is in a copy: each object in it is then the one at its place. An object of the art that
-/// gets another kind under its id, as a symbol instance that is expanded does, keeps its own fields and
-/// loses those of the kind that it had.
-fn merged(raw: &Value, base: &Value, new: Value, renumbered: bool) -> Value {
+/// leaves out. When its [`IDENTITY`] changed it is another object, which keeps nothing. In a copy, as
+/// `copied` tells, each object is the one at its place, whatever its id. An object of the art that gets
+/// another kind under its id, as a symbol instance that is expanded does, keeps its own fields and loses
+/// those of the kind that it had.
+fn merged(raw: &Value, base: &Value, new: Value, copied: bool) -> Value {
     if base == &new {
         return raw.clone();
     }
@@ -235,8 +235,7 @@ fn merged(raw: &Value, base: &Value, new: Value, renumbered: bool) -> Value {
         (Some(was), Some(now)) => was != now && !was.is_object() && !now.is_object(),
         _ => false,
     };
-    let renumbered = renumbered || (changed("id") && same_but_ids(base, &new));
-    let other = !renumbered && IDENTITY.into_iter().any(changed);
+    let other = !copied && IDENTITY.into_iter().any(changed);
     match (raw, new) {
         (Value::Object(raw), Value::Object(new)) if !other => {
             let [layer_name, older] = LAYER_NAME;
@@ -246,7 +245,7 @@ fn merged(raw: &Value, base: &Value, new: Value, renumbered: bool) -> Value {
             let mut fields: Map<String, Value> = kept.map(|(key, value)| (key.clone(), value.clone())).collect();
             for (key, value) in new {
                 let value = match raw.get(&key) {
-                    Some(raw) => merged(raw, base.get(&key).unwrap_or(&Value::Null), value, renumbered),
+                    Some(raw) => merged(raw, base.get(&key).unwrap_or(&Value::Null), value, copied),
                     None => value,
                 };
                 fields.insert(key, value);
@@ -255,16 +254,16 @@ fn merged(raw: &Value, base: &Value, new: Value, renumbered: bool) -> Value {
         }
         (Value::Array(raw), Value::Array(new)) => {
             let base = base.as_array().map_or(&[][..], Vec::as_slice);
-            Value::Array(merged_items(raw, base, new, renumbered))
+            Value::Array(merged_items(raw, base, new, copied))
         }
         (_, new) => new,
     }
 }
 
 /// [`merged`] for the items of a list. An item of `new` comes from the one with its `id`, since an edit
-/// can take out items before it. An item without an id, or with one that several items have or that is
-/// new to the list, comes from the one at its place ([`place_before`]).
-fn merged_items(raw: &[Value], base: &[Value], new: Vec<Value>, renumbered: bool) -> Vec<Value> {
+/// can take out items before it. An item without an id, in a copy, or with an id that several items have
+/// or that is new to the list, comes from the one at its place ([`place_before`]).
+fn merged_items(raw: &[Value], base: &[Value], new: Vec<Value>, copied: bool) -> Vec<Value> {
     let id = |item: &Value| item.get("id")?.as_u64();
     // `None` for an id that several items have.
     let places = |items: &[Value]| {
@@ -276,7 +275,7 @@ fn merged_items(raw: &[Value], base: &[Value], new: Vec<Value>, renumbered: bool
     };
     let [raw_places, base_places] = [raw, base].map(places);
     let by_id = |item: &Value| {
-        let id = id(item).filter(|_| !renumbered)?;
+        let id = id(item).filter(|_| !copied)?;
         Some(((*raw_places.get(&id)?)?, (*base_places.get(&id)?)?))
     };
     // The places in `raw` of the items that `base` was read from, when there are as many of them.
@@ -285,7 +284,7 @@ fn merged_items(raw: &[Value], base: &[Value], new: Vec<Value>, renumbered: bool
     let by_place = |i: usize| place(i).filter(|_| read.len() == base.len()).and_then(|at| Some((*read.get(at)?, at)));
     let sources: Vec<_> = new.iter().enumerate().map(|(i, item)| by_id(item).or_else(|| by_place(i))).collect();
     let merge = |(item, source): (Value, Option<(usize, usize)>)| match source {
-        Some((raw_at, base_at)) => merged(&raw[raw_at], &base[base_at], item, renumbered),
+        Some((raw_at, base_at)) => merged(&raw[raw_at], &base[base_at], item, copied),
         None => item,
     };
     new.into_iter().zip(sources).map(merge).collect()
@@ -304,15 +303,4 @@ fn place_before(base: &[Value], new: &[Value]) -> impl Fn(usize) -> Option<usize
     let start = if had == has { has } else { base.iter().zip(new).take_while(|(a, b)| a == b).count() };
     let end = base[start..].iter().rev().zip(new[start..].iter().rev()).take_while(|(a, b)| a == b).count();
     move |i| if i < start { Some(i) } else { (i + end >= has).then(|| i + had - has) }
-}
-
-/// Whether two values differ only in whole numbers, as an object and the same one under new ids do: the
-/// fields that refer to an object by its id change with it.
-fn same_but_ids(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(a), Value::Number(b)) => a == b || (a.is_u64() && b.is_u64()),
-        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_but_ids(a, b)),
-        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(key, a)| b.get(key).is_some_and(|b| same_but_ids(a, b))),
-        _ => a == b,
-    }
 }

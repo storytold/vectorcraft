@@ -381,3 +381,20 @@ fn art_with_new_ids_keeps_its_unread_fields() {
     art.write_back(&mut d);
     check(&d, json!("changed"));
 }
+
+/// New ids can take more than the ids: a blend whose keys have no ids of their own loses matched points that don't
+/// cover all its keys. It keeps its unread fields.
+#[test]
+fn a_blend_that_loses_its_matches_with_new_ids_keeps_its_unread_fields() {
+    let children = vec![Arc::new(rect_art(10.0, 4.0)), Arc::new(rect_art(10.0, 4.0)), Arc::new(linked_art(2.0, 2.0))];
+    let art = Node::new(NodeId(0), NodeKind::Blend { children, spec: Box::default() });
+    let mut entry = serde_json::to_value(art_brush(art, ArtScale::Stretch)).unwrap();
+    entry["art"]["kind"]["spec"]["matches"] = json!([{"keys": [0, 0], "contours": []}]);
+    entry["art"]["later"] = json!("a");
+    let mut d = storing(json!([entry]));
+    let lib = library(&d);
+    store(&mut d, &lib);
+    let art = &d.unknown[DOC_KEY][0]["art"];
+    assert_ne!(art["id"], json!(0));
+    assert_eq!((&art["later"], art["kind"]["spec"].get("matches")), (&json!("a"), None));
+}

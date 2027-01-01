@@ -11865,9 +11865,9 @@ already walks Image Trace. Short agent entry points:
   numbered with the first "`<name>` 2", "`<name>` 3"… that no brush read from the file has; strokes of the name keep
   the first brush. An entry of a document's brush library that this version can't read, such as a brush of a type that
   a later version adds, is not listed. It stays in the document at its place among the brushes when a command changes
-  them, and so do the settings of a listed brush that this version doesn't know. Its name is taken: a brush of that
-  name that is made, pasted, added from a library or placed with a file gets the next free number, and `brush.options`
-  refuses the name as `newName`. `brush.new`,
+  them, and its name is taken: a brush of that name that is made, pasted, added from a library or placed with a file
+  gets the next free number, and `brush.options` refuses the name as `newName`. A listed brush keeps the fields that
+  this version can't read. `brush.new`,
   `brush.duplicate` and `brush.options` trim the white space around the name they are given. A blank `name` gives
   the type's default name ("New Calligraphic Brush" for a calligraphic brush), and a blank `newName` gives
   "`<name>` copy" in `brush.duplicate` and keeps the name in `brush.options`. The Brushes panel's Duplicate Brush and a

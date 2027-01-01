@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-use crate::{Brush, BrushKind, DOC_KEY, update_entry};
+use crate::{Brush, BrushKind, DOC_KEY, update_entry, update_entry_with_copy};
 
 /// A projection of the art in a document's stored brush library: the brushes whose art holds images
 /// or placed documents ([`StoredArt::read`]), or graphs too ([`StoredArt::read_with_graphs`]), or
@@ -218,7 +218,7 @@ impl StoredArt {
             };
             let Some(entry) = at.and_then(|i| list.get_mut(i)) else { continue };
             // First the new ids alone, by which the objects in the entry are found again.
-            update_entry(entry, &was, &numbered);
+            update_entry_with_copy(entry, &was, &numbered);
             update_entry(entry, &numbered, &brush);
         }
     }
