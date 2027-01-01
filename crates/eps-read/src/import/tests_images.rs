@@ -1404,8 +1404,9 @@ fn a_pattern_with_two_swatches_counts_its_colors_once() {
 const STACKS_KEPT: &str = "count 1 eq exch 42 eq and currentdict D eq and";
 
 /// A pattern whose `PaintProc` raises an error, draws nothing or finds its image's file at or near
-/// the end when it runs again for another size keeps the swatch it has, and the program goes on
-/// with its stacks as they were. It isn't run a third time for one more use at that size.
+/// the end when it runs again for another size keeps the swatch it has, with a warning, and the
+/// program goes on with its stacks as they were. It isn't run a third time for one more use at that
+/// size.
 #[test]
 fn a_pattern_that_draws_once_only_keeps_the_swatch_it_has() {
     let image = "2 2 8 [2 0 0 -2 0 2]";
@@ -1444,7 +1445,7 @@ fn a_pattern_that_draws_once_only_keeps_the_swatch_it_has() {
              P [1 0 0 1 0 0] makepattern setpattern 20 0 8 8 rectfill \
              1 0 0 setrgbcolor {STACKS_KEPT} runs 2 eq and {{ 30 0 8 8 rectfill }} if"
         ));
-        assert!(r.warnings.is_empty(), "{proc}: {:?}", r.warnings);
+        assert_eq!(r.warnings, [NEAREST_SIZE], "{proc}");
         assert_eq!(r.document.patterns.len(), 1, "{proc}");
         let squares = objects(&r.document);
         // The last square is there only when the stacks are as they were and the `PaintProc` ran
@@ -1559,10 +1560,10 @@ fn a_pattern_whose_image_needs_too_much_memory_is_not_drawn_again() {
 }
 
 /// A pattern whose `PaintProc` reaches a limit of the reader, or ends the page, only when it runs
-/// again for another size keeps the swatch it has. The program goes on with half of the operations
-/// and memory it may use, and its stacks as they were. What the second run changed since a `save`
-/// it left open is undone, a pattern or a spot ink it used first has no swatch, and what it warned
-/// of isn't told: that art isn't used.
+/// again for another size keeps the swatch it has, with a warning. The program goes on with half of
+/// the operations and memory it may use, and its stacks as they were. What the second run changed
+/// since a `save` it left open is undone, a pattern or a spot ink it used first has no swatch, and
+/// what it warned of isn't told: that art isn't used.
 #[test]
 fn a_pattern_that_runs_away_when_drawn_again_keeps_the_swatch_it_has() {
     let cases = [
@@ -1589,7 +1590,7 @@ fn a_pattern_that_runs_away_when_drawn_again_keeps_the_swatch_it_has() {
         // The last loops take over a quarter of the operations and of the memory, so they end only
         // when the pattern has left half.
         let r = super::interp::with_ops_limit(320_000, || read(&program));
-        assert!(r.warnings.is_empty(), "{again}: {:?}", r.warnings);
+        assert_eq!(r.warnings, [NEAREST_SIZE], "{again}");
         assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (1, 4), "{again}");
         assert!(r.document.swatches.iter().all(|s| s.name != "Foil"), "{again}");
     }
@@ -1606,7 +1607,7 @@ fn a_pattern_that_stores_much_when_drawn_again_leaves_half_of_the_memory() {
                    1 0 0 setrgbcolor runs 2 eq { 20 0 8 8 rectfill } if";
     // The 400 arrays take several times the limit.
     let r = super::interp::with_live_limit(16 << 20, || read(program));
-    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(r.warnings, [NEAREST_SIZE]);
     assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (1, 3));
 }
 
@@ -1621,7 +1622,7 @@ fn a_pattern_that_goes_past_half_of_the_memory_at_its_end_keeps_its_swatch() {
                    P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill \
                    1 0 0 setrgbcolor runs 2 eq { 20 0 8 8 rectfill } if";
     let r = super::interp::with_live_limit(8 << 20, || read(program));
-    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(r.warnings, [NEAREST_SIZE]);
     assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (1, 3));
 }
 
@@ -1701,7 +1702,8 @@ fn a_pattern_drawn_again_leaves_the_saves_of_the_program_alone() {
              save /x 2 def P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill \
              restore x 1 eq {{ 20 0 8 8 rectfill }} if"
         ));
-        assert!(r.warnings.is_empty(), "{again}: {:?}", r.warnings);
+        let warnings: &[&str] = if swatches == 1 { &[NEAREST_SIZE] } else { &[] };
+        assert_eq!(r.warnings.as_slice(), warnings, "{again}");
         assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (swatches, 3), "{again}");
     }
 }
@@ -1761,7 +1763,7 @@ fn a_graphics_state_made_in_a_cell_not_used_keeps_its_swatches() {
         ))
     };
     let r = read_with("Q matrix makepattern setpattern");
-    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(r.warnings, [NEAREST_SIZE]);
     let squares = objects(&r.document);
     let art: Vec<Option<&Paint>> = squares
         .iter()
@@ -1774,7 +1776,7 @@ fn a_graphics_state_made_in_a_cell_not_used_keeps_its_swatches() {
     let is_red: Vec<bool> = art.iter().map(|p| *p == Some(&red)).collect();
     assert_eq!(is_red, [false, false, false, true]);
     let r = read_with("[/Separation /Foil /DeviceGray { 1 exch sub }] setcolorspace 1 setcolor");
-    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(r.warnings, [NEAREST_SIZE]);
     let squares = objects(&r.document);
     assert!(matches!(squares.last().and_then(|n| fill(n)), Some(Paint::Solid { swatch: Some(ink), .. }) if ink == "Foil"));
     assert!(r.document.swatches.iter().any(|s| s.name == "Foil"));
@@ -1782,7 +1784,8 @@ fn a_graphics_state_made_in_a_cell_not_used_keeps_its_swatches() {
 
 /// A swatch first made in a pattern's cell that is drawn again and not used keeps the colors and
 /// warnings of its art when a graphics state object keeps the swatch. Those of the cell's own art go
-/// with it. The colors of a swatch made in a second swatch's cell count too.
+/// with it. The colors of a swatch made in a second swatch's cell count too. A cell not used gives one
+/// warning more: its pattern keeps the swatch of another size.
 #[test]
 fn a_swatch_kept_from_a_cell_not_used_keeps_its_colors_and_warnings() {
     // Gray, which counts as neither color.
@@ -1802,18 +1805,18 @@ fn a_swatch_kept_from_a_cell_not_used_keeps_its_colors_and_warnings() {
     let own = format!("0 0 1 setrgbcolor 0 0 1 1 rectfill {FAR}");
     for (inner, again, found) in [
         // Not kept: only the page's own cyan square counts.
-        (FAR, format!("{own} {set} stop"), ((1, 0), 0)),
+        (FAR, format!("{own} {set} stop"), ((1, 0), 1)),
         // Kept: its two red squares count, and its warning stays, also when the cell gave it before.
-        (FAR, format!("{set} gstate stop"), ((1, 2), 1)),
-        (FAR, format!("{own} {set} gstate stop"), ((1, 2), 1)),
-        ("", format!("{own} {set} gstate stop"), ((1, 2), 0)),
+        (FAR, format!("{set} gstate stop"), ((1, 2), 2)),
+        (FAR, format!("{own} {set} gstate stop"), ((1, 2), 2)),
+        ("", format!("{own} {set} gstate stop"), ((1, 2), 1)),
         // The cell is used: its own blue square doesn't count again, and its warning stays.
         ("", format!("{own} {set}"), ((1, 2), 1)),
     ] {
         assert_eq!(drawn(inner, &again, ""), found, "{inner} | {again}");
     }
     // Set on the page after that, the pattern has the swatch that was kept: its colors count once.
-    assert_eq!(drawn("", &format!("{set} gstate stop"), &format!("{set} 30 0 8 8 rectfill")), ((1, 2), 0));
+    assert_eq!(drawn("", &format!("{set} gstate stop"), &format!("{set} 30 0 8 8 rectfill")), ((1, 2), 1));
 }
 
 /// `grestore` and `grestoreall` go back to the graphics state an open `save` saved and leave it

@@ -448,6 +448,8 @@ impl Interp<'_> {
                 // What the cell changed since a `save` it left open goes with its art.
                 self.undo_saves(saves);
                 self.out.take_back(mark, &warned);
+                // The swatch was drawn for another size.
+                self.out.warn(NEAREST_SIZE);
                 self.out.images.add(&first, m);
                 self.out.sized |= first_size.is_some();
                 // The next use at this size finds the swatch without drawing the cell.

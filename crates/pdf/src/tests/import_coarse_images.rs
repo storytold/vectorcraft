@@ -138,20 +138,22 @@ fn a_mask_finer_or_coarser_than_its_image_keeps_its_own_samples() {
         let hex: String = alpha.iter().map(|v| format!("{v:02X}")).collect();
         let mask = image(alpha.len(), "/ColorSpace /DeviceGray /BitsPerComponent 8", &hex);
         for (space, channels) in [("DeviceRGB", 3), ("DeviceGray", 1), ("DeviceCMYK", 4)] {
-            let what = format!("{space}, {samples} samples and {} in the mask", alpha.len());
-            let entries = format!("/ColorSpace /{space} /BitsPerComponent 8 /SMask {} 0 R", x + 1);
-            let picture = image(samples, &entries, &"C0".repeat(samples * channels));
-            // The second drawing takes what the first one read.
-            let content = "q 80 0 0 40 10 50 cm /Im0 Do Q q 80 0 0 40 10 5 cm /Im0 Do Q";
-            let d = open(content, &format!("/XObject << /Im0 {x} 0 R >>"), &[&picture, &mask]);
-            assert_eq!(hard(&d), [(true, Some(hard_mask)); 2], "{what}");
-            d.walk(|n| {
-                let Some(mask) = &n.extras().mask else { return };
-                let NodeKind::Image(im) = &mask.art.kind else { panic!("{what}: {:?}", mask.art) };
-                assert_eq!(craft_image_codecs::decode(&d.images[&im.key].bytes).unwrap().into_data(), alpha, "{what}");
-                let [a, b] = [n, &mask.art].map(|n| n.geometric_bounds().unwrap());
-                assert!(super::close(a, b, 1e-6), "{what}: {a:?} and {b:?}");
-            });
+            for in_data in ["", "/SMaskInData 1"] {
+                let what = format!("{space}, {samples} samples and {} in the mask {in_data}", alpha.len());
+                let entries = format!("/ColorSpace /{space} /BitsPerComponent 8 /SMask {} 0 R {in_data}", x + 1);
+                let picture = image(samples, &entries, &"C0".repeat(samples * channels));
+                // The second drawing takes what the first one read.
+                let content = "q 80 0 0 40 10 50 cm /Im0 Do Q q 80 0 0 40 10 5 cm /Im0 Do Q";
+                let d = open(content, &format!("/XObject << /Im0 {x} 0 R >>"), &[&picture, &mask]);
+                assert_eq!(hard(&d), [(true, Some(hard_mask)); 2], "{what}");
+                d.walk(|n| {
+                    let Some(mask) = &n.extras().mask else { return };
+                    let NodeKind::Image(im) = &mask.art.kind else { panic!("{what}: {:?}", mask.art) };
+                    assert_eq!(craft_image_codecs::decode(&d.images[&im.key].bytes).unwrap().into_data(), alpha, "{what}");
+                    let [a, b] = [n, &mask.art].map(|n| n.geometric_bounds().unwrap());
+                    assert!(super::close(a, b, 1e-6), "{what}: {a:?} and {b:?}");
+                });
+            }
         }
     }
 }

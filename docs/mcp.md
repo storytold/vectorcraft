@@ -17640,10 +17640,10 @@ page's layer, or on a top layer named Hyperlinks in a file with layers. Where tw
 rectangle too when its object lies below the lower link. It also becomes one when the object of either link would
 cover more than a quarter of the other link's area in addition to what its own link covers of that area. A file that
 opens from its editing data has only the URLs of that data. The import leaves out links to pages and files, relative
-addresses, scripts and the other kinds of annotations. It also leaves out, with a warning, an address longer than
-32,767 bytes or one that is not valid in the encoding that its byte order mark names. The same warning covers the links
-past the first 200,000 annotations, 50,000 link areas or 16 MB of addresses of a file, and the rectangles past the
-number of objects that an import can make.
+addresses, scripts and the other kinds of annotations. It also leaves out, with a warning, an address that takes more
+than 32,767 bytes in a link of a PDF or one that is not valid in the encoding that its byte order mark names.
+The same warning covers the links past the first 200,000 annotations, 50,000 link areas or 16 MB of addresses of a
+file, and the rectangles past the number of objects that an import can make.
 Expand, Outline Stroke, Create Outlines and Break Link to Symbol give an object's URL and SVG id to the art that
 replaces it, once.
 The image map of a JPEG export (`imageMap`) leaves out, with a warning, an object whose URL is a `javascript:`,

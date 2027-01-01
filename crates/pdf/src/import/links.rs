@@ -13,7 +13,7 @@ use vectorcraft_doc::{Appearance, DocSetup, Document, LayerColor, Node, NodeId, 
 use super::entry::Slot;
 use super::state::Builder;
 use super::{Affine, Rect};
-use crate::export::{MAX_PDF_STRING_BYTES, opens};
+use crate::export::{MAX_PDF_STRING_BYTES, opens, uri_bytes};
 use crate::import_mask::contains;
 use crate::import_scan::Ocgs;
 use crate::{ArtPages, CropTo, ImportOptions};
@@ -202,7 +202,7 @@ impl Links {
             if !opens(address) {
                 continue;
             }
-            if uri.len() > MAX_DECODED_BYTES || !valid || address.len() > MAX_PDF_STRING_BYTES {
+            if uri.len() > MAX_DECODED_BYTES || !valid || uri_bytes(address).len() > MAX_PDF_STRING_BYTES {
                 self.left_out = true;
                 continue;
             }
@@ -317,7 +317,7 @@ impl Link {
             let Some(rest) = left.checked_sub(1) else { return Lies::OutOfOrder };
             *left = rest;
             let other = &lower.link;
-            let overlaps = shared(self.area, other.area).is_some_and(|both| both.width().min(both.height()) > SAME_PLACE);
+            let overlaps = overlap(self.area, other.area);
             let same = other.address == self.address;
             if topmost && overlaps && same && contains(other.area.inflate(SAME_PLACE, SAME_PLACE), self.area) {
                 return Lies::Repeated;
@@ -398,14 +398,19 @@ fn address_text(bytes: &[u8]) -> (String, bool) {
     (text, true)
 }
 
-/// Returns the areas that the link covers in the page's user space. Quadrilaterals without area are ignored.
-/// Uses the remaining boxes if they extend at most 1 pt past the rectangle to allow for rounding.
-/// Uses the rectangle if no boxes qualify, a box exceeds the tolerance, or the list is incomplete or too long.
+/// The areas that the annotation `link` covers in the page's user space: the boxes of its quadrilaterals, without
+/// those that have no area. A box can reach 1 pt out of the link's rectangle, for rounding. The link covers the
+/// rectangle when it has no such box, when one is farther out, and when the list of quadrilaterals is cut short,
+/// is too long or has anything but numbers in it.
 fn areas(link: &Dict<'_>) -> Vec<Rect> {
     let Some(r) = link.get::<object::Rect>(b"Rect") else { return vec![] };
     let rect = Rect::new(r.x0, r.y0, r.x1, r.y1);
-    let numbers: Vec<f64> =
-        link.get::<Array<'_>>(b"QuadPoints").map(|quads| quads.iter::<f32>().map(f64::from).take(8 * MAX_QUADS + 1).collect()).unwrap_or_default();
+    let Some(quads) = link.get::<Array<'_>>(b"QuadPoints") else { return vec![rect] };
+    let limit = 8 * MAX_QUADS + 1;
+    let numbers: Vec<f64> = quads.iter::<f32>().take(limit).map(f64::from).collect();
+    if numbers.len() != quads.raw_iter().take(limit).count() {
+        return vec![rect];
+    }
     let (quads, rest) = numbers.as_chunks::<8>();
     let boxes: Vec<Rect> = quads
         .iter()
@@ -420,6 +425,13 @@ fn areas(link: &Dict<'_>) -> Vec<Rect> {
 fn shared(a: Rect, b: Rect) -> Option<Rect> {
     let both = a.intersect(b);
     (both.width() > 0.0 && both.height() > 0.0).then_some(both)
+}
+
+/// Do `a` and `b` overlap, and not only meet at an edge? They meet where they share at most [`SAME_PLACE`] across
+/// or down, or half of the side of the smaller one where that is less.
+fn overlap(a: Rect, b: Rect) -> bool {
+    let edge = |a: f64, b: f64| SAME_PLACE.min(a.min(b) / 2.0);
+    shared(a, b).is_some_and(|both| both.width() > edge(a.width(), b.width()) && both.height() > edge(a.height(), b.height()))
 }
 
 /// Does `n` show and print, apart from what it is in?

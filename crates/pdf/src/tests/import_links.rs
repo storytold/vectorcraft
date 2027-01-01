@@ -286,8 +286,9 @@ fn only_web_links_that_show_come_in() {
     assert_eq!(kinds(&d), [(false, address("yes"))]);
 }
 
-/// A link on lines of type covers each of its quadrilaterals that has an area, also one that reaches a little out of
-/// its rectangle. One with quadrilaterals that are cut short, too many, or farther out covers the rectangle.
+/// A link on lines of type covers the box of each of its quadrilaterals that has an area, also one that reaches a
+/// little out of its rectangle. One whose quadrilaterals are cut short, too many, farther out or not all numbers
+/// covers the rectangle.
 #[test]
 fn a_link_covers_its_quadrilaterals() {
     let (lines, whole) = ([Rect::new(10.0, 68.0, 90.0, 78.0), Rect::new(10.0, 80.0, 50.0, 90.0)], [Rect::new(10.0, 68.0, 90.0, 90.0)]);
@@ -300,6 +301,7 @@ fn a_link_covers_its_quadrilaterals() {
         ("9.5 32 90 32 9.5 22 90 22", &rounded[..]),
         (too_many.as_str(), &whole[..]),
         ("10 32 90 32 10 22 90", &whole[..]),
+        ("10 32 90 32 10 22 90 22 /Bad 10 20 50 20 10 10 50 10", &whole[..]),
         ("10 32 90 32 10 22 90 22 10 20 50 20 10 0 50 0", &whole[..]),
         ("", &whole[..]),
     ] {
@@ -344,6 +346,16 @@ fn links_that_meet_keep_their_order() {
         let order: Vec<String> = written(&export(&d, &PdfOptions::uncompressed()).unwrap()).into_iter().map(|(address, _)| address).collect();
         assert_eq!(order, expected.map(|(_, address)| address));
     }
+}
+
+/// A link on a line thinner than what two links that meet can share overlaps the link under it all the same.
+#[test]
+fn a_narrow_link_stays_above_the_link_it_overlaps() {
+    let annotations = [link([10.0, 50.0, 40.0, 80.0], "wide", ""), link([20.0, 50.0, 20.08, 80.0], "narrow", "")];
+    let page = PdfPage { entries: format!("/Annots [{}]", annotations.concat()), ..PdfPage::new(200.0, 100.0, "20 50 0.08 30 re f") };
+    let d = open(page);
+    assert_eq!(kinds(&d), [(true, address("wide")), (true, address("narrow"))]);
+    assert_boxes(&d, &[Rect::new(10.0, 20.0, 40.0, 50.0), Rect::new(20.0, 20.0, 20.08, 50.0)], "wide and narrow links");
 }
 
 /// The boxes of two objects can overlap where their links do not. Both keep their links unless one of them would
@@ -399,6 +411,7 @@ fn an_address_that_cannot_be_kept_is_left_out_with_a_warning() {
     let utf16: Vec<u8> = "\u{feff}https://example.com/".encode_utf16().flat_map(u16::to_be_bytes).collect();
     for (case, string) in [
         ("too many letters", format!("({})", address(&"x".repeat(40_000)))),
+        ("too many bytes after percent encoding", hex(address(&"é".repeat(11_000)).as_bytes())),
         ("cut before the last letter", format!("({})", address(&format!("a{}b", " ".repeat(70_000))))),
         ("odd UTF-16 length", hex(&[utf16.as_slice(), &[0]].concat())),
         ("unpaired UTF-16 surrogate", hex(&[utf16.as_slice(), &[0xD8, 0x00]].concat())),

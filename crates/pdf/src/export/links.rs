@@ -253,7 +253,7 @@ fn has_linked_descendant(node: &Node) -> bool {
 
 /// `uri` as a PDF URI (ISO 32000-1 §12.6.4.7: 7-bit ASCII): spaces, control characters and
 /// non-ASCII bytes percent-encoded (RFC 3986 §2.1), leading and trailing spaces dropped.
-fn uri_bytes(uri: &str) -> String {
+pub(crate) fn uri_bytes(uri: &str) -> String {
     let mut out = String::with_capacity(uri.len());
     for b in uri.trim().bytes() {
         if b.is_ascii_graphic() {

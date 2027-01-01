@@ -3,7 +3,7 @@
 
 use kurbo::{Affine, Vec2};
 
-/// Warning: a pattern is used at more sizes than a reader draws its cell for.
+/// Warning: a use of a pattern takes the swatch that its cell was drawn for at another size.
 pub const NEAREST_SIZE: &str =
     "a pattern is used at more sizes than its cell is read for: at some of them, its images and lines can look as they do at another size";
 

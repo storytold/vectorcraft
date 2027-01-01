@@ -812,17 +812,23 @@ pub(crate) fn is_image_mask(d: &Dict<'_>) -> bool {
     d.get::<bool>(b"IM").or_else(|| d.get::<bool>(b"ImageMask")).unwrap_or(false)
 }
 
+/// Does the image take its transparency from an opacity in its data (`SMaskInData`)? The entry has a meaning for
+/// JPEG 2000 data only (ISO 32000-1, Table 89).
+fn selects_opacity_in_data(st: &Stream<'_>) -> bool {
+    matches!(st.dict().get::<u8>(b"SMaskInData"), Some(1 | 2)) && st.filters().iter().any(|f| matches!(f, Filter::JpxDecode))
+}
+
 /// Does the image carry its own transparency (a soft mask, a stencil mask or a colour key)?
 pub(crate) fn has_mask(st: &Stream<'_>) -> bool {
     let d = st.dict();
-    d.contains_key(b"SMask") || d.contains_key(b"Mask") || d.get::<u8>(b"SMaskInData").is_some_and(|v| v != 0)
+    d.contains_key(b"SMask") || d.contains_key(b"Mask") || selects_opacity_in_data(st)
 }
 
 /// Is the transparency of the image ([`has_mask`]) an explicit mask or a color key? The interpreter reads a
 /// soft mask in their place when there is one.
 pub(crate) fn has_explicit_mask(st: &Stream<'_>) -> bool {
     let d = st.dict();
-    d.contains_key(b"Mask") && d.get::<Stream<'_>>(b"SMask").is_none() && d.get::<u8>(b"SMaskInData") != Some(1)
+    d.contains_key(b"Mask") && d.get::<Stream<'_>>(b"SMask").is_none() && !selects_opacity_in_data(st)
 }
 
 /// Does the transparency of the image ([`has_mask`]), as `r` draws it, bound its shape? An explicit mask or a
@@ -843,10 +849,10 @@ pub(crate) fn interpolates(d: &Dict<'_>) -> bool {
 /// those of its soft mask, or else of its explicit mask. `None`: the image has no mask with samples of its own
 /// (a color key and an opacity in its data have the image's).
 pub(crate) fn mask_sampling(st: &Stream<'_>) -> Option<(bool, (u32, u32))> {
-    let d = st.dict();
-    if matches!(d.get::<u8>(b"SMaskInData"), Some(1 | 2)) {
+    if selects_opacity_in_data(st) {
         return None;
     }
+    let d = st.dict();
     let mask = d.get::<Stream<'_>>(b"SMask").or_else(|| d.get::<Stream<'_>>(b"Mask"))?;
     let m = mask.dict();
     let side = |short: &[u8], long: &[u8]| m.get::<u32>(short).or_else(|| m.get::<u32>(long)).filter(|v| *v > 0);

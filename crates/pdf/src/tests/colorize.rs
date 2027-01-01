@@ -2721,19 +2721,20 @@ fn type3_probe_budget_does_not_hide_masked_image_plate_loss() {
 }
 
 /// Past the limit of the scan, the interpreter tells the color space that an inline image names, unless it can't
-/// decode the image.
+/// decode the image or its declared size exceeds the pixel limit for checking its inks.
 #[test]
 fn an_inline_image_past_the_scan_limit_reports_only_mixed_inks() {
     use crate::import_scan::{MIXED_NESTED_IMAGE, TEST_MAX_NESTED_CONTENT, UNRESOLVED_IMAGE_SPACE};
 
     let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
     let mixed = format!("[/DeviceN [/Black /Spot] /DeviceCMYK {} 0 R]", first_extra(1));
-    for (space, filter, samples, expected) in [
-        (mixed.as_str(), "/AHx", "4080", Some(MIXED_NESTED_IMAGE)),
-        ("/DeviceRGB", "/AHx", "FF0000", None),
-        ("/DeviceRGB", "[/AHx /DCT]", "FFD8", Some(UNRESOLVED_IMAGE_SPACE)),
+    for (size, space, filter, samples, expected) in [
+        ("/W 1 /H 1", mixed.as_str(), "/AHx", "4080", Some(MIXED_NESTED_IMAGE)),
+        ("/W 1 /H 1", "/DeviceRGB", "/AHx", "FF0000", None),
+        ("/W 1 /H 1", "/DeviceRGB", "[/AHx /DCT]", "FFD8", Some(UNRESOLVED_IMAGE_SPACE)),
+        ("/W 1 /H 4194305", mixed.as_str(), "/AHx", "4080", Some(UNRESOLVED_IMAGE_SPACE)),
     ] {
-        let drawing = format!("q 10 0 0 10 0 0 cm BI /W 1 /H 1 /CS /Ink /BPC 8 /F {filter} ID {samples}> EI Q");
+        let drawing = format!("q 10 0 0 10 0 0 cm BI {size} /CS /Ink /BPC 8 /F {filter} ID {samples}> EI Q");
         let cell = tiling_cell(&format!("/ColorSpace << /Ink {space} >>"), &drawing);
         let page = PdfPage {
             resources: format!("/Pattern << /P {} 0 R >>", first_extra(1) + 1),
@@ -2745,7 +2746,7 @@ fn an_inline_image_past_the_scan_limit_reports_only_mixed_inks() {
         TEST_MAX_NESTED_CONTENT.set(old);
         let warnings = report.unwrap().warnings;
         let found: Vec<_> = warnings.iter().map(String::as_str).filter(|w| [MIXED_NESTED_IMAGE, UNRESOLVED_IMAGE_SPACE].contains(w)).collect();
-        assert_eq!(found, expected.as_slice(), "{space}, {filter}: {warnings:?}");
+        assert_eq!(found, expected.as_slice(), "{size}, {space}, {filter}: {warnings:?}");
     }
 }
 
