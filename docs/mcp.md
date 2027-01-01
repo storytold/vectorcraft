@@ -11568,7 +11568,8 @@ already walks Image Trace. Short agent entry points:
   way), `symbol.placeFromDocument {sourceDocument, name, x?, y?}` (an instance of a symbol
   of another open document, as a symbol dragged from that document's Symbols panel onto the canvas places it: the
   symbol, the symbols it nests and the resources they use are added as `edit.dropSelection` adds them, in the same
-  undo step, and a symbol with the same name but other art or Symbol Options is added under a free name; an error
+  undo step, and a symbol with the same name but other art or Symbol Options, or whose name the active document uses for
+  a symbol it does not have, is added under a free name; an error
   when that document is no longer open; plug-ins cannot call it), `symbol.breakLink {ids?}` (the art keeps the instance's opacity mask and its bounding box, square after
   `object.resetBoundingBox`; it keeps the effects on the whole instance except a visible Pathfinder effect, which an instance
   does not draw, and leaves out the effects on the instance's own fill or stroke; a hidden or locked instance's
@@ -14669,7 +14670,9 @@ document does not use it. Of two library swatches with one numbered name, the fi
 when the other is a swatch the pattern's art brings or a pattern swatch. A pattern the art is painted with keeps a
 numbered name; when the library's swatch of that name places the pattern otherwise, the swatch that comes with the
 pattern gets another name. When the document gives that name to another pattern, the pattern comes in under a new
-number, and its swatch keeps the library swatch's name when no swatch or color group uses it. A library color whose
+number, and its swatch keeps the library swatch's name when no swatch or color group uses it. A pattern, and an image,
+symbol or brush that its art uses, also gets a number when the document, or another pattern added with it, uses its name
+for one that is missing there, as with `edit.paste`. A library color whose
 name the document gives another color is the document's numbered copy of the same color when it has one, so adding the
 pattern and its color again adds nothing; a numbered copy whose name the library gives another swatch, and which is
 that swatch, is not a copy of another color, whether or not the pattern's art uses that swatch. A pattern the document
@@ -14733,8 +14736,10 @@ use (a tile that comes in names each brush as the document does). If a matching 
 supplies under that name, the style is reused and the brush is restored in the same undo step. Otherwise, a brush the
 document already has under any name is used as it is. An incoming brush gets a number when its name belongs to a different
 brush or is referenced by a document stroke whose brush is missing. That reservation includes type paths, opacity masks,
-Shaper edits, graphic styles and the art of every stored brush, even unused ones. The random placement of a scatter, calligraphic or bristle brush
-follows its name in the document, so it can differ when that name differs. When a brush is in neither the library nor the document (a
+Shaper edits, graphic styles and the art of every stored brush, even unused ones. A scatter, calligraphic or bristle
+brush that gets a number keeps the random placement it has in the library. An incoming pattern gets a number when its
+name belongs to a different pattern or to a swatch, or when art, a swatch or a style of the document, or a style of the
+library, paints with a missing pattern of that name. When a brush is in neither the library nor the document (a
 library file saved before libraries held brushes, for example), the style is added, its strokes are drawn without the
 brush, and the result names the brush in `warning` and `warningDetails`. `apply: true` also applies the first one to `ids` or the selection
 (`add: true` adds its appearance on top instead), in the same undo step, and returns its name in the document as
@@ -14804,7 +14809,8 @@ and `symbol.library {library}` returns one's symbols (`name`, `size`, `registrat
 id or a name). `symbol.addFromLibrary {library, name? | names?}` copies symbols into the document's Symbols as one
 undo step (no names: the whole library), with their Symbol Options and the resources they use: the symbols they nest,
 patterns, swatches (`swatchConflict` as for `edit.paste`), brushes, graphic styles and images. Symbols the document
-already has (same name and art) are reported under `existing`; a name another symbol has gets a number, and `names`
+already has (same name and art) are reported under `existing`; a name that another symbol has, or that the document uses
+for a symbol it does not have, gets a number, and `names`
 gives each one's name in the document. The first one becomes the current symbol. `place: true` also places an
 instance of it with its registration point at `x`, `y` (default: the first artboard's centre) in the same step:
 what dragging a symbol out of the library panel onto the canvas does.
@@ -14840,7 +14846,8 @@ selects it too when no library is named `Artistic`.
 `brush.addFromLibrary {library, name? | names?}` copies brushes into the document's Brushes as one undo step (no
 names: the whole library), with the resources their art uses: patterns, symbols, swatches (`swatchConflict` as for
 `edit.paste`), graphic styles and images. Brushes the document already has (same name and definition) are reported
-under `existing`; a name another brush has gets a number, and `names` gives each one's name in the document. The
+under `existing`; a name that another brush has, or that the document uses for a brush it does not have, gets a number,
+and `names` gives each one's name in the document. The
 first one becomes the current brush. `apply: true` also applies it to the paths `ids` (default: the selected ones)
 in the same step, as `brush.apply` does: what clicking a library brush with paths selected, or dragging one onto a
 path, does.
@@ -15074,8 +15081,8 @@ swatch, else `Gradient`; `library.use` paints the selection's fill or stroke wit
 (else the default one, or the pattern swatch `swatch`) with the images, symbols, patterns, swatches, styles and brushes
 its art uses, and a thumbnail of one swatch's worth of it; `library.use` adds the pattern and its swatch to the document under
 the item's name (the same pattern there is reused, whatever name the document gives it; a name the document gives another
-pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number, so an item "Checks" whose tile is
-painted with another pattern "Checks" comes in as "Checks 2") and paints the selection's fill or stroke with it, as one undo step, and returns the pattern's name in the document as `pattern`. A global or spot
+pattern or swatch or uses for a pattern it does not have, or that a pattern or swatch the item's art uses has, gets a
+number, so an item "Checks" whose tile is painted with another pattern "Checks" comes in as "Checks 2") and paints the selection's fill or stroke with it, as one undo step, and returns the pattern's name in the document as `pattern`. A global or spot
 color the pattern's art links to keeps the item's color, as with `swatch.library.add`: when the document gives its name
 another color, it comes in under a numbered name ("Ink 2"), or as the document's numbered copy of the same color, and
 the pattern links to it. A pattern the document holds with its art linked to the document's own color of that name is
@@ -16323,7 +16330,8 @@ same pattern already there, under its name or a numbered copy of it, is used. Wh
 it with the same transform (scale, rotation, shear and offset), there is no edit (`added: false`); otherwise that swatch is added in an undo
 step (`added: true`). A pattern swatch with a name other than its pattern's needs a swatch of its own name, or of a
 numbered copy of it ("Dots 2"), there. A pattern with the same name
-but other art or options, and a global or spot color of its art with the same name but another color, get a number
+but other art or options, one whose name the active document uses for a pattern it does not have, and a global or spot
+color of its art with the same name but another color, get a number
 ("Dots 2"). Its colors convert as `edit.dropSelection` converts them by default, so RGB colors become CMYK in a CMYK
 document. With the active document's own uid, a pattern that has no swatch gets one. It returns an error, changing
 nothing, when that document is no longer open or has no such pattern or pattern swatch, and unless exactly one of `name`
@@ -23227,7 +23235,13 @@ swatches their gradients came from, graphic styles the objects are linked to, ch
 brushes, with the swatches, patterns and text styles a graph keeps for its series and labels. Width profiles live in the preferences, so they need no copying. Every `edit.paste*` command (also `edit.pasteWithoutFormatting`, which leaves
 text styles behind, those of graph labels included) brings them into the active document in the same undo step: an identical resource is reused,
 a missing one added, and one of the same name that differs is added renamed ("Mark 2"; a copy an earlier paste
-added is reused), which the pasted objects follow. Linked colours show the document's swatch at their tint (a Lab
+added is reused), which the pasted objects follow. An image, symbol, pattern or brush is also added renamed when art, a
+swatch or a style of the document uses its name for one that the document does not have, or when the copied art, or a
+resource it uses, does so for one that was missing where it was copied, so it does not show in that art. One pasted
+back into the document it was copied from comes back under its own name, and an image whose key is made from its bytes
+keeps the key. A calligraphic, scatter or bristle brush that is added renamed keeps the random variation of its strokes,
+which starts from its first name. When the document's brush of the same name and definition varies from another name, the
+pasted one is another brush and is added renamed. Linked colours show the document's swatch at their tint (a Lab
 spot colour as its Spot Colors option says). The composite fonts that the objects' type, graph labels, dimension labels
 and text styles name come too, by the rules for placed art (see `file.place`): one named like an installed font, or like a different composite font of
 the document, joins under a free name such as "Name 2". One the document already has with the same name and definition is
