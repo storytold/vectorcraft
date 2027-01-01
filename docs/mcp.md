@@ -31785,9 +31785,9 @@ is never changed. When only the preview of a linked image is loaded and its file
 other pixel formats show the preview recolored; SVG, PDF, EPS, print and `object.flattenTransparency` write the preview
 in its own colors, with a warning. `effect.expandAppearance` and `object.expand` expand the other objects and leave the
 one that adjusts such an image, with a warning that names the file (an error from `effect.expandAppearance` when nothing
-else expands). An image with a color mask needs no file: its masked pixels are in the document. An adjusted image with
-spot channels (DCS, PSD) is recolored in process colors without them, also with a warning. An image showing the
-missing-file placeholder keeps the placeholder's colors. Edit Colors, an edit, leaves linked
+else expands). An image whose color mask hides some of it needs no file: its masked pixels are in the document. An
+adjusted image with spot channels (DCS, PSD) is recolored in process colors without them, also with a warning. An
+image showing the missing-file placeholder keeps the placeholder's colors. Edit Colors, an edit, leaves linked
 images alone. Patterns and the shadows and glows of raster effects keep their colours. These effects, and Exposure,
 Desaturate and Invert Colors of Effect → Color Effects, work on the colour as it shows. A CMYK colour takes the inks of the new look through the document's CMYK profile, with the
 relative colorimetric intent. Black ink alone stays black ink alone unless the effect adds a hue to a neutral grey, and a

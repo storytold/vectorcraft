@@ -4836,12 +4836,12 @@ fn left_for_links<'a>(d: &'a Document, root: &'a Node, keep: &HashSet<NodeId>, c
 
 /// The file name of the first image in `n` that [`left_for_links`] looks for, with the art of the symbols `n` shows.
 /// An adjustment on a fill or stroke row recolors only that row, and a colorized image takes one in its paint:
-/// neither touches pixels. Each symbol is looked at once with an adjustment around it and once without.
+/// neither touches pixels, and no more does an adjustment whose values leave every color as it is. Each symbol is looked at once with an adjustment around it and once without.
 fn unloaded_adjusted_link<'a>(d: &'a Document, n: &'a Node, clean: &mut HashSet<(&'a str, bool)>) -> Option<String> {
     let mut seen = HashSet::new();
     let mut todo = vec![(n, false)];
     while let Some((n, adjusted)) = todo.pop() {
-        let adjusted = adjusted || n.appearance.effects.iter().any(|e| e.visible && effects::is_adjustment(&e.id));
+        let adjusted = adjusted || effects::color_map(&n.appearance.effects).is_some_and(|map| !map.changes_nothing());
         match &n.kind {
             NodeKind::Image(_) if n.extras().colorize.is_some() => {}
             NodeKind::Image(im) => {

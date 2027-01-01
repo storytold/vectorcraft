@@ -116,6 +116,12 @@ impl ColorMap {
         ColorMap(self.0.iter().chain(&next.0).cloned().collect())
     }
 
+    /// Is each adjustment at the values that leave every color as it is? An add-on's counts as one that
+    /// changes some.
+    pub fn changes_nothing(&self) -> bool {
+        self.0.iter().all(Adjust::changes_nothing)
+    }
+
     /// Adjust display (sRGB) components 0..1.
     pub fn apply_rgb(&self, rgb: [f32; 3]) -> [f32; 3] {
         apply_rgb(&self.0, rgb)
@@ -191,6 +197,20 @@ fn level(p: &Value, key: &str, default: f64) -> f32 {
 }
 
 impl Adjust {
+    /// [`ColorMap::changes_nothing`] for one adjustment.
+    fn changes_nothing(&self) -> bool {
+        match self {
+            Adjust::BrightnessContrast { brightness, contrast } => *brightness == 0.0 && *contrast == 0.0,
+            Adjust::Tone { lut, .. } => lut.iter().enumerate().all(|(i, v)| (v - i as f32 / (LUT - 1) as f32).abs() < 1e-6),
+            Adjust::HueSaturation { hue, saturation, lightness, colorize } => {
+                !colorize && hue.rem_euclid(360.0) == 0.0 && *saturation == 0.0 && *lightness == 0.0
+            }
+            Adjust::ShiftToColor { amount, .. } => *amount == 0.0,
+            Adjust::TemperatureTint { temperature, tint } => *temperature == 0.0 && *tint == 0.0,
+            Adjust::Addon(_) => false,
+        }
+    }
+
     fn parse(id: &str, p: &Value) -> Option<Self> {
         Some(match id {
             "adjust.brightnessContrast" => Adjust::BrightnessContrast { brightness: amount(p, "brightness"), contrast: amount(p, "contrast") },

@@ -510,3 +510,34 @@ fn a_group_of_very_many_adjusted_links_draws_them_all() {
         assert_eq!(recolored, COUNT, "frame {frame}");
     }
 }
+
+/// An adjustment whose values leave every color as it is doesn't wait for the file: it expands, and the image stays
+/// linked as it was.
+#[test]
+fn a_neutral_adjustment_of_a_link_that_is_not_loaded_expands() {
+    for (effect, params) in [
+        ("adjust.brightnessContrast", json!({"brightness": 0, "contrast": 0})),
+        ("adjust.curves", json!({"points": "0,0 255,255"})),
+        ("adjust.levels", json!({"channel": "red"})),
+        ("adjust.hueSaturation", json!({"hue": 360})),
+        ("adjust.shiftToColor", json!({"amount": 0})),
+        ("adjust.temperatureTint", json!({"temperature": 0, "tint": 0})),
+    ] {
+        let (mut s, id) = opened_without_its_file("adjust-neutral", (640, 320), [255, 0, 0], 25.0);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": effect, "params": params})).unwrap();
+        let image = |s: &Session| {
+            let mut images = vec![];
+            s.doc().unwrap().doc.visit_stored(|n, _| {
+                if let NodeKind::Image(im) = &n.kind {
+                    images.push((im.key.clone(), im.link.is_some(), n.appearance.effects.len()));
+                }
+            });
+            images
+        };
+        let [(key, true, 1)] = &image(&s)[..] else { panic!("{effect}: {:?}", image(&s)) };
+        let key = key.clone();
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        assert_eq!(image(&s), [(key, true, 0)], "{effect}");
+    }
+}
