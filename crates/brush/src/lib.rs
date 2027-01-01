@@ -54,6 +54,11 @@ pub const CURRENT_KEY: &str = "currentBrush";
 /// Key of the aliases that brushes under another name take their random variation from in
 /// `Document::unknown`.
 pub const SEED_NAMES: &str = "brushSeedNames";
+/// The field of a stored scatter or art brush that holds its art.
+pub const ART_FIELD: &str = "art";
+/// The fields of a stored pattern brush that hold the art of its tiles, in the order of
+/// [`Brush::numbered_art`].
+pub const TILE_FIELDS: [&str; 5] = ["side", "outer_corner", "inner_corner", "start", "end"];
 
 /// A named brush.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -853,9 +858,8 @@ impl Brush {
 
     /// [`Self::art`], each with the field of the brush's stored entry that holds it.
     pub fn art_fields(&self) -> Vec<(&'static str, &Node)> {
-        const TILES: [&str; 5] = ["side", "outer_corner", "inner_corner", "start", "end"];
         let pattern = matches!(self.kind, BrushKind::Pattern(_));
-        self.numbered_art().into_iter().map(|(tile, art)| (if pattern { TILES[tile] } else { "art" }, art)).collect()
+        self.numbered_art().into_iter().map(|(tile, art)| (if pattern { TILE_FIELDS[tile] } else { ART_FIELD }, art)).collect()
     }
 
     /// The fields ([`Self::art_fields`]) where this brush has other art than `was`, or art that `was` doesn't

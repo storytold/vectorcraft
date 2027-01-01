@@ -385,6 +385,11 @@ fn a_role_that_this_version_does_not_have_keeps_its_swatch() {
     store(&mut s, json!({"cut": "Ink", "score": "Groove"}));
     s.execute("swatch.edit", &json!({"name": "Ink", "newName": "Groove"})).unwrap();
     assert_eq!(swatches(&s, "cut"), ["Groove 2", "Groove"]);
+    // That name is not the one that the swatch had.
+    s.execute("swatch.edit", &json!({"name": "Groove", "newName": "Groove 2"})).unwrap();
+    store(&mut s, json!({"cut": "Groove 2", "score": "Groove"}));
+    s.execute("swatch.edit", &json!({"name": "Groove 2", "newName": "Groove"})).unwrap();
+    assert_eq!(swatches(&s, "cut"), ["Groove 3", "Groove"]);
 
     // Cut's swatch gets a name that is free, and "Cut 2" is not: the other role has it.
     store(&mut s, json!({"score": "Cut 2"}));

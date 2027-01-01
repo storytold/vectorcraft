@@ -117,6 +117,32 @@ fn commands_keep_what_they_cant_read_of_the_brushes() {
     }
 }
 
+/// Replace Brush Art puts in art without those fields, also when the brush was made of the same art. The other tiles of a
+/// pattern brush keep theirs, and so do those of a copy that the command adds.
+#[test]
+fn replaced_art_keeps_nothing_of_equal_art_before() {
+    let mut s = session();
+    let tile = rect(&mut s, 10.0);
+    run(&mut s, "brush.new", json!({"type": "pattern", "name": "Rope", "ids": [tile]}));
+    let other = rect(&mut s, 200.0);
+    run(&mut s, "brush.apply", json!({"name": "Rope", "ids": [other]}));
+    let list = doc_mut(&mut s).unknown.get_mut(DOC_KEY).and_then(Value::as_array_mut).unwrap();
+    let entry = list.last_mut().unwrap();
+    entry["start"] = entry["side"].clone();
+    entry["side"]["mark"] = json!(1);
+    entry["start"]["mark"] = json!(2);
+    let stored = entry.clone();
+    let mut replaced = stored.clone();
+    replaced["side"].as_object_mut().unwrap().remove("mark");
+    let mut copy = replaced.clone();
+    copy["name"] = json!("Rope copy");
+
+    run(&mut s, "brush.replaceArt", json!({"name": "Rope", "ids": [tile], "applyToStrokes": false}));
+    assert!(entries(&s).ends_with(&[stored, copy.clone()]), "{:?}", names(&s));
+    run(&mut s, "brush.replaceArt", json!({"name": "Rope", "ids": [tile]}));
+    assert!(entries(&s).ends_with(&[replaced, copy]), "{:?}", names(&s));
+}
+
 /// A new brush gets a number when a stored brush that can't be read has its name, and a brush can't be renamed to it.
 #[test]
 fn a_brush_does_not_take_the_name_of_one_that_cant_be_read() {

@@ -303,22 +303,23 @@ fn save_library(s: &mut Session, label: &str, mut lib: Vec<Brush>, renames: &[(S
     })
 }
 
-/// [`save_library`] with the brush at `at` new, or `was` before. Art that `was` did not have is new art
-/// ([`Brush::new_art`]), whose symbol sets get ids of their own ([`own_symbol_sets`]).
+/// [`save_library`] with a new brush at `at`, or with one that was the brush in `was` before. The fields in `was` are
+/// those where the command put other art ([`brush::MadeFrom::new_art`]). The symbol sets in art that the brush did not
+/// have before get ids of their own ([`own_symbol_sets`]).
 fn save_brush_art(
     s: &mut Session,
     label: &str,
     mut lib: Vec<Brush>,
-    (at, was): (usize, Option<&Brush>),
+    (at, was): (usize, Option<(&Brush, &[&str])>),
     renames: &[(String, Option<String>)],
 ) -> Result<()> {
     s.edit(label, |d, _| {
         let mut new_art = None;
         if let Some(b) = lib.get_mut(at) {
-            new_art = was.map(|was| (b.name.clone(), b.new_art(was)));
-            own_symbol_sets(d, b, was);
+            new_art = was.map(|(_, fields)| (b.name.clone(), fields));
+            own_symbol_sets(d, b, was.map(|(was, _)| was));
         }
-        store_library(d, &mut lib, renames, new_art.as_ref().map(|(name, fields)| (name.as_str(), fields.as_slice())));
+        store_library(d, &mut lib, renames, new_art.as_ref().map(|(name, fields)| (name.as_str(), *fields)));
         Ok(())
     })
 }
@@ -783,8 +784,9 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "name": out }));
     }
     let was = std::mem::replace(&mut lib[i], edited);
+    let new_art = lib[i].new_art(&was);
     let rename = new_name.map(|nn| (name, Some(nn)));
-    save_brush_art(s, "Brush Options", lib, (i, Some(&was)), rename.as_slice())?;
+    save_brush_art(s, "Brush Options", lib, (i, Some((&was, new_art.as_slice()))), rename.as_slice())?;
     Ok(json!({ "name": out }))
 }
 
@@ -1188,19 +1190,24 @@ pub(super) fn brush_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     let symbols = d.symbol_boxes();
     let check = |n: &Node| if has_width(n, &symbols) { Ok(()) } else { Err(bad(C, "the selected art has no width")) };
     let mut b = lib[i].clone();
+    // The fields of the stored brush whose art is replaced.
+    let mut new_art = vec![];
     match &mut b.kind {
         BrushKind::Scatter(sc) => {
             check(&art)?;
             sc.art = art;
+            new_art.push(brush::ART_FIELD);
         }
         BrushKind::Art(a) => {
             check(&art)?;
             a.art = art;
+            new_art.push(brush::ART_FIELD);
         }
         BrushKind::Pattern(pb) => {
             for (t, art, frame) in tiles_of(art) {
                 check(&art)?;
                 set_tile(pb, t, art, frame);
+                new_art.push(brush::TILE_FIELDS[t]);
             }
         }
         BrushKind::Calligraphic(_) | BrushKind::Bristle(_) => return Err(bad(C, no_art(&name))),
@@ -1208,12 +1215,11 @@ pub(super) fn brush_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     let used = !brush_unused_in(d, &lib).contains(&name);
     if apply || !used {
         let was = std::mem::replace(&mut lib[i], b);
-        save_brush_art(s, "Replace Brush Art", lib, (i, Some(&was)), &[])?;
+        save_brush_art(s, "Replace Brush Art", lib, (i, Some((&was, new_art.as_slice()))), &[])?;
         return Ok(json!({ "name": name }));
     }
     b.name = brush::unique_name(d, &lib, &format!("{} copy", name.trim()));
     let copy = b.name.clone();
-    let new_art = b.new_art(&lib[i]);
     s.edit("Replace Brush Art", |d, _| {
         own_symbol_sets(d, &mut b, None);
         lib.insert(i + 1, b);

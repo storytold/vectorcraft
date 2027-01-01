@@ -123,11 +123,12 @@ fn unread_fields_stay_at_every_depth() {
     assert_eq!(last["later"], "b");
     assert!(last["kind"].get("later").is_none());
 
-    // Other art has none of them, also when its objects have the ids of those it replaces. The entry keeps its own.
+    // Other art has none of them, also when its objects have the ids of those it replaces or are equal to them. The entry
+    // keeps its own.
     let other = Node { id: NodeId(9), ..rect_art(6.0, 6.0) };
     let same_ids = Node { name: Some("Stem".into()), ..leaf_art() };
     let new_art = MadeFrom { stored: "Leaf", name: "Leaf", new_art: &["art"] };
-    for (art, made_from) in [(other, vec![]), (same_ids, vec![new_art])] {
+    for (art, made_from) in [(other, vec![]), (same_ids, vec![new_art]), (leaf_art(), vec![new_art])] {
         let replaced = edited(&|b| b.art = art.clone());
         let mut expected = serde_json::to_value(&replaced).unwrap();
         expected["flow"] = json!(0.5);
@@ -211,20 +212,50 @@ fn an_unread_entry_takes_no_number_from_a_repeated_brush_name() {
     assert_eq!(d.unknown[DOC_KEY][2], later("Nib 2"));
 }
 
-/// A list that an edit does not touch stays as it is stored, also the rows that its reader leaves out: here the matched
-/// points of a blend.
-#[test]
-fn a_brush_width_edit_keeps_unread_blend_matches() {
+/// A stored brush of a blend between two rectangles (2 and 3), and the brush that it is read as. The list of the matched
+/// points of the blend has a row that can't be read, and one with a field that this version doesn't have.
+fn blend_entry() -> (Value, Brush) {
     let children = leaf_art().children().unwrap().to_vec();
     let art = Node::new(NodeId(1), NodeKind::Blend { children, spec: Box::default() });
     let mut entry = serde_json::to_value(art_brush(art, ArtScale::Stretch)).unwrap();
     entry["art"]["kind"]["spec"]["matches"] = json!([
-        {"keys": [2, 3], "contours": [], "later": true},
-        {"later": "another match"}
+        {"later": "another match"},
+        {"keys": [2, 3], "contours": [], "later": true}
     ]);
-    let was = Brush::from_json(entry.clone()).unwrap();
-    let NodeKind::Blend { spec, .. } = &was.art()[0].kind else { panic!("expected a blend") };
+    let brush = Brush::from_json(entry.clone()).unwrap();
+    let NodeKind::Blend { spec, .. } = &brush.art()[0].kind else { panic!("expected a blend") };
     assert_eq!(spec.matches.len(), 1);
+    (entry, brush)
+}
+
+/// The matched points in a copy whose objects have other ids keep the field, and name those objects. The row that can't be
+/// read goes, since it can name objects by the ids before.
+#[test]
+fn a_copy_keeps_the_unread_fields_of_its_blend_matches() {
+    let (mut entry, was) = blend_entry();
+    let mut expected = entry.clone();
+    for (child, id) in expected["art"]["kind"]["children"].as_array_mut().unwrap().iter_mut().zip([12, 13]) {
+        child["id"] = json!(id);
+    }
+    expected["art"]["kind"]["spec"]["matches"] = json!([{"keys": [12, 13], "contours": [], "later": true}]);
+
+    let mut copy = was.clone();
+    for art in copy.art_mut() {
+        let NodeKind::Blend { children, spec } = &mut art.kind else { panic!("expected a blend") };
+        for (child, id) in children.iter_mut().zip([12, 13]) {
+            Arc::make_mut(child).id = NodeId(id);
+        }
+        spec.matches[0].keys = [NodeId(12), NodeId(13)];
+    }
+    update_entry_with_copy(&mut entry, &was, &copy);
+    assert_eq!(entry, expected);
+}
+
+/// A list that an edit does not touch stays as it is stored, also the rows that its reader leaves out: here the matched
+/// points of a blend.
+#[test]
+fn a_brush_width_edit_keeps_unread_blend_matches() {
+    let (mut entry, was) = blend_entry();
     let mut now = was.clone();
     let BrushKind::Art(art) = &mut now.kind else { panic!("expected an art brush") };
     art.width = 50.0;

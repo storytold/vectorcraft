@@ -4,8 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::Deserialize;
 use serde_json::{Map, Value};
-use vectorcraft_doc::{Document, lost};
+use vectorcraft_doc::{BlendPairMatches, Document, lost};
 
 use crate::{Brush, DOC_KEY, parse_library_with_slots, stored_form};
 
@@ -25,7 +26,7 @@ pub struct MadeFrom<'a> {
     /// The name of the brush in the library after the edit.
     pub name: &'a str,
     /// The fields of the entry ([`Brush::art_fields`]) where the edit put other art in place of the
-    /// stored brush's, which is not the same art after an edit ([`Brush::new_art`]).
+    /// stored brush's. That art is not the same art after an edit, also when the two are equal.
     pub new_art: &'a [&'a str],
 }
 
@@ -278,15 +279,22 @@ fn merged_items(raw: &[Value], base: &[Value], new: Vec<Value>, renumbered: bool
         let id = id(item).filter(|_| !renumbered)?;
         Some(((*raw_places.get(&id)?)?, (*base_places.get(&id)?)?))
     };
-    // Lists of two lengths don't have their items at the same places.
+    // The places in `raw` of the items that `base` was read from, when there are as many of them.
+    let read: Vec<usize> = if raw.len() == base.len() { (0..raw.len()).collect() } else { read_matches(raw) };
     let place = place_before(base, &new);
-    let by_place = |i: usize| place(i).filter(|_| raw.len() == base.len()).map(|at| (at, at));
+    let by_place = |i: usize| place(i).filter(|_| read.len() == base.len()).and_then(|at| Some((*read.get(at)?, at)));
     let sources: Vec<_> = new.iter().enumerate().map(|(i, item)| by_id(item).or_else(|| by_place(i))).collect();
     let merge = |(item, source): (Value, Option<(usize, usize)>)| match source {
         Some((raw_at, base_at)) => merged(&raw[raw_at], &base[base_at], item, renumbered),
         None => item,
     };
     new.into_iter().zip(sources).map(merge).collect()
+}
+
+/// The places in `raw` of the items that can be read as the matched points of two keys of a blend. Theirs is the one
+/// list in the art of a brush that is read without the items that can't be.
+fn read_matches(raw: &[Value]) -> Vec<usize> {
+    raw.iter().enumerate().filter(|(_, item)| BlendPairMatches::deserialize(*item).is_ok()).map(|(i, _)| i).collect()
 }
 
 /// The place in `base` of the item at each place of `new`. It is the same one when the lists are equally

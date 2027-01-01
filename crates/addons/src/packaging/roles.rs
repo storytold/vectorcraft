@@ -195,7 +195,8 @@ pub fn role_swatch_edited(d: &mut Document, from: &str, to: &str, global: bool) 
         table.store(d);
     }
     if from != to && carries_unknown_role(d, to) {
-        let free = free_name(d, to, |n| table.role_of_swatch(n).is_some());
+        // `from` is not free for them, since the roles that have it move to `to` next.
+        let free = free_name(d, to, |n| n == from || table.role_of_swatch(n).is_some());
         move_unknown_roles(d, to, &free);
     }
     if global {
