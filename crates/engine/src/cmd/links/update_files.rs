@@ -162,7 +162,10 @@ impl UpdateJob {
 
     /// The names of the files, by their stored paths.
     fn names(&self) -> BTreeMap<String, String> {
-        groups(&self.doc, self.ids.as_deref()).into_iter().map(|g| (g.link.path.clone(), g.link.name().to_owned())).collect()
+        let ids = self.ids.as_deref();
+        let lost = self.links.as_ref().map(|links| lost(links, &self.doc, ids)).unwrap_or_default();
+        let files = groups_apart(&self.doc, ids, &lost, &Places::new());
+        files.into_iter().map(|g| (g.link.path.clone(), g.link.name().to_owned())).collect()
     }
 
     /// The name of the file it reads ("photo.tif"), or how many there are ("3 files").

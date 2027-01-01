@@ -4939,7 +4939,7 @@ fn an_update_leaves_an_image_that_was_relinked_while_its_files_were_read() {
         NodeKind::Image(im) => im.width,
         kind => panic!("no image: {kind:?}"),
     };
-    let cases = [(false, false, false), (false, false, true), (false, true, true), (true, false, true), (true, true, true)];
+    let cases = [(true, true, true), (true, false, true), (false, true, true), (false, false, true), (false, false, false)];
     for (named, in_symbol, shared) in cases {
         let case = format!("named: {named}, in a symbol: {in_symbol}, a file of another image: {shared}");
         let dir = Folder::new("update-ahead-relinked");
@@ -4966,7 +4966,9 @@ fn an_update_leaves_an_image_that_was_relinked_while_its_files_were_read() {
         // An update of another image meanwhile has the files read again.
         s.execute("links.update", &json!({"ids": [kept_id.0]})).unwrap();
         write(&kept, &png(41, 20, RED));
-        let read = read.again(s.doc().unwrap()).expect("the image shows a newer file").read().unwrap();
+        let again = read.again(s.doc().unwrap()).expect("the image shows a newer file");
+        assert_eq!(again.name(), "2 files", "{case}: those of the other images");
+        let read = again.read().unwrap();
         assert!(read.again(s.doc().unwrap()).is_none(), "{case}: the files are read again once");
         let lost = read.links().map(|links| s.links_lost(links));
         assert_eq!(lost, named.then(|| [moved.0].into()), "{case}");
