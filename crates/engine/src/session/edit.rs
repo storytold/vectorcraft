@@ -1363,6 +1363,18 @@ impl Session {
         self.revealing(|s| s.select_unwatched(f))
     }
 
+    /// Deselects the hidden and locked objects. Without any selected, the selection does not count as set again
+    /// ([`crate::DocState::selections`]).
+    pub(crate) fn deselect_uneditable(&mut self) -> Result<()> {
+        let st = self.doc()?;
+        let mut kept = st.selection.clone();
+        kept.deselect_uneditable(&st.doc);
+        if kept != st.selection {
+            self.select(|_, sel| *sel = kept)?;
+        }
+        Ok(())
+    }
+
     fn select_unwatched(&mut self, f: impl FnOnce(&Document, &mut Selection)) -> Result<()> {
         self.active_appearance_item = None;
         let uid = self.doc()?.uid;
@@ -1628,13 +1640,13 @@ impl Session {
     /// only for a live dialog preview. An unmarked dialog preview stays on show during a save.
     /// In either case the save writes the preview's baseline and is journaled after pending file output.
     /// Outside commands that set aside the interaction use the shown selection with objects absent from the base
-    /// document removed, and without a path
-    /// whose selected anchors the preview renumbered. A selection of only preview objects becomes
-    /// empty. The journal records that selection before the command, and records the dialog's
-    /// own selection again when the command is refused. A dialog's live preview set aside moves the Type tool's range
-    /// to its characters in the base document first, when the frame it edits holds them all there.
-    /// The interaction stays as it is, and the command runs
-    /// inside it, for an interaction a panel or
+    /// document removed, and without a path whose selected anchors the preview renumbered. A selection of only preview
+    /// objects becomes empty. The journal records that selection before the command, and records the dialog's own
+    /// selection again when the command is refused or leaves that selection alone. A dialog's live preview set aside
+    /// moves the Type tool's range to its characters in the base document first, when the frame it edits holds them all
+    /// there, and gives new art the paints from before the preview. With New Art Has Basic Appearance off, when the
+    /// preview selected other objects of the base document, new art takes their paints, as it does when the journal replays.
+    /// The interaction stays as it is, and the command runs inside it, for an interaction a panel or
     /// another dialog began (it builds its preview from commands), for typing in progress
     /// ([`Session::edit`] keeps it as a step of its own), for the Quick Pen's own interaction
     /// (an edit made outside it ends the path it draws), and for a copy made with `object.transform` during a drag that
@@ -1651,6 +1663,7 @@ impl Session {
             return self.patch_beneath(f);
         }
         let quick_pen = self.tool_id() == vectorcraft_tools::quickpen::ID;
+        let new_art_settings = self.new_art_settings();
         let appearance_item = self.active_appearance_item.clone();
         let Some(st) = self.active_mut() else { return f(self) };
         let Some(it) = st.interaction.as_ref() else { return f(self) };
@@ -1690,7 +1703,7 @@ impl Session {
         // The journal holds the dialog's base selection, so the command replays on the one it acts on.
         let reselect = (interaction.dialog && st.selection != *interaction.selection)
             .then(|| selection_steps(&st.selection, &interaction.selection, &st.doc, st.active_layer, &st.highlighted_rows()));
-        let (uid, state) = (st.uid, crate::interaction::ViewState::of(st));
+        let (uid, selections, state) = (st.uid, st.selections, crate::interaction::ViewState::of(st));
         let mut unmapped_text_range = false;
         if let Some((shown_doc, _)) = shown.as_ref().filter(|_| outside_dialog && interaction.dialog_preview)
             && let Some(story) = self.stored_text_place(&interaction, shown_doc)
@@ -1702,10 +1715,10 @@ impl Session {
             }
             interaction.text_place = self.tool_text_offsets().map(|now| (now, story));
         }
+        let shown_paint = (outside_dialog && interaction.dialog_preview).then(|| self.take_off_preview_paints(&interaction)).flatten();
         // The steps of a preview can change new art's weight and leave the document as it is: a stroke at its lightest.
         let weight_set_aside =
             interaction.new_art_weight.is_some_and(|(before, after)| crate::history::turn_new_art_weight(&mut self.paint, after, before));
-        let paint = self.paint.clone();
         if previewed
             && let Some(row) = interaction.active_appearance_item.as_ref()
             && row.before != row.after
@@ -1716,13 +1729,26 @@ impl Session {
         let journaled = reselect.is_some();
         let journal_start = Some(self.journal.len());
         let undo_grouped = self.docs.iter().any(|d| d.uid == uid && d.undo_group.is_some());
+        if previewed {
+            self.sync_front_profiles();
+        }
         if let Some(steps) = reselect {
+            let loads = selection_steps_load_paints(&steps);
+            let keep_paints = interaction.dialog_preview && self.prefs.new_art_basic;
             let (from, grouped) = (self.journal.len(), self.undo_group_docs());
-            for step in steps {
-                self.journal.push(step);
+            for (id, mut params) in steps {
+                if keep_paints {
+                    params[cmd::fileio::KEEP_NEW_ART_PAINTS] = Value::Bool(true);
+                }
+                self.journal.push((id, params));
             }
             self.journal_in_undo_groups(Some(uid), &grouped, from);
+            if interaction.dialog_preview && !keep_paints {
+                // A replay of these steps gives new art the paints of the objects they select.
+                self.load_restored_selection_paints(loads);
+            }
         }
+        let paint = self.paint.clone();
         let field_editing = if interaction.dialog && interaction.field_preview && interaction.preview.is_none() {
             self.tool_options()["editing"].as_u64()
         } else {
@@ -1739,18 +1765,15 @@ impl Session {
             new_type_shown,
             appearance_item,
             paint,
+            new_art_settings,
+            shown_paint,
             weight_set_aside,
             journaled,
             journal_start,
             undo_grouped,
             refused: false,
+            selections,
         }));
-        if previewed {
-            self.sync_front_profiles();
-            if let Some(held) = self.held_interaction.as_mut() {
-                held.paint.clone_from(&self.paint);
-            }
-        }
         let edits_range = matches!(id, "paint.setFill" | "paint.setStroke")
             && params.get("item").is_none()
             && !["id", "ids"].iter().any(|key| params.get(*key).is_some_and(|value| !value.is_null()))
@@ -1762,6 +1785,15 @@ impl Session {
         }
         self.put_back_interaction();
         r
+    }
+
+    /// Gives new art the paints from before the previews of `it`, with those chosen since
+    /// ([`crate::Interaction::last_preview_paint`]), and returns the ones on show. `None` when no preview is on show.
+    fn take_off_preview_paints(&mut self, it: &crate::Interaction) -> Option<vectorcraft_tools::PaintDefaults> {
+        let (before, left) = it.last_preview_paint.as_ref().filter(|_| it.preview.is_some())?;
+        let mut paint = before.clone();
+        take_changed_paints(&mut paint, left, &self.paint);
+        Some(std::mem::replace(&mut self.paint, paint))
     }
 
     /// A live preview's document is on show again: follow its profiles and, when it is in front
@@ -1845,9 +1877,16 @@ impl Session {
         }
     }
 
+    /// New Art Has Basic Appearance, the drawing mode and the Draw Inside target, which change how new art is drawn.
+    fn new_art_settings(&self) -> (bool, crate::DrawMode, Option<NodeId>) {
+        (self.prefs.new_art_basic, self.draw_mode, self.draw_inside)
+    }
+
     /// Put back the interaction [`Session::outside_interaction`] set aside. When the command left
     /// the document and the selection as it found them, the preview on show before it is on show
-    /// again. Otherwise its undo baseline takes the document and gradient marks the command left,
+    /// again, unless a dialog previews and the command changed the current layer, isolated group, paints for new art,
+    /// New Art Has Basic Appearance, drawing mode or Draw Inside target.
+    /// In every other case its undo baseline takes the document and gradient marks the command left,
     /// and a tool drag starts from that document and from its own selection, without the objects the command removed, hid or locked. The preview that
     /// Real-time Drawing showed is applied to it again. The warning or the error of that preview goes to
     /// the command's result ([`Session::note_settled_warning`]); a preview that fails leaves the
@@ -1856,7 +1895,8 @@ impl Session {
     /// than a move, and a drag that names points by numbers the command changed ([`drag_numbers`]).
     /// When that drag joined a panel field's interaction that still shows the field's preview, only the
     /// drag ends. A document the command left an interaction of its own on keeps that one.
-    /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
+    /// A dialog adopts the command's paints and the selection it made, or keeps its own selection when the command left
+    /// the one it was given alone ([`dialog_selection`]), and reruns its preview on its next pass.
     /// The Type tool's range in threaded type goes to the same characters in the document on show afterwards: its story
     /// positions are measured in the document the command left when the command moved the range, and a dialog's live
     /// preview on show again takes the range back to its characters there when the frame it edits holds them all.
@@ -1879,11 +1919,14 @@ impl Session {
             new_type_shown,
             appearance_item,
             paint,
+            new_art_settings,
+            shown_paint,
             weight_set_aside,
             journaled,
             journal_start,
             undo_grouped,
             refused,
+            selections,
         } = *held;
         // A gesture of a plug-in's tool that the command ended leaves its selection and paints as they are.
         let gesture_ends = self.plugin_tool_gesture_outdated();
@@ -1899,6 +1942,11 @@ impl Session {
         let active = self.active().is_some_and(|d| d.uid == uid);
         let gradient_marks = self.gradient_marks();
         let baseline_item = self.active_appearance_item.clone();
+        let same_new_art_settings = self.new_art_settings() == new_art_settings;
+        // Paints that the command chose for new art alone (`defaultsOnly`) stay when the dialog selects its objects again.
+        // The dialog's later previews and a cancel keep them as well.
+        let chosen = active && it.dialog && !refused && self.defaults_only_ran.is_some();
+        it.used_defaults_only |= chosen;
         let text_place = self.active().filter(|_| active && shown.is_some() && it.dialog_preview).and_then(|st| self.stored_text_place(&it, &st.doc));
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if st.interaction.is_some() {
@@ -1908,9 +1956,10 @@ impl Session {
         // isolation stays when the interaction is canceled.
         state.rebase(crate::interaction::ViewState::of(st), &mut it);
         let previewed = shown.is_some();
-        // A refused command leaves the selection it was given: a dialog's is the one on show without
-        // preview objects. A command that ran (Deselect) and left that selection keeps it.
-        let given = match shown.as_ref().filter(|_| it.dialog && refused) {
+        // A command that was refused, or that did not set the selection, was given a dialog's selection on show without the
+        // objects only the preview has. What a command that set it (Deselect) left stays.
+        let selection_unset = it.dialog && (refused || st.selections == selections);
+        let given = match shown.as_ref().filter(|_| selection_unset) {
             Some((shown_doc, selection)) => {
                 let mut given = selection.clone();
                 shown_base_selection(&mut given, shown_doc, &it.doc);
@@ -1918,9 +1967,17 @@ impl Session {
             }
             None => (*it.selection).clone(),
         };
-        if Arc::ptr_eq(&st.doc, &it.doc) && st.selection == given && state.show_new_type(st, new_type_shown) {
+        let selection_as_given = st.selection == given;
+        // A dialog previewed new art in the layer and the isolated group of before the command, and with the paints and
+        // the settings of then.
+        let new_art_alike = !it.dialog_preview || (same_new_art_settings && self.paint == paint && state.places_alike(st));
+        if Arc::ptr_eq(&st.doc, &it.doc) && selection_as_given && new_art_alike && state.show_new_type(st, new_type_shown) {
             // The journal goes back to the dialog's base selection, as the preview on show again holds it.
-            let back = (journaled && active).then(|| selection_steps(&it.selection, &given, &st.doc, st.active_layer, &st.highlighted_rows()));
+            let keep_paints = self.prefs.new_art_basic || it.used_defaults_only;
+            let back = (journaled && active).then(|| {
+                let steps = selection_steps(&it.selection, &given, &st.doc, st.active_layer, &st.highlighted_rows());
+                restoring_steps(steps, keep_paints)
+            });
             if let Some((doc, selection)) = shown {
                 st.doc = doc;
                 it.resumed_rollbacks += st.rollbacks.saturating_sub(rollbacks);
@@ -1928,6 +1985,9 @@ impl Session {
                 st.selection = selection;
                 st.revision += 1;
                 cmd::globaledit::follow_history(st);
+            }
+            if let Some(paint) = shown_paint.filter(|_| active) {
+                self.paint = paint;
             }
             if weight_set_aside && let Some((before, after)) = it.new_art_weight {
                 crate::history::turn_new_art_weight(&mut self.paint, before, after);
@@ -2000,30 +2060,36 @@ impl Session {
         it.revision = st.revision;
         // The drag acts on the objects it began with: a selection the command made (a paste, a
         // duplicate, Select All) does not change what the drag moves. A dialog's preview acts on
-        // the selection the command left, and its dialog previews again on its next pass, from the
-        // values it shows then, so nothing is applied here. A panel field ([`crate::Interaction::field_preview`])
-        // waits for another value before it previews on its own, so this code reapplies its last successful preview.
+        // the selection the command made, else on its own ([`dialog_selection`]), and its dialog previews again on
+        // its next pass, from the values it shows then, so nothing is applied here. A panel field
+        // ([`crate::Interaction::field_preview`]) waits for another value before it previews on its own, so this code
+        // reapplies its last successful preview.
         let dragged = it.selection.clone();
         if it.dialog {
-            if st.selection != *it.selection {
-                it.selection = Arc::new(st.selection.clone());
-            }
+            it.selection = dialog_selection(&it.selection, &st.selection, &given, selection_unset, &st.doc);
             if !field {
                 it.preview = None;
                 it.preview_warn_on_snap = false;
                 it.clear_preview_commands();
             }
         } else {
-            // An unchanged selection keeps its `Arc`, by which a dialog knows its own live preview.
+            // An unchanged selection keeps its `Arc`, by which a panel knows its own live preview.
             let kept = if gesture_ends { st.selection.clone() } else { drag_selection(&it.selection, &st.doc) };
             if kept != *it.selection {
                 it.selection = Arc::new(kept);
             }
         }
-        // The journal holds the selection the command left. The drag's own selection is journaled
-        // after it, so the drag and the commands after it replay on the objects they act on.
-        let reselect = (active && st.selection != *it.selection)
-            .then(|| selection_steps(&it.selection, &st.selection, &st.doc, st.active_layer, &st.highlighted_rows()));
+        // The journal holds the selection the command left. The selection the drag or the dialog goes on with is
+        // journaled after it, so its preview and the commands after it replay on the objects they act on.
+        let keep_paints = self.prefs.new_art_basic || chosen;
+        let reselect = (active && st.selection != *it.selection).then(|| {
+            let steps = selection_steps(&it.selection, &st.selection, &st.doc, st.active_layer, &st.highlighted_rows());
+            if it.dialog { restoring_steps(steps, keep_paints) } else { steps }
+        });
+        // Without basic or chosen paints for new art, a replay of these steps gives it the look of the dialog's objects. So
+        // does a cancel.
+        let inherits = it.dialog_preview && !keep_paints && reselect.is_some();
+        it.used_defaults_only &= !inherits;
         if it.follows_tool() {
             it.tool_start_doc.get_or_insert_with(|| began.clone());
         }
@@ -2048,11 +2114,17 @@ impl Session {
         st.interaction = Some(it);
         self.restore_interaction_mesh_picks(uid);
         if let Some(steps) = reselect {
+            let loads = selection_steps_load_paints(&steps);
             let (from, grouped) = (self.journal.len(), self.undo_group_docs());
             for step in steps {
                 self.journal.push(step);
             }
             self.journal_in_undo_groups(Some(uid), &grouped, from);
+            if inherits {
+                self.load_restored_selection_paints(loads);
+            } else if chosen {
+                self.note_defaults_only();
+            }
         }
         self.clear_deferred_overlay_cache();
         if let Some(((cmd, p), warn_on_snap)) = again {
@@ -2239,13 +2311,9 @@ impl Session {
         replayed.prune(doc);
         let steps = selection_steps(selection, &replayed, doc, st.active_layer, &st.highlighted_rows());
         let (uid, from, grouped) = (st.uid, self.journal.len(), self.undo_group_docs());
-        for (id, mut params) in steps {
-            params[cmd::fileio::RESTORED_SELECTION] = Value::Bool(true);
-            // The patch skips loading basic paints but still runs appearance inheritance.
-            if self.prefs.new_art_basic {
-                params[cmd::fileio::KEEP_NEW_ART_PAINTS] = Value::Bool(true);
-            }
-            self.journal.push((id, params));
+        // The patch skips loading basic paints but still runs appearance inheritance.
+        for step in restoring_steps(steps, self.prefs.new_art_basic) {
+            self.journal.push(step);
         }
         self.journal_in_undo_groups(Some(uid), &grouped, from);
     }
@@ -3161,6 +3229,7 @@ impl Session {
         // With New Art Has Basic Appearance off, a preview that selected new art from an empty
         // selection gave that art's appearance to the new-art paints; after the undo nothing is
         // selected to take them from, so the cancel puts back the paints the interaction began with.
+        // The cancel of a dialog's live preview always puts them back.
         if let Some(paint) =
             self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.canceled_paint(tool_paints, self.prefs.new_art_basic))
         {
@@ -3693,6 +3762,34 @@ fn shown_base_selection(selection: &mut Selection, shown: &Document, base: &Docu
         selection.segments.remove(&id);
     }
     selection.prune(base);
+}
+
+/// The journal entries `steps`, which select the objects of an interaction again after a change made from outside it. With
+/// `keep_paints`, a replay keeps the new-art paints that the change left: New Art Has Basic Appearance is on, or the
+/// change chose paints for new art alone. Without it, new art takes the look of those objects, in the session and in a
+/// replay.
+fn restoring_steps(mut steps: Vec<(String, Value)>, keep_paints: bool) -> Vec<(String, Value)> {
+    for (_, params) in &mut steps {
+        params[cmd::fileio::RESTORED_SELECTION] = Value::Bool(true);
+        if keep_paints {
+            params[cmd::fileio::KEEP_NEW_ART_PAINTS] = Value::Bool(true);
+        }
+    }
+    steps
+}
+
+/// The selection a dialog previews on after a command from outside it left `left` selected in `doc`: that one, or the
+/// dialog's `own` without what is gone, hidden or locked when the command left the selection it was `given` alone, since
+/// the preview can have put other objects in place of the dialog's. Such a command did not set the selection (`unset`),
+/// and at most what is gone, hidden or locked left it. An unchanged selection keeps its `Arc`, which tells the dialog
+/// that its preview acts on the same objects.
+fn dialog_selection(own: &Arc<Selection>, left: &Selection, given: &Selection, unset: bool, doc: &Document) -> Arc<Selection> {
+    if *left == **own {
+        return own.clone();
+    }
+    let left_alone = unset && (left == given || *left == drag_selection(given, doc));
+    let next = if left_alone { drag_selection(own, doc) } else { left.clone() };
+    if next == **own { own.clone() } else { Arc::new(next) }
 }
 
 /// Keeps the drag selection without objects or guides that are gone, hidden, or locked.

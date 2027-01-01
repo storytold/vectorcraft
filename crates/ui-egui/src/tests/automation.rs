@@ -134,6 +134,27 @@ fn a_confirm_that_unlocks_a_placed_pdf_leaves_its_pages_to_the_next_request() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A request's Apply in Graph Data succeeds once the graph has the sheet's data, and the next request reaches the
+/// window, which stays open. An Apply that fails answers with the command's error.
+#[test]
+fn a_confirm_of_graph_data_answers_with_the_result_of_its_apply() {
+    let (mut app, tx) = controlled();
+    let graph = json!({"type": "column", "x": 0, "y": 0, "width": 80, "height": 60, "csv": ",a\nQ1,1"});
+    let id = app.run("graph.create", graph).unwrap()["id"].clone();
+    crate::dialogs::graph_data::open(&mut app).unwrap();
+    for (typed, value) in [("5", 5.0), ("7", 7.0)] {
+        let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "grid", "value": [["", "a"], ["Q1", typed]]}));
+        assert_eq!(r["ok"], true, "{r}");
+        let r = request(&mut app, &tx, "ui.dialog.confirm", json!({}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(app.run("graph.setData", json!({"id": id})).unwrap()["rows"], json!([[value]]));
+    }
+    app.run("edit.clear", json!({"ids": [id]})).unwrap();
+    let error = app.run("graph.setData", json!({"id": id, "rows": [[9]]})).unwrap_err();
+    let r = request(&mut app, &tx, "ui.dialog.confirm", json!({}));
+    assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!(error)), "{r}");
+}
+
 /// A confirm's reply held on a dialog's OK, sent once the app answers it, shows a path outside the read root that the
 /// request sent by its file name only, as a reply sent at once does.
 #[test]

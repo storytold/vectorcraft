@@ -97,6 +97,28 @@ fn cancel_puts_the_selection_back() {
     assert_eq!(app.session.doc().unwrap().selection, before);
 }
 
+/// Clear while the dialog previews deletes the anchors on show, without the segment the preview dropped, as an undo step
+/// that Cancel keeps.
+#[test]
+fn clear_during_the_preview_deletes_the_shown_points_and_survives_cancel() {
+    let (mut app, _, b) = app();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    host::open_item(&mut app, "Selection Tools", "Edit Points Only…");
+    let id = host::dialog_id(&app);
+    host::frame(&mut app);
+    assert_eq!(points(&app, b), (Some(refs(&[(0, 3)])), false));
+    app.run("edit.clear", json!({})).unwrap();
+    host::frame(&mut app);
+    host::cancel(&app, id);
+    host::frame(&mut app);
+    assert!(!app.any_dialog_open() && !app.session.in_interaction());
+    let state = app.session.doc().unwrap();
+    assert_eq!(state.history.undo.len(), undo + 1);
+    let mut left: Vec<usize> = state.doc.layers[0].children().unwrap().iter().map(|path| path.path_data().unwrap().anchor_count()).collect();
+    left.sort_unstable();
+    assert_eq!(left, [2, 3], "the first rectangle loses two anchors and the second one");
+}
+
 #[test]
 fn successful_preview_and_confirmation_preserve_another_status() {
     for previewing in [true, false] {

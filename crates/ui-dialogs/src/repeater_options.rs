@@ -354,7 +354,6 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     } else if !on {
         preview.show_typed(app);
     }
-    live.keep_outside_edits(app);
     *preview.live.lock().unwrap_or_else(PoisonError::into_inner) = live;
     app.open_dialogs_mut().repeater = Some(open);
 }

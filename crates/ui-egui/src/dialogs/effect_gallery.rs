@@ -10,7 +10,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use craft::imaging::ui::filter_gallery::{
     EffectChange, EffectLayer, EffectParameters, EffectStack, FilterCatalog, FilterCategory, FilterGallerySession, FilterIndex, FilterTree,
@@ -36,7 +36,6 @@ use craft::ui::sections::{DialogRole, FooterButton};
 use craft_geom::{Affine, Point};
 use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::Selection;
 use vectorcraft_effects::pixel::TEXTURE_IMAGE;
 use vectorcraft_effects::{EffectInfo, PIXEL_EFFECTS, PixelSpace};
 
@@ -120,13 +119,6 @@ pub(crate) struct Open {
     opening: Arc<()>,
     source: (u64, u64),
     preview: LivePreview,
-    preview_owner: Option<PreviewOwner>,
-}
-
-/// The interaction and batch preview last written by this gallery.
-struct PreviewOwner {
-    selection: Weak<Selection>,
-    batch: Option<(String, Value)>,
 }
 
 impl Open {
@@ -144,27 +136,11 @@ impl Open {
         Ok(())
     }
 
-    fn owns_preview(&self, app: &VectorcraftApp) -> bool {
-        app.session.active().filter(|doc| (doc.uid, doc.reverts) == self.source).and_then(|doc| doc.interaction.as_ref()).is_some_and(|interaction| {
-            self.preview_owner.as_ref().is_some_and(|owner| {
-                owner.selection.upgrade().is_some_and(|selection| Arc::ptr_eq(&selection, &interaction.selection))
-                    && owner.batch == interaction.preview
-            })
-        })
-    }
-
-    fn cancel_preview(self, app: &mut VectorcraftApp) {
-        if self.owns_preview(app) {
-            self.preview.cancel(app);
-        }
-    }
-
     fn ready_to_edit(&mut self, app: &mut VectorcraftApp) -> Result<bool, String> {
-        if self.owns_preview(app) {
+        if self.preview.owns(app) {
             return Ok(true);
         }
         self.preview = LivePreview::default();
-        self.preview_owner = None;
         if app.session.in_interaction() {
             app.keep_typing()?;
         }
@@ -172,17 +148,9 @@ impl Open {
     }
 
     fn run_preview(&mut self, app: &mut VectorcraftApp, on: bool, batch: &Value) -> Result<(), String> {
-        if (on || self.owns_preview(app)) && self.ready_to_edit(app)? {
-            let ran = self.preview.run(app, on, LABEL, COMMAND, batch);
-            if !on {
-                self.preview_owner = None;
-            } else if ran.is_some() {
-                self.preview_owner = app
-                    .session
-                    .active()
-                    .and_then(|doc| doc.interaction.as_ref())
-                    .map(|interaction| PreviewOwner { selection: Arc::downgrade(&interaction.selection), batch: interaction.preview.clone() });
-            }
+        if (on || self.preview.owns(app)) && self.ready_to_edit(app)? {
+            // The preview reports a refusal in the status bar itself.
+            let _ = self.preview.run(app, on, LABEL, COMMAND, batch);
         }
         Ok(())
     }
@@ -202,15 +170,15 @@ pub fn open(app: &mut VectorcraftApp, _: &Value) -> Result<Value, String> {
         if app.effect_dialogs.gallery.as_ref().is_some_and(|open| Arc::ptr_eq(&cancelled, &open.opening))
             && let Some(open) = app.effect_dialogs.gallery.take()
         {
-            open.cancel_preview(app);
+            open.preview.cancel(app);
         }
     };
     let options = HeldOptions { cancel: Some(Box::new(rollback)), ..HeldOptions::default() };
     let id = open_held_with(app, dialog, commit, options).ok_or("no window")?;
     if let Some(old) = app.effect_dialogs.gallery.take() {
-        old.cancel_preview(app);
+        old.preview.cancel(app);
     }
-    app.effect_dialogs.gallery = Some(Open { id, opening, source, preview: LivePreview::default(), preview_owner: None });
+    app.effect_dialogs.gallery = Some(Open { id, opening, source, preview: LivePreview::default() });
     Ok(Value::Null)
 }
 
@@ -242,7 +210,6 @@ fn commit(app: &mut VectorcraftApp, answer: &GalleryAnswer) -> Result<(), String
     }
     let committed = std::mem::take(&mut open.preview).commit(app, COMMAND, answer.batch.clone()).map(drop);
     if committed.is_err() {
-        open.preview_owner = None;
         app.effect_dialogs.gallery = Some(open);
     }
     committed

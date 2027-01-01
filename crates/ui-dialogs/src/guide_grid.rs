@@ -368,7 +368,6 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let (on, params) = open.params(app, fields).map_or((false, Value::Null), |p| (*on, p));
         // The answer is the preview's own; a refusal reaches the status bar inside `run`.
         let _ = open.preview.run(app, on, LABEL, CMD, &params);
-        open.preview.keep_outside_edits(app);
     }
     app.open_dialogs_mut().guide_grid = Some(open);
     let Some((_, fields, events)) = seen else { return };

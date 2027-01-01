@@ -1,7 +1,7 @@
 //! The host of the 3D effects' dialog: opens it through the held-dialog mechanism, keeps the app facts its rows read,
 //! runs the live preview, and refuses values the effect cannot draw. The rows are built by [`super::revolve`].
 
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, Weak};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 pub(crate) use vectorcraft_ui_dialogs::three_d::Data;
 
 use craft::ui::contract::Bind;
@@ -10,7 +10,6 @@ use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, ParamDialog, ParamLayout, ParamResult};
 use craft::ui::runtime::env::{Env, Label};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::Selection;
 use vectorcraft_effects::{MAP_ART, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MapSurface, SurfaceKind, is_classic_three_d};
 use vectorcraft_engine::EngineError;
 
@@ -40,7 +39,6 @@ pub(crate) struct Session {
     /// The effects of the edit's objects as the effect dialog read them, when it edits an applied effect.
     effects: Option<super::effect::ReadEffects>,
     preview: LivePreview,
-    preview_owner: Option<PreviewOwner>,
     /// The command params of the last Preview-off try; `None` while Preview is on, so turning it off tries again.
     tried: Option<Value>,
     /// What the rows read, pushed each pump.
@@ -49,12 +47,6 @@ pub(crate) struct Session {
     width_share: Arc<RwLock<f32>>,
     /// When opened from Action Studio's Effect Settings…, `(doc_uid, reverts, entry_id)`.
     action_studio_entry: Option<(u64, u64, u64)>,
-}
-
-/// The interaction and preview last written by the 3D dialog.
-struct PreviewOwner {
-    selection: Weak<Selection>,
-    command: Option<(String, Value)>,
 }
 
 fn read(data: &RwLock<Data>) -> RwLockReadGuard<'_, Data> {
@@ -112,31 +104,18 @@ impl Session {
         }
     }
 
-    fn owns_preview(&self, app: &VectorcraftApp) -> bool {
-        self.is_current_drawing(app)
-            && self.preview_owner.as_ref().is_some_and(|owner| {
-                app.session.active().and_then(|doc| doc.interaction.as_ref()).is_some_and(|interaction| {
-                    owner.selection.upgrade().is_some_and(|selection| Arc::ptr_eq(&selection, &interaction.selection))
-                        && owner.command == interaction.preview
-                })
-            })
-    }
-
     fn cancel_preview(&mut self, app: &mut VectorcraftApp) {
-        let owned = self.owns_preview(app);
         let preview = std::mem::take(&mut self.preview);
-        self.preview_owner = None;
-        if owned && !finish_unchanged_preview(app) {
+        if preview.owns(app) && !finish_unchanged_preview(app) {
             preview.cancel(app);
         }
     }
 
     fn ready_to_edit(&mut self, app: &mut VectorcraftApp) -> Result<bool, String> {
-        if self.owns_preview(app) {
+        if self.preview.owns(app) {
             return Ok(true);
         }
         self.preview = LivePreview::default();
-        self.preview_owner = None;
         if app.session.in_interaction() {
             app.keep_typing()?;
         }
@@ -149,13 +128,7 @@ impl Session {
             Ok(false) => return None,
             Err(why) => return Some(Err(why)),
         }
-        let verdict = self.preview.run(app, true, &self.label, cmd, params)?.map(|_| ());
-        self.preview_owner = app
-            .session
-            .active()
-            .and_then(|doc| doc.interaction.as_ref())
-            .map(|interaction| PreviewOwner { selection: Arc::downgrade(&interaction.selection), command: interaction.preview.clone() });
-        Some(verdict)
+        Some(self.preview.run(app, true, &self.label, cmd, params)?.map(|_| ()))
     }
 
     /// The command OK runs, and the params it takes.
@@ -257,7 +230,6 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value, effects: Option<super::e
         aligned: p.get("aligned").and_then(Value::as_bool) == Some(true),
         effects,
         preview: LivePreview::default(),
-        preview_owner: None,
         tried: None,
         data: shared,
         width_share,
@@ -314,7 +286,6 @@ fn ok(app: &mut VectorcraftApp, answer: &ParamResult) -> Result<(), String> {
             Ok(())
         }
         Err(e) => {
-            s.preview_owner = None;
             app.three_d_dialog = Some(s);
             Err(e)
         }
@@ -661,7 +632,7 @@ mod unchanged_tests {
         assert!(matches!(&refusal, Some(HeldOk::Refused(why)) if why.as_str().contains("bevel custom needs bevelProfile")));
         {
             let app = h.app();
-            assert!(app.three_d_dialog.as_ref().unwrap().owns_preview(&app));
+            assert!(app.three_d_dialog.as_ref().unwrap().preview.owns(&*app));
         }
         with_fields(&mut h.app(), |d| {
             assert!(d.confirm(&ctx).is_none());

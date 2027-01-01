@@ -1240,14 +1240,6 @@ impl CharStyleOptions {
 }
 style_dialog!(CharStyleOptions, KIND);
 
-/// The preview and the document activation that owns it, retained until the host reports Cancel.
-#[derive(Default)]
-pub struct Preview {
-    live: LivePreview,
-    activation: Option<(u64, u64)>,
-    interaction_selection: Option<Arc<vectorcraft_doc::Selection>>,
-}
-
 /// Opens Character Style Options on the style `name`.
 pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
     crate::panels::character::end_typing(app);
@@ -1312,43 +1304,32 @@ pub struct Refusals {
 /// Runs one frame of the style options dialog `D` that opened on one document: previews and commits `command`
 /// (its undo label and id) only while that document is active, has not been reverted since the dialog opened and
 /// has no other edit active in it, refuses OK elsewhere with `refusals`, and at Cancel rolls back only the preview
-/// the dialog still owns. `preview` is the app's slot for the dialog's preview, `state` gives the opening
-/// document's uid and revert count and this frame's state, and `hosted` gives the hosted dialog that takes OK's
-/// answer.
+/// the dialog still owns. `preview` is the app's slot for the dialog's preview, kept until the host reports Cancel,
+/// `state` gives the opening document's uid and revert count and this frame's state, and `hosted` gives the hosted
+/// dialog that takes OK's answer.
 pub fn pump_in_opening_document<D: StackDialog>(
     app: &mut VectorcraftApp,
-    preview: fn(&mut VectorcraftApp) -> &mut Preview,
+    preview: fn(&mut VectorcraftApp) -> &mut LivePreview,
     state: fn(&mut D) -> ((u64, u64), Frame),
     hosted: fn(&mut D) -> &mut HostedPropertiesDialog,
     (label, command): (&str, &str),
     refusals: &Refusals,
 ) {
     let Some(dialogs) = app.dialogs() else { return };
-    let active = app.session().active().map(|doc| (doc.uid, app.session().tool_resets()));
-    let interaction_selection = app.session().active().and_then(|doc| doc.interaction.as_ref().map(|interaction| interaction.selection.clone()));
-    let owned = preview(app);
-    let owns_interaction = owned.activation == active
-        && owned.interaction_selection.as_ref().zip(interaction_selection.as_ref()).is_some_and(|(owned, current)| Arc::ptr_eq(owned, current));
     let Some(((document, reverts), frame)) = dialogs.with(|host| host.get_mut::<D>().map(state)) else {
         if matches!(dialogs.with(|host| host.take::<D>()), Some(DialogResult::Cancel)) {
-            let owned = std::mem::take(preview(app));
-            if owns_interaction {
-                owned.live.cancel(app);
-            }
+            std::mem::take(preview(app)).cancel(app);
         }
         return;
     };
     let in_opening = app.session().active().is_some_and(|doc| (doc.uid, doc.reverts) == (document, reverts));
-    let done = if let Some(activation) = active.filter(|_| in_opening) {
-        if interaction_selection.is_some() && !owns_interaction {
+    let done = if in_opening {
+        let live = std::mem::take(preview(app));
+        if app.session().in_interaction() && !live.owns(app) {
             frame.ok.then(|| Err(refusals.busy.into()))
         } else {
-            let owned = std::mem::take(preview(app));
-            let live = if owns_interaction { owned.live } else { LivePreview::default() };
             let (live, answer) = drive(app, live, label, command, &frame);
-            let interaction_selection =
-                app.session().active().and_then(|doc| doc.interaction.as_ref().map(|interaction| interaction.selection.clone()));
-            *preview(app) = Preview { live, activation: Some(activation), interaction_selection };
+            *preview(app) = live;
             answer
         }
     } else if frame.ok {

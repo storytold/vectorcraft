@@ -1026,9 +1026,8 @@ pub(crate) fn edited_doc(st: &DocState) -> &Arc<vectorcraft_doc::Document> {
     gesture_base(st).unwrap_or(&st.doc)
 }
 
-/// The document a panel or menu text command changes: the document without a dialog's live preview while that preview
-/// keeps outside edits as steps of their own ([`crate::dialogs::preview::LivePreview::keep_outside_edits`]), else
-/// [`edited_doc`].
+/// The document a panel or menu text command changes: the document without a dialog's live preview while one runs
+/// ([`crate::dialogs::preview::LivePreview`]), since the command is a step of its own beneath it, else [`edited_doc`].
 pub(crate) fn command_text_doc(st: &DocState) -> &Document {
     st.interaction.as_ref().filter(|it| it.dialog && it.dialog_preview).map_or(edited_doc(st).as_ref(), |it| it.doc.as_ref())
 }
@@ -1180,7 +1179,7 @@ pub(super) fn editing_in(app: &VectorcraftApp, doc: &Document) -> Option<(NodeId
 }
 
 /// The Type tool's frame and range in [`command_text_doc`]. Returns an error if the range cannot be mapped to one
-/// frame there, or if a dialog preview that keeps outside edits shows the tool on different characters.
+/// frame there, or if a dialog's live preview shows the tool on different characters.
 fn command_text_editing(app: &VectorcraftApp) -> Result<Option<(NodeId, usize, usize)>, String> {
     if app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog && it.dialog_preview)
         && app.session.preview_hides_text_place()

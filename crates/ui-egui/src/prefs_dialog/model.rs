@@ -1160,8 +1160,10 @@ impl PreferencesDraft for Live<'_> {
 
     fn apply(&mut self) -> Result<(), String> {
         self.w.remember_folder_edits();
-        // A `prefs.reset` run since the last frame shows in the draft before OK reads it.
+        // What a `prefs.reset` or another change outside the window set since the last frame shows in the draft before OK
+        // reads it.
         super::apply_prefs_resets_to(self.app, Some(&mut *self.w));
+        self.w.follow(self.app);
         // Only the rows changed in the window: a setting changed outside it while it is open keeps its new value.
         let current = self.app.session.prefs.to_json();
         let edited: Map<String, Value> = self
@@ -1261,12 +1263,10 @@ impl PreferencesDraft for Live<'_> {
                 self.w.draft.set(key, value);
             }
         }
-        if let Some(state) = self.app.session.active() {
-            self.w.draft.set("unitsGeneral", &state.doc.units.key());
+        self.w.seen = super::Seen::now(self.app);
+        for (key, value) in &self.w.seen.others {
+            self.w.draft.set(key, value);
         }
-        self.w.draft.set("__smartGuides", &options::shared_switch(&self.app.ui, "smartGuides"));
-        self.w.draft.set("__snapToGrid", &options::shared_switch(&self.app.ui, "snapToGrid"));
-        self.w.draft.set("__taskBar", &self.app.ui.task_bar);
         if let Some(agents) = super::agent_settings(self.app) {
             self.w.draft.set(AGENTS_KEY, &agents);
         }

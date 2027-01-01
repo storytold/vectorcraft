@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, switch_or, text_param};
 use crate::file_access::{self, AutomationRoots};
 use crate::units::Measure;
-use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
+use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, DocState, Prefs};
 use vectorcraft_doc::process_setting::SavedSetting;
 use vectorcraft_doc::{GridPrefs, Unit};
 use vectorcraft_tools::addons::measure_inspect::DIVISIONS_RANGE;
@@ -1100,6 +1100,22 @@ impl Prefs {
     }
 }
 
+/// Copies the grid into the shown document and the interaction baseline, preserving a shared document.
+fn apply_document_grid(st: &mut DocState, grid: &GridPrefs) {
+    let shared = st.interaction.as_ref().is_some_and(|it| Arc::ptr_eq(&st.doc, &it.doc));
+    if st.doc.grid != *grid {
+        Arc::make_mut(&mut st.doc).grid = grid.clone();
+        st.revision += 1;
+    }
+    if let Some(it) = &mut st.interaction {
+        if shared {
+            it.doc = st.doc.clone();
+        } else if it.doc.grid != *grid {
+            Arc::make_mut(&mut it.doc).grid = grid.clone();
+        }
+    }
+}
+
 impl Session {
     /// Refresh the session's copy of the process-wide stroke trimming setting.
     fn refresh_stroke_trimming(&mut self) {
@@ -1116,10 +1132,7 @@ impl Session {
     fn apply_grid_to_documents(&mut self) {
         let grid = self.prefs.grid();
         for st in &mut self.docs {
-            if st.doc.grid != grid {
-                std::sync::Arc::make_mut(&mut st.doc).grid = grid.clone();
-                st.revision += 1;
-            }
+            apply_document_grid(st, &grid);
         }
     }
 
@@ -1191,6 +1204,7 @@ impl Session {
         self.publish_type_prefs(&was);
         self.publish_black_on_screen(&was, named("blackOnScreen"));
         vectorcraft_render::set_default_threads_by(u16::try_from(self.prefs.render_threads).ok(), self.setter);
+        let grid = self.prefs.grid();
         for st in &mut self.docs {
             if history_changed {
                 st.history.limit = self.prefs.history_states as usize;
@@ -1204,9 +1218,7 @@ impl Session {
                 st.revision += 1;
             }
             if grid_changed {
-                let d = std::sync::Arc::make_mut(&mut st.doc);
-                d.grid = self.prefs.grid();
-                st.revision += 1;
+                apply_document_grid(st, &grid);
             }
         }
         // Plug-ins in a newly set Additional Plug-ins Folder are installed.

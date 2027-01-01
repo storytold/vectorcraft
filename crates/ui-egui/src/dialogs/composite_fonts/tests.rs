@@ -1212,3 +1212,34 @@ fn composite_fonts_approval_does_not_replace_definitions_restored_by_revert() {
     ok(&mut app).unwrap();
     assert_eq!(names(&app), ["Saved Font", "Fresh Font"]);
 }
+
+/// OK does not replace composite fonts that were added, changed or deleted in the document while the dialog was open.
+/// Once the document has its fonts back, the same draft is accepted.
+#[test]
+fn ok_refuses_composite_fonts_the_document_changed_while_the_dialog_was_open() {
+    const OWN: &str = "CF Outside Own";
+    const DRAFT: &str = "CF Outside Draft";
+    let own = json!({"name": OWN, "parts": {"kanji": {"font": "JetBrains Mono"}}});
+    for (change, fonts) in [
+        ("added", json!([own, {"name": "CF Outside Later", "parts": {"kanji": {"font": "JetBrains Mono"}}}])),
+        ("changed", json!([{"name": OWN, "parts": {"kanji": {"font": "Inter"}}}])),
+        ("deleted", json!([])),
+    ] {
+        let mut app = app();
+        app.run(COMMAND, json!({ "fonts": [own] })).unwrap();
+        open(&mut app).unwrap();
+        dialog(&mut app, |d| d.new_font(DRAFT.into()));
+        app.run(COMMAND, json!({ "fonts": fonts })).unwrap();
+        let outside = app.session.active().unwrap().doc.composite_fonts.clone();
+        let undo = steps(&app);
+        assert_eq!(ok(&mut app), Err(FONTS_CHANGED.into()), "{change}");
+        assert!(is_open(&app), "{change}");
+        assert_eq!(app.session.active().unwrap().doc.composite_fonts, outside, "{change}");
+        assert_eq!(steps(&app), undo, "{change}");
+
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(names(&app), [OWN], "{change}");
+        ok(&mut app).unwrap();
+        assert_eq!(names(&app), [OWN, DRAFT], "{change}");
+    }
+}

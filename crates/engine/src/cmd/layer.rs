@@ -808,7 +808,7 @@ fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
         // Hidden or locked rows' art can't stay selected.
         let flag = |k: &str| p.get(k).and_then(Value::as_bool);
         if flag("visible") == Some(false) || flag("locked") == Some(true) || flag("template") == Some(true) {
-            s.select(|d, sel| sel.deselect_uneditable(d))?;
+            s.deselect_uneditable()?;
         }
         return ok();
     }

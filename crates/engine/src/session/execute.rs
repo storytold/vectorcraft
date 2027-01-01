@@ -11,7 +11,7 @@ use super::{
 };
 use crate::action_art::document_of;
 use crate::cmd::actionstudio::StrokeSelectionSnapshot;
-use crate::command_sets::{find_selects, only_finds};
+use crate::command_sets::{find_selects, only_finds, sets_document_units};
 use crate::interaction::MeshPickSnapshot;
 use crate::journaled_file_query;
 
@@ -426,12 +426,13 @@ impl Session {
             st.unchanged_step = None;
         }
         let outer = std::mem::replace(&mut self.reading, !spec.journal || JOURNALED_READS.contains(&id));
-        // A command from outside the tool, while the tool's drag is in progress, is a step of its
-        // own before the drag's ([`Session::outside_interaction`]). A find that selects
-        // ([`find_selects`]) is journaled (`Session::journal_query`), so it is one too, and so is a
-        // font export that writes a file at `path`.
+        // A command from outside a tool's drag or a dialog's preview in progress is a step of its
+        // own before it ([`Session::outside_interaction`]). A find that selects ([`find_selects`])
+        // is journaled (`Session::journal_query`), so it is one too, and so is a font export that
+        // writes a file at `path`. A `prefs.set` of the document's units is one as well, without a
+        // journal entry.
         let writes_file = journaled_file_query(id, params);
-        let outside = (spec.journal || find_selects || writes_file) && !self.previewing && !self.in_tool_actions;
+        let outside = (spec.journal || find_selects || writes_file || sets_document_units(id, params)) && !self.previewing && !self.in_tool_actions;
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
         let targeted = params.get("ids").is_some_and(|v| !v.is_null()) || params.get("id").is_some_and(|v| !v.is_null());
@@ -703,7 +704,7 @@ impl Session {
                 _ => false,
             });
             if !restored {
-                let keep_paints = self.restoring_selection && run_params[cmd::fileio::KEEP_NEW_ART_PAINTS] == true;
+                let keep_paints = self.replaying && run_params[cmd::fileio::KEEP_NEW_ART_PAINTS] == true;
                 if keep_paints {
                     self.note_defaults_only();
                 }

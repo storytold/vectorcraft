@@ -389,9 +389,10 @@ object's effects, their fills and strokes with their effects for an edit of a fi
 they differ, or an object is gone, it fails with "The effects of the artwork changed while this dialog was open. Reopen
 this dialog to continue.": the dialog stays open, changes nothing and records no undo step, and it previews nothing
 while they differ. Only the state at OK counts: a change that was taken back before OK refuses nothing, and neither
-does a change to what the edit does not read. A command that runs inside the dialog's preview leaves the confirmed
-drawing as it was, so it does not refuse OK, and OK drops what that command did; `undo` and `redo` cancel the preview
-and change the confirmed drawing. Choosing an effect that the list already has returns `{"pending": "effectExists"}` and
+does a change to what the edit does not read. A command that runs while the dialog previews changes the confirmed
+drawing in an undo step of its own, except `document.patch`, which changes it without an undo step; `undo` and `redo`
+cancel the preview and change the confirmed drawing. Choosing an
+effect that the list already has returns `{"pending": "effectExists"}` and
 opens a question, which `ui.inspect` lists with key null and the field `choice` (`proceed` for Edit, `alternate` for Add
 New): `ui.dialog.confirm` opens the applied effect's dialog, `ui.dialog.set {field: "choice", value: "alternate"}` then
 confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. When what the question read has changed,
@@ -1006,6 +1007,9 @@ Document's `width`/`height`, the
 length preferences in `preferences`) show in the General unit (the active document's units, or `unitsGeneral` without a
 document). Through `ui.dialog.set` a number is in points and a string may carry its unit (`"10 mm"`; a bare number in a
 string is points). The `preferences` dialog's `unitsGeneral` starts as the active document's units, and OK sets them.
+While that dialog is open, its rows show a preference, the document's units, Smart Guides, Snap to Grid or the task bar
+as a command sets it, except a row edited in the dialog, which keeps the edit.
+After a `prefs.import`, the rows show the imported preferences, also where the dialog had an edit.
 `new-document` has `units` (a unit label; print presets start in `unitsGeneral`, screen presets in Pixels).
 
 Document Setup: File → Document Setup… (`file.documentSetup`, Cmd+Alt+P) opens the `documentSetup` dialog. Its fields
@@ -1065,10 +1069,21 @@ section of `docs/mcp.md` for the row commands (`layer.setCurrent`, `layer.highli
 
 File Info: File → File Info… (`file.info` from the menu or Cmd+Alt+Shift+I; `ui.fileInfoDialog` for agents) opens the
 `fileInfo` dialog. Its fields are what `file.info` reports (`title`, `author`, `authorTitle`, `description`,
-`keywords` (a list: the chips), `rating`, `copyrightStatus`, `copyrightNotice`, `copyrightUrl`; `created` and
+`keywords` (the list of keyword chips), `rating`, `copyrightStatus`, `copyrightNotice`, `copyrightUrl`; `created` and
 `modified` are shown read-only) plus `__keyword`, keywords typed but not added yet (comma-separated; OK adds them).
-`ui.dialog.confirm` runs `file.info` with them as one undo step; a bad value answers with an error and the dialog
-stays open.
+`ui.dialog.confirm` runs `file.info` with the edited fields as one undo step. Other fields keep the values the document has
+at OK, also when a command changed them while the dialog was open. OK adds the keywords in `__keyword` to the edited
+`keywords`, or to those the document has then when that field was not edited. A field set through `ui.dialog.set` counts
+as edited, even when it matches the opening value. Importing a metadata template preserves that field's edited status.
+The template merges with the edited fields and with the active document's current values for the other fields. The
+import first adds the keywords in `__keyword` to `keywords`, as an edit of that field, and clears `__keyword`.
+`ui.dialog.set` refuses a `keywords` value that is not a list of texts and leaves the dialog's fields intact.
+A value refused at OK reports an error and leaves the dialog open.
+
+Graph Data: in the `graphData` window, `ui.dialog.confirm` applies the sheet with `graph.setData` and keeps the window
+open. When that command fails, the confirm answers with its error. When the graph's data changed in the document since
+the sheet read them, the first confirm answers with an error and the next one replaces the data. In both cases the sheet
+stays as it is, and the window shows the error until Revert or the next Apply.
 
 Document Raster Effects Settings: Effect → Document Raster Effects Settings… (`ui.rasterEffectsSettingsDialog` for
 agents) opens the `document.rasterEffectsSettings` dialog. Its fields are what `document.rasterEffectsSettings` reports

@@ -5,6 +5,8 @@
 //! of a Unicode code point into a category. In the open list of Kinsoku Set, the menu of a set
 //! renames or deletes it. Nothing changes in the document until OK,
 //! which runs `type.kinsokuSets.set` with every set as one undo step; Cancel leaves them as they were.
+//! OK keeps the sets the document gained while the dialog was open. It is refused once a set that the
+//! dialog opened with was changed, renamed, moved or deleted in the document.
 //!
 //! Fields for automation: `sets` (the sets as `type.kinsokuSets.set` takes them, each with the name it
 //! had in the document as `from`), `selected` (the index of the one picked), `name` (renames the one
@@ -57,12 +59,15 @@ fn categories() -> [(&'static str, &'static str); 4] {
     ]
 }
 
-/// What OK files for the pump: the document the dialog opened on, the names of its sets then, and the sets.
+/// Why OK is refused after a set the dialog opened with changed in the document.
+const SETS_CHANGED: &str = tl_later!("The document's Kinsoku sets changed. Reopen this dialog to continue.");
+
+/// What OK files for the pump: the document the dialog opened on, its sets then, and the sets.
 #[derive(Clone)]
 struct Request {
     doc: u64,
     reverts: u64,
-    opened: Vec<String>,
+    opened: Vec<KinsokuSet>,
     sets: Value,
 }
 
@@ -72,9 +77,9 @@ pub(crate) struct KinsokuDialog {
     /// The drawing and its saved-content generation when the dialog opened.
     doc: u64,
     reverts: u64,
-    /// The names of that document's sets when the dialog opened: OK keeps the sets the document gained
-    /// since, after the dialog's own, and New's suggestion skips these names.
-    opened: Vec<String>,
+    /// That document's sets when the dialog opened: OK is refused once one of them changed there, it keeps the sets
+    /// the document gained since, after the dialog's own, and New's suggestion skips their names.
+    opened: Vec<KinsokuSet>,
     sets: Value,
     selected: usize,
     /// The picked set's categories as typed, in the order of [`CATEGORIES`].
@@ -142,8 +147,9 @@ fn take_fields(cats: &[String; 4], set: &mut Map<String, Value>) {
 /// "Kinsoku Set N", the first N that no set in `sets` and none of the document's sets at open (`opened`) is
 /// named. A set Delete took out keeps its name out of New's, so OK gives its paragraphs Hard instead of
 /// the new set's characters.
-fn new_name(sets: &[impl Borrow<Map<String, Value>>], opened: &[String]) -> String {
-    let taken = |n: &str| sets.iter().any(|s| KinsokuSet::same_name(name_of(s.borrow()), n)) || opened.iter().any(|k| KinsokuSet::same_name(k, n));
+fn new_name(sets: &[impl Borrow<Map<String, Value>>], opened: &[KinsokuSet]) -> String {
+    let taken =
+        |n: &str| sets.iter().any(|s| KinsokuSet::same_name(name_of(s.borrow()), n)) || opened.iter().any(|k| KinsokuSet::same_name(&k.name, n));
     (1..).map(|n| format!("Kinsoku Set {n}")).find(|n| !taken(n)).unwrap_or_default()
 }
 
@@ -195,7 +201,7 @@ impl KinsokuDialog {
             id: dialog_id(COMMAND),
             doc,
             reverts,
-            opened: document_sets.clone().map(|k| k.name.clone()).collect(),
+            opened: document_sets.clone().cloned().collect(),
             sets: Value::Array(document_sets.map(listed).collect()),
             selected: 0,
             cats: Default::default(),
@@ -582,11 +588,20 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     });
 }
 
+/// Whether `sets` still holds every set of `opened` as it was, in the same order. Sets with other names may be between
+/// them.
+fn holds_opened(sets: &[KinsokuSet], opened: &[KinsokuSet]) -> bool {
+    sets.iter().filter(|set| opened.iter().any(|was| was.name == set.name)).eq(opened)
+}
+
 fn apply(app: &mut VectorcraftApp, request: &Request) -> Result<(), String> {
     let (index, document) =
         app.session.documents().iter().enumerate().find(|(_, st)| st.uid == request.doc).ok_or("that document is no longer open")?;
     if document.reverts != request.reverts {
         return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+    }
+    if !holds_opened(&document.doc.kinsoku_sets, &request.opened) {
+        return Err(tl!(SETS_CHANGED).into());
     }
     if app.session.active().is_none_or(|st| st.uid != request.doc) {
         app.run("document.activate", json!({ "index": index }))?;
@@ -598,7 +613,7 @@ fn apply(app: &mut VectorcraftApp, request: &Request) -> Result<(), String> {
             // kept, after the dialog's sets.
             let mut list = list.clone();
             if let Some(st) = app.session.active() {
-                list.extend(st.doc.kinsoku_sets.iter().filter(|k| !request.opened.contains(&k.name)).map(listed));
+                list.extend(st.doc.kinsoku_sets.iter().filter(|k| !request.opened.iter().any(|was| was.name == k.name)).map(listed));
             }
             Value::Array(list)
         }

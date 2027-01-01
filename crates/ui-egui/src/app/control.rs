@@ -785,8 +785,10 @@ impl VectorcraftApp {
         {
             dialogs.with(|host| channel.poll_held(host));
         }
-        // An accepted OK that only unlocked a PDF keeps its dialog, which the next request can reach.
+        // An accepted OK that only unlocked a PDF keeps its dialog, and an accepted Apply keeps Graph Data's window. The
+        // next request can reach them.
         crate::dialogs::import_pdf::turn_to_pages(self);
+        crate::dialogs::graph_data::end_apply(self);
         if self.held_confirms.is_empty() {
             return;
         }

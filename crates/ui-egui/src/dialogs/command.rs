@@ -448,10 +448,6 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
         if let Some(answer) = answer {
             open.centerline.previewed(app, answer.is_err());
         }
-        if open.history_restores.is_some() {
-            // Repeat Options keeps edits made outside the dialog.
-            open.preview.keep_outside_edits(app);
-        }
     } else {
         open.centerline.stop(app);
     }

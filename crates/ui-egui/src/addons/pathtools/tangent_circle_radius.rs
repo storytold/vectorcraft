@@ -229,7 +229,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     open.preview = preview;
     open.shown_in = active_uid(app);
     // A target layer, or a path that gets an anchor point, locked or hidden after the circle previewed refuses the
-    // draw: OK stays off. The preview stays, since rolling it back would also roll back the edit that locked or hid it.
+    // draw: OK stays off.
     open.note = match found {
         Err(why) => Some(why),
         Ok((_, circle)) => target_refusal(app).or_else(|| anchor_refusal(app, &open, &circle)),
@@ -258,7 +258,7 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
         }
     };
     let auto = app.session.tool_options_of(tangent_circle::ID).get("autoUpdateDefault").and_then(Value::as_bool) == Some(true);
-    // A failed commit leaves the interaction running: the dialog keeps its preview, so Cancel still ends it.
+    // A failed commit ends the preview: the dialog stays open and previews again on its next pass.
     let outer = app.session.set_drawn_by_hand(true);
     let drawn = open.preview.clone().commit(app, cmd, params);
     app.session.set_drawn_by_hand(outer);
@@ -993,13 +993,14 @@ mod tests {
         frame(&mut app);
         assert_eq!(note(&app), None);
         assert_eq!(count(&app), paths + 1);
-        // A control request locks the only layer while the dialog is open: no layer takes the circle, and OK is off.
+        // A control request locks the only layer while the dialog is open: no layer takes the circle, nothing previews,
+        // and OK is off.
         app.run("layer.setProps", json!({"locked": true})).unwrap();
         let steps = undo_steps(&app);
         frame(&mut app);
         assert!(note(&app).is_some_and(|n| n.contains("locked")), "{:?}", note(&app));
         press_ok_while_off(&mut app);
-        assert_eq!((count(&app), undo_steps(&app)), (paths + 1, steps));
+        assert_eq!((count(&app), undo_steps(&app)), (paths, steps));
         // Unlocked again at the same radius: previewed, and OK draws the circle.
         app.run("layer.setProps", json!({"locked": false})).unwrap();
         frame(&mut app);
@@ -1007,6 +1008,46 @@ mod tests {
         assert_eq!(count(&app), paths + 1);
         assert!(press_ok(&mut app), "{}", app.ui.status);
         assert_eq!(count(&app), paths + 1);
+    }
+
+    /// A control request that locks a touched path while the circle previews is an undo step of its own: Cancel, turning
+    /// Preview off and OK keep the lock.
+    #[test]
+    fn a_path_locked_during_the_preview_stays_locked_however_the_dialog_ends() {
+        for ending in ["Cancel", "Preview off", "OK"] {
+            let mut app = app_with_lines(&[100, 140]);
+            let touched = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+            let (paths, steps) = (count(&app), undo_steps(&app));
+            click(&mut app, 150.0, 100.0, false);
+            click(&mut app, 200.0, 140.0, false);
+            let id = dialog_id(&app);
+            frame(&mut app);
+            assert_eq!(count(&app), paths + 1, "{ending}: {}", app.ui.status);
+
+            app.run("object.setProps", json!({"ids": [touched.0], "locked": true})).unwrap();
+            assert_eq!(undo_steps(&app), steps + 1, "{ending}: the lock is a step of its own");
+            frame(&mut app);
+            assert_eq!(count(&app), paths + 1, "{ending}: the circle previews again");
+            let drawn = match ending {
+                "Cancel" => {
+                    cancel(&app, id);
+                    frame(&mut app);
+                    0
+                }
+                "Preview off" => {
+                    set(&app, id, "preview", json!(false));
+                    frame(&mut app);
+                    0
+                }
+                _ => {
+                    assert!(press_ok(&mut app), "{}", app.ui.status);
+                    1
+                }
+            };
+            assert!(app.session.doc().unwrap().doc.node(touched).unwrap().locked, "{ending} unlocked the path");
+            assert_eq!((count(&app), undo_steps(&app)), (paths + drawn, steps + 1 + drawn), "{ending}");
+            assert!(!app.session.in_interaction(), "{ending}");
+        }
     }
 
     #[test]

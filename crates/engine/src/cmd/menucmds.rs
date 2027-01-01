@@ -458,7 +458,7 @@ fn above(s: &mut Session, lock: bool) -> Result<Value> {
     // document and its undo history stay as they are, and selected objects that are hidden or
     // locked are deselected.
     if hits.iter().all(|id| d.node(*id).is_none_or(|n| if lock { n.locked } else { !n.visible })) {
-        s.select(|d, sel| sel.deselect_uneditable(d))?;
+        s.deselect_uneditable()?;
         return Ok(json!({ "count": hits.len() }));
     }
     let label = if lock { "Lock" } else { "Hide" };

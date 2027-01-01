@@ -121,7 +121,7 @@ use vectorcraft_ui_dialogs::recolor::prominent;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use craft::behavior::edit_history::{EditHistory, Step};
 use craft::behavior::{ColumnKey, ColumnWidth, EditEvent, IconId, Mixed, Selection, SelectionChange, keyed};
@@ -156,7 +156,6 @@ use vectorcraft_color::cms::Model;
 use vectorcraft_color::harmony::{self, Harmony, move_on_wheel};
 use vectorcraft_color::recolor::{ColorKey, GlobalAdjust, Method, unrounded};
 use vectorcraft_color::{Color, hsb_to_rgb, keep_model};
-use vectorcraft_doc::Selection as ArtworkSelection;
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::fileio::builtin_open_filters;
 use vectorcraft_engine::cmd::swatchlib;
@@ -269,42 +268,19 @@ pub(crate) struct Open {
     reverts: u64,
     /// The preview the pump runs and OK commits.
     pub preview: LivePreview,
-    /// The selection snapshot identifies the interaction that ran the preview.
-    preview_selection: Option<Weak<ArtworkSelection>>,
 }
 
 impl Open {
-    fn owns_preview(&self, app: &VectorcraftApp) -> bool {
-        let Some(selection) = &self.preview_selection else { return false };
-        app.session.active().is_some_and(|state| {
-            (state.uid, state.reverts) == (self.document, self.reverts)
-                && state.interaction.as_ref().is_some_and(|interaction| selection.as_ptr() == Arc::as_ptr(&interaction.selection))
-        })
-    }
-
     fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         let Some(state) = app.session.active().filter(|state| state.uid == self.document) else {
             return Some("Return to the document where Recolor Artwork opened.");
         };
         if state.reverts != self.reverts {
             Some("The document was reverted. Reopen this dialog to continue.")
-        } else if app.session.in_interaction() && !self.owns_preview(app) {
+        } else if app.session.in_interaction() && !self.preview.owns(app) {
             Some("Finish the active edit before applying Recolor Artwork.")
         } else {
             None
-        }
-    }
-
-    fn take_preview(&mut self) -> LivePreview {
-        self.preview_selection = None;
-        std::mem::take(&mut self.preview)
-    }
-
-    fn cancel(&mut self, app: &mut VectorcraftApp) {
-        let owns_preview = self.owns_preview(app);
-        let preview = self.take_preview();
-        if owns_preview {
-            preview.cancel(app);
         }
     }
 }
@@ -331,7 +307,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     // The group is looked for in the document without the preview of a Recolor Artwork this one
     // replaces (which can rename the group), as that dialog's rollback below leaves it.
     let unpreviewed = match &st.interaction {
-        Some(it) if app.color_dialogs.recolor.as_ref().is_some_and(|open| open.owns_preview(app)) => &it.doc,
+        Some(it) if app.color_dialogs.recolor.as_ref().is_some_and(|open| open.preview.owns(app)) => &it.doc,
         _ => &st.doc,
     };
     if let Some(g) = group
@@ -389,7 +365,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let options = HeldOptions { cancel: Some(Box::new(cancelled)), ..HeldOptions::default() };
     let id = open_held_with(app, dialog, confirm, options).ok_or("no window to show Recolor Artwork in")?;
     app.color_dialogs.bind(id, document, profiles);
-    app.color_dialogs.recolor = Some(Open { id, document, reverts, preview: LivePreview::default(), preview_selection: None });
+    app.color_dialogs.recolor = Some(Open { id, document, reverts, preview: LivePreview::default() });
     Ok(Value::Null)
 }
 
@@ -399,8 +375,8 @@ fn cancelled(app: &mut VectorcraftApp) {
     if app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.is_open::<RecolorDialog>())) {
         return;
     }
-    if let Some(mut open) = app.color_dialogs.recolor.take() {
-        open.cancel(app);
+    if let Some(open) = app.color_dialogs.recolor.take() {
+        open.preview.cancel(app);
     }
 }
 
@@ -413,9 +389,9 @@ const NEW_GROUP: &str = "Color Group";
 
 /// Ends an open Recolor Artwork as Cancel ends it: its preview is rolled back and it closes.
 pub(super) fn cancel_open(app: &mut VectorcraftApp) {
-    let Some(mut old) = app.color_dialogs.recolor.take() else { return };
+    let Some(old) = app.color_dialogs.recolor.take() else { return };
     let id = old.id;
-    old.cancel(app);
+    old.preview.cancel(app);
     if let (Some(dialogs), Some(ctx)) = (app.dialogs(), app.ui_ctx.clone()) {
         dialogs.with(|host| {
             host.cancel_by_id(&ctx, id);
@@ -529,9 +505,8 @@ const SAVE_GROUP: &str = "__saveGroup";
 
 /// Cancel the preview, so commands read the art's own colors; the pump runs it again afterwards.
 fn cancel_preview(app: &mut VectorcraftApp) {
-    if let Some(mut open) = app.color_dialogs.recolor.take() {
-        open.cancel(app);
-        app.color_dialogs.recolor = Some(open);
+    if let Some(open) = app.color_dialogs.recolor.as_mut() {
+        std::mem::take(&mut open.preview).cancel(app);
     }
 }
 
@@ -1722,16 +1697,8 @@ pub(super) fn limit_to(dialogs: &craft::ui::shell::WindowDialogs, parent: Dialog
 fn run_preview(app: &mut VectorcraftApp, (on, cmd, params): (bool, &'static str, Value)) {
     let Some(mut open) = app.color_dialogs.recolor.take() else { return };
     if open.problem(app).is_none() {
-        if !open.owns_preview(app) {
-            open.take_preview();
-        }
         // `run` reports a preview that fails on the status line itself.
-        let ran = open.preview.run(app, on, TITLE, cmd, &params).is_some();
-        if !on {
-            open.preview_selection = None;
-        } else if ran {
-            open.preview_selection = app.session.active().and_then(|state| state.interaction.as_ref()).map(|it| Arc::downgrade(&it.selection));
-        }
+        let _ = open.preview.run(app, on, TITLE, cmd, &params);
     }
     app.color_dialogs.recolor = Some(open);
 }
@@ -1990,7 +1957,7 @@ fn confirm(app: &mut VectorcraftApp, fields: &Fields) -> Result<(), String> {
         r?;
     }
     let missing = if d.bool("__newGroup") { Vec::new() } else { swatches_not_found(app, &d) };
-    let preview = app.color_dialogs.recolor.as_mut().map(Open::take_preview).unwrap_or_default();
+    let preview = app.color_dialogs.recolor.as_mut().map(|open| std::mem::take(&mut open.preview)).unwrap_or_default();
     let status_sets = app.ui.status_sets;
     let committed = if d.bool("__newGroup") {
         let colors = group_colors(app, &d, rows(&d).iter().filter(|r| in_group(r) && to_color(r).is_some()));

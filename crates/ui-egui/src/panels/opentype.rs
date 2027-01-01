@@ -564,7 +564,6 @@ mod tests {
         app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 1, "caret": 2}));
         let mut preview = crate::dialogs::preview::LivePreview::default();
         preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap().unwrap();
-        preview.keep_outside_edits(&mut app);
         assert!(text_editing(&app).unwrap().1 > 1);
 
         edit(&mut app, Change::Toggle(Flag::Field(|f| &mut f.small_caps), true)).unwrap();
@@ -593,7 +592,6 @@ mod tests {
             }
             let mut preview = crate::dialogs::preview::LivePreview::default();
             preview.run(&mut app, true, "Format", "text.setStyle", &json!({"ids": [a, b], "leading": 24, "features": ["smcp"]})).unwrap().unwrap();
-            preview.keep_outside_edits(&mut app);
             let flag = Flag::Field(|f| &mut f.small_caps);
             assert_eq!(shown_flag(&app, flag), Some(true));
             if !select_story {
@@ -632,7 +630,6 @@ mod tests {
 
         let mut preview = crate::dialogs::preview::LivePreview::default();
         preview.run(&mut app, true, "Format", "text.setStyle", &json!({"ids": [a, b], "features": ["smcp"]})).unwrap().unwrap();
-        preview.keep_outside_edits(&mut app);
         assert_eq!(shown_flag(&app, flag), Some(true));
         let undo = undo_steps(&app);
 

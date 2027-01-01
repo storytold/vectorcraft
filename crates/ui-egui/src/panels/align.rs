@@ -727,7 +727,8 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     );
 }
 
-/// Runs the Align panel menu command `id`. Returns `None` for commands outside that menu.
+/// Runs the Align panel menu command `id`. Returns `None` for commands outside that menu. A command of
+/// [`measurement_rows`] turns its preference the other way and returns whether it is on.
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
     let prefs = &app.session.prefs;
     let pref = match id {
@@ -738,8 +739,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
         _ => None,
     };
     if let Some((key, on)) = pref {
-        super::transform::set_pref(app, key, !on);
-        return Some(Ok(Value::Null));
+        return Some(crate::prefs_dialog::set_by_command(app, key, !on).map(|()| json!(!on)));
     }
     match id {
         "ui.align.hideOptions" => {

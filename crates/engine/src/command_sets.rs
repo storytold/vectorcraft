@@ -392,6 +392,11 @@ pub fn journaled_file_query(id: &str, params: &Value) -> bool {
     JOURNALED_FILE_QUERIES.contains(&id) && params.get("path").and_then(Value::as_str).is_some_and(|path| !path.trim().is_empty())
 }
 
+/// Reports whether this preference query requests a change to the document's units.
+pub(crate) fn sets_document_units(id: &str, params: &Value) -> bool {
+    id == "prefs.set" && params["documentUnits"] != false && (params["key"] == "unitsGeneral" || params["values"].get("unitsGeneral").is_some())
+}
+
 /// Commands that act on the selection and take `ids` by selecting them first (`select.set`, with
 /// its checks), then running as on the selection: the result and the selection afterwards are the
 /// menu command's (#2130).

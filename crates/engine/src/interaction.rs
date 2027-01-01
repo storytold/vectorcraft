@@ -130,8 +130,9 @@ pub struct Interaction {
     pub(crate) tool_joined: bool,
     /// A replaced or canceled preview restores these new-art paints from before the interaction.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
-    /// A preview or direct command gave `defaultsOnly: true`: every later preview and a cancel put
-    /// `paint` back, whichever preview is the latest.
+    /// A preview or direct command gave `defaultsOnly: true`, or a command from outside a dialog chose
+    /// paints for new art alone: every later preview and a cancel put `paint` back, whichever preview
+    /// is the latest.
     pub(crate) used_defaults_only: bool,
     /// A Flood Fill Artboards preview ran: a cancel puts `paint` back and does not take the
     /// selection's appearance as the new-art paints.
@@ -336,9 +337,11 @@ impl Interaction {
         self.preview_defaults_only = false;
     }
 
-    /// Tentative new-art paints restored when this preview is canceled or its scope is rolled back.
+    /// Returns the paints to restore when this preview is canceled or its scope is rolled back.
+    /// A dialog's live preview restores its starting paints with changes made by outside commands.
     pub(crate) fn canceled_paint(&self, tool_paints: bool, new_art_basic: bool) -> Option<vectorcraft_tools::PaintDefaults> {
-        (tool_paints
+        (self.dialog_preview
+            || tool_paints
             || self.tool_paints
             || self.used_defaults_only
             || self.preserve_paint_on_cancel
@@ -399,6 +402,11 @@ pub(crate) struct HeldInteraction {
     /// The new-art paints when the command began: a change the command makes to them stays when
     /// the interaction's next preview or a cancel puts back the paints it began with.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
+    /// The New Art Has Basic Appearance preference, drawing mode and Draw Inside target when the command began.
+    pub(crate) new_art_settings: (bool, crate::DrawMode, Option<NodeId>),
+    /// The new-art paints on show with a dialog's live preview, which can have given new art an effect or a fill.
+    /// `paint` has none of them, and they come back with the preview.
+    pub(crate) shown_paint: Option<vectorcraft_tools::PaintDefaults>,
     /// New art had the weight that steps of the preview gave it ([`Interaction::new_art_weight`]): the command runs with
     /// the one from before them, and the preview on show again gives it back.
     pub(crate) weight_set_aside: bool,
@@ -411,6 +419,9 @@ pub(crate) struct HeldInteraction {
     pub(crate) undo_grouped: bool,
     /// The command returned an error.
     pub(crate) refused: bool,
+    /// [`crate::DocState::selections`] when the command began: it is the same after a command that left the selection
+    /// alone.
+    pub(crate) selections: u64,
 }
 
 /// The character settings for new type when an undo group or scope began.
@@ -508,6 +519,11 @@ impl ViewState {
         if now.isolation != self.isolation {
             it.isolation = now.isolation;
         }
+    }
+
+    /// Whether new art in `st` still goes where it went before a command: into the same layer and isolated group.
+    pub(crate) fn places_alike(&self, st: &crate::DocState) -> bool {
+        self.active_layer == st.active_layer && self.isolation == st.isolation
     }
 
     /// Puts the settings for new type that a preview showed back on show, unless a command changed

@@ -90,17 +90,14 @@ fn another_edit_in_progress_is_not_previewed_canceled_or_committed() {
 #[test]
 fn an_edit_that_replaces_the_preview_in_its_interaction_is_left_alone() {
     let (good, other_fill) = (json!({"color": "#00a000"}), json!({"color": "#a00000"}));
-    for (first, marked) in [(good.clone(), false), (good.clone(), true), (json!({"color": true}), false), (json!({"color": true}), true)] {
-        let case = format!("first preview {first}, outside edits kept: {marked}");
+    for first in [good.clone(), json!({"color": true})] {
+        let case = format!("first preview {first}");
         let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
         app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
         let mut preview = LivePreview::default();
         let answer = preview.run(&mut app, true, "Fill Color", "paint.setFill", &first).expect("the preview ran");
         assert_eq!(answer.is_ok(), first == good, "{case}");
-        if marked {
-            preview.keep_outside_edits(&mut app);
-        }
 
         app.session.preview("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
         let other = app.session.doc().unwrap().doc.clone();
@@ -144,6 +141,76 @@ fn an_edit_of_the_same_command_with_other_values_is_left_alone() {
     preview.cancel(&mut app);
     assert!(app.session.in_interaction(), "Cancel ended the other edit");
     assert_eq!(app.session.doc().unwrap().doc, other, "Cancel rolled the other edit back");
+}
+
+/// A command from outside the dialog while its preview shows is an undo step of its own, and the dialog previews again
+/// on the drawing and the selection that command left. Cancel, turning Preview off and OK keep that step, and Undo takes
+/// it back alone.
+#[test]
+fn a_command_from_outside_during_a_preview_is_a_step_of_its_own_that_stays() {
+    let shift = json!({"dx": 30, "dy": 0});
+    let drawing = |app: &crate::VectorcraftApp| {
+        let state = app.session.doc().unwrap();
+        (state.doc.clone(), state.history.undo.len())
+    };
+    for ending in ["Cancel", "Preview off", "OK"] {
+        let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+        let (one, steps) = drawing(&app);
+        let mut preview = LivePreview::default();
+        assert!(matches!(preview.run(&mut app, true, "Move", "object.move", &shift), Some(Ok(_))));
+        assert_ne!(drawing(&app).0, one, "{ending}: the preview shows");
+
+        app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 50, "height": 50})).unwrap();
+        let both = drawing(&app);
+        assert_eq!(both.1, steps + 1, "{ending}: the rectangle is a step of its own");
+        assert!(preview.owns(&app), "{ending}");
+        assert!(matches!(preview.run(&mut app, true, "Move", "object.move", &shift), Some(Ok(_))), "{ending}: the dialog previews again");
+        assert_ne!(drawing(&app).0, both.0, "{ending}: the preview shows over the new rectangle");
+
+        match ending {
+            "Cancel" => preview.cancel(&mut app),
+            "Preview off" => assert!(preview.run(&mut app, false, "Move", "object.move", &shift).is_none()),
+            _ => {
+                preview.commit(&mut app, "object.move", shift.clone()).unwrap();
+                assert_eq!(drawing(&app).1, steps + 2, "OK records one step");
+                app.run("edit.undo", json!({})).unwrap();
+            }
+        }
+        assert!(!app.session.in_interaction(), "{ending}");
+        assert_eq!(drawing(&app), both, "{ending} took the new rectangle away");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(drawing(&app), (one, steps), "{ending}: Undo takes back the rectangle alone");
+    }
+}
+
+/// A command from outside the dialog that chooses another layer or another fill for new art leaves the document and the
+/// selection as they were. The dialog previews again with that choice, and OK records the art that was on show.
+#[test]
+fn a_layer_and_a_fill_chosen_during_a_preview_show_before_ok() {
+    let square = json!({"x": 10, "y": 10, "width": 50, "height": 50});
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let first = app.session.doc().unwrap().doc.layers[0].id;
+    app.run("layer.new", json!({})).unwrap();
+    let art = |app: &crate::VectorcraftApp| app.session.doc().unwrap().doc.children(Some(first)).unwrap().clone();
+    let mut preview = LivePreview::default();
+    assert!(matches!(preview.run(&mut app, true, "Square", "shape.rectangle", &square), Some(Ok(_))));
+    let mut shown = art(&app);
+    assert!(shown.is_empty(), "the square shows in the new layer");
+
+    for (command, params) in [("layer.setCurrent", json!({"id": first.0})), ("paint.setFill", json!({"color": "#00a000"}))] {
+        app.run(command, params).unwrap();
+        assert!(matches!(preview.run(&mut app, true, "Square", "shape.rectangle", &square), Some(Ok(_))), "{command}: the dialog previews again");
+        let now = art(&app);
+        assert_ne!(now, shown, "{command}");
+        shown = now;
+    }
+    assert!(preview.run(&mut app, true, "Square", "shape.rectangle", &square).is_none(), "nothing changed since");
+    preview.commit(&mut app, "shape.rectangle", square).unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(art(&app), shown, "OK records the square on show");
 }
 
 /// OK without a running preview keeps typing in progress as its own step and then runs the command, instead of
@@ -190,41 +257,36 @@ fn a_dialog_preview_keeps_the_typing_and_shows_its_warning() {
 
 /// Undo while a dialog previews takes back the step before the dialog, not the preview: the preview is canceled,
 /// never recorded, so Redo brings back that step and not the dialog's values; the dialog then previews again from
-/// the result. The same holds when the dialog keeps outside edits as their own steps.
+/// the result.
 #[test]
 fn undo_and_redo_during_a_preview_leave_its_values_unrecorded() {
     let green = json!({"color": "#00a000"});
-    for marked in [false, true] {
-        let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-        let one = app.session.doc().unwrap().doc.clone();
-        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
-        let two = app.session.doc().unwrap().doc.clone();
-        let mut preview = LivePreview::default();
-        assert!(matches!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &green), Some(Ok(_))));
-        if marked {
-            preview.keep_outside_edits(&mut app);
-        }
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    let one = app.session.doc().unwrap().doc.clone();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    let two = app.session.doc().unwrap().doc.clone();
+    let mut preview = LivePreview::default();
+    assert!(matches!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &green), Some(Ok(_))));
 
-        app.session.execute("edit.undo", &json!({})).unwrap();
-        assert!(!app.session.in_interaction(), "marked {marked}: Undo canceled the preview");
-        let st = app.session.doc().unwrap();
-        assert_eq!(st.doc, one, "marked {marked}: Undo took back the second rectangle");
-        assert_ne!(st.history.redo.last().map(|h| h.label.as_str()), Some("Fill Color"), "marked {marked}");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert!(!app.session.in_interaction(), "Undo canceled the preview");
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.doc, one, "Undo took back the second rectangle");
+    assert_ne!(st.history.redo.last().map(|h| h.label.as_str()), Some("Fill Color"));
 
-        app.session.execute("edit.redo", &json!({})).unwrap();
-        assert_eq!(app.session.doc().unwrap().doc, two, "marked {marked}: Redo brought back the rectangle without the fill");
+    app.session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(app.session.doc().unwrap().doc, two, "Redo brought back the rectangle without the fill");
 
-        assert!(matches!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &green), Some(Ok(_))), "marked {marked}");
-        assert_ne!(app.session.doc().unwrap().doc, two, "marked {marked}: the dialog previews again");
-        preview.cancel(&mut app);
-        assert_eq!(app.session.doc().unwrap().doc, two, "marked {marked}");
-    }
+    assert!(matches!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &green), Some(Ok(_))));
+    assert_ne!(app.session.doc().unwrap().doc, two, "the dialog previews again");
+    preview.cancel(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, two);
 }
 
-/// An engine save writes the confirmed document and leaves tentative edits on show on the dialog's next pass.
-/// Cancel restores the saved document and keeps its dates.
+/// An engine save writes the confirmed document, and the dialog previews again on its next pass. Cancel restores the
+/// saved document and keeps its dates.
 #[test]
 fn a_save_during_a_preview_writes_the_confirmed_document() {
     let folder = vectorcraft_testkit::TempDir::new("dialog-preview-save");
@@ -236,7 +298,6 @@ fn a_save_during_a_preview_writes_the_confirmed_document() {
     let mut preview = LivePreview::default();
     let fill = json!({"color": "#00a000"});
     assert!(matches!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &fill), Some(Ok(_))));
-    app.session.execute("object.move", &json!({"ids": [rect], "dx": 37, "dy": 0})).unwrap();
     let node = |app: &crate::VectorcraftApp| app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(rect)).cloned();
     let shown = node(&app);
 
@@ -244,10 +305,9 @@ fn a_save_during_a_preview_writes_the_confirmed_document() {
     let written = std::fs::read_to_string(&path).unwrap().to_ascii_lowercase();
     assert!(written.contains("123456"), "the confirmed fill is written");
     assert!(!written.contains("00a000"), "the previewed fill is not written");
-    assert!(app.session.in_interaction(), "the preview goes on");
-    assert_eq!(node(&app), shown, "the preview stays on show");
-    assert!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &fill).is_none(), "save dates do not rerun the preview");
-    assert_eq!(node(&app), shown, "the next pass keeps the tentative move");
+    assert!(preview.owns(&app), "the dialog's interaction goes on");
+    assert!(matches!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &fill), Some(Ok(_))), "the dialog previews again");
+    assert_eq!(node(&app), shown, "the preview is on show again");
     assert!(app.session.doc().unwrap().is_dirty(), "the preview is not saved");
 
     assert_eq!(app.session.doc().unwrap().doc.metadata.modified, Some(1_700_000_000), "the preview on show has the written date");
@@ -284,7 +344,7 @@ fn the_apps_save_during_a_preview_writes_the_confirmed_document() {
     assert!(app.session.doc().unwrap().is_dirty(), "the preview is not saved");
 }
 
-/// A save that names an artboard added only by the preview is refused and leaves the preview and its edits on show.
+/// A save that names an artboard added only by the preview is refused and leaves the preview on show.
 #[test]
 fn a_save_refused_against_the_confirmed_artboards_keeps_the_preview() {
     let folder = vectorcraft_testkit::TempDir::new("dialog-preview-refused-save");
@@ -296,7 +356,6 @@ fn a_save_refused_against_the_confirmed_artboards_keeps_the_preview() {
     let mut preview = LivePreview::default();
     let artboard = json!({"x": 500, "y": 0, "width": 100, "height": 100});
     assert!(matches!(preview.run(&mut app, true, "New Artboard", "artboard.new", &artboard), Some(Ok(_))));
-    app.session.execute("object.move", &json!({"dx": 25})).unwrap();
     let shown = app.session.doc().unwrap().doc.clone();
     assert_eq!(shown.artboards.len(), 2);
 
@@ -412,6 +471,7 @@ fn check_background_save_dates(edit_during_write: bool) {
     assert_eq!(dates(&saved), (Some(date), Some(date)));
     assert_eq!(dates(&app.session), dates(&saved));
     assert!(app.session.doc().unwrap().is_dirty(), "the live fill is still a preview");
+    assert!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &fill).is_none(), "the written dates do not rerun the preview");
     assert!(bookmarked(&app.session, &bookmarks), "the bookmarks stay on the stamped states during the preview");
     preview.cancel(&mut app);
     assert!(bookmarked(&app.session, &bookmarks));

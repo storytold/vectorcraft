@@ -911,10 +911,7 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
     let id = dialogs.with(|h| h.open(dialog));
     // A picker the open replaced leaves its preview behind: end it.
     if let Some(at) = app.color_dialogs.pickers.iter().position(|open| open.id == id) {
-        let retired = app.color_dialogs.pickers.remove(at);
-        if retired.target.in_active_document(app) {
-            let _ = app.session.cancel_interaction();
-        }
+        app.color_dialogs.pickers.remove(at).preview.cancel(app);
     }
     // A color the opener gave is written also when it is left as it is.
     let unchanged = if p.get("color").is_some() { Unchanged::Write } else { unchanged };
@@ -963,10 +960,7 @@ pub(crate) fn open_for_search_replace(app: &mut VectorcraftApp, row_id: u64, is_
     }
     let id = dialogs.with(|h| h.open(dialog));
     if let Some(at) = app.color_dialogs.pickers.iter().position(|open| open.id == id) {
-        let retired = app.color_dialogs.pickers.remove(at);
-        if retired.target.in_active_document(app) {
-            let _ = app.session.cancel_interaction();
-        }
+        app.color_dialogs.pickers.remove(at).preview.cancel(app);
     }
     app.color_dialogs.pickers.push(Open {
         id,
@@ -1010,10 +1004,7 @@ pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry: u64, color
     }
     let id = dialogs.with(|h| h.open(dialog));
     if let Some(at) = app.color_dialogs.pickers.iter().position(|open| open.id == id) {
-        let retired = app.color_dialogs.pickers.remove(at);
-        if retired.target.in_active_document(app) {
-            let _ = app.session.cancel_interaction();
-        }
+        app.color_dialogs.pickers.remove(at).preview.cancel(app);
     }
     app.color_dialogs.pickers.push(Open {
         id,
@@ -2035,8 +2026,6 @@ fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor, swat
         _ => "Fill Color",
     };
     open.preview.run(app, true, label, cmd, &params);
-    // Commands from outside the picker, such as Assign Profile, run as undo steps of their own while the preview shows.
-    open.preview.keep_outside_edits(app);
 }
 
 /// The solid `paint` as the document has it now: in its swatch's current color while the document

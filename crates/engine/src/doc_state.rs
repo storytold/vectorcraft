@@ -195,7 +195,8 @@ pub struct DocState {
     /// moves. Not a dirty flag: see [`DocState::is_dirty`].
     pub revision: u64,
     /// Increments each time the selection is set through [`crate::Session::select`] and the other
-    /// selection entries, even when it ends as it was. Not saved, not undoable.
+    /// selection entries, even when it ends as it was. A command that puts back the selection it found
+    /// (one that draws with `select: false`) puts back this count too. Not saved, not undoable.
     pub selections: u64,
     /// The document as last saved (or opened). Structural sharing makes "unchanged" a pointer
     /// comparison, and undoing back to the saved state counts as clean.

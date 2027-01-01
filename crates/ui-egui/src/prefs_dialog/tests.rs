@@ -147,6 +147,71 @@ fn an_open_window_shows_a_switch_set_outside_it() {
     assert!(!a.session.prefs.interpolate_control_points);
 }
 
+/// A preference that changes outside the open window shows in its row, however it was set, and OK does not write it back.
+/// A command run straight on the session shows from the next pass on. A row edited in the window keeps its edit, which OK
+/// writes.
+#[test]
+fn an_open_window_shows_preferences_set_outside_it() {
+    type Change = fn(&mut VectorcraftApp, Value);
+    let mut a = app();
+    // `command.batch` runs with a document open.
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    open(&mut a, Some("General"));
+    set_field(&mut a, "constrainAngle", json!(30)).unwrap();
+    let changes: [(&str, Change); _] = [
+        ("one preference", |a, params| {
+            a.run("prefs.set", params).unwrap();
+        }),
+        ("several preferences", |a, params| {
+            a.run("prefs.set", json!({"values": {"keyboardIncrement": params["value"], "constrainAngle": 45}})).unwrap();
+        }),
+        ("a batch", |a, params| {
+            a.run("command.batch", json!({"commands": [{"command": "prefs.set", "params": params}]})).unwrap();
+        }),
+        ("the session", |a, params| {
+            a.session.execute("prefs.set", &params).unwrap();
+            let ctx = a.ui_ctx.clone().expect("a window context");
+            frame(a, &ctx);
+        }),
+    ];
+    for (value, (how, change)) in (3..).zip(changes) {
+        change(&mut a, json!({"key": "keyboardIncrement", "value": value}));
+        assert!(same(&field(&a, "keyboardIncrement"), &json!(value)), "{how}: {}", field(&a, "keyboardIncrement"));
+        assert!(!a.prefs.as_ref().unwrap().edited("keyboardIncrement"), "{how}: OK has nothing to write");
+        assert!(same(&field(&a, "constrainAngle"), &json!(30)), "{how}: {}", field(&a, "constrainAngle"));
+    }
+    // OK reads what changed since the last pass too.
+    a.session.execute("prefs.set", &json!({"key": "keyboardIncrement", "value": 9})).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!((a.session.prefs.keyboard_increment, a.session.prefs.constrain_angle), (9.0, 30.0));
+}
+
+/// Units ▸ General shows the open document's units, and the UI-only rows their settings, also when a command changes them
+/// while the window is open. OK writes none of them back, and a row edited in the window keeps its edit.
+#[test]
+fn an_open_window_shows_units_and_view_switches_set_outside_it() {
+    let mut a = app();
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    a.run("document.setUnits", json!({"units": "points"})).unwrap();
+    set_ui_rows(&mut a, (true, false, true));
+    open(&mut a, Some("Units"));
+    a.run("document.setUnits", json!({"units": "inches"})).unwrap();
+    for id in ["view.smartGuides", "view.snapToGrid", "window.taskBar"] {
+        a.run(id, json!({})).unwrap();
+    }
+    assert_eq!(ui_rows(&a), (false, true, false));
+    let rows = ["unitsGeneral", "__smartGuides", "__snapToGrid", "__taskBar"];
+    assert_eq!(rows.map(|key| field(&a, key)), [json!("inches"), json!(false), json!(true), json!(false)]);
+    assert_eq!(rows.map(|key| a.prefs.as_ref().unwrap().edited(key)), [false; 4], "OK has nothing to write");
+
+    set_field(&mut a, "unitsGeneral", json!("picas")).unwrap();
+    a.run("document.setUnits", json!({"units": "pixels"})).unwrap();
+    assert_eq!(field(&a, "unitsGeneral"), json!("picas"), "the edited row keeps its value");
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.active().unwrap().doc.units, vectorcraft_doc::Unit::Picas);
+    assert_eq!(ui_rows(&a), (false, true, false));
+}
+
 /// A tool's settings are saved together: a refused value leaves the others as they were, in the preferences in use and in
 /// those the host writes, and asks for no save.
 #[test]
@@ -609,25 +674,25 @@ fn automatic_render_threads_is_a_box_over_the_threads_field() {
     assert_eq!(a.session.prefs.render_threads, -1);
 }
 
-/// Turning Automatic Render Threads off and on again leaves a count a command set while the window is open.
+/// A count a command sets while the window is open turns Automatic Render Threads off there, and Apply leaves the count.
+/// Turning Automatic on again in the window makes Apply write -1.
 #[test]
-fn automatic_render_threads_round_trip_preserves_a_command_change() {
+fn a_command_that_sets_render_threads_turns_automatic_off_in_the_open_window() {
     use craft::ui::patterns::preferences::PrefValue;
     let mut a = app();
     open(&mut a, Some("Performance"));
     // The automatic count as an explicit value: the process-wide count other tests read stays the same.
     let threads = vectorcraft_render::default_threads().min(64);
     a.run("prefs.set", json!({"key": "renderThreads", "value": threads})).unwrap();
-    assert_eq!(a.session.prefs.render_threads, i32::from(threads));
-    assert!(same(&field(&a, "renderThreads"), &json!(-1)));
-
-    set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(false));
+    let rows = threads_rows(&mut a);
+    let left = apply(&mut a).map(|()| a.session.prefs.render_threads);
     set_in_window(&mut a, controls::AUTO_THREADS_KEY, PrefValue::Bool(true));
-    let applied = apply(&mut a);
+    let automatic = apply(&mut a).map(|()| a.session.prefs.render_threads);
     vectorcraft_render::set_default_threads(None);
 
-    applied.unwrap();
-    assert_eq!(a.session.prefs.render_threads, i32::from(threads));
+    assert_eq!(rows, (false, true, i64::from(threads)));
+    assert_eq!(left, Ok(i32::from(threads)));
+    assert_eq!(automatic, Ok(-1));
 }
 
 /// Turning Automatic Render Threads off and on again leaves a count a command set after it was turned off.

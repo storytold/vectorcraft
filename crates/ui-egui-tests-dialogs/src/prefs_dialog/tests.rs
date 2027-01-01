@@ -48,6 +48,10 @@ fn a_toggle_command_changes_its_row_in_the_open_window() {
         ("ui.gradient.contourType", "showContourGradient"),
         ("ui.align.outsideEdgeButtons", "alignOutsideEdges"),
         ("ui.align.pushTogetherButtons", "alignPushTogether"),
+        ("ui.align.usePreviewBounds", "usePreviewBounds"),
+        ("ui.align.opticalCenters", "alignOpticalCenters"),
+        ("ui.align.glyphBoundsPoint", "alignGlyphBoundsPoint"),
+        ("ui.align.glyphBoundsArea", "alignGlyphBoundsArea"),
         ("type.eastAsianOptions", "showEastAsianOptions"),
         ("type.indicOptions", "showIndicOptions"),
         ("view.preciseCursors", "usePreciseCursors"),
@@ -731,22 +735,26 @@ fn preferences_opens_at_its_compact_size_with_visible_footer() {
     }
 }
 
-/// Picking the folder already shown overrides a later `prefs.set` when OK saves. Canceling the picker keeps the `prefs.set` value.
+/// A folder picked in the row overrides the one a `prefs.set` gives while the window is open, before the pick or after it,
+/// also when the row showed that folder already. Canceling the picker keeps the `prefs.set` value, which the row shows.
 #[test]
-fn browsing_for_the_draft_folder_overrides_a_later_prefs_set() {
+fn browsing_for_a_folder_overrides_a_prefs_set_made_while_the_window_is_open() {
     let key = "fontsFolder";
     let original = temp_folder("browse-draft-fonts");
     let other = temp_folder("browse-external-fonts");
     let original_path = original.to_str().unwrap();
     let other_path = other.to_str().unwrap();
-    for canceled in [true, false] {
+    let set = |a: &mut VectorcraftApp, path: &str| a.run("prefs.set", json!({"key": key, "value": path})).unwrap();
+    for (set_first, canceled) in [(true, true), (true, false), (false, true), (false, false)] {
         let mut a = app();
         let picker = crate::tests::picks::scripted(&mut a);
-        a.run("prefs.set", json!({"key": key, "value": original_path})).unwrap();
+        set(&mut a, original_path);
         open(&mut a, Some("Type"));
-        a.run("prefs.set", json!({"key": key, "value": other_path})).unwrap();
+        if set_first {
+            set(&mut a, other_path);
+        }
         let (browse, _) = folder_row(&mut a, key, "Additional Fonts Folder");
-        assert_eq!(field(&a, key), json!(original_path));
+        assert_eq!(field(&a, key), json!(if set_first { other_path } else { original_path }));
         act(&mut a, browse, egui::accesskit::Action::Click);
         let expected = if canceled {
             picker.cancel();
@@ -756,8 +764,12 @@ fn browsing_for_the_draft_folder_overrides_a_later_prefs_set() {
             original_path
         };
         settled_tree(&mut a);
+        if !set_first {
+            set(&mut a, other_path);
+        }
+        assert_eq!(field(&a, key), json!(expected), "set first: {set_first}, canceled: {canceled}");
         confirm(&mut a).unwrap();
-        assert_eq!(a.session.prefs.to_json()[key], json!(expected), "canceled: {canceled}");
+        assert_eq!(a.session.prefs.to_json()[key], json!(expected), "set first: {set_first}, canceled: {canceled}");
     }
     let _ = std::fs::remove_dir_all(&original);
     let _ = std::fs::remove_dir_all(&other);

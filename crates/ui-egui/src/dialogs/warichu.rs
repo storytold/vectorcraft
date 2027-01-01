@@ -402,8 +402,6 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let (cmd, p) = crate::panels::character::format_command(&open.target, Value::Object(p));
     // A refused preview is reported on the status line.
     let _ = open.preview.run(app, on, tl!("Warichu Settings"), cmd, &p);
-    // Commands from outside the dialog run as undo steps of their own while the preview shows.
-    open.preview.keep_outside_edits(app);
     app.warichu = Some(open);
 }
 

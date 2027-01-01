@@ -152,7 +152,6 @@ pub(super) fn run(app: &mut VectorcraftApp, option: &SelectionOption, params: &V
         Setting::Switch { key, on } => (key, json!(!on(prefs))),
     };
     if key == BOX_RULE && value == prefs.marquee_selection.as_str() {
-        crate::prefs_dialog::show_saved(app, key, &value);
         return Ok(value);
     }
     save_preference(app, key, value)
@@ -166,11 +165,9 @@ pub(super) fn takes_no_parameters(id: &str, params: &Value) -> Result<(), String
     Ok(())
 }
 
-/// Sets the preference `key` to `value`, keeps it with the saved preferences, and returns it. The open Preferences window
-/// shows it, except in a row edited there, which keeps the edit.
+/// Sets the preference `key` to `value`, keeps it with the saved preferences, and returns it.
 pub(super) fn save_preference(app: &mut VectorcraftApp, key: &str, value: Value) -> Result<Value, String> {
     app.run("prefs.set", json!({ "key": key, "value": value }))?;
     crate::prefs_dialog::snapshot(app);
-    crate::prefs_dialog::show_saved(app, key, &value);
     Ok(value)
 }

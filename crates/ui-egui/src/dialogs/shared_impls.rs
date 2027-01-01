@@ -9,11 +9,11 @@ impl HostRecords for VectorcraftApp {
         &mut self.canvas.artboard_thumbs
     }
 
-    fn char_style_preview_mut(&mut self) -> &mut vectorcraft_ui_dialogs::char_style_options::Preview {
+    fn char_style_preview_mut(&mut self) -> &mut vectorcraft_ui_dialogs::preview::LivePreview {
         &mut self.char_style_preview
     }
 
-    fn para_style_preview_mut(&mut self) -> &mut vectorcraft_ui_dialogs::char_style_options::Preview {
+    fn para_style_preview_mut(&mut self) -> &mut vectorcraft_ui_dialogs::preview::LivePreview {
         &mut self.para_style_preview
     }
 

@@ -712,24 +712,36 @@ mod tests {
     }
 
     /// While the dialog previews, its own edit of the effect is on show and the effect it read is the confirmed one: OK
-    /// is not refused over its own preview. A command run meanwhile runs inside the preview, which OK replaces.
+    /// is not refused over its own preview. A command run meanwhile records its own undo step in the confirmed drawing:
+    /// OK is refused over a Zig Zag that took the Roughen's place, and the Zig Zag stays.
     #[test]
     fn ok_with_preview_on_leaves_a_replacement_of_another_kind_alone() {
-        let mut app = app();
-        let node = roughened(&mut app);
-        let history = steps(&app);
-        app.run("effect.dialog", json!({"effect": "distort.roughen", "index": 0, "item": null})).unwrap();
-        set(&mut app, "size", json!(20));
-        set(&mut app, "preview", json!(true));
-        effect_frame(&mut app);
-        assert_eq!(params(&app, node)["size"], 20.0, "the preview shows the dialog's size");
-        replace_first_effect(&mut app, node, "distort.zigZag", json!({"size": 7}));
-        effect_frame(&mut app);
-        ok(&mut app);
-        assert!(app.effect_dialog_id().is_none(), "OK was refused over the dialog's own preview: {}", app.ui.status);
-        let after = effects_of(&app, node, None);
-        assert_eq!((after[0].id.as_str(), after[0].params["size"].as_f64(), after.len()), ("distort.roughen", Some(20.0), 1));
-        assert_eq!(steps(&app), history + 1);
+        for replaced in [false, true] {
+            let mut app = app();
+            let node = roughened(&mut app);
+            let history = steps(&app);
+            app.run("effect.dialog", json!({"effect": "distort.roughen", "index": 0, "item": null})).unwrap();
+            set(&mut app, "size", json!(20));
+            set(&mut app, "preview", json!(true));
+            effect_frame(&mut app);
+            assert_eq!(params(&app, node)["size"], 20.0, "the preview shows the dialog's size");
+            if replaced {
+                replace_first_effect(&mut app, node, "distort.zigZag", json!({"size": 7}));
+            }
+            effect_frame(&mut app);
+            ok(&mut app);
+            let after = effects_of(&app, node, None);
+            let after = (after.len(), after[0].id.as_str(), after[0].params["size"].as_f64());
+            if replaced {
+                assert!(asks_to_reopen(&app), "{}", app.ui.status);
+                assert_eq!(after, (1, "distort.zigZag", Some(7.0)), "Roughen's dialog took the Zig Zag away");
+                assert_eq!(steps(&app), history + 2, "the removal and the Zig Zag are undo steps of their own");
+            } else {
+                assert!(app.effect_dialog_id().is_none(), "OK was refused over the dialog's own preview: {}", app.ui.status);
+                assert_eq!(after, (1, "distort.roughen", Some(20.0)));
+                assert_eq!(steps(&app), history + 1);
+            }
+        }
     }
 
     /// An effect or an object that is gone refuses OK with the same request to reopen, and a changed selection does not
@@ -807,26 +819,24 @@ mod tests {
         }
     }
 
-    /// A dialog opened on an effect that only another dialog's preview shows reads its rows from that preview, which
-    /// opening it cancels: the confirmed drawing has a Zig Zag at that place, and OK leaves it alone.
+    /// A dialog opened on an effect while another dialog previews new values of it reads its rows from that preview, which
+    /// opening it cancels: the confirmed effect has values that this dialog never showed, and OK leaves it alone.
     #[test]
     fn ok_leaves_the_confirmed_effect_alone_after_opening_on_an_effect_of_a_canceled_preview() {
         let mut app = app();
-        let node = rect(&mut app, 10);
-        app.run("effect.apply", json!({"ids": [node], "effect": "distort.zigZag", "item": null, "params": {"size": 7}})).unwrap();
-        app.run("select.set", json!({"ids": [node]})).unwrap();
-        let zig_zag = effects_of(&app, node, None);
-        // A new Roughen previews after the Zig Zag, and a command inside the preview moves it to the front.
-        assert_eq!(app.run("effect.dialog", json!({"effect": "distort.roughen"})).unwrap(), Value::Null);
+        let node = roughened(&mut app);
+        let confirmed = effects_of(&app, node, None);
+        app.run("effect.dialog", json!({"effect": "distort.roughen", "index": 0, "item": null})).unwrap();
+        set(&mut app, "size", json!(9));
         set(&mut app, "preview", json!(true));
         effect_frame(&mut app);
-        app.run("effect.move", json!({"ids": [node], "from": 1, "to": 0, "fromItem": null})).unwrap();
-        assert_eq!(effects_of(&app, node, None)[0].id, "distort.roughen", "the preview shows the Roughen first");
+        assert_eq!(params(&app, node)["size"], 9.0, "the preview shows the first dialog's size");
         app.run("effect.dialog", json!({"effect": "distort.roughen", "index": 0, "item": null})).unwrap();
-        assert_eq!(effects_of(&app, node, None), zig_zag, "opening the second dialog cancels the first one's preview");
-        set(&mut app, "size", json!(20));
+        assert_eq!(number(&mut app, "size"), Some(9.0), "the second dialog opens with the size on show");
+        assert_eq!(effects_of(&app, node, None), confirmed, "opening the second dialog cancels the first one's preview");
+        set(&mut app, "detail", json!(20));
         ok(&mut app);
-        assert_eq!(effects_of(&app, node, None), zig_zag, "the dialog of a Roughen that is gone changed the Zig Zag");
+        assert_eq!(effects_of(&app, node, None), confirmed, "OK changed an effect whose values the dialog never showed");
         assert!(asks_to_reopen(&app), "{}", app.ui.status);
     }
 
@@ -954,8 +964,7 @@ mod tests {
     }
 
     /// A replacement that was undone before OK refuses nothing, also when a frame ran on the replacement and the
-    /// confirm comes before the next frame, alone or as a set's `action`. Preview is off: with it on, the replacement
-    /// would run inside the preview and undo would change the confirmed drawing.
+    /// confirm comes before the next frame, alone or as a set's `action`.
     #[test]
     fn a_control_confirm_of_the_3d_dialog_after_a_replacement_was_undone_is_taken() {
         use craft::ui::dialog::StackDialog as _;

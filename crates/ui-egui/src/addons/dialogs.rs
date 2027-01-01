@@ -253,10 +253,6 @@ fn pump_commit(app: &mut VectorcraftApp) {
                 Some(Err(error.clone()))
             }
         };
-        // Edit Points Only previews a selection, which an outside command (Clear) has to see as shown.
-        if spec.command != super::select::points_only::COMMAND {
-            preview.keep_outside_edits(app);
-        }
         app.addon_dialogs.preview = preview;
         if tracks_preview_error {
             match &answer {
