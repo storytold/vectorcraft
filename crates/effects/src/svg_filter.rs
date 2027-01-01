@@ -1155,13 +1155,23 @@ fn names_current_color(a: &roxmltree::Attribute) -> bool {
 
 /// Does filter element `n` look different outside its document: does an element of the filter
 /// have a `class` or use `currentColor`, can the document's style sheets (`styles`, [`Styles::of`]
-/// its document) reach it, or does an ancestor set `color-interpolation-filters` or a `style`?
+/// its document) reach it, or does an ancestor set `color-interpolation-filters` or a `style` other than
+/// `display`?
 pub fn depends_on_styles(n: roxmltree::Node, styles: &Styles) -> bool {
     styles.reach_filters
         || n.descendants().filter_map(|e| e.attribute("id")).any(|id| styles.ids.contains(id))
         || n.descendants().any(|e| e.attributes().any(|a| styles.attrs.contains(a.name())))
         || n.descendants().any(|e| e.attribute("class").is_some() || e.attributes().any(|a| names_current_color(&a)))
-        || n.ancestors().skip(1).any(|a| a.attribute("color-interpolation-filters").is_some() || a.attribute("style").is_some())
+        || n.ancestors()
+            .skip(1)
+            .any(|a| a.attribute("color-interpolation-filters").is_some() || a.attribute("style").is_some_and(|style| !sets_only_display(style)))
+}
+
+/// Does `style`, the value of a `style` attribute, set nothing but `display`? A filter in an undisplayed
+/// element works as it does in another (<https://www.w3.org/TR/SVG11/filters.html#FilterElement>).
+fn sets_only_display(style: &str) -> bool {
+    let sets_display = |declaration: &str| declaration.split_once(':').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("display"));
+    style.split(';').all(|declaration| declaration.trim().is_empty() || sets_display(declaration))
 }
 
 /// The SVG filters of SVG document `doc` (read from `text`) that [`check`] takes, as (name, the

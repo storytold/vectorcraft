@@ -200,6 +200,30 @@ fn uses_the_symbol_cant_stand_for_stay_art() {
     assert_similar(&render_artboard(&d), &resvg_render(&svg(body), 200, 120), 24.0, 0.003);
 }
 
+/// A clip path on a `<use>` that cuts the symbol's art only between its corners stays, and the art is no
+/// instance. One that leaves all of the art is left out.
+#[test]
+fn a_clip_path_on_a_use_stays_when_it_cuts_the_art_between_its_corners() {
+    for (case, clip, instances) in [
+        ("a hole", r#"<path clip-rule="evenodd" d="M0 0H60V60H0Z M20 20H40V40H20Z"/>"#, 0),
+        ("a notch", r#"<path d="M0 0H25V30H35V0H60V60H0Z"/>"#, 0),
+        ("a gap between two shapes", r#"<rect width="25" height="60"/><rect x="35" width="25" height="60"/>"#, 0),
+        ("two shapes side by side", r#"<rect width="30" height="60"/><rect x="30" width="30" height="60"/>"#, 1),
+        ("a circle around the art", r#"<circle cx="30" cy="30" r="40"/>"#, 1),
+        ("a path without its last side", r#"<path d="M0 0H60V60H0"/>"#, 1),
+    ] {
+        let body = format!(
+            r##"<defs><symbol id="S" overflow="visible"><rect x="10" y="10" width="40" height="40" fill="#c00"/></symbol><clipPath id="c">{clip}</clipPath></defs>
+            <use href="#S" clip-path="url(#c)"/>"##
+        );
+        let (d, w) = open(&body);
+        assert!(w.is_empty(), "{case}: {w:?}");
+        let made = art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+        assert_eq!(made, instances, "{case}: {:?}", art(&d));
+        assert_similar(&render_artboard(&d), &resvg_render(&svg(&body), 200, 120), 24.0, 0.003);
+    }
+}
+
 /// #14053: symbols no `<use>` shows are counted in a warning, in a file with nothing else (an icon
 /// sprite) and in one that also draws.
 #[test]
@@ -1081,6 +1105,24 @@ fn filters_styled_by_the_document_are_reported() {
     );
     assert!(w.iter().any(|w| w.contains("filter")), "{w:?}");
     assert!(effects(&d).is_empty());
+}
+
+/// A filter in a nested SVG of zero size, which shows nothing, stays on the art outside that uses it, as one in
+/// an SVG with a size does.
+#[test]
+fn a_filter_from_a_zero_size_svg_is_kept() {
+    let filters = |size: &str| {
+        let (d, w) = open(&format!(
+            r##"<svg {size}><filter id="t"><feTurbulence baseFrequency="0.05"/></filter></svg><rect width="60" height="40" filter="url(#t)"/>"##
+        ));
+        assert!(w.is_empty(), "{size}: {w:?}");
+        effects(&d)
+    };
+    let kept = filters(r#"width="20" height="20""#);
+    assert_eq!(kept.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["svg.filter"]);
+    for size in [r#"width="0" height="20""#, r#"width="0" height="0" overflow="visible""#] {
+        assert_eq!(filters(size), kept, "{size}");
+    }
 }
 
 /// Among many filters, art that uses one twice keeps it both times (the second use is a copy
@@ -3537,6 +3579,34 @@ fn an_outer_filter_region_clips_effects_inside_its_translucent_child() {
         Some(Rect::new(40.0, 40.0, 60.0, 60.0)),
         "a region that contains the paint leaves tight selection bounds"
     );
+}
+
+/// The region of a filter cuts the shadow of an opaque object that the filter stays around, and that of one
+/// of several objects.
+#[test]
+fn an_outer_filter_region_clips_the_shadows_of_opaque_objects() {
+    let shadowed = r##"<rect x="40" y="40" width="20" height="20" filter="url(#inner)"/>"##;
+    for (case, marker, objects) in [
+        ("one object", r#"data-vc-from-outline="true""#, shadowed.to_string()),
+        ("two objects", "", format!(r#"{shadowed}<rect x="20" y="5" width="10" height="10"/>"#)),
+    ] {
+        let (doc, warnings) = open(&format!(
+            r##"<defs>
+            <filter id="inner" filterUnits="userSpaceOnUse" x="-100" y="-100" width="400" height="320">
+              <feDropShadow dx="50" dy="0" stdDeviation="2" flood-color="blue"/>
+            </filter>
+            <filter id="outer" filterUnits="userSpaceOnUse" x="10" y="0" width="90" height="120" {marker}>
+              <feGaussianBlur stdDeviation="1"/>
+            </filter>
+            </defs>
+            <g filter="url(#outer)">{objects}</g>"##
+        ));
+        assert!(warnings.is_empty(), "{case}: {warnings:?}");
+        let image = render_artboard(&doc);
+        let [r, g, b] = image.over_white(95, 50);
+        assert!(r < 220 && g < 220 && b > 240, "{case}: the shadow inside the region: {r}, {g}, {b}");
+        assert_eq!(image.over_white(105, 50), [255, 255, 255], "{case}: the shadow outside the region");
+    }
 }
 
 #[test]
