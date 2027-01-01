@@ -127,7 +127,7 @@ pub fn three_d_params_as(from: &str, params: &Value, to: &str) -> Value {
     }
     if to != crate::REVOLVE {
         for key in ["rotationX", "rotationY", "rotationZ"] {
-            if let Some(a) = out.get(key).and_then(Value::as_f64).filter(|a| !(-180.0..=180.0).contains(a)) {
+            if let Some(a) = out.get(key).and_then(crate::util::read_number).filter(|a| !(-180.0..=180.0).contains(a)) {
                 out.insert(key.into(), serde_json::json!((a + 180.0).rem_euclid(360.0) - 180.0));
             }
         }

@@ -568,8 +568,8 @@ pub struct Prefs {
     /// User Interface › Torn-Off Tool Groups in a Row: a tool group torn off a toolbar opens as one row of tools. Off by
     /// default, a strip opens as one column. A strip that is already open keeps its layout.
     pub tool_strips_in_row: bool,
-    /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu beside Add Command and Add Menu Item.
-    /// The menu lists the tools directly by default.
+    /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu, one submenu per heading, beside
+    /// Add Command and Add Menu Item (the default). Off, the menu lists every tool itself.
     pub add_tool_submenus: bool,
     /// User Interface › Tool Icons: "classic" (the default), pictures based on the tools' icons in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
@@ -1024,8 +1024,8 @@ pub const TOOL_SETTINGS_VERSION: u32 = 1;
 
 /// The version of the defaults these preferences are saved with ([`Prefs::defaults_version`]).
 /// Version 1 turns Display Bitmaps as Anti-aliased Images off. Version 2 sets both rows of
-/// Appearance of Black to rich black.
-pub const DEFAULTS_VERSION: u32 = 2;
+/// Appearance of Black to rich black. Version 3 turns Add Tool… Menu in Submenus on.
+pub const DEFAULTS_VERSION: u32 = 3;
 
 fn is_zero(v: &u32) -> bool {
     *v == 0
@@ -1194,7 +1194,8 @@ impl Prefs {
     /// Every preference is saved with its value, changed or not, so before version 1 a saved
     /// `smoothBitmaps` was the old default unless it was off: it becomes off. Before version 2 a
     /// saved `blackOnScreen` or `blackOutput` was the old default, `accurate`, unless it was
-    /// `rich`: both become `rich`. A version newer than this one is kept.
+    /// `rich`: both become `rich`. Before version 3 a saved `addToolSubmenus` was the old default,
+    /// off, unless it was on: it becomes on. A version newer than this one is kept.
     pub fn migrate_defaults(&mut self) {
         if self.defaults_version < 1 {
             self.smooth_bitmaps = false;
@@ -1202,6 +1203,9 @@ impl Prefs {
         if self.defaults_version < 2 {
             self.black_on_screen = "rich".into();
             self.black_output = "rich".into();
+        }
+        if self.defaults_version < 3 {
+            self.add_tool_submenus = true;
         }
         self.defaults_version = self.defaults_version.max(DEFAULTS_VERSION);
     }
@@ -1461,7 +1465,7 @@ impl Default for Prefs {
             swatch_group_folders: false,
             tool_group_labels: false,
             tool_strips_in_row: false,
-            add_tool_submenus: false,
+            add_tool_submenus: true,
             ui_tool_icons: s("classic"),
             tool_icon_size: s("regular"),
             open_documents_as_tabs: true,

@@ -102,7 +102,7 @@ const DIRECT_WRITES: &[Direct<'_>] = &[
         &[("create_checked", 2), ("write_checked", 2)],
         "the callers check the path, and the open folder is checked again",
     ),
-    ("crates/engine/src/cmd/links.rs", &[("copy_or_remove", 1), ("unembed_to_folder", 1)], "removes files that the same call wrote"),
+    ("crates/engine/src/cmd/links.rs", &[("remove_copies", 1), ("unembed_to_folder", 1)], "removes files that the same call wrote"),
     ("crates/engine/src/cmd/swatchlib.rs", &[("copy_to_user", 1)], "removes the file that the same call wrote"),
     ("crates/ui-egui/src/dialogs/proof_setup.rs", &[("list_saved", 1)], "removes an empty folder that the dialog made"),
 ];

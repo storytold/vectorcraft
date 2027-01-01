@@ -141,6 +141,7 @@ private editing data. VectorCraft:
   Type in the legacy format (`To` … `TO`) in a tile opens as type there too, but a tile with linked area type isn't read.
   Such type used as a mask outside every group of a tile or a symbol doesn't clip, with a warning.
   When the layers aren't read, the palette's patterns with type in their tiles are left out with a note.
+  Text of the page that such a tile draws, on an object that shows, needs no text object on the layers.
   Text of an older format version that was never updated opens as the art the file keeps for it, its text objects
   as type; with no such art it is left out with a note. An opacity mask on text whose art stays as several objects that
   clip what is around them is left out, with a note when any of them draws and shows.
@@ -426,9 +427,10 @@ private editing data. VectorCraft:
   is left out with that copy, but for type whose own Transform makes the copies in an instance on the layers: that type
   keeps the Transform, its drawn look is written without the copies, with a warning, and the rest of the instance's art
   stays. Later objects keep the room that is left.
-  Each such object counts as the room it was tried with, and each path and type object left out of a copy of the art of
+  Each object left out counts as the room it was tried with, and each path and type object left out of a copy of the art of
   a symbol, a brush or a pattern as its own anchors and bytes, at most the limit. Once these add up to twice the limit,
   no more copies are tried.
+  The notes, URLs, tags, fold angles, Show Center settings and other data of objects are left out, with a warning.
   The copies made while effects are applied, before the art is written, and those made as it is written are added up
   apart, so copies left out in the first stage don't stop the second. What is written in both counts toward one limit.
   The copies of a layer or group whose template sublayers don't fit with them are tried again without these sublayers,
@@ -654,7 +656,10 @@ private editing data. VectorCraft:
   in the file), and Text: Outlines (`outlineText: true`) writes
   all type as outlines. The format can hide only layers: hidden objects go to a hidden layer of their own above
   their layer, are omitted, or are made visible (Hidden Objects, `hiddenObjects: "layer"|"omit"|"visible"`).
-  Sublayers become groups; appearances, effects and brushes are expanded; object names are left out; layer
+  Sublayers become groups; appearances, effects and brushes are expanded; object names are left out, and so are the
+  notes, URLs, tags, fold angles, Show Center settings and other data of objects, those in the symbols, pattern
+  tiles, placed files and brushes they draw with included, with a warning (ruler guides, which the file does not hold,
+  give none); layer
   names, spot color and gradient names and the title are written in Windows-1252, with `?` for characters outside
   it (two spot colors or two gradients whose names become the same are numbered).
   In a Classic gradient, stops that mix a spot ink with process inks are written as process colors, with a warning.

@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
@@ -12,7 +13,7 @@ use vectorcraft_doc::{Appearance, Document, Effect, Knockout, Node, NodeId, Node
 pub use vectorcraft_engine_art::outlines::{node_path, text_outline};
 use vectorcraft_engine_art::plain_shape;
 use vectorcraft_engine_base::{EngineError, Result};
-use vectorcraft_render::effects::is_id_seeded as seeded;
+use vectorcraft_render::effects::{BrushArtBaker, is_id_seeded as seeded};
 
 use crate::expand::{
     ItemImage, drawn_pieces, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy, with_own_ids,
@@ -165,6 +166,37 @@ impl FileBrushes {
 }
 
 thread_local! {
+    /// The limits on what the effects in brush art make, while [`OneBrushLimit`] is held.
+    static BRUSH_EFFECTS: RefCell<Option<Rc<BrushArtBaker>>> = const { RefCell::new(None) };
+}
+
+/// While it is held, all brushed strokes outlined on this thread share the limits on what the effects in
+/// their art make, as those that a file's writer draws do. One run of the flattener holds it. In one that
+/// is held already it changes nothing.
+pub(crate) struct OneBrushLimit(bool);
+
+impl OneBrushLimit {
+    #[must_use]
+    pub(crate) fn hold() -> Self {
+        Self(BRUSH_EFFECTS.with_borrow_mut(|held| {
+            let first = held.is_none();
+            if first {
+                *held = Some(Rc::default());
+            }
+            first
+        }))
+    }
+}
+
+impl Drop for OneBrushLimit {
+    fn drop(&mut self) {
+        if self.0 {
+            BRUSH_EFFECTS.set(None);
+        }
+    }
+}
+
+thread_local! {
     /// The brushes of placed files read while [`KeptBrushes`] is alive on this thread.
     static FILE_BRUSHES: RefCell<Option<FileBrushes>> = const { RefCell::new(None) };
 }
@@ -300,8 +332,17 @@ pub fn outlined_stroke(
     st: &StrokeLayer,
 ) -> Result<Option<Node>> {
     if let Some((b, st)) = stroke_brush(d, brushes, st) {
-        // On a print plate the art of the brush takes the plate's ink as it is made.
-        let (mut pieces, blend) = vectorcraft_brush::drawing_pieces(d, &b, &path.to_bezpath(), &st, d.brush_plate.as_ref());
+        // On a print plate the art of the brush takes the plate's ink as it is made. Its effects apply in the
+        // colors of its own art, before that.
+        let baker = BRUSH_EFFECTS.with_borrow(Clone::clone).unwrap_or_default();
+        let effects = |pieces| baker.bake(d, pieces);
+        let mut used = 0;
+        let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+        if d.brush_plate.is_some() {
+            budget.effects = Some(&effects);
+        }
+        let (mut pieces, blend) =
+            vectorcraft_brush::drawing_pieces_with_budget(d, &b, &path.to_bezpath(), &st, d.brush_plate.as_ref(), Default::default(), &mut budget);
         let art = match pieces.len() {
             0 => return Ok(None),
             1 => pieces.remove(0),
@@ -884,10 +925,12 @@ pub fn replace_objects(
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::{Affine, Point, Rect, SubPath};
+    use craft_geom::{Affine, Point, Rect, SubPath, shapes};
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
     use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint, Swatch};
     use vectorcraft_doc::appearance::StrokeGradientMode;
-    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, BrushPlate, ImageBlob, LinkInfo, PlacedDocument};
+    use vectorcraft_render::effects::with_repeater_allowance;
 
     use super::*;
 
@@ -965,5 +1008,47 @@ mod tests {
 
         let _kept = KeptBrushes::join(true);
         assert_eq!(reads(&[&unmounted, &unmounted]), 1);
+    }
+
+    /// On a print plate, the brushed strokes that one run of the flattener outlines share the limit on what
+    /// the live art of their brushes makes. Strokes outlined apart have a limit each.
+    #[test]
+    fn brushed_strokes_of_one_run_share_a_limit() {
+        let mut d = Document::new(100.0, 100.0);
+        d.brush_plate = Some(BrushPlate::new(|_| {}, None));
+        let square = |x: f64| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 4.0)), look)
+        };
+        // Its effect makes the baker draw the steps of the blend.
+        let mut key = square(0.0);
+        key.appearance.effects = vec![Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 1.0}), visible: true }];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+        let art = Node::new(NodeId(0), NodeKind::Blend { children: vec![Arc::new(key), Arc::new(square(20.0))], spec: Box::new(spec) });
+        let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() });
+        let brushes = [Brush { name: "Blends".into(), kind }];
+        let mut style = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        style.brush = Some("Blends".into());
+        // How many blends stay live in the art of a stroke at each of `heights`, with room for `room` objects.
+        let mut live = |room: usize, heights: &[f64]| -> Vec<usize> {
+            let mut left = |y: &f64| {
+                let path = PathData::new(vec![SubPath::polyline(&[(10.0, *y).into(), (90.0, *y).into()], false)]);
+                let art = outlined_stroke(&mut d, &brushes, &path, FillRule::NonZero, &style).unwrap().unwrap();
+                let mut blends = 0;
+                art.walk(&mut |n| blends += usize::from(matches!(n.kind, NodeKind::Blend { .. })));
+                blends
+            };
+            with_repeater_allowance(room, || heights.iter().map(&mut left).collect())
+        };
+        // Just enough for one stroke.
+        let room = (0..1000).find(|room| live(*room, &[20.0]) == [0]).unwrap();
+        assert!(room > 0, "the blends need room");
+        assert_eq!(live(room, &[20.0, 60.0]), [0, 0], "apart");
+        let run = OneBrushLimit::hold();
+        drop(OneBrushLimit::hold());
+        let shared = live(room, &[20.0, 60.0, 20.0]);
+        drop(run);
+        assert!(shared[0] == 0 && shared[1] > 0 && shared[2] == 0, "in one run, the first stroke drawn again: {shared:?}");
+        assert_eq!(live(room, &[60.0]), [0], "the next run");
     }
 }

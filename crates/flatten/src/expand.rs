@@ -761,7 +761,7 @@ pub(crate) enum TilesWritten<'a> {
 /// the fill moves is not measured, as the writers draw its tiles where the effect puts them.
 fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritten<'_>) -> bool {
     use vectorcraft_brush::BrushLookup;
-    use vectorcraft_render::effects::{TileWork, TileWriter, TypeStrokes, copied_size, moves_patterns};
+    use vectorcraft_render::effects::{BrushArtBaker, TileWork, TileWriter, TypeStrokes, copied_size, moves_patterns};
 
     let moved = moves_patterns(&l.appearance.effects) || moves_patterns(item.effects());
     let written = if moved { TilesWritten::All } else { written };
@@ -791,10 +791,12 @@ fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritt
         ..TileWriter::default()
     }
     .drawn_under(xf);
-    let brushes = BrushLookup::default();
+    let (brushes, effects) = (BrushLookup::default(), BrushArtBaker::default());
     let mut brush_art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
         let (brush, path) = (brushes.stroke(d, st)?, path?);
-        Some(vectorcraft_brush::stroke_pieces_within(d, &brush, path, st, left))
+        let pieces = vectorcraft_brush::stroke_pieces_within(d, &brush, path, st, left);
+        // Pieces that already hold too much are measured as they are.
+        Some(if *left == 0 { pieces } else { effects.measure(d, pieces) })
     };
     let mut fit = |area: Rect| {
         let count = def.offsets_covering(xf.inverse().transform_rect_bbox(area)).len();

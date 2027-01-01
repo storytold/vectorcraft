@@ -9,6 +9,7 @@ use crate::cmd::oncanvas::{holding, is_drawn, measured_doc, stored_transform_in}
 use crate::cmd::relative_point::{RelativePoint, pivot_box};
 use crate::cmd::shaper::Released;
 use crate::cmd::textwrap_results::warn_dropped;
+use crate::history::TransformAgain;
 use crate::session::EditValidation;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -1174,8 +1175,9 @@ fn apply_transform_moving_guides(
         s.note_journal("guideBox", json!(turn_box));
         s.note_journal("guideLines", json!(guide_lines));
     }
+    let in_batch = s.batch_stash.is_some();
     let st = s.doc_mut()?;
-    if st.interaction.is_none() && !no_tiles {
+    if TransformAgain::keeps_step(st, in_batch) && !no_tiles {
         let mut options = json!({ "copy": copy, "typeAreas": areas, "patterns": sc.patterns, "objects": objects });
         // Without repeaterExtent, Transform Again resizes each Repeater as its own choice says.
         if let Some(on) = repeater_extent_option(p) {
@@ -1216,7 +1218,7 @@ fn apply_transform_moving_guides(
                 options[key] = json!(true);
             }
         }
-        crate::history::TransformAgain::record(st, edited, Some(LastTransform::Matrix(xf, options)), None);
+        TransformAgain::record_step(st, in_batch, edited, Some(LastTransform::Matrix(xf, options)), None);
     }
     let mut reply = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
     if warn_on_snap && snapped {
@@ -1713,16 +1715,64 @@ fn without_turned_edges(with: Vec<Value>, turned: impl Fn(&NodeId) -> bool) -> V
     with.into_iter().filter_map(kept).collect()
 }
 
-/// The last transform on the selection, with the options `last_transform` keeps for it; an option
-/// that `p` sets to true or false (a recorded Transform Again's) takes precedence. A Transform
-/// Each is repeated by running it again (its transform is per object, about each one's bounds).
+/// Transform Again acts on the selection, except after a move or copy of artboards, which it repeats
+/// on the artboards that one left. A step of a batch can repeat a transform of the batch or the one before it, so
+/// either can be that move, and [`transform_again`] checks the selection for the one it repeats.
+pub(super) fn can_transform_again(s: &Session) -> std::result::Result<(), String> {
+    let artboards = |in_batch| s.active().is_some_and(|st| matches!(st.transform_to_repeat(in_batch), (Some(LastTransform::Artboards(_)), None)));
+    if artboards(false) || s.batch_stash.is_some() && artboards(true) { Ok(()) } else { super::has_selection_or_guides(s) }
+}
+
+/// Whether Transform Again repeats the last transform that an earlier step of its batch or action made. A command run
+/// directly in an open preview does not know the preview's transform, so it notes `inBatch: false` for the replay of
+/// the batch that the journal makes of the two. `inBatch: true` outside a batch is an error.
+fn repeats_batch_step(s: &mut Session, p: &Value) -> Result<bool> {
+    let in_batch = s.batch_stash.is_some();
+    let asked = crate::cmd::switch_or(p, "inBatch", in_batch, "object.transformAgain")?;
+    if asked && !in_batch {
+        return Err(bad("object.transformAgain", "`inBatch: true` needs a step of a batch or an action"));
+    }
+    if !in_batch && !s.previewing && s.doc()?.interaction.is_some() {
+        s.note_journal("inBatch", json!(false));
+    }
+    Ok(asked)
+}
+
+/// Object → Transform → Transform Again (⌘D): the last move or copy of artboards on those artboards, else the last
+/// transform of objects on the selection. `artboards: false` skips a move of artboards and repeats the transform of
+/// objects before it. As a step of a batch or an action, it repeats the last transform of the steps before it, if any.
 pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.transformAgain")?;
-    check_switches(p, &["interpolate", "onePlane", "skipPastHorizon", KEY_OBJECT_EACH], "object.transformAgain")?;
-    if let Some(again) = s.doc()?.last_perspective.clone() {
+    let own_switches = ["interpolate", "onePlane", "skipPastHorizon", KEY_OBJECT_EACH, "artboards", "lockedAndHidden"];
+    check_switches(p, &own_switches, "object.transformAgain")?;
+    let in_batch = repeats_batch_step(s, p)?;
+    let (last, perspective) = s.doc()?.transform_to_repeat(in_batch);
+    let (mut last, mut perspective) = (last.cloned(), perspective.cloned());
+    if perspective.is_none()
+        && let Some(LastTransform::Artboards(again)) = last
+    {
+        // A saved step without `artboards` predates the repeat of artboard moves. A command that a filter plug-in
+        // calls cannot note it, so its replay repeats what the live call did.
+        let saved = s.replaying() && s.keeps_notes();
+        if crate::cmd::switch_or(p, "artboards", !saved, "object.transformAgain")? {
+            s.note_journal("artboards", json!(true));
+            return crate::cmd::xform::artboards_again(s, &again, p);
+        }
+        (last, perspective) = (again.objects, again.perspective);
+    } else if crate::cmd::switch_or(p, "artboards", false, "object.transformAgain")? {
+        return Err(bad("object.transformAgain", "the last transform was not a move or copy of artboards"));
+    }
+    super::has_selection_or_guides(s).map_err(EngineError::Other)?;
+    if let Some(again) = perspective {
         return crate::cmd::distortcmds::transform_again(s, &again, p);
     }
-    let last = s.doc()?.last_transform.clone().ok_or_else(|| EngineError::Other("no previous transform".into()))?;
+    objects_again(s, p, last.ok_or_else(|| EngineError::Other("no previous transform".into()))?)
+}
+
+/// `last` on the selection, with the options it keeps; an option that `p` sets to true or false (a recorded Transform
+/// Again's) takes precedence. A Transform Each is repeated by running it again (its transform is per object, about
+/// each one's bounds).
+fn objects_again(s: &mut Session, p: &Value, last: LastTransform) -> Result<Value> {
     let legacy_guide_box = s.replaying() && p.get("guideBox").is_none_or(Value::is_null);
     let legacy_guide_lines = s.replaying() && p.get("guideLines").is_none_or(Value::is_null);
     let legacy_art_strokes = s.replaying() && p.get("symbolArtStrokes").is_none_or(Value::is_null);
@@ -1797,6 +1847,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
             keep_whole(s, &params);
             crate::cmd::menucmds::transform_each_again(s, &params)
         }
+        LastTransform::Artboards(again) => crate::cmd::xform::artboards_again(s, &again, p),
     }
 }
 

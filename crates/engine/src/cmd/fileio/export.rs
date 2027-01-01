@@ -79,6 +79,7 @@ fn export_reply_name(st: &DocState, doc: &Document, ext: &str) -> String {
 
 pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let f = writable("document.serialize", Some(text_param(p, "format", "document.serialize")?.unwrap_or("vectorcraft")), None)?;
     let unused = unused_option_notes("document.serialize", f, p);
     let expanded = expand_export_presets(s, "document.serialize", f, p)?;
@@ -141,6 +142,7 @@ pub(super) fn own_format(cmd: &str, p: &Value, default: &'static str, others: &[
 
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let path = text_param(p, "path", "document.export")?;
     if let Some(path) = path {
         super::check_not_lossy_overwrite(s.doc()?, path, p, "document.export")?;
@@ -1752,6 +1754,15 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         let painted = || holds_instance && vectorcraft_render::painted_bounds_with(&symbols.unmeasured(), n).is_some_and(over);
         let reach = vectorcraft_brush::reach_within(symbols, n);
         let brushed = |b: craft_geom::Rect| over(if reach > 0.0 { b.inflate(reach, reach) } else { b });
+        // The live effects in brush art can paint past the room measured from the brushes.
+        let live = || {
+            use vectorcraft_render::effects::BrushArtBaker;
+
+            let kept = symbols.kept("brushes and the effects in them", "", <(vectorcraft_brush::BrushLookup, BrushArtBaker)>::default);
+            let (brushes, effects) = &*kept;
+            let past = effects.reach(symbols, brushes, n);
+            past > 0.0 && n.visual_bounds_with(symbols).is_some_and(|b| over(b.inflate(reach + past, reach + past)))
+        };
         let prepared = || match crop {
             ArtboardCrop::BeforeRasterEffects { raster_symbols } => {
                 crate::cmd::rasterfx::raster_export_reaches(symbols.document(), n, raster_symbols, &over)
@@ -1761,12 +1772,13 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         // A path or compound path without bounds has no anchors, or its effects leave none, and shows nothing.
         let unmeasured_shows = !(matches!(crop, ArtboardCrop::Shown) && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
         if matches!(crop, ArtboardCrop::Shown) && reshaped(n) {
-            return renderer.effect_bounds(symbols, n).map_or(unmeasured_shows, brushed) || painted();
+            return renderer.effect_bounds(symbols, n).map_or(unmeasured_shows, brushed) || painted() || live();
         }
         n.visual_bounds_with(symbols).map_or(unmeasured_shows, brushed)
             || renderer.effect_bounds(symbols, n).is_some_and(brushed)
             || painted()
             || prepared()
+            || live()
     }
     /// Whether geometry effects can draw `n` elsewhere than its own bounds. A clip group without effects of
     /// its own keeps the region that its clipping path gives, and its members are looked at one by one.
@@ -2516,6 +2528,7 @@ pub fn for_format(cmd: &str, f: &Format, p: &Value, doc: &Document) -> Option<Do
 pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = EXPORT_SELECTION;
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let path = text_param(p, "path", C)?;
     if let Some(path) = path {
         super::check_not_lossy_overwrite(s.doc()?, path, p, C)?;
@@ -2616,6 +2629,7 @@ impl Session {
         open: impl FnOnce() -> std::io::Result<W>,
     ) -> Result<(Value, Option<W>)> {
         let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+        let _layouts = vectorcraft_text::OutputLayouts::begin();
         let mut writer = None;
         let reply = self.execute_with(EXPORT_SELECTION, params, |s, spec, p| {
             if !returns_native(p)? {
