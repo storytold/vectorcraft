@@ -6,7 +6,8 @@
   whether to replace files allows the version that is there at that moment in the same way.
 - A version written after the answer stays when the last comparison, right before the file is replaced,
   finds it, also one that another program puts in the place of a link. What is written between that
-  comparison and the replacement is written over.
+  comparison and the replacement is written over. An export over such a file in the place of a link leaves
+  the version known of the document's own file as it is.
 - When File › Revert reads the file while a save is still written in the background, later writes compare
   the file with the version that came into it last: the one that was read, or the one that the save put
   there after that. The other one counts as another program's version when it is there again. The writes of

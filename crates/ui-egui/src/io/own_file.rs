@@ -2,7 +2,7 @@
 //! or an export that automation wants leaves a version that another program wrote as it is, and a save that
 //! compared the file before it was to write compares a later version again ([`OwnTarget::for_compared`]).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -19,6 +19,11 @@ pub(super) struct OwnTarget {
     /// A moment right before the write of the file that is written now or was written last ([`Self::starts`]), at
     /// first the one when the write was asked for.
     began: Cell<FileMoment>,
+    /// [`Self::replacing`] runs a write now.
+    replaces: Cell<bool>,
+    /// The version that this write noted of the file at its path ([`Self::written_after`]). Another program can have
+    /// written that file again by then, so the version that the writer gives counts before this one.
+    noted: RefCell<Option<OwnFile>>,
     /// Automation asked for the write and nobody answered a question about the file, so a changed one is
     /// not replaced.
     unasked: bool,
@@ -138,7 +143,7 @@ impl OwnTarget {
         // Another program can have put another file at the path that the save panel's answer named.
         let led_there = |(_, version): &&Reached| own.as_ref().is_some_and(|own| own.path() == version.path());
         let reached = picked.0.iter().filter(|_| unasked).filter(led_there).cloned().collect();
-        Self { file, began: Cell::new(FileMoment::now()), unasked, compared: false, reached, approved, picked }
+        Self { file, began: Cell::new(FileMoment::now()), unasked, reached, approved, picked, ..Self::default() }
     }
 
     /// Notes that the write of one file starts now, after the writes before it. The write can have waited for them,
@@ -294,12 +299,19 @@ impl OwnTarget {
 
     /// Runs `write`, which writes the file at `path`, with [`Self::check`] once more just before the
     /// writer replaces the file: the bytes are flushed to the disk before that, which takes a while too.
-    /// Notes the version that the writer put in place, also when it failed after that.
+    /// Notes the version that the writer put in place, also when it failed after that, unless that file is another one
+    /// than the document's. Without one from the writer, the version counts that `write` itself noted
+    /// ([`Self::written_after`]).
     pub(super) fn replacing<T>(&self, path: &str, write: impl FnOnce() -> T) -> T {
         self.starts();
+        *self.noted.borrow_mut() = None;
+        self.replaces.set(true);
         let (out, placed) = fileio::comparing_own_file(self.compared_at(path), path, write);
-        if let Some(placed) = placed {
-            self.file.set(placed, self.began());
+        self.replaces.set(false);
+        // The file that an answer allowed to replace can stand in the place of a link to the document's file.
+        let placed = placed.filter(|placed| self.file.get().is_none_or(|own| own.is_at(placed.path())));
+        if let Some(version) = placed.or_else(|| self.noted.take()) {
+            self.file.set(version, self.began());
         }
         out
     }
@@ -333,7 +345,11 @@ impl OwnTarget {
             && let Some(digest) = digest()
             && let Some(written) = OwnFile::just_written(file.path(), digest)
         {
-            self.file.set(written, self.began());
+            if self.replaces.get() {
+                *self.noted.borrow_mut() = Some(written);
+            } else {
+                self.file.set(written, self.began());
+            }
         }
     }
 
@@ -611,6 +627,66 @@ mod tests {
             let written = target.replacing(&path, || fileio::write_atomic(&link, b"ours"));
             assert_eq!(written.is_err(), automated);
             assert_eq!(std::fs::read_to_string(&link).unwrap(), kept, "automated: {automated}");
+        }
+    }
+
+    /// An answer allows an export to replace the file that another program put in the place of a hard link to the
+    /// document's file. That file is not the document's, whose known version stays: a later change of it is found.
+    #[test]
+    fn an_export_over_the_file_in_the_place_of_a_link_keeps_the_documents_version() {
+        let folder = vectorcraft_testkit::TempDir::new("own-target-link-replaced");
+        let (own, link) = (folder.join("own.svg"), folder.join("link.svg"));
+        let path = link.to_string_lossy().into_owned();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        app.session.execute("document.save", &json!({"path": own.to_string_lossy()})).unwrap();
+        std::fs::hard_link(&own, &link).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        let mut target = crate::file_asks::as_automated(&mut app, true, |app| OwnTarget::of(app, uid, &path)).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "another program's file").unwrap();
+        target.approve(&path, &agreed_now(&mut app, &path));
+        target.replacing(&path, || fileio::write_atomic(&link, b"ours")).expect("the answer allows it");
+        assert_eq!(std::fs::read(&link).unwrap(), b"ours");
+        let changed = || app.session.active().unwrap().own_file().map(|own| own.changed());
+        assert_eq!(changed(), Some(false), "the document's own file is as the app wrote it");
+        std::fs::write(&own, "another program's version").unwrap();
+        assert_eq!(changed(), Some(true), "the change is found");
+    }
+
+    /// Another program writes the document's file right after a save has put it in place, before the save notes what it
+    /// wrote. The version known is the one that the writer put there, with its size: it counts as the app's own when it
+    /// is there again. A writer that gives no version leaves the one that the save notes.
+    #[test]
+    fn a_save_knows_the_version_that_its_writer_put_in_place() {
+        const SAVED: &[u8] = b"saved";
+        let folder = vectorcraft_testkit::TempDir::new("own-target-writers-version");
+        let own = folder.join("own.svg");
+        let path = own.to_string_lossy().into_owned();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        app.session.execute("document.save", &json!({"path": path})).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        let changed = |app: &VectorcraftApp, there: &[u8]| {
+            std::fs::write(&own, there).unwrap();
+            app.session.active().unwrap().own_file().unwrap().changed()
+        };
+        for (writer_tells, later) in [(true, Some("a longer version of another program")), (true, None), (false, None)] {
+            let about = format!("the writer tells the version: {writer_tells}, a later version: {later:?}");
+            let target = OwnTarget::for_compared(&app, uid, &path, OwnFile::now(&path));
+            target
+                .replacing(&path, || {
+                    let written = if writer_tells { fileio::write_atomic(&own, SAVED) } else { std::fs::write(&own, SAVED) };
+                    written?;
+                    if let Some(later) = later {
+                        std::fs::write(&own, later)?;
+                    }
+                    target.written_after(&path, true, || Some(craft::platform::watch::content_digest(SAVED)));
+                    std::io::Result::Ok(())
+                })
+                .unwrap();
+            assert!(!changed(&app, SAVED), "{about}: the app's own version");
+            assert!(changed(&app, b"other"), "{about}: another program's version of that size");
         }
     }
 
