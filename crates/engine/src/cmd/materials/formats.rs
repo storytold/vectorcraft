@@ -75,7 +75,7 @@ pub(super) fn channel_image(bytes: &[u8], f: impl Fn([u16; 4]) -> u16) -> ReadRe
         return Err("Material channel image is too large".into());
     }
     let (image, _) = vectorcraft_doc::decode::decode_within(bytes, MAX_MAP_ALLOC).map_err(failure)?.ok_or("Material image is too large")?;
-    let image = image.to_rgba16();
+    let image = image.into_rgba16();
     Ok(image::ImageBuffer::from_fn(image.width(), image.height(), |x, y| image::Luma([f(image.get_pixel(x, y).0)])))
 }
 

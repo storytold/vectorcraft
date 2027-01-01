@@ -175,7 +175,7 @@ fn argument_closure_params(m: &[u8], open: usize, at: usize) -> Option<Span> {
 }
 
 /// The name of the method whose arguments open at `open`, and where the name starts.
-fn method_before(m: &[u8], open: usize) -> Option<(usize, &str)> {
+pub(super) fn method_before(m: &[u8], open: usize) -> Option<(usize, &str)> {
     let head = m[..open].trim_ascii_end();
     let from = head.iter().rposition(|&c| !is_ident(c)).map_or(0, |last| last + 1);
     let name = std::str::from_utf8(&head[from..]).ok().filter(|name| !name.is_empty())?;

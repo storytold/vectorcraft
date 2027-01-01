@@ -938,6 +938,14 @@ The rule also reports a copy that `.into()` turns into a type that shares its by
 
 The rule does not report a copy of part of the bytes. It does not find a copy named by a `let` before it goes into the `Arc`. It also does not find `Arc::from(bytes)`. It does not check the type that `.into()` makes, or the type of a `bytes` field. When the bytes are few, no caller holds an `Arc`, or the copy is a buffer that the function changes, write `// test-lint: allow copied-file <reason>` on the line above the copy.
 
+### Images copied in memory
+
+`copied-image` also reads the code that ships. It reports a call such as `image.to_rgba8()` when no later code uses the image. `to_rgba8` copies all pixels, also of an image that has RGBA pixels already, so a large image is in memory twice. `into_rgba8` takes the pixels of such an image, and makes new ones only for another layout. The rule reads `to_rgb8`, `to_luma8` and the other methods of a `DynamicImage` that have an `into_` twin in the same way. It also reports the call when later code reads only the size or the color type of the image. Read these before the call.
+
+The rule finds an image that comes from a decoder of the `image` crate, from a function of the workspace or from a parameter. It follows the image through names, tuples, branches, `?` and the methods of an `Option` or a `Result`. It does not report an image behind a reference or an `Arc`, or one that a loop or a closure can need again. It does not find an image in a field or a collection, or one that a method of the workspace gives. It does not see a value that still borrows the image. In that case, write `// test-lint: allow copied-image <reason>` on the line above the call.
+
+A hit on an unchanged line also fails the lint when the base did not have it, for example after a change that takes the last use of the image away.
+
 ### Renderers that keep closed documents
 
 `kept-renderer` also reads the code that ships. It reports a `static`, also in a `thread_local!`, whose type holds a `vectorcraft_render::Renderer`, such as `RefCell<Renderer>`. A renderer keeps the objects it drew for its next frames, so one in a `static` keeps the objects of a closed document. Write `thread_local! { static RENDERER: KeptRenderer = KeptRenderer::new(); }` with the `KeptRenderer` of `vectorcraft_render`, and draw with its `borrow_mut()`. When a document closes, the interface calls `release_kept_renderers`, which empties only the `KeptRenderer`s on the calling thread. A worker thread must release its own renderers.
@@ -1012,6 +1020,14 @@ A document opens without a value that this version cannot read, and a warning sa
 - `dropped-notes` reports `vectorcraft_format::load(…)` in the commands of `crates/engine`, which gives the document without the notes. Use `load_file` and give its `depth_notes` on. The rule does not check what becomes of the notes.
 
 When nothing the user can see is lost, or another command warned already, write `// test-lint: allow <rule> <reason>` on the line above.
+
+### Versions of the native file
+
+`craft_vectorcraft_format` reads the native file for several apps. It accepts each version up to its own `VERSION`, which can be later than the last version that VectorCraft opens, the `VERSION` of `crates/format`. Code that asks only the shared crate takes such a file for one that VectorCraft can open.
+
+`shared-version` reads the code that ships. It reports a function that uses the `check` or the `VERSION` of the shared crate, or the `version` of a file from its reader. It does not report a function that also calls `check_version` of `crates/format` or compares a value with a `VERSION` of another crate. The rule does not follow a file that one function reads and another one checks. When nothing opens the file, write `// test-lint: allow shared-version <reason>` on the line above.
+
+A hit on an unchanged line also fails the lint when the base did not have it, for example after a change that takes the comparison away.
 
 ### Art that replaces an object in an envelope
 

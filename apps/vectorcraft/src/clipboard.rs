@@ -99,7 +99,7 @@ pub use win::{check_clipboard, prepare_paste};
 /// The pixels of a PNG Copy or a drag into another app offers, from which the platform's bitmap formats
 /// are made.
 pub(crate) fn decode_png(png: &[u8]) -> Option<ClipboardImage> {
-    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.to_rgba8();
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.into_rgba8();
     Some(ClipboardImage { width: img.width(), height: img.height(), rgba: img.into_raw() })
 }
 

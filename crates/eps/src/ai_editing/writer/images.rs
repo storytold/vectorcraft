@@ -414,13 +414,13 @@ impl Samples {
                 | image::ColorType::Rgb32F
                 | image::ColorType::Rgba32F
         );
-        let rgba = img.to_rgba8();
+        let has_color = img.color().has_color();
+        let rgba = img.into_rgba8();
         let (width, height) = rgba.dimensions();
         if width == 0 || height == 0 {
             return None;
         }
         let icc = super::icc_profile(&blob.bytes);
-        let has_color = img.color().has_color();
         let gray_profile = gray_sample_profile(&rgba, icc.as_deref(), has_color);
         let gray = gray_profile.is_some();
         let opaque = rgba.pixels().all(|p| p.0[3] == 255);

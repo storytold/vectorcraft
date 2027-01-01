@@ -1,0 +1,288 @@
+//! The `shared-version` rule: a native file whose version is compared only with that of the shared file crate.
+//!
+//! `craft_vectorcraft_format` reads the native file for several apps. Its `check`, its `Contents::read` and its
+//! `File::read` accept each version up to the crate's own `VERSION`, which can be later than the last version
+//! that VectorCraft opens. That one is the `VERSION` of `crates/format`, and `check_version` there compares with
+//! it. A function that relies on the shared check takes a later file for one that VectorCraft can open.
+//!
+//! The rule reads the functions that ship. It reports each use of the shared `check` and of the shared
+//! `VERSION`. In a function with neither, it reports the first `.version`, or the first `.check()` of a `File`,
+//! after a call of `Contents::read…` or `File::read…` of the crate. It exempts a function that calls
+//! `check_version` or compares a value with a `VERSION` of another crate, not counting the functions inside it.
+//!
+//! The rule does not follow a file that one function reads and another one checks. It does not find a version
+//! that a pattern takes out of the file, or an item that comes through a `*` import.
+
+use std::collections::BTreeSet;
+
+use super::flow::{Span, callables, path_start};
+use super::loops::shipped;
+use super::{
+    File, Hit, Rule, block_close, contains, enclosing_open, imports, in_use, is_assignment, norm, norm_words, skip_turbofish, skip_ws, statement_end,
+    use_leaves, words,
+};
+
+/// The crate that reads the native file for several apps.
+const SHARED: &str = "craft_vectorcraft_format";
+
+/// A name that a `use` gives to an item.
+pub(super) struct Import {
+    name: String,
+    /// The path of the item, without spaces.
+    path: String,
+    /// The block that the `use` is in, or the whole file.
+    scope: Span,
+}
+
+/// A use of an item.
+struct Use {
+    /// Where the last name of its path starts and ends.
+    at: usize,
+    end: usize,
+    /// It is the item of the [`SHARED`] crate.
+    shared: bool,
+}
+
+/// The names that the `use` declarations of the masked code give.
+pub(super) fn named(m: &[u8]) -> Vec<Import> {
+    let mut found = vec![];
+    for at in imports(m) {
+        let scope = enclosing_open(m, at).map_or((0, m.len()), |open| (open, block_close(m, at)));
+        for leaf in use_leaves(&norm_words(&m[at + "use".len()..statement_end(m, at)])) {
+            let (path, given) = leaf.split_once(" as ").map_or((leaf.as_str(), None), |(path, name)| (path, Some(name)));
+            let path = path.trim_start_matches("::").trim_end_matches("::self");
+            let name = given.or_else(|| path.rsplit("::").next()).unwrap_or_default();
+            found.push(Import { name: name.to_owned(), path: path.to_owned(), scope });
+        }
+    }
+    found
+}
+
+/// The path whose last name is the span, without spaces. The `use` of the innermost block that gives its first name
+/// gives the start of the path.
+pub(super) fn full_path(m: &[u8], named: &[Import], (at, end): Span) -> String {
+    let path = norm(&m[path_start(m, at)..end]);
+    let path = path.trim_start_matches("::");
+    let (first, rest) = path.split_at(path.find("::").unwrap_or(path.len()));
+    let import = named.iter().filter(|i| i.name == first && i.scope.0 <= at && at <= i.scope.1).max_by_key(|i| i.scope.0);
+    import.map_or_else(|| path.to_owned(), |import| format!("{}{rest}", import.path))
+}
+
+/// The uses of `item` in the masked code, also under another name that an import gives it. A field, a method and
+/// the imports themselves are left out.
+fn uses(m: &[u8], named: &[Import], item: &str) -> Vec<Use> {
+    let is_item = |path: &str| path.rsplit("::").next() == Some(item);
+    let names: BTreeSet<&str> = named.iter().filter(|import| is_item(&import.path)).map(|import| import.name.as_str()).chain([item]).collect();
+    let mut found = vec![];
+    for name in names {
+        for at in words(m, name.as_bytes(), 0, m.len()) {
+            if follows_dot(m, at) || in_use(m, at) {
+                continue;
+            }
+            let end = at + name.len();
+            let path = full_path(m, named, (at, end));
+            if is_item(&path) {
+                let shared = path.strip_prefix(SHARED).and_then(|rest| rest.strip_prefix("::")) == Some(item);
+                found.push(Use { at, end, shared });
+            }
+        }
+    }
+    found
+}
+
+/// Whether the name at `at` is a field or a method: `f.version`, and not the end of a range (`1..VERSION`).
+pub(super) fn follows_dot(m: &[u8], at: usize) -> bool {
+    let head = m[..at].trim_ascii_end();
+    head.ends_with(b".") && !head.ends_with(b"..")
+}
+
+/// Whether the code compares a value with the item: `version > VERSION`, `(1..=VERSION).contains(&version)`, or a pattern.
+fn is_compared(m: &[u8], of: &Use) -> bool {
+    let head = m[..path_start(m, of.at)].trim_ascii_end();
+    let arrow = head.ends_with(b"=>");
+    let before = head.ends_with(b"<") || head.ends_with(b">") && !arrow || matches!(head, [.., b'=' | b'!' | b'<' | b'>' | b'.', b'=']);
+    before || matches!(&m[skip_ws(m, of.end)..], [b'<' | b'>', ..] | [b'=', b'=' | b'>', ..] | [b'!', b'=', ..])
+}
+
+/// Whether the type whose name ends at `end` reads a file there: `Contents::<Document>::read(json)`.
+fn reads(m: &[u8], end: usize) -> bool {
+    m[skip_turbofish(m, skip_ws(m, end))..].starts_with(b"::read")
+}
+
+pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
+    if !contains(&file.m, SHARED.as_bytes()) {
+        return vec![];
+    }
+    let Some(m) = shipped(file, module_cfgs) else { return vec![] };
+    let m = m.as_slice();
+    let named = named(m);
+    let [checks, versions, contents, files] = ["check", "VERSION", "Contents", "File"].map(|item| uses(m, &named, item));
+    // A named closure has a scope, and it belongs to the function around it.
+    let functions: Vec<Span> = callables(m).into_iter().filter(|c| c.scope.is_none()).map(|c| c.body).collect();
+    let owner = |at: usize| functions.iter().copied().filter(|&(from, to)| from < at && at < to).max();
+    let compares = |own: Span| {
+        words(m, b"check_version", own.0, own.1).into_iter().any(|at| !in_use(m, at) && owner(at) == Some(own))
+            || versions.iter().any(|v| !v.shared && owner(v.at) == Some(own) && is_compared(m, v))
+    };
+    let mut hits = vec![];
+    for &own in &functions {
+        let shared = |found: &[Use]| found.iter().filter(|u| u.shared && owner(u.at) == Some(own)).map(|u| (u.at, u.end)).collect::<Vec<Span>>();
+        let mut found: Vec<(usize, &str)> = vec![];
+        found.extend(shared(&checks).into_iter().map(|(at, _)| (at, "the shared `check` can accept a later version than VectorCraft opens")));
+        found.extend(shared(&versions).into_iter().map(|(at, _)| (at, "the shared `VERSION` can be later than the last one that VectorCraft opens")));
+        if found.is_empty() {
+            // Only a `File` has a `check` of its own.
+            let first = [(&contents, "version"), (&files, "version"), (&files, "check")].into_iter().filter_map(|(readers, name)| {
+                let from = shared(readers).into_iter().map(|(_, end)| end).filter(|&end| reads(m, end)).min()?;
+                words(m, name.as_bytes(), from, own.1).into_iter().find(|&at| {
+                    let after = skip_ws(m, at + name.len());
+                    let called = m.get(after) == Some(&b'(');
+                    follows_dot(m, at) && called == (name == "check") && !is_assignment(m, after) && owner(at) == Some(own)
+                })
+            });
+            found.extend(first.min().map(|at| (at, "the shared reader can accept a later version than VectorCraft opens")));
+        }
+        if !found.is_empty() && !compares(own) {
+            hits.extend(found.into_iter().map(|(at, note)| file.hit(at, Rule::SharedVersion, "", note.to_owned())));
+        }
+    }
+    hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Ctx, finish, lint_file, touches};
+    use super::Hit;
+
+    const FILE: &str = "crates/format/src/damage.rs";
+
+    /// The pictures of a file, which count for a version 7 file too when the shared crate is at that version.
+    const SHARED_CHECK: &str = "use craft_vectorcraft_format::{Contents, Image};\n\nuse crate::base64_decode;\n\nfn pictures(json: &str) -> Pictures {\n    Contents::<IgnoredAny>::read(json.as_bytes())\n        .ok()\n        .filter(|f| craft_vectorcraft_format::check(&f.format, f.version).is_ok())\n        .map(|f| f.images)\n        .unwrap_or_default()\n}\n";
+
+    /// The line of the check in [`SHARED_CHECK`].
+    const CHECK: &str = "        .filter(|f| craft_vectorcraft_format::check(&f.format, f.version).is_ok())\n";
+
+    fn hits_in(path: &str, src: &str) -> Vec<Hit> {
+        lint_file(path, src, &Ctx::default()).into_iter().filter(|h| h.rule.id() == "shared-version").collect()
+    }
+
+    fn lines(src: &str) -> Vec<usize> {
+        hits_in(FILE, src).iter().map(|h| h.line).collect()
+    }
+
+    /// [`SHARED_CHECK`] with other imports and another check.
+    fn with(imports: &str, check: &str) -> String {
+        let src = SHARED_CHECK.replace("use crate::base64_decode;", imports).replace(CHECK, &format!("        {check}\n"));
+        assert!(src.contains(imports) && src.contains(check), "{src}");
+        src
+    }
+
+    #[test]
+    fn the_check_of_the_shared_crate_alone_is_reported() {
+        assert_eq!(lines(SHARED_CHECK), [8]);
+        for (imports, check) in [
+            ("use craft_vectorcraft_format::check;", ".filter(|f| check(&f.format, f.version).is_ok())"),
+            ("use craft_vectorcraft_format::check as is_native;", ".filter(|f| is_native(&f.format, f.version).is_ok())"),
+            ("use craft_vectorcraft_format::{self as shared};", ".filter(|f| shared::check(&f.format, f.version).is_ok())"),
+            ("use craft_vectorcraft_format as shared;", ".filter(|f| shared::check(&f.format, f.version).is_ok())"),
+            ("use crate::VERSION;", ".filter(|f| ::craft_vectorcraft_format::check(&f.format, f.version).is_ok())"),
+            ("use crate::VERSION;", ".filter(|f| f.version <= craft_vectorcraft_format::VERSION)"),
+            ("use craft_vectorcraft_format::VERSION;", ".filter(|f| f.version <= VERSION)"),
+            ("use craft_vectorcraft_format::VERSION as LAST;", ".filter(|f| (1..=LAST).contains(&f.version))"),
+            ("use crate::FIRST;", ".filter(|f| f.version >= FIRST)"),
+        ] {
+            assert_eq!(lines(&with(imports, check)), [8], "{imports} {check}");
+        }
+    }
+
+    #[test]
+    fn a_version_that_only_the_shared_reader_checked_is_reported() {
+        let src = "use craft_vectorcraft_format::{Contents, File};\n\nfn info(json: &[u8]) -> Result<Info, Error> {\n    let f = File::<Document>::read(json)?;\n    let info = Info { version: f.version, legacy: f.is_legacy() };\n    Ok(Info { newest: f.version, ..info })\n}\n";
+        // Only the first one in the function.
+        assert_eq!(lines(src), [5]);
+        for (from, to, found) in [
+            ("File::<Document>::read(json)?", "Contents::<Document>::read_with_pdf_preference(json)?.0", 5),
+            ("File::<Document>::read(json)?", "craft_vectorcraft_format::File::read(json)?", 5),
+            ("    let info", "    f.check()?;\n    let info", 5),
+            // A version that the function sets, and one that it has before it reads the file.
+            ("let f = File::<Document>::read(json)?;", "let old = last.version; let mut f = File::<Document>::read(json)?; f.version = 4;", 5),
+        ] {
+            let other = src.replace(from, to);
+            assert_ne!(other, src);
+            assert_eq!(lines(&other), [found], "{to}");
+        }
+        for (from, to) in [
+            // The file of the standard library, and a function that takes no version.
+            ("use craft_vectorcraft_format::{Contents, File};", "use craft_vectorcraft_format::Contents;\nuse std::fs::File;"),
+            ("File::<Document>::read(json)?", "File::new(document)"),
+            ("f.version", "f.version()"),
+        ] {
+            let other = src.replace(from, to);
+            assert_ne!(other, src);
+            assert_eq!(lines(&other), [0; 0], "{to}");
+        }
+    }
+
+    #[test]
+    fn a_function_that_compares_with_the_last_version_of_the_app_is_not_reported() {
+        for (imports, check) in [
+            ("use crate::check_version;", ".filter(|f| check_version(f.version).is_ok())"),
+            (
+                "use crate::check_version;",
+                ".filter(|f| craft_vectorcraft_format::check(&f.format, f.version).is_ok() && check_version(f.version).is_ok())",
+            ),
+            ("use crate::VERSION;", ".filter(|f| craft_vectorcraft_format::check(&f.format, f.version).is_ok() && f.version <= VERSION)"),
+            ("use crate::VERSION;", ".filter(|f| VERSION >= f.version)"),
+            ("use crate::MIN_VERSION;", ".filter(|f| (MIN_VERSION..=crate::VERSION).contains(&f.version))"),
+            ("use vectorcraft_format::VERSION as LAST;", ".filter(|f| matches!(f.version, 1..=LAST))"),
+            // Another function of the name.
+            ("use crate::names::check;", ".filter(|f| check(&f.format).is_ok())"),
+        ] {
+            assert_eq!(lines(&with(imports, check)), [0; 0], "{imports} {check}");
+        }
+        // An import inside the function comes before the one of the file.
+        let own = with("use craft_vectorcraft_format::VERSION;", ".filter(|f| f.version <= VERSION)");
+        let src = own.replace("    Contents::", "    use crate::VERSION;\n    Contents::");
+        assert_eq!((lines(&own), lines(&src)), (vec![8], vec![]));
+    }
+
+    #[test]
+    fn a_name_that_compares_nothing_does_not_exempt_the_function() {
+        for (imports, line) in [
+            // The version that the app writes.
+            ("use crate::VERSION;", "    let written = Head { version: VERSION };\n"),
+            ("use crate::base64_decode;", "    use crate::check_version;\n"),
+            ("use crate::VERSION;", "    fn newer(version: u32) -> bool { check_version(version).is_err() || version > VERSION }\n"),
+        ] {
+            let src = with(imports, CHECK.trim()).replace("    Contents::", &format!("{line}    Contents::"));
+            assert_eq!(lines(&src), [9], "{line}");
+        }
+        // Another function of the file compares it.
+        let src = format!("{SHARED_CHECK}fn opens(f: &Head) -> bool {{\n    check_version(f.version).is_ok()\n}}\n");
+        assert_eq!(lines(&src), [8]);
+    }
+
+    #[test]
+    fn only_code_that_ships_is_read() {
+        for path in ["xtask/src/files.rs", "crates/format/src/tests.rs", "crates/format/tests/it/native_v4.rs", "crates/format/examples/open.rs"] {
+            assert_eq!(hits_in(path, SHARED_CHECK), [], "{path}");
+        }
+        assert_eq!(lines(&format!("#[cfg(test)]\nmod tests {{\n{SHARED_CHECK}}}\n")), [0; 0]);
+        let ctx = Ctx { module_cfgs: [(FILE.to_owned(), vec!["test".to_owned()])].into(), ..Ctx::default() };
+        assert_eq!(lint_file(FILE, SHARED_CHECK, &ctx), []);
+        // The import of an item, and a constant.
+        let src = "pub use craft_vectorcraft_format::{VERSION, check};\nconst NEWEST: u32 = craft_vectorcraft_format::VERSION;\n";
+        assert_eq!(lines(src), [0; 0]);
+    }
+
+    #[test]
+    fn the_hit_takes_a_reason() {
+        let found = hits_in(FILE, SHARED_CHECK);
+        assert!(touches(&found[0], Some(&[8].into())) && !touches(&found[0], Some(&[7].into())));
+        let failed = finish(&found, 0, 1, "main").unwrap_err();
+        assert!(failed.contains("shared-version") && failed.contains("check_version"), "{failed}");
+        let allowed = SHARED_CHECK.replace(CHECK, &format!("        // test-lint: allow shared-version the file is only listed\n{CHECK}"));
+        assert_ne!(allowed, SHARED_CHECK);
+        assert_eq!(lines(&allowed), [0; 0]);
+    }
+}

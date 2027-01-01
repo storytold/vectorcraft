@@ -264,7 +264,7 @@ fn dct(raw: &[u8], cost: &mut Cost) -> Res<(Vec<u8>, usize, u8)> {
         return Ok((inks.data.into_iter().map(|v| 255 - v).collect(), end, 4));
     }
     let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).map_err(|_| PsError::Ps("ioerror", "DCTDecode".into()))?;
-    if img.color().channel_count() == 1 { Ok((img.to_luma8().into_raw(), end, 1)) } else { Ok((img.to_rgb8().into_raw(), end, 3)) }
+    if img.color().channel_count() == 1 { Ok((img.into_luma8().into_raw(), end, 1)) } else { Ok((img.into_rgb8().into_raw(), end, 3)) }
 }
 
 /// CCITT fax data (ITU-T T.4 Group 3, one- or two-dimensional, and T.6 Group 4) decoded to rows

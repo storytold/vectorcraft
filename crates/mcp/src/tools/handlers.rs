@@ -772,7 +772,7 @@ fn fit_capture(png: Vec<u8>, max: Option<u32>, info: &mut Value) -> Result<Vec<u
     let img = fitted(img, max, max, Resample::Average);
     info["width"] = json!(img.width());
     info["height"] = json!(img.height());
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let raw = craft_image_codecs::Image::from_raw(
         rgba.width(),
         rgba.height(),
