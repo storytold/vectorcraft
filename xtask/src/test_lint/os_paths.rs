@@ -840,7 +840,7 @@ impl Source<'_> {
             return;
         }
         let (mut value, own) = (locals[pushed].value.clone(), locals[own].clone());
-        value.slash = true;
+        (value.slash, value.name) = (true, false);
         value.bound.push(push.span);
         value.bound.extend(self.branch_gates(push.span.0));
         value.bound.extend(&push.calls);
@@ -1354,6 +1354,7 @@ mod tests {
         for made in [
             " = PathBuf::from(OsString::from(\"card\"))",
             ": PathBuf = start()",
+            ": PathBuf = \"card\".into()",
             ": PathBuf = OsString::from(\"card\").into()",
             " = root.join(name.to_os_string())",
         ] {
