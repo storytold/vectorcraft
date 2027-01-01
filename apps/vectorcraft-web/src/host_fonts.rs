@@ -73,6 +73,14 @@ fn refused_text(family: &str, style: &str, why: &vectorcraft_text::Refusal) -> S
     format!("{family} {style} couldn't be loaded ({why}): its text shows in another font")
 }
 
+/// The status line for the faces (`family`, `style`, why) refused together: all of them but those
+/// that type draws in all the same (`here`), from another source. `None` when that leaves none.
+fn refused_status(refused: &[(String, String, vectorcraft_text::Refusal)], here: impl Fn(&str, &str) -> bool) -> Option<String> {
+    let missing = refused.iter().filter(|(family, style, _)| !here(family, style));
+    let lines: Vec<String> = missing.map(|(family, style, why)| refused_text(family, style, why)).collect();
+    (!lines.is_empty()).then(|| lines.join("; "))
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) use fetching::HostFonts;
 
@@ -82,11 +90,11 @@ mod fetching {
     use std::rc::Rc;
 
     use craft_web_host::{FontIndex, MAX_FONT_INDEX_BYTES};
-    use vectorcraft_text::{FaceRequest, FontDb, Settled};
+    use vectorcraft_text::{FaceRequest, FontDb, FontMatch, Settled};
     use vectorcraft_ui_egui::VectorcraftApp;
     use wasm_bindgen_futures::spawn_local;
 
-    use super::{InOrder, index_id, integrity, refused_text};
+    use super::{InOrder, index_id, integrity, refused_status};
     use crate::font_download::Download;
     use crate::{font_timeout, fonts};
 
@@ -133,18 +141,26 @@ mod fetching {
                     format!("{e}{}", why.unwrap_or_default())
                 })
             });
+            let mut unloaded = Vec::new();
             for (face, file) in self.fetched.take() {
                 match FontDb::global().settle(&face, file) {
                     Settled::Added(1..) => app.note_document_fonts_changed(),
                     Settled::Refused(why) => {
-                        let text = refused_text(&face.family, &face.style, &why);
-                        log::warn!("vectorcraft-web: {text}");
-                        app.status(text);
+                        log::warn!("vectorcraft-web: {} {} from the page: {why:?}", face.family, face.style);
+                        unloaded.push((face.family, face.style, why));
                     }
                     // Another file gave the face already, or the app can't draw this one.
                     Settled::Added(0) => log::warn!("vectorcraft-web: {} {}: its file added no face", face.family, face.style),
                     Settled::Stale => {}
                 }
+            }
+            let db = FontDb::global();
+            // A composite font of the name is the front document's own, not the face.
+            let here = |family: &str, style: &str| {
+                db.composite_font(family).is_none() && db.resolve(family, style).is_some_and(|(_, found)| found == FontMatch::Exact)
+            };
+            if let Some(text) = refused_status(&unloaded, here) {
+                app.status(text);
             }
             refused
         }
@@ -265,5 +281,14 @@ mod tests {
     fn a_refused_face_names_the_font_and_the_reason() {
         let text = refused_text("Abril Fatface", "Regular", &vectorcraft_text::Refusal::Fetch("HTTP 404".into()));
         assert!(text.contains("Abril Fatface Regular") && text.contains("HTTP 404"), "{text}");
+    }
+
+    #[test]
+    fn faces_refused_together_share_a_line_but_for_those_another_source_gave() {
+        let refused = ["Abril Fatface", "Noto Sans Devanagari", "Alef"]
+            .map(|family| (family.to_string(), "Regular".to_string(), vectorcraft_text::Refusal::Fetch("HTTP 404".into())));
+        let text = refused_status(&refused, |family, _| family == "Noto Sans Devanagari").unwrap();
+        assert!(text.contains("Abril Fatface Regular") && text.contains("; Alef Regular") && !text.contains("Devanagari"), "{text}");
+        assert_eq!(refused_status(&refused, |_, _| true), None);
     }
 }
