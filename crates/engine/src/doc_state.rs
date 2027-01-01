@@ -1422,12 +1422,12 @@ impl DocState {
     /// Join the undo steps that a batch made in this document, those numbered after `since`
     /// ([`crate::history::next_serial`]), into one. The step of an undo group that the batch began and left open stays
     /// apart from those before it. Several steps take the name `label`. They leave no step when they take each other back
-    /// and are not the group's ([`DocState::drop_unchanged_step`]), and the redo steps that they cleared come back. A
-    /// joined step that goes back to the document the batch `began` with also puts back the selection, the gradient marks
-    /// and the Appearance row of then. Changes that record no undo step, such as the choice of a brush or the dates of a
-    /// save, can come before that step. `paint_docs` lists the documents whose last step gets the paints of new art after
-    /// the command: this one is added when the joined step is the last one and changes them, and taken out when no step is
-    /// left.
+    /// and are not the group's ([`DocState::drop_unchanged_step`]), and the redo steps that they cleared come back. A view
+    /// option that an edit changed keeps the step ([`HistoryEntry::edited_unrecorded`]). A joined step that goes back to
+    /// the document the batch `began` with also puts back the selection, the gradient marks and the Appearance row of
+    /// then. Changes that record no undo step, such as the choice of a brush or the dates of a save, can come before that
+    /// step. `paint_docs` lists the documents whose last step gets the paints of new art after the command: this one is
+    /// added when the joined step is the last one and changes them, and taken out when no step is left.
     pub(crate) fn join_batch_steps(&mut self, since: u64, label: &str, began: &crate::history::BatchBegan<'_>, paint_docs: &mut Vec<u64>) {
         let from = self.history.undo.iter().rposition(|e| e.origin() <= since).map_or(0, |below| below + 1);
         if from >= self.history.undo.len() {
@@ -1465,9 +1465,14 @@ impl DocState {
         let same_content = &self.unsaved_changes;
         let goes_back =
             |before: &Arc<Document>| same_content.same(before, &step.doc) || step.doc.unchanged_since(&with_unrecorded_of(&step.doc, before));
-        // The steps to redo that were set aside fit the document that the joined step goes back to. An enclosing batch
-        // that edited the document before this one set them aside at an older one.
-        let redo_fits = several && self.history.set_aside_from.as_ref().is_some_and(goes_back);
+        // The steps to redo that were set aside fit the document that the joined step goes back to, and its saved
+        // selections are the same ones. An enclosing batch that edited the document before this one set them aside at an
+        // older one.
+        let redo_fits =
+            several
+                && self.history.set_aside_from.as_ref().is_some_and(|aside| {
+                    goes_back(aside) && !self.recalled_selection.ids_differ(&aside.saved_selections, &step.doc.saved_selections)
+                });
         let start = began.docs.iter().find(|st| st.uid == uid).filter(|before| goes_back(&before.doc));
         if let Some(before) = start {
             let (marks, group) = (began.gradient_marks, self.undo_group.as_ref().filter(|_| in_group));
@@ -1483,7 +1488,8 @@ impl DocState {
         }
         let only_document = step.swatch_edits.is_empty()
             && step.color_mode_paints.as_ref().is_none_or(|(before, after)| before == after)
-            && step.new_art_weight.is_none_or(|(before, after)| before == after);
+            && step.new_art_weight.is_none_or(|(before, after)| before == after)
+            && !(step.edited_unrecorded && cmd::Unrecorded::differ(&step.doc, &next));
         if several {
             step.recost(&next);
             step.edited_after_entry |= edited_after_entry;
@@ -1547,6 +1553,7 @@ impl DocState {
             if let Some(e) = self.history.undo.last_mut() {
                 e.appearance_item_changed |= changed;
                 e.appearance_item_remaps = e.appearance_item_remaps.saturating_add(u64::from(changed));
+                e.edited_unrecorded |= it.edited_unrecorded;
             }
             self.effect_step = effect;
             if let Some(e) = self.history.undo.last_mut() {

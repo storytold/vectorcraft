@@ -1607,6 +1607,20 @@ fn objects_on_path_options_set_pivot_and_rotate_in_one_undo_step() {
     assert_eq!(undo_depth(&panel.app()), depth + 1, "one undo step for both groups");
 }
 
+/// A Rotate typed below the range of the Objects on Path Options becomes its lowest angle, and the status bar names the
+/// range.
+#[test]
+fn a_rotate_below_the_range_of_objects_on_path_options_is_reported() {
+    let mut app = new_app();
+    let group = objects_on_path(&mut app, 150.0, 0.0);
+    let mut panel = Panel::new(app, objects_on_path_options);
+    panel.type_into("Rotate", "-999");
+    assert_eq!(pivot_rotate(&panel.app(), &group).1, -360.0);
+    let lowest = Env::of_root(panel.ctx()).units().text(UnitKind::Degrees, -360.0, 0..=1);
+    let status = panel.app().ui.status.clone();
+    assert!(status.contains(&lowest), "{status:?} names {lowest}");
+}
+
 /// Releasing Rotate after an outside fill reapplies the angle to the rolled-back document.
 /// Repeated frames still skip redundant writes, and Escape keeps only the independent fill.
 #[test]

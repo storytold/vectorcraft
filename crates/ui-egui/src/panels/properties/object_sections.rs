@@ -8,7 +8,7 @@ use craft::ui::display::{Elide, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Grid;
 use craft::ui::pickers::{ReferencePoint, ReferencePointLook};
-use craft::ui::runtime::env::UnitKind;
+use craft::ui::runtime::env::{Env, UnitKind};
 use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, NumberPick};
 use egui::Ui;
@@ -174,6 +174,9 @@ pub(super) fn objects_on_path_section(app: &mut VectorcraftApp, ui: &mut Ui, oop
                     set(app, json!({ "rotate": a }));
                 }
             });
+            if let Some(alert) = &out.out_of_range {
+                app.status(super::range_message(alert, &Env::of(ui)));
+            }
         });
         let detach = Button::new(tl!("Detach")).enabled(oop.detachable).sizing(Sizing::FillWidth).show(ui);
         if detach.clicked()

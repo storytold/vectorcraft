@@ -72,6 +72,9 @@ pub struct HistoryEntry {
     /// The state that changes without an undo step as the next state had it: undo and redo compare
     /// it with `doc` to tell what the step changed.
     pub(crate) unrecorded: Arc<crate::cmd::Unrecorded>,
+    /// An edit in the batch that made the step changed that state and records a step for it on its own
+    /// ([`crate::Interaction::edited_unrecorded`]).
+    pub(crate) edited_unrecorded: bool,
     /// The selected gradient stop, midpoint diamond and freeform point as they were, put back with `doc`; `None` for a
     /// step that keeps them as they are when it is undone or redone.
     pub(crate) gradient_marks: Option<crate::cmd::gradient::GradientMarks>,
@@ -289,6 +292,7 @@ impl Clone for HistoryEntry {
             new_art_weight: self.new_art_weight,
             metadata_bytes: self.metadata_bytes,
             unrecorded: self.unrecorded.clone(),
+            edited_unrecorded: self.edited_unrecorded,
             gradient_marks: self.gradient_marks,
             appearance_item: self.appearance_item.clone(),
             appearance_item_changed: self.appearance_item_changed,
@@ -319,12 +323,22 @@ impl HistoryEntry {
     /// joined step ([`HistoryEntry::recost_paints`], [`HistoryEntry::recost`]).
     pub(crate) fn join(&mut self, later: Self) {
         self.unrecorded = Arc::new(self.unrecorded.moved(&crate::cmd::Unrecorded::of(&later.doc), &later.unrecorded));
+        self.edited_unrecorded |= later.edited_unrecorded;
         self.swatch_edits.extend(later.swatch_edits);
-        if let Some(paints) = later.color_mode_paints {
+        // Undo and Redo of a step with both take the weight from the paints, so each side of them has the weight of its
+        // side of the joined step.
+        if let Some(mut paints) = later.color_mode_paints {
             match &mut self.color_mode_paints {
                 Some((_, after)) => *after = paints.1,
-                slot => *slot = Some(paints),
+                slot => {
+                    if let Some((before, after)) = self.new_art_weight {
+                        turn_new_art_weight(&mut paints.0, after, before);
+                    }
+                    *slot = Some(paints);
+                }
             }
+        } else if let (Some((_, paint)), Some((before, after))) = (&mut self.color_mode_paints, later.new_art_weight) {
+            turn_new_art_weight(paint, before, after);
         }
         if let Some(weight) = later.new_art_weight {
             match &mut self.new_art_weight {
@@ -695,6 +709,7 @@ impl HistoryEntry {
             new_art_weight: None,
             metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(next)),
+            edited_unrecorded: false,
             gradient_marks: None,
             appearance_item: None,
             appearance_item_changed: false,
@@ -776,6 +791,7 @@ impl HistoryEntry {
             new_art_weight: None,
             metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(now)),
+            edited_unrecorded: false,
             gradient_marks: None,
             appearance_item: None,
             appearance_item_changed: false,

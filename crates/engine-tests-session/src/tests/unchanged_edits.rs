@@ -801,6 +801,52 @@ fn an_action_in_a_batch_undoes_one_step_and_brings_no_older_steps_back_to_redo()
     }
 }
 
+/// A batch that replaces a saved selection with the same objects leaves nothing to redo, also when the moves of an action
+/// after that take each other back: the steps to redo go on with the saved selection that the batch deleted.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_batch_that_replaces_a_saved_selection_leaves_nothing_to_redo() {
+    let (mut s, square) = moved_square();
+    run(&mut s, "dataset.new", json!({"name": "One"}));
+    run(&mut s, "dataset.select", json!({"name": "One"}));
+    select(&mut s, &[square]);
+    run(&mut s, "select.save", json!({"name": "Saved"}));
+    run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
+    run(&mut s, "edit.undo", json!({}));
+    let count = steps(&s);
+    assert_eq!((left_edge(&s, square), count.1), (Some(15.0), 1));
+    let by = |dx: i32| move_object(square, dx);
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let batch = json!({"commands": [
+        {"command": "select.editSaved", "params": {"name": "Saved", "delete": true}},
+        {"command": "select.save", "params": {"name": "Saved"}},
+        {"command": "action.batch", "params": {"source": "datasets", "commands": [by(1), by(2), undo, by(-1)]}},
+    ]});
+    let reply = run(&mut s, "command.batch", batch);
+    assert_eq!(reply["results"][2]["failed"], 0, "{reply}");
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), (count.0 + 1, 0)));
+}
+
+/// A batch that steps the stroke weight and then converts the colors of new art gives new art both back on Undo, and the
+/// batch's on Redo.
+#[test]
+fn undoing_a_batch_gives_new_art_its_weight_and_its_colors_back() {
+    let (mut s, _) = moved_square();
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000"}));
+    run(&mut s, "stroke.set", json!({"weight": 2}));
+    let before = s.paint.clone();
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let weight = json!({"command": "stroke.weightUp", "params": {}});
+    let colors = json!({"command": "file.documentColorMode", "params": {"mode": "cmyk"}});
+    run(&mut s, "command.batch", json!({"commands": [weight, move_by(1), undo, colors]}));
+    let after = s.paint.clone();
+    assert!(after.stroke_width > before.stroke_width && after.stroke != before.stroke, "the batch changes both");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.paint == before, "Undo gives new art {} pt", s.paint.stroke_width);
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.paint == after, "Redo gives new art {} pt", s.paint.stroke_width);
+}
+
 /// Steps of a batch that take each other back leave no undo step, also with a brush chosen between them, which stays. Redo
 /// brings back the step that an Undo step took back.
 #[test]
@@ -902,26 +948,26 @@ fn a_batch_that_only_chooses_a_brush_adds_no_undo_step() {
 }
 
 /// `perspective.grid.show` hides the grid without an undo step, and `perspective.grid.set` with one. Both do so in a batch,
-/// too.
+/// too, alone and between moves that take each other back.
 #[test]
 fn a_batch_records_a_step_for_a_view_option_only_when_its_command_does() {
-    let hide = json!({"visible": false});
     for (command, added) in [("perspective.grid.show", 0), ("perspective.grid.set", 1)] {
-        for in_batch in [false, true] {
-            let mut s = session();
+        let hide = json!({"command": command, "params": {"visible": false}});
+        let undo = json!({"command": "edit.undo", "params": {}});
+        for batch in [None, Some(json!([hide])), Some(json!([move_by(1), hide, move_by(2), undo, move_by(-1)]))] {
+            let (mut s, square) = moved_square();
             run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
             let count = steps(&s);
-            if in_batch {
-                run(&mut s, "command.batch", json!({"commands": [{"command": command, "params": hide}]}));
-            } else {
-                run(&mut s, command, hide.clone());
-            }
-            assert_eq!(steps(&s), (count.0 + added, 0), "{command}, in a batch: {in_batch}");
+            match &batch {
+                Some(commands) => run(&mut s, "command.batch", json!({ "commands": commands })),
+                None => run(&mut s, command, hide["params"].clone()),
+            };
+            assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), (count.0 + added, 0)), "{command} in {batch:?}");
             let shown = |s: &mut Session| run(s, "perspective.grid.get", json!({}))["grid"]["visible"].clone();
-            assert_eq!(shown(&mut s), json!(false), "{command}, in a batch: {in_batch}");
+            assert_eq!(shown(&mut s), json!(false), "{command} in {batch:?}");
             if added > 0 {
                 run(&mut s, "edit.undo", json!({}));
-                assert_eq!(shown(&mut s), json!(true), "{command}, in a batch: {in_batch}: Undo");
+                assert_eq!(shown(&mut s), json!(true), "{command} in {batch:?}: Undo");
             }
         }
     }
