@@ -621,17 +621,23 @@ impl Scratch {
     }
 
     pub fn plain_in(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
+        Arc::unwrap_or_clone(self.plain_shared(n, output))
+    }
+
+    /// [`Self::plain_in`] for a member. Its callers are on the stack once for each level of the art, so
+    /// they hold what it gives by its address, not as a whole node.
+    fn plain_shared(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Arc<Node> {
         // Symbol instances do not clip.
         if !n.visible || self.depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH || (self.clipping && matches!(n.kind, NodeKind::SymbolInstance { .. }))
         {
-            return n.clone();
+            return shared_copy(n);
         }
         // Keep unresolved instances live, as the renderer does. Readers remove cycles from
         // files, but callers can also supply an in-memory document. A path guard alone does
         // not bound the repeated expansion of shared symbols in an acyclic graph.
         let symbol = if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             if !self.symbols.insert(symbol.clone()) {
-                return n.clone();
+                return shared_copy(n);
             }
             Some(symbol)
         } else {
@@ -1288,17 +1294,27 @@ impl Scratch {
         art
     }
 
-    fn plain_inner(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
+    fn plain_inner(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Arc<Node> {
+        match self.plain_start(n, output) {
+            PlainStart::Done(plain) => plain,
+            PlainStart::Instead(art) => self.plain_shared(&art, output),
+            PlainStart::Members(m, failed_bakes) => self.with_plain_members(n, m, failed_bakes, output),
+        }
+    }
+
+    /// What `n` itself becomes, before its members are converted ([`Self::with_plain_members`]).
+    #[inline(never)]
+    fn plain_start(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> PlainStart {
         if let Some(group) = self.separate_painted_clip(n) {
-            return self.plain_in(&group, output);
+            return PlainStart::Instead(Arc::new(group));
         }
         if self.clipping {
             match self.live_clip_region(n) {
-                Ok(Some(region)) => return region,
+                Ok(Some(region)) => return PlainStart::Done(Arc::new(region)),
                 Ok(None) => {}
                 Err(TooManyLiveObjects) => {
                     self.clip_refused = true;
-                    return n.clone();
+                    return PlainStart::Done(shared_copy(n));
                 }
             }
         }
@@ -1317,7 +1333,7 @@ impl Scratch {
                     } else {
                         self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
                     }
-                    return n.clone();
+                    return PlainStart::Done(shared_copy(n));
                 };
                 failed_bakes = Some(failures);
                 Some(carried_live_art(&self.doc, n, expanded, self.clipping))
@@ -1343,7 +1359,7 @@ impl Scratch {
                             self.note_brush_effects(n, output, &art);
                             let art = self.with_wrap_of(n, art);
                             let knockout = if art.is_container() { Knockout::Off } else { art.knockout };
-                            return self.plain_in(&Node { knockout, ..art }, output);
+                            return PlainStart::Instead(Arc::new(Node { knockout, ..art }));
                         }
                         Ok((outlined, filtered)) => outlined.or(filtered),
                         Err(error) => {
@@ -1372,6 +1388,18 @@ impl Scratch {
         if n.is_clipping_path() {
             m.set_clipping_path(true);
         }
+        PlainStart::Members(Arc::new(m), failed_bakes)
+    }
+
+    /// `m`, which `n` became ([`Self::plain_start`]), with its members as plain art. `failed_bakes` are the
+    /// objects in it that could not be baked. It is on the stack once for each level of the art.
+    fn with_plain_members(
+        &mut self,
+        n: &Node,
+        mut m: Arc<Node>,
+        failed_bakes: Option<BTreeSet<NodeId>>,
+        output: Option<OutlineOutput<'_>>,
+    ) -> Arc<Node> {
         let previous = self.preserve_strokes;
         let outer_faces = self.faces;
         self.faces = outer_faces.inside_made(n, &m);
@@ -1398,74 +1426,63 @@ impl Scratch {
             let hidden = self.hidden_members(&m, &area, output);
             // The art made for a member stays marked for the operation, which takes its shapes later.
             let _marks = effects::holds_pathfinder(&m).then(vectorcraft_doc::intertwine::MarkRaised::enter);
-            let mut children: Vec<Arc<Node>> = ch
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let is_clip = clip_at == Some(i);
-                    // Only the clipping path of a nested clip group gives its region: the others do not show.
-                    if clipping && matches!(m.kind, NodeKind::Group { clip: true, .. }) && !is_clip {
-                        return c.clone();
+            let mut children: Vec<Arc<Node>> = Vec::with_capacity(ch.len());
+            for (i, c) in ch.iter().enumerate() {
+                let is_clip = clip_at == Some(i);
+                // Only the clipping path of a nested clip group gives its region: the others do not show.
+                if clipping && matches!(m.kind, NodeKind::Group { clip: true, .. }) && !is_clip {
+                    children.push(c.clone());
+                    continue;
+                }
+                if self.inspecting && boundary && i + 1 == ch.len() {
+                    children.push(unpainted_boundary(c, undrawn_boundary));
+                    continue;
+                }
+                if !parent_knockout {
+                    self.ancestor_opacity *= m.opacity;
+                }
+                (self.parent_knockout, self.in_shapes) = (knockout, shapes);
+                self.preserve_strokes = preserve_strokes || is_clip || (boundary && i + 1 == ch.len());
+                self.clipping = clipping || is_clip;
+                let parent = OutlineParent { node: &m, child: c.id, outer: output.and_then(|o| o.parent), area: &area };
+                let output_here = output.map(|o| OutlineOutput { parent: Some(&parent), ..o });
+                if is_clip && !clipping {
+                    self.report_painted_clip(c, output_here);
+                }
+                let apart = self.set_apart(self.apart || hidden.contains(&i) || (clips_nothing && is_clip));
+                let child = if is_clip && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                    // The clipping path stays intact. The region that its effects leave is only
+                    // looked at to find one that can't be applied in full, where the region shows
+                    // or something around it takes its shape.
+                    if effects::requires_whole_effects() && (!clips_nothing || shapes) && effects::needs_bake(c) {
+                        effects::clip_outline(c);
                     }
-                    if self.inspecting && boundary && i + 1 == ch.len() {
-                        let mut unpainted = (**c).clone();
-                        if undrawn_boundary {
-                            clear_transparency(&mut unpainted);
-                        } else {
-                            unpainted.appearance.items.clear();
-                        }
-                        return Arc::new(unpainted);
-                    }
-                    if !parent_knockout {
-                        self.ancestor_opacity *= m.opacity;
-                    }
-                    (self.parent_knockout, self.in_shapes) = (knockout, shapes);
-                    self.preserve_strokes = preserve_strokes || is_clip || (boundary && i + 1 == ch.len());
-                    self.clipping = clipping || is_clip;
-                    let parent = OutlineParent { node: &m, child: c.id, outer: output.and_then(|o| o.parent), area: &area };
-                    let output_here = output.map(|o| OutlineOutput { parent: Some(&parent), ..o });
-                    if is_clip && !clipping {
-                        // What the clipping path paints, as a path or in pieces, shows through its mask.
-                        let (failed, paint) = (self.failed_mask_bounds(c), c.clip_paint());
-                        if !failed.is_empty() && (paint.fill.is_some() || paint.stroke.is_some()) {
-                            self.report_in(c, Some(failed), output_here, EngineError::Other(crate::outline::OUTLINE_TOO_COMPLEX.into()));
-                        }
-                    }
-                    let apart = self.set_apart(self.apart || hidden.contains(&i) || (clips_nothing && is_clip));
-                    let child = if is_clip && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-                        // The clipping path stays intact. The region that its effects leave is only
-                        // looked at to find one that can't be applied in full, where the region shows
-                        // or something around it takes its shape.
-                        if effects::requires_whole_effects() && (!clips_nothing || shapes) && effects::needs_bake(c) {
-                            effects::clip_outline(c);
-                        }
-                        (**c).clone()
-                    } else if is_clip && !c.visible && vectorcraft_doc::live::subtree_has_live(c) {
-                        self.hidden_clip(c, region_used)
+                    shared_copy(c)
+                } else if is_clip && !c.visible && vectorcraft_doc::live::subtree_has_live(c) {
+                    self.hidden_clip(c, region_used)
+                } else {
+                    self.plain_shared(c, output_here)
+                };
+                self.set_apart(apart);
+                self.clipping = clipping;
+                (self.ancestor_opacity, self.parent_knockout, self.in_shapes) = (ancestor_opacity, parent_knockout, in_shapes);
+                // Report against the outermost clip container before visiting its other children.
+                if !self.clipping && std::mem::take(&mut self.clip_refused) {
+                    if clips_nothing {
+                        unused_refused = true;
                     } else {
-                        self.plain_in(c, output_here)
-                    };
-                    self.set_apart(apart);
-                    self.clipping = clipping;
-                    (self.ancestor_opacity, self.parent_knockout, self.in_shapes) = (ancestor_opacity, parent_knockout, in_shapes);
-                    // Report against the outermost clip container before visiting its other children.
-                    if !self.clipping && std::mem::take(&mut self.clip_refused) {
-                        if clips_nothing {
-                            unused_refused = true;
-                        } else {
-                            self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
-                        }
+                        self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
                     }
-                    Arc::new(child)
-                })
-                .collect();
+                }
+                children.push(child);
+            }
             if unused_refused && let Some(at) = clip_at {
                 clip_around_art(&mut children, at);
             }
             if let Some(previous) = previous_failed_bakes {
                 self.failed_bakes = previous;
             }
-            if let Some(ch) = m.children_mut() {
+            if let Some(ch) = Arc::make_mut(&mut m).children_mut() {
                 *ch = children;
             }
         }
@@ -1475,26 +1492,37 @@ impl Scratch {
         m
     }
 
+    /// Report the strokes of the opacity masks that could not be outlined where `c`, a clipping path, paints:
+    /// what it paints, as a path or in pieces, shows through its mask.
+    #[inline(never)]
+    fn report_painted_clip(&mut self, c: &Node, output: Option<OutlineOutput<'_>>) {
+        let (failed, paint) = (self.failed_mask_bounds(c), c.clip_paint());
+        if !failed.is_empty() && (paint.fill.is_some() || paint.stroke.is_some()) {
+            self.report_in(c, Some(failed), output, EngineError::Other(crate::outline::OUTLINE_TOO_COMPLEX.into()));
+        }
+    }
+
     /// Hidden live clipping path `c` as plain art. It supplies only the geometry it clips by. Without
     /// `region_used` it is an empty path, so nothing evaluates it later either.
-    fn hidden_clip(&mut self, c: &Node, region_used: bool) -> Node {
+    #[inline(never)]
+    fn hidden_clip(&mut self, c: &Node, region_used: bool) -> Arc<Node> {
         let outline = if region_used {
             clip_outline_path(c, &mut self.symbol_nodes_left)
         } else {
             Ok(Some(Arc::new(Node::path(c.id, PathData::default(), Appearance::default()))))
         };
         match outline {
-            Ok(Some(path)) => {
-                let mut path = Arc::unwrap_or_clone(path);
-                path.visible = false;
-                path.name = c.name.clone();
-                path.set_clipping_path(c.is_clipping_path());
+            Ok(Some(mut path)) => {
+                let own = Arc::make_mut(&mut path);
+                own.visible = false;
+                own.name = c.name.clone();
+                own.set_clipping_path(c.is_clipping_path());
                 path
             }
-            Ok(None) => c.clone(),
+            Ok(None) => shared_copy(c),
             Err(TooManyLiveObjects) => {
                 self.clip_refused = true;
-                c.clone()
+                shared_copy(c)
             }
         }
     }
@@ -2371,6 +2399,36 @@ fn clip_around_art(children: &mut [Arc<Node>], at: usize) {
     (path.visible, path.name) = (clip.visible, clip.name.clone());
     path.set_clipping_path(clip.is_clipping_path());
     *clip = Arc::new(path);
+}
+
+/// What [`Scratch::plain_start`] makes of an object before its members are converted.
+enum PlainStart {
+    /// The object as plain art.
+    Done(Arc<Node>),
+    /// Art that is converted in the object's place.
+    Instead(Arc<Node>),
+    /// The art whose members are converted next, and the objects in it that could not be baked.
+    Members(Arc<Node>, Option<BTreeSet<NodeId>>),
+}
+
+/// A copy of `n` for a caller that is on the stack once for each level of the art: the copy is never in the
+/// caller's frame.
+#[inline(never)]
+fn shared_copy(n: &Node) -> Arc<Node> {
+    Arc::new(n.clone())
+}
+
+/// `c`, the boundary of a Repeater ([`repeater_boundary`]), without its paint. An `undrawn` one keeps its
+/// paint and loses its transparency.
+#[inline(never)]
+fn unpainted_boundary(c: &Node, undrawn: bool) -> Arc<Node> {
+    let mut unpainted = c.clone();
+    if undrawn {
+        clear_transparency(&mut unpainted);
+    } else {
+        unpainted.appearance.items.clear();
+    }
+    Arc::new(unpainted)
 }
 
 /// The members of `n` without its clipping path, or all of them when it does not clip.

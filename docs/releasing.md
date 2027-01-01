@@ -315,9 +315,11 @@ packages only; the 32-bit ones are built by hand with `-Arch x86`.
   that may copy later, for example after another program closes a file or disk space is freed,
   are listed in `VectorCraftData\.settings-copy\pending.json`. Each later start on that user
   profile tries them again, and a file that the portable copy has saved itself is never replaced.
-  Each file is first copied to `.settings-copy.part` in its new folder and then renamed. On a volume
-  without a rename that keeps an existing file (Windows always has one), the file isn't copied or
-  tried again, and it stays in the old profile. Only one start copies at a time: it locks
+  Each file is first copied to `.settings-copy.part` in its new folder and then renamed. Where there
+  is no rename that keeps an existing file (FreeBSD, some network folders; Windows always has one),
+  the file gets its name as a hard link. If the system reports that hard links are unsupported,
+  the file stays in the old profile and the app gives up on copying it. If the link is refused for
+  another reason, the app tries again at each later start. Only one start copies at a time: it locks
   `VectorCraftData\.settings-copy.lock`, and a start that finds it locked copies nothing. That file
   stays there and says that the first copy is over, so it isn't done again when `VectorCraftData`
   has no settings left.
@@ -481,6 +483,14 @@ nightly builds are left out. The job's summary has the sizes and the growth. The
 is more than 10 % (`LIMIT_PERCENT` in `release.yml`) larger than in the release before it. When the last
 published release is another one, the job warns when a download is that much larger than in it. The draft
 stays, and can be published when the growth is expected.
+
+Between releases, `download-sizes.yml` watches the size of `main`. Each night `release.yml` builds the installers
+of `main`, without those for macOS, and makes no release. `.github/scripts/nightly_sizes.py` then compares them,
+platform by platform, with the ones built for the last published release that is not a pre-release. The run fails on
+the night on which the growth of a platform passes another 5 % (`LIMIT_PERCENT` in `download-sizes.yml`), and its
+summary has the sizes. When GitHub no longer lists the files of that release's build, which it keeps for 90 days, the
+run warns and counts the growth from the night before. `gh workflow run download-sizes.yml` repeats it for the newest
+night.
 
 ## Secrets
 

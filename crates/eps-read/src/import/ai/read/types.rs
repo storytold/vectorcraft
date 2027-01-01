@@ -549,12 +549,50 @@ pub(super) struct Frame {
     pub(super) skipped: usize,
     /// [`Reader::left_out`] when it opened.
     pub(super) left_out: usize,
+    /// [`Reader::missing`] when it opened.
+    pub(super) missing: Missing,
     /// An opacity mask's art: the warnings about it ([`Reader::warn_once_shown`]).
     pub(super) notes: Vec<&'static str>,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
     pub(super) state: Option<ObjectState>,
     /// The last envelope whose dictionary was read in it, when it doesn't wait for its drawn art.
     pub(super) drawn_envelope: Option<DrawnEnvelope>,
+}
+
+/// What copies ([`Reader::reads_copies`]) lack of what their drawn looks show ([`Reader::missing`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Missing {
+    /// Objects that weren't read, with nothing in their place.
+    pub(super) objects: usize,
+    /// Objects with a fill or stroke whose pattern wasn't read.
+    pub(super) patterns: usize,
+    /// Paths with a fill or stroke whose gradient the file doesn't define.
+    pub(super) gradients: usize,
+}
+
+impl Missing {
+    /// Is nothing missing from the object or its paint?
+    pub(super) fn is_none(self) -> bool {
+        self == Self::default()
+    }
+
+    /// What is missing without `other`, which is part of it.
+    pub(super) fn without(self, other: Self) -> Self {
+        Self {
+            objects: self.objects.saturating_sub(other.objects),
+            patterns: self.patterns.saturating_sub(other.patterns),
+            gradients: self.gradients.saturating_sub(other.gradients),
+        }
+    }
+}
+
+/// What one copy lacks ([`Reader::missing_in`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MissingIn {
+    /// All that the object, or something in it, lacks, `counted` or not.
+    pub(super) missing: Missing,
+    /// It counts in [`Reader::missing`], for what the object is in: the object shows with that.
+    pub(super) counted: bool,
 }
 
 /// An envelope that stays its drawn art, from its dictionary to its plugin's `XP`.
@@ -701,11 +739,25 @@ impl UnreadMarks {
         self.marks.last().is_some_and(|(last, _)| *last == id)
     }
 
+    /// Is object `id` itself marked?
+    pub(super) fn is_marked(&self, id: NodeId) -> bool {
+        self.ids.contains(&id)
+    }
+
     /// Take the last mark off when it is that of one of `ids`: its kinds.
     pub(super) fn pop_of(&mut self, ids: &HashSet<NodeId>) -> Option<Vec<String>> {
         let (id, kinds) = self.marks.pop_if(|(id, _)| ids.contains(id))?;
         self.ids.remove(&id);
         Some(kinds)
+    }
+
+    /// Take the mark of `id` off: its kinds, none when it has no mark.
+    pub(super) fn take_off(&mut self, id: NodeId) -> Vec<String> {
+        if !self.ids.remove(&id) {
+            return vec![];
+        }
+        let at = self.marks.iter().rposition(|(marked, _)| *marked == id);
+        at.map(|at| self.marks.remove(at).1).unwrap_or_default()
     }
 
     /// The last mark, when it is that of `from`, becomes that of `to`.
@@ -861,6 +913,8 @@ pub(super) struct PendingEnvelope {
     pub(super) before: Option<Node>,
     /// The art in the dictionary's `AIDeformArtKey` block.
     pub(super) inner: Vec<Node>,
+    /// Both lack nothing that isn't read ([`Reader::missing_in`]).
+    pub(super) whole: bool,
     /// How many frames were open when the dictionary closed, and how many children the innermost
     /// had: its drawn art is the one child after them.
     pub(super) depth: usize,
@@ -994,6 +1048,8 @@ pub(super) struct Raster {
     pub(super) half: Option<u8>,
     /// Its image doesn't show (`1 Xw`, outside a compound path).
     pub(super) hidden: bool,
+    /// It is on `%_` lines.
+    pub(super) on_hidden_lines: bool,
     /// Its image has counted as one that isn't read ([`Reader::count_open_image`]).
     pub(super) counted: bool,
 }
@@ -1028,11 +1084,13 @@ pub(super) struct Place {
     pub(super) included: bool,
     /// The data names the file for its page to include (`%%IncludeFile:`).
     pub(super) named: bool,
+    /// No `~` came before its `%AI5_EndPlace`.
+    pub(super) unterminated: bool,
     /// It is a raster file (`%%FileType: 1`), whose matrix takes its rows from a space with y down.
     pub(super) raster: bool,
     /// Its `` ` `` was read.
     pub(super) ticked: bool,
-    /// It began on a `%_` line, in a hidden object or on a layer that doesn't show.
+    /// It began on a `%_` line, hidden, or in a layer or a group that doesn't show.
     pub(super) hidden: bool,
     /// What it holds can't be read: operands of another shape, a second `` ` ``, a second nonempty
     /// included document body, or an included document that doesn't end.
@@ -1104,6 +1162,27 @@ pub struct PlacedEps {
     /// The EPS bytes stored under the placed document's key when it replaces the image.
     pub blob: vectorcraft_doc::ImageBlob,
 }
+
+/// A placed raster file that the data keeps no preview of: a linked image, once the page has a picture of it to show.
+#[derive(Clone, Debug)]
+pub struct UnreadLink {
+    /// The box in its place.
+    pub id: NodeId,
+    /// The path of the file, and that from the document's folder where the data has one.
+    pub link: vectorcraft_doc::LinkInfo,
+    /// Where its pixels can be: each takes a square of side 1, their first row along its top, to the document. They start
+    /// at the canvas point of art space's origin in the first, and at the corner of the file's box in the second.
+    pub places: [Affine; 2],
+    /// The opacity that the data gives it, from 0 to 1. Its box has none of its transparency.
+    pub opacity: f32,
+    /// The blending mode that the data gives it.
+    pub blend: BlendMode,
+    /// Whether its opacity and opacity mask define its knockout shape ([`Node::knockout_shape`]).
+    pub knockout_shape: bool,
+}
+
+/// The kind of the placed files that aren't read.
+pub(crate) const PLACED_FILES: &str = "placed files";
 
 /// The largest placed file kept from the bytes the data includes (the largest file File › Place
 /// reads).
