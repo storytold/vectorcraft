@@ -913,13 +913,14 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         Ok(targets)
     };
     let ids = s.edit_with_mesh_transforms_validated(label, edit, |stage| extent_check.validate(stage, label))?;
+    let in_batch = s.batch_stash.is_some();
     let st = s.doc_mut()?;
-    if st.interaction.is_none() {
+    if crate::history::TransformAgain::keeps_step(st, in_batch) {
         let mut params = repeated_each_params(p, st.doc.coord_limit());
         if sc.strokes {
             params["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
         }
-        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Each(params)), None);
+        crate::history::TransformAgain::record_step(st, in_batch, true, Some(crate::LastTransform::Each(params)), None);
     }
     Ok(ids_json(&ids))
 }

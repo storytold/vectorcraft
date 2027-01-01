@@ -236,6 +236,10 @@ pub struct DocState {
     /// value or when a transform updates the live value without a history edit. `None` uses the
     /// live value ([`crate::history::TransformAgain::at`]).
     pub(crate) history_transform_again: Option<TransformAgain>,
+    /// What Transform Again repeats as a later step of the running batch, or of the next batch of the same action:
+    /// the last transform its steps made. `None` until a step transforms something. The next batch that
+    /// starts on its own clears it.
+    pub(crate) batch_transform_again: Option<TransformAgain>,
     /// The last captured live repeat, shared by consecutive history entries.
     cached_transform_again: TransformAgain,
     /// What Select → Reselect repeats, including the selection modes used by the reference.
@@ -935,6 +939,7 @@ impl DocState {
             effect_step: None,
             last_transform: None,
             history_transform_again: None,
+            batch_transform_again: None,
             cached_transform_again: TransformAgain::default(),
             last_selection_cmd: None,
             recalled_selection: RecalledSelection::default(),
@@ -1389,6 +1394,15 @@ impl DocState {
     pub(crate) fn live_transform_again(&mut self) -> TransformAgain {
         self.cached_transform_again = self.cached_transform_again.capture(&self.last_transform, &self.last_perspective);
         self.cached_transform_again.clone()
+    }
+
+    /// The transform and the perspective transform that Transform Again repeats now: with `in_batch`, those the steps of
+    /// the batch made, if any.
+    pub(crate) fn transform_to_repeat(&self, in_batch: bool) -> (Option<&LastTransform>, Option<&Value>) {
+        match &self.batch_transform_again {
+            Some(made) if in_batch => made.parts(),
+            _ => (self.last_transform.as_ref(), self.last_perspective.as_ref()),
+        }
     }
 
     /// Keep `repeat`, which `last_transform` and `last_perspective` now hold, as the snapshot

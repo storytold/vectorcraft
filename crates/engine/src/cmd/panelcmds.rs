@@ -405,7 +405,7 @@ fn artboard_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let arts = artboards_art(s, &indices, art, locked_art, false)?;
     let all: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &all)?, ..Scaling::default() };
-    let (index, ids) = s.edit("Duplicate Artboard", |d, _| {
+    let (dv, (index, ids)) = s.edit("Duplicate Artboard", |d, _| {
         let dv = arts
             .iter()
             .filter_map(|(i, _)| d.artboards.get(*i))
@@ -413,8 +413,10 @@ fn artboard_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
             .reduce(|a, b| a.union(b))
             .map(|r| side.map_or_else(|| beside_artboards(d, r), |side| side.offset(r)))
             .unwrap_or_default();
-        copy_artboards(d, &arts, dv, sc)
+        Ok((dv, copy_artboards(d, &arts, dv, sc)?))
     })?;
+    let again = json!({ "copy": true, "moveArt": art, "patterns": sc.patterns, "lockedAndHidden": locked_art });
+    super::xform::repeat_artboards(s, &index, dv, again)?;
     Ok(json!({"index": index.first(), "indices": index, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}))
 }
 

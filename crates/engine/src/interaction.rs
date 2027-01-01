@@ -160,6 +160,9 @@ pub struct Interaction {
     /// The perspective transform the previews make (`perspective.transform` params): Transform
     /// Again repeats it once the drag is committed.
     pub perspective_again: Option<Value>,
+    /// The artboard move or copy the previews make: Transform Again repeats it once the drag is
+    /// committed. None while the artboards are back where the drag began.
+    pub(crate) artboards_again: Option<ArtboardsAgain>,
     /// The point Automatic Plane Positioning held when a preview drew an object on, or attached
     /// one to, the plane: the plane goes back to its place once the drag is committed, if it still
     /// holds this point. An inference made during the interaction starts a new hold and clears it.
@@ -492,6 +495,36 @@ pub enum LastTransform {
     /// The last Transform Each's parameters: each object transforms about its own bounds, so the
     /// repeat runs the command on the selection of the moment rather than one matrix.
     Each(Value),
+    /// The last move or copy of artboards, which is repeated on those artboards or copies.
+    Artboards(Box<ArtboardsAgain>),
+}
+
+/// A move or copy of artboards that Transform Again repeats: a repeated copy copies the copies, so
+/// the artboards make an evenly spaced row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArtboardsAgain {
+    /// The ids of the artboards that were moved, or of the copies.
+    pub ids: Vec<u32>,
+    /// The `artboard.move` params without the artboards, with the value each option had.
+    pub params: Value,
+    /// The object transform before it ([`crate::DocState::last_transform`]), which
+    /// `object.transformAgain {artboards: false}` repeats.
+    pub objects: Option<LastTransform>,
+    /// The perspective transform before it ([`crate::DocState::last_perspective`]).
+    pub perspective: Option<Value>,
+}
+
+impl ArtboardsAgain {
+    /// The repeat of an artboard move with `params` that left the artboards `ids` in `st`. `in_batch`: a step of a
+    /// batch made the move ([`crate::DocState::transform_to_repeat`]).
+    pub(crate) fn new(st: &crate::DocState, in_batch: bool, ids: Vec<u32>, params: Value) -> Self {
+        let (last, perspective) = st.transform_to_repeat(in_batch);
+        let (objects, before) = match last {
+            Some(LastTransform::Artboards(again)) => (again.objects.clone(), again.perspective.clone()),
+            last => (last.cloned(), None),
+        };
+        Self { ids, params, objects, perspective: perspective.cloned().or(before) }
+    }
 }
 
 /// This holds the copies that a transform or a perspective edit with `copy` made of an
