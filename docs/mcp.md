@@ -17427,7 +17427,8 @@ wheel, in one that mixes Registration with other colors and in one whose number 
 become process colors, with a warning; PDF export writes the first two in process colors too. These warnings are only for
 colors that show in the object. Outline Stroke does the same for a gradient along or across a stroke. With `strokesToOutlines`,
 Flatten Transparency and exports that flatten make one set of meshes without multiplied layers. The meshes are opaque where the gradient is.
-Two inks, an ink and process colors, or a single ink with a translucent stop become process colors there, with a warning. PDF/X-1a and EPS files flatten the
+Two inks, an ink and process colors, or a single ink with a translucent stop become process colors there, with a warning.
+An export or a print job gives none for a stroke in an opacity mask, whose ink does not print. PDF/X-1a and EPS files flatten the
 multiplied parts, which in an RGB document turns their spot inks into process colors, with the export's warning. `fill` also
 expands pattern fills: each
 becomes the pattern's tiles that reach the object's box, placed by the pattern's transform, in a clip group shaped like
