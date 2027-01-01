@@ -8,9 +8,11 @@
   with that place does not fit in a limit on generated art and the art without it does. Test:
   `type_past_the_placement_limit_leaves_its_room_to_the_art_without_places` in
   `crates/effects/src/member_images.rs`.
-- Expand and Flatten Transparency report art that holds an unevenly scaled placed document when one of its
-  paths keeps an effect that can't follow that scale: when the paths make more art than one file may, or the
-  effect can't be applied in full. Tests: `paths_evaluated_before_placement_share_a_limit` and
+- A placed document that is turned or scaled unevenly counts as not drawn in full when one of its paths keeps
+  an effect that can't follow that placement: when the paths make more art than one file may, or the effect
+  can't be applied in full. An edit that evaluates the document as part of a group and needs all of its art
+  then fails, as it does for an effect of the group's own art. Tests:
+  `paths_evaluated_before_placement_share_a_limit` and
   `an_effect_incomplete_before_placement_fails_an_evaluation_of_whole_effects` in
   `crates/effects/src/tests/placedfx.rs`.
 - The hidden effects of a path in a placed document keep their order when Expand or Embed turns its visible
@@ -18,3 +20,13 @@
 - Pathfinder › Trap on the letters of one type object shows a spot ink of a gradient together with the process
   inks that the strip takes from the letter below it. Test:
   `a_trap_without_a_document_takes_the_color_of_a_spot_ink_from_the_stops` in `crates/effects/src/trap.rs`.
+- A clip group that is flattened apart from its layer keeps the knockout that the page, the layer and the
+  groups around it give it: the copies of its strokes beside the clipping path hide the art below them where
+  they did, and nowhere else. Tests: `flattened_clip_groups_keep_the_knockout_around_them` in
+  `crates/engine-tests-files/src/tests/flatten.rs` and `copies_of_edited_mask_art_take_no_knockout_from_the_page`
+  in `crates/flatten/src/apply.rs`.
+- Art in Registration keeps its spot plates in a rasterized or flattened image when the document or the print
+  job has another spot color whose name is longer than 255 bytes. Only that plate goes without it, and a print
+  job reports it. Tests: `a_name_too_long_for_a_plate_leaves_registration_the_other_plates` and
+  `flattened_registration_goes_without_a_plate_whose_name_is_too_long` in
+  `crates/engine/src/cmd/rasterfx/spots_tests.rs`.

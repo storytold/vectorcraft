@@ -1036,9 +1036,10 @@ fn paths_evaluated_before_placement_share_a_limit() {
 #[test]
 fn an_effect_incomplete_before_placement_fails_an_evaluation_of_whole_effects() {
     let doc = vectorcraft_doc::Document::new(120.0, 100.0);
-    for (copies, whole) in [(2, true), (1000, false)] {
+    // Each copy is twice as large as the one before it, and those too far away are left out.
+    for (copies, whole) in [(2, true), (100, false)] {
         let mut path = Node::path(NodeId(31), triangle(30.0), Appearance::default_art());
-        path.appearance.effects.push(transform(json!({"rotate": 45, "moveH": 1.0e7, "copies": copies})));
+        path.appearance.effects.push(transform(json!({"rotate": 45, "scaleH": 200, "scaleV": 200, "copies": copies})));
         let evaluate = || crate::placed::materialize_path_effects(&path, &doc, Affine::scale_non_uniform(2.0, 1.0));
         assert_eq!(evaluate().is_some(), whole, "{copies} copies");
         let drawn = crate::try_whole_effects(|| evaluate().is_some());

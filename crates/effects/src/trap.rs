@@ -1960,14 +1960,16 @@ mod tests {
             (stop.swatch, stop.tint, stop.plates) = (Some(name.into()), tint, plates);
             stop
         };
+        // The trap takes the magenta and black of the color below it where the gradient has less magenta.
         let magenta = Some([0.0, 0.2, 0.0, 0.0]);
         let mixed = |tint: f32| linked("Pale", Color::cmyk(0.5 * tint, 0.2, 0.1 * tint, 0.0), tint, magenta);
+        let light = || linked("Light", rgb, 1.0, None);
         let cases = [
-            ("the ink and a tint of it", [linked("Pale", ink, 1.0, None), linked("Pale", ink.tinted(0.5), 0.5, None)]),
+            ("the ink alone, and a tint with magenta", [linked("Pale", ink, 1.0, None), mixed(0.25)]),
             ("the ink with magenta", [mixed(1.0), mixed(0.25)]),
             ("tints with magenta", [mixed(0.5), mixed(0.25)]),
-            ("an ink of an RGB color", [linked("Light", rgb, 1.0, None), linked("Light", rgb, 1.0, None)]),
-            ("none of the ink", [mixed(0.0), mixed(0.0)]),
+            ("an ink of an RGB color", [light(), linked("Light", Color::cmyk(0.1, 0.3, 0.0, 0.0), 0.5, magenta)]),
+            ("none of one ink, and another ink", [mixed(0.0), light()]),
         ];
         for (what, mut stops) in cases {
             stops[1].offset = 1.0;
