@@ -421,6 +421,7 @@ fn a_finger_has_one_brush_circle() {
 /// A plug-in's hover guides follow the pointer over the canvas except during Presentation Mode, a held button or a popup.
 #[test]
 fn a_plugin_tool_hovers_until_the_pointer_leaves_or_a_popup_opens() {
+    use craft::ui::buttons::Button;
     use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
     use craft::ui::display::Text;
     use craft::ui::popover::Popover;
@@ -448,7 +449,7 @@ fn a_plugin_tool_hovers_until_the_pointer_leaves_or_a_popup_opens() {
                     Text::new("Elsewhere").show(ui);
                 });
             }
-            control = Some(ui.button("Other control"));
+            control = Some(Button::new("Other control").show(ui).response);
             crate::canvas::show(app, ui);
         });
         control.unwrap()

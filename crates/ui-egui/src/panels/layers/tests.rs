@@ -1275,6 +1275,22 @@ fn collect_in_new_layer_is_off_while_an_opacity_mask_is_edited() {
     assert!(!panel_menu_collects(&app));
 }
 
+/// The entries that make layers are off while an opacity mask is edited, as their commands are, and on again after it.
+#[test]
+fn entries_that_make_layers_are_off_while_an_opacity_mask_is_edited() {
+    let (mut app, _, [a, b]) = two_rects();
+    app.run("transparency.makeOpacityMask", json!({"ids": [a.0, b.0]})).unwrap();
+    for (command, params, on) in
+        [("transparency.editOpacityMask", json!({"id": a.0}), false), ("transparency.stopEditingOpacityMask", json!({}), true)]
+    {
+        app.run(command, params).unwrap();
+        app.run("layer.highlight", json!({"ids": []})).unwrap();
+        for (entries, count) in [("ui.newLayer", 2), ("layer.releaseToLayers", 2), ("layer.flatten", 1)] {
+            assert_eq!(panel_menu_on(&app, entries), vec![on; count], "{entries} after {command}");
+        }
+    }
+}
+
 /// Collect for Export in a row's menu makes an asset of that row's art, not the canvas selection, and shows the
 /// Asset Export panel with it selected. Picking it again adds no asset and no undo step and still shows it. An empty
 /// layer's entries are off; a layer holding only a path made into a guide has art to collect.

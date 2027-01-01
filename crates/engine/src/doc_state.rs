@@ -409,7 +409,8 @@ pub struct DocState {
     /// The file the document was converted from as a whole, which Save does not write back to:
     /// opening that file again brings the document to the front while it has no file of its own
     /// ([`Self::converted_from`]). `None` for a template, for a file opened with import options
-    /// ([`cmd::fileio::gives_import_options`]) and for a font drawing. Not saved.
+    /// ([`cmd::fileio::gives_import_options`]), for a font drawing and once a save has written over
+    /// the file. Not saved.
     pub source_file: Option<SourceFile>,
     /// The version of the document's own file that the app last read or wrote ([`Self::own_file_at`]).
     /// Its writes in the background share the cell. Not saved.
@@ -1929,12 +1930,17 @@ impl DocState {
     /// The document's name on its tab: its file's name, else its own title, with [`CONVERTED_MARK`]
     /// or [`RECOVERED_MARK`] in place of the file extension where one applies.
     pub fn title(&self) -> String {
+        self.title_with(&self.doc)
+    }
+
+    /// [`Self::title`] with the title that `doc`, a version of the document, has.
+    pub(crate) fn title_with(&self, doc: &Document) -> String {
         if self.converted {
-            format!("{}{CONVERTED_MARK}", self.name_stem())
+            format!("{}{CONVERTED_MARK}", self.name_stem_with(doc))
         } else if self.recovered {
-            format!("{}{RECOVERED_MARK}", self.name_stem())
+            format!("{}{RECOVERED_MARK}", self.name_stem_with(doc))
         } else {
-            self.file_name().unwrap_or_else(|| self.doc.title.clone())
+            self.file_name().unwrap_or_else(|| doc.title.clone())
         }
     }
 
@@ -1942,10 +1948,15 @@ impl DocState {
     /// extension the app knows is taken off a title ([`cmd::fileio::title_stem`]), and none off the
     /// title Data Recovery gave a document, which has none.
     pub fn name_stem(&self) -> String {
+        self.name_stem_with(&self.doc)
+    }
+
+    /// [`Self::name_stem`] with the title that `doc`, a version of the document, has.
+    pub(crate) fn name_stem_with(&self, doc: &Document) -> String {
         match self.file_name() {
             Some(name) => cmd::fileio::file_stem(&name),
-            None if self.has_recovered_title() => self.doc.title.clone(),
-            None => cmd::fileio::title_stem(&self.doc.title),
+            None if self.has_recovered_title(doc) => doc.title.clone(),
+            None => cmd::fileio::title_stem(&doc.title),
         }
     }
 
@@ -1955,10 +1966,10 @@ impl DocState {
         self.recovered_title = Some(self.doc.title.clone());
     }
 
-    /// Whether the title is still the one Data Recovery gave the document. A title entered since then
-    /// can end in a file extension, as any other title can.
-    fn has_recovered_title(&self) -> bool {
-        self.recovered && self.recovered_title.as_ref() == Some(&self.doc.title)
+    /// Whether the title of `doc`, a version of the document, is still the one Data Recovery gave it. A title
+    /// entered since then can end in a file extension, as any other title can.
+    fn has_recovered_title(&self, doc: &Document) -> bool {
+        self.recovered && self.recovered_title.as_ref() == Some(&doc.title)
     }
 
     /// The name a save suggests: the file's stem or, without a file, [`Self::title_file_stem`].
@@ -1981,7 +1992,7 @@ impl DocState {
     pub fn title_file_stem(&self) -> String {
         match self.file_name() {
             Some(name) if name == self.doc.title => cmd::fileio::file_stem(&name),
-            file => cmd::fileio::title_file_stem(&self.doc.title, self.has_recovered_title() && file.is_none()),
+            file => cmd::fileio::title_file_stem(&self.doc.title, self.has_recovered_title(&self.doc) && file.is_none()),
         }
     }
 

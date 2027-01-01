@@ -265,6 +265,34 @@ fn type_that_the_effects_of_its_instance_make_outlines_of_gives_the_warning() {
     }
 }
 
+/// A Warp of an instance that makes outlines of the line under spaces in its art gives the warning. One
+/// on the art of a frame of spaces without a line doesn't, and neither does one on that of underlined
+/// spaces on a path or in vertical type, whose lines aren't drawn.
+#[test]
+fn a_warp_of_an_instance_on_underlined_spaces_gives_the_warning() {
+    let point = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 90.0), "     ", style(18.0, Color::BLACK));
+    let vertical = vectorcraft_doc::TextObject { vertical: true, ..point.clone() };
+    for (what, mut t, underline, drawn) in [
+        ("point type", point, true, true),
+        ("a frame without a line", blank_type("     ", false), false, false),
+        ("type on a path", blank_type("     ", true), true, false),
+        ("vertical type", vertical, true, false),
+    ] {
+        t.runs[0].style.underline = underline;
+        let mut doc = one_swatch_document(300.0, 200.0);
+        let spaces = text_node(&mut doc, t);
+        put(&mut doc, spaces);
+        let doc = layer_as_symbol(doc, true);
+        for warped in [false, true] {
+            let mut doc = doc.clone();
+            let id = doc.layers[0].children().unwrap()[0].id;
+            doc.node_mut(id).unwrap().appearance.effects.extend(warped.then(old_warp));
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE), drawn && warped, "{what}, warped: {warped}: {:?}", out.warnings);
+        }
+    }
+}
+
 /// A document of one instance, with `effects`, of the symbol `Outer`, whose art is a group of an instance
 /// of the symbol `Inner`, which is the type `Plain`.
 fn type_in_a_nested_symbol_with(effects: Vec<vectorcraft_doc::Effect>) -> Document {
