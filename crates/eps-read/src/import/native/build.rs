@@ -1,6 +1,6 @@
 use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
-    comparison_samples, non_printing_in, on_page, pixels_compared, without_undrawn,
+    comparison_samples, non_printing_in, on_page, overhangs, pixels_compared, without_undrawn,
 };
 use super::mask_type::{
     MaskPlaces, MaskType, mask_frames, mask_type_made, masks_hold_type, masks_show_type, shown_mask_slots, take_mask_type, take_tile_type,
@@ -723,7 +723,7 @@ pub(super) fn build_weighing(
         let mut rect = to_doc.transform_rect_bbox(art_box);
         // A PDF saved with some of its artboards has pages for those only, the first of them not
         // always the first artboard: the editing data keeps them all (`first`, the page's).
-        let first = shown_artboard(&doc, visible, page, page_rect, fits);
+        let first = shown_artboard(&doc, visible, art_pages, page, page_rect, fits);
         rect = doc.artboards.get(first).filter(|_| first > 0).map_or(rect, |a| a.rect);
         // A `.ai` whose PDF part's pages are cropped to its art (each page the box of all of it,
         // the editing data's bounding box) rather than to its artboards: the layers are compared
@@ -758,7 +758,7 @@ pub(super) fn build_weighing(
         // A `.ai` read as its PDF part has a page for each artboard it was saved with, in a row:
         // the type on each goes where the layers have that artboard.
         let pages: Vec<Rect> = visible.artboards.iter().map(|a| a.rect).collect();
-        let boards = page_boards(&doc, visible, first, &pages);
+        let boards = page_boards(&doc, visible, art_pages, first, &pages);
         if matches!(page, Page::CropBox) && pages.len() > 1 && boards.is_none() {
             return Err("its editing data's artboards do not match the PDF crop boxes".into());
         }
@@ -5032,9 +5032,17 @@ fn last_boards(boards: &[vectorcraft_doc::Artboard], pages: &[Rect]) -> Option<V
 /// when `visible` has fewer pages than `doc` has artboards (a PDF saved with a range of them): of
 /// those of the page's size (`fits`) that leave an artboard for each later page ([`last_boards`]),
 /// the one whose art draws most like the page, the first of them on a tie. Else (and for an EPS,
-/// whose page is its art) the first artboard (0).
+/// whose page is its art) the first artboard (0). What other pages draw over the page doesn't count,
+/// as far as `art_pages` tells which page drew it.
 #[inline(never)]
-fn shown_artboard(doc: &Document, visible: &Document, page: Page, page_rect: Rect, fits: impl Fn(&Rect) -> bool) -> usize {
+fn shown_artboard(
+    doc: &Document,
+    visible: &Document,
+    art_pages: Option<&ArtPages>,
+    page: Page,
+    page_rect: Rect,
+    fits: impl Fn(&Rect) -> bool,
+) -> usize {
     if page.of_art() || visible.artboards.len() >= doc.artboards.len() {
         return 0;
     }
@@ -5042,13 +5050,16 @@ fn shown_artboard(doc: &Document, visible: &Document, page: Page, page_rect: Rec
     let last = last_boards(&doc.artboards, &pages).and_then(|l| l.first().copied()).unwrap_or(usize::MAX);
     let sized: Vec<usize> =
         doc.artboards.iter().enumerate().filter(|(i, a)| *i <= last && fits(&a.rect)).map(|(i, _)| i).take(MAX_BOARDS_WEIGHED).collect();
-    if let [only] = sized.as_slice() {
-        return *only;
+    match sized.as_slice() {
+        [] => return 0,
+        [only] => return *only,
+        _ => {}
     }
+    let overhangs = overhangs(visible, &pages, art_pages);
+    let mut comparison = PageComparison::new(visible, (0, page_rect), &overhangs, doc);
     let mut best: Option<(usize, f64)> = None;
-    let mut comparison = None;
     for (i, a) in sized.iter().filter_map(|&i| Some((i, doc.artboards.get(i)?))) {
-        let d = comparison.get_or_insert_with(|| PageComparison::new(visible, page_rect, doc)).difference(a.rect);
+        let d = comparison.difference(a.rect);
         if best.is_none_or(|(_, b)| d < b) {
             best = Some((i, d));
         }
@@ -5090,9 +5101,16 @@ fn pages_touched(bounds: Rect, pages: &[Rect], margin: f64) -> Vec<usize> {
 /// the first of them on a tie. At most [`MAX_BOARDS_WEIGHED`] artboards are weighed for all the
 /// later pages together, each page's candidates in order: a page takes the best of its candidates
 /// that were weighed, or its first candidate when none of them were. `None` when the pages have no
-/// such artboards.
+/// such artboards. What other pages draw over a page doesn't count, as far as `art_pages` tells which
+/// page drew it.
 #[inline(never)]
-fn page_boards(doc: &Document, visible: &Document, first: usize, pages: &[Rect]) -> Option<Vec<vectorcraft_doc::Artboard>> {
+fn page_boards(
+    doc: &Document,
+    visible: &Document,
+    art_pages: Option<&ArtPages>,
+    first: usize,
+    pages: &[Rect],
+) -> Option<Vec<vectorcraft_doc::Artboard>> {
     let boards = &doc.artboards;
     let same = |j: usize, p: &Rect| boards.get(j).is_some_and(|a| board_fits(a, p));
     let last = last_boards(boards, pages)?;
@@ -5101,6 +5119,7 @@ fn page_boards(doc: &Document, visible: &Document, first: usize, pages: &[Rect])
     }
     let mut shown = vec![boards.get(first)?.clone()];
     let (mut after, mut weighed) = (first + 1, 0);
+    let mut overhanging = None;
     for (i, page) in pages.iter().enumerate().skip(1) {
         let sized: Vec<usize> = (after..=*last.get(i)?).filter(|&j| same(j, page)).collect();
         let j = match sized.as_slice() {
@@ -5112,7 +5131,12 @@ fn page_boards(doc: &Document, visible: &Document, first: usize, pages: &[Rect])
                 let mut best: Option<(usize, f64)> = None;
                 let mut comparison = None;
                 for (j, a) in weigh.iter().filter_map(|&j| Some((j, boards.get(j)?))) {
-                    let d = comparison.get_or_insert_with(|| PageComparison::new(visible, *page, doc)).difference(a.rect);
+                    let d = comparison
+                        .get_or_insert_with(|| {
+                            let overhangs = overhanging.get_or_insert_with(|| overhangs(visible, pages, art_pages));
+                            PageComparison::new(visible, (i, *page), overhangs, doc)
+                        })
+                        .difference(a.rect);
                     if best.is_none_or(|(_, b)| d < b) {
                         best = Some((j, d));
                     }
@@ -7011,7 +7035,7 @@ mod candidate_tests {
         let pages = [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(120.0, 0.0, 220.0, 100.0), Rect::new(240.0, 0.0, 440.0, 100.0)];
         page.artboards = pages.iter().map(|r| board(&page, r.x0, r.width())).collect();
         square(&mut page, 130.0);
-        let shown = page_boards(&doc, &page, 0, &pages).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
+        let shown = page_boards(&doc, &page, None, 0, &pages).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
         assert_eq!(shown, Some(vec![0.0, 150.0, 300.0]));
     }
 
@@ -7055,7 +7079,7 @@ mod candidate_tests {
         square(&mut page, 250.0);
         // The second page weighs artboards 1 to 16, which draw alike, and takes artboard 1. The
         // third page has no weighing left and takes artboard 18.
-        let shown = page_boards(&doc, &page, 0, &pages).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
+        let shown = page_boards(&doc, &page, None, 0, &pages).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
         assert_eq!(shown, Some(vec![0.0, 150.0, wide]));
         assert_eq!(super::super::compare::take_reference_page_draws(), 1);
     }
@@ -7088,11 +7112,63 @@ mod candidate_tests {
         page.artboards = pages.iter().map(|r| board(&page, r.x0)).collect();
         square(&mut page, 10.0);
         let fits = |r: &Rect| (r.width() - 100.0).abs() <= 0.5 && (r.height() - 100.0).abs() <= 0.5;
-        let first = shown_artboard(&doc, &page, Page::Artboard, pages[0], fits);
+        let first = shown_artboard(&doc, &page, None, Page::Artboard, pages[0], fits);
         assert_eq!(first, 0);
         assert_eq!(super::super::compare::take_reference_page_draws(), 1);
-        let shown = page_boards(&doc, &page, first, &pages).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
+        let shown = page_boards(&doc, &page, None, first, &pages).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
         assert_eq!(shown, Some(vec![0.0, 150.0]));
+    }
+
+    /// The first page and a later one of a PDF of some artboards show the artboards that draw like their own
+    /// art, also where a bar of the other page lies over them and another artboard has such a bar.
+    #[test]
+    fn pages_show_the_artboards_that_match_without_other_pages_overhangs() {
+        let document = |origins: &[f64]| {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.artboards = origins
+                .iter()
+                .map(|&x| vectorcraft_doc::Artboard { rect: Rect::new(x, 0.0, x + 100.0, 100.0), ..doc.artboards[0].clone() })
+                .collect();
+            doc
+        };
+        let black_rect = |doc: &mut Document, rect: Rect| {
+            let art = Node::path(
+                doc.alloc_id(),
+                craft_geom::shapes::rectangle(rect),
+                vectorcraft_doc::Appearance::basic(
+                    vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+                    vectorcraft_color::Paint::None,
+                    0.0,
+                ),
+            );
+            doc.insert(Some(doc.layers[0].id), 0, art).unwrap()
+        };
+
+        let mut doc = document(&[0.0, 120.0, 240.0]);
+        let mut page = document(&[0.0, 120.0]);
+        let pages = [page.artboards[0].rect, page.artboards[1].rect];
+        let bar = Rect::new(50.0, 10.0, 170.0, 40.0);
+        black_rect(&mut doc, bar);
+        black_rect(&mut doc, Rect::new(250.0, 70.0, 260.0, 80.0));
+        let first = black_rect(&mut page, bar);
+        let second = black_rect(&mut page, Rect::new(130.0, 70.0, 140.0, 80.0));
+        let art_pages = ArtPages::new(vec![first, second], page.alloc_id());
+        let later = |art_pages| page_boards(&doc, &page, art_pages, 0, &pages).unwrap()[1].rect;
+        assert_eq!(later(Some(&art_pages)), doc.artboards[2].rect);
+        assert_eq!(later(None), doc.artboards[1].rect);
+
+        let mut doc = document(&[0.0, 120.0, 360.0]);
+        let mut page = document(&[0.0, 120.0]);
+        black_rect(&mut doc, Rect::new(40.0, 10.0, 100.0, 40.0));
+        black_rect(&mut doc, Rect::new(130.0, 70.0, 140.0, 80.0));
+        black_rect(&mut doc, Rect::new(280.0, 10.0, 390.0, 40.0));
+        let first = black_rect(&mut page, Rect::new(10.0, 70.0, 20.0, 80.0));
+        let second = black_rect(&mut page, Rect::new(40.0, 10.0, 150.0, 40.0));
+        let art_pages = ArtPages::new(vec![first, second], page.alloc_id());
+        let fits = |r: &Rect| (r.width() - pages[0].width()).abs() <= 0.5 && (r.height() - pages[0].height()).abs() <= 0.5;
+        let shown = |art_pages| shown_artboard(&doc, &page, art_pages, Page::Artboard, pages[0], fits);
+        assert_eq!(shown(Some(&art_pages)), 1);
+        assert_eq!(shown(None), 0);
     }
 
     /// A page in CMYK shows the artboard of an RGB document whose art draws like it blended in inks:
@@ -7126,13 +7202,13 @@ mod candidate_tests {
         let mut page = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
         art(&mut page, 0.0, 20.0, white, BlendMode::Normal);
         let rect = page.artboards[0].rect;
-        assert_eq!(shown_artboard(&doc, &page, Page::Artboard, rect, |r| (r.width() - 100.0).abs() <= 0.5), 2);
+        assert_eq!(shown_artboard(&doc, &page, None, Page::Artboard, rect, |r| (r.width() - 100.0).abs() <= 0.5), 2);
         // The same page after an empty one.
         let mut pages = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
         pages.artboards = [0.0, 120.0].map(|x| board(&pages, x)).to_vec();
         art(&mut pages, 120.0, 20.0, white, BlendMode::Normal);
         let rects: Vec<Rect> = pages.artboards.iter().map(|a| a.rect).collect();
-        let shown = page_boards(&doc, &pages, 0, &rects).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
+        let shown = page_boards(&doc, &pages, None, 0, &rects).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
         assert_eq!(shown, Some(vec![0.0, 300.0]));
     }
 

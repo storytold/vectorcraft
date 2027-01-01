@@ -85,17 +85,17 @@ pub(super) fn without_undrawn(doc: &Document, non_printing: bool) -> Option<Box<
 
 /// An object that reaches out of the area of the page that drew it: its id, the index of that page and the
 /// object's box.
-type Overhang = (NodeId, usize, Rect);
+pub(super) type Overhang = (NodeId, usize, Rect);
 
-/// The objects that show on the pages of `frame` and reach out of the area of the page that drew them. None
-/// for a single page, and no object whose page isn't known.
-fn overhangs(frame: &Frame<'_>) -> Vec<Overhang> {
-    fn collect(nodes: &[Arc<Node>], frame: &Frame<'_>, art_pages: &ArtPages, out: &mut Vec<Overhang>) {
+/// The objects of `doc`, a file's pages in the areas `areas`, that show and reach out of the area of the page
+/// that drew them, which `art_pages` gives. None for a single page, and no object whose page isn't known.
+pub(super) fn overhangs(doc: &Document, areas: &[Rect], art_pages: Option<&ArtPages>) -> Vec<Overhang> {
+    fn collect(nodes: &[Arc<Node>], areas: &[Rect], art_pages: &ArtPages, out: &mut Vec<Overhang>) {
         for n in nodes.iter().filter(|n| n.visible) {
             if n.is_layer() {
-                collect(n.children().map_or(&[], Vec::as_slice), frame, art_pages, out);
+                collect(n.children().map_or(&[], Vec::as_slice), areas, art_pages, out);
             } else if let Some(page) = art_pages.page_of(n)
-                && let Some((area, _)) = frame.pages.get(page)
+                && let Some(area) = areas.get(page)
                 && let Some(bounds) = n.visual_bounds()
                 && area.union(bounds) != *area
             {
@@ -104,8 +104,8 @@ fn overhangs(frame: &Frame<'_>) -> Vec<Overhang> {
         }
     }
     let mut out = vec![];
-    if let Some(art_pages) = frame.art_pages.filter(|_| frame.pages.len() > 1) {
-        collect(&frame.page.layers, frame, art_pages, &mut out);
+    if let Some(art_pages) = art_pages.filter(|_| areas.len() > 1) {
+        collect(&doc.layers, areas, art_pages, &mut out);
     }
     out
 }
@@ -690,7 +690,8 @@ impl PageView {
         // Drawn on nothing and then seen on white: blending modes have no page to blend with, as in
         // the app that wrote the file.
         let mut renderer = new_renderer();
-        let overhangs = overhangs(frame);
+        let areas: Vec<Rect> = frame.pages.iter().map(|(area, _)| *area).collect();
+        let overhangs = overhangs(frame.page, &areas, frame.art_pages);
         let pages = planned
             .into_iter()
             .enumerate()
@@ -1175,13 +1176,17 @@ pub(super) struct PageComparison<'a> {
 }
 
 impl<'a> PageComparison<'a> {
-    pub(super) fn new(visible: &Document, page: Rect, layers: &'a Document) -> Self {
+    /// The page of `visible` with this index and area, drawn without the `overhangs` of the other pages on it
+    /// ([`page_alone`]), to compare the artboards of `layers` with.
+    pub(super) fn new(visible: &Document, (index, area): (usize, Rect), overhangs: &[Overhang], layers: &'a Document) -> Self {
+        let alone = page_alone(visible, overhangs, index, area);
+        let visible = alone.as_deref().unwrap_or(visible);
         let printed = as_printed(layers);
-        let scale = compare_scale(page);
+        let scale = compare_scale(area);
         let samples = comparison_samples(visible);
         #[cfg(test)]
         REFERENCE_PAGE_DRAWS.with(|draws| draws.set(draws.get() + 1));
-        let rendered = comparison_render(&mut new_renderer(), visible, page, scale, samples);
+        let rendered = comparison_render(&mut new_renderer(), visible, area, scale, samples);
         // The two documents' images can share their keys and have different pixels. Keep a
         // separate renderer for the same candidate layers across all the boards weighed.
         #[cfg(test)]
@@ -1642,7 +1647,7 @@ mod tests {
         let (visible, page, _) = squares(1, 0.0, None);
         let (layers, boards, _) = squares(4, 20.3, None);
         CANDIDATE_LAYER_RENDERERS.with(|count| count.set(0));
-        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        let mut comparison = PageComparison::new(&visible, (0, page[0]), &[], &layers);
         for board in boards {
             assert!(comparison.difference(board) < 0.01);
         }
@@ -1658,7 +1663,7 @@ mod tests {
             params: serde_json::json!({"depth": 20.0, "position": "isometricTop"}),
             visible: true,
         });
-        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        let mut comparison = PageComparison::new(&visible, (0, page[0]), &[], &layers);
         let first = comparison.difference(boards[0]);
         assert!(comparison.layer_renderer.stats.drawn > 0, "the retained renderer drew the candidate");
         assert!(comparison.layer_renderer.stats.three_d_built > 0, "the first comparison built the solid");
@@ -1672,7 +1677,7 @@ mod tests {
     fn candidate_differences_match_fresh_renderers() {
         let (visible, page, _) = squares(1, 0.0, None);
         let (layers, boards, _) = squares(3, 20.3, Some(1));
-        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        let mut comparison = PageComparison::new(&visible, (0, page[0]), &[], &layers);
         for board in [boards[0], boards[1], boards[2], boards[0]] {
             let printed = as_printed(&layers);
             let fresh = difference(&visible, page[0], printed.as_deref().unwrap_or(&layers), board, &[], &[]).any;
@@ -1864,9 +1869,7 @@ mod tests {
         let second = square(&mut page, layer, Rect::new(60.0, 40.0, 140.0, 50.0));
         let unknown = square(&mut page, layer, Rect::new(10.0, 70.0, 210.0, 80.0));
         let art_pages = ArtPages::new(vec![first, second], unknown);
-        let pages = areas.map(|area| (area, Affine::IDENTITY)).to_vec();
-        let frame = Frame { pages, art_pages: Some(&art_pages), ..frame_of(&page, &areas[..1]) };
-        let found = overhangs(&frame);
+        let found = overhangs(&page, &areas, Some(&art_pages));
         for (i, hidden) in [second, first].into_iter().enumerate() {
             let alone = page_alone(&page, &found, i, areas[i]).unwrap();
             let shown = [first, second, unknown].map(|id| alone.node(id).unwrap().visible);

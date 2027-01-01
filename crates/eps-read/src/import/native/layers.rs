@@ -582,9 +582,9 @@ impl EditingCopy<'_> {
         }
         use_symbols(data, visible, own_palette, page, &style_inks, warnings, &mut read);
         use_variables(data, visible, warnings, &mut read);
-        // In several pages that aren't where the artboards are, only the first one's place is known, and the
-        // grid may be another's.
-        if placed || boards.len() <= 1 {
+        // The grid can be on any of several artboards: it comes in when each page lies where its artboard is.
+        let in_place = |k: f64| page_moves(&boards, visible, k).iter().all(|v| v.hypot() <= 0.5);
+        if boards.len() <= 1 || board_scale(&boards, visible, units).is_some_and(in_place) {
             use_grid(data, visible, page);
         }
         add_notes(warnings, read.notes());
@@ -625,6 +625,7 @@ pub fn ai_pdf_part_again(
 ) -> Result<(Document, Vec<String>), String> {
     let Some(AiLayers { data: Ok(data), mut text, page_widths, pdf_trim, pdf_part, .. }) = layers else {
         note_layers(&mut warnings, None, None);
+        cancel::check().map_err(|e| e.to_string())?;
         return Ok((visible, warnings));
     };
     let (mut visible, mut warnings) = with_ink_names(visible, warnings, &data, names);
@@ -1531,6 +1532,16 @@ fn board_scale_with_sizes(boards: &[(String, Rect)], sizes: impl ExactSizeIterat
     std::iter::once(1.0).chain(larger).find(fits)
 }
 
+/// How far each page of `doc` (as [`place_pages`] takes it) is from its artboard of `boards`, a unit of which
+/// is `k` points ([`board_scale`]).
+fn page_moves(boards: &[(String, Rect)], doc: &Document, k: f64) -> Vec<Vec2> {
+    let Some((_, first)) = boards.first() else { return vec![] };
+    // Art space (y up) → the document, the first artboard's top left at the origin, as `read` has it,
+    // `k` points a unit.
+    let to_doc = Affine::new([k, 0.0, 0.0, -k, -first.x0 * k, first.y1 * k]);
+    boards.iter().zip(&doc.artboards).map(|((_, b), page)| to_doc.transform_rect_bbox(*b).origin() - page.rect.origin()).collect()
+}
+
 /// The pages of `doc` (a `.ai` read as its PDF part: a page per artboard, in a row) named as
 /// `boards` (the artboards of its editing data, in art space) name them, and moved, with the art on
 /// each, to where they are, so the artboards keep their names and layout when the layers can't be
@@ -1550,12 +1561,11 @@ fn place_pages(
         a.name.clone_from(name);
     }
     doc.opened_artboard = active_page(active, doc);
-    let [(_, first), _, ..] = boards else { return true };
-    // Art space (y up) → the document, the first artboard's top left at the origin, as `read` has it,
-    // `k` points a unit.
-    let to_doc = Affine::new([k, 0.0, 0.0, -k, -first.x0 * k, first.y1 * k]);
+    if boards.len() <= 1 {
+        return true;
+    }
     let pages: Vec<Rect> = doc.artboards.iter().map(|a| a.rect).collect();
-    let moves: Vec<Vec2> = boards.iter().zip(&pages).map(|((_, b), page)| to_doc.transform_rect_bbox(*b).origin() - page.origin()).collect();
+    let moves = page_moves(boards, doc, k);
     for layer in &mut doc.layers {
         place_art(Arc::make_mut(layer), &pages, &moves, page_of);
     }
@@ -1750,7 +1760,7 @@ pub(super) fn closed_where_ends_meet(mut path: PathData) -> PathData {
 mod canceled_page_tests {
     use vectorcraft_doc::cancel::{CancelToken, Cancelled, scope};
 
-    use super::{Affine, Document, HashMap, Imported, ai, on_its_page};
+    use super::{Affine, AiLayers, Document, HashMap, Imported, ai, ai_pdf_part_again, on_its_page};
 
     /// An import canceled while the page's art is put on the layers is an error, not the page in one layer.
     #[test]
@@ -1764,6 +1774,25 @@ mod canceled_page_tests {
         assert_eq!(read(&token), Ok(1));
         token.cancel();
         assert_eq!(read(&token), Err(Cancelled.to_string()));
+    }
+
+    /// Reimporting the PDF part returns the document when the editing data is absent or undecodable,
+    /// and returns a cancellation error in both cases when canceled.
+    #[test]
+    fn reimporting_a_pdf_part_checks_cancellation_without_decoded_layers() {
+        let read = |token: &CancelToken, layers: Option<AiLayers>| {
+            let page = Document::new(100.0, 100.0);
+            let rect = page.artboards[0].rect;
+            let read = || ai_pdf_part_again(layers, page, vec![], 1.0, ai::NameEncoding::default());
+            scope(token, None, read).map(|(doc, _)| doc.artboards[0].rect == rect)
+        };
+        let token = CancelToken::new();
+        let undecodable = || Some(AiLayers::decoded(Err("bad editing data".into())));
+        assert_eq!(read(&token, None), Ok(true));
+        assert_eq!(read(&token, undecodable()), Ok(true));
+        token.cancel();
+        assert_eq!(read(&token, None), Err(Cancelled.to_string()));
+        assert_eq!(read(&token, undecodable()), Err(Cancelled.to_string()));
     }
 }
 

@@ -17,7 +17,8 @@ use super::{FrameKind, Story, Style, Texts, Val, frame_turn};
 /// the sizes the page gives it.
 const MAX_SETTINGS: usize = 32;
 
-/// The most units larger than a point that are tried: eight of the pages and the scale of a Large Canvas.
+/// The maximum number of units larger than a point that [`agreed_sizes`] tries, counting the pages' units
+/// and the Large Canvas scale together. With more units, type keeps the sizes the page gives it.
 const MAX_UNITS: usize = 9;
 
 /// How far a drawn em may be from the text document's, in points, or as a share of it when that is

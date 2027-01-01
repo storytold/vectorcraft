@@ -2658,6 +2658,31 @@ fn a_pdf_parts_grid_goes_with_the_trim_box_of_its_page() {
     assert!(!read && grid_of(&doc).is_null(), "the grid may be on the page whose place isn't known: {notes:?}");
 }
 
+/// A PDF part uses the grid of editing data without layers when its artboards lie where the pages do.
+#[test]
+fn a_pdf_part_has_the_grid_of_layerless_data_when_its_artboards_match_the_pages() {
+    let vertical = two_board_entries();
+    let horizontal = vertical
+        .replace("%_0 -50 /RealPointRelToROrigin", "%_120 100 /RealPointRelToROrigin")
+        .replace("%_100 -150 /RealPointRelToROrigin", "%_220 0 /RealPointRelToROrigin");
+    let open = |data: &str, trust: bool| crate::layered_ai(&private(data), two_pages(None), vec![], false, trust, 1.0).unwrap();
+    let with_layers = data_with_grid(&horizontal);
+    let (layers, notes, read) = open(&with_layers, true);
+    assert!(read, "{notes:?}");
+    let want = grid_of(&layers);
+    assert!(!want.is_null());
+
+    let without_layers = |data: &str| {
+        let (before, _) = data.split_once("%AI5_BeginLayer").unwrap();
+        let (doc, notes, read) = open(&format!("{before}%%Trailer\n"), false);
+        assert!(!read, "{notes:?}");
+        grid_of(&doc)
+    };
+    let got = without_layers(&with_layers);
+    assert!(vectorcraft_testkit::invariants::json_approx_eq(&got, &want, 1e-9), "{got}, want {want}");
+    assert!(without_layers(&data_with_grid(vertical)).is_null());
+}
+
 /// A pattern of a file without layers that takes a free name beside a pattern of the PDF part has
 /// a note on the name it was read under.
 #[test]

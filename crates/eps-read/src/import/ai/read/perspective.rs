@@ -440,10 +440,9 @@ impl GridRead {
 /// `/Document`, as deep in it as [`MAX_NESTING`]. In data that ends before the `/Document` does, it is the one
 /// that opens first of those that close. `None` without a grid.
 fn entries_alone(data: &[u8]) -> Option<HashMap<String, Vec<f64>>> {
-    memmem::find(data, b"(PerspectiveGrid_Type)")?;
+    memmem::find(data, b"PerspectiveGrid_Type")?;
     let data = own_data(data);
-    let documents = data.get(memmem::find(&data, b"%_/Document :")?..)?;
-    let mut lex = Lexer::new(documents);
+    let mut lex = Lexer::new(&data);
     let mut dictionaries = Dictionaries::default();
     // The objects open in the `/Document`, itself included, each with where it opens and its grid entries, and
     // how many are open with those that are too deep.
@@ -699,7 +698,15 @@ mod tests {
         };
         // A placed file whose document has the other grid.
         let placed = format!("%%BeginDocument: a\n{start}{other}{end}%%EndDocument\n");
+        let mut names = data.clone();
+        for (key, _) in ai::two_point_grid() {
+            names = names.replace(&format!("(PerspectiveGrid_{key})"), &format!("/PerspectiveGrid_{key}"));
+        }
         let same = [
+            ("keys as names", names),
+            ("a line break before the document colon", with(start, "%_/Document\n%_:\n%_/Dictionary :\n")),
+            ("two spaces before the document colon", with(start, "%_/Document  :\n%_/Dictionary :\n")),
+            ("another grid inside a string before the document", with(start, &format!("%_({start}{other}{end})\n{start}"))),
             ("keys on the lines of their values", data.replace("\n%_ (PerspectiveGrid_", " (PerspectiveGrid_")),
             (
                 "a point split across lines",
