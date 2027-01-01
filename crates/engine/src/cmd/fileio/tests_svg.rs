@@ -360,6 +360,36 @@ fn an_svg_names_the_missing_font_of_a_mask_that_an_effect_moves_into_its_clippin
     }
 }
 
+/// An opacity mask draws nothing without its object: warped type in a mask that lies inside the clipping path
+/// names its missing font only when the masked object, a path or a group, is inside too.
+#[test]
+fn an_svg_names_no_missing_font_of_a_mask_whose_object_is_outside_its_clipping_path() {
+    const FONT: &str = "No Such Svg Masked Outside Family";
+    for (y, grouped, named) in [(150, false, 1), (300, false, 0), (150, true, 1), (300, true, 0)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let live = json!({"x": 40, "y": 60, "text": "Ab", "size": 40, "font": FONT});
+        s.execute("text.create", &live).unwrap();
+        let square = json!({"x": 60, "y": y, "width": 120, "height": 60});
+        let mut masked = s.execute("shape.rectangle", &square).unwrap()["id"].as_u64().unwrap();
+        if grouped {
+            s.execute("select.set", &json!({"ids": [masked]})).unwrap();
+            masked = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        }
+        let mask = json!({"x": 70, "y": 195, "text": "Ab", "size": 40, "font": FONT});
+        let mask = s.execute("text.create", &mask).unwrap()["id"].as_u64().unwrap();
+        s.execute("effect.apply", &json!({"id": mask, "effect": "warp.arc", "item": null})).unwrap();
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [masked, mask], "clip": false})).unwrap();
+        let clip = json!({"x": 30, "y": 140, "width": 200, "height": 80});
+        let clip = s.execute("shape.rectangle", &clip).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.clippingMask.make", &json!({"ids": [masked, clip]})).unwrap();
+        let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
+        assert!(String::from_utf8(svg).unwrap().contains("<text"), "CONTROL: the plain type stays live");
+        let found = warnings.iter().filter(|w| w.contains(FONT)).count();
+        assert_eq!(found, named, "object at {y}, grouped {grouped}: {warnings:?}");
+    }
+}
+
 /// The parts of a composite font count where the file draws them: a Ruby reading can be the only
 /// type in its part, and characters that don't fit their frame draw nothing.
 #[test]

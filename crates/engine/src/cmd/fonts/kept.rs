@@ -544,9 +544,15 @@ impl<'a> Printed<'a> {
             if let Some(clip) = n.clipping_path() {
                 self.clip_fonts(clip);
             }
-            if !self.omit_masks
-                && let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
-            {
+            let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !self.omit_masks);
+            // The mask of an object outside `areas` draws nothing, and neither do its members. An effect can move
+            // both with the object, so they aren't measured where they lie ([`mask_areas`]): the object is, with
+            // its effects.
+            let measured = mask.is_some() || (n.children().is_some() && !members_stay(n));
+            if measured && self.is_outside(n, areas, lost.in_symbol) {
+                continue;
+            }
+            if let Some(mask) = mask {
                 self.lost_type_in(std::slice::from_ref(&mask.drawn_art()), mask_areas(n, areas), pair, lost);
             }
             match &n.kind {
