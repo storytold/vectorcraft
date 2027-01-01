@@ -611,9 +611,7 @@ fn point_near(f: &Freeform, at: Point, to_paint: Affine, prefer: Option<usize>) 
 
 fn line_from_prev(f: &Freeform, from: usize, prev_at: Point, to_paint: Affine) -> Option<usize> {
     let prev = point_near(f, prev_at, to_paint, None)?;
-    f.lines.iter().position(|l| {
-        (l.len() >= 2 && l[0] == from && l[1] == prev) || (l.len() >= 2 && l[l.len() - 1] == from && l[l.len() - 2] == prev)
-    })
+    f.lines.iter().position(|l| (l.len() >= 2 && l[0] == from && l[1] == prev) || (l.len() >= 2 && l[l.len() - 1] == from && l[l.len() - 2] == prev))
 }
 
 fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
