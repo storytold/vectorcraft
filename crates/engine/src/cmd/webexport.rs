@@ -533,6 +533,14 @@ impl WebSettings {
         self.slices == SliceScope::None || (self.output == WebOutput::Html && self.output_settings.page_view == PageView::Background)
     }
 
+    /// `path`, and with an images folder that folder (ending in a separator): the files of an export to `path` go
+    /// beside these paths.
+    pub fn written_folders(&self, path: &str) -> Vec<String> {
+        let images = &self.output_settings.images_folder;
+        let folder = (!images.is_empty()).then(|| format!("{}{images}/", super::fileio::folder_of(path)));
+        std::iter::once(path.to_string()).chain(folder).collect()
+    }
+
     /// `self` with the settings keys of `p` (other keys are ignored: params carry `path`, `kbps`…). `outputSettings`
     /// changes only the keys it holds.
     pub fn merged(&self, p: &Value) -> std::result::Result<Self, String> {
@@ -1440,6 +1448,11 @@ impl Drop for ImagesFolder {
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
+    super::fileio::over_own_file_at(s, p, |s| export_document(s, p))
+}
+
+/// [`export`] while the document's own file is compared before it is replaced.
+fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     let settings = s.web_settings(p).map_err(|e| bad(C, e))?;
     let rich = rich_black(s, p, C)?;
     switch_or(p, "acknowledgeLoss", false, C)?;
@@ -1460,6 +1473,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if settings.output == WebOutput::Html {
         settings.output_settings.check_reference(dir).map_err(|e| bad(C, e))?;
     }
+    let folders = path.map(|path| settings.written_folders(path)).unwrap_or_default();
+    super::fileio::will_write_beside(folders.iter().map(String::as_str));
     let uncut_before = uncut_strokes();
     let counts = art_counts();
     let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
@@ -1487,6 +1502,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
+    super::fileio::check_own_file_among(targets.iter().map(String::as_str))?;
     let replaced = super::fileio::replaced(s.replace_check.as_ref(), targets.iter().map(String::as_str));
     if !replaced.is_empty() {
         return Ok(super::fileio::replaces_reply(&replaced));
@@ -1496,6 +1512,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     files.iter().zip(&targets).try_for_each(|(f, target)| {
         source_for(f).map_or(Ok(()), |source| super::fileio::check_files_not_lossy_overwrite(&source, [target.as_str()], C))
     })?;
+    // Another program can write a file while the replacement is asked about.
+    super::fileio::check_own_file_among(targets.iter().map(String::as_str))?;
     let folder = files.iter().find_map(|f| f.name.split_once('/')).map(|(folder, _)| format!("{dir}{folder}"));
     let _images = folder.map(ImagesFolder::make).transpose()?;
     let mut written = vec![];
@@ -1944,7 +1962,12 @@ fn save_color_table(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(P, "`path` is empty: give a file path, or leave it out for `dataBase64`"));
     }
     let path = path.map(|p| if std::path::Path::new(p).extension().is_none() { format!("{p}.{COLOR_TABLE_EXT}") } else { p.to_string() });
-    let Shown { o, warnings, .. } = shown(s, &settings, p, P, false)?;
+    super::fileio::over_own_file_at(s, &json!({ "path": path }), |s| write_color_table(s, p, &settings, path.as_deref()))
+}
+
+/// Writes the color table of `settings` to `path`, or returns it as `dataBase64` without one.
+fn write_color_table(s: &mut Session, p: &Value, settings: &WebSettings, path: Option<&str>) -> Result<Value> {
+    let Shown { o, warnings, .. } = shown(s, settings, p, "document.exportForWeb.saveColorTable", false)?;
     let bytes = act_bytes(&o.colors);
     let mut out = json!({
         "colors": o.colors.len().min(256),
@@ -1954,7 +1977,7 @@ fn save_color_table(s: &mut Session, p: &Value) -> Result<Value> {
     });
     match path {
         Some(path) => {
-            super::fileio::write_data_file(s, &path, &bytes, P)?;
+            super::fileio::write_data_file(s, path, &bytes, "document.exportForWeb.saveColorTable")?;
             out["path"] = json!(path);
         }
         None => out["dataBase64"] = json!(vectorcraft_format::base64_encode(&bytes)),
