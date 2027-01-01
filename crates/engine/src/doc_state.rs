@@ -614,10 +614,11 @@ impl ClickedArt {
     }
 }
 
-/// The document `before`, with the state that commands change without an undo step ([`cmd::Unrecorded`]) as `now` has it.
-/// It is `before` itself when both have the same state.
+/// The document `before`, with the state that commands change without an undo step as `now` has it, for comparing batch
+/// steps. It is `before` itself when both have the same state.
 fn with_unrecorded_of(now: &Document, before: &Arc<Document>) -> Arc<Document> {
     let mut was = before.clone();
+    cmd::distortcmds::copy_grid_view(now, &mut was);
     cmd::put_unrecorded(cmd::Unrecorded::of(now), &mut was);
     was
 }
@@ -1428,11 +1429,11 @@ impl DocState {
     /// Whether interaction `it` (taken from this document) changed only what commands change without an undo step
     /// ([`cmd::Unrecorded`]).
     fn changed_only_unrecorded(&self, it: &Interaction) -> bool {
-        let now = cmd::Unrecorded::of(&self.doc);
-        if now == cmd::Unrecorded::of(&it.doc) || !it.swatch_edits.is_empty() || it.color_mode_paints.is_some() || it.new_art_weight.is_some() {
+        if !it.swatch_edits.is_empty() || it.color_mode_paints.is_some() || it.new_art_weight.is_some() {
             return false;
         }
-        self.unchanged_for_history(&with_unrecorded_of(&self.doc, &it.doc))
+        let was = with_unrecorded_of(&self.doc, &it.doc);
+        !Arc::ptr_eq(&was, &it.doc) && self.unchanged_for_history(&was)
     }
 
     /// Keep what the steps of a batch changed in interaction `it` (taken from this document and settled,
@@ -1494,8 +1495,8 @@ impl DocState {
         let entered_later = later.iter().any(|e| self.history.symbol_edit_return.entered_by(e));
         // Whether a step that an enclosing batch recorded before this one cleared the steps to redo: it goes back to the
         // document that they go forward from.
-        let (earlier, aside) = (&self.history.undo[..from], self.history.set_aside_from.as_ref());
-        let cleared_before = aside.is_some_and(|aside| earlier.iter().any(|e| Arc::ptr_eq(&e.doc, aside)));
+        let aside = self.history.join_redo_from().cloned();
+        let cleared_before = aside.as_ref().is_some_and(|aside| self.history.undo[..from].iter().any(|e| Arc::ptr_eq(&e.doc, aside)));
         let uid = self.uid;
         let step = &mut self.history.undo[from];
         if several {
@@ -1511,7 +1512,7 @@ impl DocState {
         let goes_back =
             |before: &Arc<Document>| same_content.same(before, &step.doc) || step.doc.unchanged_since(&with_unrecorded_of(&step.doc, before));
         // The steps to redo that were set aside fit the document that the joined step goes back to.
-        let redo_fits = several && !cleared_before && self.history.set_aside_from.as_ref().is_some_and(goes_back);
+        let redo_fits = several && !cleared_before && aside.as_ref().is_some_and(goes_back);
         let start = began.docs.iter().find(|st| st.uid == uid).filter(|before| goes_back(&before.doc));
         if let Some(before) = start {
             let (marks, group) = (began.gradient_marks, self.undo_group.as_ref().filter(|_| in_group));
