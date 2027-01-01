@@ -163,6 +163,7 @@ fn head(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sym: &Symbol) ->
 /// How much larger than at its natural size the baked art of `sym` is when its shapes are outlined,
 /// clipped and united. These steps drop what is thinner than 0.01 pt, so art smaller than the
 /// 20 × 20 square that New Symbol stores it in is enlarged to that size, which keeps its thin parts.
+/// Effects are applied before enlargement, at the symbol's natural size, as on the canvas.
 fn paint_scale(d: &Document, sym: &Symbol) -> f64 {
     let [x, _, _, y, ..] = d.symbol_natural_xf(&sym.name).as_coeffs();
     (1.0 / x.min(y)).clamp(1.0, 20.0)
