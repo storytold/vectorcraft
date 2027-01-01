@@ -148,6 +148,7 @@ pub(crate) type SigningIn = Receiver<Result<ControlClient, ConnectError>>;
 /// drops the connection, and without this call the app would keep the group open: it signs in although
 /// the MCP call was canceled ([`for_call`]), and waits [`CALL_TIMEOUT`] for that.
 pub(crate) fn closes_undo_group(method: &str, params: &Value) -> bool {
+    // test-lint: allow ignored-type a call whose `command` is no text ends no group
     method == "engine.execute" && params.get("command").and_then(Value::as_str) == Some("edit.undoGroup.end")
 }
 

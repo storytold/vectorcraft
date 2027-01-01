@@ -560,13 +560,17 @@ pub fn get(name: &str, args: &Value) -> Result<Value, String> {
 
 /// `completion/complete`: values for a prompt argument or a resource-template variable.
 ///
-/// Unknown references and unknown argument names come back empty rather than as an error: a
-/// completion is a convenience, and the caller is usually mid-typing.
+/// Unknown references, unknown argument names and an argument of another type come back empty rather
+/// than as an error: a completion is a convenience, and the caller is usually mid-typing.
 pub fn complete(b: &mut dyn Backend, params: &Value) -> Value {
     let empty = json!({"completion": {"values": [], "total": 0, "hasMore": false}});
     let Some(reference) = params.get("ref") else { return empty };
-    let typed = params.get("argument").and_then(|a| a.get("value")).and_then(Value::as_str).unwrap_or("");
-    let name = params.get("argument").and_then(|a| a.get("name")).and_then(Value::as_str).unwrap_or("");
+    // The text of the argument's `key`, empty when it is left out. `None` for a value of another type.
+    let text = |key: &str| match params.get("argument") {
+        Some(argument) => argument.as_object()?.get(key).map_or(Some(""), Value::as_str),
+        None => Some(""),
+    };
+    let (Some(typed), Some(name)) = (text("value"), text("name")) else { return empty };
 
     let values = match reference.get("type").and_then(Value::as_str) {
         Some("ref/prompt") => match reference.get("name").and_then(Value::as_str).and_then(|n| PROMPTS.iter().find(|p| p.name == n)) {
@@ -719,6 +723,20 @@ mod tests {
         ] {
             let v = complete(b.as_mut(), &params);
             assert_eq!(v["completion"]["values"], json!([]), "{params}");
+        }
+    }
+
+    #[test]
+    fn a_completion_argument_of_another_type_gets_no_suggestions() {
+        let mut b = b();
+        let mut total = |argument: Value| {
+            let params = json!({"ref": {"type": "ref/resource", "uri": "vectorcraft://command/{id}"}, "argument": argument});
+            complete(b.as_mut(), &params)["completion"]["total"].as_u64().expect("total")
+        };
+        assert!(total(json!({"name": "id", "value": ""})) > 0);
+        assert!(total(json!({"name": "id"})) > 0, "a value that is left out");
+        for argument in [json!({"name": "id", "value": 5}), json!({"name": "id", "value": null}), json!({"name": 5, "value": ""}), json!("id")] {
+            assert_eq!(total(argument.clone()), 0, "{argument}");
         }
     }
 }

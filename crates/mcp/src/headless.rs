@@ -269,6 +269,7 @@ impl Headless {
             .map(|(e, backquote)| {
                 let mods = PointerEvent::json_mods(e)?.unwrap_or(base);
                 let step = PointerEvent::json_step(e)?;
+                // test-lint: allow ignored-type `PointerEvent::json_step` refuses a `space` of another type
                 if s(e, "space") == Some("screen") {
                     return Err("screen-space pointer events need the desktop app; use document coordinates".to_string());
                 }

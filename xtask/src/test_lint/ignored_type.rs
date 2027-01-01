@@ -6,10 +6,11 @@
 //! it was asked and answers that all went well. `text_param`, `number_or`, `switch_or`, `index_opt` and
 //! `choice` give an error for a value of another type.
 //!
-//! In the code of the commands that ships, the rule reports a `bool_or` or an `f64_or` with a literal key on
-//! `p` or `params`. It also reports a `str_param` with a literal key, and a `get` with a literal key on `p` or
-//! `params` that an `and_then(Value::as_…)` reads, when the result goes to a fallback (`unwrap_or`,
-//! `map_or`, `is_some`, `== Some(…)`) or to a `match` that accepts `None` without an error. It
+//! In the code of the commands and of the MCP server that ships, the rule reports a `bool_or` or an `f64_or`
+//! with a literal key on `p` or `params`. It also reports a `str_param` with a literal key, and a `get` with a
+//! literal key on `p` or `params` that an `and_then(Value::as_…)` reads, when the result goes to a fallback
+//! (`unwrap_or`, `map_or`, `or`, `is_some`, `== Some(…)`) or to a `match` that accepts `None` without an error.
+//! A function of the file that only gives `p.get(key).and_then(Value::as_…)` counts as a `str_param`. The rule
 //! reads the arms in order and checks the first one whose pattern has `None` or `_`, including as an
 //! alternative. It goes on to the arms after it when that arm has a guard and returns an error, or when
 //! the guard holds only for a param that was left out. The rule follows adapters such as `map` and
@@ -21,24 +22,24 @@
 //! (`let _ = switch_or(…);`), and another `bool_or`, `f64_or`, `str_param` or `and_then(Value::as_…)` read that does
 //! not lead to an error.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
-use super::flow::{Callable, Span, arguments, callables, can_run, receiver, unborrowed};
+use super::flow::{Callable, Span, arguments, callables, can_run, path_start, receiver, unborrowed};
 use super::loops::shipped;
 use super::{
-    File, Hit, Rule, arm_end, block_arm_end, calls_at, closure_params_end, enclosing_open, is_ident, match_arm_arrow, matching, skip_turbofish,
-    skip_ws, split_args, statement_end, words,
+    File, Hit, Rule, arm_end, block_arm_end, calls_at, closure_params_end, enclosing_open, is_ident, item_at, match_arm_arrow, matching, name_at,
+    norm, skip_turbofish, skip_ws, split_args, statement_end, words,
 };
 
-/// Where the commands read their params.
-const COMMANDS: [&str; 3] = ["crates/engine/src/cmd/", "crates/engine/src/cmd.rs", "crates/ui-egui/src/menus/"];
+/// Where the commands, and the methods of the MCP server, read their params.
+const COMMANDS: [&str; 4] = ["crates/engine/src/cmd/", "crates/engine/src/cmd.rs", "crates/mcp/src/", "crates/ui-egui/src/menus/"];
 
 /// The methods that pass on a `None`.
 const ADAPTERS: [&str; 5] = ["and_then", "cloned", "copied", "filter", "map"];
 
 /// The methods that take a `None` for a param that was left out.
-const FALLBACKS: [&str; 9] =
-    ["is_none", "is_none_or", "is_some", "is_some_and", "map_or", "map_or_else", "unwrap_or", "unwrap_or_default", "unwrap_or_else"];
+const FALLBACKS: [&str; 11] =
+    ["is_none", "is_none_or", "is_some", "is_some_and", "map_or", "map_or_else", "or", "or_else", "unwrap_or", "unwrap_or_default", "unwrap_or_else"];
 
 /// A param that the code reads: the object it is in ([`object_name`]), and its key as written (a literal with
 /// its quotes, or the name that a loop gives it).
@@ -72,7 +73,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let m = m.as_slice();
-    let reads: Vec<Read> = calls_at(m, 0, m.len()).into_iter().filter_map(|(at, name, method)| read(file, m, at, &name, method)).collect();
+    let readers = readers(file, m);
+    let reads: Vec<Read> = calls_at(m, 0, m.len()).into_iter().filter_map(|(at, name, method)| read(file, m, &readers, at, &name, method)).collect();
     if !reads.iter().any(|read| matches!(read.outcome, Outcome::Default(_))) {
         return vec![];
     }
@@ -80,7 +82,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let mut hits = vec![];
     for read in &reads {
         let Outcome::Default(end) = read.outcome else { continue };
-        if checked(file, m, &all, read) {
+        if checked(file, m, &readers, &all, read) {
             continue;
         }
         let key = String::from_utf8_lossy(&file.src[read.param.key.0 + 1..read.param.key.1 - 1]);
@@ -91,8 +93,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     hits
 }
 
-/// The param that the call `name` at `at` reads, when its key is a literal.
-fn read(file: &File, m: &[u8], at: usize, name: &str, method: bool) -> Option<Read> {
+/// The param that the call `name` at `at` reads, when its key is a literal. `readers`: [`readers`] of the file.
+fn read(file: &File, m: &[u8], readers: &HashSet<String>, at: usize, name: &str, method: bool) -> Option<Read> {
     let arguments = arguments(m, at);
     let (from, object, key, typed) = match (name, method, arguments.as_slice()) {
         ("str_param", false, [params, key]) => (at, *params, *key, true),
@@ -109,12 +111,38 @@ fn read(file: &File, m: &[u8], at: usize, name: &str, method: bool) -> Option<Re
             }
             (skip_ws(m, object.0), object, *key, false)
         }
+        (_, false, [params, key]) if is_reader(m, readers, at) => (at, *params, *key, true),
         _ => return None,
     };
     let param = Param { object: object_name(file, m, object), key: literal(m, key)? };
     let end = matching(m, skip_turbofish(m, skip_ws(m, at + name.len())))? + 1;
     let outcome = outcome(file, m, (from, end), &param, typed);
     Some(Read { at, param, outcome })
+}
+
+/// The names of the functions of the file that take an object and a key and only give
+/// `object.get(key).and_then(Value::as_…)`, as `str_param` does.
+fn readers(file: &File, m: &[u8]) -> HashSet<String> {
+    let reader = |at: usize| {
+        let (name, _, open, close) = item_at(m, at)?;
+        let body = file.src_norm((open + 1, close));
+        let (object, rest) = body.split_once(".get(")?;
+        let (key, reader) = rest.split_once(").and_then(")?;
+        let params = norm(&m[name_at(m, at + "fn".len()).1..open]);
+        let place = |own: &str| ["(", ","].iter().find_map(|before| params.find(&format!("{before}{own}:")));
+        let reads = reads_type(reader.strip_suffix(')')?.as_bytes()) && place(object)? < place(key)?;
+        reads.then(|| String::from_utf8_lossy(name).into_owned())
+    };
+    words(m, b"fn", 0, m.len()).into_iter().filter_map(reader).collect()
+}
+
+/// Whether the name at `at` calls one of the `readers` of the file, without the path of another module.
+fn is_reader(m: &[u8], readers: &HashSet<String>, at: usize) -> bool {
+    let name = &m[at..at + m[at..].iter().take_while(|&&c| is_ident(c)).count()];
+    let path = path_start(m, at);
+    std::str::from_utf8(name).is_ok_and(|name| readers.contains(name))
+        && matches!(&m[path..at], b"" | b"self::" | b"Self::")
+        && !m[..path].trim_ascii_end().ends_with(b".")
 }
 
 /// The object a param is read from as the code names it, without a `&`, comments and parentheses around it: `p`.
@@ -349,11 +377,11 @@ fn reads_type(argument: &[u8]) -> bool {
 /// Whether the key at `at` goes to a call that can refuse the value ([`refuses`]), as in
 /// `check_numbers(p, &["size"], C)`, or is in a list that a loop or an iterator goes through with such a call.
 /// `runs` tells whether the code at an index runs.
-fn refusing(file: &File, m: &[u8], at: usize, object: &str, runs: &dyn Fn(usize) -> bool) -> bool {
+fn refusing(file: &File, m: &[u8], readers: &HashSet<String>, at: usize, object: &str, runs: &dyn Fn(usize) -> bool) -> bool {
     let mut open = enclosing_open(m, at);
     while let Some(from) = open.filter(|&from| m[from] == b'[') {
         let Some(close) = matching(m, from) else { return false };
-        if let Some(checked) = each_checked(file, m, (from, close), object, runs) {
+        if let Some(checked) = each_checked(file, m, readers, (from, close), object, runs) {
             return checked;
         }
         open = enclosing_open(m, from);
@@ -362,14 +390,14 @@ fn refusing(file: &File, m: &[u8], at: usize, object: &str, runs: &dyn Fn(usize)
     let name = m[..open].trim_ascii_end().iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1);
     let key = m[at + 1..].iter().position(|&c| c == b'"').map_or(at, |i| at + i + 2);
     let param = Param { object: object.to_owned(), key: (at, key) };
-    refuses(file, m, name, &param)
+    refuses(file, m, readers, name, &param)
 }
 
 /// Whether the call whose name starts at `at` gets the object and the key of `param` and can refuse a value of
 /// another type. A call that only tells whether the param was given (`given(p, "size").is_some()`) cannot, except
-/// a `str_param` whose `is_none()` leads straight to an error. Neither can a read that takes such a value for a
-/// param that was left out, or a call whose error is dropped ([`drops_error`]).
-fn refuses(file: &File, m: &[u8], at: usize, param: &Param) -> bool {
+/// a `str_param` or one of the `readers` of the file whose `is_none()` leads straight to an error. Neither can a read
+/// that takes such a value for a param that was left out, or a call whose error is dropped ([`drops_error`]).
+fn refuses(file: &File, m: &[u8], readers: &HashSet<String>, at: usize, param: &Param) -> bool {
     let name = &m[at..at + m[at..].iter().take_while(|&&c| is_ident(c)).count()];
     let open = skip_turbofish(m, skip_ws(m, at + name.len()));
     let Some(close) = matching(m, open) else { return false };
@@ -383,6 +411,7 @@ fn refuses(file: &File, m: &[u8], at: usize, param: &Param) -> bool {
         b"bool_or" | b"f64_or" => false,
         // It gives a `None` for another type too, so an error for the `None` refuses the value ([`none_returns_error`]).
         b"str_param" => outcome(file, m, (at, close + 1), param, true) == Outcome::Kept,
+        _ if is_reader(m, readers, at) => outcome(file, m, (at, close + 1), param, true) == Outcome::Kept,
         _ if after.starts_with(b".is_some()") || after.starts_with(b".is_none()") => false,
         b"get" if from_object => outcome(file, m, (skip_ws(m, receiver(m, at).0), close + 1), param, false) == Outcome::Kept,
         // `given(p, "size")` gives the value itself, which the code after a fallback can still refuse.
@@ -417,20 +446,20 @@ fn drops_error(m: &[u8], at: usize, close: usize) -> bool {
 /// Whether the loop or the iterator that goes through the list at `list` gives each key to a call that
 /// [`refuses`]. `None` when no loop goes through the list and no iterator does that, so that the call around the
 /// list decides (`check_switches(p, ["copy"].as_slice(), C)`).
-fn each_checked(file: &File, m: &[u8], (from, close): Span, object: &str, runs: &dyn Fn(usize) -> bool) -> Option<bool> {
+fn each_checked(file: &File, m: &[u8], readers: &HashSet<String>, (from, close): Span, object: &str, runs: &dyn Fn(usize) -> bool) -> Option<bool> {
     let (end, arguments) = chain(m, close + 1);
     let before = m[..from].trim_ascii_end();
     let before = before.strip_suffix(b"&").unwrap_or(before).trim_ascii_end();
     if let Some(head) = before.strip_suffix(b"in").filter(|head| head.last().is_some_and(u8::is_ascii_whitespace)) {
         let pattern = words(head, b"for", 0, head.len()).last().map_or(head.len(), |&at| at + "for".len());
         let body = matching(m, end).filter(|_| m[end] == b'{').map(|to| (end, to));
-        return Some(body.is_some_and(|body| key_checked(file, m, body, &head[pattern..], object, runs)));
+        return Some(body.is_some_and(|body| key_checked(file, m, readers, body, &head[pattern..], object, runs)));
     }
     let checked = arguments.into_iter().any(|(from, to)| {
         let from = skip_ws(m, from);
         let pipe = if m[from..to].starts_with(b"move") { skip_ws(m, from + "move".len()) } else { from };
         let list = closure_params_end(m, pipe, to).filter(|_| m[pipe] == b'|');
-        list.is_some_and(|list| key_checked(file, m, (list + 1, to), &m[pipe + 1..list], object, runs))
+        list.is_some_and(|list| key_checked(file, m, readers, (list + 1, to), &m[pipe + 1..list], object, runs))
     });
     checked.then_some(true)
 }
@@ -458,12 +487,12 @@ fn chain(m: &[u8], mut at: usize) -> (usize, Vec<Span>) {
 }
 
 /// Whether the code in `body` gives a name that `pattern` binds, as the key, to a call that [`refuses`].
-fn key_checked(file: &File, m: &[u8], body: Span, pattern: &[u8], object: &str, runs: &dyn Fn(usize) -> bool) -> bool {
+fn key_checked(file: &File, m: &[u8], readers: &HashSet<String>, body: Span, pattern: &[u8], object: &str, runs: &dyn Fn(usize) -> bool) -> bool {
     let names: Vec<&[u8]> = pattern.split(|&c| !is_ident(c)).filter(|name| !name.is_empty()).collect();
     let is_key = |&(from, to): &Span| m[from..to].split(|&c| !is_ident(c)).any(|word| names.contains(&word));
     calls_at(m, body.0, body.1).into_iter().any(|(at, ..)| {
         let Some(key) = arguments(m, at).into_iter().find(is_key) else { return false };
-        refuses(file, m, at, &Param { object: object.to_owned(), key }) && runs(at)
+        refuses(file, m, readers, at, &Param { object: object.to_owned(), key }) && runs(at)
     })
 }
 
@@ -476,7 +505,7 @@ fn is_params(m: &[u8], span: Span) -> bool {
 /// Whether the function around `read` gives the same object and key to a call that can refuse the value. A
 /// function declared in it does not count, and neither does a closure that is not called: nothing says that
 /// they run.
-fn checked(file: &File, m: &[u8], all: &[Callable], read: &Read) -> bool {
+fn checked(file: &File, m: &[u8], readers: &HashSet<String>, all: &[Callable], read: &Read) -> bool {
     let holds = |c: &&Callable| c.scope.is_none() && c.span.0 <= read.at && read.at < c.span.1;
     let Some(function) = all.iter().filter(holds).min_by_key(|c| c.span.1 - c.span.0) else { return false };
     let Param { object, key } = &read.param;
@@ -488,7 +517,7 @@ fn checked(file: &File, m: &[u8], all: &[Callable], read: &Read) -> bool {
         !nested.iter().any(|&(from, to)| from <= at && at < to)
             && [read.at, end].into_iter().any(|pos| can_run(m, all, at, pos, &mut BTreeSet::new()))
     };
-    (start..end).any(|at| m[at] == b'"' && file.src[at..].starts_with(key) && refusing(file, m, at, object, &runs) && runs(at))
+    (start..end).any(|at| m[at] == b'"' && file.src[at..].starts_with(key) && refusing(file, m, readers, at, object, &runs) && runs(at))
 }
 
 #[cfg(test)]
@@ -688,13 +717,54 @@ mod tests {
         assert_eq!(hits_in(COMMAND, src).iter().map(|h| h.line).collect::<Vec<_>>(), [6]);
     }
 
+    /// A function of the file that reads a param as one type is followed as `str_param` is.
+    #[test]
+    fn a_reader_of_the_file_counts_as_str_param() {
+        const READER: &str = "fn s<'a>(p: &'a Value, k: &str) -> Option<&'a str> {\n    p.get(k).and_then(Value::as_str)\n}\n";
+        let lines = |reader: &str, body: &str| -> Vec<usize> {
+            let src = format!("{reader}fn answer(p: &Value) -> Result<Value, String> {{\n    {body}\n}}\n");
+            hits_in("crates/mcp/src/headless.rs", &src).iter().map(|h| h.line).collect()
+        };
+        for body in [
+            "let id = s(p, \"command\").or(s(p, \"id\")).ok_or(\"missing `command`\")?;",
+            "let id = s(p, \"command\").or_else(|| s(p, \"id\")).ok_or(\"missing `command`\")?;",
+            "let key = s(&p, \"key\").unwrap_or(\"enter\");",
+            "let key = self::s(p, \"key\").unwrap_or(\"enter\");",
+            "let screen = s(e, \"space\") == Some(\"screen\");",
+            "let id = str_param(p, \"command\").or(str_param(p, \"id\")).ok_or(\"missing `command`\")?;",
+            // Another read by the same function does not refuse the value.
+            "let given = s(p, \"key\"); let key = p.get(\"key\").and_then(Value::as_str).unwrap_or(\"enter\");",
+        ] {
+            assert_eq!(lines(READER, body), [5], "{body}");
+        }
+        for body in [
+            "let tool = s(p, \"tool\").ok_or(\"missing `tool`\")?;",
+            "let tool = s(p, name).unwrap_or(\"pen\");",
+            "let key = s(p, \"key\").ok_or(\"missing `key`\")?; let named = s(p, \"key\").is_some();",
+            "if s(p, \"key\").is_none() { return Err(\"missing `key`\".into()); } let key = s(p, \"key\").unwrap_or_default();",
+            // A function of another module with the same name.
+            "let key = settings::s(p, \"key\").unwrap_or(\"enter\");",
+        ] {
+            assert_eq!(lines(READER, body), [0; 0], "{body}");
+        }
+        let read = "let key = s(p, \"key\").unwrap_or(\"enter\");";
+        for reader in [
+            "fn s(p: &Value, k: &str) -> Option<String> {\n    p.get(k).map(label)\n}\n",
+            "fn s(p: &Value, k: &str) -> Option<&str> {\n    p.get(\"name\").and_then(Value::as_str)\n}\n",
+            "fn s(k: &str, p: &Value) -> Option<&str> {\n    p.get(k).and_then(Value::as_str)\n}\n",
+            "",
+        ] {
+            assert_eq!(lines(reader, read), [0; 0], "{reader}");
+        }
+    }
+
     #[test]
     fn only_the_commands_that_ship_are_read() {
         let src = "fn cut(p: &Value) {\n    str_param(p, \"axis\").unwrap_or(\"vertical\");\n}\n";
-        for path in [COMMAND, "crates/engine/src/cmd.rs", "crates/ui-egui/src/menus/run.rs"] {
+        for path in [COMMAND, "crates/engine/src/cmd.rs", "crates/mcp/src/server.rs", "crates/ui-egui/src/menus/run.rs"] {
             assert_eq!(hits_in(path, src).len(), 1, "{path}");
         }
-        for path in ["crates/svg/src/import.rs", "crates/engine/src/cmd/tests.rs", "xtask/src/main.rs"] {
+        for path in ["crates/svg/src/import.rs", "crates/engine/src/cmd/tests.rs", "crates/mcp/src/tests.rs", "xtask/src/main.rs"] {
             assert_eq!(hits_in(path, src), [], "{path}");
         }
         assert_eq!(hits_in(COMMAND, &format!("#[cfg(test)]\nmod tests {{\n{src}}}\n")), []);

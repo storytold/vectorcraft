@@ -168,6 +168,7 @@ pub(crate) fn stateless_reply(msg: &Value, modern: bool) -> Option<Value> {
 /// session negotiated that revision; a request can also name it in its `_meta`.
 pub(crate) fn complete_result(method: &str, params: &Value, modern: bool, mut r: Value) -> Value {
     let modern = params
+        // test-lint: allow ignored-type this only adds cache hints, and the session's revision decides without a readable one
         .get("_meta")
         .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
         .and_then(Value::as_str)
@@ -473,6 +474,7 @@ impl Server {
         }
         match method {
             "initialize" => {
+                // test-lint: allow ignored-type the answer names the version that the server uses, whatever was asked for
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION);
                 let version = if SUPPORTED_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSION };
                 self.modern.store(version == MODERN_VERSION, Ordering::Relaxed);

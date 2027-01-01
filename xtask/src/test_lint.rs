@@ -422,6 +422,9 @@
 //! `link-on-ui` also reads code that ships: a command of the interface that reads linked files on the UI
 //! thread ([`link_on_ui`]).
 //!
+//! `dropped-reply` also reads code that ships: a command of the interface that starts work in the background or
+//! asks for a file and does not say so in its reply ([`dropped_reply`]).
+//!
 //! `unnamed-snap` also reads code that ships: a tool whose hover snaps, and that does not name the object it
 //! snaps to, so the canvas does not outline it ([`unnamed_snap`]).
 //!
@@ -538,6 +541,7 @@ mod dropped_notes;
 mod dropped_parse;
 mod dropped_range;
 mod dropped_refusal;
+mod dropped_reply;
 mod effect_param_read;
 mod effect_params;
 mod either_outcome;
@@ -808,6 +812,7 @@ pub enum Rule {
     KeptRenderer,
     ThreadSpawn,
     DroppedRefusal,
+    DroppedReply,
     IgnoredType,
     HexAlpha,
     RandomSource,
@@ -965,6 +970,7 @@ impl Rule {
         Rule::KeptRenderer,
         Rule::ThreadSpawn,
         Rule::DroppedRefusal,
+        Rule::DroppedReply,
         Rule::IgnoredType,
         Rule::HexAlpha,
         Rule::RandomSource,
@@ -1122,6 +1128,7 @@ impl Rule {
             Rule::KeptRenderer => "kept-renderer",
             Rule::ThreadSpawn => "thread-spawn",
             Rule::DroppedRefusal => "dropped-refusal",
+            Rule::DroppedReply => "dropped-reply",
             Rule::IgnoredType => "ignored-type",
             Rule::HexAlpha => "hex-alpha",
             Rule::RandomSource => "random-source",
@@ -1450,13 +1457,16 @@ impl Rule {
                 "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
             }
             Rule::IgnoredType => {
-                "read the param with `text_param`, `trimmed_param`, `number_or`, `switch_or`, `index_opt` or `choice` in the engine, or `opt_text` and `opt_bool` in the interface: they give an error for a value of another type. If the value was checked before, say where in an allow comment"
+                "read the param with `text_param`, `trimmed_param`, `number_or`, `switch_or`, `index_opt` or `choice` in the engine, or `opt_text` and `opt_bool` in the interface and the MCP server: they give an error for a value of another type. If the value was checked before, say where in an allow comment"
             }
             Rule::HexAlpha => {
                 "refuse the text when `vectorcraft_color::value::hex_with_alpha` holds, or read the param with `color_value`, which does. If another function refused it before, or the text is not from outside, say so in an allow comment"
             }
             Rule::DroppedRefusal => {
                 "run the command with `crate::panels::run_or_report(app, id, params)`, or show the error with `if let Err(e) = … { app.status(e); }`: otherwise the click does nothing and nothing says why"
+            }
+            Rule::DroppedReply => {
+                "return the reply, `{\"background\": true}` or `{\"pending\": …}`, from each function up to the command: otherwise a script goes on as if the work was done. If the command says so in another way, or nobody has to wait for the work, say so in an allow comment"
             }
             Rule::RandomSource => {
                 "take the value from `getrandom::fill` or `getrandom::u64`, and give the caller the error when the system has no random numbers"
@@ -1630,8 +1640,8 @@ impl Hit {
 /// effects take with the functions of other files that run a command, by crate the limits of a thread
 /// with the functions that work on another one, by crate the messages that a constant holds, the
 /// crates whose tests give plug-in events no more time than the app does, the manifests of the
-/// crates, by crate the durations in constants with the functions that take a time limit, and the
-/// lints that the files above a file turn off for it.
+/// crates, by crate the durations in constants with the functions that take a time limit, by file the
+/// calls that lose a pending reply, and the lints that the files above a file turn off for it.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
@@ -1646,6 +1656,7 @@ pub struct Ctx {
     pub short_crates: HashSet<String>,
     pub manifests: undeclared_read::Manifests,
     pub limits: short_limit::Limits,
+    pub replies: dropped_reply::Replies,
     lints_off: loaded::LintsOff,
 }
 
@@ -1822,8 +1833,22 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let alternate_modules = alternate_modules(&overrides, sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
         let (helpers, limits) = (asserting_helpers(&sources), short_limit::limits(&sources));
         let manifests = undeclared_read::Manifests::of(&files, &read_work);
-        let ctx =
-            Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
+        let replies = dropped_reply::Replies::of(&sources, &module_cfgs);
+        let ctx = Ctx {
+            helpers,
+            ci_env,
+            module_cfgs,
+            alternate_modules,
+            sections,
+            params,
+            threads,
+            messages,
+            short_crates,
+            manifests,
+            limits,
+            replies,
+            lints_off,
+        };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
         hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
@@ -1947,8 +1972,28 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let (helpers, lints_off) = (asserting_helpers(&beside), lints_off.clone());
     let manifests = undeclared_read::Manifests::of(files, &read_work);
     let limits = short_limit::limits(&beside);
-    let ctx =
-        Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
+    // A command and the function that starts its work can be in two crates, so all of the interface is read.
+    let interface: Vec<String> = files.iter().filter(|p| dropped_reply::reads(p)).cloned().collect();
+    let replies = if present.iter().any(|p| dropped_reply::reads(p)) {
+        dropped_reply::Replies::of(&read_all(root, &interface)?, &self::module_cfgs(&interface, &read_work, &overrides))
+    } else {
+        dropped_reply::Replies::default()
+    };
+    let ctx = Ctx {
+        helpers,
+        ci_env,
+        module_cfgs,
+        alternate_modules,
+        sections,
+        params,
+        threads,
+        messages,
+        short_crates,
+        manifests,
+        limits,
+        replies,
+        lints_off,
+    };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
     // The files that code moved out of can be gone from the work tree.
@@ -2051,10 +2096,20 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     } else {
         command_params::Known::default()
     };
+    // So does `dropped-reply`, which reads the other files of the interface.
+    let replies = if asked.iter().any(|(_, hit)| hit.rule == Rule::DroppedReply) {
+        let gone = changed.keys().filter(|p| dropped_reply::reads(p));
+        let before: BTreeSet<&String> = interface.iter().chain(gone).collect();
+        let paths: Vec<String> = before.iter().map(|path| (*path).clone()).collect();
+        dropped_reply::Replies::of(&with_texts(before), &self::module_cfgs(&paths, &old_text, &base_overrides))
+    } else {
+        dropped_reply::Replies::default()
+    };
+    let base_ctx = Ctx { replies, ..base_ctx };
     // `short-limit` also reads what the other files of the crate declare, and the rules about parameters what
     // the commands and the functions of other files do.
     let reads_others = |hit: &Hit| matches!(hit.rule, Rule::ShortLimit | Rule::UnlistedParam | Rule::MissingParam);
-    let reads_file = |hit: &Hit| (counts_unchanged(hit) && !reads_others(hit)) || hit.rule == Rule::NeverRun;
+    let reads_file = |hit: &Hit| (counts_unchanged(hit) && !reads_others(hit)) || matches!(hit.rule, Rule::NeverRun | Rule::DroppedReply);
     let base_ctx = if asked.iter().all(|(_, hit)| reads_file(hit)) {
         base_ctx
     } else {
@@ -4559,6 +4614,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(kept_renderer::hits(&file, inherited_cfgs));
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
+    hits.extend(dropped_reply::hits(&file, inherited_cfgs, &ctx.replies));
     hits.extend(ignored_type::hits(&file, inherited_cfgs));
     hits.extend(hex_alpha::hits(&file, inherited_cfgs));
     hits.extend(random_source::hits(&file, inherited_cfgs));
