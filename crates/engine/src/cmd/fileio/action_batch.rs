@@ -4304,7 +4304,7 @@ mod tests {
         s
     }
 
-    /// Export over the document's own file or its target, then rename an artboard to collide with that write.
+    /// Save a copy over the document's own file or its target, then rename an artboard to collide with that write.
     #[cfg(unix)]
     fn batch_export_after_link_write(s: &mut Session, dest: &Path, earlier: &Path) {
         let saved = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -4322,7 +4322,7 @@ mod tests {
                     "source": "datasets", "datasetFileNaming": "dataSetName",
                     "destinationFolder": dest,
                     "commands": [
-                        {"command": "file.print", "params": {"path": earlier, "format": "pdf"}},
+                        {"command": "file.saveCopy", "params": {"path": earlier, "format": "svg"}},
                         {"command": "artboard.rename", "params": {"index": 0, "name": "A"}},
                         {"command": "document.export", "params": {"format": "svg", "artboards": [0, 1]}}
                     ],
@@ -4336,7 +4336,7 @@ mod tests {
         assert_eq!(results[2]["path"], json!(dest.join("Alpha-2-A.svg")), "{result}");
         assert_eq!(results[2]["files"], json!([dest.join("Alpha-2-A.svg"), dest.join("Alpha-2-C.svg")]));
         let bytes = std::fs::read(earlier).unwrap();
-        assert!(bytes.starts_with(b"%PDF"), "{result}");
+        assert!(String::from_utf8_lossy(&bytes).contains("<svg"), "{result}");
         assert_eq!(bytes, saved.borrow_mut().take().unwrap());
     }
 
