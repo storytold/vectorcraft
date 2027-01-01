@@ -1765,13 +1765,16 @@ impl GradientGeom {
     }
 
     /// The map that squashes a radial gradient's circle (centre `start`, radius the vector's
-    /// length) into its extent ellipse: by `aspect` across the vector, about the centre.
+    /// length) into its extent ellipse: by `aspect` across the vector, about the centre. An aspect above
+    /// 1e12, for which the gradient doesn't change across the vector on any canvas, counts as 1e12, so the
+    /// numbers of the map stay finite.
     pub fn radial_squash(&self) -> Affine {
         let angle = (self.end - self.start).atan2();
         let c = self.start.to_vec2();
+        let across = self.aspect.max(1e-3);
         Affine::translate(c)
             * Affine::rotate(angle)
-            * Affine::scale_non_uniform(1.0, self.aspect.max(1e-3))
+            * Affine::scale_non_uniform(1.0, across.min(1e12))
             * Affine::rotate(-angle)
             * Affine::translate(-c)
     }

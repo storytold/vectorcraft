@@ -724,12 +724,15 @@ fn layered(a: f32, b: f32) -> f32 {
 }
 
 /// The color at 100% of the spot ink that the gradient stops `stops` are linked to, as far as they show it. A stop
-/// gives it that knows the color its tint is mixed from, or that has all of the ink and no process inks. Otherwise
-/// each part of the color comes from the stop that shows the most of it, without the process inks of that stop
-/// ([`layered`]) and at the full amount of the spot ink. A part that no stop shows is 0.
+/// gives it that knows the color its tint is mixed from, or else the one with the most of the ink among those without
+/// process inks. Otherwise each part of the color comes from the stop that shows the most of it, without the process
+/// inks of that stop ([`layered`]) and at the full amount of the spot ink. A part that no stop shows is 0.
 fn ink_of_stops(stops: &[&GradientStop]) -> Color {
-    let whole = |s: &&GradientStop| s.tint_source().or_else(|| (ink_amount(s.tint) >= 1.0 && s.plates.is_none()).then_some(s.color));
-    if let Some(ink) = stops.iter().find_map(whole) {
+    let alone = || {
+        let inks = stops.iter().filter(|s| s.plates.is_none() && ink_amount(s.tint) > 0.0);
+        inks.max_by(|a, b| ink_amount(a.tint).total_cmp(&ink_amount(b.tint))).map(|s| s.color.untinted(ink_amount(s.tint)))
+    };
+    if let Some(ink) = stops.iter().find_map(|s| s.tint_source()).or_else(alone) {
         return ink;
     }
     let cms = vectorcraft_doc::color::cms::active();
@@ -1958,9 +1961,9 @@ mod tests {
     /// inks it takes from the color below as it does with the document, which gives the color of the ink.
     #[test]
     fn a_trap_without_a_document_takes_the_color_of_a_spot_ink_from_the_stops() {
-        let (ink, rgb) = (Color::cmyk(0.5, 0.0, 0.1, 0.0), Color::rgb(0.9, 0.8, 1.0));
+        let (ink, rgb, lab) = (Color::cmyk(0.5, 0.0, 0.1, 0.0), Color::rgb(0.9, 0.8, 1.0), Color::lab(70.0, 40.0, -30.0));
         let mut d = Document::new(100.0, 100.0);
-        for (name, color) in [("Pale", ink), ("Light", rgb)] {
+        for (name, color) in [("Pale", ink), ("Light", rgb), ("Deep", lab)] {
             d.swatches.push(vectorcraft_doc::color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
         }
         let linked = |name: &str, color: Color, tint: f32, plates: Option<[f32; 4]>| {
@@ -1980,6 +1983,8 @@ mod tests {
             ("the ink under solid cyan, and a tint that shows its cyan", [under_cyan, mixed(0.5)]),
             ("an ink of an RGB color", [light(), linked("Light", Color::cmyk(0.1, 0.3, 0.0, 0.0), 0.5, magenta)]),
             ("none of one ink, and another ink", [mixed(0.0), light()]),
+            ("tints of an RGB color", [0.25, 0.5].map(|tint| linked("Light", rgb.tinted(tint), tint, None))),
+            ("tints of a Lab color", [0.5, 0.25].map(|tint| linked("Deep", lab.tinted(tint), tint, None))),
         ];
         for (what, mut stops) in cases {
             stops[1].offset = 1.0;
