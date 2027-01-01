@@ -515,14 +515,19 @@ fn a_perceptual_table_alone_leaves_the_destination_the_intent_asked_for() {
     tables.class = craft_cms::ProfileClass::Display;
     tables.b2a = tables.a2b.clone();
     let tables = Arc::new(IccProfile::from_profile(None, tables.with_encoded_bytes()).unwrap());
-    let press = icc_bytes(GENERIC_CMYK).unwrap();
+    // A press whose saturation table takes half the ink of its perceptual one.
+    let mut press = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+    press.description = "Some Press".into();
+    let half = craft_cms::Curve::Table(vec![0.0, 0.5]);
+    press.b2a[2].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![half; 4]));
+    let press = Arc::new(IccProfile::from_profile(None, press).unwrap());
     let color = [0.24, 0.71, 0.43];
     // The color in that RGB space, alone and in a run of pixels, and in the inks of a built-in press, of
     // a loaded one and of a device.
     let converted = |source: &IccProfile, intent: Intent| -> [Vec<f32>; 5] {
         let with = |cmyk: &str| Cms::new(&ColorSettings { cmyk: cmyk.into(), intent, ..ColorSettings::default() }).unwrap();
         let (builtin, device) = (with(GENERIC_CMYK), with(DEVICE_CMYK));
-        let loaded = builtin.with_cmyk_icc(&press).unwrap();
+        let loaded = builtin.with_cmyk_profile(Arc::clone(&press)).unwrap();
         let rgb = Cms { rgb: RgbSpace::Icc(Arc::clone(&tables)), ..builtin.clone() };
         let mut pixel = vec![0.0; 3];
         rgb.tagged_to_rgb_pixels(source, &color, &mut pixel).unwrap();
