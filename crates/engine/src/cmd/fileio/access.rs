@@ -860,7 +860,8 @@ pub(crate) fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>> {
 /// ([`check_writable`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
-    write_bytes(path, bytes, |now| check_writable(path, now)).map_err(|failed| failed.error)
+    let writable = |now: &str| check_writable(path, now);
+    write_bytes(path, bytes, || writable(path), writable).map_err(|failed| failed.error)
 }
 
 /// What a write that failed left at its path.
@@ -888,21 +889,30 @@ impl From<EngineError> for WriteFailed {
     }
 }
 
+/// Whether a write may replace the file at the path that it gets. The writer asks right before it does
+/// ([`write_checked`]), and an error leaves the file as it is.
+pub(crate) type Replaceable<'a> = &'a dyn Fn(&str) -> Result<()>;
+
 /// Writes a file of the app's own folders, with what a failed write left at `path`. It does not look whether
-/// the file there is read-only.
+/// the file there is read-only. `replaceable` is for a file that another program can change meanwhile.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn write_file_leaving(path: &str, bytes: &[u8]) -> std::result::Result<(), WriteFailed> {
-    write_bytes(path, bytes, |_| Ok(()))
+pub(crate) fn write_file_leaving(path: &str, bytes: &[u8], replaceable: Option<Replaceable<'_>>) -> std::result::Result<(), WriteFailed> {
+    write_bytes(path, bytes, || Ok(()), |now| replaceable.map_or(Ok(()), |replaceable| replaceable(now)))
 }
 
 /// Writes `bytes` to the file at `path`, with what a failed write left there. `writable` is asked before the
-/// write starts and just before the file is replaced, for where the file is then.
+/// write starts, and `replaceable` as [`Replaceable`] is.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_bytes(path: &str, bytes: &[u8], writable: impl Fn(&str) -> Result<()>) -> std::result::Result<(), WriteFailed> {
+fn write_bytes(
+    path: &str,
+    bytes: &[u8],
+    writable: impl FnOnce() -> Result<()>,
+    replaceable: impl Fn(&str) -> Result<()>,
+) -> std::result::Result<(), WriteFailed> {
     // Work that stops early for a cancel can leave a truncated result: none of it is written.
     vectorcraft_doc::cancel::check().map_err(EngineError::from)?;
     may_write(path)?;
-    writable(path)?;
+    writable()?;
     let own = super::own_file::may_replace(path)?;
     #[cfg(test)]
     if let Some(Some(left)) = WRITES_LEAVE.with(|w| w.borrow_mut().pop_front()) {
@@ -921,7 +931,7 @@ fn write_bytes(path: &str, bytes: &[u8], writable: impl Fn(&str) -> Result<()>) 
     let written = write_checked(
         path,
         (own, &copied),
-        |now| writable(now).and_then(|()| own_unchanged(path, now, own)),
+        |now| own_unchanged(path, now, own).and_then(|()| replaceable(now)),
         |f| {
             std::io::Write::write_all(f, bytes)?;
             if own {
@@ -1703,7 +1713,7 @@ pub(crate) fn write_file(path: &str, _: &[u8]) -> Result<()> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn write_file_leaving(path: &str, _: &[u8]) -> std::result::Result<(), WriteFailed> {
+pub(crate) fn write_file_leaving(path: &str, _: &[u8], _: Option<Replaceable<'_>>) -> std::result::Result<(), WriteFailed> {
     Err(no_fs(path).into())
 }
 

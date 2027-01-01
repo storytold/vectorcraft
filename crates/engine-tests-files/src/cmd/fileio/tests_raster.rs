@@ -1334,6 +1334,10 @@ fn export_pdf_warns_when_an_incomplete_mask_discards_rasterize_bands() {
 /// the same either way.
 #[test]
 fn black_output_rich_draws_pure_cmyk_black_as_rgb_black_in_png() {
+    // Other tests draw previews with `blackOnScreen`.
+    if !crate::tests::in_own_process("cmd::fileio::tests_raster::black_output_rich_draws_pure_cmyk_black_as_rgb_black_in_png") {
+        return;
+    }
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 20, "height": 20, "colorMode": "cmyk"})).unwrap();
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
