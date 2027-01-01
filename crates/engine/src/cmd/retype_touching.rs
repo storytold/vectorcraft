@@ -21,7 +21,7 @@ use craft_pathops as po;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape as _, Vec2};
 use vectorcraft_doc::{Document, NodeId, NodeKind};
 use vectorcraft_text::retype::{
-    GlyphMatch, MAX_FACES, MAX_NEAR_KEYS, NEAR_FITS, NearKey, RetypeIndex, Script, is_combining_mark, is_plain, near_key,
+    GlyphMatch, MAX_CANDIDATES, MAX_FACES, MAX_NEAR_KEYS, NEAR_FITS, NearKey, RetypeIndex, Script, is_combining_mark, is_plain, near_key,
 };
 use vectorcraft_text::{FontDb, FontFace};
 
@@ -1191,14 +1191,18 @@ fn matches_for_cuts<'a>(line: &'a [Fit], spans: &[(usize, usize)]) -> Option<Cut
     Some(CutMatches { face: line.first()?.glyph.face.id(), worst, glyphs })
 }
 
-/// The glyphs near the letter `path` in `faces`, or in every face of `index` when that is empty.
+/// The glyphs near the letter `path` in `faces`, or in every face of `index` when that is empty, at
+/// most [`MAX_CANDIDATES`] of each.
 fn glyphs(s: &Search, index: &RetypeIndex, faces: &[Arc<FontFace>], turn: f64, path: &BezPath) -> Vec<GlyphMatch> {
     #[cfg(test)]
     COMPARED.set(COMPARED.get() + 1);
     let found = if faces.is_empty() {
         traced_candidates(&[index], path, s.tolerance)
     } else {
-        faces.iter().flat_map(|f| traced_painted(index, index.near_matches_in(path, s.tolerance, f.id()), path, s.tolerance)).collect()
+        faces
+            .iter()
+            .flat_map(|f| traced_painted(index, index.near_matches_in(path, s.tolerance, f.id(), MAX_CANDIDATES), path, s.tolerance))
+            .collect()
     };
     upright(&found, turn).collect()
 }
@@ -1215,7 +1219,7 @@ fn run_glyphs(s: &Search, index: &RetypeIndex, faces: &[Arc<FontFace>], turn: f6
         let mut work = u64::MAX;
         index.near_matches_closest(path, s.tolerance, outlines.saturating_mul(index.faces().len()), &mut work).0
     } else {
-        faces.iter().flat_map(|f| index.near_matches_in_closest(path, s.tolerance, f.id(), outlines)).collect()
+        faces.iter().flat_map(|f| index.near_matches_in_closest(path, s.tolerance, f.id(), outlines, MAX_CANDIDATES)).collect()
     };
     upright(&traced_painted(index, near, path, s.tolerance), turn).collect()
 }
@@ -1231,7 +1235,7 @@ pub(super) fn upright(found: &[GlyphMatch], turn: f64) -> impl Iterator<Item = G
         .map(|m| GlyphMatch { alts: vec![], alt_residuals: vec![], ..m })
 }
 
-fn angle_apart(a: f64, b: f64) -> f64 {
+pub(super) fn angle_apart(a: f64, b: f64) -> f64 {
     ((a - b + PI).rem_euclid(TAU) - PI).abs()
 }
 
@@ -1418,14 +1422,11 @@ pub(super) struct Separated {
 }
 
 impl Separated {
-    /// Returns the pieces and the IDs of the split letters. Updates `found` and `rescued` to use
-    /// the new piece numbers. Each part read as letters uses one conversion face.
-    pub(super) fn renumbered(self, found: &mut Vec<Vec<Vec<GlyphMatch>>>, rescued: &mut HashSet<usize>) -> (Vec<Piece>, HashSet<NodeId>) {
-        let (mut parts, mut again) = (Vec::with_capacity(self.pieces.len()), HashSet::new());
-        for (k, (from, matches)) in self.from.into_iter().zip(self.matches).enumerate() {
-            if matches.is_some() || rescued.contains(&from) {
-                again.insert(k);
-            }
+    /// Returns the pieces and the IDs of the split letters. Updates `found` to use the new piece
+    /// numbers. Each part read as letters uses one conversion face.
+    pub(super) fn renumbered(self, found: &mut Vec<Vec<Vec<GlyphMatch>>>) -> (Vec<Piece>, HashSet<NodeId>) {
+        let mut parts = Vec::with_capacity(self.pieces.len());
+        for (from, matches) in self.from.into_iter().zip(self.matches) {
             parts.push(match matches {
                 Some(mut ms) => {
                     let face = self.conversion_faces.get(&from).copied();
@@ -1435,7 +1436,7 @@ impl Separated {
                 None => found.get_mut(from).map(std::mem::take).unwrap_or_default(),
             });
         }
-        (*found, *rescued) = (parts, again);
+        *found = parts;
         (self.pieces, self.split_letters)
     }
 }

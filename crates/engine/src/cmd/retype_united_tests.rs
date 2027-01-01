@@ -611,8 +611,8 @@ fn stacked_lines_share_a_block_only_at_equal_slack() {
     let mut next = matches[0].clone();
     next.origin.y += 45.0;
     for (first, second) in [(0.0, 0.0), (TOLERANCE, TOLERANCE), (TOLERANCE, 0.0), (0.0, TOLERANCE)] {
-        let mut block = Block::new(new_line(&top, &matches[..1], first).unwrap());
-        let line = new_line(&bottom, std::slice::from_ref(&next), second).unwrap();
+        let mut block = Block::new(new_line(&top, &matches[0], vec![], first));
+        let line = new_line(&bottom, &next, vec![], second);
         assert_eq!(block.take(line, |_, _| true).is_none(), first == second);
     }
 }

@@ -283,6 +283,15 @@ struct Signature {
     invariant: f64,
     /// Each contour's length.
     lens: Vec<f64>,
+    /// The outline's [`NearKey::compact`].
+    compact: f64,
+}
+
+impl Signature {
+    /// The outline's [`NearKey`].
+    fn key(&self) -> NearKey {
+        NearKey { contours: self.contours, compact: self.compact }
+    }
 }
 
 struct Entry {
@@ -655,24 +664,26 @@ impl RetypeIndex {
     /// lies within three times the tolerance of it (at least 0.5%). The shape and the glyph are
     /// read from any start, in either direction, with their contours paired by length, so the
     /// shape need not be built as the glyph is. Upright ones first, then the closest; the other
-    /// turns a glyph fits in (at most 7) are kept in [`GlyphMatch::alts`]; at most
+    /// turns a glyph fits in (at most 7) are kept in [`GlyphMatch::alts`]. A nearly round glyph, such
+    /// as an o, that fits a little turned fits upright too, when it lies about as close so; at most
     /// [`MAX_CANDIDATES`] for each face. Empty for a tolerance of 0 or less, and for shapes of more
     /// than 8 contours. A shape is compared with the glyphs of at most the 256 outlines closest to
-    /// it in proportion (the spread-to-length ratio, and the share of the length each contour has),
-    /// closest first; glyphs drawn alike, in several faces or in one, are one outline and are fitted
-    /// once. A shape takes at most 50 million point comparisons, and the index's calls make at most
+    /// it in proportion (the spread-to-length ratio, the area over the squared length, and the share
+    /// of the length each contour has), closest first; glyphs drawn alike, in several faces or in
+    /// one, are one outline and are fitted once.
+    /// A shape takes at most 50 million point comparisons, and the index's calls make at most
     /// 2 billion in all (ranking a glyph by proportion counts as one per contour and one more, and
     /// comparing its outline with one of at most 4 others with the same hash as one per element of
     /// its outline); once they are spent, the glyphs not yet ranked or compared are left out.
     pub fn near_matches(&self, shape: &BezPath, tolerance: f64) -> Vec<GlyphMatch> {
-        self.near_matches_among(shape, tolerance, None, NEAR_FITS, u64::MAX).0
+        self.near_matches_among(shape, tolerance, None, NEAR_FITS, u64::MAX, MAX_CANDIDATES).0
     }
 
     /// [`Self::near_matches`] among the glyphs of the `outlines` outlines closest to `shape` in
     /// proportion alone, taking the point comparisons made from `work` as well, which may hold fewer
     /// than a shape may take. Also returns whether the comparison finishes within the allowance.
     pub fn near_matches_closest(&self, shape: &BezPath, tolerance: f64, outlines: usize, work: &mut u64) -> (Vec<GlyphMatch>, bool) {
-        let (found, spent, complete) = self.near_matches_among(shape, tolerance, None, outlines, *work);
+        let (found, spent, complete) = self.near_matches_among(shape, tolerance, None, outlines, *work, MAX_CANDIDATES);
         *work = work.saturating_sub(spent);
         (found, complete)
     }
@@ -712,23 +723,23 @@ impl RetypeIndex {
 
     /// [`Self::near_matches`] among the glyphs of the indexed face with id `face` alone: the glyphs
     /// of the 256 of its outlines closest to `shape` in proportion, which the glyphs of the other faces cannot
-    /// crowd out. Empty when the index does not hold that face.
-    pub fn near_matches_in(&self, shape: &BezPath, tolerance: f64, face: u32) -> Vec<GlyphMatch> {
-        self.near_matches_in_closest(shape, tolerance, face, NEAR_FITS)
+    /// crowd out. At most `most` of them. Empty when the index does not hold that face.
+    pub fn near_matches_in(&self, shape: &BezPath, tolerance: f64, face: u32, most: usize) -> Vec<GlyphMatch> {
+        self.near_matches_in_closest(shape, tolerance, face, NEAR_FITS, most)
     }
 
     /// [`Self::near_matches_in`] among the glyphs of the `outlines` outlines of the face closest to
     /// `shape` in proportion alone.
-    pub fn near_matches_in_closest(&self, shape: &BezPath, tolerance: f64, face: u32, outlines: usize) -> Vec<GlyphMatch> {
+    pub fn near_matches_in_closest(&self, shape: &BezPath, tolerance: f64, face: u32, outlines: usize, most: usize) -> Vec<GlyphMatch> {
         match self.faces.iter().position(|f| f.id() == face) {
-            Some(i) => self.near_matches_among(shape, tolerance, Some(i), outlines, u64::MAX).0,
+            Some(i) => self.near_matches_among(shape, tolerance, Some(i), outlines, u64::MAX, most).0,
             None => vec![],
         }
     }
 
     /// [`Self::near_matches`], among the glyphs of face `only` (an index into `faces`) when given,
-    /// of the `outlines` outlines closest to the shape ([`NEAR_FITS`] at most) and within
-    /// `allowance` point comparisons, with how many it makes and whether the comparison finishes.
+    /// of the `outlines` outlines closest to the shape ([`NEAR_FITS`] at most), at most `most` glyphs of each face,
+    /// and within `allowance` point comparisons, with how many it makes and whether the comparison finishes.
     fn near_matches_among(
         &self,
         shape: &BezPath,
@@ -736,6 +747,7 @@ impl RetypeIndex {
         only: Option<usize>,
         outlines: usize,
         allowance: u64,
+        most: usize,
     ) -> (Vec<GlyphMatch>, u64, bool) {
         // NaN too.
         if tolerance.is_nan() || tolerance <= 0.0 {
@@ -808,7 +820,7 @@ impl RetypeIndex {
         out.sort_by(|a, b| {
             a.1.is_turned().cmp(&b.1.is_turned()).then(a.1.residual.total_cmp(&b.1.residual)).then(a.0.cmp(&b.0)).then(a.1.ch.cmp(&b.1.ch))
         });
-        keep_per_face(&mut out);
+        keep_per_face(&mut out, most);
         (out.into_iter().map(|(_, m)| m).collect(), taken - work, ranked && work > 0)
     }
 
@@ -835,7 +847,8 @@ impl RetypeIndex {
 
     /// The glyphs of as many contours as near-matching shape `s` whose outlines are among the
     /// [`NEAR_FITS`] outlines closest to it in proportion, closest first: their spread-to-length
-    /// ratio, and the share of the length each contour has, longest first. Glyphs drawn alike (one
+    /// ratio, their area over their squared length, which alone tells a long bar from a short one,
+    /// and the share of the length each contour has, longest first. Glyphs drawn alike (one
     /// outline in several faces, or in several glyphs of one face) are one outline and come
     /// together, in index order, so copies of a font do not crowd out the glyphs of the faces they
     /// copy; outlines as close come in index order. Ranking a glyph takes one comparison per
@@ -857,9 +870,11 @@ impl RetypeIndex {
             v.sort_by(|a, b| b.total_cmp(a));
             v
         };
-        let own = shares(s);
+        let (own, key) = (shares(s), s.key());
         let apart = |e: &Entry| {
-            let d = (e.sig.invariant - s.invariant).abs() / s.invariant + shares(&e.sig).iter().zip(&own).map(|(a, b)| (a - b).abs()).sum::<f64>();
+            let d = (e.sig.invariant - s.invariant).abs() / s.invariant
+                + e.sig.key().apart(&key)
+                + shares(&e.sig).iter().zip(&own).map(|(a, b)| (a - b).abs()).sum::<f64>();
             if d.is_finite() { d } else { f64::INFINITY }
         };
         let cost = s.contours as u64 + 1;
@@ -929,15 +944,15 @@ type NearPoses = (Pose, f64, Vec<(Pose, f64)>);
 /// A scaled turn of a glyph and the leftover distance under it.
 type TurnFit = ((f64, f64), f64);
 
-/// `out` (each match with its face's index) without the matches past the first
-/// [`MAX_CANDIDATES`] of each face, so faces drawn alike (copies of one font under other names)
-/// do not crowd out the glyphs of the faces after them.
-fn keep_per_face(out: &mut Vec<(usize, GlyphMatch)>) {
+/// `out` (each match with its face's index) without the matches past the first `most` of each face, so
+/// faces drawn alike (copies of one font under other names) do not crowd out the glyphs of the faces
+/// after them.
+fn keep_per_face(out: &mut Vec<(usize, GlyphMatch)>, most: usize) {
     let mut seen: HashMap<usize, usize> = HashMap::new();
     out.retain(|(face, _)| {
         let n = seen.entry(*face).or_default();
         *n += 1;
-        *n <= MAX_CANDIDATES
+        *n <= most
     });
 }
 
@@ -1037,7 +1052,8 @@ fn near_signature(path: &BezPath) -> Option<Signature> {
 /// leftover distance relative to the shape's spread. The longest contours are paired first and give
 /// the turns to try (spread over the circle when that pair fits about as well at many). Under each
 /// turn, every glyph contour takes the shape contour, start and direction closest to it, and the
-/// turn is fitted again over them all, for up to [`REFITS`] rounds. The turns that fit about
+/// turn is fitted again over them all, for up to [`REFITS`] rounds. A nearly round glyph that fits a
+/// little turned is fitted upright as well ([`upright_scale`]). The turns that fit about
 /// equally well (a glyph that looks alike turned) and within `limit` are kept, the one nearest
 /// upright first ([`fits_within`]). Each step takes the most point comparisons it can need from `work`,
 /// also when it makes fewer; none when it runs out before the first turn is fitted, and the turns fitted
@@ -1166,9 +1182,10 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
     let rounds = if nc > 1 { REFITS } else { 1 };
     let n = (nc * SAMPLES) as f64;
     // Each glyph contour, longest first, takes the shape contour, start and direction that fit it
-    // best under turn `z`; then the turn is fitted over every pair. The new turn and the leftover
-    // distance; `None` inside for a fit with nothing to go on, and `None` for malformed readings.
-    let pair_and_fit = |z: (f64, f64)| -> Option<Option<((f64, f64), f64)>> {
+    // best under turn `z`; then the turn is fitted over every pair, or only the size when the glyph
+    // is held `upright`. The new turn and the leftover distance; `None` inside for a fit with
+    // nothing to go on, and `None` for malformed readings.
+    let pair_and_fit = |z: (f64, f64), upright: bool| -> Option<Option<TurnFit>> {
         let mut between = [Point::ZERO; SAMPLES];
         let mut free: Vec<usize> = so.clone();
         let mut pairs: Vec<(usize, usize, f64, bool)> = vec![];
@@ -1201,7 +1218,7 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
         if aa <= 0.0 || !aa.is_finite() {
             return Some(None);
         }
-        let z = (re / aa, im / aa);
+        let z = (re / aa, if upright { 0.0 } else { im / aa });
         let mut total = 0.0;
         for &(gc, sc, k, back) in &pairs {
             total += squares_below(gpts(gc)?, rings.get(sc)?.from(k, back, &mut between), z, f64::INFINITY);
@@ -1215,7 +1232,7 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
         if let Some((_, fit)) = tried.iter().find(|(t, _)| *t == z) {
             return Some(*fit);
         }
-        let fit = pair_and_fit(z)?;
+        let fit = pair_and_fit(z, false)?;
         tried.push((z, fit));
         Some(fit)
     };
@@ -1245,7 +1262,49 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
         }
         results.extend(fitted);
     }
+    let upright = upright_scale(g, &results).and_then(|scale| {
+        *work = work.checked_sub(round_cost)?;
+        pair_and_fit((scale, 0.0), true)?
+    });
+    results.extend(upright);
     Some(results)
+}
+
+/// How far from upright, in radians, a nearly round glyph may fit to be fitted upright too.
+const NEARLY_UPRIGHT: f64 = 0.05;
+
+/// How far a nearly round outline moves across itself at most, as a share of its spread, for each
+/// radian it is turned. An o, an O and a dot move by less than 0.2 of it, the other letters and the
+/// digits by more than 0.25, and a long bar by 0.8.
+const NEARLY_ROUND: f64 = 0.25;
+
+/// The size that nearly round glyph `g` has in the fit of `results` nearest upright, when that fit is
+/// a little turned. The glyph fits upright about as well: small differences between the shape and
+/// the glyph set its closest turn.
+fn upright_scale(g: &Signature, results: &[TurnFit]) -> Option<f64> {
+    let turn = |r: &TurnFit| wrapped(r.0.1.atan2(r.0.0)).abs();
+    let nearest = results.iter().min_by(|a, b| turn(a).total_cmp(&turn(b)))?;
+    let tilted = (1e-3..=NEARLY_UPRIGHT).contains(&turn(nearest));
+    (tilted && is_nearly_round(g)).then(|| nearest.0.0.hypot(nearest.0.1))
+}
+
+/// Does glyph `g`'s outline move across itself by at most [`NEARLY_ROUND`] when it turns about its center?
+fn is_nearly_round(g: &Signature) -> bool {
+    let (mut across, mut spread) = (0.0, 0.0);
+    for contour in g.pts.chunks(SAMPLES) {
+        let after = contour.iter().cycle().skip(1);
+        let before = contour.iter().cycle().skip(contour.len() - 1);
+        for ((p, a), b) in contour.iter().zip(after).zip(before) {
+            let (p, along) = (p.to_vec2(), *a - *b);
+            let length = along.hypot();
+            // A point turned about the center moves across the outline as far as it lies along it.
+            if length > 0.0 {
+                across += (p.dot(along) / length).powi(2);
+            }
+            spread += p.hypot2();
+        }
+    }
+    across <= NEARLY_ROUND * NEARLY_ROUND * spread
 }
 
 /// Of fitted turns and their leftover distances, those that fit about as well as the best (within
@@ -2095,12 +2154,13 @@ fn measured(path: &BezPath) -> Option<(Vec<(Vec<PathSeg>, Vec<f64>)>, f64, f64)>
 fn sample(cs: &[(Vec<PathSeg>, Vec<f64>)], starts: &[Vec<usize>], pick: &[usize], accuracy: f64, n: usize) -> Option<Signature> {
     let mut pts = Vec::with_capacity(cs.len() * n);
     let mut lens_out = Vec::with_capacity(cs.len());
-    let mut total = 0.0;
+    let (mut total, mut area) = (0.0, 0.0);
     for (((c, lens), s), p) in cs.iter().zip(starts).zip(pick) {
         let from = *s.get(*p)?;
         let m = c.len();
         let len: f64 = lens.iter().sum();
         total += len;
+        area += c.iter().map(|seg| seg.signed_area()).sum::<f64>().abs();
         lens_out.push(len);
         let (mut k, mut before) = (0usize, 0.0);
         let at_k = |k: usize| (from + k) % m;
@@ -2127,7 +2187,7 @@ fn sample(cs: &[(Vec<PathSeg>, Vec<f64>)], starts: &[Vec<usize>], pick: &[usize]
     if !spread.is_finite() || spread <= 0.0 || !total.is_finite() || total <= 0.0 {
         return None;
     }
-    Some(Signature { contours: cs.len(), pts, centre, spread, invariant: spread / total, lens: lens_out })
+    Some(Signature { contours: cs.len(), pts, centre, spread, invariant: spread / total, lens: lens_out, compact: area / (total * total) })
 }
 
 #[cfg(test)]
@@ -2454,6 +2514,29 @@ mod tests {
     }
 
     #[test]
+    fn a_nearly_round_glyph_turned_a_little_fits_upright_first() {
+        use kurbo::Shape;
+        let oval = |a: f64, b: f64| kurbo::Ellipse::new((0.0, 0.0), (a, b), 0.0).to_path(0.1);
+        let mut o = oval(300.0, 270.0);
+        o.extend(oval(180.0, 162.0).iter());
+        // The turns that glyph `g` fits in where it is drawn turned by 0.02 and `stretch` times as wide.
+        let turns = |g: &BezPath, stretch: f64| -> Vec<f64> {
+            let shape = Affine::rotate(0.02) * Affine::scale_non_uniform(0.05 * stretch, 0.05) * g.clone();
+            let mut work = u64::MAX;
+            let fits = near_fit(&signature(g).unwrap(), &near_signature(&shape).unwrap(), 0.02, &mut work);
+            fits.iter().map(|((re, im), _)| im.atan2(*re)).collect()
+        };
+        let wide = turns(&o, 1.02);
+        assert!(wide.first().is_some_and(|t| t.abs() < 1e-9), "upright first: {wide:?}");
+        assert!(wide.iter().any(|t| (t - 0.02).abs() < 0.005), "and as it is drawn: {wide:?}");
+        // An oval of the glyph's own proportions fits much closer at its turn than upright, and a P
+        // is not round.
+        for (name, found) in [("o", turns(&o, 1.0)), ("P", turns(&letter(), 1.02))] {
+            assert!(found.first().is_some_and(|t| (t - 0.02).abs() < 0.01), "{name} keeps its turn: {found:?}");
+        }
+    }
+
+    #[test]
     fn the_upright_turn_is_kept_only_within_the_limit() {
         let turned = |a: f64, r: f64| ((a.cos(), a.sin()), r);
         // The best fit is turned a quarter round; an upright one fits nearly as well.
@@ -2637,6 +2720,48 @@ mod tests {
     }
 
     #[test]
+    fn a_traced_bar_ranks_the_bar_of_its_proportions_first() {
+        // Every rectangle has one spread-to-length ratio. Cutting its corners, as tracing does, changes the ratio by
+        // `cut` times what `change` gives, so the other bars are cut to come closer to the traced bar in that ratio than
+        // the rectangle it was traced from.
+        let bar = |height: f64, cut: f64| {
+            let (right, top) = (100.0 - cut, height - cut);
+            let mut p = BezPath::new();
+            p.move_to((cut, 0.0));
+            for to in [(right, 0.0), (100.0, cut), (100.0, top), (right, height), (cut, height), (0.0, top), (0.0, cut)] {
+                p.line_to(to);
+            }
+            p.close_path();
+            p
+        };
+        let change = |height: f64| 100.0 * height / (100.0 + height).powi(3);
+        let others = NEAR_FITS + 50;
+        let mut drawn: Vec<BezPath> = (0..others)
+            .map(|i| {
+                let height = 300.0 + 70.0 * i as f64 / others as f64;
+                bar(height, 10.0 * change(440.0) / change(height))
+            })
+            .collect();
+        drawn.push(kurbo::Rect::new(0.0, 0.0, 100.0, 440.0).to_path(0.1));
+        let s = near_signature(&bar(440.0, 10.0)).unwrap();
+        let apart = |p: &BezPath| (signature(p).unwrap().invariant - s.invariant).abs();
+        let farthest = drawn[..others].iter().map(apart).fold(0.0, f64::max);
+        assert!(farthest < apart(&drawn[others]), "{farthest} against {}", apart(&drawn[others]));
+
+        let entries = drawn
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Entry { face: 0, gid: i as u32, ch: 'I', sig: signature(p).unwrap(), outline: p.clone(), drawn: i as u64, exact: false })
+            .collect();
+        let mut work = u64::MAX;
+        let index = RetypeIndex::indexed(vec![], entries);
+        let (ranked, complete) = index.ranked_near(&s, None, &mut work);
+        assert!(complete);
+        assert_eq!(ranked.len(), NEAR_FITS, "the outlines farthest from it are left out");
+        assert_eq!(ranked.first().map(|(_, _, e)| e.gid), Some(others as u32), "the rectangle is the closest");
+    }
+
+    #[test]
     fn near_matches_in_one_face_find_its_glyphs_however_many_faces_are_drawn_alike() {
         // Source Sans 3 Regular last, after 95 copies of it under other names: every face has
         // several glyphs drawn as the period, far more than the 256 near matching fits in all.
@@ -2654,13 +2779,43 @@ mod tests {
         let simple = simplified(&period, 0.05);
         let index = RetypeIndex::build_near(&db, faces.clone(), &BTreeSet::new(), &[near_key(&simple).unwrap()]);
         for face in [&faces[0], &source] {
-            let found = index.near_matches_in(&simple, 0.02, face.id());
+            let found = index.near_matches_in(&simple, 0.02, face.id(), MAX_CANDIDATES);
             assert!(found.iter().all(|m| m.face.id() == face.id()), "{}", face.family);
             assert!(found.iter().any(|m| m.ch == '.') && found.len() <= MAX_CANDIDATES, "{}: {} matches", face.family, found.len());
         }
         // A face the index does not hold has no matches.
         let other = db.face("Inter", "Regular").unwrap();
-        assert!(index.near_matches_in(&simple, 0.02, other.id()).is_empty());
+        assert!(index.near_matches_in(&simple, 0.02, other.id(), MAX_CANDIDATES).is_empty());
+    }
+
+    #[test]
+    fn near_matches_in_one_face_hold_at_most_the_number_asked_for() {
+        use kurbo::Shape;
+        let bar = |width: f64| kurbo::Rect::new(0.0, 0.0, width, 660.0).to_path(0.1);
+        let shape = Affine::translate((100.0, 200.0)) * Affine::scale(0.05) * bar(81.0);
+        let info = crate::FileFontInfo {
+            family: "Bar Crowd".into(),
+            style: "Regular".into(),
+            postscript: "BarCrowd-Regular".into(),
+            ascent: 900.0,
+            descent: -200.0,
+            fs_type: None,
+        };
+        // How many characters the font draws as one bar, and how many glyphs are kept of at most 16 and of at most 64.
+        for (count, up_to_16, up_to_64) in [(3, 3, 3), (20, 16, 20), (64, 16, 64), (70, 16, 64)] {
+            let glyphs: Vec<crate::FileGlyph> =
+                (0..count).map(|i| crate::FileGlyph { ch: char::from_u32(0xA000 + i).unwrap(), outline: bar(80.0), advance: 280.0 }).collect();
+            let db = FontDb::with_font_dirs(vec![]);
+            db.add_font(crate::build_file_font(&info, &glyphs).unwrap());
+            let face = db.face("Bar Crowd", "Regular").unwrap();
+            let index = RetypeIndex::build_near(&db, vec![face.clone()], &BTreeSet::new(), &[near_key(&shape).unwrap()]);
+            let kept = (
+                index.near_matches(&shape, 0.02).len(),
+                index.near_matches_in(&shape, 0.02, face.id(), MAX_CANDIDATES).len(),
+                index.near_matches_in(&shape, 0.02, face.id(), 64).len(),
+            );
+            assert_eq!(kept, (up_to_16, up_to_16, up_to_64), "{count} characters");
+        }
     }
 
     #[test]

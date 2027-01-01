@@ -6,7 +6,7 @@ use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
 use serde_json::json;
 use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_text::retype::{GlyphMatch, MAX_NEAR_KEYS, NEAR_FITS, RetypeIndex, Script};
-use vectorcraft_text::{FontDb, FontFace};
+use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, build_file_font};
 
 use super::{
     COMPARED, Cut, FaceFit, Fit, Fitted, Letter, MAX_CUT_PARTS, MAX_RUNS, MAX_VALLEYS, Near, Part, PartReading, Piece, RUN_OUTLINES, Reading, Room,
@@ -57,6 +57,17 @@ pub(in super::super) fn glyph(ch: char, size: f64) -> BezPath {
     let face = sans();
     let gid = face.mapped_chars().iter().find(|(c, _)| *c == ch).unwrap().1;
     Affine::scale(size / face.units_per_em()) * (*bundled().outline(&face, gid)).clone()
+}
+
+/// The face of a font that draws each of `chars` as `outline` (thousandths of an em, y down), with the database that holds it.
+pub(in super::super) fn drawn_alike(chars: impl IntoIterator<Item = char>, outline: &BezPath) -> (FontDb, Arc<FontFace>) {
+    let outline = Affine::FLIP_Y * outline.clone();
+    let glyphs: Vec<FileGlyph> = chars.into_iter().map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 600.0 }).collect();
+    let info = FileFontInfo { family: "Alike".into(), style: "Regular".into(), ..Default::default() };
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(build_file_font(&info, &glyphs).unwrap()), 1);
+    let face = db.face("Alike", "Regular").unwrap();
+    (db, face)
 }
 
 /// The ink of `text`'s letters at `size` points on one baseline, each one reaching a hundredth of
@@ -288,14 +299,14 @@ fn each_letter_must_agree_with_the_first_even_with_a_beside_anchor() {
     };
     let pc = piece(0, glyph('n', 36.0));
     let second = GlyphMatch { origin: Point::new(20.0, 0.0), ..anchor.clone() };
-    let line = super::super::new_line(&pc, std::slice::from_ref(&anchor), TOLERANCE).unwrap();
+    let line = super::super::new_line(&pc, &anchor, vec![], TOLERANCE);
     assert!(line.continues(&pc, &second));
     assert!(reading(anchor.clone(), second.clone()).is_some());
     for (size, turn, baseline) in [(0.02, 0.0, 0.0), (0.0, 0.02, 0.0), (0.0, 0.0, 1.2)] {
         let first = GlyphMatch { scale: anchor.scale * (1.0 - size), angle: -turn, origin: Point::new(0.0, -baseline), ..anchor.clone() };
         let next = GlyphMatch { scale: anchor.scale * (1.0 + size), angle: turn, origin: Point::new(20.0, baseline), ..second.clone() };
         assert!(on_one_line(&anchor, &first, TOLERANCE) && on_one_line(&anchor, &next, TOLERANCE));
-        let line = super::super::new_line(&pc, std::slice::from_ref(&first), TOLERANCE).unwrap();
+        let line = super::super::new_line(&pc, &first, vec![], TOLERANCE);
         assert!(!line.continues(&pc, &next));
         assert!(reading(first, next).is_none());
     }
@@ -400,6 +411,33 @@ fn a_whole_glyph_in_an_images_matched_face_takes_precedence_over_its_runs() {
 }
 
 #[test]
+fn touching_letters_are_read_in_a_font_that_draws_many_characters_alike() {
+    let (db, face) = drawn_alike(('\u{A000}'..).take(64), &glyph('d', 1000.0));
+    let d = document();
+    // The whole part has one contour, and the glyphs of the font have two. Five letters that each keep all
+    // 64 glyphs make 64 lines of 257 fits, more than are saved for a part.
+    let pieces = [comb(0, 12)];
+    let search = Search { db: &db, d: &d, pieces: &pieces, fitted: &[vec![]], script: None, tolerance: TOLERANCE };
+    for faces in [vec![], vec![face.clone()]] {
+        let part = Part {
+            piece: 0,
+            turn: 0.0,
+            height: 24.0,
+            borders: (0..=5).map(|k| 20.0 * f64::from(k)).collect(),
+            runs: (0..5).map(|k| Run { from: k, to: k + 1, path: Affine::translate((20.0 * k as f64, 0.0)) * glyph('d', 36.0) }).collect(),
+            faces,
+            beside: vec![],
+            limited: false,
+        };
+        let (keys, complete) = near_keys(&search, std::slice::from_ref(&part), MAX_NEAR_KEYS, None);
+        assert_eq!(complete, 1);
+        let index = RetypeIndex::build_near_in(&db, vec![face.clone()], &BTreeSet::new(), &keys, None);
+        let letters = reading_of(&search, &part, &index).and_then(|reading| reading.letters(&search, &part));
+        assert_eq!(letters.map(|letters| letters.len()), Some(5), "{} faces", part.faces.len());
+    }
+}
+
+#[test]
 fn conversion_uses_one_face_for_all_letters_of_a_part() {
     let closest = sans();
     let voted = bundled().face("Source Sans 3", "Bold").unwrap();
@@ -428,15 +466,14 @@ fn conversion_uses_one_face_for_all_letters_of_a_part() {
         assert_eq!(separated.matches.len(), 2);
         assert!(separated.matches.iter().flatten().all(|ms| ms.len() == 2));
         let mut found = vec![vec![]];
-        let mut rescued = Default::default();
-        let _ = separated.renumbered(&mut found, &mut rescued);
+        let _ = separated.renumbered(&mut found);
         let faces: Vec<_> = found.iter().flatten().flatten().map(|m| m.face.id()).collect();
         assert_eq!(faces, [expected, expected]);
         part.faces.clear();
     }
 }
 
-/// The split markers follow the new piece numbers and leave whole glyphs eligible for line matching.
+/// The matches follow the new piece numbers, and only the letters cut from a part are marked as split.
 #[test]
 fn renumbering_marks_only_letters_cut_from_a_part() {
     let ink = glyph('n', 36.0);
@@ -447,12 +484,13 @@ fn renumbering_marks_only_letters_cut_from_a_part() {
         Touching { piece: 1, letters: vec![letter(), letter()], conversion_face: face.id() },
         Touching { piece: 2, letters: vec![letter()], conversion_face: face.id() },
     ];
-    let mut found = vec![vec![vec![n_match(face.clone())]]; 4];
-    let mut rescued = [3].into_iter().collect();
-    let (pieces, split_letters) = separated(pieces, read, None).renumbered(&mut found, &mut rescued);
+    // Each piece matches one glyph, whose id is the piece's number.
+    let mut found: Vec<_> = (0..4).map(|gid| vec![vec![GlyphMatch { gid, ..n_match(face.clone()) }]]).collect();
+    let (pieces, split_letters) = separated(pieces, read, None).renumbered(&mut found);
     assert_eq!(pieces.len(), 5);
     assert_eq!(split_letters, HashSet::from([pieces[1].id, pieces[2].id]));
-    assert_eq!(rescued, HashSet::from([1, 2, 3, 4]));
+    let n = n_match(face).gid;
+    assert_eq!(found.iter().map(|parts| parts[0][0].gid).collect::<Vec<_>>(), [0, n, n, n, 3]);
 }
 
 #[test]
