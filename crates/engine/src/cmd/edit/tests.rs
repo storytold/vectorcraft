@@ -591,7 +591,9 @@ fn pasted_objects_go_onto_the_canvas_with_their_guides() {
         let (layer, id) = (d.layers[0].id, d.alloc_id());
         d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(bounds), Default::default())).unwrap();
         let ids: Vec<_> = guides.iter().map(|guide| d.add_ruler_guide(guide)).collect();
-        let by = fitting_move(&d, &[id], &ids, off)?;
+        let by = fitting_move(&d, &[id], &ids, off, false)?;
+        // Without the pixel grid there is one move to try.
+        assert_eq!(fitting_moves(&d, &[id], &ids, off), [by]);
         let farthest = guides.iter().map(|guide| (guide.pos + guide.normal().dot(by)).abs()).fold(0.0, f64::max);
         assert!(d.canvas.contains_rect(bounds + by) && farthest <= limit, "{by:?} takes {bounds:?} or {guides:?} past the limit");
         Some(by)
@@ -672,7 +674,7 @@ fn a_pasted_object_goes_as_far_past_the_limit_as_the_pixel_grid_brings_it_back()
                 ids.push(add(&mut d, far - 20.0, false));
             }
             // Where the right side goes: to the limit, as far right as it can.
-            let end = fitting_move(&d, &ids, &guides, Vec2::new(-left, 0.0)).map(|by| (far + by.x, by.y));
+            let end = fitting_move(&d, &ids, &guides, Vec2::new(-left, 0.0), false).map(|by| (far + by.x, by.y));
             let at_the_limit = end.map(|(x, down)| x <= limit && x > limit - 1e-3 && down == 0.0);
             assert_eq!(at_the_limit, fits.then_some(true), "{case}: {end:?}");
         }

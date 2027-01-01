@@ -3145,8 +3145,8 @@ impl Story {
     }
 
     /// Has the story a tab with a leader, whose run's style `paints` accepts? A tab has the leader of the stop it moves
-    /// the text to, which the layout of type in one frame tells. In type on a path and in several frames, each tab of a
-    /// paragraph that has a stop with a leader counts, and so does one that the frame has no room for.
+    /// the text to. Where that stop isn't known ([`Self::tabs_without_leader`]), each tab of a paragraph that has a stop
+    /// with a leader counts, and so does one that the frame has no room for.
     fn has_leader(&self, paints: impl Fn(&Style) -> bool) -> bool {
         let led: Vec<bool> = self.paras.iter().map(|(_, para)| para.tabs.iter().any(|stop| !stop.leader.trim().is_empty())).collect();
         // One for each character of a paragraph and one for its end, which is no tab.
@@ -3161,23 +3161,43 @@ impl Story {
             }
             at += Self::text_character(c).len_utf8();
         }
-        if tabs.is_empty() || !matches!(self.frames.as_slice(), [FrameKind::Point(_) | FrameKind::Area(..)]) {
-            return !tabs.is_empty();
+        if tabs.is_empty() {
+            return false;
         }
+        let without = self.tabs_without_leader().unwrap_or_default();
+        tabs.iter().any(|tab| !without.contains(tab))
+    }
+
+    /// Where in the text object the tabs are that go to a stop without a leader, with the other characters that draw
+    /// nothing. The layout of type in one frame tells. `None` where it doesn't: for type on a path and in several frames,
+    /// and for type with more than tabs and ends of lines in a font that isn't there, as its widths decide on the stops.
+    fn tabs_without_leader(&self) -> Option<HashSet<usize>> {
+        use vectorcraft_text::{FontDb, FontMatch, layout};
+        if !matches!(self.frames.as_slice(), [FrameKind::Point(_) | FrameKind::Area(..)]) {
+            return None;
+        }
+        let type_of = |story: &Story| match story.made_node(NodeId(0), 0, (0.0, 0.0), Affine::IDENTITY)?.kind {
+            NodeKind::Text(t) => Some(t),
+            _ => None,
+        };
         // A copy of the paint of an art style would take room from the type that the document gets.
         let mut plain = self.clone();
         for (_, style) in &mut plain.runs {
             (style.fill_paint, style.stroke_paint) = (None, None);
         }
-        if let Some(node) = plain.made_node(NodeId(0), 0, (0.0, 0.0), Affine::IDENTITY)
-            && let NodeKind::Text(t) = &node.kind
-        {
-            let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-            for glyph in laid.glyphs.iter().filter(|g| g.len > 0 && g.outline.is_empty()) {
-                tabs.remove(&glyph.byte);
+        let db = FontDb::global();
+        let mut t = type_of(&plain)?;
+        if !t.runs.iter().all(|r| matches!(db.resolve(&r.style.font_family, &r.style.font_style), Some((_, FontMatch::Exact)))) {
+            if self.text.chars().any(|c| !matches!(c, '\t' | '\r' | '\n' | '\x03')) {
+                return None;
             }
+            // The font in its place can lack the characters of a leader, so a period stands for each leader.
+            for stop in plain.paras.iter_mut().flat_map(|(_, para)| &mut para.tabs).filter(|stop| !stop.leader.trim().is_empty()) {
+                stop.leader = ".".into();
+            }
+            t = type_of(&plain)?;
         }
-        !tabs.is_empty()
+        Some(layout(db, &t).glyphs.iter().filter(|g| g.len > 0 && g.outline.is_empty()).map(|g| g.byte).collect())
     }
 
     /// The character of the text object for `c` of the story: a `\r` ends a paragraph, and a `\x03` ends a
@@ -4242,6 +4262,17 @@ mod tests {
             let made = s.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).is_some();
             let blank = s.blank_frame_node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).is_some();
             assert_eq!((made, blank), (draws, !draws), "{what}");
+        }
+        // The font in place of one that isn't there can have other widths and lack the characters of a leader. Tabs alone go
+        // to the same stops in it. After a space, a tab counts as one with a leader when its paragraph has such a stop.
+        let unusual = stops(&[(30.0, ""), (60.0, "\u{E000}")]);
+        let missing = ("No Such Family".to_string(), "Regular".to_string(), None, None);
+        for (text, font, draws) in
+            [("\t\r", Some(&missing), false), ("\t\t\r", Some(&missing), true), (" \t\r", Some(&missing), true), (" \t\r", None, false)]
+        {
+            let mut s = story(text, &[0.0], &unusual);
+            s.runs[0].1.font = font.cloned();
+            assert_eq!(s.draws_nothing(), !draws, "{text:?} in {font:?}");
         }
     }
 
