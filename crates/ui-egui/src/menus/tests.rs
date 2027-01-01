@@ -80,6 +80,7 @@ fn panel_and_dialog_commands_refuse_a_param_of_another_type() {
         ("ui.recolorDialog", json!({"colors": [], "group": "Reds"}), crate::dialogs::recolor::LIST_WITH_GROUP),
         ("ui.colorPicker", json!({"stroke": "yes"}), STROKE),
         ("ui.colorPicker", json!({"stroke": 1, "color": "#ff0000"}), STROKE),
+        ("ui.shortcutImportDialog", json!({"dataBase64": "", "name": 5}), NAME),
         ("ui.svgFilterDialog", json!({"index": "0"}), INDEX),
         ("effect.dialog", json!({"effect": "convertToShape.ellipse", "index": -1}), INDEX),
         ("ui.widthPointEdit", json!({"id": id, "index": 0, "adjustAdjoining": 1}), "`adjustAdjoining` must be true or false"),

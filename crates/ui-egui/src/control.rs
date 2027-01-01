@@ -1588,6 +1588,12 @@ fn find_control(ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     }
 }
 
+/// The command that a request asks for in `command`, or in `id` when it has no `command`.
+/// Both fields must be strings when they are present and non-null.
+fn command_of(p: &Value) -> Result<&str, String> {
+    crate::menus::opt_text(p, "command")?.or(crate::menus::opt_text(p, "id")?).ok_or_else(|| "missing `command`".into())
+}
+
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     if let Err(e) = crate::menus::check_request_path(method, p) {
         return err(e);
@@ -1595,7 +1601,10 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
         "engine.execute" | "ui.menu.invoke" | "command" => {
-            let Some(id) = s("command").or(s("id")) else { return err("missing `command`") };
+            let id = match command_of(p) {
+                Ok(id) => id,
+                Err(e) => return err(e),
+            };
             let params = p.get("params").cloned().unwrap_or(json!({}));
             let params = if params.is_null() { json!({}) } else { params };
             // A key the command's description doesn't name is an error, not a default (#1442).

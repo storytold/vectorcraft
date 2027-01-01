@@ -215,6 +215,7 @@ fn refused_below(file: &File, m: &[u8], all: &[Callable], function: &Callable, r
     let refuses = |at: usize| {
         outcome(file, m, (at, at + name.len()), &read.param, true) == Outcome::Kept
             && binding(m, all, &name, at).is_some_and(|(original, _)| original == bound)
+            && runs_in(m, all, function, read.at, at)
     };
     words(m, name.as_bytes(), end, to).into_iter().any(refuses)
 }
@@ -634,20 +635,21 @@ fn is_params(m: &[u8], span: Span) -> bool {
     matches!(&m[from..to], b"p" | b"params")
 }
 
-/// Whether the function around `read` gives the same object and key to a call that can refuse the value. A
-/// function declared in it does not count, and neither does a closure that is not called: nothing says that
-/// they run.
+/// Whether the check at `at` can run in `function`. A closure can run at the read or later in the function.
+/// Code in a function declared inside `function` does not count.
+fn runs_in(m: &[u8], all: &[Callable], function: &Callable, read: usize, at: usize) -> bool {
+    let (start, end) = function.span;
+    !all.iter().any(|c| c.scope.is_none() && start < c.span.0 && c.span.0 <= at && at < c.span.1 && c.span.1 <= end)
+        && [read, end].into_iter().any(|pos| can_run(m, all, at, pos, &mut BTreeSet::new()))
+}
+
+/// Whether the function around `read` gives the same object and key to a call that can refuse the value.
 fn checked(file: &File, m: &[u8], all: &[Callable], read: &Read) -> bool {
     let Some(function) = function_at(all, read.at) else { return false };
     let Param { object, key } = &read.param;
     let key = &file.src[key.0..key.1];
     let (start, end) = function.span;
-    let nested: Vec<Span> = all.iter().filter(|c| c.scope.is_none() && start < c.span.0 && c.span.1 <= end).map(|c| c.span).collect();
-    // A check after the read refuses the value too, so a closure can be called up to the end of the function.
-    let runs = |at: usize| {
-        !nested.iter().any(|&(from, to)| from <= at && at < to)
-            && [read.at, end].into_iter().any(|pos| can_run(m, all, at, pos, &mut BTreeSet::new()))
-    };
+    let runs = |at| runs_in(m, all, function, read.at, at);
     (start..end).any(|at| m[at] == b'"' && file.src[at..].starts_with(key) && refusing(file, m, at, object, &runs) && runs(at))
 }
 
@@ -881,6 +883,7 @@ mod tests {
             "    let name = p.get(\"name\").and_then(Value::as_str);\n    let name = other(name.is_some());\n    let name = name.ok_or(\"missing\")?;",
             // An error that no caller gets.
             "    let name = p.get(\"name\").and_then(Value::as_str);\n    let _ = name.ok_or(\"missing name\");",
+            "    let name = p.get(\"name\").and_then(Value::as_str);\n    let check = || name.ok_or(\"missing name\");\n    run(app, name.unwrap_or(\"A\"))",
             "    let name = p.get(\"name\").and_then(Value::as_str);\n    let named = name.ok_or(\"missing name\").unwrap_or(\"A\");",
             "    let _ = p.get(\"name\").and_then(Value::as_str).ok_or_else(|| missing(\"name\"));",
             "    let name = p.get(\"name\").and_then(Value::as_str).ok_or(\"bad name\").ok();\n    let name = name.unwrap_or(\"A\");",
@@ -910,6 +913,7 @@ mod tests {
             "    let Some(name) = p.get(\"name\").and_then(Value::as_str) else { return err(\"missing `name`\") };",
             "    if let Some(k) = p.get(\"index\").and_then(Value::as_u64) { edit(app, k); } else { return Err(NO_INDEX.into()); }",
             "    let script = p.get(\"script\").and_then(Value::as_str).and_then(named);\n    let script = script.ok_or(\"`script` must be all or roman\")?;",
+            "    let name = p.get(\"name\").and_then(Value::as_str);\n    let check = || name.ok_or(\"missing name\");\n    run(app, check()?)",
             "    let name = p.get(\"name\").and_then(Value::as_str);\n    note(name.is_some());\n    match name {\n        Some(name) => run(app, name),\n        None => Err(NO_NAME.into()),\n    }",
             "    let index = |k: &str| p.get(k).and_then(Value::as_u64);\n    let (set, at) = index(\"set\").zip(index(\"action\")).ok_or(\"no such action\")?;",
             // A closure that refuses another type, and one that gives the value itself.

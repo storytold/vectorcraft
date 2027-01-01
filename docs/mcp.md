@@ -5772,9 +5772,9 @@ The values of the app's own commands are not checked against their descriptions,
 `window.workspace.rename` (`name`, `to`), `print.printerOptions` (`printer`), `attributes.openUrl` (`url`),
 `docInfo.save` (`selectionOnly`, `category`), `ui.docInfo.category` (`category`), `ui.paragraph.show` (`option`),
 `ui.assetExport.add` (`multiple`), `ui.links.goTo` (`id`), `ui.colorGuideLimit` (`library`), `ui.recolorDialog` (`colors`, and each color in it), `ui.colorPicker` (`stroke`),
-`effect.dialog` and `ui.svgFilterDialog` (`index`), `ui.widthPointEdit` (`adjustAdjoining`), `ui.action.new` and
-`ui.action.options` (`cmd`, `shift`), `ui.layersExpand` (`ids`, `open`) and `ui.perspectivePlane` (`plane`). So does
-`app.export` for its `format`, and so do the
+`ui.shortcutImportDialog` (`name`), `effect.dialog` and `ui.svgFilterDialog` (`index`), `ui.widthPointEdit` (`adjustAdjoining`), `ui.action.new` and
+`ui.action.options` (`cmd`, `shift`), `ui.layersExpand` (`ids`, `open`) and `ui.perspectivePlane` (`plane`). So do
+`app.export` for its `format` and `engine.execute` for its `command`, also in the headless session, and so do the
 control channel's `ui.key`, `ui.move`, `ui.wheel`, `ui.click`, `ui.drag`, `ui.pointer`, `ui.resize`, `ui.screenshot`,
 `ui.render` and `ui.set` for their numbers, switches and `mods`, and the headless session's key, pointer and screenshot
 calls. Omitting a param or giving null keeps its default, with these exceptions: `ui.click`'s `count`, `ui.drag`'s

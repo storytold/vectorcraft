@@ -56,15 +56,15 @@ pub fn check<'a>(root: &Path, listed: impl Iterator<Item = (&'a str, &'a str)>) 
     let files: Vec<String> = crate::repo_files(root)?.into_iter().filter(|path| of_interface(path) && path != SOURCE && path != PANELS).collect();
     let table = std::fs::read_to_string(root.join(PANELS)).map_err(|e| format!("{PANELS}: {e}"))?;
     let rows = rows(PANELS, &table, &mask(&table)).ok_or_else(|| format!("{PANELS}: {NO_TABLE}"))?;
-    let of_panels = rows.iter().filter_map(|row| match &row.fields[..] {
+    let mut commands: Vec<(&str, &str)> = listed.collect();
+    commands.extend(rows.iter().filter_map(|row| match &row.fields[..] {
         [Some(id), Some(text)] => Some((id.as_str(), text.as_str())),
         _ => None,
-    });
-    let (followed, unread) = unread(read_all(root, &files)?, listed.chain(of_panels));
+    }));
+    let (followed, unread) = unread(read_all(root, &files)?, commands.into_iter());
     if followed == 0 {
         return Err(format!("no command of the app found whose params the code under {} reads", INTERFACE.map(|(folder, _)| folder).join(" and ")));
     }
-    eprintln!("TEMPORARY followed {followed}");
     if unread.is_empty() {
         return Ok(());
     }
