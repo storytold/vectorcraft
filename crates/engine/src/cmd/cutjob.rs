@@ -688,7 +688,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(path) => {
             // The path may have come to lead to that file since, and the cutter's language is known now.
             check_kept(s, path, p, &plan)?;
-            super::fileio::write_file_with(path, &mut |w| w.write_all(&bytes))?;
+            super::fileio::OwnFiles::of(s).replacing(path, &bytes, || super::fileio::write_file_with(path, &mut |w| w.write_all(&bytes)))?;
             out["path"] = json!(path);
         }
         None => out["dataBase64"] = json!(vectorcraft_format::base64_encode(&bytes)),

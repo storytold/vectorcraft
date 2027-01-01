@@ -1057,6 +1057,16 @@ pub(crate) fn write_output(
     }
 }
 
+/// Writes `bytes`, an export of document `uid` that is encoded already, to `path`, a failure reported
+/// ([`write_reporting`]). When `path` leads to the document's own file, automation's export keeps a version that
+/// another program wrote, and the document knows the version written.
+pub(crate) fn write_made(app: &mut VectorcraftApp, uid: u64, path: &str, bytes: &[u8]) -> Result<(), String> {
+    let own = for_export(app, Some(uid), path, None)?;
+    let written = own.replacing(path, || write_reporting(app, path, bytes));
+    own.written_after(path, written.is_ok(), || Some(content_digest(bytes)));
+    written
+}
+
 /// File → Save as PDF: `document.exportPdf` with `params` (the Save PDF dialog's options), written
 /// to `path` (else a picked or suggested name) → `{path, bytes, warnings}`. With
 /// `viewAfterSaving`, the written file opens in the system viewer (not on the web, which
@@ -1306,7 +1316,9 @@ fn export_files_remembering(
     let step = recorded.map(|(id, params, snapshot)| WrittenStep::new(app, &id, params, snapshot)).transpose()?;
     let settings = export.take_settings().or(settings);
     let label = export_label(&folder);
-    let work = Arc::new(Mutex::new(ScreenWork { export: Some(export), files: StagedFiles::default(), reply: None, written: 0, whole: meshes }));
+    let own_file = front_file(app);
+    let files = StagedFiles::default();
+    let work = Arc::new(Mutex::new(ScreenWork { export: Some(export), files, reply: None, written: 0, whole: meshes, own_file }));
     let to = ExportTo { folder, hidden, open_location, enabled: in_background };
     if in_background {
         return write_prepared(app, work, to, asking, step, settings);
@@ -1580,6 +1592,14 @@ struct ScreenWork {
     /// The files belong together (a mesh and its materials and pictures): Cancel stops before the
     /// first one is written, never between them.
     whole: bool,
+    /// The file of the exported document, which knows the version written over it.
+    own_file: OwnTarget,
+}
+
+/// The file of the document in front, for an export that asks before it replaces files and tells the
+/// document what it wrote there.
+fn front_file(app: &VectorcraftApp) -> OwnTarget {
+    app.session.active().map(|st| OwnTarget::capture(app, st.uid, false)).unwrap_or_default()
 }
 
 /// Encode and write the prepared export, using the background thread when enabled.
@@ -1662,7 +1682,11 @@ fn write_prepared(
                     }
                     Ok(true)
                 };
-                if !commit_file(prepared.whole, index > 0, commit)? {
+                let done = commit_file(prepared.whole, index > 0, commit);
+                if !matches!(done, Ok(false)) {
+                    prepared.own_file.written_after(path, done.is_ok(), || Some(content_digest(&bytes)));
+                }
+                if !done? {
                     return Ok(json!({ "replaces": [path] }));
                 }
                 prepared.written += 1;
@@ -1838,6 +1862,8 @@ pub(crate) struct JointAssets {
     reply: Value,
     folder: String,
     written: usize,
+    /// The file of the exported document, which knows the version written over it.
+    own_file: OwnTarget,
     snapshot: WriteSnapshot,
     /// The document as it was when the export was asked for.
     doc: Arc<vectorcraft_doc::Document>,
@@ -1974,7 +2000,11 @@ impl JointAssets {
                             fileio::write_file_with(path, &mut |f| std::io::Write::write_all(f, &bytes)).map_err(|e| e.to_string())?;
                             Ok(true)
                         };
-                        if !commit_file(batch.written < batch.mesh_files, batch.written > 0, commit)? {
+                        let done = commit_file(batch.written < batch.mesh_files, batch.written > 0, commit);
+                        if !matches!(done, Ok(false)) {
+                            batch.own_file.written_after(path, done.is_ok(), || Some(content_digest(&bytes)));
+                        }
+                        if !done? {
                             return Ok(json!({"replaces": [path]}));
                         }
                         batch.written += 1;
@@ -2145,6 +2175,7 @@ pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, (c
         reply: Value::Null,
         folder,
         written: 0,
+        own_file: front_file(app),
         snapshot: WriteSnapshot::capture(app),
         doc,
         removed: Vec::new(),
@@ -2436,7 +2467,8 @@ mod staging_tests {
         let asking = ReplaceAsk::new(&mut app, &path);
         let mut files = StagedFiles::default();
         files.push(&path, b"new page").unwrap();
-        let work = ScreenWork { export: None, files, reply: Some(json!({"files": [path]})), written: 0, whole: false };
+        let own_file = front_file(&app);
+        let work = ScreenWork { export: None, files, reply: Some(json!({"files": [path]})), written: 0, whole: false, own_file };
         write_prepared(
             &mut app,
             Arc::new(Mutex::new(work)),

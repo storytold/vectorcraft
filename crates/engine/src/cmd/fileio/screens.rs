@@ -2059,9 +2059,12 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         }
         (None, Some(asks)) => Ok(asks),
         (None, None) => {
+            let own = super::OwnFiles::of(s);
+            export.targets().iter().try_for_each(|path| own.check(path))?;
             let mut collision = None;
             let reply = export.write(&mut |path, bytes| {
-                if collision.is_none() && !super::access::write_export_file(path, bytes, s.replace_check.as_ref(), None)? {
+                let write = || super::access::write_export_file(path, bytes, s.replace_check.as_ref(), None);
+                if collision.is_none() && !own.replacing(path, bytes, write)? {
                     collision = Some(path.to_string());
                 }
                 Ok(())

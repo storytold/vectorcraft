@@ -5874,7 +5874,9 @@ The commands that write something else than the drawing refuse a link to the fil
 extension is: libraries, presets, settings, shortcuts, actions, variables, data sets, File Info templates, color tables,
 composite fonts, reports, extracted images, comparison pictures, `ui.render` and `ui.screenshot`. They also refuse a file
 that an open document was read from when reading it left things out, for the last 100 such files of a document, and they
-do not take `acknowledgeLoss`. The own path of a document that was read whole may be written. The font exports refuse the
+do not take `acknowledgeLoss`. The own path of a document that was read whole may be written, unless another program
+changed the file since VectorCraft read or wrote it: the command then fails with `CHANGED_ON_DISK`, and the file stays as
+it is. The font exports refuse the
 file of an open document by any path, also when a link to it appears while the font is made. They take `acknowledgeLoss`
 for another file whose reading left things out.
 Screen exports and the Asset Export panel reject outputs that resolve to the same file before writing them.
@@ -36404,8 +36406,11 @@ and modified state. Write to another file to keep both versions.
 A save or an export that writes several files compares them before it writes the first one.
 When VectorCraft may not read the file or it was larger than 64 MiB when opened, it counts as changed if its size, its
 modification time or, on macOS and Linux, the file itself differs. The same bytes with another modification time then count as
-changed, and an edit in place that keeps the size and the modification time is not noticed. Export for Screens, font
-exports, `css.export` and `cut.export` do not make this check.
+changed, and an edit in place that keeps the size and the modification time is not noticed.
+`document.exportForScreens`, `assets.export`, `assets.export3D`, `css.export`, `cut.export` and the commands that write
+something else than the drawing, such as a library, presets, settings or `ui.render`, make this check for the file of every
+open document. The other saves and exports make it for the file of the document they write. Font exports do not replace the
+file of an open document at all.
 
 `app.save` with `wait: true` returns the write failure in its reply (`save_file` already asks
 for this on the desktop). Without waiting, an accepted background save still replies before

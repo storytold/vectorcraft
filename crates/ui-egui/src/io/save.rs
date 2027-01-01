@@ -1851,7 +1851,8 @@ fn report_write_error_over(app: &mut VectorcraftApp, over: Option<DialogId>, exp
         return;
     }
     // The code is for a client that reads the error; the message gives the reason alone.
-    let e = e.strip_prefix(READ_ONLY_LOCATION).and_then(|e| e.strip_prefix(": ")).unwrap_or(e);
+    let code = e.strip_prefix(READ_ONLY_LOCATION).or_else(|| e.strip_prefix(vectorcraft_engine::CHANGED_ON_DISK));
+    let e = code.and_then(|e| e.strip_prefix(": ")).unwrap_or(e);
     let name = fileio::file_name(path);
     let message = if export { tl!("Can't export “{name}”.") } else { tl!("Can't save “{name}”.") };
     let (message, detail) = (crate::i18n::fmt(message, &[("name", &name)]), crate::i18n::message(crate::i18n::current(), e));
@@ -1883,12 +1884,13 @@ pub(crate) fn write_to(services: &mut Services, path: &str, bytes: &[u8]) -> Res
 }
 
 /// [`write_to`] for a file that holds something else than the drawing: a set of shortcuts or actions, a
-/// library, a report. It does not replace the file of an open document ([`fileio::check_data_file`]).
+/// library, a report. It keeps the files of the open documents as the engine's commands keep them
+/// ([`fileio::write_data_file_with`]).
 pub(crate) fn write_data_to(app: &mut VectorcraftApp, path: &str, bytes: &[u8]) -> Result<(), String> {
-    if !is_web(app) {
-        fileio::check_data_file(&app.session, path)?;
+    if is_web(app) {
+        return write_to(&mut app.services, path, bytes);
     }
-    write_to(&mut app.services, path, bytes)
+    fileio::write_data_file_with(&app.session, path, bytes, || write_to(&mut app.services, path, bytes))
 }
 
 /// Runs `write` to write the file `path`, then `then` with what it returned. When the writer finds that

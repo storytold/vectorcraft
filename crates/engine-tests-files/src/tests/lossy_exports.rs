@@ -17,7 +17,7 @@ fn run(s: &mut Session, id: &str, p: &Value) -> Value {
 
 /// A document with a star, collected as a picture asset, and an extruded box, collected as a 3D
 /// asset of two files.
-fn session() -> Session {
+pub(super) fn session() -> Session {
     let mut s = Session::new();
     run(&mut s, "file.new", &json!({"width": 200, "height": 100}));
     let star = run(&mut s, "shape.star", &json!({"cx": 50, "cy": 50, "radius1": 30, "radius2": 15}))["id"].clone();
@@ -37,7 +37,7 @@ fn read_with_losses(s: &mut Session, source: &Path) {
 }
 
 /// The files under `dir`.
-fn files_under(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut found = vec![];
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -47,7 +47,7 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The last file the reply `r` of an export says it wrote: the ZIP, or the last of its files.
-fn last_file(r: &Value) -> PathBuf {
+pub(super) fn last_file(r: &Value) -> PathBuf {
     let last = |key: &str| r[key].as_array().and_then(|files| files.last()).and_then(Value::as_str);
     let zip = r["path"].as_str().filter(|path| path.ends_with(".zip"));
     zip.or_else(|| last("images")).or_else(|| last("files")).expect("the export wrote a file").into()

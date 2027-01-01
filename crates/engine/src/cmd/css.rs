@@ -8,7 +8,7 @@ use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_svg::{CssOptions, CssSheet, WITHOUT_PICTURE, css_rules_with};
 
 use super::fileio::{
-    Note, ObjectCrops, OutputCrops, check_files_not_lossy_overwrite, default_name, encode_with_notes_and_base, lossy_source, note_texts,
+    Note, ObjectCrops, OutputCrops, OwnFiles, check_files_not_lossy_overwrite, default_name, encode_with_notes_and_base, lossy_source, note_texts,
     write_export_file,
 };
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, switch_or, targets};
@@ -225,10 +225,12 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
                 check_files_not_lossy_overwrite(primary, [path], C)?;
                 check_files_not_lossy_overwrite(pictures, written.iter().map(String::as_str), C)?;
             }
-            write_export_file(path, css.as_bytes(), None, primary.as_ref().map(|source| (source, C)))?;
+            let own = OwnFiles::of(s);
+            std::iter::once(path).chain(written.iter().map(String::as_str)).try_for_each(|at| own.check(at))?;
+            own.replacing(path, css.as_bytes(), || write_export_file(path, css.as_bytes(), None, primary.as_ref().map(|source| (source, C))))?;
             for (at, (_, bytes)) in written.iter().zip(&images) {
                 // An image's path may have come to lead to that file since.
-                write_export_file(at, bytes, None, pictures.as_ref().map(|source| (source, C)))?;
+                own.replacing(at, bytes, || write_export_file(at, bytes, None, pictures.as_ref().map(|source| (source, C))))?;
             }
             Ok(json!({ "path": path, "bytes": css.len(), "rules": n, "images": written, "warnings": warnings }))
         }

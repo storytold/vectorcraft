@@ -857,7 +857,7 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         // now are the ones written: the panel and the question can answer after another document,
         // or another selection, is active, or after that document has closed.
         let st = app.session.active().ok_or("no document")?;
-        let source = fileio::lossy_source(st, &p);
+        let (source, made_from) = (fileio::lossy_source(st, &p), st.uid);
         let at = app.session.journal.len();
         let mut reply = app.session.execute("cut.export", &p).map_err(|e| e.to_string())?;
         let source = source.map(|source| source.writing(io::export::written_format("cut.export", &reply)));
@@ -865,10 +865,10 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         let recorded = io::export::take_back_step(app, at, "cut.export", None);
         let bytes = io::export::take_output(&mut reply)?;
         io::save::made_file_path(app, ext, move |app, picked| {
-            let write = |app: &mut VectorcraftApp, picked: String, (bytes, reply, recorded): (Vec<u8>, Value, Option<_>), source| {
+            let write = move |app: &mut VectorcraftApp, picked: String, (bytes, reply, recorded): (Vec<u8>, Value, Option<_>), source| {
                 let write = move |app: &mut VectorcraftApp, path: &str| {
                     let step = io::export::written_step(app, recorded.as_ref(), path)?;
-                    io::save::write_reporting(app, path, &bytes)?;
+                    io::export::write_made(app, made_from, path, &bytes)?;
                     Ok(step)
                 };
                 io::save::write_asking_for_source(app, picked, source, write, move |app, path, step| {
