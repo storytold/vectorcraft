@@ -32,12 +32,12 @@ impl<T> InOrder<T> {
         self.ready.push((number, result));
     }
 
-    /// Gives `take` each result that arrived, but for one whose later request's was used → why each
-    /// that failed did.
+    /// Gives `take` each result that arrived → why each that failed did. One whose later request's was
+    /// used is dropped, also when it failed.
     fn use_ready(&mut self, mut take: impl FnMut(T) -> Result<(), String>) -> Vec<String> {
         let mut refused = Vec::new();
         for (number, result) in std::mem::take(&mut self.ready) {
-            if result.is_ok() && number < self.used {
+            if number < self.used {
                 continue;
             }
             match result.and_then(&mut take) {
@@ -224,13 +224,14 @@ mod tests {
     #[test]
     fn the_last_set_stands_whatever_order_sets_arrive_in() {
         let mut sets = InOrder::default();
-        let (first, second) = (sets.start(), sets.start());
-        sets.finish(second, Ok("second"));
-        sets.finish(first, Ok("first"));
-        assert_eq!(used(&mut sets), (vec!["second"], vec![]), "an earlier set's late result is dropped");
-        let third = sets.start();
+        let (first, second, third) = (sets.start(), sets.start(), sets.start());
         sets.finish(third, Ok("third"));
-        assert_eq!(used(&mut sets), (vec!["third"], vec![]));
+        sets.finish(first, Ok("first"));
+        sets.finish(second, Err("HTTP 404".into()));
+        assert_eq!(used(&mut sets), (vec!["third"], vec![]), "an earlier set's late result or failure is dropped");
+        let fourth = sets.start();
+        sets.finish(fourth, Ok("fourth"));
+        assert_eq!(used(&mut sets), (vec!["fourth"], vec![]));
     }
 
     #[test]
