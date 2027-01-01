@@ -43,7 +43,8 @@ class RaiseVersionTests(unittest.TestCase):
         # `answer` replaces the list of pull requests.
         self.pulls, self.calls, self.refuses, self.answer = [], [], False, None
         self.start_patch(patch.object(raise_version, "run", self.stand_in(raise_version.run)))
-        # What GitHub has found out about the pull requests after a wait, and the number of waits.
+        # What GitHub has found out about the pull requests after a wait, and the number of waits. Only the
+        # script gets the stand-in: `subprocess` calls `time.sleep` too while it waits for git to end.
         self.found, self.waits = "MERGEABLE", 0
         self.start_patch(patch.object(raise_version, "time", SimpleNamespace(sleep=self.wait)))
 
