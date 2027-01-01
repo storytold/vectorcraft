@@ -8304,7 +8304,8 @@ fn a_divide_effect_on_an_unfilled_open_path_leaves_nothing() {
 }
 
 /// A Divide effect with more lines than it can cut with leaves its members as they are, also where one of them is
-/// raised over another. It does not divide the filled areas without the lines.
+/// raised over another. It does not divide the filled areas without the lines. With a few lines it gives the same
+/// pieces on the canvas and to an edit that requires whole effects.
 #[test]
 fn a_divide_effect_with_too_many_lines_leaves_its_members_apart() {
     // `n` lines across the two squares and `n` down them.
@@ -8318,7 +8319,9 @@ fn a_divide_effect_with_too_many_lines_leaves_its_members_apart() {
     };
     let doc = Document::new(100.0, 100.0);
     for (raised, cut) in [(None, (50.0, 100.0, 15)), (Some(UPPER_HALF), (75.0, 75.0, 16))] {
-        assert_eq!(red_and_blue(&doc, "pathfinder.divide", vec![red_under_blue(raised), lines(2)]), cut, "raised in {raised:?}");
+        let divided = || red_and_blue(&doc, "pathfinder.divide", vec![red_under_blue(raised), lines(2)]);
+        assert_eq!(divided(), cut, "raised in {raised:?}");
+        assert_eq!(crate::try_whole_effects(divided), Ok(cut), "raised in {raised:?}, for an edit");
         // The 90,000 crossings split the lines into more than 131,072 edges.
         let members = vec![Arc::new(red_under_blue(raised)), Arc::new(lines(300))];
         let group = with_effect(Node::group(NodeId(10), members.clone()), effect("pathfinder.divide", serde_json::json!({})));
@@ -13293,6 +13296,24 @@ fn mixes_of_raised_members_too_complex_to_combine_draw_them() {
         let group = with_effect(Node::group(NodeId(10), members.clone()), effect(id, serde_json::json!({})));
         let evaluated = crate::noting_incomplete_effects(|| pathfinder_result(None, &group, None));
         assert_eq!(evaluated, (Some((members.clone(), false)), true), "{id}");
+    }
+}
+
+/// An effect leaves its members as they are when the coordinates of one of them are past the limit of the path
+/// operations. Add alone leaves that member out and combines the others.
+#[test]
+fn a_member_past_the_limit_of_the_path_operations_leaves_the_members_apart() {
+    let far = shapes::rectangle(Rect::new(1e14, 1e14, 1e14 + 1000.0, 1e14 + 1000.0));
+    let members = vec![sq(1, 0.0, RED), sq(2, 5.0, BLUE), Arc::new(Node::path(NodeId(3), far, black()))];
+    for (id, _, op) in PATHFINDER_EFFECTS {
+        let group = with_effect(Node::group(NodeId(10), members.clone()), effect(id, serde_json::json!({})));
+        let (drawn, incomplete) = crate::noting_incomplete_effects(|| pathfinder_result(None, &group, None));
+        let (pieces, combined) = drawn.unwrap();
+        if op == PathfinderOp::Unite {
+            assert_eq!((pieces.len(), combined), (1, true), "{id}");
+        } else {
+            assert_eq!((pieces, combined, incomplete), (members.clone(), false, true), "{id}");
+        }
     }
 }
 

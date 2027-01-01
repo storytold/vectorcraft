@@ -3288,7 +3288,12 @@ fn combine_shapes(op: PathfinderOp, shapes: &[po::Shape], weaves: &[po::Weave], 
         if op == PathfinderOp::Divide && po::has_open_path(shapes) {
             // `try_pathfinder_woven` cuts with open paths too. When they are too complex to cut with,
             // it succeeds and gives the filled areas without the cuts.
-            po::try_pathfinder_with(op, shapes, precision).map_err(|_| po::PathOpsError::TooComplex)?;
+            let pieces = po::try_pathfinder_with(op, shapes, precision).map_err(|_| po::PathOpsError::TooComplex)?;
+            // Without raised areas, `try_pathfinder_woven` gives the same pieces. Its error is the reason when there are
+            // none. That some have no outline matters only to an evaluation that requires whole effects.
+            if weaves.is_empty() && !pieces.is_empty() && !crate::requires_whole_effects() {
+                return Ok(pieces);
+            }
         }
         return pieces_found(po::try_pathfinder_woven(op, shapes, weaves, precision), || po::pathfinder_woven(op, shapes, weaves, precision));
     };

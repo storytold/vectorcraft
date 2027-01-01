@@ -1192,7 +1192,8 @@ pub enum TrapFailure {
     /// more than 10,000 rings.
     TooManyStops,
     /// Where edges of different colors meet, a trap is not needed, is thinner than the precision or is not known to
-    /// add ink. Also when it takes too many steps to find out whether they meet.
+    /// add ink, or one of the fills can't trap ([`can_trap`]). Also when it takes too many steps to find out
+    /// whether they meet.
     NoInk,
 }
 
@@ -1206,27 +1207,28 @@ pub fn try_traps_between(
     wanted: impl Fn(usize, usize) -> bool,
     around: impl Fn(usize, (usize, usize), Option<usize>) -> Cover,
 ) -> Result<Vec<TrapPiece>, TrapFailure> {
-    woven_traps_between(sources, &|_| vec![], o, wanted, around, true)
+    woven_traps_between(sources, &|_| vec![], o, wanted, around, Some(MAX_MEET_WORK))
 }
 
 /// [`try_traps`] of sources that `weaves` raise over each other in some areas: the traps follow the edges
 /// that show there.
 pub(crate) fn try_woven_traps(sources: &[TrapSource], weaves: WeavesOf, o: &TrapOptions) -> Option<Vec<TrapPiece>> {
-    woven_traps_between(sources, weaves, o, |_, _| true, |_, _, _| Cover::Opaque, false).ok()
+    woven_traps_between(sources, weaves, o, |_, _| true, |_, _, _| Cover::Opaque, None).ok()
 }
 
-/// [`try_traps_between`] of sources that `weaves` raise over each other in some areas. Without `explain`, it
-/// gives an empty list instead of [`TrapFailure::NoInk`].
+/// [`try_traps_between`] of sources that `weaves` raise over each other in some areas. With `explain`, it takes at
+/// most that many steps of geometry to find out whether edges that get no trap meet. Without it, the list is empty
+/// instead of [`TrapFailure::NoInk`].
 fn woven_traps_between(
     sources: &[TrapSource],
     weaves: WeavesOf,
     o: &TrapOptions,
     wanted: impl Fn(usize, usize) -> bool,
     around: impl Fn(usize, (usize, usize), Option<usize>) -> Cover,
-    explain: bool,
+    explain: Option<u64>,
 ) -> Result<Vec<TrapPiece>, TrapFailure> {
     let fills: Vec<Option<Paint>> = sources.iter().map(placed_fill).collect();
-    if fills.iter().flatten().count() < 2 {
+    if fills.iter().flatten().count() < 2 && !(explain.is_some() && sources.iter().any(is_barred)) {
         return Ok(vec![]);
     }
     let (w, r) = (o.thickness, o.height_width);
@@ -1336,15 +1338,10 @@ fn woven_traps_between(
         }
         out.push(TrapPiece { path: band, paint, opacity, from, into });
     }
-    // Edges do not meet where the strips from both sides can be made and cover nothing. A sweep leaves out a strip
-    // thinner than its precision, so that is at most a tenth of the trap's reach.
-    let precision = po::DEFAULT_PRECISION.min(0.1 * w * r.min(1.0));
-    let apart = |a: usize, b: usize| {
-        spend_boolean_work([&vis[a], &vis[b]])
-            && po::try_trap_band(&vis[a], FillRule::NonZero, &vis[b], FillRule::NonZero, w, r, precision).is_ok_and(|strip| covers_nothing(&strip))
-    };
-    let meet = |&(i, j): &(usize, usize)| !(apart(i, j) && apart(j, i));
-    if explain && out.is_empty() && within_geometry_work(MAX_MEET_WORK, || differ.iter().any(meet)) {
+    let meet = |&(i, j): &(usize, usize)| edges_meet(&vis[i], &vis[j], w, r);
+    // Too many of these pairs to list count as edges that meet.
+    let barred = || barred_pairs(sources, &vis, &wanted, (w + hair, w * r + hair)).is_none_or(|pairs| pairs.iter().any(meet));
+    if explain.is_some_and(|steps| out.is_empty() && within_geometry_work(steps, || differ.iter().any(meet) || barred())) {
         return Err(TrapFailure::NoInk);
     }
     Ok(out)
@@ -1353,6 +1350,44 @@ fn woven_traps_between(
 /// Most steps of geometry that one evaluation takes to find out whether edges without a trap meet, about 7,000
 /// pairs of rectangles.
 const MAX_MEET_WORK: u64 = 1 << 23;
+
+/// Do the edges of `a` and `b` meet, for a trap that reaches `w` across x and `w * r` across y? They do not where
+/// the strips from both sides can be made and cover nothing. They count as meeting when too few steps of geometry
+/// are left for the strips.
+fn edges_meet(a: &PathData, b: &PathData, w: f64, r: f64) -> bool {
+    // A sweep leaves out a strip thinner than its precision, so that is at most a tenth of the trap's reach.
+    let precision = po::DEFAULT_PRECISION.min(0.1 * w * r.min(1.0));
+    let apart = |a: &PathData, b: &PathData| {
+        spend_boolean_work([a, b])
+            && po::try_trap_band(a, FillRule::NonZero, b, FillRule::NonZero, w, r, precision).is_ok_and(|strip| covers_nothing(&strip))
+    };
+    !(apart(a, b) && apart(b, a))
+}
+
+/// Does `s` have a fill that draws and can't trap ([`can_trap`])?
+fn is_barred(s: &TrapSource) -> bool {
+    !s.fill.is_none() && !can_trap(&s.fill)
+}
+
+/// The pairs of sources that `wanted` holds for and that get no trap because one of them [`is_barred`]. Their
+/// visible parts, in `vis`, come within `reach_x` of each other across x and `reach_y` across y. Two sources with the
+/// same tint of Registration have one color and are left out. `None` when there are too many, as in [`near_pairs`].
+fn barred_pairs(
+    sources: &[TrapSource],
+    vis: &[PathData],
+    wanted: impl Fn(usize, usize) -> bool,
+    (reach_x, reach_y): (f64, f64),
+) -> Option<Vec<(usize, usize)>> {
+    if !sources.iter().any(is_barred) {
+        return Some(vec![]);
+    }
+    let rects: Vec<Option<Rect>> = vis.iter().map(|p| p.bounds().filter(Rect::is_finite)).collect();
+    let mut pairs = near_pairs(&rects, reach_x, reach_y)?;
+    let one_color = |a: &TrapSource, b: &TrapSource| a.fill.is_registration() && a.fill == b.fill;
+    let barred = |a: &TrapSource, b: &TrapSource| (is_barred(a) || is_barred(b)) && !one_color(a, b);
+    pairs.retain(|&(i, j)| barred(&sources[i], &sources[j]) && wanted(i, j));
+    Some(pairs)
+}
 
 /// Whether the trap `band` is empty or has no area worth a trap. One too complex to measure is still drawn.
 fn covers_nothing(band: &PathData) -> bool {
@@ -1830,16 +1865,11 @@ mod tests {
         let mut disc = ramp_of(GradientKind::Linear, around, blue(), Color::cmyk(1.0, 0.8, 0.0, 0.2));
         disc.path = craft_geom::shapes::ellipse(around);
         let corner = TrapOptions { thickness: 1.0, ..no_tint };
-        let bars = PathData::new(
-            (0..2000)
-                .flat_map(|i| {
-                    let x = f64::from(i) * 0.5;
-                    rectangle(Rect::new(x, 0.0, x + 0.25, 550.0)).subpaths
-                })
-                .collect(),
-        );
-        let bars = TrapSource { path: bars, ..left.clone() };
-        let beside_bars = src(Rect::new(-10.0, 0.0, 0.0, 550.0), blue());
+        // 2,000 upright bars from x = `from`. They can be combined, but their outlines at 1,000 pt overlap too often.
+        let bars = |from: f64, color: Color| {
+            let bar = |i: u32| rectangle(Rect::new(from + f64::from(i) * 0.5, 0.0, from + f64::from(i) * 0.5 + 0.25, 550.0)).subpaths;
+            TrapSource { path: PathData::new((0..2000).flat_map(bar).collect()), ..src(LEFT, color) }
+        };
         let wide = TrapOptions { thickness: 1000.0, ..no_tint };
         let mut faded = ramp(yellow(), yellow());
         gradient_mut(&mut faded.fill).gradient.stops[1].opacity = 0.0;
@@ -1866,7 +1896,7 @@ mod tests {
             ("a gap wider than a thin trap", vec![left.clone(), beyond], thin, Ok(0)),
             ("a corner behind a disc at 0%", vec![left.clone(), disc.clone()], corner, no_ink),
             ("a corner in front of a disc at 0%", vec![disc, left.clone()], corner, no_ink),
-            ("a refused strip at 0%", vec![bars, beside_bars], wide, no_ink),
+            ("a refused strip at 0%", vec![bars(0.0, yellow()), bars(-999.75, blue())], wide, no_ink),
             ("apart", vec![left.clone(), apart.clone()], normal, Ok(0)),
             ("apart at 0%", vec![left.clone(), apart.clone()], no_tint, Ok(0)),
             ("one color at 0%", vec![left.clone(), src(RIGHT, yellow())], no_tint, Ok(0)),
@@ -1881,9 +1911,49 @@ mod tests {
         }
         let unwanted = try_traps_between(&[left.clone(), right], &no_tint, |_, _| false, |_, _, _| Cover::Opaque);
         assert_eq!(unwanted.map(|t| t.len()), Ok(0), "a pair that is not wanted");
-        // Where no steps are left to find out whether the edges meet, they count as meeting.
-        let limited = within_geometry_work(0, || try_traps_between(&[left, apart], &no_tint, |_, _| true, |_, _, _| Cover::Opaque));
+        // Without any steps to find out whether the edges meet, they count as meeting.
+        let limited = woven_traps_between(&[left, apart], &|_| vec![], &no_tint, |_, _| true, |_, _, _| Cover::Opaque, Some(0));
         assert_eq!(limited.map(|t| t.len()), no_ink, "past the limit");
+    }
+
+    /// An edge next to a fill that can't trap is also one that meets and gets no trap. The fill does not keep other
+    /// traps away. Two objects with the same tint of Registration have no edge between different colors.
+    #[test]
+    fn edges_that_meet_a_fill_that_cannot_trap_are_told_from_edges_that_do_not_meet() {
+        let o = TrapOptions { thickness: 2.0, ..Default::default() };
+        let (left, right, far) = (src(LEFT, yellow()), src(RIGHT, blue()), src(Rect::new(200.0, 0.0, 250.0, 40.0), blue()));
+        let freeform = |r| ramp_of(GradientKind::Freeform, r, cyan(), blue());
+        let contour = ramp_of(GradientKind::Contour, RIGHT, cyan(), blue());
+        let registration = |r, tint| filled(r, Paint::Solid { color: Color::BLACK, swatch: Some(REGISTRATION.into()), tint });
+        let mut marks = ramp_of(GradientKind::Linear, RIGHT, Color::BLACK, blue());
+        gradient_mut(&mut marks.fill).gradient.stops[0].swatch = Some(REGISTRATION.into());
+        // Its box meets the left rectangle, and its two parts are 10 pt away from it.
+        let mut apart = freeform(Rect::new(60.0, 0.0, 100.0, 40.0));
+        apart.path.subpaths.extend(rectangle(Rect::new(0.0, 50.0, 50.0, 80.0)).subpaths);
+        let whole = Rect::new(0.0, 0.0, 100.0, 80.0);
+        let no_ink = Err(TrapFailure::NoInk);
+        for (what, sources, want) in [
+            ("a freeform gradient", vec![left.clone(), freeform(RIGHT)], no_ink),
+            ("a freeform gradient behind", vec![freeform(RIGHT), left.clone()], no_ink),
+            ("a contour gradient", vec![left.clone(), contour], no_ink),
+            ("Registration", vec![left.clone(), registration(RIGHT, 1.0)], no_ink),
+            ("a gradient with a Registration stop", vec![left.clone(), marks], no_ink),
+            ("a freeform gradient and Registration", vec![freeform(LEFT), registration(RIGHT, 1.0)], no_ink),
+            ("one freeform gradient that fits each of two objects", vec![freeform(LEFT), freeform(RIGHT)], no_ink),
+            ("two tints of Registration", vec![registration(LEFT, 1.0), registration(RIGHT, 0.5)], no_ink),
+            ("one tint of Registration", vec![registration(LEFT, 1.0), registration(RIGHT, 1.0)], Ok(0)),
+            ("a freeform gradient next to one of two colors", vec![left.clone(), freeform(RIGHT), far], no_ink),
+            ("a freeform gradient below a trap", vec![freeform(whole), left.clone(), right], Ok(1)),
+            ("a freeform gradient that hides the color", vec![left.clone(), freeform(whole)], Ok(0)),
+            ("a freeform gradient apart", vec![left.clone(), apart], Ok(0)),
+            ("a freeform gradient alone", vec![freeform(LEFT)], Ok(0)),
+        ] {
+            let made = try_traps_between(&sources, &o, |_, _| true, |_, _, _| Cover::Opaque).map(|t| t.len());
+            assert_eq!(made, want, "{what}");
+            assert_eq!(try_traps(&sources, &o).map(|t| t.len()), Some(want.unwrap_or_default()), "{what}: the live effect");
+        }
+        let unwanted = try_traps_between(&[left, freeform(RIGHT)], &o, |_, _| false, |_, _, _| Cover::Opaque);
+        assert_eq!(unwanted.map(|t| t.len()), Ok(0), "a pair that is not wanted");
     }
 
     fn cyan() -> Color {

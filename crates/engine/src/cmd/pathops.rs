@@ -2302,7 +2302,10 @@ fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(EngineError::Other(format!("{label}: the effects of the selected art leave nothing")));
         }
         if trap::TrapArt::able(&scopes) < 2 {
-            return Err(EngineError::Other("Trap: select two or more objects filled with colors, gradients or patterns".into()));
+            return Err(EngineError::Other(
+                "Trap: select two or more objects filled with colors, gradients or patterns; Registration and freeform or contour gradients do not count"
+                    .into(),
+            ));
         }
         let made = art.traps(&scopes, &options).map_err(|failure| {
             EngineError::Other(match failure {
@@ -2314,7 +2317,7 @@ fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
                 TrapFailure::TooManyStops => "Trap: a repeating gradient has too many color stops along the edge; use fewer stops or repeats".into(),
                 TrapFailure::NoInk if options.tint <= 0.0 => "Trap: at a Tint Reduction of 0%, a trap adds no ink".into(),
                 TrapFailure::NoInk => {
-                    "Trap: where the colors of the selected objects meet, a trap is not needed, is too thin or is not known to add ink".into()
+                    "Trap: where the colors of the selected objects meet, a trap is not needed, is too thin or is not known to add ink, or one of the fills has Registration or is a freeform or contour gradient".into()
                 }
             })
         })?;

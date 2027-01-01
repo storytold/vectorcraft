@@ -142,6 +142,35 @@ fn a_tint_reduction_of_zero_is_the_reason_for_no_trap() {
     }
 }
 
+/// A freeform gradient and Registration make no traps. The error names them when the colors meet only at one of
+/// them, and when fewer than two other fills are selected. The document stays as it is.
+#[test]
+fn a_fill_that_makes_no_traps_is_the_reason_for_no_trap() {
+    let stops = vec![GradientStop::new(0.0, YELLOW), GradientStop::new(1.0, BLUE)];
+    let freeform = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Freeform, stops))));
+    let registration = Paint::Solid { color: Color::BLACK, swatch: Some("[Registration]".into()), tint: 1.0 };
+    for fill in [freeform, registration] {
+        let (mut s, a, b) = abutting();
+        let far = s.execute("shape.rectangle", &json!({"x": 200, "y": 0, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.edit("fills", |d, _| {
+            d.node_mut(b).unwrap().appearance.set_fill(fill.clone());
+            d.node_mut(NodeId(far)).unwrap().appearance.set_fill(Paint::solid(BLUE));
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        for (selected, reason) in [
+            (vec![a.0, b.0, far], "one of the fills has Registration or is a freeform or contour gradient"),
+            (vec![a.0, b.0], "Registration and freeform or contour gradients do not count"),
+        ] {
+            s.execute("select.set", &json!({"ids": selected})).unwrap();
+            let e = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap_err().to_string();
+            assert!(e.contains(reason), "{selected:?}: {e}");
+        }
+        assert_eq!(s.doc().unwrap().doc, before, "{fill:?}");
+    }
+}
+
 /// Beside an object or a group at 50%, the trap has only the ink it adds. In a group that holds both, it has
 /// the inks of the two.
 #[test]
