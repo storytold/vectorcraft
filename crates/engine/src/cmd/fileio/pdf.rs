@@ -1476,7 +1476,9 @@ fn encode_carrying_at(
     let left_out = if blend_steps_in_copy { left_out } else { left_out.blend_steps_over(&art, &shown, hidden) };
     let lost = super::super::rasterfx::left_out_warnings(left_out, notes.iter().map(|n| n.text.as_str()));
     notes.extend(lost.into_iter().map(Note::loss));
-    for w in super::export::shaded_faces_warnings(&art, Some(&shown), held_art(&set, hidden)) {
+    // With stroke trimming on, the pages hold only the objects that meet their exact area, as in write_pages.
+    let paged = super::export::trim_raster_export_source(&art, &regions);
+    for w in super::export::shaded_faces_warnings(&paged, Some(&shown), held_art(&set, hidden)) {
         super::encode::add_note(&mut notes, Note::loss(w));
     }
     let uncut = if uncut_in_copy {

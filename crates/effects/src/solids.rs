@@ -4652,6 +4652,9 @@ fn meshes_within(symbols: Option<&MapSource>, n: &Node, total: &mut usize, limit
 }
 
 #[cfg(test)]
+mod testing;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

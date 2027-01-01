@@ -1604,13 +1604,11 @@ fn written_art_warnings(
     if found.is_empty() || covered >= region.area() * (1.0 - 1e-9) {
         return found;
     }
-    // A slice ends on a whole pixel.
-    let areas: Vec<Rect> = written.iter().map(|r| r.inflate(1.0 / scale, 1.0 / scale)).collect();
     let doc = doc.without_edit_modes();
     let doc = &*doc.without_template_sublayers();
     let mut warnings = vec![];
     if contour_warnings(contours).next().is_some() {
-        warnings = super::fileio::contour_warnings_over(doc, &areas, super::fileio::HiddenArtwork::Omitted, |art| {
+        warnings = super::fileio::contour_warnings_over(doc, written, super::fileio::HiddenArtwork::Omitted, |art| {
             draw_area(&mut vectorcraft_render::Renderer::for_pictures(), art, s, rich_black, drawn);
             None
         });
@@ -1624,7 +1622,7 @@ fn written_art_warnings(
             draw_area(&mut renderer, doc, s, rich_black, (area.intersect(region), scale));
             cut_brush_warning(before)
         };
-        warnings.extend(without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| areas.iter().find_map(cut_in))));
+        warnings.extend(without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| written.iter().find_map(cut_in))));
     }
     warnings
 }

@@ -6,6 +6,7 @@ use serde_json::json;
 use vectorcraft_doc::color::{Gradient, GradientPaint};
 use vectorcraft_doc::{ImageBlob, Shared, Symbol};
 
+use super::testing::faces_of;
 use super::*;
 
 const RED: Color = Color::Rgb { r: 0.8, g: 0.2, b: 0.1 };
@@ -64,11 +65,6 @@ type Art = fn(&Document, &Node) -> Node;
 /// The art that is drawn and exported.
 fn drawn(doc: &Document, n: &Node) -> Node {
     crate::revolve_art_drawn_in(Some(doc), n).or_else(|| solid_art_drawn_in(Some(doc), n)).unwrap()
-}
-
-/// The shaded faces that hit testing and snapping use, also for an object drawn as an image.
-fn faces_of(doc: &Document, n: &Node) -> Node {
-    crate::revolve_art_in(Some(doc), n).or_else(|| solid_art_in(Some(doc), n)).unwrap()
 }
 
 /// The shadows in the art of one object, which are paths filled black, and the surfaces in front of them.

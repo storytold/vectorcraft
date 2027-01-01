@@ -695,7 +695,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     enc.warnings.extend(crate::cmd::fonts::export_font_warnings(doc, &doc.layers, Some(&shown), super::export::HiddenArtwork::Omitted));
     // Without the native document, the file holds no placed document.
     enc.warnings.extend(not_included.into_iter().filter(|_| carries_native));
-    enc.areas = Some(regions);
+    enc.areas = Some(shown);
     Ok(enc)
 }
 

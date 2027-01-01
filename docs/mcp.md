@@ -13644,8 +13644,10 @@ hidden or at 0% too, since its steps can show them. A PSD file with `hiddenLayer
 and objects that it has as layers. A PSD with layers also has the pixels of a layer at 0% opacity, so the objects on that
 layer count. A PDF without `includeNonPrinting` and `createLayers`, and an HP-GL plot, do not count the objects on layers
 that do not print. Those in symbols and pattern tiles do count when an object in the file has a raster effect, whose
-image can show them. A print job that does not print as a bitmap counts the objects within 1 pt of the area that a page
-prints. A native file, which keeps the effect, and a text file, which holds no art, give no reason.
+image can show them. PDF pages, EPS pages and the vector pages of a print job write the objects within 1 pt of their
+area, so those objects count. With stroke trimming on, PDF pages and the artboards of an EPS file write and count only
+the objects that meet them. An image counts the objects that its whole pixels show, and its last pixels can end before or
+past the edge of the artboard. A native file, which keeps the effect, and a text file, which holds no art, give no reason.
 
 A `render` that is not an object, another key, another value, and `render` on Extrude & Bevel (Classic), Revolve
 (Classic) or Rotate (Classic) are refused before the document changes. In wireframe mode the graphics' art is not checked

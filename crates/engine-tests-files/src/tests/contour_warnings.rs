@@ -102,7 +102,8 @@ fn a_contour_in_an_image_left_out_is_not_told() {
     assert_eq!(["flatten", "omit"].map(|images| with_contour_work_limit(1 << 14, || export(images))), [1, 0], "flattened, left out");
 }
 
-/// An export of slices gives the note only when one of its images shows the gradient.
+/// An export of slices gives the note only when one of its images shows the gradient. The square ends 20 pt
+/// before the second slice, which is the width of a pixel at 5% of the size.
 #[test]
 fn slices_give_the_note_only_when_they_show_the_contour() {
     let mut s = Session::new();
@@ -110,16 +111,19 @@ fn slices_give_the_note_only_when_they_show_the_contour() {
     s.edit("square", |d, _| Ok(add_square(d, 20.0))).unwrap();
     let mut slice = |x: f64| s.execute("object.slice.create", &json!({"x": x, "y": 0, "width": 200, "height": 200})).unwrap()["id"].clone();
     let slices = [slice(0.0), slice(200.0)];
-    let export = |s: &mut Session, scope: &str| {
-        let reply = with_contour_work_limit(1 << 14, || s.execute("document.exportForWeb", &json!({"slices": scope}))).unwrap();
+    let export = |s: &mut Session, scope: &str, percent: f64| {
+        let params = json!({"slices": scope, "percent": percent});
+        let reply = with_contour_work_limit(1 << 14, || s.execute("document.exportForWeb", &params)).unwrap();
         told(list(&reply, "warnings"))
     };
-    let found = slices.map(|id| {
-        s.execute("object.slice.select", &json!({"slices": [id]})).unwrap();
-        export(&mut s, "selected")
-    });
-    assert_eq!(found, [1, 0], "the slice over the square, the one beside it");
-    assert_eq!(export(&mut s, "none"), 1, "the whole image");
+    for percent in [100.0, 5.0] {
+        let found = slices.each_ref().map(|id| {
+            s.execute("object.slice.select", &json!({"slices": [id]})).unwrap();
+            export(&mut s, "selected", percent)
+        });
+        assert_eq!(found, [1, 0], "at {percent}%: the slice over the square, the one beside it");
+        assert_eq!(export(&mut s, "none", percent), 1, "at {percent}%: the whole image");
+    }
 }
 
 /// The flattener preset of a print job prepares all of the art, and the job gives the note only for

@@ -4,6 +4,7 @@ use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
 
 use super::*;
+use crate::solids::testing::faces_of;
 
 fn square(x: f64, y: f64, size: f64) -> PathData {
     let mut b = BezPath::new();
@@ -1385,8 +1386,7 @@ fn painted_bounds_include_every_lights_shadow_without_rasterizing() {
         bare.appearance.effects[0].params["shadow"] = json!(false);
         let bare = crate::three_d_bounds_art_in(Some(&doc), &bare).unwrap().visual_bounds().unwrap();
         assert!(bounds.x0 < bare.x0 && bounds.x1 > bare.x1, "{id}: shadows extend on both sides");
-        let vector = crate::revolve_art_in(Some(&doc), &n).or_else(|| crate::solid_art_in(Some(&doc), &n)).unwrap();
-        assert!(images(&vector).is_empty(), "{id}: preview keeps vector art");
+        assert!(images(&faces_of(&doc, &n)).is_empty(), "{id}: preview keeps vector art");
     }
 }
 

@@ -154,7 +154,8 @@ fn an_export_tells_once_why_3d_objects_have_their_shaded_faces() {
                 wrong.push(format!("{state}, {command} {params}: {got:?}"));
             }
         }
-        let (_, warnings) = with_png_export_warnings(&s.doc().unwrap().doc, Default::default(), 0, None, |_| ());
+        let doc = &s.doc().unwrap().doc;
+        let (_, warnings) = with_png_export_warnings(doc, Default::default(), 0, doc.artboards[0].rect, None, |_| ());
         let got = reasons(&json!({"warnings": warnings}));
         if got != shown {
             wrong.push(format!("{state}, a PNG of the artboard: {got:?}"));
@@ -214,6 +215,36 @@ fn save_for_web_tells_of_the_shaded_faces_in_the_whole_pixels_of_an_image() {
     }
 }
 
+/// The image of an export has whole pixels too, so the export tells of an object that they show past the edge of the
+/// artboard, and not of one in the last part of the artboard that they leave out.
+#[test]
+fn an_image_export_tells_of_the_shaded_faces_in_its_whole_pixels() {
+    for (scale, x, want) in [(0.052, 195.0, [0, 0]), (0.053, 203.0, [1, 0])] {
+        let (mut s, _) = squares();
+        add_square_from_the_front(&mut s, x, 2.0);
+        for format in ["png", "jpg", "psd"] {
+            let params = json!({"format": format, "artboard": 0, "scale": scale});
+            assert_eq!(reasons(&s.execute("document.export", &params).unwrap()), want, "{params}, an object at {x} pt");
+        }
+    }
+}
+
+/// A comparison draws the artboard with the pixels of its image, which can have one row more or less than the artboard
+/// needs. It tells of an object below the artboard that those pixels show. Here each pixel is 12.5 pt high.
+#[test]
+fn a_comparison_tells_of_the_shaded_faces_in_the_pixels_of_its_image() {
+    let dir = vectorcraft_testkit::TempDir::new("compare-shaded-faces");
+    let (mut s, _) = squares();
+    s.execute("artboard.setProps", &json!({"index": 0, "height": 19})).unwrap();
+    add_square_from_the_front(&mut s, 50.0, 2.0);
+    for (rows, want) in [(1, [0, 0]), (2, [1, 0])] {
+        let path = dir.join(format!("{rows}.png"));
+        image::RgbaImage::from_pixel(16, rows, image::Rgba([255; 4])).save(&path).unwrap();
+        let out = s.execute("document.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(reasons(&out), want, "an image with {rows} rows of pixels");
+    }
+}
+
 /// The vector pages of a print job hold the objects within 1 pt of the artboard, so the job tells of one that starts
 /// less than 1 pt past its edge. A job that prints the page as a bitmap does not. Neither tells of an object 5 pt past
 /// the edge. The preview gives what the job gives.
@@ -229,6 +260,24 @@ fn a_print_job_tells_of_the_shaded_faces_within_1_pt_of_its_vector_pages() {
                     assert_eq!(reasons(&s.execute(command, &params).unwrap()), want, "{command} {params}, {past} pt past the edge");
                 }
             }
+        }
+    }
+}
+
+/// The pages of an EPS and of a PDF hold the objects within 1 pt of the artboard, so the export tells of one that starts
+/// less than 1 pt past its edge. With stroke trimming on, they hold only the objects that meet the artboard.
+#[test]
+fn an_eps_and_a_pdf_tell_of_the_shaded_faces_within_1_pt_of_their_pages_without_stroke_trimming() {
+    for (past, trims, want) in [(0.9, false, [1, 0]), (5.0, false, [0, 0]), (0.9, true, [0, 0]), (-10.0, true, [1, 0])] {
+        let (mut s, _) = squares();
+        add_square_from_the_front(&mut s, 200.0 + past, 20.0);
+        for (command, params) in [
+            ("document.export", json!({"format": "eps", "useArtboards": true})),
+            ("document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false})),
+            ("document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false})),
+        ] {
+            let out = effects::stroke::with_trim_inner_lobes(trims, || s.execute(command, &params)).unwrap();
+            assert_eq!(reasons(&out), want, "{command} {params}, {past} pt past the edge, stroke trimming {trims}");
         }
     }
 }

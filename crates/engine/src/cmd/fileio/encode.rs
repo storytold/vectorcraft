@@ -96,8 +96,10 @@ pub struct Encoded {
     /// What joins the file's stem and the artboard name when there is a file per artboard
     /// (default `-`; EPS uses `_`, as the reference app names them).
     pub joiner: Option<&'static str>,
-    /// The areas of the document the files show, for the checks of their type's fonts and of the
-    /// linked files they draw from previews; `None`: the whole of it.
+    /// The areas of the document whose objects the files hold, for the checks of their type's fonts, of the
+    /// linked files they draw from previews, of incomplete effects and of shaded 3D faces; `None`: the whole
+    /// of it. The area of an image is that of its whole pixels. The area of an EPS page includes the 1 pt
+    /// around it, unless stroke trimming crops the art to the page.
     pub(super) areas: Option<Vec<Rect>>,
     /// The art the files can hold besides shown objects, for the incomplete-effect check.
     pub(super) held: super::HeldArt,
@@ -2575,11 +2577,14 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 held = held.saturating_add(u64::from(width) * u64::from(height));
                 images.push((b, region, requested_scale, settings.ppi, (width, height)));
             }
+            // What the pixels of each image show.
+            let mut areas = Vec::with_capacity(images.len());
             for (done, (b, region, requested_scale, ppi, (width, height))) in images.into_iter().enumerate() {
                 vectorcraft_doc::cancel::check()?;
                 vectorcraft_doc::cancel::progress(done as u64, total, &format!("Rendering artboard {} of {total}", done + 1));
                 settings.ppi = ppi;
                 let scale = settings.scale();
+                let area = vectorcraft_render::pixel_area(region, scale);
                 if let Some(limit) = requested_scale.and_then(passed_limit) {
                     let dimension = match size {
                         Some(ScreenSize::Width(requested)) => Some(("width", requested, width, "wide")),
@@ -2613,7 +2618,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 vectorcraft_doc::cancel::check()?;
                 let (bytes, report) = file.map_err(EngineError::Other)?;
                 if let Some(report) = report {
-                    psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, region, &report.art));
+                    psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, area, &report.art));
                     lost_blends.extend(report.lost.into_iter().filter(|l| seen_blends.insert(l.id)).map(|l| l.name));
                     enc.layer_art.extend(report.art);
                 }
@@ -2627,6 +2632,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 let bytes =
                     if format == RasterFormat::Png && settings.jpeg.embed_icc { vectorcraft_render::encode::png::with_srgb(bytes) } else { bytes };
                 enc.files.push((Some(b), bytes));
+                areas.push(area);
             }
             if enc.files.is_empty() {
                 return Err(bad(C, "the document has no artboard"));
@@ -2638,7 +2644,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             }
             enc.warnings.extend(lost_blends_warning(&lost_blends));
             enc.warnings.extend(crate::cmd::fonts::export_font_warnings_of(psd_fonts));
-            enc.areas = Some(regions);
+            enc.areas = Some(areas);
             return Ok(enc);
         }
         _ => return Err(bad(C, format!("no encoder for {} yet", f.label))),

@@ -340,6 +340,21 @@ fn render_warns_of_an_undecodable_image_and_a_rasterize_band_fallback() {
     assert_eq!(*written.lock().unwrap(), ["shot.png"]);
 }
 
+/// The picture of `ui.render` has whole pixels, so the last ones can end past the edge of the artboard. A missing font is
+/// named when they show type in it. At 5.2% of its size an artboard 200 pt wide is 10 pixels wide, which end before the
+/// type. At 5.3% it is 11 pixels wide.
+#[test]
+fn render_warns_of_a_missing_font_in_its_whole_pixels() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 100, "units": "Points"})).unwrap();
+    app.session.execute("text.create", &json!({"x": 202, "y": 50, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap();
+    for (scale, width, named) in [(0.052, 10, 0), (0.053, 11, 1)] {
+        let r = input_request(&mut app, "ui.render", json!({"scale": scale}));
+        let warnings = r["result"]["warnings"].as_array().into_iter().flatten().filter(|w| w.to_string().contains("Nonexistent Sans Probe"));
+        assert_eq!((&r["result"]["width"], warnings.count()), (&json!(width), named), "at {scale} of the size: {r}");
+    }
+}
+
 /// `ui.render` draws the artboard's background color behind its art, without the color of another
 /// artboard that overlaps it, and leaves out the temporary layer of symbol editing: every pixel is
 /// a PNG export's.

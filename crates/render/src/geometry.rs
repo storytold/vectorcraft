@@ -58,6 +58,13 @@ pub fn region_pixels(region: Rect, scale: f64) -> (u32, u32) {
     ((region.width() * scale).round().max(1.0) as u32, (region.height() * scale).round().max(1.0) as u32)
 }
 
+/// The area of the document that the whole pixels of `region` rendered at `scale` pixels per point show
+/// ([`region_pixels`]). The last ones can end before or past the edge of the region.
+pub fn pixel_area(region: Rect, scale: f64) -> Rect {
+    let (width, height) = region_pixels(region, scale);
+    Rect::from_origin_size(region.origin(), (f64::from(width) / scale, f64::from(height) / scale))
+}
+
 pub(crate) fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }

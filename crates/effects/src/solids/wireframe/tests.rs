@@ -6,6 +6,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId};
 
 use super::*;
 use crate::solids::members;
+use crate::solids::testing::faces_of;
 
 fn square(x: f64, y: f64, size: f64) -> PathData {
     let mut b = BezPath::new();
@@ -566,9 +567,6 @@ fn wireframe_sampling_exclusions_keep_surviving_members_and_shared_bounds() {
 /// Resolved clipping and symbol sources retain exclusions on their enclosing source scopes.
 #[test]
 fn wireframe_sampling_exclusions_survive_resolved_sources() {
-    fn draw(doc: &Document, n: &Node) -> Node {
-        crate::revolve_art_in(Some(doc), n).or_else(|| super::super::solid_art_in(Some(doc), n)).unwrap()
-    }
     for id in WIRE {
         for symbol in [false, true] {
             let mut doc = Document::new(1000.0, 1000.0);
@@ -593,17 +591,17 @@ fn wireframe_sampling_exclusions_survive_resolved_sources() {
             };
             let mut g = Node::group(NodeId(1), vec![member(100.0, 2), member(300.0, 3)]);
             g.appearance.effects.push(crate::new_effect(id, &json!({"rotationZ": 180, "render": {"mode": "wireframe"}})).unwrap());
-            let all = segments(&face_paths(&draw(&doc, &g)));
+            let all = segments(&face_paths(&faces_of(&doc, &g)));
             assert!(!all.is_empty(), "{id} symbol={symbol}: ordinary transparency keeps source edges");
             Arc::make_mut(&mut g.children_mut().unwrap()[0]).extras_mut().exclude_effect_paint = true;
-            let surviving = segments(&face_paths(&draw(&doc, &g)));
+            let surviving = segments(&face_paths(&faces_of(&doc, &g)));
             assert!(!surviving.is_empty() && surviving.len() < all.len(), "{id} symbol={symbol}: excluded resolved sources draw no edges");
             assert!(
                 surviving.iter().all(|edge| all.contains(edge) || all.contains(&(edge.1, edge.0))),
                 "{id} symbol={symbol}: shared bounds survive resolution"
             );
             Arc::make_mut(&mut g.children_mut().unwrap()[1]).extras_mut().exclude_effect_paint = true;
-            assert!(face_paths(&draw(&doc, &g)).is_empty(), "{id} symbol={symbol}: all resolved sources are excluded");
+            assert!(face_paths(&faces_of(&doc, &g)).is_empty(), "{id} symbol={symbol}: all resolved sources are excluded");
         }
     }
 }

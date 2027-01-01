@@ -1833,8 +1833,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let base = LinkBase::of(st);
             let renderer = &mut app.canvas.renderer;
             let edges = app.session.prefs.warn_type_over_artboard_edge;
+            let area = vectorcraft_render::pixel_area(r, scale);
             let (img, warnings) = checking_type_edges(edges, || {
-                with_png_export_warnings(&doc, base, index, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts))
+                with_png_export_warnings(&doc, base, index, area, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts))
             });
             let png = match img.to_png() {
                 Ok(png) => png,

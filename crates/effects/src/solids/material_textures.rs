@@ -834,20 +834,25 @@ mod tests {
         assert_eq!(base_and_reads(&kept, Some(&doc), &surface), (blue, 1), "another image");
     }
 
-    /// A surface stays until as many others as the list holds have been drawn after it.
+    /// A surface stays until as many others as the list holds have been drawn since its last draw.
     #[test]
     fn averages_keep_the_surfaces_drawn_last() {
         let mut doc = Document::new(10.0, 10.0);
         let mut surface = SurfaceMaterial { alpha: MaterialAlpha::Mask, alpha_cutoff: 1.0, ..Default::default() };
         map(&mut doc, &mut surface, Role::BaseColor, one_pixel([255, 0, 0, 255]));
-        let kept = Mutex::new(vec![]);
-        base_and_reads(&kept, Some(&doc), &surface);
-        for (others, reads) in [(KEPT_AVERAGES - 1, 0), (KEPT_AVERAGES, 1)] {
+        let middle = KEPT_AVERAGES / 2;
+        for (others, again, reads) in [(KEPT_AVERAGES - 1, None, 0), (KEPT_AVERAGES, None, 1), (KEPT_AVERAGES, Some(middle), 0)] {
+            let kept = Mutex::new(vec![]);
+            base_and_reads(&kept, Some(&doc), &surface);
             for i in 0..others {
+                if again == Some(i) {
+                    base_and_reads(&kept, Some(&doc), &surface);
+                }
                 let other = SurfaceMaterial { alpha_cutoff: i as f32 / KEPT_AVERAGES as f32, ..surface.clone() };
                 base_and_reads(&kept, Some(&doc), &other);
             }
-            assert_eq!(base_and_reads(&kept, Some(&doc), &surface).1, reads, "after {others} others");
+            let (_, read) = base_and_reads(&kept, Some(&doc), &surface);
+            assert_eq!(read, reads, "after {others} others, drawn again before {again:?}");
             assert_eq!(kept.lock().unwrap().len(), KEPT_AVERAGES, "cache size after {others} others");
         }
     }
