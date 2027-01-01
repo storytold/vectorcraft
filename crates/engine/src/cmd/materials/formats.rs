@@ -105,6 +105,12 @@ fn orm(imported: &mut Imported, bytes: &[u8], ao: bool) -> ReadResult<()> {
     Ok(())
 }
 
+/// The digits that `name` ends with, empty without any.
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
+fn last_digits(name: &str) -> &str {
+    name.strip_prefix(name.trim_end_matches(|c: char| c.is_ascii_digit())).unwrap_or_default()
+}
+
 /// Whether `picture` is a picture of the material whose maps are in `set`: a single file in the same
 /// folder, and the name of every map in `set` is its name with more words, as in `Metal001.png` beside
 /// `Metal001_1K_Color.png`. The last word of a picture's name is a word with a number, such as `Metal001`. A file
@@ -115,11 +121,11 @@ fn is_picture_of(picture: &TextureSet<'_>, set: &TextureSet<'_>) -> bool {
     let [file] = picture.maps.as_slice() else { return false };
     let name = file_stem(file.name);
     let last = name.rsplit(|c: char| !c.is_alphanumeric()).next().unwrap_or(name);
-    let number = last.strip_prefix(last.trim_end_matches(|c: char| c.is_ascii_digit())).unwrap_or_default();
+    let number = last_digits(last);
     let numbered = !number.is_empty() && last.contains(char::is_alphabetic);
     let named = |rest: &str| rest.starts_with(|c: char| !c.is_alphanumeric());
     numbered
-        && picture.stem.ends_with(number)
+        && last_digits(&picture.stem) == number
         && picture.folder == set.folder
         && set.maps.iter().all(|map| file_stem(map.name).strip_prefix(name).is_some_and(named))
 }

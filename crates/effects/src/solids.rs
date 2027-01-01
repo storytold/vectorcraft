@@ -27,8 +27,8 @@ pub use classic::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, ROTATE_SURFACES, SHADING_COLO
 pub(crate) mod bent_type;
 mod source;
 pub use source::{
-    any_placed_document, drawn_left_out, left_out_graphics, left_out_where_drawn, shows_placed_document, solids_leave_out, solids_take_graphics,
-    three_d_document,
+    any_placed_document, drawn_left_out, graphics_left_out_at, left_out_graphics, left_out_where_drawn, shows_placed_document, solids_leave_out,
+    solids_take_graphics, three_d_document,
 };
 pub(crate) use source::{
     placing_work, resolve, resolve_for, resolves, resolves_live, spend_art_anchors, spend_sliced_anchors, spend_symbol_anchors,

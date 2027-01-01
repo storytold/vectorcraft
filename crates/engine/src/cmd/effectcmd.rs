@@ -4874,17 +4874,14 @@ fn nothing_expanded(raster: &RasterBudget, held: bool) -> EngineError {
 
 /// The objects in `roots`, at any depth, whose 3D effect leaves an inline graphic of type out of its solids,
 /// each with the reason. An object whose solids are drawn stands for the objects in it, whose own 3D effects draw
-/// nothing then.
+/// nothing then, and a symbol instance for the objects in the art of its symbol.
 fn without_graphics(d: &Document, roots: &[NodeId]) -> Vec<(NodeId, String)> {
     if d.symbols.is_empty() {
         return vec![];
     }
     let solid = |n: &Node| effects::has_solid(n) || effects::has_revolve(n);
-    let mut solids: Vec<&Node> = vec![];
-    for n in roots.iter().filter_map(|id| d.node(*id)) {
-        n.walk(&mut |c| solids.extend(solid(c).then_some(c)));
-    }
-    let within = effects::three_d_document(d, solids.iter().copied());
+    let within = effects::three_d_document(d, roots.iter().filter_map(|id| d.node(*id)).filter(|n| holds_solids(d, n)));
+    let mut of_symbols: HashMap<&str, Option<String>> = HashMap::new();
     let mut found = vec![];
     let mut left: Vec<&Node> = roots.iter().rev().filter_map(|id| d.node(*id)).collect();
     while let Some(n) = left.pop() {
@@ -4894,9 +4891,37 @@ fn without_graphics(d: &Document, roots: &[NodeId]) -> Vec<(NodeId, String)> {
             found.extend(why.map(|why| (n.id, why)));
             continue;
         }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            let why = of_symbols.entry(symbol).or_insert_with(|| symbol_without_graphics(&within, symbol));
+            found.extend(why.clone().map(|why| (n.id, why)));
+        }
         left.extend(n.children().into_iter().flatten().rev().map(|c| &**c));
     }
     found
+}
+
+/// Why the first object in the art of symbol `name`, or of the symbols it shows, whose 3D effect leaves an inline
+/// graphic of type out of its solids does so.
+fn symbol_without_graphics(d: &Document, name: &str) -> Option<String> {
+    let mut seen = HashSet::from([name]);
+    let mut left: Vec<&Node> = d.symbol(name).map(|s| &*s.art).into_iter().collect();
+    while let Some(n) = left.pop() {
+        if (effects::has_solid(n) || effects::has_revolve(n))
+            && let Some(why) = effects::drawn_left_out(d, n)
+        {
+            if why.is_some() {
+                return why;
+            }
+            continue;
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && seen.insert(symbol)
+        {
+            left.extend(d.symbol(symbol).map(|s| &*s.art));
+        }
+        left.extend(n.children().into_iter().flatten().rev().map(|c| &**c));
+    }
+    None
 }
 
 /// Bake the appearance of the target objects using the current trimming setting, keeping the
@@ -5022,7 +5047,13 @@ fn expand_appearance_of(
     raster.wrap_dropped |= peers_dropped;
     linked.extend(copies);
     let mut out = json!({ "ids": ids_json(&ids) });
-    let expanded = |(id, _): &&(NodeId, String)| d.node(*id).is_none_or(|n| !effects::has_solid(n) && !effects::has_revolve(n));
+    // An instance that stays, and art that keeps its 3D effect, still has the graphics.
+    let keeps = |n: &Node| {
+        let mut solid = false;
+        n.walk(&mut |c| solid |= effects::has_solid(c) || effects::has_revolve(c));
+        solid || matches!(n.kind, NodeKind::SymbolInstance { .. })
+    };
+    let expanded = |(id, _): &&(NodeId, String)| d.node(*id).is_none_or(|n| !keeps(n));
     let graphic_left_out = left_out.iter().find(expanded).map(|(_, why)| why.as_str());
     // Raster effects become images rendered from the art.
     let mut warnings: Vec<&str> = rasterfx::undecoded_warning(failed)

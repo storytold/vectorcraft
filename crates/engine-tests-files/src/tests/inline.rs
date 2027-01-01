@@ -694,6 +694,34 @@ fn commands_warn_when_a_solid_leaves_out_an_inline_graphic() {
     }
 }
 
+/// Expanding a blurred instance makes an image of its symbol's art, in which a solid leaves out a graphic, so the
+/// command warns. An instance that stays an instance beside an object that expands gives no warning.
+#[test]
+fn expanding_an_instance_warns_of_a_graphic_left_out_in_its_symbol() {
+    const LEFT_OUT: &str = "An inline graphic is left out of the solid.";
+    for (symbol, blurred, warned) in [("Photo", true, true), ("Photo", false, false), ("Dot", true, false)] {
+        let what = format!("{symbol}, blurred: {blurred}");
+        let mut s = session();
+        circle_symbol(&mut s, "Dot", 10.0);
+        let image = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+        let instance = s.execute("symbol.new", &json!({"name": "Photo", "ids": [image.0]})).unwrap()["id"].clone();
+        s.execute("edit.clear", &json!({"ids": [instance]})).unwrap();
+        let id = text(&mut s, "H");
+        s.execute("text.insertInline", &json!({"id": id.0, "at": 1, "symbol": symbol})).unwrap();
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "item": null, "params": {"depth": 20}})).unwrap();
+        let solid = s.execute("symbol.new", &json!({"name": "Solid", "ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+        let other = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("effect.apply", &json!({"ids": [other], "effect": "path.offsetPath", "params": {"offset": 5}, "item": null})).unwrap();
+        if blurred {
+            s.execute("effect.apply", &json!({"ids": [solid], "effect": "blur.gaussian", "params": {"radius": 3}, "item": null})).unwrap();
+        }
+        let reply = s.execute("effect.expandAppearance", &json!({"ids": [solid, other]})).unwrap();
+        let stays = s.doc().unwrap().doc.node(NodeId(solid)).is_some_and(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }));
+        assert_eq!(stays, !blurred, "{what}");
+        assert_eq!(reply["warning"].to_string().contains(LEFT_OUT), warned, "{what}: {reply}");
+    }
+}
+
 /// The warning of an insertion is about the inserted graphic alone, in the frame that shows it: the first frame of a
 /// story has a 3D effect on its fill and a graphic already, and the second frame has one on the type itself.
 #[test]

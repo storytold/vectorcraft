@@ -59,6 +59,7 @@ fn a_picture_beside_the_maps_of_a_material_is_not_a_second_set() {
         ["Old_Metal_Stone_Color.png", "Old_Metal_Stone_Roughness.png", "Old_Metal.png"],
         ["Metal128_Stone_Color.png", "Metal128_Stone_Roughness.png", "Metal128.png"],
         ["Old_Metal128_Stone_Color.png", "Old_Metal128_Stone_Roughness.png", "Old_Metal128.png"],
+        ["Old9128_Metal128_Stone_Color.png", "Old9128_Metal128_Stone_Roughness.png", "Old9128_Metal128.png"],
         ["Old8_Metal128_Stone_Color.png", "Old8_Metal128_Stone_Roughness.png", "Old8_Metal128.png"],
     ] {
         assert_eq!(import(&names).err().as_deref(), Some(super::formats::ONE_TEXTURE_SET), "{names:?}");

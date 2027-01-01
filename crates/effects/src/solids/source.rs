@@ -290,41 +290,53 @@ struct Sought<'a> {
     texts: HashSet<NodeId>,
     /// The text run of the one graphic asked about, `None` for all of them.
     run: Option<usize>,
-    /// Can the solid hold copies of that type under ids that the document does not have, as the art of a blend or
-    /// of a symbol does?
-    copied: bool,
+    /// The symbol instances and live objects in the object and around it. The solid can hold copies of their type
+    /// under ids that the document does not have.
+    copiers: HashSet<NodeId>,
+}
+
+/// Does a solid hold the art of `n` as copies: is `n` a symbol instance or a live object?
+fn copies_art(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) || resolves_live(n)
 }
 
 impl<'a> Sought<'a> {
     /// The graphics of the type in the object that `around` ends with, after the objects around it, or only the one
     /// in text run `run` of that object.
     fn of(doc: &'a Document, around: &[&Node], run: Option<usize>) -> Self {
-        let mut copied = around.iter().any(|n| resolves_live(n));
+        let mut copiers: HashSet<NodeId> = around.iter().filter(|n| copies_art(n)).map(|n| n.id).collect();
         let mut texts = HashSet::new();
         if let Some(object) = around.last() {
             object.walk(&mut |n| {
-                copied |= resolves_live(n) || matches!(n.kind, NodeKind::SymbolInstance { .. });
+                if copies_art(n) {
+                    copiers.insert(n.id);
+                }
                 if shows_graphics(n) {
                     texts.insert(n.id);
                 }
             });
         }
-        Self { doc, texts, run, copied }
+        Self { doc, texts, run, copiers }
     }
 
     /// Does the object show no inline graphic?
     fn is_empty(&self) -> bool {
-        self.texts.is_empty() && !self.copied
+        self.texts.is_empty() && self.copiers.is_empty()
     }
 
-    /// Is the graphic in `run` of type `text` one of them? `None` for a run that is not known.
-    fn takes(&self, (text, run): (NodeId, Option<usize>)) -> bool {
+    /// Is the graphic in `run` of type `text` one of them? `None` for a run that is not known. `copier` is the
+    /// instance or live object whose art holds the type.
+    fn takes(&self, (text, run): GraphicAt, copier: Option<NodeId>) -> bool {
         if self.texts.contains(&text) {
             return self.run.is_none() || run.is_none() || run == self.run;
         }
-        self.copied && self.doc.node(text).is_none()
+        copier.is_some_and(|id| self.copiers.contains(&id)) && self.doc.node(text).is_none()
     }
 }
+
+/// The type and the text run of an inline graphic, `None` for a run that is not known and for all the graphics of
+/// the type.
+type GraphicAt = (NodeId, Option<usize>);
 
 /// What [`resolve_with`] tells of the inline graphics that are left out.
 #[derive(Default)]
@@ -333,6 +345,8 @@ struct LeftOut<'a> {
     sought: Option<&'a Sought<'a>>,
     /// Why the first of them that is left out builds no solid.
     why: Option<String>,
+    /// The graphics that are left out, of the type that the solid does not hold as a copy.
+    graphics: Vec<GraphicAt>,
 }
 
 /// Why the solids of `n` leave out an inline graphic of its type, in English, to be translated when displayed.
@@ -387,14 +401,26 @@ fn graphics_left_out(doc: &Document, n: &Node, sought: Option<&Sought<'_>>) -> R
     }
     let revolves = builds_revolve(n);
     let fx = if revolves { None } else { carried_solid(n) };
-    let mut left_out = LeftOut { sought, why: None };
+    let mut left_out = LeftOut { sought, ..LeftOut::default() };
     resolve_with(Some(doc), n, built_label(n, revolves), fx, (false, false), &mut left_out)?;
     Ok(left_out.why.map(|why| format!("An inline graphic is left out of the solid. {why}")))
 }
 
+/// The inline graphics that the solids of `n`, an object with a 3D effect, leave out where they stand: each with its
+/// type and text run, or type without a run for all of its graphics. The type in the art of a symbol instance or a
+/// live object is not looked at, as the solids can hold it more than once. Empty when the solids can't be built.
+pub fn graphics_left_out_at(doc: &Document, n: &Node) -> HashSet<(NodeId, Option<usize>)> {
+    let fx = if builds_revolve(n) { None } else { carried_solid(n) };
+    let mut left_out = LeftOut::default();
+    match resolve_with(Some(doc), n, "", fx, (false, false), &mut left_out) {
+        Ok(_) => left_out.graphics.into_iter().collect(),
+        Err(_) => HashSet::new(),
+    }
+}
+
 /// Do the solids of type leave out an inline graphic of the symbol of `doc` named `symbol`, as they do one with an
-/// image in its art? No for one that is built without a graphic in the type of its own art, for a symbol that `doc`
-/// does not hold, and for art past the limits of one object, whose type draws no solid at all.
+/// image in its art or with art past the limits of one object? No for one that is built without a graphic in the type
+/// of its own art, and for a symbol that `doc` does not hold.
 pub fn solids_leave_out(doc: &Document, symbol: &str) -> bool {
     let Some(symbol) = doc.symbols.iter().find(|s| s.name == symbol) else { return false };
     let mut art = Node::clone(&symbol.art);
@@ -478,7 +504,10 @@ fn resolve_plain<'a>(
         measured: Default::default(),
         runs: Default::default(),
         graphic: None,
+        copier: copies_art(n).then_some(n.id),
+        wasted: 0,
         left_out: None,
+        graphics_out: vec![],
         sought,
         sought_out: None,
     };
@@ -519,6 +548,7 @@ fn resolve_plain<'a>(
     if left_out.why.is_none() {
         left_out.why = if sought.is_some() { r.sought_out.take() } else { r.left_out.take() };
     }
+    left_out.graphics.append(&mut r.graphics_out);
     if matches!(n.kind, NodeKind::Text(_)) && !children.iter().any(|c| is_graphic(c)) {
         return Ok(recolored(doc, n, own));
     }
@@ -607,9 +637,16 @@ struct Resolver<'a> {
     /// graphics that the evaluation of a live object made.
     runs: std::vec::IntoIter<usize>,
     /// The type and the text run of the inline graphic being listed, the outermost of those one inside another.
-    graphic: Option<(NodeId, Option<usize>)>,
+    graphic: Option<GraphicAt>,
+    /// The symbol instance or live object whose art is being listed, the outermost of those one inside another.
+    copier: Option<NodeId>,
+    /// The objects visited for graphics that then passed [`MAX_WORK`] and are not in [`Self::work`]. Past that
+    /// limit too, no more graphics are listed.
+    wasted: usize,
     /// Why the first inline graphic left out builds no solid ([`Self::graphic`]).
     left_out: Option<String>,
+    /// The graphics left out of type that is in no art of [`Self::copier`].
+    graphics_out: Vec<GraphicAt>,
     /// The graphics that the caller asks about, and why the first of them that is left out builds no solid.
     sought: Option<&'a Sought<'a>>,
     sought_out: Option<String>,
@@ -987,7 +1024,7 @@ impl Resolver<'_> {
         // Counted before the art is copied, so graphics past the limit are never copied.
         let mut made = usize::try_from(measured).unwrap_or(room);
         let mut sizes: HashMap<*const Symbol, usize> = HashMap::new();
-        let (mut placed, mut over) = (vec![], vec![]);
+        let (mut runs, mut over) = (vec![], vec![]);
         let graphics = inline_run_pieces(&doc.symbol_boxes(), &t, &vectorcraft_text::laid_out(&t), &mut |run, symbol, placement| {
             let size = *sizes.entry(std::ptr::from_ref(symbol)).or_insert_with(|| symbol.art.count_with_masks());
             let Some(with) = made.checked_add(size).filter(|with| *with <= room) else {
@@ -995,7 +1032,7 @@ impl Resolver<'_> {
                 return Ok(None);
             };
             made = with;
-            placed.push((run, size));
+            runs.push(run);
             self.spend_anchors(anchors_to_place(&symbol.art))?;
             let mut art = Node::clone(&symbol.art);
             // The canvas draws an inline graphic whatever the visibility of its symbol's art.
@@ -1005,36 +1042,24 @@ impl Resolver<'_> {
             graphic.extras_mut().inline_art = true;
             Ok::<_, String>(Some(Arc::new(graphic)))
         })?;
-        // Each object is visited once more when the graphics are listed. Beside a graphic that does not fit, only
-        // those stay that leave room for it, so the letters are built in any case.
-        let mut left = if over.is_empty() { usize::MAX } else { room.saturating_sub(made).saturating_sub(1) };
-        let mut kept = vec![];
-        let mut runs = vec![];
-        for (graphic, (run, size)) in graphics.into_iter().zip(placed) {
-            match left.checked_sub(size.saturating_add(1)) {
-                Some(rest) => {
-                    left = rest;
-                    kept.push(graphic);
-                    runs.push(run);
-                }
-                None => over.push(run),
-            }
-        }
-        if kept.is_empty() && !over.is_empty() {
+        if graphics.is_empty() && !over.is_empty() {
             return Ok(None);
         }
         let resolved = match t {
             Cow::Owned(t) => Some(t),
             Cow::Borrowed(_) => None,
         };
-        Ok(Some(PlacedGraphics { graphics: kept, runs, over, made, resolved }))
+        Ok(Some(PlacedGraphics { graphics, runs, over, made, resolved }))
     }
 
     /// Keep `why`, the reason the inline graphic `at` (its type and text run) builds no solid, when it is the first.
     /// One in the art of another graphic counts as that one.
-    fn note_left_out(&mut self, at: (NodeId, Option<usize>), why: String) {
+    fn note_left_out(&mut self, at: GraphicAt, why: String) {
+        if self.graphic.is_none() && self.copier.is_none() {
+            self.graphics_out.push(at);
+        }
         let at = self.graphic.unwrap_or(at);
-        if self.sought_out.is_none() && self.sought.is_some_and(|sought| sought.takes(at)) {
+        if self.sought_out.is_none() && self.sought.is_some_and(|sought| sought.takes(at, self.copier)) {
             self.sought_out = Some(why.clone());
         }
         self.left_out.get_or_insert(why);
@@ -1044,8 +1069,12 @@ impl Resolver<'_> {
     /// nothing, and when a solid can't be built from it, which [`Self::left_out`] then tells: the solids of the
     /// type are built without it.
     fn graphic(&mut self, c: &Node, depth: usize) -> Result<Option<Arc<Node>>, String> {
-        let leaves = self.leaves;
+        let (leaves, work) = (self.leaves, self.work);
         let at = (c.id, self.runs.next());
+        if self.wasted > MAX_WORK {
+            self.note_left_out(at, self.too_much_work());
+            return Ok(None);
+        }
         let outer = (self.graphic, std::mem::take(&mut self.runs));
         self.graphic = outer.0.or(Some(at));
         self.inlines += 1;
@@ -1059,9 +1088,13 @@ impl Resolver<'_> {
         });
         match built {
             Ok(graphic) => Ok((!kids(&graphic).is_empty()).then(|| Arc::new(graphic))),
-            Err(why) if self.work > MAX_WORK => Err(why),
             Err(why) => {
                 self.leaves = leaves;
+                if self.work > MAX_WORK {
+                    // The letters and the rest of the art are built with the room there was before the graphic.
+                    self.wasted = self.wasted.saturating_add(MAX_WORK.saturating_sub(work)).saturating_add(1);
+                    self.work = work;
+                }
                 self.note_left_out(at, why);
                 Ok(None)
             }
@@ -1099,7 +1132,11 @@ impl Resolver<'_> {
                 return Err(self.no_images());
             }
             if resolves(c) {
-                let kids = self.inside(c, |r| r.content(c, depth))?;
+                let copier = self.copier;
+                self.copier = copier.or(copies_art(c).then_some(c.id));
+                let listed = self.inside(c, |r| r.content(c, depth));
+                self.copier = copier;
+                let kids = listed?;
                 let mut shown = with_effects(wrap(c, kids), c);
                 if c.projection().is_some() && !makes_solid(c) {
                     // Its art is on its plane, with its geometry effects applied.
@@ -1612,7 +1649,10 @@ mod tests {
             measured: Default::default(),
             runs: Default::default(),
             graphic: None,
+            copier: None,
+            wasted: 0,
             left_out: None,
+            graphics_out: vec![],
             sought: None,
             sought_out: None,
         };

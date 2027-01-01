@@ -1092,6 +1092,9 @@ impl WithoutClipCopies {
     }
 }
 
+/// Inline graphics that a solid leaves out: each its type and text run, or type without a run for all of its graphics.
+type GraphicsOut = HashSet<(NodeId, Option<usize>)>;
+
 /// What becomes of the inline graphics in type.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum InlineArt {
@@ -1101,7 +1104,8 @@ enum InlineArt {
     /// ([`Printed::shows_graphic`]).
     InSolid,
     /// As [`Self::InSolid`], inside a clipping group that the solids are cut to. The clip can hide the image that
-    /// would keep a graphic out of them, so every graphic counts.
+    /// would keep a graphic out of them, so what they leave out depends on the place ([`Printed::clipped_out`]).
+    /// In the art of a symbol or a live object, which can have many places, every graphic counts.
     InClippedSolid,
     /// A 3D effect on a fill or stroke of the type builds its solid from the characters alone.
     LeftOut,
@@ -1302,6 +1306,11 @@ struct Printed<'a> {
     inline_art: InlineArt,
     /// For the symbol of each inline graphic found in the type of a solid, whether the solid leaves it out.
     unbuilt: HashMap<String, bool>,
+    /// The object whose 3D effect draws the object walked next, when one does.
+    solid: Option<NodeId>,
+    /// For each such object with a clipping group, the inline graphics that its solids leave out where they stand
+    /// ([`vectorcraft_render::effects::graphics_left_out_at`]).
+    clipped_out: HashMap<NodeId, Rc<GraphicsOut>>,
     trace_options: Option<&'a vectorcraft_render::RenderOptions>,
 }
 
@@ -1638,6 +1647,8 @@ impl<'a> Printed<'a> {
             live_room: Rc::default(),
             inline_art: InlineArt::Drawn,
             unbuilt: HashMap::new(),
+            solid: None,
+            clipped_out: HashMap::new(),
             trace_options: None,
         }
     }
@@ -1786,7 +1797,7 @@ impl<'a> Printed<'a> {
         // Art that shapes a clipping region does so at any opacity.
         self.painting &= self.region_only || self.fallbacks.is_none() || n.opacity > 0.0;
         if self.painting || self.preflight.is_some() {
-            let counted = (self.unbrushed, self.brushes_only.clone(), self.inline_art, self.placed);
+            let counted = (self.unbrushed, self.brushes_only.clone(), self.inline_art, self.solid, self.placed);
             let in_hidden = self.in_hidden;
             self.in_hidden |= !n.visible;
             let (shown_in, operations) = (self.shown_in.clone(), self.operations.len());
@@ -1799,7 +1810,7 @@ impl<'a> Printed<'a> {
             }
             self.shown_in = shown_in;
             self.operations.truncate(operations);
-            (self.unbrushed, self.brushes_only, self.inline_art, self.placed) = counted;
+            (self.unbrushed, self.brushes_only, self.inline_art, self.solid, self.placed) = counted;
             self.in_hidden = in_hidden;
         }
         self.painting = painting;
@@ -1969,6 +1980,9 @@ impl<'a> Printed<'a> {
         self.unbrushed = unbrushed || solid == Some(false);
         self.brushes_only = reshaped_brushes;
         self.inline_art = Self::inline_art_in(n, inline_art, solid.is_some());
+        if inline_art == InlineArt::Drawn && solid.is_some() {
+            self.solid = Some(n.id);
+        }
         self.placed = placed;
         self.live_brushes(n, areas);
         if self.region_only && !matches!(n.kind, NodeKind::Text(_) | NodeKind::Blend { .. }) {
@@ -2188,14 +2202,25 @@ impl<'a> Printed<'a> {
             self.add_drawn_fonts(t, drawn);
         }
         // Inline graphics draw their symbols' art, which adds nothing to a clipping region.
-        for &r in &drawn.runs {
+        let clipped_out = if drawn.runs.iter().any(|r| draws_inline(r)) { self.clipped_out() } else { Rc::default() };
+        for (&r, &run) in drawn.runs.iter().zip(&drawn.places) {
             if !self.region_only
                 && let Some(art) = r.inline.as_ref().filter(|_| draws_inline(r))
+                && ![None, Some(run)].iter().any(|run| clipped_out.contains(&(n.id, *run)))
                 && self.shows_graphic(&art.symbol)
             {
                 self.symbol(&art.symbol);
             }
         }
+    }
+
+    /// The inline graphics that the solids around the type walked leave out where they stand, when a clipping group in
+    /// them cuts the type ([`InlineArt::InClippedSolid`]). Empty otherwise, and for a solid in the art of a symbol.
+    fn clipped_out(&mut self) -> Rc<GraphicsOut> {
+        let Some(solid) = self.solid.filter(|_| self.inline_art == InlineArt::InClippedSolid) else { return Rc::default() };
+        let d = self.d;
+        let found = || d.node(solid).map(|n| vectorcraft_render::effects::graphics_left_out_at(d, n)).unwrap_or_default();
+        self.clipped_out.entry(solid).or_insert_with(|| Rc::new(found())).clone()
     }
 
     /// Does the type walked show an inline graphic of symbol `name`? The solids of a 3D effect leave out one that

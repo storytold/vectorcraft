@@ -481,8 +481,7 @@ solids are ([Groups](#groups)), turned about one shared axis.
 - Type with [inline graphics](mcp.md#inline-graphics-in-type) builds each graphic beside its letters, where the type
   shows it and in the graphic's own colors. A graphic that builds no solid, such as one with an image in its art, is left
   out. The letters and the other graphics are built, and the command gives a warning with the reason. A graphic whose art
-  has more objects than a solid can still read is left out the same way, with the graphics beside it that leave no room.
-  When finding the sizes of the graphics alone takes too many objects, only the letters are built. A 3D effect on a
+  has more objects than a solid can still read is left out the same way. When finding the sizes of the graphics alone takes too many objects, only the letters are built. A 3D effect on a
   fill or stroke of type builds from the letters alone and gives a warning too, unless a 3D effect on an object around
   the type draws it. Effects that take a reference box take it from the letters.
 - Inside a 3D group, the geometry effects of a clipping group, a live object or a symbol instance reshape the art it shows,

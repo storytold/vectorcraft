@@ -1,6 +1,8 @@
 //! The solids of type with inline graphics: each graphic is built beside the letters, where the type shows
 //! it and in its own colors, and one that builds no solid is left out with the reason.
 
+use std::collections::HashSet;
+
 use craft_geom::{Affine, Homography, shapes};
 use serde_json::json;
 use vectorcraft_doc::color::Color;
@@ -285,7 +287,7 @@ fn a_graphic_left_out_is_told_of_its_own_object_and_run() {
     let (good, bad, both) = (text(11, &["Mark"]), text(12, &["Photo"]), text(13, &["Photo", "Mark", "Album"]));
     let instance = |id: u64, symbol: &str| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY }));
     let (shows_photo, shows_mark) = (instance(14, "Album"), instance(15, "Mark"));
-    let members = vec![good.clone(), bad.clone(), both.clone(), shows_photo.clone()];
+    let members = vec![good.clone(), bad.clone(), both.clone(), shows_photo.clone(), shows_mark.clone()];
     let outer = with(Node::group(NodeId(2), members), EXTRUDE, json!({}));
     for (what, object, run, left_out) in [
         ("type whose graphic is built", &good, None, false),
@@ -294,17 +296,20 @@ fn a_graphic_left_out_is_told_of_its_own_object_and_run() {
         ("the graphic after it", &both, Some(2), false),
         ("a graphic that shows type with an image", &both, Some(3), true),
         ("an instance of type with an image", &shows_photo, None, true),
+        ("an instance beside it", &shows_mark, None, false),
     ] {
         let why = left_out_where_drawn(&d, &[&outer, object], run);
         assert_eq!(why.as_deref().is_some_and(|why| why.starts_with(LEFT_OUT)), left_out, "{what}: {why:?}");
     }
+    let stand: HashSet<_> = [(NodeId(12), Some(1)), (NodeId(13), Some(1))].into();
+    assert_eq!(graphics_left_out_at(&d, &outer), stand, "neither the graphic that shows its letters nor the type of the instance");
     let alone = with(Node::group(NodeId(2), vec![good, shows_mark.clone()]), EXTRUDE, json!({}));
     assert_eq!(left_out_where_drawn(&d, &[&alone, &shows_mark], None), None, "nothing in the solid is left out");
     assert_eq!(left_out_where_drawn(&d, &[&bad], None), None, "type without a 3D effect");
 }
 
-/// A graphic with more objects than one solid reads is left out alone. Beside one, a graphic that leaves no room to
-/// list its art is left out too, and the letters are built.
+/// A graphic with more objects than one solid reads is left out alone, and so is one that fits until its art is
+/// listed. The letters and the other graphics are built.
 #[test]
 fn a_graphic_past_the_limit_leaves_the_others_in_the_solid() {
     let mut d = document();
@@ -323,7 +328,13 @@ fn a_graphic_past_the_limit_leaves_the_others_in_the_solid() {
         d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
     }
     let solid = |symbols: &[&str]| with(type_with(symbols), EXTRUDE, json!({}));
-    let rows: [(&[&str], &[&str]); 3] = [(&["Mark", "Huge", "Mark"], &["Mark", "Mark"]), (&["Huge", "Mark"], &["Mark"]), (&["Large", "Huge"], &[])];
+    let rows: [(&[&str], &[&str]); 5] = [
+        (&["Mark", "Huge", "Mark"], &["Mark", "Mark"]),
+        (&["Huge", "Mark"], &["Mark"]),
+        (&["Large", "Huge"], &[]),
+        (&["Large"], &[]),
+        (&["Large", "Mark"], &["Mark"]),
+    ];
     for (symbols, built) in rows {
         let what = format!("{symbols:?}");
         assert_eq!(meshes(&d, &solid(symbols), &what), meshes(&d, &solid(built), &what), "{what}");
