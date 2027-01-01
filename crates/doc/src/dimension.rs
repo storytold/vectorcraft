@@ -1024,6 +1024,22 @@ impl Dimension {
             }
         }
     }
+    /// Puts the line of this copied dimension, whose points were read from the copied art in `doc`, through
+    /// `image`, where the copy took the handle of `old`, the dimension as it was copied. When that puts the
+    /// line of a linear dimension across the art (a quarter turn), it keeps its distance from the points.
+    pub fn place_copy(&mut self, old: &Dimension, image: Point, doc: &Document) {
+        let offset = self.offset;
+        self.place(image);
+        if self.mode != DimensionMode::Linear || old.line_between_points() {
+            return;
+        }
+        let line = self.a.to_vec2().dot(self.normal()) + self.offset;
+        let (low, high) = self.span(Some(doc));
+        if low < line && line < high {
+            self.offset = offset;
+            self.keep_gap(old, None);
+        }
+    }
     pub fn transform(&mut self, xf: Affine) {
         if self.source.is_some() {
             // The art it measures decides where its ends are: record the move, and the refresh

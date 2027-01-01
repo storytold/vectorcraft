@@ -2336,8 +2336,8 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         let parts: Vec<Arc<Node>> = clip.nodes.iter().cloned().map(Arc::new).collect();
         for xf in placements {
             let mut frames = HashMap::new();
-            // A pasted connector is attached to the objects pasted with it.
-            let copies = d.reid_connector_parts(&parts);
+            // A pasted connector or dimension is attached to the objects pasted with it.
+            let copies = d.reid_linked_parts(&parts);
             for (k, (n, mut c)) in clip.nodes.iter().zip(copies).enumerate() {
                 if !clip.text_threads.is_empty() {
                     pasted_frame_ids(n, &c, &mut frames);
@@ -2994,9 +2994,9 @@ fn copy_round(d: &mut Document, roots: &[NodeId], below: bool, change: &mut impl
         let mut copies = Vec::with_capacity(roots.len());
         let mut out = Vec::with_capacity(roots.len());
         let sources: Vec<(NodeId, Arc<Node>)> = roots.iter().filter_map(|id| Some((*id, Arc::new(d.node_at(paths.get(id)?)?.clone())))).collect();
-        // Copied together, so a connector stays bound to the objects copied with it.
+        // Copied together, so a connector or dimension stays linked to the objects copied with it.
         let parts: Vec<Arc<Node>> = sources.iter().map(|(_, n)| Arc::clone(n)).collect();
-        let made = d.reid_connector_parts(&parts);
+        let made = d.reid_linked_parts(&parts);
         for ((id, n), mut c) in sources.into_iter().zip(made) {
             pasted_frame_ids(&n, &c, &mut frames);
             c.set_clipping_path(false);
@@ -3017,7 +3017,7 @@ fn copy_round(d: &mut Document, roots: &[NodeId], below: bool, change: &mut impl
         for id in roots {
             let Some((par, idx, _)) = d.position(*id) else { continue };
             let Some(n) = d.node(*id).cloned() else { continue };
-            let mut c = d.reid_with_connectors(&n);
+            let Some(mut c) = d.reid_linked_parts(&[Arc::new(n.clone())]).pop() else { continue };
             pasted_frame_ids(&n, &c, &mut frames);
             c.set_clipping_path(false);
             change(d, &n, &mut c);

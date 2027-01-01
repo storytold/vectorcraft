@@ -492,6 +492,23 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Result<bool> {
             changed = true;
             continue;
         }
+        // Copied in this edit with the art it measures: `before` has neither, so its line goes where the
+        // copy took it.
+        let copied = before.node(id).is_none() && next.source.as_ref().is_some_and(|s| s.nodes().iter().all(|id| before.node(*id).is_none()));
+        if copied {
+            if let Some(v) = moved {
+                let mut placed = next.clone();
+                placed.place_copy(&old, old.handle() + v, doc);
+                if placed.resolve(doc).is_ok() {
+                    next = placed;
+                }
+            }
+            if next != old {
+                replace(doc, id, next)?;
+                changed = true;
+            }
+            continue;
+        }
         next.keep_gap(&old, (whole_changed == Some(true)).then_some((before, doc)));
         if let Some(xf) = next.source.as_ref().and_then(|s| s.reflection(before, doc)) {
             next.mirror_line(&old, xf * old.handle(), Some((before, doc)));
