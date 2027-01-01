@@ -153,7 +153,9 @@ impl Metrics {
     fn first_baseline(&self, fb: FirstBaseline, measure: FirstBaselineMeasure, min: f64, lower: f64) -> f64 {
         let letters = measure == FirstBaselineMeasure::Letters;
         let v = match fb {
-            FirstBaseline::Ascent if letters => self.d_top,
+            // Where the reach of inline graphics counts, one that Character Alignment raises is as high as
+            // it is drawn.
+            FirstBaseline::Ascent if letters => self.d_top.max(self.art.0),
             FirstBaseline::Ascent => self.asc,
             FirstBaseline::CapHeight => self.cap,
             FirstBaseline::XHeight => self.xh,

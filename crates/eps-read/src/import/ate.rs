@@ -2323,9 +2323,18 @@ fn starts_in_cell(vertical: bool, at: Point, line: &vectorcraft_text::LineInfo, 
         && away(cell).is_some_and(|own| beside.iter().filter_map(|r| away(*r)).all(|other| own <= other + SAME_LINE))
 }
 
+/// How many points of the document one unit of type's own space has across its lines, for type drawn
+/// under `xf`. Horizontal type's lines follow each other down its space, and those of vertical type
+/// along it.
+pub(super) fn scale_across_lines(xf: Affine, vertical: bool) -> f64 {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    if vertical { a.hypot(b) } else { c.hypot(d) }
+}
+
 /// How far below the top of its cell the first line of the area type `probe`, laid out as `first`, has
-/// its baseline when that is at `want` in the layout's line space.
-fn hung_baseline(mut probe: TextObject, first: &vectorcraft_text::LineInfo, want: f64) -> f64 {
+/// its baseline when that is at `want` in the layout's line space, where lines closer than `same` are
+/// in one place.
+fn hung_baseline(mut probe: TextObject, first: &vectorcraft_text::LineInfo, want: f64, same: f64) -> f64 {
     // A shaped frame can drop the line below its first baseline to where it has room, so the two
     // differ by more than the file's line moves: the file's distance from the inset-adjusted top is
     // taken when the line goes there with it.
@@ -2337,7 +2346,7 @@ fn hung_baseline(mut probe: TextObject, first: &vectorcraft_text::LineInfo, want
     {
         (probe.area.first_baseline, probe.area.first_baseline_min) = (vectorcraft_doc::FirstBaseline::Fixed, want - top);
         let tried = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &probe);
-        if tried.lines.first().is_some_and(|l| l.region == 0 && (l.baseline - want).abs() <= SAME_LINE) {
+        if tried.lines.first().is_some_and(|l| l.region == 0 && (l.baseline - want).abs() <= same) {
             return want - top;
         }
     }
@@ -3637,9 +3646,10 @@ impl Story {
         }
         let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &probe);
         let Some(first) = laid.lines.first().filter(|l| l.region == 0) else { return false };
-        // How much lower the file has a line than it is laid out here, when it isn't in the same place.
-        let off =
-            |at: Point, line: &vectorcraft_text::LineInfo| Some(baseline_at(vertical, at, line) - line.baseline).filter(|by| by.abs() > SAME_LINE);
+        // How much lower the file has a line than it is laid out here, when it isn't in the same place on
+        // the canvas: stretched type is drawn at another scale across its lines than along them.
+        let same = SAME_LINE / scale_across_lines(t.xf, vertical);
+        let off = |at: Point, line: &vectorcraft_text::LineInfo| Some(baseline_at(vertical, at, line) - line.baseline).filter(|by| by.abs() > same);
         let share = |by: f64| Some(by / first.ascent).filter(|part| part.abs() <= LineShift::MAX);
         // Does the file have as many lines, each in the row and column it is in here?
         let one_cell = (t.area.rows, t.area.columns) == (1, 1);
@@ -3659,7 +3669,7 @@ impl Story {
             (Some(by), VerticalAlign::Center | VerticalAlign::Bottom) if same_lines => of_first = share(by).unwrap_or(0.0),
             // (A first baseline at its minimum, as Fixed is, stays there.)
             (Some(by), VerticalAlign::Top | VerticalAlign::Justify) if first.first_baseline > t.area.first_baseline_min => {
-                let hung = hung_baseline(probe, first, first.baseline + by);
+                let hung = hung_baseline(probe, first, first.baseline + by, same);
                 let own = matches!(self.frames.first(), Some(FrameKind::Area(_, AreaFrame { first_baseline: Some(_), .. }, _)));
                 match share(hung - first.first_baseline).filter(|_| hung > 0.0) {
                     Some(part) => of_first = part,
@@ -8878,6 +8888,25 @@ mod tests {
             assert_eq!((placed, t.area.line_shift), (false, None), "{options}");
             let at = laid_baselines(&t)[0];
             assert!((at - 50.0).abs() < 1e-6, "{options}: {at}, 30 below the frame's top at 20");
+        }
+    }
+
+    /// A first line of stretched type goes where the file has it when it is farther than
+    /// [`SAME_LINE`] from there on the canvas, whatever the distance is in the type's own space.
+    #[test]
+    fn a_first_line_of_stretched_type_is_placed_by_its_distance_on_the_canvas() {
+        for (x, y) in [(0.5, 2.0), (2.0, 0.5)] {
+            let options = format!("/2 [ {x:?} 0 0 {y:?} 0 0 ]");
+            let (_, t) = placed_area("Heading\r", &[&options], &[]);
+            assert_eq!(t.xf.as_coeffs()[..4], [x, 0.0, 0.0, y]);
+            let on_canvas = |t: &TextObject| (t.xf * Point::new(0.0, laid_baselines(t)[0])).y;
+            let here = on_canvas(&t);
+            for (by, moves) in [(0.4, false), (0.6, true), (-0.4, false), (-0.6, true)] {
+                let (placed, t) = placed_area("Heading\r", &[&options], &[here + by]);
+                let want = if moves { here + by } else { here };
+                assert_eq!((placed, t.area.line_shift.is_some()), (moves, moves), "{options}, {by}");
+                assert!((on_canvas(&t) - want).abs() < 1e-6, "{options}, {by}: {} for {want}", on_canvas(&t));
+            }
         }
     }
 

@@ -294,9 +294,97 @@ fn ruby_in_one_column_leaves_the_next_column_in_place() {
     assert_eq!(plain.lines.iter().map(|l| l.region).collect::<Vec<_>>(), [0, 0, 1, 1]);
     for (start, moved) in [(0, [true, true, false, false]), (3, [false, true, false, false]), (6, [false, false, true, true])] {
         let lay = laid(vec![RubySpan::new(start, start + 2, "ho")]);
+        let lines = |l: &TextLayout| l.lines.iter().map(|l| (l.region, l.start, l.end)).collect::<Vec<_>>();
+        assert_eq!(lines(&lay), lines(&plain), "ruby at {start}");
         let down: Vec<f64> = lay.lines.iter().zip(&plain.lines).map(|(a, b)| a.baseline - b.baseline).collect();
         for (down, moved) in down.iter().zip(moved) {
             assert!(if moved { *down > 1.0 } else { down.abs() < 1e-9 }, "ruby at {start}: {down:?} {moved}");
+        }
+    }
+}
+
+/// Ruby over the first baseline of area type by the letters starts at the frame's inset, also over a later
+/// line that a negative space before its paragraph brings back there.
+#[test]
+fn ruby_on_the_first_baseline_starts_inside_the_inset() {
+    use vectorcraft_doc::FirstBaselineMeasure::Letters;
+    let laid = |inset: f64, over: Option<usize>| {
+        let mut t = TextObject::point(Point::ZERO, "HO\nHO\nHO", style(20.0));
+        t.set_measured_frame(PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1)), Letters);
+        t.area.inset = inset;
+        t.ruby = over.map(|at| RubySpan::new(at, at + 2, "ho")).into_iter().collect();
+        let pitch = {
+            let lines = layout(db(), &t).lines;
+            lines[1].baseline - lines[0].baseline
+        };
+        t.edit_paras(Some(2..3), |p| p.space_before = -2.0 * pitch);
+        layout(db(), &t)
+    };
+    for inset in [0.0, 12.0] {
+        let plain = laid(inset, None);
+        assert!((plain.lines[2].baseline - plain.lines[0].baseline).abs() < 1e-6, "the third line is back on the first baseline");
+        for over in [0, 6] {
+            let lay = laid(inset, Some(over));
+            assert!((ruby_ink(&lay).y0 - inset).abs() < 1e-6, "inset {inset}, ruby at {over}: {:?}", ruby_ink(&lay));
+        }
+    }
+}
+
+/// Ruby that is no higher than the font's ascent moves the first line down only where the frame has no
+/// room for it above the line, which a line at the bottom has.
+#[test]
+fn low_ruby_over_a_first_line_with_room_above_it_moves_nothing() {
+    use vectorcraft_doc::{FirstBaselineMeasure::Letters, VerticalAlign};
+    let frame = PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1));
+    for (align, moves) in [(VerticalAlign::Top, true), (VerticalAlign::Center, false), (VerticalAlign::Bottom, false)] {
+        let laid = |ruby: bool| {
+            let mut t = TextObject::point(Point::ZERO, "HO", style(20.0));
+            // The large x gives the line an ascent higher than the reading over the small capitals.
+            t.runs.push(vectorcraft_doc::TextRun::new("x", style(40.0)));
+            t.ruby = if ruby { vec![RubySpan::new(0, 2, "ho")] } else { vec![] };
+            t.set_measured_frame(frame.clone(), Letters);
+            (t.area.first_baseline, t.area.vertical_align) = (vectorcraft_doc::FirstBaseline::XHeight, align);
+            layout(db(), &t)
+        };
+        let (plain, lay) = (laid(false), laid(true));
+        let line = &plain.lines[0];
+        let reach = lay.lines[0].baseline - ruby_ink(&lay).y0;
+        assert!(line.first_baseline < reach && reach < line.ascent, "{align:?}: {} < {reach} < {}", line.first_baseline, line.ascent);
+        let down = lay.lines[0].baseline - line.baseline;
+        assert!(if moves { down > 0.5 } else { down.abs() < 1e-9 }, "{align:?}: {down}");
+        assert!(ruby_ink(&lay).y0 > -1e-6, "{align:?}: {:?}", ruby_ink(&lay));
+    }
+}
+
+/// The lines on the two sides of an object that the text wraps around stay on one baseline with ruby
+/// over either or both of them, and the ruby over the first baseline starts at the top of the frame.
+#[test]
+fn ruby_beside_a_wrap_object_keeps_both_sides_on_one_baseline() {
+    use vectorcraft_doc::FirstBaselineMeasure::Letters;
+    let path = |r: Rect| PathData::from_bezpath(&r.to_path(0.1));
+    let laid = |ruby: Vec<RubySpan>| {
+        let mut t = TextObject::point(Point::ZERO, "HO HO HO HO", style(20.0));
+        t.ruby = ruby;
+        t.set_measured_frame(path(Rect::new(0.0, 0.0, 120.0, 200.0)), Letters);
+        t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: vec![], path: path(Rect::new(50.0, -20.0, 70.0, 220.0)), wrap: Default::default() }];
+        layout(db(), &t)
+    };
+    let plain = laid(vec![]);
+    let lines = |l: &TextLayout| l.lines.iter().map(|l| (l.region, l.start)).collect::<Vec<_>>();
+    assert_eq!(lines(&plain), [(0, 0), (0, 3), (0, 6), (0, 9)]);
+    let over = |start: usize| RubySpan::new(start, start + 2, "ho");
+    // The words with ruby, and whether the first and the second baseline are lower for it.
+    for (words, first, second) in
+        [(vec![0], true, true), (vec![3], true, true), (vec![0, 3], true, true), (vec![6], false, true), (vec![9], false, true)]
+    {
+        let lay = laid(words.iter().map(|at| over(*at)).collect());
+        assert_eq!(lines(&lay), lines(&plain), "{words:?}");
+        let down: Vec<f64> = lay.lines.iter().zip(&plain.lines).map(|(a, b)| a.baseline - b.baseline).collect();
+        assert!((down[0] - down[1]).abs() < 1e-9 && (down[2] - down[3]).abs() < 1e-9, "{words:?}: {down:?}");
+        assert_eq!((down[0] > 1.0, down[2] > 1.0), (first, second), "{words:?}: {down:?}");
+        if first {
+            assert!(ruby_ink(&lay).y0.abs() < 1e-6, "{words:?}: {:?}", ruby_ink(&lay));
+            assert!((down[0] - down[2]).abs() < 1e-9, "one ruby line's room, {words:?}: {down:?}");
         }
     }
 }

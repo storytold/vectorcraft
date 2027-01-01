@@ -28746,18 +28746,22 @@ Area type in a native file that doesn't say how its Ascent or Em Box Height is m
 `fontEmBoxHeight`, so its lines stay where they are. The journal's step of a command that adds area type to a document,
 a placed text file and a swatch legend included, or that sets `ascent` or `emBoxHeight`, has
 `firstBaselineMeasure: "letters"`. A saved step without it makes area type with `fontAscent` and sets `fontAscent` and
-`fontEmBoxHeight`. `type.retype` sets its lines on the outlines, with `ascent`, and records no measure. `.ai` files keep
-every value. For other apps, the first baseline of horizontal type with `fontAscent` or `fontEmBoxHeight` is written as
-a fixed one where its first lines are, when all of them are at one distance. Type aligned other than to the top whose
-`lineShift` counts is written with its own First Baseline.
+`fontEmBoxHeight`. A frame that `text.thread.add` makes beside area type has the First Baseline of that type, and the
+step records no measure. `type.retype` sets its lines on the outlines, with `ascent`, and records no measure. `.ai`
+files keep every value. For other apps, the first baseline of horizontal type with `fontAscent` or `fontEmBoxHeight` is
+written as a fixed one where its first lines are, when all of them are at one distance. For lines centered in a frame
+that isn't a rectangle, it can be fixed at the ascent of the first line instead, which keeps them in place. A
+`fontEmBoxHeight` whose lines `emBoxHeight` leaves in place is written as Em Box Height. Type aligned other than to the
+top whose `lineShift` counts is written with its own First Baseline.
 
 Area type opened from an `.ai` file keeps the file's First Baseline and vertical alignment. Where the file has the
 lines a little higher or lower than these two put them, the type's area options have a `lineShift` with the difference:
 `first` is how much lower the first line is, as a share of its ascent, and with `top`, `center` and `bottom` the other
 lines go as far. With `justify`, `last` is how much lower the last line is, as a share of the first line's ascent too
 (measured in a frame of one row and one column only), and the lines between them go by their part of both. Justified
-lines stay at least their leading apart. The distances grow and shrink with the type. `text.areaOptions` reports
-`lineShift` and does not set it.
+lines stay at least their leading apart. The distances grow and shrink with the type. Lines within half a point of the
+file's place stay where they are. With `top` and `justify`, so does a first line that `fixed` or `firstBaselineMin`
+puts in its place, and it gets no `first`. `text.areaOptions` reports `lineShift` and does not set it.
 
 It counts only with the `firstBaseline` and `verticalAlign` that it names (`top` and `justify` share the first line's),
 so with another First Baseline or alignment the lines are where they are in new type. An `ascent` or `emBoxHeight` that

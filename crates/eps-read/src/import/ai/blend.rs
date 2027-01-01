@@ -62,8 +62,8 @@ use vectorcraft_doc::blend::{
 };
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh, expanded_group_with_children};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect,
-    StrokeLayer, SymbolOverride, TextKind, TextObject, WrapShape,
+    Appearance, AppearanceItem, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect, StrokeLayer,
+    SymbolOverride, TextKind, TextObject, WrapShape,
 };
 use vectorcraft_effects::has_geometry;
 
@@ -1960,6 +1960,7 @@ fn same_type(a: &TextObject, b: &TextObject, turned: bool) -> bool {
     };
     // The scale a matrix gives the lengths of its type.
     let scale = |t: &TextObject| t.xf.determinant().abs().sqrt();
+    let across = |t: &TextObject| crate::import::ate::scale_across_lines(t.xf, t.vertical);
     let turn = |t: &TextObject| {
         let [a, b, c, d, ..] = t.xf.as_coeffs();
         [a, b, c, d].map(|v| v / scale(t))
@@ -1971,7 +1972,7 @@ fn same_type(a: &TextObject, b: &TextObject, turned: bool) -> bool {
         && a.plain_text() == b.plain_text()
         && same_paragraphs((a, scale(a)), (b, scale(b)))
         && (!matches!(a.kind, TextKind::Area { .. })
-            || same_area((&a.area, scale(a)), (&b.area, scale(b))) && same_line_shift((a, scale(a)), (b, scale(b))))
+            || same_area((a, scale(a), across(a)), (b, scale(b), across(b))) && same_line_shift((a, across(a)), (b, across(b))))
         && a.path_effect == b.path_effect
         && a.path_align == b.path_align
         && (a.path_spacing * scale(a) - b.path_spacing * scale(b)).abs() <= TYPE_TOLERANCE
@@ -2563,7 +2564,8 @@ fn same_parts(a: &[Part], b: &[Part], pairs: &Cell<usize>) -> bool {
         })
 }
 
-/// Do the lines of two objects of area type, each at the scale it is drawn at, go as far from where
+/// Do the lines of two objects of area type, each at the scale it is drawn at across its lines
+/// ([`crate::import::ate::scale_across_lines`]), go as far from where
 /// their options put them ([`TextObject::lines_lower`])? Each cell has the same number of lines,
 /// and its first and last shifts use the ascent of its first laid out line.
 fn same_line_shift((a, ka): (&TextObject, f64), (b, kb): (&TextObject, f64)) -> bool {
@@ -2583,17 +2585,21 @@ fn same_line_shift((a, ka): (&TextObject, f64), (b, kb): (&TextObject, f64)) -> 
         })
 }
 
-/// Do two Area Type Options, each at the scale its type is drawn at, lay lines out alike? A gutter
-/// counts where there are columns or rows for it to part. [`same_line_shift`] tells the line shift.
-fn same_area((a, ka): (&AreaOptions, f64), (b, kb): (&AreaOptions, f64)) -> bool {
+/// Do the Area Type Options of two text objects, each at the scale its type is drawn at and the scale
+/// across its lines, lay lines out alike? A gutter counts where there are columns or rows for it to
+/// part, and the measure of the first baseline in horizontal type, as vertical type always has the
+/// font's. [`same_line_shift`] tells the line shift.
+fn same_area((x, ka, a_across): (&TextObject, f64, f64), (y, kb, b_across): (&TextObject, f64, f64)) -> bool {
+    let (a, b) = (&x.area, &y.area);
     let near = |x: f64, y: f64| (x * ka - y * kb).abs() <= TYPE_TOLERANCE;
     a.rows == b.rows
         && a.columns == b.columns
         && (a.columns <= 1 || near(a.gutter, b.gutter))
         && (a.rows <= 1 || near(a.row_gutter.unwrap_or(a.gutter), b.row_gutter.unwrap_or(b.gutter)))
         && near(a.inset, b.inset)
-        && (a.first_baseline, a.measure()) == (b.first_baseline, b.measure())
-        && (a.first_baseline_min * ka - b.first_baseline_min * kb).abs() <= PLACE_TOLERANCE
+        && a.first_baseline == b.first_baseline
+        && ((x.vertical && y.vertical) || a.measure() == b.measure())
+        && (a.first_baseline_min * a_across - b.first_baseline_min * b_across).abs() <= PLACE_TOLERANCE
         && a.vertical_align == b.vertical_align
         && a.flow == b.flow
         && a.fit == b.fit
@@ -3656,6 +3662,61 @@ mod tests {
         let lower = shifted(&tight, PLACE_TOLERANCE / 2.0 / first.ascent);
         assert_eq!((lay(&tight).lines.len(), lay(&lower).lines.len()), (2, 1));
         assert!(!same_type(&tight, &lower, true));
+    }
+
+    /// An Ascent by the letters and one by the font's metrics are two places in horizontal type and one in
+    /// vertical type.
+    #[test]
+    fn the_measure_of_the_first_baseline_counts_in_horizontal_type_only() {
+        use vectorcraft_doc::FirstBaselineMeasure::{Font, Letters};
+        for (vertical, alike) in [(false, false), (true, true)] {
+            let [font, letters] = [Font, Letters].map(|measure| {
+                let mut t = TextObject::point(Point::ZERO, "M", CharStyle::default());
+                t.set_measured_frame(craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0)), measure);
+                t.vertical = vertical;
+                t
+            });
+            assert_eq!(same_type(&font, &letters, true), alike, "vertical: {vertical}");
+            assert!(same_type(&letters, &letters.clone(), true), "vertical: {vertical}, itself");
+        }
+    }
+
+    /// Stretched type is the same when its lines are near each other as they are drawn: a distance from
+    /// line to line counts at the scale across the lines, which for vertical type is the other one.
+    #[test]
+    fn lines_of_stretched_type_are_compared_where_they_are_drawn() {
+        use vectorcraft_doc::FirstBaseline;
+        let type_of = |(x, y): (f64, f64), vertical: bool, min: f64| {
+            let mut t = TextObject::point(Point::ZERO, "M", CharStyle::default());
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0)) };
+            (t.xf, t.vertical) = (kurbo::Affine::scale_non_uniform(x, y), vertical);
+            (t.area.first_baseline, t.area.first_baseline_min) = (FirstBaseline::Fixed, min);
+            t
+        };
+        let (wide, tall) = ((4.0, 0.25), (0.25, 4.0));
+        // The type's stretch, a distance in its own units, and whether that is near horizontally and vertically.
+        for (stretch, by, horizontal, vertical) in [
+            ((1.0, 1.0), 0.25, true, true),
+            ((1.0, 1.0), 1.0, false, false),
+            (tall, 0.25, false, true),
+            (wide, 0.25, true, false),
+            (wide, 1.0, true, false),
+        ] {
+            for (turned, alike) in [(false, horizontal), (true, vertical)] {
+                let what = format!("{stretch:?}, {by} lower, vertical: {turned}");
+                let plain = type_of(stretch, turned, 40.0);
+                assert_eq!(same_type(&plain, &type_of(stretch, turned, 40.0 + by), true), alike, "a minimum, {what}");
+                let mut plain = plain;
+                plain.area.first_baseline = FirstBaseline::CapHeight;
+                plain.area.first_baseline_min = 0.0;
+                let first = by / vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &plain).lines[0].ascent;
+                let mut lower = plain.clone();
+                let (first_baseline, first_baseline_measure) = (plain.area.first_baseline, plain.area.measure());
+                lower.area.line_shift = Some(vectorcraft_doc::LineShift { first_baseline, first_baseline_measure, first, ..Default::default() });
+                assert_ne!(lower.lines_lower(), (0.0, 0.0), "the shift counts, {what}");
+                assert_eq!(same_type(&plain, &lower, true), alike, "a line shift, {what}");
+            }
+        }
     }
 
     /// Type whose paragraphs, Area Type Options or frame lay its lines out otherwise, or whose

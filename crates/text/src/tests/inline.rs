@@ -453,17 +453,22 @@ fn a_tall_graphic_on_a_line_kept_from_a_file_stays_inside_a_round_frame() {
 }
 
 /// With First Baseline Ascent measured by the letters, the first line starts at the top of a graphic
-/// that is higher than the letter d, and at the top of the d beside a lower one.
+/// that is higher than the letter d, also when its baseline shift raises it there, and at the top of the
+/// d beside a lower one.
 #[test]
 fn the_first_line_by_letters_starts_at_the_top_of_a_high_graphic() {
-    let first = |scale: Option<f64>| {
-        let mut t = scale.map_or_else(|| TextObject::point(Point::ZERO, "HO", style(20.0)), |scale| text("H", art(scale), "O", 20.0));
+    let first = |graphic: Option<(f64, f64)>| {
+        let mut t = TextObject::point(Point::ZERO, "HO", style(20.0));
+        if let Some((scale, shift)) = graphic {
+            t = text("H", art(scale), "O", 20.0);
+            t.runs.iter_mut().filter(|r| r.inline.is_some()).for_each(|r| r.style.baseline_shift = shift);
+        }
         t.set_new_frame(PathData::from_bezpath(&Rect::new(0.0, 0.0, 300.0, 300.0).to_path(0.1)));
         layout(db(), &t)
     };
     let alone = first(None).lines[0].baseline;
-    for (scale, high) in [(3.0, true), (1.0, true), (0.5, false)] {
-        let l = first(Some(scale));
+    for (scale, shift, high) in [(3.0, 0.0, true), (1.0, 0.0, true), (0.5, 0.0, false), (1.0, 8.0, true), (0.5, 15.0, true)] {
+        let l = first(Some((scale, shift)));
         let (baseline, top) = (l.lines[0].baseline, l.inlines[0].bounds.y0);
         if high {
             assert!(top.abs() < 1e-6 && baseline > alone + 1.0, "scale {scale}: {top} {baseline}");

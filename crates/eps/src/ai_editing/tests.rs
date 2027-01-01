@@ -16219,6 +16219,12 @@ fn a_first_baseline_by_the_font_comes_back_and_keeps_its_lines_without_its_comme
     centered.area.vertical_align = VerticalAlign::Center;
     centered.area.line_shift = Some(LineShift { vertical_align: VerticalAlign::Center, first: -0.25, ..LineShift::default() });
     vertical.vertical = true;
+    let in_ellipse = |first_baseline, min| {
+        let mut t = framed(&[("Area", &sans)], first_baseline);
+        t.kind = TextKind::Area { frame: shapes::ellipse(Rect::new(20.0, 20.0, 140.0, 60.0)) };
+        (t.area.vertical_align, t.area.first_baseline_min) = (VerticalAlign::Center, min);
+        t
+    };
     let mut columns = framed(&[("One\nTwo\n", &sans), ("Big", &large)], FirstBaseline::Ascent);
     columns.area.columns = 2;
     let place = |t: &TextObject| {
@@ -16238,6 +16244,10 @@ fn a_first_baseline_by_the_font_comes_back_and_keeps_its_lines_without_its_comme
         ("a line shift", shifted, Some(9.0)),
         ("an Em Box Height", framed(&[("Area", &serif)], FirstBaseline::EmBoxHeight), Some(0.88 * 12.0)),
         ("an Em Box Height of a font with an em box", framed(&[("Area", &sans)], FirstBaseline::EmBoxHeight), None),
+        // Centered in a curved frame, a line has its place by its ascent.
+        ("an Ascent centered in an ellipse", in_ellipse(FirstBaseline::Ascent, 0.0), Some(12.0)),
+        ("a minimum centered in an ellipse", in_ellipse(FirstBaseline::Ascent, 18.5), Some(12.0)),
+        ("an Em Box Height centered in an ellipse", in_ellipse(FirstBaseline::EmBoxHeight, 0.0), Some(12.0)),
         ("two distances", columns, None),
         ("a centered line with a line shift", centered, None),
         ("vertical type", vertical, None),

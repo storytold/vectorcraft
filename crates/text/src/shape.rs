@@ -2159,7 +2159,8 @@ fn inline_glyph(
         leading: st.effective_leading(),
         cap,
         xh,
-        d_top: (heights.d_top * size * vs).max(mid + h * 0.5),
+        // The graphic is as high as it is drawn, with its baseline shift.
+        d_top: (heights.d_top * size * vs).max(mid + h * 0.5 + bshift),
         box_top: heights.box_top,
         ch: text.get(range.clone()).and_then(|s| s.chars().next()).unwrap_or(INLINE_CHAR),
         tcy: None,
