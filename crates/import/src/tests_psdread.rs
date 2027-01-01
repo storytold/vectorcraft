@@ -511,11 +511,11 @@ fn the_embedded_cmyk_profile_is_read_once() {
     assert_eq!(std::sync::Arc::strong_count(&profile), held - 1);
 }
 
-/// A CMYK profile that nothing converts into can't show the inks of a merged image that comes in as
-/// RGB, and the image says so. A readable profile with trailing padding also gives a note on
-/// conversion. An image that keeps its inks carries either profile with no note. Even under Convert
-/// to Working Space, the reader keeps a well-formed profile that exceeds the color engine's size
-/// limit and warns about it.
+/// A CMYK profile without a table from inks to colors can't show the inks of a merged image that comes
+/// in as RGB, and the image says so. One that nothing converts into shows them. A readable profile with
+/// trailing padding also gives a note on conversion. An image that keeps its inks carries each of these
+/// profiles with no note. Even under Convert to Working Space, the reader keeps a well-formed profile
+/// that exceeds the color engine's size limit and warns about it.
 /// A damaged profile is left out with a note, also one whose only fault is a tag listed twice.
 #[test]
 fn a_cmyk_profile_that_cannot_convert_the_inks_is_noted() {
@@ -523,11 +523,24 @@ fn a_cmyk_profile_that_cannot_convert_the_inks_is_noted() {
 
     let planes: [&[u8]; 5] = [&[0], &[255], &[255], &[255], &[128]];
     let make = |icc: &[u8]| psd(1, 5, (1, 1), 8, 4, &[], &icc_resource(icc), &layer_count(-1, false), &raw(&planes));
-    assert_eq!(raster_image(&make(&one_way_ink_profile())).unwrap().note.as_deref(), Some(psdread::UNUSABLE_INK_PROFILE));
-    assert_eq!(raster_image(&make(&black_ink_only_profile())).unwrap().note, None);
+    let img = raster_image(&make(&colorless_ink_profile())).unwrap();
+    assert_eq!(
+        img.note.as_deref(),
+        Some("the CMYK profile the file embeds can't convert its inks to sRGB, so the inks read as RGB were converted through the color settings")
+    );
+    let cyan = tagged_png(&img.blob).1.get_pixel(0, 0).0;
+    assert!(cyan[0] < 128, "cyan in the active settings: {cyan:?}");
+    for icc in [one_way_ink_profile(), black_ink_only_profile()] {
+        let img = raster_image(&make(&icc)).unwrap();
+        assert_eq!(img.note, None);
+        let cyan = tagged_png(&img.blob).1.get_pixel(0, 0).0;
+        assert!(near(cyan, [255, 255, 255, 128], 1), "the profile's cyan prints nothing: {cyan:?}");
+    }
     let opaque = |icc: &[u8]| psd(1, 4, (1, 1), 8, 4, &[], &icc_resource(icc), &[], &raw(&planes[..4]));
-    let img = raster_image(&opaque(&one_way_ink_profile())).unwrap();
-    assert_eq!((img.blob.is_cmyk(), img.blob.icc_of_cmyk_image().is_some(), img.note), (true, true, None));
+    for icc in [colorless_ink_profile(), one_way_ink_profile()] {
+        let img = raster_image(&opaque(&icc)).unwrap();
+        assert_eq!((img.blob.is_cmyk(), img.blob.icc_of_cmyk_image().is_some(), img.note), (true, true, None));
+    }
     let mut padded = black_ink_only_profile();
     padded.extend_from_slice(&[0; 4]);
     let img = raster_image(&opaque(&padded)).unwrap();

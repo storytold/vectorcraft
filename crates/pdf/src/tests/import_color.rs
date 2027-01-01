@@ -5,6 +5,7 @@ use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Node, NodeId, NodeKind, OpacityMask};
+use vectorcraft_testkit::icc::without_tables;
 use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf, pdf_with, pdf_with_catalog};
 
 use crate::import_color::{Colors, Space};
@@ -1590,6 +1591,26 @@ fn cmyk_without_one_icc_profile_leaves_the_document_untagged() {
     let r = import_with_report(&pdf_with(&[page], &[&cmyk_profile_object(&a), &cmyk_profile_object(&b)], None), &ImportOptions::default()).unwrap();
     assert!(r.document.color_profiles.cmyk.is_none());
     assert!(r.warnings.iter().any(|w| w == crate::import_profile::MIXED_CMYK_PROFILES), "{:?}", r.warnings);
+}
+
+/// The document takes the CMYK profile of a file when colors convert into it too, and the inks of soft
+/// masks are weighed in it only then. A profile without that direction stays out, with a warning.
+#[test]
+fn a_cmyk_profile_that_takes_no_colors_is_not_the_documents() {
+    let full = made_up_cmyk_profile("Both Ways");
+    let perceptual = without_tables(&full, &[b"A2B1", b"B2A1"]);
+    let one_way = without_tables(&full, &[b"B2A0", b"B2A1", b"B2A2"]);
+    for (what, icc, taken) in [("both ways", full, true), ("its perceptual tables", perceptual, true), ("one way", one_way, false)] {
+        let space = format!("/CS0 [/ICCBased {} 0 R]", first_extra(1));
+        let bytes = pdf_with(&[page_with(&space, &[("CS0", "0.15 0.85 0.35 0.05")])], &[&cmyk_profile_object(&icc)], None);
+        let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(r.document.color_profiles.cmyk.is_some(), taken, "{what}");
+        let noted = r.warnings.iter().filter(|w| crate::import_profile::is_cmyk_profile_note(w)).count();
+        assert_eq!(noted, usize::from(!taken), "{what}: {:?}", r.warnings);
+        let file = craft::pdf::syntax::Pdf::new(bytes).unwrap();
+        let weighed = crate::import_profile::cmyk_settings(&file, None, false, true).and_then(|cms| cms.cmyk_icc_bytes().ok());
+        assert!(weighed.as_deref() == taken.then_some(&icc[..]), "{what}: the profile that weighs the inks");
+    }
 }
 
 #[test]

@@ -2400,13 +2400,19 @@ fn the_merged_image_in_place_of_the_layers_gives_the_profile_warning_once() {
     }
 }
 
-/// A CMYK profile that nothing converts into gives one warning when a layer comes in as RGB. When the
-/// layers keep their inks, a solid color fill's included, the one warning is that the inks show through
-/// the working CMYK profile, though a hidden layer that is left out was drawn as RGB first.
+/// A CMYK profile without a table from inks to colors gives one warning when a layer comes in as RGB.
+/// When the layers keep their inks, a solid color fill's included, the one warning is that the inks show
+/// through the working CMYK profile, though a hidden layer that is left out was drawn as RGB first. A
+/// profile that has no other table than that gives none.
 #[test]
-fn a_one_way_cmyk_profile_warns_when_a_layer_becomes_rgb() {
-    let resources = super::tests_psdread::icc_resource(&super::tests_psdread::one_way_ink_profile());
+fn a_cmyk_profile_without_colors_warns_when_a_layer_becomes_rgb() {
+    let resources = super::tests_psdread::icc_resource(&super::tests_psdread::colorless_ink_profile());
     let ink = |alpha| L { inks: Some([0, 255, 255, 255]), ..layer("Cyan", [0, 0, 1, 1], [0, 0, 0, alpha]) };
+    let one_way = super::tests_psdread::icc_resource(&super::tests_psdread::one_way_ink_profile());
+    for (what, alpha) in [("kept inks", 255), ("transparent layers", 128)] {
+        let (_, r) = open(&cmyk_file(1, 1, &[ink(alpha), ink(alpha)], 8, &one_way), json!({}));
+        assert_eq!(r["warnings"], json!([]), "{what}, a profile that shows the inks");
+    }
     let color = descriptor(&[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 60.0), (b"Blck", 20.0)]);
     let fill = L { blocks: vec![(*b"SoCo", color)], ..layer("Fill", [0, 0, 0, 0], [0; 4]) };
     const SHOWN: &str = "the CMYK profile the image embeds can't be used (unsupported: Untitled Cmyk profile: no usable transform to/from sRGB), so its inks show through the working CMYK profile";
@@ -2463,8 +2469,8 @@ fn a_one_way_cmyk_profile_warns_when_a_layer_becomes_rgb() {
 /// the layer mask of their Pass Through group hides them. What clears or hides the fill's pixel leaves
 /// the inks, which warn.
 #[test]
-fn inks_cleared_or_hidden_in_a_merge_give_no_warning_of_a_one_way_profile() {
-    let resources = super::tests_psdread::icc_resource(&super::tests_psdread::one_way_ink_profile());
+fn inks_cleared_or_hidden_in_a_merge_give_no_warning_of_a_profile_without_colors() {
+    let resources = super::tests_psdread::icc_resource(&super::tests_psdread::colorless_ink_profile());
     let ink = |left| L { inks: Some([0, 255, 255, 255]), ..layer("Cyan", [0, left, 1, left + 1], [0, 0, 0, 255]) };
     let color = descriptor(&[(b"redFloat", 1.0), (b"greenFloat", 0.0), (b"blueFloat", 0.0)]);
     let red = L { blocks: vec![(*b"SoCo", color)], ..layer("Red", [0, 0, 0, 0], [0; 4]) };

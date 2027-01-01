@@ -830,23 +830,31 @@ fn a_spot_psd_warns_and_uses_document_cmyk_when_its_profile_is_unusable() {
     profile[144..156].copy_from_slice(b"text\0\0\0\0VC\0\0");
     use vectorcraft_color::cms;
     assert!(cms::working().with_cmyk_icc(&profile).is_err());
+    // The equivalents of the spot inks have no inks in a profile that takes no colors.
+    let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let one_way = vectorcraft_testkit::icc::without_tables(&full, &[b"B2A0", b"B2A1", b"B2A2"]);
+    assert!(!cms::working().with_cmyk_icc(&one_way).unwrap().can_separate(cms::Intent::RelativeColorimetric));
     let make = |profile: &[u8]| {
         let resources = [spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue"), profile.to_vec()].concat();
         psd(1, 7, (1, 1), 8, 4, &[], &resources, &[], &raw(&[&[191], &[127], &[255], &[255], &[0], &[255], &[64]]))
     };
-    let img = raster_image(&make(&resource(1039, b"", &profile))).unwrap();
     let untagged = raster_image(&make(&[])).unwrap();
-    assert!(img.blob.cmyk_icc_profile().is_none());
-    assert_eq!(img.blob.separated(), untagged.blob.separated());
-    assert_eq!(img.blob.cmyk().unwrap().data, untagged.blob.cmyk().unwrap().data);
-    assert!(img.note.unwrap().contains("document's CMYK space"));
+    for (what, profile) in [("no tables", profile), ("one way", one_way)] {
+        let bytes = make(&resource(1039, b"", &profile));
+        let img = raster_image(&bytes).unwrap();
+        assert!(img.blob.cmyk_icc_profile().is_none(), "{what}");
+        assert_eq!(img.blob.separated(), untagged.blob.separated(), "{what}");
+        assert_eq!(img.blob.cmyk().unwrap().data, untagged.blob.cmyk().unwrap().data, "{what}");
+        assert!(img.note.unwrap().contains("document's CMYK space"), "{what}");
 
-    let mut s = Session::new();
-    let data = vectorcraft_format::base64_encode(&make(&resource(1039, b"", &profile)));
-    for (command, extra) in [("document.open", json!({})), ("file.place", json!({"layers": true}))] {
-        let report = s.execute(command, &merge(json!({"name": "spots.psd", "dataBase64": data}), extra)).unwrap();
-        assert!(report["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("profile could not be used")));
-        assert!(s.doc().unwrap().doc.swatch("TestBlue").is_some_and(|w| w.spot));
+        let mut s = Session::new();
+        let data = vectorcraft_format::base64_encode(&bytes);
+        for (command, extra) in [("document.open", json!({})), ("file.place", json!({"layers": true}))] {
+            let report = s.execute(command, &merge(json!({"name": "spots.psd", "dataBase64": data}), extra)).unwrap();
+            let warnings = report["warnings"].as_array().unwrap();
+            assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("profile could not be used")), "{what}: {warnings:?}");
+            assert!(s.doc().unwrap().doc.swatch("TestBlue").is_some_and(|w| w.spot), "{what}");
+        }
     }
 }
 

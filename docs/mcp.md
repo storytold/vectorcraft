@@ -5447,8 +5447,12 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   to sRGB through its own ICC profile when it is read, and stored without a profile. A HEIC file without an ICC profile,
   or with one that can't be read, is not of RGB colors or can't convert its pixels, is converted when its `nclx` color
   description, or else that of its video stream, names the Display P3 primaries with the sRGB curve, and its numbers are
-  read as sRGB with any other description. Colors and images that convert from an RGB or gray ICC profile that has lookup
-  tables, but none for the intent in use, use its perceptual table, or without one its colorants and curves. A JPEG 2000
+  read as sRGB with any other description. Colors and images that convert out of an ICC profile or into one that has
+  lookup tables for that direction, but none for the intent in use, use its perceptual table, or without one its colorants
+  and curves. Where the perceptual table takes the place of another one, black point compensation leaves out that
+  profile. Colors that convert into an RGB profile through its lookup tables get no black point compensation. A CMYK
+  profile with lookup tables from inks to colors alone shows the inks of an image that embeds it, but it can't be a
+  working space or the profile of a document. A JPEG 2000
   file whose ICC profile can't be read or can't convert its pixels is refused with an error. In one without an ICC
   profile, RGB and gray numbers are read as sRGB, and inks are converted through the color settings. An AVIF file is
   converted to sRGB when it is read, through its RGB ICC profile or else its `nclx` color description, and stored
@@ -19333,6 +19337,15 @@ In a CMYK destination, a CMYK image that carries a CMYK profile other than the d
 profile to the destination with the same intent and written without it, while an untagged CMYK image and one in the
 destination's profile keep their numbers. A malformed profile or one that cannot be used with the selected rendering
 intent leaves the values unchanged and produces a warning.
+A CMYK output profile needs lookup tables for the colorimetric intents: `A2B1` from inks to colors and `B2A1` from
+colors to inks. A profile without one of them is used with its perceptual table, if it has one, and a warning names the
+profile and the tables that it lacks. The export gives this warning for the document's CMYK profile when colors or
+images are read in it, for a CMYK destination and for a CMYK output intent. It gives it also for the profile that a CMYK
+image embeds, when that profile has no `A2B1` table and the inks are converted from it or written with it. A PSD image
+with spot plates that are written in the process inks of their swatches needs the `B2A1` table too. Those swatches
+convert into the profile of the image with the intent in use, or with relative colorimetric when the profile takes
+no colors with that intent. If the profile takes colors with neither intent, the inks of the image are read in the
+document's CMYK space, with a warning.
 Where all CMYK images are converted (to an RGB destination, or with `destination` to another CMYK profile), their inks are
 read through the document's CMYK profile. An image that an RGB document shows through the profile it embeds is converted
 from that profile, so it has the colors the canvas shows.
@@ -25709,7 +25722,12 @@ over them (`null` keeps a value). `list_commands` with filter `print.setup` docu
   every plate; emulsion down mirrors the page and a negative inverts it. A CMYK image without transparency prints its
   own ink amounts in `separations` and `inRipSeparations`. One that carries another CMYK profile is converted from it,
   and without `color.preserveNumbers` the others, but not a placed DCS file, are separated again as CMYK colors are. An
-  image whose profile can't be used keeps its amounts, with a warning.
+  image whose profile can't be used keeps its amounts, with a warning. In `separations`, the spot plates of a PSD image
+  that print in process inks convert as in PDF export. If the profile of the image doesn't take their colors, its inks
+  are read in the document's CMYK space, with a warning. In every mode, a warning also names a CMYK output profile
+  without a table for the colorimetric intents (`A2B1` or `B2A1`), as in PDF export: the document's, the printer's or an
+  image's. A job that prints only spot plates in `separations` gives none of these warnings. `print.preview` gives the
+  same ones, except those for the images of a composite PDF, which come with the job.
 - `output.mode: "inRipSeparations"` leaves the plates to the output device, as Mode's In-RIP Separations does in
   [Print color separations](https://helpx.adobe.com/illustrator/desktop/save-and-export/export-files-to-different-formats/print-color-separations.html),
   and needs a PostScript device or file. Each sheet is one composite page in CMYK and the spot inks that print as spot

@@ -26,6 +26,7 @@
 //! embedded as it is loses its `ICC_PROFILE` segments, its other segments and compressed samples
 //! unchanged.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
@@ -558,8 +559,8 @@ pub(crate) struct Recoded {
     pub written_alpha: WrittenAlpha,
     /// Set when the image isn't compressed as asked.
     pub warning: Option<&'static str>,
-    /// A conversion fallback note when the source profile cannot be read or used.
-    pub note: Option<&'static str>,
+    /// A note on the source profile: it cannot be read or used, or lacks a table the conversion needs.
+    pub note: Option<Cow<'static, str>>,
     /// An override for the source profile policy if the exporter retries with the original image.
     pub fallback_profiles: Option<SourceProfiles>,
     /// Set when the colors were to be converted but the image couldn't be decoded within the
@@ -1413,11 +1414,11 @@ pub(crate) fn recode(
     let source = match to_srgb.and_then(|t| Some((source_profile(source_icc.as_deref(), if grey { *b"GRAY" } else { *b"RGB " })?, t))) {
         Some((Some(p), t)) => Some((p, t)),
         Some((None, _)) if convert.is_some() => {
-            note = Some(CONVERTED_AS_SRGB);
+            note = Some(CONVERTED_AS_SRGB.into());
             None
         }
         Some((None, _)) if oversize => {
-            note = Some(UNCONVERTED);
+            note = Some(UNCONVERTED.into());
             None
         }
         Some((None, _)) => return Recoded { warning: Some(UNCONVERTED), ..Recoded::default() },
@@ -1522,13 +1523,13 @@ pub(crate) fn recode(
             None if convert.is_some() => {
                 // Converted to the destination as sRGB: decoded again (a colour image), as the
                 // conversion took the pixels.
-                note = Some(CONVERTED_AS_SRGB);
+                note = Some(CONVERTED_AS_SRGB.into());
                 None
             }
             None if oversize => {
                 // The conversion consumed the pixels. Reread and fit them in their own colors,
                 // as for an unreadable profile, and report the failed conversion.
-                note = Some(UNCONVERTED);
+                note = Some(UNCONVERTED.into());
                 None
             }
             None => return Recoded { warning: Some(UNCONVERTED), ..keep },

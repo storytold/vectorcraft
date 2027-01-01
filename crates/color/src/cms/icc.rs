@@ -33,16 +33,11 @@ type Xf = Option<Arc<Transform>>;
 /// itself. Matrix profiles convert through sampled curves, unless theirs are sampled finer. Tables
 /// are evaluated exactly: a lookup table over the whole transform gives neighbouring shadows the
 /// same result next to a linear-light connection space, and is off by several 8-bit steps where a
-/// channel is near 0. An RGB or gray `src` without a table for `intent` converts with its perceptual
-/// one, or without that with its colorants and curves, in the order of ICC.1:2022, 8.10.2. `None` when
-/// `dst` or a CMYK `src` has no table for `intent`, where craft-cms would use the perceptual one too.
+/// channel is near 0. Each profile converts with its table for `intent`, without one with its
+/// perceptual table, and without either with its colorants and curves, in the order of ICC.1:2022,
+/// 8.10.2. `None` when one of them has none of these.
 fn transform(src: &Profile, dst: &Profile, intent: Intent) -> Xf {
-    let intent = cms_intent(intent);
-    let readable = src.color_space != ColorSpace::Cmyk || src.supports_intent(intent, true);
-    if !readable || !dst.supports_intent(intent, false) {
-        return None;
-    }
-    let options = TransformOptions { intent, bpc: false, precise_float: false };
+    let options = TransformOptions { intent: cms_intent(intent), bpc: false, precise_float: false };
     // craft-cms samples curves at 4,096 steps.
     let coarse = |curve: &Curve| !matches!(curve, Curve::Table(samples) if samples.len() > 4097);
     let matrix = |p: &Profile| p.is_matrix_shaper() && p.b2a.iter().all(Option::is_none) && p.trc.iter().flatten().chain(&p.gray_trc).all(coarse);
@@ -80,10 +75,10 @@ impl Drop for CatalogLifetime {
     }
 }
 
-/// A parsed ICC profile plus lazily-built transforms to/from sRGB. A conversion from an RGB or gray
-/// profile that has tables, but none for the intent asked for, uses its perceptual table, or without
-/// one its colorants and curves. One from a CMYK profile, or into any profile, gives `None` when that
-/// profile has no table for the intent.
+/// A parsed ICC profile plus lazily-built transforms to/from sRGB. A conversion out of a profile or
+/// into one that has tables for that direction, but none for the intent asked for, uses the
+/// perceptual table of that direction, or without one the profile's colorants and curves. It gives
+/// `None` when the profile has none of these.
 pub struct IccProfile {
     pub name: String,
     /// Unique to this instance: never reused, unlike its name or address.
@@ -487,6 +482,13 @@ impl IccProfile {
         }
     }
 
+    /// Whether the perceptual table of this profile stands in place of the one it lacks for `intent`:
+    /// of the tables that take colors out of the profile with `out`, else of those that take them into it.
+    fn perceptual_in_place(&self, intent: Intent, out: bool) -> bool {
+        let tables = if out { &self.profile.a2b } else { &self.profile.b2a };
+        tables[0].is_some() && !has_table(&self.profile, intent, out)
+    }
+
     fn to_xf(&self, intent: Intent) -> Xf {
         self.to_srgb[intent_index(intent)].get_or_init(|| transform(&self.profile, Builtin::Srgb.profile(), intent)).clone()
     }
@@ -563,9 +565,8 @@ impl IccProfile {
         press.filter(dark).or(Some(darkest))
     }
 
-    /// The device values that the table for `intent` gives the sRGB `gray`. `None` without such a
-    /// table, and when a malformed one gives values that aren't numbers, which aren't limited to 0
-    /// here.
+    /// The device values that the sRGB `gray` converts to with `intent`. `None` when it doesn't, and
+    /// when a malformed table gives values that aren't numbers, which aren't limited to 0 here.
     fn table_device(&self, gray: f32, intent: Intent) -> Option<Vec<f32>> {
         let mut dst = vec![0.0f32; self.channels()];
         // Exactly: sampled curves limit what isn't a number as well.
@@ -602,8 +603,9 @@ impl IccProfile {
     /// not through sRGB, so colours outside sRGB keep their place in a wider space. With `bpc`
     /// (and an intent other than absolute), this profile's black maps onto the destination's
     /// black (black-point compensation, the inks of [`Self::black_device`] and darker ones becoming
-    /// RGB 0 rather than a dark grey). A `dest` that converts through tables gets no compensation.
-    /// `None` when `dest` isn't RGB or no transform can be built.
+    /// RGB 0 rather than a dark grey). A `dest` that converts through tables gets no compensation, and
+    /// neither do colors that leave this profile through its perceptual table in place of the one it
+    /// lacks for `intent`. `None` when `dest` isn't RGB or no transform can be built.
     pub fn to_rgb_of(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<[f32; 3]> {
         self.to_rgb_of_with_status(dest, v, intent, bpc).map(|(rgb, _)| rgb)
     }
@@ -662,7 +664,7 @@ impl IccProfile {
         let p = &prophoto.profile;
         let mut bpc_skipped = false;
         if bpc && intent != Intent::AbsoluteColorimetric {
-            match self.source_black[intent_index(intent)].get_or_init(|| self.source_black_luminance(p, xf.to_linear.as_ref())) {
+            match self.source_black[intent_index(intent)].get_or_init(|| self.source_black_luminance(p, xf.to_linear.as_ref(), intent)) {
                 // Inks darker than the black are black.
                 Some(black) if *black > 0.0 => linear = remap_black(linear, *black, 0.0).map(|v| v.max(0.0)),
                 Some(_) => {}
@@ -703,16 +705,17 @@ impl IccProfile {
 
     fn build_direct(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<Direct> {
         let d = &dest.profile;
-        let Some(linear) = linear_rgb(d) else {
+        let Some(linear) = linear_rgb(d, intent) else {
             let to_linear = transform(&self.profile, d, intent)?;
             return Some(Direct { to_linear, to_dest: None, black: 0.0, bpc_skipped: bpc && self.kind == ProfileKind::Cmyk });
         };
         let to_linear = transform(&self.profile, &linear, intent)?;
-        let to_dest = transform(&linear, d, Intent::RelativeColorimetric)?;
+        // `linear` has the white of `d`, so an absolute conversion ends with a relative one.
+        let to_dest = transform(&linear, d, if intent == Intent::AbsoluteColorimetric { Intent::RelativeColorimetric } else { intent })?;
         // The source black: black sent into the profile and read back, as lcms finds it for an
         // output profile with Relative Colorimetric ([`Self::black_device`]), made neutral. Without a
         // measurement, colors convert with `intent` all the same, uncompensated.
-        let black = if bpc { self.source_black_luminance(&linear, &to_linear) } else { Some(0.0) };
+        let black = if bpc { self.source_black_luminance(&linear, &to_linear, intent) } else { Some(0.0) };
         Some(Direct { to_linear, to_dest: Some(to_dest), black: black.unwrap_or(0.0), bpc_skipped: black.is_none() })
     }
 
@@ -771,7 +774,7 @@ impl IccProfile {
     }
 
     fn build_model_transform(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<SameModel> {
-        let linear = linear_rgb(&rgb_space(super::PROPHOTO_RGB)?)?;
+        let linear = linear_rgb(&rgb_space(super::PROPHOTO_RGB)?, intent)?;
         let into = transform(&self.profile, &linear, intent)?;
         let out_of = transform(&linear, &dest.profile, intent)?;
         let black = if bpc { self.model_black_points(dest, &linear, [into.as_ref(), out_of.as_ref()], intent) } else { Some([0.0; 2]) };
@@ -779,9 +782,13 @@ impl IccProfile {
     }
 
     /// The black-point luminances of this profile and of `dest` for `intent`, measured with the
-    /// transforms into the `linear` space and out of it.
+    /// transforms into the `linear` space and out of it. That of a profile whose perceptual table
+    /// stands in place of the one for `intent` is 0, which leaves its side uncompensated.
     fn model_black_points(&self, dest: &IccProfile, linear: &Profile, [into, out_of]: [&Transform; 2], intent: Intent) -> Option<[f32; 2]> {
-        let source_black = self.source_black_luminance(linear, into)?;
+        let source_black = self.source_black_luminance(linear, into, intent)?;
+        if dest.perceptual_in_place(intent, false) {
+            return Some([source_black, 0.0]);
+        }
         if self.kind != ProfileKind::Cmyk
             && dest.kind == ProfileKind::Cmyk
             && matches!(intent, Intent::Perceptual | Intent::Saturation)
@@ -790,9 +797,9 @@ impl IccProfile {
             // The generated table expects zero at the source endpoint. Keep the source normalization.
             return Some([source_black, 0.0]);
         }
-        if matches!(intent, Intent::Perceptual | Intent::Saturation) && dest.profile.b2a.iter().any(Option::is_some) {
+        if matches!(intent, Intent::Perceptual | Intent::Saturation) && has_table(&dest.profile, intent, false) {
             // Two version 4 presses share the reference medium's black, whatever they print.
-            let press = self.kind == ProfileKind::Cmyk && self.profile.version.0 >= 4 && self.profile.a2b.iter().any(Option::is_some);
+            let press = self.kind == ProfileKind::Cmyk && self.profile.version.0 >= 4 && has_table(&self.profile, intent, true);
             let source_black = if press { REFERENCE_MEDIUM_BLACK } else { source_black };
             return Some([source_black, dest.table_black_luminance(linear, out_of)?]);
         }
@@ -846,7 +853,13 @@ impl IccProfile {
         Some(shown)
     }
 
-    fn source_black_luminance(&self, linear: &Profile, into: &Transform) -> Option<f32> {
+    /// The luminance of this profile's black, which `into` takes into the `linear` space with `intent`.
+    /// 0, which leaves it uncompensated, when the perceptual table stands in place of the one for
+    /// `intent`, and `None` when it can't be measured.
+    fn source_black_luminance(&self, linear: &Profile, into: &Transform, intent: Intent) -> Option<f32> {
+        if self.perceptual_in_place(intent, true) {
+            return Some(0.0);
+        }
         let rel = Intent::RelativeColorimetric;
         let source_black = self.black_device();
         let zero = [0.0; 3];
@@ -892,11 +905,24 @@ impl IccProfile {
     }
 
     /// Whether colors convert out of this profile and into it with the relative colorimetric intent,
-    /// with no perceptual table in place of a colorimetric one (checked at registration).
+    /// as those of a working space do (checked at registration).
     pub fn usable(&self) -> bool {
-        self.profile.supports_intent(cms_intent(Intent::RelativeColorimetric), true)
-            && self.to_xf(Intent::RelativeColorimetric).is_some()
-            && self.inverse_xf(Intent::RelativeColorimetric).is_some()
+        self.converts_to_srgb() && self.inverse_xf(Intent::RelativeColorimetric).is_some()
+    }
+
+    /// Whether colors convert out of this profile with the relative colorimetric intent, as those of
+    /// an image that embeds it do.
+    pub fn converts_to_srgb(&self) -> bool {
+        self.to_xf(Intent::RelativeColorimetric).is_some()
+    }
+
+    /// The tags of the colorimetric tables that ICC.1:2022, 8.5.2, requires of a CMYK output profile
+    /// and that this one lacks: `A2B1`, from inks to colors, and `B2A1`, from colors to inks. Empty
+    /// for a profile of another class or color model.
+    pub fn missing_output_tables(&self) -> Vec<&'static str> {
+        let press = self.kind == ProfileKind::Cmyk && self.profile.class == ProfileClass::Output;
+        let tables = [("A2B1", &self.profile.a2b[1]), ("B2A1", &self.profile.b2a[1])];
+        tables.into_iter().filter(|(_, table)| press && table.is_none()).map(|(tag, _)| tag).collect()
     }
 
     /// Whether it is an input, display, output or color space profile. Device link, abstract and
@@ -1052,15 +1078,23 @@ fn midtones_near_the_grays_asked_for_are_straight() {
     assert_eq!(straight(&|l| if l < 100.0 { 40.0 } else { l }), None);
 }
 
+/// Whether profile `p` has a table of its own for `intent`: of the tables that take colors out of the
+/// profile with `out`, else of those that take them into it.
+fn has_table(p: &Profile, intent: Intent, out: bool) -> bool {
+    let tables = if out { &p.a2b } else { &p.b2a };
+    tables.iter().any(Option::is_some) && p.supports_intent(cms_intent(intent), out)
+}
+
 /// The colorants of RGB profile `p` with linear tone curves; `None` when colors don't convert into
-/// `p` through its colorants and tone curves, but through tables, or not at all.
-fn linear_rgb(p: &Profile) -> Option<Profile> {
-    if p.color_space != ColorSpace::Rgb || p.matrix.is_none() || p.trc.is_none() || p.b2a.iter().any(Option::is_some) {
+/// `p` with `intent` through its colorants and tone curves, but through a table, or not at all.
+fn linear_rgb(p: &Profile, intent: Intent) -> Option<Profile> {
+    let by_table = has_table(p, intent, false) || p.b2a[0].is_some();
+    if p.color_space != ColorSpace::Rgb || p.matrix.is_none() || p.trc.is_none() || by_table {
         return None;
     }
     let mut linear = p.clone();
     linear.trc = Some([Curve::Identity, Curve::Identity, Curve::Identity]);
-    linear.a2b = Default::default();
+    (linear.a2b, linear.b2a) = Default::default();
     Some(linear.with_encoded_bytes())
 }
 

@@ -98,6 +98,12 @@ pub(super) fn one_way_ink_profile() -> Vec<u8> {
     table_profile(b"prtrCMYKLab ", &[([b"A2B0", b"A2B1"], to_lab)])
 }
 
+/// [`black_ink_only_profile`] without its table to Lab, so its inks have no colors.
+pub(super) fn colorless_ink_profile() -> Vec<u8> {
+    let to_inks = lookup_table(3, 4, [[0, 0, 0, 255].repeat(4), vec![0; 16]].concat());
+    table_profile(b"prtrCMYKLab ", &[([b"B2A0", b"B2A1"], to_inks)])
+}
+
 /// A scanner's RGB profile whose lightness is 100 × red, neutral, whatever green and blue are. It
 /// has no table from Lab, so nothing converts into it.
 pub(crate) fn one_way_rgb_profile() -> Vec<u8> {

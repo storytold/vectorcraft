@@ -4036,6 +4036,78 @@ mod tests {
         assert_alpha_cmyk_recolor_uses_enabled_profile::<Cmyk8x8>(&[0, 2], &[0, 255, 0, 0, 11, 128, 17, 23], None);
     }
 
+    /// Recoloring reads the inks of an image through the profile it embeds. A new color separates into
+    /// that profile with the intent in use, or with relative colorimetric. Into a profile that takes
+    /// colors with neither, it separates as it does without an image, and the image keeps its profile.
+    #[test]
+    fn recoloring_embedded_inks_preserves_the_source_and_uses_an_available_separation() {
+        use cms::Intent::{RelativeColorimetric, Saturation};
+        use vectorcraft_color::{Color, cms};
+
+        let settings = cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), intent: Saturation, ..Default::default() };
+        let working = Arc::new(cms::Cms::new(&settings).unwrap());
+        let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        let green = Color::rgb(0.2, 0.5, 0.3);
+        let magenta = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+        let samples = Inks::new(1, 1, vec![0, 255, 0, 0]).unwrap();
+        let bytes = |color: Color| color.inks().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let working_green = cms::with_active(working.clone(), || bytes(green.separated()));
+        let device_green = bytes(green.in_model(cms::Model::Cmyk));
+        assert_ne!(working_green, device_green);
+
+        for (tables, intent) in
+            [(&[b"B2A0", b"B2A1", b"B2A2"][..], None), (&[b"B2A0", b"B2A2"], Some(RelativeColorimetric)), (&[b"B2A0", b"B2A1"], Some(Saturation))]
+        {
+            let mut profile = full.to_vec();
+            let count = u32::from_be_bytes(profile[128..132].try_into().unwrap()) as usize;
+            let (tags, _) = profile[132..132 + 12 * count].as_chunks_mut::<12>();
+            for tag in tags {
+                if tables.iter().any(|table| tag.starts_with(*table)) {
+                    tag[0] = b'x';
+                }
+            }
+            let image = ImageBlob::cmyk_tiff_with_icc(&samples, Some(&profile)).unwrap();
+            let expected = intent.map_or(working_green, |intent| {
+                let cms = cms::Cms::new(&cms::ColorSettings { intent, ..settings.clone() }).unwrap().with_cmyk_icc(&profile).unwrap();
+                cms::with_active(Arc::new(cms), || bytes(green.separated()))
+            });
+            assert_ne!(expected, device_green, "{intent:?}");
+            if intent.is_some() {
+                assert_ne!(expected, working_green, "{intent:?}");
+            }
+
+            let mut calls = 0;
+            let recolored = cms::with_active(working.clone(), || {
+                image.map_colors(true, |_| {
+                    calls += 1;
+                    green.separated()
+                })
+            })
+            .unwrap();
+            assert_eq!(calls, 1, "{intent:?}");
+            assert_eq!(recolored.cmyk().unwrap().data, expected, "{intent:?}");
+            assert_eq!(recolored.cmyk_icc_profile().as_deref(), Some(profile.as_slice()));
+
+            if intent.is_none() {
+                let own = Arc::new(working.with_cmyk_icc(&profile).unwrap());
+                let inverted_rgb = own.display_rgb(&magenta).map(|v| 1.0 - v);
+                cms::with_active(working.clone(), || {
+                    let expected = bytes(magenta.changed_to(inverted_rgb));
+                    assert_ne!(expected, bytes(magenta.invert_keep_model()));
+                    let inverted = image.map_colors(true, |color| color.invert_keep_model()).unwrap();
+                    assert_eq!(inverted.cmyk().unwrap().data, expected);
+
+                    let recolored = image.map_colors(true, |color| color.complement_keep_model()).unwrap();
+                    assert_eq!(recolored.cmyk().unwrap().data, [255, 0, 255, 0]);
+                    assert!(image.map_colors(true, |color| color).is_none());
+                    let rgb = image.map_colors(true, |color| color.in_model(cms::Model::Rgb)).unwrap();
+                    let shown = cms::with_active(own, || magenta.to_rgba8(1.0));
+                    assert_eq!(image::load_from_memory(&rgb.bytes).unwrap().into_rgba8().into_raw(), shown);
+                });
+            }
+        }
+    }
+
     #[test]
     fn recoloring_non_cmyk_tiffs_does_not_start_a_cmyk_pixel_decode() {
         use tiff::encoder::{TiffEncoder, colortype};

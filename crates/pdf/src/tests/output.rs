@@ -1707,6 +1707,152 @@ fn cmyk_colors_in_the_output_intents_profile_are_device_cmyk() {
     }
 }
 
+/// An export uses a CMYK output profile without tables for the colorimetric intents, and names it and
+/// what it lacks once: where colors of the document are read in it, where they are converted to it,
+/// and as the output intent. Colors of other models aren't read in the document's CMYK profile.
+#[test]
+fn an_export_names_a_cmyk_output_profile_without_colorimetric_tables() {
+    use ColorMode::{Cmyk, Rgb};
+
+    const PRESS: &str = "Export Test Press Without Colorimetric Tables";
+    const WARNING: &str = "the CMYK profile “Export Test Press Without Colorimetric Tables” has no A2B1 or B2A1 table, which an output profile needs for the colorimetric intents";
+    let icc = vectorcraft_testkit::icc::without_tables(&cms::icc_bytes(cms::FOGRA52_CMYK).unwrap(), &[b"A2B1", b"B2A1"]);
+    cms::register_icc(&icc, Some(PRESS.into())).unwrap();
+    let inks = Color::cmyk(0.1, 0.2, 0.3, 0.4);
+    let (red, lab) = (Color::rgb(1.0, 0.0, 0.0), Color::Lab { l: 40.0, a: 20.0, b: 30.0 });
+    let plain = json!({});
+    let to = |destination: &str| json!({"output": {"conversion": "destination", "destination": destination}});
+    let (to_press, to_rgb) = (to(PRESS), to(SRGB));
+    let described = json!({"standard": "pdfX4", "output": {"outputIntent": PRESS}});
+    let every = json!({"standard": "pdfX4", "output": {"conversion": "destination", "destination": PRESS, "outputIntent": PRESS}});
+    for (what, mode, color, own, settings, warns) in [
+        ("a CMYK document in the profile", Cmyk, inks, true, &plain, true),
+        ("the same written in RGB", Cmyk, inks, true, &to_rgb, true),
+        ("a CMYK document in another profile", Cmyk, inks, false, &plain, false),
+        ("the destination of a CMYK document", Cmyk, inks, false, &to_press, true),
+        ("the destination of an RGB document", Rgb, red, false, &to_press, true),
+        ("the output intent", Cmyk, inks, false, &described, true),
+        ("the document's, the destination's and the output intent's", Cmyk, inks, true, &every, true),
+        ("an RGB document of RGB colors", Rgb, red, true, &plain, false),
+        ("an RGB document of grays", Rgb, Color::Gray { k: 0.5 }, true, &plain, false),
+        ("an RGB document of Lab colors", Rgb, lab, true, &plain, false),
+        ("an RGB document of CMYK colors", Rgb, inks, true, &plain, true),
+    ] {
+        let mut d = doc(mode, &[color]);
+        d.color_profiles.cmyk = own.then(|| PRESS.into());
+        let warnings = standard_pdf(&d, settings.clone()).warnings;
+        let named: Vec<&String> = warnings.iter().filter(|w| w.contains(PRESS)).collect();
+        assert_eq!(named, if warns { vec![WARNING] } else { vec![] }, "{what}");
+    }
+    assert!(cms::unregister_icc(PRESS));
+}
+
+/// An export of an RGB document names the document's CMYK profile for the CMYK colors and images that
+/// the file holds, those in opacity masks and on the hidden and non-printing layers it keeps included.
+/// Art that isn't written and an image that shows through the profile it embeds don't count.
+#[test]
+fn an_export_of_an_rgb_document_names_its_cmyk_profile_for_the_art_in_the_file() {
+    const PRESS: &str = "Export Test Press Of Art In The File";
+    let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let icc = vectorcraft_testkit::icc::without_tables(&full, &[b"A2B1", b"B2A1"]);
+    cms::register_icc(&icc, Some(PRESS.into())).unwrap();
+    let edited = |edit: &dyn Fn(&mut Document)| {
+        let mut d = doc(ColorMode::Rgb, &[Color::rgb(1.0, 0.0, 0.0)]);
+        d.color_profiles.cmyk = Some(PRESS.into());
+        edit(&mut d);
+        d
+    };
+    let add = |d: &mut Document, n: Node| {
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+    };
+    let square = |d: &mut Document| {
+        let look = Appearance::basic(Paint::solid(Color::cmyk(0.1, 0.2, 0.3, 0.4)), Paint::None, 0.0);
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 10.0, 70.0, 30.0)), look)
+    };
+    let symbol = |placed: bool| {
+        edited(&|d| {
+            let art = Arc::new(square(d));
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Chip".into(), art, dynamic: false });
+            if placed {
+                let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Chip".into(), xf: Affine::IDENTITY });
+                add(d, instance);
+            }
+        })
+    };
+    let hidden_layer = edited(&|d| {
+        let n = square(d);
+        add(d, n);
+        Arc::make_mut(&mut d.layers[0]).visible = false;
+    });
+    let non_printing_layer = edited(&|d| {
+        let n = square(d);
+        add(d, n);
+        let NodeKind::Layer { printable, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind else { panic!("a layer") };
+        *printable = false;
+    });
+    let hidden_object = edited(&|d| {
+        let mut n = square(d);
+        n.visible = false;
+        add(d, n);
+    });
+    let path_as_guide = edited(&|d| {
+        let mut n = square(d);
+        let NodeKind::Path { guide, .. } = &mut n.kind else { panic!("a path") };
+        *guide = true;
+        add(d, n);
+    });
+    let masked = edited(&|d| {
+        let mut n = Node::clone(&d.layers[0].children().unwrap()[0]);
+        n.id = d.alloc_id();
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(square(d), true)));
+        add(d, n);
+    });
+    let image = |icc: &[u8]| {
+        edited(&|d| {
+            let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 102, 255, 0]).unwrap();
+            d.images.insert("img".into(), inks.into_cmyk_tiff(Some(icc), None).unwrap());
+            let image = ImageObject {
+                key: "img".into(),
+                width: 1,
+                height: 1,
+                xf: Affine::scale(20.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+            n.extras_mut().embedded_profile = true;
+            add(d, n);
+        })
+    };
+    // A header that names a CMYK profile, without the rest of it.
+    let mut broken = [0; 128];
+    broken[16..20].copy_from_slice(b"CMYK");
+
+    let plain = json!({"compatibility": "1.5"});
+    let layers = json!({"compatibility": "1.5", "createLayers": true});
+    let non_printing = json!({"compatibility": "1.5", "includeNonPrinting": true});
+    for (what, doc, settings, warns) in [
+        ("a symbol that isn't placed", &symbol(false), &plain, false),
+        ("a placed symbol", &symbol(true), &plain, true),
+        ("a hidden object", &hidden_object, &layers, false),
+        ("a path made into a guide", &path_as_guide, &plain, false),
+        ("a hidden layer of a file with layers", &hidden_layer, &layers, true),
+        ("a hidden layer of a file without", &hidden_layer, &plain, false),
+        ("a layer that doesn't print, of a file with layers", &non_printing_layer, &layers, true),
+        ("a layer that doesn't print, which the file includes", &non_printing_layer, &non_printing, true),
+        ("a layer that doesn't print, which the file leaves out", &non_printing_layer, &plain, false),
+        ("an opacity mask", &masked, &plain, true),
+        ("an image in its own profile", &image(&full), &plain, false),
+        ("an image whose profile can't be used", &image(&broken), &plain, true),
+    ] {
+        let warnings = pdf(doc, settings.clone()).warnings;
+        assert_eq!(warnings.iter().any(|w| w.contains(PRESS)), warns, "{what}: {warnings:?}");
+    }
+    assert!(cms::unregister_icc(PRESS));
+}
+
 /// Next to DeviceCMYK colors, RGB colors stay ICC-based (a CMYK output intent leaves no room for
 /// DeviceRGB), and transparency groups of a CMYK document blend in DeviceCMYK.
 #[test]

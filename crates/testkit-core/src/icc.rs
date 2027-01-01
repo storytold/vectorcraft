@@ -1,5 +1,5 @@
-//! A hand-written ICC profile that converts through one lookup table (ICC.1:2022), for tests of how
-//! colors convert with a profile that has a table for some rendering intents only.
+//! ICC profiles with lookup tables for some rendering intents only (ICC.1:2022), for tests of how
+//! colors convert with them: a hand-written one, and any profile without some of its tables.
 
 /// The D50 white point, as s15Fixed16 numbers.
 const D50: [u32; 3] = [0x0000_F6D6, 0x0001_0000, 0x0000_D32D];
@@ -44,5 +44,18 @@ pub fn linear_rgb(table: &[u8; 4]) -> Vec<u8> {
     }
     icc.extend(lut);
     icc.extend(white);
+    icc
+}
+
+/// The profile `icc` without its lookup tables of the tags `tables`, such as `A2B2`. Their entries
+/// stay in its tag table under names that no reader looks for.
+pub fn without_tables(icc: &[u8], tables: &[&[u8; 4]]) -> Vec<u8> {
+    let mut icc = icc.to_vec();
+    let count = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    let (entries, _) = icc[132..132 + 12 * count].as_chunks_mut::<12>();
+    for table in tables {
+        let entry = entries.iter_mut().find(|entry| entry.starts_with(*table));
+        entry.unwrap_or_else(|| panic!("the profile has no {} table", table.escape_ascii()))[0] = b'x';
+    }
     icc
 }

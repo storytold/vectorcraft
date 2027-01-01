@@ -14,6 +14,7 @@ use vectorcraft_engine::cmd::fileio::{KEPT_LINKS, OLD_INK_COLORS};
 use vectorcraft_engine::store::MAX_PRESET_FILE;
 use vectorcraft_render::{RenderOptions, Renderer};
 use vectorcraft_testkit::fixtures::{exec, id_of, rect, select, session};
+use vectorcraft_testkit::icc::without_tables;
 
 /// Part of the warning about an embedded CMYK profile that can't be used.
 // test-lint: allow copied-message an integration test sees only the public API, and the crate keeps this text private
@@ -6613,13 +6614,11 @@ fn the_question_about_an_image_file_is_about_its_image() {
     // A header that reads as one of a known version, still without a transform.
     let mut empty = broken_cmyk_icc();
     empty[8] = 4;
-    // A press profile without its tables from Lab to inks, so an image's inks can't show through it.
-    let mut one_way = press.to_vec();
-    let tags = u32::from_be_bytes(one_way[128..132].try_into().unwrap()) as usize;
-    for tag in one_way[132..132 + tags * 12].as_chunks_mut::<12>().0.iter_mut().filter(|tag| tag.starts_with(b"B2A")) {
-        tag[0] = b'x';
-    }
-    assert!(one_way != *press && !cms::IccProfile::from_bytes(None, &one_way).unwrap().usable());
+    // An image's inks show through a press profile without its tables from Lab to inks, and not through
+    // one without its tables from inks to Lab.
+    let one_way = without_tables(&press, &[b"B2A0", b"B2A1", b"B2A2"]);
+    let colorless = without_tables(&press, &[b"A2B0", b"A2B1", b"A2B2"]);
+    assert_eq!([&one_way, &colorless].map(|icc| cms::IccProfile::from_bytes(None, icc).unwrap().usable()), [false; 2]);
     let [_, (_, one_way_jpeg), _] = magenta_cmyk_files(&one_way);
     let name_of = |icc: &[u8]| Some(cms::IccProfile::from_bytes(None, icc).unwrap().name);
     let (mismatch, missing) = (ProfileIssue::Mismatch, ProfileIssue::Missing);
@@ -6657,8 +6656,9 @@ fn the_question_about_an_image_file_is_about_its_image() {
         ("plain.tif", magenta_cmyk_tiff(None), Some((missing, Cmyk, None, "leave"))),
         ("broken.tif", magenta_cmyk_tiff(Some(&broken_cmyk_icc())), Some((missing, Cmyk, None, "leave"))),
         ("empty.tif", magenta_cmyk_tiff(Some(&empty)), Some((missing, Cmyk, None, "leave"))),
-        ("one-way.tif", magenta_cmyk_tiff(Some(&one_way)), Some((missing, Cmyk, None, "leave"))),
-        ("one-way.jpg", one_way_jpeg, Some((missing, Cmyk, None, "leave"))),
+        ("one-way.tif", magenta_cmyk_tiff(Some(&one_way)), Some((mismatch, Cmyk, name_of(&one_way), "discard"))),
+        ("one-way.jpg", one_way_jpeg, Some((mismatch, Cmyk, name_of(&one_way), "discard"))),
+        ("colorless.tif", magenta_cmyk_tiff(Some(&colorless)), Some((missing, Cmyk, None, "leave"))),
         ("see-through.tif", see_through, None),
         ("thumbnail.tif", after_a_thumbnail(untagged_tiff), Some((missing, Rgb, None, "assignWorking"))),
         ("wide-thumbnail.tif", after_a_thumbnail(green_tiff(&wide)), Some((mismatch, Rgb, name_of(&wide), "convert"))),
@@ -6916,8 +6916,9 @@ fn an_image_file_is_asked_about_when_color_settings_ask_since_it_was_read() {
 }
 
 /// A CMYK TIFF read while the CMYK policy is Preserve Embedded Profiles, and opened after Color
-/// Settings change, shows its inks through its own profile only while that policy stays. Its reply
-/// has only what the settings in force say of its profile, also of one that can't convert.
+/// Settings change, shows its inks through its own profile only while that policy stays, also through
+/// one that no color converts into. Its reply has only what the settings in force say of its profile,
+/// also of one that can't convert.
 #[test]
 fn a_cmyk_tiff_read_before_the_policy_changes_stops_showing_through_its_profile() {
     use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
@@ -6925,8 +6926,10 @@ fn a_cmyk_tiff_read_before_the_policy_changes_stops_showing_through_its_profile(
     let _g = settings();
     let _reset = ColorSettingsReset { profile: None, paths: vec![] };
     let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let one_way = without_tables(&icc, &[b"B2A0", b"B2A1", b"B2A2"]);
     let broken = broken_cmyk_icc();
-    for (name, tiff, usable) in [("tagged.tif", magenta_cmyk_tiff(Some(&icc)), true), ("unusable.tif", magenta_cmyk_tiff(Some(&broken)), false)] {
+    for (name, icc, usable) in [("tagged.tif", &icc[..], true), ("one-way.tif", &one_way, true), ("unusable.tif", &broken, false)] {
+        let tiff = magenta_cmyk_tiff(Some(icc));
         for (new, preserved) in [
             (json!({"cmykPolicy": "off"}), false),
             (json!({"cmykPolicy": "preserveNumbers"}), false),

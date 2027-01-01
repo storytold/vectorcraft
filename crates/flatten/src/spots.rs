@@ -703,7 +703,11 @@ impl Spots {
         // Without a profile that can be used, the amounts are in the working space.
         let in_source_space = icc.as_ref().and_then(|icc| {
             let working_space = cms.has_cmyk_icc(icc);
-            let embedded = std::cell::LazyCell::new(|| cms.with_cmyk_icc(icc).ok());
+            let embedded = std::cell::LazyCell::new(|| {
+                let own = cms.with_cmyk_icc(icc).ok()?;
+                let intent = own.separating_intent(cms.settings().intent)?;
+                Some((own, intent))
+            });
             image
                 .spots()
                 .filter(|p| !own(&p.name) && p.data.iter().any(|&v| v != 0))
@@ -716,7 +720,8 @@ impl Spots {
                         None => {
                             let [c, m, y, k] = p.cmyk;
                             let color = swatch.unwrap_or(Color::cmyk(c, m, y, k));
-                            cms.inks_in(embedded.as_ref()?, &color, cms.settings().intent)
+                            let (own, intent) = embedded.as_ref()?;
+                            cms.inks_in(own, &color, *intent)
                         }
                     };
                     Some((p.name.as_str(), amounts))

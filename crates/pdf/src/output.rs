@@ -48,6 +48,7 @@
 //!   own output intent: neither is written there. PDF/X files always have one: blank, the CMYK
 //!   profile in effect. A profile that also tags colours is embedded once, shared by both.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use craft::pdf::write::backend as krilla;
@@ -117,17 +118,30 @@ pub(crate) const CMYK_PROFILE_UNUSED: &str =
 const CMYK_PROFILE_UNEMBEDDABLE: &str = "a CMYK image's numbers were kept because its color profile could not be used for the selected conversion. \
     The source profile was omitted because this PDF version cannot embed it, so the colors may change";
 
-/// Krilla filters image profiles by ICC version during serialization. Use the same limits
-/// to detect when the fallback would write the original numbers without their color space.
-fn supports_image_icc(compatibility: Compatibility, icc: &[u8]) -> bool {
-    let Some(&[major, minor]) = icc.get(8..10) else { return false };
-    let minor = minor >> 4;
-    match compatibility {
-        Compatibility::Pdf13 | Compatibility::Pdf14 => major <= 2 && minor <= 2,
-        Compatibility::Pdf15 => major <= 4,
-        Compatibility::Pdf16 => major <= 4 && minor <= 1,
-        Compatibility::Pdf17 | Compatibility::Pdf20 => major <= 4 && minor <= 2,
-    }
+/// The warning for a PSD image with spot plates whose CMYK profile colors don't convert out of and into.
+pub(crate) const PSD_PROFILE_UNUSED: &str =
+    "the PSD's embedded CMYK profile could not be used: its inks are interpreted in the document's CMYK space";
+
+/// The warning that the CMYK output profile `name` lacks the colorimetric tables `tables`
+/// ([`cms::IccProfile::missing_output_tables`]); `None` when it has both.
+fn incomplete_profile(name: &str, tables: &[&str]) -> Option<String> {
+    let tables = Some(tables.join(" or ")).filter(|tables| !tables.is_empty())?;
+    Some(format!("the CMYK profile “{name}” has no {tables} table, which an output profile needs for the colorimetric intents"))
+}
+
+/// [`incomplete_profile`] of the CMYK space of `cms`.
+pub(crate) fn incomplete_cmyk_space(cms: &Cms) -> Option<String> {
+    let name = &cms.settings().cmyk;
+    incomplete_profile(cms::document_profile_name(name).unwrap_or(name), &cms.missing_cmyk_tables())
+}
+
+/// [`incomplete_profile`] of the profile `icc` that a CMYK image embeds. `None` when it has the table
+/// that takes inks to colors, the only one an image uses unless spot plates are mixed into it
+/// (`mixes`), and when it can't be used at all.
+pub(crate) fn incomplete_image_profile(icc: &[u8], mixes: bool) -> Option<String> {
+    let own = cms::IccProfile::from_bytes(None, icc).ok().filter(cms::IccProfile::converts_to_srgb)?;
+    let tables = own.missing_output_tables();
+    incomplete_profile(&own.name, &tables).filter(|_| mixes || tables.contains(&"A2B1"))
 }
 
 /// The destination colours are converted to.
@@ -188,6 +202,9 @@ pub(crate) struct ColorOut {
     own_cmyk_pixels: ByProfile<OwnCmyk>,
     /// Whether an image's CMYK profile is that of `device_icc`.
     intent_press: ByProfile<bool>,
+    /// The warnings for images' CMYK profiles without a colorimetric table
+    /// ([`incomplete_image_profile`]).
+    incomplete_images: ByProfile<Option<String>>,
     intent: Intent,
     /// The output intent and Trapped entries to write.
     catalog: Option<Catalog>,
@@ -240,6 +257,7 @@ impl Default for ColorOut {
             separated_cmyk_pixels: OnceLock::new(),
             own_cmyk_pixels: Mutex::default(),
             intent_press: Mutex::default(),
+            incomplete_images: Mutex::default(),
             intent,
             catalog: None,
             standard: Standard::None,
@@ -644,11 +662,29 @@ impl ColorOut {
         self.separates_cmyk_images
     }
 
+    /// The warnings for the CMYK output profiles without a colorimetric table that the layers `written`
+    /// of `doc` are written with ([`incomplete_cmyk_space`]), each once: the document's, when colors are
+    /// read in it ([`crate::print::reads_cmyk_profile`]), the destination's and the output intent's.
+    pub(crate) fn incomplete_profiles(&self, doc: &Document, written: vectorcraft_effects::WrittenLayers) -> Vec<String> {
+        let own = incomplete_cmyk_space(&self.source).filter(|_| crate::print::reads_cmyk_profile(doc, written));
+        let dest = self.dest.as_ref().filter(|d| d.model == Model::Cmyk).and_then(|d| incomplete_cmyk_space(&d.cms));
+        let intent = self.catalog.as_ref().and_then(|c| c.intent.as_ref()?.profile.as_ref()).filter(|(_, n)| *n == 4);
+        let intent = intent.and_then(|(name, _)| incomplete_cmyk_space(&self.source.with_source_profile(name, ProfileKind::Cmyk).ok()?));
+        let mut warnings = vec![];
+        for warning in [own, dest, intent].into_iter().flatten() {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+        warnings
+    }
+
     /// Recode both plain and masked CMYK images. When the destination keeps CMYK numbers, convert
     /// images with a different embedded profile using the selected intent, and separate the others
     /// again after [`Self::separate_images`] asked for it, except those that hold the plates of
     /// their file and, with [`InkReading::keep_inks`], those of opacity mask art. A failed transform
-    /// or invalid profile keeps the samples and adds a warning if the image is written. A
+    /// or invalid profile keeps the samples and adds a warning if the image is written, and so does a
+    /// profile without the table its inks are converted with ([`Self::cmyk_image_note`]). A
     /// destination that converts every CMYK image converts one with [`InkReading::own_profile`]
     /// from its own profile ([`Self::own_shown_pixels`]) and the others, one whose own profile
     /// can't be used included, from the document's. An image to convert whose inks can't be read is
@@ -671,6 +707,7 @@ impl ColorOut {
             Some((self.own_shown_pixels(d, &icc)?, icc))
         });
         let shared = if shown.is_none() { self.cmyk_pixels() } else { None };
+        let shown_note = shown.as_ref().and_then(|(_, icc)| self.cmyk_image_note(icc));
         let (shown, icc) = match shown {
             Some((pixels, icc)) => (pixels, Some(icc).filter(|icc| vectorcraft_doc::cmyk::valid_icc(icc, *b"CMYK"))),
             None => (None, (preserve.is_some() || self.image_icc && converting.is_none()).then(|| crate::images::cmyk_icc(blob)).flatten()),
@@ -684,7 +721,7 @@ impl ColorOut {
         let separated = if separate { self.separated_cmyk_pixels() } else { None };
         let cmyk = shared.or(own.as_ref().ok().and_then(Option::as_deref)).or(separated);
         let tag = self.cmyk_tag(icc.as_deref());
-        let profile_lost = own.is_err() && matches!(tag, CmykTag::Profile(icc) if !supports_image_icc(self.compatibility, icc));
+        let profile_lost = own.is_err() && matches!(tag, CmykTag::Profile(icc) if !self.supports_image_icc(icc));
         let tag = if malformed || profile_lost { CmykTag::Removed } else { tag };
         let mut recoded = crate::images::recode_cmyk(blob, size, compression, interpolate, cmyk, alpha, tag);
         // Inks in the destination's own profile need no conversion, but a TIFF whose inks can't be
@@ -697,8 +734,34 @@ impl ColorOut {
             CmykTag::Untagged => SourceProfiles::Untag,
             CmykTag::Removed => SourceProfiles::Remove,
         });
-        recoded.note = if profile_lost { Some(CMYK_PROFILE_UNEMBEDDABLE) } else { (malformed || own.is_err()).then_some(CMYK_PROFILE_UNUSED) };
+        recoded.note = if profile_lost {
+            Some(CMYK_PROFILE_UNEMBEDDABLE.into())
+        } else if malformed || own.is_err() {
+            Some(CMYK_PROFILE_UNUSED.into())
+        } else {
+            let used = matches!(own, Ok(Some(_))) || matches!(tag, CmykTag::Profile(icc) if self.supports_image_icc(icc));
+            shown_note.or_else(|| self.cmyk_image_note(icc.as_deref().filter(|_| used)?))
+        };
         recoded
+    }
+
+    /// Whether Krilla writes image tags of the version in the ICC header.
+    pub(crate) fn supports_image_icc(&self, icc: &[u8]) -> bool {
+        let Some(&[major, minor]) = icc.get(8..10) else { return false };
+        let minor = minor >> 4;
+        match self.compatibility {
+            Compatibility::Pdf13 | Compatibility::Pdf14 => major <= 2 && minor <= 2,
+            Compatibility::Pdf15 => major <= 4,
+            Compatibility::Pdf16 => major <= 4 && minor <= 1,
+            Compatibility::Pdf17 | Compatibility::Pdf20 => major <= 4 && minor <= 2,
+        }
+    }
+
+    /// The note on an image whose CMYK profile `icc` converts its inks or tags them: the profile is an
+    /// output profile without a colorimetric table ([`incomplete_image_profile`]). Images that share a
+    /// profile share the answer.
+    fn cmyk_image_note(&self, icc: &[u8]) -> Option<Cow<'static, str>> {
+        by_profile(&self.incomplete_images, icc, || incomplete_image_profile(icc, false)).map(Cow::Owned)
     }
 
     /// Source profile inclusion for CMYK images whose numbers are kept. Remove embedded JPEG
@@ -832,8 +895,8 @@ impl ColorOut {
                 }
                 self.source.with_cmyk_icc(icc).map(|own| {
                     let to = dest_icc.and_then(|dest| self.source.with_cmyk_icc(&dest).ok());
-                    // A profile without a table for the intent converts from the colors it shows,
-                    // as the document's CMYK colors do.
+                    // A profile with no table that converts with the intent converts from the colors
+                    // it shows, as the document's CMYK colors do.
                     let lut = to
                         .and_then(|to| own.cmyk_icc_lut(&to, self.intent))
                         .unwrap_or_else(|| CmykLut::build(|inks| d.cms.lab_to_cmyk(own.cmyk_display_lab(inks), self.intent)));

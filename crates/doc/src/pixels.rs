@@ -187,7 +187,9 @@ impl ImageBlob {
     /// is a PNG of each result's RGB with the alpha kept.
     /// Either one declares the resolution the file declares. If `use_embedded_profile` is set, the
     /// map sees the source's CMYK profile ([`Self::cmyk_icc_profile`]) as active when it converts
-    /// inks to another color model. `None` when the image can't be decoded, when there isn't enough
+    /// inks to another color model. Colors separate into that profile with the selected intent or
+    /// relative colorimetric. When neither intent works, colors separate with the active settings.
+    /// `None` when the image can't be decoded, when there isn't enough
     /// memory for a CMYK image's inks, or when nothing changed: a CMYK image whose inks all stay,
     /// or an RGB image that stays RGB with the same pixels.
     pub fn map_colors(&self, use_embedded_profile: bool, f: impl FnMut(Color) -> Color) -> Option<ImageBlob> {
@@ -241,10 +243,10 @@ impl ImageBlob {
             Err(_) => return Ok(Some(None)),
         };
         let profile = self.cmyk_icc_profile();
-        let own = profile.as_deref().filter(|_| use_embedded_profile).and_then(|icc| cms::active().with_cmyk_icc(icc).ok());
+        let own = profile.as_deref().filter(|_| use_embedded_profile).and_then(|icc| cms::active().for_recoloring_inks(icc).ok());
         let recolor = || self.map_inks(&inks, alpha.as_deref(), profile.as_deref(), f);
         Ok(Some(match own {
-            Some(own) => cms::with_active(Arc::new(own), recolor),
+            Some(own) => cms::with_active(own, recolor),
             None => recolor(),
         }))
     }
