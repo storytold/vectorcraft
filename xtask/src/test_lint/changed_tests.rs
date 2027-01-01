@@ -9,7 +9,8 @@
 //! tests other than `cfg(test)`. A new import, a comment and the code under test make no other test count.
 //!
 //! A test that an `#[ignore]` or a `cfg` in its own file keeps from running on this computer does not
-//! count. A test whose name a macro of the file writes is not found.
+//! count. A test whose name a macro of the file writes is not found. A change of the line `mod name;` and its
+//! attributes does not count for the tests in the file of that module.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -83,7 +84,8 @@ fn in_file(path: &str, src: &str, lines: Option<&BTreeSet<usize>>) -> Vec<String
 
 /// Whether nothing in `file` keeps the test `t` from running on this computer.
 fn runs_here(file: &File, t: &TestFn) -> bool {
-    let ignored = !words(&file.m, b"ignore", t.attr, t.fn_at).is_empty();
+    // In a `cfg_attr`, a comma is before the word. nextest leaves such a test out where its condition holds.
+    let ignored = words(&file.m, b"ignore", t.attr, t.fn_at).into_iter().any(|at| file.m[..at].trim_ascii_end().ends_with(b"["));
     !ignored && cfgs_at(&file.cfgs, t.fn_at).iter().all(|(pred, ..)| cfg_value(pred, &HERE) != Some(false))
 }
 
@@ -108,7 +110,8 @@ impl<'a> Helper<'a> {
 /// Those of the declarations `found` in `file` that are in its test code, without the tests. An `impl` has
 /// the names of the types and the traits in its header that this code declares.
 fn helpers<'a>(file: &File, mut found: Vec<Helper<'a>>) -> Vec<Helper<'a>> {
-    found.retain(|h| in_regions(&file.regions, h.from) && !file.tests.iter().any(|t| h.from <= t.fn_at && t.fn_at <= h.to));
+    // The region of an item with its own `cfg(test)` starts inside that attribute.
+    found.retain(|h| in_regions(&file.regions, h.header.0) &&!file.tests.iter().any(|t| h.from <= t.fn_at && t.fn_at <= h.to));
     let declared: HashSet<&[u8]> = found.iter().filter(|h| h.kind != "impl").flat_map(Helper::names).collect();
     for helper in &mut found {
         helper.names.retain(|name| declared.contains(name));
@@ -258,6 +261,31 @@ mod tests {
             assert_eq!(all(never), ["has_sides", "adds", "stays"], "{never}");
         }
         assert_eq!(all("all()"), ["has_sides", "adds", "stays", "is_for_another_system"]);
+    }
+
+    #[test]
+    fn a_helper_with_its_own_cfg_and_a_test_ignored_elsewhere_count() {
+        let src = "\
+#[cfg(test)]
+fn three() -> usize {
+    3
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[cfg_attr(any(), ignore)]
+    fn uses_three() {
+        assert_eq!(super::three(), 3);
+    }
+
+    #[test]
+    fn is_apart() {}
+}
+";
+        for line in [1, 3, 11] {
+            assert_eq!(in_file("crates/a/src/lib.rs", src, Some(&BTreeSet::from([line]))), ["uses_three"], "{line}");
+        }
     }
 
     /// A change that takes out the code before a module touches the line of its `cfg(test)`, and that counts
