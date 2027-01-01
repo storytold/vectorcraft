@@ -182,6 +182,32 @@ fn the_mode_ends_when_its_words_or_its_tool_change() {
     assert!(runs_on_canvas(&app), "the next tool chosen need not be the one before the Hand");
 }
 
+/// Type beside the words that is laid out again in new fonts is no change of the words: the mode goes on with them. It ends
+/// when that type is selected too.
+#[test]
+fn the_mode_goes_on_after_type_beside_its_words_was_laid_out_again() {
+    for selected in [false, true] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        select_words(&mut app);
+        let mut ids: Vec<u64> = app.session.doc().unwrap().selection.objects.iter().map(|id| id.0).collect();
+        let text = crate::testing::add_stand_in_type(&mut app, 400.0, 50.0);
+        if selected {
+            ids.push(text.0);
+        }
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        find(&mut app);
+        let found = state(&mut app);
+        assert_eq!(found["scanning"], json!(true), "{found}");
+
+        crate::testing::lay_type_out_again(&mut app);
+        app.poll_finished_work();
+        assert_eq!(runs_on_canvas(&app), !selected);
+        let after = state(&mut app);
+        assert_eq!(after["scanning"], json!(!selected), "{after}");
+        assert!(selected || after == found, "the mode went on with other words: {after}");
+    }
+}
+
 /// A search can end while the Zoom tool is chosen: that tool goes on, and the next one is the one the mode replaces.
 #[test]
 fn a_search_that_ends_with_a_view_tool_waits_for_another_tool() {
