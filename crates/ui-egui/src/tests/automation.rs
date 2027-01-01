@@ -1834,9 +1834,9 @@ fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
     app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
     app.run("artboard.new", json!({"x": 200, "y": 0, "width": 50, "height": 50})).unwrap();
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    app.run("file.saveAs", json!({"path": s(own.clone())})).unwrap();
+    app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
     later_frames(&mut app);
-    let boards = json!({"path": base.join("out/sheet.png"), "format": "png", "range": "all"});
+    let boards = json!({"path": base.join("out/sheet.png"), "format": "png", "useArtboards": true, "range": "all"});
     let files = app.run("file.exportAs", boards.clone()).unwrap()["files"].clone();
     let board = PathBuf::from(files[1].as_str().expect("a file per artboard"));
     std::fs::create_dir_all(base.join("out/images")).unwrap();
@@ -1861,6 +1861,7 @@ fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
         let _ = std::fs::remove_file(link);
         std::fs::hard_link(&own, link).unwrap();
         let reply = request(&mut app, &tx, "engine.execute", json!({"command": id, "params": params}));
+        close_messages(&mut app);
         let refused = reply["error"].as_str().is_some_and(|e| {
             if *id == "file.saveForWeb" {
                 e.starts_with(vectorcraft_engine::CHANGED_ON_DISK)
@@ -1877,6 +1878,7 @@ fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
     let reply = request(&mut app, &tx, "app.save", json!({"wait": true}));
     assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "an encoded save: {reply}");
     assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER, "an encoded save");
+    close_messages(&mut app);
     std::fs::write(&own, &saved).unwrap();
     for (id, params, link) in &exports {
         std::fs::remove_file(link).unwrap();

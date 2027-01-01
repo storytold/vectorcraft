@@ -431,7 +431,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             let replaced: Vec<&String> = named.iter().map(|(p, _)| p).filter(|p| asks.asks(exists.as_ref(), &path, &allowed, p)).collect();
             // The names are known only now. One that leads to the document's file is compared as that file until
             // it is written.
-            let own_files: Vec<OwnTarget> = named.iter().map(|(p, _)| own_file.reaching(p)).collect();
+            let own_files: Vec<OwnTarget> = named.iter().map(|(p, _)| own_file.for_file(p)).collect();
             // Before the first file is written, so that a refusal leaves no part of the export. The answer about
             // a file that is asked about decides on it.
             for ((p, _), own_file) in named.iter().zip(&own_files).filter(|((p, _), _)| !replaced.contains(&p)) {
@@ -2161,7 +2161,7 @@ impl OutputBatch {
     /// program wrote. The files are pushed in the order of `paths`, and each is compared again as it is written.
     pub(crate) fn check_own_file<'a>(&mut self, paths: impl Iterator<Item = &'a str>) -> Result<(), String> {
         for path in paths {
-            let own_file = self.own_file.reaching(path);
+            let own_file = self.own_file.for_file(path);
             own_file.check(path).map_err(|e| e.to_string())?;
             self.own_files.push(own_file);
         }

@@ -85,6 +85,13 @@ impl OwnTarget {
         target
     }
 
+    /// [`Self::reaching`] for the file at `path` alone, one of several that are written: without the other paths
+    /// that led to the file.
+    pub(super) fn for_file(&self, path: &str) -> Self {
+        let reached = self.compared_at(path).map(|file| (path.to_string(), file)).into_iter().collect();
+        Self { file: self.file.clone(), unasked: self.unasked, reached, approved: self.approved.clone() }
+    }
+
     fn file_at(&self, path: &str) -> Option<OwnFile> {
         self.file.get().filter(|file| file.is_at(path))
     }
@@ -352,6 +359,30 @@ mod tests {
                 Ok(()) => assert!(!automated, "automation's export replaces the file"),
                 Err(e) => assert!(automated && e.contains(vectorcraft_engine::CHANGED_ON_DISK), "automated: {automated}, {e}"),
             }
+        }
+    }
+
+    /// An export gives its files their names once they are encoded. Another program's file that by then has the place
+    /// of a hard link beside the export's path stays for automation, and a person's export goes on. Another file in
+    /// the folder is not compared.
+    #[test]
+    fn a_link_found_before_the_encoding_is_compared_once_the_files_have_names() {
+        let folder = vectorcraft_testkit::TempDir::new("own-target-beside");
+        let at = |name: &str| folder.join(name).to_string_lossy().into_owned();
+        let (own, link, other) = (at("own.svg"), at("sheet-2.png"), at("sheet-1.png"));
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), crate::Services::default()));
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        app.run("document.save", json!({"path": own})).unwrap();
+        for automated in [true, false] {
+            let _ = std::fs::remove_file(&link);
+            std::fs::hard_link(&own, &link).unwrap();
+            let target = crate::file_asks::as_automated(&mut app, automated, |app| before_files(app, &[at("sheet.png")]));
+            for path in [&link, &other] {
+                let _ = std::fs::remove_file(path);
+                std::fs::write(path, "another program's version").unwrap();
+            }
+            let refused = |path: &str| matches!(target.for_file(path).check(path), Err(vectorcraft_engine::EngineError::ChangedOnDisk));
+            assert_eq!((refused(&link), refused(&other)), (automated, false), "automated: {automated}");
         }
     }
 

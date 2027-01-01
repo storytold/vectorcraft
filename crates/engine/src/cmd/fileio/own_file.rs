@@ -674,7 +674,7 @@ mod tests {
         let folder = vectorcraft_testkit::TempDir::new("own-file-artboard-link");
         let (mut s, own) = saved(&folder).unwrap();
         s.execute("artboard.new", &json!({"x": 100, "y": 0, "width": 50, "height": 50})).unwrap();
-        let export = json!({"path": folder.join("sheet.png").to_string_lossy(), "format": "png", "range": "all"});
+        let export = json!({"path": folder.join("sheet.png").to_string_lossy(), "format": "png", "useArtboards": true, "range": "all"});
         let files = s.execute("document.export", &export).unwrap()["files"].clone();
         let [first, link] = [0, 1].map(|i| files[i].as_str().expect("a file per artboard").to_string());
         for path in [&first, &link] {
