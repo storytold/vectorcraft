@@ -1,0 +1,646 @@
+//! The `never-fetched` rule: a test that skips when its files are missing, and no workflow fetches them.
+//!
+//! A conformance test reads a suite that is not in the repository. Without the suite it prints
+//! `SKIPPED (no suite; run cargo xtask test262)` and passes. When no workflow runs that command, the test
+//! passes on every run and checks nothing.
+//!
+//! The rule reads the `print!`, `println!`, `eprint!` and `eprintln!` of test code whose text names a
+//! command of `cargo xtask`. It reports the message when no file in `.github/workflows` runs that command
+//! with the flags that the message writes right after it, and the code passes over its checks there. It does
+//! so when the block of the message goes on with a `return`, a `continue`, a `break` or a `None`, or when the
+//! function prints the message instead of running a check. A message does not count when the code after it in
+//! its block fails the test: an assertion, a `panic!` or an `Err`. The rule also leaves out a test that is
+//! ignored with a reason, because a person or a command starts it.
+//!
+//! `cargo xtask test-lint` reads all tests and all workflows on every run ([`all`]), so a change that takes
+//! the command out of a workflow is reported at the test that needs it. The rule does not know the commands
+//! that a script or `cargo xtask ci` runs inside itself, and it does not read a message that a constant holds.
+//! It takes each line of a here-document for a command.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use super::flow::{Callable, callables, called, holder, is_declared};
+use super::unseeded_random::is_workflow;
+use super::{
+    File, Hit, MAX_FILE, Rule, allows, block_marks, calls_at, checks_itself, command_word, deeper_lines, enclosing_open, fold_block, git_search,
+    ignored_with_reason, in_regions, is_allowed, is_assert_macro, is_helper_call, is_ident, is_scanned, literals_in, macro_args, macro_calls,
+    matching, open_quote, parallel, quoted_scalar, read_small, runs_instead, shell_code, shell_separators, shell_words, skip_ws, unescape, words,
+    workflow_code,
+};
+
+/// How a message names a command.
+const XTASK: &str = "cargo xtask";
+
+/// The macros that a test writes a message with.
+const PRINTS: &[&str] = &["print", "println", "eprint", "eprintln"];
+
+/// A command of `cargo xtask` with what comes after it: `["corpus", "--affinity"]`.
+type Run = Vec<String>;
+
+/// The messages in the tests of the repository that name a command which no workflow runs. `files` are the
+/// files of the repository.
+pub(super) fn all(root: &Path, files: &[String]) -> Result<Vec<Hit>, String> {
+    let mut runs = vec![];
+    for path in files.iter().filter(|path| is_workflow(path)) {
+        let text = read_small(root, path).ok_or_else(|| format!("{path}: cannot be read, or has more than {MAX_FILE} bytes"))?;
+        runs.extend(runs_of(&text));
+    }
+    let list = git_search(root, &["grep", "--untracked", "-l", "-z", "-F", "-e", XTASK, "--", "*.rs"])?;
+    let tests: Vec<&str> = list.split('\0').filter(|path| is_scanned(path)).collect();
+    let found = parallel::map(&tests, |path| read_small(root, path).map_or(vec![], |src| hits(path, &src, &runs)));
+    Ok(found.into_iter().flatten().collect())
+}
+
+/// The messages in the test code of `src` that name a command which is not in `runs`.
+fn hits(path: &str, src: &str, runs: &[Run]) -> Vec<Hit> {
+    let file = File::new(path, src);
+    let m = &file.m;
+    let exempt = allows(src, m);
+    let all = callables(m);
+    let mut hits = vec![];
+    for call in macro_calls(m, 0, m.len()).into_iter().filter(|call| PRINTS.contains(&call.name.as_str())) {
+        let Some((open, close)) = macro_args(m, call.at) else { continue };
+        let texts = literals_in(file.src, m, open, close);
+        let mut commands = texts.iter().flat_map(|text| named(&unescape(&String::from_utf8_lossy(text))));
+        let missing = commands.find(|command| !runs.iter().any(|run| has(run, command)));
+        let Some(missing) = missing.filter(|_| is_skip(&file, &all, call.at, close)) else { continue };
+        let note = format!("skips without files, and no workflow runs `{XTASK} {}`", missing.join(" "));
+        let mut hit = file.hit(call.at, Rule::NeverFetched, file.test_at(call.at), note);
+        hit.last = file.lines.of(close);
+        if !is_allowed(&exempt, hit.rule, hit.first, hit.last) {
+            hits.push(hit);
+        }
+    }
+    hits
+}
+
+/// Whether the message in `at..=close` is in test code and can be all that the code does about what is
+/// missing.
+fn is_skip(file: &File, all: &[Callable], at: usize, close: usize) -> bool {
+    let m = &file.m;
+    let by_hand = || file.tests.iter().any(|t| t.open <= at && at <= t.close && ignored_with_reason(file, t.attr, t.fn_at));
+    // The message can be all of the arm of a `match`.
+    let is_arm = m.get(skip_ws(m, close + 1)) == Some(&b',');
+    let block = enclosing_open(m, at);
+    let end = block.filter(|_| !is_arm).and_then(|open| matching(m, open)).unwrap_or(close);
+    in_regions(&file.regions, at)
+        && !checks_itself(m, close, end)
+        && words(m, b"Err", close, end).is_empty()
+        && !by_hand()
+        && skips_checks(file, all, at, close, end)
+}
+
+/// Whether the code passes over checks where it prints the message in `at..=close`, whose block ends at `end`: the
+/// block then leaves or gives `None`, or the function has a check that it runs instead of the message.
+fn skips_checks(file: &File, all: &[Callable], at: usize, close: usize, end: usize) -> bool {
+    let m = &file.m;
+    let block = enclosing_open(m, at);
+    let leaves = [b"return".as_slice(), b"continue", b"break", b"None"]
+        .into_iter()
+        .any(|word| words(m, word, close, end).into_iter().any(|exit| enclosing_open(m, exit) == block && !m[..exit].ends_with(b"r#")));
+    if leaves {
+        return true;
+    }
+    let Some(own) = holder(all, at) else { return false };
+    let (body, end) = all[own].body;
+    let helpers = HashSet::new();
+    calls_at(m, body + 1, end).into_iter().any(|(check, name, method)| {
+        holder(all, check) == Some(own)
+            && !is_declared(m, check)
+            && (name == "panic!"
+                || name.strip_suffix('!').is_some_and(is_assert_macro)
+                || is_helper_call(&name, method, &helpers)
+                || !method
+                    && !name.ends_with('!')
+                    && called(file, all, &name, check).into_iter().any(|callee| {
+                        let (from, to) = all[callee].body;
+                        checks_itself(m, from, to)
+                    }))
+            && runs_instead(m, body, at, check, false)
+    })
+}
+
+/// The commands that the text of a message names, each with the flags right after it.
+fn named(text: &str) -> Vec<Run> {
+    let command = |rest: &str| {
+        let mut command = Run::new();
+        for part in rest.split_whitespace() {
+            let word = word(part);
+            if word.is_empty() || word.starts_with('-') == command.is_empty() {
+                break;
+            }
+            let is_whole = word.len() == part.len();
+            command.push(word.to_owned());
+            // `corpus)` and `corpus,` end the command.
+            if !is_whole {
+                break;
+            }
+        }
+        command
+    };
+    text.match_indices(XTASK).map(|(at, _)| command(&text[at + XTASK.len()..])).filter(|command| !command.is_empty()).collect()
+}
+
+/// Whether `run` is the command of a message with all of its flags. A flag that ends with a `=` can have any value.
+fn has(run: &[String], command: &[String]) -> bool {
+    run.first() == command.first()
+        && command.iter().skip(1).all(|flag| if flag.ends_with('=') { run.iter().any(|word| word.starts_with(flag)) } else { run.contains(flag) })
+}
+
+/// The scripts in the workflow `text`, as YAML reads them: the lines of a `run: >-` are one line, and those of a
+/// `run: |` stay. They are the values of `run`, and of `command` and the keys that end in `-command`, with which a
+/// workflow gives a command to an action or to another workflow. Every other value is left out with the lines
+/// that it goes on in, such as a description or an `env` variable that has a command in it. A key without a
+/// value, such as `steps:`, has keys of its own in the lines under it. Only the value of `run:` can start there.
+fn scripts(text: &str) -> Vec<String> {
+    let (mut out, mut lines) = (vec![], text.lines().peekable());
+    while let Some(line) = lines.next() {
+        let code = workflow_code(line).trim_end();
+        let start = code.trim_start().trim_start_matches("- ").trim_start();
+        // `start` is a suffix of `code`, so this is the key's column.
+        let key = code.len() - start.len();
+        let Some((name, value)) = start.split_once(':') else { continue };
+        let name = name.trim_end();
+        if name.starts_with(['\'', '"']) || (!value.is_empty() && !value.starts_with(char::is_whitespace)) {
+            continue;
+        }
+        let value = value.trim_start();
+        // `steps: &steps` names the keys under it.
+        if (value.is_empty() || value.starts_with('&')) && name != "run" {
+            continue;
+        }
+        let body = deeper_lines(&mut lines, key);
+        if name != "run" && name != "command" && !name.ends_with("-command") {
+            continue;
+        }
+        match block_marks(value, key) {
+            Some((true, indent)) => out.push(fold_block(&body, indent)),
+            Some((false, _)) => out.push(body.join("\n")),
+            // A value without a mark can go on in the next lines too.
+            None => {
+                let joined = std::iter::once(value).chain(body).map(str::trim).collect::<Vec<_>>().join(" ");
+                out.push(quoted_scalar(&joined).unwrap_or(joined));
+            }
+        }
+    }
+    out
+}
+
+/// The commands of `cargo xtask` that the workflow `text` runs.
+fn runs_of(text: &str) -> Vec<Run> {
+    scripts(text).into_iter().flat_map(|script| runs_in(&without_expressions(&script))).collect()
+}
+
+/// The shell script with workflow expressions replaced by spaces.
+fn without_expressions(mut script: &str) -> String {
+    let mut code = String::new();
+    while let Some((before, rest)) = script.split_once("${{") {
+        let Some((_, after)) = rest.split_once("}}") else { break };
+        code.push_str(before);
+        code.push(' ');
+        script = after;
+    }
+    code.push_str(script);
+    code
+}
+
+/// The `cargo xtask` commands in a script, including commands in `$(…)`, `eval` and a shell's `-c` argument.
+fn runs_in(script: &str) -> Vec<Run> {
+    let script = shell_code(script);
+    let (code, inner) = without_substitutions(&script);
+    let mut runs: Vec<Run> = inner.into_iter().flat_map(runs_in).collect();
+    let mut from = 0;
+    for separator in shell_separators(&code) {
+        let command = code[from..separator.end].trim_end_matches(['|', '&', ';', '\n']);
+        read_command(command, &mut runs);
+        from = separator.end;
+    }
+    read_command(&code[from..], &mut runs);
+    runs
+}
+
+/// Adds the `cargo xtask` commands that one command of a pipeline runs to `runs`. A program such as `timeout` runs the
+/// command in its arguments, and `echo` and `printf` only print theirs.
+fn read_command(command: &str, runs: &mut Vec<Run>) {
+    if matches!(command_word(command).map(name_of), Some("echo" | "printf")) {
+        return;
+    }
+    let words = shell_words(command);
+    let Some(at) = words.iter().position(|word| name_of(word) == "cargo" || runs_scripts(name_of(word))) else { return };
+    let (program, args) = (name_of(words[at]), without_redirects(&words[at + 1..]));
+    if program == "cargo" {
+        runs.extend(xtask_run(&args));
+    } else if let Some(script) = script_argument(program, &args) {
+        runs.extend(runs_in(&script));
+    }
+}
+
+/// The arguments of a command without its redirections and their targets.
+fn without_redirects<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    let mut target = false;
+    let mut args = Vec::new();
+    for &word in words {
+        if std::mem::take(&mut target) {
+            continue;
+        }
+        let redirect = word
+            .match_indices(['<', '>'])
+            .find(|&(at, _)| open_quote(word, at).is_none() && word[..at].bytes().rev().take_while(|&c| c == b'\\').count().is_multiple_of(2));
+        if let Some((at, _)) = redirect {
+            let (arg, op) = word.split_at(at);
+            if !arg.bytes().all(|c| c.is_ascii_digit()) {
+                args.push(arg);
+            }
+            target = op.trim_start_matches(['<', '>', '&', '|']).is_empty();
+        } else {
+            args.push(word);
+        }
+    }
+    args
+}
+
+/// The script with each active `$(…)` replaced by a placeholder, and the code inside each one.
+fn without_substitutions(script: &str) -> (String, Vec<&str>) {
+    let (mut code, mut inner, mut from) = (String::new(), vec![], 0);
+    for (at, mark) in script.match_indices("$(") {
+        if at < from {
+            continue;
+        }
+        code.push_str(&script[from..at]);
+        from = at;
+        let quoted = open_quote(&code, code.len()).is_some_and(|quote| code.as_bytes()[quote] == b'\'');
+        let backslashes = code.bytes().rev().take_while(|&c| c == b'\\').count();
+        if quoted || !backslashes.is_multiple_of(2) {
+            continue;
+        }
+        let start = at + mark.len();
+        let Some(end) = closing(&script[start..]) else { continue };
+        let body = &script[start..start + end];
+        // `$((…))` is arithmetic.
+        if !body.starts_with('(') {
+            inner.push(body);
+        }
+        code.push('$');
+        from = start + end + 1;
+    }
+    code.push_str(&script[from..]);
+    (code, inner)
+}
+
+/// The closing `)` in the code after a `$(`. Nested substitutions start with their own quoting.
+fn closing(code: &str) -> Option<usize> {
+    let (mut depth, mut quote, mut escaped) = (0usize, None, false);
+    let mut outer = Vec::new();
+    let mut chars = code.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quote != Some('\'') => escaped = true,
+            '$' if quote != Some('\'') && chars.peek().is_some_and(|&(_, next)| next == '(') => {
+                chars.next();
+                outer.push((depth, quote));
+                (depth, quote) = (0, None);
+            }
+            c if quote == Some(c) => quote = None,
+            _ if quote.is_some() => {}
+            '\'' | '"' => quote = Some(c),
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ')' => {
+                let Some(previous) = outer.pop() else { return Some(at) };
+                (depth, quote) = previous;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The command and flags of a `cargo xtask` or `cargo run -p xtask` invocation.
+fn xtask_run(words: &[&str]) -> Option<Run> {
+    // `+stable` names a toolchain.
+    let start = words.iter().position(|word| !word.starts_with(['+', '-']))?;
+    let (first, rest) = words[start..].split_first()?;
+    let own = match *first {
+        "xtask" => rest,
+        "run" => {
+            let end = rest.iter().position(|word| *word == "--");
+            let options = &rest[..end.unwrap_or(rest.len())];
+            let package = options
+                .iter()
+                .position(|word| matches!(*word, "--package=xtask" | "--bin=xtask"))
+                .or_else(|| options.windows(2).position(|pair| matches!(pair, ["-p" | "--package" | "--bin", "xtask"])).map(|at| at + 1))?;
+            // Cargo options end at `--` when it is present.
+            &rest[end.unwrap_or(package) + 1..]
+        }
+        _ => return None,
+    };
+    let run: Run = own
+        .iter()
+        .map(|part| word(part.trim_start_matches(|c: char| !is_word(c))))
+        .filter(|part| !matches!(*part, "" | "--"))
+        .map(str::to_owned)
+        .collect();
+    (!run.is_empty()).then_some(run)
+}
+
+/// Whether the program can run a script that it gets as an argument ([`script_argument`]).
+fn runs_scripts(program: &str) -> bool {
+    matches!(program, "eval" | "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh" | "fish")
+}
+
+/// The script in the arguments `words`: the one that a shell gets with `-c`, or the words that `eval` runs together.
+fn script_argument(program: &str, words: &[&str]) -> Option<String> {
+    if program == "eval" {
+        return Some(words.iter().map(|word| unquoted(word)).collect::<Vec<_>>().join(" "));
+    }
+    shell_script(words).map(unquoted)
+}
+
+/// The script that a shell gets with `-c`: the first argument that is no option.
+fn shell_script<'a>(words: &[&'a str]) -> Option<&'a str> {
+    let (mut is_script, mut is_value) = (false, false);
+    for &word in words {
+        if std::mem::take(&mut is_value) {
+            continue;
+        }
+        if !word.starts_with(['-', '+']) {
+            return is_script.then_some(word);
+        }
+        let letters = if word.starts_with("--") { "" } else { word };
+        is_script |= letters.contains('c');
+        // The `o` of `-euo pipefail` takes the next word, as `--rcfile` does.
+        is_value = letters.contains(['o', 'O']) || matches!(word, "--rcfile" | "--init-file");
+    }
+    None
+}
+
+/// The text of a shell word without its outer quotes.
+fn unquoted(word: &str) -> String {
+    if let Some(text) = word.strip_prefix('\'').and_then(|text| text.strip_suffix('\'')) {
+        return text.to_owned();
+    }
+    let Some(text) = word.strip_prefix('"').and_then(|text| text.strip_suffix('"')) else { return word.to_owned() };
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some_and(|&next| matches!(next, '"' | '\\' | '$' | '`')) {
+            out.extend(chars.next());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The program in a shell word, including a path such as `"$HOME/.cargo/bin/cargo"`.
+fn name_of(word: &str) -> &str {
+    let word = word.trim_start_matches('(').trim_matches(['"', '\'']);
+    if word.contains(char::is_whitespace) { "" } else { word.rsplit('/').next().unwrap_or_default() }
+}
+
+/// The command or the flag that `part` starts with, with the value after a `=`: `--suite=affinity` in
+/// `--suite=affinity)`. A value that the code fills in (`--suite={suite}`) is left out.
+fn word(part: &str) -> &str {
+    &part[..part.find(|c: char| !is_word(c) && c != '=').unwrap_or(part.len())]
+}
+
+/// Whether the name of a command or a flag can have the letter.
+fn is_word(c: char) -> bool {
+    c == '-' || u8::try_from(c).is_ok_and(is_ident)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{finish, git, touches};
+    use super::{Run, all, hits, runs_of};
+
+    /// The commands that the workflow `text` runs.
+    fn ran(text: &str) -> Vec<String> {
+        runs_of(text).iter().map(|run| run.join(" ")).collect()
+    }
+
+    #[test]
+    fn the_commands_that_a_workflow_runs_are_read() {
+        for text in [
+            "      - run: cargo xtask corpus --affinity",
+            "          command: cargo xtask corpus --affinity",
+            "          command: 'cargo xtask corpus --affinity'",
+            "      lint-command: cargo xtask corpus --affinity",
+            "        run:\n          cargo xtask corpus\n          --affinity\n",
+            "    steps: &steps\n      - run: cargo xtask corpus --affinity\n",
+            "        run: \"cargo xtask corpus --affinity\"",
+            r#"        run: "set -e\ncargo xtask corpus --affinity""#,
+            "        run: 'cargo xtask corpus\n          --affinity'",
+            "        run: bash -euxc 'cargo xtask corpus --affinity'",
+            "        run: bash -c 'echo start; cargo xtask corpus --affinity'",
+            "        run: eval 'cargo xtask corpus --affinity'",
+            "        run: echo \"$(cargo xtask corpus --affinity)\"",
+            "        run: timeout 30m cargo xtask corpus --affinity",
+            "        run: timeout 30m /bin/bash -o pipefail -c 'cargo xtask corpus --affinity'",
+            "        run: bash --noprofile -euo pipefail -c 'cargo xtask corpus --affinity'",
+            "        run: env SUITE=all nice cargo xtask corpus --affinity",
+            "        run: |\n          case $SUITE in\n            affinity) cargo xtask corpus --affinity ;;\n          esac\n",
+            "        run: |\n          set -e\n          cargo xtask corpus --affinity\n          cargo test -p affinity",
+            "        run: |\n          cargo xtask corpus \\\n            --affinity\n",
+            // YAML makes one line of these.
+            "      - run: >-\n          cargo xtask corpus\n          --affinity\n",
+            "        with:\n          command: >\n            CARGO_TERM_COLOR=never\n            cargo xtask corpus\n            \
+                --affinity\n          targets: \"\"\n",
+            "        run: cargo xtask corpus\n          --affinity\n",
+            "        run: cargo xtask corpus --affinity # the files of the tests",
+            "        run: cargo build && CARGO_TERM_COLOR=never cargo xtask corpus --affinity && cargo test",
+            "        run: cargo run --quiet --locked -p xtask -- corpus --affinity",
+            "        run: cargo run --package=xtask --release -- corpus --affinity",
+            "        run: cargo run -p xtask corpus --affinity",
+            "        run: cargo +stable --quiet xtask corpus --affinity",
+            "        run: list=$(cargo xtask corpus --affinity)",
+            "        run: echo start; cargo xtask corpus --affinity",
+            "        run: (cd corpus && cargo xtask corpus --affinity)",
+            "        run: |\n          \"$HOME/.cargo/bin/cargo\" xtask corpus --affinity",
+        ] {
+            assert_eq!(ran(text), ["corpus --affinity"], "{text}");
+        }
+        for text in [
+            "run: cargo xtask corpus | grep -- --affinity",
+            "run: bash -c 'cargo xtask corpus' --affinity",
+            "run: bash -c 'cargo xtask corpus; echo --affinity'",
+            "run: echo \"$(cargo xtask corpus)\" --affinity",
+            "run: cargo xtask corpus 2> --affinity",
+        ] {
+            assert_eq!(ran(text), ["corpus"], "{text}");
+        }
+        let group = "command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group x tests";
+        assert_eq!(ran(group), ["ci group x tests"]);
+        let release = "run: if ! version=$(cargo run --quiet --locked -p xtask -- version release \
+                       \"$RUNNER_TEMP/releases\" 2> \"$RUNNER_TEMP/error\"); then";
+        let runs = runs_of(release);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].get(..2), Some(["version".to_owned(), "release".to_owned()].as_slice()));
+        assert_eq!(ran("  - run: cargo xtask test262\n  - run: cargo xtask version check \"$FOLDER\"\n"), ["test262", "version check FOLDER"]);
+        let blank =
+            "  - run: >\n      cargo xtask test262\n\n      cargo xtask corpus\n  - run: |\n      cargo xtask corpus\n      echo --affinity\n";
+        assert_eq!(ran(blank), ["test262", "corpus", "corpus"], "a blank line and the lines of a `|` block keep the commands apart");
+    }
+
+    #[test]
+    fn a_workflow_line_that_runs_no_command_gives_none() {
+        for text in [
+            "",
+            "      # run: cargo xtask test262",
+            "      - name: Run cargo xtask test262",
+            "    description: The command that fetches the files, such as cargo xtask test262",
+            "      - name: >-\n          Run\n          cargo xtask test262\n",
+            "    description: |\n      The suite comes from\n      cargo xtask test262\n",
+            "        env:\n          FETCH_HINT: cargo xtask test262",
+            "        env:\n          FETCH_HINT: |\n            cargo xtask test262\n",
+            "        env:\n          FETCH_HINT: >-\n            cargo xtask\n            test262\n",
+            "        env:\n          FETCH_HINT: cargo xtask\n            test262\n",
+            "        env:\n          FETCH_COMMAND: cargo xtask test262",
+            "      command:\n        description: What fetches the files, such as cargo xtask test262\n        required: true\n",
+            "        run: echo \"::error::run cargo xtask test262 first\"",
+            "        run: printf 'cargo xtask test262\\n'",
+            "        run: grep 'cargo xtask test262' README.md",
+            "        run: gh issue comment 1 --body \"run cargo xtask test262\"",
+            "        run: |\n          gh issue comment 1 --body \"Please\n          run cargo xtask test262\"",
+            "        run: note=\"run cargo xtask test262\"",
+            "        run: bash -c 'echo cargo xtask test262'",
+            "        run: grep -c 'cargo xtask test262' README.md",
+            "        run: echo '$(cargo xtask test262)'",
+            "        run: echo \"$(pwd) cargo xtask test262\"",
+            "      - \"xtask/src/test262.rs\"",
+            "        run: cargo build --locked -p xtask",
+            "        run: cargo run --locked -p xtask",
+            "        run: cargo test -p xtask -- test262",
+            "        run: cargo run -p fetch -- xtask test262",
+            "        run: cargo test -p js --test test262",
+        ] {
+            assert_eq!(ran(text), [""; 0], "{text}");
+        }
+    }
+
+    /// The commands that the test code `src` of the file `path` names while workflows run only `runs`.
+    fn missing(path: &str, src: &str, runs: &[&str]) -> Vec<String> {
+        let runs: Vec<Run> = runs.iter().map(|run| run.split(' ').map(str::to_owned).collect()).collect();
+        let named = |note: &str| note.split('`').nth(1).unwrap().to_owned();
+        hits(path, src, &runs).iter().map(|hit| named(&hit.note)).collect()
+    }
+
+    /// [`missing`] for a test with the body `body`.
+    fn in_test(body: &str, runs: &[&str]) -> Vec<String> {
+        missing("crates/js/tests/test262.rs", &format!("#[test]\nfn suite() {{\n{body}\n}}\n"), runs)
+    }
+
+    const SKIP: &str = "let Some(root) = suite_root() else {\n    println!(\"SKIPPED (no suite; run cargo xtask test262)\");\n    return;\n};\n\
+        assert_eq!(failures(&root), [\"\"; 0]);";
+
+    #[test]
+    fn a_skip_without_a_workflow_that_fetches_the_files_is_reported() {
+        for body in [
+            SKIP,
+            "let Ok(root) = suite_root() else {\n    eprintln!(\"no suite: `cargo xtask test262` fetches it\");\n    return Ok(());\n};\n\
+                assert!(root.exists());",
+            "for folder in folders() {\n    if !folder.exists() {\n        \
+                println!(\"run cargo xtask test262, then {folder:?} is there\");\n        continue;\n    }\n    \
+             assert_eq!(failures(&folder), 0);\n}",
+            "match suite_root() {\n    Some(root) => assert_eq!(failures(&root), 0),\n    None => println!(\"run cargo xtask test262\"),\n}",
+            "if let Some(root) = suite_root() {\n    assert_eq!(failures(&root), 0);\n} else {\n    \
+                print!(\"no suite; run \\\n        cargo xtask test262\\n\");\n}",
+            "let root = suite_root().or_else(|| {\n    eprint!(\"run cargo xtask test262\\n\");\n    None\n});\n\
+                assert!(root.is_none_or(|root| passes(&root)));",
+            "if let Some(root) = suite_root() {\n    assert_eq!(failures(&root), 0);\n    return;\n}\nprintln!(\"run cargo xtask test262\");",
+            "if root.exists() {\n    check_suite(&root);\n} else {\n    println!(\"run cargo xtask test262\");\n}",
+            "fn read_suite(root: &Path) { assert_eq!(failures(root), 0); }\n\
+             if root.exists() {\n    read_suite(&root);\n} else {\n    println!(\"run cargo xtask test262\");\n}",
+            "for root in roots() {\n    if root.exists() {\n        assert_eq!(failures(&root), 0);\n    } else {\n        \
+             println!(\"run cargo xtask test262\");\n    }\n}",
+        ] {
+            assert_eq!(in_test(body, &["ci checks", "test26", "corpus --affinity test262"]), ["cargo xtask test262"], "{body}");
+            assert_eq!(in_test(body, &["ci checks", "test262"]), [""; 0], "{body}");
+        }
+        let bare = format!("#[test]\n#[ignore]\nfn suite() {{\n{SKIP}\n}}\n");
+        assert_eq!(missing("crates/js/tests/test262.rs", &bare, &[]), ["cargo xtask test262"], "ignored without a reason");
+    }
+
+    #[test]
+    fn a_workflow_has_to_run_the_command_with_the_flags_of_the_message() {
+        let helper = "pub fn corpus() -> Option<PathBuf> {\n    let root = folder();\n    if root.exists() {\n        return Some(root);\n    }\n    \
+            eprintln!(\"no corpus: run `cargo xtask corpus --affinity` (or cargo xtask corpus)\");\n    None\n}\n";
+        let of = |runs: &[&str]| missing("crates/affinity/tests/support/corpus.rs", helper, runs);
+        assert_eq!(of(&["corpus --affinity"]), [""; 0]);
+        assert_eq!(of(&["corpus --locked --affinity"]), [""; 0]);
+        assert_eq!(of(&["corpus", "corpus --scripts"]), ["cargo xtask corpus --affinity"]);
+        assert_eq!(of(&[]), ["cargo xtask corpus --affinity"], "one hit for a message that names two commands");
+
+        let exact = helper.replace("--affinity", "--suite=affinity");
+        let any = helper.replace("--affinity", "--suite={suite}");
+        let notes = |src: &str, workflow: &str| {
+            hits("crates/affinity/tests/support/corpus.rs", src, &runs_of(workflow)).into_iter().map(|hit| hit.note).collect::<Vec<_>>()
+        };
+        let matched = "run: cargo xtask corpus --suite=affinity";
+        assert_eq!(notes(&exact, matched), [""; 0]);
+        for workflow in ["run: cargo xtask corpus --suite=other", "run: cargo xtask corpus"] {
+            assert_eq!(notes(&exact, workflow), ["skips without files, and no workflow runs `cargo xtask corpus --suite=affinity`"]);
+        }
+        assert_eq!(notes(&any, matched), [""; 0]);
+    }
+
+    #[test]
+    fn a_message_that_is_no_silent_skip_is_not_reported() {
+        for body in [
+            "let command = \"cargo xtask test262\";\nrun(command);",
+            "if !root.exists() {\n    eprintln!(\"run cargo xtask test262\");\n    assert!(!required);\n    return;\n}",
+            "eprintln!(\"run cargo xtask test262\");\nassert!(root.exists());",
+            "if !root.exists() {\n    eprintln!(\"run cargo xtask test262\");\n    return Err(\"no suite\".into());\n}",
+            "assert!(root.exists());\nprintln!(\"to write the table, run cargo xtask tables\");",
+            "if failures > 0 {\n    eprintln!(\"run cargo xtask test262\");\n}\nassert_eq!(failures, 0);",
+            "println!(\"run cargo xtask test262\");\nfor root in roots() {\n    if !root.exists() { continue; }\n    read_suite(&root);\n}",
+        ] {
+            assert_eq!(in_test(body, &[]), [""; 0], "{body}");
+        }
+        for message in ["SKIPPED (no suite)", "SKIPPED (no suite; see cargo xtask --help)", "SKIPPED (no suite; see the commands of cargo xtask)"] {
+            let body = format!("let Some(root) = suite_root() else {{\n    println!(\"{message}\");\n    return;\n}};");
+            assert_eq!(in_test(&body, &[]), [""; 0], "{body}");
+        }
+        let allowed = "let Some(root) = suite_root() else {\n    \
+                       // test-lint: allow never-fetched the files of this suite are not public\n    \
+                       println!(\"SKIPPED (run cargo xtask test262)\");\n    return;\n};";
+        assert_eq!(in_test(allowed, &[]), [""; 0], "{allowed}");
+        let file = "crates/js/tests/test262.rs";
+        let by_hand = format!("#[test]\n#[ignore = \"a person starts it\"]\nfn suite() {{\n{SKIP}\n}}\n");
+        assert_eq!(missing(file, &by_hand, &[]), [""; 0], "ignored with a reason");
+        let shipped = format!("pub fn suite() {{\n{SKIP}\n}}\n");
+        assert_eq!(missing("crates/js/src/lib.rs", &shipped, &[]), [""; 0], "no test code");
+        assert_eq!(missing(file, &shipped, &[]), ["cargo xtask test262"], "the same function in a test file");
+    }
+
+    #[test]
+    fn a_command_that_leaves_the_workflows_is_reported_at_the_test() {
+        let repo = tempfile::Builder::new().prefix("test-lint-never-fetched-").tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "--quiet"]).unwrap();
+        let write = |path: &str, text: &str| {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), text).unwrap();
+        };
+        let found = || all(root, &crate::repo_files(root).unwrap()).unwrap();
+        let (test, workflow) = ("crates/js/tests/test262.rs", ".github/workflows/js.yaml");
+        write(test, &format!("#[test]\nfn suite() {{\n{SKIP}\n}}\n"));
+        write("docs/development.md", "The suite comes with `cargo xtask test262`.\n");
+        write(workflow, "jobs:\n  js:\n    steps:\n      - run: cargo xtask test262\n      - run: cargo test -p js\n");
+        assert_eq!(found(), []);
+        write(workflow, "jobs:\n  js:\n    steps:\n      - run: cargo test -p js\n");
+        let hits = found();
+        let shown: Vec<_> = hits.iter().map(|hit| (hit.path.as_str(), hit.line, hit.test.as_str(), hit.note.as_str())).collect();
+        assert_eq!(shown, [(test, 4, "suite", "skips without files, and no workflow runs `cargo xtask test262`")]);
+        assert!(touches(&hits[0], Some(&[4].into())));
+        let failed = finish(&hits, 0, 1, "main").unwrap_err();
+        assert!(failed.contains("never-fetched: run the command in a workflow"), "{failed}");
+        let gone = all(root, &[".github/workflows/gone.yml".to_owned()]).unwrap_err();
+        assert!(gone.starts_with(".github/workflows/gone.yml: cannot be read"), "{gone}");
+    }
+}

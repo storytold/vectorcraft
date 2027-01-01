@@ -1691,7 +1691,8 @@ fn text_is_spaced_by_its_advances() {
         let n = s.chars().count();
         let dx: Vec<i32> = (0..n).map(|i| if i + 1 == n { 1000 } else { 500 }).collect();
         let records = vec![(82, arial()), (37, le(&[2])), (84, text_out(1000, s, &dx))];
-        let t = first_text(&import(&hand_emf(5000, 3000, &records)).unwrap().document);
+        let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+        let t = first_text(&back.document);
         let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
         let x = laid.glyphs.iter().find(|g| g.byte == s.len() - 1).map(|g| (t.xf * g.origin).x).unwrap();
         let want = 10.0 + 5.0 * (n - 1) as f64;
@@ -1723,7 +1724,8 @@ fn text_is_spaced_by_its_advances() {
     // Advances between the "fi" ligature's and the separate letters' (3.64, 3.08 and 5.26 mm), where
     // the ligature forms at one tracking and breaks at the next: the "x" starts at 16.72 mm.
     let records = vec![(82, font_of("Source Serif 4", false)), (37, le(&[2])), (84, text_out(1000, "fix", &[364, 308, 526]))];
-    let t = first_text(&import(&hand_emf(5000, 3000, &records)).unwrap().document);
+    let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+    let t = first_text(&back.document);
     let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let x = laid.glyphs.iter().find(|g| g.byte == 2).map(|g| (t.xf * g.origin).x).unwrap();
     let (_, end) = glyph_xs(&t);
@@ -1737,7 +1739,8 @@ fn text_is_spaced_by_its_advances() {
     // A leading NUL's advance counts in the line's width: right aligned at 50 mm, the 10 mm NUL
     // starts at 10 mm and "Hi" at 20 mm.
     let records = vec![(22, le(&[2])), (82, arial()), (37, le(&[2])), (84, text_out(5000, "\0Hi", &[1000, 2000, 1000]))];
-    let t = first_text(&import(&hand_emf(5000, 3000, &records)).unwrap().document);
+    let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+    let t = first_text(&back.document);
     assert_eq!(t.plain_text(), "Hi");
     let (xs, end) = glyph_xs(&t);
     assert!((xs[0] - 20.0 * mm).abs() < 0.01 && (end - 50.0 * mm).abs() < 0.01, "{xs:?} {end}");
@@ -1821,7 +1824,8 @@ fn wmf_text_is_spaced_by_its_advances() {
     text.extend(b"Hi");
     text.extend(le16(&[400, 200]));
     let records = vec![(0x02FB, font), (0x012D, le16(&[0])), (0x0A32, text)];
-    let t = first_text(&import(&hand_wmf(4000, 1000, &records)).unwrap().document);
+    let back = import(&hand_wmf(4000, 1000, &records)).unwrap();
+    let t = first_text(&back.document);
     assert_eq!(t.plain_text(), "Hi");
     let (xs, end) = glyph_xs(&t);
     assert_eq!(xs.len(), 2);
