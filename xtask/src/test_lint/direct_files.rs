@@ -585,6 +585,7 @@ mod tests {
     /// A call of a writer that is missing from the list would pass without a check.
     #[test]
     fn every_writer_that_the_format_crate_exports_is_on_the_list() {
+        // test-lint: allow reads-source the list names the functions that the crate exports
         let src = std::fs::read_to_string(crate::root().join("crates/format/src/lib.rs")).unwrap();
         let exports = src.split("pub use atomic::").skip(1).filter_map(|rest| rest.split_once(';'));
         let names = exports.flat_map(|(names, _)| names.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')));
