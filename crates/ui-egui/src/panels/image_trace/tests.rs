@@ -245,6 +245,27 @@ fn scroll_to_last_setting(panel: &mut Panel) {
     panic!("the settings still scroll after ten turns of the wheel");
 }
 
+/// Regression: between 200 and 300 points wide the panel measured its settings again in every third frame and drew
+/// without a pause, which also kept a screen reader waiting for the window's accessibility tree.
+#[test]
+fn a_settled_panel_runs_one_pass_a_frame_and_asks_for_no_other() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.ui.image_trace_advanced = true;
+    let mut panel = panel_over(app);
+    for width in [220.0, 260.0, 300.0, 360.0] {
+        panel.room(egui::vec2(width, 460.0));
+        for _ in 0..8 {
+            panel.frame();
+        }
+        let before = panel.ctx().cumulative_pass_nr();
+        for _ in 0..6 {
+            panel.frame();
+        }
+        assert_eq!(panel.ctx().cumulative_pass_nr() - before, 6, "a panel {width} wide runs one pass a frame");
+        assert!(!panel.next_frame_asked(), "a panel {width} wide asks for no frame");
+    }
+}
+
 #[test]
 fn preview_trace_and_expand_stay_reachable_in_a_compact_panel() {
     let mut app = traced_app();
