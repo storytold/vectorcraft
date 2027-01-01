@@ -5,8 +5,8 @@ download-sizes.yml runs this after each scheduled run of release.yml, with GH_TO
 RUN_ID (empty for the newest night), LIMIT_PERCENT and GITHUB_STEP_SUMMARY. A scheduled run makes no release, so
 the sizes are those of the run's artifacts, one for each platform. It adds a table to the job summary, and ends
 with exit code 1 when an artifact's growth since the last published release passed a multiple of the limit that it
-had not passed the night before. When GitHub no longer lists the artifacts of the release's build, it warns, and the
-growth since the night before counts.
+had not passed the night before. The last release is the one with the highest version. When GitHub lists no artifact
+of the release's build for a platform, it warns, and the growth of that platform since the night before counts.
 """
 import json
 import math
@@ -16,14 +16,11 @@ import subprocess
 import sys
 
 from raise_version import FILES
+from release_sizes import CheckError, order, read_releases
 
 PREFIX = "release-"
 RUNS = "actions/workflows/release.yml/runs"
 NIGHT_BEFORE = "the night before"
-
-
-class CheckError(Exception):
-    """The sizes could not be compared."""
 
 
 def read(repository, path):
@@ -51,21 +48,34 @@ def nights(repository, run):
     return sizes(repository, this), sizes(repository, before) if before else {}
 
 
+def last_tag(repository):
+    """The tag of the published release with the highest version. Pre-releases do not count."""
+    tags = [release["tag_name"] for release in read_releases(repository) if not release["draft"] and not release["prerelease"]]
+    last = max(filter(order, tags), key=order, default=None)
+    if last is None:
+        raise CheckError("no published release has a version that is not a pre-release")
+    return last
+
+
 def last_release(repository):
     """The tag of the last published release, and the sizes of the installers that were built for it, by a push or by
-    hand. There are none when GitHub no longer lists them."""
+    hand. A platform is missing when GitHub lists no installers for it."""
     def builds(commit):
         return read(repository, f"{RUNS}?branch=release&head_sha={commit['sha']}&per_page=50")["workflow_runs"]
 
-    tag = read(repository, "releases/latest")["tag_name"]
+    tag = last_tag(repository)
     commit = read(repository, f"commits/{tag}")
     runs = builds(commit)
     only_version = {file["filename"] for file in commit["files"]} <= set(FILES)
     if not runs and only_version and len(commit["parents"]) == 1:
         # release_source.py tags a commit of its own, which sets the version. The build ran for its parent.
         runs = builds(commit["parents"][0])
-    # A run that failed can lack some platforms. Builds of one commit differ by 0.1 % at most, whatever version they have.
-    return tag, max((sizes(repository, run["id"]) for run in runs), key=len, default={})
+    # A run that failed can lack some platforms, which another run can have. Builds of one commit differ by 0.1 % at most,
+    # whatever version they have. The run with the most platforms counts first, and the newest of those with equally many.
+    built = {}
+    for found in sorted((sizes(repository, run["id"]) for run in reversed(runs)), key=len):
+        built |= found
+    return tag, built
 
 
 def growth(size, old):
@@ -83,20 +93,26 @@ def passed(change, limit):
 
 
 def compare(now, before, since, first, limit):
-    """The report's lines, and the messages for what passed another multiple of `limit` percent this night. The growth
-    counts from `first`, which has the sizes of the build named `since`."""
+    """The report's lines, the messages for what passed another multiple of `limit` percent this night, the platforms
+    whose growth counts from `before`, and those that have no earlier size. The growth of the others counts from
+    `first`, which has the sizes of the build named `since`."""
     columns = {NIGHT_BEFORE: before, since: first}
     lines = ["## Download sizes", "", "| Installers for | Size |" + "".join(f" Since {name} |" for name in columns)]
     lines.append("|---|---:|" + "---:|" * len(columns))
-    errors = []
+    errors, unlisted, unknown = [], [], []
     for name, size in sorted(now.items()):
-        old = first.get(name)
+        build, old = since, first.get(name)
+        if not old and before.get(name):
+            build, old = NIGHT_BEFORE, before[name]
+            unlisted.append(name)
+        elif not old:
+            unknown.append(name)
         change = growth(size, old)
         lines.append(f"| {name} | {size / 1e6:.1f} MB |" + "".join(f" {shown(growth(size, olds.get(name)))} |" for olds in columns.values()))
         if passed(change, limit) > passed(growth(before.get(name), old), limit):
-            grew = f"The installers for {name} grew from {old:,} bytes in {since} to {size:,} bytes ({change:+.1f} %)"
+            grew = f"The installers for {name} grew from {old:,} bytes in {build} to {size:,} bytes ({change:+.1f} %)"
             errors.append(f"{grew}. This is reported at each further {limit:g} %.")
-    return lines, errors
+    return lines, errors, unlisted, unknown
 
 
 def check(repository, run, limit):
@@ -112,12 +128,16 @@ def check(repository, run, limit):
         if not first:
             print(f"::warning title=Download sizes::GitHub no longer lists the installers built for {since}, so the growth counts from {NIGHT_BEFORE}.")
             since, first = NIGHT_BEFORE, before
-        lines, errors = compare(now, before, since, first, limit)
+        lines, errors, unlisted, unknown = compare(now, before, since, first, limit)
     except CheckError as error:
         print(f"::error title=Download sizes::{error}")
         return 1
     report = "\n".join(lines) + "\n"
     print(report)
+    if unlisted:
+        print(f"::warning title=Download sizes::GitHub lists no installers for {', '.join(unlisted)} built for {since}, so their growth counts from {NIGHT_BEFORE}.")
+    if unknown:
+        print(f"::warning title=Download sizes::There is no earlier size for {', '.join(unknown)}, so this night's growth was not checked there.")
     for message in errors:
         print(f"::error title=Download sizes::{message}")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
