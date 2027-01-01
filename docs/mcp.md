@@ -16387,7 +16387,7 @@ each ink that either has. Between two gradients, and where the ink amounts below
 leaves out an ink that it would lower at a point along the edge, and it always leaves out such a spot ink. A gradient that has RGB or
 Lab stops without a spot swatch, or that is Perceptual or mixed around the hue wheel, spreads with its own colors. These traps do not keep clear of
 objects below the one they lie on. A command that makes no trap fails and leaves the document as it was. The error is "no
-edges of different colours meet" when they don't. When they do, or are too many to find out, it says that a trap is not
+edges of different colours meet" when they don't. When they do, or are too many or too complex to find out, it says that a trap is not
 needed there, is too thin (less than 0.01 pt) or is not known to add ink, or that one of the fills has Registration or is a
 freeform or contour gradient. With a `tintReduction` of 0 it says instead that a trap adds no ink. When fewer than two of the
 selected objects have a fill that makes traps, the error asks for two or more and names the fills that do not count.
