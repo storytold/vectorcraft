@@ -41,10 +41,11 @@ struct NestedPathEffect {
 }
 
 /// The note for a group with clipping paths in a compound path that an effect keeps whole ([`Reader::holds_grouped_clip`]).
-const GROUP_NOT_CLIPPED: &str = "some groups with clipping paths in a compound path don't clip, because an effect applies to the whole group";
+pub(super) const GROUP_NOT_CLIPPED: &str =
+    "some groups with clipping paths in a compound path don't clip, because an effect applies to the whole group";
 
 /// The note for one whose effects would have too many copies ([`Reader::take_grouped_clips`]).
-const GROUP_EFFECTS_NOT_COPIED: &str =
+pub(super) const GROUP_EFFECTS_NOT_COPIED: &str =
     "some groups with clipping paths in a compound path don't clip, because their effects on each object are more than can be read";
 
 /// The note for one that several clipping paths clip where they can't be read as one path ([`Reader::joined_stack`]).
@@ -83,10 +84,10 @@ pub(super) const FRAME_TRANSPARENCY: &str =
     "the frame of some type has a transparency of its own that its fill and stroke can't keep beside the type's: it shows differently";
 
 /// The note for a text frame in a symbol painted with a pattern whose place in the symbol isn't known.
-const SYMBOL_FRAME_PATTERN: &str = "the pattern on the frame of some type in a symbol is left out";
+pub(super) const SYMBOL_FRAME_PATTERN: &str = "the pattern on the frame of some type in a symbol is left out";
 
 /// The note for type that ends a clipping group in groups whose place it can't take ([`Reader::ungrouped_type`]).
-const TYPE_UNCLIPPED: &str =
+pub(super) const TYPE_UNCLIPPED: &str =
     "some type in a group that has a style, or an opacity mask beside another, doesn't clip the art it is a clipping mask of";
 
 /// The note for type that takes the place of its group when both have a blending mode.
@@ -6640,7 +6641,7 @@ pub(super) const CLIPS_COMBINED: &str =
     "clipping masks with more clipping paths than objects can be nested were each read as one clipping path, the area the paths all cover";
 
 /// The note for paths of [`Reader::spare_clips`] that don't clip.
-const PATHS_NOT_CLIPPED: &str =
+pub(super) const PATHS_NOT_CLIPPED: &str =
     "some clipping paths beside type in a compound path, or in wraparound text, don't clip all they should: there are too many to nest";
 
 /// The error for clipping paths too many to nest that can't be read as one.

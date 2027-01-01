@@ -119,6 +119,12 @@ pub(in super::super) fn on_header_artboard(page: &mut Imported, ps: &[u8], space
 /// Most bytes of ink names that [`restore_ink_names`] gives a page's colors: each holds a copy.
 const MAX_RESTORED_NAMES: usize = 256 << 20;
 
+/// The warning when spot inks may keep names that the file's page shortens ([`restore_page_ink_names`]).
+pub(super) const INK_NAMES_SHORT: &str = "some spot inks may keep their shortened names: not all custom colors of the file could be read";
+
+/// The warning when colors lose the link to their ink ([`restore_ink_names`]).
+pub(super) const INK_LINKS_LOST: &str = "some colors lost the link to their spot ink: the ink names take too much memory";
+
 /// Give the spot inks of `page`, whose names the file's page shortens to `limit`, the full names the
 /// private data `data` has for them ([`restore_ink_names`]). If the custom color list fills up or a
 /// name cannot be read, the inks keep their names and a warning appears if a spot ink's name may be
@@ -130,7 +136,7 @@ fn restore_page_ink_names(page: &mut Imported, data: &[u8], names: ai::NameEncod
     if let Some(inks) = ai::shortened_inks(data, names, limit) {
         restore_ink_names(page, &inks, MAX_RESTORED_NAMES);
     } else {
-        page.warnings.push("some spot inks may keep their shortened names: not all custom colors of the file could be read".into());
+        page.warnings.push(INK_NAMES_SHORT.into());
     }
 }
 
@@ -175,7 +181,7 @@ fn restore_ink_names(page: &mut Imported, inks: &HashMap<String, String>, mut ro
         vectorcraft_doc::swatches::map_shared_solid_paints(stroke, &mut restore);
     }
     if lost_links {
-        page.warnings.push("some colors lost the link to their spot ink: the ink names take too much memory".into());
+        page.warnings.push(INK_LINKS_LOST.into());
     }
 }
 

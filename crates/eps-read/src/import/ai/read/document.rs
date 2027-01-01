@@ -1627,6 +1627,13 @@ pub fn bindings_note(skipped: usize) -> Option<String> {
     })
 }
 
+/// What the note of [`bindings_note`] starts with.
+pub(super) const BINDINGS_UNREAD: &str = "the file's variable bindings weren't all read";
+/// What both notes of [`VariableRead::note`] start with.
+pub(super) const VARIABLES_UNREAD: &str = "the file's variable library";
+/// What the note of the objects read as their drawn look ([`Reader::drawn_looks`]) starts with.
+pub(super) const DRAWN_LOOKS: &str = "objects with several fills or strokes, variable-width strokes, effects or brushes came in as their drawn look";
+
 impl VariableRead {
     /// The import's note about what of the library wasn't read: nothing when all of it was.
     pub fn note(&self) -> Option<String> {
@@ -3320,10 +3327,7 @@ impl<'a> Reader<'a> {
         warnings.extend(untagged);
         self.drawn_looks += self.pattern_looks.values().sum::<usize>();
         if self.drawn_looks > 0 {
-            warnings.push(format!(
-                "objects with several fills or strokes, variable-width strokes, effects or brushes came in as their drawn look ({}): their appearance isn't editable yet",
-                self.drawn_looks
-            ));
+            warnings.push(format!("{DRAWN_LOOKS} ({}): their appearance isn't editable yet", self.drawn_looks));
         }
         let variables = std::mem::take(&mut self.variables);
         warnings.extend(variables.note());

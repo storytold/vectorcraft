@@ -163,10 +163,12 @@ impl SeriesInks {
             if on_page || kept_on_page {
                 return on_page != kept_on_page;
             }
-            if let (Some(a), Some(b)) = (&g.geom, &kept.geom) {
-                return !follow_alike(g.gradient.kind, a, b);
+            // The marks draw a negative aspect ratio as its size, so the series is compared with that.
+            let placed = |g: &GradientPaint| g.geom.map(|geom| geom.drawn_as(g.gradient.kind));
+            if let (Some(a), Some(b)) = (placed(g), placed(kept)) {
+                return !follow_alike(g.gradient.kind, &a, &b);
             }
-            let resolve = |g: &GradientPaint, on| g.geom.map_or_else(|| g.resolve(on), |geom| from_unit_box(geom, on));
+            let resolve = |g: &GradientPaint, on| placed(g).map_or_else(|| g.resolve(on), |geom| from_unit_box(geom, on));
             !alike_on_boxes(g.gradient.kind, |on| resolve(g, on), |on| resolve(kept, on))
         };
         changes(slot.fill.as_ref(), slot.fill_unit_box, &self.fill) || changes(slot.stroke.as_ref(), slot.stroke_unit_box, &self.stroke)
@@ -1207,6 +1209,20 @@ mod tests {
         let inks = SeriesInks::of(marks.iter(), 1.0);
         for (unit, changes) in [(across, false), (turned, true)] {
             assert_eq!(inks.anchoring_changes(&radial_slot(unit)), changes, "{unit:?}");
+        }
+    }
+
+    /// A series that keeps an ellipse with a negative aspect ratio doesn't warn, since its marks draw the ratio's size. One
+    /// that keeps an ellipse of another width does.
+    #[test]
+    fn a_negative_aspect_ratio_that_a_series_keeps_does_not_warn() {
+        let ellipse = |aspect| GradientGeom { aspect, ..at((0.5, 0.5), (0.9, 0.5)) };
+        for drawn in [0.5, -0.5] {
+            let marks = radial_columns(ellipse(drawn), 100.0, &[100.0, 60.0], false);
+            let inks = SeriesInks::of(marks.iter(), 1.0);
+            assert!(inks.fill_unit_box(), "drawn with {drawn}");
+            let warns = [0.5, -0.5, -0.4].map(|kept| inks.anchoring_changes(&radial_slot(ellipse(kept))));
+            assert_eq!(warns, [false, false, true], "drawn with {drawn}");
         }
     }
 

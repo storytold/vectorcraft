@@ -1019,8 +1019,7 @@ fn gradient_stays(look: &Node, orig: &Node) -> bool {
     placed(orig, &mut own);
     let Some(own) = own.first() else { return true };
     placed(look, &mut drawn);
-    let same = |g: &GradientPaint| matches!((&g.geom, &own.geom), (Some(a), Some(b)) if same_place(a, b));
-    !drawn.is_empty() && drawn.iter().all(same)
+    !drawn.is_empty() && drawn.iter().all(|g| same_place(g, own))
 }
 
 /// `n`, in the art of an opacity mask, as the reader compares it with its drawn look on each page once the
@@ -5965,17 +5964,15 @@ fn type_paints(n: &Node, orig: &Node, t: &TextObject, defs: &GradientDefs, doc: 
         };
         // The reader takes a stroke that shows only with its gradient in a look that draws anything.
         let shows = || matches!(item, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0) && look.visual_bounds().is_some();
-        if placed.gradient.is_spread() || !keeps_its_place(placed, bounds) {
+        if placed.geom.is_none() || placed.gradient.is_spread() || !keeps_its_place(placed, bounds) {
             return None;
         }
-        let place = placed.geom?;
         // Gradients written with the same stops share a name in the file, unless they are of two swatches.
         let mut same = drawn.gradients.iter().filter(|g| defs.one_definition(g, placed, doc)).peekable();
         let fitted = same.peek().is_none();
-        let at_place = |g: &GradientPaint| g.geom.is_some_and(|g| same_place(&g, &place));
         let read_there = match shared.get(&i) {
-            Some(read) => at_place(read),
-            None => same.all(|g| at_place(g)),
+            Some(read) => same_place(read, placed),
+            None => same.all(|g| same_place(g, placed)),
         };
         if (fitted && (own.geom.is_some() || shows())) || !read_there {
             return None;
@@ -6101,9 +6098,12 @@ fn same_pattern_place(a: &Affine, b: &Affine) -> bool {
     a.as_coeffs().iter().zip(b.as_coeffs()).enumerate().all(|(i, (a, b))| (a - b).abs() <= if i < 4 { 1e-6 } else { 1e-3 })
 }
 
-/// Do gradients placed at `a` and `b` lie at the same place, to a thousandth of a point, and run the
-/// same way however short they are, as the reader asks of them?
-fn same_place(a: &GradientGeom, b: &GradientGeom) -> bool {
+/// Do gradients `a` and `b` lie at the same place, to a thousandth of a point, and run the same way
+/// however short they are, as the reader asks of them? The sign of an aspect ratio counts only where
+/// it shows ([`GradientGeom::drawn_as`]). `false` when one of them has no place of its own.
+fn same_place(a: &GradientPaint, b: &GradientPaint) -> bool {
+    let place = |g: &GradientPaint| g.geom.map(|geom| geom.drawn_as(g.gradient.kind));
+    let (Some(a), Some(b)) = (place(a), place(b)) else { return false };
     let near = |p: Point, q: Point| (p - q).hypot() <= 1e-3;
     let focal = match (a.focal, b.focal) {
         (Some(p), Some(q)) => near(p, q),
@@ -6730,6 +6730,34 @@ mod tests {
             let mut n = Node::group(NodeId(2), vec![Arc::new(Node::new(NodeId(3), NodeKind::Repeat(repeat)))]);
             n.appearance.effects = vec![vectorcraft_effects::new_effect(effect, params).unwrap()];
             assert_eq!(styled_group(&n, true), styled, "{what}");
+        }
+    }
+
+    /// A radial or diamond gradient with a negative aspect ratio is at the same place as one with the
+    /// ratio's size, which is what a Transform effect makes of it. A conic one sweeps the other way.
+    #[test]
+    fn a_gradient_with_a_negative_aspect_ratio_is_where_it_is_drawn() {
+        let graded = |kind: GradientKind, aspect: f64| {
+            let geom = GradientGeom { start: Point::new(50.0, 50.0), end: Point::new(90.0, 50.0), aspect, focal: None };
+            GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient { kind, ..Gradient::default() }) }
+        };
+        let filled = |g: GradientPaint| {
+            let fill = AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(g))));
+            let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+            Node::path(NodeId(7), shape, Appearance { items: vec![fill], ..Appearance::default() })
+        };
+        for (kind, alike) in [(GradientKind::Radial, true), (GradientKind::Diamond, true), (GradientKind::Conic, false)] {
+            let stays = |look: f64, own: f64| gradient_stays(&filled(graded(kind, look)), &filled(graded(kind, own)));
+            let found = [stays(0.5, -0.5), stays(-0.5, 0.5), stays(-0.5, -0.5), stays(0.5, -0.4)];
+            assert_eq!(found, [alike, alike, true, false], "{kind:?}");
+        }
+        for kind in [GradientKind::Radial, GradientKind::Diamond] {
+            let own = graded(kind, -0.5);
+            let mut moved = own.clone();
+            moved.transform(kurbo::Affine::translate((5.0, 0.0)));
+            assert!(!same_place(&moved, &own), "{kind:?}: moved");
+            moved.transform(kurbo::Affine::translate((-5.0, 0.0)));
+            assert!(same_place(&moved, &own), "{kind:?}: moved back: {:?}", moved.geom);
         }
     }
 
