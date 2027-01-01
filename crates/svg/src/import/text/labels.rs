@@ -21,26 +21,9 @@ impl Ctx {
         }
     }
 
-    /// Nested SVG viewports and symbol view boxes set the percentage basis in local units.
-    fn label_viewport(&self, n: XNode) -> (f64, f64) {
-        let ancestors: Vec<_> =
-            self.lineage(n).skip(1).filter(|a| a.has_tag_name((super::SVG_NS, "svg")) || a.has_tag_name((super::SVG_NS, "symbol"))).collect();
-        let mut size = self.viewport;
-        for svg in ancestors.into_iter().rev().skip(1) {
-            let host = if svg.has_tag_name("symbol") { self.parent(svg).filter(|n| n.has_tag_name("use")) } else { Some(svg) };
-            let dimension =
-                |key, basis| host.and_then(|n| self.css.own(n, key).and_then(|v| self.length(&v, self.font_size(n), basis))).unwrap_or(basis);
-            size = match svg.attribute("viewBox").and_then(|v| svgtypes::ViewBox::from_str(v).ok()) {
-                Some(vb) if vb.w > 0.0 && vb.h > 0.0 => (vb.w, vb.h),
-                _ => (dimension("width", size.0), dimension("height", size.1)),
-            };
-        }
-        size
-    }
-
     pub(super) fn label(&self, n: XNode) -> Option<(PendingText, bool)> {
         let length = |key, basis| self.length(self.css.own(n, key).as_deref().unwrap_or("0"), self.font_size(n), basis);
-        let (vw, vh) = self.label_viewport(n);
+        let (vw, vh) = self.viewport(n);
         let (x, y) = (length("x", vw)?, length("y", vh)?);
         let (w, h) = (length("width", vw)?, length("height", vh)?);
         if w <= 0.0 || h <= 0.0 || [x, y, x + w, y + h].iter().any(|v| !(*v as f32).is_finite()) {
@@ -163,7 +146,8 @@ impl Label {
         let space = cx.prop(parent, "white-space");
         let preserve = matches!(space.as_deref(), Some("pre" | "pre-wrap" | "break-spaces"));
         let lines = preserve || space.as_deref() == Some("pre-line");
-        let align = match cx.prop(parent, "text-align").as_deref() {
+        let alignment = cx.prop(parent, "text-align");
+        let align = match alignment.as_deref() {
             Some("right" | "end") => Justify::Right,
             Some("center") => Justify::Center,
             _ => Justify::Left,
@@ -199,6 +183,8 @@ impl Label {
         if is_foreign(parent) {
             return None;
         }
+        self.simplified |= alignment.as_deref().is_some_and(|v| !matches!(v, "left" | "start" | "right" | "end" | "center" | "initial" | "unset"))
+            || cx.prop(parent, "text-transform").is_some_and(|v| !matches!(v.as_str(), "none" | "initial" | "unset"));
         // Only a wrapper that contributed text can override a hidden SVG ancestor.
         if !self.force_visible {
             self.force_visible =

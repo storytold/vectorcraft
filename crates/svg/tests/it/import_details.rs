@@ -2421,6 +2421,10 @@ fn html_label_inline_block_warns() {
 #[test]
 fn html_label_simplified_boxes() {
     let styles = [
+        "transform:rotate(-90deg)",
+        "text-transform:uppercase",
+        "text-align:justify",
+        "width:30px;text-align:right",
         "padding:4px",
         "margin-left:2px",
         "display:flex;align-items:center",
@@ -2441,6 +2445,27 @@ fn html_label_simplified_boxes() {
         }
     }
     assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[test]
+fn html_label_inherited_style_losses() {
+    for style in ["text-transform:uppercase", "text-align:justify"] {
+        let label = foreign("", LABEL);
+        let (doc, warnings) = import_with_report(&svg(&format!("<g style='{style}'>{label}</g>"))).unwrap();
+        assert_eq!(texts(&doc)[0].plain_text(), "Label");
+        assert!(warnings.iter().any(|w| w.contains("simplified")), "{style}: {warnings:?}");
+    }
+}
+
+#[test]
+fn html_label_style_resets_do_not_warn() {
+    let label = foreign(
+        "style='text-transform:uppercase;text-align:justify'",
+        r#"<div xmlns="http://www.w3.org/1999/xhtml" style="text-transform:none;text-align:left;width:auto;transform:none">Box</div>"#,
+    );
+    let (doc, warnings) = import_with_report(&svg(&label)).unwrap();
+    assert_eq!(texts(&doc)[0].plain_text(), "Box");
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 #[test]
@@ -2593,6 +2618,61 @@ fn html_label_overflowing_definition_can_fit_a_use() {
         import_with_report(&svg(&format!("<g id='g' font-size='500'>{label}</g><use href='#a' font-size='12'/><use href='#a' font-size='500'/>")))
             .unwrap();
     assert_eq!(texts(&doc).len(), 1, "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with("1 object") && w.contains("left out")), "{warnings:?}");
+
+    let body = format!("<g font-size='500'><switch>{label}<rect width='8' height='8'/></switch></g><use href='#a' font-size='12'/>");
+    let (doc, warnings) = import_with_report(&svg(&body)).unwrap();
+    assert_eq!(texts(&doc).len(), 1);
+    assert!(art(&doc).iter().any(|n| n.path_data().is_some()));
+    assert!(!warnings.iter().any(|w| w.contains("left out")), "{warnings:?}");
+}
+
+#[test]
+fn html_label_overflow_in_reused_containers() {
+    let label = foreign("font-size='500'", LABEL);
+    let mut missed = vec![];
+    for tag in ["g", "symbol"] {
+        let defs = format!("<defs><{tag} id='g'>{label}</{tag}></defs>");
+        for used in [false, true] {
+            let uses = if used { "<use href='#g'/><use href='#g'/>" } else { "" };
+            let (doc, warnings) = import_with_report(&svg(&format!("{defs}{uses}<rect width='1' height='1'/>"))).unwrap();
+            assert!(texts(&doc).is_empty());
+            let losses: Vec<_> = warnings.iter().filter(|w| w.contains("left out")).collect();
+            if losses.len() != usize::from(used) || losses.iter().any(|w| !w.starts_with("1 object")) {
+                missed.push((tag, used, warnings));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[test]
+fn html_label_hidden_template_is_not_a_visible_omission() {
+    let label = foreign("id='a'", LABEL);
+    let mut losses = vec![];
+    for (open, close) in [
+        ("<g visibility='hidden' font-size='500'>", "</g>"),
+        ("<defs><g id='g' font-size='500'><switch>", "<rect width='8' height='8'/></switch></g></defs><use href='#g'/>"),
+        ("<defs><g id='g' visibility='hidden' font-size='500'>", "</g></defs><use href='#g'/>"),
+    ] {
+        let body = format!("{open}{label}{close}<use href='#a' font-size='12'/>");
+        let (doc, warnings) = import_with_report(&svg(&body)).unwrap();
+        assert_eq!(texts(&doc).len(), 1, "{body}: {warnings:?}");
+        if warnings.iter().any(|w| w.contains("left out")) {
+            losses.push(body);
+        }
+    }
+    assert!(losses.is_empty(), "{losses:?}");
+}
+
+#[test]
+fn html_label_copy_does_not_reuse_a_different_frame() {
+    let body = format!(
+        "<defs><g id='g'><foreignObject x='50%' width='50%' height='50%'>{LABEL}</foreignObject></g></defs>
+        <svg width='20' height='12'><use href='#g'/></svg><rect width='1' height='1'/>"
+    );
+    let (doc, warnings) = import_with_report(&svg(&body)).unwrap();
+    assert!(texts(&doc).is_empty(), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.starts_with("1 object") && w.contains("left out")), "{warnings:?}");
 }
 

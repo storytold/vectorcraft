@@ -22,6 +22,17 @@ fn html_label_quota_does_not_expose_hidden_text() {
 }
 
 #[test]
+fn html_label_svg_uses_the_host_width_before_resolving_percentages() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="120">
+        <defs><svg id="s" width="100" height="80"><foreignObject width="50%" height="100%">
+        <div xmlns="http://www.w3.org/1999/xhtml">A</div></foreignObject></svg></defs>
+        <use href="#s" width="200" height="80"/></svg>"##;
+    let xml = roxmltree::Document::parse(svg).unwrap();
+    let (_, slots) = prepare(svg, &xml, None, 96.0, &foreign_object::shown(&xml), &mut vec![]);
+    assert!(slots.texts.iter().any(|t| t.marker == Rect::new(0.0, 0.0, 100.0, 80.0)));
+}
+
+#[test]
 fn html_label_symbol_without_viewbox_uses_each_host_size() {
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120">
         <symbol id="s"><foreignObject width="100%" height="100%">

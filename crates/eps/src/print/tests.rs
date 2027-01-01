@@ -2178,6 +2178,23 @@ fn a_placed_dcs_image_whose_plates_cannot_be_read_warns_of_its_spot_inks() {
     }
 }
 
+/// An image that is left out, because its composite can't be read either, has only the warning for that.
+#[test]
+fn a_placed_dcs_image_that_is_left_out_has_no_warning_about_its_spot_inks() {
+    use crate::scene::{DCS_SPOTS, IMAGE_SPOTS, UNDECODED};
+    let whole = placed_dcs(vec![dcs_plate("Gold", [0.0, 0.0, 1.0, 0.0], [0, 255])], &["Gold"]);
+    // The composite comes first in the file, then the plate.
+    for (damaged, left_out) in [(&[1][..], false), (&[0, 1][..], true)] {
+        let mut d = whole.clone();
+        let bytes = vectorcraft_testkit::tiff::with_damaged_strips(&d.images["dcs"].bytes, damaged);
+        d.images.insert("dcs".into(), ImageBlob::new("image/tiff", bytes));
+        let warning = |spots| if left_out { UNDECODED } else { spots };
+        assert_eq!(in_rip(&d, serde_json::json!({}), Level::Three).warnings, [warning(DCS_SPOTS)]);
+        let composite = print(&[page(&d, None)], &[0], &PrintJob { level: Level::Three, ..PrintJob::default() }).unwrap();
+        assert_eq!(composite.warnings, [warning(IMAGE_SPOTS)]);
+    }
+}
+
 #[test]
 fn a_placed_dcs_image_whose_spot_inks_do_not_fit_the_page_prints_in_process_colors() {
     let plates = ["Gold", "Moss"].map(|name| dcs_plate(name, [0.0, 0.0, 1.0, 0.0], [0, 255])).to_vec();

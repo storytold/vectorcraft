@@ -361,6 +361,8 @@ pub(super) fn simplifies_box(declared: &HashMap<String, String>) -> bool {
                 let (number, full) = value.strip_suffix('%').map_or((value.as_str(), 1.0), |v| (v, 100.0));
                 number.parse::<f64>().is_ok_and(|v| v > 0.0 && v < full)
             }
+            "transform" => !unset(value) && svgtypes::Transform::from_str(value).ok() != Some(svgtypes::Transform::default()),
+            "width" => !matches!(value.as_str(), "auto" | "100%" | "initial" | "unset"),
             "position" => !matches!(value.as_str(), "static" | "initial" | "unset"),
             k if k.starts_with("padding") || k.starts_with("margin") => !unset(value) && !value.split_whitespace().all(is_zero),
             _ => false,

@@ -2583,6 +2583,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     let around = crate::application_frame::reserve_around(app, ui);
     let output = {
         let mut panels = Panels { app: &mut *app, ctx: ctx.clone() };
+        // The label is part of the area's egui id, which the panels' memory hangs on: it stays in English.
         let mut area = DockArea::new("Dock", Bind::given(workspace), &specs, &mut panels, config).hide(hide).flyout(Bind::bound(&mut flyout));
         if let Some((panel, grab)) = hand_over {
             area = area.continue_move((panel, grab));
