@@ -11494,8 +11494,9 @@ already walks Image Trace. Short agent entry points:
   (leaves the mode; with nothing changed since the mode was entered it adds no undo step, unless the step that
   entered it also holds earlier edits, as a batch's can; it keeps ruler guides and art outside the symbol changed since
   then, also by the undo group, batch, script or plug-in that entered the mode, and is then an undo step of its own;
-  in an open undo group it is part of that group's step instead, and undoing that step takes back everything in it),
-  `symbol.duplicate`,
+  in an open undo group it is part of that group's step instead, and undoing that step takes back everything in it;
+  in a batch that changes other art and then leaves, only the leaving is an undo step, and undoing it goes back into
+  the mode and keeps the change), `symbol.duplicate`,
   `symbol.selectInstances {name}`, `symbol.delete {name | names, expandInstances?}` (`names` deletes several in one
   undo step). `symbol.new` and `symbol.duplicate {name, newName?}` trim the white space around the
   name they are given, as `symbol.options` trims `newName`; a blank one gives "New Symbol" or "<name> copy".
