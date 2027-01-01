@@ -91,8 +91,6 @@ pub(super) struct RecordedFilters {
     /// The filters without an `<feImage>`, those without a record included. Empty when nothing is
     /// recorded.
     sources: Sources,
-    /// The filters in `sources` with a record, found by their primitives alone.
-    recorded: Sources,
 }
 
 impl RecordedFilters {
@@ -111,7 +109,7 @@ impl RecordedFilters {
         }
         let drawn = FilterForm::of(filter);
         let found = self.of_copy(filter, &drawn, object);
-        if found.is_err() && self.recorded.candidates(&drawn)?.near(object)?.is_empty() { Ok(None) } else { found }
+        if found.is_err() && self.sources.recorded(&drawn)?.near(object)?.is_empty() { Ok(None) } else { found }
     }
 
     /// The record of a copy or function as determined by the lookup among all sources.
@@ -155,9 +153,7 @@ pub(super) fn filter_metadata(xml: &roxmltree::Document, markers: &str) -> Recor
     let mut sources = sources_matching(xml, markers, |_| None, |_, _| true);
     // No live effect has an image, and the text of one can be long.
     sources.retain(|_, s| s.primitives.iter().all(|p| p != "feImage"));
-    let sources = Sources::new(sources);
-    let recorded = sources.recorded();
-    RecordedFilters { by_id, sources, recorded }
+    RecordedFilters { by_id, sources: Sources::new(sources) }
 }
 
 /// A `<filter>` element as written ([`sources`]): its XML, its primitives' element names and its

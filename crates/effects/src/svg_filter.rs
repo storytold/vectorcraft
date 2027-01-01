@@ -1403,7 +1403,7 @@ impl FilterForm {
 
     /// The range that holds the [`sum`](Self::sum) of each filter that this one can be on an object with the box
     /// `object`, when `units` are those of that filter. It holds every sum when one of the numbers is infinite, and
-    /// when the box has no width or no height and a number is in units of it.
+    /// when one is a fraction of a width or a height that is zero.
     pub fn sums_of(&self, units: Units, object: Rect) -> std::ops::RangeInclusive<f64> {
         let (sum, off) = self.sum_on(units, object);
         if off.is_finite() { sum - off..=sum + off } else { f64::NEG_INFINITY..=f64::INFINITY }
@@ -1432,8 +1432,12 @@ impl FilterForm {
                 if !in_box {
                     return (length, 0.0);
                 }
-                let share = length / f64::from(along.of(size));
-                (share, f64::from(LENGTH_ROUNDING) * share.abs())
+                let whole = f64::from(along.of(size));
+                let share = length / whole;
+                // Single precision rounds a subnormal number by a fixed step. This allows for that step in the fraction
+                // and in the length.
+                let absolute = f64::from(f32::MIN_POSITIVE) * (1.0 + 1.0 / whole);
+                (share, f64::from(LENGTH_ROUNDING) * share.abs() + absolute)
             }));
         }
         // The doubled distance and the small share of each number cover the rounding of the sum itself.

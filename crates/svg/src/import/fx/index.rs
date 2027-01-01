@@ -43,21 +43,16 @@ fn only_one<T>(mut found: impl Iterator<Item = T>) -> Option<T> {
 #[derive(Default)]
 pub(crate) struct Sources {
     by_id: HashMap<String, Arc<Source>>,
-    /// The filters that a copy is looked for among. Empty when all are found by their ids alone.
-    by_names: Tree,
+    /// An index of the filters by their primitives, made at the first lookup of a copy. It is empty from the start
+    /// when all filters are found by their ids alone.
+    by_names: OnceLock<Tree>,
+    /// The same index for the filters with a record, made at the first lookup among these.
+    recorded: OnceLock<Tree>,
 }
 
 impl Sources {
     pub(super) fn new(by_id: HashMap<String, Source>) -> Self {
-        let mut sources = Self::by_id_only(by_id);
-        sources.by_names = Self::by_primitives(sources.by_id.values().cloned());
-        sources
-    }
-
-    /// The filters with a record, found by their primitives alone.
-    pub(super) fn recorded(&self) -> Self {
-        let by_names = Self::by_primitives(self.by_id.values().filter(|s| s.record.is_some()).cloned());
-        Self { by_names, ..Self::default() }
+        Self { by_id: by_id.into_iter().map(|(id, source)| (id, Arc::new(source))).collect(), ..Self::default() }
     }
 
     /// Indexes the filters by their primitives in document order.
@@ -69,7 +64,7 @@ impl Sources {
 
     /// Filters that only their ids find.
     pub(super) fn by_id_only(by_id: HashMap<String, Source>) -> Self {
-        Self { by_id: by_id.into_iter().map(|(id, source)| (id, Arc::new(source))).collect(), ..Self::default() }
+        Self { by_names: OnceLock::from(Tree::default()), recorded: OnceLock::from(Tree::default()), ..Self::new(by_id) }
     }
 
     pub(super) fn get(&self, id: &str) -> Option<&Source> {
@@ -86,8 +81,20 @@ impl Sources {
 
     /// The filters whose elements can read as the primitives of `drawn`, a filter as usvg reads it on an object.
     pub(super) fn candidates<'a, 'd>(&'a self, drawn: &'d FilterForm) -> Result<Candidates<'a, 'd>, TooMany> {
+        let tree = self.by_names.get_or_init(|| Self::by_primitives(self.by_id.values().cloned()));
+        Self::find(tree, drawn)
+    }
+
+    /// The same as [`Self::candidates`], among the filters with a record alone.
+    pub(super) fn recorded<'a, 'd>(&'a self, drawn: &'d FilterForm) -> Result<Candidates<'a, 'd>, TooMany> {
+        let tree = self.recorded.get_or_init(|| Self::by_primitives(self.by_id.values().filter(|s| s.record.is_some()).cloned()));
+        Self::find(tree, drawn)
+    }
+
+    /// The filters in `tree` whose elements can read as the primitives of `drawn`.
+    fn find<'a, 'd>(tree: &'a Tree, drawn: &'d FilterForm) -> Result<Candidates<'a, 'd>, TooMany> {
         let names = names_read(drawn);
-        let groups = self.by_names.find(&names, &drawn.clear, drawn.has_result("result"))?;
+        let groups = tree.find(&names, &drawn.clear, drawn.has_result("result"))?;
         Ok(Candidates { groups, names, drawn })
     }
 }
@@ -261,7 +268,7 @@ pub(super) struct Alike {
     pub(super) text: Option<usize>,
 }
 
-/// The filters that a copy is looked for among ([`Sources::candidates`]).
+/// The filters that a copy is looked for among ([`Sources::candidates`] or [`Sources::recorded`]).
 pub(super) struct Candidates<'a, 'd> {
     groups: Vec<&'a Group>,
     /// The elements that the primitives of the copy read as.
@@ -340,9 +347,10 @@ fn names_read(form: &FilterForm) -> Vec<String> {
 mod tests {
     use std::sync::Arc;
 
-    use super::super::{COMPARED, READ, Source};
-    use super::{MAX_COMPARED, MAX_PRIMITIVES, Tree};
+    use super::super::{COMPARED, FilterMetadata, READ, Source};
+    use super::{MAX_COMPARED, MAX_PRIMITIVES, Sources, Tree};
     use vectorcraft_doc::{Document, Effect, NodeKind};
+    use vectorcraft_effects::svg_filter::filter_form;
 
     /// The document of an SVG with `body`, and the warnings of its import.
     fn read(body: &str) -> (Document, Vec<String>) {
@@ -383,6 +391,26 @@ mod tests {
     /// Nine elements that each are an `<feOffset>` or an `<feTile>`. Every `i` below 512 gives another list.
     fn elements(i: usize) -> String {
         (0..9).map(|bit| if (i >> bit) & 1 == 0 { "<feOffset/>" } else { "<feTile/>" }).collect()
+    }
+
+    /// A lookup by id sorts no filters. The first lookup of a copy sorts all of them, and the first one among the
+    /// filters with a record sorts these and finds the same filter as its id.
+    #[test]
+    fn filters_are_sorted_only_when_a_copy_is_looked_up() {
+        let source = |order, record| Source { order, record, primitives: vec!["feOffset".to_string()], ..Source::default() };
+        let record = FilterMetadata { blend: Some("multiply".to_string()), glow_gain: None, from_outline: false };
+        let sources = Sources::new([("plain".to_string(), source(0, None)), ("recorded".to_string(), source(1, Some(record)))].into());
+        let drawn = filter_form(r#"<filter id="copy"><feOffset/></filter>"#).unwrap();
+        let initialized = || (sources.by_names.get().is_some(), sources.recorded.get().is_some());
+
+        assert_eq!(initialized(), (false, false));
+        let by_id = sources.get("recorded").unwrap();
+        assert_eq!(initialized(), (false, false));
+        assert!(sources.candidates(&drawn).unwrap().single().is_none());
+        assert_eq!(initialized(), (true, false));
+        let recorded = sources.recorded(&drawn).unwrap().single().unwrap();
+        assert_eq!(initialized(), (true, true));
+        assert!(std::ptr::eq(recorded, by_id));
     }
 
     /// Twice as many filters and objects take about twice as many comparisons, and each object keeps its own filter.

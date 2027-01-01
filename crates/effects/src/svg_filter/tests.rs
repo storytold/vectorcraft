@@ -1326,6 +1326,16 @@ fn the_sum_of_a_filter_form_tells_which_filters_one_on_an_object_can_be() {
     // No length is a fraction of a box without a width, so each filter can be the one on it.
     let flat = Rect::new(100.0, 50.0, 100.0, 70.0);
     assert_eq!(drawn.sums_of(units, flat), f64::NEG_INFINITY..=f64::INFINITY);
+    // The same is true of a box without a height when only the lengths count.
+    let lengths = Units { box_region: None, ..units };
+    let flat = Rect::new(0.0, 0.0, 1.5, 0.0);
+    assert_eq!(drawn.sums_of(lengths, flat), f64::NEG_INFINITY..=f64::INFINITY);
+    // The smallest offset of single precision, times 1.5, rounds to twice that offset.
+    let tiny = in_box("", r#"dx="1e-45""#);
+    let drawn = form(r#"primitiveUnits="userSpaceOnUse""#, r#"dx="2.8e-45""#);
+    let object = Rect::new(0.0, 0.0, 1.5, 1.5);
+    assert!(drawn.has_primitives_of(&tiny, Some((1.5, 1.5))));
+    assert!(drawn.sums_of(lengths, object).contains(&tiny.sum(lengths)));
 }
 
 /// Filters are of one kind when their primitives differ only in numbers that are lengths or sides.
