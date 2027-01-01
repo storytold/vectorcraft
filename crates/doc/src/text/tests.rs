@@ -1134,7 +1134,8 @@ fn text_flow_is_saved_only_when_by_rows() {
 
 /// A line shift counts with the First Baseline, its measure and the vertical alignment it was measured
 /// with. Top and Justify share the first line's, and only Justify has one for the last line. A First
-/// Baseline that is the same by either measure keeps its shift with the other one.
+/// Baseline that is the same by either measure keeps its shift with the other one, and so does vertical
+/// type with any First Baseline.
 #[test]
 fn a_line_shift_counts_with_the_options_it_was_measured_with() {
     use FirstBaselineMeasure::{Font, Letters};
@@ -1177,6 +1178,13 @@ fn a_line_shift_counts_with_the_options_it_was_measured_with() {
         let shift = LineShift { first_baseline, first_baseline_measure: measured, vertical_align: Top, first: 0.25, last: 0.0 };
         let area = AreaOptions { first_baseline, first_baseline_measure: now, line_shift: Some(shift), ..AreaOptions::default() };
         assert_eq!(area.lines_lower(), (want, 0.0), "{first_baseline:?} measured by {measured:?}, now by {now:?}");
+        let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+        t.area = area;
+        assert_eq!(t.lines_lower(), (want, 0.0), "{first_baseline:?} measured by {measured:?}, now by {now:?}");
+        t.vertical = true;
+        assert_eq!(t.lines_lower(), (0.25, 0.0), "vertical {first_baseline:?} measured by {measured:?}, now by {now:?}");
+        t.area.first_baseline = if first_baseline == FirstBaseline::XHeight { FirstBaseline::CapHeight } else { FirstBaseline::XHeight };
+        assert_eq!(t.lines_lower(), (0.0, 0.0), "vertical type with another First Baseline than {first_baseline:?}");
     }
 }
 

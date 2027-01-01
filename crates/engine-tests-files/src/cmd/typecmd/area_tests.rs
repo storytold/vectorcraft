@@ -3062,14 +3062,16 @@ fn first_baselines_go_by_the_letters_or_by_the_font() {
 
 /// Each command that makes area type measures its first baseline by the letters and records that in its
 /// step. A step without the record goes by the font's metrics, as does an `ascent` or an `emBoxHeight`
-/// that it sets. Point type has no first baseline to record.
+/// that it sets. Point type and placed art that isn't text have no first baseline to record.
 #[test]
 fn a_saved_step_keeps_the_measure_of_the_first_baseline() {
     use vectorcraft_doc::FirstBaselineMeasure::{self, Font, Letters};
-    // Point type, a closed path and type on an open path. The last two are selected.
+    let file = |name: &str, bytes: &[u8]| json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)});
+    // A swatch, point type, a closed path and type on an open path. The last two are selected.
     let start = || {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Ink", "color": "#101010"})).unwrap();
         let mut make = |command: &str, params: Value| s.execute(command, &params).unwrap()["id"].as_u64().unwrap();
         let point = make("text.create", json!({"x": 20, "y": 40, "text": "Point"}));
         let closed = make("shape.rectangle", json!({"x": 20, "y": 60, "width": 120, "height": 60}));
@@ -3095,6 +3097,8 @@ fn a_saved_step_keeps_the_measure_of_the_first_baseline() {
         ("text.thread.create", json!({})),
         ("text.thread.add", json!({"from": along, "to": closed})),
         ("text.thread.add", json!({"from": along, "rect": [300, 10, 80, 60]})),
+        ("file.place", file("notes.txt", b"Notes")),
+        ("addon.color.swatchLegend", json!({"names": ["Ink"]})),
     ] {
         let (mut s, _) = start();
         assert!(measures(&s).is_empty(), "{command}: no area type before it");
@@ -3112,9 +3116,12 @@ fn a_saved_step_keeps_the_measure_of_the_first_baseline() {
     }
 
     let (mut s, _) = start();
-    s.execute("text.create", &json!({"x": 300, "y": 40, "text": "Point"})).unwrap();
-    let (_, recorded) = s.journal.last().unwrap().clone();
-    assert_eq!((&recorded["text"], recorded.get("firstBaselineMeasure")), (&json!("Point"), None));
+    let drawing = br#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><path d="M0 0H9V9Z"/></svg>"#;
+    for (command, params) in [("text.create", json!({"x": 300, "y": 40, "text": "Point"})), ("file.place", file("drawing.svg", drawing))] {
+        s.execute(command, &params).unwrap();
+        let (step, recorded) = s.journal.last().unwrap().clone();
+        assert_eq!((step.as_str(), recorded.get("firstBaselineMeasure")), (command, None));
+    }
 
     let made = json!({"x": 300, "y": 60, "text": "Area", "area": {"width": 80, "height": 60}});
     let id = s.execute("text.create", &made).unwrap()["id"].clone();
@@ -3126,6 +3133,48 @@ fn a_saved_step_keeps_the_measure_of_the_first_baseline() {
             let reply = s.replay("text.areaOptions", &saved).unwrap();
             assert_eq!(reply["firstBaseline"], set, "{saved}");
         }
+    }
+}
+
+/// A text file placed over the selected object with a measure that isn't one is refused: the object
+/// stays and there is no undo step.
+#[test]
+fn a_text_file_placed_with_a_wrong_measure_replaces_nothing() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 60, "width": 120, "height": 60})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let (doc, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let mut params = json!({"name": "notes.txt", "dataBase64": vectorcraft_format::base64_encode(b"Notes"), "replace": true});
+    for wrong in [json!("font"), json!(1), json!(null)] {
+        params["firstBaselineMeasure"] = wrong.clone();
+        let e = s.execute("file.place", &params).unwrap_err();
+        assert!(matches!(&e, EngineError::BadParams { cmd, .. } if cmd == "file.place"), "{wrong}: {e}");
+        assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&doc, steps), "{wrong}");
+    }
+    params.as_object_mut().unwrap().remove("firstBaselineMeasure");
+    s.execute("file.place", &params).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "the same step without a measure places the file");
+}
+
+/// Threading frames that are area type already leaves each one's first baseline as it is, and the step
+/// records no measure.
+#[test]
+fn threading_area_type_keeps_the_first_baseline_of_each_frame() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let frames = [(10, "ascent"), (200, "fontAscent")].map(|(x, value)| {
+        let made = json!({"x": x, "y": 10, "text": "Words", "area": {"width": 120, "height": 60}});
+        let id = s.execute("text.create", &made).unwrap()["id"].clone();
+        s.execute("text.areaOptions", &json!({"ids": [id], "firstBaseline": value})).unwrap();
+        (id, value)
+    });
+    s.execute("select.set", &json!({"ids": [frames[0].0, frames[1].0]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let (step, recorded) = s.journal.last().unwrap().clone();
+    assert_eq!((step.as_str(), recorded.get("firstBaselineMeasure")), ("text.thread.create", None));
+    for (id, value) in frames {
+        assert_eq!(s.execute("text.areaOptions", &json!({"ids": [id]})).unwrap()["firstBaseline"], value);
     }
 }
 

@@ -79,15 +79,16 @@ fn header_comments(data: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// The frames that the comments starting with `mark` in the header of the editing data `data` name, each
-/// with the JSON value that stands before them. A comment without such a value names none.
-fn frames_named(data: &[u8], mark: &'static str) -> impl Iterator<Item = (usize, Value)> {
+/// with what `read` makes, once for the comment, of the JSON value that stands before them. A comment
+/// without such a value, or one that `read` makes nothing of, names none.
+fn frames_named<T: Copy>(data: &[u8], mark: &'static str, read: fn(Value) -> Option<T>) -> impl Iterator<Item = (usize, T)> {
     header_comments(data)
         .filter_map(move |comment| {
             let said = std::str::from_utf8(comment.strip_prefix(mark.as_bytes())?).ok()?;
             let mut json = serde_json::Deserializer::from_str(said).into_iter::<Value>();
-            let value = json.next()?.ok()?;
+            let value = read(json.next()?.ok()?)?;
             let frames = said.get(json.byte_offset()..)?.split_ascii_whitespace();
-            Some(frames.map_while(|frame| frame.parse::<usize>().ok()).map(move |frame| (frame, value.clone())))
+            Some(frames.map_while(|frame| frame.parse::<usize>().ok()).map(move |frame| (frame, value)))
         })
         .flatten()
 }
@@ -95,13 +96,17 @@ fn frames_named(data: &[u8], mark: &'static str) -> impl Iterator<Item = (usize,
 /// The frames that the [`LINE_SHIFT`] comments in the header of the editing data `data` name, each with
 /// its line shift. A comment whose shift can't be read names none.
 pub(crate) fn line_shifts(data: &[u8]) -> impl Iterator<Item = (usize, LineShift)> {
-    frames_named(data, LINE_SHIFT).filter_map(|(frame, shift)| Some((frame, serde_json::from_value(shift).ok()?)))
+    frames_named(data, LINE_SHIFT, |shift| serde_json::from_value(shift).ok())
 }
 
 /// The frames that the [`FONT_BASELINE`] comments in the header of the editing data `data` name, each with
-/// its First Baseline and its minimum. A comment whose values can't be read names none.
+/// its First Baseline and its minimum. A comment whose values can't be read, with another First Baseline
+/// than an Ascent or an Em Box Height, or with a minimum below 0, names none.
 pub(crate) fn font_baselines(data: &[u8]) -> impl Iterator<Item = (usize, (FirstBaseline, f64))> {
-    frames_named(data, FONT_BASELINE).filter_map(|(frame, baseline)| Some((frame, serde_json::from_value(baseline).ok()?)))
+    frames_named(data, FONT_BASELINE, |baseline| {
+        let (kind, min): (FirstBaseline, f64) = serde_json::from_value(baseline).ok()?;
+        (matches!(kind, FirstBaseline::Ascent | FirstBaseline::EmBoxHeight) && min >= 0.0).then_some((kind, min))
+    })
 }
 
 /// Is the editing data `data` VectorCraft's without [`LAST_LINES_BY_DIRECTION`] in its header?

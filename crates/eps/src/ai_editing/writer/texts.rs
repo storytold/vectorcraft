@@ -1034,11 +1034,14 @@ fn first_lines_at(t: &TextObject) -> Option<f64> {
 /// kind of its First Baseline and its minimum. `None` for an Ascent, which files leave out. For one that
 /// the text document has no option for ([`font_baseline`]), a Fixed one where its first lines are, unless
 /// that is where the letters' measure puts an Em Box Height too. Vertical type's is its own kind, as its
-/// columns go by the font's metrics with either measure.
+/// columns go by the font's metrics with either measure. So is that of type aligned other than to the top
+/// with a line shift in use, which leads from the alignment here to where the file the type came from,
+/// with the same kind, had the lines.
 fn first_baseline_entry(t: &TextObject, scale: f64) -> Option<V> {
     let o = &t.area;
     let entry = |kind: i64, min: f64| dict(vec![(0, V::Int(kind)), (1, real(min / scale))]);
-    let at = if t.vertical { None } else { font_baseline(o, scale).and_then(|_| first_lines_at(t)) };
+    let shifted = o.vertical_align != VerticalAlign::Top && t.lines_lower() != (0.0, 0.0);
+    let at = if t.vertical || shifted { None } else { font_baseline(o, scale).and_then(|_| first_lines_at(t)) };
     let kind = match o.first_baseline {
         FirstBaseline::Ascent => return at.map(|at| entry(0, at)),
         FirstBaseline::Fixed => 0,
@@ -1760,10 +1763,10 @@ fn loses(
                 || t.area.flow != area.flow
                 || t.area.fit != area.fit
                 // The text document holds the Ascent first baseline by leaving it out, without a minimum.
-                // The header has the minimum of one it has no option for.
+                // One that is written as a fixed first baseline has the minimum in it.
                 || (t.area.first_baseline == FirstBaseline::Ascent
                     && t.area.first_baseline_min != 0.0
-                    && font_baseline(&t.area, scale).is_none())))
+                    && first_baseline_entry(t, scale).is_none())))
         || (matches!(t.kind, TextKind::OnPath { .. })
             && (spacing_number(t, story_scale(t), canvas_scale).is_none()
                 || end_read_as_none(t)

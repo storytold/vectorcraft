@@ -203,7 +203,7 @@ fn auto_height_x_line_shift() {
         let first_baseline_measure = t.area.measure();
         let shift = vectorcraft_doc::LineShift { first_baseline_measure, vertical_align, first: 0.5, last: 0.25, ..Default::default() };
         (t.area.vertical_align, t.area.line_shift) = (vertical_align, Some(shift));
-        assert_ne!(t.area.lines_lower(), (0.0, 0.0), "{vertical_align:?}: the file's lines are lower");
+        assert_ne!(t.lines_lower(), (0.0, 0.0), "{vertical_align:?}: the file's lines are lower");
         s.execute("text.areaOptions", &json!({"fit": "autoHeight"})).unwrap();
         let t = text(&s, id);
         assert_eq!(t.area.line_shift, None, "{vertical_align:?}");
@@ -225,7 +225,7 @@ fn auto_height_keeps_every_line_of_shifted_top_aligned_type() {
     let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("area type") };
     let shift = vectorcraft_doc::LineShift { first_baseline_measure: t.area.measure(), first: 0.5, ..Default::default() };
     t.area.line_shift = Some(shift);
-    assert_eq!(t.area.lines_lower(), (0.5, 0.0));
+    assert_eq!(t.lines_lower(), (0.5, 0.0));
     let before = lay(t);
     assert_eq!((before.lines.len(), before.overflow), (3, false));
 
@@ -251,7 +251,7 @@ fn auto_height_keeps_the_line_shift_in_a_frame_with_two_rows() {
     let (vertical_align, first_baseline_measure) = (VerticalAlign::Center, t.area.measure());
     let shift = vectorcraft_doc::LineShift { first_baseline_measure, vertical_align, first: 0.5, ..Default::default() };
     t.area.line_shift = Some(shift);
-    assert_eq!(t.area.lines_lower(), (0.5, 0.0));
+    assert_eq!(t.lines_lower(), (0.5, 0.0));
     let before = lay(t).baselines();
     assert_eq!(before.len(), 3);
 

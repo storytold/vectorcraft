@@ -405,7 +405,8 @@ pub(crate) struct PathAlignHeights {
 pub(crate) struct LetterHeights {
     /// Ascent: the top of the letter d, else the face's ascent.
     pub(crate) d_top: f64,
-    /// Em Box Height: the top of an ideograph's cell in the face's vertical metrics, else the top of
+    /// Em Box Height: half an em above the center of an ideograph's cell in the face's vertical
+    /// metrics, else the top of
     /// its em box ([`FontFace::em_box_top`]), else 0.88 em.
     pub(crate) box_top: f64,
 }

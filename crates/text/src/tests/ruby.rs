@@ -277,6 +277,30 @@ fn ruby_over_the_first_line_starts_at_the_frames_top() {
     }
 }
 
+/// Ruby over a line of one column moves that line and the ones below it in its column. The lines of the
+/// next column stay where they are without ruby.
+#[test]
+fn ruby_in_one_column_leaves_the_next_column_in_place() {
+    use vectorcraft_doc::FirstBaselineMeasure::Letters;
+    let frame = PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 60.0).to_path(0.1));
+    let laid = |ruby: Vec<RubySpan>| {
+        let mut t = TextObject::point(Point::ZERO, "HO\nHO\nHO\nHO", style(20.0));
+        t.ruby = ruby;
+        t.set_measured_frame(frame.clone(), Letters);
+        t.area.columns = 2;
+        layout(db(), &t)
+    };
+    let plain = laid(vec![]);
+    assert_eq!(plain.lines.iter().map(|l| l.region).collect::<Vec<_>>(), [0, 0, 1, 1]);
+    for (start, moved) in [(0, [true, true, false, false]), (3, [false, true, false, false]), (6, [false, false, true, true])] {
+        let lay = laid(vec![RubySpan::new(start, start + 2, "ho")]);
+        let down: Vec<f64> = lay.lines.iter().zip(&plain.lines).map(|(a, b)| a.baseline - b.baseline).collect();
+        for (down, moved) in down.iter().zip(moved) {
+            assert!(if moved { *down > 1.0 } else { down.abs() < 1e-9 }, "ruby at {start}: {down:?} {moved}");
+        }
+    }
+}
+
 fn plain_text_with(frame: TextKind) -> TextObject {
     let mut t = TextObject::point(Point::ZERO, "漢字", style(20.0));
     t.kind = frame;

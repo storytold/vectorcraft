@@ -853,6 +853,22 @@ impl TextObject {
         }
         true
     }
+    /// How much lower the first and the last line of each row/column of this area type are set than
+    /// First Baseline and the vertical alignment say, as shares of the first line's ascent
+    /// ([`super::LineShift`]): 0 for each once an option is another than it was measured with. Vertical
+    /// type always has the font's measure, so its stored [`AreaOptions::first_baseline_measure`]
+    /// doesn't count.
+    pub fn lines_lower(&self) -> (f64, f64) {
+        let measure = self.area.measure();
+        match self.area.line_shift {
+            Some(shift) if self.vertical && shift.first_baseline_measure != measure => {
+                let line_shift = Some(super::LineShift { first_baseline_measure: measure, ..shift });
+                AreaOptions { line_shift, ..self.area.clone() }.lines_lower()
+            }
+            _ => self.area.lines_lower(),
+        }
+    }
+
     /// Make this area type in the new frame `frame` (in text space), whose lines and first baseline are
     /// measured as those of new type are ([`Self::cap_height_lines`],
     /// [`FirstBaselineMeasure::Letters`]). [`Self::reframe`] changes the frame of area type.

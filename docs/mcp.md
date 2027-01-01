@@ -28574,8 +28574,10 @@ https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/add
   the letter d, whether or not the line has one. A font without a d uses its ascent.
 - `capHeight` (Cap Height) puts the top of the uppercase letters there, and `xHeight` (x Height) the top of a lowercase x.
 - `leading` (Leading) uses the text's leading as the distance.
-- `emBoxHeight` (Em Box Height) puts the top of the em box there. That is the top of an ideograph's cell in the font's
-  vertical metrics. In a font without them it is half the sum of one em and the cap height above the baseline.
+- `emBoxHeight` (Em Box Height) puts the top of the em box there. The box is one em tall, at the center of an
+  ideograph's cell in the font's vertical metrics. In a font without them it is the em box that the font's baseline table
+  gives, or that the metrics and ideographs of a Chinese, Japanese or Korean font give. In any other font its top is
+  half the sum of one em and the cap height above the baseline, or 0.88 em when the font gives none of these.
 - `fixed` (Fixed) uses `firstBaselineMin` as the distance. With every other value, `firstBaselineMin` is the least
   distance.
 - `fontAscent` (Font Ascent) uses the font's ascent, which also leaves room for accents. `fontEmBoxHeight` (Font Em Box
@@ -28584,18 +28586,22 @@ https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/add
 
 Each character counts with its own font and size, and the line goes by the largest distance. Vertical type measures from
 the frame's right edge, and sets `ascent` and `emBoxHeight` as it sets `fontAscent` and `fontEmBoxHeight`. Each threaded
-frame keeps its own setting.
+frame keeps its own setting. With `leadingModel: "emBoxTop"`, the first line is at the height of its em box as
+`fontEmBoxHeight` measures it, whatever `firstBaseline` is, and `firstBaselineMin` is the least distance, also with
+`fixed`.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.areaOptions","params":{"firstBaseline":"emBoxHeight","firstBaselineMin":6}}}
 ```
 
 Area type in a native file that doesn't say how its Ascent or Em Box Height is measured opens with `fontAscent` or
-`fontEmBoxHeight`, so its lines stay where they are. The journal's step of a command that makes area type, or that sets
-`ascent` or `emBoxHeight`, has `firstBaselineMeasure: "letters"`, and a saved step without it makes area type with
-`fontAscent` and sets `fontAscent` and `fontEmBoxHeight`. `.ai` files keep every value. For other apps, the first
-baseline of horizontal type with `fontAscent` or `fontEmBoxHeight` is written as a fixed one where its first lines are,
-when all of them are at one distance.
+`fontEmBoxHeight`, so its lines stay where they are. The journal's step of a command that adds area type to a document,
+a placed text file and a swatch legend included, or that sets `ascent` or `emBoxHeight`, has
+`firstBaselineMeasure: "letters"`. A saved step without it makes area type with `fontAscent` and sets `fontAscent` and
+`fontEmBoxHeight`. `type.retype` sets its lines on the outlines, with `ascent`, and records no measure. `.ai` files keep
+every value. For other apps, the first baseline of horizontal type with `fontAscent` or `fontEmBoxHeight` is written as
+a fixed one where its first lines are, when all of them are at one distance. Type aligned other than to the top whose
+`lineShift` counts is written with its own First Baseline.
 
 Area type opened from an `.ai` file keeps the file's First Baseline and vertical alignment. Where the file has the
 lines a little higher or lower than these two put them, the type's area options have a `lineShift` with the difference:
@@ -28608,6 +28614,7 @@ lines stay at least their leading apart. The distances grow and shrink with the 
 It counts only with the `firstBaseline` and `verticalAlign` that it names (`top` and `justify` share the first line's),
 so with another First Baseline or alignment the lines are where they are in new type. An `ascent` or `emBoxHeight` that
 it names with `firstBaselineMeasure: "letters"` is that value, and one without it is `fontAscent` or `fontEmBoxHeight`.
+In vertical type, which sets the two alike, it counts with either.
 In a frame that isn't a rectangle and around wrap objects, type that isn't aligned to the top flows again with its lines
 there, and stays where its alignment puts it when it doesn't fit. Auto Size takes the `lineShift` off type that isn't
 aligned to the top, since a frame as tall as its lines has no room to align them in. Type in a frame that Auto Size can't

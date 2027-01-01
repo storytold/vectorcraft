@@ -546,7 +546,7 @@ impl AreaFrame {
         let by_font = carries.get(FONT_BASELINE);
         let named = by_font.and_then(|json| {
             let (kind, min): (vectorcraft_doc::FirstBaseline, f64) = serde_json::from_str(json.str()?).ok()?;
-            Some((kind, within(min).unwrap_or(0.0)))
+            Some((kind, within(min)?))
         });
         let first_baseline = carries.get("10").and_then(|b| {
             use vectorcraft_doc::FirstBaseline as F;
@@ -4604,14 +4604,14 @@ mod tests {
     }
 
     /// A font baseline comment in the header gives its First Baseline and its minimum to each frame it
-    /// names, up to what isn't an index. One whose values can't be read gives none, and the next one
-    /// still does.
+    /// names, up to what isn't an index. One whose values can't be read, whose First Baseline the font
+    /// doesn't measure or whose minimum is below 0 gives none, and the next one still does.
     #[test]
     fn font_baselines_in_the_header_go_to_the_frames_they_name() {
-        use vectorcraft_doc::FirstBaseline::{self, Ascent, EmBoxHeight, Leading};
+        use vectorcraft_doc::FirstBaseline::{self, Ascent, EmBoxHeight};
         let named = |said: &str| -> Vec<(usize, (FirstBaseline, f64))> {
             let mark = crate::ai_editing::FONT_BASELINE;
-            let data = format!("%!PS-Adobe-3.0\r%%Creator: Some App\r%{mark}{said}\r%{mark} [\"leading\",1.5] 5\r%%EndComments\r");
+            let data = format!("%!PS-Adobe-3.0\r%%Creator: Some App\r%{mark}{said}\r%{mark} [\"emBoxHeight\",1.5] 5\r%%EndComments\r");
             crate::ai_editing::font_baselines(data.as_bytes()).collect()
         };
         for (said, want) in [
@@ -4622,10 +4622,12 @@ mod tests {
             (r#" ["top",0.0] 0"#, vec![]),
             (r#" ["ascent","0"] 0"#, vec![]),
             (r#" ["ascent",0.0 0"#, vec![]),
+            (r#" ["ascent",-0.5] 0"#, vec![]),
+            (r#" ["leading",1.5] 0"#, vec![]),
             (" 0", vec![]),
             ("", vec![]),
         ] {
-            let want: Vec<_> = want.into_iter().chain([(5, (Leading, 1.5))]).collect();
+            let want: Vec<_> = want.into_iter().chain([(5, (EmBoxHeight, 1.5))]).collect();
             assert_eq!(named(said), want, "{said}");
         }
     }
@@ -4633,7 +4635,7 @@ mod tests {
     /// An Ascent and an Em Box Height are measured by the letters in other apps' data and in
     /// VectorCraft's with its header's mark, and by the font in VectorCraft's data without it. A frame
     /// that a comment names has that First Baseline, its minimum and the font's measure in place of the
-    /// fixed distance in its options.
+    /// fixed distance in its options, and keeps the fixed distance when the comment's minimum is below 0.
     #[test]
     fn area_frames_measure_their_first_baseline_as_their_data_says() {
         use vectorcraft_doc::FirstBaseline::{Ascent, EmBoxHeight, Fixed};
@@ -4648,7 +4650,7 @@ mod tests {
             ("Some App 1.0", String::new(), (Fixed, 8.5, Letters)),
             (own, mark.clone(), (Fixed, 8.5, Letters)),
             (own, named("2.0"), (Ascent, 2.0, Font)),
-            (own, named("-2.0"), (Ascent, 0.0, Font)),
+            (own, named("-2.0"), (Fixed, 8.5, Letters)),
             (own, String::new(), (Fixed, 8.5, Font)),
         ] {
             let data = format!(

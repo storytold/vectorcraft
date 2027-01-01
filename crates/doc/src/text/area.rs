@@ -34,22 +34,25 @@ impl VerticalAlign {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FirstBaselineMeasure {
-    /// By the font's vertical metrics. Ascent is the font's ascent. Em Box Height is the top of an
-    /// ideograph's cell, or 0.88 em in a font without such a cell. Type that names no measure has
+    /// By the font's vertical metrics. Ascent is the font's ascent. Em Box Height is the top of a
+    /// box one em tall at the center of an ideograph's cell in the font's vertical metrics, or 0.88 em
+    /// in a font without such a cell. Type that names no measure has
     /// this one.
     #[default]
     Font,
     /// By the font's letters. Ascent is the top of the letter d, whether or not the line has one, or
-    /// the font's ascent in a font without the letter. Em Box Height is the top of an ideograph's
-    /// cell, or half the sum of one em and the cap height in a font without such a cell. New area type
-    /// has this one.
+    /// the font's ascent in a font without the letter. Em Box Height is the top of the same box
+    /// in an ideograph's cell. In a font without such a cell it is the top of the em box that the font's baseline table
+    /// or, in a Chinese, Japanese or Korean font, its metrics and ideographs give. In any other font it
+    /// is half the sum of one em and the cap height, or 0.88 em when the font gives none of these. New
+    /// area type has this one.
     Letters,
 }
 
 /// How much lower the file that area type came from sets its lines than the First Baseline and the
 /// vertical alignment of its [`AreaOptions`] set them here (below 0: higher). Each distance is a
 /// share of the ascent of the first line in each row/column, so it grows and shrinks with the type.
-/// [`AreaOptions::lines_lower`] gives the shares in use.
+/// [`super::TextObject::lines_lower`] gives the shares in use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LineShift {
@@ -341,7 +344,8 @@ impl AreaOptions {
     /// once either option, or the measure of the first ([`Self::measure`]), is another than it was
     /// measured with. Top and Justify both hang the first line from the top, so the first line's share
     /// holds for both when it was measured with one. Only Justify has a share for the last line.
-    pub fn lines_lower(&self) -> (f64, f64) {
+    /// [`super::TextObject::lines_lower`] gives the shares of type, vertical type included.
+    pub(crate) fn lines_lower(&self) -> (f64, f64) {
         use VerticalAlign::{Justify, Top};
         let now = (self.first_baseline, self.measure());
         let Some(shift) = self.line_shift.filter(|s| (s.first_baseline, s.first_baseline_measure) == now) else { return (0.0, 0.0) };

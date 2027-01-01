@@ -487,10 +487,19 @@ fn grow_ruby_lines(cx: &mut Ctx<'_>, t: &TextObject, placed: Vec<PlacedRuby>, ol
     // A line's ruby grows above it: the line moves on in the block direction by its own growth,
     // so the line before it keeps its room (for area type the first line moves too, keeping the
     // ruby inside the frame; point type's first baseline is its anchor and stays).
+    // Each cell of type whose first baseline is measured by its letters starts at its own top, so
+    // only the lines of the same cell move on.
     let area = matches!(t.kind, TextKind::Area { .. });
+    let by_letters = cx.opts.first_baseline_measure == FirstBaselineMeasure::Letters;
     let mut shift = vec![0.0_f64; line_count];
     let mut cumulative = 0.0;
+    let mut cell = None;
     for (index, amount) in growth.iter().copied().enumerate() {
+        let region = cx.out.lines.get(index).map(|line| line.region);
+        if by_letters && region != cell {
+            cumulative = 0.0;
+        }
+        cell = region;
         if area || index > 0 {
             cumulative += amount;
             shift[index] = cumulative;

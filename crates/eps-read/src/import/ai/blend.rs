@@ -2564,10 +2564,10 @@ fn same_parts(a: &[Part], b: &[Part], pairs: &Cell<usize>) -> bool {
 }
 
 /// Do the lines of two objects of area type, each at the scale it is drawn at, go as far from where
-/// their options put them ([`AreaOptions::lines_lower`])? Each cell has the same number of lines,
+/// their options put them ([`TextObject::lines_lower`])? Each cell has the same number of lines,
 /// and its first and last shifts use the ascent of its first laid out line.
 fn same_line_shift((a, ka): (&TextObject, f64), (b, kb): (&TextObject, f64)) -> bool {
-    let ((a_first, a_last), (b_first, b_last)) = (a.area.lines_lower(), b.area.lines_lower());
+    let ((a_first, a_last), (b_first, b_last)) = (a.lines_lower(), b.lines_lower());
     if (a_first, a_last, b_first, b_last) == (0.0, 0.0, 0.0, 0.0) {
         return true;
     }

@@ -276,9 +276,9 @@ fn started_at(sp: &craft_geom::SubPath, at: f64) -> craft_geom::SubPath {
 }
 
 /// Whether the lines of type `t` go lower or higher than its own Area Type Options put them
-/// ([`AreaOptions::lines_lower`]).
+/// ([`TextObject::lines_lower`]).
 fn lines_moved(t: &TextObject) -> bool {
-    t.area.lines_lower() != (0.0, 0.0)
+    t.lines_lower() != (0.0, 0.0)
 }
 
 /// Whether type `t` has an Ascent measured by its letters. The format's Ascent is the font's own, as

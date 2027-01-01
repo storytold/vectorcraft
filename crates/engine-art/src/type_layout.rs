@@ -216,10 +216,10 @@ fn auto_height(t: &mut TextObject) -> bool {
 }
 
 /// Takes the line shift off area type `t`, whose frame is as tall as its lines, when it counts
-/// ([`vectorcraft_doc::AreaOptions::lines_lower`]) and the lines are aligned other than to the top:
+/// ([`TextObject::lines_lower`]) and the lines are aligned other than to the top:
 /// they have no room to go lower or higher.
 fn take_off_line_shift(t: &mut TextObject) {
-    if t.area.vertical_align != vectorcraft_doc::VerticalAlign::Top && t.area.lines_lower() != (0.0, 0.0) {
+    if t.area.vertical_align != vectorcraft_doc::VerticalAlign::Top && t.lines_lower() != (0.0, 0.0) {
         t.area.line_shift = None;
     }
 }

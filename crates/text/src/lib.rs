@@ -156,6 +156,8 @@ pub struct LayoutOptions {
     pub inset: f64,
     pub first_baseline: FirstBaseline,
     /// How an Ascent and an Em Box Height are measured ([`vectorcraft_doc::AreaOptions::measure`]).
+    /// [`layout`] always gives vertical type the font's measure. A caller that sets options itself does
+    /// the same.
     pub first_baseline_measure: FirstBaselineMeasure,
     /// Minimum first-baseline offset in points.
     pub first_baseline_min: f64,
@@ -163,7 +165,7 @@ pub struct LayoutOptions {
     pub vertical_align: VerticalAlign,
     /// How much lower the first and the last line of each row/column go than the two options above
     /// put them, as shares of the first line's ascent
-    /// ([`vectorcraft_doc::AreaOptions::lines_lower`]).
+    /// ([`vectorcraft_doc::TextObject::lines_lower`]).
     pub lines_lower: (f64, f64),
     /// Area Type Options "Text Flow": by columns (down each column, then across) or by rows.
     pub flow: TextFlow,

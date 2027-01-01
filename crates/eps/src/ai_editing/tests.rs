@@ -16190,10 +16190,11 @@ fn every_first_baseline_kind_comes_back_with_its_minimum() {
 /// and with the line shift taken with it, without a warning, also from a large canvas and when the type
 /// that was read is saved again. Without the comment that names it, the type has a fixed first baseline
 /// that puts its first lines where they were. It has its own kind of First Baseline where that puts them
-/// there too, when its first lines are at two distances, and in vertical type.
+/// there too, when its first lines are at two distances, when it is centered with a line shift, and in
+/// vertical type.
 #[test]
 fn a_first_baseline_by_the_font_comes_back_and_keeps_its_lines_without_its_comment() {
-    use vectorcraft_doc::{CharStyle, FirstBaseline, FirstBaselineMeasure, LineShift, TextKind, TextObject, TextRun};
+    use vectorcraft_doc::{CharStyle, FirstBaseline, FirstBaselineMeasure, LineShift, TextKind, TextObject, TextRun, VerticalAlign};
     let sans = style(12.0, Color::BLACK);
     let serif = CharStyle { font_family: "Source Serif 4".into(), ..sans.clone() };
     let large = CharStyle { size: 24.0, ..sans.clone() };
@@ -16209,6 +16210,9 @@ fn a_first_baseline_by_the_font_comes_back_and_keeps_its_lines_without_its_comme
     let (mut lowest, mut shifted, mut vertical) = (ascent.clone(), ascent.clone(), ascent.clone());
     lowest.area.first_baseline_min = 18.5;
     shifted.area.line_shift = Some(LineShift { first: -0.25, ..LineShift::default() });
+    let mut centered = ascent.clone();
+    centered.area.vertical_align = VerticalAlign::Center;
+    centered.area.line_shift = Some(LineShift { vertical_align: VerticalAlign::Center, first: -0.25, ..LineShift::default() });
     vertical.vertical = true;
     let mut columns = framed(&[("One\nTwo\n", &sans), ("Big", &large)], FirstBaseline::Ascent);
     columns.area.columns = 2;
@@ -16230,6 +16234,7 @@ fn a_first_baseline_by_the_font_comes_back_and_keeps_its_lines_without_its_comme
         ("an Em Box Height", framed(&[("Area", &serif)], FirstBaseline::EmBoxHeight), Some(0.88 * 12.0)),
         ("an Em Box Height of a font with an em box", framed(&[("Area", &sans)], FirstBaseline::EmBoxHeight), None),
         ("two distances", columns, None),
+        ("a centered line with a line shift", centered, None),
         ("vertical type", vertical, None),
     ] {
         for width in [300.0, 20_000.0] {
@@ -16373,7 +16378,8 @@ fn threaded_frames_come_back_with_their_own_insets() {
     assert_eq!(insets.collect::<Vec<_>>(), [r3(3.0), r3(5.0)]);
 }
 
-/// A minimum first baseline with an Ascent by the letters is reported, and kept with the others.
+/// A minimum first baseline with an Ascent is reported when the text document has neither it nor a fixed
+/// first baseline for it: with the letters' measure and in vertical type. It is kept with the others.
 /// An end bracket of an open path that the reader would read as none is reported, and one further
 /// from the path's end comes back.
 #[test]
@@ -16390,9 +16396,17 @@ fn a_first_baseline_minimum_and_a_path_end_the_reader_cant_read_are_reported() {
     let mut area = TextObject::point(craft_geom::Point::ZERO, "Area", style(12.0, Color::BLACK));
     area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 160.0)) };
     area.xf = Affine::IDENTITY;
-    (area.area.first_baseline_measure, area.area.first_baseline_min) = (FirstBaselineMeasure::Letters, 40.0);
-    let (warnings, _) = with(area.clone());
-    assert_eq!(warnings, [writer::TYPE_ATTRIBUTES]);
+    area.area.first_baseline_min = 40.0;
+    for (measure, vertical, reported) in [
+        (FirstBaselineMeasure::Font, false, false),
+        (FirstBaselineMeasure::Font, true, true),
+        (FirstBaselineMeasure::Letters, true, true),
+        (FirstBaselineMeasure::Letters, false, true),
+    ] {
+        (area.area.first_baseline_measure, area.vertical) = (measure, vertical);
+        let want: &[&str] = if reported { &[writer::TYPE_ATTRIBUTES] } else { &[] };
+        assert_eq!(with(area.clone()).0, want, "{measure:?}, vertical: {vertical}");
+    }
     area.area.first_baseline = FirstBaseline::Fixed;
     let (warnings, back) = with(area);
     assert!(warnings.is_empty(), "{warnings:?}");

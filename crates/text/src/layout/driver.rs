@@ -39,7 +39,7 @@ fn object_options(t: &TextObject, color_glyph_ink_links: bool) -> LayoutOptions 
         first_baseline_measure: if t.vertical { FirstBaselineMeasure::Font } else { a.measure() },
         first_baseline_min: a.first_baseline_min,
         vertical_align: a.vertical_align,
-        lines_lower: a.lines_lower(),
+        lines_lower: t.lines_lower(),
         flow: a.flow,
         fit: a.fit,
         color_glyph_ink_links,

@@ -81,9 +81,11 @@ pub(super) struct Metrics {
     pub(super) xh: f64,
     /// Height of the top of the ideographic em box above the baseline.
     pub(super) top: f64,
-    /// Heights of the top of the letter d and of the top of the font's em box above the baseline, in
-    /// type whose first baseline is measured by them ([`FirstBaselineMeasure::Letters`]); else 0.
+    /// Height of the top of the letter d above the baseline in points, in type whose first baseline is
+    /// measured by the letters ([`FirstBaselineMeasure::Letters`]); else 0.
     pub(super) d_top: f64,
+    /// Height of the top of the font's em box above the baseline in points, in the same type; else 0.
+    /// The glyph's own `box_top` is in ems.
     pub(super) box_top: f64,
     /// How far inline graphics go above and below the baseline (0 without one).
     pub(super) art: (f64, f64),
@@ -193,6 +195,8 @@ pub(super) struct Pen<'r> {
     pub(super) prev: Option<f64>,
     pub(super) pending: f64,
     pub(super) fb: FirstBaseline,
+    /// Whether an Ascent and an Em Box Height of `fb` take the font's metrics or those of its letters
+    /// for a cell's first line. Leading measured from em box top to top uses neither.
     pub(super) fb_measure: FirstBaselineMeasure,
     pub(super) fb_min: f64,
     /// How much lower than First Baseline puts it a cell's first line goes, as a share of its ascent
