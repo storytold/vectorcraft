@@ -1350,8 +1350,9 @@ fn determinant(m: [f64; 4]) -> (f64, i32) {
 }
 
 impl GradientGeom {
-    /// The aspect ratios a command or a plug-in may set, by size (a conic's may be negative). A
-    /// transform can take a placement's aspect past them.
+    /// The aspect ratios an edit of a gradient or a plug-in may set, by size (a conic's may be negative).
+    /// A transform can take a placement's aspect past them, and a gradient that is given whole keeps the
+    /// one it has.
     pub const ASPECT_RANGE: std::ops::RangeInclusive<f64> = 0.005..=327.67;
 
     /// Aspect `a` with its size held to [`Self::ASPECT_RANGE`] and its sign kept.

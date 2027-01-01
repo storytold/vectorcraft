@@ -4906,7 +4906,9 @@ targets instead. Its `focalOffset`, `[along, across]`, places the focal point th
 radius along the vector and `across` a fraction of the radius across it, 90 degrees clockwise from the vector. A point
 outside the ellipse is pulled inside. `focalOffset` is an error with `start` and `end`, with `focal` and for the
 other kinds. New art takes the gradient without the aspect ratio and focal point, unless a swatch gives them or
-`paint.setFill` or `paint.setStroke` has `fitGradient: true`. A radial gradient dragged from the Gradient panel or a Fill/Stroke proxy onto art keeps its focal point and aspect ratio this way:
+`paint.setFill` or `paint.setStroke` has `fitGradient: true`. A radial gradient dragged from the Gradient panel or a Fill/Stroke proxy onto art keeps its focal point and aspect ratio this way.
+A `gradient` keeps an `aspect` of any size, as art that was stretched or opened from a file can have one. `paint.editGradient`
+and `paint.setGradientGeom` hold the one they are given to 0.5% to 32,767%:
 
 ```json
 {"name":"run_command","arguments":{"command":"paint.setFill","params":{"gradient":{"kind":"radial","aspect":60,"focalOffset":[0.4,-0.2]}}}}

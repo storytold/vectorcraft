@@ -30,3 +30,7 @@
   job reports it. Tests: `a_name_too_long_for_a_plate_leaves_registration_the_other_plates` and
   `flattened_registration_goes_without_a_plate_whose_name_is_too_long` in
   `crates/engine/src/cmd/rasterfx/spots_tests.rs`.
+- A gradient whose aspect ratio is past what an edit can set, as stretched art or a file can have one, keeps it
+  when the gradient is dragged onto other art or made into a swatch. The edits of a gradient hold the ratio to
+  0.5% to 32,767%. Test: `an_aspect_past_the_limits_of_an_edit_round_trips_through_params` in
+  `crates/engine-tests-paint/src/tests/focal.rs`.
