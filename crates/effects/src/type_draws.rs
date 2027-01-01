@@ -7,7 +7,8 @@ use vectorcraft_text::{FontDb, decorations, laid_out};
 /// The length in points of a frame or path that has room for the characters that another one leaves out.
 const ROOMY_LENGTH: f64 = 1e6;
 
-/// The least length of the lines of a frame with room for its characters, in sizes of the largest of them.
+/// The least length of the lines of a frame with room for its characters, in heights of the tallest of them: a line has
+/// to be longer than its characters rise above the baseline.
 const ROOMY_LINE: f64 = 20.0;
 
 /// Does type `n` draw anything once its characters have a paint? Inline graphics count, and so do characters other than
@@ -67,9 +68,10 @@ fn with_room(t: &TextObject) -> Option<TextObject> {
         TextKind::Area { frame } => {
             let bounds = frame.bounds()?;
             let own_line = if t.vertical { bounds.height() } else { bounds.width() };
-            let largest = t.runs.iter().map(|run| run.style.size).fold(0.0, f64::max);
+            // A Vertical Scale over 100% makes the characters taller than their size.
+            let tallest = t.runs.iter().map(|run| run.style.size * (run.style.v_scale / 100.0).max(1.0)).fold(0.0, f64::max);
             let indents = t.para_styles().map(|para| para.laid_out_left_indent() + para.first_line_indent.max(0.0) + para.right_indent);
-            let line = own_line.max(ROOMY_LINE * largest + indents.fold(0.0, f64::max));
+            let line = own_line.max(ROOMY_LINE * tallest + indents.fold(0.0, f64::max));
             let (width, height) = if t.vertical { (ROOMY_LENGTH, line) } else { (line, ROOMY_LENGTH) };
             TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, width, height)) }
         }
@@ -199,6 +201,31 @@ mod tests {
         t.paras[1].first_line_indent = 300.0;
     }
 
+    /// Underlined type that rises further above its baseline than its frame is wide, at the largest Vertical Scale.
+    fn tall(t: &mut TextObject) {
+        underline(t);
+        t.runs[0].style.v_scale = 10_000.0;
+    }
+
+    /// The type of [`tall`] in a frame with room for it.
+    fn tall_with_room(t: &mut TextObject) {
+        tall(t);
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 4000.0, 4000.0)) };
+    }
+
+    /// Small underlined type at the smallest Vertical Scale, in a frame too narrow for any line.
+    fn low(t: &mut TextObject) {
+        underline(t);
+        (t.runs[0].style.size, t.runs[0].style.v_scale) = (4.0, 1.0);
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 100.0)) };
+    }
+
+    /// A list whose characters have the largest Vertical Scale.
+    fn tall_list(t: &mut TextObject) {
+        list(t);
+        t.runs[0].style.v_scale = 10_000.0;
+    }
+
     /// Underlined type in a frame left of the text's origin that runs inside an object around the frame.
     fn inside_an_object(t: &mut TextObject) {
         underline(t);
@@ -246,10 +273,14 @@ mod tests {
             ("  ", Area(100.0), inset, LeftOut),
             ("  ", Area(100.0), indents, LeftOut),
             ("\n  ", Area(100.0), first_line_indent, LeftOut),
+            ("  ", Area(2.0), tall, LeftOut),
+            ("  ", Area(2.0), tall_with_room, Shown),
+            ("  ", Area(2.0), low, LeftOut),
             ("  ", Area(2.0), inside_an_object, LeftOut),
             ("\t", Area(2.0), leader_to_the_edge, LeftOut),
             ("  ", VerticalArea(2.0), underline, Nothing),
             (" ", VerticalArea(2.0), list, LeftOut),
+            (" ", VerticalArea(2.0), tall_list, LeftOut),
             ("  ", Path(0.0), underline, Nothing),
             (" ", Path(0.0), list, Shown),
             ("  ", Path(-0.5), underline, Nothing),
