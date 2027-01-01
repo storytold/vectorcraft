@@ -2,6 +2,7 @@ use craft::font_catalog::{Catalog, FontEnv, FontFileError, Os, Source};
 
 use super::build::make_face;
 use super::cache::{CanonicalNames, GlyphCache};
+use super::demand::DemandFaces;
 #[cfg(not(target_arch = "wasm32"))]
 use super::dirs::confined_font_dirs;
 use super::dirs::system_catalog;
@@ -94,6 +95,7 @@ impl FontDb {
         Self {
             faces: RwLock::new(Vec::new()),
             bundled: std::sync::OnceLock::new(),
+            demand: DemandFaces::of_this_build(),
             #[cfg(test)]
             test_craft_fonts: None,
             outlines: Mutex::new(HashMap::new()),
@@ -479,6 +481,12 @@ impl FontDb {
         self.add_font_from(bytes, None, None)
     }
 
+    /// [`FontDb::add_font`] for a file that the web build fetches. Its faces also join a loaded face of the same family,
+    /// style and version that lacks some of their characters, such as a subset that the user added.
+    pub fn add_served_font(&self, bytes: Vec<u8>) -> usize {
+        self.add_fonts_unless([(bytes, None, None)], FontFace::covers_font)
+    }
+
     /// Add user-supplied bytes for this session to both the catalog used by font pickers and
     /// the loaded faces used to draw documents. Both share the catalog's file data.
     pub fn add_session_font(&self, bytes: Vec<u8>) -> Result<usize, FontFileError> {
@@ -536,6 +544,16 @@ impl FontDb {
     /// another size or modification time than its stamp, or its metadata can no longer be read.
     /// Returns the number of faces added.
     pub(super) fn add_fonts(&self, files: impl IntoIterator<Item = (Vec<u8>, Option<PathBuf>, Option<FileStamp>)>) -> usize {
+        self.add_fonts_unless(files, |_, _| true)
+    }
+
+    /// [`FontDb::add_fonts`], where a face with the family, style and version of another one is left out only when
+    /// `stands_for` holds for that other face and the new one's font.
+    fn add_fonts_unless(
+        &self,
+        files: impl IntoIterator<Item = (Vec<u8>, Option<PathBuf>, Option<FileStamp>)>,
+        stands_for: impl Fn(&FontFace, &skrifa::FontRef<'_>) -> bool,
+    ) -> usize {
         // Another version of a family and style is kept: a document may name it (the first one
         // loaded stays the one the family and style alone resolve to).
         let same = |f: &FontFace, family: &str, style: &str, version: &str| {
@@ -546,8 +564,9 @@ impl FontDb {
         for (bytes, path, stamp) in files {
             let data = Arc::new(bytes);
             for (i, spec) in enumerate_faces(&data) {
-                let version = skrifa::FontRef::from_index(&data, i).ok().and_then(|f| name(&f, &[StringId::VERSION_STRING])).unwrap_or_default();
-                let present = |f: &FontFace| same(f, &spec.family, &spec.style, &version);
+                let font = skrifa::FontRef::from_index(&data, i).ok();
+                let version = font.as_ref().and_then(|font| name(font, &[StringId::VERSION_STRING])).unwrap_or_default();
+                let present = |f: &FontFace| same(f, &spec.family, &spec.style, &version) && font.as_ref().is_none_or(|font| stands_for(f, font));
                 if self.read_faces().iter().any(|f| present(f)) || made.iter().any(present) {
                     continue;
                 }
@@ -573,7 +592,8 @@ impl FontDb {
         let before = faces.len();
         for f in made {
             // Another thread may have added the same face meanwhile.
-            if !faces.iter().any(|g| same(g, &f.family, &f.style, &f.version)) {
+            let present = |g: &FontFace| same(g, &f.family, &f.style, &f.version) && f.metadata().is_none_or(|font| stands_for(g, &font));
+            if !faces.iter().any(|g| present(g)) {
                 faces.push(Arc::new(f));
             }
         }

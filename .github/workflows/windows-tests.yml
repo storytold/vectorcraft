@@ -2,11 +2,15 @@ name: Windows tests
 
 # The workspace tests on Windows. ci.yml runs them on Linux only. This workflow runs every day on
 # main, on a push to the `release` branch, or by hand on any branch or tag
-# (`gh workflow run windows-tests.yml --ref <branch or tag>`). It does not run on pull requests or
-# on pushes to main, and release.yml does not wait for it.
+# (`gh workflow run windows-tests.yml --ref <branch or tag>`). A label also starts it for a pull
+# request from a branch named `group/…`, which joins several pull requests. It does not run on other
+# pull requests or on pushes to main, and release.yml does not wait for it.
 on:
   push:
     branches: [release]
+  # A label starts a pull request's tests (start-ci.yml).
+  pull_request:
+    types: [synchronize, labeled]
   # The other scheduled workflows start between 02:52 and 06:30 UTC and end by about 09:30. CI starts
   # the fewest runs between 18:00 and 21:00 UTC. A run needs one Linux runner for each of the two
   # library jobs in turn, then six at a time for the builds, and seven Windows runners for the tests.
@@ -17,11 +21,15 @@ on:
 permissions:
   contents: read
 
-# One daily run at a time: a later one waits for it. Every other run has a group of its own, so it
-# neither waits for another run nor cancels one.
+# One daily run at a time: a later one waits for it. A push to a pull request cancels its older run.
+# Every other run has a group of its own, so it neither waits for another run nor cancels one. That
+# includes a run for a label that starts no tests.
 concurrency:
-  group: windows-tests-${{ github.event_name == 'schedule' && 'daily' || github.run_id }}
-  cancel-in-progress: false
+  group: >-
+    windows-tests-${{ github.event_name == 'schedule' && 'daily' || github.event_name == 'pull_request'
+    && (github.event.action != 'labeled' || contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name))
+    && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # This workflow runs the same tests as ci.yml on windows-latest, using the shards in
 # xtask/src/shards.rs. Several jobs share the workspace build for x86_64-pc-windows-msvc on Linux.
@@ -36,12 +44,28 @@ concurrency:
 # The jobs repeat their common steps in full: packaging/nightly-release-tests.py refuses a workflow
 # with YAML anchors. The comments on a step are in the first job that has it.
 jobs:
+  # Lets the tests of a pull request that joins several start once every review thread is resolved. It is
+  # skipped for the other pull requests, which have the tests of windows-paths.yml instead, and then the
+  # jobs below do not start.
+  start:
+    if: startsWith(github.head_ref, 'group/')
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/start-ci.yml
+
   # Each of the two library jobs starts compiles for 35 minutes, lets the running ones end, and hands
   # its build to the next job. The build jobs compile whatever is still missing.
   libraries:
-    name: libraries (for Windows)
+    # A skipped job has another name, so that it does not hide the check that failed.
+    name: >-
+      ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true')
+      && 'libraries (for Windows)' || 'libraries (for Windows, not started)' }}
+    needs: start
     # A fork that has Actions and its schedules turned on does not repeat the daily run.
-    if: github.event_name != 'schedule' || github.repository == 'storytold/vectorcraft'
+    if: >-
+      ${{ !cancelled() && !(github.event_name == 'schedule' && github.repository != 'storytold/vectorcraft')
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -109,8 +133,13 @@ jobs:
           retention-days: 1
 
   more-libraries:
-    name: more libraries (for Windows)
-    needs: libraries
+    name: >-
+      ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true')
+      && 'more libraries (for Windows)' || 'more libraries (for Windows, not started)' }}
+    needs: [start, libraries]
+    if: >-
+      ${{ !cancelled() && needs.libraries.result == 'success'
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -196,7 +225,10 @@ jobs:
 
   build:
     name: build ${{ matrix.shard }}/7 (for Windows)
-    needs: more-libraries
+    needs: [start, more-libraries]
+    if: >-
+      ${{ !cancelled() && needs.more-libraries.result == 'success'
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -271,9 +303,11 @@ jobs:
 
   test:
     name: test ${{ matrix.shard }}/7 (windows-latest)
-    needs: build
+    needs: [start, build]
     # After a failed build the other shards still run, and the shard without an archive fails.
-    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    if: >-
+      ${{ !cancelled() && needs.build.result != 'skipped'
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     runs-on: windows-latest
     timeout-minutes: 120
     strategy:
