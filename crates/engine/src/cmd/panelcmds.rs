@@ -744,21 +744,64 @@ fn list_start_candidates(t: &vectorcraft_doc::text::TextObject, paras: Option<st
     (with_text, first)
 }
 
-/// Gives list paragraph `i` of the type object `id` the number `n`. Returns whether it had another one: a paragraph
-/// that has it already is left alone, so its story does not flow again.
-fn set_list_start(d: &mut vectorcraft_doc::Document, id: NodeId, i: usize, n: u32) -> bool {
-    let other = |t: &vectorcraft_doc::TextObject| t.para_at(i).list.is_some_and(|l| l.start != Some(n));
+/// Gives list paragraph `i` of the type object `id` the number `start` (None: it counts on from the paragraph
+/// before). Returns whether it had another one: a paragraph that has it already is left alone, so its story does not
+/// flow again.
+fn set_list_start(d: &mut vectorcraft_doc::Document, id: NodeId, i: usize, start: Option<u32>) -> bool {
+    let other = |t: &vectorcraft_doc::TextObject| t.para_at(i).list.is_some_and(|l| l.start != start);
     if !matches!(d.node(id).map(|node| &node.kind), Some(NodeKind::Text(t)) if other(t)) {
         return false;
     }
     let Some(NodeKind::Text(t)) = d.node_mut(id).map(|node| &mut node.kind) else { return false };
     t.edit_paras(Some(i..i + 1), |p| {
         if let Some(l) = p.list.as_mut() {
-            l.start = Some(n);
+            l.start = start;
         }
     });
     super::typecmd::refresh_bounds(t);
     true
+}
+
+/// Gives the parts of paragraphs that go on from the frame before, and that were restyled since `before`, the number
+/// that their paragraph has where it begins. The later part of a paragraph restyled in two frames gives the paragraph
+/// its style when the story flows again, which would undo a number that was set or taken away where it begins.
+fn continue_list_starts(before: &vectorcraft_doc::Document, d: &mut vectorcraft_doc::Document) {
+    let mut parts = vec![];
+    for thread in d.text_threads.iter().filter(|thread| super::threads::frames_changed(before, d, thread)) {
+        // The number of the paragraph that the frame before ends in.
+        let mut start = None;
+        for id in thread {
+            let Some(t) = super::threads::text_of(d, *id) else { continue };
+            // A part that was not restyled takes the paragraph's style from where it begins, so it is left alone.
+            let restyled = || super::threads::text_of(before, *id).is_some_and(|old| old.para_at(0) != t.para_at(0));
+            if t.first_para_continues && restyled() {
+                parts.push((*id, start));
+            }
+            let last = t.paragraph_count() - 1;
+            // A frame that holds only a part of the paragraph passes its number on.
+            if last > 0 || !t.first_para_continues {
+                start = t.para_at(last).list.and_then(|l| l.start);
+            }
+        }
+    }
+    for (id, start) in parts {
+        set_list_start(d, id, 0, start);
+    }
+}
+
+/// Gives list paragraph `at` (a type object and the paragraph's index) the number of `list_start`, as
+/// [`list_start_param`] reads it, and then the parts of paragraphs restyled since `before` the number their paragraph
+/// has ([`continue_list_starts`]). Returns whether the paragraph `at` had another number.
+fn give_list_start(
+    before: &vectorcraft_doc::Document,
+    d: &mut vectorcraft_doc::Document,
+    list_start: Option<Option<u32>>,
+    at: Option<(NodeId, usize)>,
+) -> bool {
+    let Some(start) = list_start else { return false };
+    let changed = start.is_some() && at.is_some_and(|(id, i)| set_list_start(d, id, i, start));
+    continue_list_starts(before, d);
+    changed
 }
 
 /// Gives the type objects among `ids` the anti-aliasing method `v`. Returns whether one had another method: type that
@@ -1373,11 +1416,7 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             }
             para_change = Some(paras);
         }
-        if let Some(Some(n)) = list_start
-            && let Some((id, i)) = start_with_text.or(start_first)
-        {
-            changed |= set_list_start(d, id, i, n);
-        }
+        changed |= give_list_start(&s.doc()?.doc, d, list_start, start_with_text.or(start_first));
         // Graph labels keep a change made to all of their text through the graph being drawn again.
         if range.is_none() {
             let (shift, scale) = (num("baselineShift"), num("hScale"));

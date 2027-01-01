@@ -2376,7 +2376,13 @@ fn marker_positions_flow_a_threaded_story_once_and_skip_a_change_that_changes_no
     let [a, b, c] = frames;
     s.execute("text.setFormat", &json!({"ids": [a, b, c, other], "firstLinePosition": 60})).unwrap();
     assert_eq!(steps(&s), (undo + 1, copied), "the story does not flow again");
-    assert_eq!(text_of(&s.doc().unwrap().doc, NodeId(other)).unwrap().para_at(0).first_line_indent, 60.0);
+    assert_eq!(type_object(&s, other).para_at(0).first_line_indent, 60.0);
+}
+
+/// The type object `id`, point type included, which [`text_of`] leaves out because it cannot be a frame.
+fn type_object(s: &Session, id: u64) -> &TextObject {
+    let Some(NodeKind::Text(t)) = s.doc().unwrap().doc.node(NodeId(id)).map(|n| &n.kind) else { panic!("object {id} is not type") };
+    t
 }
 
 /// The marker positions take the place of a paragraph's list level in the same call, stop its indents at 1296 pt, and
@@ -2387,8 +2393,8 @@ fn marker_positions_use_the_list_level_and_refuse_conflicting_params() {
     s.execute("file.new", &json!({"width": 900, "height": 1000})).unwrap();
     let id = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "one"})).unwrap()["id"].as_u64().unwrap();
     let indents = |s: &Session| {
-        let t = text_of(&s.doc().unwrap().doc, NodeId(id)).unwrap();
-        (t.para_at(0).left_indent, t.para_at(0).first_line_indent)
+        let para = type_object(s, id).para_at(0);
+        (para.left_indent, para.first_line_indent)
     };
     let listed = json!({"ids": [id], "list": "bullet", "listLevel": 3, "leftIndentPosition": 50, "firstLinePosition": 40});
     s.execute("text.setFormat", &listed).unwrap();
@@ -2445,9 +2451,47 @@ fn a_format_the_story_has_already_does_not_flow_it_again() {
     again["ids"] = json!([a, b, c, other]);
     s.execute("text.setFormat", &again).unwrap();
     assert_eq!(COPIED.with(std::cell::Cell::get), copied, "the story does not flow again");
-    let t = text_of(&s.doc().unwrap().doc, NodeId(other)).unwrap();
+    let t = type_object(&s, other);
     assert!(t.para_at(0).list.is_some_and(|l| l.number.is_some()));
     assert_eq!(t.anti_alias, vectorcraft_doc::text::TypeAntiAlias::Crisp);
+}
+
+/// A number set or taken away in the same call as other attributes holds for a paragraph that goes on in later
+/// frames, also when a frame between them is not among the objects of the call.
+#[test]
+fn a_number_given_with_other_attributes_holds_for_a_paragraph_split_between_frames() {
+    // The number of the paragraph each frame starts in, and of the one it ends in.
+    let starts = |s: &Session, frames: &[u64]| -> Vec<[Option<u32>; 2]> {
+        let ends = |id: &u64| {
+            let t = type_object(s, *id);
+            [0, t.paragraph_count() - 1].map(|i| t.para_at(i).list.unwrap().start)
+        };
+        frames.iter().map(ends).collect()
+    };
+    let (mut s, [a, b, c]) = split_story();
+    s.execute("text.setFormat", &json!({"ids": [a, b, c], "list": "number", "startNumber": 4})).unwrap();
+    assert_eq!(type_object(&s, a).paragraph_count(), 1, "the first paragraph goes on in the second frame");
+    assert_eq!(starts(&s, &[a, b, c]), [[Some(4), Some(4)], [Some(4), None], [None, None]]);
+    s.execute("text.setFormat", &json!({"ids": [a, b, c], "restartNumbering": false, "spaceBefore": 5})).unwrap();
+    assert_eq!(starts(&s, &[a, b, c]), [[None, None]; 3]);
+    // A range that holds the first frame's part of the paragraph but not the second frame's sets the whole paragraph.
+    let at = text(&s, b).find('\n').unwrap() + 1;
+    assert!(at < text(&s, a).len(), "the range is inside the first frame's text");
+    let hanging = |s: &Session| [a, b].map(|id| type_object(s, id).para_at(0).roman_hanging);
+    assert_eq!(hanging(&s), [false, false]);
+    s.execute("text.setFormat", &json!({"ids": [a, b], "start": at, "end": at, "startNumber": 8, "romanHangingPunctuation": true})).unwrap();
+    assert_eq!(starts(&s, &[a, b]), [[Some(8), Some(8)], [Some(8), None]]);
+    assert_eq!(hanging(&s), [true, true]);
+    // One paragraph in three frames, the middle one of which the call leaves out.
+    let story = "aaa bbb ccc ddd ".repeat(20);
+    let d = s.execute("text.create", &json!({"x": 10, "y": 100, "text": story, "size": 12, "area": {"width": 150, "height": 40}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let e = s.execute("text.thread.add", &json!({"from": d, "rect": [10, 200, 150, 40]})).unwrap()["id"].as_u64().unwrap();
+    let f = s.execute("text.thread.add", &json!({"from": e, "rect": [10, 300, 150, 400]})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!([d, e, f].map(|id| type_object(&s, id).first_para_continues), [false, true, true]);
+    s.execute("text.setFormat", &json!({"ids": [d, f], "list": "number", "startNumber": 6})).unwrap();
+    assert_eq!(starts(&s, &[d, e, f]), [[Some(6), Some(6)]; 3]);
 }
 
 /// Kurikaeshi Moji Shori: a frame whose first paragraph continues carries the last character of
