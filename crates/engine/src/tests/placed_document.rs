@@ -762,7 +762,7 @@ fn a_preview_in_an_opened_file_is_made_again_after_a_profile_is_assigned() {
     let (card, host) = (dir.file("card.vectorcraft"), dir.file("host.vectorcraft"));
     card_with_image(&dir, &card, true);
     let (mut s, key, [_, new]) = placed_before_a_profile(&card, cms::DEVICE_CMYK);
-    let (mut s, unseen) = opened_with_an_unseen_preview(&mut s, &host, &key);
+    let (mut s, unseen) = opened_with_an_unseen_preview(&mut s, &host, &key, Some(true));
     assert!(stored_preview(&s, &key) == unseen, "the document's own color settings");
     s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
     let other = stored_preview(&s, &key);
@@ -772,11 +772,13 @@ fn a_preview_in_an_opened_file_is_made_again_after_a_profile_is_assigned() {
 }
 
 /// Saves `s` to `host` and opens it in a session of its own, with a red preview of placed file `key` that was never
-/// seen before → (the session, that preview).
-fn opened_with_an_unseen_preview(s: &mut Session, host: &str, key: &str) -> (Session, std::sync::Arc<Vec<u8>>) {
+/// seen before and records `rich_black` when that is given → (the session, that preview).
+fn opened_with_an_unseen_preview(s: &mut Session, host: &str, key: &str, rich_black: Option<bool>) -> (Session, std::sync::Arc<Vec<u8>>) {
     save(s, host);
     let mut d = vectorcraft_format::load(&std::fs::read(host).unwrap()).unwrap();
-    let mut blob = vectorcraft_doc::ImageBlob::new("image/png", crate::tests_links::png(31, 3, RED));
+    let png = crate::tests_links::png(31, 3, RED);
+    let bytes = if let Some(rich) = rich_black { vectorcraft_render::placed_document::with_black(png, rich) } else { png };
+    let mut blob = vectorcraft_doc::ImageBlob::new("image/png", bytes);
     blob.proxy = Some(blob.bytes.clone());
     d.images.insert(key.to_owned(), blob.clone());
     write(host, &vectorcraft_format::save_file(&d));
@@ -798,8 +800,8 @@ fn stored_preview(s: &Session, key: &str) -> std::sync::Arc<Vec<u8>> {
 }
 
 /// The preview of a placed file shows pure CMYK black as the canvas does. After Appearance of Black › On Screen
-/// changes, a save stores a new one, also of an opened document, and so does placing the file again. A save keeps a
-/// preview that does not tell its black.
+/// changes, a save stores a new one, also of an opened document, and so does placing the file again. A save under
+/// rich black also replaces a preview without a record of its black when the placed file has been read.
 #[test]
 fn the_preview_of_a_placed_file_follows_the_black_on_screen() {
     if !crate::tests::in_own_process("tests::placed_document::the_preview_of_a_placed_file_follows_the_black_on_screen") {
@@ -821,7 +823,8 @@ fn the_preview_of_a_placed_file_follows_the_black_on_screen() {
     let art = Appearance::basic(Paint::solid(ink), Paint::None, 0.0);
     let (id, layer) = (d.alloc_id(), d.layers[0].id);
     d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(d.artboards[0].rect), art)).unwrap();
-    write(&card, &vectorcraft_format::save_file(&d));
+    let bytes = vectorcraft_format::save_file(&d);
+    write(&card, &bytes);
 
     let mut s = session();
     let id = place(&mut s, &card);
@@ -847,11 +850,23 @@ fn the_preview_of_a_placed_file_follows_the_black_on_screen() {
     choose(&mut other, "rich");
     assert!(stored_preview(&other, &key) == rich);
 
-    let (mut older, untold) = opened_with_an_unseen_preview(&mut s, &host, &key);
-    for black in ["accurate", "rich"] {
-        choose(&mut older, black);
-        assert!(stored_preview(&older, &key) == untold, "{black}: as it was in the file");
-    }
+    let (mut older, unrecorded) = opened_with_an_unseen_preview(&mut s, &host, &key, None);
+    choose(&mut older, "accurate");
+    assert!(stored_preview(&older, &key) == unrecorded, "accurate black keeps the unrecorded preview");
+    choose(&mut older, "rich");
+    save(&mut older, &host);
+    let saved = vectorcraft_format::load(&std::fs::read(&host).unwrap()).unwrap();
+    let preview = vectorcraft_doc::placed_document::saved_preview(&saved.images[&key]).unwrap();
+    assert!(*preview == rich, "rich black replaces the unrecorded preview from the kept read");
+
+    let mut unread = session();
+    let unread_key = "unread-placed-black".to_owned();
+    let mut blob = vectorcraft_doc::ImageBlob::new("application/octet-stream", bytes);
+    blob.proxy = Some(unrecorded.clone());
+    let doc = std::sync::Arc::make_mut(&mut unread.doc_mut().unwrap().doc);
+    place_from(doc, std::slice::from_ref(&unread_key), &blob, &["unread"]);
+    assert!(stored_preview(&unread, &unread_key) == unrecorded, "rich black keeps the preview when only the bytes are at hand");
+
     place(&mut older, &card);
     assert!(own(&older) == rich, "placing the file replaces it");
 }

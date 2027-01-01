@@ -215,20 +215,26 @@ fn pdf_info_lists_pages_boxes_and_a_thumbnail() {
     assert!(s.execute("document.pdfInfo", &json!({})).is_err());
 }
 
-/// Both PDF thumbnails show pure CMYK black as the canvas does.
+/// PDF and PostScript thumbnails show pure CMYK black as the canvas does.
 #[test]
-fn pdf_thumbnails_follow_the_black_on_screen() {
-    if !crate::tests::in_own_process("cmd::fileio::tests_pdfimport::pdf_thumbnails_follow_the_black_on_screen") {
+fn pdf_and_postscript_thumbnails_follow_the_black_on_screen() {
+    if !crate::tests::in_own_process("cmd::fileio::tests_pdfimport::pdf_and_postscript_thumbnails_follow_the_black_on_screen") {
         return;
     }
     let data = b64(&pdf(&[PdfPage::new(20.0, 20.0, "0 0 0 1 k 0 0 20 20 re f")], None));
     let pdf_info = json!({"dataBase64": data, "thumbnail": 1, "thumbnailSize": 20});
     let place_info = json!({"name": "black.pdf", "dataBase64": data, "thumbnail": 20});
+    let ps = b"%!PS-3.0\n%%BoundingBox: 0 0 20 20\n%%EndComments\n0 0 0 1 setcmykcolor 0 0 20 20 rectfill\nshowpage\n%%EOF\n";
+    let ps_info = json!({"dataBase64": b64(ps), "thumbnail": 1, "thumbnailSize": 20});
     let ink = vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 1.0).to_rgba8(1.0);
     let mut s = Session::new();
     for (screen, output) in [("rich", "accurate"), ("accurate", "rich")] {
         s.execute("prefs.set", &json!({"values": {"blackOnScreen": screen, "blackOutput": output}})).unwrap();
-        for (command, params, field) in [("document.pdfInfo", &pdf_info, "thumbnail"), ("file.place.info", &place_info, "thumbnailBase64")] {
+        for (command, params, field) in [
+            ("document.pdfInfo", &pdf_info, "thumbnail"),
+            ("document.pdfInfo", &ps_info, "thumbnail"),
+            ("file.place.info", &place_info, "thumbnailBase64"),
+        ] {
             let reply = s.execute(command, params).unwrap();
             let png = vectorcraft_format::base64_decode(reply[field].as_str().unwrap()).unwrap();
             let image = craft_image_codecs::decode(&png).unwrap();

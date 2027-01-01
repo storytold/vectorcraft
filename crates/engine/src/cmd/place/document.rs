@@ -957,7 +957,7 @@ fn lock_memo() -> std::sync::MutexGuard<'static, Vec<Remembered>> {
 }
 
 /// The preview of `art` (of document `doc`, showing `frame`), with pure CMYK black as RGB black when
-/// `rich_black` is set, which its file tells ([`with_black`]): [`PREVIEW_PX_PER_PT`], at most
+/// `rich_black` is set, which its file records ([`with_black`]): [`PREVIEW_PX_PER_PT`], at most
 /// [`PREVIEW_MAX`] pixels a side; JPEG when opaque (inside its outer pixels), else PNG.
 fn preview(doc: &Document, art: &Node, frame: Rect, rich_black: bool) -> Option<Vec<u8>> {
     let k = PREVIEW_PX_PER_PT.min(PREVIEW_MAX as f64 / frame.width().max(frame.height()).max(1e-9));
@@ -1328,11 +1328,12 @@ pub(crate) fn note_previews(d: &Document) {
 }
 
 /// `d` as a file that stores the previews of its placed documents holds it: a preview made with other
-/// color settings than those of `d` ([`preview_shows`]), or that tells another pure black than the
+/// color settings than those of `d` ([`preview_shows`]), or that records another pure black than the
 /// screen shows ([`preview_black`]), is made again from the file, when the file's bytes are at hand, all
 /// objects showing it link to one folder, and the caller can read every file it links to. Those are read
-/// when no read of the file is kept in the color settings of `d`. Of a preview that does not tell its
-/// black, as earlier versions made them, only the color settings count.
+/// when no read of the file is kept in the color settings of `d`. A preview without a record, as earlier
+/// versions made them, shows the color of the ink. For the sake of its black alone it is made again only
+/// while a read of the file is kept ([`is_read`]), as the canvas keeps one that it draws.
 pub(crate) fn with_current_previews(d: &Document) -> Cow<'_, Document> {
     if d.images.values().all(|blob| blob.proxy.is_none()) {
         return Cow::Borrowed(d);
@@ -1351,14 +1352,15 @@ pub(crate) fn with_current_previews(d: &Document) -> Cow<'_, Document> {
             })
             .or_insert(Some(p));
     });
-    let shows_other = |key: &str, preview: &Arc<Vec<u8>>| {
-        preview_black(preview).is_some_and(|rich| rich != rich_black) || preview_shows(key, preview, &cms) == Some(false)
+    let shows_other_black = |p: &PlacedDocument, blob: &ImageBlob, preview: &[u8]| match preview_black(preview) {
+        Some(rich) => rich != rich_black,
+        None => rich_black && is_read(p, blob, &cms),
     };
     let mut out: Option<Document> = None;
     for (key, p) in placed {
         let Some(p) = p else { continue };
         let Some(blob) = d.images.get(key) else { continue };
-        if !saved_preview(blob).is_some_and(|preview| shows_other(key, preview)) {
+        if !saved_preview(blob).is_some_and(|preview| preview_shows(key, preview, &cms) == Some(false) || shows_other_black(p, blob, preview)) {
             continue;
         }
         let Some(preview) = current_preview(p, blob, &cms, rich_black) else { continue };
@@ -1366,6 +1368,11 @@ pub(crate) fn with_current_previews(d: &Document) -> Cow<'_, Document> {
         out.get_or_insert_with(|| d.clone()).images.insert(key.to_owned(), blob);
     }
     out.map_or(Cow::Borrowed(d), Cow::Owned)
+}
+
+/// Whether a read of `p`'s file (`blob`) is kept in the color settings `cms`.
+fn is_read(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) -> bool {
+    full_bytes_cached(p, blob).is_some_and(|bytes| cms::with_active(cms.clone(), || read_cached_same_file(p, &bytes).is_some()))
 }
 
 /// Whether `read`, `depth` files deep, shows every file that its art links to, and so do the files placed

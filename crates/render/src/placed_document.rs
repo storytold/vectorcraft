@@ -250,11 +250,11 @@ pub fn preview_shows(key: &str, bytes: &Arc<Vec<u8>>, cms: &vectorcraft_color::c
     kept.previews.contains_key(&id).then(|| kept.of(id).contains(&now))
 }
 
-/// The comments that tell which black the file of a saved preview shows for pure CMYK black
+/// The comments that record which black a saved preview shows for pure CMYK black
 /// ([`with_black`]): the color of the ink, or RGB black.
 const PREVIEW_BLACKS: [&str; 2] = ["VectorCraft accurate black", "VectorCraft rich black"];
 
-/// `preview` (a PNG or JPEG file) with a comment after its header that tells whether it shows pure CMYK
+/// `preview` (a PNG or JPEG file) with a comment after its header that records whether it shows pure CMYK
 /// black as RGB black (`rich`) or in the color of the ink ([`render_inside`]). [`preview_black`] reads it,
 /// also from a document saved with the preview. The newest comment comes first, so it takes precedence.
 pub fn with_black(preview: Vec<u8>, rich: bool) -> Vec<u8> {
@@ -266,9 +266,10 @@ pub fn with_black(preview: Vec<u8>, rich: bool) -> Vec<u8> {
     }
 }
 
-/// Whether the saved preview `bytes` shows pure CMYK black as RGB black, as its comment tells
-/// ([`with_black`]). `None` without the comment, as in the previews of earlier versions, which show the
-/// color of the ink.
+/// Whether the saved preview `bytes` records pure CMYK black as RGB black ([`with_black`]). The
+/// comment must be the PNG `Comment` text chunk immediately after IHDR, or the JPEG comment
+/// immediately after SOI or its initial APP0 segment. Returns `None` if that comment is missing,
+/// cut off, or has other text.
 pub fn preview_black(bytes: &[u8]) -> Option<bool> {
     let comment = if let Some(jpeg) = bytes.strip_prefix(b"\xff\xd8") {
         let jpeg = if jpeg.starts_with(b"\xff\xe0") { jpeg_segment(jpeg)?.1 } else { jpeg };

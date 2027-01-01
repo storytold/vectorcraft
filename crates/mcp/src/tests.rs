@@ -29,6 +29,24 @@ mod rotatectrl;
 mod shapewidgets;
 mod svg;
 
+/// Runs `name`, its full path in the crate, in a child process so the test can change process-wide
+/// settings. Returns true in the child and checks the child's result in the parent.
+fn in_own_process(name: &str) -> bool {
+    const CHILD: &str = "VECTORCRAFT_TEST_OWN_PROCESS";
+    if std::env::var_os(CHILD).is_some_and(|v| v == name) {
+        return true;
+    }
+    let output =
+        std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(CHILD, name).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{name} failed in its own process:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    false
+}
+
 fn server() -> Server {
     Server::new(Box::new(Headless::with_document()))
 }
@@ -2279,6 +2297,9 @@ fn headless_render_draws_artboard_colors_and_leaves_out_the_editing_layer() {
 /// sets it, whatever the canvas shows (`blackOnScreen`): every pixel is a PNG export's.
 #[test]
 fn headless_render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it() {
+    if !in_own_process("tests::headless_render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it") {
+        return;
+    }
     let mut h = Headless::new();
     for (command, params) in [
         ("file.new", json!({"width": 20, "height": 20, "colorMode": "cmyk"})),
@@ -2291,8 +2312,7 @@ fn headless_render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it(
     let pixels = |v: &Value| image::load_from_memory(&vectorcraft_format::base64_decode(v.as_str().unwrap()).unwrap()).unwrap().to_rgb8();
     for (output, screen) in [("accurate", "rich"), ("rich", "accurate")] {
         h.session.execute("prefs.set", &json!({"key": "blackOutput", "value": output})).unwrap();
-        // Setting `blackOnScreen` with `prefs.set` would change the previews that other tests of this process draw.
-        h.session.prefs.black_on_screen = screen.to_owned();
+        h.session.execute("prefs.set", &json!({"key": "blackOnScreen", "value": screen})).unwrap();
         let drawn = pixels(&h.call("ui.render", json!({})).unwrap()["pngBase64"]);
         assert_eq!(drawn.get_pixel(5, 10).0 == [0, 0, 0], output == "rich", "{output}: {:?}", drawn.get_pixel(5, 10));
         let exported = pixels(&h.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap()["dataBase64"]);

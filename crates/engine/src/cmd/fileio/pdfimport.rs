@@ -600,7 +600,8 @@ fn thumbnail_page(p: &Value, count: usize, what: &str) -> Result<Option<usize>> 
 /// `document.pdfInfo` of a PostScript file (an EPS, a `.ps` file, a `.ai` in PostScript form): one
 /// page, the page [`vectorcraft_eps::page`] reads, with no PDF boxes. Its thumbnail is the file as
 /// the EPS reader reads it without any editing data it carries: what the page prints, or the
-/// file's preview when its PostScript can't be read, `size` px on its longer side.
+/// file's preview when its PostScript can't be read, `size` px on its longer side. Pure CMYK black
+/// shows as it does on the canvas.
 fn postscript_info(bytes: &[u8], p: &Value, size: f64) -> Result<Value> {
     let page = vectorcraft_eps::page(bytes).map_err(err)?;
     let info = json!({"width": page.width(), "height": page.height(), "rotation": 0, "boxes": {}});

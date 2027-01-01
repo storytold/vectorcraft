@@ -4605,9 +4605,9 @@ fn on_screen_a_file_is_read_again_when_its_preview_shows_other_color_settings() 
     }
 }
 
-/// A preview's file, a PNG or a JPEG, tells which black the preview shows, and has the pixels that it had without that.
+/// A PNG or JPEG preview records which black it shows without changing its pixels.
 #[test]
-fn the_file_of_a_preview_tells_its_black() {
+fn the_file_of_a_preview_records_its_black() {
     use crate::encode::{png, web};
     use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, decode, encode};
 
@@ -4616,20 +4616,20 @@ fn the_file_of_a_preview_tells_its_black() {
         let file = encode(&image, format, &EncodeOptions::default()).unwrap();
         assert_eq!(placed_document::preview_black(&file), None, "{format:?}");
         for (rich, mark) in [(false, "VectorCraft accurate black"), (true, "VectorCraft rich black")] {
-            let told = placed_document::with_black(file.clone(), rich);
-            assert_eq!(placed_document::preview_black(&told), Some(rich), "{format:?}");
-            assert!(decode(&told).unwrap().to_rgba8() == decode(&file).unwrap().to_rgba8(), "{format:?}");
+            let recorded = placed_document::with_black(file.clone(), rich);
+            assert_eq!(placed_document::preview_black(&recorded), Some(rich), "{format:?}");
+            assert!(decode(&recorded).unwrap().to_rgba8() == decode(&file).unwrap().to_rgba8(), "{format:?}");
 
-            let start = told.windows(mark.len()).position(|part| part == mark.as_bytes()).unwrap();
+            let start = recorded.windows(mark.len()).position(|part| part == mark.as_bytes()).unwrap();
             let end = start + mark.len() + if format == Format::Png { 4 } else { 0 };
-            for len in 0..told.len() {
-                assert_eq!(placed_document::preview_black(&told[..len]), (len >= end).then_some(rich), "{format:?}, {len} bytes");
+            for len in 0..recorded.len() {
+                assert_eq!(placed_document::preview_black(&recorded[..len]), (len >= end).then_some(rich), "{format:?}, {len} bytes");
             }
 
-            let twice = placed_document::with_black(told.clone(), !rich);
+            let twice = placed_document::with_black(recorded.clone(), !rich);
             assert_eq!(placed_document::preview_black(&twice), Some(!rich), "{format:?}, marked twice");
 
-            let elsewhere = if format == Format::Png { png::with_srgb(told) } else { web::jpeg_comment(told, "Another comment") };
+            let elsewhere = if format == Format::Png { png::with_srgb(recorded) } else { web::jpeg_comment(recorded, "Another comment") };
             assert_eq!(placed_document::preview_black(&elsewhere), None, "{format:?}, mark in a later position");
 
             let longer = format!("{mark} with extra text");
@@ -4649,20 +4649,20 @@ fn the_file_of_a_preview_tells_its_black() {
     assert_eq!(placed_document::preview_black(&without_app0), Some(true), "JPEG comment directly after SOI");
 }
 
-/// A saved preview stands for its file with the pure CMYK black that it tells, and one that tells none shows the
-/// color of the ink. A frame that shows the other black reads the file again, though the preview is fine enough.
+/// A saved preview stands for its file with the pure CMYK black it records, or the color of the ink
+/// when it has no record. A frame showing the other black reads the file again even with a fine preview.
 #[test]
 fn on_screen_a_file_is_read_again_when_its_preview_shows_the_other_black() {
     let _serial = serial();
     vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
     let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
-    for (key, told) in [("later-accurate-black", Some(false)), ("later-rich-black", Some(true)), ("later-untold-black", None)] {
+    for (key, recorded) in [("later-accurate-black", Some(false)), ("later-rich-black", Some(true)), ("later-unrecorded-black", None)] {
         let mut blob = fine_preview(red);
-        if let Some(rich) = told {
+        if let Some(rich) = recorded {
             blob.bytes = Arc::new(placed_document::with_black(blob.bytes.to_vec(), rich));
             blob.proxy = Some(blob.bytes.clone());
         }
-        let made_rich = told == Some(true);
+        let made_rich = recorded == Some(true);
         let mut d = doc_with(key, b"later black");
         d.images.insert(key.into(), blob);
         let shown = |rich_black| {
@@ -4678,6 +4678,27 @@ fn on_screen_a_file_is_read_again_when_its_preview_shows_the_other_black() {
         assert_eq!(shown(!made_rich), blue, "{key}: the file");
         assert!(later_reads(key).len() > before, "{key}: read for the other black");
     }
+}
+
+/// The canvas keeps the preview of an unreadable file when it records the other black.
+#[test]
+fn on_screen_an_unreadable_file_keeps_its_preview_of_the_other_black() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let key = "later-missing-other-black";
+    let red = [255, 0, 0, 255];
+    let mut d = doc_with(key, b"bad");
+    let mut blob = fine_preview(red);
+    blob.bytes = Arc::new(placed_document::with_black(blob.bytes.to_vec(), false));
+    blob.proxy = Some(blob.bytes.clone());
+    d.images.insert(key.into(), blob);
+    let opts = RenderOptions { background: Some([255; 4]), progressive_placed: true, rich_black: true, ..Default::default() };
+    let frame = || Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+    frame();
+    settle();
+    assert_eq!(frame().pixel(50, 30), red, "the saved preview shows after the failed read");
+    settle();
+    assert_eq!(placed_document::scheduled(key), 1, "the mismatched preview prompted one attempt");
 }
 
 /// A bitmap made for a caller is not shown to another one, which may read other linked files.

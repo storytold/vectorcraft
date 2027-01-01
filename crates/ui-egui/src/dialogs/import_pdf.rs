@@ -1555,12 +1555,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     });
     let Some((revision, state)) = wanted else { return };
     let scope = state.shown_scope(app);
-    // A job draws the preview with the color settings and the pure black of its revision.
-    let (pixels_per_point, look, cms) = (ctx.pixels_per_point(), page_look(), vectorcraft_color::cms::active());
-    let draw = move || {
-        let preview = |renderer: &mut vectorcraft_render::Renderer| preview_image(renderer, pixels_per_point, &look, &state);
-        scope.run(|| vectorcraft_color::cms::with_active(cms, || guarded_preview(&state, preview)))
-    };
+    let draw = preview_job(state, scope, ctx.pixels_per_point());
     if crate::opening::available() {
         let (sender, pending) = mpsc::channel();
         dialogs.with(|host| {
@@ -1572,6 +1567,16 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         app.jobs().spawn("vectorcraft-pdf-preview", Box::new(move || reply.send(draw())));
     } else {
         show_preview(app, ctx, revision, draw());
+    }
+}
+
+/// The job that draws the preview of the page and boxes `state` shows, in `scope`, with the pure black and the color
+/// settings in force now.
+fn preview_job(state: State, scope: ScopeHandle, pixels_per_point: f32) -> impl FnOnce() -> PagePreview + Send + 'static {
+    let (look, cms) = (page_look(), vectorcraft_color::cms::active());
+    move || {
+        let preview = |renderer: &mut vectorcraft_render::Renderer| preview_image(renderer, pixels_per_point, &look, &state);
+        scope.run(|| vectorcraft_color::cms::with_active(cms, || guarded_preview(&state, preview)))
     }
 }
 
@@ -1659,10 +1664,11 @@ pub(super) mod tests {
         assert_eq!(dialog.take_arrived_preview(), Some((second, Err(WORKER_STOPPED.to_string()))));
     }
 
-    /// The preview of a page shows pure CMYK black as the canvas does.
+    /// The preview of a page shows pure CMYK black as the canvas does, and its colors as in the color settings in force
+    /// when it was asked for.
     #[test]
     fn the_preview_follows_the_black_on_screen() {
-        use craft::ui::primitives::textures::ThumbRender;
+        use craft::ui::primitives::textures::{LoadFailure, LoadedPicture, ThumbRender};
         use vectorcraft_testkit::pdf::{PdfPage, pdf};
 
         use crate::testing::black_on_screen;
@@ -1670,14 +1676,19 @@ pub(super) mod tests {
         if !crate::testing::in_own_process("dialogs::import_pdf::tests::the_preview_follows_the_black_on_screen") {
             return;
         }
-        let bytes = pdf(&[PdfPage::new(100.0, 100.0, "0 0 0 1 k 0 0 100 100 re f")], None);
-        let file = DialogFile::new(Held::Bytes(Arc::new(bytes)), ReadOrigin::default());
-        let state = State { name: "black.pdf".into(), file, page_count: 1, ..Default::default() };
-        let mut renderer = vectorcraft_render::Renderer::new();
-        black_on_screen::assert_followed(|| {
-            let preview = preview_image(&mut renderer, 1.0, &page_look(), &state).expect("the page has a preview");
-            (state.preview_revision(), ThumbRender::Ready(Arc::unwrap_or_clone(preview)))
-        });
+        let page = |name: &str, content: &str| {
+            let bytes = pdf(&[PdfPage::new(100.0, 100.0, content)], None);
+            let file = DialogFile::new(Held::Bytes(Arc::new(bytes)), ReadOrigin::default());
+            State { name: name.into(), file, page_count: 1, ..Default::default() }
+        };
+        let ask = |state: &State| {
+            let draw = preview_job(state.clone(), ScopeHandle::capture(), 1.0);
+            ThumbRender::Later(Box::new(move |_| draw().map(|image| LoadedPicture::Image(Arc::unwrap_or_clone(image))).map_err(LoadFailure::Message)))
+        };
+        let black = page("black.pdf", "0 0 0 1 k 0 0 100 100 re f");
+        black_on_screen::assert_followed(|| (black.preview_revision(), ask(&black)));
+        let cyan = page("cyan.pdf", "1 0 0 0 k 0 0 100 100 re f");
+        black_on_screen::assert_colors_kept(|_| ask(&cyan));
     }
 
     /// A password set after the preview failed asks for the page again.

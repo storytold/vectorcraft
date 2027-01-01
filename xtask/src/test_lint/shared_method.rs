@@ -1123,7 +1123,12 @@ fn ends_in_angles(m: &[u8], end: usize) -> bool {
 fn is_filled(m: &[u8], at: usize) -> bool {
     let open = skip_ws(m, at + m[at..].iter().take_while(|&&c| is_ident(c)).count());
     let close = matching(m, open).filter(|_| m[open] == b'{');
-    close.is_some_and(|close| norm(&m[open + 1..close]).ends_with("..Default::default()"))
+    close.is_some_and(|close| {
+        let fields = norm(&m[open + 1..close]);
+        fields.strip_suffix("Default::default()").is_some_and(|start| {
+            ["..", "..std::default::", "..::std::default::", "..core::default::", "..::core::default::"].into_iter().any(|path| start.ends_with(path))
+        })
+    })
 }
 
 /// The code before `at` up to the dot of a field or a method; `None` when no dot is before `at`.
@@ -1763,6 +1768,10 @@ mod tests {
             ),
         ] {
             assert_eq!(told(PANEL, src), [(2, call)], "{src}");
+        }
+        for path in ["std::default::", "::std::default::", "core::default::", "::core::default::"] {
+            let qualified = options.replace("..Default::default()", &format!("..{path}Default::default()"));
+            assert_eq!(told(PANEL, &qualified), [(2, FILLED)], "{qualified}");
         }
         for src in [
             "fn options() -> vectorcraft_render::RenderOptions {\n    vectorcraft_render::RenderOptions { trim: true, ..vectorcraft_render::RenderOptions::for_preview() }\n}\n",
