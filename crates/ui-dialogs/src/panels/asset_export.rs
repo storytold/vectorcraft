@@ -17,8 +17,8 @@ type Look = Vec<u64>;
 type Revision = (u64, u64);
 
 /// The key of an asset thumbnail: its objects' look, the size, a CMYK document with Document Setup ›
-/// Don't Fill Open Paths, the definitions its objects draw by name ([`super::definitions`]) with the color settings and
-/// plug-ins ([`super::picture_key`]), and the stroke trimming generation.
+/// Don't Fill Open Paths, the definitions its objects draw by name ([`super::definitions`]) with what pictures show
+/// besides the document ([`super::picture_key`]), and the stroke trimming generation.
 type ThumbKey = (Look, u32, (bool, bool), (u64, u64), u64);
 
 /// The asset thumbnails kept, each with which making of it this is
@@ -56,7 +56,7 @@ pub fn thumb_drops() -> u64 {
 /// Asset `a` of `doc` (document uid and revision `revision`) fitted into `r` on white. Rendered once
 /// per size and look of its objects and of the document's color mode (a CMYK document's objects
 /// are drawn through ink planes), its symbols, patterns, brushes, images and swatches, the active color settings and
-/// profile generation, the installed plug-ins and stroke trimming,
+/// profile generation, the installed plug-ins, pure CMYK black as the canvas shows it and stroke trimming,
 /// and again while it lacks a CMYK image for want of memory ([`crate::ink_retry`]). The panel and Export
 /// for Screens share these pictures, so both show the image once there is memory.
 pub fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Arc<Document>, a: &ExportAsset, r: Rect) {
@@ -109,7 +109,8 @@ pub fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Arc<Docume
 pub(super) fn thumb_image(r: &mut vectorcraft_render::Renderer, doc: &Document, art: &[&Node], px: u32) -> Option<egui::ColorImage> {
     // Same Art Optimized supersample as assets.export (#983): abutting fills leave no seam in
     // the tile (Layers row thumbs stay cheap without it).
-    let opts = vectorcraft_render::RenderOptions { image_mips: true, precise: true, supersample: true, ..Default::default() };
+    let preview = vectorcraft_render::RenderOptions::for_preview();
+    let opts = vectorcraft_render::RenderOptions { image_mips: true, precise: true, supersample: true, ..preview };
     const PAPER: Option<[u8; 4]> = Some([255, 255, 255, 255]);
     // The files of a layer leave out its template sublayers.
     let shown = |n: &&Node| {

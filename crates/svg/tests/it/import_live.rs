@@ -2375,6 +2375,23 @@ fn an_inner_glow_filter_in_box_units_reopens_live_on_each_object() {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(effect_ids(&d), ["stylize.innerGlow", "stylize.innerGlow"], "{body}");
     }
+    // In each copy of a pattern that holds the image too, which usvg fits to the box of each object.
+    let patterned = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="120">
+        <pattern id="p" width="1" height="1">{}</pattern>
+        <rect width="200" height="120" fill="url(#p)"/><rect x="200" width="200" height="120" fill="url(#p)"/></svg>"##,
+        as_image(&svg(body))
+    );
+    let (d, warnings) = import_with_report(&patterned).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(d.patterns.len(), 2);
+    for pattern in &d.patterns {
+        let mut ids = vec![];
+        for art in &pattern.art {
+            art.walk(&mut |n: &Node| ids.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+        }
+        assert_eq!(ids, ["stylize.innerGlow", "stylize.innerGlow"]);
+    }
     // A shadow of a style isn't of the only `<filter>` with a shadow, not even one with the same numbers.
     let (d, warnings) = open(
         r##"<filter id="s" data-vc-blend="multiply"><feDropShadow dx="5" dy="0" stdDeviation="2"/></filter><rect x="10" y="10" width="20" height="20" filter="url(#s)"/><rect x="60" y="10" width="20" height="20" style="filter:drop-shadow(8px 0 3px red)"/><rect x="110" y="10" width="20" height="20" style="filter:drop-shadow(5px 0 2px black)"/>"##,

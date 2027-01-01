@@ -855,20 +855,136 @@ fn a_cancelled_drag_scrub_or_undo_scope_drops_the_members_it_takes_away() {
 
 #[test]
 fn an_edit_that_takes_a_member_past_the_canvas_is_refused_whole() {
+    for (x, on_area) in [(0.0, true), (20_000.0, false)] {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 2.0, 2.0);
+        let big = rect(&mut s, x, 0.0, 2000.0, 2000.0);
+        assert_eq!(start(&mut s, a, json!({})), [a, big]);
+        let before = (node(&s, a), node(&s, big));
+        let steps = s.doc().unwrap().history.undo.len();
+        // 4000 pt keeps the small square in range; the square 1000 times its size moves 1000 times as
+        // far, past `MAX_COORD`.
+        let e = s.execute("object.move", &json!({"dx": 4000, "dy": 0})).unwrap_err().to_string();
+        assert!(e.contains("out of range"), "{e}");
+        assert_eq!((node(&s, a), node(&s, big)), before, "nothing moved");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+        // 3000 pt keeps both on the canvas, where only a square that was off the drawing area can go.
+        let moved = s.execute("object.move", &json!({"dx": 3000, "dy": 0}));
+        if on_area {
+            assert_eq!(moved.unwrap_err().to_string(), crate::OFF_DRAWING_AREA_ERR);
+            assert_eq!((node(&s, a), node(&s, big)), before, "nothing moved");
+        } else {
+            moved.unwrap();
+            assert!(close(bounds(&s, big), Rect::new(3.02e6, 0.0, 3.02e6 + 2000.0, 2000.0)), "{:?}", bounds(&s, big));
+        }
+    }
+}
+
+/// An edit that moves another member completely off the drawing area is refused whole, as a move of the edited
+/// object there is: no object changes and no undo step is recorded. A drag that ends there gives the same error.
+/// A member across the edge is still on the area, and one that was off it already moves with the others.
+#[test]
+fn an_edit_that_takes_a_member_off_the_drawing_area_is_refused_whole() {
     let mut s = session();
-    let a = rect(&mut s, 0.0, 0.0, 2.0, 2.0);
-    let big = rect(&mut s, 0.0, 0.0, 2000.0, 2000.0);
-    assert_eq!(start(&mut s, a, json!({})), [a, big]);
-    let before = (node(&s, a), node(&s, big));
-    let steps = s.doc().unwrap().history.undo.len();
-    // 4000 pt keeps the small square in range; the square 1000 times its size moves 1000 times as
-    // far, past `MAX_COORD`.
-    let e = s.execute("object.move", &json!({"dx": 4000, "dy": 0})).unwrap_err().to_string();
-    assert!(e.contains("out of range"), "{e}");
-    assert_eq!((node(&s, a), node(&s, big)), before, "nothing moved");
-    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
-    s.execute("object.move", &json!({"dx": 3000, "dy": 0})).unwrap();
-    assert!(close(bounds(&s, big), Rect::new(3.0e6, 0.0, 3.0e6 + 2000.0, 2000.0)), "{:?}", bounds(&s, big));
+    let [a, edge, outside] = [100.0, 8500.0, 9000.0].map(|x| rect(&mut s, x, 0.0, 50.0, 50.0));
+    assert_eq!(start(&mut s, a, json!({})), [a, edge, outside]);
+    let right = s.doc().unwrap().doc.drawing_area().x1;
+    assert!(bounds(&s, edge).x1 < right && right < bounds(&s, outside).x0);
+    let before = s.doc().unwrap().doc.clone();
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    for (command, params) in [
+        ("object.move", json!({"dx": 200, "dy": 0})),
+        ("object.nudge", json!({"dx": 200, "dy": 0})),
+        ("object.scale", json!({"sx": 300, "sy": 300, "origin": [0, 0]})),
+        ("object.align", json!({"horizontal": "right", "to": "artboard"})),
+        ("path.moveAnchors", json!({"dx": 200, "dy": 0})),
+    ] {
+        if command == "path.moveAnchors" {
+            s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0], [0, 1], [0, 2], [0, 3]]})).unwrap();
+        }
+        let was = steps(&s);
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert_eq!(e, crate::OFF_DRAWING_AREA_ERR, "{command}");
+        assert_eq!(s.doc().unwrap().doc, before, "{command}");
+        assert_eq!(steps(&s), was, "{command}");
+    }
+
+    sel(&mut s, &[a]);
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 60, "dy": 0})).unwrap();
+    assert!(s.preview("object.move", &json!({"dx": 200, "dy": 0})).is_err());
+    assert_eq!(s.commit_interaction().unwrap_err().to_string(), crate::OFF_DRAWING_AREA_ERR);
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    s.execute("object.move", &json!({"dx": 80, "dy": 0})).unwrap();
+    assert!(bounds(&s, edge).x0 < right && right < bounds(&s, edge).x1, "{:?}", bounds(&s, edge));
+    for (id, x) in [(a, 180.0), (edge, 8580.0), (outside, 9080.0)] {
+        assert!(close(bounds(&s, id), Rect::new(x, 0.0, x + 50.0, 50.0)), "{:?}", bounds(&s, id));
+    }
+}
+
+/// A pixel-aligned square resized to 10.4 pt about a point off its center snaps to 11 pt. It is resized to 10 pt, the
+/// nearest whole size, unless that takes the other member, 100 times as large, completely off the drawing area.
+#[test]
+fn a_whole_size_retry_keeps_global_edit_members_on_the_drawing_area() {
+    for (distance, width) in [(2500.0, 10.0), (450.0, 11.0)] {
+        let mut s = session();
+        let right = s.doc().unwrap().doc.drawing_area().x1;
+        let a = rect(&mut s, 0.5, 0.5, 20.0, 20.0);
+        let member = rect(&mut s, right - distance, 0.5, 2000.0, 2000.0);
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+        s.execute("object.setPixelAligned", &json!({"ids": [a.0, member.0], "on": true})).unwrap();
+        assert_eq!(start(&mut s, a, json!({})), [a, member]);
+        let was = bounds(&s, member);
+        s.execute("object.setBounds", &json!({"width": 10.4, "origin": [9.7, 0.5]})).unwrap();
+        let after = bounds(&s, member);
+        assert!((bounds(&s, a).width() - width).abs() < 1e-6, "distance {distance}: {:?}", bounds(&s, a));
+        assert!(was.x0 < after.x0 && after.x0 < right, "distance {distance}: {was:?} to {after:?}");
+    }
+}
+
+/// A reflection can leave the box of a member as it was and take the part of it that lay on the drawing area off it.
+/// The member is a group or a symbol instance of two bars outside the area, and only the thick stroke of the nearer
+/// bar reaches the area.
+#[test]
+fn a_reflection_in_place_that_takes_a_member_off_the_drawing_area_is_refused_whole() {
+    for symbol in [false, true] {
+        let mut s = session();
+        let right = s.doc().unwrap().doc.drawing_area().x1;
+        let bars = [(100.0, 40), (140.0, 1)].map(|(x, weight)| {
+            let bar = rect(&mut s, x, 0.0, 10.0, 50.0);
+            s.execute("stroke.set", &json!({"weight": weight})).unwrap();
+            bar
+        });
+        let mut a = group_of(&mut s, &bars);
+        if symbol {
+            a = NodeId(s.execute("symbol.new", &json!({"ids": [a.0], "name": "Bars"})).unwrap()["id"].as_u64().unwrap());
+        }
+        let past = ids(&s.execute("object.move", &json!({"ids": [a.0], "dx": right - 95.0, "dy": 0, "copy": true})).unwrap())[0];
+        assert_eq!(start(&mut s, a, json!({})), [a, past], "symbol: {symbol}");
+        let before = s.doc().unwrap().doc.clone();
+        let e = s.execute("object.reflect", &json!({"axis": "vertical", "origin": [125, 25]})).unwrap_err().to_string();
+        assert_eq!(e, crate::OFF_DRAWING_AREA_ERR, "symbol: {symbol}");
+        assert_eq!(s.doc().unwrap().doc, before, "symbol: {symbol}");
+    }
+}
+
+/// Only a member whose outline moves can be refused. A thinner stroke goes to a member that lies outside the
+/// drawing area and reaches it with its stroke alone.
+#[test]
+fn a_thinner_stroke_reaches_a_member_that_only_its_stroke_kept_on_the_drawing_area() {
+    let mut s = session();
+    let right = s.doc().unwrap().doc.drawing_area().x1;
+    let (a, past) = (rect(&mut s, 100.0, 0.0, 50.0, 50.0), rect(&mut s, right + 2.0, 0.0, 50.0, 50.0));
+    assert_eq!(start(&mut s, a, json!({})), [a, past]);
+    let on_area = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        !d.falls_off_drawing_area(d.node(past).unwrap().visual_bounds().unwrap())
+    };
+    for (weight, reaches) in [(10.0, true), (1.0, false)] {
+        s.execute("stroke.set", &json!({"weight": weight})).unwrap();
+        assert_eq!((stroke(&s, past).1, on_area(&s)), (weight, reaches));
+    }
 }
 
 fn group_of(s: &mut Session, objects: &[NodeId]) -> NodeId {
