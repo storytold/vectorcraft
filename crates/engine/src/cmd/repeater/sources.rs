@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, union_opt};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, SymbolBoxes, VariantLookup};
 
 use super::super::brushsym::{natural_size, place_xf};
 use super::super::{CommandSpec, Result, Session, bad, cmd, has_doc, id_param, str_param};
@@ -50,12 +50,13 @@ pub(super) fn target(s: &Session, params: &Value, command: &str) -> Result<NodeI
 }
 
 fn source_list(doc: &Document, id: NodeId, spec: &RepeatSpec) -> Value {
+    let variants = VariantLookup::default();
     let sources: Vec<_> = spec
         .repeated()
         .iter()
         .map(|source| {
             let symbol = match &source.kind {
-                NodeKind::SymbolInstance { symbol, .. } => Some(doc.base_symbol(symbol)),
+                NodeKind::SymbolInstance { symbol, .. } => Some(variants.base_symbol(doc, symbol)),
                 _ => None,
             };
             json!({ "id": source.id.0, "name": source.name, "symbol": symbol })
@@ -188,4 +189,38 @@ fn symbol_instance(symbols: &SymbolBoxes<'_>, params: &Value, id: NodeId, at: Po
         node.transform(Affine::translate(at - bounds.center()), false);
     }
     Ok(Arc::new(node))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::{Symbol, SymbolVariant};
+
+    /// Listing the sources of a Repeater that are instances of symbol variants reads the document's symbols once,
+    /// not once for each source.
+    #[test]
+    fn many_changed_sources_are_listed_with_one_read_of_the_symbols() {
+        const COUNT: usize = 100;
+        let mut doc = Document::new(100.0, 100.0);
+        let art = Arc::new(Node::group(NodeId(1), vec![]));
+        // The base symbol is the last one, so that a search for it passes all the others.
+        for i in 0..COUNT {
+            let name = format!("Card {i}");
+            doc.symbols.push(Symbol { name: name.clone(), art: art.clone(), dynamic: true });
+            doc.set_symbol_variant(&name, Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+        }
+        doc.symbols.push(Symbol { name: "Card".into(), art: art.clone(), dynamic: true });
+        let instance = |i: usize| {
+            let kind = NodeKind::SymbolInstance { symbol: format!("Card {i}"), xf: Affine::IDENTITY };
+            Arc::new(Node::new(NodeId(10 + i as u64), kind))
+        };
+        let spec = RepeatSpec::repeater((0..COUNT).map(instance).collect(), art);
+        let before = vectorcraft_doc::symbols_read();
+        let list = source_list(&doc, NodeId(5), &spec);
+        let read = vectorcraft_doc::symbols_read() - before;
+        assert!(read <= doc.symbols.len(), "{read} symbols read, {} in the document", doc.symbols.len());
+        let sources: Vec<(u64, &str)> =
+            list["sources"].as_array().unwrap().iter().map(|row| (row["id"].as_u64().unwrap(), row["symbol"].as_str().unwrap())).collect();
+        assert_eq!(sources, (0..COUNT as u64).map(|i| (10 + i, "Card")).collect::<Vec<_>>());
+    }
 }

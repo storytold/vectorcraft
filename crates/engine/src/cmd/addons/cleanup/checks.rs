@@ -180,7 +180,7 @@ fn unwrapping_changes_sources(cx: &Context, n: &Node, left: &[Node]) -> bool {
 /// Does `n` have the name of an area of `spec`, the Template Repeater around it?
 fn named_for_an_area(cx: &Context, spec: &RepeatSpec, n: &Node) -> bool {
     let RepeatKind::Repeater(grid) = &spec.kind else { return false };
-    let Some(name) = template_name_in(n, Some(cx.d)) else { return false };
+    let Some(name) = template_name_in(n, |symbol| cx.symbols.base_symbol(symbol)) else { return false };
     grid.template.as_deref().is_some_and(|t| t.areas().iter().any(|area| area.name == name))
 }
 

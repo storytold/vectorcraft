@@ -30,7 +30,7 @@ use craft::ui::runtime::overlay::CloseReason;
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::drawn_document;
 use vectorcraft_doc::links::path_separators;
-use vectorcraft_doc::{Document, LinkInfo, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, LinkInfo, Node, NodeId, NodeKind, VariantLookup};
 use vectorcraft_engine::cmd::links::with_brush_art;
 
 use crate::VectorcraftApp;
@@ -169,12 +169,13 @@ fn image_places(app: &VectorcraftApp, doc: &Document, links: &[LinkRow], first: 
     let mut stored = HashMap::new();
     let mut order = 0;
     let mut last_root = None;
+    let variants = VariantLookup::default();
     let mut variant = false;
     drawn.visit_stored(|node, place| {
         order += 1;
         if last_root != Some(place.root) {
             last_root = Some(place.root);
-            variant = drawn.is_variant_art(place.root);
+            variant = variants.is_variant_art(&drawn, place.root);
         }
         if !variant {
             stored.entry(node.id).or_insert(Stored { node, order });
@@ -230,8 +231,9 @@ fn hidden_paths(links: &[Value], doc: &Document) -> HashMap<u64, String> {
     let mut paths = HashMap::new();
     if !hidden.is_empty() {
         let doc = with_brush_art(doc);
+        let variants = VariantLookup::default();
         doc.visit_stored(|node, place| {
-            if !hidden.contains(&node.id.0) || doc.is_variant_art(place.root) {
+            if !hidden.contains(&node.id.0) || variants.is_variant_art(&doc, place.root) {
                 return;
             }
             let link = match &node.kind {

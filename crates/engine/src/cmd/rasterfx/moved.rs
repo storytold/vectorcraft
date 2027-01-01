@@ -8,7 +8,7 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use craft_image_codecs::PngCompression;
 use vectorcraft_doc::symbol_overrides::{scales_art_strokes, stain};
-use vectorcraft_doc::{Document, Node, NodeKind, Symbol};
+use vectorcraft_doc::{Document, Node, NodeKind, Symbol, VariantLookup};
 use vectorcraft_render::effects;
 
 use super::report::{Definition, FlattenReport};
@@ -111,7 +111,7 @@ fn keep_plain_instances(
     shared.retain(|name, _| drawn.contains(name));
     let count = made.symbols.len();
     let mut layers = std::mem::take(&mut made.layers);
-    let mut copies = SymbolCopies { source, made, shared, names: HashMap::new(), unread: vec![] };
+    let mut copies = SymbolCopies { source, made, held: VariantLookup::default(), shared, names: HashMap::new(), unread: vec![] };
     for i in 0..count {
         if !live.contains(&copies.made.symbols[i].name) {
             copies.use_in_symbol(i);
@@ -156,6 +156,8 @@ fn symbols_with_images(shared: &HashMap<String, Shared>) -> BTreeSet<String> {
 struct SymbolCopies<'a> {
     source: &'a Document,
     made: &'a mut Document,
+    /// The symbols of `made` by name.
+    held: VariantLookup,
     shared: HashMap<String, Shared>,
     names: HashMap<String, String>,
     /// The places in `made.symbols` of the added definitions whose own instances are not looked at yet.
@@ -165,11 +167,12 @@ struct SymbolCopies<'a> {
 impl SymbolCopies<'_> {
     fn copy_for(&mut self, name: &str) -> Option<String> {
         if let Some(Shared { mut symbol, .. }) = self.shared.remove(name) {
-            symbol.name = self.made.unique_symbol_name(&format!("Rasterized {name}"));
+            symbol.name = self.held.unique_name(self.made, &format!("Rasterized {name}"));
             self.made.copy_symbol_placement(self.source, name, &symbol.name);
             self.names.insert(name.to_owned(), symbol.name.clone());
             self.unread.push(self.made.symbols.len());
             self.made.symbols.push(symbol);
+            self.held.added(self.made);
         }
         self.names.get(name).cloned()
     }

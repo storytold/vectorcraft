@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use vectorcraft_color::BlendMode;
+use vectorcraft_doc::VariantLookup;
 use vectorcraft_doc::symbol_overrides::{self, SymbolOverride};
 
 use super::{Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, check_numbers, ids_json, json, roots, selected_instances};
@@ -31,10 +32,11 @@ pub(super) fn type_id(dynamic: bool) -> &'static str {
 /// Fit the appearance changes of instances `ids` to their symbols: an instance of a static (or
 /// missing) symbol keeps none, an instance of a dynamic one those its art still draws ([`fit_parts`]).
 pub(super) fn fit_overrides(d: &mut Document, ids: &[NodeId]) {
+    let symbols = VariantLookup::default();
     for id in ids {
         let art = match d.node(*id) {
             Some(n) if !n.extras().symbol_overrides.is_empty() => match &n.kind {
-                NodeKind::SymbolInstance { symbol, .. } => d.symbols.iter().find(|s| s.name == *symbol).filter(|s| s.dynamic).map(|s| s.art.clone()),
+                NodeKind::SymbolInstance { symbol, .. } => symbols.symbol(d, symbol).filter(|s| s.dynamic).map(|s| s.art.clone()),
                 _ => continue,
             },
             _ => continue,
@@ -355,7 +357,8 @@ pub(super) fn symbol_instance_reset(s: &mut Session, p: &Value) -> Result<Value>
         return Err(EngineError::Other("no symbol instances selected".into()));
     }
     let d = &s.doc()?.doc;
-    let changed: Vec<NodeId> = ids.into_iter().filter(|id| d.node(*id).is_some_and(|n| super::variants::instance_changed(d, n))).collect();
+    let variants = VariantLookup::default();
+    let changed: Vec<NodeId> = ids.into_iter().filter(|id| d.node(*id).is_some_and(|n| super::variants::instance_changed(d, &variants, n))).collect();
     if !changed.is_empty() {
         s.edit("Reset Symbol Instance", |d, _| {
             super::variants::reset(d, &changed);

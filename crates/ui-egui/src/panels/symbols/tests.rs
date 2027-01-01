@@ -866,7 +866,7 @@ fn walked_flags(app: &VectorcraftApp) -> [bool; 3] {
     [
         walked(app, |_| true),
         walked(app, |c| !c.extras().symbol_overrides.is_empty()),
-        walked(app, |c| vectorcraft_engine::cmd::reset_transformation_changes(&doc, c)),
+        walked(app, |c| vectorcraft_engine::cmd::reset_transformation_changes(&doc.symbol_boxes(), c)),
     ]
 }
 
@@ -1067,6 +1067,46 @@ fn linked_symbol_names_are_found_once_per_revision() {
     check(&mut p, &["U"], None, "the instance in a selected group");
     p.app().run("select.none", json!({})).unwrap();
     check(&mut p, &[], None, "nothing selected");
+}
+
+/// The symbol of many selected instances that each draw a variant of it is found for the panel, and for the
+/// Control bar, with one read of the document's symbols.
+#[test]
+fn the_symbol_of_many_changed_instances_is_found_with_one_read_of_the_symbols() {
+    use vectorcraft_doc::{Symbol, SymbolVariant, symbols_read};
+    const COUNT: usize = 100;
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let ids = session
+        .edit("Symbols", |d, _| {
+            let layer = d.layers[0].id;
+            let art = Arc::new(Node::group(d.alloc_id(), vec![]));
+            let mut ids = vec![];
+            for i in 0..COUNT {
+                let name = format!("Card {i}");
+                d.symbols.push(Symbol { name: name.clone(), art: art.clone(), dynamic: true });
+                d.set_symbol_variant(&name, Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+                let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Default::default() });
+                ids.push(instance.id);
+                d.insert(Some(layer), usize::MAX, instance)?;
+            }
+            // The base symbol is the last one, so that a search for it passes all the others.
+            d.symbols.push(Symbol { name: "Card".into(), art, dynamic: true });
+            Ok(ids)
+        })
+        .unwrap();
+    let selected: Vec<u64> = ids.iter().map(|id| id.0).collect();
+    session.execute("select.set", &json!({"ids": selected})).unwrap();
+    let st = session.active().unwrap();
+    let held = st.doc.symbols.len();
+    let before = symbols_read();
+    assert_eq!(symbol_names(&st.doc, &ids), ["Card"]);
+    let read = symbols_read() - before;
+    assert!(read <= held, "{read} symbols read for the panel, {held} in the document");
+    let before = symbols_read();
+    assert_eq!(shared_symbol(st).as_deref(), Some("Card"));
+    let read = symbols_read() - before;
+    assert!(read <= held, "{read} symbols read for the Control bar, {held} in the document");
 }
 
 /// The Control bar's symbol does not walk a selected group for its instances while no reader has

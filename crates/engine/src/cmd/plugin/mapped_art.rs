@@ -8,7 +8,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, Symbol};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, Symbol, VariantLookup};
 use vectorcraft_plugins::host::CallFailure;
 use vectorcraft_plugins::objects::OutObject;
 use vectorcraft_render::effects;
@@ -158,6 +158,7 @@ impl GivenSymbols {
         let by_art: HashMap<NodeId, &Symbol> = now.symbols.iter().rev().filter(new).map(|s| (s.art.id, s)).collect();
         let has: HashSet<(&str, NodeId)> = now.symbols.iter().map(|s| (s.name.as_str(), s.art.id)).collect();
         let names: HashSet<&str> = has.iter().map(|(name, _)| *name).collect();
+        let (variants_before, variants_now) = (VariantLookup::default(), VariantLookup::default());
         for symbol in &mut self.symbols {
             let Some((name, place)) = symbol.now.as_deref().and_then(|name| Some((name, *had.get(name)?))) else { continue };
             let art = before.symbols[place].art.id;
@@ -165,7 +166,7 @@ impl GivenSymbols {
                 continue;
             }
             // A call that drops a variant can add another in its place.
-            let variant = |s: &&Symbol| before.variant_base(name).is_some() || now.variant_base(&s.name).is_some();
+            let variant = |s: &&Symbol| variants_before.base(before, name).is_some() || variants_now.base(now, &s.name).is_some();
             let redefined = || now.symbols.get(place).filter(new).filter(|s| !names.contains(name) && !variant(s));
             let renamed = by_art.get(&art).copied().or_else(redefined);
             if renamed.is_some() || !names.contains(name) {
@@ -190,17 +191,25 @@ impl GivenSymbols {
     /// called has renamed as `doc` names it now: the filter still gives the name it was given. A
     /// name that `doc` has a symbol for is left as it is, and so is one whose symbol was redefined.
     pub(super) fn follow_renames(&self, doc: &Document, objects: &mut [OutObject]) {
+        if !self.symbols.iter().any(|s| s.new_name().is_some()) {
+            return;
+        }
+        let has: HashSet<(&str, NodeId)> = doc.symbols.iter().map(|s| (s.name.as_str(), s.art.id)).collect();
+        let names: HashSet<&str> = has.iter().map(|(name, _)| *name).collect();
+        let mut renames = HashMap::new();
         for symbol in &self.symbols {
-            let (given, Some(now)) = (&symbol.given, symbol.new_name()) else { continue };
-            let same = |s: &Symbol| s.name == now && s.art.id == symbol.art;
-            if doc.symbols.iter().any(|s| s.name == *given) || !doc.symbols.iter().any(same) {
-                continue;
+            let (given, Some(now)) = (symbol.given.as_str(), symbol.new_name()) else { continue };
+            if !names.contains(given) && has.contains(&(now, symbol.art)) {
+                renames.entry(given).or_insert(now);
             }
-            for fx in objects.iter_mut().filter_map(|o| o.effects.as_mut()) {
-                let mut own = Appearance { effects: std::mem::take(fx), ..Appearance::default() };
-                effects::rename_appearance_graphic_symbol(&mut own, given, now);
-                *fx = own.effects;
-            }
+        }
+        if renames.is_empty() {
+            return;
+        }
+        for fx in objects.iter_mut().filter_map(|o| o.effects.as_mut()) {
+            let mut own = Appearance { effects: std::mem::take(fx), ..Appearance::default() };
+            effects::rename_appearance_graphic_symbols(&mut own, &|name| renames.get(name).copied());
+            *fx = own.effects;
         }
     }
 }
@@ -376,12 +385,12 @@ mod tests {
         d
     }
 
-    /// A name the art was given is followed to the symbol's new name only when the symbol was
-    /// renamed: not when it was deleted or redefined, or when another symbol has the name now.
+    /// A filter's output follows renames of the symbols it maps. It keeps a name when the symbol
+    /// was deleted or redefined, or when the document still has that name.
     #[test]
     fn a_name_the_filter_was_given_follows_the_symbol_only_when_it_was_renamed() {
         let mut d = Document::new(100.0, 100.0);
-        for name in ["Mark", "Star"] {
+        for name in ["Mark", "Star", "Circle"] {
             let art = Arc::new(path(&mut d));
             d.symbols.push(Symbol { name: name.into(), art, dynamic: false });
         }
@@ -400,6 +409,16 @@ mod tests {
         assert_eq!(named(&[&d, &logo, &renamed(&logo, 1, "Mark")]), ["Mark"], "another symbol has the name now");
         assert_eq!(named(&[&d, &logo, &redefined(&logo, 0)]), ["Mark"], "redefined too");
         assert_eq!(named(&[&d, &deleted(&d, 0)]), ["Mark"], "the symbol was deleted");
+
+        // Two symbols have new names, and the output names one of them and a symbol that kept its name.
+        let mut input = solid.clone();
+        input.appearance.effects[0].params = mapping(&["Mark", "Star", "Circle"]);
+        let both = renamed(&logo, 1, "Sun");
+        let mut out = [OutObject::default()];
+        out[0].effects = Some(vec![Effect { id: "threeD.extrude".into(), params: mapping(&["Mark", "Circle"]), visible: true }]);
+        after_calls(&[&d, &both], &[&input]).follow_renames(&both, &mut out);
+        assert_eq!(names(&out[0].effects.as_ref().unwrap()[0].params), ["Logo", "Circle"]);
+
         // Two symbols whose art has one id: only a rename is followed.
         d.symbols[1].art = Arc::clone(&d.symbols[0].art);
         assert_eq!(named(&[&d, &deleted(&d, 0)]), ["Mark"]);

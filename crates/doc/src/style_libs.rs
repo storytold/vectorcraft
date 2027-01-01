@@ -6,6 +6,7 @@
 //! Library styles stand alone: no id, and no links to the swatches of the document they came from
 //! ([`StyleLibrary::from_document`]).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use craft_geom::Point;
@@ -51,19 +52,22 @@ impl StyleLibrary {
     /// the caller, which can read brush definitions, to fill in. Call it with the document's color
     /// settings active, which a gradient of two spot inks in a CMYK document separates with.
     pub fn from_document(d: &Document, names: &[String], name: String) -> Result<Self, String> {
-        if let Some(n) = names.iter().find(|n| d.graphic_style(n).is_none()) {
-            return Err(format!("no graphic style `{n}`"));
-        }
-        let picked = d.graphic_styles.iter().filter(|g| names.is_empty() || names.contains(&g.name));
-        let styles: Vec<GraphicStyle> = picked.map(|g| g.standalone_with_inks(Some(d))).collect();
-        let mut patterns: Vec<PatternDef> = vec![];
-        for p in styles.iter().flat_map(GraphicStyle::patterns) {
-            if !patterns.iter().any(|x| x.name == p)
-                && let Some(def) = d.pattern(p)
-            {
-                patterns.push(def.clone());
+        let requested: HashSet<&str> = names.iter().map(String::as_str).collect();
+        if !requested.is_empty() {
+            let held: HashSet<&str> = d.graphic_styles.iter().map(|g| g.name.as_str()).collect();
+            if let Some(n) = names.iter().find(|n| !held.contains(n.as_str())) {
+                return Err(format!("no graphic style `{n}`"));
             }
         }
+        let picked = d.graphic_styles.iter().filter(|g| requested.is_empty() || requested.contains(g.name.as_str()));
+        let styles: Vec<GraphicStyle> = picked.map(|g| g.standalone_with_inks(Some(d))).collect();
+        let mut tiles = HashMap::with_capacity(d.patterns.len());
+        for def in &d.patterns {
+            tiles.entry(def.name.as_str()).or_insert(def);
+        }
+        let mut seen = HashSet::new();
+        let patterns =
+            styles.iter().flat_map(GraphicStyle::patterns).filter(|p| seen.insert(*p)).filter_map(|p| tiles.get(p).copied()).cloned().collect();
         Ok(Self { name, styles, patterns, brushes: vec![] })
     }
 
@@ -114,8 +118,8 @@ impl GraphicStyle {
 
     /// The names of the brushes the style draws with, each once: those its strokes use
     /// ([`Self::brushes`]), then those used by the strokes in the tile art of the patterns it paints
-    /// with, looked up in `patterns` ([`art_brushes`]).
-    pub fn brushes_with_tiles<'a>(&'a self, patterns: &'a [PatternDef]) -> Vec<&'a str> {
+    /// with, which `pattern` finds by name ([`art_brushes`]).
+    pub fn brushes_with_tiles<'a>(&'a self, pattern: impl Fn(&str) -> Option<&'a PatternDef>) -> Vec<&'a str> {
         let mut out: Vec<&str> = vec![];
         let mut add = |b: &'a str| {
             if !out.contains(&b) {
@@ -123,7 +127,7 @@ impl GraphicStyle {
             }
         };
         self.brushes().for_each(&mut add);
-        for p in self.patterns().filter_map(|name| patterns.iter().find(|p| p.name == name)) {
+        for p in self.patterns().filter_map(pattern) {
             for art in &p.art {
                 art_brushes(art, false, &mut add);
             }
@@ -1152,15 +1156,20 @@ mod tests {
         assert!(!sniff(&nested.to_string()));
     }
 
+    /// A library keeps its styles in document order and takes the first definition of each referenced pattern once.
     #[test]
     fn a_library_from_a_document_stands_alone_and_keeps_its_patterns() {
         let mut d = Document::new(100.0, 100.0);
         let red = Paint::Solid { color: Color::rgb(1.0, 0.0, 0.0), swatch: Some("Red".into()), tint: 0.5 };
         let dots = Paint::Pattern { pattern: "Dots".into(), xf: Default::default() };
         d.patterns.push(PatternDef::new("Dots", vec![]));
-        let mut g = GraphicStyle::new("Linked", Appearance::basic(red, dots, 2.0));
+        let mut duplicate = d.patterns[0].clone();
+        duplicate.tile.x1 *= 2.0;
+        d.patterns.push(duplicate);
+        let mut g = GraphicStyle::new("Linked", Appearance::basic(red, dots.clone(), 2.0));
         g.id = 9;
         d.graphic_styles.push(g);
+        d.graphic_styles.push(GraphicStyle::new("Dotted", Appearance::basic(dots, Paint::None, 0.0)));
         let lib = StyleLibrary::from_document(&d, &["Linked".into()], "Mine".into()).unwrap();
         assert_eq!(lib.len(), 1);
         let s = &lib.styles[0];
@@ -1170,6 +1179,12 @@ mod tests {
         assert!(!s.same_look(&GraphicStyle { opacity: 0.5, ..s.clone() }));
         assert_eq!(StyleLibrary::from_document(&d, &[], "All".into()).unwrap().len(), d.graphic_styles.len());
         assert!(StyleLibrary::from_document(&d, &["nope".into()], "x".into()).is_err());
+        let other = d.graphic_styles[0].name.clone();
+        let selected = StyleLibrary::from_document(&d, &["Linked".into(), other.clone(), "Linked".into()], "Mine".into()).unwrap();
+        assert_eq!(selected.styles.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), [other.as_str(), "Linked"]);
+        let dotted = StyleLibrary::from_document(&d, &["Dotted".into(), "Linked".into()], "Mine".into()).unwrap();
+        assert_eq!(dotted.styles.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Linked", "Dotted"]);
+        assert_eq!(dotted.patterns.as_slice(), &d.patterns[..1]);
         // Gradients lose their swatch and their stops' links too.
         let mut gp = GradientPaint::new(gradient(GradientKind::Linear, &[(0.0, "#ff0000", 1.0), (1.0, "#0000ff", 1.0)]));
         gp.swatch = Some("Sunset".into());

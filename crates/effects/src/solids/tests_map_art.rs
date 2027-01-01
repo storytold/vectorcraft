@@ -1775,3 +1775,45 @@ fn maps_are_set_cleared_and_renamed_with_their_symbols() {
     assert!((sx - sy).abs() < 1e-9 && (sx - 50.0 / (20.0 * 0.5f64.sqrt()) * 100.0).abs() < 1e-6, "{sx} {sy}");
     assert_eq!(map(1, "Mark").fitting_scales(Rect::new(0.0, 0.0, 0.0, 10.0), (100.0, 50.0)), None);
 }
+
+/// One walk gives several symbols their new names in instances, 3D maps, inline graphics, type paths
+/// and opacity masks. A symbol can take another symbol's old name.
+#[test]
+fn several_symbols_take_their_new_names_in_one_walk() {
+    use vectorcraft_doc::{CharStyle, InlineArt, Node, NodeId, NodeKind, OpacityMask, TextKind, TextObject, TextRun};
+    let instance =
+        |id: u64, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
+    let maps = json!({"mapArt": [{"surface": 1, "symbol": "Mark"}, {"surface": 2, "symbol": "Corner"}, {"surface": 3, "symbol": "Other"}]});
+    let mut text = TextObject::point(Point::new(0.0, 0.0), "", CharStyle::default());
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)) };
+    text.runs = ["Mark", "Other"].map(|name| TextRun::inline(InlineArt::new(name), CharStyle::default())).to_vec();
+    let path_maps = json!({"mapArt": [{"surface": 1, "symbol": "Corner"}, {"surface": 2, "symbol": "Other"}]});
+    text.type_path_paint = Some(Box::new((*object(CLASSIC_EXTRUDE, path_maps).appearance).clone()));
+    let text = Node::new(NodeId(16), NodeKind::Text(Box::new(text)));
+    let members = [object(CLASSIC_EXTRUDE, maps), instance(11, "Mark"), instance(12, "Corner"), instance(13, "Other"), text];
+    let mut group = Node::group(NodeId(10), members.map(std::sync::Arc::new).to_vec());
+    group.extras_mut().mask = Some(Box::new(OpacityMask::new(instance(14, "Corner"), true)));
+    let names = std::collections::HashMap::from([("Mark", "Corner"), ("Corner", "Logo")].map(|(from, to)| (from.to_string(), to.to_string())));
+    let renamed = super::super::with_symbols_renamed(&group, &names).expect("the group shows both symbols");
+    let shown = |n: &Node| match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => symbol.clone(),
+        _ => super::super::graphic_symbols(n).join(", "),
+    };
+    let children = renamed.children().unwrap();
+    assert_eq!(children.len(), 5);
+    let shown_children: Vec<String> = children[..4].iter().map(|n| shown(n)).collect();
+    assert_eq!(shown_children, ["Corner, Logo, Other", "Corner", "Logo", "Other"]);
+    let NodeKind::Text(text) = &children[4].kind else { panic!("expected text") };
+    let inline: Vec<_> = text.runs.iter().filter_map(|run| run.inline.as_ref().map(|art| art.symbol.as_str())).collect();
+    assert_eq!(inline, ["Corner", "Other"]);
+    assert_eq!(super::super::appearance_graphic_symbols(text.type_path_paint.as_deref().unwrap()), ["Logo", "Other"]);
+    assert_eq!(shown(&renamed.extras().mask.as_ref().unwrap().art), "Logo");
+    assert!(super::super::with_symbols_renamed(&instance(15, "Other"), &names).is_none(), "nothing in the object names them");
+    // A symbol that gets the name it has changes nothing.
+    let same = std::collections::HashMap::from(["Mark", "Corner", "Other"].map(|name| (name.to_string(), name.to_string())));
+    assert!(super::super::with_symbols_renamed(&group, &same).is_none(), "every symbol keeps its name");
+    let mut look = group.children().unwrap()[0].appearance.clone();
+    let before = look.clone();
+    assert!(!super::super::rename_appearance_graphic_symbols(&mut look, &|name| same.get(name).map(String::as_str)));
+    assert_eq!(look, before);
+}

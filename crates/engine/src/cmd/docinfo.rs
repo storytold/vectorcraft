@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec};
+use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, VariantLookup};
 use vectorcraft_engine_art::type_layout::drawn_runs;
 use vectorcraft_text::embed::Embedding;
 
@@ -835,6 +835,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut patterns = BTreeSet::new();
     let mut symbols = BTreeSet::new();
+    let variants = VariantLookup::default();
     // `spot_objects`, `spot_rows` and `spot` hold the `spotObjects` entries, the rows of the objects filled or stroked with a spot
     // color, in walk order, and the spot colors they use. `spot_swatches` names the document's spot colors once, for every paint.
     let spot_swatches = spot_swatches(d);
@@ -911,7 +912,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
                     Some("images")
                 }
                 NodeKind::SymbolInstance { symbol, .. } => {
-                    symbols.insert(d.base_symbol(symbol).to_string());
+                    symbols.insert(variants.base_symbol(d, symbol).to_string());
                     Some("symbolInstances")
                 }
                 NodeKind::Blend { .. } => Some("blends"),

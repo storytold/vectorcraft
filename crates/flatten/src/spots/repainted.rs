@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use vectorcraft_color::Paint;
 use vectorcraft_doc::repeater_template::template_name_in;
-use vectorcraft_doc::{Document, Node, NodeKind, Symbol, live, symbol_overrides};
+use vectorcraft_doc::{Document, Node, NodeKind, Symbol, VariantLookup, live, symbol_overrides};
 
 use super::Spots;
 use super::definitions::{Definitions, Question};
@@ -112,6 +112,8 @@ struct SymbolCopy {
 
 struct Copies<'a> {
     d: &'a Document,
+    /// The symbols and variants of [`Self::d`] by name.
+    symbols: VariantLookup,
     /// What makes the plates of a symbol's art depend on the paints it shows. Nested stains can mix with
     /// paints from an enclosing instance. With overprints, any instance counts because its art can
     /// overprint.
@@ -146,6 +148,7 @@ impl<'a> Copies<'a> {
     fn new(d: &'a Document, overprints: bool) -> Self {
         Self {
             d,
+            symbols: VariantLookup::default(),
             depends_on_paints: if overprints { Question::OverprintsOrInstances } else { Question::MixedPaints },
             made: vec![],
             places: BTreeMap::new(),
@@ -375,7 +378,7 @@ impl<'a> Copies<'a> {
         let copy = if repaints { self.repainted_copy(n, from) } else { self.unpainted_copy(from) };
         let Some(name) = copy else { return self.note_left(n) };
         // A Template Repeater finds the areas it fills by the names of the objects in it.
-        let area = template_name_in(n, Some(self.d)).map(str::to_owned);
+        let area = template_name_in(n, |symbol| self.symbols.base_symbol(self.d, symbol)).map(str::to_owned);
         n.name = area;
         if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
             *symbol = name;
@@ -392,8 +395,7 @@ impl<'a> Copies<'a> {
     /// The copy of symbol `from` in the paints that instance `n` shows it in. `None` when its plates do
     /// not depend on them, and when the copies would hold more than [`MAX_COPIED_OBJECTS`].
     fn repainted_copy(&mut self, n: &Node, from: &str) -> Option<String> {
-        let d = self.d;
-        let source = d.symbol(from)?;
+        let source = self.symbols.symbol(self.d, from)?;
         let key = self.repainted_key(n, from)?;
         if let Some(&place) = self.places.get(&key) {
             return Some(self.show_copy(place));
@@ -421,8 +423,7 @@ impl<'a> Copies<'a> {
     /// one for each symbol at most, so the copies' limit does not count it. `None` for a symbol that
     /// shows no instance that repaints its art.
     fn unpainted_copy(&mut self, from: &str) -> Option<String> {
-        let d = self.d;
-        let source = d.symbol(from)?;
+        let source = self.symbols.symbol(self.d, from)?;
         let key = (from.to_owned(), String::new());
         if let Some(&place) = self.places.get(&key) {
             return Some(self.show_copy(place));
@@ -436,7 +437,7 @@ impl<'a> Copies<'a> {
     fn add_copy(&mut self, key: (String, String), source: &Symbol, art: Arc<Node>) -> String {
         let place = self.made.len();
         let mut name = format!("{}\u{0}{place}", source.name);
-        while self.d.symbol(&name).is_some() {
+        while self.symbols.place(self.d, &name).is_some() {
             name.push('+');
         }
         self.places.insert(key.clone(), place);
@@ -509,6 +510,35 @@ mod tests {
             copies.visit(&mut art);
             assert_eq!((copies.definitions.scans, copies.made.len()), (scans, copies_made), "{stain:?}");
         }
+    }
+
+    /// Many stained instances that each draw a variant of one symbol get copies, and take the name of the symbol,
+    /// with one read of the document's symbols.
+    #[test]
+    fn many_repainted_variants_are_named_with_one_read_of_the_symbols() {
+        use vectorcraft_doc::{SymbolVariant, symbols_read};
+        const COUNT: usize = 100;
+        let mut d = Document::new(40.0, 40.0);
+        let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        let art = Arc::new(Node::path(NodeId(100), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), blue));
+        let mut instances = vec![];
+        for (i, id) in (0..COUNT).zip(200..) {
+            let name = format!("Card {i}");
+            d.symbols.push(Symbol { name: name.clone(), art: art.clone(), dynamic: true });
+            d.set_symbol_variant(&name, Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+            instances.push(Arc::new(instance(id, &name, Some(0.5))));
+        }
+        // The base symbol is the last one, so that a search for it passes all the others.
+        d.symbols.push(Symbol { name: "Card".into(), art, dynamic: true });
+        let mut group = Node::group(NodeId(1000), instances);
+        let mut copies = Copies::new(&d, false);
+        let before = symbols_read();
+        copies.visit(&mut group);
+        let (read, held) = (symbols_read() - before, d.symbols.len());
+        assert!(read <= held, "{read} symbols read, {held} in the document");
+        assert_eq!(copies.made.len(), COUNT);
+        let names: Vec<Option<&str>> = group.children().into_iter().flatten().map(|n| n.name.as_deref()).collect();
+        assert_eq!(names, vec![Some("Card"); COUNT]);
     }
 
     /// The search for a stain that mixes the amounts of two inks copies no symbol after it found one, here

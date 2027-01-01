@@ -140,6 +140,114 @@ fn many_variants_are_worked_out_again_with_a_few_reads_of_the_symbols() {
     }
 }
 
+/// How many instances [`many_changed_instances`] makes.
+const CHANGED: usize = 100;
+
+/// A document with [`CHANGED`] instances of the dynamic symbol Card, each with another symbol in place of the first
+/// object of Card's art. The second one is an image linked to a missing file. Card is the last symbol, so that a
+/// search for it passes all the others.
+fn many_changed_instances() -> (Session, Vec<NodeId>) {
+    use std::sync::Arc;
+    use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo, Symbol, SymbolSwap, SymbolVariant};
+    let mut s = session();
+    let made = s.edit("Symbols", |d, _| {
+        let layer = d.layers[0].id;
+        let instance = |d: &mut Document, symbol: &str| {
+            let kind = NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY };
+            Node::new(d.alloc_id(), kind)
+        };
+        d.images.insert("photo".into(), ImageBlob::png(vec![]));
+        let link = Some(LinkInfo::new("/no-such-folder/photo.png"));
+        let photo =
+            ImageObject { key: "photo".into(), width: 10, height: 10, xf: Affine::IDENTITY, link, placement: Default::default(), pixels: None };
+        // Card's art with an instance of `nested` in it. The objects of each such art have ids of their own.
+        let holding = |d: &mut Document, nested: &str| {
+            let photo = Node::new(d.alloc_id(), NodeKind::Image(Box::new(photo.clone())));
+            let members = [instance(d, nested), photo].map(Arc::new);
+            Arc::new(Node::group(d.alloc_id(), members.to_vec()))
+        };
+        let mut ids = vec![];
+        for i in 0..CHANGED {
+            let (star, card) = (format!("Star {i}"), format!("Card [0: Star {i}]"));
+            let plain = Arc::new(Node::group(d.alloc_id(), vec![]));
+            d.symbols.push(Symbol { name: star.clone(), art: plain, dynamic: false });
+            let art = holding(d, &star);
+            d.symbols.push(Symbol { name: card.clone(), art, dynamic: true });
+            let swaps = vec![SymbolSwap { path: vec![0], symbol: star, scale: [1.0, 1.0] }];
+            d.set_symbol_variant(&card, Some(&SymbolVariant { of: "Card".into(), swaps }));
+            let shown = instance(d, &card);
+            ids.push(shown.id);
+            d.insert(Some(layer), usize::MAX, shown)?;
+        }
+        let dot = Arc::new(Node::group(d.alloc_id(), vec![]));
+        d.symbols.push(Symbol { name: "Dot".into(), art: dot, dynamic: false });
+        let art = holding(d, "Dot");
+        d.symbols.push(Symbol { name: "Card".into(), art, dynamic: true });
+        Ok(ids)
+    });
+    (s, made.unwrap())
+}
+
+/// Commands that go through many changed instances, or through the art of their variants, read the document's
+/// symbols a few times, not once for each instance or variant.
+#[test]
+fn commands_on_many_changed_instances_read_the_symbols_a_few_times() {
+    let (mut s, ids) = many_changed_instances();
+    let d = s.doc().unwrap().doc.clone();
+    let symbols = d.symbols.len();
+    assert_eq!((symbols, d.symbol_variants().len()), (2 * CHANGED + 2, CHANGED));
+    let photo = d.symbols.last().unwrap().art.children().unwrap()[1].id.0;
+    s.execute("select.set", &json!({"ids": [ids[0].0]})).unwrap();
+    let mut few = |command: &str, params: Value| {
+        let before = vectorcraft_doc::symbols_read();
+        let reply = s.execute(command, &params);
+        let read = vectorcraft_doc::symbols_read() - before;
+        assert!(read <= 30 * symbols, "{command}: {read} symbols read, {symbols} in the document");
+        reply
+    };
+
+    assert_eq!(few("select.same.symbolInstance", json!({})).unwrap()["count"], CHANGED);
+    let info = few("document.info", json!({})).unwrap();
+    assert_eq!((&info["symbols"], &info["objects"]["symbolInstances"]), (&json!(["Card"]), &json!(CHANGED)));
+    let list = few("symbol.list", json!({})).unwrap();
+    let rows = list["symbols"].as_array().unwrap().iter().map(|row| (row["name"].as_str().unwrap(), row["instances"].as_u64().unwrap()));
+    let rows: Vec<(&str, u64)> = rows.collect();
+    assert_eq!((rows.len(), &rows[CHANGED..]), (CHANGED + 2, &[("Dot", 0), ("Card", CHANGED as u64)][..]));
+    let links = few("links.list", json!({})).unwrap();
+    assert_eq!((links["links"].as_array().unwrap().len(), &links["links"][0]["id"], &links["missing"]), (1, &json!(photo), &json!(1)));
+    let preflight = few("document.preflight", json!({"output": "screen"})).unwrap();
+    let missing: Vec<&Value> = preflight["findings"].as_array().unwrap().iter().filter(|finding| finding["code"] == "missingLink").collect();
+    assert_eq!(missing.iter().map(|finding| &finding["sourceId"]).collect::<Vec<_>>(), vec![&json!(photo); CHANGED]);
+    // The layer after the instances is no instance, so that nothing is edited.
+    let picked: Vec<u64> = ids.iter().chain([&d.layers[0].id]).map(|id| id.0).collect();
+    let refused = few("symbol.edit", json!({"ids": picked})).unwrap_err().to_string();
+    assert!(refused.contains("select a symbol instance"), "{refused}");
+}
+
+/// An instance of a symbol that the document does not have is counted under no symbol of the symbol list, also
+/// when the document still tells which symbol the missing one changed.
+#[test]
+fn the_symbol_list_does_not_count_an_instance_of_a_missing_symbol() {
+    use vectorcraft_doc::{Symbol, SymbolVariant};
+    let mut s = session();
+    s.edit("Symbols", |d, _| {
+        let layer = d.layers[0].id;
+        let art = std::sync::Arc::new(Node::group(d.alloc_id(), vec![]));
+        d.symbols.push(Symbol { name: "Card".into(), art, dynamic: true });
+        d.set_symbol_variant("Card changed", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+        for symbol in ["Card", "Card changed"] {
+            let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+            d.insert(Some(layer), usize::MAX, instance)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.doc().unwrap().doc.symbol_variant("Card changed").is_some());
+    let list = s.execute("symbol.list", &json!({})).unwrap();
+    let rows = list["symbols"].as_array().unwrap().iter().map(|row| (row["name"].as_str().unwrap(), row["instances"].as_u64().unwrap()));
+    assert_eq!(rows.collect::<Vec<_>>(), [("Card", 1)]);
+}
+
 /// An unnamed instance with a replaced nested symbol is a Template Repeater's source for the area
 /// named after its dynamic symbol.
 #[test]

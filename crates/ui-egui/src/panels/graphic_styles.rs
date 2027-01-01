@@ -15,7 +15,7 @@
 //! ([`GraphicStyleLibraries`]).
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -279,9 +279,10 @@ fn may_mix_inks(g: &GraphicStyle) -> bool {
 
 /// What a style's thumbnail paints with besides the style: the patterns, brushes, spot inks and
 /// color mode of a document, or the patterns and brushes of a library (in RGB).
-#[derive(Clone, Copy)]
 struct Paints<'a> {
     patterns: &'a [PatternDef],
+    /// The patterns by name, once [`Self::tile`] has looked for one.
+    tiles: OnceCell<stylelib::ByName<'a, PatternDef>>,
     /// The stored brush library; `None` draws with the brushes a new document has.
     brushes: Option<&'a [Value]>,
     /// The document whose spot inks gradients print over each other; `None` for a library, which
@@ -293,16 +294,21 @@ struct Paints<'a> {
 impl<'a> Paints<'a> {
     fn of(d: &'a Document) -> Self {
         let brushes = d.unknown.get("brushes").map(|v| v.as_array().map_or(&[][..], Vec::as_slice));
-        Self { patterns: &d.patterns, brushes, inks: Some(d), mode: d.color_mode }
+        Self { patterns: &d.patterns, tiles: OnceCell::new(), brushes, inks: Some(d), mode: d.color_mode }
     }
 
     /// The patterns and brushes of a library. An empty brush list uses no brushes.
     fn library(lib: &'a StyleLibrary) -> Self {
-        Self { patterns: &lib.patterns, brushes: Some(&lib.brushes), inks: None, mode: ColorMode::Rgb }
+        Self { patterns: &lib.patterns, tiles: OnceCell::new(), brushes: Some(&lib.brushes), inks: None, mode: ColorMode::Rgb }
+    }
+
+    /// The first pattern named `name`.
+    fn tile(&self, name: &str) -> Option<&'a PatternDef> {
+        self.tiles.get_or_init(|| stylelib::by_name(self.patterns, |p| &p.name)).get(name).copied()
     }
 
     /// The document's spot inks: of each name, the first swatch, when that is one ([`swatch_ink`]).
-    fn spot_inks(self) -> impl Iterator<Item = &'a Swatch> {
+    fn spot_inks(&self) -> impl Iterator<Item = &'a Swatch> {
         let mut seen = HashSet::new();
         let swatches = self.inks.into_iter().flat_map(Document::swatches_iter);
         swatches.filter(move |w| seen.insert(w.name.as_str()) && swatch_ink(w).is_some())
@@ -310,7 +316,7 @@ impl<'a> Paints<'a> {
 
     /// Hash the document's spot inks and its Spot Colors option once for `styles`, which share them.
     /// 0 when none of `styles` can mix two inks, since [`look_hash`] then reads no hash.
-    fn ink_hash(self, styles: &[GraphicStyle]) -> u64 {
+    fn ink_hash(&self, styles: &[GraphicStyle]) -> u64 {
         if !styles.iter().any(may_mix_inks) {
             return 0;
         }
@@ -322,14 +328,14 @@ impl<'a> Paints<'a> {
 
     /// Does `g` draw with a brush: a brushed stroke of its own, or one in the tile art of a pattern
     /// it paints with?
-    fn draws_with_brush(self, g: &GraphicStyle) -> bool {
-        uses_brush(g) || !g.brushes_with_tiles(self.patterns).is_empty()
+    fn draws_with_brush(&self, g: &GraphicStyle) -> bool {
+        uses_brush(g) || !g.brushes_with_tiles(|name| self.tile(name)).is_empty()
     }
 
     /// Hash the stored brush list once for `styles`, which share it. `None` marks the default
     /// brushes. 0 when none of `styles` draws with a brush ([`Self::draws_with_brush`]), since
     /// [`look_hash`] then reads no hash.
-    fn brush_hash(self, styles: &[GraphicStyle]) -> u64 {
+    fn brush_hash(&self, styles: &[GraphicStyle]) -> u64 {
         if !styles.iter().any(|g| self.draws_with_brush(g)) {
             return 0;
         }
@@ -344,13 +350,13 @@ impl<'a> Paints<'a> {
 /// the hash of the entire brush list that [`render`] makes available to pattern tiles and brush
 /// artwork. For a style that can mix two spot inks ([`may_mix_inks`]), include the hash of the
 /// document's inks.
-fn look_hash(paints: Paints, brush_hash: u64, ink_hash: u64, g: &GraphicStyle) -> u64 {
+fn look_hash(paints: &Paints, brush_hash: u64, ink_hash: u64, g: &GraphicStyle) -> u64 {
     let mut h = DefaultHasher::new();
     super::picture_key().hash(&mut h);
     serde_json::to_vec(&(&g.appearance, g.opacity, g.blend, g.isolate, g.knockout, paints.mode)).unwrap_or_default().hash(&mut h);
     for it in &g.appearance.items {
         if let Paint::Pattern { pattern, .. } = it.paint()
-            && let Some(p) = paints.patterns.iter().find(|p| p.name == *pattern)
+            && let Some(p) = paints.tile(pattern)
         {
             serde_json::to_vec(p).unwrap_or_default().hash(&mut h);
         }
@@ -374,7 +380,7 @@ fn look_hashes(panel: &mut GraphicStylesPanel, app: &VectorcraftApp) -> Arc<Vec<
             let paints = Paints::of(&st.doc);
             let styles = &st.doc.graphic_styles;
             let (brush_hash, ink_hash) = (paints.brush_hash(styles), paints.ink_hash(styles));
-            let looks: Arc<Vec<u64>> = Arc::new(styles.iter().map(|g| look_hash(paints, brush_hash, ink_hash, g)).collect());
+            let looks: Arc<Vec<u64>> = Arc::new(styles.iter().map(|g| look_hash(&paints, brush_hash, ink_hash, g)).collect());
             panel.looks = Some((key, looks.clone()));
             looks
         }
@@ -471,7 +477,7 @@ impl ThumbSource<DocumentStyle> for StyleThumbs<'_> {
             self.looks.get(i).copied().unwrap_or_else(|| {
                 let g = &self.d.graphic_styles[i];
                 let (paints, one) = (Paints::of(self.d), std::slice::from_ref(g));
-                look_hash(paints, paints.brush_hash(one), paints.ink_hash(one), g)
+                look_hash(&paints, paints.brush_hash(one), paints.ink_hash(one), g)
             })
         });
         thumb_revision(look.unwrap_or_default(), self.look)
@@ -1260,11 +1266,12 @@ fn shown_library(lib: Arc<StyleLibrary>) -> LibStyles {
         if let Some((_, _, shown)) = c.iter().find(|(l, k, _)| Arc::ptr_eq(l, &lib) && *k == pictures) {
             return shown.clone();
         }
-        let paints = Paints::library(&lib);
-        let (brush_hash, ink_hash) = (paints.brush_hash(&lib.styles), paints.ink_hash(&lib.styles));
-        let look = |g: &GraphicStyle| look_hash(paints, brush_hash, ink_hash, g);
-        let shown: LibStyles =
-            Arc::new(lib.styles.iter().enumerate().map(|(index, g)| LibStyle { lib: lib.clone(), index, look: look(g) }).collect());
+        let shown: LibStyles = {
+            let paints = Paints::library(&lib);
+            let (brush_hash, ink_hash) = (paints.brush_hash(&lib.styles), paints.ink_hash(&lib.styles));
+            let look = |g: &GraphicStyle| look_hash(&paints, brush_hash, ink_hash, g);
+            Arc::new(lib.styles.iter().enumerate().map(|(index, g)| LibStyle { lib: lib.clone(), index, look: look(g) }).collect())
+        };
         if c.len() >= 16 {
             c.remove(0);
         }
@@ -1765,9 +1772,43 @@ mod tests {
             assert!(!near(centre(&rgb), want), "opacity {opacity}: an RGB document shows the Gray fill another way");
             let (rgb_paints, cmyk_paints) = (Paints::of(&rgb), Paints::of(&cmyk));
             let one = std::slice::from_ref(&g);
-            let hash = |paints: Paints| look_hash(paints, paints.brush_hash(one), paints.ink_hash(one), &g);
-            assert_ne!(hash(rgb_paints), hash(cmyk_paints));
+            let hash = |paints: &Paints| look_hash(paints, paints.brush_hash(one), paints.ink_hash(one), &g);
+            assert_ne!(hash(&rgb_paints), hash(&cmyk_paints));
         }
+    }
+
+    /// A style thumbnail reads pattern names only for a style that paints with a pattern.
+    #[test]
+    fn style_thumbnails_look_up_patterns_only_when_used() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.patterns.push(PatternDef::new("Dots", vec![]));
+        let library = StyleLibrary { patterns: doc.patterns.clone(), ..Default::default() };
+        let plain = GraphicStyle::new("Plain", Appearance::basic(Paint::solid(Color::gray(0.5)), Paint::None, 0.0));
+        let dotted = GraphicStyle::new("Dotted", Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Dots"), Paint::None, 0.0));
+        for paints in [Paints::of(&doc), Paints::library(&library)] {
+            assert!(!paints.draws_with_brush(&plain));
+            let plain_look = look_hash(&paints, 0, 0, &plain);
+            assert!(paints.tiles.get().is_none());
+            assert_ne!(look_hash(&paints, 0, 0, &dotted), plain_look);
+            assert_eq!(paints.tiles.get().unwrap().get("Dots").copied(), paints.patterns.first());
+        }
+    }
+
+    /// Of several patterns with one name, a style that paints with them has the look of the first one.
+    #[test]
+    fn a_styles_look_is_that_of_the_first_pattern_of_a_name() {
+        let tile = |side: f64| {
+            let square = shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, side, side));
+            PatternDef::new("Dots", vec![Arc::new(Node::path(NodeId(1), square, Appearance::default_art()))])
+        };
+        let g = GraphicStyle::new("Dotted", Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Dots"), Paint::None, 0.0));
+        let hash = |sides: &[f64]| {
+            let mut d = Document::new(100.0, 100.0);
+            d.patterns = sides.iter().map(|side| tile(*side)).collect();
+            look_hash(&Paints::of(&d), 0, 0, &g)
+        };
+        assert_eq!(hash(&[4.0, 6.0]), hash(&[4.0]));
+        assert_ne!(hash(&[6.0, 4.0]), hash(&[4.0]));
     }
 
     /// A style's thumbnail shows a gradient between two of the document's spot inks as the document's page does, in the
@@ -1819,7 +1860,7 @@ mod tests {
 
         let hash = |d: &Document, g: &GraphicStyle| {
             let (paints, one) = (Paints::of(d), std::slice::from_ref(g));
-            look_hash(paints, paints.brush_hash(one), paints.ink_hash(one), g)
+            look_hash(&paints, paints.brush_hash(one), paints.ink_hash(one), g)
         };
         let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
         stroke.brush = Some("Nib".into());

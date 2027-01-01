@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_text::{FontDb, FontMatch};
 
-use super::links::{LinkBase, LinkContents, PlateChecks, Scanned, check_plate_links, document_statuses, plate_links, unread_links};
+use super::links::{LinkBase, LinkContents, PlateChecks, Scanned, Status, check_plate_links, document_statuses, plate_links, unread_links};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, number_or, text_param};
 
 const COMMAND: &str = "document.preflight";
@@ -94,6 +94,15 @@ fn add_art_statuses(
             new.insert(status);
             uncompared.insert(id);
         }
+    }
+}
+
+/// The code of the finding for a linked file with this `status`. `None` when nothing is found.
+fn link_code(status: Status) -> Option<&'static str> {
+    match status {
+        Status::Missing => Some("missingLink"),
+        Status::Modified => Some("modifiedLink"),
+        Status::Ok => None,
     }
 }
 
@@ -183,16 +192,14 @@ fn check_with_plates(
         findings.push(finding("text", "rubyOmitted", id, &doc));
     }
     let (mut links_unchecked, mut resolution_unchecked) = (0usize, 0usize);
+    let code_of = |source: &NodeId| statuses.get(source).and_then(|(status, _, _)| link_code(*status));
+    // A copy in a symbol variant's art is reported as the object of the symbol's art.
+    let sources = doc.variant_sources(&typed.images.keys().copied().filter(|source| code_of(source).is_some()).collect());
     for (source, owner) in typed.images {
-        if let Some((status, _, _)) = statuses.get(&source) {
-            let code = match status.as_str() {
-                "missing" => Some("missingLink"),
-                "modified" => Some("modifiedLink"),
-                _ => None,
-            };
-            if let Some(code) = code {
+        if statuses.contains_key(&source) {
+            if let Some(code) = code_of(&source) {
                 let mut f = finding("links", code, owner, &doc);
-                f["sourceId"] = json!(doc.variant_source(source).unwrap_or(source).0);
+                f["sourceId"] = json!(sources.get(&source).unwrap_or(&source).0);
                 findings.push(f);
             } else if uncompared.contains(&source) || checks.pending.contains(&source) {
                 links_unchecked += 1;

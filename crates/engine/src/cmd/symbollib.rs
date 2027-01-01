@@ -1299,7 +1299,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let (info, lib) = library_param(s, p, C)?;
     let mut names = recorded_names(p, C)?;
     names.extend(super::recorded_text(p, "name", C)?.map(str::to_string));
-    if let Some(n) = names.iter().find(|n| lib.symbol(n).is_none()) {
+    let held: HashSet<&str> = lib.doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    if let Some(n) = names.iter().find(|n| !held.contains(n.as_str())) {
         return Err(bad(C, format!("no symbol `{n}` in `{}`", lib.name)));
     }
     let mut picked: Vec<String> = if names.is_empty() { lib.doc.symbols.iter().map(|s| s.name.clone()).collect() } else { names };
@@ -1315,14 +1316,12 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let before: HashSet<String> = st.doc.symbols.iter().map(|s| s.name.clone()).collect();
     // A library symbol's name in the document: its own, or the one the import gave it.
-    let target = |renamed: &[Value], n: &str| -> String {
-        let to = renamed.iter().find(|r| r["kind"] == "symbol" && r["from"] == n).and_then(|r| r["to"].as_str());
-        to.unwrap_or(n).to_string()
-    };
+    let target = |renamed: &HashMap<&str, &str>, n: &str| renamed.get(n).copied().unwrap_or(n).to_string();
     // Where the symbols land, worked out on a copy: nothing to add and nothing to place is no edit.
     let mut probe = (*st.doc).clone();
     let imported = clip.try_import_into(&mut probe, &choices, false)?;
-    let doc_names: Vec<String> = picked.iter().map(|n| target(&imported.renamed, n)).collect();
+    let renamed = imported.names_of("symbol");
+    let doc_names: Vec<String> = picked.iter().map(|n| target(&renamed, n)).collect();
     let centre = st.doc.artboards.first().map(|a| a.rect.center()).unwrap_or(Point::ZERO);
     let at = if place { Some(Point::new(number_or(p, "x", centre.x, C)?, number_or(p, "y", centre.y, C)?)) } else { None };
     let spot = if place { Some(Placement::of(s)?) } else { None };
@@ -1335,8 +1334,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             let imported = clip.import_into(d, &choices, false)?;
             Imported::warn(&imported.warnings, &mut out);
             // Every symbol brought in (nested ones too) takes its Symbol Options along.
+            let renamed = imported.names_of("symbol");
             for sym in &clip.symbols {
-                let to = target(&imported.renamed, &sym.name);
+                let to = target(&renamed, &sym.name);
                 if !before.contains(&to) {
                     copy_options(&lib.doc, &sym.name, d, &to);
                 }
