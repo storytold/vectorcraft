@@ -2096,7 +2096,7 @@ fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &
             .active()
             .and_then(|st| st.action_studio.find_entry(entry))
             .and_then(|e| e.params.as_object().cloned())
-            .ok_or_else(|| tl!("The Action Studio entry is no longer available").to_string())?;
+            .ok_or("The Action Studio entry is no longer available")?;
         params.remove("swatch");
         params.remove("tint");
         params.remove("none");

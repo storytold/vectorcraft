@@ -156,23 +156,23 @@ fn ok(app: &mut VectorcraftApp, answer: &ParamResult, opened: &Opened) -> Result
         .session
         .active()
         .filter(|st| st.uid == uid)
-        .ok_or_else(|| tl!("Return to the original drawing to change its raster settings.").to_owned())?;
+        .ok_or_else(|| tl_later!("Return to the original drawing to change its raster settings.").to_owned())?;
     if st.reverts != reverts {
-        return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
     }
     if st.history_restores != restores {
-        return Err(tl!("Reopen Raster Settings after Undo, Redo or a canceled edit.").to_owned());
+        return Err(tl_later!("Reopen Raster Settings after Undo, Redo or a canceled edit.").to_owned());
     }
     let stale = {
         let editable = st.doc.editable();
         opened.targets.is_empty() || opened.targets.iter().any(|t| st.doc.node(t.id) != Some(t) || !editable(t.id))
     };
     if stale {
-        return Err(tl!("The objects were changed, deleted or locked. Reopen Raster Settings to continue.").to_owned());
+        return Err(tl_later!("The objects were changed, deleted or locked. Reopen Raster Settings to continue.").to_owned());
     }
     // A pending tool edit would be applied before the change, after these checks.
     if app.session.tool_editing() {
-        return Err(tl!("Finish the active edit first.").to_owned());
+        return Err(tl_later!("Finish the active edit first.").to_owned());
     }
     let ids: Vec<u64> = opened.targets.iter().map(|t| t.id.0).collect();
     let status = app.ui.status.clone();

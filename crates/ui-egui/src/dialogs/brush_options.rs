@@ -220,9 +220,9 @@ fn open_dialog(app: &mut VectorcraftApp, f: &Map<String, Value>, object_keys: Op
     let id = host::open_held(app, dialog, move |app, result: &ParamResult| {
         match app.session.active().filter(|st| st.uid == document) {
             Some(source) if source.reverts != reverts => {
-                return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+                return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
             }
-            None if !object => return Err(tl!("Return to the original drawing to edit its brush").into()),
+            None if !object => return Err(tl_later!("Return to the original drawing to edit its brush").into()),
             _ => {}
         }
         if let Some((opened_name, brush, opened_params)) = &unchanged {

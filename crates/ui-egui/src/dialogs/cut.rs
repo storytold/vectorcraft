@@ -395,7 +395,7 @@ impl Drop for Sending {
 
 fn require_canceled_worker_finished(app: &mut VectorcraftApp) -> Result<(), String> {
     if app.canceled_cut_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
-        return Err(tl!("Wait for the canceled cutter operation to finish.").into());
+        return Err("Wait for the canceled cutter operation to finish.".into());
     }
     app.canceled_cut_worker = None;
     Ok(())
@@ -824,7 +824,7 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         return Err(EXPORT_WHILE_SENDING.into());
     }
     if app.cut_dialog.as_ref().is_some_and(|o| o.panel.is_some()) {
-        return Err(tl!("Wait for the cutter panel request to finish before exporting a cut file.").into());
+        return Err(tl_later!("Wait for the cutter panel request to finish before exporting a cut file.").into());
     }
     let mut fields = synced(app, fields.clone()).0;
     // The answer is taken before the frame's pump loads a machine chosen in the same request: the

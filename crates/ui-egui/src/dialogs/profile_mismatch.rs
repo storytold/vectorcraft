@@ -512,10 +512,10 @@ fn paste_confirm(app: &mut VectorcraftApp, ask: PasteAsk, choice: Value) -> Resu
         && let Some(source) = app.session.documents().iter().find(|st| st.uid == uid)
     {
         if source.reverts != reverts {
-            return Err(tl!("The drawing dragged from was reverted.").into());
+            return Err(tl_later!("The drawing dragged from was reverted.").into());
         }
         if source.history_restores != history_restores {
-            return Err(tl!("The drawing dragged from changed through Undo or Redo.").into());
+            return Err("The drawing dragged from changed through Undo or Redo.".into());
         }
     }
     let params = with_choice(&ask.params, choice);

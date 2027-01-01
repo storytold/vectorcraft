@@ -277,9 +277,9 @@ fn ok(app: &mut VectorcraftApp, kind: Kind, ctx: &egui::Context, result: &ParamR
     }
     if !open.in_source(app) {
         let why = if open.reverted(app) {
-            tl!("The document was reverted. Reopen this dialog to continue.")
+            tl_later!("The document was reverted. Reopen this dialog to continue.")
         } else {
-            tl!("Return to the original drawing to apply the transform")
+            tl_later!("Return to the original drawing to apply the transform")
         };
         *app.object_dialogs_transform_mut() = Some(open);
         return Err(why.into());
@@ -294,7 +294,7 @@ fn ok(app: &mut VectorcraftApp, kind: Kind, ctx: &egui::Context, result: &ParamR
     }
     if app.session().in_interaction() {
         *app.object_dialogs_transform_mut() = Some(open);
-        return Err(tl!("Finish the active edit first.").into());
+        return Err(tl_later!("Finish the active edit first.").into());
     }
     let fields = &result.fields;
     let (cmd, mut params) = command(app, kind, fields, open.origin.as_ref());

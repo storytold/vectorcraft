@@ -195,6 +195,8 @@ pub struct OptionForm {
     pub(crate) preview: bool,
     /// The current document does not own this dialog's preview.
     pub preview_paused: bool,
+    /// The refusal shown when the preview paused.
+    pub(crate) paused_refusal: Option<Label>,
     /// The canvas a dialog with the Preview check box previews on (from [`preview_canvas`]): the modal layer leaves it
     /// undimmed, and the wheel over it still moves the view. `None` for a dialog without the check box.
     canvas: Option<egui::Id>,
@@ -229,6 +231,7 @@ pub fn open(app: &mut VectorcraftApp, spec: &'static OptionSpec, values: Map<Str
         lengths,
         preview: false,
         preview_paused: false,
+        paused_refusal: None,
         canvas,
         open: true,
         held: HeldAnswer::new(),
@@ -516,13 +519,17 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     settle_tool_color(app, &dialogs);
     let filed = dialogs.with(|host| {
         let form = host.get_mut::<OptionForm>()?;
-        Some((form.spec, form.extra.clone(), form.held.take()?))
+        let answer = form.held.take()?;
+        if form.is(live_paint_gaps::KIND) {
+            let _ = live_paint_gaps::sync_preview_pause(app, form, ctx);
+        }
+        Some((form.id(), form.spec, form.extra.clone(), answer))
     });
-    if let Some((spec, extra, answer)) = filed {
-        let verdict = accept(app, spec, &answer, &extra);
+    if let Some((id, spec, extra, answer)) = filed {
+        let verdict = accept(app, spec, &answer, &extra).map_err(|why| Label::from(app.refusal(id, why)));
         dialogs.with(|host| {
             if let Some(form) = host.get_mut::<OptionForm>() {
-                form.held.answer(verdict.map_err(Label::from));
+                form.held.answer(verdict);
             }
         });
         ctx.request_repaint();

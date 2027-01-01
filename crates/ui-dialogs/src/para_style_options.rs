@@ -501,7 +501,7 @@ fn justification(d: &Values, original: &Map<String, Value>, original_fields: &Ma
             }
         }
         if row_changed && !(values[0] <= values[1] && values[1] <= values[2]) {
-            return Err(tl!("Minimum must not exceed Desired, nor Desired Maximum.").to_string());
+            return Err(tl_later!("Minimum must not exceed Desired, nor Desired Maximum.").to_string());
         }
     }
     if changed("auto_leading") {

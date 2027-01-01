@@ -1,4 +1,5 @@
-//! The `translated-status` rule: a status message that is stored in the language of the interface.
+//! The `translated-status` rule: a status message that is stored in the language of the interface, and the OK of a dialog
+//! that is refused with a reason in that language.
 //!
 //! The status bar keeps its message in English, translates it with `i18n::msg` when it draws, and gives the same
 //! text to agents and scripts. `app.status(tl!("No document"))` stores the translation instead, so an agent reads
@@ -8,25 +9,51 @@
 //! functions of [`TRANSLATORS`] in the argument of `.status(…)` and `.status_first(…)` of the app, or in the value of
 //! `ui.status`. It follows a local that is the whole argument into its `let` or its `let Some(…)`, a parameter that is
 //! the whole argument into the calls of its function in the same file, and a call of a function of the same file into
-//! the texts that the function returns. The rule does not report:
+//! the texts that the function returns.
+//!
+//! A dialog shows the translation of the reason that refuses its OK, and the reply to the agent that pressed OK has the
+//! English text. The rule reports the same functions in such a reason. It starts at the callback of `open_held` and
+//! `open_held_with`, at the callback that a function returns as a `HeldOk`, at the reason of `app.refusal(id, why)`, and
+//! at the value whose error a closure, a `match` arm or an `if let` calls `why`. From there it goes through the functions
+//! and the methods of the same file that are called and return a `Result`, and it reads the errors that they make: the
+//! argument of each `Err(…)`, `ok_or(…)`, `ok_or_else(…)` and `map_err(…)`.
+//!
+//! The rule does not report:
 //!
 //! - a `tl_later!` or an `i18n::msg_n(…)`, which keep the English text;
 //! - a `.status(…)` of another value than `app`, such as a badge that draws its text itself;
 //! - a field with another path than `ui.status`, because the code that draws it can expect the translation;
-//! - the text of a method, of a function in another file, or of a function that returns a `Result`.
+//! - a status message from a method, from a function in another file, or from a function that returns a `Result`;
+//! - a reason from a function in another file, from a method whose name two types of the file have, or from a call whose
+//!   error is left out, as in `check(app).is_ok()`, or only shown, as in `if let Err(why) = check(app) { app.show(why); }`.
+
+use std::collections::BTreeMap;
 
 use super::flow::{
-    Callable, Source, Span, arguments, binding, callables, called, calls_of, code_of, holder, in_async_block, path_start, receiver, unborrowed,
-    unnamed,
+    Callable, Source, Span, arguments, bare, binding, callables, called, calls_of, code_of, holder, in_async_block, is_method, path_start, receiver,
+    std_drop, unborrowed, unnamed,
 };
-use super::loops::shipped;
+use super::loops::{is_word, shipped};
+use super::name_scopes::binders;
 use super::{
-    File, Hit, Rule, block_tail_start, calls_at, contains, enclosing_open, is_assignment, is_ident, let_body, let_pattern_end, loop_body, matching,
-    norm, plain_local, skip_ws, statement_end, top_level_at, words,
+    File, Hit, Rule, block_tail_start, calls_at, closure_body_start, closure_params_end, conditional_let, contains, enclosing_open, is_assignment,
+    is_ident, let_body, let_pattern_end, loop_body, matching, norm, plain_local, skip_turbofish, skip_ws, statement_end, top_level_at, words,
 };
 
 /// The methods of the app that store a status message.
 const SETTERS: &[&str] = &["status", "status_first"];
+
+/// The methods that give a `Result` the error that their argument makes.
+const ERROR_METHODS: &[&str] = &["map_err", "ok_or", "ok_or_else"];
+
+/// The methods that leave the error of their `Result` out.
+const ERROR_DROPPED: &[&str] = &["is_err", "is_ok", "is_ok_and", "map_or", "ok", "or", "unwrap_or", "unwrap_or_default"];
+
+/// The methods that give the error of their `Result` to a closure, which can leave it out: `|_| "Busy"`.
+const ERROR_GIVEN: &[&str] = &["map_err", "map_or_else", "or_else", "unwrap_or_else"];
+
+/// How many locals the value of a reason is followed through.
+const LOCALS: usize = 8;
 
 /// The functions of `i18n` that translate, into the language of the interface or into the one that they are given.
 const TRANSLATORS: &[&str] = &[
@@ -48,6 +75,7 @@ const TRANSLATORS: &[&str] = &[
     "note",
     "numbered_label",
     "page_box_name",
+    "reason",
     "status_tool_name",
     "t",
     "t_id",
@@ -66,6 +94,15 @@ const TRANSLATORS: &[&str] = &[
 /// what its callers give the parameter at the second index. A step is taken once on a way, so each way ends.
 type Step = (usize, Option<usize>);
 
+/// A call: where its name starts, the name, and whether it is a method.
+type Call = (usize, String, bool);
+
+/// Code that the OK of a dialog runs, and the function or the closure of [`Code::all`] that holds it.
+type Run = (Span, Option<usize>);
+
+/// A call from one run to another: its place, and the indexes of the run that it is in and of the run that it starts.
+type Way = (usize, usize, usize);
+
 /// The code of a file that ships, and its functions.
 struct Code<'a> {
     file: &'a File<'a>,
@@ -76,22 +113,28 @@ struct Code<'a> {
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let interface = file.path.starts_with("crates/ui-") || file.path.starts_with("apps/");
     let translates = contains(&file.m, b"tl!") || contains(&file.m, b"i18n::");
-    if !interface || !translates || !contains(&file.m, b"status") {
+    let refuses = [&b"open_held"[..], b"HeldOk", b".refusal"].into_iter().any(|name| contains(&file.m, name));
+    if !interface || !translates || !refuses && !contains(&file.m, b"status") {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
-    let set = calls_at(&m, 0, m.len()).into_iter().filter(|(at, name, method)| *method && SETTERS.contains(&name.as_str()) && is_app(&m, *at));
-    let given = set.filter_map(|(at, ..)| match arguments(&m, at)[..] {
-        [message] => Some((at, message)),
+    let calls = calls_at(&m, 0, m.len());
+    let set = calls.iter().filter(|(at, name, method)| *method && SETTERS.contains(&name.as_str()) && is_app(&m, *at));
+    let given = set.filter_map(|(at, ..)| match arguments(&m, *at)[..] {
+        [message] => Some((*at, message)),
         _ => None,
     });
     let messages: Vec<(usize, Span)> =
         given.chain(words(&m, b"status", 0, m.len()).into_iter().filter_map(|at| Some((at, stored(&m, at)?)))).collect();
-    if messages.is_empty() {
+    if messages.is_empty() && !refuses {
         return vec![];
     }
     let code = Code { file, all: callables(&m), m: &m };
-    messages.into_iter().flat_map(|(at, message)| code.hits(at, message)).collect()
+    let mut hits: Vec<Hit> = messages.into_iter().flat_map(|(at, message)| code.hits(at, message)).collect();
+    if refuses {
+        hits.extend(code.refusals(&calls));
+    }
+    hits
 }
 
 impl Code<'_> {
@@ -109,18 +152,176 @@ impl Code<'_> {
         self.translated(message, at, &[]).into_iter().map(hit).collect()
     }
 
+    /// A hit for each translated text that the OK of a dialog can be refused with. Two dialogs that share the text
+    /// share its hit.
+    fn refusals(&self, calls: &[Call]) -> Vec<Hit> {
+        let mut hits: BTreeMap<usize, Hit> = BTreeMap::new();
+        for (at, name, method) in calls {
+            for places in self.refused_with(*at, name, *method) {
+                let lines: Vec<usize> = places.iter().map(|&place| self.file.lines.of(place)).collect();
+                let hit = hits.entry(places[0]).or_insert_with(|| {
+                    let asked = self.file.lines.of(*at);
+                    let on = if lines[0] == asked { String::new() } else { format!(" on line {asked}") };
+                    let note = format!("the OK of the dialog{on} is refused with a reason in the language of the interface");
+                    self.file.hit(places[0], Rule::TranslatedStatus, "", note)
+                });
+                // A change of any of the places counts.
+                hit.gates.extend(lines);
+            }
+        }
+        hits.into_values().collect()
+    }
+
+    /// The translated texts that the OK of a dialog can be refused with, when the call of `name` at `at` opens the dialog,
+    /// boxes its callback or shows the reason. Each has its places, as in [`Code::errors`].
+    fn refused_with(&self, at: usize, name: &str, method: bool) -> Vec<Vec<usize>> {
+        let argument = |index: usize| arguments(self.m, at).get(index).copied();
+        let callback = match name {
+            "open_held" | "open_held_with" if !method => argument(2),
+            "new" if !method && self.boxes_callback(at) => argument(0),
+            "refusal" if method && is_app(self.m, at) => {
+                let Some(why) = argument(1) else { return vec![] };
+                return [passed_on(self.translated(why, at, &[]), at), self.errors(self.reason(why, at), at)].concat();
+            }
+            _ => None,
+        };
+        callback.map_or(vec![], |callback| self.errors(self.callback(callback), at))
+    }
+
+    /// Whether the `new` at `at` boxes the callback that its function returns as a `HeldOk`.
+    fn boxes_callback(&self, at: usize) -> bool {
+        let boxed = self.m[path_start(self.m, at)..at].ends_with(b"Box::");
+        boxed && holder(&self.all, at).is_some_and(|own| self.return_type(own).is_some_and(|given| given.contains("HeldOk")))
+    }
+
+    /// The code that the callback `span` runs: the closure that it is, or the function or the closure that it names.
+    fn callback(&self, span: Span) -> Vec<Run> {
+        let (from, to) = unborrowed(self.m, span);
+        if let Some(pipe) = closure_pipe(self.m, from) {
+            let code = closure_params_end(self.m, pipe, to).map(|end| (closure_body_start(self.m, end, to), to));
+            return code.map(|code| (code, holder(&self.all, from))).into_iter().collect();
+        }
+        let last = to - self.m[from..to].iter().rev().take_while(|&&c| is_ident(c)).count();
+        let name = norm(&self.m[last..to]);
+        if !plain_local(&name) || path_start(self.m, last) != from {
+            return vec![];
+        }
+        called(self.file, &self.all, &name, last).into_iter().map(|callee| (code_of(self.m, &self.all[callee]), Some(callee))).collect()
+    }
+
+    /// The code that makes the reason `why` at `at`. The reason can come from a closure or pattern that names the
+    /// error, or from a `match` that returns the error as its value.
+    fn reason(&self, why: Span, at: usize) -> Vec<Run> {
+        let (from, to) = unborrowed(self.m, why);
+        let text = norm(&self.m[from..to]);
+        let name = uncopied(&text);
+        let bound = plain_local(name).then(|| binding(self.m, &self.all, name, at)).flatten();
+        let code = match bound {
+            Some((place, None)) => let_value(self.m, place, &format!("Err({name})")).or_else(|| self.handled(place)),
+            Some((_, Some(Source::Let(value)))) => self.matched_reason(value),
+            _ => self.matched_reason((from, to)),
+        };
+        let run = |span: Span| (span, holder(&self.all, span.0));
+        std::iter::successors(code, |&span| {
+            let value = self.first_local(span)?;
+            Some(self.matched_reason(value).unwrap_or(value))
+        })
+        .take(LOCALS)
+        .map(run)
+        .collect()
+    }
+
+    /// The scrutinee of a `match` that gives its error as the reason.
+    fn matched_reason(&self, span: Span) -> Option<Span> {
+        let (from, to) = bare(self.m, span);
+        let m = &self.m[..to];
+        let head = from + "match".len();
+        let (open, close) = is_word(m, from, b"match").then(|| loop_body(m, head)).flatten()?;
+        (close + 1 == to && error_arms(self.m, open).any(|(name, body)| returns_name(self.m, &name, body))).then_some((head, open))
+    }
+
+    /// The expression whose error the closure or the `match` arm at `place` gets.
+    fn handled(&self, place: usize) -> Option<Span> {
+        let open = enclosing_open(self.m, place)?;
+        if self.m[open] == b'(' {
+            let method = open - self.m[..open].iter().rev().take_while(|&&c| is_ident(c)).count();
+            return self.m[..method].trim_ascii_end().ends_with(b".").then(|| receiver(self.m, method));
+        }
+        let mut heads = words(self.m, b"match", 0, open).into_iter().rev().map(|at| at + "match".len());
+        heads.find(|&head| loop_body(self.m, head).is_some_and(|(body, _)| body == open)).map(|head| (head, open))
+    }
+
+    /// The value of the local that the expression `span` is or asks something of: that of `done` in `done.map(drop)`.
+    fn first_local(&self, span: Span) -> Option<Span> {
+        let (from, to) = unborrowed(self.m, span);
+        let end = from + self.m[from..to].iter().take_while(|&&c| is_ident(c)).count();
+        let name = norm(&self.m[from..end]);
+        let asked = || matches!(self.m.get(skip_ws(self.m, end)), Some(b'.' | b'?'));
+        match binding(self.m, &self.all, &name, from).filter(|_| plain_local(&name) && (end == to || asked()))? {
+            (_, Some(Source::Let(value))) => Some(value),
+            (place, None) => let_value(self.m, place, &format!("Some({name})")),
+            _ => None,
+        }
+    }
+
+    /// The translated texts that the code `first` and the functions of the file that it calls can give as an error, each
+    /// as its places: where it is translated, where it is passed on and made an error, each call that leads there, and
+    /// `at`, where a dialog gets the code.
+    fn errors(&self, first: Vec<Run>, at: usize) -> Vec<Vec<usize>> {
+        let (mut runs, mut ways, mut found) = (first, vec![], vec![]);
+        let mut next = 0;
+        while let Some(&(code, own)) = runs.get(next) {
+            // A closure with a name runs where it is called.
+            let here = |at: usize| holder(&self.all, at) == own && !in_async_block(self.m, code.0, at);
+            let calls: Vec<Call> = calls_at(self.m, code.0, code.1).into_iter().filter(|(at, ..)| here(*at)).collect();
+            let errors = words(self.m, b"Err", code.0, code.1).into_iter().filter(|&at| here(at) && !is_pattern(self.m, at));
+            let changed = calls.iter().filter(|(_, name, method)| *method && ERROR_METHODS.contains(&name.as_str())).map(|(at, ..)| *at);
+            let given = errors.chain(changed).filter(|&at| !drops_error(self.file, self.m, &self.all, at));
+            for (at, error) in given.filter_map(|at| Some((at, *arguments(self.m, at).first()?))) {
+                found.extend(self.translated(error, at, &[]).into_iter().map(|places| (next, [places, vec![at]].concat())));
+            }
+            for (at, name, method) in &calls {
+                for callee in self.fallible(*at, name, *method) {
+                    let run: Run = (code_of(self.m, &self.all[callee]), Some(callee));
+                    let started = runs.iter().position(|&known| known == run).unwrap_or_else(|| {
+                        runs.push(run);
+                        runs.len() - 1
+                    });
+                    ways.push((*at, next, started));
+                }
+            }
+            next += 1;
+        }
+        found.into_iter().map(|(run, places)| [places, calls_to(&ways, run), vec![at]].concat()).collect()
+    }
+
+    /// The functions of the file that the call of `name` at `at` runs and that return a `Result` whose error the call gives
+    /// on.
+    fn fallible(&self, at: usize, name: &str, method: bool) -> Vec<usize> {
+        let named: Vec<usize> = (0..self.all.len()).filter(|&i| self.all[i].name == name).collect();
+        if named.is_empty() || drops_error(self.file, self.m, &self.all, at) {
+            return vec![];
+        }
+        let callees = match named[..] {
+            // Nothing tells which type a method is called on.
+            [only] if method && is_method(&self.all[only]) => vec![only],
+            _ if method => vec![],
+            _ => called(self.file, &self.all, name, at),
+        };
+        callees.into_iter().filter(|&callee| self.gives(callee, |given| given.contains("Result"))).collect()
+    }
+
     /// The translated texts that `span`, used at `at`, can be, each as its places: where it is translated, and then
     /// where it is passed on. `span` is read as the value of the local that it names, as that argument of each call of
     /// the function whose parameter it names, or as an expression. `way` is what has been followed up to here.
     fn translated(&self, span: Span, at: usize, way: &[Step]) -> Vec<Vec<usize>> {
         let (from, to) = unborrowed(self.m, span);
         let text = norm(&self.m[from..to]);
-        let copies = [".clone()", ".into()", ".to_owned()", ".to_string()", ".as_ref()", ".as_deref()"];
-        let name = copies.iter().find_map(|end| text.strip_suffix(end)).unwrap_or(&text);
+        let name = uncopied(&text);
         let bound = plain_local(name).then(|| binding(self.m, &self.all, name, at)).flatten();
         let value = match bound {
             Some((_, Some(Source::Let(value)))) => Some(value),
-            Some((place, None)) => some_value(self.m, place, name),
+            Some((place, None)) => let_value(self.m, place, &format!("Some({name})")),
             _ => None,
         };
         if let Some(value) = value.filter(|value| value.0 < at) {
@@ -172,18 +373,25 @@ impl Code<'_> {
         early.chain([(block_tail_start(self.m, from, to), to)]).flat_map(|value| self.translated(value, value.0, &way).concat()).collect()
     }
 
-    /// Whether the function or the closure returns a text. A closure that does not name its return type can return one.
+    /// Whether the function or the closure returns a text.
     fn gives_text(&self, callee: usize) -> bool {
+        self.gives(callee, |given| ["str", "String"].iter().any(|text| given.contains(text)) && !given.contains("Result"))
+    }
+
+    /// Whether the return type of the function or the closure is one that `wanted` takes. A closure that does not name its
+    /// return type can return any.
+    fn gives(&self, callee: usize, wanted: impl Fn(&str) -> bool) -> bool {
+        self.return_type(callee).map_or(self.all[callee].scope.is_some(), |given| wanted(&given))
+    }
+
+    /// The return type that the function or the closure names.
+    fn return_type(&self, callee: usize) -> Option<String> {
         let own = &self.all[callee];
-        let closure = own.scope.is_some();
         // The return type of a closure is between its parameters and its code.
-        let (from, to) = if closure { (own.body.0 + 1, code_of(self.m, own).0) } else { (own.span.0, own.body.0) };
+        let (from, to) = if own.scope.is_some() { (own.body.0 + 1, code_of(self.m, own).0) } else { (own.span.0, own.body.0) };
         let to = words(self.m, b"where", from, to).first().copied().unwrap_or(to);
         let signature = norm(&self.m[from..to]);
-        top_level_at(&signature, "->").last().map_or(closure, |&arrow| {
-            let given = &signature[arrow..];
-            ["str", "String"].iter().any(|text| given.contains(text)) && !given.contains("Result")
-        })
+        top_level_at(&signature, "->").last().map(|&arrow| signature[arrow..].to_owned())
     }
 }
 
@@ -195,12 +403,18 @@ fn passed_on(mut texts: Vec<Vec<usize>>, place: usize) -> Vec<Vec<usize>> {
     texts
 }
 
-/// The value that the `let Some(name)` at `at` reads, up to the `&&`, the block or the `else` after it. A value that holds
-/// a block itself, as a `match` does, is not read.
-fn some_value(m: &[u8], at: usize, name: &str) -> Option<Span> {
-    let pattern = at + "let".len();
-    let equals = m[at..].starts_with(b"let").then(|| let_pattern_end(m, pattern))?;
-    if norm(&m[pattern..equals]) != format!("Some({name})") || !is_assignment(m, equals) {
+/// `text` without the call at its end that copies it or changes its type: `why` for `why.clone()`.
+fn uncopied(text: &str) -> &str {
+    let copies = [".clone()", ".into()", ".to_owned()", ".to_string()", ".as_ref()", ".as_deref()"];
+    copies.iter().find_map(|end| text.strip_suffix(end)).unwrap_or(text)
+}
+
+/// The value that the `let` at `at` reads into `pattern`, up to the `&&`, the block or the `else` after it. A value that
+/// holds a block itself, as a `match` does, is not read.
+fn let_value(m: &[u8], at: usize, pattern: &str) -> Option<Span> {
+    let from = at + "let".len();
+    let equals = m[at..].starts_with(b"let").then(|| let_pattern_end(m, from))?;
+    if norm(&m[from..equals]) != pattern || !is_assignment(m, equals) {
         return None;
     }
     let mut end = equals + 1;
@@ -273,6 +487,134 @@ fn guard_end(m: &[u8], from: usize) -> Option<usize> {
 fn is_app(m: &[u8], at: usize) -> bool {
     let (from, to) = receiver(m, at);
     m[from..to].trim_ascii().strip_suffix(b"app").is_some_and(|before| !before.last().is_some_and(|&c| is_ident(c)))
+}
+
+/// Whether the `Err(…)` at `at` is a pattern: `Err(e) =>`, `Some(Err(e)) if ready =>`, `if let Err(e) = read()`.
+fn is_pattern(m: &[u8], at: usize) -> bool {
+    let around = |&open: &usize| enclosing_open(m, open).filter(|&outer| m[outer] != b'{');
+    let open = skip_turbofish(m, skip_ws(m, at + "Err".len()));
+    std::iter::successors(Some(open), around).filter_map(|open| matching(m, open)).any(|close| {
+        let next = skip_ws(m, close + 1);
+        let rest = &m[next..];
+        rest.starts_with(b"=>") || rest.starts_with(b"|") && !rest.starts_with(b"||") || is_word(m, next, b"if") || is_assignment(m, next)
+    })
+}
+
+/// Whether the code around the call at `at` leaves the error of its `Result` out: a method after it, as in
+/// `check(app).is_ok()` and `check(app).map(drop).map_err(|_| "Busy")`, a `drop` around it, or what reads it
+/// ([`reads_no_error`]).
+fn drops_error(file: &File, m: &[u8], all: &[Callable], at: usize) -> bool {
+    let is_one = |method: usize, names: &[&str]| names.iter().any(|name| is_word(m, method, name.as_bytes()));
+    let ignored = |method: usize| {
+        let pipe = arguments(m, method).first().and_then(|&(from, _)| closure_pipe(m, from));
+        pipe.is_some_and(|pipe| is_word(m, skip_ws(m, pipe + 1), b"_"))
+    };
+    let mut call = at;
+    loop {
+        let end = call + m[call..].iter().take_while(|&&c| is_ident(c)).count();
+        let Some(close) = matching(m, skip_turbofish(m, skip_ws(m, end))) else { return false };
+        let next = skip_ws(m, close + 1);
+        if m.get(next) != Some(&b'.') {
+            let from = if m[..at].trim_ascii_end().ends_with(b".") { receiver(m, at).0 } else { path_start(m, at) };
+            return m.get(next) != Some(&b'?') && (is_dropped(file, m, all, (from, close + 1)) || reads_no_error(m, from));
+        }
+        call = skip_ws(m, next + 1);
+        if is_one(call, ERROR_DROPPED) || is_one(call, ERROR_GIVEN) && ignored(call) {
+            return true;
+        }
+    }
+}
+
+/// Whether the value at `from..to` is what a call of the standard library's `drop` takes.
+fn is_dropped(file: &File, m: &[u8], all: &[Callable], (from, to): Span) -> bool {
+    let Some(head) = m[..from].trim_ascii_end().strip_suffix(b"(").map(<[u8]>::trim_ascii_end) else { return false };
+    let Some(at) = head.strip_suffix(b"drop").map(<[u8]>::len) else { return false };
+    is_word(m, at, b"drop")
+        && !m[..at].trim_ascii_end().ends_with(b".")
+        && m.get(skip_ws(m, to)) == Some(&b')')
+        && std_drop(file, all, (path_start(m, at), head.len()))
+}
+
+/// Whether the `let` or the `match` that reads the `Result` at `from` does not give its error on: `let _ =`,
+/// `if let Ok(row) =`, and an `if let Err(why) =` or a `match` that only shows `why`.
+fn reads_no_error(m: &[u8], from: usize) -> bool {
+    let before = m[..from].trim_ascii_end();
+    if before.strip_suffix(b"match").is_some_and(|before| !before.last().is_some_and(|&c| is_ident(c))) {
+        let Some((open, _)) = loop_body(m, from) else { return false };
+        let mut arms = error_arms(m, open).peekable();
+        return arms.peek().is_some() && arms.all(|(name, body)| name == "_" || !(returns_name(m, &name, body) || passes_error(m, &name, body)));
+    }
+    let Some(equals) = before.strip_suffix(b"=").map(<[u8]>::len) else { return false };
+    let block = enclosing_open(m, equals).map_or(0, |open| open + 1);
+    let Some(at) = words(m, b"let", block, equals).last().copied() else { return false };
+    let pattern = at + "let".len();
+    let text = norm(&m[pattern..equals]);
+    if let_pattern_end(m, pattern) != equals {
+        return false;
+    }
+    text == "_"
+        || text == "Err(_)"
+        || ["_:", "Ok("].iter().any(|start| text.starts_with(start))
+        || text.strip_prefix("Err(").and_then(|text| text.strip_suffix(')')).is_some_and(|name| {
+            plain_local(name)
+                && conditional_let(m, at)
+                && let_body(m, pattern).is_some_and(|(_, open, close)| !passes_error(m, name, (open + 1, close)))
+        })
+}
+
+/// The error bindings and bodies of the `match` arms inside `open`.
+fn error_arms(m: &[u8], open: usize) -> impl Iterator<Item = (String, Span)> + '_ {
+    let scopes = binders(m);
+    (0..scopes.arms().len()).filter_map(move |i| {
+        let arm = &scopes.arms()[i];
+        if arm.owner?.0 != open {
+            return None;
+        }
+        let pattern = norm(&m[arm.start..arm.guard]);
+        let name = pattern.strip_prefix("Result::").unwrap_or(&pattern).strip_prefix("Err(")?.strip_suffix(')')?;
+        plain_local(name).then(|| (name.to_owned(), (arm.arrow + 2, arm.end)))
+    })
+}
+
+/// Whether the body gives the bound error as its value.
+fn returns_name(m: &[u8], name: &str, span: Span) -> bool {
+    let (from, to) = bare(m, span);
+    let value = if m.get(from) == Some(&b'{') && matching(m, from) == to.checked_sub(1) {
+        &m[block_tail_start(m, from + 1, to - 1)..to - 1]
+    } else {
+        &m[from..to]
+    };
+    name != "_" && uncopied(&norm(value)) == name
+}
+
+/// Whether the body uses the bound error to make an error or give a reason to the app.
+fn passes_error(m: &[u8], name: &str, (from, to): Span) -> bool {
+    let uses_name = |at| arguments(m, at).into_iter().any(|(start, end)| !words(m, name.as_bytes(), start, end).is_empty());
+    words(m, b"Err", from, to).into_iter().any(|at| !is_pattern(m, at) && uses_name(at))
+        || words(m, b"refusal", from, to).into_iter().any(|at| m[..at].trim_ascii_end().ends_with(b".") && is_app(m, at) && uses_name(at))
+}
+
+/// The `|` before the parameters of the closure at `at`, which can start with `move`.
+fn closure_pipe(m: &[u8], at: usize) -> Option<usize> {
+    let from = skip_ws(m, at);
+    let pipe = if is_word(m, from, b"move") { skip_ws(m, from + "move".len()) } else { from };
+    (m.get(pipe) == Some(&b'|')).then_some(pipe)
+}
+
+/// The places of the calls in `ways` that lead to the run at the index `to`, also through other runs.
+fn calls_to(ways: &[Way], to: usize) -> Vec<usize> {
+    let (mut places, mut runs) = (vec![], vec![to]);
+    let mut next = 0;
+    while let Some(&run) = runs.get(next) {
+        for &(at, from, _) in ways.iter().filter(|&&(.., started)| started == run) {
+            places.push(at);
+            if !runs.contains(&from) {
+                runs.push(from);
+            }
+        }
+        next += 1;
+    }
+    places
 }
 
 /// The value that an assignment gives the `status` at `at` of the app's `ui`.
@@ -504,10 +846,146 @@ mod tests {
         for (src, lines) in
             [(src, vec![2, 4]), (branches, vec![2, 3, 5]), (block, vec![2, 6, 9, 10]), (choices, vec![2, 4, 7]), (functions, vec![2, 4, 7, 10, 13])]
         {
-            let hits = hits_in("crates/ui-egui/src/closed.rs", src);
-            assert_eq!(hits.len(), 1, "{src}");
-            let counting: Vec<usize> = (1..=src.lines().count()).filter(|&line| touches(&hits[0], Some(&[line].into()))).collect();
-            assert_eq!(counting, lines, "{src}");
+            assert_eq!(counting(src), lines, "{src}");
         }
+    }
+
+    /// The lines of `src` whose change counts for its only hit.
+    fn counting(src: &str) -> Vec<usize> {
+        let hits = hits_in("crates/ui-egui/src/closed.rs", src);
+        assert_eq!(hits.len(), 1, "{src}");
+        (1..=src.lines().count()).filter(|&line| touches(&hits[0], Some(&[line].into()))).collect()
+    }
+
+    #[test]
+    fn a_translated_reason_that_refuses_a_dialog_is_reported() {
+        let rows: [(&str, usize); _] = [
+            (
+                "fn open(app: &mut App) {\n    open_held(app, dialog, move |app, answer| {\n        if app.busy() {\n            return Err(tl!(\"Busy\").into());\n        }\n        app.add(answer)\n    });\n}\n",
+                4,
+            ),
+            (
+                "fn open(app: &mut App) {\n    let ok = |app: &mut App, name: &Name| app.add(name).ok_or(tl!(\"Type a name\").into());\n    host::open_held_with(app, dialog, ok, options);\n}\n",
+                2,
+            ),
+            // Other spellings of `Err(…)`.
+            ("fn open(app: &mut App) {\n    open_held(app, dialog, |app, name| {\n        Result::Err(tl!(\"Busy\").into())\n    });\n}\n", 3),
+            ("fn open(app: &mut App) {\n    open_held(app, dialog, |app, name| {\n        Err::<(), String>(tl!(\"Busy\").into())\n    });\n}\n", 3),
+            // The functions and the methods that the callback calls.
+            (
+                "fn open(app: &mut App) {\n    open_held(app, dialog, confirm);\n}\nfn confirm(app: &mut App, name: &Name) -> Result<(), String> {\n    let row = find(app, name)?;\n    app.select(row)\n}\nfn find(app: &App, name: &Name) -> Result<usize, String> {\n    app.row(name).ok_or_else(|| tl!(\"No such row\").to_string())\n}\n",
+                9,
+            ),
+            (
+                "fn open(app: &mut App) {\n    open_held(app, dialog, |app, draft| draft.commit(app));\n}\nimpl Draft {\n    fn commit(&self, app: &mut App) -> Result<(), String> {\n        app.add(self).map_err(|e| crate::i18n::msg(&e))\n    }\n}\n",
+                6,
+            ),
+            (
+                "fn open(app: &mut App) {\n    open_held(app, dialog, ok);\n}\nfn ok(app: &mut App, name: &Name) -> Result<(), String> {\n    if let Some(why) = refusal(app) {\n        return Err(why.into());\n    }\n    app.add(name)\n}\nfn refusal(app: &App) -> Option<&'static str> {\n    app.busy().then(|| tl!(\"Busy\"))\n}\n",
+                11,
+            ),
+            // A callback for an opener in another file.
+            (
+                "fn dialog(app: &App) -> (Dialog, HeldOk<Name>) {\n    let ok = |app: &mut App, name: &Name| app.add(name).ok_or(tl!(\"Type a name\").into());\n    (Dialog::new(app), Box::new(ok))\n}\n",
+                2,
+            ),
+            // The callback gives on the error that it names `_why`.
+            (
+                "fn open(app: &mut App) {\n    open_held(app, dialog, |app, name| check(app).map_err(|_why| _why.to_string()));\n}\nfn check(app: &App) -> Result<(), String> {\n    Err(tl!(\"Busy\").into())\n}\n",
+                5,
+            ),
+            // A dialog that shows the reason itself.
+            ("fn refuse(app: &mut App, id: Id) {\n    app.refusal(id, tl!(\"Busy\").into());\n}\n", 2),
+            ("fn refuse(app: &mut App, id: Id) {\n    app.refusal (id, tl!(\"Busy\").into());\n}\n", 2),
+            (
+                "fn answer(app: &mut App, id: Id) {\n    if let Err(why) = check(app) {\n        app.refusal(id, why.clone());\n        app.status(why);\n    }\n}\nfn check(app: &App) -> Result<(), String> {\n    Err(tl!(\"Busy\").into())\n}\n",
+                8,
+            ),
+            (
+                "fn answer(app: &mut App, id: Id) {\n    let done = rename(app).map(drop);\n    let shown = done.map_err(|why| Label::from(app.refusal(id, why)));\n    app.show(shown);\n}\nfn rename(app: &mut App) -> Result<usize, String> {\n    Err(crate::i18n::fmt(tl!(\"{name} is taken\"), &[(\"name\", app.name())]))\n}\n",
+                7,
+            ),
+            (
+                "fn answer(app: &mut App, id: Id) {\n    let Some(result) = finish(app) else { return };\n    let shown = result.map_err(|why| Label::from(app.refusal(id, why)));\n    app.show(shown);\n}\nfn finish(app: &mut App) -> Option<Result<(), String>> {\n    Some(Err(tl!(\"Busy\").into()))\n}\n",
+                7,
+            ),
+            (
+                "fn answer(app: &mut App, id: Id) {\n    let why = match check(app) { Err(why) => why, Ok(()) => return };\n    app.refusal(id, why);\n}\nfn check(app: &App) -> Result<(), String> {\n    Err(tl!(\"Busy\").into())\n}\n",
+                6,
+            ),
+            (
+                "fn answer(app: &mut App, id: Id) {\n    let shown = match rename(app) {\n        Ok(_) => Ok(()),\n        Err(why) => Err(Label::from(app.refusal(id, why))),\n    };\n    app.show(shown);\n}\nfn rename(app: &mut App) -> Result<usize, String> {\n    app.free().ok_or(crate::i18n::t(\"The name is taken\").into())\n}\n",
+                9,
+            ),
+        ];
+        for (src, line) in rows {
+            assert_eq!(lines_in(src), [line], "{src}");
+        }
+        let check = "fn check(app: &App) -> Result<(), String> { Err(tl!(\"Busy\").into()) }";
+        let passed: [&str; _] = [
+            "if let Err(why) = check(app) { return Err(why); } Ok(())",
+            "if let Err(why) = check(app) { app.refusal(id, why); } Ok(())",
+            "let Err(why) = check(app) else { return Ok(()) }; Err(why)",
+            "match check(app) { Err(why) => Err(why), Ok(()) => Ok(()) }",
+        ];
+        for body in passed {
+            let src = format!("fn open(app: &mut App) {{ open_held(app, dialog, |app, name| {{ {body} }}); }}\n{check}");
+            assert_eq!(lines_in(&src), [2], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_reason_in_english_and_a_text_that_refuses_no_dialog_are_not_reported() {
+        let opened = "fn open(app: &mut App) {\n    open_held(app, dialog, ok);\n}\n";
+        let rows: [&str; _] = [
+            "fn ok(app: &mut App, name: &str) -> Result<(), String> {\n    app.show(tl!(\"Name\"));\n    if app.busy() {\n        return Err(tl_later!(\"Busy\").into());\n    }\n    app.add(name).ok_or_else(|| crate::i18n::fmt(\"{name} is taken\", &[(\"name\", name)]))\n}\n",
+            // The `reason` of the pattern is another one than the label.
+            "fn ok(app: &mut App, name: &str) -> Result<(), String> {\n    let reason = tl!(\"Name\");\n    if let Err(reason) = app.add(name) {\n        app.status(reason);\n    }\n    app.show(reason);\n    Ok(())\n}\n",
+            // The callback asks only whether `check` refuses.
+            "fn ok(app: &mut App, name: &str) -> Result<(), String> {\n    if check(app).is_ok() {\n        app.add(name);\n    }\n    Ok(())\n}\nfn check(app: &App) -> Result<(), String> {\n    Err(tl!(\"Busy\").into())\n}\n",
+            // The callback reads `check` without its error.
+            "fn ok(app: &mut App, name: &str) -> Result<(), String> {\n    let _ = check(app);\n    drop(check(app));\n    if let Ok(()) = check(app) {\n        app.add(name);\n    }\n    match check(app) {\n        Ok(()) => app.add(name),\n        Err(_) => Err(\"Busy\".into()),\n    }\n}\nfn check(app: &App) -> Result<(), String> {\n    Err(tl!(\"Busy\").into())\n}\n",
+            "fn ok(app: &mut App, name: &str) -> Result<(), String> {\n    drop(check(app));\n    std::mem::drop(check(app));\n    app.add(name).map(drop)\n}\nfn check(app: &App) -> Result<(), String> {\n    Err(tl!(\"Busy\").into())\n}\n",
+            "fn ok(app: &mut App, name: &str) -> Result<(), String> {\n    if let Err(why) = check(app) { app.show(why); }\n    match check(app) { Err(why) => app.show(why), Ok(()) => () };\n    Ok(())\n}\nfn check(app: &App) -> Result<(), String> {\n    Err(tl!(\"Busy\").into())\n}\n",
+            "fn ok(app: &mut App, name: &str) -> Result<(), String> {\n    if let Err(why) = check(app) { app.show(why); return Err(\"Busy\".into()); }\n    Ok(())\n}\nfn check(app: &App) -> Result<(), String> {\n    Err(tl!(\"Busy\").into())\n}\n",
+            "fn ok(app: &mut App, name: &str) -> Result<(), String> {\n    match check(app) { Err(why) => { app.show(why); return Err(\"Busy\".into()); }, Ok(()) => Ok(()) }\n}\nfn check(app: &App) -> Result<(), String> {\n    Err(tl!(\"Busy\").into())\n}\n",
+            "fn ok(app: &mut App, name: &str) -> Result<(), String> {\n    let why = match check(app) { Err(_) => \"Busy\".to_string(), Ok(()) => return Ok(()) };\n    Err(app.refusal(id, why))\n}\nfn check(app: &App) -> Result<(), String> {\n    Err(tl!(\"Busy\").into())\n}\n",
+            // The callback leaves out the error that it makes.
+            "fn ok(app: &mut App, name: &str) -> Result<(), String> {\n    let known = app.row(name).ok_or(tl!(\"No such row\")).is_ok();\n    app.add(name, known)\n}\n",
+            // The callback gives another reason than the one of `check`.
+            "fn ok(app: &mut App, name: &str) -> Result<(), String> {\n    check(app).map(drop).map_err(|_| \"Busy\".to_string())?;\n    check(app).or_else(|_| app.add(name))\n}\nfn check(app: &App) -> Result<(), String> {\n    Err(tl!(\"Busy\").into())\n}\n",
+            // The callback does not call `check`.
+            "fn ok(app: &mut App, name: &str) -> Result<(), String> {\n    app.add(name)\n}\nfn check(app: &App) -> Result<(), String> {\n    Err(tl!(\"Busy\").into())\n}\n",
+            // Two types have the method.
+            "fn ok(app: &mut App, draft: &Draft) -> Result<(), String> {\n    draft.commit(app)\n}\nimpl Draft {\n    fn commit(&self, app: &mut App) -> Result<(), String> {\n        app.add(self)\n    }\n}\nimpl Row {\n    fn commit(&self, app: &mut App) -> Result<(), String> {\n        Err(tl!(\"Busy\").into())\n    }\n}\n",
+            // A later result, and the reason of another value than the app.
+            "fn ok(app: &mut App, held: &Held) -> Result<(), String> {\n    app.later(async { Err(tl!(\"Busy\")) });\n    held.refusal(id, tl!(\"Busy\"));\n    Ok(())\n}\n",
+            "fn ok(app: &mut App, name: &str) -> Result<(), String> {\n    // test-lint: allow translated-status the text is a name\n    Err(tl!(\"Busy\").into())\n}\n",
+        ];
+        for functions in rows {
+            assert_eq!(lines_in(&format!("{opened}{functions}")), [0; 0], "{functions}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_any_place_between_a_translated_reason_and_its_dialogs_counts() {
+        let src = concat!(
+            "fn open(app: &mut App) {\n",
+            "    open_held(app, dialog, ok);\n",
+            "    log(app);\n",
+            "    open_held(app, other, |app, name| check(app));\n",
+            "}\n",
+            "fn ok(app: &mut App, name: &str) -> Result<(), String> {\n",
+            "    check(app)?;\n",
+            "    app.add(name)?;\n",
+            "    check(app)\n",
+            "}\n",
+            "fn check(app: &App) -> Result<(), String> {\n",
+            "    app.free().ok_or_else(\n",
+            "        || tl!(\"Busy\").into(),\n",
+            "    )\n",
+            "}\n",
+        );
+        assert_eq!(counting(src), [2, 4, 7, 9, 12, 13]);
     }
 }

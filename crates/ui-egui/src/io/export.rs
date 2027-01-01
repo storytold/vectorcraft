@@ -1629,7 +1629,7 @@ fn write_prepared(
             }
             // Encoding can create parents or outlive a change to directory aliases.
             let paths: Vec<String> = prepared.files.entries.iter().map(|(path, _, _)| path.clone()).collect();
-            validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
+            validate_destinations(&paths)?;
             // Check all encoded outputs before committing the first one.
             let replaced = fileio::replaced(rules.check(), prepared.files.entries[prepared.written..].iter().map(|(p, _, _)| p.as_str()));
             if !replaced.is_empty() {
@@ -1873,7 +1873,12 @@ impl JointAssets {
         if let Some(export) = &self.export {
             paths.extend(export.replaced(all.as_ref()));
         }
-        validate_destinations(&paths, tl!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."))
+        match shared_destination(&paths) {
+            Some(path) => {
+                Err(crate::i18n::fmt("Asset exports would write the same file: {path}. Rename an asset or use subfolders.", &[("path", path)]))
+            }
+            None => Ok(()),
+        }
     }
 
     /// Make, encode and write the files, on the background thread when exports run there. Before the
@@ -1890,7 +1895,7 @@ impl JointAssets {
         if self.export.is_some() && !enabled {
             app.session.active().ok_or("no document")?;
             if let Some(id) = self.missing(app).into_iter().find(|id| !self.removed.contains(id)) {
-                return Err(crate::i18n::fmt(tl!("no such asset {id}"), &[("id", &id.to_string())]));
+                return Err(crate::i18n::fmt("no such asset {id}", &[("id", &id.to_string())]));
             }
         }
         // The files of the exports and saves started before are there by then.
@@ -2236,7 +2241,7 @@ impl OutputBatch {
 
     pub(crate) fn commit(&mut self, rules: &ReplaceRules, create: Option<&crate::services::WriteNewFn>, write: Writer) -> Result<Value, String> {
         let paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
-        validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
+        validate_destinations(&paths)?;
         paths[self.written..].iter().zip(&self.formats[self.written..]).try_for_each(|(path, &format)| rules.check_drawing(path, format))?;
         let replaces = fileio::replaced(rules.check(), paths[self.written..].iter().map(String::as_str));
         if !replaces.is_empty() {
@@ -2351,14 +2356,18 @@ fn export_writers(app: &VectorcraftApp, engine_fallback: bool) -> (Option<crate:
     (create, fallback)
 }
 
-fn validate_destinations(paths: &[String], message: &str) -> Result<(), String> {
-    let mut seen = std::collections::HashSet::new();
-    for path in paths {
-        if !seen.insert(fileio::export_destination_key(path)) {
-            return Err(crate::i18n::fmt(message, &[("path", path)]));
-        }
+/// Refuses an export that would write two outputs to one file.
+fn validate_destinations(paths: &[String]) -> Result<(), String> {
+    match shared_destination(paths) {
+        Some(path) => Err(crate::i18n::fmt("Export outputs would write the same file: {path}. Choose a different destination.", &[("path", path)])),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// The first of `paths` that names the same file as one before it.
+fn shared_destination(paths: &[String]) -> Option<&String> {
+    let mut seen = std::collections::HashSet::new();
+    paths.iter().find(|path| !seen.insert(fileio::export_destination_key(path)))
 }
 
 /// A commit-time collision can follow completed files, which Cancel cannot undo.

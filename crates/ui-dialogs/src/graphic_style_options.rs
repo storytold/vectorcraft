@@ -58,15 +58,12 @@ fn open_with(app: &mut VectorcraftApp, name: String, target: Target) -> Result<V
         let target = Target::deserialize(&opening["target"]).map_err(|e| e.to_string())?;
         let active = app.session().active();
         if active.is_some_and(|active| active.uid == document && Some(active.reverts) != opening["reverts"].as_u64()) {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         if !active.is_some_and(|active| active.uid == document) {
-            return Err(tl!("This graphic style belongs to the document that opened the dialog.").to_owned());
+            return Err(tl_later!("This graphic style belongs to the document that opened the dialog.").to_owned());
         }
-        target
-            .run(app, result.fields.text("name").unwrap_or_default())
-            .map(|_| ())
-            .map_err(|reason| crate::i18n::message(crate::i18n::current(), &reason))
+        target.run(app, result.fields.text("name").unwrap_or_default()).map(|_| ())
     };
     host::open_held(app, dialog, ok).ok_or("no window")?;
     Ok(Value::Null)

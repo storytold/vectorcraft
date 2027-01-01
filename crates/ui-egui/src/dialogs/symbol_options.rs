@@ -112,15 +112,15 @@ fn open_dialog(app: &mut VectorcraftApp, fields: DialogFields, edit: Option<Stri
     });
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| -> Result<(), String> {
         let Some(active) = app.session.active().filter(|st| st.uid == document) else {
-            return Err(tl!("This symbol belongs to the document that opened the dialog.").into());
+            return Err(tl_later!("This symbol belongs to the document that opened the dialog.").into());
         };
         if active.reverts != reverts {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
         }
         if let Some(selection) = &selection
             && (active.selection.objects.len() != selection.len() || active.selection.objects.iter().any(|id| !selection.contains(id)))
         {
-            return Err(tl!("The selected artwork changed. Restore the selection to continue.").into());
+            return Err(tl_later!("The selected artwork changed. Restore the selection to continue.").into());
         }
         let f = &result.fields;
         let name = f.text("name").unwrap_or_default().trim().to_string();

@@ -79,13 +79,13 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let ok = |app: &mut VectorcraftApp, r: &ParamResult| {
         let document = r.fields.text(OPENING_DOCUMENT).and_then(|uid| uid.parse().ok());
         let Some(active) = app.session().active().filter(|state| Some(state.uid) == document) else {
-            return Err(tl!("Perspective Plane Options can only change the document where it was opened.").to_owned());
+            return Err(tl_later!("Perspective Plane Options can only change the document where it was opened.").to_owned());
         };
         let reverts = r.fields.text(OPENING_REVERTS).and_then(|value| value.parse::<u64>().ok());
         if reverts != Some(active.reverts) {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
-        let plane = r.fields.text("plane").ok_or_else(|| tl!("The perspective plane is missing").to_owned())?;
+        let plane = r.fields.text("plane").ok_or_else(|| tl_later!("The perspective plane is missing").to_owned())?;
         let objects = r.fields.text("objects").unwrap_or("none");
         let p = json!({"plane": plane, "offset": r.fields.number("location").unwrap_or(0.0), "objects": objects});
         app.run("perspective.plane.move", p).map(|_| ())

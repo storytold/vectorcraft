@@ -726,10 +726,10 @@ fn file(app: &mut VectorcraftApp, mode: &GridMode, source_document: Option<(u64,
     if *mode == GridMode::Define {
         let active = app.session().active().map(|st| (st.uid, st.reverts));
         if active.map(|(uid, _)| uid) != source_document.map(|(uid, _)| uid) {
-            return Err(tl!("Define Grid can only change the document where it was opened.").to_owned());
+            return Err(tl_later!("Define Grid can only change the document where it was opened.").to_owned());
         }
         if active != source_document {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         app.run("perspective.grid.define", params)?;
         return Ok(Next::Close);
@@ -754,13 +754,13 @@ pub fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let filed = dialogs.with(|host| {
         let dialog = host.get_mut::<GridDialog>()?;
         dialog.refresh_presets(app);
-        dialog.held.take().map(|def| (dialog.mode.clone(), dialog.source_document, def))
+        dialog.held.take().map(|def| (dialog.id(), dialog.mode.clone(), dialog.source_document, def))
     });
-    let Some((mode, source_document, def)) = filed else { return };
-    let next = file(app, &mode, source_document, &def);
-    if let Err(why) = &next {
+    let Some((id, mode, source_document, def)) = filed else { return };
+    let next = file(app, &mode, source_document, &def).map_err(|why| {
         app.status(why.clone());
-    }
+        Label::from(app.refusal(id, why))
+    });
     // The new preset is in the list the dialog reads next.
     dialogs.with(|host| {
         let Some(dialog) = host.get_mut::<GridDialog>() else { return };
@@ -770,7 +770,7 @@ pub fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             Ok(_) => {
                 dialog.held.answer(Ok(()));
             }
-            Err(why) => dialog.refuse(Label::from(why.clone())),
+            Err(why) => dialog.refuse(why.clone()),
         }
     });
     if let Ok(Next::Presets(name)) = next

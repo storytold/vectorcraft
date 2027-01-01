@@ -90,11 +90,15 @@ fn sources(
 const STATUS_ROWS: &[&str] = &[
     "A file dialog is open: choose there first",
     "A linked color swatch can only be applied in its own document.",
+    "An artboard selected when the dialog opened was removed.",
     "Choose the command again after Undo, Redo or a canceled edit.",
     "Copied finding",
     "Couldn't get the list of Language packs: {error}",
     "Couldn't install the {language} Language pack: {error}",
     "Couldn't remove the {language} Language pack: {error}",
+    "Define Grid can only change the document where it was opened.",
+    "Document Setup can only change the document where it was opened.",
+    "Finish the active edit before confirming.",
     "Finish the active edit first.",
     "Inserted {base} (U+{code}) instead of a presentation form: the font joins it to its neighbors by position.",
     "Invalid panel layout; restored the default dock",
@@ -103,19 +107,31 @@ const STATUS_ROWS: &[&str] = &[
     "Material added to the drawing. Use Add to Library to keep it for other drawings.",
     "No unused symbols",
     "No window to show the dialog in.",
+    "Open Export As from the drawing you want to export",
     "Open a document before drawing a shape",
     "Open a drawing to convert its images",
     "Package can only save and collect the document where it was opened.",
     "Plug-ins loaded on retry: {loaded} of {count}",
+    "Rearrange Artboards can only change the document where it was opened.",
     "Relink can only change links in the document where it was opened.",
+    "Reopen Apply SVG Filter after reverting the drawing",
+    "Reopen Document Setup after reverting the drawing.",
+    "Reopen Rearrange Artboards after reverting the drawing",
+    "Return to the original drawing to apply the effect",
+    "Return to the original drawing to continue",
+    "Return to the original drawing to edit its SVG filters",
     "Return to the original drawing to edit its brush",
+    "Return to the original drawing to export it",
+    "Saved names can only be edited in the document this dialog was opened for.",
     "Some affected artwork could not be selected. Unlock it or its artboard, or leave isolation mode, then try again.",
     "The 3D effect changed while the Color Picker was open. Open it again to continue.",
     "The Recolor Artwork rows changed while the Color Picker was open",
     "The active document changed while the screen color sampler was open",
     "The document was closed while its file dialog was open",
+    "The document was reverted. Reopen the dialog to edit saved names.",
     "The document was reverted. Reopen this dialog to continue.",
     "The drawing changed while downloading the material. Please add it again to the current drawing.",
+    "The drawing dragged from was reverted.",
     "The drawing was closed while its export options were open",
     "The drawing was reverted while its export options were open",
     "The drawing was reverted while its file dialog was open",
@@ -1152,6 +1168,12 @@ fn remembered(key: &[&str], make: impl FnOnce(Lang) -> String) -> String {
 /// [`message`] in the current language, remembering the last answer.
 pub fn msg(s: &str) -> String {
     remembered(&[s], |lang| message(lang, s))
+}
+
+/// What a dialog shows in the current language for `why`, the English reason of a refusal: the plain row of a text of
+/// the interface, else its [`message`].
+pub fn reason(why: &str) -> String {
+    i18n().get(current(), "", why).map_or_else(|| msg(why), str::to_owned)
 }
 
 /// The name of a job in progress (`Saving Poster.ai`) in the current language, remembering the last answer. Unlike

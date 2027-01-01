@@ -417,7 +417,7 @@
 //! `label()` of its choices without `tl!` ([`english_label`]).
 //!
 //! `translated-status` also reads code that ships: a status message that the interface stores in its own
-//! language ([`translated_status`]).
+//! language, and a reason in that language that refuses the OK of a dialog ([`translated_status`]).
 //!
 //! `link-on-ui` also reads code that ships: a command of the interface that reads linked files on the UI
 //! thread ([`link_on_ui`]).
@@ -1499,7 +1499,7 @@ impl Rule {
                 "translate the text where it is shown, as in `Entry::new(mode, tl!(mode.label()))`: the `label()` of a type outside the interface is English. If the names are the same in every language, say so in an allow comment"
             }
             Rule::TranslatedStatus => {
-                "store the English text, as in `app.status(\"No document\")` or `app.status(i18n::fmt(\"{name} is open\", &[(\"name\", name)]))`: the status bar translates it with `i18n::msg` when it draws, by its `@msg` row"
+                "store the English text, as in `app.status(\"No document\")` or `app.status(i18n::fmt(\"{name} is open\", &[(\"name\", name)]))`: the status bar translates it with `i18n::msg` when it draws, by its `@msg` row. Refuse the OK of a dialog in English too, as in `Err(tl_later!(\"No document\").into())`: the dialog shows the translation, and the reply to an agent has the English text"
             }
             Rule::ClearedCache => {
                 "keep the pictures in a `craft_ui::primitives::TextureStore`, or remove only the entries that this frame has not drawn: a window that shows more pictures than the limit makes all of them again on each frame"

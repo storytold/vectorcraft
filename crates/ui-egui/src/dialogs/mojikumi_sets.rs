@@ -998,6 +998,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     if gone && let Err(reason) = &answer {
         app.status(reason.clone());
     }
+    let answer = answer.map_err(|why| app.refusal(dialog_id(COMMAND), why));
     // The command ran outside the host's lock, which a dialog's own methods take.
     host.with(|h| {
         if let Some(dialog) = h.get_mut::<MojikumiDialog>() {
@@ -1016,10 +1017,10 @@ fn apply(app: &mut VectorcraftApp, request: &Request) -> Result<(), String> {
     let (index, document) =
         app.session.documents().iter().enumerate().find(|(_, st)| st.uid == request.doc).ok_or("that document is no longer open")?;
     if document.reverts != request.reverts {
-        return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
     }
     if document.doc.mojikumi_sets.as_slice() != request.opened.as_slice() {
-        return Err(tl!("The document's Mojikumi sets changed. Reopen this dialog to continue.").into());
+        return Err(tl_later!("The document's Mojikumi sets changed. Reopen this dialog to continue.").into());
     }
     if app.session.active().is_none_or(|st| st.uid != request.doc) {
         app.run("document.activate", json!({ "index": index }))?;

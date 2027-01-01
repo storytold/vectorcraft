@@ -136,10 +136,10 @@ impl Open {
 
     fn check_source(&self, app: &VectorcraftApp) -> Result<(), String> {
         let Some(doc) = app.session.active().filter(|doc| doc.uid == self.source.0) else {
-            return Err(tl!("Return to the original drawing to apply these effects").into());
+            return Err(tl_later!("Return to the original drawing to apply these effects").into());
         };
         if doc.reverts != self.source.1 {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
         }
         Ok(())
     }
@@ -217,11 +217,11 @@ pub fn open(app: &mut VectorcraftApp, _: &Value) -> Result<Value, String> {
 /// The held OK: keeps the previewed stack as one undo step. A refused batch leaves the gallery and its preview open.
 fn commit(app: &mut VectorcraftApp, answer: &GalleryAnswer) -> Result<(), String> {
     let Some(mut open) = app.effect_dialogs.gallery.take() else {
-        return Err(tl!("The Effect Gallery is closed").into());
+        return Err(tl_later!("The Effect Gallery is closed").into());
     };
     if !Arc::ptr_eq(&answer.opening, &open.opening) {
         app.effect_dialogs.gallery = Some(open);
-        return Err(tl!("The Effect Gallery is closed").into());
+        return Err(tl_later!("The Effect Gallery is closed").into());
     }
     let ready = open
         .check_source(app)
@@ -235,7 +235,7 @@ fn commit(app: &mut VectorcraftApp, answer: &GalleryAnswer) -> Result<(), String
                 )
             })
         })
-        .and_then(|()| if open.ready_to_edit(app)? { Ok(()) } else { Err(tl!("Finish the current edit before applying the effects").into()) });
+        .and_then(|()| if open.ready_to_edit(app)? { Ok(()) } else { Err(tl_later!("Finish the current edit before applying the effects").into()) });
     if let Err(why) = ready {
         app.effect_dialogs.gallery = Some(open);
         return Err(why);

@@ -452,7 +452,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         return;
     };
     let applied = match app.session.active() {
-        Some(st) if st.uid == document.0 && st.reverts != document.1 => Err(tl!("Reopen Rearrange Artboards after reverting the drawing").to_owned()),
+        Some(st) if st.uid == document.0 && st.reverts != document.1 => {
+            Err(tl_later!("Reopen Rearrange Artboards after reverting the drawing").to_owned())
+        }
         Some(st) if (st.uid, st.reverts) == document => match selected {
             Some(selected) => wait_for_click(app, &selected, values.params()),
             None if preview.owns(app) && !app.session.dialog_preview_suspended() => preview.commit(app, CMD, values.params()).map(drop),
@@ -463,7 +465,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 app.run(CMD, values.params()).map(drop)
             }
         },
-        _ => Err(tl!("Rearrange Artboards can only change the document where it was opened.").to_owned()),
+        _ => Err(tl_later!("Rearrange Artboards can only change the document where it was opened.").to_owned()),
     };
     match applied {
         Ok(()) => app.ui.rearrange_artboards_spacing = json!(values.spacing),
@@ -479,7 +481,7 @@ fn wait_for_click(app: &mut VectorcraftApp, selected: &[(usize, u32)], mut param
     let (indices, ids): (Vec<_>, Vec<_>) =
         st.doc.artboards.iter().enumerate().filter_map(|(index, a)| wanted.contains(&a.id).then_some((index, a.id))).unzip();
     if ids.len() != selected.len() {
-        return Err(tl!("An artboard selected when the dialog opened was removed.").to_owned());
+        return Err(tl_later!("An artboard selected when the dialog opened was removed.").to_owned());
     }
     params["indices"] = json!(indices);
     let (doc, tool) = (st.uid, app.session.tool_id().to_string());

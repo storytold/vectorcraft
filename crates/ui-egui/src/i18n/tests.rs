@@ -219,6 +219,21 @@ fn the_plain_rows_of_status_messages_are_message_rows() {
     }
 }
 
+/// What a dialog shows for the reason of a refusal comes from the plain row of the text, else from its message row. A
+/// text without a row stays in English.
+#[test]
+fn a_reason_takes_the_plain_row_of_its_text_or_else_the_message_row() {
+    let sv = lang("sv");
+    for (why, shown) in [
+        ("The selected text changed. Restore the selection to continue.", tr(sv, "The selected text changed. Restore the selection to continue.")),
+        ("choose a location for the package", &*message(sv, "choose a location for the package")),
+    ] {
+        assert_ne!(shown, why);
+        assert_eq!(in_language(sv, || reason(why)), shown);
+    }
+    assert_eq!(in_language(sv, || reason("no row has this text")), "no row has this text");
+}
+
 /// The report lists a label translated only where it is drawn, and the paste message around it.
 #[test]
 fn untranslated_report_checks_the_features_a_paste_drops() {

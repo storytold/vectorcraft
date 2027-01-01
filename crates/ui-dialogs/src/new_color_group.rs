@@ -39,10 +39,10 @@ pub fn open(app: &mut VectorcraftApp, swatches: Vec<String>) -> Result<Value, St
     let dialog = hosted(&ctx, KIND, tl!("New Color Group"), fields, rows, false, None);
     let ok = move |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
         let Some(source) = app.session().active().filter(|active| active.uid == document) else {
-            return Err(tl!("Create this color group in the document that opened the dialog.").to_owned());
+            return Err(tl_later!("Create this color group in the document that opened the dialog.").to_owned());
         };
         if source.reverts != reverts {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         app.run("swatch.newGroup", params(&answer.fields, &swatches)).map(|_| ())
     };

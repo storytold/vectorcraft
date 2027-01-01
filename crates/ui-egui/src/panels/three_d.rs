@@ -374,7 +374,7 @@ fn plan_of(app: &VectorcraftApp, ids: &[u64]) -> Plan {
 /// An active edit is left in progress and returns an error; ids no longer in the document are left out.
 pub(crate) fn send_to(app: &mut VectorcraftApp, changed: Map<String, Value>, ids: &[u64]) -> Result<(), String> {
     if app.session.in_interaction() {
-        return Err(tl!("Finish the active edit first.").to_owned());
+        return Err(tl_later!("Finish the active edit first.").to_owned());
     }
     let steps = settings_steps(&plan_of(app, ids), &changed);
     run_steps(app, &steps)

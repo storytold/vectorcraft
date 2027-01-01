@@ -159,7 +159,7 @@ pub(crate) fn import_options_drawing(app: &VectorcraftApp, params: &Value) -> Op
 
 pub(crate) fn check_import_options_drawing(app: &VectorcraftApp, drawing: Option<u64>) -> Result<(), String> {
     if drawing.is_some_and(|drawing| app.session.active().is_none_or(|st| st.uid != drawing)) {
-        return Err(tl!("Return to the original drawing to place the file").into());
+        return Err(tl_later!("Return to the original drawing to place the file").into());
     }
     Ok(())
 }

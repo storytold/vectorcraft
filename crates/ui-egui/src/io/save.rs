@@ -3023,7 +3023,7 @@ fn compared_as_written(compared: Option<ComparedFile>, written: &[(String, Versi
 
 /// Pending replacement replies require a window that can retain their continuation.
 pub(super) fn replacement_window(app: &VectorcraftApp) -> Result<(), String> {
-    if app.dialogs().is_some() { Ok(()) } else { Err(tl!("The window is not ready to ask about replacing files. Try again.").to_string()) }
+    if app.dialogs().is_some() { Ok(()) } else { Err("The window is not ready to ask about replacing files. Try again.".to_string()) }
 }
 
 /// How an export of the active document asks before it replaces files that are there: the question
@@ -3658,20 +3658,19 @@ pub(super) fn writer_error(e: String) -> EngineError {
 }
 
 /// Check the names the hosting page would receive before sending any files.
-fn check_host_outputs(paths: &[&str], content_named: Range<usize>, occupied: &HashSet<String>) -> Option<String> {
+fn check_host_outputs(paths: &[&str], content_named: Range<usize>, occupied: &HashSet<String>) -> Result<(), String> {
     let mut seen = HashSet::new();
     for (i, path) in paths.iter().enumerate() {
         let Some(name) = cleaned_host_file_name(path) else { continue };
-        let message = if name.chars().count() > HOST_FILE_NAME_LIMIT {
-            tl!("“{name}” is too long. Choose another name or change the save options.")
-        } else if !content_named.contains(&i) && (occupied.contains(&name) || !seen.insert(name.clone())) {
-            tl!("“{name}” is already in use. Choose another name or change the save options.")
-        } else {
-            continue;
-        };
-        return Some(crate::i18n::fmt(message, &[("name", &name)]));
+        let args = [("name", name.as_str())];
+        if name.chars().count() > HOST_FILE_NAME_LIMIT {
+            return Err(crate::i18n::fmt("“{name}” is too long. Choose another name or change the save options.", &args));
+        }
+        if !content_named.contains(&i) && (occupied.contains(&name) || !seen.insert(name.clone())) {
+            return Err(crate::i18n::fmt("“{name}” is already in use. Choose another name or change the save options.", &args));
+        }
     }
-    None
+    Ok(())
 }
 
 /// Validate before discarding a dialog preview or applying a pending draft, then snapshot the save.
@@ -4009,7 +4008,7 @@ fn write_claimed(
         let mut refused = None;
         let mut free = Vec::new();
         let check = |paths: &[&str], content_named: Range<usize>, untouched: &[usize]| {
-            if let Some(error) = occupied.as_ref().and_then(|occupied| check_host_outputs(paths, content_named, occupied)) {
+            if let Some(Err(error)) = occupied.as_ref().map(|occupied| check_host_outputs(paths, content_named, occupied)) {
                 refused = Some(error);
                 return Some(Value::Null);
             }

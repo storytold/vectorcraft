@@ -357,16 +357,19 @@ pub fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     });
     for (id, document, reverts, command, edits) in filed {
         let outcome = match app.session().active().filter(|active| active.uid == document) {
-            Some(active) if active.reverts != reverts => Err(tl!("The document was reverted. Reopen the dialog to edit saved names.").to_owned()),
+            Some(active) if active.reverts != reverts => {
+                Err(tl_later!("The document was reverted. Reopen the dialog to edit saved names.").to_owned())
+            }
             Some(_) => app.run(command, json!({ "edits": edits })),
-            None => Err(tl!("Saved names can only be edited in the document this dialog was opened for.").to_owned()),
+            None => Err(tl_later!("Saved names can only be edited in the document this dialog was opened for.").to_owned()),
         };
-        if let Err(reason) = &outcome {
+        let answer = outcome.map(|_| ()).map_err(|reason| {
             app.status(reason.clone());
-        }
+            Label::from(app.refusal(id, reason))
+        });
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut_by_id::<SavedNamesDialog>(id) {
-                dialog.held.answer(outcome.map(|_| ()).map_err(Label::from));
+                dialog.held.answer(answer);
             }
         });
     }

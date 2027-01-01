@@ -1533,7 +1533,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     if let Some(held) = dialogs.with(|host| host.get_mut::<ImportPdfDialog>().and_then(ImportPdfDialog::take_ok)) {
         let mut s = held.clone();
-        let answer = held.ok_scope(app).run(|| judge(app, &mut s)).map_err(Label::from);
+        let answer = held.ok_scope(app).run(|| judge(app, &mut s)).map_err(|why| Label::from(app.refusal(dialog_id(KIND), why)));
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut::<ImportPdfDialog>() {
                 // Keep the unlocked state only when there are pages to show, even if opening or placing failed.

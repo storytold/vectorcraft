@@ -315,11 +315,11 @@ pub(crate) fn set_inline_batch(host: &mut DialogHost, request: &Value) -> Option
 }
 
 fn require_source(app: &VectorcraftApp, document: Option<(u64, u64)>) -> Result<(), String> {
-    let (uid, reverts) = document.ok_or_else(|| tl!("Open Export As from the drawing you want to export").to_owned())?;
+    let (uid, reverts) = document.ok_or_else(|| tl_later!("Open Export As from the drawing you want to export").to_owned())?;
     let source =
-        app.session.active().filter(|source| source.uid == uid).ok_or_else(|| tl!("Return to the original drawing to export it").to_owned())?;
+        app.session.active().filter(|source| source.uid == uid).ok_or_else(|| tl_later!("Return to the original drawing to export it").to_owned())?;
     if source.reverts != reverts {
-        return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
     }
     Ok(())
 }
@@ -329,7 +329,7 @@ fn require_source(app: &VectorcraftApp, document: Option<(u64, u64)>) -> Result<
 /// then the format's options open or the file is written.
 pub(super) fn confirm(app: &mut VectorcraftApp, document: Option<(u64, u64)>, fields: &DialogFields) -> Result<After, String> {
     require_source(app, document)?;
-    let f = chosen(fields).ok_or_else(|| tl!("This plug-in is no longer installed.").to_owned())?;
+    let f = chosen(fields).ok_or_else(|| tl_later!("This plug-in is no longer installed.").to_owned())?;
     let plugin = vectorcraft_plugins::export::by_format(f.id);
     let use_artboards = fields.bool("useArtboards").unwrap_or(false) && plugin.is_none();
     let all = is_all(fields);

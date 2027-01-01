@@ -47,6 +47,10 @@ impl Catalog for Catalogs {
         i18n::msg(s)
     }
 
+    fn reason(&self, why: &str) -> String {
+        i18n::reason(why)
+    }
+
     fn trn(&self, lang: Lang, n: u64, one: &str, other: &str) -> String {
         i18n::trn(lang, n, one, other)
     }

@@ -58,9 +58,10 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let source = app.session.active().ok_or("no document")?;
     let document = (source.uid, source.reverts);
     let ok = |app: &mut VectorcraftApp, ((uid, generation), fields): &((u64, u64), Info)| {
-        let source = app.session.active().filter(|st| st.uid == *uid).ok_or(tl!("File Info can only change the document it was opened for."))?;
+        let source =
+            app.session.active().filter(|st| st.uid == *uid).ok_or(tl_later!("File Info can only change the document it was opened for."))?;
         if source.reverts != *generation {
-            return Err(tl!("Reopen File Info after reverting the drawing").into());
+            return Err(tl_later!("Reopen File Info after reverting the drawing").into());
         }
         app.run("file.info", Value::Object(fields.clone())).map(|_| ())
     };

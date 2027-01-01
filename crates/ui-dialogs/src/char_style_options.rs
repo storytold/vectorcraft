@@ -321,7 +321,7 @@ pub fn general_rows(attrs: Result<impl IntoIterator<Item = (String, Value)>, Str
 
 /// A refusal's text as the dialog shows it under the rows.
 pub fn reason(why: &str) -> Label {
-    Label::from(crate::i18n::message(crate::i18n::current(), why))
+    Label::from(crate::i18n::reason(why))
 }
 
 pub(crate) fn fields_from_attrs(attrs: &Map<String, Value>) -> Map<String, Value> {
@@ -1329,7 +1329,7 @@ pub fn pump_in_opening_document<D: StackDialog>(
     let owned = preview(app);
     let owns_interaction = owned.activation == active
         && owned.interaction_selection.as_ref().zip(interaction_selection.as_ref()).is_some_and(|(owned, current)| Arc::ptr_eq(owned, current));
-    let Some(((document, reverts), frame)) = dialogs.with(|host| host.get_mut::<D>().map(state)) else {
+    let Some((id, ((document, reverts), frame))) = dialogs.with(|host| host.get_mut::<D>().map(|dialog| (dialog.id(), state(dialog)))) else {
         if matches!(dialogs.with(|host| host.take::<D>()), Some(DialogResult::Cancel)) {
             let owned = std::mem::take(preview(app));
             if owns_interaction {
@@ -1364,7 +1364,7 @@ pub fn pump_in_opening_document<D: StackDialog>(
         None
     };
     if let Some(done) = done {
-        let answer = done.map(drop).map_err(|why| reason(&why));
+        let answer = done.map(drop).map_err(|why| Label::from(app.refusal(id, why)));
         dialogs.with(|host| {
             if let Some(d) = host.get_mut::<D>() {
                 hosted(d).answer_ok(answer);

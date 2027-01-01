@@ -195,14 +195,11 @@ fn anchor_refusal(app: &VectorcraftApp, open: &Open, circle: &RadiusCircle) -> O
     circle.refusal(&st.doc, editable, st.isolation, guides_unpickable, &open.click).map(str::to_string)
 }
 
-/// The words the dialog shows for `why` ([`circle`]'s error), in the interface's language.
-fn shown(why: &str) -> String {
-    if why == tangent_circle::NO_CIRCLE { tl!(tangent_circle::NO_CIRCLE).to_string() } else { crate::i18n::msg(why) }
-}
-
-/// The lines the dialog shows under its rows for `why`: a radius outside the tool's range gives the range of each field.
+/// The lines the dialog shows under its rows for `why`, [`circle`]'s error, in the interface's language: a radius
+/// outside the tool's range gives the range of each field.
 fn note_lines(why: &str) -> Vec<String> {
-    if why == RADIUS_RANGE { vec![shown(DIAMETER_RANGE), shown(RADIUS_RANGE)] } else { vec![shown(why)] }
+    let lines = if why == RADIUS_RANGE { vec![DIAMETER_RANGE, RADIUS_RANGE] } else { vec![why] };
+    lines.into_iter().map(crate::i18n::reason).collect()
 }
 
 /// Once a frame: previews the circle of the radius the dialog holds, or rolls the preview back and shows why there
@@ -248,13 +245,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 /// OK: draw the circle in place of its preview, with the anchor points it adds, and close; with Auto-Update
 /// Default on, the radius becomes the tool's when it is in the tool's range. Without a circle the dialog stays open.
 fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
-    let Some(mut open) = app.addon_dialogs.tangent_radius.take() else { return Err(shown(tangent_circle::NO_CIRCLE)) };
+    let Some(mut open) = app.addon_dialogs.tangent_radius.take() else { return Err(tangent_circle::NO_CIRCLE.to_owned()) };
     let found = circle(app, &mut open, &result.fields).and_then(|(r, circle)| Ok((r, command(app, &open, circle)?)));
     let (r, (cmd, params, before)) = match found {
         Ok(found) => found,
         Err(why) => {
             app.addon_dialogs.tangent_radius = Some(open);
-            return Err(note_lines(&why).join(" "));
+            return Err(why);
         }
     };
     let auto = app.session.tool_options_of(tangent_circle::ID).get("autoUpdateDefault").and_then(Value::as_bool) == Some(true);
@@ -757,7 +754,7 @@ mod tests {
         type_diameter(&mut panel, "2000002 pt");
         assert_eq!(read(&panel.app(), id, |f| f.number("diameter")), Some(2_000_002.0));
         assert_eq!(count(&panel.app()), paths);
-        for reason in [super::DIAMETER_RANGE, super::RADIUS_RANGE].map(super::shown) {
+        for reason in [super::DIAMETER_RANGE, super::RADIUS_RANGE].map(crate::i18n::reason) {
             assert!(!panel.painted(&reason).is_empty(), "missing dialog note {reason}");
         }
         assert!(!panel.enabled("OK"));

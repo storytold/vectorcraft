@@ -44,10 +44,10 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let ok = |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
         let Some(FieldValue::Json(opening)) = answer.fields.get(OPENING) else { return Err("the Recolor with Preset target is missing".into()) };
         let Some(active) = app.session.active().filter(|active| Some(active.uid) == opening["uid"].as_u64()) else {
-            return Err(tl!("Open the original drawing to continue with Recolor with Preset.").to_owned());
+            return Err(tl_later!("Open the original drawing to continue with Recolor with Preset.").to_owned());
         };
         if Some(active.reverts) != opening["reverts"].as_u64() {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         let mut p = serde_json::Map::new();
         if let Some(n) = opening["colors"].as_u64() {

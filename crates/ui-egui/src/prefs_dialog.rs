@@ -687,17 +687,17 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
 }
 
-/// OK: validate and apply every preference in the window, then close it. On error nothing changes and the window
-/// stays open.
+/// OK: validate and apply every preference in the window, then close it. On an error, which is in English, no preference
+/// changes, and the window stays open and shows the reason in the interface language. Changed agent settings are saved
+/// before the preferences, so they stay saved when a preference is refused.
 pub fn confirm(app: &mut VectorcraftApp) -> Result<Value, String> {
     let Some(mut w) = app.prefs.take() else { return Err("no dialog open".into()) };
-    match (Live { app: &mut *app, w: &mut w }).apply() {
-        Ok(()) => Ok(Value::Null),
-        Err(e) => {
-            app.prefs = Some(w);
-            Err(e)
-        }
+    let applied = (Live { app: &mut *app, w: &mut w }).apply_draft();
+    if let Err(why) = &applied {
+        w.state.error = Some(crate::i18n::reason(why));
+        app.prefs = Some(w);
     }
+    applied.map(|()| Value::Null)
 }
 
 /// Cancel: drops the draft and closes the window.

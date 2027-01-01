@@ -53,7 +53,7 @@ pub fn open(app: &mut VectorcraftApp, path: &str, selection: bool) -> Result<(),
 /// Export Selection, it writes `document.exportSelection`'s text.
 pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, source: Option<&SelectionSource>, fields: &DialogFields) -> Result<After, String> {
     if (open.selection || fields.bool("selectionOnly") == Some(true)) && SelectionSource::of(app).as_ref() != source {
-        return Err(tl!("Select the original artwork to export it, or reopen Text Export Options.").into());
+        return Err(tl_later!("Select the original artwork to export it, or reopen Text Export Options.").into());
     }
     let mut params = Value::Object(form::json_of(&params(true), fields));
     let id = if open.selection {

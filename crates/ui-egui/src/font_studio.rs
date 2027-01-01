@@ -5312,8 +5312,10 @@ mod tests {
             assert_eq!(app.ui.font_import_error.as_deref(), Some(why), "close={close}");
             assert_eq!(app.ui.font_import_error_export, Some("PDF specimen"), "close={close}");
             assert!(app.ui.scroll_to_font_import_error, "close={close}");
-            assert_eq!(app.ui.status, crate::i18n::tr(swedish, why), "close={close}");
-            assert_ne!(app.ui.status, why, "close={close}: the status bar's text is translated");
+            assert_eq!(app.ui.status, why, "close={close}: the status bar keeps the English text");
+            let shown = crate::chrome::status_message(&app);
+            assert_eq!(shown, crate::i18n::tr(swedish, why), "close={close}");
+            assert_ne!(shown, why, "close={close}: the status bar shows the translation");
             assert!(!path.exists(), "close={close}");
         }
         Ok(())

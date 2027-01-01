@@ -123,12 +123,12 @@ impl Adjust {
     /// OK: keeps the preview as one undo step; an `Err` keeps the dialog open with the reason.
     fn commit(self, app: &mut VectorcraftApp, answer: &ParamResult) -> Result<(), String> {
         let document = app.session().active().map(|st| (st.uid, st.reverts));
-        let open = (self.slot)(app).as_ref().ok_or(tl!("This adjustment can only apply to the document where it was opened."))?;
+        let open = (self.slot)(app).as_ref().ok_or(tl_later!("This adjustment can only apply to the document where it was opened."))?;
         if open.document != document {
             if open.document.zip(document).is_some_and(|((uid, _), (active, _))| uid == active) {
-                return Err(tl!("Reopen the color adjustment after reverting the drawing").into());
+                return Err(tl_later!("Reopen the color adjustment after reverting the drawing").into());
             }
-            return Err(tl!("This adjustment can only apply to the document where it was opened.").into());
+            return Err(tl_later!("This adjustment can only apply to the document where it was opened.").into());
         }
         open.preview.clone().commit(app, self.cmd, (self.params)(&answer.fields))?;
         *(self.slot)(app) = None;

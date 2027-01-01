@@ -231,7 +231,7 @@ pub(crate) fn unavailable(app: &VectorcraftApp) -> Option<&'static str> {
 /// Starts a canvas comparison after ending any active Type tool edit.
 pub(crate) fn start(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if app.session.tool_composing() {
-        return Err(tl!("Finish typing the text before you compare fonts").to_owned());
+        return Err("Finish typing the text before you compare fonts".to_owned());
     }
     if let Some(reason) = unavailable(app) {
         return Err(reason.to_owned());

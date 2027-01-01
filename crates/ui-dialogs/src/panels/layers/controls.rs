@@ -615,7 +615,7 @@ fn delete_rows(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         return Err("the active document changed while the question was open; nothing was deleted".into());
     }
     if reverts.is_some_and(|reverts| reverts != st.reverts) {
-        return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
     }
     let rows: serde_json::Map<String, Value> = ["ids", "id"].iter().filter_map(|k| Some((k.to_string(), p.get(*k)?.clone()))).collect();
     // An id the engine refuses: `layer.delete` gives the error, and deletes nothing.

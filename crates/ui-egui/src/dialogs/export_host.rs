@@ -73,9 +73,9 @@ impl Open {
             return Ok(());
         }
         if active.zip(self.document).is_some_and(|((uid, _), (source, _))| uid == source) {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
         }
-        Err(tl!("Return to the original drawing to continue").into())
+        Err(tl_later!("Return to the original drawing to continue").into())
     }
 }
 

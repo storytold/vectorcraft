@@ -115,10 +115,11 @@ fn percentages_convert_against_the_image_scaled_while_the_dialog_is_open() {
     select_image(&mut app);
     open(&mut app, &json!({})).unwrap();
     app.run("select.set", json!({"ids": []})).unwrap();
-    control(&mut app, "percentages", json!(true));
+    // The dialog keeps the text in English, so it also takes it away after a change of the language.
+    crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || control(&mut app, "percentages", json!(true)));
     let f = fields(&mut app);
     assert_eq!((&f["width"], &f["percentages"]), (&json!(200.0), &json!(false)));
-    let note = with_dialog(&mut app, |d| d.note.as_ref().map(|n| n.as_str().to_owned())).flatten();
+    let note = with_dialog(&mut app, |d| d.note.clone()).flatten();
     assert_eq!(note.as_deref(), Some(NO_IMAGE));
     select_image(&mut app);
     control(&mut app, "percentages", json!(true));
@@ -158,9 +159,9 @@ fn a_count_reaches_the_command() {
     assert_eq!(mosaic(&app).map(|m| m.2), Some(30));
 }
 
-/// The warning in the dialog's notice: a held refusal, or a refused Use Ratio's note.
+/// The warning of the dialog's notice: a refused Use Ratio's note in English, or the text of a held refusal.
 fn warning(app: &mut VectorcraftApp) -> Option<String> {
-    with_dialog(app, |d| d.note.clone().or_else(|| d.held.refusal().map(|(reason, _)| reason.clone())).map(|l| l.as_str().to_owned())).flatten()
+    with_dialog(app, |d| d.note.clone().or_else(|| d.held.refusal().map(|(reason, _)| reason.as_str().to_owned()))).flatten()
 }
 
 /// Use Ratio as a click: the dialog asks, and the app works out the counts.

@@ -44,23 +44,23 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             return Ok(());
         }
         let Some(FieldValue::Json(target)) = result.fields.get(TARGET) else {
-            return Err(tl!("The artboards being renamed could not be found.").to_owned());
+            return Err(tl_later!("The artboards being renamed could not be found.").to_owned());
         };
         let st = app
             .session()
             .active()
             .filter(|st| Some(st.uid) == target["document"].as_u64())
-            .ok_or_else(|| tl!("This dialog was opened in a different document.").to_owned())?;
+            .ok_or_else(|| tl_later!("This dialog was opened in a different document.").to_owned())?;
         if Some(st.reverts) != target["reverts"].as_u64() {
-            return Err(tl!("The document was reverted. Reopen the dialog to rename artboards.").to_owned());
+            return Err(tl_later!("The document was reverted. Reopen the dialog to rename artboards.").to_owned());
         }
         let indices = target["artboards"]
             .as_array()
-            .ok_or_else(|| tl!("The artboards being renamed could not be found.").to_owned())?
+            .ok_or_else(|| tl_later!("The artboards being renamed could not be found.").to_owned())?
             .iter()
             .map(|id| st.doc.artboards.iter().position(|board| Some(u64::from(board.id)) == id.as_u64()))
             .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| tl!("One of the artboards being renamed no longer exists.").to_owned())?;
+            .ok_or_else(|| tl_later!("One of the artboards being renamed no longer exists.").to_owned())?;
         if let Err(e) = app.run(CMD, json!({ "indices": indices, "name": name })) {
             app.status(e);
         }

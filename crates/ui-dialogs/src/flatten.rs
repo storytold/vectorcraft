@@ -73,8 +73,10 @@ impl Open {
         let active = app.session().active().map(|doc| (doc.uid, doc.reverts));
         match (active, self.source) {
             (Some(now), Some(source)) if now == source => Ok(()),
-            (Some((uid, _)), Some((source, _))) if uid == source => Err(tl!("The document was reverted. Reopen this dialog to continue.").into()),
-            _ => Err(tl!("Return to the original drawing to flatten its transparency").into()),
+            (Some((uid, _)), Some((source, _))) if uid == source => {
+                Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into())
+            }
+            _ => Err(tl_later!("Return to the original drawing to flatten its transparency").into()),
         }
     }
 

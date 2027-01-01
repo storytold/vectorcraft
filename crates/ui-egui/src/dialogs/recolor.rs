@@ -1969,7 +1969,7 @@ pub(super) fn row_swatch_of(dialogs: &craft::ui::shell::WindowDialogs, parent: D
 fn confirm(app: &mut VectorcraftApp, fields: &Fields) -> Result<(), String> {
     let open = app.color_dialogs.recolor.as_ref().ok_or("Recolor Artwork is not open")?;
     if let Some(reason) = open.problem(app) {
-        return Err(crate::i18n::msg(reason));
+        return Err(reason.to_owned());
     }
     let mut d = fields.clone();
     select_group(app, &mut d)?;
@@ -2003,7 +2003,7 @@ fn confirm(app: &mut VectorcraftApp, fields: &Fields) -> Result<(), String> {
     // A row's swatch that is no longer there links nothing: its art took the row's color alone.
     if !missing.is_empty() {
         let names = missing.join(", ");
-        let note = crate::i18n::fmt(tl!("Recolored without linking to swatches that are gone: {names}"), &[("names", &names)]);
+        let note = crate::i18n::fmt(tl_later!("Recolored without linking to swatches that are gone: {names}"), &[("names", &names)]);
         // A warning the commit showed (locked or hidden art left as it was) stays beside it.
         let shown = if app.ui.status_sets != status_sets && !app.ui.status.is_empty() { format!("{} {note}", app.ui.status) } else { note };
         app.status(shown);

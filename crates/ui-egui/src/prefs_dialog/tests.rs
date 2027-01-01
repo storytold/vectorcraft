@@ -1698,6 +1698,31 @@ fn a_refused_change_keeps_the_window_open_when_a_result_leads_to_a_panel() {
     assert!(!crate::panel_docking::showing(&a.ui, "repeater"));
 }
 
+/// The reason that Preferences does not apply a change is in English for the request that pressed OK, and the window shows
+/// its translation: for a value that the engine refuses, and for an agent setting that a request cannot change.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_refused_change_has_its_reason_in_english_for_a_request_and_translated_in_the_window() {
+    use crate::i18n::{Lang, in_language, message};
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    let save: crate::agents::SaveFn = Box::new(|_, _| panic!("no agent setting is saved"));
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    a.ui.answering_control = true;
+    for (key, value, named) in [
+        ("keyboardIncrement", json!(-5.0), "keyboardIncrement"),
+        ("integrations.readRoot", json!("/everything"), "Agents can't change the agent settings"),
+    ] {
+        a.prefs.as_mut().expect("the window stays open").draft.set(key, &value);
+        let (asked, applied) = in_language(Lang::PSEUDO, || (confirm(&mut a).unwrap_err(), apply(&mut a).unwrap_err()));
+        assert!(asked.contains(named) && !asked.contains('⟦'), "{key}: {asked}");
+        assert_eq!(applied, message(Lang::PSEUDO, &asked), "{key}");
+        assert_eq!(a.prefs.as_ref().expect("the window stays open").state.error, Some(applied), "{key}");
+    }
+}
+
 /// `prefs.export` saves the applied preferences to a file, and `prefs.import` applies them again:
 /// the open window shows them, OK keeps them, and the open document's units stay as they are.
 #[test]
@@ -3742,6 +3767,25 @@ fn confirming_eyedropper_options_rejects_an_empty_object_at_a_flag() {
     assert_eq!(r["ok"], false, "an object at a boolean flag returns an error: {r}");
     assert!(a.prefs.as_ref().unwrap().nested.stack().contains(id));
     assert_eq!(a.session.prefs.to_json()["eyedropper"], before);
+}
+
+/// The reply to a refused OK of an options dialog gives the reason in English, and the dialog shows its translation.
+#[test]
+fn a_refused_options_dialog_replies_in_english_and_shows_the_translation() {
+    use crate::i18n::{Lang, in_language, message};
+    let mut a = app();
+    open(&mut a, Some("General"));
+    open_options_dialog(&mut a, "openEyedropperOptions");
+    let ctx = a.ui_ctx.clone().unwrap();
+    let w = a.prefs.as_mut().unwrap();
+    let id = w.options_asked.as_ref().unwrap().id;
+    w.nested.set_json_field(&ctx, id, "pickUp", json!({"character": {}})).unwrap();
+
+    let r = in_language(Lang::PSEUDO, || crate::testing::control_reply(&mut a, "ui.dialog.confirm", json!({})));
+    let reason = r["error"].as_str().unwrap_or_else(|| panic!("the OK is refused: {r}"));
+    assert!(!reason.contains('⟦'), "{reason}");
+    let shown = a.prefs.as_ref().unwrap().nested.held_state(id);
+    assert_eq!(shown, Some(craft::ui::dialog::HeldOk::Refused(message(Lang::PSEUDO, reason).into())));
 }
 
 /// OK in Preferences applies its staged field and keeps a later command's edit of the field the options dialog applied.

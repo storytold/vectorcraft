@@ -467,18 +467,18 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
     let mut open = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)).ok_or("the dialog is gone")?;
     if reverted(app, &open) {
         app.command_dialog.open = Some(open);
-        return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
     }
     if !on_document(app, &open) {
         return Ok(Value::Null);
     }
     if history_restored(app, &open) {
         app.command_dialog.open = Some(open);
-        return Err(tl!("Reopen this dialog after Undo, Redo or a canceled edit.").into());
+        return Err(tl_later!("Reopen this dialog after Undo, Redo or a canceled edit.").into());
     }
     if repeat_targets_changed(app, &open) {
         app.command_dialog.open = Some(open);
-        return Err(tl!(REPEATS_CHANGED).into());
+        return Err(REPEATS_CHANGED.into());
     }
     let params = command_params(&open.command, &open.opening, Setting::of(app));
     let value = call(&open, form::json_of(&params, fields));

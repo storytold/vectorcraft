@@ -34,6 +34,7 @@ use egui::{Context, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 
+use super::char_style_options::reason;
 use crate::VectorcraftApp;
 
 /// The dialog kind of Create Object Mosaic.
@@ -99,8 +100,8 @@ pub struct Mosaic {
 struct Away {
     /// OK's held refusal.
     held: Option<Label>,
-    /// Use Ratio's note.
-    note: Option<Label>,
+    /// Use Ratio's note, in English.
+    note: Option<String>,
 }
 
 /// Create Object Mosaic on the dialog host.
@@ -113,8 +114,8 @@ pub struct ObjectMosaicDialog {
     /// Whether an image is selected.
     selected: bool,
     lengths: LengthUnits,
-    /// What the dialog says under its rows: a refused switch or a refused Use Ratio.
-    pub note: Option<Label>,
+    /// What the dialog says under its rows, in English: a refused switch or a refused Use Ratio.
+    pub note: Option<String>,
     /// Use Ratio was pressed; [`pump`] works out the counts.
     pub use_ratio: bool,
     /// Why OK and why Use Ratio last found the dialog away from its image (another drawing, or the
@@ -143,17 +144,17 @@ impl MosaicSource {
             .session()
             .active()
             .filter(|st| st.uid == self.document)
-            .ok_or_else(|| tl!("Return to the original drawing to create the mosaic.").to_owned())?;
+            .ok_or_else(|| tl_later!("Return to the original drawing to create the mosaic.").to_owned())?;
         if st.reverts != self.reverts {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         if st.history_restores != self.history_restores {
-            return Err(tl!("Reopen Create Object Mosaic after Undo, Redo or a canceled edit.").to_owned());
+            return Err(tl_later!("Reopen Create Object Mosaic after Undo, Redo or a canceled edit.").to_owned());
         }
         match selected_image(app) {
             Some((source, size)) if source == self => Ok(size),
             None => Err(NO_IMAGE.to_owned()),
-            _ => Err(tl!("Select the original image to create the mosaic.").to_owned()),
+            _ => Err(tl_later!("Select the original image to create the mosaic.").to_owned()),
         }
     }
 }
@@ -231,8 +232,8 @@ pub fn sync(app: &mut VectorcraftApp) {
 enum Work {
     /// Use Ratio: the counts for these values.
     Ratio(Mosaic, MosaicSource),
-    /// The held OK: the command for these values.
-    Run(Mosaic, MosaicSource),
+    /// The held OK of the dialog: the command for these values.
+    Run(DialogId, Mosaic, MosaicSource),
 }
 
 /// Runs what the open dialog asked of the app, outside the host's lock: Use Ratio's counts, and the
@@ -246,13 +247,13 @@ pub fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
         if std::mem::take(&mut dialog.use_ratio) {
             return Some(Work::Ratio(dialog.values.clone(), dialog.source));
         }
-        dialog.held.take().map(|values| Work::Run(values, dialog.source))
+        dialog.held.take().map(|values| Work::Run(dialog.id, values, dialog.source))
     });
     match work {
         None => {}
         Some(Work::Ratio(mut values, source)) => {
             let image = source.size(app);
-            let away = image.as_ref().err().map(|why| Label::from(why.clone()));
+            let away = image.as_ref().err().cloned();
             let counts = image.and_then(|image| {
                 follow_ratio(&mut values, image);
                 let mut p = params(&values, image);
@@ -270,23 +271,23 @@ pub fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
                         dialog.values.rows = rows as f64;
                         dialog.note = None;
                     }
-                    Err(why) => dialog.note = Some(why.into()),
+                    Err(why) => dialog.note = Some(why),
                 }
             });
         }
-        Some(Work::Run(mut values, source)) => {
+        Some(Work::Run(id, mut values, source)) => {
             let image = source.size(app);
-            let away = image.as_ref().err().map(|why| Label::from(why.clone()));
+            let away = image.is_err();
             let answer = image
                 .and_then(|image| {
                     follow_ratio(&mut values, image);
                     app.run(COMMAND, params(&values, image)).map(|_| ())
                 })
-                .map_err(Label::from);
+                .map_err(|why| Label::from(app.refusal(id, why)));
             dialogs.with(|host| {
                 if let Some(dialog) = host.get_mut::<ObjectMosaicDialog>() {
-                    if away.is_some() {
-                        dialog.away.held = away;
+                    if away {
+                        dialog.away.held = answer.as_ref().err().cloned();
                     }
                     dialog.held.answer(answer);
                 }
@@ -318,7 +319,7 @@ impl ObjectMosaicDialog {
         if let Some(size) = size {
             self.lengths = lengths;
             self.image = size;
-            if self.note.as_ref().is_some_and(|n| n.as_str() == NO_IMAGE) {
+            if self.note.as_deref() == Some(NO_IMAGE) {
                 self.note = None;
             }
         }
@@ -328,7 +329,7 @@ impl ObjectMosaicDialog {
     /// values themselves, and one after Revert or Undo (which never comes back), stays.
     fn came_back(&mut self) {
         if let Some(away) = self.away.note.take()
-            && self.note.as_ref().is_some_and(|n| n.as_str() == away.as_str())
+            && self.note.as_ref() == Some(&away)
         {
             self.note = None;
         }
@@ -529,12 +530,12 @@ impl StackDialog for ObjectMosaicDialog {
                     if let Some(on) =
                         Checkbox::new(Bind::given(m.percentages)).label(label(tl!("Resize Using Percentages"))).show(ui).value().copied()
                     {
-                        *note = switch_percentages(m, selected.then_some(image), on).err().map(Label::from);
+                        *note = switch_percentages(m, selected.then_some(image), on).err();
                     }
                     Checkbox::new(Bind::bound(&mut m.delete_raster)).label(label(tl!("Delete Raster"))).show(ui);
                 });
                 follow_ratio(m, image);
-                if let Some(why) = note.clone().or_else(|| held.refusal().map(|(reason, _)| reason.clone())) {
+                if let Some(why) = note.as_deref().map(reason).or_else(|| held.refusal().map(|(why, _)| why.clone())) {
                     Notice::new(Tone::Warn, why).show(ui);
                 }
                 if Button::new(label(tl!("Use Ratio"))).show(ui).clicked() {
@@ -626,7 +627,7 @@ impl StackDialog for ObjectMosaicDialog {
                 // The command reads null as the field left out, which is off.
                 let on = if value.is_null() { false } else { value.as_bool().ok_or_else(rejects)? };
                 let switched = switch_percentages(m, self.selected.then_some(self.image), on);
-                self.note = switched.as_ref().err().cloned().map(Label::from);
+                self.note = switched.as_ref().err().cloned();
                 switched?;
             }
             _ => return Err(FieldRefusal::Unknown.message(field)),

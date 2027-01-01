@@ -315,11 +315,12 @@ fn settle<D: ActionDialog>(app: &mut VectorcraftApp) -> bool {
     let Some(dialogs) = app.dialogs() else { return false };
     let filed = dialogs.with(|host| {
         let _ = host.take::<D>();
-        host.get_mut::<D>().and_then(D::take_ok)
+        let dialog = host.get_mut::<D>()?;
+        Some((dialog.id(), dialog.take_ok()?))
     });
-    let Some(answer) = filed else { return false };
+    let Some((id, answer)) = filed else { return false };
     // The host is not locked while the command runs: a command may follow or close dialogs.
-    let outcome = D::run(app, answer).map_err(Label::from);
+    let outcome = D::run(app, answer).map_err(|why| Label::from(app.refusal(id, why)));
     dialogs.with(|host| {
         if let Some(dialog) = host.get_mut::<D>() {
             dialog.answer_ok(outcome);

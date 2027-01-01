@@ -934,7 +934,7 @@ pub fn open_new(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// settings under Global that were not set in the form when their preferences change.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(host) = app.dialogs() else { return };
-    let Some((target, color_context, held, reference)) = host.with(|h| {
+    let Some((id, target, color_context, held, reference)) = host.with(|h| {
         let d = h.get_mut::<ArtboardOptionsDialog>()?;
         // A filed OK, or a refusal whose reason shows until the form changes, keeps the values it was filed with.
         if d.held.state().is_none() {
@@ -962,7 +962,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 ctx.request_repaint();
             }
         }
-        Some((d.target, d.setup.color_context.clone(), d.held.take(), d.value.reference))
+        Some((d.id, d.target, d.setup.color_context.clone(), d.held.take(), d.value.reference))
     }) else {
         return;
     };
@@ -970,7 +970,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         app.ui.transform_panel.reference_point = reference;
     }
     if let Some(value) = held {
-        let answer = confirm(app, target, &color_context, &value).map(drop).map_err(Label::from);
+        let answer = confirm(app, target, &color_context, &value).map(drop).map_err(|why| Label::from(app.refusal(id, why)));
         host.with(|h| {
             if let Some(d) = h.get_mut::<ArtboardOptionsDialog>() {
                 d.held.answer(answer);
@@ -995,9 +995,9 @@ fn confirm(
         .session
         .active()
         .filter(|st| st.uid == target.document)
-        .ok_or(tl!("Artboard Options can only change the document where it was opened."))?;
+        .ok_or(tl_later!("Artboard Options can only change the document where it was opened."))?;
     if st.reverts != target.reverts {
-        return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
     }
     color_context.validate(&st.doc)?;
     let globals = global_changes(app, v);
@@ -1007,7 +1007,7 @@ fn confirm(
         return Ok(r);
     }
     let (index, board) =
-        st.doc.artboards.iter().enumerate().find(|(_, board)| Some(board.id) == target.artboard).ok_or(tl!("This artboard was removed."))?;
+        st.doc.artboards.iter().enumerate().find(|(_, board)| Some(board.id) == target.artboard).ok_or(tl_later!("This artboard was removed."))?;
     let mut p = v.params();
     p["index"] = json!(index);
     let changed = |k: &str, old: f64| p[k].as_f64().filter(|n| (n - old).abs() > 1e-6);

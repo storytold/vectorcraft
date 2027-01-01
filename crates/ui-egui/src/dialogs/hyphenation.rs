@@ -97,10 +97,13 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         if p.is_empty() {
             return Ok(());
         }
-        let active =
-            app.session.active().filter(|st| st.uid == document).ok_or_else(|| tl!("This dialog was opened in a different document.").to_owned())?;
+        let active = app
+            .session
+            .active()
+            .filter(|st| st.uid == document)
+            .ok_or_else(|| tl_later!("This dialog was opened in a different document.").to_owned())?;
         if active.reverts != reverts {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         character::text_editing_kept(app)?;
         p.extend(target.clone());

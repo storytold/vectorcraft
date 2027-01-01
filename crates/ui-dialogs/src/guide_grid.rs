@@ -85,8 +85,8 @@ impl Open {
     fn check_document(&self, app: &VectorcraftApp) -> Result<(), String> {
         match app.session().active().map(|doc| (doc.uid, doc.reverts)) {
             Some(now) if now == self.document => Ok(()),
-            Some((uid, _)) if uid == self.document.0 => Err(tl!(REVERTED).into()),
-            _ => Err(tl!("Return to the document where Guide Grid was opened").into()),
+            Some((uid, _)) if uid == self.document.0 => Err(REVERTED.into()),
+            _ => Err("Return to the document where Guide Grid was opened".into()),
         }
     }
 
@@ -103,7 +103,7 @@ impl Open {
             if let Some(i) = board {
                 p.insert("artboard".into(), json!(i));
             } else if self.artboard.is_some() {
-                return Err(tl!("The artboard Guide Grid was opened on was deleted. Reopen this dialog to continue.").into());
+                return Err("The artboard Guide Grid was opened on was deleted. Reopen this dialog to continue.".into());
             }
         }
         Ok(Value::Object(p))
