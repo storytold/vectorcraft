@@ -305,7 +305,7 @@
 //!   result ([`paired_search`]).
 //!
 //! `joined-values` reads code that ships for a message that stays in English: its text has two values side
-//! by side, and no row of a catalog can match it ([`joined_values`]).
+//! by side, or nothing besides a value, and no row of a catalog can match it ([`joined_values`]).
 //!
 //! `brush-reach` also reads code that ships: a box that grows by the room of brush art without the live
 //! effects in that art, so what only those effects bring into a region is left out ([`brush_reach`]).
@@ -1424,7 +1424,7 @@ impl Rule {
                 "use `try_boolean` (`try_boolean_n`) and `try_area`, and decide what their error means: a command that changes art stops with it, and a check that must not lose art takes the shapes to overlap"
             }
             Rule::JoinedValues => {
-                "write one whole sentence for each case, or put words between the values: a catalog row can't have two placeholders side by side"
+                "write one whole sentence for each case, or put words between the values: a catalog row can't have two placeholders side by side, and needs words of its own. Pass on the message of another call as it is, with `e.to_string()`"
             }
             Rule::DefaultExtras => {
                 "use `NodeExtras::only_ports()` or copy the object's `port_frame` and `port_segment_delta` into the compared value. Transforms can set these fields, which draw nothing"
@@ -1646,6 +1646,8 @@ pub struct Ctx {
     pub short_crates: HashSet<String>,
     pub manifests: undeclared_read::Manifests,
     pub limits: short_limit::Limits,
+    /// Where the interface's tests look for the messages that are translated.
+    pub places: joined_values::Places,
     lints_off: loaded::LintsOff,
 }
 
@@ -1822,8 +1824,22 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let alternate_modules = alternate_modules(&overrides, sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
         let (helpers, limits) = (asserting_helpers(&sources), short_limit::limits(&sources));
         let manifests = undeclared_read::Manifests::of(&files, &read_work);
-        let ctx =
-            Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
+        let places = joined_values::Places::read(root)?;
+        let ctx = Ctx {
+            helpers,
+            ci_env,
+            module_cfgs,
+            alternate_modules,
+            sections,
+            params,
+            threads,
+            messages,
+            short_crates,
+            manifests,
+            limits,
+            places,
+            lints_off,
+        };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
         hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
@@ -1946,8 +1962,22 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let (helpers, lints_off) = (asserting_helpers(&beside), lints_off.clone());
     let manifests = undeclared_read::Manifests::of(files, &read_work);
     let limits = short_limit::limits(&beside);
-    let ctx =
-        Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
+    let places = joined_values::Places::read(root)?;
+    let ctx = Ctx {
+        helpers,
+        ci_env,
+        module_cfgs,
+        alternate_modules,
+        sections,
+        params,
+        threads,
+        messages,
+        short_crates,
+        manifests,
+        limits,
+        places,
+        lints_off,
+    };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
     // The files that code moved out of can be gone from the work tree.
@@ -1961,8 +1991,9 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         module_cfgs: base_cfgs,
         alternate_modules: discover_alternate_modules(root, Some(base), &read_base, &base_overrides)?,
         short_crates: plugin_time::short_crates(&base_crates, &read_base),
-        // As they are now, so a read that moved is not a new one.
+        // As they are now, so a read or a message that moved is not a new one.
         manifests: ctx.manifests.clone(),
+        places: ctx.places.clone(),
         lints_off: ctx.lints_off.clone(),
         ..Ctx::default()
     };
@@ -4542,7 +4573,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(brush_reach::hits(&file, inherited_cfgs));
     hits.extend(letter_paper::hits(&file, inherited_cfgs));
     hits.extend(bare_decoder::hits(&file, inherited_cfgs));
-    hits.extend(joined_values::hits(&file, inherited_cfgs));
+    hits.extend(joined_values::hits(&file, inherited_cfgs, &ctx.places));
     hits.extend(default_extras::hits(&file, inherited_cfgs));
     hits.extend(replaced_window::hits(&file));
     hits.extend(unmade_folder::hits(&file));

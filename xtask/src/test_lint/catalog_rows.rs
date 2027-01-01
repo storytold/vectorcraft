@@ -21,7 +21,8 @@ use super::{calls_at, in_regions, item_at, literals_in, mask, matching, read_all
 /// Where the catalogs are, one `<code>.tsv` for each language.
 const CATALOGS: &str = "crates/ui-egui/src/i18n/";
 
-const I18N_TESTS: &str = "crates/ui-egui/src/i18n/tests.rs";
+/// The tests of the interface's catalogs, with the lists of the crates, the calls and the texts that they read.
+pub(super) const I18N_TESTS: &str = "crates/ui-egui/src/i18n/tests.rs";
 const PALETTE: &str = "crates/ui-egui/src/palette.rs";
 
 /// The catalogs whose languages translate status and error messages: a constant of [`I18N_TESTS`].
@@ -71,7 +72,7 @@ enum Strings {
 
 /// The strings of a value.
 #[derive(Clone, Copy)]
-enum Pick {
+pub(super) enum Pick {
     /// The value is a string, or a list of strings.
     All,
     /// The value is a list of tuples whose field at this index is a string or a list of strings.
@@ -305,7 +306,7 @@ fn doubled(message: &str) -> String {
 
 /// Whether a message can be matched with this template: it has literal text, and text between any two
 /// placeholders. `{{` and `}}` are literal braces, and so is a `{` that nothing closes.
-fn matchable(template: &str) -> bool {
+pub(super) fn matchable(template: &str) -> bool {
     let (mut rest, mut literal, mut after_placeholder) = (template, false, false);
     while let Some(c) = rest.chars().next() {
         let doubled = rest.starts_with("{{") || rest.starts_with("}}");
@@ -355,7 +356,7 @@ fn placeholders(text: &str) -> Vec<&str> {
 
 /// A value written in a source.
 #[derive(Debug, PartialEq, Eq)]
-enum Value {
+pub(super) enum Value {
     Text(String),
     /// An array or a tuple.
     List(Vec<Value>),
@@ -396,7 +397,7 @@ impl<'a> Source<'a> {
     }
 
     /// The value of the constant `name`, or of the local `name` of the function `within`.
-    fn value(&self, name: &str, within: Option<&str>) -> Result<Value, String> {
+    pub(super) fn value(&self, name: &str, within: Option<&str>) -> Result<Value, String> {
         let m = &self.m;
         let span = match within {
             None => Some((0, m.len())),
@@ -509,7 +510,7 @@ fn template(format: &str) -> String {
 }
 
 /// The strings that `pick` takes from `value`.
-fn texts(value: &Value, pick: Pick) -> Result<Vec<String>, String> {
+pub(super) fn texts(value: &Value, pick: Pick) -> Result<Vec<String>, String> {
     let parts = |paths: Vec<String>| -> Vec<String> { paths.iter().flat_map(|path| path.split(" › ")).map(str::to_owned).collect() };
     let field = |at: usize| match value {
         Value::List(rows) => rows
@@ -535,6 +536,23 @@ fn texts(value: &Value, pick: Pick) -> Result<Vec<String>, String> {
 }
 
 impl Value {
+    /// The values of each row of a list of rows, as strings and as the code of numbers and names. An error when it
+    /// is no such list.
+    pub(super) fn rows(&self) -> Result<Vec<Vec<&str>>, String> {
+        let field = |field: &Value| match field {
+            Value::Text(text) | Value::Other(text) => Ok(text.as_str()),
+            other @ Value::List(_) => Err(format!("a field of a row is {}", other.show())),
+        };
+        let row = |row: &Value| match row {
+            Value::List(fields) => fields.iter().map(field).collect(),
+            other => Err(format!("not a row of values: {}", other.show())),
+        };
+        match self {
+            Value::List(rows) => rows.iter().map(row).collect(),
+            other => Err(format!("not a list of rows: {}", other.show())),
+        }
+    }
+
     fn show(&self) -> String {
         match self {
             Value::Text(text) => format!("{text:?}"),

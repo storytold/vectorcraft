@@ -1,10 +1,10 @@
-//! The `joined-values` rule: a message with two values side by side.
+//! The `joined-values` rule: a message with two values side by side, or with nothing besides a value.
 //!
 //! The app finds the translation of a message by its text: the row
 //! `need more than {limit} of them: {list}` matches the English message, and the words between the values
 //! tell where each value ends. Nothing tells where `{list}` ends in `{list}{more}`, so the catalogs leave
-//! out a row with two placeholders side by side, and the message stays in English in every language. The
-//! interface's tests find such a message only when they run.
+//! out a row with two placeholders side by side, and one without any text. The message then stays in English
+//! in every language. The interface's tests find such a message only when they run.
 //!
 //! In the code of `crates` that ships, the rule reports the text of a `format!` with two placeholders side
 //! by side and three words or more besides them, on one line. A placeholder with the name of a constant
@@ -12,37 +12,200 @@
 //! or `=` is markup or code and is not read, and neither is text that starts or ends as a part of
 //! another one.
 //!
-//! The rule does not look at where the text goes. It does not find a value beside the text of another
-//! `format!`, or placeholders that stand side by side in a string that is not the text of a `format!`. Raw
-//! strings (`r"…"`) hold markup, paths and JSON in this repository, and it does not read them.
+//! Where the interface's tests look for a message, the rule reports every text that no row can match, however
+//! few words it has, and a constant is a placeholder like any other. The lists of those tests ([`Places`]) name
+//! the crates, the code before a message (`Err(`, `.status(`) and the helpers that take one
+//! (`bad(cmd, …)`). The argument of an error's variant (`PsError::Limit(…)`) and the value of a closure given to
+//! `.map_err` are such places too. The text of a message that a local holds first is not read this way.
+//!
+//! The rule does not find a value beside the text of another `format!`, or placeholders that stand side by
+//! side in a string that is not the text of a `format!`. Raw strings (`r"…"`) hold markup, paths and JSON in
+//! this repository, and it does not read them.
 
+use std::path::Path;
+
+use super::catalog_rows::{I18N_TESTS, Pick, Source, matchable, texts};
+use super::flow::{path_start, unborrowed};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, contains, literals_in, matching, norm, skip_ws, split_args, unescape};
+use super::{File, Hit, Rule, calls_at, contains, enclosing_open, is_ident, literals_in, matching, norm, read_all, skip_ws, split_args, unescape};
 
 /// The fewest words that a message has besides its values.
 const MIN_WORDS: usize = 3;
 
-pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
-    if !file.path.starts_with("crates/") || !contains(file.src, b"}{") {
+/// The replies of the control channel. They are English in every language, and the interface's tests leave the
+/// file out.
+const CONTROL: &str = "crates/ui-egui/src/control.rs";
+
+/// Where the interface's tests look for messages in the sources, as the constants of [`I18N_TESTS`] list it.
+#[derive(Clone, Default)]
+pub struct Places {
+    /// `MESSAGE_CRATES`: the folders in `crates` whose messages are translated.
+    crates: Vec<String>,
+    /// `MESSAGE_MARKERS`: the code before a message.
+    markers: Vec<String>,
+    /// `ERROR_HELPERS`: the calls that take a message.
+    helpers: Vec<Helper>,
+    /// `NAME_VARIANTS`: the variants of an error that take a name and no message.
+    names: Vec<String>,
+    /// `LATER_MESSAGE_VARIANTS`: the variants with other arguments before the message, and how many.
+    later: Vec<(String, usize)>,
+    /// `NOT_MESSAGES`: the texts that are no messages.
+    others: Vec<String>,
+}
+
+/// A call that takes a message.
+#[derive(Clone)]
+struct Helper {
+    krate: String,
+    /// The code up to its arguments: `bad(`, or `.over(` for a method.
+    start: String,
+    /// How many arguments stand before the message.
+    before: usize,
+}
+
+impl Places {
+    /// The lists in the tree at `root`.
+    pub(super) fn read(root: &Path) -> Result<Places, String> {
+        let files = read_all(root, &[I18N_TESTS.to_owned()])?;
+        files.first().map_or_else(|| Ok(Places::default()), |(_, src)| Places::of(src))
+    }
+
+    /// The lists in `src`. An error when one of them is gone or is written in another way.
+    fn of(src: &str) -> Result<Places, String> {
+        Places::lists(&Source::new(I18N_TESTS, src)).map_err(|e| format!("joined-values: {I18N_TESTS}: {e}"))
+    }
+
+    fn lists(source: &Source) -> Result<Places, String> {
+        let strings = |name: &str| texts(&source.value(name, None)?, Pick::All);
+        let helper = |row: &[&str]| match row {
+            [krate, start, before] => Some(Helper { krate: (*krate).to_owned(), start: (*start).to_owned(), before: before.parse().ok()? }),
+            _ => None,
+        };
+        let later = |row: &[&str]| match row {
+            [variant, before] => Some(((*variant).to_owned(), before.parse().ok()?)),
+            _ => None,
+        };
+        Ok(Places {
+            crates: strings("MESSAGE_CRATES")?,
+            markers: strings("MESSAGE_MARKERS")?,
+            helpers: rows(source, "ERROR_HELPERS", helper)?,
+            names: strings("NAME_VARIANTS")?,
+            later: rows(source, "LATER_MESSAGE_VARIANTS", later)?,
+            others: strings("NOT_MESSAGES")?,
+        })
+    }
+
+    /// The crate of the file at `path`, or `None` when the tests do not read its messages.
+    fn krate<'p>(&self, path: &'p str) -> Option<&'p str> {
+        let (krate, _) = path.strip_prefix("crates/")?.split_once("/src/")?;
+        (path != CONTROL && self.crates.iter().any(|name| name == krate)).then_some(krate)
+    }
+
+    /// Whether the tests take what the call at `at` gives for a message of `krate`. Its arguments open at `open`.
+    fn hold(&self, krate: &str, m: &[u8], at: usize, open: usize) -> bool {
+        let from = path_start(m, at);
+        let before = m[..from].trim_ascii_end();
+        let before = before.strip_suffix(b"&").map_or(before, <[u8]>::trim_ascii_end);
+        let helper = |code: &[u8], index: usize| {
+            self.helpers.iter().any(|helper| helper.krate == krate && helper.before == index && ends_with_start(code, &helper.start))
+        };
+        // The start of a helper can hold the `format!(` itself, as `let label = format!(` does.
+        if self.markers.iter().any(|marker| before.ends_with(marker.trim_end().as_bytes())) || helper(&m[..=open], 0) {
+            return true;
+        }
+        let Some(outer) = enclosing_open(m, from).filter(|&outer| m[outer] == b'(') else { return false };
+        let call = &m[..=outer];
+        if before.ends_with(b"|") && call.ends_with(b".map_err(") {
+            return true;
+        }
+        let arguments = matching(m, outer).map_or_else(Vec::new, |close| split_args(m, outer + 1, close));
+        let index = arguments.into_iter().position(|span| unborrowed(m, span).0 == from);
+        index.is_some_and(|index| helper(call, index) || self.before_message(call) == Some(index))
+    }
+
+    /// How many arguments stand before the message of the error's variant that `code` ends with the start of
+    /// (`PsError::Limit(`). `None` for another call, and for a variant that takes a name.
+    fn before_message(&self, code: &[u8]) -> Option<usize> {
+        let path = code.strip_suffix(b"(")?;
+        let (path, variant) = path.split_at(path.len() - last_name(path).len());
+        let is = |name: &str| name.as_bytes() == variant;
+        let takes = variant.first().is_some_and(u8::is_ascii_uppercase) && !self.names.iter().any(|name| is(name));
+        (takes && (path.ends_with(b"Error::") || path.ends_with(b"Fail::")))
+            .then(|| self.later.iter().find(|(name, _)| is(name)).map_or(0, |&(_, before)| before))
+    }
+}
+
+/// The rows of the constant `name`, as `read` takes them from their values.
+fn rows<T>(source: &Source, name: &str, read: impl Fn(&[&str]) -> Option<T>) -> Result<Vec<T>, String> {
+    let value = source.value(name, None)?;
+    let rows = value.rows()?;
+    rows.iter().map(|row| read(row).ok_or_else(|| format!("`{name}` has a row of another kind: {row:?}"))).collect()
+}
+
+/// Whether `code` ends with `start`, the start of a call of a method (`.over(`) or of a function that is no
+/// function of a type (`Grays::param(`).
+fn ends_with_start(code: &[u8], start: &str) -> bool {
+    let Some(before) = code.strip_suffix(start.as_bytes()) else { return false };
+    let owner = last_name(before.strip_suffix(b"::").unwrap_or_default());
+    let named = before.last().is_some_and(|&c| is_ident(c) || c == b'.') || owner.first().is_some_and(u8::is_ascii_uppercase);
+    start.starts_with('.') || !named
+}
+
+/// The name that `code` ends with.
+fn last_name(code: &[u8]) -> &[u8] {
+    &code[code.len() - code.iter().rev().take_while(|&&c| is_ident(c)).count()..]
+}
+
+pub(super) fn hits(file: &File, module_cfgs: &[String], places: &Places) -> Vec<Hit> {
+    let krate = places.krate(file.path);
+    let read = contains(file.src, b"}{") || (krate.is_some() && contains(file.src, b"}\""));
+    if !file.path.starts_with("crates/") || !read {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let mut hits = vec![];
-    for (at, _, _) in calls_at(&m, 0, m.len()).into_iter().filter(|(_, name, _)| name == "format!") {
-        let bang = skip_ws(&m, at + "format".len());
-        let open = skip_ws(&m, bang + 1);
-        let Some(close) = matching(&m, open) else { continue };
-        let Some(&(from, to)) = split_args(&m, open + 1, close).first() else { continue };
-        if norm(&m[from..to]) != "\"\"" {
+    for (at, name, method) in calls_at(&m, 0, m.len()) {
+        // The interface's `fmt` fills in a template that is translated.
+        let formats = name == "format!";
+        if !formats && (krate.is_none() || method || name != "fmt") {
             continue;
         }
-        let Some(text) = literals_in(file.src, &m, from, to).first().map(|text| unescape(&String::from_utf8_lossy(text))) else { continue };
-        let Some((left, right)) = side_by_side(&text) else { continue };
-        let mut hit = file.hit(at, Rule::JoinedValues, "", format!("no translation can match a message with `{{{left}}}{{{right}}}`"));
+        let Some((open, text, to)) = text_of(file, &m, at, &name) else { continue };
+        let sentence = side_by_side(&text).filter(|_| formats).map(joined);
+        let message = || unmatched(&text).filter(|_| krate.is_some_and(|krate| !places.others.contains(&text) && places.hold(krate, &m, at, open)));
+        let Some(note) = sentence.or_else(message) else { continue };
+        let mut hit = file.hit(at, Rule::JoinedValues, "", note);
         hit.last = file.lines.of(to);
         hits.push(hit);
     }
     hits
+}
+
+/// The text that the call of `name` at `at` fills in, with where its arguments open and where the text ends.
+/// `None` when the first argument is no string, or a raw one.
+fn text_of(file: &File, m: &[u8], at: usize, name: &str) -> Option<(usize, String, usize)> {
+    let end = skip_ws(m, at + name.trim_end_matches('!').len());
+    let open = if name.ends_with('!') { skip_ws(m, end + 1) } else { end };
+    let &(from, to) = split_args(m, open + 1, matching(m, open)?).first()?;
+    if norm(&m[from..to]) != "\"\"" {
+        return None;
+    }
+    let text = literals_in(file.src, m, from, to).first().map(|text| unescape(&String::from_utf8_lossy(text)))?;
+    Some((open, text, to))
+}
+
+/// What is wrong with a message that has the values `left` and `right` side by side.
+fn joined((left, right): (&str, &str)) -> String {
+    format!("no translation can match a message with `{{{left}}}{{{right}}}`")
+}
+
+/// Why no row of a catalog can match the message `text`, or `None` when one can.
+fn unmatched(text: &str) -> Option<String> {
+    if matchable(text) || !text.contains('{') {
+        return None;
+    }
+    let (_, pair) = parts(text, |_| true);
+    Some(pair.map_or_else(|| format!("no translation can match a message without words of its own, `{text}`"), joined))
 }
 
 /// The names of the first two placeholders side by side in the message `text`, or `None` when it has none
@@ -52,25 +215,7 @@ fn side_by_side(text: &str) -> Option<(&str, &str)> {
     if piece || text.contains(['<', '=', '\n']) {
         return None;
     }
-    let mut words = String::new();
-    let mut found = None;
-    let mut before: Option<&str> = None;
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        if let Some(tail) = rest.strip_prefix("{{").or_else(|| rest.strip_prefix("}}")) {
-            (before, rest) = (None, tail);
-            words.push('{');
-        } else if let Some((held, tail)) = rest.strip_prefix('{').and_then(|inner| inner.split_once('}')) {
-            let name = held.split(':').next().unwrap_or(held);
-            let value = Some(name).filter(|name| !is_constant(name));
-            found = found.or(before.zip(value));
-            (before, rest) = (value, tail);
-            words.push(' ');
-        } else {
-            words.push(c);
-            (before, rest) = (None, &rest[c.len_utf8()..]);
-        }
-    }
+    let (words, found) = parts(text, |name| !is_constant(name));
     let pair = found?;
     let mut short_words = 0;
     let mut other_words = 0;
@@ -84,6 +229,31 @@ fn side_by_side(text: &str) -> Option<(&str, &str)> {
     }
     // Count one-letter words only with at least two other words, since SVG paths also use `a` and `A`.
     (other_words >= 2 && other_words + short_words >= MIN_WORDS).then_some(pair)
+}
+
+/// `text` with a space for each placeholder, and the names of the first two side by side that `is_value` takes
+/// for values.
+fn parts(text: &str, is_value: impl Fn(&str) -> bool) -> (String, Option<(&str, &str)>) {
+    let mut words = String::new();
+    let mut found = None;
+    let mut before: Option<&str> = None;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if let Some(tail) = rest.strip_prefix("{{").or_else(|| rest.strip_prefix("}}")) {
+            (before, rest) = (None, tail);
+            words.push('{');
+        } else if let Some((held, tail)) = rest.strip_prefix('{').and_then(|inner| inner.split_once('}')) {
+            let name = held.split(':').next().unwrap_or(held);
+            let value = Some(name).filter(|name| is_value(name));
+            found = found.or(before.zip(value));
+            (before, rest) = (value, tail);
+            words.push(' ');
+        } else {
+            words.push(c);
+            (before, rest) = (None, &rest[c.len_utf8()..]);
+        }
+    }
+    (words, found)
 }
 
 /// Whether `word` has at least two letters or word punctuation after trimming the surrounding punctuation.
@@ -100,7 +270,7 @@ fn is_constant(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::{Ctx, finish, lint_file, touches};
-    use super::{Hit, side_by_side};
+    use super::{Hit, Places, side_by_side};
 
     fn hits_in(path: &str, src: &str) -> Vec<Hit> {
         lint_file(path, src, &Ctx::default()).into_iter().filter(|h| h.rule.id() == "joined-values").collect()
@@ -193,5 +363,97 @@ mod tests {
         let allowed = CODE.replace("    format!(", "    // test-lint: allow joined-values a script reads the text\n    format!(");
         assert_ne!(CODE, allowed);
         assert_eq!(hits_in("crates/x/src/save.rs", &allowed), []);
+    }
+
+    /// The lists of the interface's tests, with fewer entries.
+    const LISTS: &str = r##"
+const MESSAGE_CRATES: &[&str] = &["engine", "ui-egui"];
+const MESSAGE_MARKERS: &[&str] = &[".status(", "Err(", "ok_or_else(|| ", "#[error("];
+const ERROR_HELPERS: &[(&str, &str, usize)] =
+    &[("engine", "bad(", 1), ("engine", ".over(", 0), ("script", "fail(", 0), ("ui-egui", "let label = format!(", 0)];
+const NAME_VARIANTS: &[&str] = &["Ps"];
+const LATER_MESSAGE_VARIANTS: &[(&str, usize)] = &[("Disabled", 1)];
+const NOT_MESSAGES: &[&str] = &["{error}{separator}{name}"];
+"##;
+
+    const ENGINE: &str = "crates/engine/src/cmd/library/outside.rs";
+    const INTERFACE: &str = "crates/ui-egui/src/app/status.rs";
+
+    /// The line and the note of each hit in a function with `body` in the file at `path`, with the lists in `lists`.
+    fn with_lists(lists: &str, path: &str, body: &str) -> Vec<(usize, String)> {
+        let ctx = Ctx { places: Places::of(lists).unwrap_or_else(|e| panic!("{e}")), ..Ctx::default() };
+        let hits = lint_file(path, &format!("fn f() {{\n{body}\n}}\n"), &ctx);
+        hits.into_iter().filter(|h| h.rule.id() == "joined-values").map(|h| (h.line, h.note)).collect()
+    }
+
+    /// An error whose two parts come from locals, so that its text has no words.
+    const PARTS: &str = "let others = if others { \". Other items open for editing were changed or deleted there too\" } else { \"\" };
+let why = \"the item was changed or deleted in the library's file\";
+Err(bad(cmd, format!(\"{why}{others}\")))";
+
+    #[test]
+    fn a_message_that_no_row_can_match_is_found_where_the_tests_look_for_one() {
+        let pair = |values: &str| format!("no translation can match a message with `{values}`");
+        let alone = |value: &str| format!("no translation can match a message without words of its own, `{value}`");
+        assert_eq!(with_lists(LISTS, ENGINE, PARTS), [(4, pair("{why}{others}"))]);
+        for (path, body, note) in [
+            (INTERFACE, "app.status(format!(\"{n}{unit}\"));", pair("{n}{unit}")),
+            (INTERFACE, "app.status(crate::i18n::fmt(\"{n}{unit}\", &[(\"n\", n)]));", pair("{n}{unit}")),
+            (INTERFACE, "let label = format!(\"{verb}{name}\");", pair("{verb}{name}")),
+            (ENGINE, "return Err(format!(\n\"{}{:?}\",\na,\nb\n));", pair("{}{}")),
+            (ENGINE, "Err(PsError::Limit(format!(\"{what}{more} more\")))", pair("{what}{more}")),
+            (ENGINE, "Err(EngineError::Disabled(id, &format!(\"{why}{end}\")))", pair("{why}{end}")),
+            (ENGINE, "bad(cmd, format!(\"{TOO_DEEP}{place}, where the art is\"))", pair("{TOO_DEEP}{place}")),
+            (ENGINE, "self.budget.over(&format!(\"{n}{unit}\"))", pair("{n}{unit}")),
+            (ENGINE, "read(path).map_err(|e| format!(\"{e}\"))?;", alone("{e}")),
+            (ENGINE, "fonts.first().ok_or_else(|| format!(\"{family:?}\"))?;", alone("{family:?}")),
+        ] {
+            assert_eq!(with_lists(LISTS, path, body), [(2, note)], "{body}");
+        }
+    }
+
+    #[test]
+    fn a_message_with_words_and_a_text_at_another_place_pass() {
+        for (path, body) in [
+            (ENGINE, "Err(bad(cmd, format!(\"{why}. {others}\")))"),
+            (ENGINE, "Err(format!(\"{e}: the file was not saved\"))"),
+            (ENGINE, "Err(e.to_string())"),
+            // A text that the lists name as no message.
+            (ENGINE, "Err(format!(\"{error}{separator}{name}\"))"),
+            // Another argument, and other functions.
+            (ENGINE, "bad(&format!(\"{group}{name}\"), \"the command needs a document\")"),
+            (ENGINE, "too_bad(cmd, format!(\"{a}{b}\"))"),
+            (ENGINE, "Grays::bad(cmd, format!(\"{a}{b}\"))"),
+            (ENGINE, "fail(format!(\"{a}{b}\"))"),
+            (ENGINE, "PsError::Ps(format!(\"{a}{b}\"))"),
+            // Keys, names and paths.
+            (ENGINE, "let key = format!(\"{group}{name}\");"),
+            (ENGINE, "names.push(format!(\"{family}\"));"),
+            (INTERFACE, "let text = fmt(\"{a}{b}\", &[]);"),
+            // Code whose messages the tests do not read.
+            ("crates/pdf/src/save.rs", "Err(format!(\"{a}{b}\"))"),
+            ("crates/engine/examples/save.rs", "Err(format!(\"{a}{b}\"))"),
+            ("crates/engine/src/cmd/tests.rs", "Err(format!(\"{a}{b}\"))"),
+            ("crates/ui-egui/src/control.rs", "Err(format!(\"{a}{b}\"))"),
+        ] {
+            assert_eq!(with_lists(LISTS, path, body), [], "{path}: {body}");
+        }
+    }
+
+    #[test]
+    fn the_places_come_from_the_lists_of_the_interfaces_tests() {
+        let real = std::fs::read_to_string(crate::root().join(super::I18N_TESTS)).unwrap();
+        assert_eq!(with_lists(&real, ENGINE, PARTS).len(), 1);
+        for (list, other, why) in [
+            ("const MESSAGE_CRATES", "const CRATES", "`MESSAGE_CRATES` is not defined"),
+            ("&[\".status(\"", "&[STATUS", "`STATUS`"),
+            ("(\"engine\", \"bad(\", 1)", "(\"engine\", \"bad(\")", "`ERROR_HELPERS` has a row of another kind"),
+            ("&[(\"Disabled\", 1)]", "&[\"Disabled\"]", "not a row of values"),
+        ] {
+            let changed = LISTS.replace(list, other);
+            assert_ne!(changed, LISTS, "{list}");
+            let error = Places::of(&changed).err().unwrap_or_default();
+            assert!(error.contains(why) && error.contains(super::I18N_TESTS), "{list}: {error}");
+        }
     }
 }
