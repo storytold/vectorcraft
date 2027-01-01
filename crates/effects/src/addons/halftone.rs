@@ -149,6 +149,14 @@ pub fn has_halftone(n: &Node) -> bool {
     n.appearance.effects.iter().any(|e| e.visible && e.id == HALFTONE)
 }
 
+/// Do the dots of a visible Vector Halftone take the place of the art that the other effects of `n` make? Those of
+/// an object with a 3D effect or Vector Bevel don't when there are none ([`halftone_art`]), as with a screen too
+/// fine for the object: its shaded art is drawn as without the halftone.
+pub(crate) fn dots_take_the_place(doc: Option<&Document>, n: &Node) -> bool {
+    let shaded = || crate::has_solid(n) || crate::has_revolve(n) || crate::has_vector_bevel(n);
+    has_halftone(n) && (!shaded() || doc.is_none_or(|d| halftone_art(d, n).is_some()))
+}
+
 /// The shape of a halftone dot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DotShape {

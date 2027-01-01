@@ -3937,7 +3937,7 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
     }
     // Whether the color adjustments of `n` recolor the art its effects make, rather than `n` itself.
     // Shaded faces that take the place of a rendered image take them as shaded faces do.
-    let forced_faces = faces && own_three_d && has_adjustment(n) && !crate::addons::halftone::has_halftone(n);
+    let forced_faces = faces && own_three_d && has_adjustment(n) && !crate::addons::halftone::dots_take_the_place(Some(d), n);
     let recolors = forced_faces || adjusts_evaluated_art(Some(d), n);
     if let ControlFlow::Break(baked) = bake_generated_art(d, n, place.0, (faces, own_three_d), blend_steps_refused, recolors) {
         return baked;

@@ -200,20 +200,25 @@ fn adjustments_survive_the_native_file() {
 
 /// A Vector Halftone with a screen too fine to make dots of the object leaves the object as it is, with its color
 /// adjustments: on the canvas as in the SVG and PDF exports, with and without an effect that builds faces. So does
-/// Expand Appearance, where it expands the object.
+/// Expand Appearance, where it expands the object. Shaded faces are recolored after they are shaded, as without the
+/// halftone: an inverting curve tells the two orders apart.
 #[test]
 fn an_adjustment_shows_beside_a_halftone_too_fine_to_draw() {
     let drawn = |d: &vectorcraft_doc::Document| {
         vectorcraft_render::Renderer::new().render_region(d, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true).pixels
     };
     let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 8).count();
-    for (what, faces) in [
-        ("path", None),
-        ("group", None),
-        ("path", Some(("threeD.extrude", json!({"depth": 30.0})))),
-        ("path", Some((effects::VECTOR_BEVEL, json!({})))),
+    let (hue, invert) = (("adjust.hueSaturation", json!({"hue": 120})), ("adjust.curves", json!({"points": "0,255 255,0"})));
+    let (solid, bevel) = (("threeD.extrude", json!({"depth": 30.0})), (effects::VECTOR_BEVEL, json!({})));
+    for (what, faces, (adjustment, params)) in [
+        ("path", None, &hue),
+        ("group", None, &hue),
+        ("path", Some(&solid), &hue),
+        ("path", Some(&solid), &invert),
+        ("path", Some(&bevel), &hue),
+        ("path", Some(&bevel), &invert),
     ] {
-        let case = format!("{what}, {:?}", faces.as_ref().map(|(id, _)| id));
+        let case = format!("{what}, {:?}, {adjustment}", faces.map(|(id, _)| id));
         let build = |adjusted: bool| {
             let mut s = session();
             red_rect(&mut s);
@@ -224,12 +229,12 @@ fn an_adjustment_shows_beside_a_halftone_too_fine_to_draw() {
             let mut apply = |effect: &str, params: serde_json::Value| {
                 s.execute("effect.apply", &json!({"effect": effect, "item": null, "params": params})).unwrap();
             };
-            if let Some((effect, params)) = &faces {
+            if let Some((effect, params)) = faces {
                 apply(effect, params.clone());
             }
             apply(effects::addons::halftone::HALFTONE, json!({"frequency": 300.0}));
             if adjusted {
-                apply("adjust.hueSaturation", json!({"hue": 120}));
+                apply(adjustment, params.clone());
             }
             s
         };
