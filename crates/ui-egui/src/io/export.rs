@@ -2405,7 +2405,7 @@ mod staging_tests {
             fileio::write_file_with(path.to_str().unwrap(), changing).map_err(|e| e.to_string())
         });
 
-        assert_eq!(files.stream_over(0, &stream, &rules, &own_file), Err(EngineError::ChangedOnDisk.to_string()));
+        assert_eq!(files.stream_over(0, &stream, &rules, None, &own_file), Err(EngineError::ChangedOnDisk.to_string()));
         assert_eq!(std::fs::read(path).unwrap(), OTHER);
     }
 
