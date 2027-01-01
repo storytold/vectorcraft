@@ -908,6 +908,7 @@ impl Writer<'_> {
     /// /RTransformMatrix` (to ten decimals), `;`, then its state block as a group's: `Xy`, `0 0 Xd`
     /// and `6 () XW` when it has transparency, else `9 () XW`. Its dictionary goes between the two.
     /// The art is as the definition holds it ([`Self::definition_xf`]).
+    #[inline(never)]
     pub(super) fn symbol_instance(&mut self, n: &Node, symbol: &str, xf: Affine, xy: Xy) {
         self.instance_record(n, symbol, xf);
         // An instance with isolation, knockout or knockout shape of its own is written as its art

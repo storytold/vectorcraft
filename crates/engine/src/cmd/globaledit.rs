@@ -71,7 +71,8 @@
 //!
 //! Members that are hidden or locked at the time are left as they are. An edit that would take any
 //! member past the canvas (beyond [`vectorcraft_doc::MAX_COORD`]) is refused whole, as one that
-//! takes the selection there is. Whenever the document is put back (Undo, Redo, a cancelled drag
+//! takes the selection there is, and so is one that would move a member from the drawing area
+//! completely off it. Whenever the document is put back (Undo, Redo, a cancelled drag
 //! or scrub, an edit that failed), the members it lacks (or no longer supports) leave the Global
 //! Edit, and it ends when fewer than two are left ([`follow_history`]), so that an object made
 //! later under a freed id is never edited. Already matched members can stay as meshes or groups
@@ -108,6 +109,7 @@
 //! deselects it as before), Global Edit ends when fewer than two members are left, and leaving
 //! one out is not an undo step.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, Shape, Vec2};
@@ -1530,7 +1532,8 @@ pub(crate) struct Propagation {
 /// member that is shown, unlocked and has no placement recorded by the command gets what changed
 /// about it, placed by the members' transforms. → the members it changed so (which
 /// [`Session::edit`] checks stay within the canvas,
-/// as it checks the selection), and why any mesh conversions were refused. Check each copied
+/// as it checks the selection, and on the drawing area with [`check_members_on_drawing_area`]),
+/// and why any mesh conversions were refused. Check each copied
 /// outline before it replaces the peer's geometry and before alignment can change it.
 pub(crate) fn propagate(
     before: &Document,
@@ -1598,6 +1601,34 @@ pub(crate) fn propagate(
     }
     keep_series_changes(before, d, &result.edited);
     Ok(result)
+}
+
+/// An error when the edit `before` → `d` took one of the members `edited`, which Global Edit changed with the
+/// edited one, from the drawing area completely off it, as a move gives for the objects it moves. A member that
+/// was off the area already can go anywhere. A member that got new paint or effects and no new outline is not
+/// checked.
+pub(crate) fn check_members_on_drawing_area(before: &Document, d: &Document, edited: &[NodeId]) -> Result<()> {
+    if edited.is_empty() || d.canvas.is_infinite() {
+        return Ok(());
+    }
+    let on_area: HashSet<NodeId> = super::object::on_drawing_area(d, edited).into_iter().collect();
+    let moved = |id: NodeId| before.node(id).zip(d.node(id)).is_some_and(|(was, now)| !keeps_outline(was, now));
+    let moved_off: Vec<NodeId> = edited.iter().copied().filter(|id| !on_area.contains(id) && moved(*id)).collect();
+    super::object::ensure_stayed_on_drawing_area(d, &super::object::on_drawing_area(before, &moved_off))
+}
+
+/// Whether every path and symbol instance of the member `now` is the one that `was` has in its place, whatever the
+/// paints and effects. Other art, such as a gradient mesh, is compared by its bounds.
+fn keeps_outline(was: &Node, now: &Node) -> bool {
+    match (&was.kind, &now.kind) {
+        (NodeKind::Path { path: a, .. }, NodeKind::Path { path: b, .. }) => a == b,
+        (NodeKind::SymbolInstance { .. }, NodeKind::SymbolInstance { .. }) => was.kind == now.kind,
+        (NodeKind::Group { children: a, .. }, NodeKind::Group { children: b, .. })
+        | (NodeKind::Compound { children: a, .. }, NodeKind::Compound { children: b, .. }) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| keeps_outline(a, b))
+        }
+        _ => was.geometric_bounds() == now.geometric_bounds(),
+    }
 }
 
 /// Fit the text wraps of the art that an edit made of the selected objects and that Global Edit gave to
