@@ -30032,8 +30032,8 @@ installed font of that name. Composite fonts are saved with the document. When a
 that has the name of an installed font, it keeps the composite font and its name: type naming it is set in the composite
 font in that document, the font menus list the name once, and `warnings` of `document.open` names the font. Type in the
 installed font of that name is available again once the document's composite font is taken out. Until then,
-`text.replaceFont`, `text.compareFonts`, `text.keepFont`, `addon.cleanup.replaceFonts` and `addon.type.fontSheet` refuse
-the installed font also by its other names, such as its PostScript name, with
+`text.replaceFont` (for the font in `to`), `text.compareFonts`, `text.keepFont`, `addon.cleanup.replaceFonts` and
+`addon.type.fontSheet` refuse the installed font also by its other names, such as its PostScript name, with
 `` `<name>` is also the name of a composite font of the document, which hides that font ``. SVG and legacy `.ai` write type in one of the document's composite fonts as outlines, and
 SVG, PDF, EPS and legacy `.ai` export draw it in the font's parts also when the document was read without an open app.
 `type.compositeFonts.list` returns the document's composite fonts.
@@ -30058,8 +30058,10 @@ to left when the font has the one that mirrors it.
 characters are drawn in. `text.glyphAlternates` lists the alternates of a character from its part's font.
 
 `select.font`, and `text.fonts` and `text.replaceFont` with `selectionOnly`, follow a brushed stroke to the art that it
-can draw of its brush. A Scatter brush draws the type in its art. An Art or Pattern brush draws only the type in its
-patterns and opacity masks, and a Pattern brush draws only the tiles that the path uses. Without `selectionOnly`,
+can draw of its brush. A Scatter brush draws the type in its art, and a Pattern brush draws the type in its corner
+tiles. Of an Art brush and of the other tiles of a Pattern brush, a stroke draws only the type in their patterns and
+opacity masks. A Pattern brush draws only the tiles that the path uses, and no brush draws the opacity mask of a compound
+path's member. Without `selectionOnly`,
 `text.fonts` lists all type that is stored in the brushes, and `text.replaceFont` changes it, but for hidden or locked
 type, which it counts in `skipped`.
 

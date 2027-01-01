@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fonts in Document",
             [],
             None,
-            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols, patterns and brushes in scope included: all of the document's, a pattern swatch or brush that nothing paints with and the art of graph designs included, or those the selected objects show through their instances, paints and brushed strokes, where an Art or Pattern brush draws only the type in its patterns and opacity masks; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts that draw its base text and Ruby readings. missingGlyphs counts the characters those parts' fonts lack. A letter and its marks in one run are left out when the font draws them with composed letters. So is a bracket set right to left when the font has the one that mirrors it",
+            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols, patterns and brushes in scope included: all of the document's, a pattern swatch or brush that nothing paints with and the art of graph designs included, or those the selected objects show through their instances, paints and brushed strokes, where an Art brush and the tiles of a Pattern brush that are not corner tiles draw only the type in their patterns and opacity masks; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts that draw its base text and Ruby readings. missingGlyphs counts the characters those parts' fonts lack. A letter and its marks in one run are left out when the font draws them with composed letters. So is a bracket set right to left when the font has the one that mirrors it",
             has_doc,
             fonts
         ),
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Font",
             [],
             None,
-            "{from: {family, style?}, to: {family (any of its names; stored as the font's own family name, a composite font's as its own name), style?}, selectionOnly?} (style omitted: every style of the family / keep the closest style); an unavailable replacement family is an error that includes any font folder problems, and so is a family whose own name a composite font of the document has, which hides that font; the type in the opacity masks of the objects in scope (disabled masks too) and in the art of the symbols, patterns and brushes in scope changes too (all of the document's and the art of its graph designs, or those the selected objects show through their instances, paints and brushed strokes, where an Art or Pattern brush draws only the type in its patterns and opacity masks; every instance of a symbol and every object a pattern or brush paints follows); text that is hidden or locked, in a hidden or locked group or layer (or group of a symbol's, pattern's, brush's, graph design's or mask's art), in the mask of a hidden or locked object, or on a locked artboard keeps its font; when no run changes (text already set in the new font, or none to change), the document and its undo history stay as they are → {runs: the runs changed, skipped?: the text objects left in the font, warning?: text (some text was left in its font, or the style set isn't available: its type is drawn in the family's closest style), warningDetails?: [each warning by itself]}",
+            "{from: {family, style?}, to: {family (any of its names; stored as the font's own family name, a composite font's as its own name), style?}, selectionOnly?} (style omitted: every style of the family / keep the closest style); an unavailable replacement family is an error that includes any font folder problems, and so is a family whose own name a composite font of the document has, which hides that font; the type in the opacity masks of the objects in scope (disabled masks too) and in the art of the symbols, patterns and brushes in scope changes too (all of the document's and the art of its graph designs, or those the selected objects show through their instances, paints and brushed strokes, where an Art brush and the tiles of a Pattern brush that are not corner tiles draw only the type in their patterns and opacity masks; every instance of a symbol and every object a pattern or brush paints follows); text that is hidden or locked, in a hidden or locked group or layer (or group of a symbol's, pattern's, brush's, graph design's or mask's art), in the mask of a hidden or locked object, or on a locked artboard keeps its font; when no run changes (text already set in the new font, or none to change), the document and its undo history stay as they are → {runs: the runs changed, skipped?: the text objects left in the font, warning?: text (some text was left in its font, or the style set isn't available: its type is drawn in the family's closest style), warningDetails?: [each warning by itself]}",
             has_doc,
             replace
         ),
@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Text by Font",
             [],
             None,
-            "{family, style?, scope?: \"document\" (default) | {artboards: [index, …] (0-based whole numbers)} | {layers: [id, …] (layers or sublayers)}} select the text objects using the font, the instances of the symbols whose art uses it, the text whose inline graphics draw such a symbol, the objects painted with a pattern or brush whose art uses it (by a visible fill or stroke whose opacity is above 0, a stroke wider than 0, those of the frame or path of type included; a Scatter, Art or Pattern brush draws its art in place of the stroke's paint, an Art or Pattern brush only the type in its patterns and opacity masks) and the objects whose opacity mask uses it (in type that is not hidden or locked in that art), that are not hidden or locked, in a hidden or locked group or layer, or on a locked artboard; a pattern swatch or brush that nothing paints with, a graph design's art or a layer's mask selects nothing; with scope, only those on one of the artboards (as All on Active Artboard takes them: their bounds overlap it or their center is on it) or in one of the layers → {count}",
+            "{family, style?, scope?: \"document\" (default) | {artboards: [index, …] (0-based whole numbers)} | {layers: [id, …] (layers or sublayers)}} select the text objects using the font, the instances of the symbols whose art uses it, the text whose inline graphics draw such a symbol, the objects painted with a pattern or brush whose art uses it (by a visible fill or stroke whose opacity is above 0, a stroke wider than 0, those of the frame or path of type included; a Scatter, Art or Pattern brush draws its art in place of the stroke's paint, an Art brush and the tiles of a Pattern brush that are not corner tiles only the type in their patterns and opacity masks) and the objects whose opacity mask uses it (in type that is not hidden or locked in that art), that are not hidden or locked, in a hidden or locked group or layer, or on a locked artboard; a pattern swatch or brush that nothing paints with, a graph design's art or a layer's mask selects nothing; with scope, only those on one of the artboards (as All on Active Artboard takes them: their bounds overlap it or their center is on it) or in one of the layers → {count}",
             has_doc,
             select_font
         ),
@@ -358,7 +358,7 @@ impl<'d> Brushes<'d> {
         let mut out = vec![];
         for brush in vectorcraft_brush::library(self.d) {
             for (number, art) in brush.numbered_art() {
-                if let Some(art) = brush.shown_art(self.d, art, &mut known) {
+                if let Some(art) = brush.shown_art(self.d, (number, art), &mut known) {
                     out.push((Tile::new(&brush, number), art));
                 }
             }
@@ -377,7 +377,21 @@ impl<'d> Brushes<'d> {
             n.id = NodeId(place);
             place += 1;
         });
-        brush.shown_art(self.d, &art, known)
+        brush.shown_art(self.d, (tile.number, &art), known)
+    }
+}
+
+/// Adds the ids of the text objects that `n` draws, also in opacity masks, to `out`. The members of a
+/// compound path draw nothing by themselves ([`drawing_children`]). Hidden and locked text counts.
+fn drawn_text_ids(n: &Node, out: &mut BTreeSet<u64>) {
+    if matches!(n.kind, NodeKind::Text(_)) {
+        out.insert(n.id.0);
+    }
+    if let Some(m) = n.extras().mask.as_deref() {
+        drawn_text_ids(&m.art, out);
+    }
+    for c in drawing_children(n) {
+        drawn_text_ids(c, out);
     }
 }
 
@@ -503,9 +517,7 @@ impl Resources {
             for mut tile in tiles.drain(..) {
                 if let Some(art) = brushes.shown_tile(&tile, &mut known) {
                     more.add(&art, brushes);
-                    let mut texts = vec![];
-                    art_texts(&art, true, &mut texts);
-                    tile.texts.extend(texts.into_iter().map(|(id, _, _)| id.0));
+                    drawn_text_ids(&art, &mut tile.texts);
                     if !tile.texts.is_empty() {
                         with_type.insert(tile);
                     }
@@ -6779,6 +6791,61 @@ mod tests {
         let change = json!({"from": {"family": "Source Serif 4"}, "to": {"family": "Source Sans 3"}, "selectionOnly": true});
         assert_eq!(s.execute("text.replaceFont", &change).unwrap(), json!({"runs": 1}));
         assert_eq!(brush_families(&s), [("Corners".to_string(), "Source Sans 3".to_string())]);
+    }
+
+    /// A Pattern brush draws the type in its corner tiles and not the type in its side tile. No stroke draws the
+    /// opacity mask of a compound path's member. Find and a change of the selection reach only the drawn type.
+    #[test]
+    fn find_font_reaches_the_type_in_corner_tiles_and_not_the_masks_of_compound_members() {
+        use vectorcraft_brush::{PatternBrush, Scatter};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let id = |r: &Value| NodeId(r["id"].as_u64().unwrap());
+        let texts = ["Inter", "Source Serif 4", "JetBrains Mono"]
+            .map(|font| id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": font})).unwrap()));
+        let bars = [10, 14].map(|x| id(&s.execute("shape.rectangle", &json!({"x": x, "y": 80, "width": 20, "height": 10})).unwrap()));
+        s.execute("select.set", &json!({"ids": bars.map(|bar| bar.0)})).unwrap();
+        let compound = id(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+        s.edit("Add brushes", |d, _| {
+            let [side, corner, mask] = texts.map(|text| Node::clone(d.node(text).unwrap()));
+            let mut shape = Node::clone(d.node(compound).unwrap());
+            let member = Arc::make_mut(&mut shape.children_mut().unwrap()[0]);
+            member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            let [side, corner] = [side, corner].map(|text| Node::group(d.alloc_id(), vec![Arc::new(shape.clone()), Arc::new(text)]));
+            let brushes = [
+                ("Copies", BrushKind::Scatter(Scatter { art: corner.clone(), ..Default::default() })),
+                ("Corners", BrushKind::Pattern(PatternBrush { side, outer_corner: Some(corner), ..Default::default() })),
+            ];
+            vectorcraft_brush::append(d, &brushes.map(|(name, kind)| Brush { name: name.into(), kind }));
+            Ok(())
+        })
+        .unwrap();
+        s.execute("edit.clear", &json!({"ids": [texts[0].0, texts[1].0, texts[2].0, compound.0]})).unwrap();
+
+        for name in ["Copies", "Corners"] {
+            let square = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 90, "height": 90})).unwrap());
+            s.execute("brush.apply", &json!({"name": name, "ids": [square.0]})).unwrap();
+            for (family, drawn) in [("Inter", 0), ("JetBrains Mono", 0), ("Source Serif 4", 1)] {
+                assert_eq!(s.execute("select.font", &json!({"family": family})).unwrap()["count"], drawn, "{name}: {family}");
+            }
+            s.execute("select.set", &json!({"ids": [square.0]})).unwrap();
+            assert_eq!(font_rows(&mut s, json!({"selectionOnly": true})), [("Source Serif 4".to_string(), 1, 1)], "{name}");
+            for (family, runs) in [("Inter", 0), ("JetBrains Mono", 0), ("Source Serif 4", 1)] {
+                let change = json!({"from": {"family": family}, "to": {"family": "Source Sans 3"}, "selectionOnly": true});
+                assert_eq!(s.execute("text.replaceFont", &change).unwrap(), json!({"runs": runs}), "{name}: {family}");
+            }
+            s.execute("edit.clear", &json!({"ids": [square.0]})).unwrap();
+        }
+        let families = [
+            ("Copies", "JetBrains Mono"),
+            ("Copies", "Source Sans 3"),
+            ("Corners", "JetBrains Mono"),
+            ("Corners", "Inter"),
+            ("Corners", "JetBrains Mono"),
+            ("Corners", "Source Sans 3"),
+        ];
+        assert_eq!(brush_families(&s), families.map(|(name, family)| (name.to_string(), family.to_string())));
     }
 
     /// Find Font and selection-scoped font changes follow a symbol instance to the brush its art uses.
