@@ -67,7 +67,7 @@ pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;
 pub use cmd::typecmd::can_create_outlines;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
-pub use cmd::{FONT_REFLOW_SELECTION_WARNING, KEPT_SHAPES, NOT_WRAPPED_AGAIN};
+pub use cmd::{FONT_REFLOW_SELECTION_WARNING, KEPT_SHAPES, NOT_WRAPPED_AGAIN, PASTE_NOT_CENTERED};
 pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use interaction::{ARTBOARD_OFF_DRAWING_AREA_ERR, OFF_DRAWING_AREA_ERR};
 pub use journal::Journal;
@@ -856,7 +856,9 @@ pub use command_sets::{
     DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, find_selects, journaled_file_query, only_finds, refreshes_fonts,
     waits_for_fonts, waits_for_plugin_loads, waits_for_tool_edit, writes_artwork,
 };
-pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, SourceFile, SourceStamp, WindowView};
+pub use doc_state::{
+    ContentStamp, DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, SourceFile, SourceStamp, WindowView,
+};
 #[cfg(test)]
 use history::history_budget_for;
 pub use history::{

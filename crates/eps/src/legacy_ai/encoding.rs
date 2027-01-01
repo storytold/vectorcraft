@@ -363,9 +363,8 @@ pub(super) fn language_id(tag: Option<&str>) -> Option<usize> {
 }
 
 /// Has type `t` settings that change only Japanese type and that the file is written without:
-/// Proportional Metrics, a paragraph's mojikumi, kinsoku and Regular burasagari, which
-/// [`bind_repeat`] has no value for, and a repeated character of the frame before
-/// ([`repeats_frame_before`])?
+/// Proportional Metrics, a paragraph's mojikumi and kinsoku, and Regular burasagari, which
+/// [`bind_repeat`] has no value for?
 fn lost_japanese_attributes(t: &TextObject) -> bool {
     let default = ParaStyle::default();
     let settings = |p: &ParaStyle| {
@@ -374,19 +373,7 @@ fn lost_japanese_attributes(t: &TextObject) -> bool {
             (p.kinsoku, p.kinsoku_set.clone(), p.kinsoku_type, p.bunri_kinshi),
         )
     };
-    t.runs.iter().any(|r| r.style.proportional_metrics)
-        || t.paragraph_styles().iter().any(|p| settings(p) != settings(&default))
-        || repeats_frame_before(t)
-}
-
-/// Does threaded type `t` start with a repeat mark that Kurikaeshi Moji Shori may draw as a
-/// character of the frame before ([`TextObject::first_para_lead`])? Each frame is written as a text
-/// object of its own, where no character comes before that mark.
-fn repeats_frame_before(t: &TextObject) -> bool {
-    t.first_para_continues
-        && t.first_para_lead.is_some()
-        && t.para_at(0).kurikaeshi_moji_shori
-        && t.runs.iter().find_map(|r| r.text.chars().next()).is_some_and(|c| matches!(c, '々' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ'))
+    t.runs.iter().any(|r| r.style.proportional_metrics) || t.paragraph_styles().iter().any(|p| settings(p) != settings(&default))
 }
 
 /// The operand of paragraph `p`'s `Ta`: 0 left, 1 center, 2 right, 3 justified with the last line on the

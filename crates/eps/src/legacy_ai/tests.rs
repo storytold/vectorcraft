@@ -4033,19 +4033,68 @@ fn japanese_type_settings_are_warned_as_left_out() {
     {
         assert!(!warned(&typed_in("Missingmincho", "日本", |t| t.set_paragraph_styles(vec![para]))));
     }
-    // A threaded frame is a text object of its own: a repeat mark that starts one has no character
-    // before it to be drawn as.
-    let threaded = |text: &str, continues: bool, on: bool| {
-        warned(&typed_in("Missingmincho", text, |t| {
-            t.first_para_lead = Some('日');
+}
+
+/// A frame of threaded type is a text object of its own in the file, which shows what the frame shows: the
+/// paragraph that goes on from the frame before has no first-line indent, and a repeat mark that starts the frame
+/// and is drawn as the character before it is written as that character.
+#[test]
+fn a_frame_of_a_thread_is_written_with_what_it_shows() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    use vectorcraft_text::test_fonts::{REPEAT_MARK_FAMILY, repeat_mark_font};
+    vectorcraft_text::FontDb::global().add_font(repeat_mark_font().unwrap());
+    let opened = |family: &str, text: &str, change: &dyn Fn(&mut TextObject)| {
+        let out = write(&typed_in(family, text, change));
+        assert!(!out.warnings.iter().any(|w| w == TYPE || w == TYPE_ATTRIBUTES), "{text}: {:?}", out.warnings);
+        texts(&crate::import(&out.bytes).unwrap().document).remove(0).1
+    };
+    let indents = |continues: bool| {
+        let t = opened("MissingSans", "The quick brown fox jumps over the lazy dog.\nSecond", &|t| {
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 90.0)) };
+            t.xf = Affine::IDENTITY;
+            t.set_paragraph_styles(vec![ParaStyle { first_line_indent: 30.0, left_indent: 6.0, ..ParaStyle::default() }; 2]);
+            t.first_para_continues = continues;
+        });
+        t.paragraph_styles().iter().map(|p| (p.first_line_indent, p.left_indent)).collect::<Vec<_>>()
+    };
+    assert_eq!(indents(true), [(0.0, 6.0), (30.0, 6.0)]);
+    assert_eq!(indents(false), [(30.0, 6.0); 2], "a story of its own");
+    let marked = |text: &str, continues: bool, on: bool| {
+        let t = opened(REPEAT_MARK_FAMILY, text, &|t| {
+            t.first_para_lead = Some('時');
             t.first_para_continues = continues;
             t.para.kurikaeshi_moji_shori = on;
-        }))
+        });
+        t.plain_text()
     };
-    assert!(threaded("々本", true, true));
-    assert!(!threaded("々本", true, false), "the mark is drawn as it is");
-    assert!(!threaded("々本", false, true), "a paragraph of its own");
-    assert!(!threaded("日々", true, true), "the character before the mark is in the frame");
+    assert_eq!(marked("々あ", true, true), "時あ");
+    assert_eq!(marked("々あ", true, false), "々あ", "the mark is drawn as it is");
+    assert_eq!(marked("々あ", false, true), "々あ", "a paragraph of its own");
+    assert_eq!(marked("時々", true, true), "時々", "the character before the mark is in the frame");
+}
+
+/// The outlines of a frame of threaded type are those of the frame, not of the type that a text object holds in
+/// its place: a rule that keeps 時 from the end of a line doesn't hold for a repeat mark that is drawn as 時.
+#[test]
+fn an_outlined_frame_of_a_thread_keeps_its_lines() {
+    use vectorcraft_text::test_fonts::{REPEAT_MARK_FAMILY, repeat_mark_font};
+    vectorcraft_text::FontDb::global().add_font(repeat_mark_font().unwrap());
+    let set = vectorcraft_doc::KinsokuSet { name: "Custom".into(), cannot_start: vec!['あ'], cannot_end: vec!['時'], ..Default::default() };
+    let set = Arc::new(set);
+    let outlined = |text: &str, continues: bool| {
+        let doc = typed_in(REPEAT_MARK_FAMILY, text, |t| {
+            // Four of the characters fit in a line, and five do not.
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 90.0)) };
+            t.xf = Affine::IDENTITY;
+            t.para.kinsoku_set = Some(set.clone());
+            t.para.kurikaeshi_moji_shori = true;
+            t.first_para_continues = continues;
+            t.first_para_lead = continues.then_some('時');
+        });
+        let o = LegacyAiOptions { outline_text: true, created: Some(0), ..LegacyAiOptions::default() };
+        String::from_utf8(write_with(&doc, o).bytes).unwrap()
+    };
+    assert_eq!(outlined("々すあああ", true), outlined("時\u{2028}すあああ", false));
 }
 
 /// A paragraph's Burasagari and Kurikaeshi Moji Shori.

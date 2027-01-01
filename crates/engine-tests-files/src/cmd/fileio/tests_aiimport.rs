@@ -2280,6 +2280,29 @@ fn the_pdf_parts_pages_go_on_their_artboards_when_its_type_opens_as_outlines() {
     }
 }
 
+/// A `.ai` that opens from its PDF part has the swatches, color groups, variables and data sets of its editing
+/// data, also when its type comes in as the outlines that the default for a `.ai` asks for.
+#[test]
+fn the_pdf_part_keeps_the_files_swatches_and_variables_when_its_type_opens_as_outlines() {
+    let palette = "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0 1 1 1 Xa\n(White)\nPc\n1 (Inks) 1 Pg\n0.06 0.98 1 0 (Red ink) 0 x\n(Red ink)\nPc\nPB\n\
+                   %AI5_EndPalette\n";
+    let library = ai::variable_library(&["Name"], &["Set"]);
+    let body = format!("{palette}{library}{}", ai::layer("Art", "/SymbolInstance :\n(Dot) /SymbolRef ,\n;\n"));
+    let file = ai::ai(&compressed(ai::editing_data(200.0, 100.0, &body).as_bytes()), SQUARE_AND_TYPE);
+    for (params, texts) in [(json!({}), 1), (json!({"textAsDefault": "outlines", "textAsDefaultForAi": true}), 0)] {
+        let mut s = Session::new();
+        let r = open(&mut s, "library.ai", &file, params.clone()).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let mut found = 0;
+        doc.walk(|n| found += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        assert_eq!(found, texts, "{params}: {r}");
+        assert_eq!(doc.swatch_groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Inks"], "{params}: {r}");
+        assert!(doc.swatch("Red ink").is_some_and(|ink| ink.spot), "{params}: {r}");
+        assert_eq!(doc.variables.variables.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["Name"], "{params}: {r}");
+        assert_eq!(doc.variables.datasets.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Set"], "{params}: {r}");
+    }
+}
+
 /// Type with Crop Marks and a Transform that copies it opens from a `.ai` save's editing copy as its
 /// copies,and a data set changes the text of each, as it changes what the effect draws.
 #[test]
