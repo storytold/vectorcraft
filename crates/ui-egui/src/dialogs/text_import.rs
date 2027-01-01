@@ -339,4 +339,17 @@ mod tests {
         host::confirm(&mut app, KIND).unwrap();
         assert_eq!(placed_text(&app).as_deref(), Some("words"));
     }
+
+    /// A saved step of `file.place` with a key that the command does not take asks for the options when it is played, and
+    /// OK places the text.
+    #[test]
+    fn ok_places_the_text_of_a_played_step_with_an_old_key() {
+        let mut app = host::app();
+        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        let text = vectorcraft_format::base64_encode(b"words");
+        app.replay("file.place", json!({"name": "notes.txt", "dataBase64": text, "lnk": false})).unwrap();
+        assert!(host::is_open(&app, KIND));
+        host::confirm(&mut app, KIND).unwrap();
+        assert_eq!(placed_text(&app).as_deref(), Some("words"));
+    }
 }

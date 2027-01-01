@@ -490,7 +490,7 @@ pub(crate) enum Opened {
         /// The only document a dialog with an explicit target can filter.
         doc: Option<u64>,
         /// The files a person chose in it, when it has file rows.
-        files: Option<FileRows>,
+        files: Option<Box<FileRows>>,
     },
     /// A generator's parameters: for new generated art (`edit` is `None`), or for drawing the
     /// generated art object `edit` names again. `serial` is the installation ([`Plugin::serial`])
@@ -1018,7 +1018,7 @@ fn open_filter(
         ids,
         use_selection,
         doc,
-        files,
+        files: files.map(Box::new),
     };
     app.plugin_dialog = Some(PluginDialog { id, kind, presets });
     Ok(())

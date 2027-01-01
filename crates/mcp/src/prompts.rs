@@ -594,7 +594,7 @@ pub fn complete(b: &mut dyn Backend, params: &Value) -> Value {
     let typed = params.get("argument").and_then(|a| a.get("value")).and_then(Value::as_str).unwrap_or("");
     let name = params.get("argument").and_then(|a| a.get("name")).and_then(Value::as_str).unwrap_or("");
 
-    // Rank by prefix first (what the user is typing), then by substring.
+    // The values that start with what the user typed, or those that contain it when none does.
     let needle = typed.to_lowercase();
     let (mut starting, mut containing) = (Matches::default(), Matches::default());
     let mut take = |value: &str| {

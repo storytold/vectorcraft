@@ -2066,12 +2066,13 @@ write root. The command does not change the document, and it is not available in
 ### Completions
 
 `completion/complete` answers for a prompt argument (`ref/prompt`) or a template variable
-(`ref/resource`), ranked by prefix and then by substring, capped at 100 values with `total` and
-`hasMore`. The values are read from the live catalogues, so they follow the app: `formats` suggests
-what the engine writes, `preset` the Image Trace presets, `effect` the effect ids, `{id}` the ids
-of its template (the layers and objects in the document, every command, or every effect), `{name}`
-the document's swatch names. `total` counts every value that matches, also those past the first 100.
-An unknown reference comes back empty rather than as an error, since a completion is asked for
+(`ref/resource`) with the values that start with the typed text or, when none does, with those that
+contain it, capped at 100 values with `total` and `hasMore`. The values are read from the live
+catalogues, so they follow the app: `formats` suggests what the engine writes, `preset` the Image
+Trace presets, `effect` the effect ids, `{id}` the ids of its template (the layers and objects in the
+document, every command, or every effect), `{name}` the document's swatch names. `total` also counts
+the values past the first 100. While a value starts with the typed text, `total` leaves out the
+values that only contain it. An unknown reference comes back empty rather than as an error, since a completion is asked for
 mid-typing.
 
 ### Logging
@@ -23009,8 +23010,9 @@ Placement does not trim composite font or character set names as `type.composite
 
 `file.place.info` describes a file without placing it, read with the same import options as `file.place` (`page`,
 `crop`, `textAs`, `embeddedFonts`, `text`, `dxf`, `importer`, `params` and the others its params text names). For an
-HP-GL plot, give it the `at`, `rect` or `replace` of the placement too: `file.place` leaves out the pages that would pass
-the canvas edge there. `image.info` reports a placed image's link, colour mode and
+HP-GL plot, give it the `at` or `rect` of the placement too. `file.place` leaves out the pages that would pass the canvas
+edge at `at`, and with `rect` it keeps every page. With `replace`, `file.place.info` lists every page, and `file.place`
+can still leave out those that would pass the canvas edge where the replaced object is. `image.info` reports a placed image's link, colour mode and
 effective ppi. `file.place.queue` loads the place cursor (the `place` tool) with several files: headless, drive it
 with `pointer_gesture` (a click places at 100% with the top-left corner there, except an HP-GL plot is centered
 where its queued box would be, with pages left out from the first that would pass the canvas edge and a warning;

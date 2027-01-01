@@ -397,7 +397,7 @@ fn place_takes_a_file_or_a_list_of_files() {
 }
 
 /// A misspelled key of `file.place` is refused before the app asks for a file, opens a dialog or places the file. A saved
-/// step that is played keeps the key.
+/// step with such a key still places its file when it is played.
 #[test]
 fn place_refuses_a_misspelled_key_before_a_dialog_opens() {
     let mut app = app();

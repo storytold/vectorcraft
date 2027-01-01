@@ -315,8 +315,14 @@ pub(crate) fn engine_params(p: &Value) -> Value {
     p
 }
 
-/// Refuses a key of `p` that `file.place` takes neither in the app nor in the engine, before a dialog opens. As in the
-/// engine, a saved step that is played keeps a key that the command does not read.
+/// Whether `file.place` takes `key`, in the app or in the engine.
+fn takes_key(key: &str) -> bool {
+    let doc = vectorcraft_engine::find_command("file.place").map(|spec| spec.params);
+    APP_PARAMS.contains(&key) || doc.is_none_or(|doc| vectorcraft_engine::cmd::params::takes_key(doc, key))
+}
+
+/// Refuses a key of `p` that `file.place` takes neither in the app nor in the engine, before a dialog opens. A saved step
+/// that is played is not refused. [`place_file_in`] leaves such a key out of it.
 fn check_place_keys(app: &VectorcraftApp, p: &Value) -> Result<(), String> {
     let Some(spec) = vectorcraft_engine::find_command("file.place").filter(|_| !app.session.replaying()) else { return Ok(()) };
     let given = p.as_object().into_iter().flat_map(|given| given.keys()).filter(|key| !APP_PARAMS.contains(&key.as_str()));
@@ -340,6 +346,11 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
     let mut p = p.clone();
     let mut set_aside = None;
     if let Some(o) = p.as_object_mut() {
+        // The OK of an import options dialog places the file when the saved step that opened it has been played. Its
+        // params are then checked as those of any other run.
+        if app.session.replaying() {
+            o.retain(|key, _| takes_key(key));
+        }
         o.remove("showImportOptions");
         // The engine's `file.place` takes one file.
         o.remove("paths");
