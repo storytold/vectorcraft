@@ -304,8 +304,8 @@ pub(super) struct Held<'a> {
 impl<'a> Held<'a> {
     /// Puts `part` on the last line `l` when it continues the line: in the line's font, or, while the
     /// line is not settled, in the first of its [other fonts](Self::other_faces) that they make a line in.
-    /// Whether it does. An exact match on a line of exact matches takes its first glyph that fits there
-    /// ([`super::join`]).
+    /// Whether it does. An exact match takes its first glyph that fits the line ([`super::join`]), unless
+    /// the shapes that are not settled include a near-matched one.
     pub(super) fn join(&mut self, l: &mut Line, part: Part<'a>, choice: &Choice) -> bool {
         if !part.is_near() && !self.parts.iter().any(Part::is_near) {
             let voted = choice.votes.first(part.matches.iter());
@@ -352,8 +352,8 @@ impl<'a> Held<'a> {
             return false;
         }
         let face = l.face.id();
-        let cut_short = |face| part.is_cut_short_in(face) || self.parts.iter().any(|p| p.is_cut_short_in(face));
-        let follows = |face| {
+        let cut_short = |face: u32| part.is_cut_short_in(face) || self.parts.iter().any(|p| p.is_cut_short_in(face));
+        let follows = |face: u32| {
             self.parts.first().is_some_and(|first| {
                 part.matches
                     .iter()
@@ -400,7 +400,12 @@ impl<'a> Held<'a> {
         let known = poses.len();
         poses.extend(self.parts.iter().skip(known).map(|p| p.poses_in(face)));
         poses.push(next);
-        let Some(glyphs) = choice.closest_line(&poses, l.slack) else { return false };
+        let Some(glyphs) = choice.closest_line(&poses, l.slack) else {
+            // The shapes of the line are not looked up in that font again.
+            poses.pop();
+            self.poses.insert(face, poses);
+            return false;
+        };
         let ids = self.parts.iter().map(|p| p.pc.id).chain([part.pc.id]);
         let mut placed = ids.zip(glyphs.iter().copied());
         let Some((id, m)) = placed.next() else { return false };

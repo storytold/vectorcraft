@@ -204,6 +204,19 @@ fn a_bar_is_compared_once_with_the_font_most_letters_fit() {
     let (alone, once) = spent(&shapes[..1]);
     assert!(alone == "I Bold" && once > 0, "{alone}, {once} comparisons");
     assert_eq!(spent(&shapes), ("IT Bold".to_string(), once));
+
+    // The bar with sixteen matches in that style, which can leave others out, then a bar that continues it in the other
+    // style alone, and a bold T that continues neither.
+    let end = Point::new(1.2 * SIZE, 0.0);
+    let mut matches: Vec<GlyphMatch> = "|ABCDEFGHJKLMNOP".chars().map(|ch| near(&bold, ch, start, 0.0)).collect();
+    matches.push(near(&regular, 'I', start, 0.0));
+    let lower = near(&bold, '|', after + Vec2::new(0.0, SIZE), 0.0);
+    let between = [
+        (bar(&bold, start), matches),
+        (bar(&bold, after), vec![lower, near(&regular, 'I', after, 0.0)]),
+        (drawn(&bold, 'T', end), vec![near(&bold, 'T', end, 0.0)]),
+    ];
+    assert_eq!(spent(&between), ("II Regular, T Bold".to_string(), once));
 }
 
 #[test]
@@ -288,11 +301,11 @@ fn a_shape_that_is_a_mark_on_its_line_keeps_its_other_character() {
 fn the_letter_after_a_bar_tells_which_glyph_the_bar_is() {
     let bold = sans("Bold");
     // The glyphs that the bar fits, each with its turn, the turn of the T after it, and the line they make.
-    let rows: [(&[(char, f64)], f64, &str); _] = [
-        (&[('-', 90.0), ('I', 0.0)], 0.0, "IT"),
-        (&[('I', 90.0), ('-', 0.0)], 0.0, "-T"),
-        (&[('-', 120.0), ('I', 30.0)], 30.0, "IT"),
-        (&[('I', -60.0), ('-', 30.0)], 30.0, "-T"),
+    let rows = [
+        ([('-', 90.0), ('I', 0.0)], 0.0_f64, "IT"),
+        ([('I', 90.0), ('-', 0.0)], 0.0, "-T"),
+        ([('-', 120.0), ('I', 30.0)], 30.0, "IT"),
+        ([('I', -60.0), ('-', 30.0)], 30.0, "-T"),
     ];
     for (bar, turn, text) in rows {
         let after = Point::ORIGIN + Vec2::from_angle(turn.to_radians()) * (0.3 * SIZE);
