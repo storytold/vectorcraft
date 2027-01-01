@@ -988,6 +988,9 @@ pub struct UiState {
     /// The status text and its individual command warnings, kept for localization at draw time.
     #[serde(skip)]
     pub(crate) status_command_warnings: Option<(String, Vec<String>)>,
+    /// The status text and the sentences it is made of, kept for localization at draw time.
+    #[serde(skip)]
+    pub(crate) status_sentences: Option<(String, Vec<String>)>,
     /// The start's notices, drawn before the messages of the files it opens and the scripts it runs
     /// ([`crate::start_notices`]). Not saved.
     #[serde(skip)]
@@ -2020,6 +2023,7 @@ impl Default for UiState {
             find_action: None,
             status_notes: None,
             status_command_warnings: None,
+            status_sentences: None,
             start_notices: None,
             status_print_parts: None,
             status_reveal_error: None,

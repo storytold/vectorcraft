@@ -85,20 +85,27 @@ fn sources(
     })
 }
 
-/// Status messages that catalogs have as a plain row. The status bar looks for a `@msg` row, so
+/// Status messages that catalogs have as a plain row. [`msg`] finds the plain row of a message without values, but a
+/// template with `{name}` placeholders, and a message inside another one, need a `@msg` row, so
 /// [`with_status_rows`] adds one with the plain row's translation. A text can leave this list when
 /// each catalog with its plain row also has its `@msg` row.
 const STATUS_ROWS: &[&str] = &[
     "A file dialog is open: choose there first",
     "A linked color swatch can only be applied in its own document.",
     "An artboard selected when the dialog opened was removed.",
+    "Asset exports would write the same file: {path}. Rename an asset or use subfolders.",
+    "Characters added: {count}",
+    "Characters added: {count}. Check their outlines before you export: {characters}",
+    "Characters added: {count}. They could not be checked: {reason}",
     "Choose the command again after Undo, Redo or a canceled edit.",
+    "Closing Cut asked the send to stop when {sent} of {total} bytes had been confirmed.",
     "Copied finding",
     "Couldn't get the list of Language packs: {error}",
     "Couldn't install the {language} Language pack: {error}",
     "Couldn't remove the {language} Language pack: {error}",
     "Define Grid can only change the document where it was opened.",
     "Document Setup can only change the document where it was opened.",
+    "Export outputs would write the same file: {path}. Choose a different destination.",
     "Finish the active edit before confirming.",
     "Finish the active edit first.",
     "Inserted {base} (U+{code}) instead of a presentation form: the font joins it to its neighbors by position.",
@@ -114,6 +121,7 @@ const STATUS_ROWS: &[&str] = &[
     "Package can only save and collect the document where it was opened.",
     "Plug-ins loaded on retry: {loaded} of {count}",
     "Rearrange Artboards can only change the document where it was opened.",
+    "Recolored without linking to swatches that are gone: {names}",
     "Relink can only change links in the document where it was opened.",
     "Reopen Apply SVG Filter after reverting the drawing",
     "Reopen Document Setup after reverting the drawing.",
@@ -124,6 +132,8 @@ const STATUS_ROWS: &[&str] = &[
     "Return to the original drawing to edit its brush",
     "Return to the original drawing to export it",
     "Saved names can only be edited in the document this dialog was opened for.",
+    "Sending stopped with {sent} of {total} bytes confirmed.",
+    "Sent {bytes} bytes.",
     "Some affected artwork could not be selected. Unlock it or its artboard, or leave isolation mode, then try again.",
     "The 3D effect changed while the Color Picker was open. Open it again to continue.",
     "The Recolor Artwork rows changed while the Color Picker was open",
@@ -155,8 +165,13 @@ const STATUS_ROWS: &[&str] = &[
     "Updating the centerline preview…",
     "no data set to edit",
     "no data set to rename",
+    "no such asset {id}",
     "no variable to rename",
     "{glyph} is a glyph of {font}, not of the font the selected text is set in ({text_font}).",
+    "{key} is already assigned to action {name}",
+    "{key} is already assigned to {name}",
+    "“{name}” is already in use. Choose another name or change the save options.",
+    "“{name}” is too long. Choose another name or change the save options.",
 ];
 
 /// `text`, a catalog, with a `@msg` row for each text of [`STATUS_ROWS`] that has only a plain row.
@@ -736,7 +751,8 @@ pub fn numbered_label(lang: Lang, s: &str) -> Cow<'_, str> {
 /// `the default printer`. A part that starts with `{` is translated only when it is a whole message
 /// with an exact entry. A part that starts with `[` is translated when it has an exact entry, such as
 /// `[x, y] (two numbers)`, or when it fits a template that starts with `[` and an index of digits,
-/// such as an effect's refusal ``[0] `id`: {why}``. The code that starts an error for a client that reads
+/// such as an effect's refusal ``[0] `id`: {why}``. The caption of a dialog's field at the start of a message, such as
+/// `Size must be a number`, shows by its plain row ([`field_caption`]). The code that starts an error for a client that reads
 /// it ([`READ_ONLY_LOCATION`], [`CHANGED_ON_DISK`]) is left out.
 pub fn message(lang: Lang, s: &str) -> String {
     message_in(i18n(), lang, s)
@@ -759,6 +775,7 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
     // The hook sees only values that are not between quotes; a quoted value stays as written.
     catalog.message_with(lang, s, &|m, key, value| match key {
         key if key != "n" && lists_unread_kinds(m.english) => unread_kinds(catalog, lang, value, m.captures.iter().any(|(name, _)| *name == "n")),
+        key if names_field(m.english, key, value) => Some(field_caption(catalog, lang, value)),
         "kinds" => left_out_kinds(lang, s, m.captures),
         "lost" if TEXT_ITEM_LOSS_WARNINGS.contains(&m.english) => text_item_losses(catalog, lang, value),
         "first" if crate::sysclip::PASTED_WITH_LOSSES.contains(&m.english) => Some(note_in(catalog, lang, value)),
@@ -790,8 +807,8 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
             (!value.strip_suffix(" files").is_some_and(|count| count.parse::<usize>().is_ok())).then(|| value.to_string())
         }
         "e" | "error" | "why" => script_file_message(lang, value),
-        "file" | "folder" | "font" | "fonts" | "glyph" | "ident" | "name" | "names" | "path" | "script" | "specifier" | "text_font" | "title"
-        | "workspace" => Some(value.to_string()),
+        "characters" | "file" | "folder" | "font" | "fonts" | "glyph" | "ident" | "name" | "names" | "path" | "script" | "specifier"
+        | "text_font" | "title" | "workspace" => Some(value.to_string()),
         "language" if m.english.contains(" Language pack") => Some(pack_language(catalog, lang, value)),
         "from" if m.english == "no preset named {from}" => Some(value.to_string()),
         "new" if m.english == "{what} named {new} already exists" => Some(value.to_string()),
@@ -805,6 +822,20 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
         "to" => Some(i18n().message_exact(lang, value).unwrap_or_else(|| value.to_string())),
         _ => None,
     })
+}
+
+/// Whether the placeholder `key` of `template` holds the caption of a dialog's field: the template starts with it, as
+/// `{label} must be a number` does, and `value` starts with a capital letter. A parameter's name, such as `dx`, does not.
+fn names_field(template: &str, key: &str, value: &str) -> bool {
+    let after = template.strip_prefix('{').and_then(|rest| rest.strip_prefix(key));
+    after.is_some_and(|after| after.starts_with("} must be ")) && value.starts_with(char::is_uppercase)
+}
+
+/// The caption of a dialog's field in `lang` by its plain row, or by the row that ends with a colon, which is left out.
+/// A caption that the catalog has neither row for stays as it is.
+fn field_caption(catalog: &I18n, lang: Lang, caption: &str) -> String {
+    let row = |text: &str| catalog.get(lang, "", text).map(|shown| vectorcraft_ui_dialogs::para_style_options::caption(shown).to_owned());
+    row(caption).or_else(|| row(&format!("{caption}:"))).unwrap_or_else(|| caption.to_owned())
 }
 
 /// The language that a message about a Language pack names, `Hindi` or `Hindi (हिन्दी)`, with the name of the document
@@ -1169,9 +1200,10 @@ fn remembered(key: &[&str], make: impl FnOnce(Lang) -> String) -> String {
     remembered_in(&LAST, key, make)
 }
 
-/// [`message`] in the current language, remembering the last answer.
+/// A status or error message of the app in the current language, remembering the last answer: its exact message row, else
+/// its plain row, else its [`message`].
 pub fn msg(s: &str) -> String {
-    remembered(&[s], |lang| message(lang, s))
+    remembered(&[s], |lang| note(lang, s))
 }
 
 /// What a dialog shows in the current language for `why`, the English reason of a refusal: the plain row of a text of
@@ -1190,18 +1222,39 @@ pub(crate) fn msg_job(name: &str) -> String {
 /// Translate each command warning before joining them for display.
 pub(crate) fn msg_list(warnings: &[String]) -> String {
     static LAST: LastMessage = Mutex::new(None);
-    remembered_in(&LAST, warnings, |lang| warnings.iter().map(|warning| message(lang, warning)).collect::<Vec<_>>().join("; "))
+    remembered_in(&LAST, warnings, |lang| warnings.iter().map(|warning| note(lang, warning)).collect::<Vec<_>>().join("; "))
+}
+
+/// Translate each of `parts` before putting them one after the other as [`sentences`] does.
+pub(crate) fn msg_sentences(parts: &[String]) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, parts, |lang| sentences(parts.iter().map(|part| note(lang, part))))
+}
+
+/// `parts` as sentences one after the other, with a period after each one before the last that has no mark at its end.
+pub(crate) fn sentences(parts: impl IntoIterator<Item = String>) -> String {
+    let mut text = String::new();
+    for part in parts {
+        if !text.is_empty() {
+            if !text.ends_with(['.', '!', '?', '…', '。', '！', '？', '।', '۔', '؟', '።', '។', '။']) {
+                text.push('.');
+            }
+            text.push(' ');
+        }
+        text.push_str(&part);
+    }
+    text
 }
 
 /// Translate a print receipt and each warning it shows before joining them for display.
 pub(crate) fn msg_print_parts(parts: &[String]) -> String {
     static LAST: LastMessage = Mutex::new(None);
-    remembered_in(&LAST, parts, |lang| parts.iter().map(|part| message(lang, part)).collect::<Vec<_>>().join(" — "))
+    remembered_in(&LAST, parts, |lang| parts.iter().map(|part| note(lang, part)).collect::<Vec<_>>().join(" — "))
 }
 
 /// Translate an export status and its file-manager error with one status-bar cache entry.
 pub(crate) fn msg_with_reveal_error(status: &str, error: &str) -> String {
-    remembered(&[status, error], |lang| format!("{} ({})", message(lang, status), message(lang, error)))
+    remembered(&[status, error], |lang| format!("{} ({})", note(lang, status), note(lang, error)))
 }
 
 /// Translate a Create Font error for the status bar as the window does, on one line.

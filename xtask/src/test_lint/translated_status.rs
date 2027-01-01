@@ -6,7 +6,7 @@
 //! another text in each language, and the message stays in the old language after the language is changed.
 //!
 //! In the code of the interface and the apps that ships, the rule reports a `tl!`, an `i18n::msg(…)` and the other
-//! functions of [`TRANSLATORS`] in the argument of `.status(…)` and `.status_first(…)` of the app, or in the value of
+//! functions of [`TRANSLATORS`] in the argument of `.status(…)` and the other [`SETTERS`] of the app, or in the value of
 //! `ui.status`. It follows a local that is the whole argument into its `let` or its `let Some(…)`, a parameter that is
 //! the whole argument into the calls of its function in the same file, and a call of a function of the same file into
 //! the texts that the function returns.
@@ -16,7 +16,8 @@
 //! `open_held_with`, at the callback that a function returns as a `HeldOk`, at the reason of `app.refusal(id, why)`, and
 //! at the value whose error a closure, a `match` arm or an `if let` calls `why`. From there it goes through the functions
 //! and the methods of the same file that are called and return a `Result`, and it reads the errors that they make: the
-//! argument of each `Err(…)`, `ok_or(…)`, `ok_or_else(…)` and `map_err(…)`.
+//! argument of each `Err(…)`, `ok_or(…)`, `ok_or_else(…)` and `map_err(…)`. A parameter in such an error has the
+//! arguments of the calls on this way alone, and not those of another caller.
 //!
 //! The rule does not report:
 //!
@@ -25,23 +26,24 @@
 //! - a field with another path than `ui.status`, because the code that draws it can expect the translation;
 //! - a status message from a method, from a function in another file, or from a function that returns a `Result`;
 //! - a reason from a function in another file, from a method whose name two types of the file have, or from a call whose
-//!   error is left out, as in `check(app).is_ok()`, or only shown, as in `if let Err(why) = check(app) { app.show(why); }`.
+//!   error is left out, as in `check(app).is_ok()`, also through a local that holds the result, or only shown, as in `if let Err(why) = check(app) { app.show(why); }`.
 
 use std::collections::BTreeMap;
 
 use super::flow::{
-    Callable, Source, Span, arguments, bare, binding, callables, called, calls_of, code_of, holder, in_async_block, is_method, path_start, receiver,
-    std_drop, unborrowed, unnamed,
+    Callable, Source, Span, arguments, bare, binding, callables, called, calls_of, code_of, holder, in_async_block, is_method, path_start, plain_let,
+    receiver, std_drop, unborrowed, unnamed,
 };
 use super::loops::{is_word, shipped};
 use super::name_scopes::binders;
 use super::{
     File, Hit, Rule, block_tail_start, calls_at, closure_body_start, closure_params_end, conditional_let, contains, enclosing_open, is_assignment,
-    is_ident, let_body, let_pattern_end, loop_body, matching, norm, plain_local, skip_turbofish, skip_ws, statement_end, top_level_at, words,
+    is_ident, let_body, let_pattern_end, loop_body, matching, norm, plain_local, skip_turbofish, skip_ws, statement_end, statement_start,
+    top_level_at, words,
 };
 
 /// The methods of the app that store a status message.
-const SETTERS: &[&str] = &["status", "status_first"];
+const SETTERS: &[&str] = &["status", "status_first", "status_with_command_warnings", "status_with_sentences"];
 
 /// The methods that give a `Result` the error that their argument makes.
 const ERROR_METHODS: &[&str] = &["map_err", "ok_or", "ok_or_else"];
@@ -102,6 +104,13 @@ type Run = (Span, Option<usize>);
 
 /// A call from one run to another: its place, and the indexes of the run that it is in and of the run that it starts.
 type Way = (usize, usize, usize);
+
+/// The code that the OK of a dialog runs, and the calls that lead from one part of it to another.
+#[derive(Clone, Copy)]
+struct Reached<'a> {
+    runs: &'a [Run],
+    ways: &'a [Way],
+}
 
 /// The code of a file that ships, and its functions.
 struct Code<'a> {
@@ -268,7 +277,7 @@ impl Code<'_> {
     /// as its places: where it is translated, where it is passed on and made an error, each call that leads there, and
     /// `at`, where a dialog gets the code.
     fn errors(&self, first: Vec<Run>, at: usize) -> Vec<Vec<usize>> {
-        let (mut runs, mut ways, mut found) = (first, vec![], vec![]);
+        let (mut runs, mut ways, mut made) = (first, vec![], vec![]);
         let mut next = 0;
         while let Some(&(code, own)) = runs.get(next) {
             // A closure with a name runs where it is called.
@@ -277,9 +286,7 @@ impl Code<'_> {
             let errors = words(self.m, b"Err", code.0, code.1).into_iter().filter(|&at| here(at) && !is_pattern(self.m, at));
             let changed = calls.iter().filter(|(_, name, method)| *method && ERROR_METHODS.contains(&name.as_str())).map(|(at, ..)| *at);
             let given = errors.chain(changed).filter(|&at| !drops_error(self.file, self.m, &self.all, at));
-            for (at, error) in given.filter_map(|at| Some((at, *arguments(self.m, at).first()?))) {
-                found.extend(self.translated(error, at, &[]).into_iter().map(|places| (next, [places, vec![at]].concat())));
-            }
+            made.extend(given.filter_map(|at| Some((next, at, *arguments(self.m, at).first()?))));
             for (at, name, method) in &calls {
                 for callee in self.fallible(*at, name, *method) {
                     let run: Run = (code_of(self.m, &self.all[callee]), Some(callee));
@@ -292,7 +299,21 @@ impl Code<'_> {
             }
             next += 1;
         }
-        found.into_iter().map(|(run, places)| [places, calls_to(&ways, run), vec![at]].concat()).collect()
+        // Only now every call that the dialog's code makes is known.
+        let reached = Reached { runs: &runs, ways: &ways };
+        let texts = |(run, made, error): (usize, usize, Span)| {
+            let places = self.translated_from(error, made, &[], reached).into_iter();
+            places.map(|places| [places, vec![made], calls_to(&ways, run), vec![at]].concat()).collect::<Vec<_>>()
+        };
+        made.into_iter().flat_map(texts).collect()
+    }
+
+    /// Whether the code of a dialog makes the call of `callee` at `call`. A function that the code of no dialog runs, or
+    /// that only holds a part of that code, takes what each of its callers gives it.
+    fn is_reached(&self, callee: usize, call: usize, reached: Reached) -> bool {
+        let whole = code_of(self.m, &self.all[callee]);
+        let mut runs = reached.runs.iter().filter(|(_, own)| *own == Some(callee)).peekable();
+        runs.peek().is_none() || runs.any(|&(code, _)| code != whole) || reached.ways.iter().any(|&(at, ..)| at == call)
     }
 
     /// The functions of the file that the call of `name` at `at` runs and that return a `Result` whose error the call gives
@@ -315,6 +336,12 @@ impl Code<'_> {
     /// where it is passed on. `span` is read as the value of the local that it names, as that argument of each call of
     /// the function whose parameter it names, or as an expression. `way` is what has been followed up to here.
     fn translated(&self, span: Span, at: usize, way: &[Step]) -> Vec<Vec<usize>> {
+        self.translated_from(span, at, way, Reached { runs: &[], ways: &[] })
+    }
+
+    /// [`Code::translated`] in the code of a dialog: a parameter of a function that this code runs is read as the argument
+    /// of the calls in `reached` alone.
+    fn translated_from(&self, span: Span, at: usize, way: &[Step], reached: Reached) -> Vec<Vec<usize>> {
         let (from, to) = unborrowed(self.m, span);
         let text = norm(&self.m[from..to]);
         let name = uncopied(&text);
@@ -325,14 +352,14 @@ impl Code<'_> {
             _ => None,
         };
         if let Some(value) = value.filter(|value| value.0 < at) {
-            return passed_on(self.translated(value, value.0, way), value.0);
+            return passed_on(self.translated_from(value, value.0, way, reached), value.0);
         }
         match bound {
             Some((_, Some(Source::Param(callee, index)))) if !way.contains(&(callee, Some(index))) => {
                 let way = [way, [(callee, Some(index))].as_slice()].concat();
-                let calls = calls_of(self.file, &self.all, callee).into_iter();
+                let calls = calls_of(self.file, &self.all, callee).into_iter().filter(|(call, _)| self.is_reached(callee, *call, reached));
                 let given = calls.filter_map(|(call, arguments)| Some((call, *arguments.get(index)?)));
-                given.flat_map(|(call, text)| passed_on(self.translated(text, call, &way), call)).collect()
+                given.flat_map(|(call, text)| passed_on(self.translated_from(text, call, &way, reached), call)).collect()
             }
             _ => Some(self.in_expression((from, to), way)).filter(|places| !places.is_empty()).into_iter().collect(),
         }
@@ -502,27 +529,62 @@ fn is_pattern(m: &[u8], at: usize) -> bool {
 
 /// Whether the code around the call at `at` leaves the error of its `Result` out: a method after it, as in
 /// `check(app).is_ok()` and `check(app).map(drop).map_err(|_| "Busy")`, a `drop` around it, or what reads it
-/// ([`reads_no_error`]).
+/// ([`reads_no_error`], [`stored_without_error`]).
 fn drops_error(file: &File, m: &[u8], all: &[Callable], at: usize) -> bool {
+    let Some(end) = call_end(m, at) else { return false };
+    let from = if m[..at].trim_ascii_end().ends_with(b".") { receiver(m, at).0 } else { path_start(m, at) };
+    leaves_error(file, m, all, (from, end))
+}
+
+/// Where the call whose name starts at `at` ends.
+fn call_end(m: &[u8], at: usize) -> Option<usize> {
+    let end = at + m[at..].iter().take_while(|&&c| is_ident(c)).count();
+    matching(m, skip_turbofish(m, skip_ws(m, end))).map(|close| close + 1)
+}
+
+/// [`drops_error`] for the `Result` at `from..end`: a call, or a local that holds the result of one.
+fn leaves_error(file: &File, m: &[u8], all: &[Callable], (from, mut end): Span) -> bool {
     let is_one = |method: usize, names: &[&str]| names.iter().any(|name| is_word(m, method, name.as_bytes()));
     let ignored = |method: usize| {
         let pipe = arguments(m, method).first().and_then(|&(from, _)| closure_pipe(m, from));
         pipe.is_some_and(|pipe| is_word(m, skip_ws(m, pipe + 1), b"_"))
     };
-    let mut call = at;
     loop {
-        let end = call + m[call..].iter().take_while(|&&c| is_ident(c)).count();
-        let Some(close) = matching(m, skip_turbofish(m, skip_ws(m, end))) else { return false };
-        let next = skip_ws(m, close + 1);
+        let next = skip_ws(m, end);
         if m.get(next) != Some(&b'.') {
-            let from = if m[..at].trim_ascii_end().ends_with(b".") { receiver(m, at).0 } else { path_start(m, at) };
-            return m.get(next) != Some(&b'?') && (is_dropped(file, m, all, (from, close + 1)) || reads_no_error(m, from));
+            let span = (from, end);
+            return m.get(next) != Some(&b'?')
+                && (is_dropped(file, m, all, span) || reads_no_error(m, from) || stored_without_error(file, m, all, span));
         }
-        call = skip_ws(m, next + 1);
+        let call = skip_ws(m, next + 1);
         if is_one(call, ERROR_DROPPED) || is_one(call, ERROR_GIVEN) && ignored(call) {
             return true;
         }
+        let Some(close) = call_end(m, call) else { return false };
+        end = close;
     }
+}
+
+/// Whether the `Result` at `from..end` is the whole value of a `let` with one name, and each use of that local leaves the
+/// error out: `let result = check(app); let ready = result.is_ok();`.
+fn stored_without_error(file: &File, m: &[u8], all: &[Callable], (from, end): Span) -> bool {
+    let start = skip_ws(m, statement_start(m, 0, from));
+    let Some((name, value)) = is_word(m, start, b"let").then(|| plain_let(m, start)).flatten() else { return false };
+    if value.0 != from || m.get(skip_ws(m, end)) != Some(&b';') {
+        return false;
+    }
+    let scope = enclosing_open(m, start).and_then(|open| matching(m, open)).unwrap_or(m.len());
+    words(m, name.as_bytes(), end, scope).into_iter().all(|at| {
+        let before = m[..at].trim_ascii_end();
+        // A field or a method of the name, a new local of the name, and another local are not uses of this one.
+        let other = before.ends_with(b".") || before.strip_suffix(b"let").is_some_and(|head| !head.last().is_some_and(|&c| is_ident(c)));
+        if other || binding(m, all, &name, at).is_none_or(|(place, _)| place != start) {
+            return true;
+        }
+        let read = before.strip_suffix(b"&").map_or(at, <[u8]>::len);
+        // `result.map_err(|why| app.refusal(id, why))` gives the error to the dialog.
+        words(m, b"refusal", at, statement_end(m, at)).is_empty() && leaves_error(file, m, all, (read, at + name.len()))
+    })
 }
 
 /// Whether the value at `from..to` is what a call of the standard library's `drop` takes.
@@ -653,6 +715,8 @@ mod tests {
             ("app.status(match r {\n    Some(n) if n == 0 => tl!(\"No data set\"),\n    _ => \"Ready\",\n});", 3),
             ("app.status(match r {\n    Some(n) => if n { \"Ready\" } else { \"Waiting\" },\n    None => tl!(\"No data set\"),\n});", 4),
             ("app.status_first(tl!(\"Safe Mode is on\"));", 2),
+            ("app.status_with_sentences(vec![sent,\n    tl!(\"No document\").to_owned()]);", 3),
+            ("app.status_with_command_warnings(&[tl!(\"No document\")]);", 2),
             ("app.ui.status = tl!(\"No document\").into();", 2),
             ("let reason = tl!(\"No document\");\nlog(reason);\napp.status(reason);", 2),
             ("let reason = crate::i18n::fmt(tl!(\"{name} is open\"), &[]);\napp.status(reason.clone());", 2),
@@ -964,6 +1028,57 @@ mod tests {
         ];
         for functions in rows {
             assert_eq!(lines_in(&format!("{opened}{functions}")), [0; 0], "{functions}");
+        }
+    }
+
+    /// A parameter that is the reason has the argument of the calls that the dialog's code makes, also through another
+    /// function. What other code gives the same function is not a reason of the dialog.
+    #[test]
+    fn a_reason_in_a_parameter_comes_from_the_calls_of_the_dialog() {
+        let helpers = concat!(
+            "fn check(why: &str) -> Result<(), String> {\n    refuse(why)\n}\n",
+            "fn refuse(why: &str) -> Result<(), String> {\n    Err(why.to_owned())\n}\n",
+        );
+        let rows: [(&str, &str, &[usize]); _] = [
+            ("check(\"Busy\")", "check(tl!(\"Busy\"))", &[]),
+            ("check(tl!(\"Busy\"))", "check(\"Busy\")", &[2]),
+            ("check(tl!(\"Busy\"))", "refuse(tl!(\"Busy\"))", &[2]),
+            ("refuse(\"Busy\")", "check(tl!(\"Busy\"))", &[]),
+            ("{ let _ = check(tl!(\"Busy\")); refuse(\"Busy\") }", "Ok(())", &[]),
+        ];
+        for (held, panel, lines) in rows {
+            let src = format!(
+                "fn open(app: &mut App) {{\n    open_held(app, dialog, |app, name| {held});\n}}\nfn panel(app: &mut App) {{\n    app.show({panel});\n}}\n{helpers}"
+            );
+            assert_eq!(lines_in(&src), lines, "{src}");
+        }
+        // The function that opens the dialog takes the reason from each of its callers.
+        let src = concat!(
+            "fn open(app: &mut App, why: &'static str) {\n    open_held(app, dialog, move |app, name| Err(why.to_owned()));\n}\n",
+            "fn panel(app: &mut App) {\n    open(app, tl!(\"Busy\"));\n}\n",
+        );
+        assert_eq!(lines_in(src), [5], "{src}");
+    }
+
+    /// A local that holds a result gives its error on only where a use of the local does.
+    #[test]
+    fn a_stored_result_counts_where_its_error_is_given_on() {
+        for (body, reported) in [
+            ("let result = check(app); let ready = result.is_ok(); app.show(ready); Ok(())", false),
+            ("let result: Result<(), String> = check(app); if let Err(why) = &result { app.show(why); } Ok(())", false),
+            ("let result = check(app); let other = result; drop(other); Ok(())", false),
+            ("let result = check(app).map(drop); let result = result.is_ok(); app.show(result); Ok(())", false),
+            ("let result = check(app); app.show(row.result); Ok(())", false),
+            ("let result = check(app); if result.is_ok() { app.add(name); } result", true),
+            ("let result = check(app); result?; Ok(())", true),
+            ("let result = check(app); let other = result; other.map(drop)", true),
+            ("let result = check(app); let _ = result.map_err(|why| app.refusal(id, why)); Ok(())", true),
+            ("let result = check(app); if let Err(why) = result { return Err(why); } Ok(())", true),
+        ] {
+            let src = format!(
+                "fn open(app: &mut App) {{ open_held(app, dialog, |app, name| {{ {body} }}); }}\nfn check(app: &App) -> Result<(), String> {{ Err(tl!(\"Busy\").into()) }}"
+            );
+            assert_eq!(lines_in(&src), if reported { vec![2] } else { vec![] }, "{src}");
         }
     }
 

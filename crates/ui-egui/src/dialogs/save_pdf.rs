@@ -1082,7 +1082,7 @@ fn worded(checked: Result<&[String], &str>) -> Vec<String> {
     let lang = crate::i18n::current();
     match checked {
         Ok(warnings) => warnings.iter().map(|w| crate::i18n::message(lang, w)).collect(),
-        Err(e) => vec![crate::i18n::message(lang, e)],
+        Err(e) => vec![crate::i18n::note(lang, e)],
     }
 }
 

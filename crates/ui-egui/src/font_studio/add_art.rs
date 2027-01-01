@@ -387,9 +387,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     });
     if let Some(request) = filed {
         let outcome = add(app, &request).map_err(|error| message(&error));
-        let said = outcome.as_ref().unwrap_or_else(|reason| reason).clone();
-        announce(ctx, crate::i18n::reason(&said), Politeness::Polite);
-        app.status(said);
+        let said = outcome.as_ref().map_or_else(|reason| std::slice::from_ref(reason), Vec::as_slice);
+        announce(ctx, crate::i18n::msg_sentences(said), Politeness::Polite);
+        app.status_with_sentences(said.to_vec());
         // The reason shows until the values, the drawing or the spacing changes, which the next check finds from here. OK
         // stays on for a reason the check does not have, such as a script that runs.
         let checked = outcome.is_err().then(|| checked(app, &request));
@@ -425,8 +425,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     ctx.request_repaint();
 }
 
-/// Runs the command, goes to the first new artboard and returns what the status bar says, in English.
-fn add(app: &mut VectorcraftApp, request: &Request) -> Result<String, String> {
+/// Runs the command, goes to the first new artboard and returns the sentences that the status bar shows, in English.
+fn add(app: &mut VectorcraftApp, request: &Request) -> Result<Vec<String>, String> {
     request.check_drawing(app)?;
     super::finish_edits_before_glyph_artboards(app, ADD)?;
     let made = app.run(ADD, request.params(Spacing::shown(app, request.drawing.0)))?;
@@ -447,19 +447,19 @@ fn add(app: &mut VectorcraftApp, request: &Request) -> Result<String, String> {
     if unfinished.is_empty()
         && let Some(warning) = warning
     {
-        return Ok(crate::i18n::fmt(
+        return Ok(vec![crate::i18n::fmt(
             tl_later!("Characters added: {count}. They could not be checked: {reason}"),
             &[("count", &count), ("reason", warning)],
-        ));
+        )]);
     }
     if unfinished.is_empty() {
-        return Ok(crate::i18n::fmt(tl_later!("Characters added: {count}"), &[("count", &count)]));
+        return Ok(vec![crate::i18n::fmt(tl_later!("Characters added: {count}"), &[("count", &count)])]);
     }
     let unfinished = unfinished.join(" ");
     let said = tl_later!("Characters added: {count}. Check their outlines before you export: {characters}");
     let said = crate::i18n::fmt(said, &[("count", &count), ("characters", &unfinished)]);
     // Characters with issues were checked, though an error in the font settings can keep a part of the check from running.
-    Ok(warning.map_or_else(|| said.clone(), |warning| format!("{said}. {warning}")))
+    Ok(std::iter::once(said).chain(warning.map(str::to_owned)).collect())
 }
 
 #[cfg(test)]

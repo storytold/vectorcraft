@@ -1884,7 +1884,10 @@ impl JointAssets {
             paths.extend(export.replaced(all.as_ref()));
         }
         if let Some(path) = shared_destination(&paths) {
-            return Err(crate::i18n::fmt("Asset exports would write the same file: {path}. Rename an asset or use subfolders.", &[("path", path)]));
+            return Err(crate::i18n::fmt(
+                tl_later!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."),
+                &[("path", path)],
+            ));
         }
         refuse_read_only_among(&paths[self.written..])
     }
@@ -1903,7 +1906,7 @@ impl JointAssets {
         if self.export.is_some() && !enabled {
             app.session.active().ok_or("no document")?;
             if let Some(id) = self.missing(app).into_iter().find(|id| !self.removed.contains(id)) {
-                return Err(crate::i18n::fmt("no such asset {id}", &[("id", &id.to_string())]));
+                return Err(crate::i18n::fmt(tl_later!("no such asset {id}"), &[("id", &id.to_string())]));
             }
         }
         // The files of the exports and saves started before are there by then.
@@ -2368,7 +2371,9 @@ fn export_writers(app: &VectorcraftApp, engine_fallback: bool) -> (Option<crate:
 /// Refuses an export that would write two outputs to one file.
 fn validate_destinations(paths: &[String]) -> Result<(), String> {
     match shared_destination(paths) {
-        Some(path) => Err(crate::i18n::fmt("Export outputs would write the same file: {path}. Choose a different destination.", &[("path", path)])),
+        Some(path) => {
+            Err(crate::i18n::fmt(tl_later!("Export outputs would write the same file: {path}. Choose a different destination."), &[("path", path)]))
+        }
         None => Ok(()),
     }
 }

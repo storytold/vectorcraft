@@ -2005,8 +2005,9 @@ fn confirm(app: &mut VectorcraftApp, fields: &Fields) -> Result<(), String> {
         let names = missing.join(", ");
         let note = crate::i18n::fmt(tl_later!("Recolored without linking to swatches that are gone: {names}"), &[("names", &names)]);
         // A warning the commit showed (locked or hidden art left as it was) stays beside it.
-        let shown = if app.ui.status_sets != status_sets && !app.ui.status.is_empty() { format!("{} {note}", app.ui.status) } else { note };
-        app.status(shown);
+        let mut parts = if app.ui.status_sets == status_sets { Vec::new() } else { app.status_parts() };
+        parts.push(note);
+        app.status_with_sentences(parts);
     }
     // The Preserve checkboxes (shown with art) open as confirmed here next time (#2960).
     if d.bool("__art") {
@@ -5274,8 +5275,14 @@ mod tests {
         rc.app().run("swatch.delete", json!({"names": ["Ink"]})).unwrap();
         rc.settled();
         rc.confirm().unwrap();
+        let template = "Recolored without linking to swatches that are gone: {names}";
         let status = rc.app().ui.status.clone();
-        assert!(status.contains("Ink"), "the status names the swatch: {status:?}");
+        assert!(status.ends_with(&template.replace("{names}", "Ink")), "the status names the swatch: {status:?}");
+        let ru = crate::i18n::tests::lang("ru");
+        let shown = crate::i18n::in_language(ru, || crate::chrome::status_bar::status_message(&rc.app()));
+        let russian = crate::i18n::tr(ru, template);
+        assert_ne!(russian, template);
+        assert!(shown.ends_with(&russian.replace("{names}", "Ink")), "{shown:?}");
     }
 
     /// A missing swatch of a row with no current colors is not reported: no art links to it.

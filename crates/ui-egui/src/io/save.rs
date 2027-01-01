@@ -1996,7 +1996,7 @@ fn report_write_error_over(app: &mut VectorcraftApp, over: Option<DialogId>, exp
     }
     let name = fileio::file_name(path);
     let message = if export { tl!("Can't export “{name}”.") } else { tl!("Can't save “{name}”.") };
-    let (message, detail) = (crate::i18n::fmt(message, &[("name", &name)]), crate::i18n::message(crate::i18n::current(), e));
+    let (message, detail) = (crate::i18n::fmt(message, &[("name", &name)]), crate::i18n::note(crate::i18n::current(), e));
     let over = over.filter(|parent| app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.stack().contains(*parent))));
     match over {
         Some(parent) => dialogs::confirm::tell_over(app, parent, &message, &detail),
@@ -3818,10 +3818,10 @@ fn check_host_outputs(paths: &[&str], content_named: Range<usize>, occupied: &Ha
         let Some(name) = cleaned_host_file_name(path) else { continue };
         let args = [("name", name.as_str())];
         if name.chars().count() > HOST_FILE_NAME_LIMIT {
-            return Err(crate::i18n::fmt("“{name}” is too long. Choose another name or change the save options.", &args));
+            return Err(crate::i18n::fmt(tl_later!("“{name}” is too long. Choose another name or change the save options."), &args));
         }
         if !content_named.contains(&i) && (occupied.contains(&name) || !seen.insert(name.clone())) {
-            return Err(crate::i18n::fmt("“{name}” is already in use. Choose another name or change the save options.", &args));
+            return Err(crate::i18n::fmt(tl_later!("“{name}” is already in use. Choose another name or change the save options."), &args));
         }
     }
     Ok(())

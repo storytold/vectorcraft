@@ -455,10 +455,30 @@ fn a_send_failure_warns_only_after_a_program_write_was_attempted() {
         let (_, unanswered) = sending_to(&control);
         let (tell, sending) = sending_to(&control);
         // The status bar keeps the line in English, whatever language the interface has.
-        let closing = |sending: &Sending| crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || closed_while_sending(sending));
+        let closing =
+            |sending: &Sending| crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || crate::i18n::sentences(closed_while_sending(sending)));
         let may_cut = if cancel_during_open { "" } else { " The cutter may still cut what it received." };
         assert_eq!(closing(&unanswered), format!("Sending stopped with 0 of {total} bytes confirmed.{may_cut}"));
         assert_eq!(closing(&sending), format!("Closing Cut asked the send to stop when 0 of {total} bytes had been confirmed.{may_cut}"));
+        // The status bar translates each sentence of the line.
+        let ru = <crate::i18n::Lang as crate::i18n::LangExt>::from_code("ru").unwrap();
+        let counts = [("sent", "0"), ("total", &*total.to_string())];
+        for (sending, template) in [
+            (&unanswered, "Sending stopped with {sent} of {total} bytes confirmed."),
+            (&sending, "Closing Cut asked the send to stop when {sent} of {total} bytes had been confirmed."),
+        ] {
+            app.status_with_sentences(closed_while_sending(sending));
+            let russian = |text| {
+                let shown = crate::i18n::tr(ru, text);
+                assert_ne!(shown, text);
+                shown
+            };
+            let mut shown = crate::i18n::fmt(russian(template), &counts);
+            if !cancel_during_open {
+                shown = format!("{shown} {}", russian("The cutter may still cut what it received."));
+            }
+            assert_eq!(crate::i18n::in_language(ru, || crate::chrome::status_bar::status_message(&app)), shown);
+        }
         tell.send(result.clone()).unwrap();
         let error = result.clone().unwrap_err();
         assert_eq!(closing(&sending), if cancel_during_open { error } else { format!("{error}.{may_cut}") });

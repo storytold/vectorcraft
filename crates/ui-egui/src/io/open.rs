@@ -938,7 +938,7 @@ fn check_import_size(_: &str, _: bool) -> Result<(), String> {
 pub fn report_open_error(app: &mut VectorcraftApp, name: &str, e: &str) {
     app.status(format!("Couldn't open {name}: {e}"));
     let message = crate::i18n::fmt(tl!("Can't open “{name}”."), &[("name", name)]);
-    dialogs::confirm::tell(app, &message, &crate::i18n::message(crate::i18n::current(), e));
+    dialogs::confirm::tell(app, &message, &crate::i18n::note(crate::i18n::current(), e));
 }
 
 /// [`open_bytes`] for a file the user asked to open, a failure reported ([`report_open_error`]),

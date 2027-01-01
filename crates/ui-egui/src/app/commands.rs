@@ -1294,6 +1294,7 @@ impl VectorcraftApp {
     pub fn status(&mut self, s: impl Into<String>) {
         self.ui.status = s.into();
         self.ui.status_command_warnings = None;
+        self.ui.status_sentences = None;
         self.ui.status_print_parts = None;
         self.ui.status_reveal_error = None;
         self.ui.status_font_error = None;
@@ -1308,6 +1309,14 @@ impl VectorcraftApp {
         }
     }
 
+    /// Shows `parts`, in English, as sentences one after the other. The status bar translates each by itself.
+    pub(crate) fn status_with_sentences(&mut self, parts: Vec<String>) {
+        self.status(crate::i18n::sentences(parts.iter().cloned()));
+        if parts.len() > 1 {
+            self.ui.status_sentences = Some((self.ui.status.clone(), parts));
+        }
+    }
+
     /// Show `notice` before the message the status bar shows now, so a start with several notices keeps all of them.
     /// The status bar cuts a line that does not fit at its end and shows the whole of it on hover. Only the message's
     /// text is kept, without the list of notes a save, an open or a script gave with it.
@@ -1319,8 +1328,9 @@ impl VectorcraftApp {
 
     /// The notices the status bar shows now ([`Self::status_first`]), or its one message; none when it is empty.
     pub(crate) fn status_parts(&self) -> Vec<String> {
-        match &self.ui.status_command_warnings {
-            Some((status, notices)) if *status == self.ui.status => notices.clone(),
+        let kept = [&self.ui.status_command_warnings, &self.ui.status_sentences];
+        match kept.into_iter().flatten().find(|(status, _)| *status == self.ui.status) {
+            Some((_, notices)) => notices.clone(),
             _ if self.ui.status.is_empty() => Vec::new(),
             _ => vec![self.ui.status.clone()],
         }
