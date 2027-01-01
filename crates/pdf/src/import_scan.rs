@@ -66,7 +66,8 @@ const MAX_FORM_CONTENT: usize = 2 << 30;
 /// The most marked-content sequences noted per page (24 bytes each): past it the rest of the
 /// page isn't told apart either.
 const MAX_TAGS: usize = 4_000_000;
-/// The most groups read of a list, and the most with a layer of their own ([`Ocgs::add`]).
+/// The most groups with a layer of their own ([`Ocgs::add`]), and the most members read of a membership
+/// dictionary.
 const MAX_GROUPS: usize = 10_000;
 /// Match the interpreter's ordinary content window and maximum incomplete instruction.
 const CONTENT_WINDOW: usize = 64 << 10;
@@ -117,6 +118,8 @@ pub(crate) struct Ocgs {
     off: HashSet<ObjectIdentifier>,
     /// The groups whose view state applies when the file opens (an `/AS` entry for viewing).
     view_overrides: HashMap<ObjectIdentifier, bool>,
+    /// The membership dictionaries whose members are noted ([`Self::group_of`]).
+    noted: HashSet<ObjectIdentifier>,
     /// The groups placed in the layer order.
     placed: HashSet<usize>,
     /// A group is off or doesn't print: a layer can show or print art where the file doesn't, or the
@@ -143,11 +146,11 @@ impl Ocgs {
             return o;
         };
         let config = props.get::<Dict<'_>>(b"D").unwrap_or_default();
-        // The PDF has already passed the structural and object validation in pages.
+        // The PDF has already passed the structural and object validation in pages. The interpreter reads
+        // all of these lists too: a group past the limit on layers still has its state.
         let refs = |d: &Dict<'_>, key: &[u8]| -> Vec<ObjectIdentifier> {
-            d.get::<Array<'_>>(key)
-                .map(|a| a.raw_iter().filter_map(|i| i.as_obj_ref()).map(ObjectIdentifier::from).take(MAX_GROUPS).collect())
-                .unwrap_or_default()
+            let array = d.get::<Array<'_>>(key);
+            array.iter().flat_map(|a| a.raw_iter()).filter_map(|i| i.as_obj_ref()).map(ObjectIdentifier::from).collect()
         };
         let all = refs(&props, b"OCGs");
         o.catalog_ids.extend(all.iter().copied());
@@ -167,7 +170,7 @@ impl Ocgs {
             }
         }
         let locked: HashSet<_> = refs(&config, b"Locked").into_iter().collect();
-        for id in all {
+        for id in all.into_iter().take(MAX_GROUPS) {
             if let Some(d) = xref.get::<Dict<'_>>(id) {
                 o.add(id, &d, locked.contains(&id));
             }
@@ -353,8 +356,10 @@ impl Ocgs {
             let mut members = array.iter().flat_map(|a| a.raw_iter()).filter_map(|i| i.as_obj_ref()).take(MAX_GROUPS);
             let first = members.next().or_else(|| d.get_ref(b"OCGs"))?;
             let first = self.member(first.into(), xref);
-            for id in members {
-                self.member(id.into(), xref);
+            if id.is_none_or(|id| self.noted.insert(id)) {
+                for member in members {
+                    self.member(member.into(), xref);
+                }
             }
             return first;
         };
@@ -363,6 +368,8 @@ impl Ocgs {
 
     /// The index of group `id`, a member of a membership dictionary, noted if new and readable.
     fn member(&mut self, id: ObjectIdentifier, xref: &craft::pdf::syntax::xref::XRef) -> Option<usize> {
+        #[cfg(test)]
+        TEST_MEMBER_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
         match self.index.get(&id) {
             Some(&layer) => layer,
             None => self.add(id, &xref.get::<Dict<'_>>(id)?, false),
@@ -1501,6 +1508,8 @@ const fn max_groups() -> usize {
 thread_local! {
     /// The limit on groups with a layer of their own that tests can lower on this thread.
     pub(crate) static TEST_MAX_GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_GROUPS) };
+    /// How many members of membership dictionaries were looked up on this thread ([`Ocgs::member`]).
+    pub(crate) static TEST_MEMBER_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

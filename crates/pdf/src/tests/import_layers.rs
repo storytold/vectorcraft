@@ -1606,6 +1606,48 @@ fn hidden_art_of_a_hidden_group_past_the_limit_opens_on_a_hidden_layer() {
     assert!(!report.warnings.iter().any(|w| w.contains("hidden layers")), "{:?}", report.warnings);
 }
 
+/// A group past the limit is hidden when the file's configuration turns it off, by the state that all groups
+/// begin with or in a list that is longer than the limit.
+#[test]
+fn a_group_past_the_limit_has_the_state_that_the_configuration_gives_it() {
+    const GROUPS: usize = 10_002;
+    let refs: Vec<String> = (0..GROUPS).map(|i| format!("{} 0 R", first_extra(1) + i)).collect();
+    let (first, others) = refs.split_first().unwrap();
+    let group = ocg("Group", "");
+    for (case, states) in [("all off but one", format!("/BaseState /OFF /ON [{first}]")), ("a list", format!("/OFF [{}]", others.join(" ")))] {
+        let catalog = format!("/OCProperties << /OCGs [{}] /D << {states} >> >> ", refs.join(" "));
+        let page = PdfPage {
+            resources: format!("/Properties << /First {first} /Last {} >>", others.last().unwrap()),
+            ..PdfPage::new(100.0, 100.0, "/OC /First BDC 1 0 0 rg 10 10 20 20 re f EMC /OC /Last BDC 0 0 1 rg 40 40 20 20 re f EMC")
+        };
+        let d = import(&pdf_with_catalog(&[page], &vec![group.as_str(); GROUPS], &catalog, None)).unwrap();
+        let [red, blue] = [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)];
+        assert_eq!([red, blue].map(|c| shows_and_prints(&d, c)), [(true, true), (false, false)], "{case}");
+    }
+}
+
+/// The members of a membership dictionary are looked up once, however often its art is tagged.
+#[test]
+fn a_membership_dictionary_used_again_looks_up_only_its_first_member() {
+    const MEMBERS: usize = 100;
+    let refs: Vec<String> = (0..MEMBERS).map(|i| format!("{} 0 R", first_extra(1) + i)).collect();
+    let all = format!("<< /Type /OCMD /OCGs [{}] >>", refs.join(" "));
+    let group = ocg("Group", "");
+    let objs: Vec<&str> = std::iter::repeat_n(group.as_str(), MEMBERS).chain([all.as_str()]).collect();
+    let lookups = |uses: usize| {
+        let page = PdfPage {
+            resources: format!("/Properties << /All {} 0 R >>", first_extra(1) + MEMBERS),
+            ..PdfPage::new(100.0, 100.0, &"/OC /All BDC 1 0 0 rg 10 10 20 20 re f EMC ".repeat(uses))
+        };
+        crate::import_scan::TEST_MEMBER_LOOKUPS.set(0);
+        let d = import(&pdf_with_catalog(&[page], &objs, &format!("/OCProperties << /OCGs [{}] /D << >> >> ", refs[0]), None)).unwrap();
+        assert_eq!(colors(&d.layers[0]).len(), uses);
+        crate::import_scan::TEST_MEMBER_LOOKUPS.get()
+    };
+    let (one, many) = (lookups(1), lookups(50));
+    assert!(one >= MEMBERS && many < 2 * one, "{one} for one use, {many} for 50");
+}
+
 /// Import `bytes` with the scan's operator limit for a small page lowered to `n`.
 fn import_with_max_ops(bytes: &[u8], n: usize) -> Result<ImportReport, PdfError> {
     let old = crate::import_scan::TEST_MAX_OPS.replace(n);
