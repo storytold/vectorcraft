@@ -118,9 +118,10 @@ fn separations_preview_keeps_colr_inks_with_a_raster_effect_on_the_types_own_fil
     assert!(edges.iter().copied().max().unwrap() <= 1, "the same spot foreground prints: {live:?} and {outlined:?}");
 }
 
-/// A page with an instance of a symbol, and its id. The symbol's art is a color glyph whose foreground is the spot
-/// ink "Gold". Add the font with [`colr_font`] first.
-fn gold_glyph_instance() -> (Document, NodeId) {
+#[test]
+fn separations_preview_keeps_the_spot_foreground_in_a_color_glyph_symbol() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
     let mut doc = Document::new(160.0, 160.0);
     let color = Color::cmyk(0.0, 0.6, 1.0, 0.0);
     doc.swatches.push(vectorcraft_color::Swatch { name: "Gold".into(), paint: Paint::solid(color), global: true, spot: true });
@@ -130,40 +131,11 @@ fn gold_glyph_instance() -> (Document, NodeId) {
     let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
     doc.symbols.push(vectorcraft_doc::Symbol { name: "Gold glyph".into(), art: Arc::new(text), dynamic: false });
     let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Gold glyph".into(), xf: Affine::IDENTITY });
-    let id = instance.id;
     doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
-    (doc, id)
-}
-
-/// Does `doc` print ink on the plate "Gold"?
-fn prints_gold(doc: &Document) -> bool {
     let proof = proof::ProofSetup { separations: Some(vec!["Gold".into()]), ..Default::default() };
     let opts = RenderOptions { proof: Some(proof), color_single_plate: true, background: Some([255; 4]), ..Default::default() };
-    let image = Renderer::new().render(doc, 160, 160, Affine::IDENTITY, &opts);
-    ink(&image, |[r, _, b, _]| r.saturating_sub(b) > 30).is_some()
-}
-
-#[test]
-fn separations_preview_keeps_the_spot_foreground_in_a_color_glyph_symbol() {
-    let _adding = crate::tests_fontchange::adding_fonts();
-    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
-    assert!(prints_gold(&gold_glyph_instance().0), "the symbol's foreground prints on Gold");
-}
-
-/// The fill of an instance stains the foreground of a color glyph in its symbol, also when the fill has an adjustment.
-/// The spot ink of the foreground then does not print.
-#[test]
-fn separations_preview_stains_the_foreground_of_a_color_glyph_with_an_adjusted_fill() {
-    let _adding = crate::tests_fontchange::adding_fonts();
-    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
-    let hue = vectorcraft_doc::Effect { id: "adjust.hueSaturation".into(), params: serde_json::json!({"hue": 120}), visible: true };
-    for (what, effects) in [("a red fill", vec![]), ("an adjusted red fill", vec![hue])] {
-        let (mut doc, id) = gold_glyph_instance();
-        let look = &mut doc.node_mut(id).unwrap().appearance;
-        look.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
-        look.fill_mut().unwrap().effects = effects;
-        assert!(!prints_gold(&doc), "{what}");
-    }
+    let image = Renderer::new().render(&doc, 160, 160, Affine::IDENTITY, &opts);
+    assert!(ink(&image, |[r, _, b, _]| r.saturating_sub(b) > 30).is_some(), "the symbol's foreground prints on Gold");
 }
 
 /// The foreground of a color glyph in brush art is separated once: solid black ink stays solid on the
@@ -399,19 +371,27 @@ fn solo_plate_color_glyphs_keep_dynamic_instance_paints() {
 fn solo_plate_colr_foregrounds_keep_live_adjustments() {
     let _adding = crate::tests_fontchange::adding_fonts();
     vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
-    for scope in ["text", "group", "symbol", "missing-symbol"] {
+    for scope in ["text", "group", "symbol", "stained-symbol", "missing-symbol"] {
         let mut doc = Document::new(160.0, 160.0);
-        let style =
-            CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: Paint::solid(Color::rgb(0.0, 1.0, 1.0)), ..Default::default() };
+        // The stain gives the yellow foreground its Cyan.
+        let fill = if scope == "stained-symbol" { Color::rgb(1.0, 1.0, 0.0) } else { Color::rgb(0.0, 1.0, 1.0) };
+        let style = CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: Paint::solid(fill), ..Default::default() };
         let text = TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), style);
         let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
         let mut node = match scope {
             "group" => Node::group(doc.alloc_id(), vec![Arc::new(node)]),
-            "symbol" | "missing-symbol" => {
-                if scope == "symbol" {
+            "symbol" | "stained-symbol" | "missing-symbol" => {
+                if scope != "missing-symbol" {
                     doc.symbols.push(vectorcraft_doc::Symbol { name: "Adjusted".into(), art: Arc::new(node), dynamic: true });
                 }
-                Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Adjusted".into(), xf: Affine::IDENTITY })
+                let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Adjusted".into(), xf: Affine::IDENTITY });
+                if scope == "stained-symbol" {
+                    // An adjustment of the fill turns its red to cyan.
+                    let hue = vectorcraft_doc::Effect { id: "adjust.hueSaturation".into(), params: serde_json::json!({"hue": 180}), visible: true };
+                    instance.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+                    instance.appearance.fill_mut().unwrap().effects.push(hue);
+                }
+                instance
             }
             _ => node,
         };

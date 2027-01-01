@@ -996,7 +996,6 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
             art = crate::reshape::as_art(Some(d), n, symbol.as_ref())?;
             &art
         }
-        NodeKind::SymbolInstance { .. } if recolors_rows(n) => return rows_recolored(d, n),
         // A Rendered solid recolors the plain art it is made from, including the art of symbol instances
         // and placed documents, using the swatches of that art.
         _ if holds_unrecolored(n) => {

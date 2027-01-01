@@ -3835,7 +3835,7 @@ fn bake_charged(d: &mut Document, n: &Node) -> Option<Node> {
 }
 
 /// Symbol instance `n`, whose fills or strokes have color adjustments, with these applied to their paints, baked. Its
-/// fill stains the art of its symbol with the adjusted color. `None` when they change nothing.
+/// fill stains the art of its symbol with the adjusted color. `None` when there are no such adjustments.
 #[inline(never)]
 fn bake_adjusted_instance(d: &mut Document, n: &Node) -> Option<Node> {
     let adjusted = crate::adjust::rows_recolored(d, n)?;

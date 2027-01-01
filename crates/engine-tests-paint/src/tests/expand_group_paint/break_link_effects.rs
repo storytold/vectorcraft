@@ -263,6 +263,16 @@ fn in_shaped_card(n: Node) -> Session {
     s
 }
 
+/// [`in_card`] for `n` with an offset on its fill, with a shadow on the fill of the instance of `Card`.
+fn in_shadowed_card(mut n: Node) -> Session {
+    n.appearance.fill_mut().unwrap().effects.push(offset(2.0));
+    let mut s = in_card(n);
+    let shadow = effect("stylize.dropShadow", json!({"x": 30, "y": 0, "blur": 0}));
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(NodeId(200)).unwrap().appearance = instance(vec![shadow], vec![]).appearance;
+    s
+}
+
 /// A document that shows type with an offset and the symbol `Card`, whose art is `n`, among its characters.
 fn in_type(n: Node) -> Session {
     let mut s = in_card(n);
@@ -294,6 +304,7 @@ const PLACES: &[(&str, bool, Place)] = &[
     ("in the faces of a 3D effect", true, |n| shown(in_3d_faces(n))),
     ("in another symbol", false, in_card),
     ("in another symbol with an offset", true, in_shaped_card),
+    ("with an offset on the fill, in another symbol with a shadow on the fill", true, in_shadowed_card),
     ("in type with an offset", true, in_type),
     ("in the opacity mask of an object in an envelope", false, |n| masking(true, n)),
 ];

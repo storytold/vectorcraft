@@ -5206,6 +5206,32 @@ mod tests {
         assert_eq!(combining(&made), plain, "only the symbol's own group combines its members");
     }
 
+    /// The fill of an instance stains the group that stands for it with the color that an adjustment gives that fill,
+    /// on a perspective plane and off it: red turns green.
+    #[test]
+    fn the_group_for_an_instance_has_the_adjusted_stain() {
+        use vectorcraft_doc::{PerspectiveAttachment, Symbol};
+
+        let mut d = Document::new(200.0, 200.0);
+        let art = black_square(&mut d, Rect::new(0.0, 0.0, 80.0, 80.0));
+        d.symbols.push(Symbol { name: "S".into(), dynamic: false, art: Arc::new(art) });
+        let mut flat = instance(&mut d, "S");
+        flat.appearance.set_fill(vectorcraft_color::Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        let hue = Effect { id: "adjust.hueSaturation".into(), params: serde_json::json!({"hue": 120}), visible: true };
+        flat.appearance.fill_mut().unwrap().effects.push(hue);
+        let mut on_plane = flat.clone();
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        on_plane.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..Default::default() }));
+
+        let fills = [flat, on_plane].map(|n| {
+            let (made, _) = instance_group_as_drawn(&d, &n, false).unwrap();
+            let mut fills = vec![];
+            made.walk(&mut |c| fills.extend(c.path_data().and_then(|_| c.appearance.fill_paint().color()).map(|color| color.to_hex())));
+            fills
+        });
+        assert_eq!(fills, [["#00ff00"], ["#00ff00"]], "off the plane and on it");
+    }
+
     /// The art of a symbol keeps the marks on the copies of raised members. The group that stands for an
     /// instance of it, or for a repeat of such art, keeps them under a hidden Pathfinder effect, which can
     /// be shown again, and loses them without one.

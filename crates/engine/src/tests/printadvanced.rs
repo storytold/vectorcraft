@@ -543,6 +543,12 @@ fn simulated_character_outlines_use_each_instances_overridden_inks() {
     let mut stained = instance(&mut doc, "Stained", "Paper", Affine::translate((150.0, 0.0)));
     stained.appearance.set_fill(ink);
     insert(&mut doc, stained);
+    // An adjustment of the fill makes ink of its white.
+    let mut inverted = instance(&mut doc, "Inverted", "Paper", Affine::translate((200.0, 0.0)));
+    inverted.appearance.set_fill(Paint::solid(Color::WHITE));
+    let invert = vectorcraft_doc::Effect { id: "addon.color.invert".into(), params: json!({}), visible: true };
+    inverted.appearance.fill_mut().unwrap().effects.push(invert);
+    insert(&mut doc, inverted);
 
     let mut limited = doc.clone();
     Arc::make_mut(&mut limited.layers[0]).children_mut().unwrap().retain(|node| node.name.as_deref() == Some("White"));
@@ -553,7 +559,7 @@ fn simulated_character_outlines_use_each_instances_overridden_inks() {
     for name in ["Plain", "White", "Missing"] {
         assert!(matches!(named(layer, name).unwrap().kind, NodeKind::SymbolInstance { .. }), "{name} has no overprinting ink");
     }
-    for (name, is_fill) in [("Fill", true), ("Stroke", false), ("Stained", true)] {
+    for (name, is_fill) in [("Fill", true), ("Stroke", false), ("Stained", true), ("Inverted", true)] {
         let art = named(layer, name).unwrap_or_else(|| panic!("the outlines must reach {name}"));
         let mut darkens = false;
         art.walk(&mut |node| {

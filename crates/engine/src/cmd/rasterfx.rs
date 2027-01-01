@@ -1948,9 +1948,6 @@ pub(super) fn splits_items(n: &Node) -> bool {
 /// no size to render its effects' image over. `None` for other objects.
 fn placed_symbol(d: &Document, n: &Node, clips: bool) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
-    // The adjustments of its fill change the color that tints the art.
-    let shown = effects::with_adjusted_rows(d, n);
-    let n = &*shown;
     let art = vectorcraft_render::instance_art(&d.symbols.iter().find(|s| s.name == *symbol)?.art, n);
     let art = if clips { d.place_symbol_art(symbol, &art, *xf) } else { d.place_symbol_art_unclipped(symbol, &art, *xf) }?;
     let mut g = n.clone();
