@@ -249,6 +249,12 @@ pub(super) fn norm(s: &str) -> String {
     norm_chars(s).collect()
 }
 
+/// Whether `a` and `b` are the same name as [`norm`] writes them. A name without letters and digits is
+/// the same only as itself.
+pub(super) fn same_name(a: &str, b: &str) -> bool {
+    if norm_chars(a).next().is_none() { a == b } else { norm_chars(a).eq(norm_chars(b)) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

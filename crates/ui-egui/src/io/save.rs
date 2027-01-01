@@ -17,7 +17,6 @@ use craft::ui::dialog::DialogId;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::dialog::{DialogResult, PromptChoice, StandardPrompt};
 use sha2::{Digest as _, Sha256};
-use vectorcraft_engine::READ_ONLY_LOCATION;
 #[cfg(not(target_arch = "wasm32"))]
 use vectorcraft_engine::cmd::fileio::OwnFile;
 use vectorcraft_engine::file_access::ScopeHandle;
@@ -82,12 +81,11 @@ struct SaveDone {
     question: Option<DialogId>,
     /// What the flow was started with, for a comparison made again ([`compare_again`]).
     document: SaveDocument<SaveKey>,
-    /// The stamp of the document's own file when its comparison started, or when the changed-on-disk question's Replace
-    /// allowed that version to be replaced.
-    compared_stamp: Option<FileStamp>,
-    /// The file the open changed-on-disk question is about, with its stamp when the question opened
-    /// if the file kept the stamp it had when its comparison started.
-    asked_about: Option<(PathBuf, Option<FileStamp>)>,
+    /// The version of the document's own file when its comparison started, or the one that the changed-on-disk
+    /// question's Replace allowed.
+    compared: OwnVersion,
+    /// The file the open changed-on-disk question is about, with its version when the question opened.
+    asked_about: Option<(PathBuf, OwnVersion)>,
     /// The file-access scope and automation flag of the request that started the save: the steps
     /// [`pump`] runs once the flow answers run under them, not under the desktop's access of that frame.
     asked: (ScopeHandle, bool),
@@ -112,11 +110,30 @@ struct Checking {
     copied: bool,
 }
 
+/// A version of the document's own file, told without reading it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+struct OwnVersion {
+    /// Its stamp, which the save compares before the write starts; `None` when no file was there.
+    stamp: Option<FileStamp>,
+    /// The same version, which the writer compares just before it replaces the file ([`OwnTarget::for_compared`]).
+    file: Option<OwnFile>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OwnVersion {
+    /// The version at `path` now.
+    fn at(path: &Path) -> Self {
+        Self { stamp: FileStamp::at(path), file: OwnFile::now(&path.to_string_lossy()).map(OwnFile::by_change_time) }
+    }
+}
+
 /// The version of the document's own file that a save compared or was allowed to replace.
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
 struct ComparedFile {
     path: PathBuf,
-    stamp: Option<FileStamp>,
+    version: OwnVersion,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -287,9 +304,13 @@ pub(crate) struct Saves {
     /// The saves whose flow compares their document's file before it writes or asks.
     #[cfg(not(target_arch = "wasm32"))]
     checks: HashMap<u64, Checking>,
-    /// The steps the flows gave once a test waited for their comparisons, for the next [`pump`].
+    /// The steps the flows gave once their comparisons answered, which wait for the next [`pump`].
     #[cfg(not(target_arch = "wasm32"))]
     ready: HashMap<u64, SaveStep<SaveKey>>,
+    /// The version of a document's own file that the save panel named and that was compared or asked about, for the
+    /// write that follows the dialogs which the pick opened ([`finish_picked`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    picked_own: HashMap<u64, ComparedFile>,
     /// A comparison's save waited in the last pass for a dialog, a file picker or a gesture in
     /// another document: [`after_ui`] asks for a frame once it no longer has to.
     #[cfg(not(target_arch = "wasm32"))]
@@ -354,6 +375,8 @@ impl Saves {
             #[cfg(not(target_arch = "wasm32"))]
             ready: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            picked_own: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             held: false,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             hold_answers: false,
@@ -413,7 +436,10 @@ impl Saves {
     fn forget(&mut self, uid: u64) {
         self.watch.forget(&save_key(uid));
         #[cfg(not(target_arch = "wasm32"))]
-        self.drop_check(uid);
+        {
+            self.picked_own.remove(&uid);
+            self.drop_check(uid);
+        }
     }
 
     /// Whether anything is recorded of document `uid`'s saves.
@@ -579,6 +605,10 @@ pub(crate) fn checking(_: &VectorcraftApp, _: u64) -> bool {
 
 /// The `pending` reply of a save whose changed-on-disk question is open.
 pub(crate) const CHANGED_ON_DISK: &str = "changedOnDisk";
+
+/// Set in what a save's writer gives back when it found another version of the document's file than the one compared
+/// and left it as it is ([`go_on_overtaken`]).
+const OVERTAKEN: &str = "overtaken";
 
 /// Whether the changed-on-disk question of document `uid`'s save is open.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1169,6 +1199,15 @@ fn allow_written(app: &mut VectorcraftApp, written: Vec<(String, Version)>) {
     }
 }
 
+/// The files that a save wrote before it stopped, each with its version then: those in `finished`, and those in `before`
+/// from its earlier runs that it did not write again, without the files in `asked`.
+fn written_so_far(finished: &Mutex<Vec<(String, Version)>>, before: &mut Vec<(String, Version)>, asked: &[String]) -> Vec<(String, Version)> {
+    let mut written = std::mem::take(&mut *finished.lock().unwrap_or_else(PoisonError::into_inner));
+    before.retain(|(path, _)| !asked.contains(path) && !written.iter().any(|(again, _)| again == path));
+    written.append(before);
+    written
+}
+
 /// A written file's version ([`version_of`]).
 #[cfg(not(target_arch = "wasm32"))]
 type Version = Option<FileStamp>;
@@ -1370,12 +1409,12 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
         }
         let asked_about = app.saves.done.get_mut(&uid).and_then(|done| {
             done.question = None;
-            let asked_about = done.asked_about.take();
-            // Replace allows the version that is there now.
-            if let Some((path, _)) = &asked_about {
-                done.compared_stamp = FileStamp::at(path);
-            }
-            asked_about
+            let (path, asked) = done.asked_about.take()?;
+            // A file that changed since its comparison started may not be the version compared.
+            let stamp = asked.stamp.filter(|stamp| done.compared.stamp == Some(*stamp));
+            // Replace allows the version that was there as the question opened, and no later one.
+            done.compared = asked;
+            Some((path, stamp))
         });
         let flow = app.saves.flows.get_mut(&uid)?;
         return match answer {
@@ -1413,7 +1452,7 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
         && let Some(done) = done.get_mut(&uid)
     {
         // The pick named the document's own file, whose comparison starts or answers with this pick.
-        done.compared_stamp = own.and_then(|p| FileStamp::at(Path::new(p)));
+        done.compared = own.map(|p| OwnVersion::at(Path::new(p))).unwrap_or_default();
     }
     if matches!(step, SaveStep::Picking) {
         // The pick named the document's own file: the flow compares it before it writes or asks.
@@ -1439,7 +1478,7 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
 fn settled(app: &mut VectorcraftApp, uid: u64, check: Option<Checking>, step: SaveStep<SaveKey>) -> SaveStep<SaveKey> {
     let Some(check) = check else { return step };
     let changed = matches!(&step, SaveStep::Write { path, .. }
-        if app.saves.done.get(&uid).is_some_and(|done| changed_since_compared(done.compared_stamp, path)));
+        if app.saves.done.get(&uid).is_some_and(|done| changed_since_compared(&done.compared, path)));
     if !check.copied && !changed {
         return step;
     }
@@ -1451,10 +1490,10 @@ fn settled(app: &mut VectorcraftApp, uid: u64, check: Option<Checking>, step: Sa
     compare_again(app, uid, write, check.started)
 }
 
-/// Whether the file at `path` differs from the version the save compared or was allowed to replace.
+/// Whether the file at `path` differs from `compared`, the version the save compared or was allowed to replace.
 #[cfg(not(target_arch = "wasm32"))]
-fn changed_since_compared(stamp: Option<FileStamp>, path: &Path) -> bool {
-    stamp != FileStamp::at(path)
+fn changed_since_compared(compared: &OwnVersion, path: &Path) -> bool {
+    compared.stamp != FileStamp::at(path)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1466,7 +1505,7 @@ fn compare_again(app: &mut VectorcraftApp, uid: u64, write: SaveStep<SaveKey>, s
     let Some(done) = app.saves.done.get_mut(&uid) else { return write };
     let (path, target) = (path.clone(), *target);
     let document = done.document.clone();
-    done.compared_stamp = FileStamp::at(&path);
+    done.compared = OwnVersion::at(&path);
     let compare = compare_for(Some(&path.to_string_lossy()));
     // A file named in the save panel is given to the flow as that panel's answer, so no panel opens.
     let picked = ScriptedFiles::answering([Picked::Saved { path: path.clone(), file_type: *file_type }]);
@@ -1483,6 +1522,101 @@ fn compare_again(app: &mut VectorcraftApp, uid: u64, write: SaveStep<SaveKey>, s
         app.saves.checking(uid, path, started);
     }
     step
+}
+
+/// A save that compared its document's file and has not written it, because another version is there by now.
+#[cfg(not(target_arch = "wasm32"))]
+struct Overtaken<'a> {
+    plan: &'a SavePlan,
+    params: &'a Value,
+    retry: Option<super::read_only_save::Retry>,
+    /// The file it compared.
+    path: PathBuf,
+    /// It runs the write of its document's flow.
+    flow: bool,
+    /// Its write has ended ([`go_on_overtaken`]): the document need not be in front, and a dialog or a drag can be in
+    /// the way of a question now. An answer that the comparison gives at once waits for the next [`pump`], as one
+    /// that comes later does.
+    later: bool,
+}
+
+/// Compares the file again for `save`, a save of document `uid`, which then goes on as after its first comparison: it
+/// writes over an unchanged file and asks about a changed one. Its write has what [`take_allowance`] gives now.
+#[cfg(not(target_arch = "wasm32"))]
+fn compare_overtaken(app: &mut VectorcraftApp, uid: u64, save: Overtaken<'_>) -> Result<Value, String> {
+    let Overtaken { plan, params, retry, path, flow, later } = save;
+    if !flow {
+        let start = Start {
+            mode: plan.mode,
+            params,
+            ask_options: false,
+            target: SaveTarget::InPlace,
+            retry,
+            name: plan.name.clone(),
+            directory: plan.folder.clone().map(PathBuf::from),
+            retrying: false,
+            later: later.then_some(uid),
+        };
+        return start_flow(app, plan, start);
+    }
+    let allowance = take_allowance(app);
+    if let Some(done) = app.saves.done.get_mut(&uid) {
+        done.retry = retry;
+        done.allowance = allowance;
+    }
+    let started = crate::export_progress::now(app);
+    let write = SaveStep::Write { key: save_key(uid), path: path.clone(), target: SaveTarget::InPlace, file_type: None };
+    let step = compare_again(app, uid, write, started);
+    crate::autosave::compares_again(app, uid);
+    after_start(app, uid, step, (path, started), later)
+}
+
+/// Goes on with document `uid`'s save from `step`, which the comparison of its file at `path` gave as it started at
+/// `started`. A [`pump`] goes on with it once the comparison's thread answers, and for an answer that is there already
+/// with `later` ([`Overtaken::later`]) → `{pending: "checkingFile"}`.
+#[cfg(not(target_arch = "wasm32"))]
+fn after_start(app: &mut VectorcraftApp, uid: u64, step: SaveStep<SaveKey>, (path, started): (PathBuf, f64), later: bool) -> Result<Value, String> {
+    if !matches!(step, SaveStep::Picking) {
+        if !later {
+            return run_step(app, uid, step);
+        }
+        app.saves.ready.insert(uid, step);
+    }
+    app.saves.checking(uid, path, started);
+    Ok(json!({ "pending": "checkingFile" }))
+}
+
+/// [`compare_overtaken`] for a save whose write has ended: its writer found another version than the save compared and
+/// left that one there. The write after the new comparison may replace the files that `allowance` names, and those in
+/// `written`, which this one wrote before it stopped, while they are unchanged. `reverts` is the document's count as the
+/// save started. `scope` and `automated` are those of the request it is for. An error when nothing can go on with the
+/// save: the document was closed or reverted, or another save of it is in progress.
+#[cfg(not(target_arch = "wasm32"))]
+fn go_on_overtaken(
+    app: &mut VectorcraftApp,
+    uid: u64,
+    save: Overtaken<'_>,
+    (mut allowance, written): (Allowance, Vec<(String, Version)>),
+    reverts: u64,
+    (scope, automated): (ScopeHandle, bool),
+) -> Result<Value, String> {
+    let changed = || EngineError::ChangedOnDisk.to_string();
+    let now = app.session.documents().iter().find(|d| d.uid == uid).map(|d| d.reverts).ok_or_else(changed)?;
+    if now != reverts {
+        return Err(REVERTED.into());
+    }
+    allowance.files.retain(|file| !written.iter().any(|(path, _)| path == file));
+    // The request that is answered now may be another one than the save's.
+    let answering = std::mem::take(&mut app.ui.answering_control);
+    let outer = take_allowance(app);
+    give_allowance(app, allowance);
+    allow_written(app, written);
+    // The save was asked for before the work that waits in the queue.
+    let compare = |app: &mut VectorcraftApp| background::ahead(app, |app| compare_overtaken(app, uid, save));
+    let r = scope.run(|| file_asks::as_automated(app, automated, compare));
+    give_allowance(app, outer);
+    app.ui.answering_control = answering;
+    r.map_err(|_| changed())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1510,9 +1644,7 @@ fn ask_changed_on_disk(app: &mut VectorcraftApp, key: u64, path: &Path) -> Resul
     let id = app.dialogs().ok_or("no window to ask in")?.with(|host| host.open(prompt));
     if let Some(done) = app.saves.done.get_mut(&key) {
         done.question = Some(id);
-        // A file that changed since its comparison started may not be the version compared.
-        let stamp = FileStamp::at(path).filter(|now| done.compared_stamp == Some(*now));
-        done.asked_about = Some((path.to_path_buf(), stamp));
+        done.asked_about = Some((path.to_path_buf(), OwnVersion::at(path)));
     }
     Ok(json!({ "pending": CHANGED_ON_DISK }))
 }
@@ -1565,7 +1697,7 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
             .path
             .as_deref()
             .filter(|own| *own == Path::new(path))
-            .map(|own| ComparedFile { path: own.to_path_buf(), stamp: done.compared_stamp });
+            .map(|own| ComparedFile { path: own.to_path_buf(), version: done.compared.clone() });
         (done.mode, done.params.clone(), done.ask_options, done.suggested.clone(), done.retrying, retry, picked_ext, compared)
     };
     // The comparison or the save panel has asked about the file at `path` itself.
@@ -1573,14 +1705,19 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
     let own = target == SaveTarget::InPlace && app.session.active().is_some_and(|st| st.path.as_deref() == Some(path));
     if own {
         // The write asks about a change to the file made after its comparison started.
-        if let Some(stamp) = compared.as_ref().and_then(|file| file.stamp)
+        if let Some(stamp) = compared.as_ref().and_then(|file| file.version.stamp)
             && let Some((_, version)) = app.saves.finished_before.iter_mut().find(|(finished, _)| finished == path)
         {
             *version = Some(stamp);
         }
         // The document's own file, whatever a save panel answered with this name before.
         fileio::settle_new(path);
+        let view = params["options"]["viewAfterSaving"] == true;
         let r = plan(app, mode, &params).and_then(|plan| write_plan(app, plan, params, retry, false, compared));
+        // A Save As over the file whose write found another version goes on here.
+        if view && let Ok(r) = &r {
+            view_written(app, r);
+        }
         // The document the user went to while the file was compared stays in front, unless the save asks something.
         if r.as_ref().is_ok_and(|r| r.get("pending").is_none_or(|p| p == "checkingFile"))
             && let Some(index) = front.and_then(|front| app.session.documents().iter().position(|d| d.uid == front))
@@ -1658,7 +1795,7 @@ fn ask_again(
         q["format"] = json!(f.id);
     }
     let first = plan_acknowledged(app, mode, &q)?;
-    start_flow(app, &first, Start { mode, params: &q, ask_options, target, retry: None, name, directory, retrying })
+    start_flow(app, &first, Start { mode, params: &q, ask_options, target, retry: None, name, directory, retrying, later: None })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1672,6 +1809,8 @@ struct Start<'a> {
     name: String,
     directory: Option<PathBuf>,
     retrying: bool,
+    /// The document of a save whose write has ended ([`Overtaken::later`]); `None` for the one in front.
+    later: Option<u64>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1692,11 +1831,11 @@ fn compare_for(path: Option<&str>) -> Compare {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Starts the active document's save on its flow: the picker, or the changed-on-disk check of
-/// its own file, then the write.
+/// Starts a save of the active document, or of the one in [`Start::later`], on its flow: the picker, or the
+/// changed-on-disk check of its own file, then the write.
 fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Result<Value, String> {
-    let st = app.session.active().ok_or("no document")?;
-    let uid = st.uid;
+    let st = s.later.map_or_else(|| app.session.active(), |uid| app.session.documents().iter().find(|d| d.uid == uid)).ok_or("no document")?;
+    let (uid, reverts) = (st.uid, st.reverts);
     let template = s.mode == SaveMode::Template;
     let id = first.format.id;
     // A Save whose plan names no file asks where to save, as Save As does: a converted or recovered
@@ -1720,7 +1859,7 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     let own = document.path.clone();
     let kept = document.clone();
     // Taken before the comparison starts: a file changed meanwhile is not remembered as declined.
-    let compared_stamp = if compares { own.as_deref().and_then(FileStamp::at) } else { None };
+    let compared = own.as_deref().filter(|_| compares).map(OwnVersion::at).unwrap_or_default();
     let ui = app.ui_ctx.clone();
     // A save the user asks for takes over an automatic save of the document still comparing its file.
     crate::autosave::hand_over(app, uid);
@@ -1730,17 +1869,18 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     } else {
         app.saves.start(app.host.files(), document.clone(), (target, compare), ui.clone())
     };
-    if matches!(step, SaveStep::Busy) && app.background.busy_with(uid) {
+    // A save that goes on after its write has ended does not wait for another one.
+    if matches!(step, SaveStep::Busy) && s.later.is_none() && app.background.busy_with(uid) {
         // The document's last save is still written: this one starts after it, from the document as it is then.
         if background::queues(app, Waits::Document) {
             let Start { mode, params, ask_options, target, retry, name, retrying, .. } = s;
             let (params, directory) = (params.clone(), document.directory);
             let label = format!("Saving {}", own.as_deref().map_or_else(|| name.clone(), |path| fileio::file_name(&path.to_string_lossy())));
-            let reverts = reverts(app);
             let key = format!("{mode:?} {target:?} {reverts} {params}");
             return background::queue_once(app, Waits::Document, background::Kind::Save, label, key, move |app| {
                 let r = not_reverted(app, reverts).and_then(|()| plan_acknowledged(app, mode, &params)).and_then(|first| {
-                    start_flow(app, &first, Start { mode, params: &params, ask_options, target, retry, name, directory, retrying })
+                    let start = Start { mode, params: &params, ask_options, target, retry, name, directory, retrying, later: None };
+                    start_flow(app, &first, start)
                 });
                 left_queue(app, uid, &r);
                 r
@@ -1759,7 +1899,7 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     let done = SaveDone {
         mode: s.mode,
         params: s.params.clone(),
-        reverts: reverts(app),
+        reverts,
         ask_options: s.ask_options,
         suggested: s.name,
         filters,
@@ -1767,7 +1907,7 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
         retry: s.retry,
         question: None,
         document: kept,
-        compared_stamp,
+        compared,
         asked_about: None,
         asked: (ScopeHandle::capture(), app.automation_asked()),
         after_reply: app.automation_asked() && !app.file_asks.automated() && app.dialog_work.after_reply(),
@@ -1776,14 +1916,9 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
         then,
     };
     app.saves.done.insert(uid, done);
-    if compares
-        && matches!(step, SaveStep::Picking)
-        && let Some(path) = own
-    {
-        // [`pump`] goes on once the comparison's thread answers and asks for a frame.
+    if compares && let Some(path) = own {
         let started = crate::export_progress::now(app);
-        app.saves.checking(uid, path, started);
-        return Ok(json!({ "pending": "checkingFile" }));
+        return after_start(app, uid, step, (path, started), s.later.is_some());
     }
     run_step(app, uid, step)
 }
@@ -1851,8 +1986,6 @@ fn report_write_error_over(app: &mut VectorcraftApp, over: Option<DialogId>, exp
     if app.reply_tells() || fileio::asks_about_taken() {
         return;
     }
-    // The code is for a client that reads the error; the message gives the reason alone.
-    let e = e.strip_prefix(READ_ONLY_LOCATION).and_then(|e| e.strip_prefix(": ")).unwrap_or(e);
     let name = fileio::file_name(path);
     let message = if export { tl!("Can't export “{name}”.") } else { tl!("Can't save “{name}”.") };
     let (message, detail) = (crate::i18n::fmt(message, &[("name", &name)]), crate::i18n::message(crate::i18n::current(), e));
@@ -2455,6 +2588,7 @@ fn start_in_place(app: &mut VectorcraftApp, first: &SavePlan, p: &Value, retry: 
         name: first.name.clone(),
         directory: first.folder.clone().map(PathBuf::from),
         retrying: false,
+        later: None,
     };
     start_flow(app, first, start)
 }
@@ -2732,7 +2866,7 @@ pub(super) fn save_suggesting(
             SaveMode::SaveAs => SaveTarget::As,
             SaveMode::Copy | SaveMode::Template => SaveTarget::Copy,
         };
-        return start_flow(app, &first, Start { mode, params: p, ask_options, target, retry: None, name, directory, retrying });
+        return start_flow(app, &first, Start { mode, params: p, ask_options, target, retry: None, name, directory, retrying, later: None });
     }
     let picked = with_picked_type(&name, &name, None, first.format, mode);
     finish_picked(app, mode, p, ask_options, (&picked, None), retrying, automatic)
@@ -2824,6 +2958,9 @@ fn finish_picked(
         o.insert("path".into(), json!(picked));
     }
     let chosen = plan_acknowledged(app, mode, &q)?;
+    // The dialogs asked below start the save again with its path alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    note_picked_own(app, compared.as_ref());
     if let Some(path) = chosen.path.as_deref() {
         let asked = if automatic && app.services.host_bridge {
             ask_before_losing_with(app, path, &q, |app, message, detail, params| {
@@ -2849,6 +2986,17 @@ fn finish_picked(
     #[cfg(not(target_arch = "wasm32"))]
     let compared = compared.filter(|file| chosen.path.as_deref().map(Path::new) == Some(file.path.as_path()));
     write_plan(app, chosen, q, None, automatic, compared)
+}
+
+/// Notes what the active document's save panel compared as it named the document's own file, `None` for another file
+/// ([`Saves::picked_own`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn note_picked_own(app: &mut VectorcraftApp, compared: Option<&ComparedFile>) {
+    let Some(uid) = app.session.active().map(|d| d.uid) else { return };
+    match compared {
+        Some(file) => app.saves.picked_own.insert(uid, file.clone()),
+        None => app.saves.picked_own.remove(&uid),
+    };
 }
 
 /// `p` (an object, else none) with `path`.
@@ -3008,7 +3156,8 @@ fn save_again(
 #[cfg(not(target_arch = "wasm32"))]
 fn compared_as_written(compared: Option<ComparedFile>, written: &[(String, Version)]) -> Option<ComparedFile> {
     compared.map(|file| match written.iter().find(|(path, _)| Path::new(path) == file.path) {
-        Some((_, stamp)) => ComparedFile { stamp: *stamp, ..file },
+        // The document's own file is the version that the app wrote ([`OwnTarget::for_compared`]).
+        Some((_, stamp)) => ComparedFile { version: OwnVersion { stamp: *stamp, file: None }, ..file },
         None => file,
     })
 }
@@ -3623,10 +3772,14 @@ pub(crate) fn saved_status(path: &str, r: &Value) -> String {
 
 /// A string writer's error during a save or an export: [`EngineError::Cancelled`] when it was canceled and
 /// the writer stopped on that Cancel (its message is the Cancel's own, alone or after the path), so
-/// the file was not put in place. Any other message, such as one naming the copies a failed
-/// replacement kept, stays [`EngineError::Other`].
+/// the file was not put in place, and [`EngineError::ChangedOnDisk`] when the writer left a version that
+/// another program wrote. Any other message, such as one naming the copies a failed replacement kept,
+/// stays [`EngineError::Other`].
 pub(super) fn writer_error(e: String) -> EngineError {
     use vectorcraft_engine::cancel;
+    if e == EngineError::ChangedOnDisk.to_string() {
+        return EngineError::ChangedOnDisk;
+    }
     let stopped = [EngineError::Cancelled.to_string(), cancel::Cancelled.to_string()]
         .iter()
         .any(|c| e == *c || e.strip_suffix(c.as_str()).is_some_and(|rest| rest.ends_with(": ")));
@@ -3756,7 +3909,10 @@ pub(crate) fn picks(app: &VectorcraftApp, uid: u64) -> bool {
 /// Validate against the confirmed document before canceling a dialog preview.
 /// A file it writes beside the one at its path that is there already, and that the document's last
 /// save did not write, is asked about before anything is written. The answer resumes the save
-/// with `params` and checks the version in `compared` before writing.
+/// with `params`.
+/// A save that compared the document's own file replaces the version in `compared` alone. It is checked before the
+/// write starts and just before the writer replaces the file: when another version is there by then, nothing is
+/// written over it, and the save compares the file again ([`compare_overtaken`]).
 fn write_plan(
     app: &mut VectorcraftApp,
     plan: SavePlan,
@@ -3766,7 +3922,35 @@ fn write_plan(
     compared: Option<ComparedFile>,
 ) -> Result<Value, String> {
     let names = claim_names(app, plan.path.as_deref());
+    #[cfg(not(target_arch = "wasm32"))]
+    let compared = compared_or_picked(app, plan.path.as_deref(), compared);
     write_claimed(app, plan, params, retry, automatic, compared, names)
+}
+
+/// `compared`, or the version that the active document's save panel compared or asked about before the dialogs whose OK
+/// starts this write to `path` ([`Saves::picked_own`]). A write to another file leaves that version for the OK, and so
+/// does one that automation asked for. What automation writes is compared with the version the app read or wrote last
+/// ([`OwnTarget::of`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn compared_or_picked(app: &mut VectorcraftApp, path: Option<&str>, compared: Option<ComparedFile>) -> Option<ComparedFile> {
+    let is_picked = |file: &ComparedFile| !app.automation_asked() && path.map(Path::new) == Some(file.path.as_path());
+    let uid = app.session.active().map(|d| d.uid).filter(|uid| app.saves.picked_own.get(uid).is_some_and(is_picked));
+    let picked = uid.and_then(|uid| app.saves.picked_own.remove(&uid));
+    compared.or(picked)
+}
+
+/// The document's own file for a save of document `uid` to `path`. A save that compared the file replaces that version
+/// alone, and its writer checks that. One that automation asked for and that compared none is refused over a changed
+/// file, since nobody is asked about it.
+fn own_target(app: &VectorcraftApp, uid: u64, path: Option<&str>, compared: Option<&ComparedFile>) -> Result<OwnTarget, String> {
+    let Some(path) = path else { return Ok(OwnTarget::default()) };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(file) = compared {
+        return Ok(OwnTarget::for_compared(app, uid, path, file.version.file.clone()));
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = compared;
+    OwnTarget::of(app, uid, path)
 }
 
 /// [`write_plan`] for a save that holds `names` as free ([`claim_names`]), also while it waits in the queue.
@@ -3831,41 +4015,14 @@ fn write_claimed(
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(file) = &compared {
         // A Save As can give the document another file while a question is open: that file was not compared.
-        if plan.path.as_deref().map(Path::new) != Some(file.path.as_path()) || changed_since_compared(file.stamp, &file.path) {
+        if plan.path.as_deref().map(Path::new) != Some(file.path.as_path()) || changed_since_compared(&file.version, &file.path) {
             // The write that follows the new comparison may replace the same files and holds the same names.
             app.saves.free_names = names;
-            if flow {
-                let write = SaveStep::Write { key: save_key(uid), path: file.path.clone(), target: SaveTarget::InPlace, file_type: None };
-                let allowance = take_allowance(app);
-                if let Some(done) = app.saves.done.get_mut(&uid) {
-                    done.retry = retry;
-                    done.allowance = allowance;
-                }
-                let started = crate::export_progress::now(app);
-                let step = compare_again(app, uid, write, started);
-                return if matches!(step, SaveStep::Picking) { Ok(json!({ "pending": "checkingFile" })) } else { run_step(app, uid, step) };
-            }
-            return start_flow(
-                app,
-                &plan,
-                Start {
-                    mode: plan.mode,
-                    params: &params,
-                    ask_options: false,
-                    target: SaveTarget::InPlace,
-                    retry,
-                    name: plan.name.clone(),
-                    directory: plan.folder.clone().map(PathBuf::from),
-                    retrying: false,
-                },
-            );
+            let save = Overtaken { plan: &plan, params: &params, retry, path: file.path.clone(), flow, later: false };
+            return compare_overtaken(app, uid, save);
         }
     }
-    // A save that automation asked for asks no question about a changed file.
-    let own_file = match plan.path.as_deref() {
-        Some(path) => OwnTarget::of(app, uid, path, compared.is_some())?,
-        None => OwnTarget::default(),
-    };
+    let own_file = own_target(app, uid, plan.path.as_deref(), compared.as_ref())?;
     let over_own = plan.path.as_deref().is_some_and(|path| own_file.is_at(path));
     // The written file's stamp, taken on the thread that wrote it, with the digest of the bytes
     // written to it.
@@ -3983,6 +4140,8 @@ fn write_claimed(
             }
         }
         let mut refused = None;
+        // Another version of the document's file is there than the one the save compared.
+        let mut overtaken = false;
         let mut free = Vec::new();
         let check = |paths: &[&str], content_named: Range<usize>, untouched: &[usize]| {
             if let Some(error) = occupied.as_ref().and_then(|occupied| check_host_outputs(paths, content_named, occupied)) {
@@ -4003,6 +4162,7 @@ fn write_claimed(
             if replaced.is_empty() {
                 // Before the first file is written, so that a refusal leaves no part of the save.
                 if let Some(error) = writes.clone().find_map(|p| own_file.check(p).err()) {
+                    overtaken = own_file.is_compared();
                     refused = Some(error.to_string());
                     return Some(Value::Null);
                 }
@@ -4049,6 +4209,7 @@ fn write_claimed(
                     let mut hash = None;
                     let r = stream(p, &mut digesting_fill(&mut own_file.checking_fill(p, &mut *fill), &mut hash));
                     let digest = hash.map(|h| h.finalize().into());
+                    job.note_digest(digest);
                     note(p, r.is_ok(), digest);
                     observed(p, r)
                 })
@@ -4066,6 +4227,7 @@ fn write_claimed(
                     let mut hash = None;
                     let r = stream(p, &mut digesting_fill(&mut own_file.checking_fill(p, &mut *fill), &mut hash));
                     let digest = hash.map(|h| h.finalize().into());
+                    job.note_digest(digest);
                     note(p, r.is_ok(), digest);
                     r.map_err(writer_error)
                 })
@@ -4087,6 +4249,10 @@ fn write_claimed(
                 }
                 *finishing.lock().unwrap_or_else(PoisonError::into_inner) = done_files;
                 Ok(out)
+            }
+            None if overtaken || own_file.is_compared() && matches!(&r, Err(EngineError::ChangedOnDisk)) => {
+                *finishing.lock().unwrap_or_else(PoisonError::into_inner) = done_files;
+                return Ok(json!({ OVERTAKEN: true }));
             }
             None => r,
         };
@@ -4131,6 +4297,29 @@ fn write_claimed(
     let handing = handed.clone();
     let outcome = move |app: &mut VectorcraftApp, r: Result<Value, String>| {
         let mut retry = retry;
+        #[cfg(not(target_arch = "wasm32"))]
+        let r = if let Some(file) = compared.as_ref().filter(|_| r.as_ref().is_ok_and(|r| r.get(OVERTAKEN).is_some())) {
+            if asked.cancelled() {
+                Ok(json!({ "cancelled": true }))
+            } else {
+                let written = written_so_far(&finished, &mut finished_before, &[]);
+                let allowance = Allowance { files: allowed.clone(), free: names.clone(), ..Allowance::default() };
+                let save = Overtaken { plan: done.plan(), params: &params, retry: retry.take(), path: file.path.clone(), flow, later: true };
+                let r = go_on_overtaken(app, uid, save, (allowance, written), reverts, (asked_scope.clone(), by_control));
+                if r.is_ok() {
+                    handing.set(true);
+                    // The line that says the file is being saved.
+                    if app.ui.status == started_line && background::status_unchanged(app, sets.get(), &started_line) {
+                        app.status("");
+                    }
+                    left_queue(app, uid, &r);
+                    return r;
+                }
+                r
+            }
+        } else {
+            r
+        };
         if r.is_err()
             && location_refused.load(std::sync::atomic::Ordering::Relaxed)
             && let Some(retry) = retry.take()
@@ -4165,10 +4354,8 @@ fn write_claimed(
         // Not saved either: asked first, or on the way to a file that was free until then.
         if let Some(files) = r.get("replaces").and_then(Value::as_array) {
             let files: Vec<String> = files.iter().filter_map(Value::as_str).map(str::to_string).collect();
-            let mut written: Vec<(String, Version)> = std::mem::take(&mut *finished.lock().unwrap_or_else(PoisonError::into_inner));
             // The question names the files that changed, so its OK allows them as they are then.
-            finished_before.retain(|(path, _)| !files.contains(path) && !written.iter().any(|(again, _)| again == path));
-            written.append(&mut finished_before);
+            let written = written_so_far(&finished, &mut finished_before, &files);
             #[cfg(not(target_arch = "wasm32"))]
             let compared = compared_as_written(compared, &written);
             let (losing, params) = losing_save(source_files.as_ref(), &files, params);

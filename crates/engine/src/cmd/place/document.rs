@@ -341,6 +341,8 @@ fn loaded_art(
         l.warnings.push(super::OPENED_CLIP_BOUNDS.into());
     }
     let (nodes, flows_between_layers) = join_layers(&l.doc, &layers, nodes);
+    // The ids are those in the file, not in the document that it is placed in.
+    l.warnings.extend(crate::cmd::typecmd::hidden_text_warning(&l.doc, &nodes, false));
     let frame = if bounding { bounds } else { Some(board) };
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{file}` has no art to place")))?;
     let source_layers = if keeps_layers { layers } else { vec![] };

@@ -981,6 +981,11 @@ impl Cms {
         matches!(self.rgb, RgbSpace::Srgb)
     }
 
+    /// Whether the working CMYK space uses the uncalibrated Device CMYK formula.
+    pub fn cmyk_is_device(&self) -> bool {
+        matches!(self.cmyk, CmykSpace::Device)
+    }
+
     /// Whether RGB numbers in `profile` already use the ICC profile held by this context. A built-in
     /// space also matches the file [`icc_bytes`] writes for it, whose name and copyright tags the
     /// profile held here doesn't have.
@@ -2239,7 +2244,7 @@ thread_local! {
 
 fn conversion_flags(cms: &Cms) -> u8 {
     let rgb = if cms.rgb_is_srgb() { RGB_IS_SRGB } else { 0 };
-    let cmyk = if matches!(cms.cmyk, CmykSpace::Device) { CMYK_IS_DEVICE } else { 0 };
+    let cmyk = if cms.cmyk_is_device() { CMYK_IS_DEVICE } else { 0 };
     rgb | cmyk
 }
 

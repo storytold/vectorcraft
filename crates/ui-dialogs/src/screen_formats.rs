@@ -218,7 +218,8 @@ pub fn save_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>, focus: &mut
 /// Import Preset…: the presets of a picked file are added to the saved ones; `then` gets the names
 /// added, or the error (`cancelled` when no file was picked). Browser picks use the file's contents.
 pub fn import_presets(app: &mut VectorcraftApp, then: impl FnOnce(&mut VectorcraftApp, Result<Vec<String>, String>) + 'static) {
-    let request = PickRequest::open("export-presets").filter("Export presets", fileio::SCREEN_EXPORT_PRESET_EXTS);
+    let request = PickRequest::open("export-presets")
+        .filter(crate::i18n::tr_ctx(crate::i18n::current(), "file-filter", "Export presets"), fileio::SCREEN_EXPORT_PRESET_EXTS);
     // `then` reports its own result, so the continuation never fails (a failure would reach the status line twice).
     let _ = file_asks::ask(app, request, Owner::Free, move |app, picked| {
         let result = file_asks::open_params(&picked).ok_or_else(|| "cancelled".to_owned()).and_then(|mut params| {

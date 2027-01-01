@@ -15,7 +15,7 @@
 
 use craft_font_store as store;
 
-use super::names::norm;
+use super::names::{norm, same_name};
 use super::{Arc, FontDb, FontFace, HashMap};
 
 /// A face of a host's font index for the host to fetch, built from the index as it is when the
@@ -284,11 +284,7 @@ impl FontDb {
             return;
         }
         // As `family_key` compares, without building either key.
-        let same = |a: &str, b: &str| {
-            use super::names::norm_chars;
-            if norm_chars(a).next().is_none() { a == b } else { norm_chars(a).eq(norm_chars(b)) }
-        };
-        let named = |d: &FontFace| same(&d.family, family) && same(&d.style, style);
+        let named = |d: &FontFace| same_name(&d.family, family) && same_name(&d.style, style);
         if drawn.is_some_and(named) || self.composite_font(family).is_some() {
             return;
         }
