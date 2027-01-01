@@ -3401,6 +3401,9 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     n.appearance.effects = vec![subtract.clone()];
     assert!(!n.combines_letters());
     assert!(n.appearance.effects_on_art().is_empty());
+    subtract.params = serde_json::json!({"afterPaint": 1});
+    n.appearance.effects = vec![subtract.clone()];
+    assert!(!n.combines_letters(), "a switch stored as a number");
     n.appearance.effects = vec![subtract, add.clone()];
     assert!(n.combines_letters());
 

@@ -101,6 +101,14 @@ impl HostApp for VectorcraftApp {
         &mut self.object_dialogs.shared
     }
 
+    fn set_guides_visible(&mut self, visible: bool) -> bool {
+        let was_visible = std::mem::replace(&mut self.ui.view.guides, visible);
+        if !visible {
+            crate::menus::run::deselect_hidden_guides(self);
+        }
+        was_visible
+    }
+
     fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run(id, params)
     }
@@ -126,8 +134,7 @@ impl HostApp for VectorcraftApp {
     }
 
     fn show_answer(&mut self, cmd: &str, answer: &Value) {
-        let warnings = crate::panels::primary_warnings(answer);
-        if !warnings.is_empty() {
+        if let Some(warnings) = crate::panels::command_warnings(answer) {
             self.status_with_command_warnings(&warnings);
         }
         crate::plugin_runs::show_notice(self, cmd, answer);

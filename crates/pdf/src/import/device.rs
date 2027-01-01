@@ -159,8 +159,7 @@ impl Builder<'_> {
             _ => {
                 if self.route && self.aligned {
                     self.aligned = false;
-                    let went = if self.unsure { "a hidden, non-printing layer of its page" } else { "its page's layer" };
-                    self.warn(&format!("some art couldn't be told apart by layer and went to {went}"));
+                    self.warn(if self.unsure { super::note_kind::UNSORTED_ART_HIDDEN } else { super::note_kind::UNSORTED_ART_SHOWN });
                 }
                 self.unsure.then_some(UNSORTED)
             }
@@ -528,7 +527,7 @@ impl Builder<'_> {
             None,
         );
         let Some(((px, w, h, sf), layout)) = decoded else {
-            self.warn("an image could not be decoded and was skipped");
+            self.warn(super::note_kind::IMAGE_SKIPPED);
             return;
         };
         let key = if varies {
@@ -1210,7 +1209,7 @@ impl<'a> Device<'a> for Builder<'_> {
     fn actual_text(&mut self, text: &[u8]) {
         let active = self.actual.active();
         if self.nested == 0 && self.text_as == crate::TextAs::Text && !self.actual.set(text) {
-            self.warn("ActualText beyond the import size or nesting limit was left to glyph mappings");
+            self.warn(super::note_kind::ACTUAL_TEXT_LIMIT);
         }
         // Nor does a stroke in a span go over a glyph filled before it.
         if !active && self.actual.active() {

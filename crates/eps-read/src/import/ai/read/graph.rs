@@ -56,6 +56,9 @@ use crate::ai_graph::{
 };
 use crate::ai_ops::in_mode;
 
+/// What the note of a graph without its design starts with ([`Reader::design_room`]).
+pub(super) const DRAWN: &str = "a graph keeps its drawn art because";
+
 /// Most cells of a graph's table, its label row and column included.
 const MAX_CELLS: usize = 2_600_000;
 
@@ -1530,7 +1533,7 @@ impl<'a> Reader<'a> {
         let mut room = self.node_room;
         if let Err(why) = room.check(nodes) {
             self.design_past_limit = true;
-            self.warn(&format!("a graph keeps its drawn art because {why} with its design"));
+            self.warn(&format!("{DRAWN} {why} with its design"));
             return None;
         }
         self.node_room = room;

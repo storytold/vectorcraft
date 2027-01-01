@@ -305,14 +305,14 @@ fn coverage(doc: &Document, outline: &(BezPath, FillRule), region: Rect, scale: 
     if let NodeKind::Path { rule, .. } = &mut area.kind {
         *rule = outline.1;
     }
-    let px = Renderer::new().render_region_with(&holding(doc, vec![area]), region, scale, &RenderOptions::default()).pixels;
+    let px = Renderer::for_pictures().render_region_with(&holding(doc, vec![area]), region, scale, &RenderOptions::default()).pixels;
     px.as_chunks::<4>().0.iter().map(|p| p[3]).collect()
 }
 
 /// [`sample`], with the 3D effects' rendered images made at Low quality when `draft` is set.
 fn sample_drafted(doc: &Document, nodes: Vec<Node>, region: Rect, scale: f64, mono: bool, invert: bool, draft: bool) -> Option<Samples> {
     let tmp = holding(doc, nodes);
-    let mut r = Renderer::new();
+    let mut r = Renderer::for_pictures();
     let (w, h) = region_pixels(region, scale);
     let px = if mono {
         let white = RenderOptions { background: Some([255, 255, 255, 255]), skip_templates: true, three_d_draft: draft, ..Default::default() };

@@ -532,7 +532,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "addToolSubmenus",
-        "The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
+        "The Add Tool… menu of a toolbar you made lists the tools in an Add Tool submenu, with a submenu for each heading, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
     ),
     ("uiToolIcons", "The pictures the tools are shown with: Classic, based on the tool icons of version 0.24, or Current."),
     (

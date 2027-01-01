@@ -8,6 +8,109 @@ use serde_json::{Value, json};
 
 include!("../../tests/support/cmd/fileio/tests_pdfedit.rs");
 
+/// Type whose layout box lies on an artboard is not measured by its outlines to find art outside the
+/// artboards. Type whose box crosses an edge or lies outside is.
+#[test]
+fn only_type_whose_box_crosses_an_edge_is_measured_by_its_outlines() {
+    use super::pdf::{DRAWN_BOXES, has_pasteboard_art};
+
+    let outside = |x: f64, y: f64, grouped: bool| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let id = s.execute("text.create", &json!({"x": x, "y": y, "text": "xxx", "size": 24})).unwrap()["id"].clone();
+        if grouped {
+            let square = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap()["id"].clone();
+            s.execute("object.group", &json!({"ids": [id, square]})).unwrap();
+        }
+        DRAWN_BOXES.set(0);
+        (has_pasteboard_art(&s.doc().unwrap().doc), DRAWN_BOXES.get())
+    };
+    for grouped in [false, true] {
+        assert_eq!(outside(40.0, 60.0, grouped), (false, 0), "inside, grouped: {grouped}");
+        assert_eq!(outside(190.0, 60.0, grouped), (true, 1), "over the right edge, grouped: {grouped}");
+        assert_eq!(outside(300.0, 60.0, grouped), (true, 1), "outside, grouped: {grouped}");
+    }
+}
+
+/// Type grouped with a brushed line is measured with the art of the brush, also when its box lies on the
+/// artboard.
+#[test]
+fn type_grouped_with_brushed_art_is_measured_with_the_brush_art() {
+    use super::pdf::{DRAWN_BOXES, has_pasteboard_art};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 40, "y": 60, "text": "xxx", "size": 24})).unwrap()["id"].clone();
+    let line = s.execute("shape.line", &json!({"x1": 50, "y1": 80, "x2": 150, "y2": 80})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [line]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("brush.apply", &json!({"name": "3 pt. Round"})).unwrap();
+    s.execute("object.group", &json!({"ids": [id, line]})).unwrap();
+
+    DRAWN_BOXES.set(0);
+    assert!(!has_pasteboard_art(&s.doc().unwrap().doc));
+    assert_eq!(DRAWN_BOXES.get(), 1);
+}
+
+#[test]
+fn a_text_effect_can_paint_on_the_pasteboard() {
+    use super::pdf::has_pasteboard_art;
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 40, "y": 60, "text": "xxx", "size": 24})).unwrap()["id"].clone();
+    assert!(!has_pasteboard_art(&s.doc().unwrap().doc));
+
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("effect.apply", &json!({"item": null, "effect": "distort.transform", "params": {"moveH": 300}})).unwrap();
+    assert!(has_pasteboard_art(&s.doc().unwrap().doc), "ungrouped type");
+
+    s.execute("object.group", &json!({})).unwrap();
+    assert!(has_pasteboard_art(&s.doc().unwrap().doc), "grouped type");
+}
+
+#[test]
+fn type_with_a_smaller_cached_box_is_measured_by_its_outlines() {
+    use super::pdf::{DRAWN_BOXES, has_pasteboard_art};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let created = s.execute("text.create", &json!({"x": 40, "y": 60, "text": "xxx", "size": 24})).unwrap();
+    let id = vectorcraft_doc::NodeId(created["id"].as_u64().unwrap());
+    let mut doc = s.doc().unwrap().doc.as_ref().clone();
+    let vectorcraft_doc::NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected type") };
+    let bounds = t.cached_bounds.unwrap();
+    t.cached_bounds = Some(craft_geom::Rect::new(bounds.x0, bounds.y0, bounds.center().x, bounds.y1));
+
+    DRAWN_BOXES.set(0);
+    assert!(!has_pasteboard_art(&doc));
+    assert_eq!(DRAWN_BOXES.get(), 1);
+}
+
+#[test]
+fn color_glyph_art_is_measured_even_when_the_cached_box_fits() {
+    use super::pdf::{DRAWN_BOXES, has_pasteboard_art};
+    use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font, colr_family, colr_font};
+
+    let db = vectorcraft_text::FontDb::global();
+    for (family, font) in [(colr_family(false), colr_font(false)), (colour_bitmap_family(true), colour_bitmap_font(true))] {
+        db.add_font(font.unwrap());
+        let mut doc = Document::new(200.0, 100.0);
+        let style = CharStyle { font_family: family.into(), size: 24.0, ..Default::default() };
+        let mut t = TextObject::point(craft_geom::Point::new(40.0, 60.0), &COLOUR_CHAR.to_string(), style);
+        let layout = vectorcraft_text::laid_out(&t);
+        assert!(layout.glyphs.iter().any(|g| g.colour.is_some() || g.image.is_some()), "{family}");
+        t.cached_bounds = Some(layout.bounds);
+        let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        doc.insert(doc.default_layer(), 0, node).unwrap();
+
+        DRAWN_BOXES.set(0);
+        assert!(!has_pasteboard_art(&doc), "{family}");
+        assert_eq!(DRAWN_BOXES.get(), 1, "{family}");
+    }
+}
+
 /// PDF, SVG, and EPS export visible artwork when the native attachment cannot be saved.
 #[test]
 fn oversized_editing_data_is_omitted_with_a_warning() {

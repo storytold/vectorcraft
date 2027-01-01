@@ -143,6 +143,36 @@ impl TransformAgain {
             st.last_transform = transform;
         }
         st.last_perspective = perspective;
+        st.batch_transform_again = None;
+    }
+
+    /// Whether a transform that a command made in `st` is kept for Transform Again when the command ends
+    /// ([`TransformAgain::record_step`]). A drag's or a dialog's preview keeps its own when it is committed.
+    pub(crate) fn keeps_step(st: &crate::DocState, in_batch: bool) -> bool {
+        in_batch || st.interaction.is_none()
+    }
+
+    /// [`TransformAgain::record`] for a command that [`TransformAgain::keeps_step`] is true for. The transform of a
+    /// batch's step (`in_batch`) is kept apart, for the later steps of that batch or action: Transform Again after the
+    /// batch repeats what it did before it.
+    pub(crate) fn record_step(
+        st: &mut crate::DocState,
+        in_batch: bool,
+        edited: bool,
+        transform: Option<crate::LastTransform>,
+        perspective: Option<serde_json::Value>,
+    ) {
+        if st.interaction.is_none() {
+            Self::record(st, edited, transform, perspective);
+        } else if in_batch {
+            let transform = transform.or_else(|| st.transform_to_repeat(true).0.cloned());
+            st.batch_transform_again = Some(Self(Some(Arc::new(RepeatSnapshot { transform, perspective }))));
+        }
+    }
+
+    /// The transform and the perspective transform kept.
+    pub(crate) fn parts(&self) -> (Option<&crate::LastTransform>, Option<&serde_json::Value>) {
+        self.0.as_ref().map_or((None, None), |saved| (saved.transform.as_ref(), saved.perspective.as_ref()))
     }
 
     /// `st` goes to a history state at which Transform Again repeated this. With `follow`
@@ -166,6 +196,7 @@ impl TransformAgain {
             }
             st.cache_transform_again(self);
             st.history_transform_again = None;
+            st.batch_transform_again = None;
         } else {
             st.history_transform_again = Some(self);
         }

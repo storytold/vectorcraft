@@ -11,8 +11,9 @@
 
 use serde_json::{Value, json};
 
+use crate::Document;
+use crate::random_transform::number;
 use crate::style_libs::StyleLibrary;
-use crate::{Document, twist};
 
 /// The effect's id.
 pub const PUCKER_BLOAT: &str = "distort.puckerBloat";
@@ -27,7 +28,7 @@ pub(crate) const FULL_AMOUNT_SINCE: u32 = 4;
 /// it again: `true` when that last limit changes the amount. Params without a readable amount move
 /// nothing and stay as they are. A whole number stays one when the result is whole.
 fn scale(params: &mut Value, k: f64) -> bool {
-    let Some(amount) = twist::number(params, AMOUNT) else { return false };
+    let Some(amount) = number(params, AMOUNT) else { return false };
     let Value::Object(m) = params else { return false };
     let scaled = amount.clamp(-LIMIT, LIMIT) * k;
     let kept = scaled.clamp(-LIMIT, LIMIT);
@@ -51,7 +52,7 @@ pub fn double_params(params: &mut Value) {
 /// Whether the amount in a Pucker & Bloat's `params` is past 100% either way: more than an app that
 /// moves an anchor half its amount can move it.
 pub fn is_past_full(params: &Value) -> bool {
-    twist::number(params, AMOUNT).is_some_and(|amount| amount.abs() * 2.0 > LIMIT)
+    number(params, AMOUNT).is_some_and(|amount| amount.abs() * 2.0 > LIMIT)
 }
 
 /// Double every Pucker & Bloat amount of a graphic style library, for an app that moves an anchor

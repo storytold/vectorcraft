@@ -416,15 +416,15 @@ fn write(app: &mut VectorcraftApp, p: Value, path: String, destination: Destinat
     let prepared = app.session.prepare_web_export(&p);
     app.session.take_back_journaled(at, "document.exportForWeb");
     let prepared = prepared.map_err(|e| e.to_string())?;
-    if let Err(refused) = fileio::portal_grants_only(&path, prepared.files.iter().map(|(target, _)| target.as_str())) {
+    if let Err(refused) = fileio::portal_grants_only(&path, prepared.files.iter().map(|(target, _, _)| target.as_str())) {
         return match destination {
             Destination::Panel { .. } if file_asks::can(app, PickKind::Folder) => Ok(ask_folder(app, p, &path)),
             _ => Err(refused.to_string()),
         };
     }
     let step = crate::panels::actions::WrittenStep::new(app, "document.exportForWeb", p, snapshot)?;
-    batch.check_own_file(prepared.files.iter().map(|(target, _)| target.as_str()))?;
-    for (target, bytes) in prepared.files {
+    batch.check_own_file(prepared.files.iter().map(|(target, _, _)| target.as_str()))?;
+    for (target, bytes, format) in prepared.files {
         // As with the engine export, only companion images need a child directory.
         if target != path
             && let Some(parent) = std::path::Path::new(&target).parent()
@@ -432,7 +432,7 @@ fn write(app: &mut VectorcraftApp, p: Value, path: String, destination: Destinat
             vectorcraft_engine::file_access::check_write(&target)?;
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        batch.push(&target, &bytes)?;
+        batch.push_in_format(&target, &bytes, Some(format))?;
     }
     let r = prepared.reply;
     batch.write(

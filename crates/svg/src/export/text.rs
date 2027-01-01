@@ -223,7 +223,7 @@ impl Writer<'_> {
             self.warn("type with contour gradient character paint is exported as outlines and images");
         }
         let db = FontDb::global();
-        let lay = vectorcraft_text::layout(db, t);
+        let lay = vectorcraft_text::laid_out(t);
         let has_overrides = !self.opts.outline_text
             && t.file_fonts.is_some()
             && lay.glyphs.iter().any(|g| {
@@ -1821,7 +1821,9 @@ fn repeat_widen(g: &vectorcraft_text::PositionedGlyph, cluster: &str) -> f64 {
 /// caps are upper case. Unless `fewer`, a line that is justified or composed with Mojikumi also
 /// starts a new segment at each character the layout draws elsewhere than a reader continuing
 /// the segment would ([`reader_advances`]): a Justify All line's letter gaps, the gaps between
-/// the characters of a justified Japanese line, and the spacing Mojikumi changes. Type the layout
+/// the characters of a justified Japanese line, and the spacing Mojikumi changes. Mojikumi in type
+/// without characters it spaces ([`vectorcraft_text::TextLayout::mojikumi_applies`]) needs no look at a
+/// reader's advances, unless a character is scaled unevenly, turned or has space before it. Type the layout
 /// spaces itself ([`layout_spaces`]) does so on every line, its list markers included. Text with Insert
 /// Aki or Tsume does so on every line, with `fewer` too.
 fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -> Vec<Line> {
@@ -1833,6 +1835,10 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
     let own_spacing = !fewer && layout_spaces(t, lay);
     let spaced_markers = lay.markers.iter().filter(|m| own_spacing && layout_spaces_marker(t, lay, m));
     let marker_chars: HashMap<usize, &str> = spaced_markers.filter_map(|m| marker_characters(t, lay, m)).flatten().collect();
+    // Mojikumi, which new type always has, spaces only Japanese characters. Other type needs a reader's
+    // advances only where its characters are stretched, turned or moved along the line.
+    let placed = |st: &CharStyle| uneven_scale(st) || st.rotation != 0.0 || st.kerning_before != 0.0;
+    let mojikumi_places = !fewer && (lay.mojikumi_applies(&plain) || t.runs.iter().any(|r| placed(&r.style)));
     for line in &lay.lines {
         let drawn_by = lines_by(lay, line);
         let para = plain.as_bytes().get(..line.start).map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count());
@@ -1842,8 +1848,8 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         // Justification…'s Desired word and letter spacing and glyph scaling move characters from
         // where a reader draws them, on every line (Block's word gap among them).
         let spaced = !fewer && !t.layout_justification(style).desired_is_default();
-        let mojikumi = !style.mojikumi.is_none() || style.mojikumi_roman_spacing() != (0, 0);
-        let reader = if aki || split_words || spaced || own_spacing || (!fewer && mojikumi) {
+        let mojikumi = mojikumi_places && (!style.mojikumi.is_none() || style.mojikumi_roman_spacing() != (0, 0));
+        let reader = if aki || split_words || spaced || own_spacing || mojikumi {
             Some(&*kerned.get_or_insert_with(|| reader_advances(t, lay, true)))
         } else {
             None

@@ -6,7 +6,7 @@
 //! (select all or cycle to a single match without recording an undo step).
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -1059,21 +1059,20 @@ impl CompiledCond {
         }
     }
 
+    /// Checks a style condition against the runs of `t`: all of them must meet a negated one (`negated`), and one of them
+    /// any other. As in [`match_text_group`], an empty run counts only in empty text.
+    fn matches_runs(&self, t: &TextObject, negated: bool, mode: ColorMode) -> bool {
+        let empty_text = t.runs.iter().all(|r| r.text.is_empty());
+        let mut runs = t.runs.iter().filter(|r| empty_text || !r.text.is_empty());
+        if negated { !t.runs.is_empty() && runs.all(|r| self.matches_run(t, r, mode)) } else { runs.any(|r| self.matches_run(t, r, mode)) }
+    }
+
     /// Checks the condition against the object. Text content is checked separately.
     fn matches_object(&self, n: &Node, mode: ColorMode, in_compound: bool) -> bool {
         match self {
             Self::Text { .. } => false,
             Self::FillColor { op, paint, tolerance } => match &n.kind {
-                NodeKind::Text(t) => {
-                    if t.runs.is_empty() {
-                        return false;
-                    }
-                    if *op == ConditionOp::IsNot {
-                        t.runs.iter().all(|r| self.matches_run(t, r, mode))
-                    } else {
-                        t.runs.iter().any(|r| self.matches_run(t, r, mode))
-                    }
-                }
+                NodeKind::Text(t) => self.matches_runs(t, *op == ConditionOp::IsNot, mode),
                 _ if supports_paint(n) => {
                     let actual = fill_of(n);
                     match op {
@@ -1086,16 +1085,7 @@ impl CompiledCond {
                 _ => false,
             },
             Self::StrokeColor { op, paint, tolerance } => match &n.kind {
-                NodeKind::Text(t) => {
-                    if t.runs.is_empty() {
-                        return false;
-                    }
-                    if *op == ConditionOp::IsNot {
-                        t.runs.iter().all(|r| self.matches_run(t, r, mode))
-                    } else {
-                        t.runs.iter().any(|r| self.matches_run(t, r, mode))
-                    }
-                }
+                NodeKind::Text(t) => self.matches_runs(t, *op == ConditionOp::IsNot, mode),
                 _ if supports_paint(n) => {
                     let (actual, _) = stroke_of(n);
                     match op {
@@ -1108,16 +1098,7 @@ impl CompiledCond {
                 _ => false,
             },
             Self::StrokeWeight { op, target } => match &n.kind {
-                NodeKind::Text(t) => {
-                    if t.runs.is_empty() {
-                        return false;
-                    }
-                    if *op == ConditionOp::Ne {
-                        t.runs.iter().all(|r| self.matches_run(t, r, mode))
-                    } else {
-                        t.runs.iter().any(|r| self.matches_run(t, r, mode))
-                    }
-                }
+                NodeKind::Text(t) => self.matches_runs(t, *op == ConditionOp::Ne, mode),
                 _ if supports_paint(n) => {
                     let (paint, w) = stroke_of(n);
                     let actual = if paint.is_none() { 0.0 } else { w };
@@ -1131,25 +1112,11 @@ impl CompiledCond {
                     return false;
                 }
                 let NodeKind::Text(t) = &n.kind else { return false };
-                if t.runs.is_empty() {
-                    return false;
-                }
-                if *op == ConditionOp::IsNot {
-                    t.runs.iter().all(|r| self.matches_run(t, r, mode))
-                } else {
-                    t.runs.iter().any(|r| self.matches_run(t, r, mode))
-                }
+                self.matches_runs(t, *op == ConditionOp::IsNot, mode)
             }
             Self::FontSize { op, .. } => {
                 let NodeKind::Text(t) = &n.kind else { return false };
-                if t.runs.is_empty() {
-                    return false;
-                }
-                if *op == ConditionOp::Ne {
-                    t.runs.iter().all(|r| self.matches_run(t, r, mode))
-                } else {
-                    t.runs.iter().any(|r| self.matches_run(t, r, mode))
-                }
+                self.matches_runs(t, *op == ConditionOp::Ne, mode)
             }
             Self::Type { op, kind } => {
                 let hit = kind.matches_node(n);
@@ -1805,19 +1772,15 @@ fn apply_replace_to_node(
 fn fit_transform(from: craft_geom::Rect, to: craft_geom::Rect) -> Option<craft_geom::Affine> {
     let (sw, sh) = (from.width(), from.height());
     let (tw, th) = (to.width(), to.height());
-    if !sw.is_finite() || !sh.is_finite() || !tw.is_finite() || !th.is_finite() || (sw <= NUM_EPS && sh <= NUM_EPS) {
+    if !sw.is_finite() || !sh.is_finite() || !tw.is_finite() || !th.is_finite() {
         return None;
     }
-    let sx = if sw > NUM_EPS { tw / sw } else { 1.0 };
-    let sy = if sh > NUM_EPS { th / sh } else { 1.0 };
-    // A line-like template (one zero dimension) scales by its nonzero dimension alone: the
-    // fallback 1.0 for the zero dimension must not win over the real ratio.
-    let s = if sw > NUM_EPS && sh > NUM_EPS {
-        sx.min(sy)
-    } else if sw > NUM_EPS {
-        sx
-    } else {
-        sy
+    // A line has one zero dimension. Whether it is the template or the target, the copy scales by
+    // the other dimension alone, and without a nonzero dimension in both there is no scale.
+    let ratio = |from: f64, to: f64| (from > NUM_EPS && to > NUM_EPS).then_some(to / from);
+    let s = match (ratio(sw, tw), ratio(sh, th)) {
+        (Some(x), Some(y)) => x.min(y),
+        (x, y) => x.or(y)?,
     };
     if !s.is_finite() || s <= NUM_EPS {
         return None;
@@ -1904,22 +1867,41 @@ fn is_clipping_target(doc: &Document, id: NodeId) -> bool {
         || doc.ancestry(id).into_iter().flatten().any(|ancestor| ancestor != id && doc.node(ancestor).is_some_and(|parent| parent.clips_by(node)))
 }
 
+/// The art of the opacity masks that more than one object of `doc` holds, as the pieces of a cut path do.
+fn shared_mask_art(doc: &Document) -> HashSet<*const Node> {
+    let (mut walked, mut held, mut shared) = (HashSet::new(), HashSet::new(), HashSet::new());
+    for art in doc.art_roots() {
+        vectorcraft_doc::swatches::walk_with_masks_once(art, &mut walked, &mut |n| {
+            if let Some(mask) = n.extras().mask.as_deref() {
+                let art = std::sync::Arc::as_ptr(&mask.art);
+                if !held.insert(art) {
+                    shared.insert(art);
+                }
+            }
+        });
+    }
+    shared
+}
+
 /// Gives `replacement`, a copy of `source`, the ids of `target` where the two trees have the same shape. The matches that
-/// a blend stores name its keys by id, so each blend's matches follow.
+/// a blend stores name its keys by id, so each blend's matches follow. Mask art in `shared_masks` keeps its ids for the
+/// other objects that hold it.
 fn reuse_replacement_ids(
     source: &Node,
     replacement: &mut Node,
     target: &Node,
+    shared_masks: &HashSet<*const Node>,
     copied_ids: &mut HashMap<NodeId, NodeId>,
     source_ids: &mut HashMap<NodeId, NodeId>,
 ) {
-    replacement.remap_blend_child_ids(|replacement| reuse_ids_in(source, replacement, target, copied_ids, source_ids));
+    replacement.remap_blend_child_ids(|replacement| reuse_ids_in(source, replacement, target, shared_masks, copied_ids, source_ids));
 }
 
 fn reuse_ids_in(
     source: &Node,
     replacement: &mut Node,
     target: &Node,
+    shared_masks: &HashSet<*const Node>,
     copied_ids: &mut HashMap<NodeId, NodeId>,
     source_ids: &mut HashMap<NodeId, NodeId>,
 ) {
@@ -1935,13 +1917,15 @@ fn reuse_ids_in(
         && source_children.len() == target_children.len()
     {
         for ((source, replacement), target) in source_children.iter().zip(replacement_children).zip(target_children) {
-            reuse_replacement_ids(source, std::sync::Arc::make_mut(replacement), target, copied_ids, source_ids);
+            reuse_replacement_ids(source, std::sync::Arc::make_mut(replacement), target, shared_masks, copied_ids, source_ids);
         }
     }
     if let (Some(source_mask), Some(replacement_mask), Some(target_mask)) =
         (source.extras().mask.as_deref(), replacement.extras_if_any().and_then(|extras| extras.mask.as_deref_mut()), target.extras().mask.as_deref())
+        && !shared_masks.contains(&std::sync::Arc::as_ptr(&target_mask.art))
     {
-        reuse_replacement_ids(&source_mask.art, std::sync::Arc::make_mut(&mut replacement_mask.art), &target_mask.art, copied_ids, source_ids);
+        let replacement_art = std::sync::Arc::make_mut(&mut replacement_mask.art);
+        reuse_replacement_ids(&source_mask.art, replacement_art, &target_mask.art, shared_masks, copied_ids, source_ids);
     }
 }
 
@@ -1966,6 +1950,41 @@ fn can_replace_shape(doc: &Document, id: NodeId, ancestry: &[NodeId], is_plain_p
     !is_clipping_target(doc, id)
         && !ancestry.iter().any(|&ancestor| doc.node(ancestor).is_some_and(is_graph_art))
         && !doc.node(id).is_some_and(|n| has_protected_descendant(n, &doc.locked_artboards(), guides_locked))
+}
+
+/// Puts `replacement`, a copy of `template` with new ids, in the place of object `id` under the ids of that object's art.
+/// Its symbol sets take the Symbol Set Densities of the template's, `densities`. `shared_masks` is [`shared_mask_art`].
+/// Returns whether anything changed.
+fn put_replacement(
+    d: &mut Document,
+    id: NodeId,
+    template: &Node,
+    mut replacement: Node,
+    densities: &BTreeMap<NodeId, Value>,
+    shared_masks: &HashSet<*const Node>,
+) -> bool {
+    // The copy has its densities under its new ids, and not all of them stay in use.
+    d.carry_set_densities(template, &replacement, &BTreeMap::new());
+    let Some(target) = d.node(id) else { return false };
+    let mut copied_ids = HashMap::new();
+    let mut source_ids = HashMap::new();
+    reuse_replacement_ids(template, &mut replacement, target, shared_masks, &mut copied_ids, &mut source_ids);
+    replacement.visible = target.visible;
+    replacement.locked = target.locked;
+    replacement.set_clipping_path(target.is_clipping_path());
+    remap_copied_refs(&mut replacement, &copied_ids);
+    if matches!(template.kind, NodeKind::Text(_)) {
+        restore_fitted_links(template, &mut replacement, &source_ids);
+    }
+    // An identical replacement changes nothing: leave the object and the undo history alone instead of counting an update.
+    let new_art = *target != replacement;
+    let before = d.set_densities_of(std::slice::from_ref(&replacement));
+    d.carry_set_densities(template, &replacement, densities);
+    let new_densities = before != d.set_densities_of(std::slice::from_ref(&replacement));
+    if new_art && let Some(target) = d.node_mut(id) {
+        *target = replacement;
+    }
+    new_art || new_densities
 }
 
 fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], template_id: u64, cmd: &str) -> Result<SearchReplaceResult> {
@@ -1994,6 +2013,8 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
         let mut ordered_matches: Vec<&NodeMatchInfo> = matches.iter().collect();
         ordered_matches.sort_by_key(|info| ancestries.get(&info.id).map_or(0, Vec::len));
         let mut replaced_ancestors = HashSet::new();
+        let densities = d.set_densities_of(std::slice::from_ref(&template));
+        let shared_masks = shared_mask_art(d);
         for info in ordered_matches {
             if info.id.0 == template_id {
                 continue;
@@ -2019,25 +2040,8 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
             let mut replacement = d.reid_with_connectors(&template);
             let mut masks = TransformedMasks::default();
             transform_node(&mut replacement, xf, Scaling::default(), true, &mut masks);
-            if let Some(target) = d.node_mut(info.id) {
-                let mut copied_ids = HashMap::new();
-                let mut source_ids = HashMap::new();
-                reuse_replacement_ids(&template, &mut replacement, target, &mut copied_ids, &mut source_ids);
-                replacement.visible = target.visible;
-                replacement.locked = target.locked;
-                replacement.set_clipping_path(target.is_clipping_path());
-                remap_copied_refs(&mut replacement, &copied_ids);
-                if matches!(template.kind, NodeKind::Text(_)) {
-                    restore_fitted_links(&template, &mut replacement, &source_ids);
-                }
-                replaced_ancestors.insert(info.id);
-                // An identical replacement changes nothing: leave the object and the undo
-                // history alone instead of counting an update.
-                if *target != replacement {
-                    *target = replacement;
-                    updated += 1;
-                }
-            }
+            replaced_ancestors.insert(info.id);
+            updated += usize::from(put_replacement(d, info.id, &template, replacement, &densities, &shared_masks));
         }
         // An Intertwine group does not hold every kind of object.
         let replaced: Vec<NodeId> = replaced_ancestors.into_iter().collect();
@@ -3561,6 +3565,125 @@ mod tests {
         assert_eq!(evaluate_query(&s, &joined(vec![filled(BLUE)], LogicOp::And)).unwrap(), vec![], "no blue text shows");
     }
 
+    /// An empty run with the excluded style does not rule out text that shows none of it. In empty text the runs count.
+    #[test]
+    fn a_negated_style_alone_ignores_the_empty_runs_of_text() {
+        let not_blue = SearchCondition { op: ConditionOp::IsNot, ..filled(BLUE) };
+        let not_20_pt = SearchCondition { field: ConditionField::FontSize, op: ConditionOp::Ne, value: ConditionValue::Number { value: 20.0 } };
+        for condition in [not_blue, not_20_pt] {
+            let query = joined(vec![condition], LogicOp::And);
+            let (s, id) = text_of_runs(&[("He", RED, 12.0), ("", BLUE, 20.0), ("llo", RED, 12.0)]);
+            assert_eq!(evaluate_query(&s, &query).unwrap(), vec![id], "{query:?}");
+            let (s, _) = text_of_runs(&[("He", RED, 12.0), ("llo", BLUE, 20.0)]);
+            assert_eq!(evaluate_query(&s, &query).unwrap(), vec![], "{query:?}");
+            let (s, _) = text_of_runs(&[("", BLUE, 20.0)]);
+            assert_eq!(evaluate_query(&s, &query).unwrap(), vec![], "{query:?}: empty text");
+        }
+    }
+
+    #[test]
+    fn text_put_in_place_of_an_inline_graphic_is_plain_text() {
+        for (replacement, text) in [("X", "aXb"), ("", "ab")] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+            let shape = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+            s.execute("symbol.new", &json!({"ids": [shape["id"]], "name": "Dot"})).unwrap();
+            let made = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "ab"})).unwrap();
+            let id = NodeId(made["id"].as_u64().unwrap());
+            s.execute("text.insertInline", &json!({"id": id.0, "at": 1, "symbol": "Dot"})).unwrap();
+            // The leading makes room for the graphic.
+            s.edit("Set Leading", |d, _| {
+                let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("expected text") };
+                t.runs.iter_mut().filter(|run| run.inline.is_some()).for_each(|run| run.style.leading = Some(80.0));
+                refresh_bounds(t);
+                Ok(())
+            })
+            .unwrap();
+            let graphics = |s: &Session| {
+                let NodeKind::Text(t) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected text") };
+                let count = |which: fn(&TextRun) -> bool| t.runs.iter().filter(|run| which(run)).count();
+                (count(|run| run.inline.is_some()), count(|run| run.style.leading == Some(80.0)))
+            };
+            assert_eq!(graphics(&s), (1, 1));
+
+            let value = ConditionValue::Text { pattern: "\u{fffc}".into(), match_case: false, whole_word: false };
+            let query = joined(vec![SearchCondition { field: ConditionField::Text, op: ConditionOp::Regex, value }], LogicOp::And);
+            let result = execute_search_replace(&mut s, &query, &ReplaceAction::Text(replacement.into())).unwrap();
+            assert_eq!(result, SearchReplaceResult { matched: 1, updated: 1, skipped: 0 });
+            assert_eq!((plain_text(&s, id).as_str(), graphics(&s)), (text, (0, 0)));
+        }
+    }
+
+    /// The copy of a symbol set takes the Symbol Set Density of the template under the id of the object it replaces, and
+    /// leaves no record of the ids it had before.
+    #[test]
+    fn shape_replacement_takes_the_density_of_the_templates_symbol_set() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let shape = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+        s.execute("symbol.new", &json!({"ids": [shape["id"]], "name": "Dot"})).unwrap();
+        s.select(|_, sel| sel.clear()).unwrap();
+        let sprayed = s.execute("symbol.spray", &json!({"name": "Dot", "points": [[100, 100], [160, 100]], "radius": 4})).unwrap();
+        let template = NodeId(sprayed["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [template.0]})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.execute("edit.pasteInPlace", &json!({})).unwrap();
+        let [target] = s.doc().unwrap().selection.objects[..] else { panic!("one pasted set") };
+        assert_ne!(target, template);
+        s.edit("Set Densities", |d, _| {
+            d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), json!({ template.0.to_string(): 2.0, target.0.to_string(): 9.0 }));
+            Ok(())
+        })
+        .unwrap();
+
+        let group =
+            SearchCondition { field: ConditionField::Type, op: ConditionOp::Is, value: ConditionValue::ObjectType { value: ObjectKind::Group } };
+        let query = SearchQuery { scope: SearchScope::Selection, roots: Some(vec![target.0]), ..joined(vec![group], LogicOp::And) };
+        // The set is in the same place, so the second time nothing is left to change.
+        for updated in [1, 0] {
+            let result = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
+            assert_eq!(result, SearchReplaceResult { matched: 1, updated, skipped: 0 });
+            let densities = &s.doc().unwrap().doc.unknown[Document::SYMBOL_SET_DENSITY_KEY];
+            assert_eq!(densities, &json!({ template.0.to_string(): 2.0, target.0.to_string(): 2.0 }));
+        }
+    }
+
+    /// An object that shares its opacity mask with a replaced one keeps the ids and the density of that mask's art.
+    #[test]
+    fn shape_replacement_leaves_a_mask_that_another_object_shares() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let [template, target, other] = [10, 100, 200]
+            .map(|x| NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap()));
+        let mask_art = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().extras().mask.as_ref().unwrap().art.id;
+        s.edit("Set Masks", |d, _| {
+            let (own, shared) = (d.alloc_id(), d.alloc_id());
+            for (set, ids) in [(own, &[template][..]), (shared, &[target, other][..])] {
+                let mask = vectorcraft_doc::OpacityMask::new(Node::group(set, vec![]), true);
+                for id in ids {
+                    d.node_mut(*id).unwrap().extras_mut().mask = Some(Box::new(mask.clone()));
+                }
+            }
+            let record = json!({ own.0.to_string(): 2.0, shared.0.to_string(): 9.0 });
+            d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record);
+            Ok(())
+        })
+        .unwrap();
+        let (own, shared) = (mask_art(&s, template), mask_art(&s, other));
+        assert_eq!(mask_art(&s, target), shared);
+
+        let value = ConditionValue::ObjectType { value: ObjectKind::Path };
+        let path = SearchCondition { field: ConditionField::Type, op: ConditionOp::Is, value };
+        let query = SearchQuery { scope: SearchScope::Selection, roots: Some(vec![target.0]), ..joined(vec![path], LogicOp::And) };
+        let result = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
+        assert_eq!(result, SearchReplaceResult { matched: 1, updated: 1, skipped: 0 });
+        let copied = mask_art(&s, target);
+        assert!(copied != own && copied != shared, "the copy has mask art of its own");
+        assert_eq!(mask_art(&s, other), shared);
+        let densities = &s.doc().unwrap().doc.unknown[Document::SYMBOL_SET_DENSITY_KEY];
+        assert_eq!(densities, &json!({ own.0.to_string(): 2.0, shared.0.to_string(): 9.0, copied.0.to_string(): 2.0 }));
+    }
+
     #[test]
     fn neighboring_runs_of_the_searched_style_are_replaced_as_one() {
         let (mut s, id) = text_of_runs(&[("He", RED, 12.0), ("llo", RED, 20.0), (" there", BLUE, 12.0)]);
@@ -3688,9 +3811,9 @@ mod tests {
     fn reused_ids_keep_the_matches_of_a_blend_inside_a_group() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-        for x in [10, 100] {
-            s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 30, "height": 30})).unwrap();
-        }
+        // A blend of two live rectangles stores no matches: its steps are live rectangles.
+        s.execute("shape.polygon", &json!({"cx": 30, "cy": 30, "radius": 20, "sides": 6})).unwrap();
+        s.execute("shape.ellipse", &json!({"x": 100, "y": 10, "width": 30, "height": 30})).unwrap();
         s.execute("select.all", &json!({})).unwrap();
         s.execute("object.blend.make", &json!({})).unwrap();
         s.execute("select.all", &json!({})).unwrap();
@@ -3699,7 +3822,7 @@ mod tests {
         let source = doc.node(group).unwrap().clone();
         let target = doc.reid(&source);
         let mut copy = doc.reid(&source);
-        reuse_replacement_ids(&source, &mut copy, &target, &mut HashMap::new(), &mut HashMap::new());
+        reuse_replacement_ids(&source, &mut copy, &target, &HashSet::new(), &mut HashMap::new(), &mut HashMap::new());
 
         let blend = |group: &Node| {
             let NodeKind::Blend { children, spec } = &group.children().unwrap()[0].kind else { panic!("expected a blend") };
@@ -4018,5 +4141,21 @@ mod tests {
         let xf = fit_transform(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0), craft_geom::Rect::new(0.0, 0.0, 10.0, 40.0)).unwrap();
         let end = xf * craft_geom::Point::new(20.0, 20.0);
         assert!((end.x - 10.0).abs() < 1e-9 && (end.y - 25.0).abs() < 1e-9, "fitted end is {end:?}");
+    }
+
+    #[test]
+    fn fit_transform_fits_a_line_target_by_its_nonzero_dimension() {
+        let template = craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0);
+        // A 60 x 0 target: the copy is 60 wide, 30 high and centered on the line.
+        let xf = fit_transform(template, craft_geom::Rect::new(20.0, 20.0, 80.0, 20.0)).unwrap();
+        let end = xf * craft_geom::Point::new(20.0, 10.0);
+        assert!((end.x - 80.0).abs() < 1e-9 && (end.y - 35.0).abs() < 1e-9, "fitted end is {end:?}");
+        // A 0 x 40 target: the copy is 80 wide and 40 high.
+        let xf = fit_transform(template, craft_geom::Rect::new(20.0, 20.0, 20.0, 60.0)).unwrap();
+        let end = xf * craft_geom::Point::new(20.0, 10.0);
+        assert!((end.x - 60.0).abs() < 1e-9 && (end.y - 60.0).abs() < 1e-9, "fitted end is {end:?}");
+        // A point, and a line across a line template, give no scale.
+        assert_eq!(fit_transform(template, craft_geom::Rect::new(20.0, 20.0, 20.0, 20.0)), None);
+        assert_eq!(fit_transform(craft_geom::Rect::new(0.0, 0.0, 20.0, 0.0), craft_geom::Rect::new(20.0, 20.0, 20.0, 60.0)), None);
     }
 }

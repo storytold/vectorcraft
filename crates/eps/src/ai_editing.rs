@@ -535,12 +535,14 @@ struct Written {
 /// ([`vectorcraft_brush::carry_placed_brushes`]). When the copies that all the clipping paths make do not
 /// fit in the limit on generated objects, the clipping paths are written without them. A stroke that
 /// the characters of type have inside or outside their outlines is written as the type object's own where
-/// an art style holds it ([`writer::with_own_strokes`]).
+/// an art style holds it ([`writer::with_own_strokes`]). The data that objects keep
+/// ([`crate::object_data`]) is left out with a warning.
 fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool, eps_page: Option<Rect>) -> Result<Written, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let live = (keep_wraps, true, writer::ImageEffects::All, writer::ImagesCrowded::default());
     let source = vectorcraft_brush::carry_placed_brushes(source, false);
+    let object_data = crate::object_data::has_object_data(&source);
     // The writer holds the region of each clip group.
     let fits = vectorcraft_effects::measured_without_clip_copies(&source);
     let source = fits.as_ref().unwrap_or(&source);
@@ -554,6 +556,9 @@ fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep
     }
     if fits.is_some() && !out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT) {
         out.warnings.push(writer::OBJECT_LIMIT.into());
+    }
+    if object_data {
+        out.warnings.push(crate::object_data::NOT_IN_EDITING_DATA.into());
     }
     Ok(out)
 }
@@ -603,15 +608,18 @@ impl Refused {
 const MAX_LINK_RETRIES: usize = 8;
 
 /// Weigh the paths with a Warp that `w` may write live, once it holds the objects with art styles, and
-/// warn of the art without one: `unstyled_warps` ([`writer::unstyled_warps`]). The writer warns of the
-/// others where it writes them.
-fn weigh_warps(w: &mut Writer, unstyled_warps: bool) {
+/// warn of the art without one: `unstyled_warps` ([`writer::unstyled_warps`]) and `unstyled_distorts`
+/// ([`writer::unstyled_distorts`]). The writer warns of the others where it writes them.
+fn weigh_warps(w: &mut Writer, unstyled_warps: bool, unstyled_distorts: bool) {
     if w.canvas_scale == 1.0 {
         w.weigh_warped_paths();
         if unstyled_warps {
             w.warnings.push(writer::WARPED_PATHS.to_string());
         }
-    } else if unstyled_warps {
+        if unstyled_distorts {
+            w.warnings.push(writer::DISTORTED_PATHS.to_string());
+        }
+    } else if unstyled_warps || unstyled_distorts {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
     w.weigh_masked();
@@ -666,7 +674,9 @@ fn export_held_inner(
     let styled = writer::styled_objects(doc);
     let (symbol_styled, pattern_styled) = writer::styled_definitions(doc);
     let mut unstyled_warps = writer::unstyled_warps(doc, &styled, &symbol_styled);
+    let mut unstyled_distorts = writer::unstyled_distorts(doc, &styled, &symbol_styled);
     let mut warped_patterns = writer::warped_patterns(doc, &pattern_styled);
+    let mut distorted_tiles = writer::distorted_tiles(doc, &pattern_styled);
     // The instances on the layers of a large canvas are written as their symbols' art as baking left it.
     let unbaked_type = if scale == 1.0 { writer::unbaked_type(doc) } else { BTreeMap::new() };
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
@@ -706,6 +716,9 @@ fn export_held_inner(
         let (copied, patterns) = writer::baked_copies_lose_warp(doc, b, &symbol_styled);
         unstyled_warps |= copied;
         warped_patterns.extend(patterns);
+        let (copied, patterns) = writer::baked_copies_lose_distort(doc, b, &symbol_styled);
+        unstyled_distorts |= copied;
+        distorted_tiles.extend(patterns);
     }
     if !mask_images.is_empty() {
         baked.get_or_insert_with(|| doc.clone()).images.extend(mask_images);
@@ -817,7 +830,7 @@ fn export_held_inner(
         w.warnings.push(writer::PARAGRAPH_STYLES.to_string());
     }
     w.max_objects = max_objects;
-    w.warped_patterns = warped_patterns;
+    (w.warped_patterns, w.distorted_tiles) = (warped_patterns, distorted_tiles);
     w.image_effects = image_effects;
     w.images_crowded = crowded;
     w.warnings.extend((incomplete || incomplete_type).then(|| writer::INCOMPLETE_EFFECTS.to_string()));
@@ -833,12 +846,13 @@ fn export_held_inner(
     w.placed_strokes = placed_strokes;
     if scale == 1.0 {
         w.warped_art = writer::WarpedArt::of(doc, &symbol_styled, &pattern_styled, &w.warped_patterns);
+        w.distorted_art = writer::WarpedArt::of_distorts(doc, &symbol_styled, &pattern_styled, &w.distorted_tiles);
     }
     (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
     (w.unbaked_type, w.expanded_type) = (unbaked_type, expanded_type);
     w.distorted_patterns = writer::distorted_patterns(doc);
     w.panel_styles(own_styles, &refused.names, &refused.past, refused.pattern_links.as_ref().map(|plan| &plan.ids));
-    weigh_warps(&mut w, unstyled_warps);
+    weigh_warps(&mut w, unstyled_warps, unstyled_distorts);
     if keep_wraps {
         // The document before baking, which leaves the wrap objects that may be written as they are
         // unchanged. A wrap object's art style is made here as it is made when the object is written:

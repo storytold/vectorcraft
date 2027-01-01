@@ -585,9 +585,10 @@ pub fn output_slice_layout(doc: &Document) -> Vec<SliceArea> {
 /// `measure` of `doc` without its opacity-mask or symbol editing layer. Strokes met while measuring
 /// count for no export warning: what is written may not show them.
 fn measured_for_slices(doc: &Document, measure: impl FnOnce(&Document) -> Option<Rect>) -> Option<Rect> {
-    let uncut = uncut_strokes();
+    let (uncut, cut) = (uncut_strokes(), vectorcraft_brush::strokes_cut());
     let bounds = without_lobe_fallback(|| measure(&doc.without_edit_modes()));
     restore_uncut_strokes(uncut);
+    vectorcraft_brush::restore_strokes_cut(cut);
     bounds
 }
 

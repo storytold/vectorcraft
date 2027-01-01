@@ -247,6 +247,8 @@ pub struct Renderer {
     letters_grids: FrameCache<frame::ArtInTypeGrid, (std::sync::Weak<Node>, (Affine, AntiAlias))>,
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
+    /// Whether small frames are rasterized on the calling thread ([`Self::for_pictures`]).
+    for_pictures: bool,
     geom: PtrMap<usize, GeomEntry>,
     /// Objects with effects as Outline view draws and measures them, without those effects, by the
     /// address of the object (see [`Self::plain_in`]): the object, its copy and the frame stamp

@@ -702,7 +702,8 @@ pub struct DrawingSelection {
 }
 
 impl DrawingSelection {
-    fn new(doc: &Document, selection: Selection) -> Self {
+    /// `selection`, with the subpaths its picks refer to in `doc`.
+    pub fn new(doc: &Document, selection: Selection) -> Self {
         let ids: BTreeSet<_> =
             selection.anchors.keys().chain(selection.segments.keys()).copied().chain(selection.key_anchor.map(|(id, _)| id)).collect();
         let subpaths = ids.into_iter().filter_map(|id| Some((id, doc.node(id)?.path_data()?.subpaths.clone()))).collect();

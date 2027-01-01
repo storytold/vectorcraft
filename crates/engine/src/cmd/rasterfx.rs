@@ -299,6 +299,12 @@ pub(crate) fn uncut_strokes_warning(before: u64) -> Option<&'static str> {
     (uncut_strokes() != before).then_some(UNCUT_STROKES_WARNING)
 }
 
+/// Reports a brush cut if a piece was refused at the stroke limit since the count
+/// ([`vectorcraft_brush::strokes_cut`]) was `before`.
+pub(crate) fn cut_brush_warning(before: u64) -> Option<&'static str> {
+    (vectorcraft_brush::strokes_cut() != before).then_some(vectorcraft_brush::STROKE_CUT)
+}
+
 /// The note for an eligible Rasterize image drawn at the surrounding drawing's resolution.
 pub(crate) const RASTERIZE_BAND_FALLBACK: &str =
     "a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it";
@@ -339,6 +345,8 @@ pub(crate) struct LeftOut {
     art: u64,
     /// [`effects::incomplete_bakes`].
     incomplete: u64,
+    /// [`effects::incomplete_brush_art`].
+    incomplete_brush_art: u64,
 }
 
 impl LeftOut {
@@ -349,10 +357,11 @@ impl LeftOut {
             files: effects::files_shown_unbaked(),
             art: effects::art_left_out(),
             incomplete: effects::incomplete_bakes(),
+            incomplete_brush_art: effects::incomplete_brush_art(),
         }
     }
 
-    /// Whether baking has left an effect incomplete since then.
+    /// Whether [`effects::incomplete_bakes`] has changed since then.
     pub(crate) fn left_incomplete(self) -> bool {
         effects::incomplete_bakes() != self.incomplete
     }
@@ -372,7 +381,8 @@ impl LeftOut {
         self.without_incomplete_effects()
     }
 
-    /// `self`, with the effects left incomplete so far forgotten.
+    /// Forget incomplete effects so far while keeping the brush art count. A writer bakes only
+    /// the brush art it writes.
     pub(crate) fn without_incomplete_effects(self) -> Self {
         Self { incomplete: effects::incomplete_bakes(), ..self }
     }
@@ -409,7 +419,7 @@ pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item =
     let now = LeftOut::so_far();
     let (mut undistorted, mut group_effects) = (now.files != before.files, now.group_effects != before.group_effects);
     let (mut blend_steps, mut art) = (now.blend_steps != before.blend_steps, now.art != before.art);
-    let mut incomplete = now.incomplete != before.incomplete;
+    let mut incomplete = now.incomplete != before.incomplete || now.incomplete_brush_art != before.incomplete_brush_art;
     for w in given {
         undistorted &= w != effects::REPEATER_UNDISTORTED;
         group_effects &= w != effects::REPEATER_UNDISTORTED && w != effects::GROUP_EFFECTS_LEFT_OUT;
@@ -447,8 +457,10 @@ pub(crate) fn with_opened_clip_warning<R>(measure: impl FnOnce() -> R) -> (R, Op
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
 /// Rasterize image made at the surrounding drawing's resolution, then contour gradients drawn with
-/// their first stop or at a lower resolution, then white strokes left in halftone dots.
+/// their first stop or at a lower resolution, then white strokes left in halftone dots, then brush
+/// strokes cut at their limit.
 pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
+    let cut_before = vectorcraft_brush::strokes_cut();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = contour_counts();
@@ -458,7 +470,8 @@ pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str
         .into_iter()
         .chain(rasterize_band_warning(band_fallbacks))
         .chain(contour_warnings(contours))
-        .chain(uncut_strokes_warning(uncut_before));
+        .chain(uncut_strokes_warning(uncut_before))
+        .chain(cut_brush_warning(cut_before));
     (drawn, warnings.collect())
 }
 
@@ -498,6 +511,7 @@ pub fn with_png_export_warnings<R>(
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let (full, linked) = super::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
     let art = full.without_edit_modes();
@@ -4130,15 +4144,26 @@ pub(super) fn export_pdf_noting(
     doc: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     // Flattening and the writer both mount the placed files.
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
-    let _written = WrittenHidden::enter(pdf_hidden_artwork(doc, opts)?);
+    let hidden = pdf_hidden_artwork(doc, opts)?;
+    let _written = WrittenHidden::enter(hidden);
     let left_out = LeftOut::so_far();
-    let mut report = FlattenReport::new(Which::All, doc);
-    // The PDF writer decodes these temporary PNGs before compressing the PDF image streams.
-    report.stored.png = PngCompression::Fast;
-    report.shadow_cache = Some(ShadowCache::new());
-    let ((flat, lost), fallback) = effects::stroke::with_lobe_fallback(|| flatten_noting(doc, &mut report));
+    let new_report = |doc: &Document| {
+        let mut report = FlattenReport::new(Which::All, doc);
+        // The PDF writer decodes these temporary PNGs before compressing the PDF image streams.
+        report.stored.png = PngCompression::Fast;
+        report.shadow_cache = Some(ShadowCache::new());
+        report
+    };
+    let mut report = new_report(doc);
+    // The effects of all of the art are prepared. A brush stroke cut in them counts only when it is on the
+    // pages, which write the objects within 1 pt of their area. The writer counts what it cuts itself.
+    let shown: Vec<_> = vectorcraft_pdf::page_art_areas(doc, opts)?.into_iter().map(|area| area.inflate(1.0, 1.0)).collect();
+    let again = |art: &Document| flatten_noting(art, &mut new_report(art));
+    let prepare = || super::fileio::counting_cuts_over(doc, &shown, hidden, || flatten_noting(doc, &mut report), again);
+    let ((flat, lost), fallback) = effects::stroke::with_lobe_fallback(prepare);
     // Flattening stops early when cancelled, leaving a half-flattened copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
     let written = flat.as_ref().unwrap_or(doc);
@@ -4149,8 +4174,8 @@ pub(super) fn export_pdf_noting(
     if fallback && !exported.warnings.iter().any(|w| w == warning) {
         exported.warnings.push(warning.into());
     }
-    // The caller tells of blends and incomplete effects, as it knows which of them the pages show.
-    let left_out = LeftOut { blend_steps: effects::blend_steps_left_out(), incomplete: effects::incomplete_bakes(), ..left_out };
+    // The caller checks which blends and document effects the pages show.
+    let left_out = LeftOut { blend_steps: effects::blend_steps_left_out(), ..left_out.without_incomplete_effects() };
     note_left_out(left_out, &mut exported.warnings);
     Ok((exported, lost))
 }

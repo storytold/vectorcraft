@@ -2078,6 +2078,40 @@ pub fn unique_name(lib: &[Brush], base: &str) -> String {
 
 thread_local! {
     static PLACEMENT_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+    static STROKES_CUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The warning for brush art cut at the stroke limit ([`strokes_cut`]).
+pub const STROKE_CUT: &str = "a brush stroke is missing art on part of its path because it reached the limit of 2,000,000 anchors or objects";
+
+/// The count on this thread increases each time the stroke limit refuses a piece of brush art.
+/// Compare the count before and after drawing to detect a cut ([`STROKE_CUT`]).
+/// Art refused at a caller's own limit ([`stroke_pieces_within`]) does not count.
+pub fn strokes_cut() -> u64 {
+    STROKES_CUT.get()
+}
+
+/// Puts [`strokes_cut`] back to an earlier `count`, for art that is only measured.
+pub fn restore_strokes_cut(count: u64) {
+    STROKES_CUT.set(count);
+}
+
+/// What `make` returns, with [`strokes_cut`] left as it was: for brush art that is measured or searched
+/// and may not be shown. Drawing the art counts its cuts.
+pub fn without_counting_cuts<R>(make: impl FnOnce() -> R) -> R {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            restore_strokes_cut(self.0);
+        }
+    }
+    let _restore = Restore(strokes_cut());
+    make()
+}
+
+/// Records a piece refused at the stroke limit ([`strokes_cut`]).
+fn note_cut_stroke() {
+    STROKES_CUT.set(STROKES_CUT.get().wrapping_add(1));
 }
 
 /// Maximum magnification used to refine brush geometry.
@@ -2151,11 +2185,15 @@ pub struct BrushSymbolBudget<'a> {
     pub limit: u64,
     pub depth_limit: usize,
     pub left_out: bool,
+    /// Applies live effects where the pieces are placed, in their own colors before plate conversion.
+    /// Without it the pieces keep their effects live.
+    pub effects: Option<&'a dyn Fn(Vec<Node>) -> Vec<Node>>,
 }
 
 impl<'a> BrushSymbolBudget<'a> {
+    /// Track expanded symbol art against `limit`, starting with the nodes already `used`.
     pub fn new(used: &'a mut u64, limit: u64) -> Self {
-        Self { used, limit, depth_limit: vectorcraft_doc::depth::MAX_DRAWN_DEPTH, left_out: false }
+        Self { used, limit, depth_limit: vectorcraft_doc::depth::MAX_DRAWN_DEPTH, left_out: false, effects: None }
     }
 }
 
@@ -2495,6 +2533,8 @@ fn stroke_pieces_at(
     (origin, source_path, values): (craft_geom::Vec2, Option<&BezPath>, Option<&mut ContourValues>),
     work: (&mut BrushSymbolBudget<'_>, &mut warp::Room<'_>),
 ) -> (Vec<Node>, BlendMode) {
+    use vectorcraft_doc::placed_document::place_file_art;
+
     let Some((stroke, placed)) = file_stroke(stroke) else {
         return pieces_along(doc, brush, bp, stroke, plate, (origin, source_path, values), work);
     };
@@ -2503,9 +2543,35 @@ fn stroke_pieces_at(
     let source = source_path.map_or_else(|| own.clone(), |source| back * Affine::translate(-origin) * source);
     let source = settled(&source);
     let geometry = (craft_geom::Vec2::ZERO, Some(&source), values);
-    let (mut pieces, blend) = pieces_along(doc, brush, &own, &stroke, plate, geometry, work);
+    let (budget, room) = work;
+    // Effects use the placed size. Ink conversion still happens in file coordinates.
+    let effects = budget.effects.map(|effects| {
+        move |pieces: Vec<Node>| {
+            let mut shown = pieces.clone();
+            for piece in &mut shown {
+                place_file_art(piece, placed);
+            }
+            let mut baked = effects(shown.clone());
+            if baked == shown {
+                return pieces;
+            }
+            for piece in &mut baked {
+                place_file_art(piece, back);
+            }
+            baked
+        }
+    });
+    let mut file_budget = BrushSymbolBudget {
+        used: budget.used,
+        limit: budget.limit,
+        depth_limit: budget.depth_limit,
+        left_out: budget.left_out,
+        effects: effects.as_ref().map(|effects| effects as &dyn Fn(Vec<Node>) -> Vec<Node>),
+    };
+    let (mut pieces, blend) = pieces_along(doc, brush, &own, &stroke, plate, geometry, (&mut file_budget, room));
+    budget.left_out = file_budget.left_out;
     for piece in &mut pieces {
-        vectorcraft_doc::placed_document::place_file_art(piece, placed);
+        place_file_art(piece, placed);
     }
     (pieces, blend)
 }
@@ -2537,9 +2603,12 @@ fn pieces_along(
         })
     };
     let mut out = match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed(), PLACEMENT_SCALE.get()),
-        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), PLACEMENT_SCALE.get()),
-        BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, room),
+        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed(), PLACEMENT_SCALE.get(), anchors),
+        BrushKind::Bristle(b) => {
+            let rng = rng.get_or_insert_with(|| track::Rng::new(stroke_seed()));
+            calli::bristle(b, bp, w, stroke, rng, PLACEMENT_SCALE.get(), anchors)
+        }
+        BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, anchors, room),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), anchors, room),
         BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin, anchors, room),
     };
@@ -2613,6 +2682,9 @@ fn pieces_along(
         for piece in &mut out {
             vectorcraft_doc::placed_document::rebase_materialized_art(piece, origin);
         }
+    }
+    if let Some(effects) = budget.effects {
+        out = effects(out);
     }
     let mut blend = stroke.blend;
     if let Some(plate) = plate {

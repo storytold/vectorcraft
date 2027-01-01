@@ -220,6 +220,12 @@ pub enum FormatError {
     /// share of [`DOCUMENT_CHUNK`].
     #[error("the document has more objects or path points than a VectorCraft file can hold. Save it in another format or split it.")]
     TooMuchArt,
+    /// Every artboard reaches beyond the canvas, whose coordinate limit this holds. Reading removes such
+    /// artboards and refuses a file with none left, so the file couldn't be opened again.
+    #[error(
+        "every artboard reaches beyond the canvas (more than {0} pt from the origin), so the file couldn't be opened again: make an artboard smaller or move it closer to the origin"
+    )]
+    ArtboardsBeyondCanvas(f64),
     #[error("can't encode the document: {0}")]
     Encode(String),
     /// The file can't be read any further, or the read was canceled.
@@ -279,6 +285,10 @@ pub struct SaveOptions {
     /// Settles the groups that placed documents become in a version older than [`PLACED_SINCE`]
     /// ([`placed_as_groups_settled`]). `None` leaves out the Pathfinder effects of those with a 3D effect.
     pub settle_groups: Option<fn(&mut Document)>,
+    /// Write a document whose artboards all reach beyond its canvas too, for a program that takes the
+    /// JSON itself, as an exporter plug-in does. [`load_file`] refuses such a file, so without this
+    /// writing it is the error [`FormatError::ArtboardsBeyondCanvas`].
+    pub artboards_beyond_canvas: bool,
 }
 
 /// The most decimal places [`SaveOptions::precision`] rounds path geometry to.
@@ -297,6 +307,7 @@ impl Default for SaveOptions {
             pdf_compatible: None,
             precision: None,
             settle_groups: None,
+            artboards_beyond_canvas: false,
         }
     }
 }
@@ -365,11 +376,16 @@ struct Body {
     limited: Limited,
 }
 
-/// The settings of effects (a hidden effect's too) and paragraphs that the version [`save_to`] wrote
-/// can't hold: the file has the nearest value the apps of that version take, so its art looks
-/// different there and when it opens here again.
+/// What opens changed from the file [`save_to`] wrote.
+///
+/// For the settings of effects (a hidden effect's too) and paragraphs that the file's version can't
+/// hold, the file has the nearest value the apps of that version take, so its art looks different
+/// there and when it opens here again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Limited {
+    /// Objects, artboards or guides, the ruler origin or the center of the drawing area beyond the
+    /// canvas, which reading removes or resets ([`Document::has_beyond_canvas`]).
+    pub beyond_canvas: bool,
     /// A Pucker & Bloat amount past 100% either way, before version [`EFFECT_VALUES_SINCE`]
     /// ([`Document::store_legacy_pucker_bloat`]).
     pub pucker_bloat: bool,
@@ -384,11 +400,16 @@ pub struct Limited {
 /// `doc` as [`save_to`] writes it with `o`: without editing-mode working copies, with placed
 /// documents as their art for older versions, path geometry rounded to `o.precision`, and its
 /// images taken out. An infinite canvas is refused for a version older than
-/// [`INFINITE_CANVAS_SINCE`]: apps of those versions would remove its far art.
+/// [`INFINITE_CANVAS_SINCE`]: apps of those versions would remove its far art. A document whose
+/// artboards all reach beyond its canvas is refused too, since reading refuses it, unless
+/// `o.artboards_beyond_canvas` is set.
 fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     let version = o.version;
     if doc.canvas.is_infinite() && version < INFINITE_CANVAS_SINCE {
         return Err(FormatError::InfiniteCanvasTooOld(version));
+    }
+    if !o.artboards_beyond_canvas && !doc.artboards.is_empty() && !doc.artboards.iter().any(|a| doc.canvas.contains_rect(a.rect)) {
+        return Err(FormatError::ArtboardsBeyondCanvas(doc.coord_limit()));
     }
     let mut d = doc.without_edit_modes().into_owned();
     // Ruler guides are saved in the document's `guides` list, as before they were nodes, so every
@@ -415,6 +436,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     if let Some(decimals) = o.precision {
         d.round_geometry(decimals.min(MAX_PRECISION));
     }
+    let beyond_canvas = d.has_beyond_canvas(d.canvas);
     // The blobs go in the file's `images` (only those the document uses).
     let blobs = std::mem::take(&mut d.images);
     if version < 3 {
@@ -423,7 +445,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     // Every app that doesn't read version 6 moves an anchor half its Pucker & Bloat amount. Before
     // the conversions below, which mark the document a still earlier version. Those apps also turn a
     // Scribble's lines clockwise, whose conversion comes first: it leaves an earlier document alone.
-    let mut limited = Limited::default();
+    let mut limited = Limited { beyond_canvas, ..Limited::default() };
     if version < EFFECT_VALUES_SINCE {
         d.store_legacy_scribble_angles();
         limited.pucker_bloat = d.store_legacy_pucker_bloat();
@@ -604,8 +626,8 @@ const JSON_CHUNK: usize = 64 << 10;
 /// [`save_with`], written to `w` as it is made: the JSON is serialized straight into it (through
 /// the compressor when compressing) and the images are copied in from the document, so the file
 /// is never held in memory as a whole. Give it a buffered writer. On an error `w` has part of a
-/// file: write to a temporary file ([`write_atomic_with`]). Returns the settings that the version
-/// written can't hold.
+/// file: write to a temporary file ([`write_atomic_with`]). Returns the effect settings the version
+/// can't hold and whether reopening removes or resets anything beyond the canvas.
 pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited, FormatError> {
     save_to_within(doc, o, Limits::default(), save_budget(), w)
 }

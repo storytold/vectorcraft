@@ -427,7 +427,12 @@ fn run_held(app: &mut VectorcraftApp, jobs: &HeldJobs) {
 fn a_second_write_to_one_free_name_asks_about_the_file_of_the_first() {
     use vectorcraft_engine::cmd::fileio;
 
-    for (cmd, name) in [("file.exportAs", "card.png"), ("file.saveAs", "card.vectorcraft")] {
+    // One of the two saves is a copy: a second Save As is refused while the first gives its document the file.
+    for (first_cmd, cmd, name) in [
+        ("file.exportAs", "file.exportAs", "card.png"),
+        ("file.saveCopy", "file.saveAs", "card.vectorcraft"),
+        ("file.saveAs", "file.saveCopy", "card.vectorcraft"),
+    ] {
         for proceed in [false, true] {
             let (mut app, _, dir) = on_disk("one-free-name");
             let jobs = Arc::new(HeldJobs::default());
@@ -441,14 +446,14 @@ fn a_second_write_to_one_free_name_asks_about_the_file_of_the_first() {
             }));
             let path = in_dir(&dir, name);
             let params = if cmd == "file.exportAs" { json!({"format": "png", "path": path}) } else { json!({"path": path, "options": {}}) };
-            for size in [20, 60] {
+            for (write, size) in [(first_cmd, 20), (cmd, 60)] {
                 app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
                 app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": size, "height": size})).unwrap();
                 // The save panel answers with a name that is free.
                 fileio::expect_new(&path);
-                let r = app.run(cmd, params.clone()).unwrap();
-                assert_eq!(r["background"], true, "{r}");
-                assert!(!Path::new(&path).exists(), "{cmd}: the job waits");
+                let r = app.run(write, params.clone()).unwrap();
+                assert_eq!(r["background"], true, "{write}: {r}");
+                assert!(!Path::new(&path).exists(), "{write}: the job waits");
             }
             run_held(&mut app, &jobs);
             assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![path.clone()]), "{cmd}: {}", app.ui.status);

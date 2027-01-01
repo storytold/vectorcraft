@@ -449,7 +449,8 @@ fn files_picked_together_wait_for_deferred_profile_questions(app: &mut Vectorcra
             let before = app.session.documents().len();
             let paths = [format!("/art/deferred-{outcome}.vectorcraft"), "/art/bad.vectorcraft".into(), "/art/next.pdf".into()];
             crate::opening::queue(app, paths.map(|p| (p, None)));
-            crate::opening::start(app, "/art/independent.vectorcraft", file(None));
+            // A file of its own each time: a read of one that is open brings its tab to the front.
+            crate::opening::start(app, &format!("/art/independent-{outcome}.vectorcraft"), file(None));
             // Both reads can show progress, so the delay cannot hide the independent one.
             for pending in &mut app.opening.pending {
                 pending.started -= 2.0 * crate::export_progress::DELAY;

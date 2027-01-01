@@ -149,13 +149,17 @@ pub fn note_texts(notes: &[Note]) -> Vec<String> {
 }
 
 /// How the warning starts that a file was written without its native editing data. The reason comes after it.
-pub(super) const EDITING_LEFT_OUT: &str = "Editing data was left out: ";
+pub const EDITING_LEFT_OUT: &str = "Editing data was left out: ";
 
-/// Return the native editing bytes, or report why they were left out. Save is an error then
-/// ([`super::save`]).
-pub(super) fn editing_attachment(saved: std::result::Result<Vec<u8>, vectorcraft_format::FormatError>, warn: impl FnOnce(String)) -> Option<Vec<u8>> {
+/// Return the editing bytes and report any loss, or why the attachment was left out.
+pub(super) fn editing_attachment(saved: super::native::SavedAttachment, warn: impl FnOnce(String)) -> Option<Vec<u8>> {
     match saved {
-        Ok(bytes) => Some(bytes),
+        Ok((bytes, warning)) => {
+            if let Some(warning) = warning {
+                warn(warning.to_owned());
+            }
+            Some(bytes)
+        }
         Err(error) => {
             warn(format!("{EDITING_LEFT_OUT}{error}"));
             None
@@ -2145,6 +2149,7 @@ pub fn encode_all(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
 /// [`encode_all`] of a document whose links are looked for from `base`.
 pub fn encode_all_with_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let format = super::writable(C, Some(format), None)?.id;
     // Formats with editing data prepare their drawn output separately from their original
     // document. Other formats only need the placed files' art.
@@ -2251,13 +2256,15 @@ pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: 
 }
 
 /// What `encode` makes of `doc` in the format `f`, with the warnings about what drawing it left out
-/// or drew another way. The document's links are looked for from `base`.
+/// or drew another way. Uses the drawing warnings reported by the format encoder when available.
+/// The document's links are looked for from `base`.
 fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: impl FnOnce() -> Result<Encoded>) -> Result<Encoded> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = crate::cmd::rasterfx::contour_counts();
     let left_out = crate::cmd::rasterfx::LeftOut::so_far();
     let uncut_before = uncut_strokes();
+    let cut_before = vectorcraft_brush::strokes_cut();
     let ((encoded, fallback), opened_clips) = crate::cmd::rasterfx::with_opened_clip_warning(|| with_lobe_fallback(encode));
     let mut enc = encoded?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
@@ -2301,6 +2308,9 @@ fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: im
     {
         enc.warnings.push(w.into());
     }
+    if !matches!(f.id, "vectorcraft" | "template" | "ai" | "ait" | "pdf" | "eps" | "svg" | "svgz") {
+        enc.add_warnings(crate::cmd::rasterfx::cut_brush_warning(cut_before));
+    }
     // Formats that draw type: missing fonts come out in the fallback font. The encoders of PSD, PDF,
     // SVG, EPS and legacy .ai check the type they write themselves.
     if (f.raster && f.id != "psd") || matches!(f.id, "emf" | "wmf" | "pict" | "hpgl" | "cmx") {
@@ -2313,8 +2323,9 @@ fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: im
 /// The file exporter plug-in `plugin` writes of `doc` in its format `f`
 /// ([`vectorcraft_plugins::export`]). The plug-in is given the native file's JSON
 /// ([`vectorcraft_format::json_part`]), without an Export for Screens folder outside the read roots
-/// ([`super::access::for_native_file`]), and `p`'s `params`, for the file `p`'s `path`
-/// names (else one named after the document) with that path's extension when the plug-in lists it,
+/// ([`super::access::for_native_file`]), also when a native file with it couldn't be opened again
+/// ([`vectorcraft_format::SaveOptions::artboards_beyond_canvas`]), and `p`'s `params`, for the file
+/// `p`'s `path` names (else one named after the document) with that path's extension when the plug-in lists it,
 /// else its first. Its warnings come back with the file, as losses (the plug-in gives them no kind).
 /// A document too large to hand over with its parameters is refused before the plug-in runs
 /// ([`vectorcraft_plugins::export::TOO_LARGE`], [`too_large`]); an export
@@ -2323,7 +2334,8 @@ fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format,
     use vectorcraft_plugins::{Error, export};
     let doc = doc.without_edit_modes();
     let doc = &*super::access::for_native_file(&doc, false);
-    let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
+    let version = vectorcraft_format::version_for(doc);
+    let options = vectorcraft_format::SaveOptions { version, artboards_beyond_canvas: true, ..Default::default() };
     let file = vectorcraft_format::save_with(doc, &options).map_err(|e| EngineError::Other(e.to_string()))?;
     let path = p.get("path").and_then(Value::as_str);
     let listed = path.map(super::extension).and_then(|e| f.extensions.iter().copied().find(|x| *x == e));

@@ -766,6 +766,37 @@ fn a_masks_region_covers_a_widened_calligraphic_stroke() {
     assert!(height >= drawn, "the region is {height} high, the brush art {drawn}");
 }
 
+/// The region of an opacity mask covers what live effects in a brush's art add to it, a shadow included.
+#[test]
+fn a_masks_region_covers_the_live_effects_in_brush_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let square = |r: Rect| Node::path(NodeId(2), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    let region = |effects: Vec<Effect>| {
+        let mut art = square(Rect::new(0.0, 0.0, 20.0, 20.0));
+        art.appearance.effects = effects;
+        let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M80 100H120").unwrap());
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        ap.stroke_mut().unwrap().brush = Some("Stamps".into());
+        let mut n = Node::path(NodeId(0), line, ap);
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(Rect::new(80.0, 95.0, 120.0, 105.0)), true)));
+        let mut doc = doc_with(n);
+        vectorcraft_brush::store(&mut doc, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let svg = export(&doc, &ExportOptions::default());
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let mask = xml.descendants().find(|e| e.has_tag_name("mask")).expect("a mask");
+        let [y, height] = ["y", "height"].map(|name| mask.attribute(name).unwrap().parse::<f64>().unwrap());
+        (y, y + height)
+    };
+    let offset = || Effect { id: "path.offsetPath".into(), params: json!({"offset": 60}), visible: true };
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": 40, "blur": 0}), visible: true };
+    let plain = region(vec![]);
+    assert!(plain.0 > 30.0 && plain.1 < 170.0, "{plain:?}");
+    let grown = region(vec![offset()]);
+    assert!(grown.0 <= 30.0 && grown.1 >= 170.0, "{grown:?}");
+    let shaded = region(vec![offset(), shadow]);
+    assert!(shaded.1 >= 210.0, "{shaded:?}");
+}
+
 /// What `n` paints, in paint order, with consecutive repeats dropped: 'b' for a blue fill, 'r' for a
 /// red fill and 'g' for a green stroke, each with whether a clip group clips it. Clipping paths
 /// themselves are left out.
@@ -934,6 +965,32 @@ fn live_art_in_tiles_and_masks_is_written_as_it_draws() {
             assert!(svg.contains(def), "{what} in {place}: {svg}");
             assert_eq!(svg, export(&plain, &ExportOptions::default()), "{what} in {place}");
             assert_eq!(export(&live, &tiny), export(&plain, &tiny), "{what} in {place}, SVG Tiny");
+        }
+    }
+}
+
+/// The live effects in a brush's art are written as what they draw in each copy the brush makes: as in
+/// the document that holds those copies as objects.
+#[test]
+fn live_art_in_brushes_is_written_as_it_draws() {
+    use vectorcraft_testkit::fixtures::{brushed, live_brush_art};
+    // The elements that draw, without their ids.
+    let shapes = |d: &Document, o: &ExportOptions| -> Vec<String> {
+        let svg = export(d, o);
+        let draws =
+            |line: &&str| ["<path ", "<polygon ", "<polyline ", "<rect ", "<line ", "<ellipse ", "<circle "].iter().any(|tag| line.starts_with(tag));
+        let without_id =
+            |line: &str| line.split_once(" id=\"").and_then(|(a, rest)| Some(format!("{a}{}", rest.split_once('"')?.1))).unwrap_or(line.into());
+        let found: Vec<String> = svg.lines().map(str::trim_start).filter(draws).map(without_id).collect();
+        assert!(!found.is_empty(), "{svg}");
+        found
+    };
+    let tiny = ExportOptions { profile: vectorcraft_svg::Profile::Tiny12, ..Default::default() };
+    for (what, art) in live_brush_art() {
+        for (kind, live, pieces) in brushed(&art) {
+            for o in [&ExportOptions::default(), &tiny] {
+                assert_eq!(shapes(&live, o), shapes(&pieces, o), "{what} in a {kind} brush, {:?}", o.profile);
+            }
         }
     }
 }

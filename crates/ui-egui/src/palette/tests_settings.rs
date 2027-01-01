@@ -589,6 +589,16 @@ fn a_row_shown_only_for_some_values_is_listed() {
     assert!(built.by_id.contains_key(&id));
 }
 
+/// Guide Grid shows these rows only for some ways to make columns, rows and gutters.
+#[test]
+fn guide_grid_lists_the_rows_it_shows_only_for_some_choices() {
+    let built = built_for(&listing());
+    let rows = ["Columns", "Column Width", "Align Columns", "Rows", "Row Height", "Align Rows", "Units Across and Down", "Units per Gutter"];
+    for row in rows {
+        assert_eq!(label(&built, &format!("guide.grid#{row}")), format!("{row}, in Guide Grid"));
+    }
+}
+
 /// Free Distort's one row has the dialog's own name, so the effect's result stands for it.
 #[test]
 fn a_row_named_as_its_window_has_no_result_of_its_own() {
