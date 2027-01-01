@@ -2,7 +2,7 @@
 //! the strokes in the tiles of their patterns name, standing alone like the styles
 //! ([`standalone`]), and how they come into a document with the styles.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -95,10 +95,12 @@ pub(super) fn fill_in(lib: &mut StyleLibrary, d: &Document) -> Vec<String> {
 /// Keep the brushes a library file holds that its styles use and that stand alone, in the form
 /// [`standalone`] gives them.
 pub(super) fn tidy(lib: &mut StyleLibrary) {
-    if !lib.brushes.is_empty() {
-        let brushes = read(lib);
-        keep(lib, brushes, None);
+    if lib.brushes.is_empty() {
+        lib.brush_seed_names.clear();
+        return;
     }
+    let brushes = read(lib);
+    keep(lib, brushes, None);
 }
 
 /// Make those of `brushes`, the brushes of `doc` when given, that `lib`'s styles use its brushes. Returns the names of
@@ -106,13 +108,24 @@ pub(super) fn tidy(lib: &mut StyleLibrary) {
 fn keep(lib: &mut StyleLibrary, brushes: Vec<Brush>, doc: Option<&Document>) -> Vec<String> {
     let used = used(lib);
     let (mut kept, mut left_out) = (vec![], vec![]);
+    let mut seeds = BTreeMap::new();
     for b in brushes.into_iter().filter(|b| used.contains(b.name.as_str())) {
         match standalone(&b, doc).and_then(|b| serde_json::to_value(b).ok()) {
-            Some(v) => kept.push(v),
+            Some(v) => {
+                if b.varies_by_name() {
+                    let seed = doc
+                        .map_or_else(|| lib.brush_seed_names.get(&b.name).map_or(b.name.as_str(), String::as_str), |d| brush::seed_name(d, &b.name));
+                    if seed != b.name {
+                        seeds.insert(b.name.clone(), seed.to_string());
+                    }
+                }
+                kept.push(v);
+            }
             None => left_out.push(b.name),
         }
     }
     lib.brushes = kept;
+    lib.brush_seed_names = seeds;
     left_out
 }
 
@@ -124,8 +137,10 @@ pub(super) struct Brushes {
     /// How many of `ours` the document had.
     had: usize,
     /// The name that the random variation of each of `ours` starts from ([`brush::seed_name`]): for a brush
-    /// that came along, its name in the library.
+    /// that came along, the one that the library gives it ([`Self::seed_of`]).
     seeds: Vec<String>,
+    /// The library's [`StyleLibrary::brush_seed_names`].
+    lib_seeds: BTreeMap<String, String>,
     /// The names of the document's stored brushes, those that can't be read included
     /// ([`brush::stored_names`]).
     stored: HashSet<String>,
@@ -151,7 +166,8 @@ impl Brushes {
         let stored = brush::stored_names(d).map(str::to_string).collect();
         let lib_used = used(lib).into_iter().map(str::to_string).collect();
         let doc_used = if theirs.is_empty() { HashSet::new() } else { referenced_brush_names(d, &ours).collect() };
-        Self { theirs, ours, had, seeds, stored, plain, names: HashMap::new(), lib_used, doc_used }
+        let lib_seeds = lib.brush_seed_names.clone();
+        Self { theirs, ours, had, seeds, lib_seeds, stored, plain, names: HashMap::new(), lib_used, doc_used }
     }
 
     /// Whether the document has a brush called `name`, one that can't be read or that came along included.
@@ -214,13 +230,19 @@ impl Brushes {
         self.restore_names(tile_brushes(art).into_iter());
     }
 
+    /// The name that the random variation of library brush `name` starts from: its own unless the library lists another.
+    fn seed_of<'a>(&'a self, name: &'a str) -> &'a str {
+        self.lib_seeds.get(name).map_or(name, String::as_str)
+    }
+
     /// The name of the document's brush that library brush `def` matches: the one of the same name
     /// when that matches, else the first that does. For a brush whose strokes vary from its name,
-    /// those whose random variation starts from the name of `def` come before the others.
+    /// those whose random variation starts from the same name as that of `def` come before the others.
     fn ours_for(&self, def: &Brush) -> Option<String> {
         let varies = def.varies_by_name();
         let matching = (0..self.ours.len()).filter(|&i| self.is_at(i, def));
-        let best = matching.min_by_key(|&i| (varies && self.seeds[i] != def.name, self.ours[i].name != def.name));
+        let seed = self.seed_of(&def.name);
+        let best = matching.min_by_key(|&i| (varies && self.seeds[i] != seed, self.ours[i].name != def.name));
         best.map(|i| self.ours[i].name.clone())
     }
 
@@ -253,7 +275,8 @@ impl Brushes {
     fn add(&mut self, new: Brush, theirs: &str) {
         self.plain.push(Some(new.clone()));
         self.ours.push(new);
-        self.seeds.push(theirs.to_string());
+        let seed = self.seed_of(theirs).to_string();
+        self.seeds.push(seed);
     }
 
     /// Bring along the brushes of library style `g`, naming them as the document does: its own
@@ -313,8 +336,7 @@ impl Brushes {
     }
 
     /// Add the brushes that came along to those `d` stores. Entries of its list that can't be read
-    /// as brushes stay. The random variation of each starts from its name in the library, whatever
-    /// its name is here.
+    /// as brushes stay. Each added brush keeps the name that its random variation starts from in the library.
     pub(super) fn store(&self, d: &mut Document) {
         let added = &self.ours[self.had..];
         brush::append(d, added);

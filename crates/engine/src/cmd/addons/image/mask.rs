@@ -27,7 +27,9 @@ use super::super::super::paint::{PROCESS_ON_TRANSPARENCY, colorized_with_process
 use super::super::super::{CommandSpec, Result, Session, bad, cmd};
 use super::{DecodedImages, Settings, decode, images, targets};
 
-use vectorcraft_addons::image::mask::{APPLY_COLOR_MASK, COLOR_MASK, INTENT, REMOVE_COLOR_MASK, masked, nearest_numbers, stale_in, stale_mask};
+use vectorcraft_addons::image::mask::{
+    APPLY_COLOR_MASK, COLOR_MASK, INTENT, REMOVE_COLOR_MASK, UpToDate, masked, nearest_numbers, stale_in, stale_mask,
+};
 pub(crate) use vectorcraft_addons::image::mask::{MaskPixels, hides_its_colors, recolored};
 
 /// The params that set a mask; with none of them, Color Mask only reports.
@@ -352,12 +354,12 @@ pub(crate) fn colors_in_numbers_of(doc: &Document, own: &ImageBlob, m: &ColorMas
 /// art that changed since `before` is looked at.
 pub(crate) fn refresh(before: Option<&Document>, doc: &mut Document) {
     let old: Vec<&Arc<Node>> = before.map(|b| b.art_roots().collect()).unwrap_or_default();
-    let mut pass = Refresh { doc: &*doc, made: HashMap::new(), blobs: vec![] };
+    let mut pass = Refresh { doc: &*doc, made: HashMap::new(), blobs: vec![], up_to_date: UpToDate::default() };
     let mut masks = ChangedMasks::default();
     let mut fixed = vec![];
     for (i, root) in doc.art_roots().enumerate() {
         let counterpart = old.get(i).copied().filter(|o| o.id == root.id);
-        if stale_in(doc, root, counterpart) {
+        if stale_in(doc, root, counterpart, &mut pass.up_to_date) {
             let mut root = root.clone();
             pass.fix(Arc::make_mut(&mut root), &mut masks);
             fixed.push((i, root));
@@ -382,11 +384,12 @@ pub(crate) fn refresh(before: Option<&Document>, doc: &mut Document) {
 
 /// One [`refresh`] pass: the masks made so far, by the image's pixels, the mask's settings and
 /// whether a process color colorizes the image (an image shown by many objects is decoded once),
-/// and the masked pixels to add to the document.
+/// the masked pixels to add to the document, and the opacity mask art checked and found up to date.
 struct Refresh<'a> {
     doc: &'a Document,
     made: HashMap<(String, String, bool), ColorMask>,
     blobs: Vec<(String, ImageBlob)>,
+    up_to_date: UpToDate,
 }
 
 impl Refresh<'_> {
@@ -398,7 +401,7 @@ impl Refresh<'_> {
         }
         if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
             && let Some(art) = masks.changed(&m.art, |art, masks| {
-                stale_in(self.doc, art, None).then(|| {
+                stale_in(self.doc, art, None, &mut self.up_to_date).then(|| {
                     let mut art = Node::clone(art);
                     self.fix(&mut art, masks);
                     Arc::new(art)
@@ -408,7 +411,7 @@ impl Refresh<'_> {
             m.art = art;
         }
         for c in n.children_mut().into_iter().flatten() {
-            if stale_in(self.doc, c, None) {
+            if stale_in(self.doc, c, None, &mut self.up_to_date) {
                 self.fix(Arc::make_mut(c), masks);
             }
         }

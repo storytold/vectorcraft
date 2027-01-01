@@ -633,7 +633,7 @@ pub fn before_stored(d: &mut Document, n: &mut Node, replaced: &Replaced<'_>, co
 /// Does `n` hold one of `targets`, in opacity masks too?
 fn holds_any(n: &Node, targets: &HashSet<NodeId>) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found |= targets.contains(&c.id));
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |c| found |= targets.contains(&c.id));
     found
 }
 
@@ -1010,6 +1010,21 @@ mod tests {
         let [one, two] = [11, 12].map(|id| &d.node(NodeId(id)).unwrap().extras().mask.as_ref().unwrap().art);
         assert!(one.appearance.stroke().is_none(), "the stroke of the group is art");
         assert!(Arc::ptr_eq(one, two), "the objects share the mask");
+    }
+
+    /// The search for an object goes through an opacity mask once when many objects share it: 40 masks inside each
+    /// other, each on two objects, would take 2^40 visits otherwise.
+    #[test]
+    fn finds_objects_in_deeply_shared_opacity_masks() {
+        let bottom = NodeId(10);
+        let mut art = Node::group(bottom, vec![]);
+        for id in (11..131).step_by(3) {
+            let mask = vectorcraft_doc::OpacityMask::new(art, true);
+            let children = [id + 1, id + 2].map(|id| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone())))));
+            art = Node::group(NodeId(id), children.into());
+        }
+        assert!(!holds_any(&art, &HashSet::from([NodeId(9)])));
+        assert!(holds_any(&art, &HashSet::from([bottom])));
     }
 
     /// The same for the art of a blend's steps and of a Repeat's copies.

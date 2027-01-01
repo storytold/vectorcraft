@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use vectorcraft_color::cms::{IccProfile, Intent, PROPHOTO_RGB, SRGB, icc};
@@ -193,10 +194,15 @@ impl MaskPixels {
     }
 }
 
+/// The opacity mask art of one document in which [`stale_in`] found nothing out of date, each with the art it was
+/// compared with, by their addresses. For one pass, which keeps that art in memory.
+#[derive(Default)]
+pub struct UpToDate(HashSet<(*const Node, Option<*const Node>)>);
+
 /// Whether `n`, or anything in it (opacity-mask art included), is an image whose mask is out of
 /// date ([`stale_mask`]). What is the same as in `old`, `n`'s counterpart before an edit, is not
-/// looked at.
-pub fn stale_in(doc: &Document, n: &Arc<Node>, old: Option<&Arc<Node>>) -> bool {
+/// looked at. `known` records the opacity mask art already found up to date in this pass.
+pub fn stale_in(doc: &Document, n: &Arc<Node>, old: Option<&Arc<Node>>, known: &mut UpToDate) -> bool {
     if old.is_some_and(|o| Arc::ptr_eq(o, n)) {
         return false;
     }
@@ -204,12 +210,26 @@ pub fn stale_in(doc: &Document, n: &Arc<Node>, old: Option<&Arc<Node>>) -> bool 
         return true;
     }
     let old_mask = old.and_then(|o| o.extras().mask.as_ref()).map(|m| &m.art);
-    if n.extras().mask.as_ref().is_some_and(|m| stale_in(doc, &m.art, old_mask)) {
+    if n.extras().mask.as_ref().is_some_and(|m| stale_art(doc, &m.art, old_mask, known)) {
         return true;
     }
     let Some(children) = n.children() else { return false };
     let before = old.and_then(|o| o.children()).map_or(&[][..], Vec::as_slice);
-    changed_nodes(before, children).any(|(_, c, b)| stale_in(doc, c, b))
+    changed_nodes(before, children).any(|(_, c, b)| stale_in(doc, c, b, known))
+}
+
+/// [`stale_in`] for the art of an opacity mask. Art that several objects share is looked at once for each counterpart,
+/// and once altogether when it has no counterpart.
+fn stale_art(doc: &Document, art: &Arc<Node>, old: Option<&Arc<Node>>, known: &mut UpToDate) -> bool {
+    let key = (Arc::as_ptr(art), old.map(Arc::as_ptr));
+    if known.0.contains(&(key.0, None)) || known.0.contains(&key) {
+        return false;
+    }
+    if stale_in(doc, art, old, known) {
+        return true;
+    }
+    known.0.insert(key);
+    false
 }
 
 /// Whether `n` is an image whose color mask was not made from its own pixels (or whose masked

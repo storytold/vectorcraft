@@ -150,7 +150,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches, graph designs and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. The own fills and strokes of a group or layer around a placed document become paths among its members, so they do not paint the editable art; where they can't (such as under an effect that reshapes the members), the document stays linked, and the command fails when nothing else is embedded; one in a symbol, pattern or other stored art is embedded all the same, with a warning when the paint can't become paths there. An object in an opacity mask is embedded for every object that has the mask; a placed document in the mask of an object that moved without the others gets an id of its own, which embedded lists too. One undo step → {embedded: [ids], missing: [ids], leftLive?: [placed documents that stay linked for the paint of a group around them], warnings?: [that some stay for that; spot swatch conflicts; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; art of a placed document that nested too deep and was merged or left out; a stroke of an unevenly scaled placed document that was too complex to outline and took the mean scale; each linked file whose embedded CMYK profile can't be used, by its name]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches, graph designs and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. The own fills and strokes of a group or layer around a placed document become paths among its members, so they do not paint the editable art; where they can't (such as under an effect that reshapes the members), the document stays linked, and the command fails when nothing else is embedded; one in a symbol, pattern or other stored art is embedded all the same, with a warning when the paint can't become paths there. An object in an opacity mask is embedded for every object that has the mask; a placed document in the mask of an object that moved without the others gets an id of its own, which embedded lists too, or stays linked there when a random Transform effect of its own takes its values from the id. One undo step → {embedded: [ids], missing: [ids], leftLive?: [placed documents that stay linked for the paint of a group around them], warnings?: [that some stay for that; that some in opacity masks stay for their random effects; spot swatch conflicts; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; art of a placed document that nested too deep and was merged or left out; a stroke of an unevenly scaled placed document that was too complex to outline and took the mean scale; each linked file whose embedded CMYK profile can't be used, by its name]}",
             has_doc,
             embed
         ),
@@ -7333,6 +7333,12 @@ fn shown_image(d: &Document, doc: &Document, g: &Group) -> Option<RasterImage> {
     })
 }
 
+/// The Embed warning for files that stay linked in opacity masks to preserve their random effects.
+const MASK_FILES_STAY_LINKED: &str = concat!(
+    "Some placed files in opacity masks stay linked because embedding them would change their random effects ",
+    "(edit the opacity mask and embed them there)"
+);
+
 fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = EMBED;
     let handed = s.embed_hand_off.take();
@@ -7455,6 +7461,7 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     // Placed documents whose art a fill or stroke of a group around them would paint.
     let mut left: Vec<NodeId> = vec![];
     let mut painted_over = false;
+    let mut stays_linked = false;
     if !done.is_empty() || !documents.is_empty() {
         s.edit("Embed", |d, _| {
             editing_brush_art(d, |d| {
@@ -7478,7 +7485,7 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 // Each placed document becomes art of its own, also in the masks of two objects that shared one
                 // before one of them moved.
-                documents = d.make_ids_unique(&documents);
+                (documents, stays_linked) = d.make_ids_unique(&documents);
                 // A placed document in a clipping path keeps its frame as the clipping region.
                 let reshaped: Vec<_> = documents.iter().copied().filter(|id| !d.stored_in_clipping_path(*id)).collect();
                 let limit = vectorcraft_doc::live::max_generated();
@@ -7502,6 +7509,9 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if painted_over {
         warnings.push(vectorcraft_flatten::own_paint::PAINTED_OVER.into());
+    }
+    if stays_linked {
+        warnings.push(MASK_FILES_STAY_LINKED.into());
     }
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);

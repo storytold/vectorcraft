@@ -6,6 +6,7 @@
 //! Library styles stand alone: no id, and no links to the swatches of the document they came from
 //! ([`StyleLibrary::from_document`]).
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use craft_geom::Point;
@@ -32,6 +33,10 @@ pub struct StyleLibrary {
     /// library (its `brushes` value). Files written before libraries held brushes have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub brushes: Vec<Value>,
+    /// The names that the random variation of some of `brushes` starts from, by the names of these brushes. A brush that is
+    /// not listed varies from its own name.
+    #[serde(default, rename = "brushSeedNames", skip_serializing_if = "BTreeMap::is_empty")]
+    pub brush_seed_names: BTreeMap<String, String>,
 }
 
 impl StyleLibrary {
@@ -47,8 +52,8 @@ impl StyleLibrary {
 
     /// The document's styles `names` (empty: all of them, in panel order) as a library named
     /// `name`, standing alone ([`GraphicStyle::standalone_with_inks`]) with the patterns they paint with,
-    /// whose art keeps the document's links until [`Self::unlink_tiles`]. Its `brushes` are left empty for
-    /// the caller, which can read brush definitions, to fill in. Call it with the document's color
+    /// whose art keeps the document's links until [`Self::unlink_tiles`]. The caller that reads brush definitions fills in
+    /// `brushes` and `brush_seed_names`, which start empty. Call it with the document's color
     /// settings active, which a gradient of two spot inks in a CMYK document separates with.
     pub fn from_document(d: &Document, names: &[String], name: String) -> Result<Self, String> {
         if let Some(n) = names.iter().find(|n| d.graphic_style(n).is_none()) {
@@ -64,7 +69,7 @@ impl StyleLibrary {
                 patterns.push(def.clone());
             }
         }
-        Ok(Self { name, styles, patterns, brushes: vec![] })
+        Ok(Self { name, styles, patterns, brushes: vec![], brush_seed_names: BTreeMap::new() })
     }
 
     /// Unlink the art of the library's pattern tiles ([`unlink_art`]), as its styles are unlinked

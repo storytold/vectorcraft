@@ -11874,7 +11874,9 @@ already walks Image Trace. Short agent entry points:
   Shaper group, Live Paint group, graph, dimension or Objects on Path group, graphic styles, symbols, graph designs,
   patterns and the art of other brushes) become plain strokes: the reply counts them in `plainStrokes` and has a
   `warning`. When an object can't be expanded in full, the command fails and nothing changes. Renaming a brush updates its references
-  in type path strokes and Shaper edits, and deleting it removes those references. F2 in the panel renames the brush
+  in type path strokes and Shaper edits, and deleting it removes those references. A calligraphic, scatter or bristle
+  brush that came in under another name keeps the random variation of its first name, and it still does after a rename. A
+  new brush with the name of a deleted one varies from its own name. F2 in the panel renames the brush
   with the keyboard cursor: in List View a field in its row runs `brush.options {name, newName}`, and in Thumbnail View,
   whose tiles show no names, Brush Options opens on it.
 - Brushes: `brush.list`, `brush.get {name}`, `brush.apply {name, ids?}`, `brush.new {type, name?, params?, ids?}`,
@@ -14777,7 +14779,8 @@ cut edges and a hard, unblurred cast shadow. The colors and shadow offsets are V
 `graphicStyle.saveLibrary {path?, names?, name?, user?}` writes the document's styles as a `.vcstyles` library (JSON:
 the styles unlinked from swatches, with their opacity, blend mode, isolate and knockout, and the patterns and brushes
 they paint with, the brushes the strokes in those patterns' tiles use included). Brush art is unlinked from swatches and graphic styles, and pattern brush tiles are detached from
-their source swatches. A gradient between two spot inks in a style or in brush art keeps the colors of the inks printed
+their source swatches. When the random variation of a brush starts from another name than its own, the file lists that
+name by the brush's name under `brushSeedNames`, and the brush draws the same after the library is loaded. A gradient between two spot inks in a style or in brush art keeps the colors of the inks printed
 over each other. The file is version 2, which earlier releases draw with the same Scribble angles and Pucker & Bloat
 anchors, or version 4 when a Pucker & Bloat amount is past 100% either way (earlier releases draw that file differently,
 and the reply has a warning).
@@ -23292,7 +23295,9 @@ window made the copy, and when the copy holds type and the fonts changed after i
 The link commands change an image or a placed document in a shared mask for every object that has the mask, and the
 objects still share it. An object that is moved or transformed without the others gets a copy of the mask, whose objects
 have the same ids. `links.list` lists an image in both masks once, and the link commands change it in both by its id.
-`links.embed` gives a placed document in the later mask an id of its own, and lists both ids in `embedded`.
+`links.embed` gives a placed document in the later mask an id of its own, and lists both ids in `embedded`. A placed
+document whose own Transform effect has Random on takes its random values from its id, so it keeps the id: the command
+embeds the one in the first mask, the one in the later mask stays linked, and `warnings` says so.
 
 A file holds the mask once for each object, and so do a library, a brush and the clipboard formats for other apps. When
 the file is opened, each object has a mask of its own, whose objects have ids of their own. In the masks after the first

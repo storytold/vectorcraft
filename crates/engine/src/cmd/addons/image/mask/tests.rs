@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use craft_geom::Rect;
 use image::DynamicImage;
 use serde_json::{Value, json};
@@ -1455,6 +1457,57 @@ fn masks_outside_the_layers_are_made_again() {
         .unwrap()
         .to_rgba8();
     assert_eq!((px.get_pixel(0, 0).0[3], px.get_pixel(1, 0).0), (0, RED));
+}
+
+/// An image with a color mask is at the bottom of 40 levels of opacity masks, and the two objects of a level share
+/// their mask. The objects go on sharing it when the image gets its color mask again.
+#[test]
+fn deeply_shared_opacity_masks_keep_one_copy_of_their_color_masked_image() {
+    let (mut s, id) = open(&framed());
+    s.execute(COLOR_MASK, &hide_white()).unwrap();
+    let masked = doc(&s).node(id).unwrap().clone();
+    let before = s.doc().unwrap().doc.clone();
+    let tree = |d: &mut Document, mut art: Node| {
+        for _ in 0..40 {
+            let mask = vectorcraft_doc::OpacityMask::new(art, false);
+            let children = (0..2).map(|_| Arc::new(Node::group(d.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone()))))).collect();
+            art = Node::group(d.alloc_id(), children);
+        }
+        Arc::new(art)
+    };
+
+    let mut d = before.clone();
+    let up_to_date = {
+        let d = Arc::make_mut(&mut d);
+        let art = tree(d, masked.clone());
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Logo".into(), art: art.clone(), dynamic: false });
+        art
+    };
+    super::refresh(Some(&before), Arc::make_mut(&mut d));
+    assert!(Arc::ptr_eq(&d.symbols.last().unwrap().art, &up_to_date));
+
+    let old = d.clone();
+    let doc = Arc::make_mut(&mut d);
+    let red = ImageBlob::png(png(DynamicImage::ImageRgba8(image::RgbaImage::from_fn(4, 4, |x, _| image::Rgba(if x == 0 { WHITE } else { RED })))));
+    let key = red.content_key();
+    doc.images.insert(key.clone(), red);
+    let mut outdated = masked;
+    let NodeKind::Image(im) = &mut outdated.kind else { panic!("an image") };
+    im.key = key.clone();
+    let outdated = tree(doc, outdated);
+    doc.symbols.last_mut().unwrap().art = outdated;
+    super::refresh(Some(&old), doc);
+
+    let mut art = &doc.symbols.last().unwrap().art;
+    for _ in 0..40 {
+        let [one, two] = &art.children().unwrap()[..] else { panic!("two mask owners") };
+        let [one, two] = [one, two].map(|n| &n.extras().mask.as_ref().unwrap().art);
+        assert!(Arc::ptr_eq(one, two));
+        art = one;
+    }
+    let NodeKind::Image(im) = &art.kind else { panic!("an image") };
+    assert_eq!(im.key, key);
+    assert_eq!(Document::color_mask_of(art).unwrap().from, im.key);
 }
 
 /// `ids` stand in for the selection: an image that is not selected is changed by its id.

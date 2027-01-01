@@ -2020,7 +2020,7 @@ fn stored_form(brush: &Brush) -> serde_json::Value {
 /// art whose id is 0 or repeats another object's is given a new id
 /// ([`stored_art::StoredArt::persist_ids`]), so the Links panel lists it by the same id until it
 /// changes. A clip's clipping path is stored first among its members, where [`Brush::from_json`]
-/// finds it.
+/// finds it. A name in [`SEED_NAMES`] stays while the library has a brush or an unread entry of that name.
 pub fn store(doc: &mut Document, lib: &[Brush]) {
     store_from(doc, lib, &[]);
 }
@@ -2028,10 +2028,18 @@ pub fn store(doc: &mut Document, lib: &[Brush]) {
 /// [`store`] after an edit that renamed or copied brushes or put other art in them, which `made_from`
 /// lists. Each gets the fields that can't be read from the entry of the stored brush, except for those of
 /// art that was replaced. It is a copy of that brush when it has another name and `lib` still has a brush
-/// of the stored name.
+/// of the stored name. A renamed brush keeps the seed name that [`SEED_NAMES`] has for it, and a copy varies
+/// from its own name.
 pub fn store_from(doc: &mut Document, lib: &[Brush], made_from: &[MadeFrom<'_>]) {
-    let entries = entries::rewritten(doc.unknown.get(DOC_KEY), lib, made_from);
+    let (entries, record) = entries::rewritten(doc, lib, made_from);
     doc.unknown.insert(DOC_KEY.into(), entries.into());
+    if let Some(record) = record {
+        if record.is_empty() {
+            doc.unknown.remove(SEED_NAMES);
+        } else {
+            doc.unknown.insert(SEED_NAMES.into(), serde_json::Value::Object(record));
+        }
+    }
     if lib.iter().any(|b| b.art().into_iter().any(stored_art::holds_files)) {
         stored_art::StoredArt::persist_ids(doc);
     }

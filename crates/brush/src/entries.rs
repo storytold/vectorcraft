@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use vectorcraft_doc::{BlendPairMatches, Document, lost};
 
-use crate::{Brush, DOC_KEY, parse_library_with_slots, stored_form};
+use crate::{Brush, DOC_KEY, SEED_NAMES, parse_library_with_slots, stored_form};
 
 /// The names in the entries of `doc`'s stored brush library, those of the entries that can't be read as
 /// brushes included. A brush that joins the library takes none of them, since a version that can read
@@ -60,8 +60,8 @@ fn sources<'a>(was: &[Brush], lib: &[Brush], made_from: &[MadeFrom<'a>]) -> Vec<
     lib.iter().map(source).collect()
 }
 
-/// The entries of the stored library `stored` written again for `lib`, the brushes that it has after an
-/// edit, in their order.
+/// The entries of `doc`'s stored brush library written again for `lib`, the brushes that it has after an
+/// edit, in their order, and what [`SEED_NAMES`] holds after the edit.
 ///
 /// A brush keeps the entry of the stored brush that it was, with what changed ([`update_entry`]). That is
 /// the one of its name, as [`crate::parse_library`] numbers a name that repeats, unless `made_from` tells
@@ -70,7 +70,11 @@ fn sources<'a>(was: &[Brush], lib: &[Brush], made_from: &[MadeFrom<'a>]) -> Vec<
 ///
 /// An entry that can't be read as a brush stays, after as many of the brushes that stay as it followed
 /// before.
-pub(crate) fn rewritten(stored: Option<&Value>, lib: &[Brush], made_from: &[MadeFrom<'_>]) -> Vec<Value> {
+///
+/// The seed names of the brushes and unread entries that stay are kept, under the names that they have after
+/// the edit. They are `None`, for no change, when `doc` stores no library or no seed names.
+pub(crate) fn rewritten(doc: &Document, lib: &[Brush], made_from: &[MadeFrom<'_>]) -> (Vec<Value>, Option<Map<String, Value>>) {
+    let stored = doc.unknown.get(DOC_KEY);
     let entries = stored.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
     // What the brushes lose while they are read was counted when the document was opened.
     let ((was, slots), _) = lost::counting(|| stored.map(parse_library_with_slots).unwrap_or_default());
@@ -90,6 +94,7 @@ pub(crate) fn rewritten(stored: Option<&Value>, lib: &[Brush], made_from: &[Made
         }
     }
 
+    let record = stored.and(doc.unknown.get(SEED_NAMES)).and_then(Value::as_object).map(|record| seed_names(record, &was, lib, &sources, &unread));
     let mut unread = unread.into_iter().peekable();
     let mut out = Vec::with_capacity(lib.len() + unread.len());
     let mut stayed = 0;
@@ -101,7 +106,27 @@ pub(crate) fn rewritten(stored: Option<&Value>, lib: &[Brush], made_from: &[Made
         stayed += usize::from(source.is_some_and(|source| !source.copied));
     }
     out.extend(unread.map(|(_, entry)| entry.clone()));
-    out
+    (out, record)
+}
+
+/// The seed names in `record` of the brushes of `lib`, by their names there, and of the `unread` entries. A brush that
+/// is new or a copy has none.
+fn seed_names(
+    record: &Map<String, Value>,
+    was: &[Brush],
+    lib: &[Brush],
+    sources: &[Option<Source<'_>>],
+    unread: &[(usize, &Value)],
+) -> Map<String, Value> {
+    let brushes = lib.iter().zip(sources).filter_map(|(brush, source)| {
+        let source = source.filter(|source| !source.copied)?;
+        Some((brush.name.clone(), record.get(&was[source.at].name)?.clone()))
+    });
+    let unread = unread.iter().filter_map(|(_, entry)| {
+        let name = entry.get("name")?.as_str()?;
+        Some((name.to_owned(), record.get(name)?.clone()))
+    });
+    brushes.chain(unread).collect()
 }
 
 /// A copy of `entry`, which `was` was read from, for the brush `now` of the library, which comes from it

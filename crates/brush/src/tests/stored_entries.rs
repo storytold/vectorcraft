@@ -70,6 +70,47 @@ fn unread_entries_keep_their_places() {
     }
 }
 
+/// The name that a brush's random variation starts from goes with the brush to its new name and away with a deleted
+/// one. A copy and a new brush have none, and the record of an entry that can't be read stays as it is.
+#[test]
+fn seed_names_follow_the_brush_entries_that_stay() {
+    let stored = json!([nib("Nib"), nib("Plain"), nib("Nib"), later("Later")]);
+    let record = json!({"Nib": "Original", "Nib 2": "Second", "Free": "Left", "Later": {"future": true}});
+    let rename = MadeFrom { stored: "Nib", name: "Free", new_art: &[] };
+    let rename_plain = MadeFrom { stored: "Plain", ..rename };
+    let rename_clean = MadeFrom { name: "Quill", ..rename };
+    type Case<'a> = (&'a [&'a str], &'a [MadeFrom<'a>], Value);
+    let cases: [Case<'_>; _] = [
+        (&["Plain", "Nib 2"], &[], json!({"Nib 2": "Second", "Later": {"future": true}})),
+        (&["Free"], &[rename], json!({"Free": "Original", "Later": {"future": true}})),
+        (&["Quill"], &[rename_clean], json!({"Quill": "Original", "Later": {"future": true}})),
+        (&["Free"], &[rename_plain], json!({"Later": {"future": true}})),
+        (&["Nib", "Free"], &[rename], json!({"Nib": "Original", "Later": {"future": true}})),
+        (&["Free"], &[], json!({"Later": {"future": true}})),
+    ];
+    for (names, made_from, expected) in cases {
+        let mut d = storing(stored.clone());
+        d.unknown.insert(SEED_NAMES.into(), record.clone());
+        let lib: Vec<_> = names.iter().map(|name| nib(name)).collect();
+        store_from(&mut d, &lib, made_from);
+        assert_eq!(d.unknown[SEED_NAMES], expected, "{names:?} from {made_from:?}");
+        assert_eq!(library(&d), lib);
+    }
+}
+
+/// A document with no stored brushes can have the name recorded already. It stays when the brush is stored and goes
+/// when the brush does.
+#[test]
+fn a_seed_name_without_a_stored_library_stays_until_its_brush_is_deleted() {
+    let mut d = Document::new(100.0, 100.0);
+    let seed = json!({"Nib": "Original"});
+    d.unknown.insert(SEED_NAMES.into(), seed.clone());
+    store(&mut d, &[nib("Nib")]);
+    assert_eq!(d.unknown[SEED_NAMES], seed);
+    store(&mut d, &[]);
+    assert!(!d.unknown.contains_key(SEED_NAMES));
+}
+
 /// The fields that this version doesn't have stay in the entry of a brush that stays, that changes, that gets
 /// another name and that is copied. An object that leaves the art takes its own with it.
 #[test]

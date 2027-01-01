@@ -5328,16 +5328,11 @@ fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelop
     }
 }
 
-/// Puts the placed document `id`, `painted` in a group with a fill of its own, into an opacity mask that two new
-/// squares share → the squares, the lower one first.
-fn in_a_shared_mask(s: &mut Session, id: NodeId, painted: bool) -> [NodeId; 2] {
+/// Puts the placed document `id` after `wrap` into an opacity mask that two new squares share.
+fn in_a_shared_mask(s: &mut Session, id: NodeId, wrap: impl FnOnce(&mut Document, Node) -> Node) -> [NodeId; 2] {
     s.edit("Put it in a shared mask", |d, _| {
-        let mut art = Node::clone(&d.remove(id)?);
-        if painted {
-            art = Node::group(d.alloc_id(), vec![std::sync::Arc::new(art)]);
-            art.appearance = look(BLUE).into();
-        }
-        let mask = vectorcraft_doc::OpacityMask::new(art, true);
+        let art = Node::clone(&d.remove(id)?);
+        let mask = vectorcraft_doc::OpacityMask::new(wrap(d, art), true);
         let mut squares = [NodeId(0); 2];
         for (i, x) in [0.0, 100.0].into_iter().enumerate() {
             let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 80.0, 80.0)), look(RED));
@@ -5359,7 +5354,13 @@ fn embedding_a_placed_document_in_a_shared_opacity_mask_changes_both_masks() {
     for painted in [false, true] {
         let mut s = session();
         let id = place(&mut s, &src);
-        let squares = in_a_shared_mask(&mut s, id, painted);
+        let squares = in_a_shared_mask(&mut s, id, |d, mut art| {
+            if painted {
+                art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+                art.appearance = look(BLUE).into();
+            }
+            art
+        });
         let r = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
         assert_eq!(r["embedded"], json!([id.0]), "{r}");
         let doc = &s.doc().unwrap().doc;
@@ -5387,7 +5388,7 @@ fn embedding_a_placed_document_takes_the_one_in_the_mask_of_an_object_that_moved
     write(&src, &vectorcraft_format::save_file(&d));
     let mut s = session();
     let id = place(&mut s, &src);
-    let [_, upper] = in_a_shared_mask(&mut s, id, false);
+    let [_, upper] = in_a_shared_mask(&mut s, id, |_, art| art);
     s.execute("object.move", &json!({"ids": [upper.0], "dx": 30, "dy": 0})).unwrap();
     let r = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
     let embedded: Vec<NodeId> = r["embedded"].as_array().unwrap().iter().map(|id| NodeId(id.as_u64().unwrap())).collect();
@@ -5399,6 +5400,68 @@ fn embedding_a_placed_document_takes_the_one_in_the_mask_of_an_object_that_moved
     assert!((left(second) - left(first) - 30.0).abs() < 1e-6, "{} and {}", left(first), left(second));
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.doc().unwrap().doc.stored_node(second).is_none(), "one undo step takes the new id too");
+}
+
+/// A Transform effect that moves its object by a random distance.
+fn random_move() -> vectorcraft_doc::Effect {
+    vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"random": true, "moveH": 10}), visible: true }
+}
+
+/// Places a file, puts it after `wrap` into an opacity mask that two squares share and moves the upper square alone.
+/// Returns the placed document and the squares.
+fn place_in_a_moved_mask(dir: &Folder, title: &str, wrap: impl FnOnce(&mut Document, Node) -> Node) -> (Session, NodeId, [NodeId; 2]) {
+    let src = dir.file("bar.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    d.title = title.into();
+    d.insert(Some(d.layers[0].id), 0, rect(502, 40.0, 60.0, look(BLUE))).unwrap();
+    d.raise_next_id(1000);
+    write(&src, &vectorcraft_format::save_file(&d));
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let owners = in_a_shared_mask(&mut s, id, wrap);
+    s.execute("object.move", &json!({"ids": [owners[1].0], "dx": 30, "dy": 0})).unwrap();
+    (s, id, owners)
+}
+
+/// A random Transform effect on an object beside the placed document leaves Embed free to make both masks art.
+#[test]
+fn embed_changes_both_masks_when_another_object_in_the_blend_key_has_a_random_transform() {
+    let title = "placed-in-blend-key-in-moved-mask";
+    let dir = Folder::new(title);
+    let (mut s, id, _) = place_in_a_moved_mask(&dir, title, |d, art| {
+        let mut random = rect(d.alloc_id().0, 10.0, 20.0, look(RED));
+        random.appearance.effects.push(random_move());
+        let key = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(random)]);
+        let other = rect(d.alloc_id().0, 50.0, 60.0, look(RED));
+        Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(key), Arc::new(other)], spec: Box::default() })
+    });
+    let result = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+    let [first, second] = &result["embedded"].as_array().unwrap()[..] else { panic!("two objects: {result}") };
+    assert_eq!(first, &json!(id.0));
+    assert_ne!(first, second);
+    assert!(result.get("warnings").is_none(), "{result}");
+    assert!(!s.doc().unwrap().doc.has_placed());
+}
+
+/// The placed document has a random Transform effect of its own, whose values come from its id. In the mask of the
+/// object that moved it keeps the id and stays linked, and a warning says so.
+#[test]
+fn embed_leaves_the_repeated_placed_document_with_its_own_random_transform_linked() {
+    let title = "random-placed-in-moved-mask";
+    let dir = Folder::new(title);
+    let (mut s, id, owners) = place_in_a_moved_mask(&dir, title, |_, mut art| {
+        art.appearance.effects.push(random_move());
+        art
+    });
+    let result = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(result["embedded"], json!([id.0]));
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 1, "{result}");
+    let doc = &s.doc().unwrap().doc;
+    let [first, second] = owners.map(|owner| &doc.node(owner).unwrap().extras().mask.as_ref().unwrap().art);
+    assert!(matches!(first.kind, NodeKind::Group { .. }));
+    assert!(matches!(second.kind, NodeKind::PlacedDocument(_)));
+    assert_eq!(second.id, id);
+    assert!(vectorcraft_doc::random_transform::takes_own_shares(second));
 }
 
 /// New values for a Transform effect whose random results an expansion kept make it a plain one, also

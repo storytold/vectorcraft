@@ -275,6 +275,7 @@ mod tests {
                 styles: vec![GraphicStyle::new("G", look)],
                 patterns: vec![crate::PatternDef::new("P", vec![tile])],
                 brushes: vec![brush],
+                brush_seed_names: Default::default(),
             }
         };
         for (amount, written, stored) in [(50.0, 2, 100.0), (100.0, 2, 200.0), (150.0, 4, 150.0)] {

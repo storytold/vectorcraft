@@ -238,6 +238,52 @@ fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
     }
 }
 
+/// A style library file records the name that a brush's random variation starts from, and only for the brushes that
+/// its styles use. A style that is added from it gets the brush with that name, or the document's own brush with the
+/// same definition and the same start.
+#[test]
+fn a_style_library_file_keeps_only_the_seed_names_of_its_brushes() {
+    let mut source = session();
+    nib(&mut source, "Nib 2", 28.0);
+    brushed_style(&mut source, "Inked", "Nib 2");
+    let seed_key = vectorcraft_brush::SEED_NAMES;
+    let plain: Value = serde_json::from_str(&saved(&mut source, &["Inked"])).unwrap();
+    assert!(plain.get(seed_key).is_none());
+    let d = Arc::make_mut(&mut source.doc_mut().unwrap().doc);
+    vectorcraft_brush::set_seed_name(d, "Nib 2", "Nib");
+    let mut file: Value = serde_json::from_str(&saved(&mut source, &["Inked"])).unwrap();
+    assert_eq!(file[seed_key], json!({"Nib 2": "Nib"}));
+    let mut unused = file["brushes"][0].clone();
+    unused["name"] = json!("Unused");
+    file["brushes"].as_array_mut().unwrap().push(unused);
+    file[seed_key]["Unused"] = json!("Other");
+
+    let mut target = session();
+    let library = loaded(&mut target, &file.to_string());
+    assert_eq!(library_brushes(&target, &library), ["Nib 2"]);
+    let (_, lib) = cmd::stylelib::library(&target, &library).unwrap();
+    assert_eq!(serde_json::to_value(&lib.brush_seed_names).unwrap(), json!({"Nib 2": "Nib"}));
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 2"));
+    assert_eq!(vectorcraft_brush::seed_name(doc(&target), "Nib 2"), "Nib");
+    let brushes = vectorcraft_brush::library(doc(&target));
+    let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!((&again["existing"], &again["added"]), (&json!(["Inked"]), &json!([])));
+    assert_eq!(vectorcraft_brush::library(doc(&target)), brushes);
+
+    let mut target = session();
+    nib(&mut target, "Nib 2", 28.0);
+    nib(&mut target, "Quill", 28.0);
+    let d = Arc::make_mut(&mut target.doc_mut().unwrap().doc);
+    vectorcraft_brush::set_seed_name(d, "Nib 2", "Other");
+    vectorcraft_brush::set_seed_name(d, "Quill", "Nib");
+    let brushes = vectorcraft_brush::library(doc(&target));
+    let library = loaded(&mut target, &file.to_string());
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Quill"));
+    assert_eq!(vectorcraft_brush::library(doc(&target)), brushes);
+}
+
 /// The number a library brush gets skips the names of missing brushes, so a style that uses one
 /// keeps its warning and isn't drawn with the brush that came in.
 #[test]
