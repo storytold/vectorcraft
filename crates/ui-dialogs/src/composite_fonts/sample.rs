@@ -20,6 +20,7 @@ use craft::theme::Srgba;
 use craft::ui::buttons::ToggleButton;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::dialog::whole_number;
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::form::Field;
 use craft::ui::layout::CellAlign;
@@ -151,17 +152,14 @@ pub fn is_field(field: &str) -> bool {
     field == "sample" || field == "zoom" || Mark::ALL.iter().any(|m| m.field() == field)
 }
 
-/// Why Show Sample's `field` can't take `value`: `sample` and the marks take true or false, and
-/// `zoom` one of [`ZOOMS`].
-pub fn check_field(field: &str, value: &Value) -> Result<(), String> {
+/// What Show Sample's `field` holds once it is set to `value`, or why it can't take it: `sample` and the marks take true
+/// or false, and `zoom` one of [`ZOOMS`], which it holds as an integer.
+pub fn read_field(field: &str, value: &Value) -> Result<Value, String> {
     if field == "zoom" {
-        if !value.as_u64().is_some_and(|z| ZOOMS.contains(&z)) {
-            return Err(format!("`{field}` must be one of {}", ZOOMS.map(|z| z.to_string()).join(", ")));
-        }
-    } else if !value.is_boolean() {
-        return Err(format!("`{field}` must be true or false"));
+        let zoom = whole_number::<u64>(value).filter(|z| ZOOMS.contains(z));
+        return zoom.map(Value::from).ok_or_else(|| format!("`{field}` must be one of {}", ZOOMS.map(|z| z.to_string()).join(", ")));
     }
-    Ok(())
+    if value.is_boolean() { Ok(value.clone()) } else { Err(format!("`{field}` must be true or false")) }
 }
 
 /// The Zoom `fields` hold, 100 when it holds none of [`ZOOMS`].

@@ -1,5 +1,6 @@
 use super::dispatch::trace_views;
 use super::{Backend, Map, ToolResult, Value, json};
+use crate::headless::whole;
 use vectorcraft_doc::resample::{Resample, fitted};
 
 // ---------- implementation ----------
@@ -734,7 +735,7 @@ pub(super) fn max_side(a: &Args) -> Result<Option<u32>, String> {
     match a.get("max_side") {
         None => Ok(None),
         Some(v) => Ok(Some(
-            v.as_u64().filter(|v| (1..=4096).contains(v)).and_then(|v| u32::try_from(v).ok()).ok_or("`max_side` must be an integer in 1..4096")?,
+            whole(v).filter(|v| (1..=4096).contains(v)).and_then(|v| u32::try_from(v).ok()).ok_or("`max_side` must be an integer in 1..4096")?,
         )),
     }
 }

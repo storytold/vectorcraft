@@ -1,0 +1,26 @@
+Recorded Tabs markers and gradient edits play back as recorded, and number fields read bare numbers in picas and whole numbers written with a zero fraction.
+
+- A drag of the first-line or left indent marker in the Tabs panel, or an X typed for it, records the marker's place on the ruler: `firstLinePosition`, or `leftIndentPosition`, with `moveFirstLine` when both markers move. This also holds when the paragraphs share their indents. An action that plays the step puts the marker there in the paragraphs that are selected then. A step with `leftIndent` or `firstLineIndent` gives the paragraphs those indents. Dragging a marker to its current position runs no command. Typing that same X adds no undo step and clears any earlier preview.
+- An action set file uses version 8 for a `paint.editGradient` step with `typePath: true`, version 10 or 14 for a step with `recordedTypePath: true`, version 14 for a step with `typePaths: true` for named targets, and version 15 for a `text.setFormat` step with a marker's place on the ruler. Excluded steps and steps inside a batch count too. A version of the app that doesn't read such a step refuses the file.
+- X, Y, W and H in picas read a number without a unit as points while Numbers Without Units Are Points is on, and as picas while it is off. This covers the Transform panel, the Properties panel, the Control bar, the Artboard tool's transform controls and the Crop Image controls.
+- Fields that take whole numbers through `ui.dialog.set` also accept them with a zero fraction, such as `4.0`. The whole-number dialog inputs in `effect.dialog`, `ui.svgFilterDialog`, `ui.recolorDialog`, `ui.colorPicker`, `ui.layerOptions`, `ui.layerDelete`, `ui.corners`, `ui.widthPointEdit`, `ui.batchDialog` and `artboard.rearrange` with the Artboard tool also accept this form, as does `__doc` in `ui.paramDialog`. The `artboard` parameter of `ui.render` and `render_preview` and the `max_side` parameter of `render_preview`, `ui_screenshot` and `screenshot` with `window: true` accept this form.
+- In `effect.dialog` and `ui.svgFilterDialog`, `index: null` is equivalent to omitting `index`, and `item: null` targets the object's own effects. A supplied `item` also targets a new effect. Omitting `item` uses the active Appearance row if there is one. Supplied values other than null must be whole numbers. In `ui.recolorDialog`, `colors` accepts a count of at least 1, a list of colors or null for Auto. If the named group contains colors, the group's colors take the place of a supplied list, and null uses the number of colors in the group. With `preset: true`, `colors` accepts only a count of at least 1 or null.
+- Kinsoku Shori Settings refuses a `selected` past its last set and moves the selection to the last set if the list shrinks past it. Composite Fonts refuses a `char` past the last character of the set. Graph Data refuses more than 10,001 rows, 257 columns, 20 digits in a column or 10 decimals, and its `sel` takes the cell that is picked already.
+
+Tests
+
+- `crates/ui-egui/src/panels/tabs/tests.rs`: `an_action_records_a_marker_position_over_paragraphs_with_the_same_indents`, `typing_the_starting_marker_position_clears_the_preview_without_undo`
+- `crates/ui-egui/src/panels/actions/tests_files.rs`: `a_saved_step_on_type_paths_requires_the_version_that_reads_its_mark`, `a_saved_indent_marker_position_requires_version_15`
+- `crates/ui-egui/src/panels/tests_units.rs`: `transform_fields_read_bare_numbers_in_picas_by_the_preference`
+- `crates/ui-egui/src/panels/transform/tests.rs`: `a_picked_picas_size_unit_reads_bare_numbers_by_the_preference`
+- `crates/ui-egui/src/panels/transform/tests.rs`: `the_artboard_tool_reads_bare_picas_by_the_preference`
+- `crates/ui-egui-tests-canvas/src/tests/place.rs`: `the_crop_box_reads_a_bare_number_in_picas_by_the_preference`
+- All tests in `crates/ui-egui/src/dialogs/tests_whole_numbers.rs`, `a_color_count_a_picked_row_and_a_seed_can_have_a_zero_fraction` in `crates/ui-egui/src/dialogs/recolor.rs` and `a_control_index_can_have_a_zero_fraction` in `crates/ui-egui/src/tests/script_window.rs`
+- `crates/ui-egui/src/dialogs/recolor_preset.rs`: `recolor_preset_passes_a_whole_color_count_to_recolor_artwork`
+- `crates/ui-egui/src/dialogs/svg_filter.rs`: `adding_a_filter_uses_the_requested_appearance_target`
+- `crates/ui-egui-tests-panels/src/panels/actions/tests_edits.rs`: `batch_opens_on_indexes_with_a_zero_fraction`
+- `crates/ui-egui/src/panels/layers/tests.rs`: `delete_selection_takes_ids_with_a_zero_fraction`
+- `crates/ui-egui/src/dialogs/graph_data.rs`: `a_refused_selection_does_not_enter_the_typed_text`, `the_picked_cell_can_be_picked_again`, `a_grid_or_widths_past_the_sheet_are_refused`
+- `crates/ui-egui/src/dialogs/command.rs`: `document_scoped_dialog_takes_an_id_with_a_zero_fraction`, `document_scoped_dialog_confirms_only_in_its_opening_document`
+- `crates/mcp/src/tests.rs`, `crates/mcp/src/tests/conventions.rs` and `crates/ui-egui-tests-canvas/src/control/tests.rs`: `headless_render_draws_artboard_colors_and_leaves_out_the_editing_layer`, `headless_methods_refuse_params_of_the_wrong_type`, `conventions_commands_batch_and_bounded_preview`, `render_takes_the_artboard_asked_for`
+- `crates/mcp/src/tests/conventions.rs`: `window_captures_take_max_side`

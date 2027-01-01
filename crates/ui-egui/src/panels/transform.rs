@@ -504,6 +504,7 @@ fn with_hover_wheel<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 /// Shows X and Y in the General unit. W and H use the picked unit for `scope` or the General unit.
+/// A number typed without a unit into a field in picas counts as points while Numbers Without Units Are Points is on.
 /// The W and H menu lists units when the preference is on. Changing `target` discards uncommitted input.
 pub(crate) fn show_fields(
     app: &mut VectorcraftApp,
@@ -533,6 +534,9 @@ pub(crate) fn show_fields(
         .edit_target(target);
     if let Some(choices) = &choices {
         fields = fields.size_units(choices);
+    }
+    if app.session.prefs.numbers_without_units_are_points {
+        fields = fields.bare_lengths(rulers::bare_unit);
     }
     let out = with_length_steps(app, fields).show(ui);
     if let Some(unit) = out.unit_picked.and_then(rulers::unit_of) {

@@ -1,6 +1,7 @@
 use craft::behavior::dock::Action;
 use craft::ui::canvas::{ViewCommands, ViewRequest};
 use craft::ui::contract::{Politeness, announce};
+use craft::ui::dialog::whole_number;
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use vectorcraft_engine::EngineError;
 use vectorcraft_engine::cmd::params::{check_file_values, check_saved_file_values};
@@ -91,11 +92,11 @@ pub(crate) fn opt_number(p: &Value, key: &str) -> Result<Option<f64>, String> {
     }
 }
 
-/// An optional `{key?: index}` param, a whole number of 0 or more: none when it is omitted or null.
+/// An optional `{key?: index}` param, a whole number of 0 or more, also written `4.0`: none when it is omitted or null.
 pub(crate) fn opt_index(p: &Value, key: &str) -> Result<Option<usize>, String> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_u64().and_then(|i| usize::try_from(i).ok()).map(Some).ok_or_else(|| format!("`{key}` must be a whole number of 0 or more")),
+        Some(v) => whole_number(v).map(Some).ok_or_else(|| format!("`{key}` must be a whole number of 0 or more")),
     }
 }
 

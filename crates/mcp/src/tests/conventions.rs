@@ -171,18 +171,20 @@ fn conventions_commands_batch_and_bounded_preview() {
     let img = craft_image_codecs::decode(&png).unwrap();
     assert!(img.width() <= 64 && img.height() <= 64);
     assert_eq!(before, call(&mut s, "doc_inspect", json!({})));
-    for max in [json!(0), json!(4097), json!("64")] {
+    for max in [json!(0), json!(4097), json!("64"), json!(64.5)] {
         assert_eq!(call(&mut s, "render_preview", json!({"max_side":max}))["isError"], true);
     }
-    // Another artboard, three times wider than tall, previews by its index (#1163).
+    // Another artboard, three times wider than tall, previews by its index (#1163). Both numbers can have a zero fraction.
     let r = call(&mut s, "run_command", json!({"command":"artboard.new","params":{"x":2000,"y":0,"width":300,"height":100}}));
     assert_eq!(r["isError"], false, "{r}");
-    let r = call(&mut s, "render_preview", json!({"max_side":60,"artboard":1}));
-    assert_eq!(r["isError"], false, "{r}");
-    let png = vectorcraft_format::base64_decode(r["content"][0]["data"].as_str().unwrap()).unwrap();
-    let img = craft_image_codecs::decode(&png).unwrap();
-    assert_eq!((img.width(), img.height()), (60, 20));
-    for board in [json!(2), json!(-1), json!("1")] {
+    for args in [json!({"max_side":60,"artboard":1}), json!({"max_side":60.0,"artboard":1.0})] {
+        let r = call(&mut s, "render_preview", args);
+        assert_eq!(r["isError"], false, "{r}");
+        let png = vectorcraft_format::base64_decode(r["content"][0]["data"].as_str().unwrap()).unwrap();
+        let img = craft_image_codecs::decode(&png).unwrap();
+        assert_eq!((img.width(), img.height()), (60, 20));
+    }
+    for board in [json!(2), json!(-1), json!("1"), json!(0.5)] {
         assert_eq!(call(&mut s, "render_preview", json!({"artboard":board}))["isError"], true, "{board}");
     }
     for name in ["ui_inspect", "ui_screenshot"] {
@@ -327,6 +329,11 @@ fn window_captures_take_max_side() {
         let i = info(&r);
         assert_eq!((i["width"].clone(), i["height"].clone()), (json!(300), json!(200)), "{name}: {i}");
         assert_eq!((i["capturedWidth"].clone(), i["capturedHeight"].clone()), (json!(1200), json!(800)), "{name}: {i}");
+        args["max_side"] = json!(300.0);
+        let r = call(&mut s, name, args.clone());
+        assert_eq!(r["isError"], false, "{name}: {r}");
+        let img = craft_image_codecs::decode(&image_of(&r)).unwrap();
+        assert_eq!((img.width(), img.height()), (300, 200), "{name}");
         // A capture that already fits comes back as sent.
         args["max_side"] = json!(4096);
         let r = call(&mut s, name, args.clone());

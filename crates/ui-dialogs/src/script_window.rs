@@ -25,7 +25,7 @@ use craft::theme::{Rgba, Variant};
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, RowHeight, Scroll, Show as _, ShowCollection as _, ShowContainer as _, clicked};
-use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
+use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id, whole_number};
 use craft::ui::display::{Picture, PictureSize, Progress, Text};
 use craft::ui::fonts::FontRef;
 use craft::ui::layout_components::Stack;
@@ -53,6 +53,9 @@ use crate::VectorcraftApp;
 
 /// The dialog kind of a script's ScriptUI dialog.
 pub const KIND: &str = "scriptWindow";
+
+/// The error for a `control` that can't name a control.
+const NO_CONTROL: &str = "`control` must be a control's index, name or text";
 
 /// The most of the dialog's content shown at once; a larger dialog scrolls.
 pub(crate) const MAX_SHOWN: egui::Vec2 = egui::vec2(960.0, 640.0);
@@ -497,10 +500,11 @@ impl StackDialog for ScriptWindow {
                 self.event = event;
             }
             "control" => {
-                if !matches!(value, Value::Null | Value::Number(_) | Value::String(_)) {
-                    return Err("`control` must be a control's index, name or text".into());
-                }
-                self.control = Some(value).filter(|v| !v.is_null());
+                self.control = match value {
+                    Value::Null => None,
+                    Value::String(_) => Some(value),
+                    _ => Some(json!(whole_number::<usize>(&value).ok_or(NO_CONTROL)?)),
+                };
             }
             "value" => self.value = Some(value),
             "title" => return Err(FieldRefusal::ReadOnly.message(field)),
@@ -957,7 +961,7 @@ fn event_of(w: &ScriptUiDialog, d: &ScriptWindow) -> Result<UiEvent, String> {
         return Ok(UiEvent::Close);
     }
     let control = match &d.control {
-        Some(Value::Number(n)) => n.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("`control` must be a control's index, name or text")?,
+        Some(n @ Value::Number(_)) => whole_number(n).ok_or(NO_CONTROL)?,
         Some(Value::String(s)) => w.find(s).ok_or_else(|| format!("the dialog has no control named {}", cut_to(s, 64)))?,
         _ => 0,
     };

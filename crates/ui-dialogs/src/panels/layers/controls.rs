@@ -3,6 +3,7 @@ use craft::keymap::Mods;
 use craft::layers::ui::panel::{LayersDrag, MenuTarget, document_hash};
 use craft::layers::ui::tree::LayerRowKey;
 use craft::ui::contract::{Entry, Show as _};
+use craft::ui::dialog::whole_number;
 use craft::ui::display::{Elide, Text};
 use craft::ui::menu::{MenuRow, PanelRow};
 use craft::ui::primitives::IconSpec;
@@ -606,7 +607,7 @@ fn delete_rows(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let confirmed = crate::menus::opt_bool(p, "confirmed")?.unwrap_or(false);
     let opening = |key| match p.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_u64().map(Some).ok_or_else(|| format!("`{key}` must be a whole number of 0 or more")),
+        Some(v) => whole_number::<u64>(v).map(Some).ok_or_else(|| format!("`{key}` must be a whole number of 0 or more")),
     };
     let doc = opening("doc")?;
     let reverts = opening("reverts")?;
@@ -617,10 +618,22 @@ fn delete_rows(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if reverts.is_some_and(|reverts| reverts != st.reverts) {
         return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
     }
-    let rows: serde_json::Map<String, Value> = ["ids", "id"].iter().filter_map(|k| Some((k.to_string(), p.get(*k)?.clone()))).collect();
+    // The rows given, for `layer.delete`: an id written `4.0` as `4`, and a value that is no whole number as it is.
+    let integer = |value: &Value| whole_number::<u64>(value).map_or_else(|| value.clone(), Value::from);
+    let rows: serde_json::Map<String, Value> = ["ids", "id"]
+        .into_iter()
+        .filter_map(|key| {
+            let value = match (key, p.get(key)?) {
+                ("ids", Value::Array(ids)) => Value::Array(ids.iter().map(integer).collect()),
+                ("id", value) => integer(value),
+                (_, value) => value.clone(),
+            };
+            Some((key.to_owned(), value))
+        })
+        .collect();
     // An id the engine refuses: `layer.delete` gives the error, and deletes nothing.
     let row = |v: &Value| v.as_u64().map(NodeId).filter(|id| st.doc.node(*id).is_some_and(|n| !n.is_ruler_guide()));
-    let ids: Option<Vec<NodeId>> = match (p.get("ids"), p.get("id")) {
+    let ids: Option<Vec<NodeId>> = match (rows.get("ids"), rows.get("id")) {
         (Some(v), _) => v.as_array().and_then(|a| a.iter().map(row).collect()),
         (None, Some(v)) => row(v).map(|id| vec![id]),
         (None, None) => {

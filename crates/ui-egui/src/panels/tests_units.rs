@@ -99,3 +99,40 @@ fn bar_font_size_respects_bare_points_in_picas() {
         }
     }
 }
+
+/// In a document in picas, a number typed without a unit into X, Y, W or H is in points while Numbers Without Units Are
+/// Points is on and in picas while it is off. A typed unit counts either way.
+#[test]
+fn transform_fields_read_bare_numbers_in_picas_by_the_preference() {
+    type Show = fn(&mut VectorcraftApp, &mut Ui);
+    let places: [(&str, Show); 3] = [("Transform", transform::show), ("Properties", crate::panels::properties::show), ("Control bar", bar)];
+    for (place, show) in places {
+        for (points, bare) in [(true, 12.0), (false, 144.0)] {
+            let mut app = app_with_rect();
+            run(&mut app, "document.setUnits", json!({"units": "Picas"}));
+            run(&mut app, "prefs.set", json!({"key": "numbersWithoutUnitsArePoints", "value": points}));
+            let mut panel = Panel::new(app, show);
+            panel.room(egui::vec2(1600.0, 400.0));
+            let typed = [
+                ("Width", "12", bare),
+                ("Width", "2p0", 24.0),
+                ("Height", "12", bare),
+                ("Height", "30 pt", 30.0),
+                ("X position", "12", bare),
+                ("Y position", "12", bare),
+            ];
+            for (field, text, expected) in typed {
+                panel.type_into(field, text);
+                let bounds = panel.app().session.selection_page_bounds().expect("the rectangle stays selected");
+                let center = bounds.center();
+                let got = match field {
+                    "Width" => bounds.width(),
+                    "Height" => bounds.height(),
+                    "X position" => center.x,
+                    _ => center.y,
+                };
+                assert!((got - expected).abs() < 1e-6, "{place}, {field} {text}, points={points}: {got} pt");
+            }
+        }
+    }
+}

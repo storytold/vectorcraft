@@ -18,6 +18,10 @@
 //! excluded steps, recorded batches and recorded Batch runs, so older builds cannot silently lose that choice.
 //! An `edit.clear` step with `meshPoints`, including in those same steps and batches, uses version
 //! 9. A step with nonempty `points` uses version 8 and only removes top object envelope anchors.
+//! A `paint.editGradient` step with `typePath: true`, which edits the type path of the selected type,
+//! uses version 8 in the same places, and a step with `recordedTypePath: true` uses version 10 or 14
+//! ([`type_path_version`]), since older builds would edit something else. A step with `typePaths: true` for named
+//! targets requires version 14.
 //! An `object.repeater.make` step with non-null `data` uses version 10, also in excluded steps
 //! and recorded batches. `dialog: true` keeps a step whose dialog playback shows, and a set with one
 //! uses version 11, so older builds refuse it rather than play the step without its dialog. A step
@@ -31,7 +35,9 @@
 //! the pivot of a transform beside a line ([`names_a_four_number_origin`]), which older builds would
 //! leave out or refuse. A step that applies a Pucker & Bloat with an amount past 100% either way, or an
 //! effect edit whose angle or amount counts as it does now ([`effect_values::needs_current_values`]),
-//! uses version 15 in the same places, since older builds would play it another way.
+//! uses version 15 in the same places, since older builds would play it another way. So does a
+//! `text.setFormat` step that puts an indent marker at a place on the ruler
+//! ([`names_a_marker_position`]), which older builds don't read.
 //! The file holds a new Scribble's angle clockwise and a new Pucker & Bloat's amount doubled, as
 //! earlier builds play them, and says how the angle and the amount of an effect edit count
 //! ([`super::effect_values`]).
@@ -315,10 +321,36 @@ fn names_a_four_number_origin(params: &Value) -> bool {
     four("/params/originRel") || four("/originRel")
 }
 
+/// Whether a `text.setFormat` step puts an indent marker at a place on the ruler, which earlier builds don't read.
+fn names_a_marker_position(command: &str, params: &Value) -> bool {
+    let given = |key: &str| params.get(key).is_some_and(|at| !at.is_null());
+    command == "text.setFormat" && (given("leftIndentPosition") || given("firstLinePosition"))
+}
+
+/// Returns the version that reads a step's type path mark. Version 14 is the first version whose builds all read
+/// `typePaths: true` for named targets. For selected type, the version depends on the command and whether it uses
+/// `typePath` or `recordedTypePath`. A step without a type path mark returns `None`.
+fn type_path_version(command: &str, params: &Value) -> Option<u32> {
+    let marked = |key: &str| params.get(key).and_then(Value::as_bool) == Some(true);
+    match command {
+        _ if marked("typePaths") => Some(14),
+        "paint.editGradient" | "attributes.set" | "object.setOverprint" if marked("recordedTypePath") => Some(14),
+        "paint.editGradient" if marked("typePath") => Some(8),
+        _ if marked("recordedTypePath") => Some(10),
+        _ => None,
+    }
+}
+
 /// The version a step requires, including steps in recorded batches and recorded Batch runs (`action.batch`).
 fn step_version(command: &str, params: &Value) -> u32 {
+    let own = own_version(command, params);
+    type_path_version(command, params).map_or(own, |version| version.max(own))
+}
+
+/// [`step_version`] without the mark that [`type_path_version`] reads.
+fn own_version(command: &str, params: &Value) -> u32 {
     match command {
-        _ if effect_values::needs_current_values(command, params) => 15,
+        _ if effect_values::needs_current_values(command, params) || names_a_marker_position(command, params) => 15,
         _ if names_painted_points(command, params) || names_a_four_number_origin(params) => 14,
         "object.repeater.make" if params.get("createMode").is_some_and(|mode| !mode.is_null()) => 13,
         _ if names_a_resize_choice(command, params) => 12,

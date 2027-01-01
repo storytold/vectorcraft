@@ -40,7 +40,9 @@ use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
     Bind, CollectionEvent, ColumnSpec, Entry, Politeness, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, clicked,
 };
-use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
+use craft::ui::dialog::{
+    Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id, whole_number,
+};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::list::{ListRow, ThumbSize};
@@ -504,6 +506,11 @@ impl CompositeFontsDialog {
     /// The index of the custom set picked, within the font picked (0 when it has none).
     fn set_index(&self) -> usize {
         self.set.min(self.font().map_or(0, |f| f.custom.len().saturating_sub(1)))
+    }
+
+    /// How many characters the custom set picked has (0 when the font has no set).
+    fn char_count(&self) -> usize {
+        self.font().and_then(|f| f.custom.get(self.set_index())).map_or(0, |set| set.characters.chars().count())
     }
 
     /// Pick font `i` (the last when it is past them): its first custom set is picked, and no character.
@@ -1188,7 +1195,7 @@ impl StackDialog for CompositeFontsDialog {
 
     fn set_json_field(&mut self, _: &Context, field: &str, value: Value) -> Result<(), String> {
         let rejected = |value: &Value| FieldRefusal::Rejects(value).message(field);
-        let index = |value: &Value| value.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| rejected(value));
+        let index = |value: &Value| whole_number::<usize>(value).ok_or_else(|| rejected(value));
         let text = |value: &Value| value.as_str().map(str::to_owned).ok_or_else(|| rejected(value));
         match field {
             "fonts" => {
@@ -1233,10 +1240,15 @@ impl StackDialog for CompositeFontsDialog {
                 let name = text(&value)?;
                 self.name_set(self.set_index(), name).ok_or_else(|| FieldRefusal::Inactive.message(field))?;
             }
-            "char" => self.picked_char = Some(index(&value)?),
+            "char" => {
+                let i = index(&value)?;
+                if i >= self.char_count() {
+                    return Err(rejected(&value));
+                }
+                self.picked_char = Some(i);
+            }
             field if sample::is_field(field) => {
-                sample::check_field(field, &value)?;
-                self.sample.insert(field.to_owned(), value);
+                self.sample.insert(field.to_owned(), sample::read_field(field, &value)?);
             }
             _ => return Err(FieldRefusal::Unknown.message(field)),
         }

@@ -1978,6 +1978,29 @@ fn a_unit_picked_for_w_and_h_lasts_with_the_selection_in_the_panel_and_control_b
     }
 }
 
+/// With picas picked for W and H in a document in points, a number typed without a unit into W or H is in points while
+/// Numbers Without Units Are Points is on and in picas while it is off. X keeps the General unit.
+#[test]
+fn a_picked_picas_size_unit_reads_bare_numbers_by_the_preference() {
+    for (points, size) in [(true, 12.0), (false, 144.0)] {
+        for (name, draw) in size_drawers() {
+            let mut app = new_app();
+            set_pref(&mut app, "sizeUnitMenu", true);
+            set_pref(&mut app, "numbersWithoutUnitsArePoints", points);
+            app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 100, "height": 50})).unwrap();
+            let mut p = Panel::new(app, draw);
+            p.room(egui::vec2(1600.0, 500.0));
+            pick_size_unit(&mut p, Unit::Picas);
+            for field in ["Width", "Height", "X position"] {
+                p.type_into(field, "12");
+            }
+            let rect = p.app().selection_box().unwrap().rect;
+            assert!((rect.width() - size).abs() < 1e-6 && (rect.height() - size).abs() < 1e-6, "{name}, points={points}: {rect:?}");
+            assert!((rect.center().x - 12.0).abs() < 1e-6, "{name}, points={points}: {rect:?}");
+        }
+    }
+}
+
 /// The panel and the bar share one choice. The app's Control bar setting picks which of the two is drawn.
 #[test]
 fn the_control_bar_shows_the_unit_picked_in_the_transform_panel() {
@@ -2029,6 +2052,25 @@ fn a_hidden_control_bar_size_choice_expires_between_draws() {
     }
     p.frame();
     assert_eq!(p.value("Width"), Some(pt(144.0)));
+}
+
+/// With picas picked for width, the Artboard tool uses the preference to read a number without a unit.
+#[test]
+fn the_artboard_tool_reads_bare_picas_by_the_preference() {
+    for (name, draw) in [("Transform", show as Draw), ("Control bar", bar_artboard)] {
+        for (points, expected) in [(true, 12.0), (false, 144.0)] {
+            let mut app = new_app();
+            set_pref(&mut app, "sizeUnitMenu", true);
+            set_pref(&mut app, "numbersWithoutUnitsArePoints", points);
+            app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+            let mut p = Panel::new(app, draw);
+            p.room(egui::vec2(1600.0, 500.0));
+            pick_size_unit(&mut p, Unit::Picas);
+            p.type_into("Width", "12");
+            let width = p.app().session.active().unwrap().doc.artboards[0].rect.width();
+            assert!((width - expected).abs() < 1e-6, "{name}, points={points}: expected {expected} pt, got {width} pt");
+        }
+    }
 }
 
 /// The selection and the artboard each keep their own picked unit.

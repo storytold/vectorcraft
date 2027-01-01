@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, RulerTicks};
 pub(crate) use vectorcraft_ui_dialogs::canvas::rulers::length_decimals;
-pub(crate) use vectorcraft_ui_dialogs::lengths::{general_lengths, lengths, unit_kind};
+pub(crate) use vectorcraft_ui_dialogs::lengths::{bare_unit, general_lengths, lengths, unit_kind};
 
 use super::BodyKind;
 use crate::VectorcraftApp;

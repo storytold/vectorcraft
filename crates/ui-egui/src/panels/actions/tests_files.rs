@@ -822,6 +822,67 @@ fn a_saved_step_that_paints_mesh_points_requires_version_14() {
     }
 }
 
+/// A saved step that edits selected or named type paths requires the version that reads its mark. This also applies to
+/// excluded steps and steps in a recorded batch, a batch preview, or a recorded Batch run. Each step loads back.
+/// A mark that is false or null needs no special version.
+#[test]
+fn a_saved_step_on_type_paths_requires_the_version_that_reads_its_mark() {
+    let steps = [
+        ("paint.editGradient", "typePath", 8),
+        ("paint.setFill", "recordedTypePath", 10),
+        ("transparency.set", "recordedTypePath", 10),
+        ("paint.editGradient", "recordedTypePath", 14),
+        ("attributes.set", "recordedTypePath", 14),
+        ("object.setOverprint", "recordedTypePath", 14),
+        ("paint.setFill", "typePaths", 14),
+        ("object.setOverprint", "typePaths", 14),
+    ];
+    for (command, mark, version) in steps {
+        let mut params = json!({"item": null, mark: true});
+        if mark == "typePaths" {
+            params["ids"] = json!([42]);
+        }
+        let step = json!({"command": command, "params": params});
+        let nested = json!({"commands": [step]});
+        let preview = json!({"discard": true, "commands": [{"command": "select.all", "params": {}}], "preview": step});
+        for (outer, params) in [(command, params), ("command.batch", nested.clone()), ("command.batch", preview), ("action.batch", nested)] {
+            let mut a = action("A", &[(outer, params)]);
+            a.disabled.insert(0);
+            assert_eq!(saved_version(std::slice::from_ref(&a)), json!(version), "{mark} of {command} in {outer}");
+            let (_, loaded) = files::read_set(&files::write_set("Type Paths", std::slice::from_ref(&a)), "Test").unwrap();
+            assert_eq!(loaded[0].steps, a.steps, "{mark} of {command} in {outer}");
+        }
+        for unmarked in [json!(false), json!(null)] {
+            assert_eq!(saved_version(&[action("A", &[(command, json!({mark: unmarked}))])]), json!(1), "{mark} of {command}");
+        }
+    }
+    // The newer of the two versions a step needs.
+    let points = json!({"recordedTypePath": true, "meshPoints": []});
+    assert_eq!(saved_version(&[action("A", &[("paint.setFill", points)])]), json!(14));
+}
+
+/// A saved `text.setFormat` step that puts an indent marker at a place on the ruler requires version 15, also excluded
+/// and in a recorded batch, and loads back. One with indents and a null position does not.
+#[test]
+fn a_saved_indent_marker_position_requires_version_15() {
+    let positions = [
+        json!({"typeSelection": true, "firstLinePosition": 70.0}),
+        json!({"typeSelection": true, "leftIndentPosition": 50.0, "moveFirstLine": true}),
+    ];
+    for params in positions {
+        let nested = json!({"commands": [{"command": "text.setFormat", "params": params}]});
+        for (outer, params) in [("text.setFormat", params), ("command.batch", nested)] {
+            let mut a = action("A", &[(outer, params)]);
+            a.disabled.insert(0);
+            assert_eq!(saved_version(std::slice::from_ref(&a)), json!(15), "{:?}", a.steps);
+            let (_, loaded) = files::read_set(&files::write_set("Markers", std::slice::from_ref(&a)), "Test").unwrap();
+            assert_eq!(loaded[0].steps, a.steps);
+        }
+    }
+    let indents = json!({"leftIndent": 24, "firstLineIndent": 12, "leftIndentPosition": null});
+    assert_eq!(saved_version(&[action("A", &[("text.setFormat", indents)])]), json!(1));
+}
+
 /// The version of the file that Save Actions… writes for a set with `actions`.
 fn saved_version(actions: &[Action]) -> Value {
     serde_json::from_str::<Value>(&files::write_set("Repeat", actions)).unwrap()["version"].clone()

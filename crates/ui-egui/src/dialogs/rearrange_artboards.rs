@@ -24,7 +24,7 @@
 use craft::theme::variant::Tone;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, Entry, Props as _, Sampler as _, Show as _, ShowContainer as _};
-use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
+use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id, whole_number};
 use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup, Help};
 use craft::ui::layout_components::Row;
@@ -222,7 +222,7 @@ fn open_with(app: &mut VectorcraftApp, indices: Option<Vec<usize>>) -> Result<Va
 pub(crate) fn menu_indices(p: &Value) -> Option<Vec<usize>> {
     let o = p.as_object().filter(|o| o.len() == 1)?;
     let list = o.get("indices")?.as_array()?;
-    list.iter().map(|i| i.as_u64().and_then(|i| usize::try_from(i).ok())).collect()
+    list.iter().map(whole_number).collect()
 }
 
 /// The Rearrange All Artboards dialog, or Rearrange for the selected artboards; its answer is the

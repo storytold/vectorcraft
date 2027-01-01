@@ -18,7 +18,7 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Radio, RadioGroup, Rating};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing, Trigger, clicked};
-use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
+use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id, whole_number};
 use craft::ui::display::Divider;
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Stack;
@@ -526,7 +526,9 @@ impl StackDialog for FileInfoDialog {
         if matches!(field, "created" | "modified") {
             return Err(FieldRefusal::ReadOnly.message(field));
         }
-        self.value.insert(field.to_string(), value);
+        // The Rating row and `file.info` read an integer.
+        let rating = (field == "rating").then(|| whole_number::<u64>(&value)).flatten();
+        self.value.insert(field.to_string(), rating.map_or(value, Value::from));
         Ok(())
     }
 

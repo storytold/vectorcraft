@@ -108,6 +108,31 @@ fn the_dialog_takes_events_and_stays_open_while_its_handlers_run() {
     assert_eq!(objects(&app), 1);
 }
 
+/// `control` takes a control's index written with a zero fraction and holds an integer. A fraction is an error, and the
+/// script gets no event.
+#[test]
+fn a_control_index_can_have_a_zero_fraction() {
+    let mut app = app();
+    start(&mut app, &format!("{FORM} vc.log([w.show(), name.text]);"));
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    let id = open_id(&app, KIND);
+    with_host(&app, |host, ctx| host.set_json_field(ctx, id, "control", json!(2.0))).unwrap().unwrap();
+    let held = |app: &VectorcraftApp| with_window(app, |d| d.json_fields().unwrap()["control"].clone());
+    assert_eq!(held(&app), Some(json!(2)));
+    for control in [json!(1.5), json!(-1), json!(true), json!([2])] {
+        let refused = give(&mut app, json!({"event": "click", "control": control}));
+        assert_eq!(refused.unwrap_err(), "`control` must be a control's index, name or text", "{control}");
+        assert_eq!(held(&app), Some(json!(2)), "{control}");
+    }
+    assert_eq!(app.session.script_window().unwrap().nodes[1].text, "first");
+    give(&mut app, json!({"event": "click", "control": 2.0})).unwrap();
+    assert!(until_window(&mut app));
+    assert_eq!(app.session.script_window().unwrap().nodes[1].text, "clicked", "control 2 is the Bold check box");
+    app.session.script_request_stop();
+    assert!(!until_window(&mut app));
+}
+
 #[test]
 fn text_still_in_a_field_reaches_the_script_before_a_click() {
     let mut app = app();

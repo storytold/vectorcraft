@@ -18,7 +18,7 @@ use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
-use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
+use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id, whole_number};
 use craft::ui::display::Text;
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
@@ -275,7 +275,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     // Rows given are used as given: a malformed or unknown id fails rather than being skipped or
     // the dialog opening on the highlighted rows instead.
     let row = |v: &Value| -> Result<NodeId, String> {
-        let id = NodeId(v.as_u64().ok_or_else(|| format!("object ids are non-negative integers, not {v}"))?);
+        let id = NodeId(whole_number(v).ok_or_else(|| format!("object ids are non-negative integers, not {v}"))?);
         st.doc.node(id).map(|_| id).ok_or_else(|| "no such layer or object".to_string())
     };
     let ids: Vec<NodeId> = match (p.get("ids"), p.get("id")) {

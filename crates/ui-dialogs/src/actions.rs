@@ -9,7 +9,7 @@
 use craft::automation::actions::ActionColor;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
-use craft::ui::dialog::{DialogResult, FieldRefusal, HeldAnswer, HeldOk, PromptChoice, StackDialog, serde_fields, set_serde_field};
+use craft::ui::dialog::{DialogResult, FieldRefusal, HeldAnswer, HeldOk, PromptChoice, StackDialog, serde_fields, set_serde_field, whole_number};
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
@@ -145,11 +145,11 @@ impl<V: Fields> Form<V> {
     }
 }
 
-/// An index a dialog field holds: `null` for none, else a whole number.
+/// An index a dialog field holds: `null` for none, else a whole number, also written `4.0`.
 pub(crate) fn set_index(slot: &mut Option<usize>, field: &str, value: &Value) -> Result<(), String> {
     let index = match value {
         Value::Null => None,
-        other => Some(other.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| FieldRefusal::Rejects(value).message(field))?),
+        other => Some(whole_number(other).ok_or_else(|| FieldRefusal::Rejects(value).message(field))?),
     };
     *slot = index;
     Ok(())

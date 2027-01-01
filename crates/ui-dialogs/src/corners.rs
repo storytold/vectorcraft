@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 
 use craft::ui::contract::Bind;
+use craft::ui::dialog::whole_number;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft_geom::shapes::CornerKind;
@@ -30,7 +31,7 @@ pub const KIND: &str = vectorcraft_tools::corners::DIALOG;
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let st = app.session().active().ok_or("no document")?;
     let id = match p.get("id") {
-        Some(v) => NodeId(v.as_u64().ok_or_else(|| format!("object ids are non-negative integers, not {v}"))?),
+        Some(v) => NodeId(whole_number(v).ok_or_else(|| format!("object ids are non-negative integers, not {v}"))?),
         None => match st.selection.objects[..] {
             [id] => id,
             _ => return Err("select one path, or give its `id`".into()),
@@ -43,7 +44,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let corners: BTreeSet<usize> = match p.get("corners") {
         Some(v) => v
             .as_array()
-            .and_then(|a| a.iter().map(|k| usize::try_from(k.as_u64()?).ok()).collect())
+            .and_then(|a| a.iter().map(whole_number).collect())
             .ok_or_else(|| format!("`corners` must be an array of anchor indices, not {v}"))?,
         None => live.picked(st.selection.partial(id)),
     };

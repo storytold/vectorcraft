@@ -655,3 +655,6 @@ mod tests_shortcut_import;
 
 #[cfg(test)]
 mod tests_warp;
+
+#[cfg(test)]
+mod tests_whole_numbers;

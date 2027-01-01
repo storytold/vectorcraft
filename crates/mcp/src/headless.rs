@@ -86,6 +86,13 @@ fn opt<T>(p: &Value, k: &str, read: impl Fn(&Value) -> Option<T>, what: &str) ->
     }
 }
 
+/// The whole number of 0 or more that `v` is, also when it is written with a zero fraction (`4.0`).
+pub(crate) fn whole(v: &Value) -> Option<u64> {
+    // A float past this number stands for several whole numbers.
+    const MOST: f64 = 9_007_199_254_740_991.0;
+    v.as_u64().or_else(|| v.as_f64().filter(|n| n.fract() == 0.0 && (0.0..=MOST).contains(n)).map(|n| n as u64))
+}
+
 fn opt_bool(p: &Value, k: &str) -> Result<Option<bool>, String> {
     opt(p, k, Value::as_bool, "true or false")
 }
@@ -395,7 +402,7 @@ impl Headless {
     }
 
     fn render(&mut self, p: &Value) -> Result<Value, String> {
-        let idx = opt(p, "artboard", |v| v.as_u64().and_then(|i| usize::try_from(i).ok()), "a whole number of 0 or more")?.unwrap_or(0);
+        let idx = opt(p, "artboard", |v| whole(v).and_then(|i| usize::try_from(i).ok()), "a whole number of 0 or more")?.unwrap_or(0);
         let scale = opt(p, "scale", Value::as_f64, "a number")?.unwrap_or(1.0).clamp(0.01, 16.0);
         let trace_views = opt_bool(p, "traceViews")? == Some(true);
         let data = opt_bool(p, "data")? == Some(true);

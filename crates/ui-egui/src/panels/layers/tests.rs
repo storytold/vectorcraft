@@ -216,6 +216,45 @@ fn deleting_a_layer_that_holds_art_asks_first() {
     assert!(there(&app));
 }
 
+/// `ui.layerDelete` takes IDs and document scope with a zero fraction. Fractional IDs or scope values produce an error
+/// and leave the layer and its artwork in place.
+#[test]
+fn delete_selection_takes_ids_with_a_zero_fraction() {
+    let (app, [_, sub, _, _, art, _]) = nested();
+    let mut app = crate::testing::windowed(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let ids = json!([sub.0 as f64]);
+    let exists = |app: &VectorcraftApp, id| app.session.active().unwrap().doc.node(id).is_some();
+
+    let err = app.run("ui.layerDelete", json!({"ids": [0.5]})).unwrap_err();
+    assert_eq!(err, "invalid parameters for `layer.delete`: `ids` entry 0 is 0.5, not a non-negative integer object id");
+    assert_eq!(asked(&app), None);
+    assert!(exists(&app, sub) && exists(&app, art));
+
+    assert_eq!(app.run("ui.layerDelete", json!({"ids": ids})).unwrap(), serde_json::Value::Null);
+    assert_eq!(asked(&app).as_deref(), Some("Delete this layer and its artwork?"));
+    assert!(exists(&app, sub) && exists(&app, art));
+    answer(&mut app, &ctx, true);
+    assert!(!exists(&app, sub) && !exists(&app, art));
+
+    app.run("edit.undo", json!({})).unwrap();
+    let st = app.session.active().unwrap();
+    let params = json!({"ids": ids, "doc": st.uid as f64, "reverts": st.reverts as f64, "confirmed": true});
+    for key in ["doc", "reverts"] {
+        let mut fractional = params.clone();
+        fractional[key] = json!(0.5);
+        let error = app.run("ui.layerDelete", fractional).unwrap_err();
+        assert_eq!(error, format!("`{key}` must be a whole number of 0 or more"));
+        assert!(exists(&app, sub) && exists(&app, art));
+    }
+    assert_eq!(app.run("ui.layerDelete", params).unwrap(), json!({"deleted": 1}));
+    assert!(!exists(&app, sub) && !exists(&app, art));
+
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.run("ui.layerDelete", json!({"id": sub.0 as f64, "confirmed": true})).unwrap(), json!({"deleted": 1}));
+    assert!(!exists(&app, sub) && !exists(&app, art));
+}
+
 /// The panel menu's Delete Selection (`ui.layerDelete`) asks once for several rows when one of
 /// them is a layer with art, art in a sublayer included; an empty layer, a layer with only a
 /// guide, and objects alone go at once, and `layer.delete` itself never asks.

@@ -12,7 +12,7 @@ use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, ItemSource, Selectio
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, CollectionEvent, ColumnSpec, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
-use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
+use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id, whole_number};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::list::{List, ListRow};
@@ -303,7 +303,7 @@ impl StackDialog for SavedNamesDialog {
             return Err(FieldRefusal::ReadOnly.message(field));
         }
         if field == "selected" {
-            let at = value.as_u64().and_then(|at| usize::try_from(at).ok()).filter(|at| *at < self.draft.rows.len()).ok_or_else(rejects)?;
+            let at = whole_number::<usize>(&value).filter(|at| *at < self.draft.rows.len()).ok_or_else(rejects)?;
             self.selection = Selection::single(at);
             if self.draft.selected(&self.selection).is_none() {
                 self.reselect();
