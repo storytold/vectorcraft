@@ -437,6 +437,9 @@
 //! `shared-version` also reads code that ships: the version of a native file that only the shared file crate
 //! checks, which can be later than the last one that VectorCraft opens ([`shared_version`]).
 //!
+//! `own-default` also reads code that ships: a field without a comment that gets another value from JSON
+//! without it than from the `Default` of its struct ([`own_default`]).
+//!
 //! These rules find code that the compiler or Clippy refuses in a build that is not made before a push:
 //! - `complex-type`: a type that Clippy's `type_complexity` refuses ([`complex_type`]).
 //! - `fixed-chunks`: `chunks_exact(4)`, which Clippy's `chunks_exact_to_as_chunks` refuses
@@ -598,6 +601,7 @@ mod name_scopes;
 mod nested_mask;
 mod next_version;
 mod os_paths;
+mod own_default;
 mod paired_search;
 mod panel_dialog;
 mod parallel;
@@ -829,6 +833,7 @@ pub enum Rule {
     DroppedEdit,
     DroppedNotes,
     SharedVersion,
+    OwnDefault,
     KeptBox,
     JoinedWarning,
     ForeignHref,
@@ -988,6 +993,7 @@ impl Rule {
         Rule::DroppedEdit,
         Rule::DroppedNotes,
         Rule::SharedVersion,
+        Rule::OwnDefault,
         Rule::KeptBox,
         Rule::JoinedWarning,
         Rule::ForeignHref,
@@ -1147,6 +1153,7 @@ impl Rule {
             Rule::DroppedEdit => "dropped-edit",
             Rule::DroppedNotes => "dropped-notes",
             Rule::SharedVersion => "shared-version",
+            Rule::OwnDefault => "own-default",
             Rule::KeptBox => "kept-box",
             Rule::JoinedWarning => "joined-warning",
             Rule::ForeignHref => "foreign-href",
@@ -1505,6 +1512,10 @@ impl Rule {
                 "also call `check_version` of crates/format, or compare with the `VERSION` of that crate: the shared crate can accept a later version \
                  than VectorCraft opens. If nothing opens the file, say so in an allow comment"
             }
+            Rule::OwnDefault => {
+                "a field with its own `#[serde(default)]` does not take the `Default` of its struct when the JSON lacks it. In a test, name the field \
+                 in the expected value, with what such JSON gives. At the field, say in a comment what such JSON gives"
+            }
             Rule::KeptBox => {
                 "run the edit in `Document::keep_envelope_sources` with the objects that it replaces, as in `s.edit(label, |d, sel| d.keep_envelope_sources(&ids, |d| replace(d, sel)))`. If the edit leaves the bounds of the objects as they are, or a function in another file keeps the box, say so in an allow comment"
             }
@@ -1653,7 +1664,8 @@ impl Hit {
 /// with the functions that work on another one, by crate the messages that a constant holds, the
 /// crates whose tests give plug-in events no more time than the app does, the manifests of the
 /// crates, by crate the durations in constants with the functions that take a time limit, the
-/// functions of the workspace that give an image, and the lints that the files above a file turn
+/// functions of the workspace that give an image, the fields that JSON without them and the
+/// `Default` of their struct give different values, and the lints that the files above a file turn
 /// off for it.
 #[derive(Default)]
 pub struct Ctx {
@@ -1670,6 +1682,7 @@ pub struct Ctx {
     pub manifests: undeclared_read::Manifests,
     pub limits: short_limit::Limits,
     pub images: copied_image::Images,
+    pub defaults: own_default::Defaults,
     lints_off: loaded::LintsOff,
 }
 
@@ -1716,6 +1729,8 @@ fn route_gate_changed(
 /// An `unmade-folder` hit also counts if the test lost the line that made the folder.
 /// A `copied-image` hit also counts if the code lost a later use of the image, and a `shared-version` hit if
 /// the function lost its own comparison.
+/// An `own-default` hit also counts if one of the two defaults of the field changed, or if the field or the test
+/// lost what named the value.
 /// `joined-values`, `default-extras`, `letter-paper`, `brush-reach` and `bare-decoder` read the code that ships as well.
 /// A `short-limit` hit also counts if the local or the constant that it reads got a shorter time, or if
 /// the test starts to need the outcome.
@@ -1757,6 +1772,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::DroppedEdit
             | Rule::DroppedNotes
             | Rule::SharedVersion
+            | Rule::OwnDefault
             | Rule::KeptBox
             | Rule::JoinedWarning
             | Rule::ForeignHref
@@ -1803,9 +1819,9 @@ fn was_reported(hit: &Hit, origin: Option<&Origin>, base: &HashMap<String, Optio
     let Some(Origin { path, lines: (first, last), moved }) = origin else { return false };
     let Some(Some(hits)) = base.get(path) else { return true };
     let lines = *first..=*last;
-    // The note names the parameter, of which one line can give several, the command, of which one use of a
-    // macro can declare several, or the bytes that are copied: a local can start to borrow another field.
-    let named = matches!(hit.rule, Rule::UnlistedParam | Rule::MissingParam | Rule::UnreadParams | Rule::CopiedFile);
+    // The note names the parameter or the field, of which one line can give several, the command, of which one
+    // use of a macro can declare several, or the bytes that are copied: a local can start to borrow another field.
+    let named = matches!(hit.rule, Rule::UnlistedParam | Rule::MissingParam | Rule::UnreadParams | Rule::CopiedFile | Rule::OwnDefault);
     let same = |h: &Hit| h.rule == hit.rule && (*moved || h.column == hit.column) && (!named || h.note == hit.note);
     // `plugin-time` gives one hit for all the places of a file, which its gates cover.
     let is_there = |h: &Hit| lines.contains(&h.line) || (h.rule == Rule::PluginTime && h.gates.iter().any(|l| lines.contains(l)));
@@ -1850,7 +1866,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let alternate_modules = alternate_modules(&overrides, sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
         let (helpers, limits) = (asserting_helpers(&sources), short_limit::limits(&sources));
         let manifests = undeclared_read::Manifests::of(&files, &read_work);
-        let images = copied_image::Images::of(&sources);
+        let (images, defaults) = (copied_image::Images::of(&sources), own_default::Defaults::of(&sources));
         let ctx = Ctx {
             helpers,
             ci_env,
@@ -1864,6 +1880,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             manifests,
             limits,
             images,
+            defaults,
             lints_off,
         };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
@@ -1988,11 +2005,12 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let (helpers, lints_off) = (asserting_helpers(&beside), lints_off.clone());
     let manifests = undeclared_read::Manifests::of(files, &read_work);
     let limits = short_limit::limits(&beside);
-    // All files of the work tree, when a file of the change or one below it has a call that `copied-image` follows.
-    let follows = |src: &str| copied_image::converts(src.as_bytes());
+    // All files of the work tree, when a file of the change or one below it has a call that `copied-image` or
+    // `own-default` follows.
+    let follows = |src: &str| copied_image::converts(src.as_bytes()) || own_default::reads(src.as_bytes());
     let follows_any = sources.iter().any(|(_, src)| follows(src)) || below.iter().filter_map(|path| read_work(path)).any(|src| follows(&src));
     let all = if follows_any { read_all(root, files)? } else { vec![] };
-    let images = copied_image::Images::of(&all);
+    let (images, defaults) = (copied_image::Images::of(&all), own_default::Defaults::of(&all));
     let ctx = Ctx {
         helpers,
         ci_env,
@@ -2006,6 +2024,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         manifests,
         limits,
         images,
+        defaults,
         lints_off,
     };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
@@ -2111,8 +2130,10 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         command_params::Known::default()
     };
     // `short-limit` also reads what the other files of the crate declare, the rules about parameters what the
-    // commands and the functions of other files do, and `copied-image` what the functions of the workspace give.
-    let reads_others = |hit: &Hit| matches!(hit.rule, Rule::ShortLimit | Rule::UnlistedParam | Rule::MissingParam | Rule::CopiedImage);
+    // commands and the functions of other files do, `copied-image` what the functions of the workspace give, and
+    // `own-default` its structs.
+    let reads_others =
+        |hit: &Hit| matches!(hit.rule, Rule::ShortLimit | Rule::UnlistedParam | Rule::MissingParam | Rule::CopiedImage | Rule::OwnDefault);
     let reads_file = |hit: &Hit| (counts_unchanged(hit) && !reads_others(hit)) || hit.rule == Rule::NeverRun;
     let base_ctx = if asked.iter().all(|(_, hit)| reads_file(hit)) {
         base_ctx
@@ -2128,11 +2149,11 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
             kept.chain(before).collect()
         };
         let (beside, all) = (at_base(beside, &is_read), at_base(all, &|_| true));
-        let images = copied_image::Images::of(&all);
+        let (images, defaults) = (copied_image::Images::of(&all), own_default::Defaults::of(&all));
         let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
         let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_base, &base_overrides));
         let limits = short_limit::limits(&beside);
-        Ctx { helpers: asserting_helpers(&beside), sections, params, threads, messages, limits, images, ..base_ctx }
+        Ctx { helpers: asserting_helpers(&beside), sections, params, threads, messages, limits, images, defaults, ..base_ctx }
     };
     let paths = asked.iter().filter_map(|(origin, _)| Some(origin.as_ref()?.path.as_str())).collect();
     let base_hits = base_hits(paths, &read_verbatim, &base_ctx);
@@ -4634,6 +4655,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
     hits.extend(shared_version::hits(&file, inherited_cfgs));
+    hits.extend(own_default::hits(&file, inherited_cfgs, &ctx.defaults));
     hits.extend(kept_box::hits(&file, inherited_cfgs));
     hits.extend(joined_warning::hits(&file, inherited_cfgs));
     hits.extend(foreign_href::hits(&file, inherited_cfgs));

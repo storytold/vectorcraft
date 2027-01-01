@@ -264,7 +264,7 @@ fn factor(m: &[u8], span: Span, fuel: usize) -> Option<i128> {
 
 /// The type and the value of the constant `name` that is in scope at `at`, from the innermost
 /// block that declares it.
-fn constant(m: &[u8], name: &str, at: usize) -> Option<(Span, Span)> {
+pub(super) fn constant(m: &[u8], name: &str, at: usize) -> Option<(Span, Span)> {
     words(m, name.as_bytes(), 0, m.len())
         .into_iter()
         .filter_map(|p| {

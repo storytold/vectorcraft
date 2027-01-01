@@ -924,6 +924,16 @@ Where the object has no such effect or cannot come from such a container, write 
 
 - `default-extras` reports `==` and `!=` between a value named `extras` and `NodeExtras::default()`, `Extras::default()` or `Default::default()` in the code that ships. It also reports `==` and `!=` with a `NodeExtras { …, ..NodeExtras::default() }` unless it names both `port_frame` and `port_segment_delta`. The default has to stand on the right of the operator. Use `n.extras().only_ports()`, or give the compared value the `port_frame` and `port_segment_delta` of the object. The rule can exempt a comparison when a condition names a group, which has no such axes. It does not check that the group in the condition is the object being compared, and it does not follow a local that holds the default. Where the axes count, write `// test-lint: allow default-extras <reason>` on the line above.
 
+### Fields with a default of their own
+
+In a struct with `#[serde(default)]`, a field that the JSON lacks gets its value from the `Default` of the struct. A field with its own `#[serde(default)]` gets the `Default` of its type, and one with `#[serde(default = "f")]` gets what `f` returns (<https://serde.rs/field-attrs.html#default>). One such field is `defaults_version` in `Prefs`: it is 0 in preferences that were saved without it, and the newest version in `Prefs::default()`.
+
+`own-default` reads tests. It reports an assertion that a value read from a JSON object equals `S::default()` or `S { a: 1, ..Default::default() }`, when `S` has such a field and neither the JSON nor the test names it. Name the field in the expected value, with what JSON without the field gives, such as `Prefs { defaults_version: 0, ..Default::default() }`. The rule also reads the code that ships. There it reports a field whose two defaults differ when the field has no comment. Say in a comment what JSON without the field gives.
+
+The rule can tell the defaults of numbers, `bool`, `String`, `Option`, the collections, and enums in the file of the struct. It follows constants and functions of that file, and it skips a field when it cannot tell one of the two values. It also skips structs that share their name with a struct in another file. In a test, it follows locals, constants, and functions and closures of the file whose body is one expression. It does not follow a `mut` local or the values of a list that a loop goes through, and it does not read JSON from another file. When the value is right as it is, for example because the reader sets the field itself, write `// test-lint: allow own-default <reason>` on the line above.
+
+A hit on an unchanged line also fails the lint when the base did not have it, for example after a change to the `Default` of the struct.
+
 ### Messages with two values side by side
 
 A translation is found by the English message, and the words between two values tell where the first one ends. A catalog row can't have two placeholders side by side, so the app shows a message such as `format!("some stops were left out: {list}{more}")` in English in every language.
