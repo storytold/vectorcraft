@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use craft_geom::{BezPath, Rect};
+use craft_geom::{BezPath, Rect, Shape};
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, MAX_COORD, Node, NodeKind, StrokeLayer, SymbolBoxes};
 
@@ -29,6 +29,9 @@ pub struct BrushArtBaker {
     state: RefCell<Option<State>>,
 }
 
+/// The fallback reach for unmeasurable brush art, equal to the full span of an infinite canvas on either axis.
+pub const UNMEASURED_REACH: f64 = 2.0 * vectorcraft_doc::MAX_COORD_INFINITE;
+
 /// What the strokes baked so far leave for the next.
 struct State {
     /// The document without its layers and brushes, to bake the pieces in, with the images made so far.
@@ -39,7 +42,8 @@ struct State {
     /// The symbols whose art needs baking, or shows one that does.
     symbols: HashSet<String>,
     limits: Limits,
-    /// The limits of the strokes that [`BrushArtBaker::reach`] measures, which take nothing from `limits`.
+    /// The limits of the strokes that [`BrushArtBaker::reach`] and [`BrushArtBaker::reach_past_paths`] measure,
+    /// which take nothing from `limits`.
     reach_limits: Limits,
 }
 
@@ -61,7 +65,7 @@ impl Limits {
 enum Takes {
     /// What it makes, from the limits of the strokes that are written.
     Written,
-    /// What it makes, from the limits of the strokes that [`BrushArtBaker::reach`] measures.
+    /// What it makes, from the limits of the strokes whose reach is measured ([`State::reach_limits`]).
     Reach,
     Nothing,
 }
@@ -114,16 +118,17 @@ impl BrushArtBaker {
     }
 
     /// Bake pieces for measurement within what the limits have left. This takes nothing from the
-    /// limits and leaves the warning counts unchanged.
+    /// limits or the [`crate::render_allowance`] and leaves the warning counts unchanged.
     pub fn measure(&self, doc: &Document, pieces: Vec<Node>) -> Vec<Node> {
-        discarding_losses(|| self.baked(doc, pieces, Takes::Nothing))
+        measuring(|| self.baked(doc, pieces, Takes::Nothing))
     }
 
-    /// [`Self::measure`] for [`Self::reach`]: the strokes it measures share limits of their own, as large as
-    /// those of the written ones, so that measuring many strokes makes no more than writing them. `None` when
-    /// what the effects in `pieces` make doesn't fit in what the strokes measured before leave.
+    /// [`Self::measure`] for [`Self::reach`] and [`Self::reach_past_paths`]: the strokes they measure share
+    /// limits of their own, as large as those of the written ones, so that measuring many strokes makes no more
+    /// than writing them. `None` when what the effects in `pieces` make doesn't fit in what the strokes measured
+    /// before leave.
     fn measure_for_reach(&self, doc: &Document, pieces: Vec<Node>) -> Option<Vec<Node>> {
-        discarding_losses(|| {
+        measuring(|| {
             let losses = || (raster_staging_losses(), blend_steps_left_out());
             let before = losses();
             let pieces = self.baked(doc, pieces, Takes::Reach);
@@ -170,7 +175,7 @@ impl BrushArtBaker {
             let room = crate::raster::outset(effects, b, seed);
             b.inflate(room, room)
         };
-        let art = discarding_losses(|| crate::brush_box::brush_art_box_grown(symbols.document(), n, &mut left, &mut brush, &grow));
+        let art = measuring(|| crate::brush_box::brush_art_box_grown(symbols.document(), n, &mut left, &mut brush, &grow));
         if unmeasured {
             return MAX_COORD;
         }
@@ -179,6 +184,46 @@ impl BrushArtBaker {
             Ok(Some(None)) => 0.0,
             Ok(None) | Err(_) => MAX_COORD,
         }
+    }
+
+    /// How far past the paths they follow the brushed strokes of `n` and of the objects in it paint, when a
+    /// brush they draw with has live effects in its art. Those are the paths as the effects of `n` and of the
+    /// objects around them leave them, so a caller grows a box that holds them. 0 when no such brush is
+    /// drawn, and [`UNMEASURED_REACH`] when the art can't be measured, also because its effects make more than
+    /// the strokes measured before leave of the limits, as in [`Self::reach`].
+    pub fn reach_past_paths(&self, symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node) -> f64 {
+        let mut left = crate::MAX_LOOKED_AT;
+        self.reach_past_paths_within(symbols, brushes, n, &mut left)
+    }
+
+    /// [`Self::reach_past_paths`], which counts the objects visited and the objects, anchors and bytes
+    /// of type in the plain brush pieces and the pieces measured with live effects against `left`.
+    /// A stroke whose plain pieces use up the count cannot be measured. If the baked pieces use up the
+    /// count, that stroke is measured and later strokes are skipped. Returns [`UNMEASURED_REACH`] if the
+    /// measurement is incomplete.
+    pub fn reach_past_paths_within(&self, symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node, left: &mut usize) -> f64 {
+        if !draws_live_brush_art(symbols, brushes, n) {
+            return 0.0;
+        }
+        let (mut most, mut unmeasured) = (0.0_f64, false);
+        let mut brush = |path: &BezPath, stroke: &StrokeLayer, left: &mut usize| {
+            let mut made = 0;
+            let art = box_along_with(symbols, brushes, (path, stroke), left, |pieces| {
+                let pieces = self.measure_for_reach(symbols.document(), pieces);
+                unmeasured |= pieces.is_none();
+                let pieces = pieces.unwrap_or_default();
+                made = pieces.iter().map(vectorcraft_brush::piece_size).fold(0, usize::saturating_add);
+                pieces
+            });
+            // Keep one count for the current stroke if its plain pieces fit with room left for baking.
+            *left = left.saturating_sub(made).max(1.min(*left));
+            let art = art?;
+            let along = path.bounding_box();
+            most = [along.x0 - art.x0, along.y0 - art.y0, art.x1 - along.x1, art.y1 - along.y1].into_iter().fold(most, f64::max);
+            Some(art)
+        };
+        let measured = measuring(|| crate::brush_box::brush_art_box(symbols.document(), n, left, &mut brush));
+        if measured.is_some() && !unmeasured { most } else { UNMEASURED_REACH }
     }
 
     /// `pieces` baked within the limits that `takes` names.
@@ -220,6 +265,12 @@ impl BrushArtBaker {
         pieces.iter_mut().for_each(|piece| hold_new_images(piece, doc, &state.doc));
         pieces
     }
+}
+
+/// What `measure` gives, with the counts of the losses in the art it makes and the [`crate::render_allowance`]
+/// put back. An image that no longer fits in the allowance keeps its own colors, which changes no size.
+fn measuring<T>(measure: impl FnOnce() -> T) -> T {
+    crate::render_allowance::put_back_after(|| discarding_losses(measure))
 }
 
 /// [`BrushArtBaker::box_along`] for a path and its stroke, where `measure` applies the live effects.

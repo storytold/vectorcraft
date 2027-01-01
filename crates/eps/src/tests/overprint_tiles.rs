@@ -437,6 +437,34 @@ fn a_brush_stroke_overprints_unless_it_covers_another_color() {
     assert!(warned(&over), "{:?}", over.warnings);
 }
 
+/// The live effects in the art of a brush bring the frame of some type over the cyan, from far outside what
+/// the fill shows. No outline cuts the cyan there.
+#[test]
+fn the_brush_art_of_a_type_frame_covers_as_far_as_its_live_effects_draw() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let printed = |offset: f64| {
+        let mut look = Appearance::basic(Paint::None, magenta(), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Grown".into());
+        let mut framed = TextObject::point(Point::ZERO, "A", CharStyle { size: 1.0, fill: magenta(), ..CharStyle::default() });
+        framed.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(150.0, 150.0, 153.0, 153.0)) };
+        framed.type_path_paint = Some(Box::new(look));
+        let framed = Node::new(NodeId(0), NodeKind::Text(Box::new(framed)));
+        let mut d = tiled(vec![square(0.0, 90.0, cyan()), framed], Rect::new(0.0, 0.0, 100.0, 100.0), true);
+        d.patterns[0].tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+        let mut art = square(0.0, 2.0, magenta());
+        art.appearance.effects =
+            vec![vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": offset}), visible: true }];
+        let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() });
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Grown".into(), kind }]);
+        let written = page(&d);
+        (inks_at(&written.body, 80.0, 80.0), warned(&written))
+    };
+    assert_eq!(printed(80.0), (vec![MAGENTA.to_owned()], true));
+    assert_eq!(printed(1.0), (vec![YELLOW.to_owned(), CYAN.to_owned()], false));
+}
+
 /// A colorized image marked to overprint mixes with the cyan below it unless it is discarded white
 /// or drawn in its own colors. Those images have no outline to cut the cyan by.
 #[test]

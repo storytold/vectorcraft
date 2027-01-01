@@ -64,6 +64,9 @@ pub struct Rules<'a> {
     pub brush_reach: &'a dyn Fn(&SymbolBoxes, &Node) -> f64,
     /// How far the brush art in a symbol instance can paint past it, in points.
     pub symbol_brush_reach: BrushReach,
+    /// How far past the paths they follow the brushed strokes in an object, and in the symbols it shows, paint
+    /// when their art has live effects ([`crate::BrushArtBaker::reach_past_paths`]), in points. 0 without any.
+    pub live_brush_reach: &'a dyn Fn(&SymbolBoxes, &Node) -> f64,
 }
 
 /// `nodes`, art drawn in `doc` bottom to top, with its white strokes apart. A white stroke is a
@@ -516,16 +519,24 @@ impl Walk<'_> {
         stroke.visual_bounds().map(|b| b.inflate(reach, reach)).filter(|b| b.is_finite())
     }
 
-    /// How far the brush art of `n`'s own strokes, its type path's included, can paint past them.
+    /// How far the brush art of `n`'s own strokes, its type path's included, can paint past them. The live
+    /// effects in the art count.
     fn brush_reach(&self, n: &Node) -> f64 {
+        let plain = self.plain_brush_reach(n);
+        if plain > 0.0 { plain.max((self.rules.live_brush_reach)(&self.boxes, n)) } else { plain }
+    }
+
+    /// [`Self::brush_reach`] without the live effects in the art.
+    fn plain_brush_reach(&self, n: &Node) -> f64 {
         let brushed = |item: &AppearanceItem| shows(item) && matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
         let own = |n: &Node| n.appearance.items.iter().any(brushed);
         if own(n) || n.type_path_shape().is_some_and(|frame| own(&frame)) { (self.rules.brush_reach)(&self.boxes, n) } else { 0.0 }
     }
 
+    /// The largest [`Self::brush_reach`] of `n` and the objects in it, and of the symbols they show.
     fn brush_reach_within(&self, n: &Node) -> f64 {
-        let mut reach = 0.0_f64;
-        n.walk(&mut |node| reach = reach.max(self.brush_reach(node)));
+        let mut reach = (self.rules.live_brush_reach)(&self.boxes, n);
+        n.walk(&mut |node| reach = reach.max(self.plain_brush_reach(node)));
         reach
     }
 
