@@ -7,9 +7,9 @@ use super::painted::{AROUND_REACH, filter_art, spread_over, spread_over_paint};
 use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
-    filter_region, filter_region_within, filter_spread, grid_start, hard_edged, image_bands, image_grid, image_size, kept_image_owner, linear_key,
-    margin_view, note_band_work_fallback, paint_scaled, pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_bounds, reads_whole_color,
-    restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_pixels, separated_plane, tile_raster_side, tile_scale,
+    filter_blur, filter_region, filter_region_within, filter_spread, grid_start, hard_edged, image_bands, image_grid, image_size, kept_image_owner,
+    linear_key, margin_view, note_band_work_fallback, paint_scaled, pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_bounds,
+    reads_whole_color, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_pixels, separated_plane, tile_raster_side, tile_scale,
     transparent_bitmap, view_margin,
 };
 #[cfg(test)]
@@ -2113,7 +2113,7 @@ impl Renderer {
         let screen = Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height()));
         let device_reach = f.view.transform_rect_bbox(reach);
         let size = (ctx.width(), ctx.height());
-        let blur_pixels = blur / f.own_px();
+        let blur_pixels = filter_blur(blur, f.view);
         if !f.mt || device_reach.union(screen) != screen {
             if clipped {
                 self.note_view_sized_clip(f, reach);

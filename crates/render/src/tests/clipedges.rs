@@ -2,14 +2,15 @@
 //! clip path that cuts each fill, stroke, image and effect on its own. Each of them still fades once along the edge of
 //! the clip, as it does where the clip cuts the finished art.
 
+use super::clip::with_effect;
 use super::meshwarp::png_of;
 use crate::group::{CLIPS_PUSHED_AGAIN, PIECE_LAYERS};
 use crate::*;
 use craft_geom::{PathData, Point, SubPath, shapes};
-use serde_json::{Value, json};
+use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Arrowhead, Effect, ImageBlob, ImageObject, LayerColor, StrokeAlign, StrokeGradientMode, StrokeLayer, Symbol,
+    Appearance, AppearanceItem, Arrowhead, ImageBlob, ImageObject, LayerColor, StrokeAlign, StrokeGradientMode, StrokeLayer, Symbol,
 };
 
 /// The box of the circle that clips the art. Its edge runs through pixels.
@@ -53,7 +54,7 @@ fn most_apart(a: &Rendered, b: &Rendered) -> (u8, (u32, u32)) {
 
 /// A rectangle over `area` filled with `color`.
 fn filled(d: &mut Document, area: Rect, color: Color) -> Node {
-    Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+    super::rect_node(d, area, Paint::solid(color), Paint::None, 0.0)
 }
 
 /// A small black square in the middle of the page drawn with `blend`.
@@ -102,12 +103,6 @@ fn outlined(d: &mut Document, n: Node) -> Node {
     children.push(Arc::new(n));
     *preview = false;
     layer
-}
-
-/// `n` with the effect `id`.
-fn with_effect(mut n: Node, id: &str, params: Value) -> Node {
-    n.appearance.effects.push(Effect { id: id.into(), params, visible: true });
-    n
 }
 
 /// `n` with a glow that is black in its middle.
@@ -271,6 +266,32 @@ fn art_in_the_source_of_a_shadow_is_cut_once_by_a_clip() {
             let (most, at) = most_apart(&each, &finished);
             assert!(most <= 6, "{what}, {threads} threads: {most} levels apart at {at:?}");
         }
+    }
+}
+
+/// A filter blurs evenly, also in a view that stretches the page across and squeezes it down. The blur left and right of
+/// an object is as dark there as in an even view, up to where it ends. That holds in a clip with an edge near the object
+/// and in one without, with and without worker threads.
+#[test]
+fn a_blur_in_an_uneven_view_is_drawn_to_its_end() {
+    fn shadowed_bar(d: &mut Document, blur: f64) -> Node {
+        let bar = filled(d, Rect::new(40.0, 20.0, 60.0, 80.0), Color::BLACK);
+        shadowed_instance(d, "Bar", bar, (0.0, blur))
+    }
+    // The mean of both scales of the second view is 4.0625, so each shadow is blurred by 16.25 pixels.
+    let rows: [(Art, Affine); 2] =
+        [(|d, _| shadowed_bar(d, 16.25), Affine::IDENTITY), (|d, _| shadowed_bar(d, 4.0), Affine::scale_non_uniform(8.0, 0.125))];
+    for (clip, threads) in [(CIRCLE, 0), (CIRCLE, 2), (AROUND, 0), (AROUND, 2)] {
+        let [even, uneven] = rows.map(|(art, view)| {
+            let mut d = page(art, BlendMode::Multiply, clip);
+            // The art lies in the same place of each picture. The blur keeps its size in the document.
+            Arc::make_mut(&mut d.layers[0]).transform(view.inverse(), false);
+            render(&d, view, threads)
+        });
+        let side = even.pixel(30, 50)[0];
+        assert!(side < 240, "{clip:?}, {threads} threads: the blur is {side} ten pixels beside the bar");
+        let (most, x) = (0..100).map(|x| (uneven.pixel(x, 50)[0].abs_diff(even.pixel(x, 50)[0]), x)).max().unwrap();
+        assert!(most <= 6, "{clip:?}, {threads} threads: {most} levels apart at ({x}, 50)");
     }
 }
 

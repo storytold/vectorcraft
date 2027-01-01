@@ -37,7 +37,8 @@ fn clip_of_hidden_art(d: &mut Document) -> Node {
     Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
 }
 
-fn with_effect(mut n: Node, id: &str, params: serde_json::Value) -> Node {
+/// `n` with the effect `id`.
+pub(super) fn with_effect(mut n: Node, id: &str, params: serde_json::Value) -> Node {
     n.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
     n
 }
