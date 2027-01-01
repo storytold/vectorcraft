@@ -613,6 +613,7 @@ impl Session {
             .and_then(|first| st.history.undo.last().filter(|e| Arc::ptr_eq(&e.doc, first)))
             .map(|e| (e.appearance_item.clone(), e.appearance_item_changed));
         let row_remaps = st.history.undo.last().map_or(0, |e| e.appearance_item_remaps);
+        let edited_after_entry = st.history.undo.last().is_some_and(|e| e.edited_after_entry);
         let subject = st
             .undo_group
             .as_ref()
@@ -657,6 +658,7 @@ impl Session {
             preview_moved_row,
             row_metadata,
             row_remaps,
+            edited_after_entry,
             journal,
             joined,
             symbol_edit_return,
@@ -986,6 +988,7 @@ impl Session {
                     }
                     e.color_mode_paints = scope.color_mode_paints;
                     e.subject = scope.subject;
+                    e.edited_after_entry = scope.edited_after_entry;
                     e.recost_paints();
                 }
                 // The newest steps line up, as the history may have let go of its oldest ones.

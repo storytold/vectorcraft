@@ -1226,10 +1226,10 @@ lighting	Light	Valo
 	Home	Aloitus
 	Import Keyboard Shortcuts…	Tuo pikanäppäimet…
 	Justify all lines	Tasaa kaikki rivit
-	Align Top	Tasaa ylös
-	Align Center	Tasaa pystysuunnassa keskelle
-	Align Bottom	Tasaa alas
-	Justify Vertically	Tasaa pystysuunnassa
+	Align Text to Top	Tasaa ylös
+	Center Text Vertically	Tasaa pystysuunnassa keskelle
+	Align Text to Bottom	Tasaa alas
+	Justify Text Vertically	Tasaa pystysuunnassa
 	Justify with last line aligned left	Tasaa, viimeinen rivi vasemmalle
 	Keyboard Shortcut Conflicts	Pikanäppäinristiriidat
 	Keyboard Shortcut Set	Pikanäppäinjoukko
@@ -2870,8 +2870,10 @@ digits	Malayalam	Malajalam
 	Bevel	Viiste
 	A lower value follows the stroke closely; a higher one gives fewer points and smoother curves.	Pienempi arvo seuraa viivaa tarkasti; suurempi antaa vähemmän pisteitä ja tasaisempia käyriä.
 	Accurate	Tarkka
-	Close paths when ends are within:	Sulje polut, kun päät ovat etäisyydellä:
-	Edit selected paths within:	Muokkaa valittuja polkuja etäisyydellä:
+	Close paths when ends are within	Sulje polut, kun päät ovat etäisyydellä
+	Edit selected paths	Muokkaa valittuja polkuja
+	Edit selected paths within	Muokkaa valittuja polkuja etäisyydellä
+	Within:	Etäisyydellä:
 	Fidelity:	Tarkkuus:
 	Fill new strokes	Täytä uudet viivat
 	Alt key toggles to Smooth Tool	Alt-näppäin vaihtaa Tasoitustyökaluun

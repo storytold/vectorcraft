@@ -504,7 +504,7 @@ antiAlias	Sharp	锐利
 	Close All	全部关闭
 	Close Library	关闭库
 	Close Path	闭合路径
-	Close paths when ends are within:	端点相距在以下范围内时闭合路径：
+	Close paths when ends are within	端点相距在以下范围内时闭合路径
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK 颜色
@@ -1045,7 +1045,9 @@ page-box	Trim	成品尺寸
 	Edit Pattern	编辑图案
 	Edit PDF Preset	编辑 PDF 预设
 	Edit Print Preset	编辑打印预设
-	Edit selected paths within:	在以下范围内编辑所选路径：
+	Edit selected paths	编辑所选路径
+	Edit selected paths within	在以下范围内编辑所选路径
+	Within:	范围：
 	Edit Selection…	编辑所选对象…
 	Edit Symbol	编辑符号
 	Exit Symbol Editing Mode	退出符号编辑模式
@@ -2150,10 +2152,10 @@ file-filter	Templates	模板
 	Join Tool	连接工具
 	Justification…	对齐设置…
 	Justify all lines	全部两端对齐
-	Align Top	顶对齐
-	Align Center	垂直居中对齐
-	Align Bottom	底对齐
-	Justify Vertically	垂直两端对齐
+	Align Text to Top	顶对齐
+	Center Text Vertically	垂直居中对齐
+	Align Text to Bottom	底对齐
+	Justify Text Vertically	垂直两端对齐
 	Justify with last line aligned center	两端对齐，末行居中
 	Justify with last line aligned left	两端对齐，末行左对齐
 	Justify with last line aligned right	两端对齐，末行右对齐

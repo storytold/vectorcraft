@@ -1048,6 +1048,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.named = e.named;
     turned.effect = e.effect;
     turned.subject = e.subject;
+    turned.edited_after_entry = e.edited_after_entry;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
@@ -1134,6 +1135,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.named = e.named;
     turned.effect = e.effect;
     turned.subject = e.subject;
+    turned.edited_after_entry = e.edited_after_entry;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
