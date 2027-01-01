@@ -21,11 +21,12 @@ use vectorcraft_render::draws_transparent_bitmap;
 pub use vectorcraft_tools::builder::is_live_group;
 
 use super::analysis::{
-    Clips, Faces, LiveClipWork, OutlineOutput, OutlinedInPlace, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clear_shape,
-    clip_outline_path, clips_by, clips_nothing_shown, clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_mix_members,
-    effects_source, enclosing_transparency, finite, flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked,
-    members_beside_clip, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clipping_piece,
-    painted_clips, reach, region_unpainted, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
+    Clips, Faces, LiveClipWork, OutlineOutput, OutlinedInPlace, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects,
+    carried_live_art, clear_shape, clip_outline_path, clips_by, clips_nothing_shown, clips_unpainted_art, drop_hidden_art, effects_bounds,
+    effects_grid, effects_mix_members, effects_source, enclosing_transparency, finite, flatten_groups, fully_transparent, has_effects,
+    holds_graphics, holds_live_type, instance_group_as_drawn, masked, members_beside_clip, outline_text_in_place, outlined_clipping_text,
+    outlined_text_as_drawn, overlapping, painted, painted_clipping_piece, painted_clips, reach, region_unpainted, shows_nothing,
+    shows_see_through_pixels, shows_transparent_tiles,
 };
 use super::clear_art::{DrawnDefinitions, drawn_root, draws_nothing, without_clear_art};
 use super::compose::{
@@ -1317,7 +1318,7 @@ fn plan_keeping(
         if render && !images.is_empty() {
             // Drawn as planned: an image can land outside the clip groups and clipping layers
             // around its art.
-            let drawn = DrawnNode::roots(shown(&art).art, &planned, &whole, &symbols);
+            let drawn = DrawnNode::roots(shown(&art).art, &planned, &whole, &baked, &symbols);
             let beside = flat_regions.iter().filter(|(_, fill)| !fill.whole).filter_map(|r| Some((r.0.bounds()?, r))).collect();
             // Anti-alias off gives hard edges to paths and type. An image that fades out past the art under
             // it keeps its fade, and so does a raster effect, live or as the image it was expanded to, also
@@ -1422,7 +1423,8 @@ fn spot_names(src: &Document, placed: &std::collections::BTreeMap<String, Swatch
 }
 
 /// An object that the images of a group draw, and those of its members that an image can leave out. A
-/// placed document, a symbol instance and a live object are drawn as one object each.
+/// placed document is drawn as one object. So are a symbol instance and a live object, unless the plan keeps
+/// part of their art whole ([`opened`]).
 struct DrawnNode {
     node: Arc<Node>,
     /// Where it can paint, measured on the art that the plan has for it. An object without known bounds is
@@ -1437,17 +1439,29 @@ impl DrawnNode {
         Self { node, bounds: None, members: None }
     }
 
-    /// The objects `drawn`, which the plan has as `planned`, without those of `whole`.
+    /// The objects `drawn` of `doc`, which the plan has as `planned`, without those of `whole`.
     /// `symbols` measures the symbol instances that the plan does not expand.
-    fn roots(drawn: Vec<Arc<Node>>, planned: &[Arc<Node>], whole: &HashSet<*const Node>, symbols: &vectorcraft_doc::SymbolBoxes<'_>) -> Vec<Self> {
+    fn roots(
+        drawn: Vec<Arc<Node>>,
+        planned: &[Arc<Node>],
+        whole: &HashSet<*const Node>,
+        doc: &Document,
+        symbols: &vectorcraft_doc::SymbolBoxes<'_>,
+    ) -> Vec<Self> {
         if !same_nodes(&drawn, planned) {
             return drawn.into_iter().map(Self::unbounded).collect();
         }
-        drawn.iter().zip(planned).filter_map(|(node, plan)| Self::new(node, plan, whole, symbols)).collect()
+        drawn.iter().zip(planned).filter_map(|(node, plan)| Self::new(node, plan, whole, doc, symbols)).collect()
     }
 
     /// `None` for an object of `whole`, which the plan paints over the images.
-    fn new(drawn: &Arc<Node>, planned: &Arc<Node>, whole: &HashSet<*const Node>, symbols: &vectorcraft_doc::SymbolBoxes<'_>) -> Option<Self> {
+    fn new(
+        drawn: &Arc<Node>,
+        planned: &Arc<Node>,
+        whole: &HashSet<*const Node>,
+        doc: &Document,
+        symbols: &vectorcraft_doc::SymbolBoxes<'_>,
+    ) -> Option<Self> {
         if whole.contains(&Arc::as_ptr(planned)) {
             return None;
         }
@@ -1458,13 +1472,24 @@ impl DrawnNode {
         } else {
             None
         };
-        let members = Self::members(drawn, planned, whole, symbols);
-        Some(Self { node: drawn.clone(), bounds, members })
+        let members = |drawn: &Node| Self::members(drawn, planned, whole, doc, symbols);
+        let art = opened(doc, drawn, planned, whole).and_then(|art| Some((members(&art)?, Arc::new(art))));
+        let (node, members) = match art {
+            Some((members, art)) => (art, Some(members)),
+            None => (drawn.clone(), members(drawn)),
+        };
+        Some(Self { node, bounds, members })
     }
 
     /// The members of a group or layer, its clipping path always among them. `None` when it has a look of
     /// its own, and when `planned` has other members.
-    fn members(drawn: &Node, planned: &Node, whole: &HashSet<*const Node>, symbols: &vectorcraft_doc::SymbolBoxes<'_>) -> Option<Vec<Self>> {
+    fn members(
+        drawn: &Node,
+        planned: &Node,
+        whole: &HashSet<*const Node>,
+        doc: &Document,
+        symbols: &vectorcraft_doc::SymbolBoxes<'_>,
+    ) -> Option<Vec<Self>> {
         let (children, plain) = match (&drawn.kind, &planned.kind) {
             (NodeKind::Group { children, .. }, NodeKind::Group { children: plain, .. })
             | (NodeKind::Layer { children, .. }, NodeKind::Layer { children: plain, .. }) => (children, plain),
@@ -1479,7 +1504,7 @@ impl DrawnNode {
             if Some(i) == drawn_clip || Some(i) == planned_clip {
                 Some(Self::unbounded(child.clone()))
             } else {
-                Self::new(child, plan, whole, symbols)
+                Self::new(child, plan, whole, doc, symbols)
             }
         });
         Some(members.collect())
@@ -1503,6 +1528,30 @@ impl DrawnNode {
         *node.children_mut()? = kept;
         Some(Arc::new(node))
     }
+}
+
+/// The art that symbol instance or live object `drawn` of `doc` is drawn with, in one group, when the plan has
+/// it as `planned` and keeps part of it whole. `None` for an instance or blend that mixes inks: its art has no
+/// ink of its own for the mix.
+fn opened(doc: &Document, drawn: &Node, planned: &Node, whole: &HashSet<*const Node>) -> Option<Node> {
+    let instance = matches!(drawn.kind, NodeKind::SymbolInstance { .. });
+    let live = matches!(drawn.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_));
+    if !(instance || live) || !holds_one_of(planned, whole) {
+        return None;
+    }
+    let art = if instance {
+        let mixes = vectorcraft_doc::symbol_overrides::mixes_paints(drawn);
+        (!mixes).then(|| instance_group_as_drawn(doc, drawn, false)).flatten()?.0
+    } else {
+        let mixes = effects::keeping_spot_blends(|| effects::keeps_spot_blends(doc, drawn));
+        (!mixes).then(|| carried_live_art(doc, drawn, effects::expanded_live_group_for_drawing(Some(doc), drawn), false))?
+    };
+    Some(Node { knockout: planned.knockout, ..art })
+}
+
+/// Whether an object in `n` is one of `whole`.
+fn holds_one_of(n: &Node, whole: &HashSet<*const Node>) -> bool {
+    n.children().into_iter().flatten().any(|child| whole.contains(&Arc::as_ptr(child)) || holds_one_of(child, whole))
 }
 
 /// Whether both lists have the same node IDs in the same order.
@@ -12650,7 +12699,7 @@ mod tests {
         let group = Arc::new(Node::group(d.alloc_id(), vec![instance.clone()]));
         let symbols = d.symbol_boxes();
         for (case, root) in [("alone", instance), ("in a group", group)] {
-            let drawn = DrawnNode::roots(vec![root.clone()], &[root], &HashSet::new(), &symbols);
+            let drawn = DrawnNode::roots(vec![root.clone()], &[root], &HashSet::new(), &d, &symbols);
             let holds_instance = |x: f64| {
                 let mut found = false;
                 for n in drawn.iter().filter_map(|n| n.in_area(Rect::new(x, 0.0, x + 30.0, 40.0))) {

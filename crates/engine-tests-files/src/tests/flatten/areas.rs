@@ -1,8 +1,8 @@
 //! Groups whose transparency reaches only parts of them. Opaque art that it does not touch stays whole,
 //! and each area of it becomes regions or an image on its own.
 
-use craft_geom::{FillRule, PathData, SubPath, shapes};
-use vectorcraft_doc::{Appearance, Document, Knockout, OpacityMask};
+use craft_geom::{Affine, FillRule, PathData, SubPath, shapes};
+use vectorcraft_doc::{Appearance, Document, Knockout, OpacityMask, RepeatSpec, Symbol};
 
 use super::*;
 
@@ -44,9 +44,17 @@ fn images(s: &Session, id: u64) -> Vec<Rect> {
     found
 }
 
-/// Whether one of `images` lies in `area`, give or take two points.
+/// Whether one of `images` lies in `area` and at most 2.5 points around it. Masked art can paint a point past its
+/// bounds, and an image goes under the paths beside it by a point and has one pixel more, half a point at 144 ppi.
 fn lies_in(images: &[Rect], area: Rect) -> bool {
-    images.iter().filter(|image| area.inflate(2.0, 2.0).contains_rect(**image)).count() == 1
+    images.iter().filter(|image| area.inflate(2.5, 2.5).contains_rect(**image)).count() == 1
+}
+
+/// The middles of the pixels that [`changed`] counts.
+fn changed_pixels(a: &Rendered, b: &Rendered) -> Vec<Point> {
+    let places = (0..a.height).flat_map(|y| (0..a.width).map(move |x| (x, y)));
+    let moved = |&(x, y): &(u32, u32)| a.pixel(x, y).iter().zip(b.pixel(x, y)).any(|(p, q)| p.abs_diff(q) > 8);
+    places.filter(moved).map(|(x, y)| Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5)).collect()
 }
 
 /// The mean color of the nine pixels up to the middle of `square`.
@@ -75,7 +83,8 @@ fn assert_squares_look_alike(before: &Rendered, after: &Rendered, squares: [Rect
 #[test]
 fn opaque_art_stays_whole_beside_small_areas_of_transparency() {
     let _settings = settings_lock();
-    let squares = [Rect::new(21.0, 21.0, 31.0, 31.0), Rect::new(151.0, 151.0, 161.0, 161.0)];
+    // The point that masked art can paint past its bounds ends before the next rectangles.
+    let squares = [Rect::new(21.5, 21.5, 30.5, 30.5), Rect::new(151.5, 151.5, 160.5, 160.5)];
     for (balance, rasterized, complex) in [(None, 2, 0), (Some(100), 2, 0), (Some(0), 1, 1)] {
         let mut apart: Vec<Rect> = vec![];
         let mut s = session_with(|d| {
@@ -160,25 +169,37 @@ fn the_balance_counts_the_regions_of_each_area() {
     }
 }
 
-/// The soft edge of an opaque path over a faded child paints only once when the path stays whole.
+/// The soft edge of an opaque path over a faded child paints only once when the path stays whole, also in
+/// the art of a symbol, of a symbol in a symbol and of a repeat.
 #[test]
 fn a_whole_child_over_an_image_paints_its_edge_once() {
     let _settings = settings_lock();
     let card = Rect::new(60.5, 60.0, 130.0, 130.0);
-    let mut s = session_with(|d| {
-        let veil = faded(d, Rect::new(20.0, 50.0, 100.0, 150.0));
-        let card = Arc::new(solid_art(d, card, "#202060", 1.0));
-        vec![Arc::new(Node::group(d.alloc_id(), vec![veil, card]))]
-    });
-    let edge = |s: &Session| Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, false).pixel(60, 80);
-    let before = edge(&s);
-    assert!((140..240).contains(&before[3]), "the edge is inside the pixel: {before:?}");
-    run(&mut s, "select.all", json!({}));
-    let (ids, vector, rasterized) = flatten(&mut s, json!({"preserveAlpha": true, "lineArtPpi": 72}));
-    assert_eq!((ids.len(), vector, rasterized), (1, 1, 1));
-    assert_eq!(outlines(&s, ids[0]), [card]);
-    let after = edge(&s);
-    assert!(before.iter().zip(after).all(|(a, b)| a.abs_diff(b) <= 8), "{before:?} became {after:?}");
+    for (what, symbols, copies) in [("a group", 0, 1), ("a symbol", 1, 1), ("a symbol in a symbol", 2, 1), ("a mirror repeat", 0, 2)] {
+        let mut s = session_with(|d| {
+            let veil = faded(d, Rect::new(20.0, 50.0, 100.0, 150.0));
+            let art = vec![veil, Arc::new(solid_art(d, card, "#202060", 1.0))];
+            let mut root = match copies {
+                1 => Node::group(d.alloc_id(), art),
+                _ => Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::mirror(art, 90.0, 10.0))),
+            };
+            for level in 0..symbols {
+                let symbol = format!("Level {level}");
+                d.symbols.push(Symbol { name: symbol.clone(), art: Arc::new(root), dynamic: false });
+                root = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf: Affine::IDENTITY });
+            }
+            vec![Arc::new(root)]
+        });
+        let edge = |s: &Session| Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, false).pixel(60, 80);
+        let before = edge(&s);
+        assert!((140..240).contains(&before[3]), "{what}: the edge is inside the pixel: {before:?}");
+        run(&mut s, "select.all", json!({}));
+        let (ids, vector, rasterized) = flatten(&mut s, json!({"preserveAlpha": true, "lineArtPpi": 72}));
+        assert_eq!((ids.len(), vector, rasterized), (1, copies, copies), "{what}");
+        assert!(outlines(&s, ids[0]).contains(&card), "{what}: the path did not stay whole");
+        let after = edge(&s);
+        assert!(before.iter().zip(after).all(|(a, b)| a.abs_diff(b) <= 8), "{what}: {before:?} became {after:?}");
+    }
 }
 
 /// See-through art that an image touches on either side keeps its look up to both of them: with Preserve
@@ -272,8 +293,11 @@ fn flattened_groups_of_mixed_art_keep_their_look() {
             run(&mut s, "select.all", json!({}));
             let (ids, _, rasterized) = flatten(&mut s, options);
             assert_eq!((ids.len(), rasterized), (1, if divided && low { 2 } else { 1 }), "{what}");
-            let diff = changed(&before, &picture(&s));
-            assert!(diff < 0.01, "{what}: {:.2}% of the pixels changed", diff * 100.0);
+            // The canvas clips each object on its own, so along the clipping path the ones under the top object show
+            // through its soft edge. A region there has one color.
+            let on_path = |p: Point| kind == "clipping" && (p.distance(Point::new(100.0, 100.0)) - 98.0).abs() < 1.0;
+            let moved: Vec<Point> = changed_pixels(&before, &picture(&s)).into_iter().filter(|p| !on_path(*p)).collect();
+            assert!(moved.is_empty(), "{what}: these pixels changed: {moved:?}");
             assert!(!divided || outlines(&s, ids[0]).contains(&over), "{what}: the rectangle did not stay whole");
             if kind == "plain" {
                 assert_eq!(region_gradients(&s, ids[0]).len(), 1, "{what}: the gradient did not stay whole");
