@@ -428,9 +428,11 @@ pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase:
 pub(crate) enum ColorRow {
     /// The setting `key` of the selected objects' 3D effects; for the light's color, of those with a single light.
     /// `opened` is the display color that a custom shading color had, which another RGB profile of the document changes.
-    Setting { targets: Vec<(u64, Target)>, key: String, opened: Option<Srgba> },
+    /// `steps_undone` is the document's count, after a change of which the ids can name other objects.
+    Setting { targets: Vec<(u64, Target)>, steps_undone: u64, key: String, opened: Option<Srgba> },
     /// Light `index` of the light lists of the selected objects' 3D effects that [`share_light_color`] with the first.
-    Light { targets: Vec<(u64, Target)>, index: usize },
+    /// `steps_undone` is as in [`ColorRow::Setting`].
+    Light { targets: Vec<(u64, Target)>, steps_undone: u64, index: usize },
     /// The base color of a document material.
     Material(Box<MaterialPreset>),
     /// A color of an effect, in its editor in the Appearance panel.
@@ -438,21 +440,24 @@ pub(crate) enum ColorRow {
 }
 
 impl ColorRow {
-    /// Reports an active edit, a change to the opening effect or material surface, or a light that cannot take a color.
+    /// Reports an active edit, a change to the opening effect or material surface, an undo or redo since an effect's picker
+    /// opened, or a light that cannot take a color.
     pub(crate) fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         if app.session.in_interaction() {
             return Some(tl!("Finish the active edit first."));
         }
-        let doc = app.session.active().map(|st| &st.doc)?;
-        let targets = match self {
-            Self::Setting { targets, .. } | Self::Light { targets, .. } => targets,
+        let st = app.session.active()?;
+        let doc = &st.doc;
+        let (targets, steps_undone) = match self {
+            Self::Setting { targets, steps_undone, .. } | Self::Light { targets, steps_undone, .. } => (targets, *steps_undone),
             Self::Material(opened) => {
                 let kept = doc.material(&opened.name).is_some_and(|preset| preset.surface == opened.surface);
                 return (!kept).then_some(tl!("The material changed while the Color Picker was open. Open it again to continue."));
             }
             Self::Effect(opened) => return opened.problem(app),
         };
-        let kept = targets.iter().all(|(id, opened)| doc.node(NodeId(*id)).and_then(find).is_some_and(|now| now == *opened));
+        let kept = st.steps_undone() == steps_undone
+            && targets.iter().all(|(id, opened)| doc.node(NodeId(*id)).and_then(find).is_some_and(|now| now == *opened));
         if !kept {
             return Some(tl!("The 3D effect changed while the Color Picker was open. Open it again to continue."));
         }
@@ -527,15 +532,16 @@ fn pick_color(app: &mut VectorcraftApp, mut request: ColorRequest) {
     request.key = asked(&request.key).0.to_owned();
     let mut targets: Vec<(u64, Target)> = subjects(app).filter_map(|n| Some((n.id.0, find(n)?))).collect();
     let Some(first) = targets.first().map(|(_, t)| t.clone()) else { return };
+    let Some(steps_undone) = app.session.active().map(vectorcraft_engine::DocState::steps_undone) else { return };
     let row = if let Some(index) = revolve::LIGHT_PICKS.iter().position(|key| request.key == *key) {
         request.title = Some(tl!("Color").into());
         request.key = LIGHT_COLOR.into();
         request.color = Some(light_color(&first, index));
         targets.retain(|(_, t)| share_light_color(&first, t, index));
         if light_list(&first.params).is_empty() {
-            ColorRow::Setting { targets, key: request.key.clone(), opened: None }
+            ColorRow::Setting { targets, steps_undone, key: request.key.clone(), opened: None }
         } else {
-            ColorRow::Light { targets, index }
+            ColorRow::Light { targets, steps_undone, index }
         }
     } else {
         let settings = vectorcraft_effects::merged_params(&first.effect, &first.params);
@@ -550,7 +556,7 @@ fn pick_color(app: &mut VectorcraftApp, mut request: ColorRequest) {
             request.color = color;
             None
         };
-        ColorRow::Setting { targets, key: request.key.clone(), opened }
+        ColorRow::Setting { targets, steps_undone, key: request.key.clone(), opened }
     };
     crate::dialogs::color_picker::open_for_panel(app, request, row);
 }
@@ -564,7 +570,7 @@ pub(crate) fn answer_color(app: &mut VectorcraftApp, row: &ColorRow, color: Srgb
     let hex = color.with_alpha(1.0).to_hex();
     let same = |stored: &str| stored.eq_ignore_ascii_case(&hex);
     match row {
-        ColorRow::Setting { targets, key, opened } => {
+        ColorRow::Setting { targets, key, opened, .. } => {
             // The custom shading color holds numbers of the working RGB space, and a light's color display sRGB.
             let (shading, rgb) = (key == SHADING_CUSTOM, color.to_rgb_array());
             let is_picked = |stored: &str| if shading { shading_shows_as(stored, rgb) } else { same(stored) };
@@ -583,7 +589,7 @@ pub(crate) fn answer_color(app: &mut VectorcraftApp, row: &ColorRow, color: Srgb
             let ids: Vec<u64> = targets.iter().map(|(id, _)| *id).collect();
             send_to(app, Map::from_iter([(key.clone(), json!(picked))]), &ids)
         }
-        ColorRow::Light { targets, index } => {
+        ColorRow::Light { targets, index, .. } => {
             // Each object keeps its own list, with the picked color in this light.
             let mut steps = Vec::new();
             for (id, t) in targets {

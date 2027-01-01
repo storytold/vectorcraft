@@ -299,6 +299,9 @@ pub struct DocState {
     /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
+    /// Advances when Exit Symbol Editing Mode or Discard Empty Type takes back a step, which frees the node IDs that the
+    /// step made ([`DocState::steps_undone`]).
+    pub(crate) steps_taken_back: u64,
     /// The node IDs freed each time leaving symbol editing with no change took back the step that
     /// entered it: what that step made had one of these, which new nodes can take.
     pub(crate) symbol_entries_taken_back: Vec<std::ops::Range<u64>>,
@@ -919,6 +922,13 @@ impl DocState {
         self.interaction.as_ref().map_or(&self.doc, |it| &it.doc)
     }
 
+    /// How often steps of this document were undone, redone or taken back: [`history_restores`](Self::history_restores),
+    /// and the steps that Exit Symbol Editing Mode and Discard Empty Type took back. A node ID that was read under
+    /// another count can name another object now. Previews and canceled interactions do not count.
+    pub fn steps_undone(&self) -> u64 {
+        self.history_restores.saturating_add(self.steps_taken_back)
+    }
+
     pub(crate) fn note_history_restore(&mut self, previous_next_id: u64) {
         self.history_restores += 1;
         self.take_freed_svg_source_targets(previous_next_id);
@@ -1021,6 +1031,7 @@ impl DocState {
             exports_remembered: 0,
             export_folder_remembered: 0,
             history_restores: 0,
+            steps_taken_back: 0,
             symbol_entries_taken_back: Vec::new(),
             svg_source_targets: Default::default(),
             canceled_interactions: Vec::new(),

@@ -5049,6 +5049,83 @@ fn clipped_text_frame_paints_participate_in_brush_overprint() {
     }
 }
 
+/// A white fill or stroke that a group or a clip group has of its own knocks out for the whole brush: an isolated group
+/// beside it darkens paint by paint and not as one picture, and the group's other paints darken, in a preview and on a
+/// plate. A group's row that draws nothing, or a hidden group, leaves the isolated group one picture.
+#[test]
+fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
+    let white = Paint::solid(Color::WHITE);
+    let black = Paint::solid(Color::BLACK);
+    let discards = |paint: &Paint| paint == &white;
+    let square = |fill: Paint| Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0));
+    let fill = |paint: &Paint| AppearanceItem::Fill(FillLayer::new(paint.clone()));
+    let stroke = |paint: &Paint, width: f64| AppearanceItem::Stroke(StrokeLayer::new(paint.clone(), width));
+    let clear = AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(white.clone()) });
+    // The row, whether the group clips, whether it is visible, its opacity, and whether the white knocks out.
+    let cases = [
+        ("a fill", fill(&white), false, true, 1.0, true),
+        ("a stroke", stroke(&white, 1.0), false, true, 1.0, true),
+        ("a fill of a clip group", fill(&white), true, true, 1.0, true),
+        ("a fill at 0%", clear, false, true, 1.0, false),
+        ("a stroke of no width", stroke(&white, 0.0), false, true, 1.0, false),
+        ("a black fill", fill(&black), false, true, 1.0, false),
+        ("a fill of a hidden group", fill(&white), false, false, 1.0, false),
+        ("a fill of a group at 0%", fill(&white), false, true, 0.0, false),
+    ];
+    for (what, row, clip, visible, opacity, knocks_out) in cases {
+        let mut isolated = Node::group(NodeId(2), vec![Arc::new(square(black.clone()))]);
+        isolated.isolate = true;
+        let mut member = square(Paint::None);
+        member.set_clipping_path(clip);
+        let mut painted = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(member)], clip });
+        painted.appearance.items = vec![row, stroke(&black, 1.0)];
+        (painted.visible, painted.opacity) = (visible, opacity);
+        let art = Node::group(NodeId(4), vec![Arc::new(isolated), Arc::new(painted)]);
+        assert_eq!(brush_has_knockout(&art, &discards), knocks_out, "{what}");
+
+        let mut preview = art.clone();
+        darken_overprinting_art(std::slice::from_mut(&mut preview), &discards, &|_| false);
+        let mut drawn = vec![("preview", preview)];
+        if knocks_out {
+            let mut plate = art;
+            darken_brush_paints(&mut plate, &discards);
+            drawn.push(("plate", plate));
+        }
+        for (view, art) in drawn {
+            let [isolated, painted] = &art.children().unwrap()[..] else { panic!("{what}: two groups") };
+            let inner = isolated.children().unwrap()[0].appearance.fill().unwrap().blend;
+            let (whole, single) = if knocks_out { (BlendMode::Normal, BlendMode::Darken) } else { (BlendMode::Darken, BlendMode::Normal) };
+            assert_eq!((isolated.blend, inner), (whole, single), "{what}, {view}");
+            if knocks_out {
+                let rows: Vec<BlendMode> = painted.appearance.items.iter().map(AppearanceItem::blend).collect();
+                assert_eq!(rows, [BlendMode::Normal, BlendMode::Darken], "{what}, {view}");
+            }
+        }
+    }
+    // The white fill of a group has nothing to paint when the group has no visible member, and that of a clip group paints
+    // the area of a hidden clipping path.
+    for (members, clip, knocks_out) in [(1, false, false), (1, true, true), (0, false, false), (0, true, false)] {
+        let mut hidden = square(Paint::None);
+        hidden.visible = false;
+        hidden.set_clipping_path(clip);
+        let children = std::iter::repeat_n(Arc::new(hidden), members).collect();
+        let mut group = Node::new(NodeId(3), NodeKind::Group { children, clip });
+        group.appearance.items = vec![fill(&white)];
+        assert_eq!(brush_has_knockout(&group, &discards), knocks_out, "{members} hidden members, clips: {clip}");
+    }
+    for visible in [false, true] {
+        let mut member = square(Paint::None);
+        member.visible = visible;
+        let mut mask = Node::group(NodeId(2), vec![Arc::new(member)]);
+        mask.visible = false;
+        mask.set_clipping_path(true);
+        let mut group = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(mask)], clip: true });
+        group.appearance.items = vec![fill(&white)];
+        assert_eq!(brush_has_knockout(&group, &discards), visible, "mask member visible: {visible}");
+        assert_eq!(art_knocks_out(&group, &discards), visible, "preview, mask member visible: {visible}");
+    }
+}
+
 /// A preview draws a brush piece's hidden root and skips its hidden members.
 #[test]
 fn preview_overprints_include_a_hidden_brush_root() {

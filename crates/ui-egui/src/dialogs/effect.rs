@@ -749,9 +749,12 @@ pub(super) fn check_loaded_texture(effect: &str, selected: Option<&str>, image: 
 /// edit what the dialog shows. The command finds its effects by position: in the first object by the index, and in each
 /// other object through the first one's, by equal effects for an object's own effects and by equal fills and strokes
 /// for a row's. So an edit of the objects' own effects keeps those lists, and an edit of a row's effects keeps the
-/// fills and strokes with their effects; what the edit does not look at may change.
+/// fills and strokes with their effects; what the edit does not look at may change. After a step was undone, redone or
+/// taken back, an id can name another object with equal effects, so the edit does not go on then.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadEffects {
+    /// The [`steps_undone`](vectorcraft_engine::DocState::steps_undone) of the document.
+    steps_undone: u64,
     /// Whether the edit is of a fill's or stroke's effects.
     rows: bool,
     /// The appearance of each named object, the one the dialog shows first.
@@ -762,10 +765,10 @@ impl ReadEffects {
     /// What the edit `edit_target` names reads now, in the drawing as it shows, which is where the dialog's rows come
     /// from; `None` when an object is gone.
     fn of(app: &VectorcraftApp, edit_target: &Value) -> Option<Self> {
-        let doc = &app.session.active()?.doc;
+        let state = app.session.active()?;
         let ids = edit_target["ids"].as_array().into_iter().flatten();
-        let objects = ids.map(|id| Some(doc.node(vectorcraft_doc::NodeId(id.as_u64()?))?.appearance.clone())).collect::<Option<_>>()?;
-        Some(Self { rows: edit_target["item"].is_u64(), objects })
+        let objects = ids.map(|id| Some(state.doc.node(vectorcraft_doc::NodeId(id.as_u64()?))?.appearance.clone())).collect::<Option<_>>()?;
+        Some(Self { steps_undone: state.steps_undone(), rows: edit_target["item"].is_u64(), objects })
     }
 
     /// The effect at `index` of the list the edit names in the first object, as it was read.
@@ -777,12 +780,13 @@ impl ReadEffects {
     /// Whether the objects are all in the confirmed drawing with what was read as it was. While a preview runs, the
     /// drawing on show has the preview's edit, the dialog's own included: the confirmed drawing is the one the
     /// interaction began with. A preview that another dialog showed when this one read its rows, and that opening
-    /// this one canceled, is a change too.
+    /// this one canceled, is a change too, and so is a step undone, redone or taken back.
     fn unchanged(&self, app: &VectorcraftApp, edit_target: &Value) -> bool {
         let Some(state) = app.session.active() else { return false };
         let doc = state.interaction.as_ref().map_or(&state.doc, |interaction| &interaction.doc);
         let ids = edit_target["ids"].as_array().map_or(&[][..], Vec::as_slice);
-        ids.len() == self.objects.len()
+        state.steps_undone() == self.steps_undone
+            && ids.len() == self.objects.len()
             && ids.iter().zip(&self.objects).all(|(id, read)| {
                 let now = id.as_u64().and_then(|id| doc.node(vectorcraft_doc::NodeId(id)));
                 now.is_some_and(|now| if self.rows { now.appearance.items == read.items } else { now.appearance.effects == read.effects })
@@ -1954,6 +1958,49 @@ mod tests {
         set(&mut app, "size", json!(20));
         ok(&mut app);
         assert_eq!([a, b].map(|node| effects_of(&app, node, None)), before, "OK edited an object after another one's effect was replaced");
+        assert!(asks_to_reopen(&app), "{}", app.ui.status);
+    }
+
+    /// OK leaves an object alone that took the id of the one the dialog read, which an undo had removed, also when the new
+    /// object has an equal effect.
+    #[test]
+    fn ok_leaves_an_object_that_took_a_freed_id_alone() {
+        let mut app = app();
+        let node = roughened(&mut app);
+        app.run("effect.dialog", json!({"effect": "distort.roughen", "index": 0, "item": null})).unwrap();
+        // The effect, then the rectangle.
+        for _ in 0..2 {
+            app.session.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert!(app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(node)).is_none(), "the undo removed the rectangle");
+        assert_eq!(roughened(&mut app), node, "the new rectangle has the freed id");
+        let before = (effects_of(&app, node, None), steps(&app));
+        set(&mut app, "size", json!(20));
+        ok(&mut app);
+        assert_eq!((effects_of(&app, node, None), steps(&app)), before);
+        assert!(asks_to_reopen(&app), "{}", app.ui.status);
+    }
+
+    /// OK also leaves an object alone that took the id of an empty text, which Discard Empty Type had removed by taking
+    /// back the step that made it.
+    #[test]
+    fn ok_leaves_an_object_that_took_the_id_of_a_discarded_text_alone() {
+        let mut app = app();
+        let text = |app: &mut VectorcraftApp| {
+            let node = app.run("text.create", json!({"x": 10, "y": 40, "text": ""})).unwrap()["id"].as_u64().unwrap();
+            let roughen = json!({"ids": [node], "effect": "distort.roughen", "item": null, "params": {"size": 5, "detail": 3}});
+            app.run("effect.apply", roughen).unwrap();
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            node
+        };
+        let node = text(&mut app);
+        app.run("effect.dialog", json!({"effect": "distort.roughen", "index": 0, "item": null})).unwrap();
+        app.session.execute("text.discardEmpty", &json!({"id": node})).unwrap();
+        assert_eq!(text(&mut app), node, "the new text has the freed id");
+        let before = (effects_of(&app, node, None), steps(&app));
+        set(&mut app, "size", json!(20));
+        ok(&mut app);
+        assert_eq!((effects_of(&app, node, None), steps(&app)), before);
         assert!(asks_to_reopen(&app), "{}", app.ui.status);
     }
 

@@ -2048,7 +2048,7 @@ impl Node {
     /// The most shapes that a fill or stroke of this group or layer can paint, up to 2: 0 for one that holds only
     /// symbol instances and images, 1 for a single path. Anything that can make more shapes counts as 2: an
     /// effect, a clipping path, type, live objects and the fills and strokes of groups in it.
-    pub(crate) fn painted_member_shapes(&self) -> usize {
+    pub fn painted_member_shapes(&self) -> usize {
         fn remade(n: &Node) -> bool {
             let look = &n.appearance;
             n.clips() || n.is_compound_shape() || !look.effects.is_empty() || look.items.iter().any(|i| !i.effects().is_empty())

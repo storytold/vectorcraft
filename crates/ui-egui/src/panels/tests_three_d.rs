@@ -2089,6 +2089,36 @@ fn the_lights_color_picker_reaches_lists_that_differ_only_in_colors() {
     assert_eq!(well(&panel).as_deref(), Some("#00ff00"), "the object the pick leaves out does not show as mixed");
 }
 
+/// The light's Color Picker, of a single light and of a light in a list, leaves an object alone that took the id of the one
+/// it opened for, which an undo had removed, also when the new object has an equal effect.
+#[test]
+fn the_lights_color_picker_leaves_an_object_that_took_a_freed_id_alone() {
+    for lights in [json!({"lightColor": "#112233"}), json!({"lights": [{"color": "#112233"}, {"color": "#445566"}]})] {
+        let solid = |app: &mut crate::VectorcraftApp| {
+            let id = app.run("shape.rectangle", json!({"x": 250, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": lights})).unwrap();
+            id
+        };
+        let mut app = app();
+        let id = solid(&mut app);
+        let mut panel = with_dialogs(app, "lighting");
+        let picker = press_well(&mut panel, "Color");
+        let before = {
+            let mut app = panel.app();
+            // The effect, then the rectangle.
+            for _ in 0..2 {
+                app.session.execute("edit.undo", &json!({})).unwrap();
+            }
+            assert!(app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).is_none(), "{lights}: the undo removed the rectangle");
+            assert_eq!(solid(&mut app), id, "{lights}: the new rectangle has the freed id");
+            effect(&app)
+        };
+        refuses(&mut panel, picker, EFFECT_CHANGED);
+        assert_eq!(effect(&panel.app()), before, "{lights}");
+    }
+}
+
 /// Lists that write the same settings in another form (`20` and `20.0`, a default left out or written) all take the
 /// picked color. A list whose other light holds a value that is not a color is left out, so it does not stop the pick
 /// for the rest.
