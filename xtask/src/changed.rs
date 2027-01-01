@@ -382,18 +382,19 @@ fn plan(change: &Change, meta: &Value) -> Result<Plan, String> {
     }
     let below = below_engine(meta);
     let cached = change.cached(|f| f == LOCKFILE || !only_tests(f) && owner(f).is_some_and(|m| below.contains(m.name.as_str())));
-    let candidate = |place: &Place| {
-        let member = &place.member;
-        // A file that the crate reads can be a module of its tests.
-        let uses = |file: &str| owner(file).is_some_and(|m| m.id == member.id) || place.reads.iter().any(|r| within(file, r));
-        let own = change.tests.iter().filter(|t| uses(&t.file));
-        // Two files of a crate can have tests of one name, and the filter finds both by it.
-        let names: BTreeSet<&String> = own.flat_map(|t| &t.names).collect();
-        let libraries = libraries(&member.name, meta).minutes(cached);
-        Candidate { member, cost: cost(&member.name), libraries, changed: names.into_iter().cloned().collect() }
-    };
-    let changed: Vec<Candidate> = changed.into_iter().map(candidate).collect();
-    let readers: Vec<Candidate> = readers.into_iter().map(candidate).collect();
+    let [changed, readers] = [changed, readers].map(|places| {
+        let candidates = places.into_iter().map(|place| {
+            let member = &place.member;
+            // A file that the crate reads can be a module of its tests.
+            let uses = |file: &str| owner(file).is_some_and(|m| m.id == member.id) || place.reads.iter().any(|r| within(file, r));
+            let own = change.tests.iter().filter(|t| uses(&t.file));
+            // Two files of a crate can have tests of one name, and the filter finds both by it.
+            let names: BTreeSet<&String> = own.flat_map(|t| &t.names).collect();
+            let libraries = libraries(&member.name, meta).minutes(cached);
+            Candidate { member, cost: cost(&member.name), libraries, changed: names.into_iter().cloned().collect() }
+        });
+        candidates.collect::<Vec<_>>()
+    });
     let mut choice = Choice::default();
     for krate in &changed {
         choice.add(krate, true);
