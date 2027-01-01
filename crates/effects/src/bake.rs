@@ -25,7 +25,7 @@ pub(crate) mod gradient_meshes;
 mod graphics;
 mod left_clips;
 mod made;
-pub use brush_art::{BrushArtBaker, draws_live_brush_art};
+pub use brush_art::{BrushArtBaker, UNMEASURED_REACH, draws_live_brush_art};
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 pub(crate) use copies::{Mark as CopiesMark, Spent};
 pub use gradient_meshes::finding_gradient_meshes;

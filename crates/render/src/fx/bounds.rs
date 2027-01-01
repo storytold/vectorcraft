@@ -823,6 +823,15 @@ fn without_undrawn(n: &Node) -> std::borrow::Cow<'_, Node> {
     std::borrow::Cow::Owned(drawn)
 }
 
+/// What `f` returns, given the measure of the box that an object paints: [`export_cull_bounds`] with every
+/// stroke measured by the spikes and corners it draws, as [`unspiked_bounds`] does. Objects measured one by
+/// one share its limits, as the members of one group do.
+pub(super) fn tight_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
+    let work = OutputWork::measuring(true);
+    work.letters.set(true);
+    sharing_live_brushes(|| f(&|n| output_bounds(symbols, n, &work)))
+}
+
 /// [`three_d_art_bounds`] of `art` without the view `items` in it.
 pub(crate) fn three_d_art_bounds_without(symbols: &SymbolBoxes, art: &Node, items: ViewItems) -> Option<Rect> {
     measured_without(symbols, art, items, three_d_art_bounds)
@@ -2222,7 +2231,7 @@ fn own_art_holds<'a>(symbols: &'a SymbolBoxes, name: &str, wanted: &dyn Fn(&Node
 
 /// Does the art of a symbol shown by `n` as an instance or inline graphic hold an object that
 /// `wanted` accepts ([`symbol_art_holds`])?
-pub(super) fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
+pub(crate) fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
     any_shown_symbol(n, |name| symbol_art_holds(symbols, name, kind, wanted))
 }
 
@@ -2250,7 +2259,7 @@ fn draws_live_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
         _ => false,
     };
     if live {
-        let paints = |c: &Node| crate::brush_fx::pad(symbols, c) > 0.0 || effects::has_painted_effects(c);
+        let paints = |c: &Node| crate::brush_fx::draws_brushed(symbols, c) || effects::has_painted_effects(c);
         let mut brushed = false;
         n.walk(&mut |c| {
             brushed = brushed || paints(c) || shown_symbol_art_holds(symbols, c, "live brush paint", &paints);
@@ -2454,7 +2463,7 @@ fn brush_art_is_plain(symbols: &SymbolBoxes, n: &Node) -> bool {
         let Some(name) = stroke.brush.as_deref() else { return true };
         let look = || {
             // One lookup for all brushes, as it reads the document's whole brush library.
-            let brushes = symbols.kept("brush lookup", "", vectorcraft_brush::BrushLookup::default);
+            let brushes = vectorcraft_brush::BrushLookup::of(symbols);
             brushes.stroke(symbols.document(), stroke).is_none_or(|brush| !brush.art().into_iter().any(holds_other))
         };
         stroke.brush_placement.is_none() && *symbols.kept("plain brush art", name, look)
@@ -3999,7 +4008,7 @@ fn draws_clips_whole(symbols: &SymbolBoxes, n: &Node) -> bool {
 }
 
 /// Is `n`, or does it or the symbol art in it hold, a layer whose Preview is off, other than a template?
-fn holds_outlined_layer(symbols: &SymbolBoxes, n: &Node) -> bool {
+pub(super) fn holds_outlined_layer(symbols: &SymbolBoxes, n: &Node) -> bool {
     node_holds(symbols, "outlined layer", n, |n| matches!(n.kind, NodeKind::Layer { preview: false, template: false, .. }))
 }
 
@@ -4697,7 +4706,7 @@ fn walk_shown_art(n: &Node, culls: bool, baking: Baking, kept: bool, held: Optio
 
 /// Is art on this thread being drawn or measured in outline, in Outline view or in a layer whose
 /// Preview is off?
-fn draws_in_outline() -> bool {
+pub(super) fn draws_in_outline() -> bool {
     crate::placed_document::LayerMode::now().is_some_and(|m| m.outline)
 }
 

@@ -1715,7 +1715,7 @@ impl<'a> FileBytes<'a> {
         }?;
         let format = detect("", bytes).map_or("", |format| format.id);
         let stores_rgb = match format {
-            "tiff" => Some(vectorcraft_doc::cmyk::tiff_is_rgb(bytes)),
+            "tiff" => Some(super::tiffread::untagged_rgb(bytes)),
             "psd" | "psb" => Some(psdread::untagged_rgb(bytes)),
             // A Targa file has no signature. Its palette counts as RGB.
             "" if super::tgaread::is_targa(bytes) => Some(!super::tgaread::is_gray(bytes)),
@@ -2665,6 +2665,8 @@ pub struct ReadFile {
     opts: LoadOptions,
     /// Where the file was read from.
     path: Option<String>,
+    /// The version of that file that was read, when a save can write back to it.
+    own_file: Option<super::OwnFile>,
     /// The file the document counts as open from when Save doesn't write back to it
     /// ([`crate::DocState::source_file`]).
     source_file: Option<crate::SourceFile>,
@@ -3450,8 +3452,22 @@ pub fn read_stamped_for_open(
     read_source_for_open(name, input.into(), from, p, update_links, low_res_proxy_eps, ask)
 }
 
-/// [`read_stamped_for_open`] of a file in memory or on disk.
+/// [`read_stamped_for_open`] of a file in memory or on disk. The error of a file that can't be read
+/// names the copies that a save cut short left of it.
 fn read_source_for_open(
+    name: &str,
+    input: FileSource<'_>,
+    from: ReadFrom,
+    p: &Value,
+    update_links: bool,
+    low_res_proxy_eps: bool,
+    ask: bool,
+) -> Result<ReadFile> {
+    let path = from.path.clone();
+    read_opened_source(name, input, from, p, update_links, low_res_proxy_eps, ask).map_err(|e| super::naming_kept_copies(path.as_deref(), e))
+}
+
+fn read_opened_source(
     name: &str,
     input: FileSource<'_>,
     from: ReadFrom,
@@ -3469,6 +3485,7 @@ fn read_source_for_open(
     // read has other contents by now, so the document doesn't stand for it.
     let now = path.as_deref().and_then(source_stamp);
     let replaced = now.is_some_and(|now| now.size != input.len());
+    let before = path.as_ref().map_or(super::own_file::Before::NotTaken, |_| contents_for_own_file(name, stamp, input));
     // Linked pages, an importer plug-in and a text file don't read a PSD file's layers.
     let psd = || detect(name, head).is_some_and(|f| matches!(f.id, "psd" | "psb")) && !crate::cmd::place::opens_as_text(name, head);
     if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
@@ -3480,6 +3497,7 @@ fn read_source_for_open(
     // Cut to size for the built-in readers. Linked pages check the file's size before they keep it
     // ([`FileBytes::kept`] cuts it to size), and a plug-in doesn't hold it.
     let mut compact = None;
+    let given = input;
     let mut input = input;
     let waiting = || FontWait::current().waiting();
     let loaded = if opts.link_pages {
@@ -3512,12 +3530,14 @@ fn read_source_for_open(
         format: loaded.format.id.to_owned(),
         stamp,
     });
+    let own_file = path.as_deref().and_then(|path| own_file_for_open(path, loaded.format.id, stamp, replaced, given, before));
     let mut file = ReadFile {
         loaded,
         as_template: false,
         editable_alternative,
         opts,
         path,
+        own_file,
         source_file,
         links: Resolved::default(),
         policy_changed: false,
@@ -3543,6 +3563,59 @@ fn read_source_for_open(
     }
     file.finish_read()?;
     Ok(file)
+}
+
+/// [`super::OwnFile::before_decoding`] of the file `name` on disk, unless its first bytes show a format that
+/// a document doesn't keep as its own file: of a large image the reader may take only a part.
+fn contents_for_own_file(name: &str, stamp: Option<crate::SourceStamp>, input: FileSource<'_>) -> super::own_file::Before {
+    let keeps = detect(name, input.head()).is_none_or(|format| SAVE_FORMATS.contains(&format.id));
+    if keeps { super::OwnFile::before_decoding(stamp, input) } else { super::own_file::Before::NotTaken }
+}
+
+/// The version the document keeps when it opens with its own file, whose bytes are `input`. `before` comes from
+/// [`contents_for_own_file`].
+fn own_file_for_open(
+    path: &str,
+    format: &str,
+    stamp: Option<crate::SourceStamp>,
+    replaced: bool,
+    input: FileSource<'_>,
+    before: super::own_file::Before,
+) -> Option<super::OwnFile> {
+    if !SAVE_FORMATS.contains(&format) {
+        return None;
+    }
+    if replaced { Some(super::OwnFile::changed_during_read(path)) } else { super::OwnFile::given(path, stamp, input, before) }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn opening_bytes_that_the_file_does_not_hold_keeps_the_file_changed() {
+    let dir = vectorcraft_testkit::TempDir::new("own-file-open");
+    let path = dir.join("art.svg").to_string_lossy().into_owned();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="20" height="10"/></svg>"#;
+    let on_disk = format!("{svg}\n");
+    std::fs::write(&path, &on_disk).unwrap();
+    // An older version of the same size, read before the stamp was taken.
+    let older = on_disk.replace("width=\"20\"", "width=\"30\"");
+    assert_eq!(older.len(), on_disk.len());
+    let stamp = source_stamp(&path);
+    for (bytes, stamp, changed) in [
+        (svg, None, true),
+        (svg, stamp, true),
+        (older.as_str(), None, true),
+        (older.as_str(), stamp, true),
+        (on_disk.as_str(), None, false),
+        (on_disk.as_str(), stamp, false),
+    ] {
+        let from = ReadFrom { path: Some(path.clone()), stamp };
+        let file = read_stamped_for_open("art.svg", FileBytes::Borrowed(bytes.as_bytes()), from, &json!({}), false, false, false).unwrap();
+        let mut session = Session::new();
+        open_read(&mut session, file).unwrap();
+        let own = session.doc().unwrap().own_file().unwrap();
+        assert_eq!(own.path(), path);
+        assert_eq!(own.changed(), changed);
+    }
 }
 
 /// The preferences [`read_for_template`] reads a file with.
@@ -3610,6 +3683,7 @@ fn read_file_for_template(name: &str, input: FileSource<'_>, path: Option<&str>,
         editable_alternative: None,
         opts,
         path: path.map(str::to_string),
+        own_file: None,
         source_file: None,
         links: Resolved::default(),
         policy_changed: false,
@@ -4267,8 +4341,11 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     // Import options leave no source file: the document may hold only a part of the file.
     let links_format = (file.as_template || file.source_file.is_some()).then_some(file.loaded.format.id);
     let source_file = file.source_file.take().filter(|_| as_file_open);
+    let own_file = file.own_file.take();
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, file.as_template, file.policy_changed)?;
     let st = s.doc_mut()?;
+    // A file that changed during the read already has a version that records the change.
+    st.own_file.note_read(st.path.as_deref().and_then(|path| own_file.or_else(|| super::OwnFile::now(path))));
     st.links_format = links_format;
     // A document that Save writes back to its file has that file as its own.
     if st.path.is_none() {
@@ -4585,7 +4662,10 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let stamp = given_path.and_then(source_stamp);
     // A file only an importer plug-in reads is read up to the importer's input limit.
     let (name, input) = match given_path {
-        Some(path) => (path, reader::input_to_open(path, p, || super::importer::read_path(path, p))?),
+        Some(path) => {
+            let read = reader::input_to_open(path, p, || super::importer::read_path(path, p));
+            (path, read.map_err(|e| super::naming_kept_copies(Some(path), e))?)
+        }
         None => {
             super::importer::check_data(p)?;
             let src = source(p, "document.open")?;
@@ -5070,21 +5150,38 @@ fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
 
 /// The [`file_id`] of the file at `path` and how many names it has.
 pub(super) fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
+    identity(path, true)
+}
+
+/// The identity of the entry at `path`, without following a symbolic link there.
+pub(super) fn entry_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    identity(path, false).map(|(id, _)| id)
+}
+
+fn identity(path: &std::path::Path, follow_links: bool) -> Option<((u64, u64), u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).ok().map(|m| ((m.dev(), m.ino()), m.nlink()))
+        let meta = if follow_links { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) }.ok()?;
+        Some(((meta.dev(), meta.ino()), meta.nlink()))
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        let file = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let mut options = std::fs::OpenOptions::new();
+        options.access_mode(0);
+        if !follow_links {
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        let file = options.open(path).ok()?;
         let info = winapi_util::file::information(&file).ok()?;
         Some(((info.volume_serial_number(), info.file_index()), info.number_of_links()))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = path;
+        let _ = (path, follow_links);
         None
     }
 }
@@ -5092,6 +5189,20 @@ pub(super) fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)>
 /// Are the existing files `a` and `b` one file under two names (hard links)?
 fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
     matches!((file_id(a), file_id(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// The names in the folder `folder` (with its last separator; empty for the working folder) that lead to the
+/// file `file`, each after `folder`: hard links and symbolic links. Empty when no file is there or the folder
+/// can't be listed. Automation may write to a folder that it may not read, so the names are only for the comparison
+/// of the files that a command writes there: they do not go into a reply.
+pub(super) fn links_in(folder: &str, file: &str) -> Vec<String> {
+    let Some((id, names)) = file_identity(file.as_ref()) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(if folder.is_empty() { "." } else { folder }) else { return Vec::new() };
+    let leads_to_it = |entry: &std::fs::DirEntry| {
+        // Only a file with several names has one here that is no symbolic link.
+        entry.file_type().is_ok_and(|kind| kind.is_symlink() || names > 1 && kind.is_file()) && file_id(&entry.path()) == Some(id)
+    };
+    entries.flatten().filter(leads_to_it).filter_map(|entry| Some(format!("{folder}{}", entry.file_name().to_str()?))).collect()
 }
 
 #[cfg(test)]

@@ -63,6 +63,9 @@ pub struct Interaction {
     pub(crate) appearance_item_baseline: Option<crate::cmd::appearance::ActiveItem>,
     /// A command remapped the baseline rows, even if the user subsequently reselected a row.
     pub(crate) appearance_rows_changed: bool,
+    /// The state right after symbol editing was entered in this interaction. The step of a batch or
+    /// a plug-in run that entered is compared with it in [`crate::DocState::keep_interaction`].
+    pub(crate) symbol_entered: Option<Arc<Document>>,
     /// How far [`crate::DocState::rollbacks`] advanced while the preview on show was away and came back as it was, set
     /// aside for a command ([`crate::Session::put_back_interaction`]) or put back after one failed
     /// ([`crate::DocState::note_preview_put_back`]): what the preview made kept its IDs.
@@ -755,6 +758,9 @@ pub struct UndoScope {
     /// Enclosing step metadata, restored when a joined scope is canceled.
     pub(crate) row_metadata: Option<(Option<Option<crate::cmd::appearance::ActiveItem>>, bool)>,
     pub(crate) row_remaps: u64,
+    /// The newest step's [`crate::HistoryEntry::edited_after_entry`] when the scope began, restored when a
+    /// joined scope is canceled.
+    pub(crate) edited_after_entry: bool,
     /// The journal's length when the scope began. [`JoinedScope::journal`] follows it in a joined scope.
     pub(crate) journal: usize,
     /// Number of identity edits already committed in a joined group.

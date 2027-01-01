@@ -407,6 +407,8 @@ enum Destination {
 /// ([`ask_folder`]).
 fn write(app: &mut VectorcraftApp, p: Value, path: String, destination: Destination) -> Result<Value, String> {
     let p = fileio::with_black_output(&app.session, "document.exportForWeb", &p).map_err(|e| e.to_string())?;
+    let folders = app.session.web_settings(&p)?.written_folders(&path);
+    let mut batch = io::export::OutputBatch::before_encoding(app, &folders);
     let approved = matches!(destination, Destination::Panel { approved: true });
     let asking = io::ReplaceAsk::for_params(app, if approved { &path } else { "" }, &p);
     let at = app.session.journal.len();
@@ -421,7 +423,7 @@ fn write(app: &mut VectorcraftApp, p: Value, path: String, destination: Destinat
         };
     }
     let step = crate::panels::actions::WrittenStep::new(app, "document.exportForWeb", p, snapshot)?;
-    let mut batch = io::export::OutputBatch::engine_files();
+    batch.check_own_file(prepared.files.iter().map(|(target, _, _)| target.as_str()))?;
     for (target, bytes, format) in prepared.files {
         // As with the engine export, only companion images need a child directory.
         if target != path
