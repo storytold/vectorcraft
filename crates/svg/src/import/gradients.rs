@@ -17,6 +17,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use craft_svg::tree::usvg::{self, roxmltree::NodeId};
+use svgtypes::LengthUnit;
 
 use super::budget::{shown_id, svg_name, value};
 use super::circles::viewports;
@@ -89,8 +90,8 @@ fn given(n: XNode, name: &str, styles: &css::Styles) -> Option<String> {
     styles.declared_in_usvg(n, name).or_else(|| value(n, name).map(str::to_string))
 }
 
-/// What `own` gives for each gradient or the first one along its links that has a value. A link
-/// walk stops at any gradient that `accepts` rejects.
+/// What `own` gives for each gradient, or else for the first one along its links that it gives something
+/// for. The links end at a gradient that `accepts` turns down.
 fn along_links<'a, 'i, T: Copy>(
     by_id: &HashMap<&'a str, XNode<'a, 'i>>,
     accepts: impl Fn(XNode<'a, 'i>) -> bool,
@@ -164,15 +165,16 @@ impl<'t> Drawn<'t> {
         let t = self.base.transform();
         let transform = [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].map(f32::to_bits);
         let (lengths, transform) = ((!differs.lengths).then_some(self.lengths), (!differs.transform).then_some(transform));
-        (list(self.base), self.kind, self.base.spread_method() as u8, lengths, transform)
+        (self.base.spread_method() as u8, lengths, transform)
     }
 }
 
-/// The list of stops, kind, spread method, lengths and transform of a gradient.
-type Look = (usize, &'static str, u8, Option<[u32; 6]>, Option<[u32; 6]>);
+/// The spread method of a gradient, and the bits of its lengths and of its transform: `None` for what can
+/// differ among the gradients of one element.
+type Look = (u8, Option<[u32; 6]>, Option<[u32; 6]>);
 
 /// What can differ among the gradients that usvg makes of one element.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 struct Differs {
     lengths: bool,
     transform: bool,
@@ -184,26 +186,54 @@ enum Stops {
     /// The element that has them, when the tree has a gradient with the id of an element that they are
     /// the stops of.
     Of(NodeId),
-    /// Else the number of their list of colors.
-    Colors(usize),
+    /// Else a number that all lists with the same [`StopKey`]s have.
+    Like(usize),
 }
 
-/// The colors of the stops of `g` in the tree.
-fn drawn_colors(g: &usvg::BaseGradient) -> Vec<[u8; 3]> {
-    g.stops().iter().map(|s| [s.color().red, s.color().green, s.color().blue]).collect()
+/// The stops of a gradient, and the name of the elements it can be of.
+type StopsAndKind<'a> = (Stops, &'a str);
+
+/// A stop: its offset in steps of 1/1024, its color, and the bits of its opacity. usvg moves stops in one
+/// place apart by less than such a step.
+type StopKey = (u16, [u8; 3], u32);
+
+fn stop_key(offset: f32, color: [u8; 3], opacity: usvg::Opacity) -> StopKey {
+    ((offset * 1024.0).round() as u16, color, opacity.get().to_bits())
 }
 
-/// The colors of the stops that usvg keeps from gradient element `g`.
-fn written_colors(g: XNode, styles: &css::Styles) -> Vec<[u8; 3]> {
-    stops_read(stops_with_offsets(g), |_| {})
-        .into_iter()
-        .map(|(_, s)| {
-            let own = given(s, "stop-color", styles);
-            let color = if own.as_deref() == Some("currentColor") { styles.prop(s, "color") } else { own };
-            let c = color.and_then(|c| svgtypes::Color::from_str(&c).ok()).unwrap_or_else(svgtypes::Color::black);
-            [c.red, c.green, c.blue]
-        })
-        .collect()
+/// The stops of `g` in the tree.
+fn drawn_stops(g: &usvg::BaseGradient) -> Vec<StopKey> {
+    g.stops().iter().map(|s| stop_key(s.offset().get(), [s.color().red, s.color().green, s.color().blue], s.opacity())).collect()
+}
+
+/// What usvg reads for property `name` of the stop `s`. `inherit` stands for what its parent has.
+fn stop_value(s: XNode, name: &str, styles: &css::Styles) -> Option<String> {
+    let elements = s.ancestors().filter(|a| a.is_element());
+    elements.map(|e| given(e, name, styles)).find(|v| v.as_deref() != Some("inherit")).flatten()
+}
+
+/// The `stop-opacity` of the stop `s`, a number or a percentage: 1 for anything else.
+fn stop_opacity(s: XNode, styles: &css::Styles) -> usvg::Opacity {
+    match stop_value(s, "stop-opacity", styles).and_then(|v| v.parse::<svgtypes::Length>().ok()) {
+        Some(l) if l.unit == LengthUnit::Percent => usvg::Opacity::new_clamped(l.number as f32 / 100.0),
+        Some(l) if l.unit == LengthUnit::None => usvg::Opacity::new_clamped(l.number as f32),
+        _ => usvg::Opacity::ONE,
+    }
+}
+
+/// The stops that usvg keeps of gradient element `g`. It moves a stop with a smaller offset than the one
+/// before it to the place of that one.
+fn written_stops(g: XNode, styles: &css::Styles) -> Vec<StopKey> {
+    let mut reached = 0.0f32;
+    let read = stops_read(stops_with_offsets(g), |_| {});
+    let keys = read.into_iter().map(|(offset, s)| {
+        reached = reached.max(offset);
+        let own = stop_value(s, "stop-color", styles);
+        let color = if own.as_deref() == Some("currentColor") { styles.prop(s, "color") } else { own };
+        let c = color.and_then(|c| svgtypes::Color::from_str(&c).ok()).unwrap_or_else(svgtypes::Color::black);
+        stop_key(reached, [c.red, c.green, c.blue], usvg::Opacity::new_u8(c.alpha) * stop_opacity(s, styles))
+    });
+    keys.collect()
 }
 
 /// The gradient elements of a file and the gradients of the tree, matched by their stops.
@@ -225,16 +255,16 @@ impl<'a, 'i, 't> Matched<'a, 'i, 't> {
         let mut lists: HashMap<usize, Stops> = drawn.iter().filter_map(|g| Some((list(g.base), Stops::Of(holder(g)?.id())))).collect();
         let found: HashSet<Stops> = lists.values().copied().collect();
         let mut numbers = HashMap::new();
-        let mut intern = |colors| {
+        let mut intern = |stops| {
             let next = numbers.len();
-            Stops::Colors(*numbers.entry(colors).or_insert(next))
+            Stops::Like(*numbers.entry(stops).or_insert(next))
         };
         for g in &drawn {
-            lists.entry(list(g.base)).or_insert_with(|| intern(drawn_colors(g.base)));
+            lists.entry(list(g.base)).or_insert_with(|| intern(drawn_stops(g.base)));
         }
         let held = by_id.values().filter(|g| own_stops(**g).next().is_some()).map(|g| {
             let of = Stops::Of(g.id());
-            (g.id(), if found.contains(&of) { of } else { intern(written_colors(*g, styles)) })
+            (g.id(), if found.contains(&of) { of } else { intern(written_stops(*g, styles)) })
         });
         Self { held: held.collect(), by_id, holders, drawn, lists }
     }
@@ -260,36 +290,31 @@ impl<'a, 'i, 't> Matched<'a, 'i, 't> {
         self.by_id.values().filter_map(repeats).collect()
     }
 
-    /// The copies of the elements with the ids `linear`, by address. A copy can be of any element with its
-    /// stops and kind. When `linear` has only some of those, what it looks like tells which of the ones
-    /// `repeated` it is of: one whose own gradient looks the same, or does but for what differs among the
-    /// gradients of that element. Else it is of one that has no gradient with its id in the tree, or whose
-    /// gradients differ in both lengths and transform.
+    /// The copies of the elements with the ids `linear`, by address. What a copy looks like doesn't always
+    /// tell which element it is of, so `linear` has to have all those it can be of: the ones with its stops
+    /// and kind, or of these only the ones `repeated` whose own gradient, if the tree has one, looks the same
+    /// but for what differs among the gradients of that element.
     fn copies_of(&self, linear: &HashSet<&str>, repeated: &HashMap<NodeId, Differs>) -> HashSet<usize> {
         let (named, copies): (Vec<&Drawn>, Vec<&Drawn>) = self.drawn.iter().partition(|g| self.by_id.contains_key(g.base.id()));
-        let ids: HashSet<&str> = named.iter().map(|g| g.base.id()).collect();
-        // Whether `linear` has the elements that `meant` is true for, by their stops and kind.
-        let by_stops = |meant: &dyn Fn(&str, NodeId) -> bool| {
-            let elements = self.by_id.iter().filter(|(id, g)| meant(id, g.id()));
-            agreed(elements.filter_map(|(id, g)| {
-                let stops = self.held.get(&self.holders.get(&g.id())?.id())?;
-                Some(((*stops, svg_name(*g)?), linear.contains(id)))
-            }))
-        };
-        let of_all = by_stops(&|_, _| true);
-        let of_unlike = by_stops(&|id, g| repeated.get(&g).is_some_and(|d| !ids.contains(id) || (d.lengths && d.transform)));
-        // Whether it has those whose own gradients have a look, without what `differs`.
-        let by_look = |differs: Differs| {
-            let same = !differs.lengths && !differs.transform;
-            let of = |g: &Drawn| self.by_id.get(g.base.id()).and_then(|e| repeated.get(&e.id()));
-            let own = named.iter().filter(|g| of(g).is_some_and(|d| same || *d == differs));
-            (differs, agreed(own.map(|g| (g.look(differs), linear.contains(g.base.id())))))
-        };
-        let looks = [(false, false), (true, false), (false, true)].map(|(lengths, transform)| by_look(Differs { lengths, transform }));
+        let named: HashMap<&str, &Drawn> = named.into_iter().map(|g| (g.base.id(), g)).collect();
+        // Whether `linear` has all the elements with some stops and kind, and all those of them with one look.
+        let mut all: HashMap<StopsAndKind, bool> = HashMap::new();
+        let mut alike: HashMap<(StopsAndKind, Option<Look>), bool> = HashMap::new();
+        for (id, g) in &self.by_id {
+            let stops = self.holders.get(&g.id()).and_then(|holder| self.held.get(&holder.id()));
+            let Some(key) = stops.copied().zip(svg_name(*g)) else { continue };
+            *all.entry(key).or_insert(true) &= linear.contains(id);
+            if let Some(differs) = repeated.get(&g.id()) {
+                let look = named.get(id).map(|own| own.look(*differs));
+                *alike.entry((key, look)).or_insert(true) &= linear.contains(id);
+            }
+        }
         let is_linear = |g: &&Drawn| {
-            let key = self.lists.get(&list(g.base)).map(|stops| (*stops, g.kind));
-            let alike = || looks.iter().find_map(|(differs, of_look)| of_look.get(&g.look(*differs)));
-            key.and_then(|key| of_all.get(&key).or_else(alike).or_else(|| of_unlike.get(&key))) == Some(&true)
+            let Some(key) = self.lists.get(&list(g.base)).map(|stops| (*stops, g.kind)) else { return false };
+            let look = |lengths, transform| Some(g.look(Differs { lengths, transform }));
+            let looks = [None, look(true, false), look(false, true), look(true, true)];
+            let found: Vec<bool> = looks.into_iter().filter_map(|look| alike.get(&(key, look)).copied()).collect();
+            all.get(&key) == Some(&true) || (!found.is_empty() && !found.contains(&false))
         };
         copies.into_iter().filter(is_linear).map(|g| address(g.base)).collect()
     }

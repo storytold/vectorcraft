@@ -1,8 +1,9 @@
 - SVG import reads art with lengths in percentages of the viewport the same way in each viewport that
   shows it, such as two nested `<svg>` elements of different sizes, or two `<use>` elements that show one
-  `<symbol>`. A gradient with `color-interpolation="linearRGB"` mixes its colors in linear light, and its
-  moved midpoints (`data-vc-midpoint`) come back. This covers linear and radial gradients, fills and
-  strokes, and an object that takes the gradient from a `<use>`. Tests:
+  `<symbol>`. A gradient with `color-interpolation="linearRGB"` mixes its colors in linear light, and the
+  stops that stand for its midpoints (`data-vc-midpoint`) stay ordinary stops. In other gradients, moved
+  midpoints come back. This covers linear and radial gradients, fills and strokes, and an object that takes
+  the gradient from a `<use>`. Tests:
   `a_linear_rgb_gradient_mixes_in_linear_light_in_every_viewport`,
   `a_midpoint_comes_back_in_every_viewport` and `each_gradient_mixes_as_its_own_element_says` in
   `crates/svg/tests/it/gradients.rs`.
@@ -23,6 +24,6 @@
   `percentages_count_wherever_they_are` and `percentages_elsewhere_do_not_count` in
   `crates/svg/src/import/circles/viewports.rs`.
 - Not yet: in the second viewport, the swatch of such a pattern and the clipping path of such a group have a
-  name like `pattern1` or `clipPath1` instead of their id. Two linked gradients that share their stops, both
-  have percentages and mix their colors differently can come in with the mixing of the other one in the second
-  viewport.
+  name like `pattern1` or `clipPath1` instead of their id. When two linked gradients share their stops and
+  only one of them is `linearRGB`, that one mixes its colors in display RGB for an object where import cannot
+  tell which of the two it has.

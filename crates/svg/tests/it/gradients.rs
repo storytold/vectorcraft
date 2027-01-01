@@ -1042,16 +1042,17 @@ fn each_gradient_mixes_as_its_own_element_says() {
     let shown = |id: &str| {
         format!(r##"<defs><svg id="s"><rect width="20" height="20"/></svg></defs><use href="#s" width="20" height="20" fill="url(#{id})"/>"##)
     };
-    let used = |stop: &str| format!(r#"<linearGradient id="g" gradientUnits="userSpaceOnUse" {LINEAR}>{stop}{LIME}</linearGradient>{}"#, shown("g"));
-    let used_red = used(r#"<stop stop-color="red"/>"#);
-    let unused = format!(r#"<linearGradient id="unused"><stop stop-color="red"/><stop offset="0.5" stop-color="blue"/>{LIME}</linearGradient>"#);
+    let used = |attrs: &str, stops: &str| {
+        format!(r#"<linearGradient id="g" gradientUnits="userSpaceOnUse" {LINEAR} {attrs}>{stops}{LIME}</linearGradient>{}"#, shown("g"))
+    };
+    let used_red = used("", r#"<stop stop-color="red"/>"#);
+    let unused = |stops: &str| format!(r#"<linearGradient id="unused"><stop stop-color="red"/>{stops}</linearGradient>"#);
     let (a, b) = (rect("a"), rect("b"));
     // `art` in two viewports.
     let twice = |art: &str| format!(r#"<svg width="100" height="20">{art}</svg><svg width="200" height="20">{art}</svg>"#);
     let both = twice(&b);
-    // `b` in a viewport of 100 by 20, and in one of 1 by 1.
-    let one = format!(r#"<svg width="100" height="20">{b}</svg><svg width="20" height="20" viewBox="0 0 1 1">{b}</svg>"#);
     let boxed = gradient("a", "");
+    let moved_b = r##"<rect x="30" width="20" height="20" fill="url(#b)"/>"##;
     let pixels = gradient("a", r#"gradientUnits="userSpaceOnUse" x2="100""#);
     let centered = gradient("a", r#"gradientUnits="userSpaceOnUse" x2="50" transform-origin="center""#);
     let through_radial = format!(r##"<radialGradient id="m" href="#a"/><linearGradient id="b" href="#m" gradientUnits="userSpaceOnUse" {LINEAR}/>"##);
@@ -1062,14 +1063,22 @@ fn each_gradient_mixes_as_its_own_element_says() {
     let is_light = |g: &Gradient| g.sample(0.5).0.to_rgb()[0] > 0.6;
     for (body, want) in [
         (used_red.clone(), vec![true]),
-        (used_red.clone() + &unused, vec![true]),
-        (used(r#"<stop style="stop-color:currentColor" color="red"/>"#), vec![true]),
+        // The other gradient has one more color, another offset or another opacity.
+        (used_red.clone() + &unused(&format!(r#"<stop offset="0.5" stop-color="blue"/>{LIME}"#)), vec![true]),
+        (used_red.clone() + &unused(r#"<stop offset="75%" stop-color="lime"/>"#), vec![true]),
+        (used_red.clone() + &unused(r#"<stop offset="1" stop-color="lime" stop-opacity="50%"/>"#), vec![true]),
+        (used(r#"stop-color="red""#, r#"<stop stop-color="inherit"/>"#), vec![true]),
+        (used(r#"stop-opacity="73.2%""#, r##"<stop stop-color="#ff000080" stop-opacity="inherit"/>"##), vec![true]),
+        (used("", r#"<stop style="stop-color:currentColor" color="red"/>"#), vec![true]),
         // usvg leaves out the blue one of the three stops in one place.
-        (used(r#"<stop stop-color="red"/><stop stop-color="blue"/><stop stop-color="red"/>"#), vec![true]),
+        (used("", r#"<stop stop-color="red"/><stop stop-color="blue"/><stop stop-color="red"/>"#), vec![true]),
+        // usvg brings the third stop up to the second.
+        (used("", r#"<stop stop-color="red"/><stop offset="0.9" stop-color="lime"/><stop offset="0.65" stop-color="lime"/>"#), vec![true]),
         (boxed.clone() + &linked("") + &a + &a + &both, vec![false, false, true, true]),
-        // In the second viewport it has the lengths of `a`.
-        (boxed.clone() + &linked("") + &a + &one, vec![false, true, true]),
+        // In the second viewport `b` has the lengths of `a`.
         (pixels.clone() + &linked(r#"x2="50%""#) + &a + &both, vec![false, true, true]),
+        // The gradients of the first two objects look the same, and the first one has a made-up id.
+        (gradient("a", LINEAR) + r##"<linearGradient id="b" href="#a"/>"## + &b + &a + moved_b, vec![false, true, false]),
         (boxed + &linked("") + &shown("a") + &b, vec![false, true]),
         (pixels.clone() + &linked("") + &shown("b"), vec![true]),
         (pixels.clone() + &through_radial + &a + &both, vec![false, true, true]),

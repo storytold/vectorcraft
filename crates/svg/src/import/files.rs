@@ -2087,6 +2087,7 @@ struct Known {
 type Part = Arc<dyn Any + Send + Sync>;
 
 impl Known {
+    /// Adds `groups`, those of the image that usvg made `tree` of.
     fn add(&mut self, tree: &usvg::Tree, groups: Groups) {
         for part in parts(tree) {
             // Those of the images inside it are known already.

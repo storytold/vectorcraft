@@ -75,6 +75,7 @@ pub(super) struct Viewports {
 }
 
 impl Viewports {
+    /// Those of the SVG that `measure` and `held` describe.
     pub(super) fn new<'a, 'i>(measure: &Measure<'a, 'i>, held: &Held<'a, 'i>) -> Self {
         let sizes = sizes(measure, held);
         Self { sizes, styled: if sizes > 1 { styled(measure, held) } else { HashSet::new() } }
@@ -400,6 +401,8 @@ mod tests {
             assert_eq!(more(kind, one), (1, 0), "{name}");
             let inside = |art: &str| format!("<pattern id='p' width='4' {PATTERN}>{}</pattern><rect width='1' height='1' fill='url(#p)'/>", one(art));
             assert_eq!(more(kind, inside), (8, 0), "{name}");
+            let with_image = |art: &str| format!("<filter id='f'><feImage href='#x'/></filter>{}", one(art));
+            assert_eq!(more(kind, with_image), (8, 0), "{name}");
         }
         // The pattern and its rectangle, for all but the first of the viewports.
         let [percent, plain] = ["50%", "2"].map(|w| measured(&(resources(w)[0].1.clone() + &shown(100, WIDTHS, &user("fill")))).converted);
