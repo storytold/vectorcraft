@@ -2,7 +2,10 @@
 //! open, place, paste, and the format lists.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeKind;
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Appearance, Document, NodeId, NodeKind};
+use vectorcraft_testkit::fixtures::art_nodes;
+use vectorcraft_testkit::raster::render_artboard;
 
 use super::*;
 
@@ -104,6 +107,105 @@ fn raster_effects_of_art_in_a_spot_ink_are_one_image() {
     assert!(!r["warnings"].to_string().contains("blending modes"), "{r}");
     let images = emf_kinds(&b64(&r)).into_iter().filter(|kind| *kind == 114).count();
     assert_eq!(images, 1, "images with transparency");
+}
+
+/// A 140 × 220 pt document with one object in #6c5124 and a #2060d0 fill over that, or a stroke of 12 pt for
+/// "stroke", which has the settings of `row` and effect `id` with `params`. "framed" is type with a painted frame.
+fn mixed(mode: &str, kind: &str, row: &Value, (id, params): (&str, &Value)) -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 140, "height": 220, "colorMode": mode})).unwrap();
+    let (command, art) = match kind {
+        "type" => ("text.create", json!({"x": 40, "y": 180, "text": "I", "size": 200, "font": "Source Sans 3"})),
+        "framed" => {
+            ("text.create", json!({"x": 20, "y": 5, "text": "I", "size": 200, "font": "Source Sans 3", "area": {"width": 100, "height": 210}}))
+        }
+        _ => ("shape.rectangle", json!({"x": 40, "y": 40, "width": 50, "height": 120})),
+    };
+    let made = NodeId(s.execute(command, &art).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"color": "#6c5124"})).unwrap();
+    match kind {
+        "path" => drop(s.execute("paint.setStroke", &json!({"none": true})).unwrap()),
+        "stroke" => drop(s.execute("paint.setStroke", &json!({"color": "#2060d0", "width": 12})).unwrap()),
+        _ => {}
+    }
+    if kind != "stroke" {
+        s.execute("appearance.addFill", &json!({})).unwrap();
+    }
+    let at = s.doc().unwrap().doc.node(made).unwrap().appearance.items.len() - 1;
+    let mut settings = json!({"index": at, "color": "#2060d0"});
+    settings.as_object_mut().unwrap().extend(row.as_object().unwrap().clone());
+    s.execute("appearance.setItem", &settings).unwrap();
+    s.execute("effect.apply", &json!({"effect": id, "item": at, "params": params})).unwrap();
+    if kind == "framed" {
+        s.edit("Frame", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(made).unwrap().kind else { panic!("type") };
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb8(255, 230, 128)), Paint::None, 0.0)));
+            Ok(())
+        })
+        .unwrap();
+    }
+    s
+}
+
+/// The document of `s` as its `format` file shows it when it is opened again.
+fn opened_again(s: &mut Session, format: &str) -> Document {
+    let data = s.execute("document.export", &json!({"format": format})).unwrap()["dataBase64"].clone();
+    let mut opened = Session::new();
+    opened.execute("document.open", &json!({"name": format!("art.{format}"), "dataBase64": data})).unwrap();
+    opened.doc().unwrap().doc.as_ref().clone()
+}
+
+/// Metafiles hold no blend modes, and only the images and gradients of an EMF hold opacity. An object whose own
+/// fills and strokes mix is one image there and has the colors of the canvas.
+#[test]
+fn fills_that_mix_have_the_colors_of_the_canvas_in_a_metafile() {
+    let (feather, blur, shadow) = ("stylize.feather", "blur.gaussian", "stylize.dropShadow");
+    let (normal, multiply, sixty) = (json!({}), json!({"blend": "multiply"}), json!({"opacity": 60}));
+    let (usual, red) = (json!({}), json!({"color": "#ff0000", "mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 100}));
+    // #2060d0 multiplied with #6c5124, and at 60% over it; red multiplied with #6c5124.
+    let (multiplied, faded, tinted, own) = ([14, 30, 29], [62, 90, 139], [108, 0, 0], [108, 81, 36]);
+    for (kind, row, effect, params, want) in [
+        ("type", &multiply, feather, &usual, multiplied),
+        ("type", &multiply, shadow, &usual, multiplied),
+        ("type", &sixty, shadow, &usual, faded),
+        ("framed", &multiply, feather, &usual, multiplied),
+        ("framed", &sixty, shadow, &usual, faded),
+        ("path", &multiply, feather, &usual, multiplied),
+        ("path", &multiply, blur, &usual, multiplied),
+        ("path", &multiply, shadow, &usual, multiplied),
+        ("path", &sixty, feather, &usual, faded),
+        ("path", &sixty, shadow, &usual, faded),
+        ("stroke", &normal, shadow, &red, tinted),
+        ("stroke", &normal, shadow, &usual, own),
+    ] {
+        let mut s = mixed("rgb", kind, row, (effect, params));
+        let near = |p: [u8; 4]| want.iter().zip(p).all(|(w, c)| c.abs_diff(*w) <= 8);
+        let canvas = render_artboard(&s.doc().unwrap().doc).count(near);
+        assert!(canvas > 400, "{kind} {row} {effect}: {canvas}");
+        for format in ["wmf", "emf", "pict"] {
+            let file = render_artboard(&opened_again(&mut s, format)).count(near);
+            assert!(file * 10 > canvas * 9, "{kind} {row} {effect} {params} {format}: {file} of {canvas} pixels");
+        }
+    }
+}
+
+/// A black shadow has one color over art with its blend mode and without it, also in black ink. Where the fill
+/// that has it covers the rest of the object, the shadow falls on none of that, whatever its color.
+#[test]
+fn fills_that_do_not_mix_stay_paths_in_a_metafile() {
+    let red = json!({"color": "#ff0000", "mode": "multiply"});
+    for (kind, params, formats) in
+        [("path", json!({}), &["wmf", "emf", "pict"][..]), ("path", red, &["wmf", "emf", "pict"]), ("stroke", json!({}), &["emf"])]
+    {
+        for mode in ["rgb", "cmyk"] {
+            let mut s = mixed(mode, kind, &json!({}), ("stylize.dropShadow", &params));
+            for format in formats {
+                let d = opened_again(&mut s, format);
+                let paths = art_nodes(&d).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. }) && !n.is_clipping_path()).count();
+                assert_eq!(paths, 2, "{kind} {params} {mode} {format}");
+            }
+        }
+    }
 }
 
 #[test]

@@ -32,8 +32,21 @@ pub(super) enum KeptPlates {
     Composite,
 }
 
+/// What a file keeps of the way that art mixes with the art under it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mixing {
+    /// Blend modes and opacity.
+    Kept,
+    /// The opacity of images and gradients (EMF).
+    Translucent,
+    /// Nothing: even images are written over white (WMF and PICT).
+    Opaque,
+}
+
 pub(super) struct FlattenReport {
     pub which: Which,
+    /// What the file keeps of the way that art mixes.
+    pub mixing: Mixing,
     /// Whether the writer clips art to the cells of 9-slice guides it crosses. One that can't places
     /// it in the cell of its center.
     pub clips: bool,
@@ -367,6 +380,7 @@ impl FlattenReport {
         }
         Self {
             which,
+            mixing: Mixing::Kept,
             clips: true,
             unsized_symbols: false,
             knocked_out: false,
