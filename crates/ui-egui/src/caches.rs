@@ -300,6 +300,8 @@ pub struct CanvasCache {
     /// Escape cancelled the tool's press while the button is still down: its release still sends the tool its Up,
     /// which gives back a selection tool Cmd lent.
     pub escaped_press: bool,
+    /// Command IDs for the B chords a Rotate drag took. Ignore their repeats until a fresh press.
+    pub drag_took: Vec<String>,
     /// The press of a tool that samples the screen when it is let go outside the window
     /// (`tool_adapter::ScreenPress`), while the button is down.
     pub(crate) screen_press: Option<canvas::ScreenPress>,

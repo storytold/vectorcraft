@@ -214,6 +214,7 @@ impl VectorcraftApp {
                 brush_rest: None,
                 brush_press: false,
                 escaped_press: false,
+                drag_took: Vec::new(),
                 screen_press: None,
                 screen_sample: None,
                 press_selection: None,
@@ -478,6 +479,13 @@ impl VectorcraftApp {
     pub fn set_agents(&mut self, agents: crate::agents::Agents) {
         self.agents = Some(Box::new(agents));
         self.check_file_services();
+    }
+
+    /// The roots of a window started with `--control` and without folders: any file while the person has “Let agents use
+    /// files outside their folders” on, and none once it is off.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn any_file_roots(&self) -> Arc<AutomationRoots> {
+        self.agents.as_ref().map_or_else(AutomationRoots::none, |agents| agents.any_file())
     }
 
     /// Has the host's file services check every path against the roots in force ([`file_access`]), and
@@ -999,8 +1007,8 @@ impl VectorcraftApp {
         prefs_dialog::apply_prefs_resets(self);
         // And an export preset deleted outside `Self::run` is applied nowhere.
         panels::asset_export::drop_deleted_presets(self);
-        // Interface state loaded or merged from another window this frame brings its workspace's units.
-        crate::workspaces::sync_units(self);
+        // Interface state loaded or merged from another window this frame brings its workspace's units and options.
+        crate::workspaces::sync_options(self);
         panels::transform::sync_size_units(self);
         // Last, so the messages of this frame count as the start's while its work goes on.
         crate::start_notices::poll(self);

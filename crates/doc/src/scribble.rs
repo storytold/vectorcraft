@@ -9,8 +9,9 @@
 
 use serde_json::{Value, json};
 
+use crate::Document;
+use crate::random_transform::num;
 use crate::style_libs::StyleLibrary;
-use crate::{Document, twist};
 
 /// The Scribble effect's id.
 pub const SCRIBBLE: &str = "stylize.scribble";
@@ -32,7 +33,7 @@ pub fn turned(angle: f64) -> f64 {
 /// Counts the angle in a Scribble's `params` the other way round. The angle the effect draws with is
 /// written when `params` has none it can read. A whole number stays one.
 pub fn turn_params(params: &mut Value) {
-    let angle = twist::number(params, ANGLE).unwrap_or(DEFAULT_ANGLE);
+    let angle = num(params, ANGLE, DEFAULT_ANGLE);
     let whole = params.get(ANGLE).and_then(Value::as_i64).and_then(i64::checked_neg);
     let angle = match whole {
         Some(-180) => json!(180),
@@ -78,7 +79,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::{Appearance, Effect, GraphicStyle, Node, NodeId, PatternDef};
+    use crate::{Appearance, Effect, GraphicStyle, Node, NodeId, PatternDef, twist};
 
     fn scribble(params: Value) -> Effect {
         Effect { id: SCRIBBLE.into(), params, visible: true }

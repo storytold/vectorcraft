@@ -540,6 +540,9 @@ fn value(r: &mut Reader<'_>, kind: &[u8; 4], depth: usize, budget: &mut usize) -
 
 type LaidSlices = (Vec<(Rect, SliceOptions)>, Vec<String>);
 
+/// How the warning for slices that can't be read starts. The reason follows.
+pub(super) const SLICES_UNREAD: &str = "the slices can't be read (";
+
 /// Returns the PSD or PSB file's slices clipped to `canvas` in points, along with any warnings.
 /// Returns an error if the read is canceled.
 pub fn over<'a>(file: impl Into<PsdSource<'a>>, canvas: Rect) -> Result<LaidSlices, cancel::Cancelled> {
@@ -547,7 +550,7 @@ pub fn over<'a>(file: impl Into<PsdSource<'a>>, canvas: Rect) -> Result<LaidSlic
         Ok(None) => Ok((vec![], vec![])),
         Ok(Some(s)) => Ok(laid_over(s.slices, s.size, canvas)),
         Err(e) if e == cancel::Cancelled.to_string() => Err(cancel::Cancelled),
-        Err(e) => Ok((vec![], vec![format!("the slices can't be read ({e}) and were left out")])),
+        Err(e) => Ok((vec![], vec![format!("{SLICES_UNREAD}{e}) and were left out")])),
     }
 }
 

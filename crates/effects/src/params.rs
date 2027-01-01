@@ -1,3 +1,4 @@
+use vectorcraft_doc::appearance::ON_ART;
 use vectorcraft_doc::color::BlendMode;
 
 use super::catalog::{catalog_index, plugin_info};
@@ -47,6 +48,51 @@ pub fn merged_params(id: &str, params: &Value) -> Value {
     Value::Object(out)
 }
 
+/// [`merged_params`] with the numbers and switches that effect `id` draws with ([`type_params`]).
+pub fn drawn_params(id: &str, params: &Value) -> Value {
+    let mut out = merged_params(id, params);
+    if let Value::Object(m) = &mut out {
+        type_params(id, m);
+    }
+    out
+}
+
+/// Stores each number in `m`, parameters of built-in effect `id`, that is given as text as the number that the
+/// effect draws with, and each switch given as a number as `true` or `false`. A value that the effect does not
+/// read stays as it is. A plug-in effect takes its parameters by their JSON type, so its values stay too.
+pub fn type_params(id: &str, m: &mut Map<String, Value>) {
+    let Some(info) = catalog_index().get(id) else { return };
+    for (key, v) in m.iter_mut() {
+        let default = info.defaults.get(key);
+        let is_number = default.is_some_and(Value::is_number) || (id == "path.outlineStroke" && key == "width");
+        let typed = if is_number && !v.is_number() && !takes_json_number(id, key) {
+            util::read_number(v).map(Value::from)
+        } else if default.is_some_and(Value::is_boolean) || is_optional_switch(id, key) {
+            util::read_switch(v).map(Value::Bool)
+        } else {
+            None
+        };
+        if let Some(typed) = typed {
+            *v = typed;
+        }
+    }
+}
+
+/// Whether effect `id` takes its parameter `key` from a JSON number only, and draws with the default for text.
+fn takes_json_number(id: &str, key: &str) -> bool {
+    (key == "precision" && crate::takes_pathfinder_options(id)) || (is_three_d(id) && crate::solids::environment::KEYS.contains(&key))
+}
+
+/// Whether `key` is a switch of effect `id` that its defaults leave out. It is off without a value.
+pub fn is_optional_switch(id: &str, key: &str) -> bool {
+    match key {
+        "linear" => id == "blur.gaussian",
+        "wide" => id == "stylize.feather",
+        "removeRedundantPoints" | "removeUnpainted" | crate::PATHFINDER_AFTER_PAINT => crate::takes_pathfinder_options(id),
+        _ => (key == crate::STROKE_BOUNDS && crate::takes_stroke_bounds(id)) || (key == ON_ART && crate::takes_on_art(id)),
+    }
+}
+
 /// `params` for effect `id` in their current form. The 3D effects took Perspective as a 0–100 %
 /// strength, `perspective`, before the documented 0°–160° angle, `perspectiveAngle`, and the light
 /// as `lightAzimuth` and `lightElevation` before the documented Rotation and Height
@@ -77,7 +123,7 @@ fn upgrade_light(id: &str, m: &mut Map<String, Value>) {
     if azimuth.is_none() && elevation.is_none() || m.contains_key("lightRotation") || m.contains_key("lightHeight") {
         return;
     }
-    let degrees = |v: Option<Value>, default: f64| v.and_then(|v| v.as_f64()).unwrap_or(default);
+    let degrees = |v: Option<Value>, default: f64| v.as_ref().and_then(util::read_number).unwrap_or(default);
     let (rotation, height, behind) = vectorcraft_three_d::light_from_azimuth_elevation(degrees(azimuth, -45.0), degrees(elevation, 45.0));
     m.insert("lightRotation".into(), json!(rotation));
     m.insert("lightHeight".into(), json!(height));
@@ -90,7 +136,7 @@ fn upgrade_perspective(id: &str, m: &mut Map<String, Value>) {
     }
     let Some(strength) = m.remove("perspective") else { return };
     if !m.contains_key("perspectiveAngle") {
-        let angle = vectorcraft_three_d::perspective_from_strength(strength.as_f64().unwrap_or(0.0) / 100.0);
+        let angle = vectorcraft_three_d::perspective_from_strength(util::read_number(&strength).unwrap_or(0.0) / 100.0);
         m.insert("perspectiveAngle".into(), json!(angle));
     }
 }
@@ -117,7 +163,7 @@ fn upgrade_scribble(id: &str, m: &mut Map<String, Value>) {
             m.entry(key).or_insert_with(|| variation.clone());
         }
     }
-    if let Some(angle) = m.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite() && (*a <= -180.0 || *a > 180.0)) {
+    if let Some(angle) = m.get("angle").and_then(util::read_number).filter(|a| *a <= -180.0 || *a > 180.0) {
         let wrapped = angle.rem_euclid(360.0);
         m.insert("angle".into(), json!(if wrapped > 180.0 { wrapped - 360.0 } else { wrapped }));
     }

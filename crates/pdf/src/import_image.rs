@@ -46,6 +46,9 @@ pub(crate) const UNREAD: &str = "CMYK images whose samples couldn't be read in C
 /// An incomplete Indexed color space may be discarded before the image callback is reached.
 pub(crate) const INCOMPLETE_INDEXED: &str = "an Indexed image has an incomplete color space";
 
+/// The import omits images, forms, masks and tiling patterns whose streams use external data (`/F`).
+pub(crate) const EXTERNAL_DATA: &str = "an image, form, mask or tiling pattern whose data is in another file was left out";
+
 /// The Decode array of a JPEG kept as it is.
 const INVERTED: [(f32, f32); 4] = [(1.0, 0.0); 4];
 

@@ -66,7 +66,7 @@ pub(crate) fn clip_stroke_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
     if !plain {
         return clip_outline(clip);
     }
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let layout = vectorcraft_text::laid_out(t);
     let mut letters = crate::reshape::outline_of_all(&layout, &[], true).into_stroke();
     letters.apply_affine(t.xf);
     (!letters.elements().is_empty()).then_some((letters, FillRule::NonZero))
@@ -2450,7 +2450,7 @@ pub fn outline_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Op
 fn flat_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let t = inline_bounds.map_or(std::borrow::Cow::Borrowed(t.as_ref()), |bounds| bounds.resolve(t));
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let layout = vectorcraft_text::laid_out(&t);
     let mut bp = if crate::TypeOnOnePath::is_stroked() {
         crate::reshape::outline_of_all(&layout, &[], true).into_region().into_stroke()
     } else {

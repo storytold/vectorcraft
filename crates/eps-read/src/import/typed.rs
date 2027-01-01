@@ -6,10 +6,7 @@ use std::ops::Range;
 
 use craft_geom::Vec2;
 use vectorcraft_doc::{ParaDirection, TextObject};
-use vectorcraft_text::{
-    mirrored_char,
-    retype::{is_combining_mark, is_nonspacing_mark},
-};
+use vectorcraft_text::{mirrored_char, retype::is_nonspacing_mark};
 
 /// The characters of a string's codes in the order they are typed ([`Self::of`]).
 pub(super) struct Typed<'a> {
@@ -116,22 +113,6 @@ impl<'a> Typed<'a> {
         let last = own.end.saturating_sub(1);
         // Of equal places, as in text with nothing right to left, the last is taken.
         own.max_by_key(|&i| self.drawn_at.get(i)).unwrap_or(last)
-    }
-
-    /// Give each character of a code and the combining marks after it in the code the sum of their `tracks`,
-    /// one for each shown character. The layout keeps a letter and its marks together only in one style, and
-    /// adds their tracking once.
-    pub fn track_with_marks(&self, tracks: &mut [f64]) {
-        let (mut chars, mut tracks) = (self.shown.chars(), tracks.iter_mut());
-        let mut own = Vec::new();
-        for &(_, n) in self.codes {
-            own.clear();
-            own.extend(chars.by_ref().take(n).zip(tracks.by_ref()));
-            for letter in own.chunk_by_mut(|_, (c, _)| is_combining_mark(*c)) {
-                let sum: f64 = letter.iter().map(|(_, track)| **track).sum();
-                letter.iter_mut().for_each(|(_, track)| **track = sum);
-            }
-        }
     }
 
     /// `values`, one for each typed character, in the order the characters are shown in.

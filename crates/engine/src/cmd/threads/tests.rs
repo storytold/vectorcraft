@@ -2346,6 +2346,154 @@ fn paragraph_indents_check_every_entry_and_skip_a_change_that_changes_nothing() 
     assert_eq!(text_of(&s.doc().unwrap().doc, NodeId(c)).unwrap().para_at(1).left_indent, 30.0);
 }
 
+/// `leftIndentPosition` and `firstLinePosition` give the paragraphs of a threaded story indents of their own in one edit,
+/// which flows the story again once, and the same positions again change nothing.
+#[test]
+fn marker_positions_flow_a_threaded_story_once_and_skip_a_change_that_changes_nothing() {
+    let (mut s, frames) = split_story();
+    let lefts = |s: &Session| -> Vec<(f64, f64)> {
+        let indents = |id: &u64| {
+            let t = text_of(&s.doc().unwrap().doc, NodeId(*id)).unwrap();
+            (0..t.paragraph_count()).map(|i| (t.para_at(i).left_indent, t.para_at(i).first_line_indent)).collect::<Vec<_>>()
+        };
+        frames.iter().flat_map(indents).collect()
+    };
+    let steps = |s: &Session| (s.doc().unwrap().history.undo.len(), COPIED.with(std::cell::Cell::get));
+    let before = lefts(&s);
+    assert!(before.iter().any(|p| p.0 == 0.0) && before.iter().any(|p| p.0 == 10.0), "{before:?}");
+    let (undo, copied) = steps(&s);
+    let first_line = json!({"ids": frames, "firstLinePosition": 60});
+    s.execute("text.setFormat", &first_line).unwrap();
+    assert_eq!(steps(&s), (undo + 1, copied + 1));
+    let after = lefts(&s);
+    assert!(after.contains(&(0.0, 60.0)) && after.contains(&(10.0, 50.0)), "{after:?}");
+    assert_eq!(after.iter().find(|p| p.0 + p.1 != 60.0), None);
+    s.execute("text.setFormat", &first_line).unwrap();
+    assert_eq!(steps(&s), (undo + 1, copied + 1), "nothing to change");
+    // Other type that does change leaves the story as it is.
+    let other = s.execute("text.create", &json!({"x": 10, "y": 900, "text": "one"})).unwrap()["id"].as_u64().unwrap();
+    let (undo, copied) = steps(&s);
+    let [a, b, c] = frames;
+    s.execute("text.setFormat", &json!({"ids": [a, b, c, other], "firstLinePosition": 60})).unwrap();
+    assert_eq!(steps(&s), (undo + 1, copied), "the story does not flow again");
+    assert_eq!(type_object(&s, other).para_at(0).first_line_indent, 60.0);
+}
+
+/// The type object `id`, point type included, which [`text_of`] leaves out because it cannot be a frame.
+fn type_object(s: &Session, id: u64) -> &TextObject {
+    let Some(NodeKind::Text(t)) = s.doc().unwrap().doc.node(NodeId(id)).map(|n| &n.kind) else { panic!("object {id} is not type") };
+    t
+}
+
+/// The marker positions take the place of a paragraph's list level in the same call, stop its indents at 1296 pt, and
+/// are refused beside another value for the same marker, before anything changes.
+#[test]
+fn marker_positions_use_the_list_level_and_refuse_conflicting_params() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 900, "height": 1000})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "one"})).unwrap()["id"].as_u64().unwrap();
+    let indents = |s: &Session| {
+        let para = type_object(s, id).para_at(0);
+        (para.left_indent, para.first_line_indent)
+    };
+    let listed = json!({"ids": [id], "list": "bullet", "listLevel": 3, "leftIndentPosition": 50, "firstLinePosition": 40});
+    s.execute("text.setFormat", &listed).unwrap();
+    assert_eq!(indents(&s), (14.0, -10.0), "the third level is 36 pt further in");
+    // The first line stays at 40 pt while the level changes too, also when the paragraph's own left indent does not.
+    for (level, left, wanted) in [(1, 14, (14.0, 26.0)), (3, 50, (14.0, -10.0))] {
+        s.execute("text.setFormat", &json!({"ids": [id], "listLevel": level, "leftIndentPosition": left})).unwrap();
+        assert_eq!(indents(&s), wanted, "level {level}");
+    }
+    let undo = s.doc().unwrap().history.undo.len();
+    for bad in [
+        json!({"leftIndentPosition": 20, "leftIndent": 5}),
+        json!({"leftIndentPosition": 20, "firstLineIndent": 5}),
+        json!({"firstLinePosition": 20, "firstLineIndent": 5}),
+        json!({"leftIndentPosition": 20, "firstLinePosition": 5, "moveFirstLine": true}),
+        json!({"leftIndent": 20, "moveFirstLine": true}),
+        json!({"moveFirstLine": false}),
+        json!({"leftIndentPosition": 20, "moveFirstLine": 1}),
+        json!({"leftIndentPosition": "20"}),
+        json!({"leftIndentPosition": null}),
+        json!({"firstLinePosition": -1}),
+        json!({"firstLinePosition": 100_001}),
+    ] {
+        let mut p = bad.clone();
+        p["ids"] = json!([id]);
+        assert!(s.execute("text.setFormat", &p).is_err(), "{bad}");
+        assert_eq!((indents(&s), s.doc().unwrap().history.undo.len()), ((14.0, -10.0), undo), "{bad}");
+    }
+    s.execute("text.setFormat", &json!({"ids": [id], "leftIndentPosition": 5000, "moveFirstLine": true})).unwrap();
+    assert_eq!(indents(&s), (1296.0, -10.0));
+    // The first line cannot stay 2000 pt left of the left indent.
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "none", "leftIndent": 0, "firstLineIndent": -1000})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "leftIndentPosition": 1000})).unwrap();
+    assert_eq!(indents(&s), (1000.0, -1296.0));
+    // The first line stays at the edge when the paragraph leaves its list, which takes the hanging indent away.
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet", "leftIndent": 18, "firstLineIndent": -18})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "none", "leftIndentPosition": 50})).unwrap();
+    assert_eq!(indents(&s), (50.0, -50.0));
+    // Moving both markers by zero keeps the first line at the edge when the list is removed.
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet", "leftIndent": 18, "firstLineIndent": -18})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "none", "leftIndentPosition": 18, "moveFirstLine": true})).unwrap();
+    assert_eq!(indents(&s), (18.0, -18.0));
+}
+
+/// A number or an anti-aliasing method that the text has already leaves a threaded story as it is.
+#[test]
+fn a_format_the_story_has_already_does_not_flow_it_again() {
+    let (mut s, [a, b, c]) = split_story();
+    let numbered = json!({"ids": [a, b, c], "list": "number", "startNumber": 4, "antiAlias": "crisp"});
+    s.execute("text.setFormat", &numbered).unwrap();
+    let other = s.execute("text.create", &json!({"x": 10, "y": 900, "text": "one"})).unwrap()["id"].as_u64().unwrap();
+    let copied = COPIED.with(std::cell::Cell::get);
+    let mut again = numbered;
+    again["ids"] = json!([a, b, c, other]);
+    s.execute("text.setFormat", &again).unwrap();
+    assert_eq!(COPIED.with(std::cell::Cell::get), copied, "the story does not flow again");
+    let t = type_object(&s, other);
+    assert!(t.para_at(0).list.is_some_and(|l| l.number.is_some()));
+    assert_eq!(t.anti_alias, vectorcraft_doc::text::TypeAntiAlias::Crisp);
+}
+
+/// A number set or taken away in the same call as other attributes holds for a paragraph that goes on in later
+/// frames, also when a frame between them is not among the objects of the call.
+#[test]
+fn a_number_given_with_other_attributes_holds_for_a_paragraph_split_between_frames() {
+    // The number of the paragraph each frame starts in, and of the one it ends in.
+    let starts = |s: &Session, frames: &[u64]| -> Vec<[Option<u32>; 2]> {
+        let ends = |id: &u64| {
+            let t = type_object(s, *id);
+            [0, t.paragraph_count() - 1].map(|i| t.para_at(i).list.unwrap().start)
+        };
+        frames.iter().map(ends).collect()
+    };
+    let (mut s, [a, b, c]) = split_story();
+    s.execute("text.setFormat", &json!({"ids": [a, b, c], "list": "number", "startNumber": 4})).unwrap();
+    assert_eq!(type_object(&s, a).paragraph_count(), 1, "the first paragraph goes on in the second frame");
+    assert_eq!(starts(&s, &[a, b, c]), [[Some(4), Some(4)], [Some(4), None], [None, None]]);
+    s.execute("text.setFormat", &json!({"ids": [a, b, c], "restartNumbering": false, "spaceBefore": 5})).unwrap();
+    assert_eq!(starts(&s, &[a, b, c]), [[None, None]; 3]);
+    // A range that holds the first frame's part of the paragraph but not the second frame's sets the whole paragraph.
+    let at = text(&s, b).find('\n').unwrap() + 1;
+    assert!(at < text(&s, a).len(), "the range is inside the first frame's text");
+    let hanging = |s: &Session| [a, b].map(|id| type_object(s, id).para_at(0).roman_hanging);
+    assert_eq!(hanging(&s), [false, false]);
+    s.execute("text.setFormat", &json!({"ids": [a, b], "start": at, "end": at, "startNumber": 8, "romanHangingPunctuation": true})).unwrap();
+    assert_eq!(starts(&s, &[a, b]), [[Some(8), Some(8)], [Some(8), None]]);
+    assert_eq!(hanging(&s), [true, true]);
+    // One paragraph in three frames, the middle one of which the call leaves out.
+    let story = "aaa bbb ccc ddd ".repeat(20);
+    let d = s.execute("text.create", &json!({"x": 10, "y": 100, "text": story, "size": 12, "area": {"width": 150, "height": 40}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let e = s.execute("text.thread.add", &json!({"from": d, "rect": [10, 200, 150, 40]})).unwrap()["id"].as_u64().unwrap();
+    let f = s.execute("text.thread.add", &json!({"from": e, "rect": [10, 300, 150, 400]})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!([d, e, f].map(|id| type_object(&s, id).first_para_continues), [false, true, true]);
+    s.execute("text.setFormat", &json!({"ids": [d, f], "list": "number", "startNumber": 6})).unwrap();
+    assert_eq!(starts(&s, &[d, e, f]), [[Some(6), Some(6)]; 3]);
+}
+
 /// Kurikaeshi Moji Shori: a frame whose first paragraph continues carries the last character of
 /// that paragraph in the frames before that a repeat mark can stand for, looking past frames that
 /// hold only repeat marks and stopping at the paragraph's start; a frame that starts a paragraph

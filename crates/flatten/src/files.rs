@@ -87,18 +87,17 @@ pub struct Files {
     pub(super) inks_elsewhere: bool,
 }
 
-/// The objects in the opacity masks of `art`, each with the object of `art` that has the mask. A mask on art
-/// of another mask counts for the object that has the outer one.
-fn mask_owners(art: &Node) -> HashMap<NodeId, NodeId> {
-    let mut owners = HashMap::new();
+/// The objects in the opacity masks of `art`, those in the masks of other masks included.
+fn mask_art(art: &Node) -> HashSet<NodeId> {
+    let mut found = HashSet::new();
     art.walk(&mut |n| {
         if let Some(mask) = &n.extras().mask {
             vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |c| {
-                owners.insert(c.id, n.id);
+                found.insert(c.id);
             });
         }
     });
-    owners
+    found
 }
 
 impl Default for Files {
@@ -159,29 +158,27 @@ impl Files {
     }
 
     /// Adds what outlining `strokes`, those of objects in the art `id` of a file, changed about their inks. When
-    /// pages are set, the stroke must show on one of them.
+    /// pages are set, the stroke must show on one of them, and one in an opacity mask, which prints no ink, does not
+    /// count.
     fn note_inks(&mut self, d: &Document, id: NodeId, strokes: Vec<(NodeId, InkNotes)>) {
-        let mut masked = None;
+        let mut in_masks = None;
         for (stroke, inks) in strokes {
             let all = self.inks.and(inks);
             if all == self.inks {
                 continue;
             }
-            let shows = self.pages.as_deref().is_none_or(|pages| {
-                // Art of an opacity mask shows where the object with the mask does.
-                let shown = if d.node(stroke).is_some() {
-                    stroke
-                } else {
-                    let owners = masked.get_or_insert_with(|| d.node(id).map(mask_owners).unwrap_or_default());
-                    owners.get(&stroke).copied().unwrap_or(id)
-                };
-                d.is_visible(shown) && d.node(shown).is_some_and(|n| !OutlineOutput::new(pages, d, shown).misses_with_masks(d, n))
-            });
-            if shows {
-                self.inks = all;
-            } else {
-                self.inks_elsewhere = true;
+            if let Some(pages) = self.pages.as_deref() {
+                let in_art = d.node(stroke).is_some();
+                if !in_art && in_masks.get_or_insert_with(|| d.node(id).map(mask_art).unwrap_or_default()).contains(&stroke) {
+                    continue;
+                }
+                let shown = if in_art { stroke } else { id };
+                if !d.is_visible(shown) || d.node(shown).is_none_or(|n| OutlineOutput::new(pages, d, shown).misses_with_masks(d, n)) {
+                    self.inks_elsewhere = true;
+                    continue;
+                }
             }
+            self.inks = all;
         }
     }
 

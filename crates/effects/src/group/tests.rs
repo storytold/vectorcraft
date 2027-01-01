@@ -195,10 +195,12 @@ fn a_clipping_layer_stops_clipping_when_pathfinder_replaces_its_members() {
         (crate::trap::TRAP, serde_json::json!({}), true),
         ("pathfinder.add", serde_json::json!({}), false),
         ("pathfinder.subtract", serde_json::json!({}), false),
-        ("pathfinder.subtract", serde_json::json!({"afterPaint": 1}), false),
-        ("pathfinder.subtract", serde_json::json!({"afterPaint": -2.5}), false),
-        // After the paint, it leaves the members as they are.
+        ("pathfinder.subtract", serde_json::json!({"afterPaint": 0}), false),
+        ("pathfinder.subtract", serde_json::json!({"afterPaint": "yes"}), false),
+        // After the paint, it leaves the members as they are. A stored number other than 0 counts as `true`.
         ("pathfinder.subtract", after, true),
+        ("pathfinder.subtract", serde_json::json!({"afterPaint": 1}), true),
+        ("pathfinder.subtract", serde_json::json!({"afterPaint": -2.5}), true),
     ] {
         let mut layer = Node::layer(NodeId(10), "Clipping Layer", vectorcraft_doc::LayerColor::Preset(1));
         layer.set_clips(true);
@@ -432,6 +434,9 @@ fn soft_mix_weighs_the_fill_behind_by_the_rate_and_drops_strokes() {
         let mut g = two_overlapping_cmyk_squares();
         g.appearance.effects.push(effect("pathfinder.softMix", serde_json::json!({"mixingRate": rate})));
         assert_near(overlap_cmyk(&g), want, &format!("rate {rate}"));
+        // Text counts as the number it starts with.
+        g.appearance.effects[0].params = serde_json::json!({"mixingRate": format!("{rate} %")});
+        assert_near(overlap_cmyk(&g), want, &format!("rate {rate} as text"));
     }
 }
 

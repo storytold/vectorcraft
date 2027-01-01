@@ -19,7 +19,7 @@ use vectorcraft_doc::slices::SliceArea;
 use vectorcraft_doc::{DocMetadata, Document, Node, NodeId, SliceKind};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
-use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback, without_lobe_fallback};
 use vectorcraft_render::encode::quantize::{self, Dither, Indexed, PaletteOptions, Reduction};
 use vectorcraft_render::encode::web::{self, ColorSort};
 use vectorcraft_render::encode::{gif, jpeg, png};
@@ -759,12 +759,18 @@ pub fn render(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result:
     let drawn = doc.without_template_sublayers();
     let (art, region_warning) = super::rasterfx::with_opened_clip_warning(|| art_measured(&drawn, s));
     let (region, scale) = region_of(&doc, s, art)?;
-    let img = draw_area(&drawn, s, rich_black, (region, scale));
+    let img = draw_area(&mut vectorcraft_render::Renderer::for_pictures(), &drawn, s, rich_black, (region, scale));
     Ok(WebRender { rgba: img.to_straight(), width: img.width, height: img.height, region, scale, art, region_warning })
 }
 
-/// Draw `doc`, which has no template sublayers, as [`render`] does, over a region at a scale ([`region`]).
-fn draw_area(doc: &Document, s: &WebSettings, rich_black: bool, (region, scale): (Rect, f64)) -> vectorcraft_render::Rendered {
+/// Draw `doc`, which has no template sublayers, with `renderer` as [`render`] does, over a region at a scale ([`region`]).
+fn draw_area(
+    renderer: &mut vectorcraft_render::Renderer,
+    doc: &Document,
+    s: &WebSettings,
+    rich_black: bool,
+    (region, scale): (Rect, f64),
+) -> vectorcraft_render::Rendered {
     let filled = (s.clip_to_artboard && s.include_artboard_fill).then(|| doc.with_artboard_fills([s.artboard.unwrap_or(0)])).flatten();
     let doc = filled.as_ref().unwrap_or(doc);
     let page = (doc.setup.background == vectorcraft_doc::Background::White).then_some([255; 4]);
@@ -778,7 +784,7 @@ fn draw_area(doc: &Document, s: &WebSettings, rich_black: bool, (region, scale):
         rich_black,
         ..Default::default()
     };
-    vectorcraft_render::Renderer::new().render_region_with(doc, region, scale, &opts)
+    renderer.render_region_with(doc, region, scale, &opts)
 }
 
 /// One entry of a palette format's colour table.
@@ -1289,6 +1295,8 @@ pub struct WebFile {
     pub whole: bool,
     pub name: String,
     pub bytes: Vec<u8>,
+    /// The written format id, or `"background"` for bytes copied without checking their format.
+    format: &'static str,
 }
 
 /// The files of an export ([`export_files`]).
@@ -1309,14 +1317,15 @@ pub struct WebFiles {
 /// slice (`images/<slice name>.<ext>`), and with HTML output the page (`<stem>.html`, its image and
 /// a copied background file in `images/`). [`WebSettings::output_settings`] gives the image names
 /// (`when` is the date and time their patterns write) and the folder. The page comes first. Without a page, slices
-/// that are all No Image or HTML Text are an error.
+/// that are all No Image or HTML Text are an error. `name` is the document's name in those patterns
+/// and in the names of unnamed slices ([`crate::DocState::title_file_stem`]).
 /// `rich_black` is [`render`]'s.
 pub fn export_files(
     doc: &Document,
     selected: &[NodeId],
     s: &WebSettings,
     rich_black: bool,
-    stem: &str,
+    (name, stem): (&str, &str),
     when: [i64; 6],
 ) -> std::result::Result<WebFiles, String> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
@@ -1330,14 +1339,15 @@ pub fn export_files(
     let r = render(doc, s, rich_black)?;
     let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(|| slice_areas(doc, s, &r));
     let cells = cells(&areas, selected, s, &r)?;
-    let mut names = Names::new(doc, s, when);
+    let mut names = Names::new(name, s, when);
     let mut images = vec![];
     let mut written = vec![];
     // (cell, image file name) for the page.
     let mut placed: Vec<(Option<&Cell>, Option<String>)> = vec![];
+    let format = s.format.ext();
     if cells.is_empty() {
         let name = if html { names.image(stem) } else { format!("{stem}.{}", s.format.ext()) };
-        images.push(WebFile { whole: true, name: name.clone(), bytes: optimize(doc, &r.rgba, r.width, r.height, s)?.bytes });
+        images.push(WebFile { whole: true, name: name.clone(), bytes: optimize(doc, &r.rgba, r.width, r.height, s)?.bytes, format });
         written.push(r.region);
         placed.push((None, Some(name)));
     } else {
@@ -1352,7 +1362,7 @@ pub fn export_files(
             }
             let name = names.slice(doc, c);
             let [x0, y0, x1, y1] = c.px;
-            images.push(WebFile { whole: false, name: name.clone(), bytes: optimize(doc, &crop(&r, c.px), x1 - x0, y1 - y0, s)?.bytes });
+            images.push(WebFile { whole: false, name: name.clone(), bytes: optimize(doc, &crop(&r, c.px), x1 - x0, y1 - y0, s)?.bytes, format });
             written.push(c.area.rect.intersect(r.region));
             placed.push((Some(c), Some(name)));
         }
@@ -1366,11 +1376,11 @@ pub fn export_files(
     if html {
         let copied = background.map(|(name, bytes)| {
             let name = names.background(&name);
-            images.push(WebFile { whole: false, name: name.clone(), bytes });
+            images.push(WebFile { whole: false, name: name.clone(), bytes, format: "background" });
             name
         });
-        let page = Page { stem, size: (r.width, r.height), placed: &placed, background: copied.as_deref() };
-        files.push(WebFile { whole: false, name: format!("{stem}.html"), bytes: page.bytes(doc, s, &mut warnings) });
+        let page = Page { stem, document: name, size: (r.width, r.height), placed: &placed, background: copied.as_deref() };
+        files.push(WebFile { whole: false, name: format!("{stem}.html"), bytes: page.bytes(doc, s, &mut warnings), format: "html" });
     }
     files.extend(images);
     Ok(WebFiles { files, size: (r.width, r.height), drawn: (r.region, r.scale), shown: written, warnings })
@@ -1380,7 +1390,10 @@ pub fn export_files(
 
 /// Encoded output retained by a caller that checks replacement consent at commit time.
 pub struct WebExportFiles {
-    pub files: Vec<(String, Vec<u8>)>,
+    /// Each output path, its bytes and its written format id. Unchecked background bytes use
+    /// `"background"`, which is outside the format registry.
+    pub files: Vec<(String, Vec<u8>, &'static str)>,
+    /// The reply of `document.exportForWeb` once `files` are written.
     pub reply: Value,
 }
 
@@ -1435,10 +1448,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let selected = super::slices::selected_slices(&st.doc, &st.selection);
     let path = str_param(p, "path").filter(|p| !p.trim().is_empty());
+    let name = st.title_file_stem();
     let stem = match path {
         Some(p) => super::fileio::file_stem(p),
         // Without a path the files are named after the title, following Windows' file-naming rules.
-        None => super::fileio::safe_file_name(&super::fileio::file_stem(&st.doc.title)),
+        None => super::fileio::safe_file_name(&name),
     };
     let stem = if stem.trim().is_empty() { "Untitled".to_string() } else { stem };
     // Siblings keep the path's own separators.
@@ -1447,11 +1461,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         settings.output_settings.check_reference(dir).map_err(|e| bad(C, e))?;
     }
     let uncut_before = uncut_strokes();
-    let contours = super::rasterfx::contour_counts();
+    let counts = art_counts();
     let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let (WebFiles { files, size: (width, height), drawn, shown, warnings: page_warnings }, mut warnings) =
-        render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, &stem, when)).map_err(|e| bad(C, e))?;
-    warnings.extend(written_contour_warnings(&st.doc, &settings, rich, drawn, &shown, contours));
+        render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, (&name, &stem), when)).map_err(|e| bad(C, e))?;
+    warnings.extend(written_art_warnings(&st.doc, &settings, rich, drawn, &shown, counts));
     warnings.extend(written_strokes_warning(&st.doc, &shown, uncut_before));
     warnings.extend(long_packet_warning(&st.doc, &settings).filter(|_| !shown.is_empty()));
     let warnings: Vec<String> = warnings.into_iter().map(str::to_string).chain(page_warnings).collect();
@@ -1469,7 +1483,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(slot) = &mut s.web_hand_off {
         let reply = json!({"path": targets.first(), "files": targets, "bytes": total, "width": width, "height": height, "warnings": warnings});
-        *slot = Some(WebExportFiles { files: files.into_iter().zip(targets).map(|(f, path)| (path, f.bytes)).collect(), reply });
+        *slot = Some(WebExportFiles { files: files.into_iter().zip(targets).map(|(f, path)| (path, f.bytes, f.format)).collect(), reply });
         return Ok(Value::Null);
     }
     super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
@@ -1478,14 +1492,16 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(super::fileio::replaces_reply(&replaced));
     }
     let lossy = super::fileio::lossy_source(s.doc()?, p);
-    if let Some(source) = &lossy {
-        super::fileio::check_files_not_lossy_overwrite(source, targets.iter().map(String::as_str), C)?;
-    }
+    let source_for = |f: &WebFile| lossy.clone().map(|source| source.writing(Some(f.format)));
+    files.iter().zip(&targets).try_for_each(|(f, target)| {
+        source_for(f).map_or(Ok(()), |source| super::fileio::check_files_not_lossy_overwrite(&source, [target.as_str()], C))
+    })?;
     let folder = files.iter().find_map(|f| f.name.split_once('/')).map(|(folder, _)| format!("{dir}{folder}"));
     let _images = folder.map(ImagesFolder::make).transpose()?;
     let mut written = vec![];
     for (f, target) in files.iter().zip(targets) {
-        if !super::fileio::write_export_file(&target, &f.bytes, s.replace_check.as_ref(), lossy.as_ref().map(|source| (source, C)))? {
+        let source = source_for(f);
+        if !super::fileio::write_export_file(&target, &f.bytes, s.replace_check.as_ref(), source.as_ref().map(|source| (source, C)))? {
             return Ok(super::fileio::replaces_reply(&[target]));
         }
         written.push(target);
@@ -1517,22 +1533,31 @@ fn written_strokes_warning(doc: &Document, written: &[Rect], before: u64) -> Opt
     super::fileio::uncut_strokes_warning_over(&doc, written, super::fileio::HiddenArtwork::Omitted, before)
 }
 
-/// The warnings for contour gradients drawn with their first stop or at a lower resolution since the
-/// counts were `before`, in the `written` areas of `doc` that the images show. The whole image was
-/// drawn over the region and at the scale `drawn`: where the images show only parts of it, the art
-/// that reaches them is drawn again to tell. Without an image there is none.
-fn written_contour_warnings(
+/// Counts of contour fallbacks and brush pieces refused at the stroke limit.
+fn art_counts() -> ((usize, usize), u64) {
+    (super::rasterfx::contour_counts(), vectorcraft_brush::strokes_cut())
+}
+
+/// The warnings for contour gradients drawn with their first stop or at a lower resolution and for brush
+/// strokes cut at their limit since the counts ([`art_counts`]) were `before`, in the `written` areas of
+/// `doc` that the images show. The whole image was drawn over the region and at the scale `drawn`:
+/// where the images show only parts of it, the art that reaches them is drawn again to tell, for a cut
+/// stroke over no more than those parts. A symbol or group with a raster effect counts whole. Without an
+/// image there is none.
+fn written_art_warnings(
     doc: &Document,
     s: &WebSettings,
     rich_black: bool,
     drawn: (Rect, f64),
     written: &[Rect],
-    before: (usize, usize),
+    (contours, cut_before): ((usize, usize), u64),
 ) -> Vec<&'static str> {
+    use super::rasterfx::{contour_warnings, cut_brush_warning};
+
     if written.is_empty() {
         return vec![];
     }
-    let found: Vec<_> = super::rasterfx::contour_warnings(before).collect();
+    let found: Vec<_> = contour_warnings(contours).chain(cut_brush_warning(cut_before)).collect();
     let (region, scale) = drawn;
     // Slices do not overlap: together they can show all of the image.
     let covered: f64 = written.iter().map(|r| r.intersect(region).area()).sum();
@@ -1542,14 +1567,181 @@ fn written_contour_warnings(
     // A slice ends on a whole pixel.
     let areas: Vec<Rect> = written.iter().map(|r| r.inflate(1.0 / scale, 1.0 / scale)).collect();
     let doc = doc.without_edit_modes();
-    super::fileio::contour_warnings_over(&doc.without_template_sublayers(), &areas, super::fileio::HiddenArtwork::Omitted, |art| {
-        draw_area(art, s, rich_black, drawn);
-        None
+    let doc = &*doc.without_template_sublayers();
+    let mut warnings = vec![];
+    if contour_warnings(contours).next().is_some() {
+        warnings = super::fileio::contour_warnings_over(doc, &areas, super::fileio::HiddenArtwork::Omitted, |art| {
+            draw_area(&mut vectorcraft_render::Renderer::for_pictures(), art, s, rich_black, drawn);
+            None
+        });
+    }
+    if cut_brush_warning(cut_before).is_some() {
+        // Each slice is drawn on its own, which makes no brush art for the strokes off it, those in the
+        // symbols and groups that reach it among them. Together the slices are no larger than the image.
+        let mut renderer = vectorcraft_render::Renderer::for_pictures();
+        let cut_in = |area: &Rect| {
+            let before = vectorcraft_brush::strokes_cut();
+            draw_area(&mut renderer, doc, s, rich_black, (area.intersect(region), scale));
+            cut_brush_warning(before)
+        };
+        warnings.extend(without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| areas.iter().find_map(cut_in))));
+    }
+    warnings
+}
+
+/// A brush stroke cut at its limit is reported for the images that show it: not without an image, and not
+/// for a slice its art does not reach.
+#[cfg(test)]
+#[test]
+fn a_cut_brush_stroke_is_reported_for_the_images_that_show_it() {
+    let doc = Document::new(100.0, 100.0);
+    let region = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let before = art_counts();
+    vectorcraft_brush::restore_strokes_cut(before.1 + 1);
+    let warnings = |written: &[Rect]| written_art_warnings(&doc, &WebSettings::default(), false, (region, 1.0), written, before);
+    assert_eq!(warnings(&[region]), [vectorcraft_brush::STROKE_CUT]);
+    assert_eq!(warnings(&[]), [""; 0]);
+    vectorcraft_brush::restore_strokes_cut(before.1);
+}
+
+/// A page with one brushed line, from x = 10 to 60 along y = 20, whose copies reach the stroke limit.
+#[cfg(test)]
+pub(super) fn scatter_stroke_at_limit() -> Document {
+    use craft_geom::{Anchor, PathData, SubPath, shapes};
+    use vectorcraft_brush::{Brush, BrushKind, DOC_KEY, Scatter, restore_strokes_cut, stroke_pieces, strokes_cut};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, OpacityMask, StrokeLayer};
+
+    let mut doc = Document::new(100.0, 100.0);
+    // Without a stroke the stamp is 1 pt wide, so its copies are 0.2 pt apart: the line has room for 250, the limit for 200.
+    let filled = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut stamp = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), filled);
+    // The unlinked, disabled mask contributes anchors without moving or painting them.
+    let anchors = (0..10_000).map(|i| Anchor::corner((f64::from(i % 100) / 100.0, f64::from(i / 100) / 100.0).into())).collect();
+    let mask = Node::path(NodeId(0), PathData::single(SubPath::new(anchors, false)), Appearance::default_art());
+    stamp.extras_mut().mask = Some(Box::new(OpacityMask { disabled: true, linked: false, ..OpacityMask::new(mask, true) }));
+    let brush = Brush { name: "Scatter".into(), kind: BrushKind::Scatter(Scatter { art: stamp, spacing: (20.0, 20.0), ..Default::default() }) };
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    stroke.brush = Some(brush.name.clone());
+
+    let path = PathData::single(SubPath::new(vec![Anchor::corner((10.0, 20.0).into()), Anchor::corner((60.0, 20.0).into())], false));
+    let before = strokes_cut();
+    stroke_pieces(&doc, &brush, &path.to_bezpath(), &stroke);
+    assert_eq!(strokes_cut() - before, 1, "the stroke reaches its limit");
+    restore_strokes_cut(before);
+    doc.unknown.insert(DOC_KEY.into(), json!([brush]));
+    let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+    let id = doc.alloc_id();
+    doc.insert(Some(doc.layers[0].id), 0, Node::path(id, path, appearance)).unwrap();
+    doc
+}
+
+/// A partial slice reports a brush cut only when its redraw includes the stroke.
+#[cfg(test)]
+#[test]
+fn partial_web_slices_report_only_their_cut_brush_strokes() {
+    use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut};
+
+    let doc = scatter_stroke_at_limit();
+    let region = doc.artboards[0].rect;
+    let before = art_counts();
+    // Stand in for the cut in the initial full draw. Only the upper slice redraws the stroke.
+    restore_strokes_cut(before.1 + 1);
+    let settings = WebSettings::default();
+    let warnings = |slice| written_art_warnings(&doc, &settings, false, (region, 1.0), &[slice], before);
+    assert!(warnings(Rect::new(0.0, 50.0, 100.0, 100.0)).is_empty());
+    assert_eq!(warnings(Rect::new(0.0, 0.0, 100.0, 50.0)), [STROKE_CUT]);
+    restore_strokes_cut(before.1);
+}
+
+/// A slice that shows another object of a symbol does not report the cut brush stroke in it.
+#[cfg(test)]
+#[test]
+fn partial_web_slices_report_only_the_cut_brush_strokes_they_show_of_a_symbol() {
+    use craft_geom::shapes;
+    use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut};
+    use vectorcraft_doc::{Appearance, NodeKind, Symbol};
+
+    // The stroke runs along y = 20.
+    let mut doc = scatter_stroke_at_limit();
+    let line = doc.layers[0].children().unwrap()[0].clone();
+    let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 65.0, 40.0, 85.0)), Appearance::default_art());
+    let art = Arc::new(Node::group(doc.alloc_id(), vec![line, Arc::new(square)]));
+    doc.symbols.push(Symbol { name: "Pair".into(), art, dynamic: false });
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: craft_geom::Affine::IDENTITY });
+    *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = vec![Arc::new(instance)];
+
+    let region = doc.artboards[0].rect;
+    let before = art_counts();
+    // Stand in for the cut in the draw of the whole image.
+    restore_strokes_cut(before.1 + 1);
+    let settings = WebSettings::default();
+    // The lower slices are past the room that drawing leaves around the stroke for its brush art.
+    let (upper, left, right) = (Rect::new(0.0, 0.0, 100.0, 50.0), Rect::new(0.0, 60.0, 50.0, 100.0), Rect::new(50.0, 60.0, 100.0, 100.0));
+    let warnings = |slices: &[Rect]| written_art_warnings(&doc, &settings, false, (region, 1.0), slices, before);
+    assert_eq!([warnings(&[left]), warnings(&[left, right])], [[""; 0]; 2]);
+    assert_eq!([warnings(&[upper]), warnings(&[left, upper])], [[STROKE_CUT]; 2]);
+    restore_strokes_cut(before.1);
+}
+
+/// How often each of two exports in a row reports the cut stroke of [`scatter_stroke_at_limit`], by format.
+/// `art` gives the object that shows the stroke in its place.
+#[cfg(test)]
+fn cut_stroke_reports(art: impl FnOnce(&mut Document, Arc<Node>) -> Node) -> [(&'static str, [usize; 2]); 4] {
+    let mut doc = scatter_stroke_at_limit();
+    let line = doc.layers[0].children().unwrap()[0].clone();
+    let shown = Arc::new(art(&mut doc, line));
+    *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = vec![shown];
+    let mut session = Session::new();
+    session.add_document(doc, None);
+    ["svg", "pdf", "eps", "png"].map(|format| {
+        let reports = [(); 2].map(|()| {
+            let reply = session.execute("document.serialize", &json!({ "format": format })).unwrap();
+            reply["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(vectorcraft_brush::STROKE_CUT)).count()
+        });
+        (format, reports)
     })
 }
 
+/// Each export of a cut brush stroke reports it once, whatever an earlier export of the document kept.
+#[cfg(test)]
+#[test]
+fn each_export_reports_a_cut_brush_stroke_once() {
+    let reports = cut_stroke_reports(|_, line| Arc::unwrap_or_clone(line));
+    assert_eq!(reports, [("svg", [1, 1]), ("pdf", [1, 1]), ("eps", [1, 1]), ("png", [1, 1])]);
+}
+
+/// Each export of a symbol whose art holds a cut brush stroke reports it once.
+#[cfg(test)]
+#[test]
+fn each_export_reports_a_cut_brush_stroke_in_a_symbol_once() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let reports = cut_stroke_reports(|doc, line| {
+        doc.symbols.push(Symbol { name: "Line".into(), art: line, dynamic: false });
+        Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Line".into(), xf: craft_geom::Affine::IDENTITY })
+    });
+    assert_eq!(reports, [("svg", [1, 1]), ("pdf", [1, 1]), ("eps", [1, 1]), ("png", [1, 1])]);
+}
+
+/// Each export of a pattern whose tile holds a cut brush stroke reports it once.
+#[cfg(test)]
+#[test]
+fn each_export_reports_a_cut_brush_stroke_in_a_pattern_tile_once() {
+    use vectorcraft_doc::color::Paint;
+    use vectorcraft_doc::{Appearance, PatternDef};
+
+    let reports = cut_stroke_reports(|doc, line| {
+        let page = doc.artboards[0].rect;
+        doc.patterns.push(PatternDef { tile: page, ..PatternDef::new("Tile", vec![line]) });
+        let fill = Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
+        Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(page), Appearance::basic(fill, Paint::None, 0.0))
+    });
+    assert_eq!(reports, [("svg", [1, 1]), ("pdf", [1, 1]), ("eps", [1, 1]), ("png", [1, 1])]);
+}
+
 /// Collect warnings for missing images, Rasterize resolution, and stroke lobes. The caller adds those for contour
-/// gradients and halftone strokes, which depend on the slices it writes.
+/// gradients, halftone strokes and brush strokes cut at their limit, which depend on the slices it writes.
 fn render_with_warnings<T>(render: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<(T, Vec<&'static str>), String> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
@@ -1618,7 +1810,7 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     let st = s.doc()?;
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
-    let contours = super::rasterfx::contour_counts();
+    let counts = art_counts();
     let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let (r, mut warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;
     let look_up = count_images || slice.is_some();
@@ -1650,7 +1842,7 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
         None => optimize(doc, &r.rgba, r.width, r.height, settings),
     }
     .map_err(|e| bad(cmd, e))?;
-    warnings.extend(written_contour_warnings(doc, settings, rich, (r.region, r.scale), &[written], contours));
+    warnings.extend(written_art_warnings(doc, settings, rich, (r.region, r.scale), &[written], counts));
     warnings.extend(written_strokes_warning(doc, &[written], uncut_before));
     warnings.extend(long_packet_warning(doc, settings));
     Ok(Shown { o, images, warnings })
@@ -1762,7 +1954,7 @@ fn save_color_table(s: &mut Session, p: &Value) -> Result<Value> {
     });
     match path {
         Some(path) => {
-            super::fileio::write_file(&path, &bytes)?;
+            super::fileio::write_data_file(s, &path, &bytes, P)?;
             out["path"] = json!(path);
         }
         None => out["dataBase64"] = json!(vectorcraft_format::base64_encode(&bytes)),
@@ -2064,7 +2256,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
-    let contours = super::rasterfx::contour_counts();
+    let counts = art_counts();
     let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let (r, mut warnings) = render_with_warnings(|| render(doc, &settings, rich)).map_err(|e| bad(O, e))?;
     let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(|| slice_areas(doc, &settings, &r));
@@ -2083,7 +2275,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     };
     warnings.extend(r.region_warning.or(slice_warning.filter(|_| picked.iter().any(|c| c.area.id.is_none()))));
     let written: Vec<Rect> = if cells.is_empty() { vec![r.region] } else { picked.iter().map(|c| c.area.rect.intersect(r.region)).collect() };
-    warnings.extend(written_contour_warnings(doc, &settings, rich, (r.region, r.scale), &written, contours));
+    warnings.extend(written_art_warnings(doc, &settings, rich, (r.region, r.scale), &written, counts));
     warnings.extend(written_strokes_warning(doc, &written, uncut_before));
     let files: Vec<[u32; 4]> = if cells.is_empty() { vec![[0, 0, r.width, r.height]] } else { picked.iter().map(|c| c.px).collect() };
     let fit = optimize_to_size(doc, &r, &files, &settings, start, scope == "eachSlice", target).map_err(|e| bad(O, e))?;

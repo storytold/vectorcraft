@@ -249,6 +249,7 @@ fn view_params(edited: &CanvasView, region: DRect, print: Option<f64>, ui_scalin
     json!({"zoom": crate::state::zoom_display_percent(zoom, print), "center": [edited.center.x + region.x0, edited.center.y + region.y0]})
 }
 
+/// Draws the Navigator panel with a document preview and the current canvas viewport.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(st) = app.session.active() else {
         super::empty_state(ui, "dc-navigator", tl!("No document"), tl!("Open a document to navigate it."));
@@ -288,6 +289,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .proxy(proxy_color(options))
         .preview(NavigatorPreview::Paint(paint))
         .show(ui);
+    crate::graphics::note_drawing(ui.ctx(), out.response.id);
     if let Some(edited) = out.view.value()
         && *edited != given
     {

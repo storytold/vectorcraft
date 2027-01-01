@@ -78,6 +78,42 @@ fn live_art_in_tiles_and_masks_is_written_as_it_draws() {
     }
 }
 
+/// The live effects in a brush's art are written, in a PDF file and in a print job, as what they draw in
+/// each copy the brush makes: as in the document that holds those copies as objects.
+#[test]
+fn live_art_in_brushes_is_written_as_it_draws() {
+    use vectorcraft_testkit::fixtures::{brushed, live_brush_art, path_lines};
+    let printed = |d: &Document| {
+        let opts = PrintOptions { created: Some(0), uncompressed: true, ..Default::default() };
+        String::from_utf8_lossy(&print(d, &opts).unwrap().bytes).into_owned()
+    };
+    for (what, art) in live_brush_art() {
+        for (kind, live, pieces) in brushed(&art) {
+            let (file, want) = (super::uncompressed(&live), super::uncompressed(&pieces));
+            assert!(!path_lines(&want).is_empty(), "{what} in a {kind} brush");
+            assert_eq!(path_lines(&file), path_lines(&want), "{what} in a {kind} brush: the PDF file");
+            assert_eq!(path_lines(&printed(&live)), path_lines(&printed(&pieces)), "{what} in a {kind} brush: the print job");
+        }
+    }
+}
+
+/// Brush art that reaches the page only by its live effects is written, though its path and the art
+/// without them lie off the page. The page isn't blank, and a print job that ignores artboards has room
+/// for that art.
+#[test]
+fn live_effects_bring_brush_art_onto_the_page() {
+    use vectorcraft_testkit::fixtures::{brushed_from_off_the_page, path_lines};
+    for (kind, live, pieces) in brushed_from_off_the_page() {
+        let (file, want) = (super::uncompressed(&live), super::uncompressed(&pieces));
+        assert!(!path_lines(&want).is_empty(), "{kind}");
+        assert_eq!(path_lines(&file), path_lines(&want), "{kind}");
+        let regions = |settings: serde_json::Value| crate::print::print_regions(&live, &serde_json::from_value(settings).unwrap()).unwrap();
+        assert_eq!(regions(serde_json::json!({"skipBlank": true})).len(), 1, "{kind}");
+        let [(None, all)] = regions(serde_json::json!({"artboards": "ignore"}))[..] else { panic!("{kind}: one page") };
+        assert!(all.x1 > 0.0 && all.x0 < -120.0, "{kind}: {all:?}");
+    }
+}
+
 /// Crop Marks on a type frame that nothing paints are written around the frame, behind type that clips
 /// and behind type that does not. A hidden effect writes none.
 #[test]

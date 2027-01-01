@@ -31,7 +31,7 @@ use vectorcraft_doc::{NodeId, Selection};
 use super::{FEEDBACK, anchor_in, curvature_spline, editable_paths, end_handle, segment_in, smooth_handles};
 use crate::guides::{DrawSnap, Leave, Targets};
 use crate::select::past_mark;
-use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
+use crate::{Action, ContinuedEnd, Cursor, DrawingSelection, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
 /// The command that edits a selected path.
 const EDIT: &str = "path.curvatureEdit";
@@ -1084,6 +1084,14 @@ impl Tool for CurvatureTool {
         }
         let end = || anchor_in(cx, editable_paths(cx), p, tol).map(|(id, ..)| id);
         crate::pen::placed_or_continued(self.cursor(cx, p, mods), snapped, || if mods.alt { end() } else { None })
+    }
+    /// The draft continues from its last anchor. Outside a draft, it continues from the selected end.
+    fn continued_end(&self, cx: &ToolContext) -> Option<ContinuedEnd> {
+        if let Some(drawing) = self.drawing(cx) {
+            let &(other, _) = drawing.pts.first()?;
+            return (!drawing.closed).then_some(ContinuedEnd { path: drawing.id, subpath: 0, other });
+        }
+        current_end(cx).map(|end| ContinuedEnd { path: end.id, subpath: end.si, other: end.other })
     }
     fn hover_ended(&mut self, _cx: &ToolContext) {
         if self.drag.is_none() {

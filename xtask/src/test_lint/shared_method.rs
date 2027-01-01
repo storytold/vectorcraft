@@ -228,7 +228,7 @@ const ROWS: &[Row] = &[
             },
             Keep {
                 file: "crates/engine/src/cmd/fileio/svg.rs",
-                function: "padding_sources_report_outline",
+                function: "padding_sources_report_warning",
                 why: "the copy is searched for warnings",
             },
         ],
@@ -718,7 +718,7 @@ const REID_KEEPS: &[Keep] = &[
     Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "clip_around_templates", why: "it copies one clipping path" },
     Keep {
         file: "crates/engine/src/cmd/fileio/legacy_ai/symbols.rs",
-        function: "Placer::art_of",
+        function: "Placer::copy_art",
         why: "the older file that it writes has no connectors",
     },
     Keep {

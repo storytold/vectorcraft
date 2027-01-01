@@ -155,7 +155,7 @@ pub const PATHFINDER_PARAMS_DOC: &str = concat!(
 pub const SOFT_MIX_PARAMS_DOC: &str = concat!(
     "{mixingRate?: 1..100 % (50), ",
     options_doc!(),
-    "} mix the fills of overlapping members: the front one counts in full, and each one behind it mixingRate times as much as the one in front of it, so 100 % gives their average; RGB fills mix as RGB, grays as gray, and others as CMYK",
+    ", afterPaint?: bool (false; kept as given, as for the other Pathfinder effects, but Soft Mix ignores it)} mix the fills of overlapping members: the front one counts in full, and each one behind it mixingRate times as much as the one in front of it, so 100 % gives their average; RGB fills mix as RGB, grays as gray, and others as CMYK",
     members_doc!()
 );
 
@@ -706,7 +706,7 @@ fn placed_graphics(doc: &Document, t: &TextObject) -> Vec<String> {
         return vec![];
     }
     let t = doc.inline_resolved(t);
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let layout = vectorcraft_text::laid_out(&t);
     layout.inlines.iter().filter_map(|i| Some(t.runs.get(i.run)?.inline.as_ref()?.symbol.clone())).collect()
 }
 
@@ -3982,7 +3982,7 @@ fn tidied(path: PathData, options: &PathfinderEffectOptions) -> PathData {
 }
 
 fn mixing_rate(params: &Value) -> f64 {
-    params.get("mixingRate").and_then(|v| v.as_f64()).filter(|r| r.is_finite() && *r > 0.0 && *r <= 100.0).map(|r| r / 100.0).unwrap_or(0.5)
+    crate::util::number(params, "mixingRate").filter(|r| *r > 0.0 && *r <= 100.0).map_or(0.5, |r| r / 100.0)
 }
 
 fn fill_cmyk(src: &Node) -> Option<[f32; 4]> {

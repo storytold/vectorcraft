@@ -119,6 +119,12 @@ pub(in super::super) fn on_header_artboard(page: &mut Imported, ps: &[u8], space
 /// Most bytes of ink names that [`restore_ink_names`] gives a page's colors: each holds a copy.
 const MAX_RESTORED_NAMES: usize = 256 << 20;
 
+/// The warning when spot inks may keep names that the file's page shortens ([`restore_page_ink_names`]).
+pub(super) const INK_NAMES_SHORT: &str = "some spot inks may keep their shortened names: not all custom colors of the file could be read";
+
+/// The warning when colors lose the link to their ink ([`restore_ink_names`]).
+pub(super) const INK_LINKS_LOST: &str = "some colors lost the link to their spot ink: the ink names take too much memory";
+
 /// Give the spot inks of `page`, whose names the file's page shortens to `limit`, the full names the
 /// private data `data` has for them ([`restore_ink_names`]). If the custom color list fills up or a
 /// name cannot be read, the inks keep their names and a warning appears if a spot ink's name may be
@@ -130,7 +136,7 @@ fn restore_page_ink_names(page: &mut Imported, data: &[u8], names: ai::NameEncod
     if let Some(inks) = ai::shortened_inks(data, names, limit) {
         restore_ink_names(page, &inks, MAX_RESTORED_NAMES);
     } else {
-        page.warnings.push("some spot inks may keep their shortened names: not all custom colors of the file could be read".into());
+        page.warnings.push(INK_NAMES_SHORT.into());
     }
 }
 
@@ -175,7 +181,7 @@ fn restore_ink_names(page: &mut Imported, inks: &HashMap<String, String>, mut ro
         vectorcraft_doc::swatches::map_shared_solid_paints(stroke, &mut restore);
     }
     if lost_links {
-        page.warnings.push("some colors lost the link to their spot ink: the ink names take too much memory".into());
+        page.warnings.push(INK_LINKS_LOST.into());
     }
 }
 
@@ -375,7 +381,8 @@ pub fn layered_ai_with_mismatch(
         warnings
     };
     let AiLayers { data, structure, alone, mut text, page_widths, page_frame, pdf_trim, pdf_part } = layers;
-    let PdfPart { srgb_but, art_pages } = *pdf_part;
+    let PdfPart { srgb_but, art_pages, page_units } = *pdf_part;
+    let units = if page_units.is_empty() { std::slice::from_ref(&unit) } else { &page_units };
     let (page, bounding_source) = match page_frame {
         AiPageFrame::Artboard => (Page::Artboard, None),
         AiPageFrame::BoundingBox(source) => (Page::Artboard, Some(source)),
@@ -392,6 +399,7 @@ pub fn layered_ai_with_mismatch(
     let (visible, warnings) = with_ink_names(visible, warnings, &data, names);
     if !has_layers(&data) {
         let (mut visible, mut warnings) = (visible, warnings);
+        recover_type_sizes(&mut visible, &mut text, &data, &page_widths, units);
         let (boards, active) = ai::artboards(&data, &mut ai::Names::default());
         if board_scale(&boards, &visible, unit).is_some() {
             visible.opened_artboard = active_page(active, &visible);
@@ -413,6 +421,7 @@ pub fn layered_ai_with_mismatch(
     let from_pdf_part = |mut visible: Document, mut warnings: Vec<String>, text: &mut ReadText, why: &str, layers_read: bool| {
         #[cfg(test)]
         PDF_PART_RECOVERIES.with(|count| count.set(count.get() + 1));
+        recover_type_sizes(&mut visible, text, &data, &page_widths, units);
         // The editing data's layers and locks, read again only here (and only when its layers could be
         // read): the layers read below are spent on the editable document, which most files open as. The
         // pages are still in a row, where none lies over another: the artboards may overlap.
@@ -583,6 +592,15 @@ pub fn layered_ai_with_mismatch(
             let (doc, notes, read) = from_pdf_part(visible, warnings, &mut text, &why, layers_read)?;
             Ok((doc, notes, read, visual_mismatch))
         }
+    }
+}
+
+/// Recovers font sizes and character scales from the editing data using the PDF part's page units.
+fn recover_type_sizes(visible: &mut Document, text: &mut ReadText, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths, units: &[f64]) {
+    if crate::holds_sized_type(visible)
+        && let Some(texts) = text.texts(data, page_widths)
+    {
+        texts.recover_page_sizes(visible, units);
     }
 }
 
@@ -927,6 +945,8 @@ struct PdfPart {
     srgb_but: Option<(vectorcraft_pdf::RgbNumbers, Option<Box<Document>>)>,
     /// The page that drew each of its objects ([`AiLayers::with_art_pages`]).
     art_pages: vectorcraft_pdf::ArtPages,
+    /// The units of its pages ([`AiLayers::with_page_units`]), empty when they aren't known.
+    page_units: Vec<f64>,
 }
 
 struct AlonePageFrames {
@@ -1033,7 +1053,15 @@ impl AiLayers {
         if let Some(Ok(structure)) = &mut self.structure {
             structure.page_widths = page_widths.clone();
         }
-        Self { page_widths, text: Box::default(), ..self }
+        self.page_widths = page_widths;
+        self.text = Box::default();
+        self
+    }
+
+    /// Sets the user-space units in points for text size recovery from the PDF pages.
+    pub fn with_page_units(mut self, page_units: Vec<f64>) -> Self {
+        self.pdf_part.page_units = page_units;
+        self
     }
 }
 

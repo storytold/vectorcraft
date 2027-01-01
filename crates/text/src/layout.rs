@@ -37,6 +37,7 @@ mod shaped;
 mod vertical;
 mod warichu;
 
+pub use bidi::MirroredBytes;
 pub(crate) use bidi::{is_rtl, para_bidi, starts_bidi};
 pub(crate) use breaking::is_hanging_punctuation;
 use breaking::tab_advance;
@@ -271,6 +272,27 @@ struct Ctx<'a> {
     out: TextLayout,
 }
 
+/// The stretches of paragraph `r` of the text set in `runs` whose characters have a Character Direction, as
+/// byte ranges from `r.start` with their direction, in order; neighboring runs of one direction make one
+/// stretch.
+fn char_directions(runs: &[(Range<usize>, &CharStyle)], r: &Range<usize>) -> Vec<(Range<usize>, ParaDirection)> {
+    let mut out: Vec<(Range<usize>, ParaDirection)> = Vec::new();
+    // Only the paragraph's own runs (they are in order), not every run of the text.
+    let first = runs.partition_point(|(rr, _)| rr.end <= r.start);
+    for (rr, st) in runs.iter().skip(first).take_while(|(rr, _)| rr.start < r.end) {
+        #[cfg(test)]
+        count_paragraph_run();
+        let (a, b) = (rr.start.max(r.start), rr.end.min(r.end));
+        let Some(d) = st.char_direction.filter(|_| a < b) else { continue };
+        let (a, b) = (a - r.start, b - r.start);
+        match out.last_mut() {
+            Some((prev, pd)) if *pd == d && prev.end == a => prev.end = b,
+            _ => out.push((a..b, d)),
+        }
+    }
+    out
+}
+
 impl Ctx<'_> {
     /// The index of the run whose style [`Self::style_at`] gives for byte `b`; `None` without runs.
     fn run_at(&self, b: usize) -> Option<usize> {
@@ -304,25 +326,9 @@ impl Ctx<'_> {
         }
     }
 
-    /// The stretches of paragraph `r` whose characters have a Character Direction, as byte ranges
-    /// from `r.start` with their direction, in order; neighboring runs of one direction make one
-    /// stretch.
+    /// [`char_directions`] of paragraph `r`.
     fn char_directions(&self, r: &Range<usize>) -> Vec<(Range<usize>, ParaDirection)> {
-        let mut out: Vec<(Range<usize>, ParaDirection)> = Vec::new();
-        // Only the paragraph's own runs (they are in order), not every run of the text.
-        let first = self.runs.partition_point(|(rr, _)| rr.end <= r.start);
-        for (rr, st) in self.runs.iter().skip(first).take_while(|(rr, _)| rr.start < r.end) {
-            #[cfg(test)]
-            count_paragraph_run();
-            let (a, b) = (rr.start.max(r.start), rr.end.min(r.end));
-            let Some(d) = st.char_direction.filter(|_| a < b) else { continue };
-            let (a, b) = (a - r.start, b - r.start);
-            match out.last_mut() {
-                Some((prev, pd)) if *pd == d && prev.end == a => prev.end = b,
-                _ => out.push((a..b, d)),
-            }
-        }
-        out
+        char_directions(&self.runs, r)
     }
 
     /// Set the Greek glyphs `v` of paragraph `r` to break at the polytonic patterns when the paragraph

@@ -6,6 +6,7 @@ pub(crate) use vectorcraft_engine_test_support::{
 
 mod action_art;
 mod anchor_edit_work;
+mod artboard_again;
 mod bboxrotate;
 mod bend_near_pointer;
 mod blendfidelity;
@@ -29,6 +30,7 @@ mod draw_from_path_ends;
 mod ease_arc_ends;
 mod fill_area;
 mod guide_clipboard;
+mod guide_grid;
 mod interpolate_handles;
 mod intertwine;
 mod keep_handle_angles;
@@ -81,6 +83,7 @@ mod stored_path;
 mod tangent_line;
 mod targeting;
 mod three_point_arc;
+mod transform_again_batch;
 mod transform_again_history;
 mod turnedkeys;
 mod ungroup_keeps_clips;

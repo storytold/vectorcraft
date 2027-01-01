@@ -207,8 +207,8 @@ mod raster;
 mod trace;
 mod types;
 
+pub(crate) use art::{IN_PLACED_EPS, join_and, linked_content_key};
 use art::{included_document, preview_png};
-pub(crate) use art::{join_and, linked_content_key};
 pub(crate) use containers::{GROUP_CLIPS_NOT_JOINED, GROUP_FILLS_CUT, PATH_EFFECTS_LEFT_OUT, with_parts};
 #[cfg(test)]
 pub(crate) use containers::{GROUPED_TYPE_TAGS, SHARED_TYPE_ASSET, WRAPAROUND_PAINT_CLIP, WRAPAROUND_PATH_PAINT_CUT, WRAPAROUND_TRANSPARENCY};
@@ -221,12 +221,13 @@ use graph::Graph;
 pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
 pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, kept_looks, legacy_data_lines};
-pub(crate) use legacy_text::{FONT_NAMES_CUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_CUT, TYPE_MASK_LEFT_OUT, font_name};
+#[cfg(test)]
+pub(crate) use legacy_text::TYPE_CUT;
+pub(crate) use legacy_text::{FONT_NAMES_CUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, font_name};
 #[cfg(test)]
 pub(crate) use masks::PER_LAYER;
 #[cfg(test)]
 pub(crate) use on_path::on_path_measured;
-#[cfg(any(test, feature = "work-count"))]
 pub use ops::MAX_OUTLINE_LINES;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
@@ -237,15 +238,17 @@ pub use ops::{
     MAX_FILE_LOOK_PAIRS, ParsedStyle, measure_with_strokes, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient,
     parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style, read_style_list, reshapes_whole,
 };
-pub use ops::{compared_in_mask, outlines_countable};
+pub use ops::{compared_in_mask, effects_countable, outlines_countable};
 pub(crate) use ops::{mask_for_look, put_mask, show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
+#[cfg(test)]
+pub(crate) use types::DEFINITIONS_LEFT_OUT;
 pub(crate) use types::MAX_PLACED_ELSEWHERE;
 pub use types::MAX_SIDE as MAX_AI_ART_COORD;
 pub(crate) use types::default_black;
-pub(crate) use types::{APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, STYLES_PAST_LIMIT, TYPE_STYLE_UNREAD};
+pub(crate) use types::{APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, STYLES_PAST_LIMIT, TYPE_STYLE_UNREAD};
 pub use types::{BLEND_BUDGET, MAX_NODES, MAX_PATTERNS};
 use types::{
     BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, LockOrigins, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope,
@@ -262,6 +265,62 @@ pub(super) use types::{blend_mode, blend_name};
 
 #[path = "legacy_text.rs"]
 mod legacy_text;
+
+/// What the notes of this reader start with that say something of the file is left out or opens changed, besides
+/// those that [`crate::is_loss`] names on their own.
+pub(crate) const READ_LOSSES: [&str; 37] = [
+    art::IMAGE_CUT_SHORT,
+    art::IMAGE_REDUCED,
+    art::MESH_LINKS_LIMIT,
+    assets::CUT,
+    containers::GROUP_EFFECTS_NOT_COPIED,
+    containers::GROUP_NOT_CLIPPED,
+    containers::GROUPED_TYPE_TAGS,
+    containers::PATHS_NOT_CLIPPED,
+    containers::SYMBOL_FRAME_PATTERN,
+    containers::TYPE_UNCLIPPED,
+    containers::WRAPAROUND_PAINT_CLIP,
+    containers::WRAPAROUND_PATH_PAINT_CUT,
+    directives::DEEP_TILE_NOT_CLIPPED,
+    directives::TILE_NOT_CLIPPED,
+    document::BINDINGS_UNREAD,
+    document::TYPED_TILES_LEFT_OUT,
+    document::VARIABLES_UNREAD,
+    legacy_object::LEGACY_MASK_LEFT_OUT,
+    legacy_object::LEGACY_TEXT_LEFT_OUT,
+    legacy_text::DIRECTION_CHANGE_LEFT_OUT,
+    legacy_text::JAPANESE_LAYOUT_LEFT_OUT,
+    legacy_text::LINE_BREAKING_LEFT_OUT,
+    legacy_text::LINKED_AREAS_LEFT_OUT,
+    legacy_text::MASK_NOT_CLIPPED,
+    legacy_text::STYLES_LEFT_OUT,
+    legacy_text::TABS_LEFT_OUT,
+    legacy_text::TYPE_CUT,
+    legacy_text::TYPE_PATH_PATTERN_LEFT_OUT,
+    legacy_text::TYPE_PATTERN_BLACK,
+    legacy_text::UNREAD_MASK_NOT_CLIPPED,
+    types::DEFINITIONS_LEFT_OUT,
+    types::GRAPH_PATTERN_UNREAD,
+    types::GRAPH_PLAIN,
+    types::IMAGE_TOO_LARGE,
+    types::IMAGE_UNREAD,
+    types::NON_NATIVE_ART_UNREAD,
+    types::STYLES_UNREAD,
+];
+
+/// What the notes of objects that came in as the art the file draws of them start with. They are losses for the
+/// file's own objects ([`crate::is_loss`]), not for those of a file it places, whose bytes the document keeps.
+pub(crate) const DRAWN_NOTES: [&str; 8] = [
+    document::DRAWN_LOOKS,
+    graph::DRAWN,
+    live_paint::DRAWN,
+    trace::DRAWN,
+    super::blend::DRAWN,
+    super::envelope::DRAWN,
+    super::envelope::MASKED_LOOKS_DRAWN,
+    super::envelope::TYPE_DRAWN,
+];
+
 #[cfg(test)]
 pub(crate) use legacy_text::UNREAD_MASK_NOT_CLIPPED;
 
@@ -1123,6 +1182,9 @@ struct Reader<'a> {
     mask_tail: bool,
     /// The images whose alpha channel became their opacity mask.
     alpha_masked: HashSet<NodeId>,
+    /// The images with a Warp or Transforms whose drawn look holds their shadows, glows, feathers and
+    /// blurs too.
+    shadows_in_look: HashSet<NodeId>,
     nodes: usize,
     /// How many `nodes` there may be.
     node_room: types::NodeRoom,
@@ -1866,6 +1928,7 @@ impl<'a> Reader<'a> {
             image_tail: false,
             mask_tail: false,
             alpha_masked: HashSet::new(),
+            shadows_in_look: HashSet::new(),
             nodes: 0,
             node_room,
             unsupported: BTreeSet::new(),
