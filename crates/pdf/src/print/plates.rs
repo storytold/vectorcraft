@@ -285,7 +285,7 @@ fn postscript_preserves_image_plates(doc: &Document, set: &PrintSettings, blob: 
             doc.color_mode == ColorMode::Cmyk
                 && set.graphics.postscript == PostScriptLevel::Three
                 && blob.spot_plates().iter().any(|(name, _)| spot_color(doc, name).is_some())
-                && blob.try_separated().is_ok_and(|plates| plates.is_some_and(|plates| plates.device_n_spots(doc).is_some()))
+                && blob.separated_cancellable().is_ok_and(|plates| plates.is_some_and(|plates| plates.device_n_spots(doc).is_some()))
         }
         OutputMode::Separations => false,
     }

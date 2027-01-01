@@ -25908,7 +25908,8 @@ over them (`null` keeps a value). `list_commands` with filter `print.setup` docu
   image's. The profile of an image in an opacity mask counts on the PDF page of `inRipSeparations`, and in PostScript
   when an RGB document shows the image in that profile. A PSD image whose plates PostScript prints as they are gives no
   such warning. A job that prints only spot plates in `separations` gives none of these warnings. `print.preview` gives
-  the same ones, except those for the images of a composite PDF, which come with the job.
+  the same ones, except those for the images of a composite PDF, which come with the job. It also names the profiles of
+  images that a PostScript job flattens with transparent art or an opacity mask, which the job itself does not.
 - `output.mode: "inRipSeparations"` leaves the plates to the output device, as Mode's In-RIP Separations does in
   [Print color separations](https://helpx.adobe.com/illustrator/desktop/save-and-export/export-files-to-different-formats/print-color-separations.html),
   and needs a PostScript device or file. Each sheet is one composite page in CMYK and the spot inks that print as spot
