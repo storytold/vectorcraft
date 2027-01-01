@@ -808,6 +808,41 @@ fn a_ligature_takes_the_feature_of_the_version_that_a_later_glyph_tells() {
     assert_version_comes_back(FAMILY, ["Version 2.000", "Version 1.000"], "qxa", "ss01");
 }
 
+/// A vertical form chosen in level type opens in the version of its font that a later glyph tells, as the glyph that
+/// has its outline there, where the version of the family and style gives another glyph with that outline.
+#[test]
+fn a_chosen_vertical_form_opens_in_the_version_that_a_later_glyph_tells() {
+    use crate::import_forms::LOST_FORMS_NOTE;
+    use vectorcraft_text::test_fonts::{Substitution, source_sans_gid, vertical_punctuation_font, with_features};
+    const FAMILY: &str = "Mark Versiontest Sans";
+    // The Latin and the Cyrillic o are two glyphs with one outline.
+    const FORMS: [char; 2] = ['o', '\u{43E}'];
+    let base = vertical_punctuation_font(false).unwrap();
+    let db = FontDb::global();
+    // Only the second version draws an L as a C.
+    let features: [&[(&[u8; 4], &[u16])]; 2] = [&[(b"vert", &[0])], &[(b"calt", &[1]), (b"vert", &[0])]];
+    for ((version, form), features) in ["Version 1.000", "Version 2.000"].into_iter().zip(FORMS).zip(features) {
+        let names = (FAMILY, "Regular", version, "MarkVersiontestSans-Regular");
+        let lookups = [Substitution::Single(&[('!', form)]), Substitution::Single(&[('L', 'C')])];
+        db.add_font(with_features(&base, names, features, &lookups).unwrap());
+    }
+    let named = db.face(FAMILY, "Regular").unwrap();
+    assert_eq!(named.version, "Version 1.000", "the version of the family and style");
+    let face = db.versions(&named).into_iter().find(|face| face.version == "Version 2.000").unwrap();
+    let [mark, letter] = [FORMS[1], 'C'].map(|c| u32::from(source_sans_gid(c).unwrap()));
+    let plain = CharStyle { font_family: FAMILY.into(), font_version: Some(face.version.clone()), ..style(24.0) };
+    let chosen = CharStyle { glyph_alternate: Some(face.choice('！', mark)), ..plain.clone() };
+    let mut t = TextObject::point(Point::new(20.0, 80.0), "", plain.clone());
+    t.runs = vec![TextRun::new("！", chosen), TextRun::new("L", plain)];
+    let d = doc(vec![t]);
+    let drawn: Vec<(u32, u32)> = drawn_glyphs(&d).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(drawn, [mark, letter].map(|glyph| (face.id(), glyph)));
+    let report = import_with_report(&pdf(&d, false).bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+    assert_eq!(texts(&report.document), ["！L"]);
+    assert_same_glyphs(&d, &report.document, "a chosen vertical form of another version");
+    assert!(!report.warnings.iter().any(|note| note == LOST_FORMS_NOTE), "{:?}", report.warnings);
+}
+
 /// A form that no OpenType feature of a character style gives, such as the small capital of a capital,
 /// opens as the glyph chosen for its character, each in a run of its own.
 #[test]
