@@ -3,8 +3,9 @@
 //!
 //! Brush definitions live in the document under `Document::unknown["brushes"]` (a JSON array of
 //! [`Brush`]). A document without that key uses the default library ([`defaults`]); the first
-//! edit to the library materialises the full list into the document. Strokes refer to brushes by
-//! name (`StrokeLayer::brush`).
+//! edit to the library materialises the full list into the document. What this version can't read
+//! of the array stays in it when the library changes ([`store`], [`update_entry`]). Strokes refer to
+//! brushes by name (`StrokeLayer::brush`).
 //!
 //! [`stroke_pieces`] is the single source of brush geometry: the renderer paints the pieces it
 //! returns (caching them per node) and `object.expandBrush` inserts them as real objects.
@@ -14,11 +15,13 @@
 mod calli;
 mod colorize;
 mod defaults;
+mod entries;
 mod reach;
 pub mod stored_art;
 pub mod track;
 mod type_boxes;
 mod warp;
+pub use entries::{MadeFrom, stored_names, update_entry};
 pub use reach::{
     Room, draws_with_brush, edge_reach, instance_edge_reach, instance_reach, largest_copy, reach, reach_inside, reach_within, room, room_along,
 };
@@ -847,6 +850,20 @@ impl Brush {
         }
     }
 
+    /// [`Self::art`], each with the field of the brush's stored entry that holds it.
+    pub fn art_fields(&self) -> Vec<(&'static str, &Node)> {
+        const TILES: [&str; 5] = ["side", "outer_corner", "inner_corner", "start", "end"];
+        let pattern = matches!(self.kind, BrushKind::Pattern(_));
+        self.numbered_art().into_iter().map(|(tile, art)| (if pattern { TILES[tile] } else { "art" }, art)).collect()
+    }
+
+    /// The fields ([`Self::art_fields`]) where this brush has other art than `was`, or art that `was` doesn't
+    /// have.
+    pub fn new_art(&self, was: &Brush) -> Vec<&'static str> {
+        let had = was.art_fields();
+        self.art_fields().into_iter().filter(|art| !had.contains(art)).map(|(field, _)| field).collect()
+    }
+
     /// The numbered brush tiles that `stroke` of `n` can draw. For a Pattern brush, `path` supplies
     /// the outline when the stroke's path is drawn as stored. Closed paths use no start or end tiles,
     /// and paths without corners use no corner tiles. All tiles count when no path is supplied,
@@ -1652,8 +1669,7 @@ fn file_brushes(
 /// Strokes that use a placed file's brush reserve no name in the document.
 fn names_in_use(doc: &Document, library: &[Brush]) -> std::collections::HashSet<String> {
     let mut names: std::collections::HashSet<String> = library.iter().map(|b| b.name.clone()).collect();
-    let stored = doc.unknown.get(DOC_KEY).and_then(serde_json::Value::as_array).into_iter().flatten();
-    names.extend(stored.filter_map(|entry| Some(entry.get("name")?.as_str()?.to_owned())));
+    names.extend(stored_names(doc).map(str::to_owned));
     for root in doc.art_roots().map(Arc::as_ref).chain(library.iter().flat_map(Brush::art)) {
         vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
             names.extend(brushed_strokes(n).filter(|stroke| stroke.brush_placement.is_none()).filter_map(|stroke| stroke.brush.clone()));
@@ -1885,9 +1901,7 @@ fn as_drawn(doc: &Document, mut brush: Brush) -> Brush {
 /// ranges; see [`Brush::from_json`]). A name that repeats is kept by its first brush, and each
 /// later brush of that name is numbered ([`number_repeated_names`]).
 pub fn parse_library(v: &serde_json::Value) -> Vec<Brush> {
-    let mut lib: Vec<_> = parse_library_entries(v).map(|(brush, _)| brush).collect();
-    number_repeated_names(&mut lib);
-    lib
+    parse_library_with_slots(v).0
 }
 
 /// The parsed brushes and their original array positions.
@@ -1903,7 +1917,8 @@ fn parse_library_entries(v: &serde_json::Value) -> impl Iterator<Item = (Brush, 
 
 /// Renames the second and later brushes of each repeated name in `lib` to the first "Name 2",
 /// "Name 3"… that no brush in `lib` has. The first brush of a name keeps it, so a stroke that names
-/// it draws the brush [`find`] gave it before.
+/// it draws the brush [`find`] gave it before. An entry that can't be read as a brush takes no
+/// number, since the strokes of stored documents name the brushes by these numbers.
 fn number_repeated_names(lib: &mut [Brush]) {
     let mut seen = std::collections::HashSet::new();
     if lib.iter().all(|b| seen.insert(b.name.as_str())) {
@@ -1936,22 +1951,34 @@ pub fn art_json(mut art: Node) -> serde_json::Value {
     serde_json::to_value(&art).unwrap_or_default()
 }
 
-/// `brushes` as a document stores them: with the clipping path of each clip in their art first.
-fn to_store(brushes: &[Brush]) -> Vec<Brush> {
-    let mut stored = brushes.to_vec();
-    for art in stored.iter_mut().flat_map(Brush::art_mut) {
+/// `brush` as a document stores it: with the clipping path of each clip in its art first.
+fn stored_form(brush: &Brush) -> serde_json::Value {
+    let mut stored = brush.clone();
+    for art in stored.art_mut() {
         art.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
     }
-    stored
+    serde_json::to_value(&stored).unwrap_or_default()
 }
 
-/// Store `lib` as the document's brush library. When the art of a brush holds images or placed
-/// documents, each object in that art whose id is 0 or repeats another object's is given a new
-/// id ([`stored_art::StoredArt::persist_ids`]), so the Links panel lists it by the same id until it
+/// Store `lib` as the document's brush library: the brushes of [`library`] after an edit. What this
+/// version can't read of the stored entries stays: an entry that can't be read as a brush, in its
+/// place among the others, and the fields of an entry that its brush doesn't have
+/// ([`update_entry`]). When the art of a brush holds images or placed documents, each object in that
+/// art whose id is 0 or repeats another object's is given a new id
+/// ([`stored_art::StoredArt::persist_ids`]), so the Links panel lists it by the same id until it
 /// changes. A clip's clipping path is stored first among its members, where [`Brush::from_json`]
 /// finds it.
 pub fn store(doc: &mut Document, lib: &[Brush]) {
-    doc.unknown.insert(DOC_KEY.into(), serde_json::to_value(to_store(lib)).unwrap_or_default());
+    store_from(doc, lib, &[]);
+}
+
+/// [`store`] after an edit that renamed or copied brushes or put other art in them, which `made_from`
+/// lists. Each gets the fields that can't be read from the entry of the stored brush, except for those of
+/// art that was replaced. It is a copy of that brush when it has another name and `lib` still has a brush
+/// of the stored name.
+pub fn store_from(doc: &mut Document, lib: &[Brush], made_from: &[MadeFrom<'_>]) {
+    let entries = entries::rewritten(doc.unknown.get(DOC_KEY), lib, made_from);
+    doc.unknown.insert(DOC_KEY.into(), entries.into());
     if lib.iter().any(|b| b.art().into_iter().any(stored_art::holds_files)) {
         stored_art::StoredArt::persist_ids(doc);
     }
@@ -1959,8 +1986,9 @@ pub fn store(doc: &mut Document, lib: &[Brush]) {
 
 /// Add `added` at the end of the document's brush library, which starts from the default brushes
 /// when `doc` stores none. The stored entries stay as they are, those that can't be read as
-/// brushes included. The names are the caller's to keep free. Art in `added` that holds images or
-/// placed documents is given ids, and its clipping paths are placed, as [`store`] does it.
+/// brushes included. The caller gives the brushes names that no stored entry has ([`stored_names`]).
+/// Art in `added` that holds images or placed documents is given ids, and its clipping paths are
+/// placed, as [`store`] does it.
 pub fn append(doc: &mut Document, added: &[Brush]) {
     if added.is_empty() {
         return;
@@ -1970,7 +1998,7 @@ pub fn append(doc: &mut Document, added: &[Brush]) {
         lib.extend_from_slice(added);
         return store(doc, &lib);
     };
-    stored.extend(to_store(added).iter().filter_map(|b| serde_json::to_value(b).ok()));
+    stored.extend(added.iter().map(stored_form));
     if added.iter().any(|b| b.art().into_iter().any(stored_art::holds_files)) {
         stored_art::StoredArt::persist_ids(doc);
     }
@@ -2063,15 +2091,18 @@ pub fn is_listed(doc: &Document, name: &str) -> bool {
     stored_brush(doc, name).is_some()
 }
 
-/// A unique name based on `base` ("Base", "Base 2", …).
-pub fn unique_name(lib: &[Brush], base: &str) -> String {
-    if !lib.iter().any(|b| b.name == base) {
+/// A name based on `base` ("Base", "Base 2", …) for a brush that joins `lib`, the brushes of `doc`'s
+/// library: one that neither they nor the stored entries have, those that can't be read included
+/// ([`stored_names`]).
+pub fn unique_name(doc: &Document, lib: &[Brush], base: &str) -> String {
+    // Each candidate is looked up in a set: scanning the library per candidate is quadratic in its size.
+    let taken: std::collections::HashSet<&str> = lib.iter().map(|b| b.name.as_str()).chain(stored_names(doc)).collect();
+    if !taken.contains(base) {
         return base.to_string();
     }
-    // At most `lib.len()` names are taken, so one of the first `lib.len() + 1` candidates is free.
-    // Each is looked up in a set: scanning the library per candidate is quadratic in its size.
-    let taken: std::collections::HashSet<&str> = lib.iter().map(|b| b.name.as_str()).collect();
-    (2..=lib.len() + 2).map(|i| format!("{base} {i}")).find(|n| !taken.contains(n.as_str())).unwrap_or_else(|| format!("{base} {}", lib.len() + 2))
+    // At most `taken.len()` names are taken, so one of the first `taken.len() + 1` candidates is free.
+    let last = taken.len() + 2;
+    (2..=last).map(|i| format!("{base} {i}")).find(|n| !taken.contains(n.as_str())).unwrap_or_else(|| format!("{base} {last}"))
 }
 
 // ---------- geometry ----------

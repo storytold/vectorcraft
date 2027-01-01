@@ -345,6 +345,62 @@ fn a_role_swatch_that_stops_being_global_hands_its_role_to_a_new_swatch() {
     assert_eq!(counts(&mut s, json!({"ids": [b.0]})), [0, 0, 0, 1]);
 }
 
+/// A role that this version doesn't have stays in the role table when a command changes the table. It follows its swatch
+/// to a new name and into the swatch that it is merged into, and no other role gets that swatch or its name.
+#[test]
+fn a_role_that_this_version_does_not_have_keeps_its_swatch() {
+    const SET_ROLE_SWATCH: &str = "addon.packaging.setRoleSwatch";
+    let mut s = session("cmyk");
+    let add = |s: &mut Session, name: &str| {
+        s.execute("swatch.new", &json!({"name": name, "color": {"model": "cmyk", "c": 0, "m": 0.8, "y": 0.2, "k": 0}, "spot": true})).unwrap();
+    };
+    for name in ["Score", "Die", "Ink"] {
+        add(&mut s, name);
+    }
+    let store = |s: &mut Session, table: Value| {
+        s.edit("roles", |d, _| {
+            d.unknown.insert("packagingRoles".into(), table);
+            Ok(())
+        })
+        .unwrap();
+    };
+    // The swatches of the role "score", which a later version could have, and of this version's role `id`.
+    let swatches = |s: &Session, id: &str| {
+        let table = &s.doc().unwrap().doc.unknown["packagingRoles"];
+        ["score", id].map(|id| table[id].as_str().unwrap().to_string())
+    };
+    store(&mut s, json!({"score": "Score"}));
+    s.execute(SET_ROLE_SWATCH, &json!({"role": "cut", "swatch": "Die"})).unwrap();
+    assert_eq!(swatches(&s, "cut"), ["Score", "Die"]);
+    let refused = err(&mut s, SET_ROLE_SWATCH, json!({"role": "crease", "swatch": "Score"}));
+    assert!(refused.contains("`Score` already carries a role"), "{refused}");
+    s.execute("swatch.edit", &json!({"name": "Score", "newName": "Groove"})).unwrap();
+    assert_eq!(swatches(&s, "cut"), ["Groove", "Die"]);
+    s.execute("swatch.merge", &json!({"names": ["Ink", "Groove"]})).unwrap();
+    assert_eq!(swatches(&s, "cut"), ["Ink", "Die"]);
+    // A kept swatch that carries such a role keeps it.
+    s.execute("swatch.merge", &json!({"names": ["Ink", "Die"]})).unwrap();
+    assert_eq!(swatches(&s, "cut"), ["Ink", "Die"]);
+    // Another role's swatch takes the name that it has without a swatch, so it gets a name of its own.
+    store(&mut s, json!({"cut": "Ink", "score": "Groove"}));
+    s.execute("swatch.edit", &json!({"name": "Ink", "newName": "Groove"})).unwrap();
+    assert_eq!(swatches(&s, "cut"), ["Groove 2", "Groove"]);
+
+    // Cut's swatch gets a name that is free, and "Cut 2" is not: the other role has it.
+    store(&mut s, json!({"score": "Cut 2"}));
+    s.execute("swatch.new", &json!({"name": "Cut", "color": "#ff0000"})).unwrap();
+    let a = rect(&mut s, 20.0);
+    set_role(&mut s, json!({"role": "cut", "ids": [a.0]}));
+    assert_eq!(swatches(&s, "cut"), ["Cut 2", "Cut 3"]);
+
+    store(&mut s, json!({"cut": {"swatch": "Die"}, "score": "Score"}));
+    s.execute(SET_ROLE_SWATCH, &json!({"role": "crease", "swatch": "Groove"})).unwrap();
+    let table = &s.doc().unwrap().doc.unknown["packagingRoles"];
+    assert_eq!(table["crease"], "Groove");
+    assert_eq!(table["cut"], json!({"swatch": "Die"}));
+    assert_eq!(table["score"], "Score");
+}
+
 #[test]
 fn a_color_group_named_like_a_role_swatch_keeps_its_name() {
     let mut s = session("cmyk");

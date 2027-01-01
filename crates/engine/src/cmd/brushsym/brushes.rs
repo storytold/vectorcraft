@@ -298,12 +298,13 @@ fn rename_brush_strokes(d: &mut Document, lib: &mut [Brush], from: &str, to: Opt
 /// Stores `lib` and applies `renames` as one undo step named `label`.
 fn save_library(s: &mut Session, label: &str, mut lib: Vec<Brush>, renames: &[(String, Option<String>)]) -> Result<()> {
     s.edit(label, |d, _| {
-        store_library(d, &mut lib, renames);
+        store_library(d, &mut lib, renames, None);
         Ok(())
     })
 }
 
-/// [`save_library`] with new art in the brush at `at`, which was `was` ([`own_symbol_sets`]).
+/// [`save_library`] with the brush at `at` new, or `was` before. Art that `was` did not have is new art
+/// ([`Brush::new_art`]), whose symbol sets get ids of their own ([`own_symbol_sets`]).
 fn save_brush_art(
     s: &mut Session,
     label: &str,
@@ -312,10 +313,12 @@ fn save_brush_art(
     renames: &[(String, Option<String>)],
 ) -> Result<()> {
     s.edit(label, |d, _| {
+        let mut new_art = None;
         if let Some(b) = lib.get_mut(at) {
+            new_art = was.map(|was| (b.name.clone(), b.new_art(was)));
             own_symbol_sets(d, b, was);
         }
-        store_library(d, &mut lib, renames);
+        store_library(d, &mut lib, renames, new_art.as_ref().map(|(name, fields)| (name.as_str(), fields.as_slice())));
         Ok(())
     })
 }
@@ -363,8 +366,9 @@ fn same_brush_art(had: &Node, art: &Node) -> bool {
     same_definition(&had, &art) && (same_settings(&art) || same_settings(&vectorcraft_doc::with_settled_symbol_sets(&art)))
 }
 
-/// Stores `lib` in `d` and applies `renames` to its strokes and its current brush.
-fn store_library(d: &mut Document, lib: &mut [Brush], renames: &[(String, Option<String>)]) {
+/// Stores `lib` in `d` ([`brush::store_from`]) and applies `renames` to its strokes and its current brush. `new_art`
+/// has the name of a brush that got other art and [`brush::MadeFrom::new_art`] for it.
+fn store_library(d: &mut Document, lib: &mut [Brush], renames: &[(String, Option<String>)], new_art: Option<(&str, &[&str])>) {
     for (from, to) in renames {
         rename_brush_strokes(d, lib, from, to.as_deref());
         if brush::current(d).as_deref() == Some(from.as_str()) {
@@ -374,7 +378,15 @@ fn store_library(d: &mut Document, lib: &mut [Brush], renames: &[(String, Option
             };
         }
     }
-    brush::store(d, lib);
+    let renamed = renames.iter().filter_map(|(from, to)| Some((from.as_str(), to.as_deref()?)));
+    let mut made_from: Vec<brush::MadeFrom<'_>> = renamed.map(|(stored, name)| brush::MadeFrom { stored, name, new_art: &[] }).collect();
+    if let Some((name, new_art)) = new_art {
+        match made_from.iter_mut().find(|made| made.name == name) {
+            Some(made) => made.new_art = new_art,
+            None => made_from.push(brush::MadeFrom { stored: name, name, new_art }),
+        }
+    }
+    brush::store_from(d, lib, &made_from);
 }
 
 pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
@@ -388,10 +400,11 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Checked for a brush that takes no art from the document too.
     given_objects(s, p, C)?;
-    let mut lib = brush::library(&s.doc()?.doc);
+    let d = &s.doc()?.doc;
+    let mut lib = brush::library(d);
     let given = trimmed_param(p, "name", C)?;
     let base_name = given.map_or_else(|| format!("New {} Brush", ty[..1].to_uppercase() + &ty[1..]), str::to_string);
-    let name = brush::unique_name(&lib, &base_name);
+    let name = brush::unique_name(d, &lib, &base_name);
     if ty == "bristle" {
         bristle_name_fits(C, &name)?;
     }
@@ -469,7 +482,7 @@ fn expand_and_delete(s: &mut Session, names: &[String], mut lib: Vec<Brush>, ren
         s.edit("Delete Brush", |d, _| {
             let wrap_dropped = crate::cmd::effectcmd::expand_brush_strokes(d, names)?;
             let plain = referenced_brush_names(d, &lib).filter(|n| names.contains(n)).count();
-            store_library(d, &mut lib, renames);
+            store_library(d, &mut lib, renames, None);
             Ok((plain, wrap_dropped))
         })
     });
@@ -547,19 +560,21 @@ pub(super) fn brush_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.duplicate";
     let names = names_param(p, C)?;
     let given = trimmed_param(p, "newName", C)?.filter(|_| p.get("names").is_none());
-    let before = brush::library(&s.doc()?.doc);
+    let d = &s.doc()?.doc;
+    let before = brush::library(d);
     let mut lib = before.clone();
     let mut out = vec![];
     for name in &names {
         let mut b = before.iter().find(|b| &b.name == name).cloned().ok_or_else(|| bad(C, format!("no brush named `{name}`")))?;
         let new_name = given.map_or_else(|| format!("{} copy", name.trim()), str::to_string);
-        b.name = brush::unique_name(&lib, &new_name);
+        b.name = brush::unique_name(d, &lib, &new_name);
         out.push(b.name.clone());
         lib.push(b);
     }
     s.edit("Duplicate Brush", |d, _| {
         lib.iter_mut().skip(before.len()).for_each(|b| own_symbol_sets(d, b, None));
-        store_library(d, &mut lib, &[]);
+        let copies: Vec<brush::MadeFrom<'_>> = names.iter().zip(&out).map(|(stored, name)| brush::MadeFrom { stored, name, new_art: &[] }).collect();
+        brush::store_from(d, &lib, &copies);
         Ok(())
     })?;
     Ok(if p.get("names").is_some() { json!({ "names": out }) } else { json!({ "name": out.first() }) })
@@ -603,36 +618,20 @@ fn brush_unused_in(d: &Document, lib: &[Brush]) -> Vec<String> {
 
 /// Delete the brushes no stroke paints with ([`brush_unused`]) → how many went. The art of an unused
 /// symbol counts as a use, as it does in the panel, so unused symbols go first. The other stored
-/// entries stay as they are, those that can't be read as brushes included.
+/// entries stay as they are, those that can't be read as brushes included ([`brush::store`]).
 pub(in crate::cmd) fn delete_unused_brushes(d: &mut Document) -> usize {
-    let (lib, slots) = match d.unknown.get(brush::DOC_KEY) {
-        Some(stored) => brush::parse_library_with_slots(stored),
-        None => (brush::library(d), vec![]),
-    };
+    let mut lib = brush::library(d);
     let used = brushes_in_use(d, &lib);
-    let count = lib.iter().filter(|b| !used.contains(&b.name)).count();
+    let all = lib.len();
+    lib.retain(|b| used.contains(&b.name));
+    let count = all - lib.len();
     if count == 0 {
         return 0;
     }
     if brush::current(d).is_some_and(|name| !used.contains(&name)) {
         d.unknown.remove(brush::CURRENT_KEY);
     }
-    if let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) {
-        let mut gone = BTreeSet::new();
-        for (b, slot) in lib.iter().zip(slots) {
-            if !used.contains(&b.name) {
-                gone.insert(slot);
-            } else if let Some(entry) = stored.get_mut(slot).filter(|e| e.get("name").and_then(Value::as_str) != Some(&b.name)) {
-                // A repeated name is numbered when read; without the brush it repeats it would not be.
-                entry["name"] = json!(b.name);
-            }
-        }
-        let mut slot = 0..;
-        stored.retain(|_| slot.next().is_some_and(|i: usize| !gone.contains(&i)));
-    } else {
-        let kept: Vec<Brush> = lib.into_iter().filter(|b| used.contains(&b.name)).collect();
-        brush::store(d, &kept);
-    }
+    brush::store(d, &lib);
     count
 }
 
@@ -671,6 +670,18 @@ fn document_stroke_brushes(d: &Document) -> Vec<String> {
     trees.chain(patterns.flat_map(|p| &p.art)).for_each(|n| art_brushes(n, &mut names));
     d.graphic_styles.iter().for_each(|g| stroke_brushes(&g.appearance.items, &mut names));
     names
+}
+
+/// Refuses `nn` as the new name of a brush of `d` when another brush in `lib`, the library, has it, or a
+/// stored one that can't be read ([`brush::stored_names`]).
+fn name_is_free(cmd: &str, d: &Document, lib: &[Brush], nn: &str) -> Result<()> {
+    if lib.iter().any(|b| b.name == nn) {
+        return Err(bad(cmd, format!("a brush named `{nn}` exists")));
+    }
+    if brush::stored_names(d).any(|name| name == nn) {
+        return Err(bad(cmd, format!("the document has a brush named `{nn}` that this version can't read")));
+    }
+    Ok(())
 }
 
 pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
@@ -754,9 +765,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let new_name = trimmed_param(p, "newName", C)?.filter(|n| *n != name).map(str::to_string);
     if let Some(nn) = &new_name {
-        if lib.iter().any(|b| &b.name == nn) {
-            return Err(bad(C, format!("a brush named `{nn}` exists")));
-        }
+        name_is_free(C, &s.doc()?.doc, &lib, nn)?;
         // A `newName` that only trims the white space around the saved name is taken at any length.
         if matches!(lib[i].kind, BrushKind::Bristle(_)) && nn != name.trim() {
             bristle_name_fits(C, nn)?;
@@ -1202,13 +1211,14 @@ pub(super) fn brush_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
         save_brush_art(s, "Replace Brush Art", lib, (i, Some(&was)), &[])?;
         return Ok(json!({ "name": name }));
     }
-    b.name = brush::unique_name(&lib, &format!("{} copy", name.trim()));
+    b.name = brush::unique_name(d, &lib, &format!("{} copy", name.trim()));
     let copy = b.name.clone();
+    let new_art = b.new_art(&lib[i]);
     s.edit("Replace Brush Art", |d, _| {
         own_symbol_sets(d, &mut b, None);
         lib.insert(i + 1, b);
         d.unknown.insert(brush::CURRENT_KEY.into(), json!(copy));
-        brush::store(d, &lib);
+        brush::store_from(d, &lib, &[brush::MadeFrom { stored: &name, name: &copy, new_art: &new_art }]);
         Ok(())
     })?;
     Ok(json!({ "name": copy }))

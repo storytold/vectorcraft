@@ -11445,7 +11445,8 @@ already walks Image Trace. Short agent entry points:
   brushes and opacity masks, and in graphic styles. The areas of a Repeater's template that an unnamed instance fills by the
   symbol's name take the new name too. When another repeated object has the old name, or another repeated object or area has the
   new one, those areas keep their name and the instance takes the old name as its object name. The areas keep their art either
-  way; `nineSlice` bool turns
+  way. What the document stores for the symbol's size and its Symbol Options follows the new name as it is, also a value that
+  this version can't read; `nineSlice` bool turns
   9-slice guides on or off; `nineSliceGuides` is `[left, top, right, bottom]`, fractions of the symbol size in from
   each edge, each -16..16 with `left + right < 1` and `top + bottom < 1`, a quarter each when none are given; below 0
   or above 1 puts a guide outside the art, and the art then scales by the cells it falls in; rows of `symbol.list` carry `nineSlice`: the guides or `null`; a scaled instance of
@@ -11854,8 +11855,12 @@ already walks Image Trace. Short agent entry points:
   is one undo step: Undo removes the path and its brush together. The Paintbrush skips a tool brush or current
   brush that has been deleted and paints with the other, or draws the plain path when neither is in the document. A document or brush
   library file whose brushes repeat a name is read with the first brush of that name as stored and each later one
-  numbered with the first "`<name>` 2", "`<name>` 3"… the file does not have; strokes of the name keep the first
-  brush. `brush.new`,
+  numbered with the first "`<name>` 2", "`<name>` 3"… that no brush read from the file has; strokes of the name keep
+  the first brush. An entry of a document's brush library that this version can't read, such as a brush of a type that
+  a later version adds, is not listed. It stays in the document at its place among the brushes when a command changes
+  them, and so do the settings of a listed brush that this version doesn't know. Its name is taken: a brush of that
+  name that is made, pasted, added from a library or placed with a file gets the next free number, and `brush.options`
+  refuses the name as `newName`. `brush.new`,
   `brush.duplicate` and `brush.options` trim the white space around the name they are given. A blank `name` gives
   the type's default name ("New Calligraphic Brush" for a calligraphic brush), and a blank `newName` gives
   "`<name>` copy" in `brush.duplicate` and keeps the name in `brush.options`. The Brushes panel's Duplicate Brush and a
@@ -35757,10 +35762,13 @@ role the table leaves out, or names with something other than a string, uses the
 role whose swatch did not exist yet and had that name moves to a new name ("Crease 2"). When `swatch.edit` turns Global
 off for a role's swatch, which unlinks its strokes, the role moves to a new name, and the next `addon.packaging.setRole`
 makes that swatch. When `swatch.merge` merges a role's swatch into a global swatch that carries no role, the kept swatch
-takes the role. Native files keep the table and the strokes. PDF prints a role line on the separation of its swatch when
-the swatch is a spot color, as the default role swatches are; a role carried by a global process color is written as an
-ordinary color with no separation of its own. SVG, DXF and HP-GL keep the stroke's color, so the default role swatches
-come out as four colors, and as four pens in HP-GL without a pen table.
+takes the role. A role in the table that this version doesn't have, such as one that a later version adds, stays there.
+It follows its swatch to a new name and to a kept swatch in the same way, and `addon.packaging.setRoleSwatch` refuses
+its swatch for another role. When Global is turned off for its swatch, it stays as it is stored. Native files keep the
+table and the strokes. PDF prints a role line on the separation of its swatch when the swatch is a spot color, as the
+default role swatches are; a role carried by a global process color is written as an ordinary color with no separation
+of its own. SVG, DXF and HP-GL keep the stroke's color, so the default role swatches come out as four colors, and as
+four pens in HP-GL without a pen table.
 
 `addon.packaging.setRole` (`{role: cut|crease|partialCut|perforation|none, ids?, overprint?: true}`) gives the role to
 each path, compound path and live shape among the objects (the selection by default), through groups and clip groups.
