@@ -1692,7 +1692,7 @@ enum AppearanceExpansion {
     /// The step left the selection unchanged and reported why.
     Skipped {
         error: EngineError,
-        warning: &'static str,
+        warning: Cow<'static, str>,
     },
 }
 
@@ -1713,18 +1713,23 @@ impl AppearanceExpansion {
                 Ok(Self::Warning { warning, details })
             }
             Err(error) if matches!(&error, EngineError::Other(message) if message == STROKE_TOO_COMPLEX) => {
-                Ok(Self::Skipped { error, warning: STROKES_LEFT })
+                Ok(Self::Skipped { error, warning: STROKES_LEFT.into() })
             }
             Err(error) if matches!(&error, EngineError::Other(message) if message == PATTERN_NESTING_LIMIT) => {
-                Ok(Self::Skipped { error, warning: PATTERNS_LEFT })
+                Ok(Self::Skipped { error, warning: PATTERNS_LEFT.into() })
             }
             Err(error) if matches!(&error, EngineError::Other(message) if message == EFFECT_INCOMPLETE) => {
-                Ok(Self::Skipped { error, warning: EFFECTS_LEFT })
+                Ok(Self::Skipped { error, warning: EFFECTS_LEFT.into() })
             }
             Err(error) if matches!(&error, EngineError::Other(message) if message == RASTER_EFFECTS_LEFT) => {
-                Ok(Self::Skipped { error, warning: RASTER_EFFECTS_LEFT })
+                Ok(Self::Skipped { error, warning: RASTER_EFFECTS_LEFT.into() })
             }
-            Err(error) if matches!(&error, EngineError::Other(message) if message == FACES_LEFT) => Ok(Self::Skipped { error, warning: FACES_LEFT }),
+            Err(error) if matches!(&error, EngineError::Other(message) if message == FACES_LEFT) => {
+                Ok(Self::Skipped { error, warning: FACES_LEFT.into() })
+            }
+            Err(EngineError::Other(message)) if message.starts_with(super::effectcmd::LINKS_LEFT) => {
+                Ok(Self::Skipped { warning: message.clone().into(), error: EngineError::Other(message) })
+            }
             // Expand still refuses to leave a process color on a grayscale image with transparency.
             Err(e) if super::paint::is_colorize_refusal(&e) => Err(e),
             Err(e) => {

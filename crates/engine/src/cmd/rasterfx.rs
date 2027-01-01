@@ -339,6 +339,10 @@ pub(crate) struct LeftOut {
     art: u64,
     /// [`effects::incomplete_bakes`].
     incomplete: u64,
+    /// [`effects::adjustments_left_out`].
+    adjustments: u64,
+    /// [`effects::spot_plates_recolored`].
+    spot_plates: u64,
 }
 
 impl LeftOut {
@@ -349,7 +353,17 @@ impl LeftOut {
             files: effects::files_shown_unbaked(),
             art: effects::art_left_out(),
             incomplete: effects::incomplete_bakes(),
+            adjustments: effects::adjustments_left_out(),
+            spot_plates: effects::spot_plates_recolored(),
         }
+    }
+
+    /// The warnings for the color adjustments of images since then: one left out of a preview, and one
+    /// that took the spot channels of an image.
+    pub(crate) fn adjusted_image_warnings(self) -> impl Iterator<Item = &'static str> {
+        let left_out = effects::adjustments_left_out() != self.adjustments;
+        let recolored = effects::spot_plates_recolored() != self.spot_plates;
+        left_out.then_some(effects::ADJUSTMENTS_LEFT_OUT).into_iter().chain(recolored.then_some(effects::SPOT_PLATES_RECOLORED))
     }
 
     /// Whether baking has left an effect incomplete since then.
@@ -404,9 +418,10 @@ impl LeftOut {
 /// [`effects::BLEND_STEPS_LEFT_OUT`] when a blend was left to be blended from its baked keys, and
 /// [`effects::ART_LEFT_OUT`] when what the effects in other objects make did not fit. And
 /// [`effects::INCOMPLETE_EFFECTS`] when an effect was left incomplete, also beside the others: which
-/// objects lost what isn't known here.
+/// objects lost what isn't known here. And those of [`LeftOut::adjusted_image_warnings`].
 pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
     let now = LeftOut::so_far();
+    let mut adjusted: Vec<&'static str> = before.adjusted_image_warnings().collect();
     let (mut undistorted, mut group_effects) = (now.files != before.files, now.group_effects != before.group_effects);
     let (mut blend_steps, mut art) = (now.blend_steps != before.blend_steps, now.art != before.art);
     let mut incomplete = now.incomplete != before.incomplete;
@@ -416,6 +431,7 @@ pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item =
         blend_steps &= w != effects::BLEND_STEPS_LEFT_OUT;
         art &= w != effects::ART_LEFT_OUT;
         incomplete &= w != effects::INCOMPLETE_EFFECTS;
+        adjusted.retain(|a| *a != w);
     }
     let left_out = if undistorted { Some(effects::REPEATER_UNDISTORTED) } else { group_effects.then_some(effects::GROUP_EFFECTS_LEFT_OUT) };
     let others = [
@@ -423,7 +439,7 @@ pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item =
         art.then_some(effects::ART_LEFT_OUT),
         incomplete.then_some(effects::INCOMPLETE_EFFECTS),
     ];
-    left_out.into_iter().chain(others.into_iter().flatten()).collect()
+    left_out.into_iter().chain(others.into_iter().flatten()).chain(adjusted).collect()
 }
 
 /// Add [`left_out_warnings`] to `warnings`.

@@ -87,10 +87,15 @@ fn opened_without_its_file(name: &str, size: (u32, u32), rgb: [u8; 3], scale: f6
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
         s.execute("object.scale", &json!({"sx": scale, "sy": scale})).unwrap();
     }
-    let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
-    std::fs::remove_file(&pic).unwrap();
-    s.execute("document.open", &json!({"name": format!("{name}.vectorcraft"), "dataBase64": vectorcraft_format::base64_encode(&saved)})).unwrap();
+    reopen_without(&mut s, name, &pic);
     (s, id)
+}
+
+/// Save the document, delete the file `pic` and open the document again from its bytes, as the web opens one.
+fn reopen_without(s: &mut Session, name: &str, pic: &str) {
+    let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    std::fs::remove_file(pic).unwrap();
+    s.execute("document.open", &json!({"name": format!("{name}.vectorcraft"), "dataBase64": vectorcraft_format::base64_encode(&saved)})).unwrap();
 }
 
 /// A color adjustment on a linked image with a color mask keeps what the mask hides hidden, on
@@ -219,7 +224,7 @@ fn expanding_an_adjusted_unloaded_link_is_refused() {
     s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
     let revision = s.doc().unwrap().revision;
     let e = s.execute("effect.expandAppearance", &json!({}));
-    assert!(e.as_ref().is_err_and(|e| e.to_string().contains("isn't loaded")), "{e:?}");
+    assert!(e.as_ref().is_err_and(|e| e.to_string().contains("aren't loaded")), "{e:?}");
     assert_eq!(s.doc().unwrap().revision, revision, "nothing expanded");
 }
 
@@ -338,5 +343,170 @@ fn an_instance_that_stays_doesnt_stop_others_from_expanding() {
     s.execute("select.set", &json!({"ids": [instance]})).unwrap();
     s.execute("effect.apply", &shadow).unwrap();
     let e = s.execute("effect.expandAppearance", &json!({"ids": [instance]}));
-    assert!(e.as_ref().is_err_and(|e| e.to_string().contains("isn't loaded")), "{e:?}");
+    assert!(e.as_ref().is_err_and(|e| e.to_string().contains("aren't loaded")), "{e:?}");
+}
+
+/// A linked image whose file isn't loaded, with a color mask whose pixels are in the document, is drawn from those
+/// pixels: Expand Appearance recolors them instead of waiting for the file.
+#[test]
+fn expand_recolors_the_masked_pixels_of_a_link_that_is_not_loaded() {
+    let dir = Folder::new("adjust-masked-unloaded");
+    let pic = dir.file("photo.png");
+    // White, with a red half on the right.
+    let mut bytes = vec![];
+    image::RgbaImage::from_fn(640, 320, |x, _| image::Rgba(if x < 320 { [255; 4] } else { [255, 0, 0, 255] }))
+        .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .unwrap();
+    write(&pic, &bytes);
+    let mut s = session();
+    let id = place(&mut s, &pic);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("addon.image.colorMask", &json!({"background": "colors", "colors": "#ffffff", "contiguous": false, "tolerance": 0, "softness": 0}))
+        .unwrap();
+    reopen_without(&mut s, "masked", &pic);
+    let im = image(&s, id);
+    assert!(s.doc().unwrap().doc.images[&im.key].is_proxy(), "only the preview of the file is loaded");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let mut images = vec![];
+    doc.visit_images(|_, im| images.push(im.clone()));
+    let [out] = &images[..] else { panic!("one image: {}", images.len()) };
+    assert!(out.link.is_none());
+    let [hidden, shown] = [160.5, 480.5].map(|x| im.xf * craft_geom::Point::new(x, 160.5)).map(|p| drawn_at(doc, (p.x, p.y)));
+    assert_eq!(hidden[3], 0, "white stays hidden");
+    assert!(near([shown[0], shown[1], shown[2]], [0, 255, 0]), "red turned by 120 degrees: {shown:?}");
+}
+
+/// The warnings of `r`, one string: the `warning` of an edit or the `warnings` of an export.
+fn warning(r: &serde_json::Value) -> String {
+    let listed = r["warnings"].as_array().into_iter().flatten();
+    listed.chain([&r["warning"]]).filter_map(|w| w.as_str()).collect::<Vec<_>>().join("; ")
+}
+
+/// An unloaded linked image under a hue adjustment, and a rectangle with a drop shadow, both selected → the
+/// session, the image and the rectangle.
+fn unloaded_beside_a_shadow(name: &str) -> (Session, NodeId, NodeId) {
+    let (mut s, id) = opened_without_its_file(name, (640, 320), [255, 0, 0], 25.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+    let path = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [path]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": {}})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, path]})).unwrap();
+    (s, id, NodeId(path))
+}
+
+/// Expand and Expand Appearance expand the other objects, leave the one whose adjusted linked image isn't loaded,
+/// also inside a group, and name its file.
+#[test]
+fn expanding_leaves_only_the_object_whose_link_is_not_loaded() {
+    for command in ["object.expand", "effect.expandAppearance"] {
+        for grouped in [false, true] {
+            let (mut s, id, path) = unloaded_beside_a_shadow("adjust-beside");
+            if grouped {
+                s.execute("object.group", &json!({})).unwrap();
+            }
+            let node = |s: &Session, id| s.doc().unwrap().doc.node(id).cloned();
+            let image = node(&s, id).unwrap();
+            let r = s.execute(command, &json!({})).unwrap();
+            assert!(warning(&r).contains("adjust-beside.png"), "{command}, grouped {grouped}: {r}");
+            assert_eq!(node(&s, id).as_ref(), Some(&image), "{command}, grouped {grouped}: the image stays");
+            assert!(node(&s, path).is_none_or(|n| n.appearance.effects.is_empty()), "{command}, grouped {grouped}: the shadow expands");
+        }
+    }
+}
+
+/// Flatten Transparency writes the preview of a linked image that isn't loaded in its own colors, and warns that
+/// the adjustment is missing.
+#[test]
+fn flatten_transparency_warns_of_an_adjustment_left_out() {
+    let missing = vectorcraft_render::effects::ADJUSTMENTS_LEFT_OUT;
+    for grouped in [false, true] {
+        let (mut s, id) = opened_without_its_file("adjust-flatten", (640, 320), [255, 0, 0], 25.0);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        if grouped {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+        s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+        let r = s.execute("object.flattenTransparency", &json!({})).unwrap();
+        assert!(warning(&r).contains(missing), "grouped {grouped}: {r}");
+    }
+}
+
+/// A PNG shows the recolored preview, as the canvas does. SVG and PDF write the preview in its own colors and warn
+/// that the adjustment is missing. With the file loaded, neither warns.
+#[test]
+fn exports_say_when_a_preview_lacks_its_adjustment() {
+    let missing = vectorcraft_render::effects::ADJUSTMENTS_LEFT_OUT;
+    let adjust = json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}});
+    let (mut s, id) = opened_without_its_file("adjust-formats", (640, 320), [255, 0, 0], 25.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("effect.apply", &adjust).unwrap();
+    let dir = Folder::new("adjust-formats-out");
+    for (format, warns) in [("svg", true), ("pdf", true), ("png", false)] {
+        let r = s.execute("document.export", &json!({"path": dir.file(&format!("out.{format}"))})).unwrap();
+        assert_eq!(warning(&r).contains(missing), warns, "{format}: {r}");
+    }
+    let shown = centre_colour(&s.doc().unwrap().doc);
+    assert!(near(shown, [0, 255, 0]), "{shown:?}");
+
+    let pic = dir.file("loaded.png");
+    write(&pic, &png(640, 320, [255, 0, 0]));
+    let mut s = session();
+    let id = place(&mut s, &pic);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("effect.apply", &adjust).unwrap();
+    let r = s.execute("document.export", &json!({"path": dir.file("loaded.svg")})).unwrap();
+    assert!(!warning(&r).contains(missing), "{r}");
+}
+
+/// A group with more adjusted linked images than the renderer keeps names for between frames draws all of them
+/// recolored, in the first frame and in later ones.
+#[test]
+fn a_group_of_very_many_adjusted_links_draws_them_all() {
+    const ACROSS: usize = 40;
+    const COUNT: usize = 1_200;
+    let mut s = session();
+    let group = s
+        .edit("t", |d, _| {
+            let mut children = vec![];
+            for i in 0..COUNT {
+                let key = format!("art-{i}");
+                d.images.insert(key.clone(), vectorcraft_doc::ImageBlob::new("image/png", png(4, 4, [255, 0, 0])));
+                let im = vectorcraft_doc::ImageObject {
+                    key,
+                    width: 4,
+                    height: 4,
+                    xf: craft_geom::Affine::translate(((i % ACROSS * 4) as f64, (i / ACROSS * 4) as f64)),
+                    link: Some(vectorcraft_doc::LinkInfo::new(format!("/nowhere/{i}.png"))),
+                    placement: Default::default(),
+                    pixels: None,
+                };
+                children.push(std::sync::Arc::new(vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))));
+            }
+            let n = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Group { children, clip: false });
+            let id = n.id;
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, n)?;
+            Ok(id)
+        })
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+    let (width, height) = (ACROSS * 4, COUNT / ACROSS * 4);
+    let mut renderer = vectorcraft_render::Renderer::new();
+    for frame in 0..3 {
+        let px =
+            renderer.render_region(&s.doc().unwrap().doc, craft_geom::Rect::new(0.0, 0.0, width as f64, height as f64), 1.0, false).to_straight();
+        let recolored = (0..COUNT)
+            .filter(|i| {
+                let at = ((i / ACROSS * 4 + 2) * width + i % ACROSS * 4 + 2) * 4;
+                near([px[at], px[at + 1], px[at + 2]], [0, 255, 0])
+            })
+            .count();
+        assert_eq!(recolored, COUNT, "frame {frame}");
+    }
 }

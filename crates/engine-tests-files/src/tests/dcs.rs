@@ -1689,3 +1689,22 @@ fn dcs_transparency_counts_characters_with_a_transparent_gradient() {
     assert!(marked(&mut s), "characters filled with a gradient that has a transparent stop");
     assert!(s.doc().unwrap().doc.node(t).unwrap().shows_transparency());
 }
+
+/// A color adjustment recolors a linked image with spot plates in process colors. An export, Flatten Transparency
+/// and Expand Appearance, whose copies have no spot plates, say so. An adjustment that changes nothing keeps them.
+#[test]
+fn recoloring_an_image_with_spot_plates_warns_that_they_are_gone() {
+    let dir = temp_dir("adjust-spots");
+    let path = write(&dir, "pic.eps", &two_plates());
+    let lost = vectorcraft_render::effects::SPOT_PLATES_RECOLORED;
+    for (hue, warns) in [(120, true), (0, false)] {
+        let mut s = session();
+        s.execute("file.place", &json!({ "path": path })).unwrap();
+        s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": hue}})).unwrap();
+        let out = dir.join(format!("out{hue}.pdf")).to_string_lossy().into_owned();
+        let pdf = s.execute("document.export", &json!({ "path": out })).unwrap();
+        assert_eq!(pdf["warnings"].as_array().is_some_and(|all| all.iter().any(|w| w == lost)), warns, "{pdf}");
+        let expanded = s.execute("effect.expandAppearance", &json!({})).unwrap();
+        assert_eq!(expanded["warning"].as_str().is_some_and(|w| w.contains(lost)), warns, "{expanded}");
+    }
+}

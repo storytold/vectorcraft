@@ -90,9 +90,9 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, StrokeLayer};
 
 pub use adjust::{
-    ADJUSTMENTS, CHANNELS, CURVE_POINT_LIMIT, ColorMap, ImageHook, RecoloredImage, adjust, adjust_evaluated_art, adjust_in_document,
-    adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, holds_adjustment, is_adjustment, is_channel,
-    normalized_curve_points, with_recolored_images,
+    ADJUSTMENTS, ADJUSTMENTS_LEFT_OUT, CHANNELS, CURVE_POINT_LIMIT, ColorMap, ImageHook, RecoloredImage, SPOT_PLATES_RECOLORED, adjust,
+    adjust_evaluated_art, adjust_in_document, adjustments_left_out, adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust,
+    has_adjustment, holds_adjustment, is_adjustment, is_channel, normalized_curve_points, spot_plates_recolored, with_recolored_images,
 };
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;

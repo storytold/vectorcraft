@@ -964,6 +964,32 @@ fn recolored_blob(source: &ImageBlob, map: &ColorMap, embedded: bool) -> Option<
     })
 }
 
+/// The warning when a color adjustment was left out of a linked image output as its preview
+/// ([`adjustments_left_out`]).
+pub const ADJUSTMENTS_LEFT_OUT: &str =
+    "color adjustments are missing from linked images output as their previews: their files aren't loaded (relink or update them)";
+/// The warning when recoloring an image dropped its spot channels ([`spot_plates_recolored`]).
+pub const SPOT_PLATES_RECOLORED: &str = "images with spot channels lost them to a color adjustment: their spot inks were recolored as process colors";
+
+thread_local! {
+    static ADJUSTMENTS_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SPOT_PLATES_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`adjust_in_document`] has left an image of which only the preview is loaded in the
+/// colors of that preview on this thread, though an adjustment changes them. The missing-file
+/// placeholders, which no adjustment changes, are not counted. An output compares the count before and
+/// after it bakes ([`ADJUSTMENTS_LEFT_OUT`]).
+pub fn adjustments_left_out() -> u64 {
+    ADJUSTMENTS_LOST.get()
+}
+
+/// How many images with spot channels [`adjust_in_document`] has recolored on this thread. The copies
+/// have no spot channels ([`SPOT_PLATES_RECOLORED`]).
+pub fn spot_plates_recolored() -> u64 {
+    SPOT_PLATES_LOST.get()
+}
+
 /// [`adjust_in_document`] that calls `added` with the key of each image it adds to `d`: not with that
 /// of a recolored copy that `d` had already.
 pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Option<Node>, added: &mut dyn FnMut(&str)) -> Option<Node> {
@@ -993,7 +1019,13 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
     let color_mode = d.color_mode;
     let recolored = RECOLORED.get();
     let mut hook = |key: &str, map: &ColorMap, embedded: bool| -> Option<String> {
-        let source = d.images.get(key).filter(|blob| !blob.is_proxy())?;
+        let source = d.images.get(key)?;
+        if source.is_proxy() {
+            if !source.is_missing_placeholder() && source.map_rgb(|rgb| map.apply_rgb8(rgb)).is_some() {
+                ADJUSTMENTS_LOST.set(ADJUSTMENTS_LOST.get().wrapping_add(1));
+            }
+            return None;
+        }
         let from = source.bytes.clone();
         // CMYK images use the embedded profile when requested in a non-CMYK document.
         let own_profile = embedded && color_mode != ColorMode::Cmyk && source.is_cmyk();
@@ -1008,6 +1040,9 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
             }
         }
         let blob = recolored_blob(source, map, own_profile);
+        if blob.is_some() && !source.spot_plates().is_empty() {
+            SPOT_PLATES_LOST.set(SPOT_PLATES_LOST.get().wrapping_add(1));
+        }
         let k = blob.as_ref().map(|b| b.content_key());
         share_copy(&from, map, own_profile, k.as_ref());
         let (blob, k) = blob.zip(k)?;

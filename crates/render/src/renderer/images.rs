@@ -632,8 +632,8 @@ impl Renderer {
 
     /// Name image `key` recoloured by `map` (its hash `hash`) as `derived` (the key the adjusted
     /// art's image takes): drawing `derived` draws the recoloured pixels, made when first drawn and
-    /// kept with the decoded images. Names past a limit drop the art made with them too, so it is
-    /// made again.
+    /// kept with the decoded images. Names stay for the whole frame, whose art uses them
+    /// ([`Self::trim_adjusted_names`]).
     pub(crate) fn adjusted_image(&mut self, key: &str, derived: String, hash: u64, map: &vectorcraft_effects::ColorMap) {
         if self.adjusts.contains_key(&derived) {
             return;
@@ -644,11 +644,21 @@ impl Renderer {
             (source_hash, hash).hash(&mut hasher);
             hasher.finish()
         });
-        if self.adjusts.len() >= 1024 {
+        self.adjusts.insert(derived, (key.to_string(), hash, Arc::new(map.clone())));
+    }
+
+    /// At the start of a frame, drop the names of recolored images when there are more than 1024, and
+    /// more than twice as many as the first frame after the last drop used. The art made with them goes
+    /// too, so what is still drawn is made again with its names.
+    pub(crate) fn trim_adjusted_names(&mut self) {
+        const MOST: usize = 1024;
+        let names = self.adjusts.len();
+        let limit = *self.adjusts_limit.get_or_insert(names.saturating_mul(2));
+        if names > limit.max(MOST) {
             self.adjusts.clear();
             self.fx_arts.clear();
+            self.adjusts_limit = None;
         }
-        self.adjusts.insert(derived, (key.to_string(), hash, Arc::new(map.clone())));
     }
 
     /// Whether `src`, the image a recolored one is made from, shows the missing-file placeholder: a

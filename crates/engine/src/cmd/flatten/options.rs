@@ -92,6 +92,8 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         // The objects that are not flattened keep their effects.
         if planned.flat.iter().flat_map(|f| &f.roots).any(|id| d.node(*id).is_some_and(|n| can_hold_group_effects(d, n))) {
             rasterfx::note_left_out(left_out, &mut warnings);
+        } else {
+            warnings.extend(left_out.adjusted_image_warnings().map(str::to_owned));
         }
         if planned.mixes_spots(None) {
             warnings.push(super::SPOTS_IN_PROCESS.into());

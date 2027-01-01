@@ -2149,7 +2149,7 @@ fn shared_nested_symbols_are_looked_at_once_for_unloaded_links() {
     let mut root = Node::clone(&group(1, vec![instance(2, 0)]));
     root.appearance.effects.push(Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true });
     d.symbols.push(Symbol { name: format!("s{DEPTH}"), art: group(3, vec![]), dynamic: false });
-    assert_eq!(unloaded_adjusted_link(&d, &root, &HashSet::new()), None);
+    assert_eq!(unloaded_adjusted_link(&d, &root, &mut HashSet::new()), None);
 
     let image = ImageObject {
         key: "art".into(),
@@ -2161,5 +2161,5 @@ fn shared_nested_symbols_are_looked_at_once_for_unloaded_links() {
         pixels: None,
     };
     d.symbols.last_mut().unwrap().art = Arc::new(Node::new(NodeId(4), NodeKind::Image(Box::new(image))));
-    assert_eq!(unloaded_adjusted_link(&d, &root, &HashSet::new()).as_deref(), Some("art.png"));
+    assert_eq!(unloaded_adjusted_link(&d, &root, &mut HashSet::new()).as_deref(), Some("art.png"));
 }

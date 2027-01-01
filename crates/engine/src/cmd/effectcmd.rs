@@ -4811,42 +4811,76 @@ fn nothing_expanded(raster: &RasterBudget, held: bool) -> EngineError {
     EngineError::Other(reason.unwrap_or("Expand Appearance: the selection has a basic appearance").into())
 }
 
-/// The name of a linked image in `root` that a color adjustment on it or around it recolors while its file's pixels
-/// aren't loaded: its blob is its preview, whose colors output leaves be, or the missing-file placeholder. An
-/// adjustment on a fill or stroke row recolors only that row, and a colorized image takes one in its paint: neither
-/// touches pixels. The art of a symbol counts where expanding `root` writes it out: under an object with an
-/// appearance, or for an instance that expands itself and that `keep` doesn't list. Each symbol is looked at once
-/// with an adjustment around it and once without.
-fn unloaded_adjusted_link(d: &Document, root: &Node, keep: &HashSet<NodeId>) -> Option<String> {
+/// The objects in `root` that Expand Appearance leaves as they are for a linked image whose file's pixels aren't
+/// loaded, each with the name of that file: a color adjustment in the object recolors the image, and what the image
+/// shows (the masked pixels, with a color mask) is its preview, whose colors output leaves be, or the missing-file
+/// placeholder. They are the outermost objects that are written out: those with an appearance, and the instances
+/// that expand and that `keep` doesn't list. `clean` holds the symbols, each with whether an adjustment is around
+/// them, that are known to hold no such image.
+fn left_for_links<'a>(d: &'a Document, root: &'a Node, keep: &HashSet<NodeId>, clean: &mut HashSet<(&'a str, bool)>) -> Vec<(NodeId, String)> {
+    let mut left = vec![];
+    let mut todo = vec![root];
+    while let Some(n) = todo.pop() {
+        let written = match &n.kind {
+            NodeKind::SymbolInstance { .. } => expandable(n) && !keep.contains(&n.id),
+            _ => !n.appearance.effects.is_empty() || !n.appearance.items.is_empty(),
+        };
+        if written {
+            left.extend(unloaded_adjusted_link(d, n, clean).map(|name| (n.id, name)));
+        } else {
+            todo.extend(n.children().into_iter().flatten().rev().map(|c| &**c));
+        }
+    }
+    left
+}
+
+/// The file name of the first image in `n` that [`left_for_links`] looks for, with the art of the symbols `n` shows.
+/// An adjustment on a fill or stroke row recolors only that row, and a colorized image takes one in its paint:
+/// neither touches pixels. Each symbol is looked at once with an adjustment around it and once without.
+fn unloaded_adjusted_link<'a>(d: &'a Document, n: &'a Node, clean: &mut HashSet<(&'a str, bool)>) -> Option<String> {
     let mut seen = HashSet::new();
-    // Each node with whether an adjustment is around it, and whether the art around it is written out.
-    let mut todo = vec![(root, false, false)];
-    while let Some((n, adjusted, written)) = todo.pop() {
+    let mut todo = vec![(n, false)];
+    while let Some((n, adjusted)) = todo.pop() {
         let adjusted = adjusted || n.appearance.effects.iter().any(|e| e.visible && effects::is_adjustment(&e.id));
         match &n.kind {
             NodeKind::Image(_) if n.extras().colorize.is_some() => {}
             NodeKind::Image(im) => {
                 if let Some(link) = im.link.as_ref().filter(|_| adjusted)
-                    && d.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_proxy)
+                    && d.images.get(&d.shown_image(n, im).key).is_some_and(vectorcraft_doc::ImageBlob::is_proxy)
                 {
                     return Some(link.name().to_string());
                 }
             }
             NodeKind::SymbolInstance { symbol, .. } => {
-                if (written || (expandable(n) && !keep.contains(&n.id)))
-                    && seen.insert((symbol.as_str(), adjusted))
+                let shown = (symbol.as_str(), adjusted);
+                if !clean.contains(&shown)
+                    && seen.insert(shown)
                     && let Some(symbol) = d.symbol(symbol)
                 {
-                    todo.push((&symbol.art, adjusted, true));
+                    todo.push((&symbol.art, adjusted));
                 }
             }
-            _ => {
-                let written = written || !n.appearance.effects.is_empty() || !n.appearance.items.is_empty();
-                todo.extend(n.children().into_iter().flatten().rev().map(|c| (&**c, adjusted, written)));
-            }
+            _ => todo.extend(n.children().into_iter().flatten().rev().map(|c| (&**c, adjusted))),
         }
     }
+    clean.extend(seen);
     None
+}
+
+/// How the warning about objects left for the linked files `names` starts ([`links_left`]).
+pub(super) const LINKS_LEFT: &str = "Expand Appearance left some objects as they were because linked files that they recolor aren't loaded";
+
+/// Expand Appearance's warning when it left objects as they are for the linked files `names`, and its error when
+/// nothing else expands: [`LINKS_LEFT`] with up to four of the names. `None` without names.
+fn links_left<'a>(names: impl Iterator<Item = &'a str>) -> Option<String> {
+    const MOST: usize = 4;
+    let names: std::collections::BTreeSet<&str> = names.collect();
+    let named = names.iter().take(MOST).copied().collect::<Vec<_>>().join(", ");
+    match names.len() {
+        0 => None,
+        n if n > MOST => Some(format!("{LINKS_LEFT} (update or relink them first): {named} and {} more", n - MOST)),
+        _ => Some(format!("{LINKS_LEFT} (update or relink them first): {named}")),
+    }
 }
 
 /// Bake the appearance of the target objects using the current trimming setting, keeping the
@@ -4896,15 +4930,14 @@ fn expand_appearance_of(
         }
     }
     // A color adjustment on a linked image whose file's pixels aren't loaded (only its preview shows)
-    // would be dropped: Expand waits for them.
-    {
+    // would be dropped: the object that has it waits for them.
+    let (links_left, unloaded): (Option<String>, HashSet<NodeId>) = {
         let d = &s.doc()?.doc;
-        if let Some(name) = roots.iter().filter_map(|id| d.node(*id)).find_map(|n| unloaded_adjusted_link(d, n, &keep)) {
-            return Err(EngineError::Other(format!(
-                "Expand Appearance: the linked file {name} isn't loaded, so its color adjustment can't be expanded: update or relink it first"
-            )));
-        }
-    }
+        let mut clean = HashSet::new();
+        let left: Vec<_> = roots.iter().filter_map(|id| d.node(*id)).flat_map(|n| left_for_links(d, n, &keep, &mut clean)).collect();
+        (links_left(left.iter().map(|(_, name)| name.as_str())), left.iter().map(|(id, _)| *id).collect())
+    };
+    let left_out = rasterfx::LeftOut::so_far();
     let failed = vectorcraft_render::decode_failures();
     let uncut_before = uncut_strokes();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
@@ -4918,7 +4951,7 @@ fn expand_appearance_of(
         // own effect turns it into other art as a whole (a blur, feather or inner glow makes it an image) takes its
         // art into that art, which draws it, so that art has no place to go back to.
         let mut skip = AppearanceSkip {
-            other: super::appearance::design_art_in(d, &roots).into_iter().chain(held.iter().copied()).collect(),
+            other: super::appearance::design_art_in(d, &roots).into_iter().chain(held.iter().chain(&unloaded).copied()).collect(),
             sampled: keep,
             sampled_in_clip,
             ..Default::default()
@@ -4934,7 +4967,7 @@ fn expand_appearance_of(
         let mut selected = sel.objects.clone();
         let placed_brushes = vectorcraft_flatten::outline::PlacedBrushes::name();
         let drawn = DrawnFills::of(&before);
-        for id in &roots {
+        for id in roots.iter().filter(|id| !unloaded.contains(*id)) {
             let direct_clip = select_paint && matches!(clip_place(d, *id), Some(ClipPlace::Clips(_)));
             let from = out.len();
             expand_node_except(d, *id, &brushes, (Some(&drawn), &mut skip), &mut out, &mut raster);
@@ -4956,7 +4989,7 @@ fn expand_appearance_of(
         // stays type under a new id takes its frame's place.
         super::threads::leave_threads(d, &threaded);
         if out.is_empty() || (kept && d.layers == before.layers) {
-            return Err(nothing_expanded(&raster, !held.is_empty()));
+            return Err(links_left.clone().map_or_else(|| nothing_expanded(&raster, !held.is_empty()), EngineError::Other));
         }
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("Expand Appearance", e))?;
         let ((), fitted) = with_dropped(|| fit_made_wraps(&before, d, out.iter().copied()))?;
@@ -4967,7 +5000,7 @@ fn expand_appearance_of(
     let expanded = edit_reporting_peer_losses(s, "Expand Appearance", |d, sel| d.keep_envelope_sources(&roots, |d| expand(d, sel)));
     objects.left = raster.objects_left;
     let d = &s.doc()?.doc;
-    for n in raster.refused.iter().filter_map(|id| d.node(*id)) {
+    for n in raster.refused.iter().chain(&unloaded).filter_map(|id| d.node(*id)) {
         n.walk(&mut |c| {
             objects.whole.insert(c.id);
         });
@@ -4982,7 +5015,7 @@ fn expand_appearance_of(
     linked.extend(copies);
     let mut out = json!({ "ids": ids_json(&ids) });
     // Raster effects become images rendered from the art.
-    let warnings: Vec<&str> = rasterfx::undecoded_warning(failed)
+    let made: Vec<&'static str> = rasterfx::undecoded_warning(failed)
         .into_iter()
         .chain(rasterfx::rasterize_band_warning(band_fallbacks))
         .chain(rasterfx::contour_warnings(contours))
@@ -4992,10 +5025,12 @@ fn expand_appearance_of(
         .chain((raster.patterns_left > 0).then_some(PATTERNS_LEFT))
         .chain((raster.effects_left > 0).then_some(EFFECTS_LEFT))
         .chain((!held.is_empty()).then_some(FACES_LEFT))
+        .chain(left_out.adjusted_image_warnings())
         .chain(raster.wrap_dropped.then_some(WRAPS_DROPPED))
         .chain(raster.blends_lost.then_some(rasterfx::BLENDS_LOST))
         .chain(raster.random_blend_refused.then_some(vectorcraft_flatten::placed::RANDOM_BLEND_REFUSED))
         .collect();
+    let warnings: Vec<&str> = made.into_iter().chain(links_left.as_deref()).collect();
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
         out["warningDetails"] = json!(warnings);
