@@ -3945,35 +3945,45 @@ fn the_control_bar_opacity_is_blank_while_the_selected_objects_differ() {
     assert_eq!((state(&bar), shown(&bar)), (([0.5, 0.25, 0.5], steps), String::new()));
 }
 
-/// With a layer targeted in the Layers panel, the Control bar's Opacity shows and edits the opacity of the layer, as the
-/// Transparency panel does, and leaves that of the objects in it.
+/// With a layer targeted in the Layers panel, the Control bar's Opacity shows and edits the opacity of the layer, also of
+/// one without art, as the Transparency panel does, and leaves that of the objects and of the other layer. With nothing
+/// targeted or selected the field shows 100% and is off.
 #[test]
 fn the_control_bar_opacity_shows_and_edits_a_targeted_layer() {
+    use crate::tests::panel_harness::Panel;
     use egui::{Key, Modifiers};
+    use vectorcraft_doc::NodeId;
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let id = app.run("shape.rectangle", json!({"x": 20, "y": 50, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    let object = NodeId(app.run("shape.rectangle", json!({"x": 20, "y": 50, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap());
     app.run("transparency.set", json!({"opacity": 50})).unwrap();
     let layer = app.session.active().unwrap().doc.default_layer().unwrap();
-    app.run("layer.target", json!({"id": layer.0})).unwrap();
-    app.run("transparency.set", json!({"opacity": 80})).unwrap();
-    let opacities = |bar: &crate::tests::panel_harness::Panel| {
+    let empty = NodeId(app.run("layer.new", json!({})).unwrap()["id"].as_u64().unwrap());
+    let opacities = |bar: &Panel| {
         let app = bar.app();
         let doc = &app.session.active().unwrap().doc;
-        [layer, vectorcraft_doc::NodeId(id)].map(|id| doc.node(id).unwrap().opacity)
+        [layer, empty, object].map(|id| doc.node(id).unwrap().opacity)
     };
-    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    // What the field shows, and whether it is on.
+    let field = |bar: &Panel| (bar.value_role("Opacity:", Role::SPIN_BUTTON).unwrap_or_default(), bar.enabled_role("Opacity:", Role::SPIN_BUTTON));
+    let mut bar = Panel::new(app, crate::chrome::control_bar);
     bar.room(egui::vec2(2400.0, 300.0)).frame();
-    assert_eq!(opacities(&bar), [0.8, 0.5]);
-    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("80%"));
-    bar.click_role("Opacity:", Role::SPIN_BUTTON);
-    bar.key(Key::A, Modifiers::COMMAND);
-    bar.type_text("30");
-    bar.key(Key::Enter, Modifiers::NONE);
+    for (target, set, typed) in [(layer, [0.8, 1.0, 0.5], [0.3, 1.0, 0.5]), (empty, [0.3, 0.8, 0.5], [0.3, 0.3, 0.5])] {
+        bar.app().run("layer.target", json!({"id": target.0})).unwrap();
+        bar.app().run("transparency.set", json!({"opacity": 80})).unwrap();
+        bar.frame();
+        assert_eq!((opacities(&bar), field(&bar)), (set, ("80%".to_owned(), true)));
+        bar.click_role("Opacity:", Role::SPIN_BUTTON);
+        bar.key(Key::A, Modifiers::COMMAND);
+        bar.type_text("30");
+        bar.key(Key::Enter, Modifiers::NONE);
+        bar.frame();
+        assert_eq!((opacities(&bar), field(&bar)), (typed, ("30%".to_owned(), true)));
+    }
+    bar.app().run("select.none", json!({})).unwrap();
     bar.frame();
-    assert_eq!(opacities(&bar), [0.3, 0.5]);
-    assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("30%"));
+    assert_eq!(field(&bar), ("100%".to_owned(), false));
 }
 
 /// The command that makes an envelope and its parameters.

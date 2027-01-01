@@ -93,9 +93,10 @@ pub(crate) struct Shown {
 }
 
 /// The values of what `transparency.set` edits: the object whose mask is edited, else the selected symbol part, else
-/// the active Appearance row, else the picked gradient mesh points (their opacity), else the selected objects. With
-/// none of these, the values are those of new art. The active row of several type paths stands for the matching row of
-/// each, which can differ. The active row of several objects is the first object's, and only rows equal to it change.
+/// the active Appearance row, else the picked gradient mesh points (their opacity), else the object, group or layer
+/// targeted in the Layers panel, else the selected objects. With none of these, the values are those of new art. The
+/// active row of several type paths stands for the matching row of each, which can differ. The active row of several
+/// objects is the first object's, and only rows equal to it change.
 pub(crate) fn shown(app: &mut VectorcraftApp) -> Shown {
     // Whether type paths are selected. `None` while a mask or a symbol part is edited: neither has rows.
     let with_rows = app.session.active().filter(|st| st.doc.mask_edit.is_none() && st.selection.symbol_part.is_none());
