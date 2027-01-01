@@ -4651,7 +4651,7 @@ mod tests {
     fn glyph_of(c: char, tag: [u8; 4]) -> Option<(u32, u32)> {
         let (look, _) = filled_and_stroke();
         let face = vectorcraft_text::FontDb::global().face(&look.family, &look.style)?;
-        let given = face.feature_glyphs(&[face.glyph_for(c)]).into_iter().find(|g| g.features == [(tag, 1)])?;
+        let given = face.feature_glyphs(&[face.glyph_for(c)]).glyphs.into_iter().find(|g| g.features == [(tag, 1)])?;
         Some((face.id(), given.gid))
     }
 

@@ -790,7 +790,7 @@ fn a_ligature_of_another_version_of_the_font_comes_back() {
 fn a_form_without_a_style_feature_comes_back_as_the_glyph_of_its_character() {
     let plain = CharStyle { font_family: "Source Sans 3".into(), ..style(24.0) };
     let face = FontDb::global().face(&plain.font_family, &plain.font_style).unwrap();
-    let small = face.feature_glyphs(&[face.glyph_for('H')]).into_iter().find(|g| g.features == [(*b"c2sc", 1)]).unwrap();
+    let small = face.feature_glyphs(&[face.glyph_for('H')]).glyphs.into_iter().find(|g| g.features == [(*b"c2sc", 1)]).unwrap();
     let chosen = CharStyle { glyph_alternate: Some(face.choice('H', small.gid)), ..plain.clone() };
     let mut t = TextObject::point(Point::new(20.0, 80.0), "", plain.clone());
     t.runs = vec![TextRun::new("H", chosen.clone()), TextRun::new("H", chosen), TextRun::new("ot", plain)];
@@ -958,13 +958,14 @@ fn a_column_keeps_its_uneven_spaces() {
 }
 
 /// An import looks for the forms of a limited number of glyphs. The characters of the glyphs past it open
-/// with their usual ones, and a note tells of them.
+/// with their usual ones, and a note tells of them. The font draws the 8 alike in both kinds of figures, so
+/// three of the four are looked for.
 #[test]
 fn forms_past_the_limit_of_an_import_are_noted() {
     use crate::import_forms::{LOST_FORMS_NOTE, TEST_MAX_FORM_SEARCHES};
     let figures = CharStyle { font_family: "Source Sans 3".into(), features: vec!["onum".into()], ..style(24.0) };
     let bytes = pdf(&doc(vec![TextObject::point(Point::new(20.0, 80.0), "H1984", figures)]), false).bytes;
-    for (limit, runs, notes) in [(4, vec![("H1984", "onum")], 0), (3, vec![("H198", "onum"), ("4", "")], 1)] {
+    for (limit, runs, notes) in [(3, vec![("H1984", "onum")], 0), (2, vec![("H198", "onum"), ("4", "")], 1)] {
         let old = TEST_MAX_FORM_SEARCHES.replace(limit);
         // The import uses this thread's search limit.
         let read = crate::import::read(&bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() });

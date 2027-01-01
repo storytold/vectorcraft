@@ -162,8 +162,12 @@ impl DrawnForm {
         }
         let mut compared: HashMap<u32, bool> = HashMap::new();
         let mut draws = |gid: u32| *compared.entry(gid).or_insert_with(|| same_shape(outline, &in_file_space(face, gid), REACH));
-        let found: Vec<FeatureGlyph> = face.feature_glyphs(&glyphs).into_iter().filter(|g| draws(g.gid)).collect();
+        let given = face.feature_glyphs(&glyphs);
+        let found: Vec<FeatureGlyph> = given.glyphs.into_iter().filter(|g| draws(g.gid)).collect();
         if found.is_empty() {
+            if given.cut_short {
+                search.cut_short.set(true);
+            }
             return None;
         }
         let mut gids: Vec<u32> = found.iter().map(|g| g.gid).collect();
@@ -232,7 +236,8 @@ pub(crate) struct FormSearch {
     found: RefCell<HashMap<Looked, Option<Arc<DrawnForm>>>>,
     /// How many more times a glyph is looked for among those the features of a face give.
     left: Cell<usize>,
-    /// Whether one was not looked for because there was no search left.
+    /// Whether one was not looked for because there was no search left, or was not found where the search
+    /// in the font came to a limit.
     cut_short: Cell<bool>,
 }
 
@@ -256,7 +261,7 @@ impl FormSearch {
         form
     }
 
-    /// Was a glyph not looked for because there was no search left?
+    /// Could a form have been missed because of a limit on the searches or on one of them?
     pub fn is_cut_short(&self) -> bool {
         self.cut_short.get()
     }
@@ -650,7 +655,8 @@ mod tests {
     #[test]
     fn a_form_without_a_style_feature_takes_its_glyph() {
         let face = FontDb::global().face(SANS, "Regular").expect("a bundled face");
-        let small: Vec<FeatureGlyph> = face.feature_glyphs(&[face.glyph_for('H')]).into_iter().filter(|g| g.features == [(*b"c2sc", 1)]).collect();
+        let small: Vec<FeatureGlyph> =
+            face.feature_glyphs(&[face.glyph_for('H')]).glyphs.into_iter().filter(|g| g.features == [(*b"c2sc", 1)]).collect();
         assert_eq!(small.len(), 1, "one small capital of H");
         let form = Arc::new(DrawnForm::of(&face, "H", &in_file_space(&face, small[0].gid), &FormSearch::new()).expect("a form of H"));
         assert_eq!(form.sets, Vec::<Vec<String>>::new());
@@ -685,7 +691,7 @@ mod tests {
             assert!(DrawnForm::of(&face, text, outline, &search).is_none(), "{what}");
             assert_eq!(search.left.get(), after, "{what}: searches left");
         }
-        let given = face.feature_glyphs(&[face.glyph_for('1')]);
+        let given = face.feature_glyphs(&[face.glyph_for('1')]).glyphs;
         let figure = given.iter().find(|g| g.features == [(*b"onum", 1)]).expect("an old style figure");
         let drawn = in_file_space(&face, figure.gid);
         for (left, wanted, cut_short) in [(1, Some(vec!["onum".to_string()]), false), (0, None, true)] {
@@ -703,7 +709,7 @@ mod tests {
     fn a_glyph_is_looked_for_once() {
         let face = FontDb::global().face(SANS, "Regular").expect("a bundled face");
         let figure = |c: char| {
-            let given = face.feature_glyphs(&[face.glyph_for(c)]).into_iter().find(|g| g.features == [(*b"onum", 1)]);
+            let given = face.feature_glyphs(&[face.glyph_for(c)]).glyphs.into_iter().find(|g| g.features == [(*b"onum", 1)]);
             in_file_space(&face, given.expect("an old style figure").gid)
         };
         let search = search_of(1);
@@ -824,16 +830,18 @@ mod tests {
     #[test]
     fn a_form_of_vertical_type_has_its_cell() {
         use vectorcraft_text::test_fonts::{TALL_PUNCTUATION_FAMILY, VERTICAL_PUNCTUATION_FAMILY, tall_punctuation_font, vertical_punctuation_font};
-        for (font, family, top, advance) in [
-            (vertical_punctuation_font(true), VERTICAL_PUNCTUATION_FAMILY, 880.0, 1000.0),
-            (tall_punctuation_font(), TALL_PUNCTUATION_FAMILY, 1100.0, 1400.0),
+        // The cells of the tall font have their centers 0.40 em above the baseline and its column runs 0.38 em
+        // above it, so a mark stands 0.02 em to the right of the middle of the column.
+        for (font, family, top, advance, right) in [
+            (vertical_punctuation_font(true), VERTICAL_PUNCTUATION_FAMILY, 880.0, 1000.0, 0.0),
+            (tall_punctuation_font(), TALL_PUNCTUATION_FAMILY, 1100.0, 1400.0, 20.0),
         ] {
             FontDb::global().add_font(font.expect("the test font builds"));
             let face = FontDb::global().face(family, "Regular").expect("the test face");
             let mark = face.glyph_for('I');
             let form = DrawnForm::of(&face, "！", &in_file_space(&face, mark), &FormSearch::new()).expect("the vertical form");
             let cell = form.column.expect("a cell");
-            let center = face.advance(mark) * 500.0 / face.units_per_em();
+            let center = face.advance(mark) * 500.0 / face.units_per_em() - right;
             assert!(cell.top.distance(Point::new(center, top)) < 0.01 && (cell.advance - advance).abs() < 0.01, "{family}: {cell:?}");
             let placed = form.upright(Affine::new([0.02, 0.0, 0.0, -0.02, 50.0, 90.0]), 20.0, 10.0).expect("a place in the column");
             assert!(placed.top.distance(Point::new(50.0 + center * 0.02, 90.0 - top * 0.02)) < 1e-3, "{family}: {placed:?}");

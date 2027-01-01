@@ -5616,7 +5616,7 @@ mod tests {
     fn the_form_that_tells_a_face_is_looked_for_once() {
         let db = vectorcraft_text::FontDb::global();
         let face = db.face("Source Sans 3", "Regular").unwrap();
-        let figure = face.feature_glyphs(&[face.glyph_for('1')]).into_iter().find(|g| g.features == [(*b"onum", 1)]).unwrap();
+        let figure = face.feature_glyphs(&[face.glyph_for('1')]).glyphs.into_iter().find(|g| g.features == [(*b"onum", 1)]).unwrap();
         let scale = 1000.0 / face.units_per_em();
         let ink = Affine::scale_non_uniform(scale, -scale) * db.outline(&face, figure.gid).as_ref().clone();
         let old = TEST_MAX_FORM_SEARCHES.replace(1);
