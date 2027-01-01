@@ -262,15 +262,15 @@ fn holds_shaper(n: &Node) -> bool {
 /// live-effect plug-ins paint pieces, which can have one? Its viewport bounds leave the room the brush
 /// definition asks for, and its hairlines ([`crate::Renderer`]) follow the strokes in the brush.
 pub(crate) fn holds_brush(n: &Node) -> bool {
-    let brushed = |a: &vectorcraft_doc::Appearance| a.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
     let mut holds = false;
-    n.walk(&mut |c| {
-        holds = holds
-            || brushed(&c.appearance)
-            || matches!(&c.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(brushed))
-            || effects::has_painted_effects(c);
-    });
+    n.walk(&mut |c| holds = holds || has_own_brush(c));
     holds
+}
+
+/// [`holds_brush`] of `n` alone, without the objects in it.
+pub(crate) fn has_own_brush(n: &Node) -> bool {
+    let brushed = |a: &vectorcraft_doc::Appearance| a.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
+    brushed(&n.appearance) || matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(brushed)) || effects::has_painted_effects(n)
 }
 
 /// Do the cull bounds of `n` measure symbol art: does it hold a symbol instance
