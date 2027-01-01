@@ -602,9 +602,9 @@ fn early_of_stopped(mut tests: Report, report: Result<Option<Report>, String>) -
     tests.tell_early().map(|()| tests.early_tests())
 }
 
-/// The most characters of test names in a filter. Windows takes 32,767 for a command line, which has the
-/// names twice as the filter of the other tests, and the ids of the crates.
-const MAX_NAMES: usize = 12_000;
+/// The most characters of test names in a filter. Windows takes 32,767 for a command line, which also has
+/// the ids of the crates.
+const MAX_NAMES: usize = 16_000;
 
 /// The nextest filters of the two runs: the changed tests of `crates`, then the other tests of those whose
 /// tests all run. `None` for a run without tests.
@@ -1027,12 +1027,12 @@ mod tests {
         assert_eq!(filters(&crates[2..]), [Some("(package(=large) & test(/(^|::)(c)$/))".to_owned()), None]);
         assert_eq!(filters(&crates[1..2]), [None, Some("package(=edge)".to_owned())]);
         // The names have a limit. A crate that runs only its changed tests gets the room first.
-        let long = |letter: &str| (0..200).map(|n| format!("{}_{n}", letter.repeat(50))).collect::<Vec<_>>();
+        let long = |letter: &str| (0..250).map(|n| format!("{}_{n}", letter.repeat(50))).collect::<Vec<_>>();
         (crates[0].changed, crates[2].changed) = (long("w"), long("p"));
         let [first, _] = filters(&crates).map(Option::unwrap);
         assert!(first.len() < MAX_NAMES + 200, "{}", first.len());
-        assert_eq!(first.matches("pp_").count(), 200);
-        assert!(first.matches("ww_").count() < 200);
+        assert_eq!(first.matches("pp_").count(), 250);
+        assert!((1..250).contains(&first.matches("ww_").count()));
     }
 
     #[test]
