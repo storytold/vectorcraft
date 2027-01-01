@@ -1322,13 +1322,13 @@ mod tests {
                 |from: &Path, to: &Path| lacks_rename.map_or_else(|| vectorcraft_format::rename_no_replace(from, to), |kind| Err(kind.into()));
             let place = || place_new(&staged, &dst, rename, |from, to| std::fs::hard_link(from, to));
             std::fs::write(&staged, b"previous").unwrap();
-            assert!(place().is_ok(), "{lacks_rename:?}");
+            place().unwrap_or_else(|e| panic!("{lacks_rename:?}: {e:?}"));
             assert_eq!(std::fs::read(&dst).unwrap(), b"previous", "{lacks_rename:?}");
             let _ = std::fs::remove_file(&staged);
 
             std::fs::write(&dst, b"portable").unwrap();
             std::fs::write(&staged, b"previous").unwrap();
-            assert!(place().is_ok(), "{lacks_rename:?}");
+            place().unwrap_or_else(|e| panic!("{lacks_rename:?}: {e:?}"));
             assert_eq!(std::fs::read(&dst).unwrap(), b"portable", "{lacks_rename:?}");
             std::fs::remove_file(&dst).unwrap();
         }
