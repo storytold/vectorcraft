@@ -36,7 +36,7 @@ use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, 
 use vectorcraft_flatten::gradient_inks::noting_inks;
 use vectorcraft_flatten::placed::group;
 use vectorcraft_pdf::CropTo;
-use vectorcraft_render::placed_document::{copy_preview_colors, note_preview_colors, preview_shows};
+use vectorcraft_render::placed_document::{copy_preview_colors, note_preview_colors, preview_black, preview_shows, with_black};
 
 use super::super::clipboard::resources::used_images;
 use super::super::expand::{PaintScope, clear_own_paint, discard_own_paint};
@@ -769,7 +769,7 @@ fn read_source(
     let opened = shared.map(|f| f.opened);
     let shared = shared.map(|f| f.bytes);
     let key = document_key(name, bytes, hash, page, bounding, page_box);
-    let active = cms::active();
+    let (active, rich_black) = (cms::active(), vectorcraft_render::rich_black_on_screen());
     // Resolving its links depends on where the file is and on what the caller may read, so a hit
     // needs the same path, nothing is shared with or from a confined (automation) caller, and a
     // script's command and the person share nothing either (`Remembered::scope`). Spot PSDs also
@@ -782,9 +782,9 @@ fn read_source(
     let kept_bytes = kept.as_ref().map(|m| m.source.blob.bytes.clone());
     let kept_unread = kept.as_ref().map(|m| m.unread);
     let colors = ColorsShown::of(&active);
-    // Inks read under other color settings show other colors, and the preview shows the colors of the
-    // settings it was drawn with: under others, the file is read again.
-    if let Some(Remembered { mut source, inks, .. }) = kept.filter(|m| m.colors == colors)
+    // Inks read under other color settings show other colors, and the preview shows the colors and the
+    // pure black of the settings it was drawn with: under others, the file is read again.
+    if let Some(Remembered { mut source, inks, .. }) = kept.filter(|m| m.colors == colors && m.rich_black == rich_black)
         && inks.as_ref().is_none_or(|inks| !inks.changed(&active))
     {
         // The copy given is kept instead, so the pages that share it go on sharing.
@@ -837,7 +837,7 @@ fn read_source(
         vectorcraft_doc::cancel::check()?;
         let read = vectorcraft_doc::placed_document::prime_with_inks(&shown, blob.bytes.clone(), inks, (doc, art, frame));
         let failed = vectorcraft_render::decode_failures();
-        blob.proxy = preview(&read.doc, &read.art, frame).map(Arc::new);
+        blob.proxy = preview(&read.doc, &read.art, frame, rich_black).map(Arc::new);
         // A preview without a CMYK image, for want of memory for its inks, isn't kept: it would stand
         // in for the file. The file isn't remembered then either, so the next read makes its preview.
         if vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks() {
@@ -880,7 +880,7 @@ fn read_source(
         if m.len() >= MEMO_SIZE {
             m.remove(0);
         }
-        m.push(Remembered { path: path.map(str::to_string), key, scope, colors, inks, unread, source: s.clone() });
+        m.push(Remembered { path: path.map(str::to_string), key, scope, colors, rich_black, inks, unread, source: s.clone() });
     }
     Ok(s)
 }
@@ -932,6 +932,8 @@ struct Remembered {
     scope: ScopeHandle,
     /// The colors its preview shows.
     colors: ColorsShown,
+    /// Whether its preview shows pure CMYK black as RGB black ([`vectorcraft_render::rich_black_on_screen`]).
+    rich_black: bool,
     /// The color settings that inks became RGB through, in its art or its preview ([`watch_inks`]).
     inks: Option<InkSource>,
     /// How many of its linked files show their stored previews ([`unread_links`]).
@@ -954,16 +956,17 @@ fn lock_memo() -> std::sync::MutexGuard<'static, Vec<Remembered>> {
     MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The preview of `art` (of document `doc`, showing `frame`): [`PREVIEW_PX_PER_PT`], at most
+/// The preview of `art` (of document `doc`, showing `frame`), with pure CMYK black as RGB black when
+/// `rich_black` is set, which its file records ([`with_black`]): [`PREVIEW_PX_PER_PT`], at most
 /// [`PREVIEW_MAX`] pixels a side; JPEG when opaque (inside its outer pixels), else PNG.
-fn preview(doc: &Document, art: &Node, frame: Rect) -> Option<Vec<u8>> {
+fn preview(doc: &Document, art: &Node, frame: Rect, rich_black: bool) -> Option<Vec<u8>> {
     let k = PREVIEW_PX_PER_PT.min(PREVIEW_MAX as f64 / frame.width().max(frame.height()).max(1e-9));
     let side = |v: f64| (v * k).round().clamp(1.0, PREVIEW_MAX as f64) as u32;
     let (w, h) = (side(frame.width()), side(frame.height()));
     let view = Affine::scale_non_uniform(w as f64 / frame.width().max(1e-9), h as f64 / frame.height().max(1e-9))
         * Affine::translate((-frame.x0, -frame.y0));
     let mut r = vectorcraft_render::Renderer::new();
-    let img = vectorcraft_render::placed_document::render_inside(&mut r, doc, &Arc::new(art.clone()), w as u16, h as u16, view)?;
+    let img = vectorcraft_render::placed_document::render_inside(&mut r, doc, &Arc::new(art.clone()), w as u16, h as u16, view, rich_black)?;
     // Premultiplied → straight.
     let px = img
         .pixels
@@ -977,7 +980,7 @@ fn preview(doc: &Document, art: &Node, frame: Rect) -> Option<Vec<u8>> {
         .collect();
     let rgba = image::RgbaImage::from_raw(w, h, px)?;
     let inner = |x: u32, y: u32| x > 0 && y > 0 && x + 1 < w && y + 1 < h;
-    if rgba.enumerate_pixels().all(|(x, y, p)| p[3] >= 250 || !inner(x, y)) {
+    let file = if rgba.enumerate_pixels().all(|(x, y, p)| p[3] >= 250 || !inner(x, y)) {
         let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
         let raw = craft_image_codecs::Image::from_raw(
             rgb.width(),
@@ -999,7 +1002,8 @@ fn preview(doc: &Document, art: &Node, frame: Rect) -> Option<Vec<u8>> {
         )
         .ok()?;
         craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()
-    }
+    };
+    file.map(|file| with_black(file, rich_black))
 }
 
 /// Whether a file read as `read` links to images or to placed documents, those in its symbols, patterns
@@ -1187,7 +1191,8 @@ impl PastedFolders {
             return None;
         }
         self.checks.remaining = self.checks.remaining.checked_sub(1)?;
-        let preview = full_bytes(placed, blob).and_then(|_| current_preview(placed, blob, &cms::active()))?;
+        let preview =
+            full_bytes(placed, blob).and_then(|_| current_preview(placed, blob, &cms::active(), vectorcraft_render::rich_black_on_screen()))?;
         Some(with_preview(blob, preview))
     }
 
@@ -1227,8 +1232,9 @@ impl PastedFolders {
 }
 
 /// Make the previews of the placed documents of `keys` in `d` again from their files, in the active
-/// color settings, using one of the `remaining` reads for each attempt. A file keeps its preview
-/// when the reads run out or when it can't be read with every file it links to.
+/// color settings and with pure black as it shows on screen, using one of the `remaining` reads for
+/// each attempt. A file keeps its preview when the reads run out or when it can't be read with every
+/// file it links to.
 fn preview_again(d: &mut Document, keys: &BTreeSet<&String>, mut remaining: usize) {
     let mut first: BTreeMap<String, PlacedDocument> = BTreeMap::new();
     d.visit_placed(|_, p| {
@@ -1236,14 +1242,14 @@ fn preview_again(d: &mut Document, keys: &BTreeSet<&String>, mut remaining: usiz
             first.insert(p.key.clone(), p.clone());
         }
     });
-    let active = cms::active();
+    let (active, rich_black) = (cms::active(), vectorcraft_render::rich_black_on_screen());
     for (key, p) in first {
         if remaining == 0 {
             break;
         }
         let Some(blob) = d.images.get(&key).cloned() else { continue };
         remaining -= 1;
-        let preview = full_bytes(&p, &blob).and_then(|_| current_preview(&p, &blob, &active));
+        let preview = full_bytes(&p, &blob).and_then(|_| current_preview(&p, &blob, &active, rich_black));
         if let Some(preview) = preview {
             d.images.insert(key, with_preview(&blob, preview));
         }
@@ -1263,9 +1269,10 @@ fn with_preview(blob: &ImageBlob, preview: Arc<Vec<u8>>) -> ImageBlob {
 /// `s` stored in `d` under `key` (objects showing the same thing share one blob). When no object shows it
 /// there already (`shown`, [`own_key`]), it takes the place of what is stored under the key. A file
 /// stored without a preview, for want of memory ([`NO_PREVIEW_INKS`]), takes the one `s` has. So does a
-/// file whose preview shows other color settings than the active ones, and one that links to files, when
-/// the preview of `s` shows the active settings and every linked file, and every object showing the key
-/// links to the same folder as `s`.
+/// file whose preview shows other color settings than the active ones or another pure black than that of
+/// `s` ([`preview_black`]), and one that links to files, when the preview of `s` shows the active settings,
+/// the black of the screen now and every linked file, and every object showing the key links to the same
+/// folder as `s`.
 pub(crate) fn store(d: &mut Document, s: &Source, (key, shown): (&str, bool)) {
     let active = cms::active();
     if key != s.key
@@ -1284,8 +1291,9 @@ pub(crate) fn store(d: &mut Document, s: &Source, (key, shown): (&str, bool)) {
         return;
     };
     let Some(new) = s.blob.proxy.as_ref().filter(|_| s.whole_preview) else { return };
-    let outdated = if s.links { old != new } else { preview_shows(key, old, &active) == Some(false) };
-    if !outdated || preview_shows(key, new, &active) != Some(true) {
+    let shows_other = || preview_black(old) != preview_black(new) || preview_shows(key, old, &active) == Some(false);
+    let outdated = if s.links { old != new } else { shows_other() };
+    if !outdated || preview_shows(key, new, &active) != Some(true) || preview_black(new) != Some(vectorcraft_render::rich_black_on_screen()) {
         return;
     }
     let mut other_folder = false;
@@ -1321,14 +1329,17 @@ pub(crate) fn note_previews(d: &Document) {
 }
 
 /// `d` as a file that stores the previews of its placed documents holds it: a preview made with other
-/// color settings than those of `d` ([`preview_shows`]) is made again from the file, when the file's
-/// bytes are at hand, all objects showing it link to one folder, and the caller can read every file
-/// it links to. Those are read when no read of the file is kept in the color settings of `d`.
+/// color settings than those of `d` ([`preview_shows`]), or that records another pure black than the
+/// screen shows ([`preview_black`]), is made again from the file, when the file's bytes are at hand, all
+/// objects showing it link to one folder, and the caller can read every file it links to. Those are read
+/// when no read of the file is kept in the color settings of `d`. A preview without a record, as earlier
+/// versions made them, shows the color of the ink. For the sake of its black alone it is made again only
+/// while a read of the file is kept ([`is_read`]), as the canvas keeps one that it draws.
 pub(crate) fn with_current_previews(d: &Document) -> Cow<'_, Document> {
     if d.images.values().all(|blob| blob.proxy.is_none()) {
         return Cow::Borrowed(d);
     }
-    let cms = super::super::colormgmt::doc_cms(d);
+    let (cms, rich_black) = (super::super::colormgmt::doc_cms(d), vectorcraft_render::rich_black_on_screen());
     let stored = super::super::links::with_brush_art(d);
     // By key: the first object that shows the file, or None if the links span folders.
     let mut placed: BTreeMap<&str, Option<&PlacedDocument>> = BTreeMap::new();
@@ -1342,18 +1353,27 @@ pub(crate) fn with_current_previews(d: &Document) -> Cow<'_, Document> {
             })
             .or_insert(Some(p));
     });
+    let shows_other_black = |p: &PlacedDocument, blob: &ImageBlob, preview: &[u8]| match preview_black(preview) {
+        Some(rich) => rich != rich_black,
+        None => rich_black && is_read(p, blob, &cms),
+    };
     let mut out: Option<Document> = None;
     for (key, p) in placed {
         let Some(p) = p else { continue };
         let Some(blob) = d.images.get(key) else { continue };
-        if saved_preview(blob).is_none_or(|preview| preview_shows(key, preview, &cms) != Some(false)) {
+        if !saved_preview(blob).is_some_and(|preview| preview_shows(key, preview, &cms) == Some(false) || shows_other_black(p, blob, preview)) {
             continue;
         }
-        let Some(preview) = current_preview(p, blob, &cms) else { continue };
+        let Some(preview) = current_preview(p, blob, &cms, rich_black) else { continue };
         let blob = with_preview(blob, preview);
         out.get_or_insert_with(|| d.clone()).images.insert(key.to_owned(), blob);
     }
     out.map_or(Cow::Borrowed(d), Cow::Owned)
+}
+
+/// Whether a read of `p`'s file (`blob`) is kept in the color settings `cms`.
+fn is_read(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) -> bool {
+    full_bytes_cached(p, blob).is_some_and(|bytes| cms::with_active(cms.clone(), || read_cached_same_file(p, &bytes).is_some()))
 }
 
 /// Whether `read`, `depth` files deep, shows every file that its art links to, and so do the files placed
@@ -1400,16 +1420,19 @@ fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeMap<(String, Stri
     })
 }
 
-/// The preview of `p`'s file (`blob`) in the color settings `cms`, made from the bytes at hand and
-/// remembered while the same reads of it and of the files placed in it are kept. Otherwise it is made
-/// again, and the one remembered is given only if it can't be made whole. `None` when there is neither.
-fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) -> Option<Arc<Vec<u8>>> {
+/// The preview of `p`'s file (`blob`) in the color settings `cms`, with pure CMYK black as RGB black when
+/// `rich_black` is set, made from the bytes at hand and remembered while the same reads of it and of the
+/// files placed in it are kept. Otherwise it is made again, and the one remembered is given only if it
+/// can't be made whole. `None` when there is neither.
+fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>, rich_black: bool) -> Option<Arc<Vec<u8>>> {
     /// A preview made lately, for the callers that may read the same files.
     struct Made {
         key: String,
         folder: String,
         caller: u64,
         colors: ColorsShown,
+        /// Whether it shows pure CMYK black as RGB black.
+        rich_black: bool,
         /// The plug-ins, fonts and stroke trimming it was drawn with.
         drawn_with: [u64; 3],
         read: Weak<ReadDocument>,
@@ -1427,7 +1450,8 @@ fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) ->
     let (folder, caller, colors) = (link_folder(&p.link.path), caller_number(), ColorsShown::of(cms));
     let drawn_with =
         [vectorcraft_render::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), vectorcraft_doc::stroke_geometry::trim_key()];
-    let is_it = |m: &&Made| m.key == p.key && m.folder == folder && m.caller == caller && m.colors == colors && m.drawn_with == drawn_with;
+    let of_this = |m: &Made| m.key == p.key && m.folder == folder && m.caller == caller && m.colors == colors && m.rich_black == rich_black;
+    let is_it = |m: &&Made| of_this(m) && m.drawn_with == drawn_with;
     let remembered = made().iter().find(is_it).map(|m| (m.read.clone(), m.placed_reads, m.preview.clone()));
     let bytes = full_bytes_cached(p, blob);
     // Kept for when the file can't be read again whole.
@@ -1450,7 +1474,7 @@ fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) ->
             // The files placed in it are read now.
             let placed_reads = reads_revision();
             let failed = vectorcraft_render::decode_failures();
-            let preview = preview(&read.doc, &read.art, read.frame)?;
+            let preview = preview(&read.doc, &read.art, read.frame, rich_black)?;
             let whole = !vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks() && !vectorcraft_doc::cancel::is_cancelled();
             whole.then(|| (Arc::downgrade(&read), placed_reads, Arc::new(preview)))
         })
@@ -1462,9 +1486,10 @@ fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) ->
     };
     note_preview_colors(&p.key, &preview, cms);
     let mut made = made();
-    // The new preview replaces the one for the same file, caller and colors.
-    made.retain(|m| !(m.key == p.key && m.folder == folder && m.caller == caller && m.colors == colors));
-    made.push(Made { key: p.key.clone(), folder: folder.to_owned(), caller, colors, drawn_with, read, placed_reads, preview: preview.clone() });
+    // The new preview replaces the one for the same file, caller, colors and pure black.
+    made.retain(|m| !of_this(m));
+    let folder = folder.to_owned();
+    made.push(Made { key: p.key.clone(), folder, caller, colors, rich_black, drawn_with, read, placed_reads, preview: preview.clone() });
     while made.iter().map(|m| m.preview.len()).sum::<usize>() > MOST_BYTES {
         made.remove(0);
     }
@@ -2740,7 +2765,7 @@ mod tests {
         let first = prime_file(&inner, &[], Color::rgb(1.0, 0.0, 0.0));
         let _kept = prime_file(&outer, &[&inner], Color::BLACK);
         let cms = vectorcraft_color::cms::active();
-        let now = || super::current_preview(&placement(&outer.0), &outer.1, &cms).expect("a preview");
+        let now = || super::current_preview(&placement(&outer.0), &outer.1, &cms, true).expect("a preview");
         let red = now();
         assert_eq!(now(), red);
         drop(first);
@@ -2757,7 +2782,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first.1.bytes, &second.1.bytes));
         let _kept = prime_file(&first, &[], Color::rgb(1.0, 0.0, 0.0));
         let cms = vectorcraft_color::cms::active();
-        let of = |blob: &ImageBlob| super::current_preview(&placement(&first.0), blob, &cms);
+        let of = |blob: &ImageBlob| super::current_preview(&placement(&first.0), blob, &cms, true);
         let made = of(&second.1).expect("a preview of the read");
         for blob in [&first.1, &second.1] {
             assert_eq!(of(blob).as_deref(), Some(made.as_ref()), "both buffers show the same preview");

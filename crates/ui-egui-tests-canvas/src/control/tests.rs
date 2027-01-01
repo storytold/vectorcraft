@@ -386,6 +386,10 @@ fn render_draws_artboard_colors_and_leaves_out_the_editing_layer() {
 /// sets it, whatever the canvas shows (`blackOnScreen`): every pixel is a PNG export's.
 #[test]
 fn render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it() {
+    // Other tests draw previews with `blackOnScreen`.
+    if !crate::testing::in_own_process("control::tests::render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it") {
+        return;
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
     for (command, params) in [

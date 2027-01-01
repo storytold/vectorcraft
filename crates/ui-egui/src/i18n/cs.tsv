@@ -1260,10 +1260,10 @@ lighting	Light	Světlo
 	Home	Domů
 	Import Keyboard Shortcuts…	Importovat klávesové zkratky…
 	Justify all lines	Do bloku včetně posledního řádku
-	Align Top	Zarovnat nahoru
-	Align Center	Zarovnat svisle na střed
-	Align Bottom	Zarovnat dolů
-	Justify Vertically	Zarovnat svisle do bloku
+	Align Text to Top	Zarovnat nahoru
+	Center Text Vertically	Zarovnat svisle na střed
+	Align Text to Bottom	Zarovnat dolů
+	Justify Text Vertically	Zarovnat svisle do bloku
 	Justify with last line aligned left	Do bloku, poslední řádek vlevo
 	Keyboard Shortcut Conflicts	Konflikty klávesových zkratek
 	Keyboard Shortcut Set	Sada klávesových zkratek
@@ -2925,8 +2925,10 @@ digits	Malayalam	Malajálamské
 	Bevel	Zkosený
 	A lower value follows the stroke closely; a higher one gives fewer points and smoother curves.	Nižší hodnota sleduje tah přesně, vyšší dává méně bodů a hladší křivky.
 	Accurate	Přesné
-	Close paths when ends are within:	Uzavřít cesty, když jsou konce do:
-	Edit selected paths within:	Upravovat vybrané cesty do:
+	Close paths when ends are within	Uzavřít cesty, když jsou konce do
+	Edit selected paths	Upravovat vybrané cesty
+	Edit selected paths within	Upravovat vybrané cesty do
+	Within:	Do vzdálenosti:
 	Fidelity:	Věrnost:
 	Fill new strokes	Vyplňovat nové tahy
 	Alt key toggles to Smooth Tool	Klávesa Alt přepíná na nástroj Vyhlazení

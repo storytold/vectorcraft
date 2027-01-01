@@ -1183,8 +1183,7 @@ fn write_store(store: &Path, grants: Vec<serde_json::Value>) -> std::io::Result<
     })
 }
 
-/// How many times [`lock_store`] tries to take the grants file's lock, [`LOCK_PAUSE`] apart, before
-/// it gives up.
+/// How many times [`lock_store`] tries to take a lock, [`LOCK_PAUSE`] apart, before it gives up.
 #[cfg(not(target_arch = "wasm32"))]
 pub const LOCK_TRIES: u32 = 20;
 
@@ -1192,11 +1191,11 @@ pub const LOCK_TRIES: u32 = 20;
 #[cfg(not(target_arch = "wasm32"))]
 const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// The lock file beside the grants file at `store` (`Script Grants.lock`), locked until it is
-/// dropped, so that processes that read and change the grants file take turns. While another
-/// process or handle holds it, the lock is tried [`LOCK_TRIES`] times, [`LOCK_PAUSE`] apart, and
-/// then the result is `Err` with [`std::io::ErrorKind::TimedOut`]. A change is not made when the
-/// lock cannot be taken.
+/// The lock file beside the file at `store` (`Script Grants.lock` for the grants file,
+/// `libraries.lock` for the library files), locked until it is dropped, so that processes that read
+/// and change the file take turns. While another process or handle holds it, the lock is tried
+/// [`LOCK_TRIES`] times, [`LOCK_PAUSE`] apart, and then the result is `Err` with
+/// [`std::io::ErrorKind::TimedOut`]. A change of the grants is not made when the lock cannot be taken.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn lock_store(store: &Path) -> std::io::Result<crate::LockedFile> {
     let lock = store.with_extension("lock");

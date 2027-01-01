@@ -1903,10 +1903,10 @@ lighting	Light	Cahaya
 	Home	Home
 	Import Keyboard Shortcuts…	Impor pintasan papan ketik…
 	Justify all lines	Ratakan semua baris
-	Align Top	Sejajarkan ke atas
-	Align Center	Sejajarkan ke tengah vertikal
-	Align Bottom	Sejajarkan ke bawah
-	Justify Vertically	Ratakan vertikal
+	Align Text to Top	Sejajarkan ke atas
+	Center Text Vertically	Sejajarkan ke tengah vertikal
+	Align Text to Bottom	Sejajarkan ke bawah
+	Justify Text Vertically	Ratakan vertikal
 	Justify with last line aligned left	Ratakan dengan baris terakhir rata kiri
 	Keyboard Shortcut Conflicts	Konflik pintasan papan ketik
 	Keyboard Shortcut Set	Set pintasan papan ketik
@@ -3441,8 +3441,10 @@ digits	Malayalam	Malayalam
 	Bevel	Bevel
 	A lower value follows the stroke closely; a higher one gives fewer points and smoother curves.	Nilai lebih rendah mengikuti stroke dengan cermat; nilai lebih tinggi menghasilkan lebih sedikit titik dan kurva yang lebih mulus.
 	Accurate	Akurat
-	Close paths when ends are within:	Tutup jalur bila ujungnya berada dalam jarak:
-	Edit selected paths within:	Edit jalur terpilih dalam jarak:
+	Close paths when ends are within	Tutup jalur bila ujungnya berada dalam jarak
+	Edit selected paths	Edit jalur terpilih
+	Edit selected paths within	Edit jalur terpilih dalam jarak
+	Within:	Dalam jarak:
 	Fidelity:	Fidelitas:
 	Fill new strokes	Isi stroke baru
 	Alt key toggles to Smooth Tool	Tombol Alt beralih ke Alat penghalus
