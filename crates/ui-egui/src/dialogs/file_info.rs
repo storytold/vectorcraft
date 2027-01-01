@@ -255,7 +255,7 @@ pub(crate) struct FileInfoDialog {
     /// OK files its answer for the app instead of closing ([`HoldsOk::held_ok`]).
     hold: bool,
     value: Info,
-    /// The document's fields as the dialog last read them.
+    /// The document's fields as the dialog last read them, excluding fields set through automation.
     opened: Info,
     /// The keyword being typed that automation set; OK keeps it with the chips.
     keyword: String,
@@ -532,7 +532,8 @@ impl StackDialog for FileInfoDialog {
 
     super::batch::sets_all_or_none!(value, keyword, opened);
 
-    /// Sets a field of the form, or the keyword being typed. The dates are read only; `file.info` judges the values at OK.
+    /// Sets a form field or the keyword being typed. Dates are read only. Keywords must be a list of texts.
+    /// `file.info` validates the other values at OK.
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if field == PENDING {
             self.keyword = value.as_str().ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?.to_string();
@@ -543,6 +544,9 @@ impl StackDialog for FileInfoDialog {
         }
         if matches!(field, "created" | "modified") {
             return Err(FieldRefusal::ReadOnly.message(field));
+        }
+        if field == "keywords" && !value.as_array().is_some_and(|list| list.iter().all(Value::is_string)) {
+            return Err(FieldRefusal::Rejects(&value).message(field));
         }
         self.opened.remove(field);
         self.value.insert(field.to_string(), value);
@@ -647,14 +651,15 @@ fn download_template(app: &mut VectorcraftApp, fields: Info) -> Result<(), Strin
     Ok(())
 }
 
-/// Merge the template `source` names into the dialog's fields as `mode` says. While the dialog's document is the active
-/// one, a field that was not edited first takes the value the document has now.
+/// Merges the template into the draft using the requested mode. Unedited fields follow the active source document.
+/// Fields set through automation stay marked as edits.
 fn import(app: &mut VectorcraftApp, d: &mut FileInfoDialog, source: Info, mode: &str) -> Result<(), String> {
     let (mut opened, mut fields) = (d.opened.clone(), d.value.clone());
     if app.session.active().is_some_and(|st| (st.uid, st.reverts) == d.document) {
         opened = document_fields(app)?;
         fields = opened.clone();
         fields.extend(d.edited(d.value.clone()));
+        opened.retain(|key, _| !d.value.contains_key(key) || d.opened.contains_key(key));
     }
     let mut p = Value::Object(source);
     p["mode"] = json!(mode);
@@ -721,7 +726,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use craft::ui::dialog::{HeldOk, dialog_id};
+    use craft::ui::dialog::{FieldRefusal, HeldOk, dialog_id};
     use serde_json::json;
     use vectorcraft_engine::Session;
 
@@ -962,6 +967,50 @@ mod tests {
             assert_eq!(metadata.author, author, "{mode}: the merged author");
             assert_eq!(json!(metadata.keywords), keywords, "{mode}: the merged keywords");
         }
+    }
+
+    /// A template import preserves an author set through automation, even when it matches the opening value.
+    #[test]
+    fn a_template_import_preserves_an_author_set_to_its_opening_value() {
+        let dir = vectorcraft_testkit::TempDir::new("ui-file-info-template-author");
+        let mut app = windowed();
+        app.session.attach_metadata_templates_dir(dir.join("Metadata Templates"));
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("file.info", json!({"author": "Ada"})).unwrap();
+        app.run("file.info.saveTemplate", json!({"name": "Studio", "fields": {"rating": 3}})).unwrap();
+        app.run("ui.fileInfoDialog", json!({})).unwrap();
+        set(&app, "author", json!("Ada")).unwrap();
+        with_dialog(&app, |d| {
+            super::wait_for_template(&mut d.import, "Studio".into());
+            super::ask_import(&mut d.templates, &d.import, "keep");
+        })
+        .unwrap();
+        let ctx = app.ui_ctx.clone().unwrap_or_default();
+        super::pump(&mut app, &ctx);
+        assert_eq!(with_dialog(&app, |d| d.value["rating"].clone()), Some(json!(3)));
+
+        app.run("file.info", json!({"author": "Grace"})).unwrap();
+        assert!(press_ok(&mut app));
+        let metadata = &app.session.active().unwrap().doc.metadata;
+        assert_eq!(metadata.author, "Ada");
+    }
+
+    /// Malformed keyword lists leave the draft, its opening fields and the document's keywords intact.
+    #[test]
+    fn malformed_keyword_lists_are_refused_without_changing_file_info() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("file.info", json!({"keywords": ["draft", "print"]})).unwrap();
+        app.run("ui.fileInfoDialog", json!({})).unwrap();
+        let snapshot = |app: &VectorcraftApp| with_dialog(app, |d| (d.value.clone(), d.opened.clone())).unwrap();
+        let before = snapshot(&app);
+        for value in [json!("poster"), json!(3), json!(null), json!(["poster", 3])] {
+            let refusal = FieldRefusal::Rejects(&value).message("keywords");
+            assert_eq!(set(&app, "keywords", value), Err(refusal));
+            assert_eq!(snapshot(&app), before);
+        }
+        assert!(press_ok(&mut app));
+        assert_eq!(app.session.active().unwrap().doc.metadata.keywords, ["draft", "print"]);
     }
 
     #[test]

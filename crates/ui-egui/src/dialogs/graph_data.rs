@@ -12,7 +12,7 @@
 //! again. Apply (`graph.setData` with its series, categories and rows) redraws the graph and leaves
 //! the window open. When the graph's data changes in the document, the first Apply reports the change and keeps
 //! the sheet. The next Apply replaces the data if the graph has not changed again. Revert loads the graph's data
-//! into the sheet and clears the refusal.
+//! into the sheet and clears the refusal. A failed Apply shows the command error in the window and keeps the sheet.
 //!
 //! Fields (`ui.inspect`, `ui.dialog.set`): `grid` (rows of cell texts), `sel` ([row, column]),
 //! `entry` (the picked cell's text being edited), `decimals` (null: as typed), `width` (digits) and
@@ -419,7 +419,7 @@ fn data_changed(source: Option<&Arc<Node>>, current: Option<&Arc<Node>>) -> bool
         && source.extras().graph.as_deref().zip(current.extras().graph.as_deref()).is_some_and(|(source, current)| !source.has_same_data(current))
 }
 
-/// Applies the sheet the window filed and answers it. `refusal` is why its drawing cannot take it.
+/// Applies the filed sheet and reports any refusal or command error to the window.
 fn answer_apply(app: &mut VectorcraftApp, sheet: &Sheet, graph: Option<u64>, refusal: Option<&'static str>) {
     let Some(dialogs) = app.dialogs() else { return };
     let (answer, source) = if let Some(reason) = refusal {
@@ -430,14 +430,10 @@ fn answer_apply(app: &mut VectorcraftApp, sheet: &Sheet, graph: Option<u64>, ref
         if changed {
             (Err(Label::from(tl!(CHANGED_DATA))), current)
         } else {
-            let source = match apply(app, sheet, graph) {
-                Ok(_) => graph_node(app, graph),
-                Err(e) => {
-                    app.status(e);
-                    None
-                }
-            };
-            (Ok(()), source)
+            match apply(app, sheet, graph) {
+                Ok(_) => (Ok(()), graph_node(app, graph)),
+                Err(e) => (Err(Label::from(e)), None),
+            }
         }
     };
     dialogs.with(|host| host.get_mut::<GraphDataDialog>().map(|dialog| dialog.applied(answer, source)));
@@ -480,6 +476,14 @@ fn import(app: &mut VectorcraftApp, owner: &Arc<()>, picked: Picked) -> Result<V
     let grid = grid_from_text(&decode(&bytes));
     dialogs.with(|host| host.get_mut::<GraphDataDialog>().filter(|d| Arc::ptr_eq(&d.import_owner, owner)).map(|d| d.replace(grid)));
     Ok(Value::Null)
+}
+
+/// Makes Apply ready again once the graph has the sheet's data. Called after the accepted Apply is reported to the
+/// `ui.dialog.confirm` that gave it, so the next request reaches the window.
+pub(crate) fn end_apply(app: &VectorcraftApp) {
+    if let Some(dialogs) = app.dialogs() {
+        dialogs.with(|host| host.get_mut::<GraphDataDialog>().map(|dialog| dialog.held.finish()));
+    }
 }
 
 /// What the window asked of the app since the last [`pump`].
@@ -806,13 +810,11 @@ impl GraphDataDialog {
             self.source = source;
         }
         self.held.answer(answer);
-        self.held.finish();
     }
 
-    /// Clears a refusal for another drawing when the sheet's drawing is in front. A data change refusal stays
-    /// visible until Revert or the next Apply.
+    /// Clears drawing refusals when the sheet's drawing is in front. Keeps data change and command refusals visible.
     fn clear_drawing_refusal(&mut self) {
-        if self.held.refusal().is_some_and(|(reason, _)| reason.as_str() != tl!(CHANGED_DATA)) {
+        if self.held.refusal().is_some_and(|(reason, _)| reason.as_str() == tl!(WRONG_DOCUMENT) || reason.as_str() == tl!(REVERTED_DOCUMENT)) {
             self.held.clear_refusal();
         }
     }
@@ -973,12 +975,13 @@ mod tests {
         app.dialogs().expect("a window").with(|host| host.set_json_field(&ctx, dialog_id(KIND), field, value))
     }
 
-    /// OK through the host, then the pump: what Apply does.
+    /// OK through the host, then the pump and the end of the accepted OK: what Apply does in the app's pass.
     fn apply_through_host(app: &mut VectorcraftApp) {
         let ctx = crate::testing::ui_context();
         let closed = app.dialogs().expect("a window").with(|host| host.confirm::<GraphDataDialog>(&ctx));
         assert!(!closed, "Apply leaves the window open");
         pump(app, &ctx);
+        app.poll_held();
     }
 
     fn sheet_with_matching_graphs() -> (VectorcraftApp, u64) {
@@ -1099,6 +1102,31 @@ mod tests {
         assert_eq!(data(&mut app, id)["rows"], json!([[7.0]]));
     }
 
+    /// Applying to a deleted graph reports the command error and keeps the draft and history.
+    #[test]
+    fn applying_to_a_deleted_graph_keeps_the_sheet_and_refusal() {
+        let (mut app, id) = app_with(",a,b\nQ1,1,2", "column");
+        open(&mut app).unwrap();
+        set_field(&app, "grid", json!([["", "a", "b"], ["Q1", "1", "7"]])).unwrap();
+        let (draft, source) = read(&app, |dialog| (dialog.sheet.clone(), dialog.source.clone().unwrap()));
+        app.run("edit.clear", json!({"ids": [id]})).unwrap();
+        let history = |app: &VectorcraftApp| {
+            let st = app.session.active().unwrap();
+            (st.history.undo.len(), st.history.redo.len())
+        };
+        let before = history(&app);
+        let error = app.run("graph.setData", json!({"id": id, "rows": [[1, 7]]})).unwrap_err();
+        apply_through_host(&mut app);
+        pump(&mut app, &crate::testing::ui_context());
+
+        read(&app, |dialog| {
+            assert_eq!(dialog.held_state(), Some(HeldOk::Refused(Label::from(error))));
+            assert_eq!(dialog.sheet, draft);
+            assert!(Arc::ptr_eq(dialog.source.as_ref().unwrap(), &source));
+        });
+        assert_eq!(history(&app), before);
+    }
+
     /// Apply reports a change to values or a label without values once and keeps the draft. Revert reads the changed
     /// data into the sheet. Undoing an Apply counts as a change to the graph.
     #[test]
@@ -1120,7 +1148,7 @@ mod tests {
         for b in ["5", "6"] {
             type_values(&app, "1", b);
             apply_through_host(&mut app);
-            assert_ne!(read(&app, GraphDataDialog::held_state), Some(HeldOk::Refused(Label::from(CHANGED_DATA))), "own Apply with {b}");
+            assert_eq!(read(&app, GraphDataDialog::held_state), None, "own Apply with {b}");
         }
         assert_eq!(data(&mut app, id)["rows"], json!([[1.0, 6.0]]));
 
@@ -1183,6 +1211,7 @@ mod tests {
                     dialogs.with(|host| host.run(ui));
                 }
                 pump(app, ui.ctx());
+                app.poll_held();
                 file_asks::poll(app);
             },
             app,

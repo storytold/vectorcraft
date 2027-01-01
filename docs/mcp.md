@@ -1999,8 +1999,9 @@ refused, unless it says `editLocked: true`, as a script engine does that acts fo
 definition still does, as with other edits: a locked instance shows its symbol's new art, locked art its pattern's, and a
 locked dimension loses its link when the art it measures is removed.
 
-A patch sent during an interaction (a drag) applies beneath it and records no undo step: undoing the drag keeps it. It
-also leaves out what the drag changed, and reports that as skipped, without a `keep`. A patch that reshapes a path or
+A patch sent during a drag or a dialog's preview applies beneath it and records no undo step: undoing the drag or
+canceling the dialog keeps it. It also leaves out what the drag or the preview changed, and reports that as skipped,
+without a `keep`. A patch that reshapes a path or
 a mesh, or gives the points of a blend's spine other numbers, ends a tool's drag of those points without keeping the
 drag. One that only moves the path, mesh or blend as a whole does not end the drag. When a patch changes how a blend
 places or turns a key that holds what a tool is dragging or drawing, the preview on show is applied again where the

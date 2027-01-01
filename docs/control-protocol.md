@@ -1008,6 +1008,7 @@ document). Through `ui.dialog.set` a number is in points and a string may carry 
 string is points). The `preferences` dialog's `unitsGeneral` starts as the active document's units, and OK sets them.
 While that dialog is open, its rows show a preference, the document's units, Smart Guides, Snap to Grid or the task bar
 as a command sets it, except a row edited in the dialog, which keeps the edit.
+After a `prefs.import`, the rows show the imported preferences, also where the dialog had an edit.
 `new-document` has `units` (a unit label; print presets start in `unitsGeneral`, screen presets in Pixels).
 
 Document Setup: File → Document Setup… (`file.documentSetup`, Cmd+Alt+P) opens the `documentSetup` dialog. Its fields
@@ -1067,13 +1068,19 @@ section of `docs/mcp.md` for the row commands (`layer.setCurrent`, `layer.highli
 
 File Info: File → File Info… (`file.info` from the menu or Cmd+Alt+Shift+I; `ui.fileInfoDialog` for agents) opens the
 `fileInfo` dialog. Its fields are what `file.info` reports (`title`, `author`, `authorTitle`, `description`,
-`keywords` (a list: the chips), `rating`, `copyrightStatus`, `copyrightNotice`, `copyrightUrl`; `created` and
+`keywords` (the list of keyword chips), `rating`, `copyrightStatus`, `copyrightNotice`, `copyrightUrl`; `created` and
 `modified` are shown read-only) plus `__keyword`, keywords typed but not added yet (comma-separated; OK adds them).
 `ui.dialog.confirm` runs `file.info` with the edited fields as one undo step. Other fields keep the values the document has
 at OK, also when a command changed them while the dialog was open. A field set through `ui.dialog.set` counts as edited,
-also with the value it has already. A metadata template imported in the dialog merges with the edited fields and, for the
-others, with the values the document has at that moment while it is the active one. A bad value answers with an error and
-the dialog stays open.
+even when it matches the opening value. Importing a metadata template preserves that field's edited status. The
+template merges with the edited fields and with the active document's current values for the other fields.
+`ui.dialog.set` refuses a `keywords` value that is not a list of texts and leaves the dialog's fields intact.
+A value refused at OK reports an error and leaves the dialog open.
+
+Graph Data: in the `graphData` window, `ui.dialog.confirm` applies the sheet with `graph.setData` and keeps the window
+open. When that command fails, the confirm answers with its error. When the graph's data changed in the document since
+the sheet read them, the first confirm answers with an error and the next one replaces the data. In both cases the sheet
+stays as it is, and the window shows the error until Revert or the next Apply.
 
 Document Raster Effects Settings: Effect → Document Raster Effects Settings… (`ui.rasterEffectsSettingsDialog` for
 agents) opens the `document.rasterEffectsSettings` dialog. Its fields are what `document.rasterEffectsSettings` reports

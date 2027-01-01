@@ -5,6 +5,7 @@
 
 use craft_geom::Rect;
 use serde_json::json;
+use vectorcraft_doc::Unit;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, SurroundingUnit, ToolKey};
 
 use crate::*;
@@ -1138,6 +1139,169 @@ fn new_art_settings_chosen_during_a_preview_show_before_ok() {
         s.preview("shape.rectangle", &square).unwrap();
         s.commit_interaction().unwrap();
         assert_eq!(s.doc().unwrap().doc.layers, shown.layers, "{command}: OK records the art on show");
+    }
+}
+
+/// Isolating a group takes a dialog's preview off and places its next rectangle inside the group.
+#[test]
+fn a_group_isolated_during_a_preview_receives_the_next_rectangle() {
+    let (mut s, target, other) = two_squares(true);
+    let group = NodeId(s.execute("object.group", &json!({"ids": [target.0, other.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let st = s.doc().unwrap();
+    let (layer, selection, paint) = (st.active_layer, st.selection.clone(), s.paint.clone());
+    assert!(selection.is_empty());
+    assert_eq!(st.isolation, None);
+    assert_eq!(st.doc.position(group).unwrap().0, layer);
+    let undo = st.history.undo.len();
+    begin_live_dialog(&mut s);
+    let square = json!({"x": 200, "y": 200, "width": 30, "height": 30, "select": false});
+    let first = NodeId(s.preview("shape.rectangle", &square).unwrap()["id"].as_u64().unwrap());
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.position(first).unwrap().0, layer);
+    assert_eq!(st.selection, selection);
+    assert_eq!(s.paint, paint);
+
+    s.execute("object.isolate", &json!({"id": group.0})).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!((st.active_layer, st.isolation), (layer, Some(group)));
+    assert_eq!(st.selection, selection);
+    assert_eq!(s.paint, paint);
+    assert_eq!(st.doc.position(first), None);
+
+    let again = NodeId(s.preview("shape.rectangle", &square).unwrap()["id"].as_u64().unwrap());
+    let shown = s.doc().unwrap().doc.layers.clone();
+    assert_eq!(s.doc().unwrap().doc.position(again).unwrap().0, Some(group));
+    s.commit_interaction().unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.layers, shown);
+    assert_eq!(st.history.undo.len(), undo + 1);
+}
+
+/// Starts a live dialog interaction.
+fn begin_live_dialog(s: &mut Session) {
+    s.begin_interaction("Dialog").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.dialog_preview) = (true, true);
+}
+
+/// Checks the units edit after Cancel or after undoing the kept move.
+fn check_units_step(s: &mut Session, undo: usize) {
+    let st = s.doc().unwrap();
+    assert_eq!((st.doc.units, st.history.undo.len()), (Unit::Millimeters, undo + 1));
+    assert_eq!(s.execute("edit.undo", &json!({})).unwrap()["undone"], "Document Setup");
+    let st = s.doc().unwrap();
+    assert_eq!((st.doc.units, st.history.undo.len()), (Unit::Points, undo));
+}
+
+/// A live dialog leaves the units edit in its own undo step.
+#[test]
+fn units_set_during_a_live_dialog_survive_cancel_and_ok() {
+    for keep in [false, true] {
+        let (mut s, target, _) = two_squares(true);
+        let undo = s.doc().unwrap().history.undo.len();
+        begin_live_dialog(&mut s);
+        let moving = json!({"dx": 20, "dy": 10});
+        s.preview("object.move", &moving).unwrap();
+        s.execute("prefs.set", &json!({"values": {"unitsGeneral": "inches"}, "documentUnits": false})).unwrap();
+        assert_eq!(s.default_units(), Unit::Inches);
+        assert_eq!(s.doc().unwrap().doc.units, Unit::Points);
+
+        s.execute("prefs.set", &json!({"key": "unitsGeneral", "value": "millimeters"})).unwrap();
+        s.preview("object.move", &moving).unwrap();
+        if keep {
+            s.commit_interaction().unwrap();
+            let st = s.doc().unwrap();
+            assert_eq!(st.doc.units, Unit::Millimeters);
+            assert_eq!(st.doc.bounds_of(&[target], false), Some(Rect::new(120.0, 110.0, 160.0, 150.0)));
+            assert_eq!(st.history.undo.len(), undo + 2);
+            s.execute("edit.undo", &json!({})).unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        assert_eq!(s.doc().unwrap().doc.bounds_of(&[target], false), Some(Rect::new(100.0, 100.0, 140.0, 140.0)));
+        check_units_step(&mut s, undo);
+    }
+}
+
+/// A Selection tool drag leaves the units edit in its own undo step.
+#[test]
+fn units_set_during_a_selection_drag_survive_escape_and_release() {
+    for keep in [false, true] {
+        let (mut s, target, _) = two_squares(true);
+        s.select_tool("selection", view()).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        pointer(&mut s, PointerKind::Down, 120.0, 120.0);
+        pointer(&mut s, PointerKind::Drag, 140.0, 130.0);
+        assert!(s.in_interaction());
+        s.execute("prefs.set", &json!({"values": {"unitsGeneral": "millimeters"}})).unwrap();
+        pointer(&mut s, PointerKind::Drag, 170.0, 150.0);
+        if !keep {
+            s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+        }
+        pointer(&mut s, PointerKind::Up, 170.0, 150.0);
+        if keep {
+            let st = s.doc().unwrap();
+            assert_eq!(st.doc.units, Unit::Millimeters);
+            assert_eq!(st.doc.bounds_of(&[target], false), Some(Rect::new(150.0, 130.0, 190.0, 170.0)));
+            assert_eq!(st.history.undo.len(), undo + 2);
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!(s.doc().unwrap().doc.bounds_of(&[target], false), Some(Rect::new(100.0, 100.0, 140.0, 140.0)));
+        check_units_step(&mut s, undo);
+    }
+}
+
+/// A grid change stays through a live dialog's next preview, Cancel, OK and Undo.
+#[test]
+fn a_grid_set_during_a_live_dialog_survives_preview_cancel_ok_and_undo() {
+    for keep in [false, true] {
+        let (mut s, ..) = two_squares(true);
+        let undo = s.doc().unwrap().history.undo.len();
+        begin_live_dialog(&mut s);
+        s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        s.execute("prefs.set", &json!({"key": "gridlineEvery", "value": 36})).unwrap();
+        s.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.grid.spacing, 36.0);
+
+        if keep {
+            s.commit_interaction().unwrap();
+            let st = s.doc().unwrap();
+            assert_eq!((st.doc.grid.spacing, st.history.undo.len()), (36.0, undo + 1));
+            s.execute("edit.undo", &json!({})).unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        let st = s.doc().unwrap();
+        assert_eq!((st.doc.grid.spacing, st.history.undo.len()), (36.0, undo));
+    }
+}
+
+/// A grid change stays through a Selection tool drag's next preview, Escape, release and Undo.
+#[test]
+fn a_grid_set_during_a_selection_drag_survives_preview_escape_release_and_undo() {
+    for keep in [false, true] {
+        let (mut s, ..) = two_squares(true);
+        s.select_tool("selection", view()).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        pointer(&mut s, PointerKind::Down, 120.0, 120.0);
+        pointer(&mut s, PointerKind::Drag, 140.0, 130.0);
+        assert!(s.in_interaction());
+        s.execute("prefs.set", &json!({"key": "gridlineEvery", "value": 36})).unwrap();
+        pointer(&mut s, PointerKind::Drag, 170.0, 150.0);
+        assert_eq!(s.doc().unwrap().doc.grid.spacing, 36.0);
+
+        if !keep {
+            s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+        }
+        pointer(&mut s, PointerKind::Up, 170.0, 150.0);
+        if keep {
+            let st = s.doc().unwrap();
+            assert_eq!((st.doc.grid.spacing, st.history.undo.len()), (36.0, undo + 1));
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        let st = s.doc().unwrap();
+        assert_eq!((st.doc.grid.spacing, st.history.undo.len()), (36.0, undo));
     }
 }
 
