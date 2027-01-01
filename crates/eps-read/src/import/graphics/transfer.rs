@@ -66,6 +66,24 @@ impl Tones {
     }
 }
 
+/// Where some art paints (document space). The clips can leave less of it.
+#[derive(Clone, Copy)]
+pub(crate) enum Shown<'a> {
+    /// Somewhere within these bounds.
+    Within(Rect),
+    /// Where filling this path by this rule paints.
+    Fill(&'a BezPath, FillRule),
+}
+
+impl Shown<'_> {
+    pub(super) fn bounds(self) -> Rect {
+        match self {
+            Self::Within(bounds) => bounds,
+            Self::Fill(path, _) => path.bounding_box(),
+        }
+    }
+}
+
 /// Which of [`Transfer::functions`] component `i` of a color in `space` goes through, and whether the
 /// component is an amount of ink. `None` for a spot ink: only a halftone dictionary has functions for
 /// those (PLRM 3rd ed., §7.3).
@@ -110,23 +128,23 @@ impl Interp<'_> {
         !self.g.null && self.g.transfer.as_ref().is_some_and(|transfer| transfer.image_first.get().is_none() && transfer.has_work())
     }
 
-    /// Note that an image is painted within `area` (document space), for [`Transfer::for_images`].
-    pub(crate) fn note_image(&mut self, area: Rect) -> Res {
-        self.note_painted(true, area, |_, _| Ok(true))
+    /// Note that an image is painted where it is `shown`, for [`Transfer::for_images`].
+    pub(crate) fn note_image(&mut self, shown: Shown<'_>) -> Res {
+        self.note_painted(true, shown, |_, _| Ok(true))
     }
 
-    /// Note that art other than an image is painted within `area` (document space).
-    pub(crate) fn note_art(&mut self, area: Rect) -> Res {
-        self.note_painted(false, area, |_, _| Ok(true))
+    /// Note that art other than an image is painted where it is `shown`.
+    pub(crate) fn note_art(&mut self, shown: Shown<'_>) -> Res {
+        self.note_painted(false, shown, |_, _| Ok(true))
     }
 
     /// [`Self::note_art`] for art in a gradient: one that stops at an end paints only `painted`, and another one
     /// all of the art.
-    pub(super) fn note_gradient(&mut self, area: Rect, painted: Option<&Painted>) -> Res {
-        self.note_painted(false, area, |it, shown| {
+    pub(super) fn note_gradient(&mut self, shown: Shown<'_>, painted: Option<&Painted>) -> Res {
+        self.note_painted(false, shown, |it, area| {
             let Some(painted) = painted else { return Ok(true) };
             it.spend(painted.work())?;
-            Ok(painted.part_of(shown) != Part::Nothing)
+            Ok(painted.part_of(area) != Part::Nothing)
         })
     }
 
@@ -144,9 +162,9 @@ impl Interp<'_> {
         let area = mask.map_or(bounds, |mask| bounds.intersect(mask));
         // Too far away to measure: where lengths overflow, a hull loses corners and cutting its edges may not end.
         if !sane(bounds) {
-            return self.note_art(area);
+            return self.note_art(Shown::Within(area));
         }
-        self.note_painted(false, area, |it, shown| {
+        self.note_painted(false, Shown::Within(area), |it, shown| {
             for points in patches {
                 let corners = convex_hull(points);
                 // Points on one line have no area between them.
@@ -170,10 +188,15 @@ impl Interp<'_> {
         }
     }
 
-    /// Note that an `image` or other art is painted within `area`, unless the bounds of the clips leave
-    /// none of it or a clip has no area. `paints` tells whether the art paints any of the part they leave.
-    fn note_painted(&mut self, image: bool, mut area: Rect, paints: impl FnOnce(&mut Self, Rect) -> Res<bool>) -> Res {
-        if area.is_zero_area() || !self.awaits_first_art() {
+    /// Note that an `image` or other art is painted where it is `shown`. Art that paints none of what the bounds of
+    /// the clips leave is not noted, and neither is art with a clip around it that shows none of that. `paints`
+    /// tells whether the art paints any of the part they leave.
+    fn note_painted(&mut self, image: bool, shown: Shown<'_>, paints: impl FnOnce(&mut Self, Rect) -> Res<bool>) -> Res {
+        if !self.awaits_first_art() {
+            return Ok(());
+        }
+        let mut area = shown.bounds();
+        if area.is_zero_area() {
             return Ok(());
         }
         let clips = self.g.clips.clone();
@@ -185,13 +208,29 @@ impl Interp<'_> {
         if area.is_zero_area() || !paints(self, area)? {
             return Ok(());
         }
+        if let Shown::Fill(path, rule) = shown
+            && !self.fills_any_of(path, rule, area)?
+        {
+            return Ok(());
+        }
         for (path, rule) in regions() {
-            if !self.covers_area(path, *rule)? {
+            if !self.covers_area(path, *rule)? || !self.fills_any_of(path, *rule, area)? {
                 return Ok(());
             }
         }
         self.note_first(image);
         Ok(())
+    }
+
+    /// Does the fill of `path` by `rule` cover any of `area`? That of a path too far away to measure counts as one
+    /// that does.
+    fn fills_any_of(&mut self, path: &BezPath, rule: FillRule, area: Rect) -> Res<bool> {
+        if !sane(path.bounding_box()) {
+            return Ok(true);
+        }
+        let fill = Painted::new(path.clone(), rule, area);
+        self.spend(fill.work())?;
+        Ok(fill.part_of(area) != Part::Nothing)
     }
 
     /// Does the fill of `path` by `rule` cover any area ([`encloses_area`])? That of a straight line covers none. A

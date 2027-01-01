@@ -287,7 +287,8 @@ fn a_shading_is_the_first_art_only_where_it_paints_what_shows() {
 /// What paints nothing isn't the first art that the functions paint: an image in the ink None or with clear
 /// pixels alone, an image mask without a bit that paints, a gradient that ends before the art or outside the
 /// clip, a fill, a mesh or a clip without an area, a mesh without a finite point, a line without length that has
-/// butt caps, art outside the clip, or art on the null device.
+/// butt caps, a line in a gap of its dashes, art outside the clip, also where their bounds overlap, or art on the
+/// null device.
 #[test]
 fn what_paints_nothing_is_not_the_first_art_under_the_functions() {
     let past = shading("500 0 600 0");
@@ -299,6 +300,11 @@ fn what_paints_nothing_is_not_the_first_art_under_the_functions() {
     let line = "0 0 moveto 10 10 lineto";
     let twice = "2 {0 0 moveto 5 0 lineto 5 5 lineto 0 5 lineto closepath} repeat";
     let dot = "5 5 moveto 5 5 lineto stroke";
+    let dashed = "0 5 moveto 50 5 lineto stroke";
+    // The upper right half of a square, and a square that stands on a corner.
+    let half = "0 60 moveto 60 60 lineto 60 0 lineto closepath";
+    let diamond = "40 0 translate 45 rotate";
+    let in_corner = "15 0 8 8 rectclip";
     // No number holds the length of its domain, so none of its points is finite.
     let endless = "<< /ShadingType 1 /ColorSpace /DeviceGray /Domain [-1e308 1e308 0 1] \
                    /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >>";
@@ -319,6 +325,19 @@ fn what_paints_nothing_is_not_the_first_art_under_the_functions() {
         (format!("gsave {line} clip newpath 0 0 5 5 rectfill grestore"), INVERTED),
         (dot.into(), INVERTED),
         (format!("gsave 1 setlinecap {dot} grestore"), SAMPLES),
+        (format!("gsave [10 90] 10 setdash {dashed} grestore"), INVERTED),
+        (format!("gsave [10 90] 5 setdash {dashed} grestore"), SAMPLES),
+        (format!("gsave 2 1 scale [10 90] 10 setdash {dashed} grestore"), INVERTED),
+        // Each of these has the clip within its bounds.
+        (format!("gsave {half} clip newpath 0 0 20 20 rectfill grestore"), INVERTED),
+        (format!("gsave {half} clip newpath 30 30 20 20 rectfill grestore"), SAMPLES),
+        (format!("gsave 0 0 20 20 rectclip {half} fill grestore"), INVERTED),
+        (format!("gsave 30 30 20 20 rectclip {half} fill grestore"), SAMPLES),
+        ("gsave 0 30 20 20 rectclip 0 0 moveto 60 60 lineto stroke grestore".into(), INVERTED),
+        ("gsave 30 30 20 20 rectclip 0 0 moveto 60 60 lineto stroke grestore".into(), SAMPLES),
+        (format!("gsave {in_corner} {diamond} {} grestore 0 0 5 5 rectfill", gray_image(DATA)), SAMPLES),
+        (format!("gsave 40 2 8 8 rectclip {diamond} {} grestore 0 0 5 5 rectfill", gray_image(DATA)), INVERTED),
+        (format!("gsave {in_corner} {diamond} 40 40 scale 8 1 true [8 0 0 1 0 0] <ff> imagemask grestore"), INVERTED),
         (
             format!("gsave [/Separation /None /DeviceCMYK {{dup dup dup}}] setcolorspace {} image grestore 0 0 5 5 rectfill", image_dict(8, "0040")),
             SAMPLES,

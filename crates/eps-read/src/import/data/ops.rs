@@ -4,7 +4,8 @@ use super::{
     Affine, Color, ColorCounts, DictRef, ImageBlob, ImageObject, Inks, Interp, Key, Lexer, Node, NodeId, NodeKind, Obj, Op, OpacityMask, Paint,
     PsError, Rc, RefCell, Res, Shared, Space, Tones, find, matrix_of, paint_bytes, process, ps_err,
 };
-use crate::import::graphics::spot_bytes;
+use crate::import::graphics::{Shown, spot_bytes};
+use craft_geom::FillRule;
 use kurbo::{Rect, Shape};
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::swatch::REGISTRATION;
@@ -1750,10 +1751,10 @@ impl Interp<'_> {
         let (shows, colors) = (img.shows(), img.colors());
         let square = Rect::new(0.0, 0.0, f64::from(img.w), f64::from(img.h));
         // A clip can leave the clear pixels alone, and then the image paints nothing.
-        let shown = xf.transform_rect_bbox(if self.awaits_first_art() { img.shown() } else { square });
+        let shown = xf * if self.awaits_first_art() { img.shown() } else { square }.to_path(0.1);
         // An image mask is noted where it paints, below.
         if shows && img.paint.is_none() {
-            self.note_image(shown)?;
+            self.note_image(Shown::Fill(&shown, FillRule::NonZero))?;
         }
         // A coarse image is drawn with hard pixels, and so is its mask, each by its own samples
         // and `Interpolate`. A file VectorCraft wrote says `Interpolate false` for its pixelated
@@ -1829,7 +1830,7 @@ impl Interp<'_> {
                 return self.fill_area(paint, area, Some((OpacityMask::new(art, true), shown)));
             }
             if shows {
-                self.note_art(shown)?;
+                self.note_art(Shown::Fill(&shown, FillRule::NonZero))?;
             }
             let image = self.image_node(ImageBlob::new("image/png", png), img.w, img.h, xf, pixelated);
             return self.add_colorized_image(image, paint, false, colors);

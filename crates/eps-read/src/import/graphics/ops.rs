@@ -1,5 +1,6 @@
 use super::paint::{EXTENT_ARRAYS, Part, is_mesh, shading_area};
 use super::state::{GState, Space, sane};
+use super::transfer::Shown;
 use super::{
     Affine, Color, FillRule, Interp, Key, LineCap, LineJoin, MAX_DASH_ENTRIES, MAX_GSAVE, MAX_NEST, MAX_PATH, Obj, Op, Paint, Point, PsError, Rc,
     Res, Shape, Vec2, deep_clips, matrix_obj, ps_err,
@@ -569,7 +570,7 @@ impl Interp<'_> {
                 Some(p) => (p.path.clone(), p.rule),
                 None => (area.to_path(0.1), FillRule::NonZero),
             };
-            self.note_gradient(area, painted.as_ref())?;
+            self.note_gradient(Shown::Within(area), painted.as_ref())?;
             let paint = Paint::Gradient(Box::new(g));
             let bytes = super::paint_bytes(&paint);
             self.keep(bytes)?;

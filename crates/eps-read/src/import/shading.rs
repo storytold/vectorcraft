@@ -10,7 +10,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::{ColorMode, Node, NodeId, NodeKind};
 
-use super::graphics::{ColorCounts, Space};
+use super::graphics::{ColorCounts, Shown, Space};
 use super::interp::{Interp, matrix_of};
 use super::obj::{DictRef, Key, Obj, PsError, Res, clamp_between, ps_err};
 
@@ -133,7 +133,7 @@ impl Interp<'_> {
         let meshes = if kind == 1.0 { self.function_mesh(sh, &space, m)? } else { self.patch_mesh(sh, kind, &space, function.as_ref(), m)? };
         let Some(meshes) = meshes else {
             // How far it reaches isn't known: all of what it is seen through counts.
-            self.note_art(mask_area.unwrap_or(self.out.frame))?;
+            self.note_art(Shown::Within(mask_area.unwrap_or(self.out.frame)))?;
             self.out.warn(TOO_MANY_PATCHES);
             return Ok(None);
         };

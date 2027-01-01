@@ -35,7 +35,7 @@ pub(crate) use paint::{TILINGS_COMPARED, tilings_compared};
 pub(crate) use paint::{collapse, ends_key, spot_bytes};
 pub(crate) use state::{ColorCounts, GState, Out, Space, Table, paint_bytes, process};
 pub(crate) use strips::merge_strips;
-pub(crate) use transfer::{TRANSFER_UNREAD, Tones};
+pub(crate) use transfer::{Shown, TRANSFER_UNREAD, Tones};
 
 /// Most objects each chunk of a file makes ([`Chunks::of_art`](vectorcraft_doc::source::Chunks::of_art)).
 const MAX_NODES: usize = 1 << 20;
