@@ -72,9 +72,9 @@ pub struct HistoryEntry {
     /// The state that changes without an undo step as the next state had it: undo and redo compare
     /// it with `doc` to tell what the step changed.
     pub(crate) unrecorded: Arc<crate::cmd::Unrecorded>,
-    /// An edit in the batch that made the step changed that state and records a step for it on its own
+    /// What edits in the batch that made the step changed of that state, which record a step for it on their own
     /// ([`crate::Interaction::edited_unrecorded`]).
-    pub(crate) edited_unrecorded: bool,
+    pub(crate) edited_unrecorded: crate::cmd::UnrecordedParts,
     /// The selected gradient stop, midpoint diamond and freeform point as they were, put back with `doc`; `None` for a
     /// step that keeps them as they are when it is undone or redone.
     pub(crate) gradient_marks: Option<crate::cmd::gradient::GradientMarks>,
@@ -323,7 +323,7 @@ impl HistoryEntry {
     /// joined step ([`HistoryEntry::recost_paints`], [`HistoryEntry::recost`]).
     pub(crate) fn join(&mut self, later: Self) {
         self.unrecorded = Arc::new(self.unrecorded.moved(&crate::cmd::Unrecorded::of(&later.doc), &later.unrecorded));
-        self.edited_unrecorded |= later.edited_unrecorded;
+        self.edited_unrecorded = self.edited_unrecorded.and(later.edited_unrecorded);
         self.swatch_edits.extend(later.swatch_edits);
         // Undo and Redo of a step with both take the weight from the paints, so each side of them has the weight of its
         // side of the joined step.
@@ -709,7 +709,7 @@ impl HistoryEntry {
             new_art_weight: None,
             metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(next)),
-            edited_unrecorded: false,
+            edited_unrecorded: Default::default(),
             gradient_marks: None,
             appearance_item: None,
             appearance_item_changed: false,
@@ -791,7 +791,7 @@ impl HistoryEntry {
             new_art_weight: None,
             metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(now)),
-            edited_unrecorded: false,
+            edited_unrecorded: Default::default(),
             gradient_marks: None,
             appearance_item: None,
             appearance_item_changed: false,

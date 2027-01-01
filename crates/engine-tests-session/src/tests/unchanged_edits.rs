@@ -983,6 +983,32 @@ fn a_batch_records_a_step_for_a_view_option_only_when_its_command_does() {
     }
 }
 
+/// Edits of the perspective grid that take each other back in a batch leave no step and keep the step to redo, also beside a
+/// command that records none: one that chooses a brush, or one that hides the grid. What that command did stays.
+#[test]
+fn edits_that_take_each_other_back_leave_no_step_beside_a_choice() {
+    let lock = |locked: bool| json!({"command": "perspective.grid.set", "params": {"locked": locked}});
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let brush = json!({"command": "brush.setCurrent", "params": {"name": "Charcoal"}});
+    let hide = json!({"command": "perspective.grid.show", "params": {"visible": false}});
+    for choice in [&brush, &hide] {
+        for commands in [json!([lock(true), choice, lock(false)]), json!([lock(true), choice, move_by(2), undo, lock(false)])] {
+            let (mut s, square) = moved_square();
+            run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+            run(&mut s, "object.move", json!({"dx": 1, "dy": 0}));
+            run(&mut s, "edit.undo", json!({}));
+            let count = steps(&s);
+            run(&mut s, "command.batch", json!({ "commands": commands }));
+            assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), count), "{commands}");
+            let chosen = vectorcraft_brush::current(&s.doc().unwrap().doc).as_deref() == Some("Charcoal");
+            let shown = run(&mut s, "perspective.grid.get", json!({}))["grid"]["visible"].clone();
+            assert_eq!((chosen, shown), (choice == &brush, json!(choice == &brush)), "{commands}");
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(left_edge(&s, square), Some(16.0), "{commands}: Redo");
+        }
+    }
+}
+
 /// An undo scope taken back leaves the document, the selection and the undo steps it began with. The document counts a
 /// restore only when the scope gave out an object ID, which another object can take afterward.
 #[test]

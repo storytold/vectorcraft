@@ -1400,7 +1400,8 @@ impl DocState {
     /// none in a batch either, unless an edit changed it ([`Interaction::edited_unrecorded`]), and the bookmarks of the
     /// current state stay on it.
     pub(crate) fn keep_batch_edits(&mut self, it: Interaction) {
-        if Arc::ptr_eq(&it.doc, &self.doc) || (!it.edited_unrecorded && self.changed_only_unrecorded(&it)) {
+        let edited = it.edited_unrecorded.meet(cmd::Unrecorded::changed(&it.doc, &self.doc));
+        if Arc::ptr_eq(&it.doc, &self.doc) || (!edited && self.changed_only_unrecorded(&it)) {
             it.note_not_kept();
             self.history.follow_current(&self.doc);
         } else {
@@ -1487,7 +1488,7 @@ impl DocState {
         let only_document = step.swatch_edits.is_empty()
             && step.color_mode_paints.as_ref().is_none_or(|(before, after)| before == after)
             && step.new_art_weight.is_none_or(|(before, after)| before == after)
-            && !(step.edited_unrecorded && cmd::Unrecorded::differ(&step.doc, &next));
+            && !step.edited_unrecorded.meet(cmd::Unrecorded::changed(&step.doc, &next));
         if several {
             step.recost(&next);
             step.edited_after_entry |= edited_after_entry;
@@ -1551,7 +1552,7 @@ impl DocState {
             if let Some(e) = self.history.undo.last_mut() {
                 e.appearance_item_changed |= changed;
                 e.appearance_item_remaps = e.appearance_item_remaps.saturating_add(u64::from(changed));
-                e.edited_unrecorded |= it.edited_unrecorded;
+                e.edited_unrecorded = e.edited_unrecorded.and(it.edited_unrecorded);
             }
             self.effect_step = effect;
             if let Some(e) = self.history.undo.last_mut() {

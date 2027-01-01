@@ -66,9 +66,10 @@ pub struct Interaction {
     /// The state right after symbol editing was entered in this interaction. The step of a batch or
     /// a plug-in run that entered is compared with it in [`crate::DocState::keep_interaction`].
     pub(crate) symbol_entered: Option<Arc<Document>>,
-    /// An edit in a batch changed state that other commands change without an undo step ([`crate::cmd::Unrecorded`]).
-    /// The edit records a step for it on its own (`perspective.grid.set` of `visible`), so the batch does too.
-    pub(crate) edited_unrecorded: bool,
+    /// What edits in a batch changed of the state that other commands change without an undo step
+    /// ([`crate::cmd::Unrecorded`]). Such an edit records a step for it on its own (`perspective.grid.set` of `visible`),
+    /// so the batch does too.
+    pub(crate) edited_unrecorded: crate::cmd::UnrecordedParts,
     /// How far [`crate::DocState::rollbacks`] advanced while the preview on show was away and came back as it was, set
     /// aside for a command ([`crate::Session::put_back_interaction`]) or put back after one failed
     /// ([`crate::DocState::note_preview_put_back`]): what the preview made kept its IDs.

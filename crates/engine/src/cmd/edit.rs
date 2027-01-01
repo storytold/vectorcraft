@@ -811,6 +811,23 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     Ok(())
 }
 
+/// Parts of [`Unrecorded`], a bit for each: the grid preferences, the export settings, and the perspective grid's five
+/// view options and its active plane. Choosing a brush or a symbol is no edit, so these two have none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnrecordedParts(u8);
+
+impl UnrecordedParts {
+    /// These parts and those of `more`.
+    pub(crate) fn and(self, more: Self) -> Self {
+        UnrecordedParts(self.0 | more.0)
+    }
+
+    /// Whether these parts and `others` have one in common.
+    pub(crate) fn meet(self, others: Self) -> bool {
+        self.0 & others.0 != 0
+    }
+}
+
 /// The document state that commands also change without an undo step: the perspective grid's view
 /// options (whether it shows, Lock Grid, Lock Station Point, Snap to Grid and Show Rulers), its
 /// active plane, the grid preferences, the export settings, and the current brush and symbol. Each
@@ -845,6 +862,23 @@ impl Unrecorded {
         let stored = [vectorcraft_brush::CURRENT_KEY, super::brushsym::CURRENT_SYMBOL, vectorcraft_tools::distort::perspective::DOC_KEY];
         let same = a.grid == b.grid && a.export_settings == b.export_settings && stored.iter().all(|key| a.unknown.get(*key) == b.unknown.get(*key));
         !same && Self::of(a) != Self::of(b)
+    }
+
+    /// The parts of this state that differ between `a` and `b`, apart from the current brush and symbol.
+    pub(crate) fn changed(a: &Document, b: &Document) -> UnrecordedParts {
+        if !Self::differ(a, b) {
+            return UnrecordedParts::default();
+        }
+        let (a, b) = (Self::of(a), Self::of(b));
+        let bit = |changed: bool, at: usize| u8::from(changed) << at;
+        let perspective = match (a.perspective, b.perspective) {
+            (Some((a_options, a_plane)), Some((b_options, b_plane))) => {
+                (0..5).fold(bit(a_plane != b_plane, 7), |bits, i| bits | bit(a_options[i] != b_options[i], 2 + i))
+            }
+            (None, None) => 0,
+            _ => u8::MAX << 2,
+        };
+        UnrecordedParts(bit(a.grid != b.grid, 0) | bit(a.export_settings != b.export_settings, 1) | perspective)
     }
 
     /// This state after a step from `step` to `back`: a part the step did not change stays as it is,
