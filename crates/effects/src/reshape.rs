@@ -929,6 +929,7 @@ impl PendingEffects {
     const NONE: Self = Self { fill: vec![], stroke: vec![], weightless: vec![] };
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     static PENDING_EFFECTS: RefCell<PendingEffects> = const { RefCell::new(PendingEffects::NONE) };
 }
@@ -1013,6 +1014,7 @@ impl Drop for PendingRowEffects {
     }
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// The effects that the type outlined now takes on its characters ([`TypeRows`]).
     static TYPE_ROWS: RefCell<Option<Rc<InstanceRowEffects>>> = const { RefCell::new(None) };
@@ -1859,6 +1861,7 @@ fn boundary_later_effects(n: &Node) -> Option<crate::raster::LaterGroups> {
     boundary_effects(n).map(|effects| crate::raster::LaterGroups::enter_effects(effects, n.id.0))
 }
 
+// Not carried: one effect sets them and reads them, on one thread.
 thread_local! {
     /// Are the strokes that become filled paths marked ([`MarkedStrokes`])?
     static MARKED_STROKES: Cell<bool> = const { Cell::new(false) };
@@ -1920,6 +1923,7 @@ impl Drop for MarkedCharacterStrokes {
     }
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Do live members keep their own geometry effects on their art ([`KeptLiveEffects`])?
     static KEPT_LIVE_EFFECTS: Cell<bool> = const { Cell::new(false) };
@@ -1943,6 +1947,7 @@ impl Drop for KeptLiveEffects {
     }
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Do envelopes give the shapes of their paths ([`PathShapes`])?
     static PATH_SHAPES: Cell<bool> = const { Cell::new(false) };
@@ -1980,6 +1985,7 @@ impl Drop for PathShapes {
     }
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Does the type in evaluated art stay type ([`KeepsType`])?
     static KEEPS_TYPE: Cell<bool> = const { Cell::new(false) };
@@ -2005,6 +2011,7 @@ impl Drop for KeepsType {
     }
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Does an Outline Stroke effect run on the members being drawn ([`OutlinedMembers`])?
     static OUTLINED_MEMBERS: Cell<bool> = const { Cell::new(false) };
@@ -2065,6 +2072,7 @@ impl Drop for OutlinedMembers {
     }
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Does an effect that moves no whole symbol instance run on the members being drawn
     /// ([`ReshapedInstances`])?
@@ -2100,6 +2108,7 @@ impl Drop for ReshapedInstances {
     }
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// The type whose outlines only paint ([`PaintedType`]).
     static PAINTED_TYPE: Cell<PaintedOutlines> = const { Cell::new(PaintedOutlines::None) };
@@ -3950,6 +3959,7 @@ impl Drop for InlineFrame {
     }
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// How many [`ShapeSources`] are held, and how many objects have been numbered while one was.
     static SHAPE_SOURCES: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
@@ -5511,6 +5521,7 @@ fn live_member_art(
 /// is also `None` for a group that shows a symbol whose art holds an instance of itself
 /// ([`places_itself`]), which would go on without end.
 pub(crate) fn container_members_as_art(doc: Option<&Document>, n: &Node, visible_only: bool) -> Option<Node> {
+    // Not carried: one effect sets it and reads it, on one thread.
     thread_local! {
         /// How many calls are running, one inside another.
         static CONTAINERS: Cell<u32> = const { Cell::new(0) };
@@ -6562,6 +6573,7 @@ fn typed_in_step(a: &Node, b: &Node, held: &HashMap<*const Node, Held>) -> [Type
     [x.own.most(from_a).times(copies), y.own.most(from_b).times(copies)]
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Do the gradients of projected art stay fitted ([`FittedGradients`])?
     static FITTED_GRADIENTS: Cell<bool> = const { Cell::new(false) };
@@ -7856,6 +7868,7 @@ fn unmark_type(n: &mut Node) {
     }
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 std::thread_local! {
     /// Is the art made on this thread in an object with a fill or stroke of its own ([`CarriedFrames`])?
     static CARRIED_FRAMES: Cell<bool> = const { Cell::new(false) };
@@ -8280,6 +8293,7 @@ fn marked_frame_group(doc: Option<&Document>, n: &Node, outline: bool) -> Option
     Some(group)
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 std::thread_local! {
     static BENDING: Cell<bool> = const { Cell::new(false) };
 }

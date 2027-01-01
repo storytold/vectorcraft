@@ -81,6 +81,7 @@ static PROOFS: Mutex<Vec<Arc<Proof>>> = Mutex::new(Vec::new());
 /// The last number [`proofed_ink`] gave out.
 static PROOF_NUMBER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The proof [`Ink::rgb`] used last on this thread, so a frame does not look it up for each
     /// color it paints.
@@ -431,6 +432,7 @@ fn inks(c: &Color) -> [f32; 4] {
 /// Separated colours, for each of the colour settings they were separated with, the newest last.
 type Separated = Vec<(Arc<Cms>, HashMap<[u32; 5], [f32; 4]>)>;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static SEPARATED: RefCell<Separated> = RefCell::default();
 }
@@ -994,6 +996,7 @@ pub(crate) fn cmyk_pixmap(blob: &ImageBlob, lut: &InkLut, threads: u16) -> Resul
     Ok(straight_inks(blob)?.and_then(|(inks, alpha)| inks_pixmap(&inks, alpha.as_deref(), lut, threads)))
 }
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The conversions kept for each [`CmykProfiles`] in force on this thread, the innermost last.
     static KEPT_SOURCES: RefCell<Vec<Vec<Arc<SourceProfile>>>> = const { RefCell::new(Vec::new()) };

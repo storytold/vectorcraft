@@ -343,6 +343,7 @@ const ANCHOR_WORK: usize = 16;
 /// The bytes of a paint that take as long to copy as one point takes to cut.
 const COPIED_BYTES: usize = 16;
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     static GRAPHICS_WORK: Cell<u64> = const { Cell::new(0) };
 }

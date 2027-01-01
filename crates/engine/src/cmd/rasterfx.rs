@@ -3898,6 +3898,7 @@ impl Carried {
     }
 }
 
+// Not carried: it says whether this thread itself has the larger stack.
 thread_local! {
     /// Whether this thread is doing the work of an export on a deep stack ([`on_deep_stack_if`]), where an
     /// export that the work starts runs where it is.

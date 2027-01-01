@@ -571,6 +571,7 @@ pub fn laid_out_ink(layout: &vectorcraft_text::TextLayout, t: &vectorcraft_doc::
 /// outside its frame or off its path. The boxes of the last type asked for on this thread are kept:
 /// the pointer asks for the same type at each move over its letters.
 pub fn letter_boxes(t: &vectorcraft_doc::TextObject) -> Vec<Rect> {
+    // Not carried: a cache, which costs only time where it is empty.
     thread_local! {
         static LAST: RefCell<Option<(u64, vectorcraft_doc::TextObject, Vec<Rect>)>> = const { RefCell::new(None) };
     }

@@ -394,6 +394,7 @@ const CORNER_OUTLINE_LIMIT: usize = 256;
 /// The path elements kept per thread, unless the newest entry alone exceeds this limit.
 pub(super) const HIT_OUTLINE_ELEMENT_LIMIT: usize = 65_536;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// Reuses stroke geometry across point and segment probes, most recently probed first.
     static HIT_OUTLINE: RefCell<Vec<HitOutline>> = const { RefCell::new(Vec::new()) };
@@ -592,6 +593,7 @@ pub(crate) fn paints_near(outline: &BezPath, p: Point, tol: f64) -> bool {
     fill_contains(outline, FillRule::NonZero, p) || stroke_contains(outline, 0.0, tol, p)
 }
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The outlines of recently probed corners, most recently probed first.
     static CORNER_OUTLINE: RefCell<Vec<CornerOutline>> = const { RefCell::new(Vec::new()) };

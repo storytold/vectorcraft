@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// The names noted outside [`NewNames::run`].
 static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+// Not carried: files are written on the thread that asked for the export.
 thread_local! {
     /// While [`asking_if_taken`] runs a write on this thread: whether the writer found its noted name taken.
     static TAKEN: Cell<Option<bool>> = const { Cell::new(None) };

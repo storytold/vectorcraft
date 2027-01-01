@@ -101,6 +101,7 @@ struct Placement {
     refused: bool,
 }
 
+// Not carried: one effect sets them and reads them, on one thread.
 thread_local! {
     /// The placement state of the running [`drawn_container`], `None` when places are disabled.
     static PLACES: RefCell<Option<Placement>> = const { RefCell::new(None) };

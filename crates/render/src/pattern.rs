@@ -304,6 +304,7 @@ impl PatternCache {
     }
 }
 
+// Not carried: a cache, and counts that one call compares before and after a drawing.
 thread_local! {
     static CACHE: RefCell<PatternCache> = RefCell::new(PatternCache::default());
     static IMAGES_LEFT_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::{
     BindingFlow, File, Hit, Rule, Target, WINDOWS_TARGET, after_let, angle_end, assignment_reaches, async_move_copy_end, blank, block_close,
-    block_tail, cfg_spans_of, cfg_value_in_build, cfgs_at, closure_body_end, closure_body_start, closure_call_sites, closure_params_end,
+    block_tail, calls_at, cfg_spans_of, cfg_value_in_build, cfgs_at, closure_body_end, closure_body_start, closure_call_sites, closure_params_end,
     conditional_body, contains, enclosing_open, exits_before, expression_call, find, guard_arg_count, ident_char, in_regions, inner_binding,
     is_assert_macro, is_assignment, is_ident, is_test_file, item_at, let_binding_for, macro_calls, matching, move_closure_copy_end, name_at,
     norm_words, parenthesized_closure_binding_head, pattern_names, runs_with_assertion_within, skip_turbofish, skip_ws, split_args,
@@ -87,7 +87,7 @@ const COMPARED_CALLS: &[&[u8]] = &[b"contains", b"ends_with", b"eq", b"json!", b
 struct Value {
     /// A known path.
     path: bool,
-    /// A path that a `join` of several names separated by `/` built.
+    /// A path that a `join` or a `push` of several names separated by `/` built.
     slash: bool,
     /// A path straight from `canonicalize`.
     raw: bool,
@@ -119,9 +119,24 @@ impl Value {
 struct Local {
     name: String,
     body: (usize, usize),
+    /// Where the local is declared, also for the value that a later assignment gives it. The parameters of a
+    /// function have the `{` of its body.
+    decl: usize,
     from: usize,
     to: usize,
     value: Value,
+}
+
+/// A `push` of several names separated by `/` to the path in the local `name`.
+struct Push<'a> {
+    name: &'a str,
+    /// From the name through the call.
+    span: (usize, usize),
+    /// Where the `push` runs: the call of the closure it is in, or the `push` itself.
+    call: usize,
+    /// From here on the path has the names, up to `scope`.
+    done: usize,
+    scope: usize,
 }
 
 /// An expression: a name, a path or a call, and the methods called on it.
@@ -535,7 +550,7 @@ impl Source<'_> {
         }
         let mut locals = outer.to_vec();
         if !name.is_empty() {
-            locals.push(Local { name: String::from_utf8_lossy(name).into_owned(), body: (open, close), from: end, to: close, value });
+            locals.push(Local { name: String::from_utf8_lossy(name).into_owned(), body: (open, close), decl: end, from: end, to: close, value });
         }
         let body = skip_ws(m, end + 1);
         let locals = if m.get(body) == Some(&b'{') { self.binding_values(body, matching(m, body)?, locals) } else { locals };
@@ -572,7 +587,7 @@ impl Source<'_> {
                 }
                 let last = start + signature[start..to].trim_ascii_end().len() - 1;
                 let value = Value { path: true, bound: vec![(start, last)], ..Value::default() };
-                Some(Local { name: name.to_owned(), body: (open, close), from: open, to: close, value })
+                Some(Local { name: name.to_owned(), body: (open, close), decl: open, from: open, to: close, value })
             })
             .collect()
     }
@@ -726,7 +741,26 @@ impl Source<'_> {
         let dependencies: Vec<_> = dependencies.collect();
         bindings.extend(dependencies);
         bindings.sort_by_key(|(_, _, completion)| completion.1);
+        let mut pushes: Vec<Push> = vec![];
+        for (name, (at, end)) in self.pushes(open, close).into_iter().filter(|&(_, (at, _))| active(at)) {
+            for &scope in scopes.iter().filter(|&&scope| scope > at) {
+                // A `push` under a condition can have run when the block is over. One in a closure counts when
+                // the closure is sure to run, as an assignment there does.
+                let deferred = closures.iter().any(|&(_, body, until)| body <= at && at < until && until < scope);
+                let completion =
+                    if deferred { self.assignment_completion(at, open, scope, &known, (&closures, &execution)) } else { Some((at, end)) };
+                let Some((call, done)) = completion else { continue };
+                if !pushes.iter().any(|other| other.span.0 == at && other.done == done) {
+                    pushes.push(Push { name, span: (at, end), call, done, scope });
+                }
+            }
+        }
+        pushes.sort_by_key(|push| (push.done, push.span.0));
+        let mut pushes = pushes.into_iter().peekable();
         for (((at, names, from, end), decl, _), scope, completion) in bindings {
+            while let Some(push) = pushes.next_if(|push| (push.done, push.span.0) < (completion.1, at)) {
+                self.push_names(&push, &mut out);
+            }
             let scope_end = (open + block_close(body, decl - open)).min(scope);
             let tuple = if names.iter().any(|(_, pos)| pos.is_some()) { tuple_elements(m, from, end) } else { vec![] };
             for (name, pos) in names {
@@ -768,10 +802,48 @@ impl Source<'_> {
                     }
                 }
                 let to = if active(at) { scope_end } else { previous.map_or(scope_end, |l| l.to.min(scope)) };
-                out.push(Local { name, body: (open, close), from: completion.1, to, value });
+                out.push(Local { name, body: (open, close), decl, from: completion.1, to, value });
             }
         }
+        for push in pushes {
+            self.push_names(&push, &mut out);
+        }
         out
+    }
+
+    /// The calls `name.push("a/b")` in the body, in their order: the name, and the span from it through the call.
+    fn pushes(&self, open: usize, close: usize) -> Vec<(&str, (usize, usize))> {
+        let m = &self.m;
+        let calls = calls_at(m, open + 1, close).into_iter().filter(|(_, name, method)| *method && name == "push");
+        let pushes = calls.filter_map(|(at, ..)| {
+            let args = skip_ws(m, at + "push".len());
+            let end = matching(m, args).filter(|_| self.slash_argument(args))? + 1;
+            let before = m[..at].trim_ascii_end().strip_suffix(b".")?.trim_ascii_end();
+            let start = before.iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1);
+            // `self.path.push` changes a field, which has no local.
+            let whole = start < before.len() && !before[..start].trim_ascii_end().ends_with(b".");
+            Some((std::str::from_utf8(&before[start..]).ok().filter(|_| whole)?, (start, end)))
+        });
+        pushes.collect()
+    }
+
+    /// Adds to `locals` what the path in a local is after `push`.
+    fn push_names(&self, push: &Push, locals: &mut Vec<Local>) {
+        let seen = |at: usize| locals.iter().rposition(|own| own.name == push.name && own.from <= at && at < own.to);
+        let (Some(pushed), Some(own)) = (seen(push.span.0), seen(push.call)) else { return };
+        // At the call of a closure, the name can be that of another local.
+        if locals[pushed].decl != locals[own].decl {
+            return;
+        }
+        let (mut value, own) = (locals[pushed].value.clone(), locals[own].clone());
+        value.slash = true;
+        value.bound.push(push.span);
+        value.bound.extend(self.branch_gates(push.span.0));
+        if push.span.1 < push.call {
+            value.bound.push((push.call, push.done - 1));
+            value.bound.extend(self.branch_gates(push.call));
+        }
+        locals.push(Local { from: push.done, to: own.to.min(push.scope), value, ..own });
     }
 
     /// The innermost function that holds `at`.
@@ -1218,6 +1290,55 @@ mod tests {
             ),
             [(4, "path-text")]
         );
+    }
+
+    #[test]
+    fn path_text_reports_the_text_of_a_path_one_push_built() {
+        let text = "assert_eq!(link(&s), p.to_string_lossy());";
+        assert_eq!(in_test(&format!("let mut p = root.clone();\n    p.push(\"main/b.png\");\n    {text}")), [(5, "path-text")]);
+        assert_eq!(in_test(&format!("let mut p = root.clone();\n    p.push(format!(\"main/{{n}}.png\"));\n    {text}")), [(5, "path-text")]);
+        let later =
+            "let mut p = root.clone();\n    p.push(\"main/b.png\");\n    let shown = p.display().to_string();\n    assert_eq!(link(&s), shown);";
+        assert_eq!(in_test(later), [(6, "path-text")], "a local that holds the text");
+        assert_eq!(in_test(&format!("let mut p = root.clone();\n    {text}\n    p.push(\"main/b.png\");")), [], "read before the push");
+        assert_eq!(
+            in_test(&format!("let mut p = root.clone();\n    p.push(\"main\");\n    p.push(\"b.png\");\n    {text}")),
+            [],
+            "one name at a time"
+        );
+        assert_eq!(
+            in_test(&format!("let mut p = root.clone();\n    p.push(\"main/b.png\");\n    p = root.join(\"b.png\");\n    {text}")),
+            [],
+            "set again"
+        );
+        assert_eq!(in_test(&format!("let p = root.clone();\n    s.p.push(\"main/b.png\");\n    {text}")), [], "the field of another value");
+        let inner = "let p = root.clone();\n    {\n        let mut p = root.clone();\n        p.push(\"main/b.png\");\n    }\n    ";
+        assert_eq!(in_test(&format!("{inner}{text}")), [], "another path of that name");
+        assert_eq!(in_test("let mut names = vec![];\n    names.push(\"main/b.png\");\n    assert_eq!(names, [\"main/b.png\"]);"), [], "a list");
+    }
+
+    #[test]
+    fn path_text_follows_a_push_in_a_closure_that_runs() {
+        let text = "assert_eq!(link(&s), p.to_string_lossy());";
+        let after = |code: &str| in_test(&format!("let mut p = root.clone();\n    {code}\n    {text}"));
+        assert_eq!(after("let mut add = || p.push(\"main/b.png\");\n    add();"), [(6, "path-text")], "the closure runs");
+        assert_eq!(after("let _later = || p.push(\"main/b.png\");"), [], "the closure does not run");
+        assert_eq!(after("let _later = || { p.push(\"main/b.png\"); };"), [], "nor does one with braces");
+        assert_eq!(after("if deep { p.push(\"main/b.png\"); }"), [(5, "path-text")], "a push that can have run");
+        let set = "p = root.join(\"c.png\");";
+        let in_order = |first: &str, second: &str| after(&format!("let mut change = || {{ {first} {second} }};\n    change();"));
+        assert_eq!(in_order(set, "p.push(\"main/b.png\");"), [(6, "path-text")], "set, then pushed");
+        assert_eq!(in_order("p.push(\"main/b.png\");", set), [], "pushed, then set");
+        assert_eq!(in_order("let mut p = root.clone();", "p.push(\"main/b.png\");"), [], "a path of the closure");
+    }
+
+    /// Two paths of one `let`, and the text of the one with two names inside a longer condition.
+    #[test]
+    fn path_text_reports_a_path_of_a_tuple_in_a_status() {
+        let body = "let (document, image) = (root.join(\"card.vectorcraft\"), root.join(\"Links/pic.png\"));\n    \
+                    assert!(status.contains(refusal) && status.contains(&*image.to_string_lossy()), \"{status}\");\n    \
+                    assert!(status.contains(&*document.to_string_lossy()), \"{status}\");";
+        assert_eq!(in_test(body), [(4, "path-text")]);
     }
 
     #[test]

@@ -1993,6 +1993,7 @@ pub(crate) fn export_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect
     sharing_live_brushes(|| output_bounds(symbols, n, &work))
 }
 
+// Not carried: one drawing sets it and reads it, on one thread.
 thread_local! {
     /// How many objects the measure under way can still make to find the brush art in live objects, or
     /// `None` outside one. It starts at [`PLACEMENTS`]. A copy in a repeat takes a group and the objects
@@ -4082,6 +4083,7 @@ const ALL_ART: Rect = {
     Rect::new(-far, -far, far, far)
 };
 
+// Not carried: one drawing sets it and reads it, on one thread.
 thread_local! {
     /// How many objects the measure under way can still make ([`MAX_MEASURED_ART`]), or `None`
     /// outside one.

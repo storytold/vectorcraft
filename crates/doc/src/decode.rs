@@ -130,6 +130,7 @@ pub(crate) fn jpeg_exif_blocks(bytes: &[u8]) -> impl Iterator<Item = Range<usize
     })
 }
 
+// Not carried: only tests read it.
 thread_local! {
     /// Images [`decode_image`], [`decode_drawn`] and [`decode_tiff_with_photoshop_layers`] have
     /// decoded, or tried, on this thread, and those of [`note_decode`] ([`decodes`]).

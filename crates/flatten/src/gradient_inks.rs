@@ -687,6 +687,7 @@ pub struct InkNotes {
     pub shifted: bool,
 }
 
+// Not carried: one call sets them and reads them, on one thread.
 thread_local! {
     static NOTES: Cell<Option<InkNotes>> = const { Cell::new(None) };
     static ONE_SET: Cell<bool> = const { Cell::new(false) };

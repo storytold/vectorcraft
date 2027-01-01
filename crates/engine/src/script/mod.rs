@@ -129,6 +129,7 @@ pub(crate) fn refused_call(id: &str, params: &Value) -> bool {
         }
 }
 
+// Not carried: a script runs on the thread of its session.
 thread_local! {
     /// The running jobs of this thread's sessions. A job is held here, and not in its session,
     /// because it holds the interpreter, which stays on the thread that started it.
@@ -204,6 +205,7 @@ impl Drop for ThreadEngines {
     }
 }
 
+// Not carried: a script runs on the thread of its session.
 thread_local! {
     /// The named engines of this thread's sessions. They are held here, and not in their session,
     /// because they hold interpreters, which stay on this thread.

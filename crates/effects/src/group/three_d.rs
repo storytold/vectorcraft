@@ -60,6 +60,7 @@ impl Dropped {
     }
 }
 
+// Not carried: one effect sets them and reads them, on one thread.
 thread_local! {
     static STATE: std::cell::Cell<State> = const {
         std::cell::Cell::new(State {

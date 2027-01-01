@@ -57,6 +57,7 @@ pub enum SearchClock {
     Fixed(Duration),
 }
 
+// Not carried: only tests set it.
 thread_local! {
     /// The clock of the reads on this thread. This crate's unit tests start with one that stands still,
     /// so a busy machine doesn't cut their searches short.

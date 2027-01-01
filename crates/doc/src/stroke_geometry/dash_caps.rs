@@ -58,6 +58,7 @@ struct Kept {
     caps: Option<Vec<DashCap>>,
 }
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The dash caps of recently probed strokes, most recently probed first.
     static DASH_CAPS: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };

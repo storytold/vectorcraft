@@ -14,6 +14,7 @@ pub(crate) type Dict = HashMap<Key, Obj>;
 /// About how many bytes a string, an array or a dictionary takes besides its values.
 const OBJECT_BYTES: usize = 64;
 
+// Not carried: an interpreter and its objects stay on one thread.
 thread_local! {
     /// The bytes of the objects alive on this thread (see [`live_bytes`]).
     static LIVE: Cell<usize> = const { Cell::new(0) };
@@ -260,6 +261,7 @@ thread_local! {
     pub(crate) static VALUES_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// Not carried: an interpreter and its objects stay on one thread.
 thread_local! {
     static TRACKED: RefCell<Option<Tracked>> = const { RefCell::new(None) };
 }
@@ -338,6 +340,7 @@ impl Drop for DictRef {
     }
 }
 
+// Not carried: an interpreter and its objects stay on one thread.
 thread_local! {
     /// What the composite objects being dropped held, waiting for their turn (while any is).
     static HELD: RefCell<Option<Vec<Obj>>> = const { RefCell::new(None) };

@@ -203,6 +203,7 @@ pub(crate) fn outline_showing(doc: Option<&Document>, n: &Node) -> Option<Node> 
     Some(art)
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// The origin that the art of symbol instances is rebased to while the appearance of a group or
     /// layer is baked ([`Mounted`]).
@@ -341,6 +342,7 @@ fn with_hooks_for<R>(doc: Option<&Document>, origin: Vec2, visible_only: bool, f
     f(Hooks { outline_clip: Some(&region), ..hooks.in_clipping_path(true) })
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// The objects that evaluating the regions of live clipping paths under a reserve left out of the
     /// art on this thread ([`left_out`]).

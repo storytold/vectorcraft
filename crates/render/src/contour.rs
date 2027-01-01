@@ -79,6 +79,7 @@ const PARTS: u64 = 4;
 /// Most bytes of kept boxes ([`contour_box`]).
 const SHARP_BOX_BYTES: usize = 1 << 18;
 
+// Not carried: a cache with its limits, and the frame of the canvas, which no export draws.
 thread_local! {
     static PICTURES: RefCell<FrameCache<u64, ContourArt>> = RefCell::new(FrameCache::new(lru::contour_budget(), usize::MAX));
     /// The absolute painted boxes of sharp contours, keyed by exact path and distance bits.
