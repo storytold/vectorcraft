@@ -1277,7 +1277,7 @@ impl Session {
                         || crate::history::has_partial_picks(&before_sel);
                 } else {
                     let selection = match st.history.undo.last() {
-                        Some(l) if *l.selection == before_sel && l.selection.pen_endpoint.0 == before_sel.pen_endpoint.0 => l.selection.clone(),
+                        Some(l) if l.has_selection(&before_sel) => l.selection.clone(),
                         _ => Arc::new(before_sel),
                     };
                     st.record_edit(
