@@ -20,7 +20,7 @@ use super::super::super::overprint::edit_counted;
 use super::super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, has_selection, switch_or, text_param};
 use crate::{Result, Session};
 
-use vectorcraft_addons::packaging::roles::{ROLES_KEY, SET_ROLE, give_role, role_paint, unfit_swatch};
+use vectorcraft_addons::packaging::roles::{ROLES_KEY, SET_ROLE, carries_unknown_role, give_role, move_unknown_roles, role_paint, unfit_swatch};
 pub(crate) use vectorcraft_addons::packaging::roles::{Role, RoleTable, role_swatch_edited};
 pub(super) use vectorcraft_addons::packaging::roles::{can_carry, editable_members, role_targets};
 
@@ -34,18 +34,20 @@ pub(crate) fn stored_role_swatches(d: &Document) -> impl Iterator<Item = &str> {
 
 /// Swatches `merged` of `d` were merged into swatch `kept`, and `linked` says whether their strokes
 /// now link to it (it is a global color). When `kept` carries no role, it takes the role of the
-/// first merged swatch that carried one, so the lines of that role keep it; a merged swatch's other
-/// role keeps its name, which the next `setRole` makes a swatch for.
+/// first merged swatch that carried one, so the lines of that role keep it, also when this version
+/// doesn't have the role; a merged swatch's other role keeps its name, which the next `setRole`
+/// makes a swatch for.
 pub(crate) fn role_swatches_merged(d: &mut Document, merged: &[String], kept: &str, linked: bool) {
     let mut table = RoleTable::of(d);
-    if !linked || table.role_of_swatch(kept).is_some() {
+    if !linked || table.role_of_swatch(kept).is_some() || carries_unknown_role(d, kept) {
         return;
     }
-    let Some(role) = merged.iter().find_map(|m| table.role_of_swatch(m)) else { return };
+    let Some(first) = merged.iter().find(|m| table.role_of_swatch(m).is_some() || carries_unknown_role(d, m)) else { return };
+    let Some(role) = table.role_of_swatch(first) else { return move_unknown_roles(d, first, kept) };
     if let Some(slot) = table.0.get_mut(role.index()) {
         *slot = kept.to_string();
     }
-    d.unknown.insert(ROLES_KEY.to_string(), table.to_value());
+    table.store(d);
 }
 
 /// The objects a command that changes roles or angles takes for params `p`: `ids` (the outermost of
@@ -309,14 +311,16 @@ fn set_role_swatch(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(other) = Role::ALL.into_iter().find(|r| *r != role && table.swatch(*r) == name) {
         return Err(bad(SET_ROLE_SWATCH, format!("`{name}` already carries the {} role", other.name())));
     }
+    if carries_unknown_role(d, name) {
+        return Err(bad(SET_ROLE_SWATCH, format!("`{name}` already carries a role that this version doesn't have")));
+    }
     if let Some(slot) = table.0.get_mut(role.index()) {
         *slot = name.to_string();
     }
-    let value = table.to_value();
     let changed = RoleTable::of(d) != table;
     if changed {
         s.edit("Role Swatches", |d, _| {
-            d.unknown.insert(ROLES_KEY.to_string(), value);
+            table.store(d);
             Ok(())
         })?;
     }
