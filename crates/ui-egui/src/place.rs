@@ -306,6 +306,15 @@ fn given_paths(p: &Value) -> Result<Option<Vec<String>>, String> {
 /// keeps for the OK of an import options dialog.
 const APP_PARAMS: [&str; 4] = ["paths", ASKED, DROPPED, SET_ASIDE];
 
+/// The params `p` of `file.place` without those that only the app takes ([`APP_PARAMS`]).
+pub(crate) fn engine_params(p: &Value) -> Value {
+    let mut p = p.clone();
+    if let Some(given) = p.as_object_mut() {
+        given.retain(|key, _| !APP_PARAMS.contains(&key.as_str()));
+    }
+    p
+}
+
 /// Refuses a key of `p` that `file.place` takes neither in the app nor in the engine, before a dialog opens. As in the
 /// engine, a saved step that is played keeps a key that the command does not read.
 fn check_place_keys(app: &VectorcraftApp, p: &Value) -> Result<(), String> {

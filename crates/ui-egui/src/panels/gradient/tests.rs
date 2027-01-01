@@ -2880,8 +2880,8 @@ fn a_location_scrub_moves_and_fades_the_stop_of_each_selected_type_path() {
     }
 }
 
-/// With no gesture open, a stop edit that follows another one of the same stop on selected type paths takes its place in
-/// the open preview.
+/// While the open preview shows a stop, a stop edit that follows another one of the same stop on selected type paths takes
+/// its place in the preview.
 #[test]
 fn repeated_stop_edits_on_selected_type_paths_replace_one_another() {
     let (mut app, ids) = two_type_path_ramps(2, false);
@@ -2891,6 +2891,8 @@ fn repeated_stop_edits_on_selected_type_paths_replace_one_another() {
             stops[1].opacity = opacity;
         }
         edit_stop(&mut app, 1, json!({"opacity": opacity}), true, None, Live::Dragging).unwrap();
+        // The next edit joins the preview because it shows a stop.
+        assert!(app.session.preview_stop(Some(1)), "opacity {opacity}");
         assert_eq!(type_path_ramps_of(&app, ids), faded, "opacity {opacity}");
         assert_eq!(preview_steps(open_preview(&app)).1.len(), 1, "opacity {opacity}");
     }

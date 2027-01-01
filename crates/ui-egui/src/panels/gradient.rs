@@ -1163,8 +1163,17 @@ pub(crate) fn edit_stop(
     if previous.is_some() {
         let (mut batch, mut steps) = preview_steps(previous);
         let last_move = moved.and_then(|_| steps.pop());
+        let active_row = json!(app.session.appearance_item());
+        // What a step edits, without the values. To a step that names no target, the engine adds the one it found: the
+        // type path of the selected type, and the active or the topmost (null) row.
         let fields = |params: &Value| {
             let mut fields = params.clone();
+            if let Some(given) = fields.as_object_mut() {
+                given.remove("typePath");
+                if given.get("item").is_some_and(|item| item.is_null() || *item == active_row) {
+                    given.remove("item");
+                }
+            }
             if let Some(stop) = fields.get_mut("stop").and_then(Value::as_object_mut) {
                 for (key, value) in stop {
                     if key != "index" {

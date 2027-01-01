@@ -934,7 +934,7 @@ pub fn convert_place_in_background(app: &mut VectorcraftApp, p: &Value) -> bool 
         let r = app.session.finish_tool_edit();
         crate::canvas::apply_requests(app, r);
     }
-    if let Err(e) = app.session.prepare_place(p) {
+    if let Err(e) = app.session.prepare_place(&crate::place::engine_params(p)) {
         app.status(e.to_string());
         return true;
     }
@@ -1629,6 +1629,33 @@ pub(super) mod tests {
         app.session.set_active(other);
         previewed(&mut app);
         assert_eq!(app.dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().unwrap().board), Some((Size::new(600.0, 400.0), at - Point::ORIGIN)));
+    }
+
+    /// Where files are read off the UI thread, a DWG drawing dropped on the canvas is converted first. Its dialog places
+    /// it in the document it was dropped on.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_dropped_dwg_drawing_is_converted_and_placed_in_its_document() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let dwg = craft_dwg::dxf_to_dwg_as(&drawing(), "AC1018").unwrap();
+        let mut app = host::app();
+        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        let (doc, first) = (app.session.active().unwrap().uid, app.session.active_index().unwrap());
+        app.run("file.new", json!({"width": 300, "height": 180})).unwrap();
+        let other = app.session.active_index().unwrap();
+        let drop = crate::place::DropTarget::Place(crate::place::DropAt { doc, reverts: 0, at: Point::new(300.0, 200.0), embed: false });
+        crate::opening::tests::with_threads(|| {
+            crate::place::drop_files(&mut app, vec![(drop, ("plan.dwg".into(), None, dwg))]);
+            assert_eq!((app.opening.converting.len(), app.ui.status.as_str()), (1, "Converting plan.dwg…"));
+            finish_conversions(&mut app);
+        });
+        assert_eq!(host::fields(&app, KIND)["mode"], "place");
+        host::confirm(&mut app, KIND).unwrap();
+        let objects = [first, other].map(|index| {
+            app.session.set_active(index);
+            app.session.doc().unwrap().doc.layers.iter().filter_map(|l| l.children()).map(|children| children.len()).sum::<usize>()
+        });
+        assert!(objects[0] > 0 && objects[1] == 0, "objects in the two documents: {objects:?}");
     }
 
     #[test]
