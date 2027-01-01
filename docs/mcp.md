@@ -26048,7 +26048,8 @@ as a filled path over it, with at most 4,000 points once its curves are flattene
 fill with a gradient or a pattern, partial opacity, an opacity mask or a raster effect does not count, and neither does an
 image or art in a knockout group. Each repeat of a pattern's tile counts as a transparency group of its own, in which only
 art of a single filled path is inverted. All other white art is written white, as it shows over nothing, with the warning.
-An inverted stroke is at least 1.4 device units wide. A CMYK document inverts each ink, which gives other colors than the
+An inverted stroke is at least 1.4 device units wide where it is widest. In a tile that is stretched or slanted, a
+thinner one is written white too. A CMYK document inverts each ink, which gives other colors than the
 picture's inversion, so a warning comes with it. WMF leaves out an inversion of more than 65,535 points in one outline or
 2,000,000 in all, with a warning. `document.open` reads the inverted shapes of an EMF or WMF as white ones.
 

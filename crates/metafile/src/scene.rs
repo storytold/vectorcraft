@@ -9,6 +9,7 @@
 
 mod backdrop;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use kurbo::PathEl;
 use vectorcraft_color::freeform::painted_box;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
+use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::inks::{freeform_pixels, ink_ramp, shown_gradient, shown_rgb8, shown_solid};
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, MAX_INLINE_DEPTH, Node, NodeId, NodeKind,
@@ -352,9 +354,12 @@ pub(crate) struct Scene<'a> {
     /// Whether the current object is an element of a knockout group: it does not mix with the elements
     /// below it.
     knockout: bool,
+    /// Whether the current object or one around it has a blending mode in which white inverts ([`white_inverts`]).
+    inverting: bool,
     warnings: Vec<String>,
-    /// Counts each warning about a change in appearance and each object that [`fades`]. It counts repeated
-    /// warnings and excludes clipping warnings. Clip operations record the clipping.
+    /// Counts each warning about a change in appearance, each object that [`fades`] and each stroke that is too thin
+    /// to invert ([`Self::outlined`]). It counts repeated warnings and excludes clipping warnings. Clip operations
+    /// record the clipping.
     changes: usize,
     /// Decoded images by key, the color they are written in ([`ImageColor::key`]), if a fill gives
     /// them one, and whether they show through the CMYK profile they embed (`None`: can't be
@@ -420,6 +425,7 @@ impl<'a> Scene<'a> {
             ops: vec![],
             backdrop: Backdrop::default(),
             knockout: false,
+            inverting: false,
             warnings: vec![],
             changes: 0,
             images: HashMap::new(),
@@ -605,6 +611,8 @@ impl<'a> Scene<'a> {
         self.opacity *= n.opacity.clamp(0.0, 1.0);
         let raster = self.raster;
         self.raster = raster || vectorcraft_effects::has_raster_effects(n);
+        let inverting = self.inverting;
+        self.inverting = inverting || white_inverts(n.blend);
         match &n.kind {
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => self.children(children, *clip),
             NodeKind::Path { path, rule, guide, .. } => {
@@ -677,6 +685,7 @@ impl<'a> Scene<'a> {
         }
         self.opacity = opacity;
         self.raster = raster;
+        self.inverting = inverting;
         self.end_art(around);
         // The art of a symbol, a brush or a pattern (`nest`) is not the document's own group.
         if !self.group_written && self.nest == 0 && self.groups.contains(&n.id) {
@@ -1311,6 +1320,29 @@ impl<'a> Scene<'a> {
         true
     }
 
+    /// Stroke `st` as its outline is filled. A white stroke that may be inverted is at least [`LEAST_INVERTED`] device
+    /// units wide at its widest point. In a tile that is stretched or slanted, a thinner one keeps its width and counts
+    /// as a change, so it is not inverted.
+    fn outlined<'s>(&mut self, st: &'s StrokeLayer) -> Cow<'s, StrokeLayer> {
+        let inverting = self.inverting || white_inverts(st.blend);
+        let Some(device) = self.inverts.filter(|_| inverting && matches!(st.paint, Paint::Solid { .. })) else { return Cow::Borrowed(st) };
+        let least = LEAST_INVERTED * device.unit;
+        let widest = st.profile.as_ref().map_or(1.0, |p| p.widest());
+        // The least that the tile widens a stroke in any direction.
+        let scale = self.placed.determinant().abs() / max_stretch(self.placed);
+        let too_thin = widest > 0.0 && st.width * widest * scale < least;
+        if !too_thin || self.flat(&st.paint) != Some(WHITE) {
+            return Cow::Borrowed(st);
+        }
+        match stroke::placed_width_scale(self.placed) {
+            Some(scale) => Cow::Owned(StrokeLayer { width: least / (widest * scale), ..st.clone() }),
+            None => {
+                self.changes += 1;
+                Cow::Borrowed(st)
+            }
+        }
+    }
+
     fn stroke(&mut self, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect) {
         if self.brush_stroke(bp, st) {
             return;
@@ -1324,7 +1356,7 @@ impl<'a> Scene<'a> {
         let round = stroke::placed_width_scale(self.placed).is_some();
         let plain = round && if self.outline_pen { stroke::is_plain(st) } else { stroke::is_plain_along_placed(bp, st, self.placed) };
         if !plain || !flat_paint {
-            let region = stroke::outline_region_placed(&PathData::from_bezpath(bp), rule, st, self.placed).to_bezpath();
+            let region = stroke::outline_region_placed(&PathData::from_bezpath(bp), rule, &self.outlined(st), self.placed).to_bezpath();
             if !region.elements().is_empty() || !stroke::is_plain(st) || !flat_paint {
                 self.fill(&region, FillRule::NonZero, &st.paint, st.opacity, st.paint_bounds(bounds));
                 return;

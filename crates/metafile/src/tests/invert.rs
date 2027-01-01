@@ -4,7 +4,7 @@
 use craft_geom::kurbo::Circle;
 use craft_geom::{BezPath, FillRule, Shape, Vec2};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{AppearanceItem, ColorMode, Effect, FillLayer, Knockout, LayerColor, OpacityMask, PatternEdit};
+use vectorcraft_doc::{AppearanceItem, ColorMode, Effect, FillLayer, Knockout, LayerColor, OpacityMask, PatternEdit, StrokeAlign, WidthProfile};
 
 use super::pict_export::polys;
 use super::*;
@@ -229,14 +229,81 @@ fn a_line_thinner_than_a_device_unit_is_inverted_wide_enough_to_show() {
         let page = Rect::new(0.0, 0.0, side, side);
         for half in [(40.0, 0.0), (40.0, 17.0), (40.0, 40.0), (17.0, 40.0), (0.0, 40.0), (-17.0, 40.0), (-40.0, 40.0), (-40.0, 17.0)] {
             let half = Vec2::from(half);
-            let thin = path(shapes::line(page.center() - half, page.center() + half), Paint::None, white(), 0.001);
-            let d = doc_with(side, side, vec![rect(page, red()), difference(thin)]);
-            for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
-                let drawn = figure(&export(&d, page, kind).unwrap(), kind);
-                let length = drawn.bounding_box().size().to_vec2().hypot();
-                let width = drawn.area().abs() / length;
-                assert!(length > 200.0 && (0.5..3.0).contains(&width), "{kind:?}, {half:?}, {side}: {length} long, {width} wide");
+            // A pen draws the line without a width profile, and the one with it is a filled outline.
+            for profile in [None, Some(WidthProfile { points: vec![(0.0, 0.2, 0.2), (1.0, 0.2, 0.2)] })] {
+                let mut thin = path(shapes::line(page.center() - half, page.center() + half), Paint::None, white(), 0.001);
+                thin.appearance.stroke_mut().unwrap().profile = profile.clone();
+                let d = doc_with(side, side, vec![rect(page, red()), difference(thin)]);
+                for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
+                    let out = export(&d, page, kind).unwrap();
+                    let name = format!("{kind:?}, {half:?}, {side}, {profile:?}");
+                    assert!(!out.changes_look, "{name}: {:?}", out.warnings);
+                    let drawn = figure(&out, kind);
+                    let length = drawn.bounding_box().size().to_vec2().hypot();
+                    let width = drawn.area().abs() / length;
+                    assert!(length > 200.0 && (0.5..3.0).contains(&width), "{name}: {length} long, {width} wide");
+                }
             }
+        }
+    }
+}
+
+/// `r` with a white stroke `width` points wide on its `align` side.
+fn framed(r: Rect, width: f64, align: StrokeAlign) -> Node {
+    let mut n = path(shapes::rectangle(r), Paint::None, white(), width);
+    n.appearance.stroke_mut().unwrap().align = align;
+    n
+}
+
+/// The widths of the inverted outlines around `perimeter` in `ops`, in the units of [`written`].
+fn inverted_widths(ops: &[Op], perimeter: f64) -> Vec<f64> {
+    let area = |op: &Op| if let Op::Invert { path, .. } = op { Some(path.area().abs()) } else { None };
+    ops.iter().filter_map(area).map(|area| 16.0 * area / perimeter).collect()
+}
+
+/// A stroke inside or outside of its path is written as its filled outline. The stroke, its object or a group around
+/// it can have the blending mode.
+#[test]
+fn a_thin_stroke_on_one_side_of_its_path_is_inverted_wide_enough_to_show() {
+    for (align, limits) in [(StrokeAlign::Inside, 1.38..1.42), (StrokeAlign::Outside, 1.41..1.45)] {
+        // Four fifths of a device unit.
+        let plain = || framed(SHAPE, 0.05, align);
+        let mut own = plain();
+        own.appearance.stroke_mut().unwrap().blend = BlendMode::Difference;
+        for (name, art) in [("its own", own), ("the object's", difference(plain())), ("a group's", difference(group(vec![plain()])))] {
+            let (ops, warnings) = written(&page(vec![ground(), art]), true);
+            let widths = inverted_widths(&ops, SHAPE.perimeter(0.1));
+            assert!(widths.len() == 1 && limits.contains(&widths[0]) && warnings.is_empty(), "{align:?}, {name}: {widths:?}, {warnings:?}");
+        }
+        // It keeps its width where it is wide enough, and where it is not inverted.
+        let (ops, _) = written(&page(vec![ground(), difference(framed(SHAPE, 1.0, align))]), true);
+        assert!((15.0..17.0).contains(&inverted_widths(&ops, SHAPE.perimeter(0.1))[0]), "{align:?}: {ops:?}");
+        let (ops, _) = written(&page(vec![ground(), plain()]), true);
+        let normal = fills(&ops).iter().find(|(_, rgb)| *rgb == WHITE).map(|(p, _)| p.area().abs()).expect("the white outline");
+        assert!((normal / (SHAPE.perimeter(0.1) * 0.05) - 1.0).abs() < 0.01, "{align:?}: {normal}");
+    }
+}
+
+/// In a tile of half the size, the stroke gets its least width on the page. In a stretched tile, no stroke has one width
+/// on the page, so a thin one stays white.
+#[test]
+fn a_thin_stroke_on_one_side_of_its_path_in_a_tile_is_inverted_wide_enough_or_stays_white() {
+    let middle = Rect::new(18.0, 18.0, 54.0, 54.0);
+    let cell = Rect::new(0.0, 0.0, 288.0, 288.0);
+    for (xf, width, want) in [
+        (Affine::scale(0.5), 0.1, Some(1.38..1.42)),
+        (Affine::scale_non_uniform(0.5, 0.25), 0.1, None),
+        (Affine::scale_non_uniform(0.5, 0.25), 1.0, Some(5.0..7.0)),
+    ] {
+        let art = vec![rect(cell, red()), difference(framed(middle, width, StrokeAlign::Inside))];
+        let (ops, warnings) = written(&pattern_page(xf, cell, art, None), true);
+        let widths = inverted_widths(&ops, xf.transform_rect_bbox(middle).perimeter(0.1));
+        match want {
+            Some(limits) => assert!(
+                widths.iter().all(|w| limits.contains(w)) && !widths.is_empty() && warnings.is_empty(),
+                "{xf:?}, {width}: {widths:?}, {warnings:?}"
+            ),
+            None => assert!(widths.is_empty() && warnings == [BLENDING], "{xf:?}, {width}: {widths:?}, {warnings:?}"),
         }
     }
 }
