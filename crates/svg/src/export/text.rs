@@ -413,7 +413,7 @@ impl Writer<'_> {
         glyphs(self, above);
         self.anonymous = anonymous;
         self.depth -= 1;
-        self.end_type_group(start, art);
+        self.end_type_group(n.id, start, art);
     }
 
     /// Note in [`crate::WrittenType`] how `t`, laid out as `lay`, was written: its characters as
@@ -592,15 +592,16 @@ impl Writer<'_> {
         }
         (self.xf, self.outer_xf, self.decimals) = saved;
         self.depth -= 1;
-        self.end_type_group(start, art);
+        self.end_type_group(n.id, start, art);
     }
 
-    /// Ends the group of a type object that starts at `start`, with its content from `art` on. One without
-    /// content, as for spaces written as outlines, is taken out again, except where SVG Source shows each
-    /// object as its own element.
-    fn end_type_group(&mut self, start: usize, art: usize) {
+    /// Ends the group of the type object `id` that starts at `start`, with its content from `art` on. One
+    /// without content, as for spaces written as outlines, is taken out again, except where SVG Source shows
+    /// each object as its own element.
+    fn end_type_group(&mut self, id: NodeId, start: usize, art: usize) {
         if self.body.len() == art && !self.opts.editor_markers {
-            self.body.truncate(start);
+            let group = self.body.split_off(start);
+            self.unbind(id, &group);
         } else {
             self.line("</g>");
         }
