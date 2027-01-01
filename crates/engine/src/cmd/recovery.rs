@@ -375,10 +375,13 @@ impl FolderStore {
         Self::read_if_length(file, len)
     }
 
-    /// Read at most one byte beyond `len` to detect whether the length still matches.
+    /// Read at most one byte beyond `len` to detect whether the length still matches. The memory for
+    /// them is taken at once, since a buffer that grows takes up to twice as much.
     pub(crate) fn read_if_length(file: &std::fs::File, len: u64) -> std::io::Result<Option<Vec<u8>>> {
+        let most = len.saturating_add(1);
         let mut bytes = Vec::new();
-        file.take(len.saturating_add(1)).read_to_end(&mut bytes)?;
+        bytes.try_reserve_exact(usize::try_from(most).map_err(std::io::Error::other)?)?;
+        file.take(most).read_to_end(&mut bytes)?;
         Ok((bytes.len() as u64 == len).then_some(bytes))
     }
 

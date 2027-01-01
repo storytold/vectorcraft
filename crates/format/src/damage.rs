@@ -9,7 +9,7 @@ use serde::de::IgnoredAny;
 use vectorcraft_doc::source::Source;
 
 use crate::unpack::{Limits, Unpacked};
-use crate::{EXTENSION, FormatError, LEGACY_EXTENSION, base64_decode, is_compressed};
+use crate::{EXTENSION, FormatError, LEGACY_EXTENSION, base64_decode, check_version, is_compressed, load_file};
 
 /// What is left of a native file that was cut short or overwritten ([`damage`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,8 +27,8 @@ pub enum Damage {
 const JSON_FOR_EACH_MIB: u64 = 256 << 20;
 
 /// The damage of the file `bytes`, which stands where a native file was written. A file that can't be unpacked or is not
-/// JSON is damaged. `None` for JSON that is whole and names no missing data, also for a later version's, and for a file that
-/// is too large to check.
+/// JSON is damaged, and so is one with bytes that are no text, unless it opens. `None` for JSON that is whole and names no
+/// missing data, also for a later version's, and for a file that is too large to check.
 pub fn damage(bytes: &[u8]) -> Option<Damage> {
     damage_within(bytes, Limits { json: JSON_FOR_EACH_MIB, whole: JSON_FOR_EACH_MIB, chunk: 1 << 20, ..Limits::default() })
 }
@@ -63,16 +63,21 @@ fn begins_as_written(bytes: &[u8]) -> bool {
 
 fn check(bytes: &[u8], limits: Limits) -> Result<Option<Damage>, FormatError> {
     let file = Unpacked::of_within(Source::Borrowed(bytes), limits)?;
-    // Skipping a JSON string does not check its encoding.
-    let Some(json) = std::str::from_utf8(file.json()).ok().filter(|json| serde_json::from_str::<IgnoredAny>(json).is_ok()) else {
-        return Err(FormatError::NotVectorcraft("invalid JSON text".into()));
-    };
-    // Only a supported native file with readable contents names data that this version can look for.
-    let (images, profiles) = Contents::<IgnoredAny>::read(json.as_bytes())
-        .ok()
-        .filter(|f| craft_vectorcraft_format::check(&f.format, f.version).is_ok())
-        .map(|f| (f.images, f.profiles))
-        .unwrap_or_default();
+    let contents = Contents::<IgnoredAny>::read(file.json());
+    if contents.is_err() {
+        // That read also refuses a later version's file and another program's JSON, which can be whole.
+        serde_json::from_slice::<IgnoredAny>(file.json()).map_err(|e| FormatError::NotVectorcraft(e.to_string()))?;
+    }
+    // Skipping a JSON string does not check its encoding. The loader skips some too, such as the name of the
+    // program that wrote the file. So bytes that are no text are damage only when it can't read the JSON.
+    if std::str::from_utf8(file.json()).is_err()
+        && let Err(e @ FormatError::NotVectorcraft(_)) = load_file(bytes)
+    {
+        return Err(e);
+    }
+    // Only a native file of a supported version names data that this version can look for. The shared reader
+    // also accepts a later version than VectorCraft opens.
+    let (images, profiles) = contents.ok().filter(|f| check_version(f.version).is_ok()).map(|f| (f.images, f.profiles)).unwrap_or_default();
     let end = file.data_len()?;
     let lost = |entries: &BTreeMap<String, Image>| {
         entries.values().any(|entry| match entry.blob {
@@ -92,7 +97,7 @@ mod tests {
     use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 
     use super::*;
-    use crate::{INLINE_MAX, SaveOptions, VERSION, json_part, load_file, save_with};
+    use crate::{INLINE_MAX, SaveOptions, VERSION, json_part, save_with};
 
     /// A file with an `image` or a color profile of `len` bytes, which compression does not shrink. They are after the
     /// JSON when there are more than [`INLINE_MAX`].
@@ -175,11 +180,43 @@ mod tests {
         }
     }
 
+    /// A byte that is no text is damage where the loader reads the text. The loader skips the name of the program that wrote
+    /// the file, so a file with such a byte there opens, and only the data that it misses is damage.
+    #[test]
+    fn a_byte_that_is_no_text_is_damage_where_the_loader_reads_it() {
+        let program = |file: &[u8]| file.windows(11).position(|w| w == b"VectorCraft").unwrap();
+        // The data of a short color profile is in the JSON, so all of this file is text.
+        let text = saved(false, false, 30);
+        for at in (0..128).chain((128..text.len()).step_by(509)) {
+            let mut file = text.clone();
+            file[at] = 0xFF;
+            let opens = load_file(&file).is_ok();
+            assert_eq!(damage(&file).is_none(), opens, "byte {at} of {}", text.len());
+            assert!(opens || at != program(&text), "byte {at}");
+        }
+        for (image, expected) in [(false, Damage::Incomplete), (true, Damage::Unreadable)] {
+            let mut file = saved(image, false, INLINE_MAX + 1);
+            let at = program(&file);
+            file[at] = 0xFF;
+            file.pop();
+            assert_eq!(load_file(&file).is_ok(), !image, "image {image}");
+            assert_eq!(damage(&file), Some(expected), "image {image}");
+        }
+        let version = |v: u32| format!(r#""version":{v},"#);
+        let mut later = String::from_utf8(text).unwrap().replacen(&version(VERSION), &version(VERSION + 1), 1).into_bytes();
+        let at = program(&later);
+        later[at] = 0xFF;
+        assert!(matches!(load_file(&later), Err(FormatError::TooNew(v)) if v == VERSION + 1));
+        assert_eq!(damage(&later), None);
+    }
+
     /// A file of another kind is told from what is left of a native one, also when it is compressed.
     #[test]
     fn another_kind_of_file_is_told_from_a_damaged_one() {
         let json_lines = b"{\"format\":\"other\",\"version\":1}\n{\"format\":\"other\",\"version\":1}\n";
-        for other in [&b"%PDF-1.7\n"[..], b"Plan\n", b"\0\0\x01\0", json_lines] {
+        // JSON whose text is not UTF-8.
+        let latin = b"{\"name\":\"Pl\xE4ne\"}";
+        for other in [&b"%PDF-1.7\n"[..], b"Plan\n", b"\0\0\x01\0", json_lines, latin] {
             let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
             gz.write_all(other).unwrap();
             let compressed = gz.finish().unwrap();

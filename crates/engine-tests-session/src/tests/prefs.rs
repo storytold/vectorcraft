@@ -88,9 +88,11 @@ fn saved_numbers_outside_their_range_are_named_and_get_the_default() {
         ("renderThreads", json!(65)),
         ("autosaveInterval", json!(0)),
     ];
+    // Preferences saved without a `defaultsVersion` have version 0.
+    let others = Prefs { lock_guides_by_default: true, defaults_version: 0, ..Default::default() };
     for (key, value) in outside {
         let (prefs, unread) = from_saved(json!({(key): value, "lockGuidesByDefault": true}));
-        assert_eq!(prefs, Prefs { lock_guides_by_default: true, ..Default::default() }, "{key} {value}");
+        assert_eq!(prefs, others, "{key} {value}");
         assert_eq!(unread, [UnreadPreference { key: key.into(), entries: vec![] }], "{key} {value}");
     }
 

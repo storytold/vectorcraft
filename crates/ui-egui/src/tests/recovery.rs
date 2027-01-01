@@ -333,8 +333,18 @@ fn cut_short(path: &std::path::Path) {
     std::fs::write(path, &bytes[..bytes.len() / 2]).unwrap();
 }
 
-/// A damaged copy is asked about after the whole ones: Recover is refused, and Discard deletes it, so the next start does
-/// not ask again. A damaged copy that Discard can't delete is not asked about, and the status bar names its file.
+/// What the open question says about its copy, and why Recover is off. Each is empty when the question doesn't say it.
+fn told(app: &VectorcraftApp) -> [String; 2] {
+    let dialogs = app.dialogs().expect("an app with a window");
+    dialogs.with(|h| {
+        let copy = h.get::<RecoveryDialog>().expect("the dialog is open").document();
+        [copy.note.clone(), copy.blocked.clone()].map(Option::unwrap_or_default)
+    })
+}
+
+/// A damaged copy is asked about after the whole ones: Recover is refused, the question says why, and Discard deletes the
+/// copy, so the next start does not ask again. A damaged copy that Discard can't delete is not asked about, and the status
+/// bar names its file.
 #[test]
 fn a_damaged_copy_is_discarded_at_the_start() {
     for deletable in [true, false] {
@@ -350,10 +360,14 @@ fn a_damaged_copy_is_discarded_at_the_start() {
         let mut app = started_in(&root);
         let asked: Vec<bool> = app.recovery.offered.iter().map(|c| c["damaged"] == true).collect();
         assert_eq!(asked, if deletable { vec![false, true] } else { vec![false] });
+        assert_eq!(told(&app), ["", ""]);
         answer::<RecoveryDialog>(&mut app, Some("discard"));
         assert!(!whole.exists() && damaged.exists());
         if deletable {
             frame(&mut app);
+            let [note, why_not] = told(&app);
+            assert_ne!(note, "");
+            assert_eq!(note, why_not);
             for (command, params) in [("ui.dialog.set", json!({"field": "choice", "value": "recover"})), ("ui.dialog.confirm", json!({}))] {
                 assert_eq!(crate::testing::control_reply(&mut app, command, params)["ok"], false, "{command}");
             }
@@ -385,12 +399,38 @@ fn a_copy_with_damaged_details_is_recovered_or_discarded_at_the_start() {
         let details = document.with_extension("json");
         cut_short(&details);
         let mut app = started_in(&root);
+        let [note, why_not] = told(&app);
+        assert_ne!(note, "", "{choice}");
+        assert_eq!(why_not, "", "{choice}");
         answer::<RecoveryDialog>(&mut app, Some(choice));
         assert_eq!(app.session.documents().len(), usize::from(opened), "{choice}");
         assert_eq!([&document, &details].map(|f| f.exists()), [opened; 2], "{choice}");
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+/// The whole copies are asked about first, then those with damaged details, and then the damaged ones. None of these
+/// questions has Skip, so a whole copy can be restored and the others left with Cancel, whatever their order in the list.
+#[test]
+fn the_start_asks_about_the_whole_copies_first() {
+    let root = scratch("recovery-order");
+    let mut files = [crashed_in(&root), crashed_in(&root), crashed_in(&root)];
+    files.sort();
+    let [damaged, details, whole] = files;
+    cut_short(&damaged);
+    cut_short(&details.with_extension("json"));
+    let mut app = started_in(&root);
+    let asked: Vec<_> = app.recovery.offered.iter().map(|c| root.join(format!("{}.vectorcraft", c["file"].as_str().unwrap()))).collect();
+    assert_eq!(asked, [whole.clone(), details.clone(), damaged.clone()]);
+    answer::<RecoveryDialog>(&mut app, Some("recover"));
+    frame(&mut app);
+    dismiss::<RecoveryDialog>(&mut app);
+    assert!(app.recovery.offered.is_empty());
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!([whole, details, damaged].map(|f| f.exists()), [false, true, true]);
+    drop(app);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Exercise the real startup caller and the dialog host, with timed saves off. A copy-only

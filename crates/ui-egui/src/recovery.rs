@@ -44,8 +44,8 @@ pub struct Timer {
     /// The restored documents whose linked files are still to be asked about, next first
     /// ([`ask_next`]).
     links: Vec<LinkQuestions>,
-    /// The copies the Recover Documents dialog still asks about, the one open now first and the
-    /// damaged ones last; each is a `file.recovery.list` row.
+    /// The copies the Recover Documents dialog still asks about, the one open now first, in the order
+    /// that [`offer`] gives them; each is a `file.recovery.list` row.
     pub(crate) offered: Vec<Value>,
     /// The documents restored so far in this question round, with their notes ([`finish`]).
     restored: Vec<(String, Vec<String>)>,
@@ -139,8 +139,9 @@ pub fn offer(app: &mut VectorcraftApp) -> bool {
     if left.is_empty() {
         return false;
     }
-    // Cancel keeps every later copy, so the whole ones come first.
-    left.sort_by_key(|c| c["damaged"] == true);
+    // Cancel keeps every later copy, and only the question about a copy that Discard can't delete has Skip. So
+    // of the others, the whole ones come first, then those that open only as a copy, and the damaged ones last.
+    left.sort_by_key(|c| (c["damaged"] == true, c["copyOnly"] == true && deletable(c)));
     app.recovery.offered = left;
     ask(app)
 }
