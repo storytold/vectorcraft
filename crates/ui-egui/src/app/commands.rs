@@ -131,6 +131,13 @@ fn without_lost_mask(note: &str) -> Vec<&str> {
     }
 }
 
+/// Whether the reply `v` of any command says that pixels hidden by a color mask show, in its `warning` or in its list
+/// of `warnings`. Print and exports give it only in the list, which [`reply_warnings`] does not read for them.
+fn tells_lost_mask(v: &Value) -> bool {
+    let listed = v["warnings"].as_array().into_iter().flatten();
+    listed.chain([&v["warning"]]).filter_map(Value::as_str).any(|note| note.contains(vectorcraft_engine::MASK_NOT_MADE))
+}
+
 /// The status bar shows warnings from the reply itself or from the first step that has warnings.
 /// A later font refresh can end the Type edit, so also keep its warning asking for a new selection.
 /// Also keep the warning of a later step that an image shows pixels that its color mask hid. A batch that
@@ -175,12 +182,12 @@ fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &'a Value) -> O
                     Some((warnings, _)) if vectorcraft_engine::refreshes_fonts(source_id) => {
                         append_unique_warnings(warnings, reply_warnings(source_id, result).into_iter().flatten());
                     }
-                    Some((warnings, _)) => {
-                        let loses_mask = |note: &str| note.contains(vectorcraft_engine::MASK_NOT_MADE);
-                        let lost = !undone && reply_warnings(source_id, result).into_iter().flatten().any(loses_mask);
-                        if lost && !warnings.iter().copied().any(loses_mask) {
-                            warnings.push(vectorcraft_engine::MASK_NOT_MADE);
-                        }
+                    _ => {}
+                }
+                if !undone && tells_lost_mask(result) {
+                    let (warnings, _) = first.get_or_insert_with(|| (Vec::new(), source_id));
+                    if !warnings.iter().any(|note| note.contains(vectorcraft_engine::MASK_NOT_MADE)) {
+                        warnings.push(vectorcraft_engine::MASK_NOT_MADE);
                     }
                 }
             }
@@ -455,6 +462,15 @@ fn a_batch_status_keeps_a_later_lost_mask_warning() {
     ] {
         let reply = json!({"results": [first, {"warnings": [MASK_NOT_MADE]}]});
         assert_eq!(command_status_warning("command.batch", &saves, &reply), Some(expected));
+    }
+    // Print and exports list the warning beside others that the status bar leaves out.
+    for id in ["file.print", "print.preview", "document.serialize"] {
+        let batch = json!({"commands": [{"command": "links.embed"}, {"command": id}]});
+        let output = json!({"warnings": ["Output note", MASK_NOT_MADE]});
+        let after_another = json!({"results": [{"warnings": ["Other note"]}, output]});
+        assert_eq!(command_status_warning("command.batch", &batch, &after_another), Some((vec!["Other note", MASK_NOT_MADE], "links.embed")));
+        let alone = json!({"results": [{}, output]});
+        assert_eq!(command_status_warning("command.batch", &batch, &alone), Some((vec![MASK_NOT_MADE], id)));
     }
     let places = json!({"discard": true, "commands": [{"command": "links.embed"}, {"command": "file.place"}]});
     let reply = json!({"results": [{"warnings": ["Other note"]}, {"warnings": [MASK_NOT_MADE]}]});
