@@ -481,7 +481,8 @@ fn row_columns(width: f32) -> usize {
     ((width * 0.5 - 52.0) / 9.2).clamp(12.0, 96.0) as usize
 }
 
-/// Letters and signs that are wider than an O. The escapes are the Arabic letters seen, sheen, sad and dad.
+/// The common letters and signs that are wider than an O. A rare one, such as `Ǽ`, counts as one column too few. The escapes
+/// are the Arabic letters seen, sheen, sad and dad.
 const WIDE_LETTERS: &str = "MWmw@%©¼½¾ÆæŒœŴŵΜΦΨωώДЖМФШЩЪЫЮжшщюЂЉЊЋљњ\u{633}\u{634}\u{635}\u{636}";
 
 /// The columns that `c` takes in such a row. A character of the Latin, Greek, Cyrillic, Armenian, Hebrew, Arabic, Devanagari,
@@ -520,11 +521,34 @@ fn row_text(text: &str, row: usize) -> Cow<'_, str> {
     Cow::Owned(format!("{}…", fitting_start(text, row.saturating_sub(columns("…"))).trim_end()))
 }
 
+/// The longest end of `text` that takes at most `room` columns, like [`fitting_start`].
+fn fitting_end(text: &str, mut room: usize) -> &str {
+    let starts: Vec<usize> = vectorcraft_text::edit::cluster_starts(text).collect();
+    let mut start = text.len();
+    for next in starts.into_iter().rev() {
+        let Some(rest) = room.checked_sub(columns(&text[next..start])) else { break };
+        room = rest;
+        start = next;
+    }
+    &text[start..]
+}
+
+/// `text` as [`row_text`] gives it, but cut in its middle, so that its end stays too.
+fn middle_text(text: &str, row: usize) -> Cow<'_, str> {
+    if columns(text) <= row {
+        return Cow::Borrowed(text);
+    }
+    let room = row.saturating_sub(columns("…"));
+    let end = fitting_end(text, room / 2);
+    let start = fitting_start(text, room - columns(end));
+    Cow::Owned(format!("{}…{}", start.trim_end(), end.trim_start()))
+}
+
 /// Adds the keyword to the label of each choice that looks like another choice in a row of `row` columns, as in `A5 (A5R)`.
 /// Two labels look alike when they are equal, and when the row cuts both after the same text ([`row_text`]). The result
-/// takes at most `row` columns: a label that has no room beside its keyword is cut with an ellipsis. The choice's place in
-/// the list replaces a keyword that leaves less than a quarter of the row for such a label. A choice without a keyword
-/// keeps its label.
+/// takes at most `row` columns: a label that has no room beside its keyword is cut with an ellipsis. Different labels that
+/// would then have one name are cut in the middle ([`middle_text`]). The choice's place in the list replaces a keyword that
+/// leaves less than a quarter of the row for such a label. A choice without a keyword keeps its label.
 fn tell_apart(choices: &mut [(String, String)], row: usize, keyword: impl Fn(&str) -> Option<String>) {
     let (keys, mut taken): (Vec<Option<String>>, std::collections::HashSet<String>) = {
         let shown: Vec<Cow<'_, str>> = choices.iter().map(|(_, label)| row_text(label, row)).collect();
@@ -540,15 +564,27 @@ fn tell_apart(choices: &mut [(String, String)], row: usize, keyword: impl Fn(&st
     if keys.iter().all(Option::is_none) {
         return;
     }
+    let named = |cut: fn(&str, usize) -> Cow<'_, str>, label: &str, suffix: &str| {
+        let room = row.saturating_sub(columns(suffix));
+        format!("{}{suffix}", cut(label, room))
+    };
+    let mut labels: std::collections::HashMap<String, std::collections::HashSet<&str>> = std::collections::HashMap::new();
+    for ((_, label), key) in choices.iter().zip(&keys) {
+        if let Some(key) = key {
+            labels.entry(named(row_text, label, &format!(" ({key})"))).or_default().insert(label);
+        }
+    }
+    let shared: std::collections::HashSet<String> = labels.into_iter().filter(|(_, labels)| labels.len() > 1).map(|(name, _)| name).collect();
     for (place, ((_, label), key)) in (1usize..).zip(choices.iter_mut().zip(keys)) {
         let Some(key) = key else { continue };
         let own = format!(" ({key})");
+        let cut = if shared.contains(&named(row_text, label, &own)) { middle_text } else { row_text };
         // Another choice can have the very name that the keyword makes. The keyword is then repeated while the row has room
         // for it, and after that the choice's place in the list replaces it.
         let repeats = (row - columns(label).min(row / 4)) / columns(&own);
         let suffixes = (1..=repeats).map(|n| own.repeat(n)).chain((place..).map(|n| format!(" ({n})")));
         for suffix in suffixes {
-            let name = format!("{}{suffix}", row_text(label, row.saturating_sub(columns(&suffix))));
+            let name = named(cut, label, &suffix);
             if taken.insert(name.clone()) {
                 *label = name;
                 break;
@@ -3078,6 +3114,22 @@ mod plate_cache_tests {
             let shown = ["4 x 6", "5 x 7", "3 x 3"].map(|sides| format!("{start}… ({sides} in)"));
             assert_eq!(windows_size_names(&sizes, window)[..3], shown, "in a window of {window} points");
         }
+    }
+
+    /// Two long names of one size that differ at their ends are cut in the middle. The same name with other sides is cut at
+    /// its end, since its sides tell it apart. Names that are alike at both ends show their sides another time.
+    #[test]
+    fn long_names_of_one_windows_size_show_their_ends() {
+        let custom = Media::Custom.label();
+        let [glossy, matte] = ["glossy", "matte"].map(|end| format!("Photo paper for full bleed printing, {end}"));
+        let sizes = [(glossy.as_str(), 400, 600), (matte.as_str(), 400, 600), (matte.as_str(), 500, 700)];
+        let shown = ["Photo paper…ting, glossy (4 x 6 in)", "Photo paper…ting, matte (4 x 6 in)", "Photo paper for full ble… (5 x 7 in)", custom];
+        assert_eq!(windows_size_names(&sizes, 800.0), shown);
+        // A wider row shows both names whole.
+        assert_eq!(windows_size_names(&sizes[..2], 1600.0), [glossy.as_str(), matte.as_str(), custom]);
+        let [blue, green] = ["blue", "green"].map(|color| format!("Photo paper for full bleed printing with a {color} tint on both sides of it"));
+        let names = windows_size_names(&[(blue.as_str(), 400, 600), (green.as_str(), 400, 600)], 800.0);
+        assert_eq!(names, ["Photo paper…sides of it (4 x 6 in)", "Photo p…of it (4 x 6 in) (4 x 6 in)", custom]);
     }
 
     /// The unit of the sides is in the interface language of the moment, and the name is the driver's in every language.

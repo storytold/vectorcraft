@@ -2967,6 +2967,9 @@ fn a_choice_the_printer_lacks_stays_until_print_refuses_it() {
     confirm(&mut app);
     assert!(is_open(&app), "a refused Print leaves the dialog open: {}", app.ui.status);
     assert!(jobs.borrow().is_empty(), "no job is sent: {:?}", jobs.borrow());
+    let texts = window_texts_in(&mut app, egui::vec2(900.0, 1300.0));
+    let names_both = |text: &str| text.contains("InputSlot") && text.contains("Tray9");
+    assert!(texts.iter().any(|(text, _)| names_both(text)), "the reason names the option and the choice: {texts:?}");
 }
 
 #[test]
