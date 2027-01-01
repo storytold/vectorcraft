@@ -3906,9 +3906,14 @@ fn plugin_commands_are_registered_run_and_removed() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(objects(&s), before);
     // Its parameters are checked before it runs.
-    let e = s.execute(grow, &json!({"by": "lots"})).unwrap_err();
-    assert!(matches!(&e, EngineError::BadParams { cmd, .. } if cmd == grow), "{e}");
-    assert_eq!(objects(&s), before);
+    for params in [json!({"by": "lots"}), json!([3]), json!("3"), json!(3), json!(false)] {
+        let e = s.execute(grow, &params).unwrap_err();
+        assert!(matches!(&e, EngineError::BadParams { cmd, .. } if cmd == grow), "{params}: {e}");
+        assert_eq!(objects(&s), before, "{params}");
+    }
+    run(&mut s, grow, Value::Null);
+    assert_eq!(objects(&s), before + 1, "null is no parameters");
+    run(&mut s, "edit.undo", json!({}));
     // Another command of the same plug-in is told apart by its id.
     run(&mut s, tidy, json!({}));
     assert_eq!(objects(&s), before, "tidy returns its input unchanged");
@@ -4537,6 +4542,43 @@ fn a_calling_run_made_away_from_the_session_is_one_undo_step() {
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
+/// While a run made away from the session holds the documents, no other document becomes the current one: the run's calls
+/// and its output change the document it began on.
+#[test]
+fn a_calling_run_keeps_its_document_current_until_it_finishes() {
+    use cmd::plugin::FilterRun;
+
+    let id = "test.engine.callsawayactive";
+    let mut s = session();
+    install_select_all_then_remove(&mut s, id);
+    rect(&mut s, 10.0, "#0000ff");
+    let first = s.doc().unwrap().doc.clone();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let given = rect(&mut s, 10.0, "#ff0000");
+    let other = rect(&mut s, 40.0, "#00ff00");
+    run(&mut s, "select.set", json!({"ids": [given.0]}));
+    let before = s.doc().unwrap().history.undo.len();
+
+    let job = FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
+    assert!(!s.set_active(0));
+    assert!(s.set_active(1));
+    assert_eq!(s.active_index(), Some(1));
+    let output = run_job_away(&mut s, &job);
+    assert!(s.doc().unwrap().selection.objects.contains(&other));
+    s.hand_in_plugin_calls(output);
+    run(&mut s, "plugin.run", json!({"id": id}));
+    let second = s.doc().unwrap();
+    assert!(second.doc.node(given).is_none());
+    assert!(second.doc.node(other).is_some());
+    assert_eq!(second.history.undo.len(), before + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc.node(given).is_some());
+    assert_eq!(s.doc().unwrap().selection.objects, vec![given]);
+    assert!(s.set_active(0));
+    assert_eq!(s.doc().unwrap().doc, first);
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
 /// While a run made away from the session holds the documents, a panel's answer with commands is
 /// refused before it touches the run's undo step, which stays one step.
 #[test]
@@ -4785,6 +4827,41 @@ fn a_clipboard_import_is_refused_while_a_run_holds_the_documents() {
     }
     s.end_plugin_calls();
     run(&mut s, "clipboard.importText", json!({"text": "Hello"}));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// A palette's event waits while a run holds the documents: settling the open edit for its handler would
+/// end the run's undo step.
+#[test]
+fn a_palette_event_waits_while_a_run_holds_the_documents() {
+    use crate::script::{UiEvent, Waiting};
+    use cmd::plugin::FilterRun;
+    let id = "test.engine.heldpalette";
+    let mut s = session();
+    install_select_all_then_remove(&mut s, id);
+    let (a, b) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#00ff00"));
+    let source = "#targetengine held\nvar p = new Window('palette'); var go = p.add('button', undefined, 'Go'); \
+                  go.onClick = function () { vc.log('clicked'); }; p.show();";
+    run(&mut s, "script.run", json!({"source": source, "name": "held.js"}));
+    let palette = s.script_palettes().first().expect("the script shows a palette").id;
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let before = s.doc().unwrap().history.undo.len();
+
+    let job = FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
+    assert_eq!(s.script_palette_event(palette, UiEvent::Click(1)), Ok(Waiting::Added));
+    assert!(!s.script_palette_can_start());
+    assert!(matches!(s.script_palette_start(), Some(Err(EngineError::PluginBusy))));
+    assert_eq!(s.script_palette_events_waiting(), 1);
+    let output = run_job_away(&mut s, &job);
+    s.hand_in_plugin_calls(output);
+    run(&mut s, "plugin.run", json!({"id": id}));
+    assert!(s.doc().unwrap().doc.node(a).is_none() && s.doc().unwrap().doc.node(b).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), before + 1, "the run is still one undo step");
+    assert!(s.script_palette_can_start(), "the event can run after it");
+    // Another click takes the place of the one that waits.
+    let clicked = run(&mut s, "script.palette.event", json!({"palette": palette, "event": "click", "control": 1}));
+    assert_eq!(clicked["log"], json!(["clicked"]));
+    assert_eq!(s.script_palette_events_waiting(), 0);
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 

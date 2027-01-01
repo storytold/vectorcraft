@@ -265,11 +265,27 @@ fn selection_key(app: &VectorcraftApp) -> u64 {
     h.finish()
 }
 
-/// What an edit held in a panel's slider is for: the selection ([`selection_key`]) and the active
-/// artboard, which the app gives the commands that act on one.
-fn edit_target(app: &VectorcraftApp) -> (u64, usize) {
-    let artboards = app.session.active().map_or(0, |d| d.doc.artboards.len());
-    (selection_key(app), super::artboards::selected(app, artboards))
+/// What an edit held in a panel's field is for. A slider discards the edit when any of this changes,
+/// and every other field when `document` does.
+#[derive(Clone, Copy, Debug, Hash)]
+struct EditTarget {
+    /// The active document, and how many times File › Revert replaced its content.
+    document: Option<(u64, u64)>,
+    /// The selection ([`selection_key`]).
+    selection: u64,
+    /// The active artboard, which the app gives the commands that act on one.
+    artboard: usize,
+}
+
+impl EditTarget {
+    fn now(app: &VectorcraftApp) -> Self {
+        let active = app.session.active();
+        Self {
+            document: active.map(|d| (d.uid, d.reverts)),
+            selection: selection_key(app),
+            artboard: super::artboards::selected(app, active.map_or(0, |d| d.doc.artboards.len())),
+        }
+    }
 }
 
 /// Sends one pending automatic event, sharing the refresh interval between subscriptions.
@@ -457,7 +473,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
     let mut pick = None;
     let mut budget = MAX_ITEMS;
     let can_pick = file_asks::can(app, PickKind::Open);
-    let target = edit_target(app);
+    let target = EditTarget::now(app);
     // Items taller than the panel scroll, the error under them included.
     Stack::new().id_salt((panel, "scroll")).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
         if let Some(items) = view.panel.get("items").and_then(Value::as_array) {
@@ -570,8 +586,8 @@ struct Fields<'a> {
     panel: &'a str,
     /// The installation of the plug-in drawn ([`Plugin::serial`]).
     serial: u64,
-    /// What an edit held in a slider is for ([`edit_target`]).
-    target: (u64, usize),
+    /// What an edit held in a field is for.
+    target: EditTarget,
     values: &'a mut Map<String, Value>,
     groups: &'a mut BTreeMap<String, bool>,
     events: &'a mut Vec<Value>,
@@ -636,6 +652,7 @@ impl Fields<'_> {
                     typed = TextField::new(label.clone(), Bind::given(now.clone()))
                         .lines(lines)
                         .id_salt(key.clone())
+                        .edit_target(self.target.document)
                         .show(ui)
                         .events
                         .committed()
@@ -672,7 +689,10 @@ impl Fields<'_> {
                         typed = field.show(ui).edit.events.committed().copied();
                         return;
                     }
-                    let mut field = NumberField::new(label.clone(), Bind::given(Some(now))).range(min..=max).id_salt(key.clone());
+                    let mut field = NumberField::new(label.clone(), Bind::given(Some(now)))
+                        .range(min..=max)
+                        .id_salt(key.clone())
+                        .edit_target(self.target.document);
                     if let Some(step) = step {
                         field = field.step(step);
                     }
@@ -703,7 +723,13 @@ impl Fields<'_> {
                 let mut picked = None;
                 Field::new(label.clone()).id_salt(key.clone()).show(ui, |ui, _| {
                     let value = now.map_or(Mixed::Mixed, Mixed::Same);
-                    picked = Select::new(label.clone(), Bind::given(value), &entries).id_salt(key.clone()).show(ui).events.committed().copied();
+                    picked = Select::new(label.clone(), Bind::given(value), &entries)
+                        .id_salt(key.clone())
+                        .edit_target(self.target.document)
+                        .show(ui)
+                        .events
+                        .committed()
+                        .copied();
                 });
                 if let Some(o) = picked.filter(|i| Some(*i) != now).and_then(|i| options.get(i)) {
                     self.set(id, json!(o));

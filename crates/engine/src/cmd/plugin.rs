@@ -215,7 +215,8 @@ pub fn describe(p: &Plugin) -> Value {
     v
 }
 
-/// The selection IDs of a completed background filter in the replay journal.
+/// The param of `plugin.run` with the objects that a background filter asked for with `useSelection` was started on, in
+/// the params that apply its output and in the replay journal.
 pub const RESOLVED_SELECTION_IDS: &str = "_resolvedSelectionIds";
 const RECORDED_DECLARED_SCOPE: &str = "_pluginDeclaredInputScope";
 /// Marks the recorded step of a run that was given picked files ([`Session::hand_plugin_files`]).
@@ -224,7 +225,8 @@ const RECORDED_DECLARED_SCOPE: &str = "_pluginDeclaredInputScope";
 const RECORDED_PICKED_FILES: &str = "_pluginPickedFiles";
 
 /// The plug-in's own parameters from command params: `params` if given, else the top-level keys
-/// minus the ones the command itself uses.
+/// minus the ones the command itself uses. Command params that are neither an object nor null are
+/// returned as they are: [`vectorcraft_plugins::Manifest::resolve_params`] refuses them.
 pub fn plugin_params(p: &Value) -> Value {
     if let Some(v) = p.get("params") {
         return v.clone();
@@ -233,7 +235,8 @@ pub fn plugin_params(p: &Value) -> Value {
         Value::Object(m) => {
             Value::Object(m.iter().filter(|(k, _)| !matches!(k.as_str(), "id" | "ids")).map(|(k, v)| (k.clone(), v.clone())).collect())
         }
-        _ => Value::Object(Map::new()),
+        Value::Null => Value::Object(Map::new()),
+        other => other.clone(),
     }
 }
 
@@ -287,6 +290,22 @@ pub struct FilterJob {
     pub input: Vec<u8>,
     pub params: Vec<u8>,
     pub limits: vectorcraft_plugins::Limits,
+    /// The files a person picked for the run ([`FilterJob::run_calling`]).
+    files: Option<Arc<PickedFiles>>,
+}
+
+impl FilterJob {
+    /// Runs the plug-in on this thread, with the files picked for it → its output, or why it failed
+    /// or stopped. `bridge` answers each command call, which the session makes
+    /// ([`Session::plugin_call`]); the run's time budget runs on while the plug-in waits for it.
+    pub fn run_calling(&self, bridge: &mut vectorcraft_plugins::host::Bridge<'_>) -> Result<Vec<u8>> {
+        self.plugin.run_picked(&self.input, &self.params, &self.limits, self.files.as_ref(), Some(bridge)).0.map_err(err)
+    }
+
+    /// Was the run given files that a person picked?
+    pub fn has_files(&self) -> bool {
+        self.files.is_some()
+    }
 }
 
 /// The run of a filter that calls commands that holds the documents ([`FilterRun::begin_calls`]):
@@ -586,20 +605,28 @@ impl FilterRun {
         &self.params
     }
 
-    /// What running it away from the session takes: the plug-in, its input and parameters, and the
-    /// limits it runs under.
+    /// What running it away from the session takes: the plug-in, its input and parameters, the limits
+    /// it runs under, and the files picked for it.
     pub fn job(&self) -> FilterJob {
-        FilterJob { plugin: Arc::clone(&self.plugin), input: self.input.clone(), params: self.params.clone(), limits: self.limits.clone() }
+        FilterJob {
+            plugin: Arc::clone(&self.plugin),
+            input: self.input.clone(),
+            params: self.params.clone(),
+            limits: self.limits.clone(),
+            files: self.files.clone(),
+        }
     }
 
     /// [`FilterRun::prepare_for`] command `c` (`plugin.run` or a plug-in command) of a filter that
-    /// calls commands, which runs away from the session (the web build's plug-in worker) while the
-    /// session makes its command calls ([`Session::plugin_call`]). The edit in progress is kept
-    /// first, as `c` keeps it. The session then holds the run's undo step open and refuses every
-    /// command but queries and `c` ([`EngineError::PluginBusy`]) until `c` applies the output handed
-    /// in for it ([`Session::hand_in_plugin_calls`]) or [`Session::end_plugin_calls`] ends it → what
-    /// running it takes. A run on the selection is given the objects that `p` records
-    /// ([`RESOLVED_SELECTION_IDS`]), also when other objects are selected by now.
+    /// calls commands, which runs away from the session (the web build's plug-in worker, or a thread
+    /// that calls [`FilterJob::run_calling`]) while the session makes its command calls
+    /// ([`Session::plugin_call`]). The edit in progress is kept first, as `c` keeps it. The session
+    /// then holds the run's undo step open and refuses every command but queries and `c`
+    /// ([`EngineError::PluginBusy`]) until `c` applies the output handed in for it
+    /// ([`Session::hand_in_plugin_calls`]) or [`Session::end_plugin_calls`] ends it → what running it
+    /// takes. A run on the selection is given the objects that `p` records
+    /// ([`RESOLVED_SELECTION_IDS`]), also when other objects are selected by now. `c` applies the output
+    /// only when it is given the same `p`.
     pub fn begin_calls(s: &mut Session, c: &str, p: &Value) -> Result<FilterJob> {
         if s.plugin_calls_open() {
             return Err(EngineError::PluginBusy);
@@ -632,10 +659,16 @@ impl FilterRun {
         serde_json::from_slice(&self.params).unwrap_or(Value::Null)
     }
 
-    /// Does the plug-in call commands (its manifest's `commandAllowlist`)? Then it runs only in the
-    /// session ([`FilterRun::run_with_calls`]).
+    /// Does the plug-in call commands (its manifest's `commandAllowlist`)? The session makes them: it
+    /// runs the plug-in itself ([`FilterRun::run_with_calls`]), or holds the run's undo step while the
+    /// plug-in runs away from it ([`FilterRun::begin_calls`]).
     pub fn calls(&self) -> bool {
         !self.plugin.manifest().command_allowlist.is_empty()
+    }
+
+    /// Was it given files that a person picked ([`Session::hand_plugin_files`])?
+    pub fn has_files(&self) -> bool {
+        self.files.is_some()
     }
 
     /// Runs the plug-in in `s`, making the command calls it asks for on the active document
@@ -1059,6 +1092,14 @@ pub fn command_of(id: &str) -> Option<(Arc<Plugin>, Command)> {
     Some((p, c))
 }
 
+/// What a failed run of `plugin`'s command `command` reports: the plug-in's name as prompts show it, the
+/// command's label and the reason `e`.
+pub fn command_failed(plugin: &Plugin, command: &Command, e: &str) -> String {
+    let name = permissions::display_text(&plugin.manifest().name, permissions::MAX_SHOWN_NAME);
+    let label = command.shown_label();
+    format!("“{name}” › {label}: {e}")
+}
+
 /// The plug-in commands of the installed plug-ins, the registry revision they were listed at, and
 /// a count that changes whenever the list does ([`commands_generation`]).
 struct Listed {
@@ -1478,17 +1519,14 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
     // An output handed in is for this run only, whatever it does.
     let mut handed = s.plugin_output.take();
     let (plugin, command) = command_of(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
-    let failed = {
-        let (name, label) = (permissions::display_text(&plugin.manifest().name, permissions::MAX_SHOWN_NAME), command.shown_label());
-        move |e: EngineError| match e {
-            EngineError::Cancelled => EngineError::Cancelled,
-            e => EngineError::Other(format!("“{name}” › {label}: {e}")),
-        }
+    let failed = |e: EngineError| match e {
+        EngineError::Cancelled => EngineError::Cancelled,
+        e => EngineError::Other(command_failed(&plugin, &command, &e.to_string())),
     };
     if let Some(r) = end_held(s, id, p, &mut handed) {
         return r.map_err(failed);
     }
-    let r = FilterRun::prepare_with(s, plugin, Some(command), id, p)?;
+    let r = FilterRun::prepare_with(s, Arc::clone(&plugin), Some(command.clone()), id, p)?;
     if r.calls() {
         let r = match super::plugin_call::settle(s)? {
             true => {
@@ -1509,7 +1547,7 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
     let handed = handed.filter(|h| (h.serial, &h.input, &h.params) == (r.plugin.serial(), &r.input, &r.params));
     let output = match handed {
         Some(h) => h.output,
-        None => r.run().map_err(&failed)?,
+        None => r.run().map_err(failed)?,
     };
     r.finish(s, &output).map_err(failed)
 }

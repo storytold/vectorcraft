@@ -768,25 +768,32 @@ fn bring(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64) -> Result<(), 
     send(app, ctx, "engine.execute", json!({"command": "document.activate", "params": {"index": index}})).map(|_| ())
 }
 
-/// Refuses to work on documents between two slices of a running script, which holds them until it ends.
-fn refuse_during_script(app: &VectorcraftApp) -> Result<(), EventError> {
-    if app.session.script_running() { Err(EventError::failed(EngineError::Busy.to_string())) } else { Ok(()) }
+/// Refuses to work on documents between two slices of a running script, and while a run of a plug-in that calls commands
+/// goes on. Each holds the documents until it ends.
+fn refuse_while_held(app: &VectorcraftApp) -> Result<(), EventError> {
+    if app.session.script_running() {
+        return Err(EventError::failed(EngineError::Busy.to_string()));
+    }
+    if app.session.plugin_calls_open() {
+        return Err(EventError::failed(EngineError::PluginBusy.to_string()));
+    }
+    Ok(())
 }
 
-/// Refuses to change or close the front document while a script, a dialog or a drag acts on it.
+/// Refuses to change or close the front document while a script, a plug-in run, a dialog or a drag acts on it.
 fn refuse_busy(app: &mut VectorcraftApp) -> Result<(), EventError> {
-    refuse_during_script(app)?;
+    refuse_while_held(app)?;
     if opening::may_switch(app) {
         return Ok(());
     }
     Err(EventError::failed("VectorCraft cannot open, change to or close a document while a dialog is open or a drag goes on."))
 }
 
-/// Refuses to write the front document while a script runs, a dialog may show a preview in it or a drag
-/// is not finished: the file would hold a change that was never made, or part of one. Typing in progress
+/// Refuses to write the front document while a script or a plug-in run holds it, a dialog may show a preview in it or a
+/// drag is not finished: the file would hold a change that was never made, or part of one. Typing in progress
 /// is written, as any save writes it.
 fn refuse_unfinished(app: &VectorcraftApp) -> Result<(), EventError> {
-    refuse_during_script(app)?;
+    refuse_while_held(app)?;
     let dragging = app.session.active().is_some_and(|doc| doc.interaction.as_ref().is_some_and(|it| it.label != "Typing"));
     if dragging || app.asking_dialog_open() {
         return Err(EventError::failed("VectorCraft cannot write a document while a dialog is open or a drag goes on."));

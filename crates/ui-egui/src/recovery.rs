@@ -468,8 +468,11 @@ fn restored_notes(app: &mut VectorcraftApp, r: &Value) -> (String, Vec<String>) 
 
 /// With no dialog or popup open (a panel in an icon column's flyout does not count) and no copy left to ask about: the
 /// questions about the linked files of the next restored document that is still open, with that document made the
-/// current one (the answers change it).
+/// current one (the answers change it). These questions wait while a plug-in run holds the documents.
 pub(crate) fn ask_next(app: &mut VectorcraftApp) {
+    if app.session.plugin_calls_open() {
+        return;
+    }
     while app.recovery.offered.is_empty() && !app.dialog_has_keys() && !app.recovery.links.is_empty() {
         let q = app.recovery.links.remove(0);
         let Some(i) = app.session.documents().iter().position(|st| st.uid == q.uid) else { continue };

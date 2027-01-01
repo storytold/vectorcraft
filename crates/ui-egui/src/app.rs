@@ -580,15 +580,18 @@ impl VectorcraftApp {
     }
 
     /// Applies the work that finished off the UI thread. It stays pending while a script runs, since
-    /// every change to the documents ends in a busy error until the script ends. Plug-in worker runs
-    /// are still read then, so Cancel and their time budgets still end them ([`plugin_runs::poll`]).
-    /// Returns whether plug-in event delivery needs a repaint.
+    /// every change to the documents ends in a busy error until the script ends, and while a plug-in run
+    /// holds the documents ([`plugin_runs::holds_documents`]), which puts them back as they were when it
+    /// fails or is canceled. Plug-in runs are still read then, so Cancel and their time budgets still end
+    /// them ([`plugin_runs::poll`]). Returns whether plug-in event delivery needs a repaint.
     pub(crate) fn poll_finished_work(&mut self) -> bool {
-        if self.session.script_running() {
+        if self.session.script_running() || plugin_runs::holds_documents(self) {
             plugin_runs::poll(self);
-            #[cfg(not(target_arch = "wasm32"))]
-            placing::note_waiting_updates(self);
-            return false;
+            if self.session.script_running() || plugin_runs::holds_documents(self) {
+                #[cfg(not(target_arch = "wasm32"))]
+                placing::note_waiting_updates(self);
+                return false;
+            }
         }
         background::poll(self);
         opening::poll(self);
@@ -750,7 +753,8 @@ impl VectorcraftApp {
     }
 
     /// What the window's close button (or the system quitting the app) does, from `embed::logic`:
-    /// it waits for a running script to be asked and for a file dialog's sheet. While files are being
+    /// it waits for a running script to be asked and for a file dialog's sheet, and it is refused while a
+    /// plug-in run holds the documents ([`plugin_runs::holds_documents`]). While files are being
     /// written in the background the window stays, and Quit goes on in a later frame
     /// ([`unsaved::pump_waiting`]). It then applies a Shape Builder merge being computed and asks
     /// about unsaved documents. With nothing to ask, the window closes and no recovery copies are
@@ -764,6 +768,10 @@ impl VectorcraftApp {
         }
         if self.session.script_running() {
             dialogs::script_run::ask_to_close(self);
+            return CloseDecision::Hold;
+        }
+        if plugin_runs::holds_documents(self) {
+            self.status(vectorcraft_engine::EngineError::PluginBusy.to_string());
             return CloseDecision::Hold;
         }
         if self.file_sheet_open() {

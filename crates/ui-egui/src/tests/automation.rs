@@ -2729,6 +2729,10 @@ fn automation_neither_chooses_a_plugins_files_nor_runs_it_with_them() {
     h.get_by_label("OK").click();
     frame(&mut h);
     frame(&mut h);
+    vectorcraft_testkit::wait_until("the run to end", || {
+        crate::plugin_runs::poll(h.state_mut());
+        h.state().plugin_runs.running.is_empty()
+    });
     assert_eq!((objects(h.state()), open_dialogs(h.state()).len()), (1, 0), "{:?}", h.state().ui.status);
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
     let _ = std::fs::remove_file(&file);

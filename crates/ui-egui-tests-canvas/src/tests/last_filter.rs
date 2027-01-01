@@ -207,6 +207,31 @@ fn each_filter_dialog_opens_with_its_own_last_parameters() {
     }
 }
 
+/// `plugin.dialog` with `params` runs the filter at once. An empty object gives each parameter its default, also after
+/// a run with another value. Anything but an object is refused, also for a filter without parameters.
+#[test]
+fn the_dialog_command_runs_a_filter_with_the_params_it_is_given() {
+    let mut h = window(app());
+    let app = h.state_mut();
+    let (id, plain) = ("test.ui.last.given", "test.ui.last.givenplain");
+    install(app, &filter(id, "Given", N));
+    install(app, &filter(plain, "Given Plain", "{}"));
+    app.run("plugin.dialog", json!({"id": id, "params": {"n": 7}})).unwrap();
+    let undo = undo_len(app);
+    for id in [id, plain] {
+        for params in [Value::Null, json!(false), json!(7), json!("n"), json!([7])] {
+            let refused = app.run("plugin.dialog", json!({"id": id, "params": params})).unwrap_err();
+            assert!(refused.contains("plug-in parameters must be a JSON object"), "{id} {params}: {refused}");
+        }
+    }
+    assert!(top(app).is_none(), "a dialog opened");
+    assert_eq!(undo_len(app), undo, "a filter ran");
+    app.run("select.none", json!({})).unwrap();
+    let made = app.run("plugin.dialog", json!({"id": id, "params": {}})).unwrap();
+    assert_eq!(width(app, &made), 50.0, "its default: n 3");
+    assert!(top(app).is_none(), "a dialog opened");
+}
+
 /// A filter a script runs leaves the last filter and the values its own dialog opens with as they
 /// were, whether or not one ran before.
 #[test]

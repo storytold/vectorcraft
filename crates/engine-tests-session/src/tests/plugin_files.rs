@@ -176,18 +176,68 @@ fn a_run_made_in_the_background_reads_its_files_once() {
 fn a_run_that_waited_for_the_fonts_reads_its_files() {
     let id = "test.engine.files.waiting";
     let (mut s, file) = (session(id), Temp::new(id, TRIANGLE));
-    let params = json!({"id": id});
     s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Type"})).unwrap();
-    let files = picked(&s, id, &file);
-    s.hand_plugin_files("plugin.run", files);
-    let mut waiting = WaitingRun::new(&s, params.clone()).unwrap();
-    s.clear_plugin_files();
-    s.doc().unwrap().doc.type_measured.set(u64::MAX);
-    assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Now);
-    let run = waiting.into_run();
-    assert!(run.current(&s));
-    let output = run.run().unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), serde_json::from_str::<Value>(TRIANGLE).unwrap());
-    assert!(!draws(&mut s, "plugin.run", &params), "the next run read the files too");
+    for (command, params) in [("plugin.run".to_string(), json!({"id": id})), (command_id(id, "load"), json!({}))] {
+        let files = picked(&s, id, &file);
+        s.hand_plugin_files(&command, files);
+        let mut waiting = WaitingRun::new_for(&s, &command, params.clone()).unwrap();
+        s.clear_plugin_files();
+        s.doc().unwrap().doc.type_measured.set(u64::MAX);
+        assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Now, "{command}");
+        let run = waiting.into_run();
+        assert!(run.current(&s), "{command}");
+        let output = run.run().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), serde_json::from_str::<Value>(TRIANGLE).unwrap(), "{command}");
+        assert!(!draws(&mut s, &command, &params), "{command}: the next run read the files too");
+    }
+    registry::remove(id);
+}
+
+/// Installs filter `id`, which calls `select.all` before it reads its file.
+fn install_caller(s: &mut Session, id: &str) {
+    let grant = json!(["doc.read", "doc.write", "files.read", "commands"]);
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Reader","version":"1","kind":"filter","api":8,"permissions":{grant},"commandAllowlist":["select.all"],"params":{ART},"commands":[{{"id":"load","label":"Load","params":{ART}}}]}}"#
+    );
+    let call = r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
+  (data (i32.const 0x2000) "select.all")
+  (data (i32.const 0x2100) "{}")"#;
+    let first = "(drop (call $vc_call (i32.const 0x2000) (i32.const 10) (i32.const 0x2100) (i32.const 2)))";
+    let source = tpl::with_field(&tpl::returning_file(&manifest, first, 4096, NOTHING), call).unwrap();
+    let data = vectorcraft_format::base64_encode(&wat::parse_str(source).unwrap());
+    s.execute("plugin.install", &json!({"dataBase64": data, "grant": grant, "replace": true})).unwrap();
+}
+
+/// The run of a filter that calls commands, made away from the session, reads the files it was
+/// confirmed with. Its calls and its output are one undo step, and the next run is given no file.
+#[test]
+fn a_calling_run_made_in_the_background_reads_its_files() {
+    let id = "test.engine.files.calling";
+    let (mut s, file) = (session(id), Temp::new(id, TRIANGLE));
+    install_caller(&mut s, id);
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 20, "height": 20})).unwrap();
+    for (command, params) in [("plugin.run".to_string(), json!({"id": id})), (command_id(id, "load"), json!({}))] {
+        s.execute("select.none", &json!({})).unwrap();
+        let before = steps(&s);
+        let files = picked(&s, id, &file);
+        s.hand_plugin_files(&command, files);
+        let waiting = WaitingRun::new_for(&s, &command, params.clone()).unwrap();
+        s.clear_plugin_files();
+        let job = waiting.begin_calls(&mut s, &params).unwrap();
+        assert!(s.plugin_calls_open(), "{command}: the session does not hold the run");
+        let mut called = Vec::new();
+        let output = job.run_calling(&mut |call: &str, args: &Value| {
+            called.push(call.to_string());
+            s.plugin_call(call, args)
+        });
+        let output = output.unwrap();
+        assert_eq!(called, ["select.all"], "{command}");
+        assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), serde_json::from_str::<Value>(TRIANGLE).unwrap(), "{command}");
+        s.hand_in_plugin_calls(output);
+        s.execute(&command, &params).unwrap();
+        assert!(!s.plugin_calls_open(), "{command}");
+        assert_eq!(steps(&s), before + 1, "{command}");
+        assert!(!draws(&mut s, &command, &params), "{command}: the next run read the files too");
+    }
     registry::remove(id);
 }

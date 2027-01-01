@@ -154,14 +154,11 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<Value
     }
     let id = position.and_then(|n| SLOTS.get(n - 1)).copied().unwrap_or(id);
     let uid = of_command(app, id).ok_or(NONE)?.uid();
-    // A running script, or a plug-in run that calls commands, works on the current document.
+    // A running script works on the current document.
     if app.session.script_running() {
         return Err(EngineError::Busy.to_string());
     }
-    if app.session.plugin_calls_open() {
-        return Err(EngineError::PluginBusy.to_string());
-    }
-    crate::unsaved::refuse_while_picking(app)?;
+    crate::unsaved::refuse_while_busy(app)?;
     // A dialog acts on the current document.
     if app.closing.is_some() || app.closed_docs.asking.is_some() || app.modal_pending() {
         return Err(tl!("Answer the open question first.").into());
@@ -328,10 +325,10 @@ pub(crate) fn forget_canceled(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     keep_reading(app, |app, r| io::being_opened(app, &r.path));
 }
 
-/// Each frame: acts on the answer about a changed file. Cancel leaves the document on the list.
+/// Each frame: acts on the answer about a changed file, which waits while a script or a plug-in run holds the documents.
+/// Cancel leaves the document on the list.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
-    // A script holds the documents until it ends.
-    if app.closed_docs.asking.is_none() || app.session.script_running() {
+    if app.closed_docs.asking.is_none() || app.session.script_running() || app.session.plugin_calls_open() {
         return;
     }
     let Some((result, open)) = app.dialogs().map(|d| d.with(|h| (h.take::<ChangedPrompt>(), h.is_open::<ChangedPrompt>()))) else { return };

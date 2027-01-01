@@ -877,6 +877,111 @@ fn a_comparison_waits_while_a_drag_goes_on_in_another_document() {
     assert!(written, "the save finishes once the drag ends");
 }
 
+/// Starts a run of filter `id`, which calls commands. Its undo step is labeled “Typing”, as an edit of the Type tool is.
+fn begin_filter_named_typing(app: &mut VectorcraftApp, id: &str) {
+    use vectorcraft_engine::cmd::plugin::FilterRun;
+    use vectorcraft_plugins::wat as tpl;
+
+    app.session.allow_plugin_grants_from_requests();
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let manifest = json!({
+        "id": id,
+        "name": "Typing",
+        "kind": "filter",
+        "api": 2,
+        "permissions": grant,
+        "commandAllowlist": ["shape.rectangle"],
+    });
+    let wasm = wat::parse_str(tpl::returning(&manifest.to_string(), r#"{"objects":[]}"#)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
+    FilterRun::begin_calls(&mut app.session, "plugin.run", &json!({"id": id})).unwrap();
+    assert_eq!(app.session.active().unwrap().interaction.as_ref().unwrap().label, "Typing");
+}
+
+/// A comparison that answers while a filter that calls commands runs waits for the run to end, so the file never holds
+/// what a run drew that ends without a result. The label of the run's undo step does not matter.
+#[test]
+fn a_comparison_waits_for_a_calling_filter_named_typing() {
+    let (d, path, mut app) = opened_then_put_back("compare-filter-typing", true);
+    let before = std::fs::read(&path).unwrap();
+    let uid = app.session.active().unwrap().uid;
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    let id = "test.ui.save.typing";
+    begin_filter_named_typing(&mut app, id);
+    let original = app.session.active().unwrap().doc.clone();
+    app.session.plugin_call("shape.rectangle", &json!({"x": 50, "y": 50, "width": 5, "height": 5})).unwrap();
+    assert_ne!(app.session.active().unwrap().doc, original);
+
+    let ctx = egui::Context::default();
+    io::save::wait_for_answers(&mut app);
+    io::save::pump(&mut app, &ctx);
+    assert!(io::save::checking(&app, uid));
+    assert!(!app.background.writes_for(uid));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    app.session.end_plugin_calls();
+    assert_eq!(app.session.active().unwrap().doc, original);
+    io::save::pump(&mut app, &ctx);
+    crate::background::wait_all(&mut app);
+    assert!(!io::save::checking(&app, uid));
+    assert_ne!(std::fs::read(&path).unwrap(), before);
+    let _ = std::fs::remove_dir_all(d);
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// The place picked in a save panel that was open before a filter that calls commands runs is used once the run has
+/// ended: the file is written then, and not while the run holds the document.
+#[test]
+fn a_picked_place_waits_for_a_calling_filter() {
+    let d = vectorcraft_testkit::TempDir::new("save-picked-filter");
+    let path = d.join("after-filter.vectorcraft").to_string_lossy().to_string();
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    let picker = scripted(&mut app);
+    picks::asks(&mut app, "file.save");
+    let id = "test.ui.save.picked";
+    begin_filter_named_typing(&mut app, id);
+    picker.answer_saved(&path, None);
+
+    poll(&mut app);
+    assert!(picker.written().is_empty());
+    assert!(!std::path::Path::new(&path).exists());
+
+    app.session.end_plugin_calls();
+    poll(&mut app);
+    crate::background::wait_all(&mut app);
+    assert!(std::path::Path::new(&path).is_file());
+    assert_eq!(picker.written(), [path]);
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// A close that waited for a save closes the document once no run of a filter that calls commands holds it.
+#[test]
+fn a_close_with_a_finished_save_waits_for_a_calling_filter_named_typing() {
+    let (d, _path, mut app) = opened_then_put_back("compare-close-filter-typing", true);
+    let uid = app.session.active().unwrap().uid;
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    crate::unsaved::saving_for_test(&mut app, uid);
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    assert!(!app.session.active().unwrap().is_dirty());
+
+    let id = "test.ui.close.typing";
+    begin_filter_named_typing(&mut app, id);
+    let ctx = egui::Context::default();
+    crate::unsaved::pump(&mut app, &ctx);
+    assert!(app.closing.is_some());
+    assert_eq!(app.session.active().unwrap().uid, uid);
+
+    app.session.end_plugin_calls();
+    crate::unsaved::pump(&mut app, &ctx);
+    assert!(app.closing.is_none());
+    assert!(app.session.documents().is_empty());
+    let _ = std::fs::remove_dir_all(d);
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// A comparison's thread asks for a frame once it answers: a save started from the UI comes after
 /// that frame's repaint decision, and an idle app draws no other frame.
 #[test]

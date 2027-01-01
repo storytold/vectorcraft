@@ -407,7 +407,9 @@ own.
   can't show (another type, or a choice it doesn't offer) counts as no value, whether the answer gave it or an earlier
   one did. A `number` or `int` value, given by the answer or kept from an earlier one, is brought within the field's
   current `min` and `max`, and an `int`'s is rounded to a whole number first. Fields inside an item of a type the panel doesn't draw are not sent. A number field sends its
-  value once a scrub or a run of wheel steps ends, not at each step.
+  value once a scrub or a run of wheel steps ends, not at each step. When another document becomes active, or File ›
+  Revert replaces the document's content, a text field, a number field and a dropdown drop an edit that is not
+  committed yet, and it is not sent. A change of the selection or the active artboard keeps it.
 - **Files.** A file field hands the plug-in the file picked, never where it is: `{"type": "file", "target": "pick",
   "name": "data.csv", "dataBase64": "…"}`, the file's name without its folder and its bytes, at most 4 MiB. Cancelling
   sends nothing, and a file that can't be read or is larger sends nothing and says why under the panel. The event goes
@@ -454,7 +456,8 @@ refuse it rather than silently showing a number field alone. They use the shared
 with the same name and unit. Typing keeps up to 12 decimal places independently of the slider's step; integers stay
 whole. A held slider does not run the plug-in's action: its committed value sends one `change` event through the
 existing panel transaction path. A change of the document, the selection or the active artboard discards a held
-value. Number-only rows keep their previous behavior.
+value, and so does File › Revert. A row without a slider drops a number that is not committed yet only when the
+document changes or is reverted (**Events** above).
 
 An explicitly requested slider needs finite `min` and `max` with a finite positive span, an `id` of 1–64 printable
 UTF-8 bytes and, if supplied, a text `label` of at most 256 printable characters (empty uses the id). An integer
@@ -762,7 +765,7 @@ defaults):
 | Output | 64 MiB of JSON | `Limit("output size")` |
 | Instructions (fuel) | 50 M per call + 4,000 per input byte for `vc_run`; an object filter with the [Large instruction budget](#instruction-budget-preference) 250 M + 4,000 per byte; a [heavy filter](#heavy-filters) 1 G + 4,000 per byte; an export or import 10 G + 4,000 per byte; a [heavy exporter](#heavy-exporters)'s export 100 G + 4,000 per byte; [storage calls](#settings-and-cache) and reads of [chosen files](#chosen-files-api-level-8) take one more for every 64 bytes they move | `Limit("instruction budget")` |
 | Wall clock | 60 s per filter run, 5 s per live-effect run, 300 s per heavy filter run, export or import (checked every 20 M instructions, after each [storage call](#settings-and-cache) and with each MiB read of a [chosen file](#chosen-files-api-level-8); the web build reads the page's `performance.now()`) | `Limit("time budget")` |
-| Chosen files | 32 files per run, 16 MiB per `vc_file_read` call, 64 MiB read per run (VectorCraft's own values) | more files can't be chosen; a read past a limit returns a negative code |
+| Chosen files | 32 files per run, 16 MiB per `vc_file_read` call, 64 MiB read per run, 4 runs at once (VectorCraft's own values) | more files can't be chosen; a read past a limit returns a negative code; OK is refused |
 | Import input | The limit is 128 MiB (`vectorcraft_plugins::import::MAX_INPUT_BYTES`). It does not apply to a file on disk that the importer [reads in parts](#reading-a-file-in-parts-api-level-10). | A file over the limit does not open. If it was given by `path`, the host reads at most 128 MiB of it. |
 | Import read | Each `vc_import_read` call can request up to 16 MiB. | A request over the limit returns `-3`. |
 | Call depth | 1,024 frames | trap |
@@ -1200,8 +1203,9 @@ still returns `1`. `vc_progress`, `vc_cancelled` and `vc_log` need `progress`; t
   filter that lists `progress` runs in the background as a heavy one does, under its light budget, when it runs at once
   from Object › Plug-ins or its shortcut, or when OK runs it with Preview off; with Preview on, its dialog keeps the
   previewed run. A filter that also lists a `commandAllowlist` runs where it is called, since its command calls need
-  the document. A plug-in that checks `vc_cancelled` can stop early, and the host discards what it returns after the
-  Cancel or after its time budget ran out; one that ignores it is still stopped by the instruction and time budgets.
+  the document, unless a person chose files for the run ([chosen files](#chosen-files-api-level-8)). A plug-in that
+  checks `vc_cancelled` can stop early, and the host discards what it returns after the Cancel or after its time budget
+  ran out; one that ignores it is still stopped by the instruction and time budgets.
   With a known total, a report is passed on only when it reaches another tenth of a percent; with an unknown total, each
   change of `done` is passed on. After 2,000 reports in a run, one change in 1,000 is passed on, and so is the first
   report after the total becomes known or unknown. A live effect's progress is not shown, since it is drawn as part of
@@ -1325,6 +1329,20 @@ of the run's budget for every 64. A read that returns `-6` counts in full toward
 the time budget are checked before each MiB, so a read that the system holds up, as on a network drive that stopped
 answering, ends only once the system answers.
 
+- **The run goes on in the background.** OK with chosen files runs the filter or the command on a thread of its own,
+  under the budget it has without them, so the window goes on while a file is slow to read. The run shows in the status
+  bar and the progress window as a [heavy filter](#heavy-filters)'s does, and its output applies in the same way. Cancel
+  ends the run at once, also while the system holds up a read.
+- **When OK is refused.** With chosen files, OK starts no run while another edit such as a drag is in progress, while a
+  script runs, while a run that calls commands holds the documents, or while 4 runs with chosen files have not ended. A
+  canceled run waiting for fonts frees its slot immediately. A canceled run that started counts until its thread exits.
+  If the system is holding up a read, the thread waits for the system to answer. The dialog says why and keeps the files.
+- **A filter that calls commands holds the documents while it runs.** Every other command and edit is refused with "a
+  plug-in is running: cancel it or wait for it to finish". The current document and view stay in front, and no open
+  document closes. Files dropped on the window are refused meanwhile, and a file picked in a file dialog that was
+  already open is used once the run ends. The progress window shows without its usual delay, with Cancel only. While
+  another dialog is open, the progress window does not show, and the filter's command calls and its output wait. Cancel
+  puts the documents back as they were, and so does the app when the run has not ended 5 s past its time budget.
 - **The files are for that run only.** A handle has a meaning only in the run it was given to: another run's handles
   start at 1 again and name that run's own files. Nothing keeps the
   files: Preview is left out of a dialog with a `file` parameter, Apply Last Filter opens the dialog again for such a
@@ -1428,8 +1446,9 @@ handler, or after a call in the run failed).
   of arguments and results a run. Each call costs 10,000 instructions of the run's budget, plus one for every 64 bytes
   of its arguments and its result, and the run checks Cancel and its time budget before and after each call.
 - A filter that calls commands runs on the app's main thread, so it can't ask for a heavy budget: a manifest with
-  `commandAllowlist` and `budget: "heavy"` is refused. On the web it runs in a worker, and the page makes each call
-  ([The web build](#the-web-build)).
+  `commandAllowlist` and `budget: "heavy"` is refused. A run with [chosen files](#chosen-files-api-level-8) goes on a
+  thread of its own, and the main thread makes each call and hands back the answer. On the web it runs in a worker, and
+  the page makes each call ([The web build](#the-web-build)).
 
 ### Events (API level 2)
 

@@ -516,14 +516,17 @@ pub(crate) fn checks_pending(app: &VectorcraftApp) -> bool {
     app.saves.checks.keys().any(|uid| !held(app, *uid))
 }
 
-/// Whether document `uid`'s save has to wait: the document shows a dialog's preview or a drag not
-/// yet committed, which the save would write (typing in progress is saved, as by any Save), or
-/// writing it activates its document, which would put it under an open dialog or file picker of
-/// another document, cancel a drag in progress in the active one, or fail while a script runs. A
-/// panel shown in an icon column's flyout asks nothing, so the save does not wait for it to close
-/// ([`VectorcraftApp::dialog_has_keys`]).
+/// Whether document `uid`'s save has to wait: a plug-in run holds the documents, the document shows a
+/// dialog's preview or a drag not yet committed, which the save would write (typing in progress is
+/// saved, as by any Save), or writing it activates its document, which would put it under an open
+/// dialog or file picker of another document, cancel a drag in progress in the active one, or fail
+/// while a script runs. A panel shown in an icon column's flyout asks nothing, so the save does not
+/// wait for it to close ([`VectorcraftApp::dialog_has_keys`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn held(app: &VectorcraftApp, uid: u64) -> bool {
+    if app.session.plugin_calls_open() {
+        return true;
+    }
     // An automatic save never brings its document to the front, nor cuts into anything begun
     // while its file was compared: it waits for the autosave timer to cancel it.
     if crate::autosave::started(app, uid) && crate::autosave::overtaken(app, uid) {
@@ -1225,13 +1228,18 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 
 /// Goes on with document `uid`'s save once its flow has a step: the comparison's answer (an
 /// unchanged file is written over, and a changed one is asked about), the pick or the question's
-/// answer. With `hold`, a save whose comparison would write while [`held`] waits for a later pass.
+/// answer. With `hold`, a save whose comparison would write while [`held`] waits for a later pass,
+/// and so does every save while a plug-in run holds the documents.
 #[cfg(not(target_arch = "wasm32"))]
 fn advance(app: &mut VectorcraftApp, uid: u64, hold: bool) {
     // Writing activates the save's document: while a dialog or file picker of another document is
     // open, a drag goes on in it, or a script runs, the comparison's answer stays for a later pass.
     if hold && app.saves.checks.contains_key(&uid) && held(app, uid) {
         app.saves.held = true;
+        return;
+    }
+    // The run refuses the command that writes a picked file, so the pick's answer stays too.
+    if hold && app.session.plugin_calls_open() {
         return;
     }
     // An answer to the changed-on-disk question holds the rest of the save to the access of the caller that gives it.

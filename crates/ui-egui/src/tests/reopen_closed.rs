@@ -50,6 +50,38 @@ fn a_file_changed_since_the_close_asks_which_version_to_open() {
     assert!(!app.session.active().unwrap().is_dirty());
 }
 
+/// The answer about a changed file waits while a plug-in run holds the documents, and then reopens the document.
+#[test]
+fn a_reopen_answer_waits_while_a_plugin_run_holds_the_documents() {
+    use vectorcraft_engine::cmd::plugin::FilterRun;
+
+    let folder = TempDir::new("reopen-held");
+    let mut app = app();
+    let path = saved(&mut app, &folder, "a.vectorcraft");
+    close(&mut app, 0);
+    change_on_disk(&path);
+    new_doc(&mut app, "B");
+    let front = app.session.active().unwrap().uid;
+    let id = "test.ui.reopen.held";
+    app.session.allow_plugin_grants_from_requests();
+    super::plugin_runs::install_calling(&mut app, id, "select.all", "{}", r#"{"objects":[]}"#);
+
+    assert_eq!(run(&mut app, LAST, json!({})), json!({"pending": "reopenClosed"}));
+    FilterRun::begin_calls(&mut app.session, "plugin.run", &json!({"id": id})).unwrap();
+    answer_changed(&mut app, PromptChoice::Proceed);
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(app.session.active().unwrap().uid, front);
+    assert_eq!(listed(&app), ["a.vectorcraft"]);
+
+    app.session.end_plugin_calls();
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::dialogs::host::pump(&mut app, &ctx);
+    assert_eq!(app.session.documents().len(), 2);
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some(path.as_str()));
+    assert!(listed(&app).is_empty());
+    run(&mut app, "plugin.remove", json!({"id": id}));
+}
+
 /// Open File gives the document its old place, also when the file is now one that Save can't write back to.
 #[test]
 fn a_file_another_app_replaced_opens_in_the_closed_documents_place() {

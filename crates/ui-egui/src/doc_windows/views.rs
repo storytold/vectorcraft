@@ -12,6 +12,7 @@ use std::collections::HashMap;
 pub(crate) use vectorcraft_ui_dialogs::doc_windows::views::Win;
 
 use serde_json::{Value, json};
+use vectorcraft_engine::EngineError;
 
 use crate::VectorcraftApp;
 use crate::state::View;
@@ -150,8 +151,13 @@ fn bring(app: &mut VectorcraftApp, (i, n): Win) -> bool {
     true
 }
 
-/// Make window `w` the current one, as a click on its tab does.
+/// Make window `w` the current one, as a click on its tab does. While a plug-in run holds the
+/// documents, another document or view does not become the current one, and the status bar says why.
 pub(crate) fn show_window(app: &mut VectorcraftApp, w: Win) {
+    if app.session.plugin_calls_open() && current(app) != Some(w) {
+        app.status(EngineError::PluginBusy.to_string());
+        return;
+    }
     bring(app, w);
     crate::chrome::show_document(app, w.0);
 }
@@ -195,13 +201,13 @@ pub(crate) fn new_window(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// Close window `w`: its view goes, and its document stays open with its other views. A
 /// document's last view closes the document, asking to save it first when it has changed
 /// ([`crate::unsaved::close`]). When one view is left, it is numbered 1 again. Nothing closes while
-/// a file dialog's sheet is on the window.
+/// a file dialog's sheet is on the window or a plug-in run holds the documents.
 pub(crate) fn close_window(app: &mut VectorcraftApp, (i, n): Win) -> Result<Value, String> {
     let nums = numbers(app, i);
     if nums.len() <= 1 {
         return crate::unsaved::close(app, i);
     }
-    crate::unsaved::refuse_while_picking(app)?;
+    crate::unsaved::refuse_while_busy(app)?;
     let Some(u) = uid(app, i) else { return Err("no such document".into()) };
     if !nums.contains(&n) {
         return Err("no such document".into());
