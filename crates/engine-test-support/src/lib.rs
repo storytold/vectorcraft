@@ -1,7 +1,7 @@
 //! The helpers that vectorcraft-engine's test crates share: `vectorcraft-engine-tests-draw`,
 //! `-paint`, `-files` and `-session`.
 //!
-//! Each module has the name of the test module it serves. A helper that the engine's own tests use
+//! Each module has the name of the test module it serves, but for `pages`, which serves several. A helper that the engine's own tests use
 //! too is in `crates/engine/src/tests/support/shared`, and both sides include it. A helper that one
 //! test crate uses stays in that crate.
 //!
@@ -17,6 +17,7 @@ pub mod expand;
 pub mod links;
 pub mod linkspanel;
 pub mod menucmds;
+pub mod pages;
 pub mod persp_select;
 pub mod plugins;
 pub mod symbol_nine_slice;

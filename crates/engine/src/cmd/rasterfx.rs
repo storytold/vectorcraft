@@ -59,7 +59,7 @@ mod sized;
 #[cfg(test)]
 mod spots_tests;
 mod symbols;
-pub(super) use hidden::WrittenHidden;
+pub(super) use hidden::{WrittenHidden, retained_vector_art};
 pub(super) use lost::{LostImages, any_undecodable};
 pub(crate) use members::members_lose_blend;
 pub(super) use moved::MovedImages;

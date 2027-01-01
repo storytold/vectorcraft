@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, shapes};
 use vectorcraft_doc::node::ClipPaint;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, SymbolBoxes};
 use vectorcraft_render::effects;
 
 use crate::cmd::fileio::HiddenArtwork;
@@ -145,6 +145,65 @@ pub(super) fn image_members(out: &mut Document, n: &Node) -> ImageMembers {
         all.add(ImageMembers { members: vec![Arc::new(around)], below, empty });
     }
     all
+}
+
+/// The source vector art for an outline warning. Where an image replaces an object, keep its
+/// retained members with the same clips as raster preparation, above an unpainted rectangle of the
+/// object's bounds with its geometry effects, about which the effects of the objects around it work. The
+/// pending geometry effects of those members can then be checked and measured independently of the image.
+pub(in crate::cmd) fn retained_vector_art(doc: &Document, draws_image: fn(&Node) -> bool) -> Document {
+    fn retain(out: &mut Document, n: &Node, draws_image: fn(&Node) -> bool, symbols: &SymbolBoxes) -> Option<Node> {
+        if draws_image(n) {
+            let ImageMembers { mut members, below, .. } = image_members(out, n);
+            for member in &mut members {
+                if let Some(art) = retain(out, member, draws_image, symbols) {
+                    *member = Arc::new(art);
+                }
+            }
+            let above = members.split_off(below.min(members.len()));
+            let mut held = keep_container_properties(n, Node::group(n.id, vec![]));
+            held.visible = n.visible;
+            put_beside(out, &mut held, (members, above), n.clipping_path().map(|clip| &**clip), ClipPaint::default());
+            if let Some(bounds) = n.geometric_bounds_with(symbols)
+                && let Some(children) = held.children_mut()
+            {
+                // A Transform effect after the raster effects places the image, about the point that they
+                // give it and by the random share of the object's id. The clip of the members is not on it.
+                let look = Appearance { effects: n.appearance.effects.clone(), ..Default::default() };
+                let mut placed = Node::path(n.id, shapes::rectangle(bounds), look);
+                effects::pin_transforms(&mut placed);
+                placed.appearance.effects.retain(|e| !effects::is_raster(&e.id));
+                children.insert(0, Arc::new(placed));
+            }
+            return Some(held);
+        }
+        let mut held = None;
+        let clip = n.clipping_path_index();
+        for (i, child) in n.children().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip) {
+            if let Some(art) = retain(out, child, draws_image, symbols)
+                && let Some(children) = held.get_or_insert_with(|| n.clone()).children_mut()
+            {
+                children[i] = Arc::new(art);
+            }
+        }
+        held
+    }
+
+    let symbols = doc.symbol_boxes();
+    let mut out = doc.clone();
+    for (i, layer) in doc.layers.iter().enumerate() {
+        if let Some(art) = retain(&mut out, layer, draws_image, &symbols) {
+            out.layers[i] = Arc::new(art);
+        }
+    }
+    let _resources = WrittenHidden::in_resources();
+    for (i, symbol) in doc.symbols.iter().enumerate() {
+        if let Some(art) = retain(&mut out, &symbol.art, draws_image, &symbols) {
+            out.symbols[i].art = Arc::new(art);
+        }
+    }
+    out.keep_inline_sizes_of(doc);
+    out
 }
 
 /// Keep the source container's transparency and, for a layer, its layer properties.

@@ -4,13 +4,10 @@
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, PlacementOptions};
 use vectorcraft_engine_test_support::linkspanel::{png_header, png_header_as};
+use vectorcraft_engine_test_support::pages::run;
 
 use crate::tests_links::{BLUE, Folder, RED, bounds, centre_colour, image, near, open, place, png, save, session, write};
 use crate::*;
-
-fn run(s: &mut Session, id: &str, p: Value) -> Value {
-    s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
-}
 
 /// Place the file at `path` embedded → its id.
 fn place_embedded(s: &mut Session, path: &str) -> NodeId {
