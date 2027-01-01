@@ -67,8 +67,11 @@ struct Helper {
 }
 
 impl Places {
-    /// The lists in the tree at `root`.
+    /// The lists in the tree at `root`, or none when it has no folder for the translations.
     pub(super) fn read(root: &Path) -> Result<Places, String> {
+        if !root.join(I18N_TESTS).parent().is_some_and(Path::is_dir) {
+            return Ok(Places::default());
+        }
         let files = read_all(root, &[I18N_TESTS.to_owned()])?;
         files.first().map_or_else(|| Ok(Places::default()), |(_, src)| Places::of(src))
     }
@@ -455,6 +458,7 @@ Err(bad(cmd, format!(\"{why}{others}\")))";
             (ENGINE, "read(path).map_err(|e| { if e.gone() { return format!(\"{e}\"); } text(e) })?;", alone("{e}")),
             // The comma in the type that the closure gives does not end it.
             (ENGINE, "read(path).map_err(|e| -> Cow<'static, str> { if e.gone() { return format!(\"{e}\").into(); } text(e) })?;", alone("{e}")),
+            (ENGINE, "let text = read(path).map_err(|e| { self.clear(); format!(\"{e}\") })?;", alone("{e}")),
             (ENGINE, "fonts.first().ok_or_else(|| format!(\"{family:?}\"))?;", alone("{family:?}")),
         ] {
             assert_eq!(with_lists(LISTS, path, body), [(2, note)], "{body}");
@@ -486,6 +490,9 @@ Err(bad(cmd, format!(\"{why}{others}\")))";
             // Keys, names and paths.
             (ENGINE, "let key = format!(\"{group}{name}\");"),
             (ENGINE, "names.push(format!(\"{family}\"));"),
+            (ENGINE, "read(path).map_err(|e| { let key = format!(\"{group}{name}\"); self.close(&format!(\"{key}\")); bad(cmd, e) })?;"),
+            (ENGINE, "read(path).map_err(|e| { let key = if old { format!(\"{name}\") } else { String::new() }; self.fail(key, e) })?;"),
+            (ENGINE, "names.map(|name| { self.seen += 1; format!(\"{name}\") })"),
             (INTERFACE, "let text = fmt(\"{a}{b}\", &[]);"),
             // Code whose messages the tests do not read.
             ("crates/pdf/src/save.rs", "Err(format!(\"{a}{b}\"))"),

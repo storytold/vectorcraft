@@ -110,6 +110,10 @@ fn asked(m: &[u8], t: &TestFn, at: usize) -> Vec<(Span, bool)> {
     for (place, name, _) in calls_at(m, t.open, t.close).into_iter().filter(|(_, _, method)| *method) {
         let Some(&argument) = arguments(m, place).first() else { continue };
         let (from, to) = receiver(m, place);
+        // `assert!(!messages.contains(text))` expects that no string gives the text.
+        if m[..from].trim_ascii_end().ends_with(b"!") {
+            continue;
+        }
         if name == "contains" && of_scan((from, to)) {
             found.push((argument, true));
         } else if name == "any" && m[from..to].strip_suffix(b".iter()").is_some_and(|scan| of_scan((from, from + scan.len()))) {
@@ -344,6 +348,8 @@ fn named_messages() {
     for part in ["writes {n} other files"].iter() {
         assert!(engine.iter().any(|m| m.contains(part)), "{part}");
     }
+    assert!(!engine.contains("a message that no string may give"));
+    assert!(!message_literals_in(&["js"]).iter().any(|m| m.contains("a part that no string may give")));
 }
 #[test]
 fn messages_of_two_crates() {
