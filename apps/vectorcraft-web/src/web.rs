@@ -487,6 +487,8 @@ impl eframe::App for WebShell {
             app.note_document_fonts_changed();
         }
         app.tick(ctx);
+        // A hidden tab lays type out here only.
+        crate::fonts::fetch_demand_fonts(&self.host.ctx);
         embed::logic(ctx, || app.close_decision());
         // A hidden tab runs no UI pass, but its control requests and the host's files still
         // change the documents here.
@@ -574,6 +576,7 @@ impl eframe::App for WebShell {
                 app.status(text);
             }
             app.ui(ui);
+            crate::fonts::fetch_demand_fonts(&self.host.ctx);
             // The hosting page hears when unsaved changes appear or go away.
             if let Some(bridge) = &self.host.bridge {
                 bridge.report_dirty(app);

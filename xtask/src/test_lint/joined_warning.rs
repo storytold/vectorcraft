@@ -16,7 +16,7 @@
 //! returns, a function with another return type, or a `return` between `warning` and the
 //! `warningDetails` after it.
 
-use super::flow::{Callable, Source, Span, arguments, callables, holder, locals, plain_let, receiver, source};
+use super::flow::{Callable, Source, Span, arguments, arm_arrow, callables, holder, locals, plain_let, receiver, source};
 use super::loops::{is_word, shipped};
 use super::unknown_command::statement;
 use super::{File, Hit, Rule, calls_at, contains, enclosing_open, find, is_assignment, is_ident, matching, norm, skip_ws};
@@ -232,7 +232,7 @@ fn passes_text(m: &[u8], open: usize) -> bool {
 /// Where the statement or the value of a `match` arm that holds `at` starts.
 fn expression_start(m: &[u8], at: usize) -> usize {
     let start = statement(m, at);
-    m[start..at].windows(2).rposition(|pair| pair == b"=>").map_or(start, |arrow| skip_ws(m, start + arrow + 2))
+    arm_arrow(m, start, at).map_or(start, |arrow| skip_ws(m, arrow + "=>".len()))
 }
 
 /// The code after the `else` blocks that start at `at`, or `at` when there are none.
@@ -330,6 +330,8 @@ mod tests {
             "if a {\n    return Some(parts.join(\"; \"));\n}\nNone",
             "Some(\n    parts.join(\"; \"),\n)",
             "match a {\n    true => return Some(parts.join(\"; \")),\n    false => {}\n}\nNone",
+            // The `=>` of the condition is not the one of an arm with the `return`.
+            "if a {\n    return is(match b {\n        true => c,\n        _ => d,\n    })\n    .then(|| parts.join(\"; \"));\n}\nNone",
         ] {
             assert_eq!(in_function("Option<String>", body), 1, "{body}");
         }

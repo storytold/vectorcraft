@@ -10,6 +10,9 @@
 //!   figures, and a non-zero fill is first resolved into figures that do not overlap. Art is cut
 //!   to the frame first, which keeps every coordinate within 16 bits.
 //! - strokes are their outlines (dashes cut first), filled the same way.
+//! - inversions of what is below a path are polygons (`InvertPoly`) made as fills are. The figures of one
+//!   with too many points for a polygon are split between several without a loss: polygons that invert in
+//!   turn leave what two of them share as it was, as one even-odd fill of them all does.
 //! - images are `DirectBitsRect` records of 24-bit pixels in tiles of at most 1,024 pixels on a
 //!   side, packed by rows with PackBits; transparency is composited over white, and images that
 //!   are turned or skewed by other than a quarter turn are written upright, filling their bounds.
@@ -19,8 +22,6 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData};
 use craft_metafile::write::{Image, PICT_MAX_POLY_POINTS as MAX_POLY_POINTS, PictWriter};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
-use vectorcraft_color::Paint;
-use vectorcraft_doc::StrokeLayer;
 
 use crate::scene::{Op, Pen};
 
@@ -59,9 +60,18 @@ pub(crate) struct Pict {
     pub uncut_fills: bool,
 }
 
+/// What a polygon does to the area it covers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ink {
+    /// Paints it in a color.
+    Color([u8; 3]),
+    /// Inverts what is below it.
+    Invert,
+}
+
 /// The device units a point for a picture `w` × `h` points: the most, up to [`MAX_SCALE`], that
 /// keep its size within 16 bits.
-fn units_per_point(w: f64, h: f64) -> f64 {
+pub(crate) fn units_per_point(w: f64, h: f64) -> f64 {
     let side = w.max(h);
     if side > 0.0 { (MAX_I16 / side).floor().clamp(1.0, MAX_SCALE) } else { MAX_SCALE }
 }
@@ -94,17 +104,18 @@ struct Writer {
     to_dev: Affine,
     /// Device units a point.
     k: f64,
-    /// The frame in document space, a little larger: art is cut to it.
+    /// The frame in document space, a little larger where 16 bits have room: art is cut to it.
     cut: Rect,
     /// The frame in device units.
     frame: Rect,
     lost: Pict,
 }
 
-/// Write `ops` (no clips: [`crate::scene::Scene`] gives none for this format) as a PICT file of
-/// `region` (corners in order, finite, with an area). The picture frame is the region's size in
-/// whole points, and the device frame is that times the device units a point, so a reader maps
-/// one onto the other without scaling the drawing. A region [`check_region`] refuses is refused.
+/// Write `ops` as a PICT file of `region` (corners in order, finite, with an area). The clips in them are
+/// left out: [`crate::scene::Scene`] finds what lies under an inversion by them, and has given a warning
+/// for the art that they cut. The picture frame is the region's size in whole points, and the device frame
+/// is that times the device units a point, so a reader maps one onto the other without scaling the drawing.
+/// A region [`check_region`] refuses is refused.
 pub(crate) fn write(ops: &[Op], region: Rect) -> Result<Pict, String> {
     check_region(region)?;
     let size = |v: f64| (v.round()).clamp(1.0, MAX_I16) as i16;
@@ -112,17 +123,20 @@ pub(crate) fn write(ops: &[Op], region: Rect) -> Result<Pict, String> {
     let k = units_per_point(f64::from(w), f64::from(h));
     let units = k as i16;
     let pic = PictWriter::new(w, h, units).ok_or("PICT pictures are at most 32,767 points on a side")?;
+    // Where the cut ends, in points: one past the frame, or the last that 16 bits reach.
+    let end = |side: i16| (f64::from(side) + 1.0).min(MAX_I16 / k);
     let mut wr = Writer {
         pic,
         to_dev: Affine::scale(k) * Affine::translate(-region.origin().to_vec2()),
         k,
-        cut: Rect::from_origin_size(region.origin(), (f64::from(w), f64::from(h))).inflate(1.0, 1.0),
+        cut: Rect::new(-1.0, -1.0, end(w), end(h)) + region.origin().to_vec2(),
         frame: Rect::new(0.0, 0.0, f64::from(w) * k, f64::from(h) * k),
         lost: Pict::default(),
     };
     for op in ops {
         match op {
-            Op::Fill { path, rule, rgb, .. } => wr.fill(path, *rule, *rgb),
+            Op::Fill { path, rule, rgb, .. } => wr.fill(path, *rule, Ink::Color(*rgb)),
+            Op::Invert { path, rule } => wr.fill(path, *rule, Ink::Invert),
             Op::Stroke { path, pen } => wr.stroke(path, pen),
             Op::Image { image, xf, opacity } => wr.image(image, *xf, *opacity),
             Op::Clip { .. } | Op::Unclip | Op::Unpainted { .. } => {}
@@ -135,7 +149,7 @@ impl Writer {
     /// `path` filled by `rule`, as polygons QuickDraw fills even-odd: cut to the frame (which also
     /// resolves a non-zero fill into figures that don't overlap) unless it is an even-odd fill
     /// inside the frame already.
-    fn fill(&mut self, path: &BezPath, rule: FillRule, rgb: [u8; 3]) {
+    fn fill(&mut self, path: &BezPath, rule: FillRule, ink: Ink) {
         let b = path.bounding_box();
         let c = self.cut;
         if ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) || b.x0 >= c.x1 || c.x0 >= b.x1 || b.y0 >= c.y1 || c.y0 >= b.y1 {
@@ -152,12 +166,12 @@ impl Writer {
                 None => {
                     self.lost.unresolved_fills |= rule == FillRule::NonZero;
                     let d = self.to_dev.transform_rect_bbox(b);
-                    self.lost.uncut_fills |= [d.x0, d.y0, d.x1, d.y1].iter().any(|v| v.abs() > MAX_I16);
+                    self.lost.uncut_fills |= [d.x0, d.y0, d.x1, d.y1].iter().any(|v| v.round().abs() > MAX_I16);
                     path.clone()
                 }
             }
         };
-        self.polygons(&clean, rgb);
+        self.polygons(&clean, ink);
     }
 
     /// The part of `path`, filled by `rule`, inside the frame, as figures that don't overlap. A
@@ -183,13 +197,8 @@ impl Writer {
             return;
         }
         let width = pen.width.max(1.0 / self.k);
-        let mut st = StrokeLayer::new(Paint::None, width);
-        st.cap = pen.cap;
-        st.join = pen.join;
-        st.miter_limit = pen.miter;
-        st.dash = pen.dash.clone();
-        let outline = vectorcraft_effects::stroke::line_outline(path, &st, width, FLATNESS / self.k);
-        self.fill(&outline, FillRule::NonZero, pen.rgb);
+        let outline = vectorcraft_effects::stroke::line_outline(path, &pen.layer(width), width, FLATNESS / self.k);
+        self.fill(&outline, FillRule::NonZero, Ink::Color(pen.rgb));
     }
 
     /// The figures of `path` (document space) in device units, flattened to within `flatness`
@@ -225,16 +234,17 @@ impl Writer {
         figs
     }
 
-    /// `path` painted as polygons. All its figures go into one polygon, which returns along the
+    /// `path` drawn as polygons. All its figures go into one polygon, which returns along the
     /// lines between them: each such line is crossed twice and changes nothing in an even-odd
     /// fill. A path with more points than a polygon holds is flattened more coarsely, and past
-    /// that split into several polygons.
-    fn polygons(&mut self, path: &BezPath, rgb: [u8; 3]) {
+    /// that split into several polygons. An inverted one is split as it is.
+    fn polygons(&mut self, path: &BezPath, ink: Ink) {
         let count = |figs: &[Vec<[i16; 2]>]| figs.iter().map(|f| f.len() + 2).sum::<usize>();
+        let coarser = if ink == Ink::Invert { 0 } else { COARSER };
         let mut flatness = FLATNESS;
         let mut figs = self.figures(path, flatness);
         let mut coarsened = false;
-        for _ in 0..COARSER {
+        for _ in 0..coarser {
             if count(&figs) <= MAX_POLY_POINTS {
                 break;
             }
@@ -278,21 +288,24 @@ impl Writer {
             .collect();
         for fig in &thinned {
             if !group.is_empty() && points + fig.len() + 2 > MAX_POLY_POINTS {
-                self.lost.split_fills = true;
-                self.poly(rgb, &group);
+                self.lost.split_fills |= ink != Ink::Invert;
+                self.poly(ink, &group);
                 group.clear();
                 points = 0;
             }
             points += fig.len() + 2;
             group.push(fig);
         }
-        self.poly(rgb, &group);
+        self.poly(ink, &group);
     }
 
-    /// One polygon of `figs` in `rgb`. Each figure is counted above at two points more than
+    /// One polygon of `figs` in `ink`. Each figure is counted above at two points more than
     /// [`PictWriter::paint_poly`] adds for it, so every group fits one polygon and is written.
-    fn poly(&mut self, rgb: [u8; 3], figs: &[&[[i16; 2]]]) {
-        let _written = self.pic.paint_poly(rgb, figs);
+    fn poly(&mut self, ink: Ink, figs: &[&[[i16; 2]]]) {
+        let _written = match ink {
+            Ink::Color(rgb) => self.pic.paint_poly(rgb, figs),
+            Ink::Invert => self.pic.invert_poly(figs),
+        };
     }
 
     /// An image placed by `xf`, over white. Mirrored and quarter-turned images keep their
