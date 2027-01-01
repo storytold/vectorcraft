@@ -723,6 +723,13 @@ fn warn_mixed_inks(b: &mut Builder) {
     }
 }
 
+/// Warns when the import could have missed a form or could not draw a form it found.
+fn warn_lost_forms(b: &mut Builder) {
+    if b.forms.is_cut_short() || b.lines.values().any(|line| line.lost_forms) {
+        b.warn(crate::import_forms::LOST_FORMS_NOTE);
+    }
+}
+
 /// The notes on the fonts the file draws with that aren't available: type in a font the file
 /// carries keeps its look until it is edited; the rest shows in the fallback font, or in the closest
 /// style of its family when only the style isn't available.
@@ -1203,6 +1210,7 @@ fn read_pages(
     let srgb_but = b.colors.srgb_but(|| if in_profile { crate::import_profile::rgb_profile(original) } else { None });
     take_colors(original, opts, &mut doc, &mut b);
     warn_mixed_inks(&mut b);
+    warn_lost_forms(&mut b);
     // Before anything walks the tree by recursion (`fix_next_id` does): nested clips can be deeper
     // than the stack goes.
     let mut depth_notes = vec![];

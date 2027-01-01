@@ -12,6 +12,7 @@ use super::{
     TextLine, TextShow, TypeStroke,
 };
 use crate::import_fonts::{FileFontGlyphs, FileProgram};
+use crate::import_forms::FormSearch;
 use crate::import_reach::GlyphInk;
 use crate::import_scan::{ImageScope, hash128};
 use kurbo::{Line, Point, Vec2};
@@ -1179,6 +1180,8 @@ pub(super) struct Builder<'p> {
     /// (Font, glyph) → the character its outline matches in the installed face, for glyphs no
     /// mapping names ([`Builder::identified_char`]).
     pub(super) identified: HashMap<(u128, u32), Option<char>>,
+    /// The forms that the glyphs draw their characters in ([`Builder::glyph_form`]).
+    pub(super) forms: FormSearch,
     /// Per font: the installed version its type names, when it isn't the one its family and style
     /// resolve to (see `CharStyle::font_version`).
     pub(super) versions: HashMap<u128, Option<String>>,

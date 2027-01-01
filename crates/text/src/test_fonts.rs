@@ -776,6 +776,29 @@ pub fn vertical_punctuation_font(alternates: bool) -> Option<Vec<u8>> {
     Some(builder.build())
 }
 
+/// The family of [`tall_punctuation_font`].
+pub const TALL_PUNCTUATION_FAMILY: &str = "Tallpunctuationtest Sans";
+
+/// [`vertical_punctuation_font`] with its vertical forms as family [`TALL_PUNCTUATION_FAMILY`], with
+/// vertical metrics (`vhea`, `vmtx`, `VORG`): every glyph is 1.4 em down the column, its vertical origin
+/// 1.1 em above the baseline. `None` when it can't be built.
+pub fn tall_punctuation_font() -> Option<Vec<u8>> {
+    let base = vertical_punctuation_font(true)?;
+    let glyphs = skrifa::FontRef::new(&base).ok()?.maxp().ok()?.num_glyphs();
+    let words = |values: &[i16]| values.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+    // vhea 1.1: ascent and descent across the column, the tallest advance and extent, the caret's rise, and
+    // one metric that all glyphs share.
+    let vhea = words(&[1, 0x1000, 500, -500, 0, 1400, 0, 0, 1400, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+    // vmtx: that advance, then a top side bearing for each glyph.
+    let mut vmtx = words(&[1400]);
+    vmtx.resize(2 + 2 * usize::from(glyphs), 0);
+    // VORG 1.0: the origin of all glyphs.
+    let vorg = words(&[1, 0, 1100, 0]);
+    let family = TALL_PUNCTUATION_FAMILY;
+    let name = name_table(&[(1, family), (2, "Regular"), (4, "Tallpunctuationtest Sans Regular"), (6, "TallpunctuationtestSans-Regular")])?;
+    with_tables(&base, &[(b"name", Some(name)), (b"vhea", Some(vhea)), (b"vmtx", Some(vmtx)), (b"VORG", Some(vorg))])
+}
+
 /// The family of [`full_width_font`].
 pub const FULL_WIDTH_FAMILY: &str = "Fullwidthtest Sans";
 
@@ -1418,8 +1441,9 @@ pub const SUBSTITUTIONS_IN_TEXT_FAMILY: &str = "Intexttest Sans";
 /// join `g` + `i` into `T`. `ss05` gives an `a` before `x` an alternate of the set `D`, `E`, `D`,
 /// `F`, and a `d` before `i` that `ss04` leaves apart the glyph `G` when a `y` comes first. `liga`
 /// joins `q` and a combining acute into `Q`, both `liga` and `dlig` join `h` and the acute into `H`,
-/// `salt` gives a `q` the glyph `S`, and `cv01` gives a `Q` the glyph `Y`. Family
-/// [`SUBSTITUTIONS_IN_TEXT_FAMILY`]. `None` when it can't be built.
+/// `salt` gives a `q` the glyph `S`, and `cv01` gives a `Q` the glyph `Y`. The last `dlig` lookup joins
+/// `c` + `b` + `i` into `K` when `liga` is off. The family is [`SUBSTITUTIONS_IN_TEXT_FAMILY`].
+/// The function returns `None` when the font cannot be built.
 pub fn substitutions_in_text_font() -> Option<Vec<u8>> {
     use write_fonts::tables::gsub::{
         AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, SingleSubst, SingleSubstFormat2, SubstitutionLookup,
@@ -1440,8 +1464,9 @@ pub fn substitutions_in_text_font() -> Option<Vec<u8>> {
     builder.add_raw(Tag::new(b"name"), name);
     let gid = |c| Some(GlyphId16::new(u16::try_from(charmap.map(c)?.to_u32()).ok()?));
     let cover = |c| Some(CoverageFormat1::new(vec![gid(c)?]));
-    let ligature = |first, second, to| {
-        let set = LigatureSet::new(vec![Ligature::new(gid(to)?, vec![gid(second)?])]);
+    let ligature = |first, rest: &[char], to| {
+        let rest = rest.iter().copied().map(gid).collect::<Option<Vec<_>>>()?;
+        let set = LigatureSet::new(vec![Ligature::new(gid(to)?, rest)]);
         Some(SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![LigatureSubstFormat1::new(cover(first)?.into(), vec![set])])))
     };
     // Lookup `nested` on `on` between the glyphs of `last` and `next`.
@@ -1463,27 +1488,28 @@ pub fn substitutions_in_text_font() -> Option<Vec<u8>> {
     // No feature lists lookups 6, 7, 10 and 11: only the contexts reach them.
     let lookups = SubstitutionLookupList::new(vec![
         contexts(vec![between(None, 'a', 'b', 6)?]),
-        ligature('f', 'i', 'W')?,
-        ligature('c', 'b', 'V')?,
+        ligature('f', &['i'], 'W')?,
+        ligature('c', &['b'], 'V')?,
         contexts(vec![between(None, 'a', 'x', 7)?]),
-        ligature('d', 'i', 'U')?,
-        ligature('g', 'i', 'T')?,
+        ligature('d', &['i'], 'U')?,
+        ligature('g', &['i'], 'T')?,
         single('a', 'C')?,
         alternates("aDE")?,
-        ligature('j', 'f', 'R')?,
+        ligature('j', &['f'], 'R')?,
         contexts(vec![between(None, 'a', 'x', 10)?, between(Some('y'), 'd', 'i', 11)?]),
         alternates("DEDF")?,
         single('d', 'G')?,
-        ligature('q', '\u{301}', 'Q')?,
-        ligature('h', '\u{301}', 'H')?,
+        ligature('q', &['\u{301}'], 'Q')?,
+        ligature('h', &['\u{301}'], 'H')?,
         single('q', 'S')?,
         single('Q', 'Y')?,
+        ligature('c', &['b', 'i'], 'K')?,
     ]);
     let record = |tag, lookups: &[u16]| FeatureRecord::new(Tag::new(tag), Feature::new(None, lookups.to_vec()));
     let records = vec![
         record(b"calt", &[0]),
         record(b"cv01", &[15]),
-        record(b"dlig", &[1, 5, 8, 13]),
+        record(b"dlig", &[1, 5, 8, 13, 16]),
         record(b"liga", &[2, 5, 12, 13]),
         record(b"salt", &[14]),
         record(b"ss03", &[3]),
