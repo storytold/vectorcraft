@@ -195,7 +195,7 @@ fn replace_actions_refuses_bad_params_bad_files_and_a_running_action() {
         (json!({"path": "/sets/empty.vcactions"}), eof),
         (json!({"path": "/sets/nowhere.vcactions"}), "no such file"),
     ] {
-        assert_eq!(app.run(REPLACE_SET, p.clone()).unwrap_err(), error, "{p}");
+        assert_eq!(app.run_as_request(REPLACE_SET, p.clone()).unwrap_err(), error, "{p}");
         assert_eq!(saved_sets(&app), before, "{p} changes nothing");
         assert_eq!(app.ui.action_set.as_deref(), Some("Mine"));
     }

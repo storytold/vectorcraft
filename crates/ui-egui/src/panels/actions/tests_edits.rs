@@ -234,7 +234,7 @@ fn reset_refuses_bad_params_and_a_running_action_and_changes_nothing() {
         (json!({"mode": "clear"}), "mode must be replace or append"),
         (json!({"mode": "append", "set": 0}), "unknown parameter `set`; the command takes: mode"),
     ] {
-        assert_eq!(app.run(RESET, p.clone()).unwrap_err(), error, "{p}");
+        assert_eq!(app.run_as_request(RESET, p.clone()).unwrap_err(), error, "{p}");
         assert_eq!(saved_sets(&app), before, "{p} changes nothing");
         assert_eq!(current_set(&app), None);
     }
@@ -330,7 +330,7 @@ fn clear_refuses_bad_params_changed_sets_and_a_running_action() {
         (json!({"names": [names[0], names[1], names[2], names[2]]}), changed),
         (json!({"names": [names[0], names[1], "Gone"]}), changed),
     ] {
-        assert_eq!(app.run(CLEAR, p.clone()).unwrap_err(), error, "{p}");
+        assert_eq!(app.run_as_request(CLEAR, p.clone()).unwrap_err(), error, "{p}");
         assert_eq!(saved_sets(&app), before, "{p} changes nothing");
         assert_eq!(current_set(&app).as_deref(), Some("Mine"));
     }

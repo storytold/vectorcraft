@@ -791,8 +791,12 @@ pub struct UndoScope {
     pub(crate) isolation: Option<NodeId>,
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
     /// The new-art colors and the group's color-mode history metadata at the scope's start.
-    /// Only used when cancelling a joined scope that converted those colors.
+    /// A canceled joined scope that converted those colors puts them back. A scope is not taken back when an undo group
+    /// of another document ended in it with other new-art colors ([`Session::replay_paint_scope`]).
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
+    /// The steps of other documents that kept new-art paints for Redo when the scope began, by
+    /// [`crate::HistoryEntry::serial`]. The steps of undo groups that were open then are left out.
+    pub(crate) paint_steps: Vec<u64>,
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
     /// The objects the group's step named at the scope's start ([`crate::HistoryEntry::subject`]),
     /// restored when a joined scope is canceled.

@@ -172,8 +172,9 @@ pub(crate) fn check_request_params(session: &vectorcraft_engine::Session, id: &s
 
 /// The parameters `form` that the dialog of `command` opens on are parameters of that command, and the dialog has a field
 /// for each of them. Keys that start with `__` are the dialog's own ([`check_form_metadata`]), and `__params` holds
-/// parameters that it does not show. A list and an object have no field. A plug-in's dialog takes the objects to change as
-/// `ids` alone. Find and Replace has fields of its own.
+/// parameters that it does not show. A list or an object has a field only when it is a color given by its components
+/// ([`crate::dialogs::command::color_of_components`]). A plug-in's dialog takes the objects to change as `ids` alone. Find and
+/// Replace has fields of its own.
 fn check_form_params(session: &vectorcraft_engine::Session, command: &str, form: &serde_json::Map<String, Value>) -> Result<(), String> {
     if command == crate::dialogs::find_replace::COMMAND {
         return check_keys(command, crate::dialogs::find_replace::FIELDS, &Value::Object(form.clone())).map_err(bare_message);
@@ -186,7 +187,10 @@ fn check_form_params(session: &vectorcraft_engine::Session, command: &str, form:
     if vectorcraft_engine::cmd::plugin::is_command_id(command) && form.keys().all(|key| key == "ids") {
         return Ok(());
     }
-    match fields.iter().find(|(_, value)| value.is_array() || value.is_object()) {
+    let has_field = |key: &str, value: &Value| {
+        !(value.is_array() || value.is_object()) || crate::dialogs::command::color_of_components(command, key, value).is_some()
+    };
+    match fields.iter().find(|(key, value)| !has_field(key, value)) {
         Some((key, _)) => Err(format!("the dialog has no field for `{key}`: give it in `__params`")),
         None => Ok(()),
     }

@@ -553,7 +553,7 @@ fn the_curvature_comb_follows_the_selection_and_the_zoom() {
     assert_eq!(teeth(&o, 1.0).len(), 128);
     app.session.execute("select.set", &json!({"ids": []})).unwrap();
     assert!(curvature_comb_overlays(&app, 1.0).is_empty());
-    assert!(app.run("view.curvatureComb", json!({"on": true})).is_err(), "it takes no parameters");
+    assert!(app.run_as_request("view.curvatureComb", json!({"on": true})).is_err(), "it takes no parameters");
     assert!(!app.ui.view.curvature_comb, "a refused call leaves it off");
     assert!(app.run("view.curvatureComb", json!({})).unwrap() == json!(true));
     assert!(app.ui.view.curvature_comb);
@@ -655,7 +655,7 @@ fn font_metric_guides_cross_the_glyph_artboards() {
     let metrics = json!({"capHeight": 700});
     app.session.execute("document.setFontSettings", &json!({"family": "Guides", "baseline": 750, "features": {"fontMetrics": metrics}})).unwrap();
     assert!(metric_guides_of(&mut app, &view()).is_empty(), "off at first");
-    assert!(app.run("view.fontMetricGuides", json!({"on": true})).is_err(), "it takes no parameters");
+    assert!(app.run_as_request("view.fontMetricGuides", json!({"on": true})).is_err(), "it takes no parameters");
     assert_eq!(app.run("view.fontMetricGuides", json!({})).unwrap(), json!(true));
     let everything = CanvasView::new(view().rect, Point::new(400.0, 150.0), 0.5);
     let shown = marks_of(&mut app, &everything).metric_guides;

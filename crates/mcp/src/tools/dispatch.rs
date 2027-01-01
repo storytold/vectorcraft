@@ -1,4 +1,4 @@
-use super::batch_group::BatchGroup;
+use super::batch_group::{BatchGroup, ended_undo_group};
 use super::definitions::{INSPECT_KEYS, SAVE_FILE_OPTIONS, tool_definitions};
 use super::handlers::{
     Args, absolute_path, add_text, answer_dialog, apply_paint, draw_path, draw_shape, exec, image_result, max_side, need_ui, opt_path, req_str,
@@ -357,6 +357,7 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     let mut kept_bytes = 0usize;
     // The objects the drawing steps made (#2113).
     let mut created: Vec<Value> = vec![];
+    let mut step_ended_group = false;
     for step in steps {
         let result = vectorcraft_engine::guard::catch_panic(|| {
             let args = step.as_object().ok_or("each step must be an object")?;
@@ -380,7 +381,11 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
                     }
                     Ok(made)
                 }
-                _ => b.call("engine.execute", json!({"command":id,"params":params})),
+                _ => {
+                    let result = b.call("engine.execute", json!({"command":id,"params":params}))?;
+                    step_ended_group |= ended_undo_group(Some(id), &params, &result);
+                    Ok(result)
+                }
             }
         })
         .unwrap_or_else(|e| Err(format!("internal error: {e}")));
@@ -413,7 +418,7 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
         }
     }
     // The steps that ran stay, as one undo step.
-    let group_error = group.and_then(|group| group.end(b, steps, &results).err());
+    let group_error = group.and_then(|group| group.end(b, step_ended_group).err());
     let mut reply = json!({"completed":completed,"failed":failed,"results":results,"created":created});
     if let Some(error) = &group_error {
         reply["undoGroupError"] = json!(error);
