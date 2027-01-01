@@ -4799,10 +4799,10 @@ characters that has an effect, for example), and beside a template sublayer in s
 A layer's or group's own fills, strokes and effects are written without the art of the template sublayers inside it,
 and that art is written on its own. The effects of a symbol instance are written without the template sublayers of
 its symbol, which are left out there. A layer stays a layer when its own effects are expanded: Crop Marks become a
-group above its art, outside its clipping. The format has no layer transparency, so a layer with opacity, a blending mode or an opacity
-mask is written opaque, with a warning. A layer at 0% opacity is written without its art, and neither it nor a
-transparent layer without art to write gives that warning. The fills, strokes and effects in a symbol's art are
-expanded for each of its instances, those in nested symbols too.
+group above its art, outside its clipping. The format has no layer transparency, so a layer with opacity, a blending
+mode or an opacity mask is written opaque, with a warning. A layer at 0% opacity is written without its art, and
+neither it nor a transparent layer without art to write gives that warning. The fills, strokes and effects in a
+symbol's art are expanded for each of its instances, those in nested symbols too.
 VectorCraft keeps up to 100,000 objects from symbol expansions in one file, in symbols up to 8 deep in one
 another. It stops starting expansions once they have made 1,000,000 objects, including discarded art. They also render
 up to 4,096 images and 1,024 megapixels for raster effects, Vector Halftone and recolored images, including those of
