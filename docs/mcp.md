@@ -2574,8 +2574,10 @@ the gradient stop options, Layer Options and the tones of Duotone cannot be a he
 
 A color row in the dialog of a command, an effect or a plug-in shows and takes `[r, g, b]` from 0 to 1 in display sRGB.
 The dialog gives the command, the effect or the plug-in the same color in the numbers that it takes, which for a command
-or an effect are those of the document's RGB space. Remove Background and Color Mask (`addon.image.removeBackground` and
-`addon.image.colorMask`) take display sRGB instead. Where a parameter holds `#rrggbb` text, it gets the nearest color that
+or an effect are those of the document's RGB space. The dialogs of Remove Background and Color Mask
+(`addon.image.removeBackground` and `addon.image.colorMask`) give display sRGB instead. The two commands compare it with
+the numbers of the image's own pixels, so in an image whose color profile is not sRGB, a picked color can have other
+numbers than the pixels that show it. Where a parameter holds `#rrggbb` text, it gets the nearest color that
 256 steps a channel of that space give, which can differ from the picked color by a step or two. These color fields hold
 another form:
 
@@ -36006,7 +36008,8 @@ lowering the alpha of their own pixels. The work runs in the app, and no service
   is left out of the average, and when all four are clear, nothing is cleared.
 - With `background: "colors"`, the background is the colors in `colors`. `colors` lists 1 to 16 colors, as an array or
   as one string split by commas, spaces, tabs or line breaks; blank lines are ignored. Each is written as other color
-  params take a hex color (`#rrggbb` or `#rgb`, with or without the `#`) or named black, white, red, green or blue.
+  params take a hex color (`#rrggbb` or `#rgb`, with or without the `#`) or named black, white, red, green or blue. The
+  numbers are those of the image's own pixels, in the space of its color profile.
 - With `contiguous: true` (the default), the background is cleared only where it reaches in from an edge, so the same
   color inside the subject stays. With `contiguous: false`, it is cleared wherever it is.
 - `tolerance` (0 to 100, default 10) is how near a pixel's color must be to a background color to be cleared, as a
