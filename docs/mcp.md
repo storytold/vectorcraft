@@ -13864,7 +13864,8 @@ starts and again each time VectorCraft saves it; `threeD.bevels.reload` reads it
 not read, at most 256 symbols are read, and a symbol that is not one open path, has more than 4,096 anchors, is cut
 into more than 8,192 straight lines, needs more point-to-line distances to simplify than are left of the 40,000,000
 the file may take, has ends that are not apart both across and down, or repeats an earlier name is
-listed in `skipped`. `threeD.bevels.list`
+listed in `skipped`. The `warnings` of a save of this file name the first 20 of these symbols with the reason and
+count the rest, or say why the file could not be read back. `threeD.bevels.list`
 returns each bevel's `name` and `points`, the `file` path, the `skipped` symbols and any read `error`.
 
 Under automation read roots, the bevels file counts as a path the client did not give. `threeD.bevels.list` returns
@@ -17385,8 +17386,9 @@ one solid shape in the stroke's paint: art at 0 % opacity is left out, and other
 masks do not change the shape. The file is read when the app starts and again from disk each time VectorCraft saves it;
 `stroke.arrowheads.reload` reads it again. A file larger than 64 MB, or whose document or images unpack to more than 64 MB, is
 not read, at most 256 symbols are read, and a symbol that paints nothing, reaches more than 64 head weights from its
-tip along the line or across it, has more than 65,536 anchors in its art or in the shapes it paints, has shapes that cannot be combined into one,
-or has more than 4,096 anchors once united is listed in `skipped`. `stroke.arrowheads.list` returns each head's `name`, `reach` and `halfWidth`, the `file`
+tip along the line, has more than 65,536 anchors in its art or in the shapes it paints, has shapes that cannot be combined into one,
+or has more than 4,096 anchors once united is listed in `skipped`. The `warnings` of a save of this file name the first
+20 of these symbols with the reason and count the rest, or say why the file could not be read back. `stroke.arrowheads.list` returns each head's `name`, `reach` and `halfWidth`, the `file`
 path, the `skipped` symbols and any read `error`.
 
 Under automation read roots (see the automation roots section above), the arrowheads file counts as a path the client

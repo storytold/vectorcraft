@@ -8,7 +8,8 @@
 //! strokes outlined, of the paths, compound paths and groups in it, and its gradient meshes, with
 //! their geometry effects applied and clip groups clipped. A head is one solid shape in the stroke's paint: art at 0 %
 //! opacity is left out, and other opacities, blend modes and opacity masks do not change the
-//! shape. Saving the file reloads the heads. A stroke that uses a custom head carries a copy of its art
+//! shape. Saving the file reloads the heads, and the warnings of the save name the symbols that make no
+//! head. A stroke that uses a custom head carries a copy of its art
 //! ([`vectorcraft_doc::CustomArrowhead`]), so its document draws it anywhere.
 
 use std::sync::Arc;
@@ -49,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Arrowheads",
             [],
             None,
-            "{} open the arrowheads file (a native document next to the preferences; created first with one example head when it is missing). Each symbol in it is one custom arrowhead named after the symbol: it points right, its registration point is the tip, and its height is drawn as wide as the built-in heads, with its length in proportion; its visible fills and outlined strokes make the head. Saving the file reloads the heads. Under automation read roots, a file outside them is an error, and nothing is made or opened → {path, created: whether the file was made now}",
+            "{} open the arrowheads file (a native document next to the preferences; created first with one example head when it is missing). Each symbol in it is one custom arrowhead named after the symbol: it points right, its registration point is the tip, and its height is drawn as wide as the built-in heads, with its length in proportion; its visible fills and outlined strokes make the head. Saving the file reloads the heads, and the `warnings` of the save name the symbols that make no head. Under automation read roots, a file outside them is an error, and nothing is made or opened → {path, created: whether the file was made now}",
             has_file,
             edit
         ),
@@ -134,12 +135,17 @@ fn head(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sym: &Symbol) ->
     if art_anchors(&sym.art) > MAX_ART_ANCHORS {
         return Err(TOO_DETAILED);
     }
-    let art = baked_art(d, sym).ok_or(TOO_DETAILED)?;
     let scale = shape_scale(d, sym);
-    let mut shapes = Shapes::new(scale);
-    vectorcraft_render::effects::with_outlines_placed(Affine::scale(scale), || {
-        vectorcraft_brush::with_placement_scale(scale, || painted(d, brushes, &art, &mut shapes));
+    // Baking the art outlines strokes too, for its Outline Stroke effects.
+    let shapes = vectorcraft_render::effects::with_outlines_placed(Affine::scale(scale), || {
+        vectorcraft_brush::with_placement_scale(scale, || {
+            let art = baked_art(d, sym)?;
+            let mut shapes = Shapes::new(scale);
+            painted(d, brushes, &art, &mut shapes);
+            Some(shapes)
+        })
     });
+    let shapes = shapes.ok_or(TOO_DETAILED)?;
     if shapes.too_detailed {
         return Err(TOO_DETAILED);
     }
@@ -159,11 +165,11 @@ fn head(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sym: &Symbol) ->
     Ok(h)
 }
 
-/// How much larger the shapes of `sym` are when clipped and united than in the art at its natural
-/// size. Clipping, uniting and outlining drop what is thinner than 0.01 pt, so the shapes of art
-/// smaller than the 20 × 20 square that New Symbol stores it in are as large as in that square.
-/// The art keeps its natural size because effects, the least weight of a stroke's arrowhead and
-/// the random variation of a brush depend on it.
+/// How much larger the shapes of `sym` are when strokes are outlined and shapes clipped and united than
+/// in the art at its natural size. These steps drop what is thinner than 0.01 pt, so the shapes of art
+/// with a side shorter than that of the 20 × 20 square that New Symbol stores it in are at least as
+/// large as in that square. The art keeps its natural size because effects, the least weight of a
+/// stroke's arrowhead and the random variation of a brush depend on it.
 fn shape_scale(d: &Document, sym: &Symbol) -> f64 {
     let [x, _, _, y, ..] = d.symbol_natural_xf(&sym.name).as_coeffs();
     (1.0 / x.min(y)).clamp(1.0, 20.0)
@@ -430,12 +436,37 @@ impl Session {
     }
 
     /// A document was saved to `path`: when that is the arrowheads file, its heads are read back
-    /// from what was written.
-    pub(crate) fn arrowheads_saved(&mut self, path: &str) {
-        if self.arrowheads.path.as_deref().is_some_and(|a| same_file(a, path)) {
-            self.reload_arrowheads();
+    /// from what was written. Returns the warnings about the symbols that the arrowhead menus do not
+    /// list ([`left_out`]).
+    pub(crate) fn arrowheads_saved(&mut self, path: &str) -> Vec<String> {
+        if !self.arrowheads.path.as_deref().is_some_and(|a| same_file(a, path)) {
+            return vec![];
         }
+        self.reload_arrowheads();
+        let Arrowheads { path, error, skipped, .. } = &self.arrowheads;
+        if let Some(error) = error {
+            return vec![format!("the arrowhead menus leave out every symbol of this file: {}", shown_error(error, path.as_deref()))];
+        }
+        left_out(
+            skipped,
+            |name, reason| format!("the arrowhead menus leave out the symbol “{name}”: {reason}"),
+            |more| format!("the arrowhead menus leave out {more} more of this file's symbols"),
+        )
     }
+}
+
+/// The most symbols that the warnings of a save name.
+const MAX_NAMED: usize = 20;
+
+/// The warnings of a save about the symbols `skipped` when its file was read back: `symbol` of the name
+/// and the reason of each of the first [`MAX_NAMED`], then `more` of how many others there are.
+pub(super) fn left_out(skipped: &[(String, String)], symbol: impl Fn(&str, &str) -> String, more: impl Fn(usize) -> String) -> Vec<String> {
+    let (named, others) = skipped.split_at(skipped.len().min(MAX_NAMED));
+    let mut warnings: Vec<String> = named.iter().map(|(name, reason)| symbol(name, reason)).collect();
+    if !others.is_empty() {
+        warnings.push(more(others.len()));
+    }
+    warnings
 }
 
 pub(super) fn same_file(a: &str, b: &str) -> bool {

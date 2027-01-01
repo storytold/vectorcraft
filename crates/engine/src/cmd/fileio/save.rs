@@ -1981,8 +1981,10 @@ impl SaveJob {
     /// Finish the save for document `uid` if it is still open. End its Data Recovery copy once
     /// its own file is saved and no unsaved edits remain. Refresh placements in other documents.
     /// A missing artboard keeps its old placements while the others update. If a document refuses
-    /// the update, all its placements keep what they showed. Return one warning per distinct reason
-    /// per document for [`add_save_warnings`]. A missing file or one the opener may not read gives none.
+    /// the update, all its placements keep what they showed. Return the warnings for
+    /// [`add_save_warnings`]: those about the symbols that the menus of the arrowheads file or the
+    /// bevels file leave out, then one per distinct reason per document. A missing file or one the
+    /// opener may not read gives none.
     pub fn complete(self, s: &mut Session, uid: u64) -> Vec<String> {
         let saved = self.plan.retargets() && self.plan.path.is_some();
         if saved && self.plan.format.id == "vectorcraft" {
@@ -2009,11 +2011,13 @@ impl SaveJob {
             s.note_plugin_event(vectorcraft_plugins::Event::DocumentSaved, uid);
         }
         let Some(path) = written else { return vec![] };
+        let mut warnings = vec![];
         if native {
-            s.arrowheads_saved(&path);
-            s.bevels_saved(&path);
+            warnings.extend(s.arrowheads_saved(&path));
+            warnings.extend(s.bevels_saved(&path));
         }
-        crate::cmd::links::refresh_placed(s, uid, &path)
+        warnings.extend(crate::cmd::links::refresh_placed(s, uid, &path));
+        warnings
     }
 }
 

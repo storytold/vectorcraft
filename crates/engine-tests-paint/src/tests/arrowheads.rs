@@ -224,10 +224,15 @@ fn a_head_has_the_proportions_that_its_art_was_drawn_with() {
     };
     let mut inside = Appearance::basic(Paint::None, black(), 0.1);
     inside.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Inside;
+    let mut outlined = filled();
+    outlined.effects.push(vectorcraft_doc::Effect { id: "path.outlineStroke".into(), params: json!({"width": 0.01}), visible: true });
+    let outlined_mote = Node::path(NodeId(0), PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(0.02, 0.0)], false)), outlined);
     let mut overlap =
-        Node::group(NodeId(0), vec![Arc::new(bar(0.015, 0.02, Appearance::default())), Arc::new(bar(0.04, 0.01, Appearance::default()))]);
+        Node::group(NodeId(0), vec![Arc::new(bar(0.03, 0.02, Appearance::default())), Arc::new(bar(0.04, 0.01, Appearance::default()))]);
     overlap.extras_mut().clip_intersect = true;
-    let overlap_mote = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(overlap), Arc::new(bar(0.04, 0.02, filled()))], clip: true });
+    let clip = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(overlap), Arc::new(bar(0.04, 0.02, filled()))], clip: true });
+    // New Symbol measures no bounds for an overlap this thin. The bar over its left part has bounds.
+    let overlap_mote = Node::group(NodeId(0), vec![Arc::new(bar(0.02, 0.01, filled())), Arc::new(clip)]);
     let corners = vectorcraft_doc::live::grid_points(craft_geom::Rect::new(0.0, 0.0, 90.0, 30.0), 1, 1);
     let points = corners.iter().map(|&p| vectorcraft_doc::MeshPoint::new(p, Color::BLACK, 1.0, Default::default())).collect();
     let mesh = NodeKind::Mesh(vectorcraft_doc::GradientMesh { rows: 1, cols: 1, points });
@@ -241,7 +246,8 @@ fn a_head_has_the_proportions_that_its_art_was_drawn_with() {
         ("Mote", bar(0.02, 0.01, filled()), (0.02, 0.01)),
         ("Clipped Mote", clipped(5e-4), (0.015, 0.01)),
         ("Inside Mote", bar(0.02, 0.01, inside), (0.02, 0.01)),
-        ("Overlap Mote", overlap_mote, (0.015, 0.01)),
+        ("Outlined Mote", outlined_mote, (0.02, 0.01)),
+        ("Overlap Mote", overlap_mote, (0.03, 0.01)),
         ("Banner", bar(6000.0, 500.0, filled()), (6000.0, 500.0)),
         ("Framed", bar(80.0, 40.0, Appearance::basic(black(), black(), 20.0)), (100.0, 60.0)),
         ("Line", line, (60.0, 12.0)),
@@ -265,6 +271,23 @@ fn a_head_has_the_proportions_that_its_art_was_drawn_with() {
         let (b, long) = (head.path.bounds().unwrap(), 4.0 * length / height);
         assert!(near(b.x0, 0.0) && near(b.x1, long) && near(b.y0, -2.0) && near(b.y1, 2.0), "{name}: {b:?}, not {long} long");
     }
+}
+
+/// A brush follows a curve as closely in small art as in the square that New Symbol stores it in, so the
+/// outline of its stroke is as round.
+#[test]
+fn a_brushed_circle_in_small_art_makes_a_round_ring() {
+    // The brush is 3 pt wide on a 1 pt stroke, so it is 0.15 pt wide here.
+    let mut brushed = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.05);
+    brushed.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let circle = Node::path(NodeId(0), craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0)), brushed);
+    let s = with_symbols_made_of([("Ring", &circle)]);
+    let read = heads_of(&s.doc().unwrap().doc);
+    let [ring] = &read.heads[..] else { panic!("one head: {:?}", read.skipped) };
+    let area = craft_pathops::area(&ring.path, craft_geom::FillRule::NonZero);
+    // The ring is 1.15 pt wide outside and 0.85 pt inside, and the head is 4 units wide.
+    let round = std::f64::consts::PI * 4.0 * (1.0 - (0.85_f64 / 1.15).powi(2));
+    assert!((area / round - 1.0).abs() < 5e-3, "{area}, not {round}");
 }
 
 /// Art that is too long for a head by its proportions is no head, although the symbol stores it in
@@ -560,11 +583,16 @@ fn the_heads_listed_after_a_save_are_read_from_the_file_and_editing_keeps_it() {
     let st = s.doc_mut().unwrap();
     add_symbol(Arc::make_mut(&mut st.doc), "Speck", polygon(&[(0.0, 0.0), (0.3, 0.1), (0.0, 0.2)], filled()));
     assert!(heads_of(&s.doc().unwrap().doc).heads.iter().any(|h| h.name == "Speck"), "a head before rounding");
-    s.execute("document.save", &json!({"precision": 0})).unwrap();
+    let reply = s.execute("document.save", &json!({"precision": 0})).unwrap();
     let list = s.execute("stroke.arrowheads.list", &json!({})).unwrap();
     let names: Vec<&str> = list["arrowheads"].as_array().unwrap().iter().filter_map(|h| h["name"].as_str()).collect();
     assert_eq!(names, ["Example Arrowhead"]);
     assert_eq!(list["skipped"][0]["name"], "Speck", "{list}");
+    // The save warns that the menus leave it out, with the reason.
+    let warnings = reply["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str());
+    let of_speck: Vec<&str> = warnings.filter(|w| w.contains("“Speck”")).collect();
+    let [warning] = of_speck[..] else { panic!("one warning: {reply}") };
+    assert!(warning.ends_with(list["skipped"][0]["reason"].as_str().unwrap()), "{warning}");
     // Editing again leaves the file as it is.
     let saved = std::fs::read(&file).unwrap();
     s.execute("document.activate", &json!({"index": 0})).unwrap();
@@ -573,20 +601,46 @@ fn the_heads_listed_after_a_save_are_read_from_the_file_and_editing_keeps_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The warnings of a save name the first 20 symbols that the menus leave out, each with the reason, and
+/// count the others.
+#[test]
+fn a_save_names_twenty_symbols_that_are_no_heads_and_counts_the_others() {
+    let dir = folder("named");
+    let mut s = Session::new();
+    s.attach_arrowheads_file(dir.join(arrowheads::FILE_NAME).to_string_lossy().to_string());
+    s.execute("stroke.arrowheads.edit", &json!({})).unwrap();
+    let mut warnings_with = |ghosts: std::ops::Range<usize>| {
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        for i in ghosts {
+            add_symbol(d, &format!("Ghost {i}"), bar(20.0, 10.0, Appearance::default()));
+        }
+        s.execute("document.save", &json!({})).unwrap()["warnings"].clone()
+    };
+    let named = |i: usize| format!("the arrowhead menus leave out the symbol “Ghost {i}”: its art paints nothing");
+    let mut expected: Vec<String> = (0..20).map(named).collect();
+    assert_eq!(warnings_with(0..20), json!(expected));
+    expected.push("the arrowhead menus leave out 2 more of this file's symbols".into());
+    assert_eq!(warnings_with(20..22), json!(expected));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file whose document unpacks to more than the limit is not read, also when VectorCraft has just
+/// saved it. The save then warns that the menus have none of its heads.
 #[test]
 fn an_arrowheads_file_that_unpacks_past_the_size_limit_is_not_read() {
     let dir = folder("unpacked");
     let file = dir.join(arrowheads::FILE_NAME);
-    let mut d = arrowheads::starter();
-    d.title = "a".repeat(arrowheads::MAX_FILE_BYTES as usize);
-    let bytes = vectorcraft_format::save_with(&d, &vectorcraft_format::SaveOptions { compress: true, ..Default::default() }).unwrap();
-    assert!((bytes.len() as u64) < arrowheads::MAX_FILE_BYTES / 16, "compressed small: {}", bytes.len());
-    std::fs::write(&file, &bytes).unwrap();
     let mut s = Session::new();
     s.attach_arrowheads_file(file.to_string_lossy().to_string());
+    s.execute("stroke.arrowheads.edit", &json!({})).unwrap();
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).title = "a".repeat(arrowheads::MAX_FILE_BYTES as usize);
+    let reply = s.execute("document.save", &json!({"compress": true, "preview": false, "pdfCompatible": false})).unwrap();
+    let bytes = std::fs::metadata(&file).unwrap().len();
+    assert!(bytes < arrowheads::MAX_FILE_BYTES / 16, "compressed small: {bytes}");
     let list = s.execute("stroke.arrowheads.list", &json!({})).unwrap();
     assert!(list["arrowheads"].as_array().unwrap().is_empty(), "{}", list["arrowheads"]);
-    assert!(list["error"].is_string(), "{}", list["error"]);
+    let error = list["error"].as_str().unwrap();
+    assert_eq!(reply["warnings"], json!([format!("the arrowhead menus leave out every symbol of this file: {error}")]));
     // The same head in a file of an ordinary size is read.
     std::fs::write(&file, vectorcraft_format::save_file(&arrowheads::starter())).unwrap();
     assert_eq!(s.execute("stroke.arrowheads.reload", &json!({})).unwrap()["count"], 1);

@@ -165,11 +165,14 @@ fn the_bevels_file_is_made_opened_and_reloaded_when_saved() {
     let list = s.execute("threeD.bevels.list", &json!({})).unwrap();
     assert_eq!(list["bevels"][0]["name"], "Example Bevel");
     assert_eq!(list["bevels"][0]["points"].as_array().unwrap().len(), 4);
-    // A second bevel drawn in the file is listed once the file is saved.
-    let st = s.doc_mut().unwrap();
-    add_symbol(Arc::make_mut(&mut st.doc), "Steps", line(&[(0.0, 0.0), (0.0, 50.0), (50.0, 50.0), (50.0, 100.0), (100.0, 100.0)], false));
+    // A second bevel drawn in the file is listed once the file is saved. The save warns of a closed path,
+    // which is no bevel.
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    add_symbol(d, "Steps", line(&[(0.0, 0.0), (0.0, 50.0), (50.0, 50.0), (50.0, 100.0), (100.0, 100.0)], false));
+    add_symbol(d, "Box", line(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)], true));
     assert_eq!(s.execute("threeD.bevels.list", &json!({})).unwrap()["bevels"].as_array().unwrap().len(), 1);
-    s.execute("document.save", &json!({})).unwrap();
+    let reply = s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(reply["warnings"], json!(["the Bevel Shape menus leave out the symbol “Box”: its art is not one open path"]));
     let list = s.execute("threeD.bevels.list", &json!({})).unwrap();
     let names: Vec<&str> = list["bevels"].as_array().unwrap().iter().filter_map(|b| b["name"].as_str()).collect();
     assert_eq!(names, ["Example Bevel", "Steps"]);
@@ -307,6 +310,23 @@ fn without_a_bevels_file_editing_is_refused_and_none_are_listed() {
     let list = s.execute("threeD.bevels.list", &json!({})).unwrap();
     assert!(list["error"].is_string(), "{list}");
     assert!(s.execute("threeD.bevels.reload", &json!({})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A saved bevels file whose document unpacks to more than the limit is not read back, and the save
+/// warns that the menus have none of its bevels.
+#[test]
+fn a_save_warns_when_the_bevels_file_cannot_be_read_back() {
+    let dir = folder("unpacked");
+    let mut s = Session::new();
+    s.attach_bevels_file(dir.join(bevels::FILE_NAME).to_string_lossy().to_string());
+    s.execute("threeD.bevels.edit", &json!({})).unwrap();
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).title = "a".repeat(crate::cmd::arrowheads::MAX_FILE_BYTES as usize);
+    let reply = s.execute("document.save", &json!({"compress": true, "preview": false, "pdfCompatible": false})).unwrap();
+    let list = s.execute("threeD.bevels.list", &json!({})).unwrap();
+    assert!(list["bevels"].as_array().unwrap().is_empty(), "{}", list["bevels"]);
+    let error = list["error"].as_str().unwrap();
+    assert_eq!(reply["warnings"], json!([format!("the Bevel Shape menus leave out every symbol of this file: {error}")]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
