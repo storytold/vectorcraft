@@ -1314,11 +1314,11 @@ fn size_tolerance(longest: f64) -> f64 {
 
 /// `xf`, or the identity when `xf` moves no corner of the box `v` in `frame` farther than [`size_tolerance`]. A size
 /// that the art cannot take is fitted on every request, and the fit of art that it changed before gives the scale 1 and
-/// the same place with a rounding error.
+/// the same place with a rounding error. A transform that flattens the box or turns it over always stays.
 fn settled(xf: Affine, frame: OrientedBox, v: Rect) -> Affine {
     let tolerance = size_tolerance(v.width().max(v.height()));
     let stays = OrientedBox { rect: v, ..frame }.corners().iter().all(|&corner| (xf * corner - corner).hypot() <= tolerance);
-    if stays { Affine::IDENTITY } else { xf }
+    if stays && xf.determinant() > 0.0 { Affine::IDENTITY } else { xf }
 }
 
 /// The area text that a direct transform can reshape.
@@ -1693,20 +1693,24 @@ fn nearer_sample(
 /// The `width` and `height` `object.setBounds` asks for a box now `b`: the one not given stays, or
 /// with `proportional` follows the one given. A side with no length beyond rounding, such as the height
 /// of a level line, gives no proportion to follow. A side that has the length given, within
-/// [`size_tolerance`], gets its exact length, so the size it already has scales nothing.
+/// [`size_tolerance`], gets its exact length, so the size it already has scales nothing. With
+/// `proportional` the tolerance is that of the side given, whose change scales a longer side by more.
+/// A size of 0 or below is always the one given: it flattens the side or turns it over.
 fn wanted_size(p: &Value, b: Rect) -> [f64; 2] {
-    let given_size = [f64_or(p, "width", b.width()), f64_or(p, "height", b.height())];
-    let tolerance = size_tolerance(given_size[0].abs().max(given_size[1].abs()));
-    let or_now = |size: f64, now: f64| if (size - now).abs() <= tolerance { now } else { size };
-    let (mut w, mut h) = (or_now(given_size[0], b.width()), or_now(given_size[1], b.height()));
+    let (w, h) = (f64_or(p, "width", b.width()), f64_or(p, "height", b.height()));
+    let or_now = |size: f64, now: f64, longest: f64| if size > 0.0 && (size - now).abs() <= size_tolerance(longest) { now } else { size };
     if bool_or(p, "proportional", false) {
         if given(p, "width") && b.width() > 1e-9 {
-            h = b.height() * (w / b.width());
-        } else if given(p, "height") && b.height() > 1e-9 {
-            w = b.width() * (h / b.height());
+            let w = or_now(w, b.width(), w);
+            return [w, b.height() * (w / b.width())];
+        }
+        if given(p, "height") && b.height() > 1e-9 {
+            let h = or_now(h, b.height(), h);
+            return [b.width() * (h / b.height()), h];
         }
     }
-    [w, h]
+    let longest = w.abs().max(h.abs());
+    [or_now(w, b.width(), longest), or_now(h, b.height(), longest)]
 }
 
 /// Where `object.setBounds` places the reference point, now at `at`: a coordinate not given stays, and so does one that
@@ -1987,8 +1991,16 @@ mod tests {
         ] {
             assert_eq!(wanted_size(&p, b), want, "{p}");
         }
-        // A long side hides no change of the short one.
-        assert_eq!(wanted_size(&json!({"height": 0.011}), Rect::new(0.0, 0.0, 1e6, 0.01)), [1e6, 0.011]);
+        // A long side hides no change of the short one, and a size of 0 or below always counts.
+        let (thin, thinner) = (Rect::new(0.0, 0.0, 1e6, 0.015625), Rect::new(0.0, 0.0, 1e5, 4e-5));
+        for (b, p, want) in [
+            (thin, json!({"height": 0.016}), [1e6, 0.016]),
+            (thin, json!({"height": 0.0156402587890625, "proportional": true}), [1_000_976.5625, 0.0156402587890625]),
+            (thinner, json!({"height": 0}), [1e5, 0.0]),
+            (thinner, json!({"height": -4e-5}), [1e5, -4e-5]),
+        ] {
+            assert_eq!(wanted_size(&p, b), want, "{p}");
+        }
         let at = Point::new(40.1, 30.3);
         for (p, want) in [
             (json!({}), at),
@@ -2018,9 +2030,11 @@ mod tests {
                 assert_eq!(settled(xf, frame, v), want, "{xf:?} at {angle}°");
             }
         }
-        // A long side hides no change of the short one.
-        let (thin, taller) = (Rect::new(0.0, 0.0, 1e6, 0.01), Affine::scale_non_uniform(1.0, 1.1));
-        assert_eq!(settled(taller, OrientedBox::aligned(thin), thin), taller);
+        // A long side hides no change of the short one, and a flip always counts.
+        let (thin, thinner) = (Rect::new(0.0, 0.0, 1e6, 0.01), Rect::new(0.0, 0.0, 1e5, 4e-5));
+        for (v, xf) in [(thin, Affine::scale_non_uniform(1.0, 1.1)), (thinner, Affine::scale_non_uniform(1.0, -1.0))] {
+            assert_eq!(settled(xf, OrientedBox::aligned(v), v), xf);
+        }
     }
 
     #[test]
