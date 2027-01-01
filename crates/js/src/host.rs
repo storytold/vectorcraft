@@ -134,7 +134,8 @@ pub(crate) enum ArgRead {
     Site,
     /// A member of a host class ([`crate::host_classes`]): `this` first, then each argument as
     /// [`Data`], objects of host classes in them as [`crate::host_ref`] gives them; the objects of
-    /// host classes in the result are made from theirs.
+    /// host classes in the result are made from theirs. The arguments of an evaluator
+    /// ([`HostItem::Evaluator`]) are read the same way, without a `this`.
     Hosted,
     /// A read of a host property whose reflected type is `File`.
     HostedFileGet,
@@ -189,7 +190,9 @@ pub enum HostItem {
     /// from 1. `strict_writes`, called after `source`, gives [`crate::Realm::set_strict_writes`]
     /// for that source alone; with `None` it takes the calling code's. With `site`, `source` is
     /// given the [`CallSite`] of the code that calls it first, as the three numbers its source
-    /// tag, line and column, and the arguments after them.
+    /// tag, line and column, and the arguments after them. Each argument arrives as [`Data`], a
+    /// `File` as [`crate::file_ref_path`] reads it and an object of a host class as
+    /// [`crate::host_ref`] gives it.
     Evaluator {
         source: HostFunction,
         end: Rc<dyn Fn()>,
@@ -693,7 +696,7 @@ impl Interp {
         site: bool,
     ) -> JsResult<Value> {
         let caller = site.then(|| self.call_site());
-        let mut data = self.read_args(name, None, args, &ArgRead::Data)?;
+        let mut data = self.read_args(name, None, args, &ArgRead::Hosted)?;
         if let Some(caller) = caller {
             data.splice(0..0, site_data(caller));
         }

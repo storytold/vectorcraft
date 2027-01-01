@@ -25,7 +25,7 @@
 //!
 //! Before a run starts, its preprocessor lines are read ([`include`]): included files take the
 //! place of their lines, and an error in one is reported at its own file, line and column.
-//! `$.evalFile(path)` runs another file in the same global environment and gives its last value,
+//! `$.evalFile(file)` runs another file in the same global environment and gives its last value,
 //! `$.fileName` is the file of the code that reads it (the file being run for code that `eval` or
 //! `Function` compiled) and `$.includePath` the `#includepath` list.
 //!
@@ -953,7 +953,11 @@ fn vc_run(host: &Rc<Host>, args: Vec<Data>) -> std::result::Result<Data, HostErr
     host.charge_call(bytes)?;
     bump(&host.counts.vc_run);
     // The point changes that wait may move the selected text to another frame.
-    let r = dom::flush(host).and_then(|()| dom::settle_text_selection(host)).and_then(|()| command(host, &id, &params));
+    let r = dom::flush(host)
+        .and_then(|()| dom::settle_text_selection(host))
+        .and_then(|()| dom::settle_clip_marks(host))
+        .and_then(|()| command(host, &id, &params));
+    dom::settle_clip_marks(host)?;
     dom::forget_removed(host)?;
     r
 }

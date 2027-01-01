@@ -35,7 +35,7 @@ pub fn each_line(text: &str, mut done: impl FnMut(String, bool)) {
 
 /// The `$` object: `$.write(...values)` writes the values to the Script Console as `String(value)`
 /// gives them, one after another, and `$.writeln(...values)` does the same and ends the line.
-/// `$.evalFile(path[, timeout])` runs a file and gives its last value, `$.fileName` is the file the
+/// `$.evalFile(file[, timeout])` runs a file and gives its last value, `$.fileName` is the file the
 /// code reading it is in ([`Host::file_name_at`]) and `$.includePath` the `#includepath` list. Its
 /// other members are [`dollar::members`].
 pub fn dollar_object(link: &Link, info: dollar::RunInfo, localization: &Rc<vectorcraft_js::Localization>) -> Vec<(String, HostItem)> {
@@ -92,11 +92,12 @@ pub fn dollar_object(link: &Link, info: dollar::RunInfo, localization: &Rc<vecto
     items
 }
 
-/// `$.evalFile(path[, timeout])`: the source of the file `path` names, relative to the file being
-/// run (for a call in a module the script imported, that module's file), with its preprocessor
-/// lines read, which the interpreter then runs. `timeout`, in milliseconds, is taken and not
-/// waited on: the file is read at once. `args` starts with the call's place, as
-/// [`HostItem::Evaluator`] gives it with `site`.
+/// `$.evalFile(file[, timeout])`: the source of the file that `file` names, with its preprocessor
+/// lines read, which the interpreter then runs. `file` is a `File`
+/// (<https://theiviaxx.github.io/photoshop-docs/Core/$/evalFile.html>), or a path, which is relative
+/// to the file being run (for a call in a module the script imported, that module's file).
+/// `timeout`, in milliseconds, is taken and not waited on: the file is read at once. `args` starts
+/// with the call's place, as [`HostItem::Evaluator`] gives it with `site`.
 pub fn eval_file(host: &Host, mut args: Vec<Data>) -> std::result::Result<Data, HostError> {
     let tag = match args.first() {
         Some(Data::Number(n)) if args.len() >= 3 => *n as u32,
@@ -104,7 +105,11 @@ pub fn eval_file(host: &Host, mut args: Vec<Data>) -> std::result::Result<Data, 
     };
     args.drain(..3.min(args.len()));
     let module_dir = host.module_dir_at(tag);
-    let Some(Data::String(path)) = args.first().filter(|p| !matches!(p, Data::String(s) if s.is_empty())) else {
+    let given = args.first().and_then(|d| match d {
+        Data::String(s) => Some((s.as_str(), include::PathFrom::Text)),
+        d => vectorcraft_js::file_ref_path(d).map(|p| (p, include::PathFrom::File)),
+    });
+    let Some((path, from)) = given.filter(|(p, _)| !p.is_empty()) else {
         return Err(HostError::Type(EVAL_NO_PATH.to_string()));
     };
     match args.get(1) {
@@ -117,7 +122,7 @@ pub fn eval_file(host: &Host, mut args: Vec<Data>) -> std::result::Result<Data, 
         return Err(HostError::Type(EVAL_ARGUMENTS.to_string()));
     }
     host.charge_call(path.len() as u64 + 2)?;
-    let expanded = host.files.borrow_mut().eval_file(path, module_dir).map_err(|f| {
+    let expanded = host.files.borrow_mut().eval_file(path, from, module_dir).map_err(|f| {
         let message = if f.line > 0 { format!("{}:{}:{}: {}", f.file, f.line, f.column, f.message) } else { f.message };
         let error = match f.kind {
             include::FailKind::Limit => HostError::Abort(message),

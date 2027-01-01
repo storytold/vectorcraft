@@ -501,6 +501,72 @@ fn the_smooth_tools_fidelity_label_is_one_line_beside_its_field() {
     });
 }
 
+/// `ui.inspect` gives the rectangle of each bar over the canvas while the bar shows, and null while it does not. A bar over
+/// one document is not reported for another, and a bar that the last frame did not draw is not reported before the next frame.
+#[test]
+fn inspect_gives_the_rectangle_of_each_bar_that_shows() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    on_canvas(&mut app, |rig| {
+        // Of the task bar, the Quick Pen toolbar and the Free Transform widget, after the last frame.
+        let noted = |rig: &Rig| -> [Option<Rect>; 3] {
+            let ctx = rig.fx.ctx().clone();
+            let seen = crate::control::inspect(&rig.app(), &ctx);
+            [&seen["taskBar"]["rect"], &seen["quickPenToolbar"]["rect"], &seen["freeTransformWidget"]].map(|at| {
+                let at: Option<[f32; 4]> = serde_json::from_value(at.clone()).expect("null or [x, y, w, h]");
+                at.map(|[x, y, w, h]| Rect::from_min_size(Pos2::new(x, y), vec2(w, h)))
+            })
+        };
+        let reported = |rig: &mut Rig| {
+            rig.settle();
+            noted(rig)
+        };
+        // A bar's rectangle is rounded to whole points.
+        let same = |a: Rect, b: Rect| (a.min - b.min).length() < 2.0 && (a.max - b.max).length() < 2.0;
+        let task_bar = rig.target(BAR).expect("the task bar shows").rect;
+        let [task, pen, widget] = reported(rig);
+        let task = task.expect("the task bar's rectangle");
+        assert!(same(task, task_bar), "{task:?} is not where the task bar shows, {task_bar:?}");
+        assert_eq!((pen, widget), (None, None), "their tools are not active");
+
+        rig.app().select_tool("quickPen");
+        let toolbar = rig.target("Quick Pen").expect("the toolbar shows").rect;
+        let [_, pen, widget] = reported(rig);
+        let pen = pen.expect("the toolbar's rectangle");
+        assert!(same(pen, toolbar), "{pen:?} is not where the toolbar shows, {toolbar:?}");
+        assert_eq!(widget, None, "the Free Transform tool is not active");
+
+        // With nothing selected the button is the widget's, not the task bar's.
+        select(&mut rig.app(), &[]);
+        rig.app().select_tool("freeTransform");
+        let button = rig.target("Perspective Distort").expect("the widget shows").rect;
+        let [_, pen, widget] = reported(rig);
+        let widget = widget.expect("the widget's rectangle");
+        assert!(widget.expand(1.0).contains_rect(button), "{widget:?} does not hold its button, {button:?}");
+        assert!(widget.width() < CANVAS_ROOM.x / 2.0, "{widget:?} is the widget and not the canvas");
+        assert_eq!(pen, None, "the Quick Pen tool is not active");
+
+        rig.app().run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        assert_eq!(noted(rig), [None; 3], "no frame has drawn the new document");
+        assert!(reported(rig)[2].is_some(), "the widget shows over the new document");
+
+        for (tool, bar) in [("quickPen", 1), ("freeTransform", 2)] {
+            rig.app().select_tool(tool);
+            assert!(reported(rig)[bar].is_some(), "{tool}: its bar shows");
+            rig.app().ui.screen_mode = 3;
+            assert_eq!(reported(rig), [None; 3], "{tool}: Presentation Mode shows no bar");
+            rig.app().ui.screen_mode = 0;
+            assert_eq!(noted(rig), [None; 3], "{tool}: no frame has drawn a bar since Presentation Mode");
+            assert!(reported(rig)[bar].is_some(), "{tool}: its bar shows again after Presentation Mode");
+            rig.app().run("app.home", json!({})).unwrap();
+            assert_eq!(reported(rig), [None; 3], "{tool}: the Home screen shows no bar");
+            rig.app().ui.home = None;
+            assert_eq!(noted(rig), [None; 3], "{tool}: no frame has drawn a bar since the Home screen");
+            assert!(reported(rig)[bar].is_some(), "{tool}: its bar shows again after the Home screen");
+        }
+    });
+}
+
 /// A bar that comes back when the canvas grows goes below the floating windows, as a bar that first appears does.
 #[test]
 fn the_task_bar_returns_below_the_windows_when_the_canvas_grows() {

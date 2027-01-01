@@ -242,12 +242,12 @@ thread_local! {
 /// answers of which objects are on a locked artboard for the last [`ITEM_LISTS`] documents read,
 /// each kept while its document is unchanged, the lists of paths, the point changes of a path not
 /// written yet, how many times each path's points went stale and each path as the run last saw its
-/// points, the swatches, patterns, symbols, styles and brushes the run's objects name, whether a call's own
-/// savepoint ([`atomically`]) is open, the settings of each
-/// `DocumentPreset` the run made, with the size of the values they hold now and the most they may
-/// hold (the run's heap), the `Variable` and `Dataset` objects it gave out, the lists of art and
-/// layers its layers and groups gave, the active artboard of each document, the tool
-/// `app.selectTool` chose last, and its copy of the workspaces.
+/// points, the paths to clip by once they are in a group, the swatches, patterns, symbols, styles
+/// and brushes the run's objects name, whether a call's own savepoint ([`atomically`]) is open, the
+/// settings of each `DocumentPreset` the run made, with the size of the values they hold now and
+/// the most they may hold (the run's heap), the `Variable` and `Dataset` objects it gave out, the
+/// lists of art and layers its layers and groups gave, the active artboard of each document, the
+/// tool `app.selectTool` chose last, and its copy of the workspaces.
 #[derive(Default)]
 pub(super) struct State {
     coords: Cell<Coords>,
@@ -277,6 +277,10 @@ pub(super) struct State {
     /// The item the object model is changing ([`edit_item`]), whose points stay valid through the
     /// change.
     editing: Cell<Option<Item>>,
+    /// Paths marked by setting `clipping = true` outside a group, for `clipped = true` to use
+    /// when they join a group. Clipping assignments consume individual marks, and commands the
+    /// script names check them with [`settle_clip_marks`].
+    clip_marks: RefCell<HashSet<ClipMark>>,
     /// The resources the steps of kept commands removed or renamed, which the next lookup of a
     /// resource object or [`forget_removed`] marks stale, and how many names the last command's
     /// steps compared, which [`charge_scanned`] charges when the command ends.
@@ -442,6 +446,31 @@ pub(super) fn forget_removed(h: &Host) -> std::result::Result<(), HostError> {
 
 /// A document's uid, the document as it was, and the ids of its page items then.
 type ItemList = (u64, Arc<Document>, Rc<Vec<NodeId>>);
+
+/// A path in [`State`]'s `clip_marks`: its document's uid and revert generation, and its id. The art
+/// a revert loads can have the ids of the art before it.
+type ClipMark = (u64, u64, NodeId);
+
+/// The [`ClipMark`] of the object `id` of `st`.
+fn clip_mark(st: &DocState, id: NodeId) -> ClipMark {
+    (st.uid, st.reverts, id)
+}
+
+/// Before and after a command the script names, drops marks for paths that clip their group or
+/// layer and marks from closed or reverted documents. Each check charges for the marks it scans.
+pub(super) fn settle_clip_marks(h: &Host) -> std::result::Result<(), HostError> {
+    let mut marks = h.dom.clip_marks.borrow_mut();
+    if marks.is_empty() {
+        return Ok(());
+    }
+    h.charge_call(marks.len() as u64)?;
+    let s = h.session.borrow();
+    marks.retain(|&(uid, reverts, id)| {
+        let st = s.documents().iter().find(|st| (st.uid, st.reverts) == (uid, reverts));
+        st.is_some_and(|st| st.doc.node(id).is_none_or(|n| !paths::clips_parent(&st.doc, n)))
+    });
+    Ok(())
+}
 
 /// A document's uid, the document and its new art ([`Document::new_art`]) as they were, and for
 /// each object of a layer or sublayer asked about then, whether it was on a locked artboard.
@@ -1160,6 +1189,16 @@ fn edit_item_with<T>(h: &Host, item: Item, f: impl FnOnce(&Host) -> std::result:
     r
 }
 
+/// Runs `f`, whose commands edit `item`'s document, as one change and one undo step.
+fn one_step<T>(h: &Host, item: Item, f: impl FnOnce(&Host) -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
+    edit_item_with(h, item, |h| {
+        h.session.borrow_mut().begin_undo_group();
+        let r = f(h);
+        h.session.borrow_mut().end_undo_group(false);
+        r
+    })
+}
+
 /// Reads the document of `doc` with `f`.
 fn with_doc<T>(h: &Host, doc: Doc, f: impl FnOnce(&Session, &DocState) -> T) -> T {
     let s = h.session.borrow();
@@ -1195,7 +1234,10 @@ fn app_history(h: &Host, id: &str, redo: bool) -> Answer {
         if redo { !st.history.redo.is_empty() } else { !st.history.undo.is_empty() }
     };
     if has_step {
-        command(h, id, &json!({}))?;
+        settle_clip_marks(h)?;
+        let r = command(h, id, &json!({}));
+        settle_clip_marks(h)?;
+        r?;
     }
     Ok(Data::Undefined)
 }
@@ -1412,7 +1454,10 @@ fn app_menu_command(h: &Host, a: &[Data]) -> Answer {
             _ => json!({}),
         }
     };
-    command(h, id, &params)?;
+    settle_clip_marks(h)?;
+    let r = command(h, id, &params);
+    settle_clip_marks(h)?;
+    r?;
     Ok(Data::Undefined)
 }
 

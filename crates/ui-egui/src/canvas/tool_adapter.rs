@@ -795,6 +795,8 @@ impl CanvasTool for SessionTool<'_> {
     fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         let mut app = self.app();
         if app.ui.screen_mode == 3 {
+            // No tool gets this release, so a press that a tool took before the mode began ends here.
+            app.session.forget_tool_press();
             // Presentation Mode: a click steps to the next artboard, a drag does nothing; a modal blocks it. A press
             // that becomes a touch gesture is cancelled, so a tap of two fingers steps nowhere.
             if app.canvas.last_drag.take().is_none() && !app.any_dialog_open() {
@@ -877,6 +879,13 @@ impl CanvasTool for SessionTool<'_> {
         if app.ui.screen_mode == 3 && plugin_tool(&app) {
             return;
         }
+        // A press that `ui.pointer` sent holds the tool between its requests. A hover at the window's own pointer
+        // would end that drag's snapping and let the tool snap to what the drag shows. [`run`] sends the hover once
+        // the press is over.
+        if app.session.tool_holds_press() {
+            app.canvas.tool_hover = ToolHover::Pending;
+            return;
+        }
         if hover_withheld(&app, &self.ctx) {
             app.canvas.tool_hover = ToolHover::Pending;
             // No code of the plug-in runs while a button is held.
@@ -897,8 +906,9 @@ impl CanvasTool for SessionTool<'_> {
         self.send_samples();
         let mut app = self.app();
         if app.ui.screen_mode == 3 {
-            // The tool had no press of Presentation Mode's.
+            // The tool had no press of Presentation Mode's, and one that it took before the mode began ends here.
             app.canvas.last_drag = None;
+            app.session.forget_tool_press();
             return;
         }
         app.canvas.grab = None;
@@ -1413,8 +1423,12 @@ fn follow_color_field(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
     }
 }
 
-/// Tells the tool that the pointer left the canvas. No code of a plug-in runs while a button is held.
+/// Tells the tool that the pointer left the canvas. No code of a plug-in runs while a button is held. A tool that a press
+/// from `ui.pointer` holds is not told: its drag goes on wherever the window's own pointer is.
 fn end_tool_hover(app: &mut VectorcraftApp, view: ViewInfo, button_down: bool) {
+    if app.session.tool_holds_press() {
+        return;
+    }
     if button_down && plugin_tool(app) {
         app.session.tool_press_elsewhere();
     } else {

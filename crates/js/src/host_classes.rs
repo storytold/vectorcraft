@@ -229,10 +229,12 @@ pub fn host_ref(class: &str, handle: &[f64]) -> Data {
 }
 
 /// The one key of the [`Data`] object that stands for a script's `File` in the arguments of a host
-/// class's member ([`file_ref_path`]). A plain object a script made that carries it is refused.
+/// class's member or of an evaluator ([`file_ref_path`]). A plain object a script made that carries
+/// it is refused.
 pub const FILE_REF_KEY: &str = "\u{0}fileRef";
 
-/// The path of the `File` that `d`, an argument of a host class's member, stands for.
+/// The path of the `File` that `d`, an argument of a host class's member or of an evaluator
+/// ([`crate::HostItem::Evaluator`]), stands for.
 pub fn file_ref_path(d: &Data) -> Option<&str> {
     let Data::Object(items) = d else { return None };
     match items.as_slice() {

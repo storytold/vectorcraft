@@ -101,6 +101,50 @@ fn function_keys_play_their_action_and_preserve_other_assignments() {
     assert_eq!(keys(&app), [Some(shift_f14), Some(f15)]);
 }
 
+/// A function key that an action shares with Clear or Select All plays the action, and runs the command once the action has
+/// no key.
+#[test]
+fn action_keys_take_priority_over_clear_and_select_all() {
+    let mut app = app_with_sets();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("shortcuts.set", json!({"id": "edit.clear", "shortcut": "Shift+F14"})).unwrap();
+    app.run("shortcuts.set", json!({"id": "select.all", "shortcut": "F15"})).unwrap();
+    give_key(&mut app, 1, 0, FunctionKey { key: 14, cmd: false, shift: true });
+    give_key(&mut app, 1, 1, FunctionKey { key: 15, cmd: false, shift: false });
+
+    let ctx = ready(&mut app);
+    let keymap = commands::keymap(&ctx).unwrap();
+    let platform = crate::keymap::platform();
+    for (command, shortcut, key, modifiers, action) in [
+        ("edit.clear", "Shift+F14", egui::Key::F14, egui::Modifiers::SHIFT, "Nudge"),
+        ("select.all", "F15", egui::Key::F15, egui::Modifiers::NONE, "Nudge Again"),
+    ] {
+        let trigger = Trigger::parse(shortcut).unwrap().effective(platform);
+        assert!(keymap.bindings(&CommandRef::new(command)).iter().any(|b| b.trigger.effective(platform) == trigger));
+        let steps = undo_steps(&app);
+        key_frame(&mut app, &ctx, tap(key, modifiers));
+        let st = app.session.active().unwrap();
+        assert_eq!(st.history.undo.len(), steps + 1);
+        assert_eq!(st.history.undo.last().unwrap().label, action);
+        assert_eq!(st.selection.objects, [vectorcraft_doc::NodeId(id)]);
+    }
+
+    for action in 0..2 {
+        app.run(ACTION_OPTIONS, json!({"set": 1, "action": action, "key": 0})).unwrap();
+    }
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(egui::Key::F15, egui::Modifiers::NONE));
+    assert_eq!(app.session.active().unwrap().selection.objects.len(), 2);
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    key_frame(&mut app, &ctx, tap(egui::Key::F14, egui::Modifiers::SHIFT));
+    let st = app.session.active().unwrap();
+    assert!(st.selection.is_empty());
+    assert!(st.doc.node(vectorcraft_doc::NodeId(id)).is_none());
+}
+
 /// Off macOS, an action's Cmd function key and a command's Ctrl shortcut share the chord.
 #[test]
 fn an_action_keeps_a_commands_ctrl_shortcut_for_a_cmd_function_key() {
