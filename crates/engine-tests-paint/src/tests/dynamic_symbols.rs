@@ -2057,9 +2057,11 @@ fn a_cut_instance_is_centered_by_the_art_its_symbol_has_at_the_paste() {
     s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
     s.execute("edit.cut", &json!({})).unwrap();
     s.edit("Move", |d, _| {
+        // The square moves 40 pt as the instances draw it. The art has units of its own.
+        let by = d.symbol_natural_xf("Card").inverse() * craft_geom::Point::new(40.0, 0.0);
         let sym = d.symbols.iter_mut().find(|y| y.name == "Card").ok_or(EngineError::Other("no symbol".into()))?;
         let square = &mut std::sync::Arc::make_mut(&mut sym.art).children_mut().unwrap()[1];
-        std::sync::Arc::make_mut(square).transform(craft_geom::Affine::translate((40.0, 0.0)), false);
+        std::sync::Arc::make_mut(square).transform(craft_geom::Affine::translate(by.to_vec2()), false);
         Ok(())
     })
     .unwrap();

@@ -643,7 +643,9 @@ fn a_large_document_in_a_pane_zooms_out_to_its_own_least_zoom() {
     assert!(large < fitted && fitted < standard, "the large document fits its pane at {fitted}%");
     for (document, least) in [(0, large), (1, standard)] {
         let over = app.views[document].rect.center();
-        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(over)]);
+        // A turn of the wheel stays with the pane it began over until the wheel rests.
+        let later = ctx.input(|i| i.time) + craft::behavior::GESTURE_GAP * 2.0;
+        timed_frame(&mut app, &ctx, Some(later), vec![egui::Event::PointerMoved(over)]);
         for _ in 0..20 {
             let wheel = egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Line,
