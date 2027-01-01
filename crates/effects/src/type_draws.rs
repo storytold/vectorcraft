@@ -1,7 +1,7 @@
 //! Whether type draws anything, whatever its paints are.
 
 use craft_geom::{Point, Rect, shapes};
-use vectorcraft_doc::{AreaOptions, Node, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{AreaOptions, MAX_COORD_INFINITE, Node, NodeKind, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, decorations, laid_out};
 
 /// The length in points of a frame or path that has room for the characters that another one leaves out.
@@ -71,7 +71,8 @@ fn with_room(t: &TextObject) -> Option<TextObject> {
             // A Vertical Scale over 100% makes the characters taller than their size.
             let tallest = t.runs.iter().map(|run| run.style.size * (run.style.v_scale / 100.0).max(1.0)).fold(0.0, f64::max);
             let indents = t.para_styles().map(|para| para.laid_out_left_indent() + para.first_line_indent.max(0.0) + para.right_indent);
-            let line = own_line.max(ROOMY_LINE * tallest + indents.fold(0.0, f64::max));
+            // A frame with a larger coordinate holds no text at all.
+            let line = own_line.max(ROOMY_LINE * tallest + indents.fold(0.0, f64::max)).min(MAX_COORD_INFINITE);
             let (width, height) = if t.vertical { (ROOMY_LENGTH, line) } else { (line, ROOMY_LENGTH) };
             TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, width, height)) }
         }
@@ -220,6 +221,12 @@ mod tests {
         t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 100.0)) };
     }
 
+    /// Underlined type before a paragraph so tall that lines of [`ROOMY_LINE`] for it are longer than a frame can be.
+    fn before_huge_type(t: &mut TextObject) {
+        underline(t);
+        t.runs.push(TextRun::new(" ", CharStyle { size: 600_000.0, v_scale: 10_000.0, ..CharStyle::default() }));
+    }
+
     /// A list whose characters have the largest Vertical Scale.
     fn tall_list(t: &mut TextObject) {
         list(t);
@@ -276,6 +283,7 @@ mod tests {
             ("  ", Area(2.0), tall, LeftOut),
             ("  ", Area(2.0), tall_with_room, Shown),
             ("  ", Area(2.0), low, LeftOut),
+            ("  \n", Area(2.0), before_huge_type, LeftOut),
             ("  ", Area(2.0), inside_an_object, LeftOut),
             ("\t", Area(2.0), leader_to_the_edge, LeftOut),
             ("  ", VerticalArea(2.0), underline, Nothing),
