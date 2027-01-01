@@ -1733,10 +1733,13 @@ fn cut(s: &Facet, c: &[Point], wall: &Facet, outline: &[Point], turn: f64) -> Op
         let mut f = s.clone();
         f.depth = s.depth_at(mid).unwrap_or(s.depth);
         f.outline = s.outline.as_ref().and_then(|o| clip_to_side(o, c, &values, sign));
-        let bounds = f.outline.as_ref().and_then(PathData::bounds).unwrap_or_else(|| polygon_bounds(&points));
-        let near = bounds.inflate(CUT_REACH, CUT_REACH);
-        // One more than the art goes around shows that the list may not hold them all.
-        f.cuts = s.cuts.iter().copied().chain(latest).filter(|cut| passes(cut.line[0], cut.line[1], near)).take(MAX_FACE_CUTS + 1).collect();
+        // One more than the art goes around shows that the list may not hold them all. The pieces of such
+        // a piece keep its list: a cut that it lacks may be near them.
+        if s.cuts.len() <= MAX_FACE_CUTS {
+            let bounds = f.outline.as_ref().and_then(PathData::bounds).unwrap_or_else(|| polygon_bounds(&points));
+            let near = bounds.inflate(CUT_REACH, CUT_REACH);
+            f.cuts = s.cuts.iter().copied().chain(latest).filter(|cut| passes(cut.line[0], cut.line[1], near)).take(MAX_FACE_CUTS + 1).collect();
+        }
         f.contours = vec![points];
         // A piece keeps where the whole face lies on the side: the parts of the side's graphics
         // drawn on it are cut to its own outline ([`graphics::SurfaceFace::curved`]).

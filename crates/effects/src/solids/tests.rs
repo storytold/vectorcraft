@@ -937,6 +937,20 @@ fn pieces_keep_only_a_bounded_number_of_nearby_cuts() {
     }
 }
 
+/// A piece of a piece with too many cuts near it counts as one with too many, too. Here 17 cuts fill the
+/// list, and the three after them do not fit. The last cut leaves the 17 farther than [`CUT_REACH`] behind
+/// and not the three.
+#[test]
+fn a_piece_of_a_piece_with_too_many_cuts_has_too_many() {
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let at = (1..=17).map(|k| 0.02 * f64::from(k)).chain([1.0, 1.1, 1.2, 2.5]);
+    let walls: Vec<_> = at.map(|x| side_face(Rect::new(x - 0.01, 0.0, x + 0.01, 10.0), [0.0, 0.0, 1.0], x)).collect();
+    let mut pieces = vec![side_face(Rect::new(0.0, -2.0, 10.0, 12.0), [-r, 0.0, r], 0.0)];
+    cut_through(&walls, &mut pieces, &mut 40, &mut 0);
+    assert_eq!(pieces.len(), 22);
+    assert_eq!(pieces[0].cuts.len(), MAX_FACE_CUTS + 1);
+}
+
 /// A wall with a curved outline covers a cut from where the line goes into that outline to where it comes
 /// out, with the tangents there across it, or to the end of the face inside it. Of a line beside the
 /// outline it covers a point. Which faces are cut depends on the polygon of the wall.

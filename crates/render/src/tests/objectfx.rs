@@ -2910,6 +2910,11 @@ fn around_a_corner((width, height, paint): (f64, f64, Paint), side: f64, at: f64
     (0..20).flat_map(|y| (0..60).map(move |x| (x, y))).map(|(x, y)| (past(x), img.pixel(x, y))).collect()
 }
 
+/// Is a channel of `color` more than 8 levels from `want`?
+fn off_color(color: [u8; 4], want: [u8; 3]) -> bool {
+    color.iter().zip(want).any(|(have, want)| have.abs_diff(want) > 8)
+}
+
 /// Solid art on the side of a box that goes on past a corner ends at its place on the next wall, and
 /// covers the corner: no line of the surface shows there.
 #[test]
@@ -2917,8 +2922,8 @@ fn solid_art_past_a_corner_ends_at_its_place_and_covers_the_corner() {
     for (side, end) in [-1.0, 1.0].into_iter().flat_map(|side| [0.5, 0.85, 2.0, 12.0].map(|end| (side, end))) {
         let pixels = around_a_corner((90.0, 90.0, Paint::solid(Color::rgb(1.0, 0.0, 0.0))), side, end - 45.0);
         let seen = end * TURN.to_radians().sin();
-        // A pixel on the end shows some of both.
-        let off = |past: f64, [r, g, b, _]: [u8; 4]| (past - seen).abs() > 0.05 && (g > 8 || if past < seen { b > 8 } else { r > 8 });
+        // A pixel on the end shows some of both. The art is red and the box blue.
+        let off = |past: f64, color| (past - seen).abs() > 0.05 && off_color(color, if past < seen { [255, 0, 0] } else { [0, 0, 255] });
         let bad: Vec<_> = pixels.into_iter().filter(|&(past, color)| off(past, color)).collect();
         assert!(bad.is_empty(), "side {side}, art to {end} past the corner: {} pixels off, first {:?}", bad.len(), bad.first());
     }
@@ -2937,10 +2942,8 @@ fn a_gradient_past_a_corner_changes_color_at_its_place() {
         let pixels = around_a_corner((width, height, Paint::Gradient(Box::new(gradient))), side, change);
         let seen = change * TURN.to_radians().sin();
         // The gradient runs from left to right, so the left side of the page is red.
-        let off = |past: f64, [r, g, b, _]: [u8; 4]| {
-            let other = if side * (past - seen) < 0.0 { g } else { r };
-            (past - seen).abs() > 0.07 && (b > 8 || other > 8)
-        };
+        let want = |past: f64| if side * (past - seen) < 0.0 { [255, 0, 0] } else { [0, 255, 0] };
+        let off = |past: f64, color| (past - seen).abs() > 0.07 && off_color(color, want(past));
         let bad: Vec<_> = pixels.into_iter().filter(|&(past, color)| off(past, color)).collect();
         assert!(bad.is_empty(), "side {side}, a change {change} past the corner: {} pixels off, first {:?}", bad.len(), bad.first());
     }
