@@ -28931,7 +28931,8 @@ may start up to 5% of the size away from the baseline at any tolerance.
 When no glyph of that font continues the line, the shape starts a line of its own. The tolerance times one minus the
 cosine of the glyph's turn then takes the place of the differences from the line. A bar, a dot or another shape of one
 contour that fills at least 90% of its convex hull starts a line as an upright glyph before a turned one, then as the
-character with the smallest of the last distances above, then in the font most shapes match.
+character with the smallest of the last distances above, then in the font most shapes match. The glyph that lies closest
+to a shape decides whether the shape is one of these.
 
 The next shape can change the glyphs that a line begins with. While a line holds one shape, or up to 16 bars and dots
 alone, Retype reads them again together with the next shape, in the first of these fonts that they make a line in: the
@@ -28965,10 +28966,10 @@ The same lookup finds the glyphs of the shapes that are read again in another fo
 those shapes and the next shape does not join for that reason, the reply sets `truncated` only if the shapes can lie on
 one line, using the size, turn and baseline of a glyph that the next shape matches in that font and the same height
 limits of one and a half times the size above the baseline and one below. A bar or a dot at the start of a line is
-looked up in the font most shapes match when its matches hold no glyph of that font. When comparisons run out there
-and no glyph found starts the line, it becomes a glyph of another font, or stays unmatched when its other matches are
-all combining marks, and the reply sets `truncated`. While the lines are put together, a shape is looked up in each font
-at most once. The glyphs found there are used again when the shape starts a line or is read again.
+looked up in the font most shapes match when its matches hold no glyph of that font, or 16 of them. When comparisons run
+out there and no glyph of that font starts the line, it becomes a glyph of another font, or stays unmatched when its
+other matches are all combining marks, and the reply sets `truncated`. While the lines are put together, a shape is
+looked up in each font at most once. The glyphs found there are used again when the shape starts a line or is read again.
 
 After the font search, Retype retries unmatched shapes with a positive tolerance. It tries up to four of the
 highest-ranked fonts, using only matches found before the retry and the same ranking as for a line. Near-matched bars

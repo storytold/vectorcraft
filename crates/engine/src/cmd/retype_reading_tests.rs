@@ -105,6 +105,17 @@ fn a_bar_or_a_dot_that_matches_nearly_is_a_solid_shape() {
     assert_eq!(['I', '-', '.', '|'].map(|ch| solid(ch, false)), [true; 4]);
     assert_eq!(['i', 'l', 'o', 'T'].map(|ch| solid(ch, false)), [false; 4], "two contours, or one that bends");
     assert_eq!((solid('I', true), is_solid(&[])), (false, false), "an exact match, and a shape without one");
+    // The closest match decides, wherever it stands in the list. An exact one comes before the near ones.
+    let at = |ch: char, degrees: f64, residual: f64| GlyphMatch { residual, pose_residual: residual, ..near(&face, ch, Point::ORIGIN, degrees) };
+    let rows = [
+        (vec![at('T', 0.0, 0.02), at('-', 90.0, 0.01)], true),
+        (vec![at('I', 0.0, 0.02), at('T', 90.0, 0.01)], false),
+        (vec![at('-', 90.0, 0.01), GlyphMatch { exact: true, ..at('I', 0.0, 0.02) }], false),
+    ];
+    for (matches, expected) in rows {
+        let listed: Vec<(char, f64, bool)> = matches.iter().map(|m| (m.ch, m.residual, m.exact)).collect();
+        assert_eq!(is_solid(&matches), expected, "{listed:?}");
+    }
 }
 
 #[test]
@@ -155,10 +166,24 @@ fn a_bar_is_a_letter_of_a_font_that_draws_many_signs_as_the_same_bar() {
     // The 22 signs come before the l in Unicode, the order of glyphs that fit equally well.
     let (db, alike) = drawn_alike(('!'..='/').chain(':'..='@').chain(['l']), &stroke);
     let shape = Affine::scale(SIZE / 1000.0) * stroke;
-    let index = RetypeIndex::build_near(&db, [alike.clone()], &BTreeSet::new(), &[near_key(&shape).unwrap()]);
-    let shapes = [(shape, vec![near(&sans("Regular"), '|', Point::ORIGIN, 0.0)])];
-    let (lines, cut_short) = read(&shapes, &[index], &[(alike.id(), 3, 0.03)]);
-    assert_eq!((glyphs(&lines).as_str(), cut_short), ("l Regular", false));
+    let index = |work: u64| RetypeIndex::build_near(&db, [alike.clone()], &BTreeSet::new(), &[near_key(&shape).unwrap()]).with_near_work(work);
+    let signs = index(NEAR_WORK).near_matches(&shape, TOLERANCE);
+    assert_eq!(signs.iter().map(|m| m.ch).collect::<String>(), "!\"#$%&'()*+,-./:", "the sixteen matches leave the l out");
+    let other = |ch: char| near(&sans("Bold"), ch, Point::ORIGIN, 0.0);
+    // The matches of the bar, its glyph with comparisons left and with none, and whether their lack is reported. Fifteen
+    // matches are all there are in a font, and sixteen can leave others out.
+    let rows = [
+        (vec![other('|')], "l Regular", "| Bold", true),
+        (signs[..15].to_vec(), "! Regular", "! Regular", false),
+        (signs.clone(), "l Regular", "! Regular", false),
+        ([signs, vec![other('I')]].concat(), "l Regular", "I Bold", true),
+    ];
+    for (matches, left, none, reported) in rows {
+        for (work, text, reported) in [(NEAR_WORK, left, false), (0, none, reported)] {
+            let (lines, cut_short) = read(&[(shape.clone(), matches.clone())], &[index(work)], &[(alike.id(), 3, 0.03)]);
+            assert_eq!((glyphs(&lines).as_str(), cut_short), (text, reported), "{} matches, {work} comparisons", matches.len());
+        }
+    }
 }
 
 #[test]

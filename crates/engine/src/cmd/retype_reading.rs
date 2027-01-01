@@ -30,9 +30,12 @@ const MAX_OTHER_FACES: usize = 4;
 const MAX_FACE_CANDIDATES: usize = 64;
 
 /// Is the shape that `matches` are the near matches of a bar, a dot or another solid shape? Glyphs of
-/// many fonts look like it, so it does not tell which font it is set in. The closest glyph decides it.
+/// many fonts look like it, so it does not tell which font it is set in. The closest glyph decides it,
+/// upright or turned.
 pub(super) fn is_solid(matches: &[GlyphMatch]) -> bool {
-    matches.first().is_some_and(|m| !m.exact && m.contours == 1 && inks::is_solid_shape(&FontDb::global().outline_uncached(&m.face, m.gid)))
+    // An exact match comes before the near ones.
+    let closest = matches.iter().min_by(|a, b| b.exact.cmp(&a.exact).then(a.residual.total_cmp(&b.residual)));
+    closest.is_some_and(|m| !m.exact && m.contours == 1 && inks::is_solid_shape(&FontDb::global().outline_uncached(&m.face, m.gid)))
 }
 
 /// How many letters each font fits ([`super::face_votes`]).
@@ -262,10 +265,10 @@ impl<'a> Part<'a> {
         self.tolerance > 0.0 && self.is_looked_up_in(face) && self.indexes.iter().any(cut_short)
     }
 
-    /// The font most letters fit, when the part is a solid shape whose matches leave that font out: the
-    /// one it is looked up in to start a line.
+    /// The font most letters fit, when the part is a solid shape whose matches hold no glyph of that font or can
+    /// leave some of them out ([`Self::is_looked_up_in`]). The part is looked up in it to start a line.
     fn left_out(&self, votes: &Votes) -> Option<u32> {
-        votes.most.filter(|face| self.solid && self.matches.iter().all(|m| m.face.id() != *face))
+        votes.most.filter(|face| self.solid && self.is_looked_up_in(*face))
     }
 
     /// Is the part kept from starting a line in the font most letters fit for lack of comparisons? `line` is the line
@@ -406,11 +409,14 @@ impl<'a> Held<'a> {
     pub(super) fn start(&mut self, part: Part<'a>, choice: &Choice, slack: f64) -> Option<Line> {
         self.settle();
         let mut first = self.kept_off.take().unwrap_or_else(|| Compared::new(part));
-        let more: &[GlyphMatch] = match part.left_out(choice.votes) {
+        let looked_up = part.left_out(choice.votes);
+        let found: &[GlyphMatch] = match looked_up {
             Some(face) => first.in_face(face),
             None => &[],
         };
-        let matches: Vec<&GlyphMatch> = part.matches.iter().chain(more).collect();
+        // `found` holds the part's matches in that font too.
+        let others = part.matches.iter().filter(|m| Some(m.face.id()) != looked_up);
+        let matches: Vec<&GlyphMatch> = others.chain(found).collect();
         let m = choice.first_glyph(&part, &matches, slack)?;
         let own: Vec<GlyphMatch> = matches.iter().copied().filter(|c| c.face.id() == m.face.id()).cloned().collect();
         let line = new_line(part.pc, m, own, slack);
