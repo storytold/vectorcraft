@@ -78,7 +78,6 @@ fn hits_on(target: &Target, file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             continue;
         }
         let lists = lists(m, (test.open, test.close), &reads);
-        let protects = calls_of(m, (test.open, test.close), &protecting);
         for call in macro_calls(m, test.open, test.close).into_iter().filter(|call| is_assert_macro(&call.name)) {
             let operands = call.args.get(..guard_arg_count(&call.name)).unwrap_or_default();
             let (Some(&(from, _)), Some(&(_, to))) = (operands.first(), operands.last()) else { continue };
@@ -87,7 +86,8 @@ fn hits_on(target: &Target, file: &File, module_cfgs: &[String]) -> Vec<Hit> {
                 continue;
             }
             let compares = reads.iter().any(|&at| from <= at && at < to) || lists.iter().any(|&list| list_uses(m, list, (from, to)).next().is_some());
-            if compares && !protects.iter().any(|&at| at < call.at) && !has((test.open, call.at), PROTECTS) {
+            let protects = |part: &(usize, usize)| has(*part, PROTECTS) || !calls_of(m, *part, &protecting).is_empty();
+            if compares && !parts_that_run(m, (test.open, call.at)).iter().any(protects) {
                 let note = format!("{}! compares an access list that can hold entries of the folder", call.name);
                 hits.push(file.hit(call.at, Rule::InheritedAccess, &test.name, note));
             }
@@ -106,6 +106,28 @@ fn gives_text(m: &[u8], own: &Callable) -> bool {
 /// Where the functions `names` are called in the span.
 fn calls_of(m: &[u8], (from, to): (usize, usize), names: &BTreeSet<&str>) -> Vec<usize> {
     calls_at(m, from, to).into_iter().filter(|(_, name, method)| !method && names.contains(name.as_str())).map(|(at, ..)| at).collect()
+}
+
+/// The parts of `from..to` without the bodies of functions and of closures with a name that nothing else there
+/// names, so that they do not run before `to`.
+fn parts_that_run(m: &[u8], (from, to): (usize, usize)) -> Vec<(usize, usize)> {
+    // Its declaration is the one use of the name.
+    let is_idle = |own: &Callable| {
+        let uses = words(m, own.name.as_bytes(), from, to);
+        from < own.body.0 && own.body.1 < to && uses.into_iter().filter(|at| !(own.body.0..own.body.1).contains(at)).count() < 2
+    };
+    let mut idle: Vec<(usize, usize)> = callables(m).into_iter().filter(is_idle).map(|own| own.body).collect();
+    idle.sort_unstable();
+    let mut parts = vec![];
+    let mut start = from;
+    for (open, close) in idle {
+        if start < open {
+            parts.push((start, open));
+        }
+        start = start.max(close);
+    }
+    parts.push((start.min(to), to));
+    parts
 }
 
 /// Whether the name or the call at `at` gives the whole list: no method of [`PARTS`] is called on it.
@@ -224,6 +246,10 @@ mod tests {
             "        assert_eq!(access(&path), before);\n        make_private(&path);",
             "        #[cfg(unix)]\n        make_private(&path);\n        assert_eq!(access(&path), before);",
             "        #[cfg(unix)]\n        set_list(&path, \"D:P(A;;FA;;;OW)\");\n        assert_eq!(access(&path), before);",
+            // Nothing runs what protects the file.
+            "        let _later = || make_private(&path);\n        assert_eq!(access(&path), before);",
+            "        let _later = move || { set_list(&path, \"D:P(A;;FA;;;OW)\"); };\n        assert_eq!(access(&path), before);",
+            "        fn later(path: &Path) {\n            make_private(path);\n        }\n        assert_eq!(access(&path), before);",
             // The list goes through a second local.
             "        let own = access(&path);\n        let expected = &own;\n        assert_eq!(now, *expected);",
             "        assert_eq!(access(&path).trim().to_owned(), before);",
@@ -243,6 +269,9 @@ mod tests {
         for body in [
             "        make_private(&path);\n        let own = access(&path);\n        save(&path);\n        assert_eq!(access(&path), own);",
             "        set_list(&path, \"D:P(A;;FA;;;OW)\");\n        assert_eq!(access(&path), before);",
+            "        let protect = || make_private(&path);\n        protect();\n        assert_eq!(access(&path), before);",
+            "        with_folder(|| make_private(&path));\n        assert_eq!(access(&path), before);",
+            "        fn protect(path: &Path) {\n            make_private(path);\n        }\n        protect(&path);\n        assert_eq!(access(&path), before);",
             // One entry, and whether the list is protected.
             "        assert!(access(&path).contains(\"me:(F)\"));",
             "        assert_eq!(access(&path).contains(\"me:(F)\"), true);",

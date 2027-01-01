@@ -134,6 +134,8 @@ struct Push<'a> {
     span: (usize, usize),
     /// Where the `push` runs: the call of the closure it is in, or the `push` itself.
     call: usize,
+    /// The calls of the closures it is in, and the conditions around them.
+    calls: Vec<(usize, usize)>,
     /// From here on the path has the names, up to `scope`.
     done: usize,
     scope: usize,
@@ -644,6 +646,20 @@ impl Source<'_> {
         assignment_reaches(m, at, to, known).then_some((at, at))
     }
 
+    /// What the write at `at` in a closure depends on to run: the call `completion` and the conditions around it,
+    /// and the same for the calls of the closures between the two.
+    fn calls_to(&self, at: usize, completion: (usize, usize), known: &[usize], deferred: (&[(usize, usize, usize)], &[u8])) -> Vec<(usize, usize)> {
+        let between = deferred.0.iter().filter(|&&(_, body, until)| body <= at && at < until && until < completion.0);
+        let inner =
+            between.filter_map(|&(_, body, until)| self.assignment_completion(at, body, until, known, deferred)).filter(|&(call, _)| at < call);
+        let mut bound = vec![];
+        for (call, end) in std::iter::once(completion).chain(inner) {
+            bound.push((call, end - 1));
+            bound.extend(self.branch_gates(call));
+        }
+        bound
+    }
+
     /// Extend parameter values with active declarations and assignments in the body.
     fn binding_values(&self, open: usize, close: usize, mut out: Vec<Local>) -> Vec<Local> {
         let m = &self.m;
@@ -751,7 +767,8 @@ impl Source<'_> {
                     if deferred { self.assignment_completion(at, open, scope, &known, (&closures, &execution)) } else { Some((at, end)) };
                 let Some((call, done)) = completion else { continue };
                 if !pushes.iter().any(|other| other.span.0 == at && other.done == done) {
-                    pushes.push(Push { name, span: (at, end), call, done, scope });
+                    let calls = if deferred { self.calls_to(at, (call, done), &known, (&closures, &execution)) } else { vec![] };
+                    pushes.push(Push { name, span: (at, end), call, calls, done, scope });
                 }
             }
         }
@@ -786,20 +803,7 @@ impl Source<'_> {
                 }
                 value.bound.extend(self.branch_gates(at));
                 if end < completion.0 {
-                    value.bound.push((completion.0, completion.1 - 1));
-                    value.bound.extend(self.branch_gates(completion.0));
-                    // Nested calls inside an outer callback also contribute to the write.
-                    for &(_, body, until) in &closures {
-                        if body <= at
-                            && at < until
-                            && until < completion.0
-                            && let Some((call, end)) = self.assignment_completion(at, body, until, &known, (&closures, &execution))
-                            && at < call
-                        {
-                            value.bound.push((call, end - 1));
-                            value.bound.extend(self.branch_gates(call));
-                        }
-                    }
+                    value.bound.extend(self.calls_to(at, completion, &known, (&closures, &execution)));
                 }
                 let to = if active(at) { scope_end } else { previous.map_or(scope_end, |l| l.to.min(scope)) };
                 out.push(Local { name, body: (open, close), decl, from: completion.1, to, value });
@@ -839,10 +843,7 @@ impl Source<'_> {
         value.slash = true;
         value.bound.push(push.span);
         value.bound.extend(self.branch_gates(push.span.0));
-        if push.span.1 < push.call {
-            value.bound.push((push.call, push.done - 1));
-            value.bound.extend(self.branch_gates(push.call));
-        }
+        value.bound.extend(&push.calls);
         locals.push(Local { from: push.done, to: own.to.min(push.scope), value, ..own });
     }
 
@@ -1330,6 +1331,16 @@ mod tests {
         assert_eq!(in_order(set, "p.push(\"main/b.png\");"), [(6, "path-text")], "set, then pushed");
         assert_eq!(in_order("p.push(\"main/b.png\");", set), [], "pushed, then set");
         assert_eq!(in_order("let mut p = root.clone();", "p.push(\"main/b.png\");"), [], "a path of the closure");
+    }
+
+    /// A change of the `push` or of any call that runs it counts as a change of the hit.
+    #[test]
+    fn a_hit_depends_on_each_call_that_runs_the_push() {
+        let src = "#[test]\nfn t() {\n    let mut p = root.clone();\n    let mut outer = || {\n        let mut inner = ||\n            p.push(\"main/b.png\");\n        inner();\n    };\n    outer();\n    keep();\n    assert_eq!(link(&s), p.to_string_lossy());\n}\n";
+        let hits = lint_file("crates/x/src/tests.rs", src, &Ctx::default());
+        let hit = hits.iter().find(|hit| hit.rule == Rule::PathText).unwrap();
+        let counted: Vec<usize> = (4..12).filter(|&line| touches(hit, Some(&[line].into()))).collect();
+        assert_eq!(counted, [6, 7, 9, 11]);
     }
 
     /// Two paths of one `let`, and the text of the one with two names inside a longer condition.

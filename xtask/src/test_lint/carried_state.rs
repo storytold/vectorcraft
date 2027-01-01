@@ -24,8 +24,8 @@ use super::counted_rows::impl_head;
 use super::flow::{Span, callables, path_start, type_path};
 use super::loops::shipped;
 use super::{
-    File, MAX_FILE, blank, calls_at, cfg_expr_value, cfg_spans_of, crate_of, discover_path_overrides, is_ident, is_test_file, matching, module_cfgs,
-    parallel, read_small, skip_ws, with_root_routes, words,
+    File, MAX_FILE, blank, calls_at, cfg_expr_value, cfg_spans_of, crate_of, discover_path_overrides, enclosing_open, is_ident, is_test_file,
+    matching, module_cfgs, parallel, read_small, skip_ws, with_root_routes, words,
 };
 
 /// The file with [`CARRIERS`].
@@ -123,9 +123,11 @@ struct Static {
     line: usize,
     /// The line of the comment that says why it is not carried.
     note: Option<usize>,
+    /// The module or the function that it is declared in, or the whole file.
+    scope: Span,
 }
 
-/// A function: the index of its file and its index there.
+/// A function or a static: the index of its file and its index there.
 type Place = (usize, usize);
 
 impl<'a> Source<'a> {
@@ -151,15 +153,27 @@ impl<'a> Source<'a> {
         let mut statics = vec![];
         for (block, open, close) in blocks(&m) {
             let above_block = note_above(&lines, &notes, file.lines.of(block));
+            let scope = enclosing_open(&m, block).and_then(|open| Some((open, matching(&m, open)?))).unwrap_or((0, m.len()));
             for at in words(&m, b"static", open, close).into_iter().filter(|&at| m[at - 1] != b'\'') {
                 let from = skip_ws(&m, at + "static".len());
                 let name = m[from..close].iter().take_while(|&&c| is_ident(c)).count();
                 let line = file.lines.of(at);
                 let note = note_above(&lines, &notes, line).or(above_block);
-                statics.push(Static { name: String::from_utf8_lossy(&m[from..from + name]).into_owned(), line, note });
+                statics.push(Static { name: String::from_utf8_lossy(&m[from..from + name]).into_owned(), line, note, scope });
             }
         }
         Source { path, functions, statics, empty_notes: noted(false), notes, m }
+    }
+
+    /// The statics that the function with the body `body` names. Of two with one name, it is the one that is
+    /// declared nearest to the function.
+    fn named_in(&self, body: Span) -> impl Iterator<Item = usize> + '_ {
+        let holds = |outer: Span, inner: Span| outer.0 <= inner.0 && inner.1 <= outer.1;
+        let sees = move |own: &Static| holds(own.scope, body) || holds(body, own.scope);
+        let nearer = move |other: &Static, own: &Static| other.name == own.name && other.scope != own.scope && holds(own.scope, other.scope);
+        let named =
+            self.statics.iter().enumerate().filter(move |(_, own)| sees(own) && !words(&self.m, own.name.as_bytes(), body.0, body.1).is_empty());
+        named.filter(move |(_, own)| !self.statics.iter().any(|other| sees(other) && nearer(other, own))).map(|(at, _)| at)
     }
 
     /// The module with the name `name`: the file `name.rs`, or one in the folder `name`.
@@ -180,8 +194,29 @@ fn blocks(m: &[u8]) -> Vec<(usize, usize, usize)> {
 
 /// The line of `notes` among the comments and attributes directly above the line `line`.
 fn note_above(lines: &[&str], notes: &BTreeSet<usize>, line: usize) -> Option<usize> {
-    let above = |line: &usize| lines.get(line - 1).is_some_and(|text| text.starts_with("//") || text.starts_with("#["));
-    (1..line).rev().take_while(above).find(|line| notes.contains(line))
+    let starts = |line: &usize| lines.get(line - 1).is_some_and(|text| text.starts_with("#["));
+    let mut at = line;
+    while at > 1 {
+        at -= 1;
+        if notes.contains(&at) {
+            return Some(at);
+        }
+        let text = lines.get(at - 1)?;
+        if starts(&at) || text.starts_with("//") {
+            continue;
+        }
+        // The last line of an attribute that has several.
+        if !text.ends_with(']') {
+            return None;
+        }
+        let first = (1..at).rev().find(starts)?;
+        let attribute = lines.get(first - 1..at)?.concat();
+        if matching(attribute.as_bytes(), 1) != Some(attribute.len() - 1) {
+            return None;
+        }
+        at = first;
+    }
+    None
 }
 
 /// The functions of `sources` by their names.
@@ -228,8 +263,8 @@ fn called(sources: &[Source], named: &HashMap<&str, Vec<Place>>, from: Place, pa
 }
 
 /// The statics that the functions `start` name, also through [`STEPS`] calls that do not go to a function of
-/// `without`: the index of the file and the name.
-fn reached<'a>(sources: &'a [Source], named: &HashMap<&str, Vec<Place>>, start: &[Place], without: &[Place]) -> HashSet<(usize, &'a str)> {
+/// `without`: the index of the file and the index there.
+fn reached(sources: &[Source], named: &HashMap<&str, Vec<Place>>, start: &[Place], without: &[Place]) -> HashSet<Place> {
     let mut found = HashSet::new();
     let mut seen: HashSet<Place> = without.iter().copied().collect();
     let mut level = start.to_vec();
@@ -239,8 +274,7 @@ fn reached<'a>(sources: &'a [Source], named: &HashMap<&str, Vec<Place>>, start: 
         for &(file, function) in &level {
             let source = &sources[file];
             let (from, to) = source.functions[function].body;
-            let names = source.statics.iter().filter(|own| !words(&source.m, own.name.as_bytes(), from, to).is_empty());
-            found.extend(names.map(|own| (file, own.name.as_str())));
+            found.extend(source.named_in((from, to)).map(|own| (file, own)));
             for (at, name, _) in calls_at(&source.m, from, to).into_iter().filter(|(_, _, method)| !method) {
                 let path = String::from_utf8_lossy(&source.m[path_start(&source.m, at)..at]).into_owned() + &name;
                 next.extend(called(sources, named, (file, function), &path));
@@ -277,8 +311,8 @@ fn problems(texts: &[(String, String)], carriers: &[Carrier]) -> Vec<String> {
         let path = source.path;
         // The lines of the comments, each with whether a static needs it.
         let mut notes: BTreeMap<usize, bool> = source.notes.iter().map(|&line| (line, false)).collect();
-        for own in &source.statics {
-            let place = (file, own.name.as_str());
+        for (at, own) in source.statics.iter().enumerate() {
+            let place = (file, at);
             let what = match (read.contains(&place), set.contains(&place)) {
                 (true, true) => continue,
                 (true, false) => "is read for another thread and not set there",
@@ -396,6 +430,16 @@ mod tests {
         }
     }
 
+    /// A static in a module of the file has the name of the one that is carried.
+    #[test]
+    fn a_static_of_another_module_in_the_file_is_reported() {
+        let inner = "mod inner {\n    thread_local! {\n        static LOST: Cell<u64> = const { Cell::new(0) };\n    }\n    fn add() {\n        LOST.set(1);\n    }\n}\n";
+        let all = found(&[("crates/doc/src/lost.rs", &format!("{LOST}{inner}"))]);
+        let line = LOST.lines().count() + 3;
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[0].starts_with(&format!("crates/doc/src/lost.rs:{line}: [carried-state] `LOST` stays behind")), "{all:?}");
+    }
+
     #[test]
     fn the_reason_of_a_static_comes_before_the_one_of_its_block() {
         let text = "// Not carried: a cache.\nthread_local! {\n    // Not carried: a count.\n    static A: Cell<u8> = const { Cell::new(0) };\n}\n";
@@ -408,9 +452,12 @@ mod tests {
             "// Not carried: a cache.\nthread_local! {\n    static A: Cell<u8> = const { Cell::new(0) };\n    static B: Cell<u8> = const { Cell::new(0) };\n}\n",
             "thread_local! {\n    /// The last one.\n    // Not carried: a cache.\n    static A: Cell<Option<&'static str>> = const { Cell::new(None) };\n}\n",
             "// Not carried: a cache.\n#[rustfmt::skip]\nthread_local!(static A: Cell<u8> = const { Cell::new(0) });\n",
+            "// Not carried: a cache.\n#[cfg(any(\n    unix,\n    windows,\n))]\n// The last one.\nthread_local! {\n    static A: Cell<u8> = const { Cell::new(0) };\n}\n",
         ] {
             assert_eq!(in_file(text), Vec::<String>::new(), "{text}");
         }
+        let apart = "// Not carried: a cache.\n#[cfg(unix)]\n\nthread_local!(static A: Cell<u8> = const { Cell::new(0) });\n";
+        assert_eq!(in_file(apart).len(), 2, "a blank line ends the lines above the static");
         let second = "thread_local! {\n    // Not carried: a cache.\n    static A: Cell<u8> = const { Cell::new(0) };\n    static B: Cell<u8> = const { Cell::new(0) };\n}\n";
         let hits = in_file(second);
         assert_eq!(hits.len(), 1, "{hits:?}");
