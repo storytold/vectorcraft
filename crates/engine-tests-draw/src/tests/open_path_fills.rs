@@ -6,6 +6,7 @@ use craft_geom::{FillRule, PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, Node, NodeId, NodeKind, hit};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_render::{RenderOptions, Rendered, Renderer};
 
 use crate::cmd::clipboard::{Clipboard, art_resources};
@@ -639,10 +640,6 @@ const MIXED: &str = "M10 10 L40 10 L40 40 L10 40 Z M60 10 L90 10 L90 40";
 const IN_SQUARE: Point = Point::new(25.0, 25.0);
 const IN_CORNER: Point = Point::new(85.0, 20.0);
 
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 fn offset(by: f64) -> Effect {
     Effect { id: "path.offsetPath".into(), params: json!({"offset": by}), visible: true }
 }
@@ -876,9 +873,9 @@ fn expand_leaves_a_gradient_that_is_not_drawn() {
     run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
     set(&mut s, true);
     run(&mut s, "select.set", json!({"ids": [id.0]}));
-    let (before, steps) = (doc(&s).node(id).unwrap().clone(), undo_steps(&s));
+    let (before, steps) = (doc(&s).node(id).unwrap().clone(), undo_len(&s));
     assert!(s.execute("object.expand", &json!({})).is_err(), "nothing to expand");
-    assert_eq!((doc(&s).node(id).unwrap(), undo_steps(&s)), (&before, steps));
+    assert_eq!((doc(&s).node(id).unwrap(), undo_len(&s)), (&before, steps));
 }
 
 /// Expand makes art of a gradient where it is drawn, in the closed subpaths. The open ones stay a path
@@ -1057,9 +1054,9 @@ fn expand_appearance_leaves_an_open_path_that_draws_nothing() {
     own_effect(&mut s, id, offset(5.0));
     set(&mut s, true);
     run(&mut s, "select.set", json!({"ids": [id.0]}));
-    let (before, steps) = (doc(&s).node(id).unwrap().clone(), undo_steps(&s));
+    let (before, steps) = (doc(&s).node(id).unwrap().clone(), undo_len(&s));
     s.execute("effect.expandAppearance", &json!({})).ok();
-    assert_eq!((doc(&s).node(id).unwrap(), undo_steps(&s)), (&before, steps));
+    assert_eq!((doc(&s).node(id).unwrap(), undo_len(&s)), (&before, steps));
     // In a group with art that expands too.
     let rect = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 80, "width": 10, "height": 10}))["id"].as_u64().unwrap();
     own_effect(&mut s, NodeId(rect), offset(2.0));
@@ -1494,12 +1491,12 @@ fn expand_appearance_makes_no_image_of_a_hidden_fill() {
         assert!(shown, "{what}: the setting is off");
         set(&mut s, true);
         run(&mut s, "select.set", json!({"ids": [id.0]}));
-        let (before, steps) = (doc(&s).layers.clone(), undo_steps(&s));
+        let (before, steps) = (doc(&s).layers.clone(), undo_len(&s));
         assert!(s.execute("effect.expandAppearance", &json!({})).is_err(), "{what}: nothing to expand");
         // Object › Expand… breaks the link of an instance without effects of its own and expands the blend.
         let live = what.contains("around a symbol") || what.contains("blend");
         assert_eq!(crate::cmd::expand::has_expandable(&s), live, "{what}: Object › Expand…");
-        assert_eq!((undo_steps(&s), doc(&s).images.len()), (steps, 0), "{what}");
+        assert_eq!((undo_len(&s), doc(&s).images.len()), (steps, 0), "{what}");
         assert!(doc(&s).layers == before, "{what}: the art is as it was");
     }
 }
@@ -1849,9 +1846,9 @@ fn expand_appearance_leaves_a_path_whose_pattern_cannot_be_placed() {
     .unwrap();
     set(&mut s, true);
     run(&mut s, "select.set", json!({"ids": [bent.0]}));
-    let (before, steps) = (doc(&s).node(bent).unwrap().clone(), undo_steps(&s));
+    let (before, steps) = (doc(&s).node(bent).unwrap().clone(), undo_len(&s));
     s.execute("effect.expandAppearance", &json!({})).ok();
-    assert_eq!((doc(&s).node(bent).unwrap(), undo_steps(&s)), (&before, steps));
+    assert_eq!((doc(&s).node(bent).unwrap(), undo_len(&s)), (&before, steps));
 }
 
 /// A plug-in that paints its own pieces does not run on a fill without paint, so a pattern whose tile
@@ -1925,10 +1922,10 @@ fn rasterize_leaves_a_path_that_draws_nothing() {
     let bent = filled(&mut s, BENT);
     let square = filled(&mut s, "M10 60 L30 60 L30 80 L10 80 Z");
     set(&mut s, true);
-    let (before, steps) = (doc(&s).node(bent).unwrap().clone(), undo_steps(&s));
+    let (before, steps) = (doc(&s).node(bent).unwrap().clone(), undo_len(&s));
     run(&mut s, "select.set", json!({"ids": [bent.0]}));
     assert!(s.execute("object.rasterize", &json!({"background": "transparent"})).is_err());
-    assert_eq!((doc(&s).node(bent).unwrap(), undo_steps(&s)), (&before, steps));
+    assert_eq!((doc(&s).node(bent).unwrap(), undo_len(&s)), (&before, steps));
     on(&mut s, "object.rasterize", &[bent, square], json!({"background": "transparent"}));
     assert_eq!((doc(&s).node(bent), images(&s)), (Some(&before), 1), "the square alone");
     on(&mut s, "object.rasterize", &[bent], json!({"background": "white"}));

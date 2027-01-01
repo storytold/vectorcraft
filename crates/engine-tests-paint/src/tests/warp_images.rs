@@ -4,14 +4,9 @@ use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::live::{WarpNet, WarpStyle, uses_net, warp_version};
 use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_engine_test_support::session;
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 /// The box of the image [`quarters`] places.
 const FRAME: Rect = Rect::new(100.0, 100.0, 180.0, 180.0);

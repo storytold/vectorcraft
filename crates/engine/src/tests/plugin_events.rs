@@ -6,11 +6,8 @@ use serde_json::{Value, json};
 use vectorcraft_plugins::LogLevel;
 use vectorcraft_plugins::wat as tpl;
 
+use crate::tests::calls::run;
 use crate::*;
-
-fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
-    s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
-}
 
 /// A session that holds [`crate::plugin_events::hold_event_plugins`] while it lives.
 struct Held {

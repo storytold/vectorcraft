@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{CharStyle, CompositeFont, Document, NodeKind, TextObject};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::cmd::clipboard::Clipboard;
 use crate::*;
@@ -24,10 +25,6 @@ fn text(s: &mut Session, text: &str) -> NodeId {
 fn text_of(s: &Session, id: NodeId) -> TextObject {
     let NodeKind::Text(t) = &doc(s).node(id).unwrap().kind else { panic!("not type") };
     (**t).clone()
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
 }
 
 /// Copies the whole text of `id`, as Copy in the Type tool does.
@@ -208,7 +205,7 @@ fn characters_from_another_document_bring_each_kind_of_resource() {
             s.execute("file.close", &json!({"index": 0})).unwrap();
             assert_eq!(s.documents().len(), 1, "{at}");
             assert!(!held(doc(&s)), "{at}: the document starts without it");
-            let steps = undo_steps(&s);
+            let steps = undo_len(&s);
             if scripted {
                 script(&mut s, "app.activeDocument.textFrames[0].textRange.select(); app.paste();");
             } else {
@@ -219,7 +216,7 @@ fn characters_from_another_document_bring_each_kind_of_resource() {
             assert_eq!(pasted.plain_text(), copied, "{at}");
             assert!(held(doc(&s)), "{at}: the document gets it");
             assert!(used(&pasted), "{at}: the text is linked to it");
-            assert_eq!(undo_steps(&s), steps + 1, "{at}");
+            assert_eq!(undo_len(&s), steps + 1, "{at}");
             s.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(text_of(&s, into).plain_text(), "ab", "{at}");
             assert!(!held(doc(&s)), "{at}: Undo takes it back");
@@ -378,11 +375,11 @@ fn the_document_the_characters_come_from_gets_only_what_it_lost() {
     let from = accented(&mut s, 40);
     copy_type(&mut s, from);
     assert!(!s.clipboard.type_brings_resources(s.doc().unwrap()));
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let styles = doc(&s).char_styles.clone();
     let v = paste_over(&mut s, from);
     assert_eq!((&v["added"], &v["caret"]), (&json!(0), &json!(2)), "{v}");
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert_eq!(doc(&s).char_styles, styles);
     s.execute("charStyle.delete", &json!({"name": "Accent"})).unwrap();
     assert!(s.clipboard.type_brings_resources(s.doc().unwrap()));
@@ -410,13 +407,13 @@ fn each_resource_the_document_lost_since_the_copy_comes_back() {
         delete(&mut s);
         assert!(!held(doc(&s)) && !used(&text_of(&s, into)), "{kind}: the document starts without it");
         run(&mut s, "select.none", json!({}));
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         script(&mut s, "app.activeDocument.textFrames[0].textRange.select(); app.paste();");
         let pasted = text_of(&s, into);
         assert_eq!(pasted.plain_text(), copied, "{kind}");
         assert!(held(doc(&s)), "{kind}: the document gets it back");
         assert!(used(&pasted), "{kind}: the text is linked to it");
-        assert_eq!(undo_steps(&s), steps + 1, "{kind}");
+        assert_eq!(undo_len(&s), steps + 1, "{kind}");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(text_of(&s, into).plain_text(), "ab", "{kind}");
         assert!(!held(doc(&s)), "{kind}: Undo takes it back");
@@ -621,7 +618,7 @@ fn the_caret_follows_a_paste_that_flows_into_the_next_frame() {
     let (a, b) = threaded(&mut s);
     let story = |s: &Session| text_of(s, a).plain_text() + &text_of(s, b).plain_text();
     let (was, first) = (story(&s), text_of(&s, a).plain_text().len());
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     run(&mut s, "select.set", json!({"ids": [a.0]}));
     s.select_tool("type", ViewInfo::default()).unwrap();
     s.set_tool_option("textSelection", &json!({"editing": a.0, "anchor": first, "caret": first}));
@@ -641,7 +638,7 @@ fn the_caret_follows_a_paste_that_flows_into_the_next_frame() {
     s.tool_text("!", ViewInfo::default()).unwrap();
     s.keep_typing().unwrap();
     assert_eq!(story(&s), [&was[..first], "understanding !", &was[first..]].concat());
-    assert_eq!(undo_steps(&s), steps + 2);
+    assert_eq!(undo_len(&s), steps + 2);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(story(&s), pasted);
     // Undo of the paste puts the edit back where it was, and Redo moves it on again.
@@ -782,11 +779,11 @@ fn a_paste_that_changes_nothing_makes_no_step_with_clear() {
     run(&mut s, "text.editRange", json!({"id": empty.0, "start": 0, "end": 1, "insert": ""}));
     copy_type(&mut s, from);
     let mut paste = |clear: &[NodeId]| {
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let end = text_of(&s, a).plain_text().len();
         run(&mut s, "text.paste", json!({"id": a.0, "start": 0, "end": end, "clear": clear.iter().map(|id| id.0).collect::<Vec<_>>()}));
         assert_eq!(text_of(&s, a).plain_text() + &text_of(&s, b).plain_text(), story);
-        undo_steps(&s) - steps
+        undo_len(&s) - steps
     };
     // The first paste may give the story the copied type's formatting.
     paste(&[b]);
@@ -824,15 +821,15 @@ fn text_paste_clears_other_type_and_refuses_other_clipboards() {
     copy_type(&mut s, from);
     new_doc(&mut s);
     let (into, other) = (text(&mut s, "ab"), text(&mut s, "cd"));
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     s.execute("text.paste", &json!({"id": into.0, "start": 1, "end": 2, "clear": [other.0]})).unwrap();
     assert_eq!((text_of(&s, into).plain_text(), text_of(&s, other).plain_text()), ("aHi".to_string(), String::new()));
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     s.execute("select.set", &json!({"ids": [into.0]})).unwrap();
     s.execute("edit.copy", &json!({})).unwrap();
     let before = text_of(&s, into);
     let e = s.execute("text.paste", &json!({"id": into.0, "start": 0, "end": 0})).unwrap_err().to_string();
     assert!(e.contains("no characters copied from type"), "{e}");
     assert_eq!(text_of(&s, into), before);
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 }

@@ -281,7 +281,8 @@ fn can_give(text: &str, message: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{finish, git};
+    use super::super::finish;
+    use super::super::testing::changed_repo;
     use super::{can_give, since};
 
     const APP: &str = "crates/app/src/lib.rs";
@@ -293,22 +294,8 @@ mod tests {
 
     /// The lines of the hits in the tests, when the change replaces the files `base` with `work`.
     fn hits(base: &[(&str, &str)], work: &[(&str, &str)]) -> Vec<usize> {
-        let repo = tempfile::Builder::new().prefix("test-lint-removed-message-").tempdir().unwrap();
+        let (repo, tree) = changed_repo(base, work);
         let root = repo.path();
-        let write = |files: &[(&str, &str)]| {
-            for (path, text) in files {
-                std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
-                std::fs::write(root.join(path), text).unwrap();
-            }
-        };
-        git(root, &["init", "--quiet"]).unwrap();
-        write(base);
-        git(root, &["add", "-A"]).unwrap();
-        let tree = git(root, &["write-tree"]).unwrap();
-        for (path, _) in base {
-            std::fs::remove_file(root.join(path)).unwrap();
-        }
-        write(work);
         let found = since(root, &tree, &crate::repo_files(root).unwrap()).unwrap();
         if !found.is_empty() {
             let failed = finish(&found, 0, 1, "main").unwrap_err();

@@ -7,6 +7,7 @@ use vectorcraft_doc::{NodeId, NodeKind, TextObject, TextRun};
 
 use super::{COMMAND as C, Options, apply, edits, number_spans, placeholder_spans, sequence};
 use crate::Session;
+use crate::tests::calls::undo_len;
 
 fn session() -> Session {
     let mut s = Session::new();
@@ -23,10 +24,6 @@ fn plain(s: &Session, id: NodeId) -> String {
         NodeKind::Text(t) => t.plain_text(),
         _ => panic!("not text"),
     }
-}
-
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn seq(p: Value, count: usize) -> Vec<String> {
@@ -89,9 +86,9 @@ fn threaded_type_is_refused() {
     let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
     s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
     s.execute("text.thread.create", &json!({})).unwrap();
-    let n = steps(&s);
+    let n = undo_len(&s);
     assert!(s.execute(C, &json!({"ids": [a, b]})).is_err());
-    assert_eq!((plain(&s, NodeId(a)), steps(&s)), ("1 2 3".to_string(), n));
+    assert_eq!((plain(&s, NodeId(a)), undo_len(&s)), ("1 2 3".to_string(), n));
 }
 
 /// Replacing numbers or placeholders skips threaded type that holds none, as it skips other type.
@@ -111,14 +108,14 @@ fn threaded_type_with_nothing_to_replace_is_skipped() {
     assert_eq!(super::threads::story_builds() - builds, 1, "selected frames of one story share its match check");
     assert_eq!(out["count"], json!(1));
     assert_eq!((plain(&s, NodeId(a)), plain(&s, seat)), ("a b c".to_string(), "Seat 4".to_string()));
-    let n = steps(&s);
+    let n = undo_len(&s);
     let scans = super::threads::thread_scans();
     let builds = super::threads::story_builds();
     assert!(s.execute(C, &json!({"ids": [a, b], "replace": "placeholder"})).is_ok(), "no placeholder in the story");
     assert_eq!(super::threads::thread_scans() - scans, 1, "one thread index");
     assert_eq!(super::threads::story_builds() - builds, 1, "selected frames of one story share its match check");
     assert!(s.execute(C, &json!({"ids": [a, b]})).is_err(), "the whole text of threaded type is still refused");
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
 }
 
 /// A placeholder in a threaded story is refused even when no one frame holds all of it.
@@ -134,9 +131,9 @@ fn threaded_type_whose_story_holds_a_placeholder_is_refused() {
     let second = plain(&s, NodeId(b));
     assert!(!first.contains("{%n}"), "the selected frame alone has no placeholder");
     assert!((first + &second).contains("{%n}"), "the story contains the placeholder in thread order");
-    let n = steps(&s);
+    let n = undo_len(&s);
     assert!(s.execute(C, &json!({"ids": [a], "replace": "placeholder"})).is_err());
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
 }
 
 #[test]
@@ -150,11 +147,11 @@ fn the_spans_find_numbers_and_placeholders() {
 fn the_whole_text_gets_numbered_in_stacking_order_as_one_step() {
     let mut s = session();
     let ids: Vec<NodeId> = (0..3).map(|i| text_at(&mut s, 40.0, 100.0 + 40.0 * f64::from(i), "x")).collect();
-    let n = steps(&s);
+    let n = undo_len(&s);
     let out = s.execute(C, &json!({"ids": [ids[2].0, ids[0].0, ids[1].0], "start": 7})).unwrap();
     assert_eq!(out["count"], json!(3));
     assert_eq!(ids.iter().map(|id| plain(&s, *id)).collect::<Vec<_>>(), ["7", "8", "9"], "from the back");
-    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(undo_len(&s), n + 1, "one undo step");
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(ids.iter().all(|id| plain(&s, *id) == "x"), "undone");
 }
@@ -294,17 +291,17 @@ fn too_many_matches_in_one_run_are_refused() {
     let mut unchanged = session();
     let text = vec!["1"; super::MAX_MATCHES + 1].join(" ");
     let id = text_at(&mut unchanged, 40.0, 100.0, &text);
-    let before = steps(&unchanged);
+    let before = undo_len(&unchanged);
     let out = unchanged.execute(C, &json!({"ids": [id.0], "start": 1, "replace": "numbers"})).unwrap();
     assert_eq!(out["count"], 0);
     assert_eq!(plain(&unchanged, id), text);
-    assert_eq!(steps(&unchanged), before);
+    assert_eq!(undo_len(&unchanged), before);
 
     let mut s = session();
     let a = text_at(&mut s, 40.0, 100.0, &"{%n}".repeat(super::MAX_MATCHES + 1));
-    let n = steps(&s);
+    let n = undo_len(&s);
     assert!(s.execute(C, &json!({"ids": [a.0], "replace": "placeholder"})).is_err());
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
     // Whole texts are not matches: the object limit covers them.
     s.execute("edit.undo", &json!({})).unwrap();
     text_at(&mut s, 40.0, 140.0, "x");
@@ -365,9 +362,9 @@ fn rows_are_found_among_the_type_that_gets_numbers() {
 fn a_run_that_changes_nothing_makes_no_step_and_bad_params_fail() {
     let mut s = session();
     let a = text_at(&mut s, 40.0, 100.0, "1");
-    let n = steps(&s);
+    let n = undo_len(&s);
     assert_eq!(s.execute(C, &json!({"ids": [a.0]})).unwrap()["count"], json!(0));
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
     for p in [
         json!({"ids": [a.0], "start": "one"}),
         json!({"ids": [a.0], "step": 1e13}),
@@ -379,7 +376,7 @@ fn a_run_that_changes_nothing_makes_no_step_and_bad_params_fail() {
     ] {
         assert!(s.execute(C, &p).is_err(), "{p} fails");
     }
-    assert_eq!((plain(&s, a), steps(&s)), ("1".to_string(), n));
+    assert_eq!((plain(&s, a), undo_len(&s)), ("1".to_string(), n));
 }
 
 #[test]

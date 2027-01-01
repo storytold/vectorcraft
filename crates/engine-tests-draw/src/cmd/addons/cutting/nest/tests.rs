@@ -3,12 +3,7 @@
 use crate::*;
 use craft_geom::Rect;
 use serde_json::{Value, json};
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
+use vectorcraft_engine_test_support::{calls::undo_len, session};
 
 fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap()["id"].as_u64().unwrap())
@@ -22,10 +17,6 @@ fn select(s: &mut Session, ids: &[NodeId]) {
     s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
 }
 
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 fn overlap(a: Rect, b: Rect) -> bool {
     a.x0 < b.x1 - 1e-9 && b.x0 < a.x1 - 1e-9 && a.y0 < b.y1 - 1e-9 && b.y0 < a.y1 - 1e-9
 }
@@ -35,9 +26,9 @@ fn selected_objects_are_nested_on_the_artboard_as_one_undo_step() {
     let mut s = session();
     let ids: Vec<NodeId> = (0..6).map(|i| rect(&mut s, 900.0 + 300.0 * i as f64, 700.0, 150.0, 100.0 + 10.0 * i as f64)).collect();
     select(&mut s, &ids);
-    let n = steps(&s);
+    let n = undo_len(&s);
     let r = s.execute("addon.cutting.nest", &json!({"margin": 10, "spacing": 5, "usePreviewBounds": false})).unwrap();
-    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(undo_len(&s), n + 1, "one undo step");
     assert_eq!(r["placed"], json!(6));
     assert_eq!(r["unplaced"], json!([]));
     let boxes: Vec<Rect> = ids.iter().map(|id| bounds(&s, *id)).collect();
@@ -238,10 +229,10 @@ fn a_selection_already_nested_adds_no_undo_step() {
     let mut s = session();
     let a = rect(&mut s, 18.0, 18.0, 100.0, 100.0);
     select(&mut s, &[a]);
-    let n = steps(&s);
+    let n = undo_len(&s);
     let r = s.execute("addon.cutting.nest", &json!({"usePreviewBounds": false})).unwrap();
     assert_eq!(r["placed"], json!(1));
-    assert_eq!(steps(&s), n, "nothing moved");
+    assert_eq!(undo_len(&s), n, "nothing moved");
 }
 
 #[test]
@@ -249,7 +240,7 @@ fn bad_params_are_refused_and_change_nothing() {
     let mut s = session();
     let a = rect(&mut s, 900.0, 0.0, 100.0, 100.0);
     select(&mut s, &[a]);
-    let n = steps(&s);
+    let n = undo_len(&s);
     let bad: [(Value, &str); _] = [
         (json!({"rotate": 1}), "`rotate` must be true or false"),
         (json!({"width": -1}), "`width` must be from 0"),
@@ -270,7 +261,7 @@ fn bad_params_are_refused_and_change_nothing() {
     assert!(e.contains("no selected object fits"), "{e}");
     let e = s.execute("addon.cutting.nest", &json!({"patterns": "no"})).unwrap_err().to_string();
     assert!(e.contains("`patterns` must be true or false"), "{e}");
-    assert_eq!(steps(&s), n, "a refused run changes nothing");
+    assert_eq!(undo_len(&s), n, "a refused run changes nothing");
     assert_eq!(bounds(&s, a), Rect::new(900.0, 0.0, 1000.0, 100.0));
 }
 
@@ -297,9 +288,9 @@ fn rotate_turns_objects_a_quarter_to_fit_the_sheet() {
     s.execute("edit.undo", &json!({})).unwrap();
     let mut p = p;
     p["rotate"] = json!(true);
-    let n = steps(&s);
+    let n = undo_len(&s);
     let r = s.execute("addon.cutting.nest", &p).unwrap();
-    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(undo_len(&s), n + 1, "one undo step");
     assert_eq!((r["placed"].clone(), r["unplaced"].clone(), r["rotated"].clone()), (json!(2), json!([]), json!([long.0])));
     assert_eq!(bounds(&s, long), Rect::new(0.0, 0.0, 100.0, 400.0), "turned and at the corner");
     // The 50 × 40 object stays as it is: turned, its bottom edge would be lower.

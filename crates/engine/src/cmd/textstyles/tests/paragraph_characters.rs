@@ -2,6 +2,7 @@
 //! `[Normal Character Style]`, under a character's own style and its overrides.
 
 use super::*;
+use crate::tests::calls::undo_len;
 
 /// Each run of type object `id`: its text, size and tracking.
 fn looks(s: &Session, id: u64) -> Vec<(String, f64, f64)> {
@@ -16,10 +17,6 @@ fn look(runs: &[(&str, f64, f64)]) -> Vec<(String, f64, f64)> {
 /// The character attributes paragraph style `name` gives.
 fn given(s: &Session, name: &str) -> Value {
     s.doc().unwrap().doc.para_styles.iter().find(|d| d.name == name).map(|d| json!(d.char_attrs)).unwrap_or_default()
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// "One" in character style Emphasis (tracking 50), "Two" set in 30 pt, and "Three", with

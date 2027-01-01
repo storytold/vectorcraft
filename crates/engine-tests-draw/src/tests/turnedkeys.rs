@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::hit::drawn_object;
 use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -20,10 +21,6 @@ include!("../../../engine/src/tests/support/turnedkeys.rs");
 
 fn stored(s: &Session, id: NodeId) -> Node {
     s.doc().unwrap().doc.node(id).unwrap().clone()
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// Direct-selects the anchors `anchors` of each path.
@@ -43,10 +40,10 @@ fn an_edge_of_a_quarter_turned_key_moves_as_far_as_the_drag() {
     // The stored right edge, anchors 1 and 2, is drawn as the bottom one.
     assert_at(&[at[1], at[2]], &[Point::new(260.0, 280.0), Point::new(240.0, 280.0)], "the drawn edge");
     pick(&mut s, &[(bar, &[1, 2])]);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     s.execute("path.moveAnchors", &json!({"dx": 0, "dy": 30, "drawn": true})).unwrap();
     assert_at(&drawn(&s, bar), &with_moved(&at, &[1, 2], (0.0, 30.0)), "the edge follows and the rest stays");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(stored(&s, bar), before, "one undo step");
     // The stored coordinates: 30 pt right there is 30 pt down on the canvas, about the new center.
@@ -78,11 +75,11 @@ fn one_offset_moves_anchors_of_keys_placed_in_different_ways() {
     let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
     let (at, plain_at) = (drawn(&s, bar), drawn(&s, plain));
     pick(&mut s, &[(bar, &[1, 2]), (plain, &[2])]);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     s.execute("path.moveAnchors", &json!({"dx": 0, "dy": 24, "drawn": true})).unwrap();
     assert_at(&drawn(&s, bar), &with_moved(&at, &[1, 2], (0.0, 24.0)), "the turned key");
     assert_at(&drawn(&s, plain), &with_moved(&plain_at, &[2], (0.0, 24.0)), "the path outside the blend");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_at(&drawn(&s, bar), &at, "undone with the other");
     assert_at(&drawn(&s, plain), &plain_at, "undone with the other");
@@ -227,7 +224,7 @@ fn mesh_lines_of_a_turned_key_leave_its_corners_in_place() {
     }
     let corners = points(&s);
     assert_eq!(corners.len(), 4);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let added = s.execute("object.mesh.addLine", &json!({"id": mesh.0, "x": 310, "y": 250, "tolerance": 0.5})).unwrap();
     assert_eq!(added["index"], json!(3));
     let now = points(&s);
@@ -235,7 +232,7 @@ fn mesh_lines_of_a_turned_key_leave_its_corners_in_place() {
     assert_at(&[now[0], now[1], now[4], now[5]], &corners, "with the line");
     s.execute("object.mesh.deletePoint", &json!({"id": mesh.0, "index": 3})).unwrap();
     assert_at(&points(&s), &corners, "without it");
-    assert_eq!(undo_steps(&s), steps + 2);
+    assert_eq!(undo_len(&s), steps + 2);
 }
 
 /// The points and handles of a warp in a turned key, sent to where they are drawn, leave the warp
@@ -246,19 +243,19 @@ fn a_warp_point_of_a_turned_key_sent_where_it_is_leaves_the_warp() {
     let bar = quarter_turned_bar(&mut s);
     s.execute("select.set", &json!({"ids": [bar.0]})).unwrap();
     let warp = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 37})).unwrap());
-    let (before, steps) = (stored(&s, warp), undo_steps(&s));
+    let (before, steps) = (stored(&s, warp), undo_len(&s));
     let place = vectorcraft_doc::hit::drawn_transform(&s.doc().unwrap().doc, warp);
     assert_ne!(place, craft_geom::Affine::IDENTITY);
     let grid = vectorcraft_doc::live::warp_grid(&before).unwrap();
     for (index, pt) in grid.points.iter().enumerate() {
         let at = place * pt.p;
         s.execute("object.mesh.movePoint", &json!({"id": warp.0, "index": index, "x": at.x, "y": at.y, "drawn": true})).unwrap();
-        assert_eq!((stored(&s, warp), undo_steps(&s)), (before.clone(), steps), "point {index}");
+        assert_eq!((stored(&s, warp), undo_len(&s)), (before.clone(), steps), "point {index}");
         for (handle, v) in pt.handles.iter().enumerate() {
             let end = place * (pt.p + *v);
             let p = json!({"id": warp.0, "index": index, "handle": handle, "x": end.x, "y": end.y, "drawn": true});
             s.execute("object.mesh.movePoint", &p).unwrap();
-            assert_eq!((stored(&s, warp), undo_steps(&s)), (before.clone(), steps), "point {index}, handle {handle}");
+            assert_eq!((stored(&s, warp), undo_len(&s)), (before.clone(), steps), "point {index}, handle {handle}");
         }
     }
 }
@@ -296,7 +293,7 @@ fn outline_points(s: &Session, id: NodeId) -> Vec<Point> {
 fn outline_anchors_of_a_turned_key_land_where_they_are_sent() {
     let mut s = session();
     let e = quarter_turned_top_object(&mut s);
-    let (at, steps) = (outline_points(&s, e), undo_steps(&s));
+    let (at, steps) = (outline_points(&s, e), undo_len(&s));
     let to = at[2] + craft_geom::Vec2::new(0.0, 14.0);
     s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 2, "x": to.x, "y": to.y, "drawn": true})).unwrap();
     let at = with_moved(&at, &[2], (0.0, 14.0));
@@ -312,7 +309,7 @@ fn outline_anchors_of_a_turned_key_land_where_they_are_sent() {
     s.execute("object.mesh.movePoints", &json!({"items": items, "dx": 0, "dy": 11, "drawn": true})).unwrap();
     let at = with_moved(&at, &[2, 3], (0.0, 11.0));
     assert_at(&outline_points(&s, e), &at, "several anchors");
-    assert_eq!(undo_steps(&s), steps + 3);
+    assert_eq!(undo_len(&s), steps + 3);
 
     let before = stored(&s, e);
     let first = |n: &Node| vectorcraft_doc::live::envelope_outline(n).unwrap().subpaths[0].anchors[0].p;
@@ -330,12 +327,12 @@ fn an_outline_anchor_of_a_turned_key_sent_where_it_is_changes_nothing() {
     let points = json!([0, 1, 2, 3, 4]);
     s.execute("object.mesh.movePoints", &json!({"id": e.0, "points": points, "dx": 0.1234567, "dy": 0.7654321})).unwrap();
     s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 2, "x": 291.37, "y": 236.91})).unwrap();
-    let (before, steps) = (stored(&s, e), undo_steps(&s));
+    let (before, steps) = (stored(&s, e), undo_len(&s));
     for (index, (.., a)) in drawn_outline(&s, e).anchors().enumerate() {
         for (handle, at) in [(None, a.p), (Some(0), a.h_out), (Some(1), a.h_in)] {
             let p = json!({"id": e.0, "index": index, "handle": handle, "x": at.x, "y": at.y, "drawn": true});
             s.execute("object.mesh.movePoint", &p).unwrap();
-            assert_eq!((stored(&s, e), undo_steps(&s)), (before.clone(), steps), "anchor {index}, handle {handle:?}");
+            assert_eq!((stored(&s, e), undo_len(&s)), (before.clone(), steps), "anchor {index}, handle {handle:?}");
         }
     }
 }
@@ -348,19 +345,19 @@ fn removing_outline_anchors_of_a_turned_key_leaves_the_others_in_place() {
         let mut s = session();
         let e = quarter_turned_top_object(&mut s);
         let path = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
-        let (at, steps) = (outline_points(&s, e), undo_steps(&s));
+        let (at, steps) = (outline_points(&s, e), undo_len(&s));
         if how == "object.mesh.deletePoint" {
             for index in [3, 2] {
                 s.execute(how, &json!({"id": e.0, "index": index})).unwrap();
             }
-            assert_eq!(undo_steps(&s), steps + 2);
+            assert_eq!(undo_len(&s), steps + 2);
         } else {
             s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
             if how != "edit.clear" {
                 pick(&mut s, &[(path, &[0])]);
             }
             s.execute("edit.clear", &json!({"points": [{"id": e.0, "points": [2, 3]}]})).unwrap();
-            assert_eq!(undo_steps(&s), steps + 1, "{how}");
+            assert_eq!(undo_len(&s), steps + 1, "{how}");
         }
         assert_at(&outline_points(&s, e), &[at[0], at[1], at[4]], how);
     }
@@ -381,11 +378,11 @@ fn direct_selection_drags_outline_anchors_of_a_turned_key_where_they_are_drawn()
             s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
         }
     };
-    let (at, steps) = (outline_points(&s, e), undo_steps(&s));
+    let (at, steps) = (outline_points(&s, e), undo_len(&s));
     drag(&mut s, at[2], at[2] + craft_geom::Vec2::new(0.0, 23.0));
     let at = with_moved(&at, &[2], (0.0, 23.0));
     assert_at(&outline_points(&s, e), &at, "the dragged anchor");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     for (anchor, shift) in [(0, false), (4, true)] {
         for kind in [PointerKind::Down, PointerKind::Up] {
             let mut ev = PointerEvent::new(kind, at[anchor].x, at[anchor].y);
@@ -395,7 +392,7 @@ fn direct_selection_drags_outline_anchors_of_a_turned_key_where_they_are_drawn()
     }
     let picked: Vec<_> = s.tool_mesh_points().into_iter().flat_map(|points| points.iter().copied()).collect();
     assert_eq!(picked, [(e, 0), (e, 4)]);
-    assert_eq!(undo_steps(&s), steps + 1, "clicks move nothing");
+    assert_eq!(undo_len(&s), steps + 1, "clicks move nothing");
 }
 
 /// The pattern tiles of an object inside a turned key move with it on the canvas.
@@ -546,7 +543,7 @@ fn removing_an_anchor_of_a_turned_key_leaves_the_others_in_place() {
         let mut left = drawn(&s, bar);
         left.remove(1);
         pick(&mut s, &[(bar, &[1])]);
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let mut p = params;
         if command != "path.removeAnchors" && command != "path.deleteAnchors" {
             p["id"] = json!(bar.0);
@@ -555,7 +552,7 @@ fn removing_an_anchor_of_a_turned_key_leaves_the_others_in_place() {
         let now = drawn(&s, bar);
         assert_eq!((left.len(), now.len()), (3, 3), "{command}");
         assert!(left.iter().all(|p| now.iter().any(|q| p.distance(*q) < 1e-6)), "{command}: {now:?}, not {left:?}");
-        assert_eq!(undo_steps(&s), steps + 1, "{command}");
+        assert_eq!(undo_len(&s), steps + 1, "{command}");
     }
 }
 
@@ -580,14 +577,14 @@ fn a_join_connects_a_turned_key_where_it_is_drawn() {
         ([tail, line], Some(["first", "last"]), up),
         ([tail, line], None, up),
     ] {
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let mut p = json!({"ids": [ids[0].0, ids[1].0]});
         if let Some(ends) = ends {
             p["ends"] = json!(ends);
         }
         s.execute("path.join", &p).unwrap();
         assert_at(&drawn(&s, ids[0]), &want, &format!("{p}"));
-        assert_eq!(undo_steps(&s), steps + 1);
+        assert_eq!(undo_len(&s), steps + 1);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!((stored(&s, line), stored(&s, tail)), before, "one undo step");
     }
@@ -618,9 +615,9 @@ fn a_line_or_arc_joins_no_path_of_a_turned_key() {
         if command != "shape.threePointArc" {
             let mut named = params.clone();
             named["joinStart"] = json!({"id": line.0, "end": "start"});
-            let steps = undo_steps(&s);
+            let steps = undo_len(&s);
             assert!(s.execute(command, &named).is_err(), "{command}");
-            assert_eq!((stored(&s, line), undo_steps(&s)), (before.clone(), steps), "{command}");
+            assert_eq!((stored(&s, line), undo_len(&s)), (before.clone(), steps), "{command}");
         }
     }
 }
@@ -664,13 +661,13 @@ fn average_meets_where_the_anchors_of_turned_keys_are_drawn() {
         }
         pick(&mut s, &picked);
         s.execute("select.key", &json!({"id": one.0, "anchor": [0, 1]})).unwrap();
-        let (before, steps) = (picked.map(|(id, _)| stored(&s, id)), undo_steps(&s));
+        let (before, steps) = (picked.map(|(id, _)| stored(&s, id)), undo_len(&s));
         s.execute("path.average", &axis.map_or_else(|| json!({}), |axis| json!({ "axis": axis }))).unwrap();
         for (want, (id, _)) in want.iter().zip(&picked) {
             assert_at(&drawn(&s, *id), want, &format!("{axis:?}, path {}", id.0));
         }
         assert_eq!(s.doc().unwrap().selection.key_anchor, Some((one, (0, 1))), "{axis:?}");
-        assert_eq!(undo_steps(&s), steps + 1, "{axis:?}");
+        assert_eq!(undo_len(&s), steps + 1, "{axis:?}");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(picked.map(|(id, _)| stored(&s, id)), before, "{axis:?}: one undo step");
     }
@@ -691,9 +688,9 @@ fn average_leaves_the_rest_of_a_turned_key_in_place() {
     (want[1].y, want[2].y, plain_want[2].y) = (y, y, y);
     assert_at(&drawn(&s, bar), &want, "the turned key");
     assert_at(&drawn(&s, plain), &plain_want, "the path outside the blend");
-    let (before, steps) = ([bar, plain].map(|id| stored(&s, id)), undo_steps(&s));
+    let (before, steps) = ([bar, plain].map(|id| stored(&s, id)), undo_len(&s));
     s.execute("path.average", &json!({"axis": "horizontal"})).unwrap();
-    assert_eq!(([bar, plain].map(|id| stored(&s, id)), undo_steps(&s)), (before, steps), "level already");
+    assert_eq!(([bar, plain].map(|id| stored(&s, id)), undo_len(&s)), (before, steps), "level already");
 }
 
 /// The curvature circle of a turned key touches it where it is stored, or with `drawn` where the
@@ -715,10 +712,10 @@ fn a_curvature_circle_touches_a_turned_key_where_it_is_drawn() {
         let want = at + (center - at).normalize() * radius;
         assert!(middle.distance(want) < 1e-6, "drawn {on_canvas}: {v}, touching {at:?}");
     }
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let refused = s.execute("shape.curvatureCircle", &json!({"id": oval.0, "segment": 0, "t": 0, "drawn": "yes"})).unwrap_err();
     assert!(refused.to_string().contains("`drawn` must be true or false"), "{refused}");
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 /// A key that its blend does not turn averages as a path outside a blend does.
@@ -757,14 +754,14 @@ fn average_join_meets_at_the_midpoint_where_the_ends_are_drawn() {
     for (tail, ends, want) in [(below, [1, 0], [220.0, 305.0, 400.0]), (above, [0, 0], [280.0, 195.0, 100.0])] {
         for first in [line, tail] {
             let ids = if first == line { [line, tail] } else { [tail, line] };
-            let steps = undo_steps(&s);
+            let steps = undo_len(&s);
             s.execute("path.averageJoin", &json!({"to": "corner", "ids": [ids[0].0, ids[1].0]})).unwrap();
             let mut want = want.map(|y| Point::new(250.0, y));
             if first == tail {
                 want.reverse();
             }
             assert_at(&drawn(&s, first), &want, &format!("{ids:?}"));
-            assert_eq!((undo_steps(&s), s.doc().unwrap().history.undo.last().unwrap().label.as_str()), (steps + 1, "Average & Join"));
+            assert_eq!((undo_len(&s), s.doc().unwrap().history.undo.last().unwrap().label.as_str()), (steps + 1, "Average & Join"));
             s.execute("edit.undo", &json!({})).unwrap();
             assert_eq!([line, below, above].map(|id| stored(&s, id)), before, "one undo step");
         }
@@ -801,7 +798,7 @@ fn flattening_a_turned_key_leaves_its_anchors_in_place() {
             &format!("{command}: a quarter turn"),
         );
         s.execute("select.set", &json!({"ids": [arch.0]})).unwrap();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let mut p = params;
         if command == "path.editSegment" {
             p["id"] = json!(arch.0);
@@ -811,7 +808,7 @@ fn flattening_a_turned_key_leaves_its_anchors_in_place() {
         s.execute(command, &p).unwrap();
         assert!(width(&s) < wide - 0.5, "{command}: {} wide, not flatter than {wide}", width(&s));
         assert_at(&ends(&s), &at, command);
-        assert_eq!(undo_steps(&s), steps + 1, "{command}");
+        assert_eq!(undo_len(&s), steps + 1, "{command}");
     }
 }
 
@@ -843,9 +840,9 @@ fn points_sent_where_a_turned_key_is_drawn_land_there() {
     let mut s = session();
     let bar = quarter_turned_bar(&mut s);
     let (before, at) = (stored(&s, bar), drawn(&s, bar));
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     s.execute("path.moveAnchor", &json!({"id": bar.0, "anchor": 1, "x": at[1].x, "y": at[1].y, "drawn": true})).unwrap();
-    assert_eq!((stored(&s, bar), undo_steps(&s)), (before.clone(), steps), "an anchor put where it is");
+    assert_eq!((stored(&s, bar), undo_len(&s)), (before.clone(), steps), "an anchor put where it is");
     assert!(s.execute("path.moveAnchor", &json!({"id": bar.0, "anchor": 1, "x": 0, "y": 0, "drawn": "yes"})).is_err());
     assert_eq!(stored(&s, bar), before, "a refused request changes nothing");
 
@@ -868,12 +865,12 @@ fn points_sent_where_a_turned_key_is_drawn_land_there() {
 fn half_an_offset_on_a_turned_key_is_read_as_without_the_turn() {
     let mut s = session();
     let bar = quarter_turned_bar(&mut s);
-    let (before, steps) = (stored(&s, bar), undo_steps(&s));
+    let (before, steps) = (stored(&s, bar), undo_len(&s));
     for half in ["dx", "dy"] {
         let mut p = json!({"id": bar.0, "segment": 1, "t": 0.5, "drawn": true});
         p[half] = json!(12);
         assert!(s.execute("addon.pen.reshape", &p).is_err(), "{half}");
-        assert_eq!((stored(&s, bar), undo_steps(&s)), (before.clone(), steps), "a refused request changes nothing");
+        assert_eq!((stored(&s, bar), undo_len(&s)), (before.clone(), steps), "a refused request changes nothing");
     }
     let bottom = |s: &Session| drawn_object(&s.doc().unwrap().doc, bar).unwrap().path_data().unwrap().bounds().unwrap().y1;
     let from = bottom(&s);
@@ -943,12 +940,12 @@ fn one_offset_moves_mesh_points_of_keys_placed_in_different_ways() {
         })
         .collect();
     let items: Vec<Value> = meshes.iter().zip(&lowest).map(|(id, points)| json!({"id": id.0, "points": points})).collect();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     s.execute("object.mesh.movePoints", &json!({"items": items, "dx": 0, "dy": 24, "drawn": true})).unwrap();
     for ((id, at), moved) in meshes.iter().zip(&at).zip(&lowest) {
         assert_at(&points(&s, *id), &with_moved(at, moved, (0.0, 24.0)), "the picked points");
     }
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 }
 
 mod objects;
@@ -969,10 +966,10 @@ fn align_takes_points_to_where_the_key_anchor_of_a_turned_key_is_drawn() {
         want[2] = to;
         pick(&mut s, &[(bar, picked), (plain, &[2])]);
         s.execute("select.key", &json!({"id": bar.0, "anchor": [0, 1]})).unwrap();
-        let (before, steps) = (stored(&s, bar), undo_steps(&s));
+        let (before, steps) = (stored(&s, bar), undo_len(&s));
         s.execute("object.align", &params).unwrap();
         assert_at(&drawn(&s, plain), &want, &format!("{params}"));
-        assert_eq!((stored(&s, bar), undo_steps(&s)), (before, steps + 1), "{params}");
+        assert_eq!((stored(&s, bar), undo_len(&s)), (before, steps + 1), "{params}");
     }
 }
 
@@ -991,10 +988,10 @@ fn align_moves_the_points_of_a_turned_key_on_the_canvas() {
         let at = drawn(&s, bar);
         pick(&mut s, &[(bar, &[1, 2]), (plain, &[2])]);
         s.execute("select.key", &json!({"id": plain.0, "anchor": [0, 2]})).unwrap();
-        let (before, steps) = (stored(&s, bar), undo_steps(&s));
+        let (before, steps) = (stored(&s, bar), undo_len(&s));
         s.execute("object.align", &params).unwrap();
         assert_at(&drawn(&s, bar), &with_moved(&at, &[1, 2], (0.0, y - 280.0)), &format!("{params}"));
-        assert_eq!(undo_steps(&s), steps + 1, "{params}");
+        assert_eq!(undo_len(&s), steps + 1, "{params}");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(stored(&s, bar), before, "one undo step");
     }
@@ -1020,11 +1017,11 @@ fn distribute_spaces_the_points_of_a_turned_key_on_the_canvas() {
         if key {
             s.execute("select.key", &json!({"id": bar.0, "anchor": [0, 0]})).unwrap();
         }
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         s.execute(command, &params).unwrap();
         assert_at(&drawn(&s, bar), &bar_at, &format!("{command} {params}: the turned key"));
         assert_at(&drawn(&s, plain), &plain_at, &format!("{command} {params}: the other path"));
-        assert_eq!(undo_steps(&s), steps + 1, "{command} {params}");
+        assert_eq!(undo_len(&s), steps + 1, "{command} {params}");
     }
 }
 

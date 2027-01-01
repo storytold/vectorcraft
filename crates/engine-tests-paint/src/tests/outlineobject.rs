@@ -3,14 +3,9 @@
 
 use serde_json::json;
 use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_engine_test_support::links::session;
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    s
-}
 
 /// Selected point type "OUTLINE" (48 pt) at (40, 100).
 fn text(s: &mut Session) -> NodeId {

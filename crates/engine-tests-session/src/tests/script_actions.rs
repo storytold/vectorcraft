@@ -1,6 +1,7 @@
 //! `app.doScript`: a script plays an action of `script.run`'s `actions`.
 
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::links::session;
 
 use crate::*;
 
@@ -10,12 +11,6 @@ include!("../../../engine/src/tests/support/script_actions.rs");
 fn caught(s: &mut Session, call: &str, actions: &Value) -> String {
     let source = format!("try {{ {call}; vc.log('ok'); }} catch (e) {{ vc.log(e.name + ': ' + e.message); }}");
     log_with(s, &source, actions).first().and_then(Value::as_str).unwrap_or_default().to_string()
-}
-
-fn doc() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    s
 }
 
 fn undo_labels(s: &Session) -> Vec<String> {
@@ -28,7 +23,7 @@ fn rect(x: i64) -> Value {
 
 #[test]
 fn a_script_file_rejects_the_stroke_weight_that_a_saved_action_limits() {
-    let mut s = doc();
+    let mut s = session();
     let id = s.execute("shape.rectangle", &rect(0)["params"]).unwrap()["id"].as_u64().unwrap();
     let params = json!({"ids": [id], "weight": 1001});
     let dir = vectorcraft_testkit::TempDir::new("script-stroke-limit");
@@ -49,7 +44,7 @@ fn a_script_file_rejects_the_stroke_weight_that_a_saved_action_limits() {
 
 #[test]
 fn do_script_plays_every_step_as_one_undo_step_with_the_script() {
-    let mut s = doc();
+    let mut s = session();
     let before = undo_labels(&s);
     let actions = set(&[("Two", vec![rect(0), rect(50)])]);
     let out = log_with(&mut s, "vc.run('shape.rectangle', {x: 100, y: 10, width: 5, height: 5}); vc.log(app.doScript('Two', 'Set'));", &actions);
@@ -69,7 +64,7 @@ fn do_script_plays_every_step_as_one_undo_step_with_the_script() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn do_script_remembers_the_paint_of_each_standalone_step_of_a_batch_run() {
-    let mut s = doc();
+    let mut s = session();
     s.execute("dataset.new", &json!({"name": "First"})).unwrap();
     let stops = json!([{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]);
     let commands = json!([
@@ -102,7 +97,7 @@ fn do_script_gives_a_step_the_art_an_earlier_step_made() {
         let layers = &s.active().unwrap().doc.layers;
         layers[0].children().unwrap().iter().map(|node| node.name.as_deref() == Some("New")).collect()
     };
-    let mut s = doc();
+    let mut s = session();
     run_with(&mut s, "app.doScript('One', 'Set'); app.doScript('Batch', 'Set');", &actions).unwrap();
     assert_eq!(names(&s), [true, true, false]);
     let error = caught(&mut s, "app.doScript('Missing', 'Set')", &actions);
@@ -114,14 +109,14 @@ fn do_script_gives_a_step_the_art_an_earlier_step_made() {
 fn do_script_skips_a_batch_selection_restoration_with_a_missing_target() {
     let restoration = json!({"command": "select.set", "params": {"ids": [999_999]}, "restoredSelection": true});
     let actions = set(&[("Batch", vec![json!({"command": "command.batch", "params": {"commands": [restoration, rect(50)]}})])]);
-    let mut s = doc();
+    let mut s = session();
     run_with(&mut s, "app.doScript('Batch', 'Set');", &actions).unwrap();
     assert_eq!(objects(&s), 1);
 }
 
 #[test]
 fn a_later_throw_puts_back_what_the_action_did() {
-    let mut s = doc();
+    let mut s = session();
     let before = (objects(&s), undo_labels(&s));
     let actions = set(&[("Two", vec![rect(0), rect(50)])]);
     let e = run_with(&mut s, "app.doScript('Two', 'Set'); throw new Error('late');", &actions).unwrap_err().to_string();
@@ -131,7 +126,7 @@ fn a_later_throw_puts_back_what_the_action_did() {
 
 #[test]
 fn a_failed_step_is_put_back_and_the_steps_before_it_stay() {
-    let mut s = doc();
+    let mut s = session();
     let bad = json!({"command": "object.move", "params": {"ids": [999_999], "dx": 1, "dy": 1}});
     let actions = set(&[("Bad", vec![rect(0), bad, rect(50)])]);
     let m = caught(&mut s, "app.doScript('Bad', 'Set')", &actions);
@@ -141,7 +136,7 @@ fn a_failed_step_is_put_back_and_the_steps_before_it_stay() {
 
 #[test]
 fn a_save_step_that_writes_no_file_fails() {
-    let mut s = doc();
+    let mut s = session();
     for (id, reason) in [("document.save", "the document has no file of its own to save to"), ("file.saveCopy", "no file to save to was given")] {
         let before = objects(&s);
         let actions = set(&[("Save", vec![rect(0), json!({"command": id, "params": {}}), rect(50)])]);
@@ -153,7 +148,7 @@ fn a_save_step_that_writes_no_file_fails() {
 
 #[test]
 fn names_are_matched_exactly_and_must_be_one_action() {
-    let mut s = doc();
+    let mut s = session();
     let actions = json!([
         {"set": "Set", "name": "One", "steps": [rect(0)]},
         {"set": "Set", "name": "Twice", "steps": [rect(0)]},
@@ -174,7 +169,7 @@ fn names_are_matched_exactly_and_must_be_one_action() {
 
 #[test]
 fn bad_arguments_throw_and_change_nothing() {
-    let mut s = doc();
+    let mut s = session();
     let actions = set(&[("One", vec![rect(0)])]);
     for (call, want) in [
         ("app.doScript()", "TypeError"),
@@ -194,7 +189,7 @@ fn bad_arguments_throw_and_change_nothing() {
 
 #[test]
 fn steps_a_script_may_not_run_stop_the_action_before_any_step() {
-    let mut s = doc();
+    let mut s = session();
     s.prefs.show_external_script_warning = true;
     let steps = [
         (json!({"command": "script.run", "params": {"source": "1"}}), "runs `script.run`, which a script cannot run"),
@@ -226,7 +221,7 @@ fn steps_a_script_may_not_run_stop_the_action_before_any_step() {
 
 #[test]
 fn an_action_step_keeps_the_scripts_file_gate() {
-    let mut s = doc();
+    let mut s = session();
     let path = std::env::temp_dir().join(format!("vc-do-script-{}.svg", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let export = json!({"command": "document.export", "params": {"path": path.to_string_lossy(), "format": "svg"}});
@@ -238,7 +233,7 @@ fn an_action_step_keeps_the_scripts_file_gate() {
 
 #[test]
 fn a_long_action_is_held_to_the_host_call_limit() {
-    let mut s = doc();
+    let mut s = session();
     // Each step counts as a host call of its own, and its result as another, as for `vc.run`, so the
     // steps of one call cannot pass the limit.
     let calls = |s: &mut Session, steps: usize| {
@@ -251,7 +246,7 @@ fn a_long_action_is_held_to_the_host_call_limit() {
 
 #[test]
 fn bad_action_lists_are_refused_before_the_script_runs() {
-    let mut s = doc();
+    let mut s = session();
     let step = || json!({"command": "select.none"});
     let cases = [
         (json!({}), "`actions` must be a list"),
@@ -283,7 +278,7 @@ fn bad_action_lists_are_refused_before_the_script_runs() {
 
 #[test]
 fn a_kept_engine_plays_the_actions_of_the_run_that_calls_it() {
-    let mut s = doc();
+    let mut s = session();
     let first = set(&[("One", vec![rect(0)])]);
     log_with(&mut s, "#targetengine keep\nvar play = function () { app.doScript('One', 'Set'); };", &first);
     assert_eq!(objects(&s), 0);
@@ -504,7 +499,7 @@ fn review_script_batch_restrictions_validate_before_playback() {
                 let actions = set(&[("Restricted", vec![batch])]);
                 let invalid = value.is_string() || (value.is_null() && key != "fileAccess");
                 assert_eq!(crate::script::actions::parse(Some(&actions)).is_err(), invalid, "{actions}");
-                let mut s = doc();
+                let mut s = session();
                 let before = objects(&s);
                 let result = run_with(&mut s, "app.doScript('Restricted', 'Set');", &actions);
                 if invalid {

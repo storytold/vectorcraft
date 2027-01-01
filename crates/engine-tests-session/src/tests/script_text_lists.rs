@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 use vectorcraft_doc::text::{NumberStyle, ParaList};
 use vectorcraft_doc::{Justify, RubySpan, TextObject};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_text::FontDb;
 use vectorcraft_text::test_fonts::{layouts_on_this_thread, steady_fonts};
 
@@ -20,10 +21,6 @@ fn log(s: &mut Session, source: &str) -> Vec<Value> {
 /// The message of the run's failure.
 fn failure(s: &mut Session, source: &str) -> String {
     run(s, source).map(|r| panic!("{source} ran: {r}")).unwrap_err().to_string()
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
 }
 
 /// Area type `width` × `height` at `x` holding `text`. At 12 pt a frame 28 pt wide holds one
@@ -206,7 +203,7 @@ fn type_on_a_short_path_leaves_out_the_break_before_text_that_does_not_fit() {
 #[test]
 fn insertion_points_take_new_text_between_characters() {
     let (mut s, id) = doc_with("abcd");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         &format!(
@@ -216,7 +213,7 @@ fn insertion_points_take_new_text_between_characters() {
     );
     assert_eq!(out, [json!(5)]);
     assert_eq!(plain(&s, id), " a b c d ");
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
 }
 
 #[test]
@@ -311,9 +308,9 @@ fn removing_all_words_keeps_the_white_space() {
     ];
     for (text, source, want, steps) in cases {
         let (mut s, id) = doc_with(text);
-        let before = undo_steps(&s);
+        let before = undo_len(&s);
         run(&mut s, &format!("{HELPERS} {source}")).unwrap();
-        assert_eq!((plain(&s, id).as_str(), undo_steps(&s) - before), (want, steps), "{text:?} {source}");
+        assert_eq!((plain(&s, id).as_str(), undo_len(&s) - before), (want, steps), "{text:?} {source}");
     }
 }
 
@@ -397,10 +394,10 @@ fn a_protected_frame_keeps_its_words() {
     for protect in ["f.locked = true;", "f.hidden = true;"] {
         let (mut s, id) = doc_with("one two");
         run(&mut s, &format!("{HELPERS} {protect}")).unwrap();
-        let before = undo_steps(&s);
+        let before = undo_len(&s);
         let e = failure(&mut s, &format!("{HELPERS} f.words.removeAll();"));
         assert!(e.contains("Cannot edit TextFrame"), "{protect}: {e}");
-        assert_eq!((plain(&s, id).as_str(), undo_steps(&s)), ("one two", before), "{protect}");
+        assert_eq!((plain(&s, id).as_str(), undo_len(&s)), ("one two", before), "{protect}");
     }
 }
 
@@ -558,7 +555,7 @@ fn a_storys_insertion_points_and_text_ranges_cross_its_frames() {
 #[test]
 fn a_storys_insertion_points_take_new_text() {
     let (mut s, a, b) = threaded("one two");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     run(
         &mut s,
         &format!(
@@ -568,7 +565,7 @@ fn a_storys_insertion_points_take_new_text() {
     )
     .unwrap();
     assert_eq!(plain(&s, a) + &plain(&s, b), " o n e   t w o ");
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     // The point between the two frames stays after the text inserted at it.
     let (mut s, a, b) = threaded("one two");
     let out = log(
@@ -723,7 +720,7 @@ fn a_storys_add_leaves_the_storys_ranges_and_not_its_frames_ranges() {
 fn a_storys_add_refuses_other_text_and_a_locked_frame() {
     let (mut s, a, b) = threaded("one two six\nten");
     area(&mut s, 300.0, 28.0, 200.0, "who");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     // The newest frame is the first of `textFrames`.
     let refused = [
         ("st.words.add('x', f)", "text of the same story"),
@@ -736,7 +733,7 @@ fn a_storys_add_refuses_other_text_and_a_locked_frame() {
         let e = failure(&mut s, &format!("{HELPERS} var st = app.activeDocument.textFrames[1].story; {call};"));
         assert!(e.contains(want), "{call}: {e}");
     }
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     let source = "var st = app.activeDocument.textFrames[1].story; st.textFrames[1].locked = true;";
     let out = log(&mut s, &format!("{HELPERS} {source} vc.log(thrown(function () {{ st.words.add('x'); }}));"));
     assert!(out[0].as_str().is_some_and(|m| m.contains("Cannot edit TextFrame")), "{out:?}");
@@ -746,12 +743,12 @@ fn a_storys_add_refuses_other_text_and_a_locked_frame() {
 #[test]
 fn a_storys_remove_all_edits_every_frame_in_one_undo_step() {
     let (mut s, a, b) = threaded("one two six\nten");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     run(&mut s, &format!("{HELPERS} f.story.words[2].lines.removeAll();")).unwrap();
     assert_eq!(plain(&s, a) + &plain(&s, b), "one two \nten");
     run(&mut s, &format!("{HELPERS} f.story.lines.removeAll();")).unwrap();
     assert_eq!(plain(&s, a) + &plain(&s, b), "");
-    assert_eq!(undo_steps(&s), before + 2);
+    assert_eq!(undo_len(&s), before + 2);
 }
 
 /// An edit of a story's text that reaches a hidden or locked frame changes nothing; one that stays
@@ -802,7 +799,7 @@ fn long_word_last() -> (Session, NodeId, NodeId) {
 #[test]
 fn a_story_move_inside_one_frame_passes_the_locked_frame_after_it() {
     let (mut s, a, b) = long_word_last();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         &format!(
@@ -814,7 +811,7 @@ fn a_story_move_inside_one_frame_passes_the_locked_frame_after_it() {
     assert_eq!(out, [json!(["abcabc", 0, "abc", 6, "end", 15])]);
     assert_eq!(plain(&s, a) + &plain(&s, b), "abcabcabc  abc end");
     // The run's one step also holds the lock.
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!((plain(&s, a), plain(&s, b)), ("abc abcabc ".into(), "abc end".into()));
 }
@@ -1120,7 +1117,7 @@ fn change_case_to_moves_the_ruby_with_its_characters() {
 fn a_storys_words_are_removed_from_every_frame_in_one_undo_step() {
     let (mut s, a, b) = threaded("one two six\nten");
     assert!(plain(&s, a).contains("one") && plain(&s, b).contains("ten"), "both frames hold words");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         &format!(
@@ -1129,7 +1126,7 @@ fn a_storys_words_are_removed_from_every_frame_in_one_undo_step() {
         ),
     );
     assert_eq!(out, [json!([2, 0, 2, "\r", 3, 0])]);
-    assert_eq!((plain(&s, a) + &plain(&s, b), undo_steps(&s)), ("  \n".into(), before + 1));
+    assert_eq!((plain(&s, a) + &plain(&s, b), undo_len(&s)), ("  \n".into(), before + 1));
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(plain(&s, a) + &plain(&s, b), "one two six\nten");
 }

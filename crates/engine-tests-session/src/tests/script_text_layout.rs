@@ -6,6 +6,7 @@ use craft_geom::{ArcPath, CubicBez, Homography, ParamCurve};
 use serde_json::{Value, json};
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{TextFlow, TextKind, TextObject};
+use vectorcraft_engine_test_support::{calls::undo_len, clip::id_of};
 
 use crate::*;
 
@@ -31,26 +32,18 @@ fn failure(s: &mut Session, source: &str) -> String {
     run(s, source).map(|r| panic!("{source} ran: {r}")).unwrap_err().to_string()
 }
 
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
-}
-
 fn new_doc() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
     s
 }
 
-fn made(r: &Value) -> NodeId {
-    NodeId(r["id"].as_u64().unwrap())
-}
-
 fn point_type(s: &mut Session, rotation: f64) -> NodeId {
-    made(&s.execute("text.create", &json!({"x": 20, "y": 100, "text": "Point", "size": 12, "rotation": rotation})).unwrap())
+    id_of(&s.execute("text.create", &json!({"x": 20, "y": 100, "text": "Point", "size": 12, "rotation": rotation})).unwrap())
 }
 
 fn area_type(s: &mut Session, x: f64) -> NodeId {
-    made(&s.execute("text.create", &json!({"x": x, "y": 10, "text": "Area", "size": 12, "area": {"width": 120, "height": 90}})).unwrap())
+    id_of(&s.execute("text.create", &json!({"x": x, "y": 10, "text": "Area", "size": 12, "area": {"width": 120, "height": 90}})).unwrap())
 }
 
 /// Type on a path of 100 pt across and then 200 pt down, closed by a third and a fourth side when
@@ -64,8 +57,8 @@ fn path_type(s: &mut Session, closed: bool) -> NodeId {
 }
 
 fn on_path(s: &mut Session, path: &Value) -> NodeId {
-    let path = made(&s.execute("path.create", path).unwrap());
-    made(&s.execute("text.createInPath", &json!({"path": path.0, "mode": "onPath", "text": "Path"})).unwrap())
+    let path = id_of(&s.execute("path.create", path).unwrap());
+    id_of(&s.execute("text.createInPath", &json!({"path": path.0, "mode": "onPath", "text": "Path"})).unwrap())
 }
 
 fn type_of(s: &Session, id: NodeId) -> TextObject {
@@ -89,26 +82,26 @@ fn near(a: f64, b: f64) -> bool {
 
 /// `source` changes the document in one undo step.
 fn one_step(s: &mut Session, source: &str) {
-    let before = undo_steps(s);
+    let before = undo_len(s);
     run(s, source).unwrap_or_else(|e| panic!("{source}: {e}"));
-    assert_eq!(undo_steps(s), before + 1, "{source}");
+    assert_eq!(undo_len(s), before + 1, "{source}");
 }
 
 /// `source` runs and leaves the document and its undo history as they are.
 fn no_step(s: &mut Session, source: &str) {
-    let (before, doc) = (undo_steps(s), s.active().unwrap().doc.clone());
+    let (before, doc) = (undo_len(s), s.active().unwrap().doc.clone());
     run(s, source).unwrap_or_else(|e| panic!("{source}: {e}"));
-    assert_eq!(undo_steps(s), before, "{source}");
+    assert_eq!(undo_len(s), before, "{source}");
     assert_eq!(s.active().unwrap().doc, doc, "{source}");
 }
 
 /// `source` throws an error that holds `part` and leaves the document and its undo history as
 /// they are.
 fn refused(s: &mut Session, source: &str, part: &str) {
-    let (before, doc) = (undo_steps(s), s.active().unwrap().doc.clone());
+    let (before, doc) = (undo_len(s), s.active().unwrap().doc.clone());
     let e = failure(s, source);
     assert!(e.contains(part), "{source}: {e}");
-    assert_eq!(undo_steps(s), before, "{source}");
+    assert_eq!(undo_len(s), before, "{source}");
     assert_eq!(s.active().unwrap().doc, doc, "{source}");
 }
 
@@ -555,10 +548,10 @@ fn path_text_takes_its_start_and_end() {
     let source = "var d = app.activeDocument, q = d.pathItems[0], p = q.pathPoints[0], e; try { d.textFrames.pathText(q, 5); } catch (x) { e = x; }\
          vc.log(e instanceof RangeError); vc.log(p.anchor);";
     assert_eq!(log(&mut s, source), [json!(true), json!([50, 350])]);
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let read = numbers(&mut s, &format!("{make}, 0.5, 1.5); vc.log([t.startTValue, t.endTValue]);"));
     assert!(near(read[0], 0.5) && near(read[1], 1.5), "{read:?}");
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     // An end of 0 or none is the end of an open path.
     for (rest, want) in [("0, 0);", [0.0, 2.0]), ("1);", [1.0, 2.0]), ("undefined, 1);", [0.0, 1.0])] {
         s.execute("path.create", &path).unwrap();
@@ -609,7 +602,7 @@ fn base_and_path() -> (Session, NodeId) {
 fn path_text_with_a_base_frame_takes_its_start_and_end() {
     for (post, place) in [("", 0), (", false", 1)] {
         let (mut s, base) = base_and_path();
-        let before = undo_steps(&s);
+        let before = undo_len(&s);
         let source = format!(
             "var d = app.activeDocument, t = d.textFrames.pathText(d.pathItems[0], 0.5, 1.5, undefined, d.textFrames[0]{post});\
              vc.log([t.startTValue, t.endTValue, t.story.textFrames.length]);"
@@ -617,7 +610,7 @@ fn path_text_with_a_base_frame_takes_its_start_and_end() {
         let read = numbers(&mut s, &source);
         assert_eq!(read.len(), 3, "{read:?}");
         assert!(near(read[0], 0.5) && near(read[1], 1.5) && near(read[2], 2.0), "{read:?}");
-        assert_eq!(undo_steps(&s), before + 1);
+        assert_eq!(undo_len(&s), before + 1);
         let threads = &s.active().unwrap().doc.text_threads;
         assert_eq!(threads.len(), 1, "{threads:?}");
         assert_eq!(threads[0].iter().position(|id| *id == base), Some(place), "{threads:?}");
@@ -633,7 +626,7 @@ fn path_text_that_cannot_be_threaded_leaves_the_path() {
         // A thread that lists the id the new type gets, so the type is in a thread once it is made.
         let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         doc.text_threads = vec![vec![other, NodeId(doc.peek_next_id())]];
-        let (before, mut doc) = (undo_steps(&s), s.active().unwrap().doc.clone());
+        let (before, mut doc) = (undo_len(&s), s.active().unwrap().doc.clone());
         let source = format!(
             "var d = app.activeDocument, p = d.pathItems[0], m = '';\
              try {{ d.textFrames.pathText(p, {ends}, undefined, d.textFrames[1]); }} catch (e) {{ m = e.message; }}\
@@ -642,7 +635,7 @@ fn path_text_that_cannot_be_threaded_leaves_the_path() {
         let out = log(&mut s, &source);
         assert!(out[0].as_str().is_some_and(|m| m.contains("already threaded")), "{ends}: {out:?}");
         assert_eq!(out[1], json!(["PathItem", 1, 2]), "{ends}");
-        assert_eq!(undo_steps(&s), before, "{ends}");
+        assert_eq!(undo_len(&s), before, "{ends}");
         // The id the refused type had is not given out again.
         let after = s.active().unwrap().doc.clone();
         assert_eq!(after.peek_next_id(), doc.peek_next_id() + 1, "{ends}");
@@ -679,8 +672,8 @@ fn anchor_moves_point_type_in_both_coordinate_systems() {
 fn anchor_does_not_move_type_outside_the_isolated_group() {
     let mut s = new_doc();
     point_type(&mut s, 0.0);
-    let ids = [200, 300].map(|x| made(&s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 50, "height": 50})).unwrap()).0);
-    let group = made(&s.execute("object.group", &json!({"ids": ids})).unwrap());
+    let ids = [200, 300].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 50, "height": 50})).unwrap()).0);
+    let group = id_of(&s.execute("object.group", &json!({"ids": ids})).unwrap());
     s.execute("object.isolate", &json!({"id": group.0})).unwrap();
     refused(&mut s, &format!("{FRAME} t.anchor = [1, 2];"), "Cannot select TextFrame");
 }

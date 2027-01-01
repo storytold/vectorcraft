@@ -4,6 +4,7 @@
 use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_color::{GradientGeom, Paint};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -27,10 +28,6 @@ fn geom(s: &Session, id: NodeId) -> GradientGeom {
 
 fn close(a: Point, b: Point) -> bool {
     a.distance(b) < 1e-6
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 #[test]

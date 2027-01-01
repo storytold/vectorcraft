@@ -306,15 +306,12 @@ mod tests {
     use std::sync::Arc;
 
     use craft_geom::shapes;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use vectorcraft_doc::color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Effect, NodeId, TextObject};
 
     use super::*;
-
-    fn effect(id: &str, params: Value) -> Effect {
-        Effect { id: id.into(), params, visible: true }
-    }
+    use crate::testing::effect;
 
     fn copies(n: usize) -> Effect {
         effect("distort.transform", json!({"moveH": 20, "copies": n}))

@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::Session;
 
@@ -17,10 +18,6 @@ fn setup(effect: &str, params: Value) -> (Session, NodeId) {
 fn effect(s: &Session, id: NodeId) -> (String, Value) {
     let e = &s.doc().unwrap().doc.node(id).unwrap().appearance.effects[0];
     (e.id.clone(), e.params.clone())
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 #[test]

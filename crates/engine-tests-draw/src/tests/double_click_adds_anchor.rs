@@ -5,16 +5,11 @@
 use craft_geom::kurbo::ParamCurveNearest;
 use craft_geom::{ParamCurve, PathData, Point};
 use serde_json::json;
+use vectorcraft_engine_test_support::session;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use super::history;
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn set_pref(s: &mut Session, key: &str, on: bool) {
     s.execute("prefs.set", &json!({"key": key, "value": on})).unwrap();

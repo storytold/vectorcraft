@@ -12,6 +12,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeId, NodeKind, Selection};
 
 use super::{live_paint_covered, painted, picked_paints, proxy_paint, same_in_proxy};
+use crate::tests::clip::id_of;
 use crate::{DocState, EngineError, Session};
 
 thread_local! {
@@ -100,10 +101,6 @@ fn agree(st: &DocState, points: &[(NodeId, Vec<usize>)], what: &str) {
             }
         }
     }
-}
-
-fn id_of(v: &serde_json::Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
 }
 
 fn rect(s: &mut Session, x: f64, fill: &str, stroke: &str) -> NodeId {

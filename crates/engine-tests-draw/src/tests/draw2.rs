@@ -3,6 +3,7 @@
 use craft_geom::{FillRule, PathData, Point};
 use serde_json::json;
 use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 
 use crate::tooling::{UiRequest, ViewInfo};
@@ -158,14 +159,14 @@ fn click(s: &mut Session, tool: &str, x: f64, y: f64) -> Vec<UiRequest> {
 /// others, release at the last. The undo steps it made.
 fn gesture(s: &mut Session, pts: &[(f64, f64)], m: Mods) -> usize {
     let v = view();
-    let undo = undo_steps(s);
+    let undo = undo_len(s);
     s.pointer(&PointerEvent::new(PointerKind::Down, pts[0].0, pts[0].1).with_mods(m), v).unwrap();
     for &(x, y) in &pts[1..] {
         s.pointer(&PointerEvent::new(PointerKind::Drag, x, y).with_mods(m), v).unwrap();
     }
     let l = pts[pts.len() - 1];
     s.pointer(&PointerEvent::new(PointerKind::Up, l.0, l.1).with_mods(m), v).unwrap();
-    undo_steps(s) - undo
+    undo_len(s) - undo
 }
 
 fn near(a: Point, b: Point) -> bool {
@@ -519,10 +520,10 @@ fn pencil_refuses_connect_without_extend_and_a_bad_connect_for_one_point() {
     }
     let refused = |s: &mut Session, p: &serde_json::Value| {
         let before = s.doc().unwrap().doc.clone();
-        let undo = undo_steps(s);
+        let undo = undo_len(s);
         assert!(s.execute("path.freehand", p).is_err(), "{p}");
         assert!(s.doc().unwrap().doc == before, "{p} changed the document");
-        assert_eq!(undo_steps(s), undo, "{p} left an undo step");
+        assert_eq!(undo_len(s), undo, "{p} left an undo step");
     };
     refused(&mut s, &with(&stroke, json!({"connect": "b"})));
     let one = json!({"points": [[200, 100]], "extend": {"id": a.0, "end": "end"}});
@@ -545,11 +546,11 @@ fn pencil_refuses_connect_without_extend_and_a_bad_connect_for_one_point() {
     }
     assert_eq!((paths(&s).len(), path(&s, a).anchor_count(), path(&s, b).anchor_count()), (4, 2, 2), "refused: nothing changed");
     // A good `connect`, or a null one, on a stroke of one point leaves the path as it was.
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     for connect in [json!({"id": b.0, "end": "start"}), json!(null)] {
         assert_eq!(s.execute("path.freehand", &with(&one, json!({ "connect": connect }))).unwrap()["id"], json!(a.0));
     }
-    assert_eq!((path(&s, a).anchor_count(), undo_steps(&s)), (2, undo));
+    assert_eq!((path(&s, a).anchor_count(), undo_len(&s)), (2, undo));
     // Null without `extend`, `connect` is left out, and the stroke draws a new path.
     s.execute("path.freehand", &with(&stroke, json!({"connect": null}))).unwrap();
     assert_eq!(paths(&s).len(), 5);
@@ -587,10 +588,10 @@ fn pencil_redraws_the_section_of_a_selected_path_between_its_ends() {
         if reversed {
             pts.reverse();
         }
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         drag(&mut s, "pencil", &pts, Mods::default());
         assert_eq!(paths(&s).len(), 1, "no new object");
-        assert_eq!(undo_steps(&s), undo + 1);
+        assert_eq!(undo_len(&s), undo + 1);
         let sp = &path(&s, id).subpaths[0];
         assert!(!sp.closed);
         let ps: Vec<Point> = sp.anchors.iter().map(|a| a.p).collect();
@@ -666,12 +667,12 @@ fn pencil_with_keep_selected_off_leaves_nothing_selected() {
     let on = s.execute("path.freehand", &json!({"points": [[100, 100], [150, 120], [200, 100]]})).unwrap();
     assert_eq!(selected(&s), vec![NodeId(on["id"].as_u64().unwrap())]);
     s.execute("select.set", &json!({"ids": [r.0]})).unwrap();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let off = s.execute("path.freehand", &json!({"points": [[100, 200], [150, 220], [200, 200]], "keepSelected": false})).unwrap();
     let off = NodeId(off["id"].as_u64().unwrap());
     assert!(s.doc().unwrap().doc.node(off).is_some());
     assert!(selected(&s).is_empty(), "a new stroke with Keep selected off leaves nothing selected, the rectangle included");
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     // Continuing a selected open path deselects it and keeps the rest.
     let l = line(&mut s, 100.0, 300.0, 200.0, 300.0);
     s.execute("select.set", &json!({"ids": [r.0, l.0]})).unwrap();
@@ -770,14 +771,14 @@ fn blob_brush_merges_only_with_the_selection_and_keep_selected_off_deselects() {
     let n = paths(&s).len();
     let (area_a, area_b) = (area(&path(&s, a)), area(&path(&s, b)));
     // Only `b` is selected: the stroke across both merges into `b` alone.
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let across = json!({"points": [[50, 100], [250, 100]], "size": 10, "mergeOnlySelection": true, "keepSelected": false});
     assert_eq!(blob(&mut s, across.clone()), b);
     assert_eq!(paths(&s).len(), n);
     assert_eq!(area(&path(&s, a)), area_a, "a is left as it was");
     assert!(area(&path(&s, b)) > area_b + 500.0, "the stroke joined b");
     assert!(selected(&s).is_empty());
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     // With nothing selected, the stroke merges with nothing, and Keep selected off leaves the new
     // blob unselected.
     let new = blob(&mut s, across);
@@ -1891,10 +1892,10 @@ fn curvature_delete_curves_through_the_remaining_points() {
     };
     for (gone, &(x, y)) in pts.iter().enumerate() {
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         gesture(&mut s, &[(x, y)], Mods::default());
         s.tool_key(ToolKey::Delete, Mods::default(), v).unwrap();
-        assert_eq!(undo_steps(&s), steps + 1, "one step");
+        assert_eq!(undo_len(&s), steps + 1, "one step");
         let want = vectorcraft_tools::draw2::curvature_spline(&remaining(gone), false);
         let got = path(&s, id).subpaths[0].clone();
         assert_eq!(got.anchors.len(), want.anchors.len());
@@ -1934,12 +1935,12 @@ fn curvature_edits_any_selected_path() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(path(&s, id).subpaths[0], before);
     // Alt-click toggles it, Delete removes the current point: one step each.
-    let (alt, steps) = (Mods { alt: true, ..Default::default() }, undo_steps(&s));
+    let (alt, steps) = (Mods { alt: true, ..Default::default() }, undo_len(&s));
     assert_eq!(gesture(&mut s, &[(200.0, 200.0)], alt), 1);
     assert!(!path(&s, id).subpaths[0].anchors[1].has_out());
     s.tool_key(ToolKey::Delete, Mods::default(), v).unwrap();
     assert_eq!(path(&s, id).anchor_count(), 4);
-    assert_eq!(undo_steps(&s), steps + 2);
+    assert_eq!(undo_len(&s), steps + 2);
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(path(&s, id).subpaths[0], before);
@@ -1953,11 +1954,11 @@ fn curvature_edits_any_selected_path() {
     assert_eq!((sp.segment(0), sp.segment(1), sp.segment(2)), (before.segment(0), before.segment(1), before.segment(2)));
     s.execute("edit.undo", &json!({})).unwrap();
     // A click on an end, then two more: the path goes on, its old segments unchanged.
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for (x, y) in [(550.0, 260.0), (650.0, 300.0), (720.0, 220.0)] {
         gesture(&mut s, &[(x, y)], Mods::default());
     }
-    assert_eq!(undo_steps(&s), steps + 2, "selecting the end is no step");
+    assert_eq!(undo_len(&s), steps + 2, "selecting the end is no step");
     let sp = path(&s, id).subpaths[0].clone();
     assert_eq!(sp.anchors.len(), 7);
     assert!((0..4).all(|i| sp.segment(i) == before.segment(i)));
@@ -2081,12 +2082,12 @@ fn anchor_point_tool_click_on_a_handle_retracts_it() {
     drag(&mut s, "anchorPoint", &[(100.0, 100.0), (130.0, 80.0)], Mods::default());
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     let smooth = path(&s, id).subpaths[0].anchors[0];
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     click(&mut s, "anchorPoint", 130.0, 80.0);
     let a = path(&s, id).subpaths[0].anchors[0];
     assert!(!a.has_out());
     assert_eq!((a.p, a.h_in, a.kind), (smooth.p, smooth.h_in, craft_geom::AnchorKind::Corner));
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(path(&s, id).subpaths[0].anchors[0], smooth);
 }
@@ -2098,7 +2099,7 @@ fn edits_of_an_unselected_path_keep_the_path_within_the_canvas() {
     let anchors = json!([{"x": 3_999_900, "y": 0}, {"x": 3_999_900, "y": 100}]);
     let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.none", &json!({})).unwrap();
-    let (before, undo) = (path(&s, id), undo_steps(&s));
+    let (before, undo) = (path(&s, id), undo_len(&s));
     for (command, params) in [
         ("path.convertAnchor", json!({"id": id.0, "anchor": 0, "to": "smooth", "x": 4_001_000, "y": 0})),
         ("path.setHandle", json!({"id": id.0, "anchor": 0, "which": "out", "x": 4_001_000, "y": 0})),
@@ -2110,7 +2111,7 @@ fn edits_of_an_unselected_path_keep_the_path_within_the_canvas() {
     ] {
         let error = s.execute(command, &params).unwrap_err().to_string();
         assert!(error.contains("coordinates out of range"), "{command} {params}: {error}");
-        assert_eq!((path(&s, id), undo_steps(&s)), (before.clone(), undo), "{command} {params}");
+        assert_eq!((path(&s, id), undo_len(&s)), (before.clone(), undo), "{command} {params}");
     }
 }
 
@@ -2123,7 +2124,7 @@ fn moving_handles_on_two_unselected_paths_is_refused_if_either_would_exceed_the_
         NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap())
     });
     s.execute("select.none", &json!({})).unwrap();
-    let before = (path(&s, a), path(&s, b), undo_steps(&s));
+    let before = (path(&s, a), path(&s, b), undo_len(&s));
     let params = json!({
         "handles": [{"id": a.0, "anchor": 0, "which": "out"}, {"id": b.0, "anchor": 0, "which": "out"}],
         "dx": 1000,
@@ -2131,7 +2132,7 @@ fn moving_handles_on_two_unselected_paths_is_refused_if_either_would_exceed_the_
     });
     let error = s.execute("path.moveHandles", &params).unwrap_err().to_string();
     assert!(error.contains("coordinates out of range"), "{error}");
-    assert_eq!((path(&s, a), path(&s, b), undo_steps(&s)), before);
+    assert_eq!((path(&s, a), path(&s, b), undo_len(&s)), before);
 }
 
 /// Removing a point as the Curvature tool does scales the handle of the corner before it, which can
@@ -2144,10 +2145,10 @@ fn removing_a_curvature_point_of_an_unselected_path_keeps_the_path_within_the_ca
     ]);
     let id = NodeId(s.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.none", &json!({})).unwrap();
-    let (before, undo) = (path(&s, id), undo_steps(&s));
+    let (before, undo) = (path(&s, id), undo_len(&s));
     let error = s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": 1, "curvature": true})).unwrap_err().to_string();
     assert!(error.contains("coordinates out of range"), "{error}");
-    assert_eq!((path(&s, id), undo_steps(&s)), (before, undo));
+    assert_eq!((path(&s, id), undo_len(&s)), (before, undo));
 }
 
 /// A selected clipping group measures as its mask. A Smooth drag checks the paths it smooths in one
@@ -2170,15 +2171,15 @@ fn smoothing_an_unselected_path_that_reaches_past_the_canvas_is_refused() {
             Ok(())
         })
         .unwrap();
-        let (before, undo) = (path(&s, id), undo_steps(&s));
+        let (before, undo) = (path(&s, id), undo_len(&s));
         let smoothed = s.execute("path.smoothRegion", &drag);
         if past_canvas {
             let error = smoothed.unwrap_err().to_string();
             assert!(error.contains("coordinates out of range"), "{error}");
-            assert_eq!((path(&s, id), undo_steps(&s)), (before, undo));
+            assert_eq!((path(&s, id), undo_len(&s)), (before, undo));
         } else {
             assert_eq!(smoothed.unwrap()["ids"], json!([id.0]));
-            assert_eq!(undo_steps(&s), undo + 1);
+            assert_eq!(undo_len(&s), undo + 1);
         }
     }
 }
@@ -2205,7 +2206,7 @@ fn anchor_point_tool_space_moves_the_anchor_with_its_shaped_handles() {
             let anchors = json!([{"x": 100, "y": 300}, {"x": 200, "y": 300, "in": [160, 280], "out": [240, 320]}, {"x": 300, "y": 300}]);
             let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
             s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-            let (before, undo) = (path(&s, id), undo_steps(&s));
+            let (before, undo) = (path(&s, id), undo_len(&s));
             s.select_tool("anchorPoint", v).unwrap();
             s.pointer(&PointerEvent::new(PointerKind::Down, press.0, press.1), v).unwrap();
             s.pointer(&PointerEvent::new(PointerKind::Drag, 230.0, 340.0), v).unwrap();
@@ -2224,7 +2225,7 @@ fn anchor_point_tool_space_moves_the_anchor_with_its_shaped_handles() {
             for i in [0, 2] {
                 assert_eq!(after.subpaths[0].anchors[i], before.subpaths[0].anchors[i], "{what}: the other anchors stay");
             }
-            assert_eq!(undo_steps(&s), undo + 1, "{what}");
+            assert_eq!(undo_len(&s), undo + 1, "{what}");
             s.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(path(&s, id), before, "{what}: one undo step");
         }
@@ -2431,12 +2432,12 @@ fn scissors_cut_ellipse_end_drags_alone() {
             // Shift is pressed once the drag is under way: held at the press it toggles the anchor.
             let v = view();
             s.select_tool("directSelection", v).unwrap();
-            let undo = undo_steps(&s);
+            let undo = undo_len(&s);
             s.pointer(&PointerEvent::new(PointerKind::Down, cut.x, cut.y), v).unwrap();
             s.pointer(&PointerEvent::new(PointerKind::Drag, cut.x + 4.0, cut.y + 4.0).with_mods(m), v).unwrap();
             s.pointer(&PointerEvent::new(PointerKind::Drag, cut.x + 8.0, cut.y + 8.0).with_mods(m), v).unwrap();
             s.pointer(&PointerEvent::new(PointerKind::Up, cut.x + 8.0, cut.y + 8.0).with_mods(m), v).unwrap();
-            assert_eq!(undo_steps(&s), undo + 1);
+            assert_eq!(undo_len(&s), undo + 1);
             let after = path(&s, id);
             let (old, new) = (&sp.anchors.to_vec(), &after.subpaths[0].anchors.to_vec());
             assert_eq!(new.len(), old.len());
@@ -3018,16 +3019,16 @@ fn eraser_fidelity_refuses_marquees_without_changing_the_drawing() {
     let mut s = session();
     let id = rect(&mut s, 45.0, 55.0, 195.0, 165.0);
     let original = path(&s, id);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let mut request = json!({"rect": [100, 50, 20, 180], "fidelity": 0.03125});
     let error = s.execute("path.eraseRegion", &request).unwrap_err();
     assert!(error.to_string().contains("fidelity"), "{error}");
     assert_eq!(paths(&s), vec![(id, original)]);
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
     request["fidelity"] = serde_json::Value::Null;
     s.execute("path.eraseRegion", &request).unwrap();
     assert_eq!(paths(&s).len(), 2, "null fidelity still allows the marquee cut");
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
 }
 
 #[test]
@@ -3256,10 +3257,10 @@ fn erase_region_rect_erases_everything_inside_it() {
     rect(&mut s, 180.0, 140.0, 10.0, 10.0);
     line(&mut s, 50.0, 150.0, 350.0, 150.0);
     s.execute("select.none", &json!({})).unwrap();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let r = s.execute("path.eraseRegion", &json!({"rect": [150, 120, 100, 60]})).unwrap();
     assert!(!r["ids"].as_array().unwrap().is_empty(), "{r}");
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     assert!(!filled(&s, 200.0, 150.0) && !filled(&s, 185.0, 145.0), "the area inside is erased, the small square with it");
     assert!(filled(&s, 120.0, 150.0) && filled(&s, 200.0, 250.0) && filled(&s, 200.0, 110.0), "the rest stays filled");
     let ps = paths(&s);
@@ -3271,9 +3272,9 @@ fn erase_region_rect_erases_everything_inside_it() {
     assert_eq!(paths(&s).len(), 3);
     assert!(filled(&s, 200.0, 160.0) && filled(&s, 185.0, 145.0));
     // A rectangle away from the art erases nothing and adds no undo step.
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     assert_eq!(s.execute("path.eraseRegion", &json!({"rect": [500, 500, 10, 10]})).unwrap(), json!({"ids": []}));
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
     // With the line selected, only the line is erased.
     let ln = paths(&s).into_iter().find(|(_, pd)| !pd.is_closed()).unwrap().0;
     s.execute("select.set", &json!({"ids": [ln.0]})).unwrap();
@@ -3516,11 +3517,11 @@ fn a_narrow_eraser_finds_a_very_long_line_between_its_most_samples() {
         let mut s = session();
         line(&mut s, 0.0, 100.0, 10000.0, 100.0);
         let original = paths(&s);
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         s.execute(command, &p).unwrap();
         let ps = paths(&s);
         assert_eq!(ps.len(), 2, "{command} {p}: the line is cut in two");
-        assert_eq!(undo_steps(&s), undo + 1);
+        assert_eq!(undo_len(&s), undo + 1);
         let gone = 10000.0 - ps.iter().map(|p| p.1.length()).sum::<f64>();
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(paths(&s), original, "undo restores the long line");
@@ -3528,12 +3529,12 @@ fn a_narrow_eraser_finds_a_very_long_line_between_its_most_samples() {
         miss["points"] = json!([[5001.5, 400], [5001.5, 500]]);
         assert_eq!(s.execute(command, &miss).unwrap(), json!({"ids": []}));
         assert_eq!(paths(&s), original, "a missed sweep keeps the path");
-        assert_eq!(undo_steps(&s), undo, "a missed sweep adds no undo step");
+        assert_eq!(undo_len(&s), undo, "a missed sweep adds no undo step");
         let mut invalid = p.clone();
         invalid[if command == "path.eraseSegments" { "width" } else { "size" }] = json!(0);
         assert!(s.execute(command, &invalid).is_err());
         assert_eq!(paths(&s), original, "a rejected width keeps the path");
-        assert_eq!(undo_steps(&s), undo);
+        assert_eq!(undo_len(&s), undo);
         gone
     };
     for across in [json!([[5001.5, 0], [5001.5, 200]]), json!([[5001.5, 100]])] {
@@ -3579,7 +3580,7 @@ fn smooth_tool_updates_the_path_while_dragging_and_undoes_in_one_step() {
     let r = s.execute("path.create", &json!({"anchors": anchors})).unwrap();
     let id = NodeId(r["id"].as_u64().unwrap());
     let before = path(&s, id);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let v = view();
     s.select_tool("smooth", v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Down, 90.0, 200.0), v).unwrap();
@@ -3591,11 +3592,11 @@ fn smooth_tool_updates_the_path_while_dragging_and_undoes_in_one_step() {
     assert!(late < mid, "{late} anchors after the drag went on, {mid} before");
     s.pointer(&PointerEvent::new(PointerKind::Up, 310.0, 200.0), v).unwrap();
     assert_eq!(path(&s, id).anchor_count(), late);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     assert_eq!(s.doc().unwrap().history.undo.last().unwrap().label, "Smooth");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(path(&s, id), before);
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
     // Escape mid-drag puts the path back.
     s.pointer(&PointerEvent::new(PointerKind::Down, 90.0, 200.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 200.0), v).unwrap();
@@ -3603,7 +3604,7 @@ fn smooth_tool_updates_the_path_while_dragging_and_undoes_in_one_step() {
     s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 310.0, 200.0), v).unwrap();
     assert_eq!(path(&s, id), before);
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
 }
 
 /// The anchors a zigzag `amplitude` points high keeps after one `path.smoothRegion` drag along it
@@ -5141,7 +5142,7 @@ fn spiral_drags_with_alt_and_ctrl_change_its_segments_and_decay() {
         (sp.anchors.len(), sp.anchors.last().unwrap().p)
     };
     s.select_tool("spiral", v).unwrap();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     // Alt from a radius of 100 to 200: preserving the inner end adds three full winds.
     let (anchors, outer) = spiral(&mut s, Mods { alt: true, ..Mods::default() }, (300.0, 100.0));
     assert_eq!(anchors, 23);
@@ -5153,7 +5154,7 @@ fn spiral_drags_with_alt_and_ctrl_change_its_segments_and_decay() {
     assert!(near(outer, Point::new(150.0, 100.0)), "{outer:?}");
     let decay = s.tool_options()["decay"].as_f64().unwrap();
     assert!((decay - 80.0 * 2f64.powf(4.0 / 22.0)).abs() < 1e-9, "{decay}");
-    assert_eq!(undo_steps(&s) - undo, 2, "one undo step a spiral");
+    assert_eq!(undo_len(&s) - undo, 2, "one undo step a spiral");
 }
 
 /// The children of the grid a `shape.rectangularGrid` / `shape.polarGrid` call made, bottom first.
@@ -5590,12 +5591,12 @@ fn path_eraser_width_outside_its_range_is_refused() {
     }
     for x in [json!(0.001), json!(1000), json!(null)] {
         let before = s.doc().unwrap().doc.clone();
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         // `null` here stands for the width left out.
         let p = if x.is_null() { drag.clone() } else { with(&drag, json!({"width": x})) };
         s.execute("path.eraseSegments", &p).unwrap_or_else(|e| panic!("width {x}: {e}"));
         assert!(s.doc().unwrap().doc != before, "width {x} erased nothing");
-        assert_eq!(undo_steps(&s), undo + 1, "width {x}");
+        assert_eq!(undo_len(&s), undo + 1, "width {x}");
         s.execute("edit.undo", &json!({})).unwrap();
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     }
@@ -5626,18 +5627,18 @@ fn smooth_and_join_refuse_a_reach_or_fidelity_outside_its_range() {
         assert_eq!(s.doc().unwrap().selection, sel, "{key} {x} changed the selection");
     }
     for extra in [json!({"radius": 0.001}), json!({"radius": 1000}), json!({"fidelity": lo}), json!({"fidelity": hi})] {
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         s.execute("path.smoothRegion", &with(&drag, extra.clone())).unwrap_or_else(|e| panic!("{extra}: {e}"));
-        while undo_steps(&s) > undo {
+        while undo_len(&s) > undo {
             s.execute("edit.undo", &json!({})).unwrap();
         }
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     }
     let before = path(&s, id);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     s.execute("path.smoothRegion", &drag).unwrap();
     assert!(path(&s, id) != before, "the default radius and fidelity smoothed nothing");
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
 
     let mut s = session();
     line(&mut s, 100.0, 100.0, 200.0, 100.0);
@@ -5650,15 +5651,15 @@ fn smooth_and_join_refuse_a_reach_or_fidelity_outside_its_range() {
     }
     s.execute("path.joinScrub", &with(&scrub, json!({"tolerance": 0.001}))).unwrap();
     assert_eq!(paths(&s).len(), 2, "0.001 pt reaches neither end");
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     s.execute("path.joinScrub", &with(&scrub, json!({"tolerance": 1000}))).unwrap();
-    while undo_steps(&s) > undo {
+    while undo_len(&s) > undo {
         s.execute("edit.undo", &json!({})).unwrap();
     }
     s.execute("select.none", &json!({})).unwrap();
     s.execute("path.joinScrub", &scrub).unwrap();
     assert_eq!(paths(&s).len(), 1, "the default tolerance joined nothing");
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
 }
 
 /// The Eraser, Path Eraser, Smooth, Join and Blob Brush commands refuse a size, angle, roundness,
@@ -5712,11 +5713,11 @@ fn refuses_an_index_that_is_not_whole(s: &mut Session, cmd: &str, p: &serde_json
         let mut p = p.clone();
         p[key] = v;
         let before = s.doc().unwrap().doc.clone();
-        let undo = undo_steps(s);
+        let undo = undo_len(s);
         let Err(e) = s.execute(cmd, &p) else { panic!("{cmd} {p} succeeded") };
         assert!(e.to_string().contains(&format!("`{key}`")), "{cmd} {p}: {e}");
         assert!(s.doc().unwrap().doc == before, "{cmd} {p} changed the document");
-        assert_eq!(undo_steps(s), undo, "{cmd} {p} left an undo step");
+        assert_eq!(undo_len(s), undo, "{cmd} {p} left an undo step");
     }
 }
 
@@ -5727,12 +5728,12 @@ fn refuses_a_number_given_as_text(s: &mut Session, cmd: &str, p: &serde_json::Va
         let mut p = p.clone();
         p[key] = v.clone();
         let before = s.doc().unwrap().doc.clone();
-        let undo = undo_steps(s);
+        let undo = undo_len(s);
         let r = s.execute(cmd, &p);
         let want = format!("`{key}` must be a number, not {v}");
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{cmd} {p}: {r:?}");
         assert!(s.doc().unwrap().doc == before, "{cmd} {p} changed the document");
-        assert_eq!(undo_steps(s), undo, "{cmd} {p} left an undo step");
+        assert_eq!(undo_len(s), undo, "{cmd} {p} left an undo step");
     }
 }
 
@@ -5740,11 +5741,11 @@ fn refuses_a_number_given_as_text(s: &mut Session, cmd: &str, p: &serde_json::Va
 /// they were.
 fn refuses_with(s: &mut Session, cmd: &str, p: &serde_json::Value, want: &str) {
     let before = s.doc().unwrap().doc.clone();
-    let undo = undo_steps(s);
+    let undo = undo_len(s);
     let r = s.execute(cmd, p);
     assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{cmd} {p}: {r:?}");
     assert!(s.doc().unwrap().doc == before, "{cmd} {p} changed the document");
-    assert_eq!(undo_steps(s), undo, "{cmd} {p} left an undo step");
+    assert_eq!(undo_len(s), undo, "{cmd} {p} left an undo step");
 }
 
 /// Runs `cmd` with `p` on path `id` (made by [`two_subpaths`]) with `subpath: 1` and without
@@ -5866,9 +5867,9 @@ fn scissors_cut_paths_have_their_strokes_centered() {
     let r = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
     let before = side_strokes(&mut s, r);
     assert_ne!(before, centered(&before));
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     s.execute("path.split", &json!({"id": r.0, "anchor": 2})).unwrap();
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     assert!(!path(&s, r).subpaths[0].closed);
     assert_eq!(appearance(&s, r), centered(&before), "closed path");
     s.execute("edit.undo", &json!({})).unwrap();
@@ -5897,9 +5898,9 @@ fn scissors_cut_paths_have_their_strokes_centered() {
     // A cut that fails, at an open path's end point, changes neither the strokes nor the history.
     let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
     let before = side_strokes(&mut s, id);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     assert!(s.execute("path.split", &json!({"id": id.0, "anchor": 0})).is_err());
-    assert_eq!((undo_steps(&s), appearance(&s, id)), (undo, before));
+    assert_eq!((undo_len(&s), appearance(&s, id)), (undo, before));
     // Strokes already centered stay shared with the undo history's copy.
     let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
     let shared = s.doc().unwrap().doc.node(id).unwrap().appearance.clone();
@@ -5944,10 +5945,10 @@ fn path_commands_refuse_a_subpath_anchor_or_segment_past_u32() {
         let k = if key == "subpath" { 1 } else { p[key].as_u64().unwrap() };
         p[key] = json!((1u64 << 32) + k);
         let before = s.doc().unwrap().doc.clone();
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         assert!(s.execute(cmd, &p).is_err(), "{cmd} {p} succeeded");
         assert!(s.doc().unwrap().doc == before, "{cmd} {p} changed the document");
-        assert_eq!(undo_steps(&s), undo, "{cmd} {p} left an undo step");
+        assert_eq!(undo_len(&s), undo, "{cmd} {p} left an undo step");
     }
 }
 
@@ -6053,11 +6054,11 @@ fn convert_anchor_refuses_a_missing_or_unknown_to() {
     for to in [json!("smoth"), json!("Corner"), json!(5), json!(null)] {
         let p = with(&p, json!({"to": to}));
         let before = s.doc().unwrap().doc.clone();
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         let error = s.execute("path.convertAnchor", &p).unwrap_err().to_string();
         assert!(error.contains("`to`"), "{p}: {error}");
         assert!(s.doc().unwrap().doc == before, "{p}");
-        assert_eq!(undo_steps(&s), undo, "{p}");
+        assert_eq!(undo_len(&s), undo, "{p}");
     }
     let end = |s: &Session| path(s, id).subpaths[0].anchors[1];
     assert_ne!(end(&s).h_in, end(&s).p, "the refused calls left the handle");
@@ -6213,10 +6214,10 @@ fn path_commands_refuse_a_delta_or_point_of_1e9_pt_or_more() {
     }
     for (t, perpendicular) in [(0.05, false), (0.95, false), (0.05, true), (0.95, true)] {
         let reshape = |dy: f64| json!({"id": id.0, "segment": 0, "t": t, "dx": 0, "dy": dy, "perpendicular": perpendicular});
-        let (before, undo) = (path(&s, id), undo_steps(&s));
+        let (before, undo) = (path(&s, id), undo_len(&s));
         let e = s.execute("path.reshapeSegment", &reshape(9.9e8)).unwrap_err().to_string();
         assert!(e.contains("exceed the canvas"), "t {t}, perpendicular {perpendicular}: {e}");
-        assert_eq!((path(&s, id), undo_steps(&s)), (before, undo), "t {t}, perpendicular {perpendicular}");
+        assert_eq!((path(&s, id), undo_len(&s)), (before, undo), "t {t}, perpendicular {perpendicular}");
         let p = reshape(1e4);
         s.execute("path.reshapeSegment", &p).unwrap();
         assert!(finite(&s), "{p}: {:?}", path(&s, id));
@@ -6632,10 +6633,6 @@ fn remove_anchor_point_tool_and_delete_still_select_the_remainder_whole() {
     }
 }
 
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 #[test]
 fn convert_anchors_turns_the_selected_anchors_corner_or_smooth() {
     // The Control bar's convert buttons: one undo step each, other anchors left alone.
@@ -6643,10 +6640,10 @@ fn convert_anchors_turns_the_selected_anchors_corner_or_smooth() {
     let made = s.execute("path.create", &json!({"anchors": [{"x": 100, "y": 200}, {"x": 200, "y": 100}, {"x": 300, "y": 200}]})).unwrap();
     let id = NodeId(made["id"].as_u64().unwrap());
     s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 1]]})).unwrap();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     s.execute("path.convertAnchors", &json!({"to": "smooth"})).unwrap();
     let a = path(&s, id).subpaths[0].anchors.clone();
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     assert_eq!(a[1].kind, craft_geom::AnchorKind::Smooth);
     let r = 100.0 * 2f64.sqrt() / 3.0;
     assert!(near(a[1].h_in, Point::new(200.0 - r, 100.0)) && near(a[1].h_out, Point::new(200.0 + r, 100.0)), "{:?}", a[1]);
@@ -6662,9 +6659,9 @@ fn convert_anchors_turns_the_selected_anchors_corner_or_smooth() {
     // Anchors that are gone (a stale selection) are skipped; a bad `to` is refused.
     s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 99], [7, 0]]})).unwrap();
     s.execute("path.convertAnchors", &json!({"to": "smooth"})).unwrap();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     assert!(s.execute("path.convertAnchors", &json!({"to": "round"})).is_err());
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
 }
 
 #[test]
@@ -6675,10 +6672,10 @@ fn cut_at_anchors_splits_paths_and_leaves_one_end_selected() {
     let anchors = json!([{"x": 100, "y": 100}, {"x": 200, "y": 100, "in": [170, 80], "out": [230, 120]}, {"x": 300, "y": 100}, {"x": 400, "y": 100}]);
     let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 1], [0, 2]]})).unwrap();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let made = s.execute("path.cutAtAnchors", &json!({})).unwrap();
     let ids: Vec<NodeId> = made["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     assert_eq!((ids.len(), ids[0]), (3, id));
     let pieces: Vec<Vec<Point>> = ids.iter().map(|i| path(&s, *i).subpaths[0].anchors.iter().map(|a| a.p).collect()).collect();
     let p = |x: f64| Point::new(x, 100.0);
@@ -6704,9 +6701,9 @@ fn cut_at_anchors_splits_paths_and_leaves_one_end_selected() {
     assert_eq!(s.doc().unwrap().selection.anchors[&r].iter().collect::<Vec<_>>(), [&(0, 0)]);
     // Only the end points of an open path selected: nothing to cut.
     s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 3]]})).unwrap();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     assert!(s.execute("path.cutAtAnchors", &json!({})).is_err());
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
 }
 
 #[test]
@@ -6724,10 +6721,10 @@ fn cut_at_anchors_paths_have_their_strokes_centered() {
     s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 1], [0, 2]]})).unwrap();
     s.execute("select.anchors", &json!({"id": r.0, "anchors": [[0, 2]], "mode": "add"})).unwrap();
     assert_eq!(s.doc().unwrap().selection.anchors.len(), 2);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let made = s.execute("path.cutAtAnchors", &json!({})).unwrap();
     let ids: Vec<NodeId> = made["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     assert_eq!(ids.len(), 4, "three pieces and the opened rectangle");
     for i in &ids {
         let want = if *i == r { centered(&closed) } else { centered(&open) };
@@ -6781,7 +6778,7 @@ fn modified_segment_clicks_edit_only_the_target_and_undo_once() {
     s.select_tool("directSelection", v).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let geometry = path(&s, id).subpaths[0].clone();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let pos = (240.0, 137.5);
     let event = |kind, mods| PointerEvent::new(kind, pos.0, pos.1).with_mods(mods);
     let straighten = Mods { alt: true, shift: true, ..Mods::default() };
@@ -6805,7 +6802,7 @@ fn modified_segment_clicks_edit_only_the_target_and_undo_once() {
     assert_eq!(straightened.anchors[1].kind, geometry.anchors[1].kind);
     assert_eq!(straightened.anchors[2].kind, geometry.anchors[2].kind);
     assert_eq!(s.doc().unwrap().selection.objects, [other]);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc, before);
 
@@ -6816,7 +6813,7 @@ fn modified_segment_clicks_edit_only_the_target_and_undo_once() {
     assert_eq!(st.selection.objects.len(), 2);
     let surviving: Vec<_> = st.selection.objects.iter().map(|id| path(&s, *id).subpaths[0].segment(0)).collect();
     assert_eq!(surviving, [geometry.segment(0), geometry.segment(2)]);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().selection.objects, [other]);
@@ -6837,7 +6834,7 @@ fn modified_segment_clicks_edit_only_the_target_and_undo_once() {
         s.pointer(&drag(PointerKind::Up), v).unwrap();
         assert_eq!(path(&s, *copy), expected, "release must keep the copy at the requested displacement");
         assert_eq!(path(&s, id).subpaths[0], geometry, "a drag must not edit the pressed segment");
-        assert_eq!(undo_steps(&s), undo + 1);
+        assert_eq!(undo_len(&s), undo + 1);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().doc, before);
         s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
@@ -6852,7 +6849,7 @@ fn segment_edits_reject_ineligible_targets_without_history() {
     let original = path(&s, id);
     let before = s.doc().unwrap().doc.clone();
     let selection = s.doc().unwrap().selection.clone();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     for params in [
         json!({"id": id.0, "segment": 0, "operation": "unknown"}),
         json!({"id": id.0, "segment": -1, "operation": "delete"}),
@@ -6862,18 +6859,18 @@ fn segment_edits_reject_ineligible_targets_without_history() {
         assert!(s.execute("path.editSegment", &params).is_err());
         assert_eq!(s.doc().unwrap().doc, before);
         assert_eq!(s.doc().unwrap().selection, selection);
-        assert_eq!(undo_steps(&s), undo);
+        assert_eq!(undo_len(&s), undo);
     }
     s.execute("path.editSegment", &json!({"id": id.0, "segment": 1, "operation": "straighten"})).unwrap();
     assert_eq!(s.doc().unwrap().doc, before, "straightening a line leaves the whole document intact");
-    assert_eq!(undo_steps(&s), undo, "straightening a line records no edit");
+    assert_eq!(undo_len(&s), undo, "straightening a line records no edit");
     for segment in [0, 2] {
         s.execute("path.editSegment", &json!({"id": id.0, "segment": segment, "operation": "straighten"})).unwrap();
         let result = path(&s, id);
         assert!(result.subpaths[0].segment_is_line(segment));
         let neighbor = 2 - segment;
         assert_eq!(result.subpaths[0].segment(neighbor), original.subpaths[0].segment(neighbor), "the neighboring curve survives");
-        assert_eq!(undo_steps(&s), undo + 1);
+        assert_eq!(undo_len(&s), undo + 1);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().doc, before);
     }
@@ -6881,12 +6878,12 @@ fn segment_edits_reject_ineligible_targets_without_history() {
         s.execute(command, &json!({"ids": [id.0]})).unwrap();
         let before = s.doc().unwrap().doc.clone();
         let selection = s.doc().unwrap().selection.clone();
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         for operation in ["delete", "straighten"] {
             assert!(s.execute("path.editSegment", &json!({"id": id.0, "segment": 0, "operation": operation})).is_err());
             assert_eq!(s.doc().unwrap().doc, before);
             assert_eq!(s.doc().unwrap().selection, selection);
-            assert_eq!(undo_steps(&s), undo);
+            assert_eq!(undo_len(&s), undo);
         }
         s.execute("edit.undo", &json!({})).unwrap();
     }
@@ -6908,16 +6905,16 @@ fn modified_segment_press_cancels_after_external_anchor_insertion() {
         s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 0})).unwrap();
         let before = s.doc().unwrap().doc.clone();
         let selection = s.doc().unwrap().selection.clone();
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         s.pointer(&event(PointerKind::Up), v).unwrap();
         assert_eq!(s.doc().unwrap().doc, before, "release must not edit a renumbered segment");
         assert_eq!(s.doc().unwrap().selection, selection);
-        assert_eq!(undo_steps(&s), undo);
+        assert_eq!(undo_len(&s), undo);
         // A fresh press resolves segment 2 from the current geometry.
         s.pointer(&event(PointerKind::Down), v).unwrap();
         s.pointer(&event(PointerKind::Up), v).unwrap();
         assert_ne!(s.doc().unwrap().doc, before);
-        assert_eq!(undo_steps(&s), undo + 1);
+        assert_eq!(undo_len(&s), undo + 1);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().doc, before);
     }
@@ -6932,7 +6929,7 @@ fn modified_segment_press_cancellation_never_edits_geometry() {
     s.select_tool("directSelection", v).unwrap();
     for mods in [Mods { alt: true, cmd: true, ..Mods::default() }, Mods { alt: true, shift: true, ..Mods::default() }] {
         let before = s.doc().unwrap().doc.clone();
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         let down = PointerEvent::new(PointerKind::Down, 120.0, 40.0).with_mods(mods);
         // Letting go of a modifier before release cancels the edit.
         s.pointer(&down, v).unwrap();
@@ -6946,7 +6943,7 @@ fn modified_segment_press_cancellation_never_edits_geometry() {
         s.tool_key(ToolKey::Escape, mods, v).unwrap();
         s.pointer(&PointerEvent::new(PointerKind::Up, 120.0, 40.0).with_mods(mods), v).unwrap();
         assert_eq!(s.doc().unwrap().doc, before);
-        assert_eq!(undo_steps(&s), undo);
+        assert_eq!(undo_len(&s), undo);
         assert!(s.doc().unwrap().doc.node(id).is_some());
     }
 }
@@ -6966,7 +6963,7 @@ fn path_deletion_preserves_untouched_lone_anchor_subpaths() {
             }
             let before = s.doc().unwrap().doc.clone();
             let original = path(&s, id);
-            let undo = undo_steps(&s);
+            let undo = undo_len(&s);
             if mode == "target" {
                 let selection = s.doc().unwrap().selection.clone();
                 for params in [
@@ -6976,7 +6973,7 @@ fn path_deletion_preserves_untouched_lone_anchor_subpaths() {
                     assert!(s.execute("path.editSegment", &params).is_err());
                     assert_eq!(s.doc().unwrap().doc, before, "a refused cut changes no geometry");
                     assert_eq!(s.doc().unwrap().selection, selection);
-                    assert_eq!(undo_steps(&s), undo);
+                    assert_eq!(undo_len(&s), undo);
                 }
                 s.execute("path.editSegment", &json!({"id": id.0, "subpath": 1, "segment": 0, "operation": "delete"})).unwrap();
             } else {
@@ -6993,7 +6990,7 @@ fn path_deletion_preserves_untouched_lone_anchor_subpaths() {
                 "cut-created lone anchors are discarded"
             );
             assert_eq!(surviving_segments, expected, "only the requested segment and cut-created lone anchors disappear");
-            assert_eq!(undo_steps(&s), undo + 1);
+            assert_eq!(undo_len(&s), undo + 1);
             let after = s.doc().unwrap().doc.clone();
             s.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(s.doc().unwrap().doc, before);
@@ -7013,10 +7010,10 @@ fn direct_segment_delete_keeps_the_other_rectangle_edges_and_one_undo() {
         }
         let before = s.doc().unwrap().doc.clone();
         let original = path(&s, id).subpaths[0].clone();
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         drag(&mut s, "directSelection", &[(200.0, 100.0)], Mods::default());
         assert_eq!(s.doc().unwrap().doc, before, "a click never edits the document");
-        assert_eq!(undo_steps(&s), undo);
+        assert_eq!(undo_len(&s), undo);
         assert_eq!(s.doc().unwrap().selection.segments[&id], [(0, 0)].into());
         s.execute("edit.clear", &json!({})).unwrap();
         let after = s.doc().unwrap().doc.clone();
@@ -7026,7 +7023,7 @@ fn direct_segment_delete_keeps_the_other_rectangle_edges_and_one_undo() {
         for i in 0..3 {
             assert_eq!(remainder.segment(i), original.segment(i + 1));
         }
-        assert_eq!(undo_steps(&s), undo + 1);
+        assert_eq!(undo_len(&s), undo + 1);
         assert_eq!(s.doc().unwrap().selection.objects, vec![id]);
         assert!(s.doc().unwrap().selection.anchors.is_empty() && s.doc().unwrap().selection.segments.is_empty());
         s.execute("edit.undo", &json!({})).unwrap();
@@ -8755,7 +8752,7 @@ fn open_anchor_delete_splits_runs_without_new_connections() {
         s.execute("select.anchors", &json!({"id": id.0, "anchors": refs})).unwrap();
         let before = s.doc().unwrap().doc.clone();
         let selection = s.doc().unwrap().selection.clone();
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         s.execute("edit.clear", &json!({})).unwrap();
         if expected.is_empty() {
             assert!(s.doc().unwrap().doc.node(id).is_none(), "only isolated points remain: {removed:?}");
@@ -8775,7 +8772,7 @@ fn open_anchor_delete_splits_runs_without_new_connections() {
                 }
             }
         }
-        assert_eq!(undo_steps(&s), undo + 1);
+        assert_eq!(undo_len(&s), undo + 1);
         assert!(s.doc().unwrap().selection.anchors.is_empty() && s.doc().unwrap().selection.segments.is_empty());
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().doc, before);
@@ -8795,7 +8792,7 @@ fn open_anchor_delete_preserves_curves_appearance_and_history() {
     let before = s.doc().unwrap().doc.clone();
     let selection = s.doc().unwrap().selection.clone();
     let original = path(&s, id);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     s.execute("path.deleteAnchors", &json!({})).unwrap();
     let result = path(&s, id);
     assert_eq!(result.subpaths.len(), 3, "two surviving runs plus the untouched contour");
@@ -8812,7 +8809,7 @@ fn open_anchor_delete_preserves_curves_appearance_and_history() {
     assert_eq!(restored, before, "only the edited path geometry changes");
     assert_eq!(s.doc().unwrap().selection.objects, vec![id]);
     assert!(s.doc().unwrap().selection.anchors.is_empty() && s.doc().unwrap().selection.segments.is_empty());
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     assert_eq!(s.doc().unwrap().history.undo.last().unwrap().label, "Clear");
     assert!(s.doc().unwrap().is_dirty());
     s.execute("edit.undo", &json!({})).unwrap();
@@ -8857,7 +8854,7 @@ fn open_anchor_delete_does_not_change_explicit_remove_anchors() {
         s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 2]]})).unwrap();
         let before = s.doc().unwrap().doc.clone();
         let original = path(&s, id);
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         let params = if command == "path.removeAnchor" { json!({"id": id.0, "subpath": 0, "anchor": 2}) } else { json!({}) };
         s.execute(command, &params).unwrap();
         let result = path(&s, id);
@@ -8866,7 +8863,7 @@ fn open_anchor_delete_does_not_change_explicit_remove_anchors() {
         assert!(!sp.closed);
         assert_eq!(sp.segment_count(), 3);
         assert_eq!(sp.anchors.iter().map(|a| a.p).collect::<Vec<_>>(), [0, 1, 3, 4].map(|i| original.subpaths[0].anchors[i].p));
-        assert_eq!(undo_steps(&s), undo + 1);
+        assert_eq!(undo_len(&s), undo + 1);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().doc, before);
     }
@@ -8905,7 +8902,7 @@ fn open_anchor_delete_after_transform_keeps_mixed_selection_atomic() {
         s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 2]], "mode": "add"})).unwrap();
         let before = s.doc().unwrap().doc.clone();
         let selection = s.doc().unwrap().selection.clone();
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         s.execute("edit.clear", &json!({})).unwrap();
         let st = s.doc().unwrap();
         assert!(st.doc.node(whole).is_none());
@@ -8922,7 +8919,7 @@ fn open_anchor_delete_after_transform_keeps_mixed_selection_atomic() {
         }
         assert_eq!(st.selection.objects, pieces);
         assert!(st.selection.anchors.is_empty() && st.selection.segments.is_empty());
-        assert_eq!(undo_steps(&s), undo + 1);
+        assert_eq!(undo_len(&s), undo + 1);
         let after = st.doc.clone();
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().doc, before);
@@ -9776,10 +9773,10 @@ fn join_refuses_subpaths_without_ids() {
     let lines = [100.0, 200.0, 300.0].map(|y| [Point::new(100.0, y), Point::new(200.0, y)]);
     let id = path_of_lines(&mut s, &lines);
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-    let (before, steps) = (path(&s, id).clone(), undo_steps(&s));
+    let (before, steps) = (path(&s, id).clone(), undo_len(&s));
     let error = s.execute("path.join", &json!({"subpaths": [0, 1]})).unwrap_err().to_string();
     assert!(error.contains("`subpaths` needs `ids`"), "{error}");
-    assert_eq!((path(&s, id).clone(), undo_steps(&s)), (before, steps));
+    assert_eq!((path(&s, id).clone(), undo_len(&s)), (before, steps));
     s.execute("path.join", &json!({"ids": [id.0], "subpaths": [0, 1]})).unwrap();
     assert_eq!(path(&s, id).subpaths.len(), 2, "with `ids` those two are joined");
 }
@@ -10898,7 +10895,7 @@ fn selection_edge_drag_shears_and_keeps_the_opposite_edge_fixed() {
     let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
     s.select_tool("selection", v).unwrap();
     let original = path(&s, id);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let tests = [
         ((160.0, 92.0), (200.0, 92.0), Cursor::ShearH, true, 100.0),
         ((160.0, 268.0), (200.0, 268.0), Cursor::ShearH, true, 260.0),
@@ -10922,7 +10919,7 @@ fn selection_edge_drag_shears_and_keeps_the_opposite_edge_fixed() {
             };
             assert!(after.p.distance(expected) < 1e-6, "expected {expected:?}, got {:?}", after.p);
         }
-        assert_eq!(undo_steps(&s), undo + 1);
+        assert_eq!(undo_len(&s), undo + 1);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(path(&s, id), original);
     }
@@ -10933,7 +10930,7 @@ fn selection_edge_drag_uses_the_center_when_alt_is_pressed_at_release() {
     let mut s = session();
     let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
     let original = path(&s, id);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
 
     drag(&mut s, "selection", &[(160.0, 92.0), (200.0, 92.0)], Mods { alt: true, ..Mods::default() });
     let sheared = path(&s, id);
@@ -10941,7 +10938,7 @@ fn selection_edge_drag_uses_the_center_when_alt_is_pressed_at_release() {
         let offset = if before.p.y == 100.0 { 40.0 } else { -40.0 };
         assert!(near(after.p, Point::new(before.p.x + offset, before.p.y)), "anchor moved to {:?}", after.p);
     }
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(path(&s, id), original);
 }
@@ -10965,7 +10962,7 @@ fn selection_edge_release_applies_its_position_and_modifiers() {
         let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
         s.select_tool("selection", view()).unwrap();
         let original = path(&s, id);
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 92.0), view()).unwrap();
         if let Some(x) = intermediate {
             s.pointer(&PointerEvent::new(PointerKind::Drag, x, 92.0).with_mods(Mods { alt: held_alt, ..Mods::default() }), view()).unwrap();
@@ -10982,7 +10979,7 @@ fn selection_edge_release_applies_its_position_and_modifiers() {
             };
             assert!(near(after.p, Point::new(before.p.x + dx, before.p.y)), "release {release_x}, alt {alt}: {:?}", after.p);
         }
-        assert_eq!(undo_steps(&s), undo + usize::from(release_x != 160.0));
+        assert_eq!(undo_len(&s), undo + usize::from(release_x != 160.0));
         if intermediate.is_some_and(|x| x != 160.0) || release_x != 160.0 {
             assert_eq!(s.doc().unwrap().selection.objects, vec![id]);
         }
@@ -11000,7 +10997,7 @@ fn selection_edge_click_selects_art_or_empty_canvas_without_an_edit() {
         let behind = under.then(|| rect(&mut s, 140.0, 80.0, 40.0, 15.0));
         let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
         let original = path(&s, id);
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         s.select_tool("selection", view()).unwrap();
         s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 92.0), view()).unwrap();
         if stationary_drag {
@@ -11009,7 +11006,7 @@ fn selection_edge_click_selects_art_or_empty_canvas_without_an_edit() {
         s.pointer(&PointerEvent::new(PointerKind::Up, 160.0, 92.0), view()).unwrap();
         assert_eq!(s.doc().unwrap().selection.objects, behind.into_iter().collect::<Vec<_>>());
         assert_eq!(path(&s, id), original);
-        assert_eq!(undo_steps(&s), undo);
+        assert_eq!(undo_len(&s), undo);
     }
 }
 
@@ -11019,16 +11016,16 @@ fn selection_edge_escape_cancels_the_preview_and_allows_another_drag() {
     let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
     s.select_tool("selection", view()).unwrap();
     let original = path(&s, id);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 92.0), view()).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 180.0, 92.0), view()).unwrap();
     assert_ne!(path(&s, id), original);
     s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
     assert_eq!(path(&s, id), original);
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
     drag(&mut s, "selection", &[(160.0, 92.0), (200.0, 92.0)], Mods::default());
     assert_ne!(path(&s, id), original);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
 }
 
 #[test]
@@ -11068,7 +11065,7 @@ fn selection_edge_jitter_stays_a_click_until_the_screen_threshold() {
                 let edge_y = 100.0 - 8.0 / zoom;
                 s.select_tool("selection", v).unwrap();
                 let original = path(&s, id);
-                let undo = undo_steps(&s);
+                let undo = undo_len(&s);
                 s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, edge_y), v).unwrap();
                 if let Some(dx) = drag_x {
                     s.pointer(&PointerEvent::new(PointerKind::Drag, 160.0 + dx, edge_y), v).unwrap();
@@ -11076,7 +11073,7 @@ fn selection_edge_jitter_stays_a_click_until_the_screen_threshold() {
                 s.pointer(&PointerEvent::new(PointerKind::Up, 161.0, edge_y), v).unwrap();
                 assert_eq!(s.doc().unwrap().selection.objects, behind.into_iter().collect::<Vec<_>>(), "zoom {zoom}, drag {drag_x:?}");
                 assert_eq!(path(&s, id), original);
-                assert_eq!(undo_steps(&s), undo);
+                assert_eq!(undo_len(&s), undo);
             }
         }
     }
@@ -11093,12 +11090,12 @@ fn selection_edge_click_keeps_the_press_modifiers() {
             let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
             s.select_tool("selection", view()).unwrap();
             let original = path(&s, id);
-            let undo = undo_steps(&s);
+            let undo = undo_len(&s);
             s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 92.0).with_mods(Mods { alt: press_alt, ..Mods::default() }), view()).unwrap();
             s.pointer(&PointerEvent::new(PointerKind::Up, 160.0, 92.0).with_mods(release_mods), view()).unwrap();
             assert_eq!(s.doc().unwrap().selection.objects, vec![behind], "press Alt {press_alt}, release {release_mods:?}");
             assert_eq!(path(&s, id), original);
-            assert_eq!(undo_steps(&s), undo);
+            assert_eq!(undo_len(&s), undo);
         }
     }
 }
@@ -11111,7 +11108,7 @@ fn selection_edge_click_and_escape_preserve_an_existing_preview() {
             let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
             s.select_tool("selection", view()).unwrap();
             let original = path(&s, id);
-            let undo = undo_steps(&s);
+            let undo = undo_len(&s);
             s.begin_interaction("External move").unwrap();
             s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 0, 20]})).unwrap();
             let preview = path(&s, id);
@@ -11127,7 +11124,7 @@ fn selection_edge_click_and_escape_preserve_an_existing_preview() {
             }
             assert_eq!(path(&s, id), preview, "cancel {cancel}, jitter {jitter}");
             assert!(s.in_interaction());
-            assert_eq!(undo_steps(&s), undo);
+            assert_eq!(undo_len(&s), undo);
             s.cancel_interaction().unwrap();
             assert_eq!(path(&s, id), original);
         }
@@ -11142,7 +11139,7 @@ fn selection_edge_drag_preserves_an_external_preview() {
             let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
             s.select_tool("selection", view()).unwrap();
             let original = path(&s, id);
-            let undo = undo_steps(&s);
+            let undo = undo_len(&s);
             s.begin_interaction("External move").unwrap();
             s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 0, 20]})).unwrap();
             let preview = path(&s, id);
@@ -11158,7 +11155,7 @@ fn selection_edge_drag_preserves_an_external_preview() {
             }
             assert_eq!(path(&s, id), preview);
             assert!(s.in_interaction());
-            assert_eq!(undo_steps(&s), undo);
+            assert_eq!(undo_len(&s), undo);
             s.cancel_interaction().unwrap();
             assert_eq!(path(&s, id), original);
         }

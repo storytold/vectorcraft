@@ -6,19 +6,10 @@ use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::live::{BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec};
 use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_engine_test_support::{calls::undo_len, clip::id_of, session};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
-
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
 
 fn rect(s: &mut Session, x: f64, y: f64, w: f64) -> NodeId {
     id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": w})).unwrap())
@@ -947,10 +938,6 @@ fn whether_a_blend_has_a_spine_is_saved_and_old_blends_have_one() {
         let v: BlendSpec = serde_json::from_value(json!({"noSpine": odd.clone()})).unwrap_or_else(|e| panic!("{odd}: {e}"));
         assert!(!v.no_spine, "{odd}");
     }
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// Two blends with different options, both selected: the first (Steps 3, along the path, Ease

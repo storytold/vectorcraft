@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
 use crate::*;
@@ -23,10 +24,6 @@ fn fixture_paths_strip_verbatim_prefixes_on_every_platform() {
 
 fn failure(s: &mut Session, base: &Path, text: &str) -> String {
     run(s, base, text).map(|r| panic!("{text} ran: {r}")).unwrap_err().to_string()
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
 }
 
 #[test]
@@ -74,7 +71,7 @@ fn placed_add_file_links_one_image() {
     let imgs = images(&s);
     assert_eq!(imgs.len(), 1);
     assert_eq!(imgs[0].1.as_deref().map(Path::new), Some(png.as_path()));
-    assert_eq!(undo_steps(&s), 1);
+    assert_eq!(undo_len(&s), 1);
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -123,7 +120,7 @@ fn placed_file_refuses_bad_values_without_changing_the_document() {
         assert!(e.contains(message), "{value}: {e}");
         assert!(!e.contains("outside"), "{value}: {e}");
         assert!(images(&s).is_empty(), "{value}");
-        assert_eq!(undo_steps(&s), 0, "{value}");
+        assert_eq!(undo_len(&s), 0, "{value}");
     }
     let _ = std::fs::remove_dir_all(base);
 }
@@ -164,7 +161,7 @@ fn create_from_file_places_a_vector_file_on_top_of_the_collections_container() {
     let chosen = rect(&mut s, 70.0);
     s.execute("select.set", &json!({"ids": [chosen.0]})).unwrap();
     assert_eq!(s.active().unwrap().active_layer, Some(front));
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         &base,
@@ -192,7 +189,7 @@ fn create_from_file_places_a_vector_file_on_top_of_the_collections_container() {
     let st = s.active().unwrap();
     assert_eq!(st.selection.objects, vec![chosen]);
     assert_eq!(st.active_layer, Some(front));
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(children(&s, front).len(), 1);
     assert_eq!(children(&s, back).len(), 2);
@@ -237,7 +234,7 @@ fn create_from_file_takes_the_first_artboard_with_its_swatches_and_symbols() {
     assert!((frame.width() - 100.0).abs() < 1e-6 && (frame.height() - 50.0).abs() < 1e-6, "{frame:?}");
     assert!(st.doc.swatch("Brand").is_some());
     assert!(st.doc.symbols.iter().any(|x| x.name == "Star"));
-    assert_eq!(undo_steps(&s), 1);
+    assert_eq!(undo_len(&s), 1);
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -298,7 +295,7 @@ fn create_from_file_refuses_a_file_without_vector_art_and_leaves_the_document_un
     let mut s = session();
     let keep = rect(&mut s, 10.0);
     s.execute("select.set", &json!({"ids": [keep.0]})).unwrap();
-    let (doc, steps) = (s.active().unwrap().doc.clone(), undo_steps(&s));
+    let (doc, steps) = (s.active().unwrap().doc.clone(), undo_len(&s));
     let file = |p: PathBuf| format!("new File('{}')", js_path(&p));
     let cases = [
         ("'a.svg'".to_string(), "imageFile must be a File"),
@@ -320,7 +317,7 @@ fn create_from_file_refuses_a_file_without_vector_art_and_leaves_the_document_un
         let st = s.active().unwrap();
         assert!(st.doc == doc, "{value}: the document changed");
         assert_eq!(st.selection.objects, vec![keep], "{value}");
-        assert_eq!(undo_steps(&s), steps, "{value}");
+        assert_eq!(undo_len(&s), steps, "{value}");
     }
     let _ = std::fs::remove_dir_all(base);
 }
@@ -366,7 +363,7 @@ fn create_from_file_refuses_a_container_that_takes_no_groups() {
     let locked = made(&mut s, "layer.new", json!({}));
     s.execute("layer.setProps", &json!({"id": locked.0, "locked": true})).unwrap();
     s.execute("layer.setCurrent", &json!({"id": back.0})).unwrap();
-    let (doc, steps) = (s.active().unwrap().doc.clone(), undo_steps(&s));
+    let (doc, steps) = (s.active().unwrap().doc.clone(), undo_len(&s));
     for (collection, message) in [
         ("d.layers[0].groupItems", "the layer or group is hidden or locked"),
         ("d.layers[1].groupItems[0].groupItems", "a Live Paint group, which takes paths with Live Paint › Merge"),
@@ -382,7 +379,7 @@ fn create_from_file_refuses_a_container_that_takes_no_groups() {
         assert_eq!(out.len(), 1, "{collection}: {out:?}");
         assert!(out[0].as_str().unwrap().contains(message), "{collection}: {out:?}");
         assert!(s.active().unwrap().doc == doc, "{collection}: the document changed");
-        assert_eq!(undo_steps(&s), steps, "{collection}");
+        assert_eq!(undo_len(&s), steps, "{collection}");
     }
     let _ = std::fs::remove_dir_all(base);
 }
@@ -535,7 +532,7 @@ fn a_file_that_is_not_an_image_is_refused_before_placing() {
     );
     assert_eq!(out, vec![json!("The file is not an image")]);
     assert_eq!(s.active().unwrap().doc.layers[0].children().map_or(0, |c| c.len()), 0);
-    assert_eq!(undo_steps(&s), 0);
+    assert_eq!(undo_len(&s), 0);
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -547,11 +544,11 @@ fn relinking_to_a_file_that_is_not_an_image_keeps_the_link() {
     std::fs::write(&notes, "hello").unwrap();
     let mut s = session();
     let id = place(&mut s, &a, true);
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let e = failure(&mut s, &base, &format!("app.activeDocument.placedItems[0].relink(new File('{}'));", js_path(&notes)));
     assert!(e.contains("The file is not an image") && !e.contains("notes.txt"), "{e}");
     assert_eq!(images(&s), vec![(id, Some(a.to_string_lossy().into_owned()))]);
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -578,11 +575,11 @@ fn relink_denied_path_preserves_old_link() {
     let e = failure(&mut s, &base, &format!("app.activeDocument.placedItems[0].relink(new File('{}'));", js_path(&c)));
     assert!(e.contains("Script file access denied") && !e.contains("c.png"), "{e}");
     assert_eq!(images(&s), vec![(id, Some(a.to_string_lossy().into_owned()))]);
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(&mut s, &base, &format!("var p = app.activeDocument.placedItems[0]; p.relink(new File('{}')); vc.log(p.file.name);", js_path(&b)));
     assert_eq!(out, vec![json!("b.png")]);
     assert_eq!(images(&s), vec![(id, Some(b.to_string_lossy().into_owned()))]);
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -634,11 +631,11 @@ fn missing_link_embed_reports_error() {
     let mut s = session();
     let id = place(&mut s, &a, true);
     std::fs::remove_file(&a).unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let e = failure(&mut s, &base, "app.activeDocument.placedItems[0].embed();");
     assert!(e.contains("Linked image is missing"), "{e}");
     assert_eq!(images(&s), vec![(id, Some(a.to_string_lossy().into_owned()))]);
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -693,7 +690,7 @@ fn image_matrix_assignment_transforms_the_image() {
     std::fs::write(&g, gray_png(10, 20)).unwrap();
     let mut s = session();
     let id = place(&mut s, &g, false);
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         &base,
@@ -710,12 +707,12 @@ fn image_matrix_assignment_transforms_the_image() {
         _ => panic!("not an image"),
     };
     assert!((xf[1] + 2.0).abs() < 1e-6 && (xf[2] + 3.0).abs() < 1e-6, "{xf:?}");
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     log(&mut s, &base, "var r = app.activeDocument.rasterItems[0]; r.matrix = r.matrix;");
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     // A change smaller than 1e-9 to the linear part still counts.
     log(&mut s, &base, "var r = app.activeDocument.rasterItems[0], m = r.matrix; m.mValueB = m.mValueB * (1 + 1e-10); r.matrix = m;");
-    assert_eq!(undo_steps(&s), before + 2);
+    assert_eq!(undo_len(&s), before + 2);
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -726,14 +723,14 @@ fn a_tiny_matrix_change_still_transforms_the_image() {
     std::fs::write(&g, gray_png(10, 20)).unwrap();
     let mut s = session();
     let id = place(&mut s, &g, false);
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let tx = |s: &Session| match &s.active().unwrap().doc.node(id).unwrap().kind {
         NodeKind::Image(im) => im.xf.as_coeffs()[4],
         _ => panic!("not an image"),
     };
     let old = tx(&s);
     log(&mut s, &base, "var r = app.activeDocument.rasterItems[0], m = r.matrix; m.mValueTX = m.mValueTX + 5e-10; r.matrix = m;");
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     assert!(tx(&s) != old, "the image did not move");
     let _ = std::fs::remove_dir_all(base);
 }
@@ -782,11 +779,11 @@ fn image_matrix_refuses_locked_hidden_and_locked_artboard_images() {
     ];
     let refused = |s: &mut Session, message: &str| {
         for set in sets {
-            let (was, before) = (s.active().unwrap().doc.clone(), undo_steps(s));
+            let (was, before) = (s.active().unwrap().doc.clone(), undo_len(s));
             let e = failure(s, &base, set);
             assert!(e.contains(message), "{set}: {e}");
             assert_eq!(*s.active().unwrap().doc, *was, "{set}");
-            assert_eq!(undo_steps(s), before, "{set}");
+            assert_eq!(undo_len(s), before, "{set}");
         }
     };
     for (field, set_to, message) in [("locked", true, "cannot transform locked objects"), ("visible", false, "cannot transform hidden objects")] {
@@ -814,7 +811,7 @@ fn image_matrix_refuses_bad_values_without_changing_the_image() {
         NodeKind::Image(im) => im.xf,
         _ => panic!("not an image"),
     };
-    let (was, before) = (xf(&s), undo_steps(&s));
+    let (was, before) = (xf(&s), undo_len(&s));
     let cases = [
         ("m.mValueA = NaN;", "mValueA is not a finite number"),
         ("m.mValueTY = -Infinity;", "mValueTY is not a finite number"),
@@ -830,7 +827,7 @@ fn image_matrix_refuses_bad_values_without_changing_the_image() {
         let e = failure(&mut s, &base, &format!("var p = app.activeDocument.placedItems[0], m = p.matrix; {change} p.matrix = m;"));
         assert!(e.contains(message), "{change}: {e}");
         assert_eq!(xf(&s), was, "{change}");
-        assert_eq!(undo_steps(&s), before, "{change}");
+        assert_eq!(undo_len(&s), before, "{change}");
     }
     let _ = std::fs::remove_dir_all(base);
 }
@@ -934,13 +931,13 @@ fn remove_all_keeps_images_on_a_locked_artboard() {
         .unwrap();
     };
     lock(&mut s, true);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let e = failure(&mut s, &base, "app.activeDocument.placedItems.removeAll();");
     assert!(e.contains(&format!("cannot delete objects on a locked artboard: {}", linked.0)), "{e}");
     let e = failure(&mut s, &base, "app.activeDocument.rasterItems.removeAll();");
     assert!(e.contains(&format!("cannot delete objects on a locked artboard: {}", embedded.0)), "{e}");
     assert_eq!(images(&s).len(), 2);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     lock(&mut s, false);
     let out = log(&mut s, &base, "var d = app.activeDocument; d.placedItems.removeAll(); d.rasterItems.removeAll(); vc.log(d.pageItems.length);");
     assert_eq!(out, vec![json!(0)]);
@@ -961,7 +958,7 @@ fn image_collections_read_with_a_name_give_the_named_image() {
             place(&mut s, &a, link);
         }
     }
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for (list, other) in [("placedItems", "rasterItems"), ("rasterItems", "placedItems")] {
         let out = log(
             &mut s,
@@ -987,7 +984,7 @@ fn image_collections_read_with_a_name_give_the_named_image() {
             "{list}"
         );
     }
-    assert_eq!(undo_steps(&s), steps + 2);
+    assert_eq!(undo_len(&s), steps + 2);
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -1019,12 +1016,12 @@ fn remove_all_images_releases_the_mask_of_a_clipping_image() {
             Ok(())
         })
         .unwrap();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         log(&mut s, &base, &format!("app.activeDocument.{list}.removeAll();"));
         let group = s.active().unwrap().doc.node(g).unwrap();
         assert!(!group.clips(), "{list}");
         assert_eq!(group.children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [art], "{list}");
-        assert_eq!(undo_steps(&s), steps + 1, "{list}");
+        assert_eq!(undo_len(&s), steps + 1, "{list}");
     }
     let _ = std::fs::remove_dir_all(base);
 }
@@ -1056,11 +1053,11 @@ fn remove_all_images_or_instances_makes_no_tracing() {
             Ok(())
         })
         .unwrap();
-        let (before, steps) = (vectorcraft_format::save(&s.active().unwrap().doc, false), undo_steps(&s));
+        let (before, steps) = (vectorcraft_format::save(&s.active().unwrap().doc, false), undo_len(&s));
         let e = failure(&mut s, &base, &format!("app.activeDocument.{list}.removeAll();"));
         assert!(e.contains("Only Image Trace can make a tracing"), "{list}: {e}");
         assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before, "{list}");
-        assert_eq!(undo_steps(&s), steps, "{list}");
+        assert_eq!(undo_len(&s), steps, "{list}");
     }
     let _ = std::fs::remove_dir_all(base);
 }
@@ -1140,11 +1137,11 @@ fn fills_run(s: &Session) -> usize {
 fn colorize_and_overprint_in_one_run_make_one_undo_step() {
     let base = folder("color-one-run");
     let (mut s, id) = with_image("rgb", gray_blob());
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     log(&mut s, &base, "var r = app.activeDocument.rasterItems[0], c = new RGBColor(); c.red = 255; r.colorize(c); r.overprint = true;");
     assert!(colorize_of(&s, id).is_some());
     assert!(s.active().unwrap().doc.node(id).unwrap().colorize_overprints());
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(colorize_of(&s, id), None);
     let _ = std::fs::remove_dir_all(base);
@@ -1155,23 +1152,23 @@ fn colorize_draws_a_gray_image_in_the_color_in_one_undo_step() {
     use vectorcraft_color::{Color, Paint};
     let base = folder("colorize");
     let (mut s, id) = with_image("rgb", gray_blob());
-    let (before, new_art, recent) = (undo_steps(&s), s.paint.fill.clone(), s.recent_colors.clone());
+    let (before, new_art, recent) = (undo_len(&s), s.paint.fill.clone(), s.recent_colors.clone());
     let red = "var r = app.activeDocument.rasterItems[0], c = new RGBColor(); c.red = 255;";
     let out = log(&mut s, &base, &format!("{red} vc.log(r.colorizedGrayscale); vc.log(r.colorize(c) === undefined); vc.log(r.colorizedGrayscale);"));
     assert_eq!(out, [json!(false), json!(true), json!(true)]);
     assert_eq!(colorize_of(&s, id), Some(Paint::solid(Color::Rgb { r: 1.0, g: 0.0, b: 0.0 })));
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     assert_eq!((s.paint.fill.clone(), s.recent_colors.clone()), (new_art, recent), "the paint for new art stays");
 
     // The color the image has records nothing and runs no command.
     assert_eq!(fills_run(&s), 1);
     log(&mut s, &base, &format!("{red} r.colorize(c);"));
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     assert_eq!(fills_run(&s), 1);
 
     log(&mut s, &base, "var c = new CMYKColor(); c.magenta = 100; app.activeDocument.rasterItems[0].colorize(c);");
     assert_eq!(colorize_of(&s, id), Some(Paint::solid(Color::Cmyk { c: 0.0, m: 1.0, y: 0.0, k: 0.0 })));
-    assert_eq!(undo_steps(&s), before + 2);
+    assert_eq!(undo_len(&s), before + 2);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(colorize_of(&s, id), Some(Paint::solid(Color::Rgb { r: 1.0, g: 0.0, b: 0.0 })));
     let _ = std::fs::remove_dir_all(base);
@@ -1183,15 +1180,15 @@ fn colorize_with_an_rgb_color_in_a_cmyk_document_repeats_without_a_step() {
     use vectorcraft_color::{Color, Paint};
     let base = folder("colorize-cmyk");
     let (mut s, id) = with_image("cmyk", gray_blob());
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let text = "var c = new RGBColor(); c.red = 200; c.green = 30; c.blue = 60; app.activeDocument.rasterItems[0].colorize(c);";
     log(&mut s, &base, text);
     let first = colorize_of(&s, id);
     assert!(matches!(first, Some(Paint::Solid { color: Color::Cmyk { .. }, .. })), "{first:?}");
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     log(&mut s, &base, text);
     assert_eq!(colorize_of(&s, id), first);
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     assert_eq!(fills_run(&s), 1, "the second run runs no command");
     let _ = std::fs::remove_dir_all(base);
 }
@@ -1201,7 +1198,7 @@ fn colorize_refuses_other_colors_and_images_without_changing_them() {
     use craft_image_codecs::ChannelLayout;
     let base = folder("colorize-refused");
     let (mut s, id) = with_image("rgb", gray_blob());
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     for color in ["new GrayColor()", "new LabColor()", "new NoColor()", "new SpotColor()", "new GradientColor()"] {
         let e = failure(&mut s, &base, &format!("app.activeDocument.rasterItems[0].colorize({color});"));
         assert!(e.contains("must be an RGBColor or a CMYKColor"), "{color}: {e}");
@@ -1211,7 +1208,7 @@ fn colorize_refuses_other_colors_and_images_without_changing_them() {
         assert!(e.contains(message), "{value}: {e}");
     }
     assert_eq!(colorize_of(&s, id), None);
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
 
     let red = "var c = new RGBColor(); c.red = 255; app.activeDocument.rasterItems[0].colorize(c);";
     for (blob, message) in [
@@ -1219,12 +1216,12 @@ fn colorize_refuses_other_colors_and_images_without_changing_them() {
         (png_of(ChannelLayout::GrayA, 2), "a process color can't colorize a grayscale image with transparency"),
     ] {
         let (mut s, id) = with_image("rgb", blob);
-        let before = undo_steps(&s);
+        let before = undo_len(&s);
         let e = failure(&mut s, &base, red);
         assert!(e.contains(message), "{e}");
         assert_eq!(colorize_of(&s, id), None, "{message}");
         assert!(s.active().unwrap().doc.node(id).unwrap().appearance.items.is_empty(), "{message}: no fill was added");
-        assert_eq!(undo_steps(&s), before, "{message}");
+        assert_eq!(undo_len(&s), before, "{message}");
     }
     let _ = std::fs::remove_dir_all(base);
 }
@@ -1248,20 +1245,20 @@ fn colorize_takes_black_on_an_image_with_an_alpha_channel() {
 fn raster_overprint_follows_the_color_of_a_colorized_image() {
     let base = folder("overprint");
     let (mut s, id) = with_image("rgb", gray_blob());
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let overprints = |s: &Session| s.active().unwrap().doc.node(id).unwrap().colorize_overprints();
     let set = |on: bool| format!("var r = app.activeDocument.rasterItems[0]; r.overprint = {on}; vc.log(r.overprint);");
     let e = failure(&mut s, &base, &set(true));
     assert!(e.contains("only a colorized grayscale image can overprint"), "{e}");
     assert_eq!(log(&mut s, &base, &set(false)), [json!(false)]);
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
 
     s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#ff0000"})).unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     for (on, steps) in [(false, 0), (true, 1), (true, 1), (false, 2)] {
         assert_eq!(log(&mut s, &base, &set(on)), [json!(on)]);
         assert_eq!(overprints(&s), on);
-        assert_eq!(undo_steps(&s), before + steps, "overprint = {on}");
+        assert_eq!(undo_len(&s), before + steps, "overprint = {on}");
     }
     let e = failure(&mut s, &base, "app.activeDocument.rasterItems[0].overprint = 1;");
     assert!(e.contains("overprint must be true or false"), "{e}");
@@ -1276,12 +1273,12 @@ fn raster_overprint_follows_the_color_of_a_colorized_image() {
     })
     .unwrap();
     let fills = |s: &Session| s.active().unwrap().doc.node(id).unwrap().appearance.items.iter().map(|i| i.overprint()).collect::<Vec<_>>();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     assert_eq!(log(&mut s, &base, "vc.log(app.activeDocument.rasterItems[0].overprint);"), [json!(false)]);
     for (on, steps) in [(false, 1), (true, 2), (true, 2)] {
         assert_eq!(log(&mut s, &base, &set(on)), [json!(on)]);
         assert_eq!((overprints(&s), fills(&s)), (on, vec![on]), "overprint = {on}");
-        assert_eq!(undo_steps(&s), before + steps, "overprint = {on}");
+        assert_eq!(undo_len(&s), before + steps, "overprint = {on}");
     }
     let _ = std::fs::remove_dir_all(base);
 }
@@ -1293,7 +1290,7 @@ fn colorize_and_overprint_refuse_a_locked_or_hidden_image() {
     s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#ff0000"})).unwrap();
     let color = colorize_of(&s, id);
     let refused = |s: &mut Session, message: &str| {
-        let before = undo_steps(s);
+        let before = undo_len(s);
         for text in ["r.colorize(new CMYKColor());", "r.overprint = true;"] {
             let e = failure(s, &base, &format!("var r = app.activeDocument.rasterItems[0]; {text}"));
             assert!(e.contains(&format!("Cannot edit RasterItem {}", id.0)) && e.contains(message), "{text}: {e}");
@@ -1302,7 +1299,7 @@ fn colorize_and_overprint_refuse_a_locked_or_hidden_image() {
         log(s, &base, "var r = app.activeDocument.rasterItems[0], c = new RGBColor(); c.red = 255; r.colorize(c); r.overprint = false;");
         assert_eq!(colorize_of(s, id), color, "{message}");
         assert!(!s.active().unwrap().doc.node(id).unwrap().colorize_overprints(), "{message}");
-        assert_eq!(undo_steps(s), before, "{message}");
+        assert_eq!(undo_len(s), before, "{message}");
     };
     for (field, set_to) in [("locked", true), ("visible", false)] {
         s.execute("object.setProps", &json!({"ids": [id.0], field: set_to})).unwrap();
@@ -1381,12 +1378,12 @@ fn colorants_name_the_inks_of_the_image() {
 
     // Colorizing in the components of the linked swatch takes the link off once, and then changes nothing.
     s.execute("paint.setFill", &json!({"ids": [id.0], "swatch": "Harbor Blue"})).unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let same = "var c = new CMYKColor(); c.cyan = 100; c.magenta = 40; app.activeDocument.rasterItems[0].colorize(c);";
     for _ in 0..2 {
         assert_eq!(log(&mut s, &base, &format!("{same} {read}")), [json!([])]);
         assert_eq!(colorize_of(&s, id), Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::Cmyk { c: 1.0, m: 0.4, y: 0.0, k: 0.0 })));
-        assert_eq!(undo_steps(&s), before + 1);
+        assert_eq!(undo_len(&s), before + 1);
     }
     let _ = std::fs::remove_dir_all(base);
 }

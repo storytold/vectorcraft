@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, ImageObject, Node, NodeKind, StrokeLayer};
+use vectorcraft_engine_test_support::{calls::undo_len, clip::id_of};
 
 use crate::*;
 
@@ -20,16 +21,12 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"))
 }
 
-fn made(v: Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
-
 fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
-    made(run(s, "shape.rectangle", json!({"x": x, "y": y, "width": w, "height": h})))
+    id_of(&run(s, "shape.rectangle", json!({"x": x, "y": y, "width": w, "height": h})))
 }
 
 fn path(s: &mut Session, d: &str) -> NodeId {
-    made(run(s, "path.create", json!({"d": d})))
+    id_of(&run(s, "path.create", json!({"d": d})))
 }
 
 /// A triangle 100 wide and 100 high whose base is at the bottom, its left corner at (`x`, 100).
@@ -54,10 +51,6 @@ fn lefts(s: &Session, ids: &[NodeId]) -> Vec<f64> {
     ids.iter().map(|id| bounds(s, *id).x0).collect()
 }
 
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 #[track_caller]
 fn all_near(got: &[f64], want: &[f64], within: f64) {
     assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() <= within), "{got:?}, not {want:?}");
@@ -80,12 +73,12 @@ fn triangles(s: &mut Session) -> [NodeId; 5] {
 fn alternating_triangles_meet_along_their_slanted_sides() {
     let mut s = session();
     let ids = triangles(&mut s);
-    let (before, steps) = (ids.map(|id| bounds(&s, id)), undo_steps(&s));
+    let (before, steps) = (ids.map(|id| bounds(&s, id)), undo_len(&s));
     let reply = run(&mut s, "object.pushTogether", json!({}));
     assert!(reply.get("warning").is_none());
     all_near(&lefts(&s, &ids), &[20.0, 70.0, 120.0, 170.0, 220.0], 1e-9);
     assert_eq!(ids.map(|id| bounds(&s, id).y0), before.map(|b| b.y0), "nothing moves across the axis");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(ids.map(|id| bounds(&s, id)), before, "undo puts them back");
 }
@@ -154,7 +147,7 @@ fn envelope_strokes_count_only_with_preview_bounds() {
         run(&mut s, "paint.setFill", json!({"color": "#000000"}));
         run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
         run(&mut s, "stroke.set", json!({"weight": 20}));
-        let envelope = made(run(&mut s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 0})));
+        let envelope = id_of(&run(&mut s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 0})));
         let next = rect(&mut s, 400.0, 0.0, 40.0, 100.0);
         run(&mut s, "paint.setFill", json!({"color": "#000000"}));
         run(&mut s, "paint.setStroke", json!({"none": true}));
@@ -201,7 +194,7 @@ fn overlapping_objects_are_pushed_apart() {
 #[test]
 fn curved_sides_meet_at_their_touching_point() {
     let mut s = session();
-    let circle = |s: &mut Session, x: f64, y: f64| made(run(s, "shape.ellipse", json!({"x": x, "y": y, "width": 100, "height": 100})));
+    let circle = |s: &mut Session, x: f64, y: f64| id_of(&run(s, "shape.ellipse", json!({"x": x, "y": y, "width": 100, "height": 100})));
     let ids = [circle(&mut s, 0.0, 0.0), circle(&mut s, 400.0, 60.0)];
     select(&mut s, &ids);
     run(&mut s, "object.pushTogether", json!({}));
@@ -219,9 +212,9 @@ fn an_object_that_leans_over_another_stays_behind_it() {
     select(&mut s, &ids);
     run(&mut s, "object.pushTogether", json!({}));
     all_near(&lefts(&s, &ids), &[0.001, 0.0], 1e-9);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     run(&mut s, "object.pushTogether", json!({}));
-    assert_eq!(undo_steps(&s), steps, "nothing is left to move");
+    assert_eq!(undo_len(&s), steps, "nothing is left to move");
 }
 
 /// The narrower triangle leans over the wider shape's vertical arm. Their starts must stay in
@@ -235,9 +228,9 @@ fn a_narrower_object_that_leans_over_a_wider_one_stays_behind_it() {
     select(&mut s, &ids);
     run(&mut s, "object.pushTogether", json!({}));
     all_near(&lefts(&s, &ids), &[0.0, 0.001], 1e-9);
-    let (before, steps) = (ids.map(|id| bounds(&s, id)), undo_steps(&s));
+    let (before, steps) = (ids.map(|id| bounds(&s, id)), undo_len(&s));
     run(&mut s, "object.pushTogether", json!({}));
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert_eq!(ids.map(|id| bounds(&s, id)), before);
 }
 
@@ -248,16 +241,16 @@ fn nothing_to_move_records_no_undo_step() {
     let mut s = session();
     let apart = [rect(&mut s, 0.0, 0.0, 50.0, 50.0), rect(&mut s, 200.0, 50.0, 50.0, 50.0)];
     select(&mut s, &apart);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     run(&mut s, "object.pushTogether", json!({"spacing": 10}));
-    assert_eq!((lefts(&s, &apart), undo_steps(&s)), (vec![0.0, 200.0], steps), "rows that share an edge do not meet");
+    assert_eq!((lefts(&s, &apart), undo_len(&s)), (vec![0.0, 200.0], steps), "rows that share an edge do not meet");
 
     let mut s = session();
     triangles(&mut s);
     run(&mut s, "object.pushTogether", json!({}));
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     run(&mut s, "object.pushTogether", json!({}));
-    assert_eq!(undo_steps(&s), steps, "they touch already");
+    assert_eq!(undo_len(&s), steps, "they touch already");
 }
 
 /// A line along the axis has no width across it, but it still stops at what is in its way. An open
@@ -291,7 +284,7 @@ fn containers_and_live_objects_count_by_what_they_draw() {
         ("group with a hidden member", |s, id| {
             let hidden = rect(s, 0.0, 0.0, 150.0, 100.0);
             select(s, &[id, hidden]);
-            let g = made(run(s, "object.group", json!({})));
+            let g = id_of(&run(s, "object.group", json!({})));
             run(s, "object.setProps", json!({"id": hidden.0, "visible": false}));
             g
         }),
@@ -299,26 +292,26 @@ fn containers_and_live_objects_count_by_what_they_draw() {
             let square = rect(s, 0.0, 0.0, 150.0, 100.0);
             run(s, "object.arrange.sendToBack", json!({}));
             select(s, &[id, square]);
-            made(run(s, "object.clippingMask.make", json!({})))
+            id_of(&run(s, "object.clippingMask.make", json!({})))
         }),
         ("compound path", |s, id| {
             let hole = rect(s, 45.0, 70.0, 10.0, 10.0);
             select(s, &[id, hole]);
-            made(run(s, "object.compoundPath.make", json!({})))
+            id_of(&run(s, "object.compoundPath.make", json!({})))
         }),
         ("compound shape", |s, id| {
             let inside = rect(s, 45.0, 70.0, 10.0, 10.0);
             select(s, &[id, inside]);
-            made(run(s, "object.compoundShape.make", json!({})))
+            id_of(&run(s, "object.compoundShape.make", json!({})))
         }),
         ("symbol instance", |s, id| {
             select(s, &[id]);
-            made(run(s, "symbol.new", json!({"name": "Triangle"})))
+            id_of(&run(s, "symbol.new", json!({"name": "Triangle"})))
         }),
         ("blend", |s, id| {
             let inside = rect(s, 45.0, 70.0, 10.0, 10.0);
             select(s, &[id, inside]);
-            made(run(s, "object.blend.make", json!({"steps": 1})))
+            id_of(&run(s, "object.blend.make", json!({"steps": 1})))
         }),
         ("rotated image", |s, id| {
             // The unit square turned into a diamond with its right side leaning as the triangle's.
@@ -405,17 +398,17 @@ fn very_deep_symbols_count_by_their_box() {
     let mut object = up(&mut s, 0.0);
     for depth in 0..70 {
         select(&mut s, &[object]);
-        object = made(run(&mut s, "symbol.new", json!({"name": format!("Nested {depth}")})));
+        object = id_of(&run(&mut s, "symbol.new", json!({"name": format!("Nested {depth}")})));
     }
     let next = down(&mut s, 400.0);
     select(&mut s, &[object, next]);
     let reply = run(&mut s, "object.pushTogether", json!({}));
     assert_eq!(reply["warning"], COMPLEX_WARNING);
     all_near(&lefts(&s, &[next]), &[100.0], 1e-9);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let reply = run(&mut s, "object.pushTogether", json!({}));
     assert_eq!(reply["warning"], COMPLEX_WARNING);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 /// Seventeen symbols that each hold the one before twice stand for 131,072 triangles. They are not
@@ -428,7 +421,7 @@ fn symbols_that_multiply_count_by_their_box() {
         select(&mut s, &[object]);
         let copy = run(&mut s, "edit.duplicate", json!({"dx": 0, "dy": 0}))["ids"][0].as_u64().unwrap();
         select(&mut s, &[object, NodeId(copy)]);
-        object = made(run(&mut s, "symbol.new", json!({"name": format!("Twice {depth}")})));
+        object = id_of(&run(&mut s, "symbol.new", json!({"name": format!("Twice {depth}")})));
     }
     let next = down(&mut s, 400.0);
     select(&mut s, &[object, next]);
@@ -443,7 +436,7 @@ fn a_large_grid_repeat_counts_by_its_box() {
     let mut s = session();
     let triangle = up(&mut s, 0.0);
     select(&mut s, &[triangle]);
-    let repeat = made(run(&mut s, "object.repeat.grid", json!({"rows": 500, "cols": 280, "hSpacing": 0, "vSpacing": 100})));
+    let repeat = id_of(&run(&mut s, "object.repeat.grid", json!({"rows": 500, "cols": 280, "hSpacing": 0, "vSpacing": 100})));
     let right = bounds(&s, repeat).x1;
     let next = down(&mut s, right + 400.0);
     select(&mut s, &[repeat, next]);
@@ -458,7 +451,7 @@ fn a_large_grid_repeat_counts_by_its_box() {
 fn type_counts_by_its_glyphs() {
     for bounds_kind in ["geometric", "preview"] {
         let mut s = session();
-        let text = made(run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "l", "size": 100})));
+        let text = id_of(&run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "l", "size": 100})));
         run(&mut s, "paint.setStroke", json!({"none": true}));
         let tall = rect(&mut s, 400.0, 0.0, 10.0, 200.0);
         run(&mut s, "paint.setStroke", json!({"none": true}));
@@ -499,7 +492,7 @@ fn compound_shape_member_effects_count_with_preview_bounds() {
         let b = rect(&mut s, 40.0, 0.0, 60.0, 100.0);
         select(&mut s, &[a, b]);
         run(&mut s, "paint.setStroke", json!({"none": true}));
-        let shape = made(run(&mut s, "object.compoundShape.make", json!({})));
+        let shape = id_of(&run(&mut s, "object.compoundShape.make", json!({})));
         let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         d.node_mut(b).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
             id: "distort.transform".into(),
@@ -521,7 +514,7 @@ fn symbol_instance_fill_effects_count_with_preview_bounds() {
         let mut s = session();
         up(&mut s, 0.0);
         run(&mut s, "paint.setStroke", json!({"none": true}));
-        let instance = made(run(&mut s, "symbol.new", json!({"name": "Triangle"})));
+        let instance = id_of(&run(&mut s, "symbol.new", json!({"name": "Triangle"})));
         let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let n = d.node_mut(instance).unwrap();
         n.appearance.set_fill(Paint::None);
@@ -551,7 +544,7 @@ fn a_symbol_with_a_mesh_and_drop_shadow_counts_by_its_members() {
     n.kind = NodeKind::Mesh(mesh);
     n.appearance = Default::default();
     select(&mut s, &[triangle, small]);
-    let instance = made(run(&mut s, "symbol.new", json!({"name": "Triangle and mesh"})));
+    let instance = id_of(&run(&mut s, "symbol.new", json!({"name": "Triangle and mesh"})));
     let next = down(&mut s, 400.0);
     run(&mut s, "paint.setStroke", json!({"none": true}));
     select(&mut s, &[instance, next]);
@@ -568,7 +561,7 @@ fn clipping_path_effects_count_with_preview_bounds() {
         let art = rect(&mut s, 0.0, 0.0, 150.0, 100.0);
         let clip = up(&mut s, 0.0);
         select(&mut s, &[art, clip]);
-        let group = made(run(&mut s, "object.clippingMask.make", json!({})));
+        let group = id_of(&run(&mut s, "object.clippingMask.make", json!({})));
         run(&mut s, "effect.apply", json!({"ids": [clip.0], "effect": "distort.transform", "item": null, "params": {"moveH": 30}}));
         let next = down(&mut s, 400.0);
         run(&mut s, "paint.setStroke", json!({"none": true}));
@@ -587,7 +580,7 @@ fn a_stroked_clipping_path_uses_its_transformed_outline() {
         let art = rect(&mut s, 0.0, 0.0, 150.0, 100.0);
         let clip = rect(&mut s, 50.0, 20.0, 20.0, 40.0);
         select(&mut s, &[art, clip]);
-        let mut group = made(run(&mut s, "object.clippingMask.make", json!({})));
+        let mut group = id_of(&run(&mut s, "object.clippingMask.make", json!({})));
         {
             let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
             let clip = d.node_mut(clip).unwrap();
@@ -597,7 +590,7 @@ fn a_stroked_clipping_path_uses_its_transformed_outline() {
         if nested {
             let far_below = rect(&mut s, 0.0, 200.0, 10.0, 10.0);
             select(&mut s, &[group, far_below]);
-            group = made(run(&mut s, "object.group", json!({})));
+            group = id_of(&run(&mut s, "object.group", json!({})));
         }
         let next = rect(&mut s, 200.0, 30.0, 10.0, 10.0);
         run(&mut s, "paint.setStroke", json!({"none": true}));
@@ -618,24 +611,24 @@ fn an_empty_overlap_mask_stays_put_and_stops_nothing() {
         let a = path(&mut s, "M50 0 L100 0 L50 50 Z");
         let b = path(&mut s, "M80 50 L80 10 L40 50 Z");
         select(&mut s, &[a, b]);
-        let mask = made(run(&mut s, "object.group", json!({})));
+        let mask = id_of(&run(&mut s, "object.group", json!({})));
         select(&mut s, &[art, mask]);
-        let group = made(run(&mut s, "object.clippingMask.make", json!({})));
+        let group = id_of(&run(&mut s, "object.clippingMask.make", json!({})));
         let member = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(b).unwrap();
         member.transform(Affine::translate((20.0, 0.0)), false);
         // With a live effect, the geometric clip box is estimated from the members' boxes.
         member.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 1}), visible: true });
-        let group = if symbol { made(run(&mut s, "symbol.new", json!({"name": "Empty mask", "ids": [group.0]}))) } else { group };
+        let group = if symbol { id_of(&run(&mut s, "symbol.new", json!({"name": "Empty mask", "ids": [group.0]}))) } else { group };
         let stationary = if symbol { group } else { b };
         let next = rect(&mut s, 200.0, 20.0, 10.0, 10.0);
         select(&mut s, &[anchor, next]);
         run(&mut s, "paint.setStroke", json!({"none": true}));
         let before = bounds(&s, stationary);
         select(&mut s, &[group, next]);
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let e = s.execute("object.pushTogether", &json!({"bounds": bounds_kind})).unwrap_err().to_string();
         assert!(e.contains("select at least two objects"), "{e}");
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
         assert_eq!(bounds(&s, stationary), before);
         assert_eq!(bounds(&s, next).x0, 200.0);
 
@@ -652,17 +645,17 @@ fn accumulated_spacing_that_overflows_changes_nothing() {
     let mut s = session();
     let ids = [rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 50.0, 0.0, 10.0, 10.0), rect(&mut s, 100.0, 0.0, 10.0, 10.0)];
     select(&mut s, &ids);
-    let (before, steps) = (ids.map(|id| bounds(&s, id)), undo_steps(&s));
+    let (before, steps) = (ids.map(|id| bounds(&s, id)), undo_len(&s));
     let e = s.execute("object.pushTogether", &json!({"spacing": 1e308})).unwrap_err().to_string();
     assert!(e.contains("the objects are too far apart"), "{e}");
-    assert_eq!((ids.map(|id| bounds(&s, id)), undo_steps(&s)), (before, steps));
+    assert_eq!((ids.map(|id| bounds(&s, id)), undo_len(&s)), (before, steps));
 }
 
 #[test]
 fn a_canceled_push_changes_nothing() {
     let mut s = session();
     let ids = triangles(&mut s);
-    let state = |s: &Session| (lefts(s, &ids), s.doc().unwrap().revision, undo_steps(s));
+    let state = |s: &Session| (lefts(s, &ids), s.doc().unwrap().revision, undo_len(s));
     let before = state(&s);
     let token = cancel::CancelToken::new();
     token.cancel();
@@ -680,7 +673,7 @@ fn a_stroke_of_the_group_counts_with_preview_bounds() {
     let ids = [rect(&mut s, 0.0, 0.0, 40.0, 40.0), rect(&mut s, 50.0, 0.0, 40.0, 40.0)];
     select(&mut s, &ids);
     run(&mut s, "paint.setStroke", json!({"none": true}));
-    let group = made(run(&mut s, "object.group", json!({})));
+    let group = id_of(&run(&mut s, "object.group", json!({})));
     let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
     let st = s.doc_mut().unwrap();
     std::sync::Arc::make_mut(&mut st.doc).node_mut(group).unwrap().appearance.items.push(AppearanceItem::Stroke(stroke));
@@ -726,7 +719,7 @@ fn group_with_small_member(s: &mut Session, id: NodeId) -> NodeId {
     let small = rect(s, b.x0, b.y0, 1.0, 1.0);
     run(s, "paint.setStroke", json!({"none": true}));
     select(s, &[id, small]);
-    made(run(s, "object.group", json!({})))
+    id_of(&run(s, "object.group", json!({})))
 }
 
 #[test]
@@ -736,7 +729,7 @@ fn inline_graphics_count_by_the_box_before_geometry_effects() {
         rect(&mut s, 600.0, 500.0, 50.0, 50.0);
         run(&mut s, "symbol.new", json!({"name": "Inline"}));
         run(&mut s, "edit.clear", json!({}));
-        let text = made(run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "A", "size": 100})));
+        let text = id_of(&run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "A", "size": 100})));
         run(&mut s, "paint.setStroke", json!({"none": true}));
         run(&mut s, "text.insertInline", json!({"id": text.0, "at": 1, "symbol": "Inline"}));
         let id = match container {
@@ -744,10 +737,10 @@ fn inline_graphics_count_by_the_box_before_geometry_effects() {
                 if container == "symbol member" {
                     move_effect(&mut s, text);
                 }
-                made(run(&mut s, "symbol.new", json!({"name": "Holder", "ids": [text.0]})))
+                id_of(&run(&mut s, "symbol.new", json!({"name": "Holder", "ids": [text.0]})))
             }
             "group" => group_with_small_member(&mut s, text),
-            "envelope" => made(run(&mut s, "object.envelope.makeWithWarp", json!({"style": "arch", "bend": 10}))),
+            "envelope" => id_of(&run(&mut s, "object.envelope.makeWithWarp", json!({"style": "arch", "bend": 10}))),
             _ => text,
         };
         if container != "symbol member" {
@@ -774,7 +767,7 @@ fn a_mesh_with_geometry_effects_counts_by_its_box() {
 fn a_group_effect_preserves_the_box_fallback_for_projected_type() {
     for effect in ["perspective", "threeD.extrude"] {
         let mut s = session();
-        let text = made(run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "A", "size": 100})));
+        let text = id_of(&run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "A", "size": 100})));
         run(&mut s, "paint.setStroke", json!({"none": true}));
         if effect == "perspective" {
             run(&mut s, "perspective.attach", json!({"ids": [text.0], "plane": "right"}));
@@ -794,7 +787,7 @@ fn a_groups_own_brush_counts_by_its_box() {
     let b = path(&mut s, "M0 300 L50 200 L100 300 Z");
     select(&mut s, &[a, b]);
     run(&mut s, "paint.setStroke", json!({"none": true}));
-    let group = made(run(&mut s, "object.group", json!({})));
+    let group = id_of(&run(&mut s, "object.group", json!({})));
     let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 4.0);
     stroke.brush = Some("Tapered Stroke".into());
     let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
@@ -812,7 +805,7 @@ fn a_groups_own_brush_counts_by_its_box() {
 fn bad_params_and_selections_are_errors_that_change_nothing() {
     let mut s = session();
     let ids = triangles(&mut s);
-    let (before, steps) = (lefts(&s, &ids), undo_steps(&s));
+    let (before, steps) = (lefts(&s, &ids), undo_len(&s));
     for (p, message) in [
         (json!({"axis": "diagonal"}), "`axis` must be one of horizontal, vertical"),
         (json!({"spacing": "5"}), "`spacing` must be a number"),
@@ -829,5 +822,5 @@ fn bad_params_and_selections_are_errors_that_change_nothing() {
     run(&mut s, "select.anchors", json!({"id": ids[0].0, "anchors": [[0, 0]], "mode": "add"}));
     let e = s.execute("object.pushTogether", &json!({})).unwrap_err().to_string();
     assert!(e.contains("select whole objects, not anchor points"), "{e}");
-    assert_eq!((lefts(&s, &ids), undo_steps(&s)), (before, steps));
+    assert_eq!((lefts(&s, &ids), undo_len(&s)), (before, steps));
 }

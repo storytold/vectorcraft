@@ -10,6 +10,7 @@ use vectorcraft_doc::{Node, NodeId, NodeKind, SymbolPart};
 use super::Session;
 use super::blend::any_without_spine;
 use super::common::{any_selected_of, has_blend, has_envelope, has_mesh, is_blend, is_envelope, is_mesh, selected_of};
+use crate::tests::{clip::id_of, session};
 
 /// [`selected_of`] as each ancestor was looked up by id: `ancestry`, then `node` for each id from
 /// the object up, repeats dropped by a scan of the list.
@@ -56,16 +57,6 @@ fn agree(s: &Session, what: &str) {
         assert_eq!(has(s), has_by_ids(s, pred, msg), "{what}: has {name}");
     }
     assert_eq!(any_without_spine(s), without_spine_by_ids(s), "{what}: a blend without a spine");
-}
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
-
-fn id_of(v: &serde_json::Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
 }
 
 fn rect(s: &mut Session, x: f64) -> NodeId {

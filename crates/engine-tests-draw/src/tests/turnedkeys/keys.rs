@@ -33,12 +33,12 @@ fn a_mockup_in_a_quarter_turned_key_is_set_where_it_is_drawn() {
     };
     let before = drawn_at(&s);
     let to = before[1] + Vec2::new(-10.0, 5.0);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let corners = json!({"id": key.0, "corners": [null, [to.x, to.y], null, null], "drawn": true});
     s.execute("object.mockup.set", &corners).unwrap();
     assert_at(&drawn_at(&s), &[before[0], to], "a corner");
     s.execute("object.mockup.set", &corners).unwrap();
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 
     let stored_middle = |s: &Session| s.doc().unwrap().doc.node(key).unwrap().geometric_bounds().unwrap().center();
     let middle = stored_middle(&s);
@@ -46,7 +46,7 @@ fn a_mockup_in_a_quarter_turned_key_is_set_where_it_is_drawn() {
     assert!(stored_middle(&s).distance(middle) > 5.0, "the artwork does not reach past the photo");
     assert_at(&drawn_at(&s), &[before[0], to], "the artwork past the photo");
     assert!(s.execute("object.mockup.set", &json!({"id": key.0, "drawn": "yes"})).is_err());
-    assert_eq!(undo_steps(&s), steps + 2);
+    assert_eq!(undo_len(&s), steps + 2);
 }
 
 fn select(s: &mut Session, id: NodeId) {
@@ -81,7 +81,7 @@ fn a_copied_key_goes_on_from_the_end_of_the_spine() {
         let bar = quarter_turned_bar(&mut s);
         let at = drawn(&s, bar);
         select(&mut s, bar);
-        let (before, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+        let (before, steps) = (s.doc().unwrap().doc.layers.clone(), undo_len(&s));
         s.execute(cmd, &params).unwrap();
         let copy = s.doc().unwrap().selection.objects[0];
         assert_at(&drawn(&s, bar), &at, &format!("the key, {cmd} {params}"));
@@ -91,7 +91,7 @@ fn a_copied_key_goes_on_from_the_end_of_the_spine() {
         if by.0 == 0.0 {
             assert_at(&drawn(&s, copy), &shifted(&at, by), "the copy goes on the way the spine runs, turned like the key");
         }
-        assert_eq!(undo_steps(&s), steps + 1, "{cmd} {params}");
+        assert_eq!(undo_len(&s), steps + 1, "{cmd} {params}");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().doc.layers, before, "{cmd} {params}");
     }
@@ -106,7 +106,7 @@ fn a_copy_below_a_key_joins_the_spine_before_it() {
     let at = drawn(&s, bar);
     select(&mut s, bar);
     s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let p = json!({"matrix": [1, 0, 0, 1, 0, -80], "copy": true, "drawn": true, "drawBehind": true});
     s.execute("object.transform", &p).unwrap();
     let copy = s.doc().unwrap().selection.objects[0];
@@ -115,7 +115,7 @@ fn a_copy_below_a_key_joins_the_spine_before_it() {
     assert_at(&on, &[Point::new(50.0, 50.0), Point::new(250.0, 170.0), Point::new(250.0, 250.0)], "the keys' points");
     assert_at(&drawn(&s, bar), &at, "the key");
     assert_at(&drawn(&s, copy), &shifted(&at, (0.0, -80.0)), "the copy");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 }
 
 /// Deleting a key between two others, and sending a key to the bottom, leaves the other keys on
@@ -126,25 +126,25 @@ fn deleting_and_restacking_keys_leaves_the_others_as_drawn() {
     let bar = quarter_turned_bar(&mut s);
     let at = drawn(&s, bar);
     select(&mut s, bar);
-    let (before, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+    let (before, steps) = (s.doc().unwrap().doc.layers.clone(), undo_len(&s));
     s.execute("object.arrange.sendToBack", &json!({})).unwrap();
     let (keys, on) = keys_on_spine(&s, bar);
     assert_eq!(keys[0], bar, "the bar is the bottom key");
     assert_at(&on, &[Point::new(250.0, 250.0), Point::new(50.0, 50.0)], "each key keeps its point");
     assert_at(&drawn(&s, bar), &at, "sent to the bottom");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc.layers, before);
 
     select(&mut s, bar);
     s.execute("object.move", &json!({"dx": 0, "dy": 80, "copy": true, "drawn": true})).unwrap();
     let copy = s.doc().unwrap().selection.objects[0];
-    let (copy_at, steps) = (drawn(&s, copy), undo_steps(&s));
+    let (copy_at, steps) = (drawn(&s, copy), undo_len(&s));
     select(&mut s, bar);
     s.execute("edit.clear", &json!({})).unwrap();
     let (keys, on) = keys_on_spine(&s, copy);
     assert_eq!(keys[1..], [copy]);
     assert_at(&on, &[Point::new(50.0, 50.0), Point::new(250.0, 330.0)], "the keys left");
     assert_at(&drawn(&s, copy), &copy_at, "the last key");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 }

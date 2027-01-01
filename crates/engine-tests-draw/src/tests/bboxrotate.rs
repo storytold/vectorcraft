@@ -5,6 +5,7 @@
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveCorners, Node, OrientedBox};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_tools::bbox::Handle;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -14,10 +15,6 @@ include!("../../../engine/src/tests/support/bboxrotate.rs");
 
 fn angle(s: &Session, id: NodeId) -> f64 {
     s.doc().unwrap().doc.node(id).unwrap().bbox_angle
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn near(a: f64, b: f64) -> bool {

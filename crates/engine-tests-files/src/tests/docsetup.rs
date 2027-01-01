@@ -3,15 +3,10 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharPosition, DocSetup, ExportText, GridSize, NodeId, NodeKind, ScriptMetrics, TextObject, TextStyleDef, Unit};
+use vectorcraft_engine_test_support::links::session;
 use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    s
-}
 
 fn setup(s: &Session) -> &DocSetup {
     &s.doc().unwrap().doc.setup

@@ -1,13 +1,10 @@
 use serde_json::{Value, json};
 use vectorcraft_doc::{Kinsoku, NodeId, NodeKind};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::Session;
 
 include!("../../../../engine/src/tests/support/cmd/kinsokusets/tests.rs");
-
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
 
 /// Kinsoku Shori Settings' OK replaces the document's custom sets as one undo step (none when
 /// nothing changes); each category keeps each character once, sorted; the sets are listed with
@@ -15,14 +12,14 @@ fn steps(s: &Session) -> usize {
 #[test]
 fn kinsoku_sets_are_set_as_one_undo_step_and_saved() {
     let mut s = session();
-    let before = steps(&s);
+    let before = undo_len(&s);
     let r = s.execute("type.kinsokuSets.set", &json!({"sets": [tight(), {"name": " Loose ", "cannotStart": "ーーッ"}]})).unwrap();
     assert_eq!(r["sets"][1]["name"], "Loose");
     assert_eq!(r["sets"][1]["cannotStart"], "ッー");
     assert_eq!(names(&s), ["Tight", "Loose"]);
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     s.execute("type.kinsokuSets.set", &json!({"sets": [tight(), {"name": "Loose", "cannotStart": "ッー"}]})).unwrap();
-    assert_eq!(steps(&s), before + 1, "the same sets again change nothing");
+    assert_eq!(undo_len(&s), before + 1, "the same sets again change nothing");
     let listed = s.execute("type.kinsokuSets.list", &json!({})).unwrap();
     assert_eq!((listed["sets"][0]["name"].clone(), listed["sets"][0]["paragraphs"].clone()), (json!("Tight"), json!(0)));
     let reopened = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
@@ -42,7 +39,7 @@ fn kinsoku_sets_are_set_as_one_undo_step_and_saved() {
 fn kinsoku_sets_refuse_what_a_set_cannot_hold() {
     let mut s = session();
     s.execute("type.kinsokuSets.set", &json!({"sets": [tight()]})).unwrap();
-    let before = steps(&s);
+    let before = undo_len(&s);
     let long = "x".repeat(129);
     for bad in [
         json!([{"name": "Hard"}]),
@@ -66,7 +63,7 @@ fn kinsoku_sets_refuse_what_a_set_cannot_hold() {
         assert!(s.execute("type.kinsokuSets.set", &json!({"sets": bad})).is_err(), "{bad}");
     }
     assert!(s.execute("type.kinsokuSets.set", &json!({})).is_err());
-    assert_eq!((names(&s), steps(&s)), (vec!["Tight".to_string()], before), "a refused call changes nothing");
+    assert_eq!((names(&s), undo_len(&s)), (vec!["Tight".to_string()], before), "a refused call changes nothing");
 }
 
 /// Kinsoku Set chooses a custom set by name (any case) for the paragraphs `text.setFormat` sets: each
@@ -80,16 +77,16 @@ fn text_set_format_chooses_a_custom_set_per_paragraph() {
     s.execute("select.set", &json!({"ids": [id]})).unwrap();
     assert!(s.execute("text.setFormat", &json!({"kinsoku": "Missing"})).is_err());
     assert!(text(&s, id).para_at(0).kinsoku_set.is_none(), "a refused call changes nothing");
-    let before = steps(&s);
+    let before = undo_len(&s);
     let second = "あいう\n".len();
     s.execute("text.setFormat", &json!({"kinsoku": "tight", "start": second, "end": second})).unwrap();
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     let t = text(&s, id);
     assert!(t.para_at(0).kinsoku_set.is_none());
     let p = t.para_at(1);
     assert_eq!((p.kinsoku_name(), p.kinsoku), ("Tight", Kinsoku::Hard));
     s.execute("text.setFormat", &json!({"kinsoku": "Tight", "start": second, "end": second})).unwrap();
-    assert_eq!(steps(&s), before + 1, "the set the paragraph already has records nothing");
+    assert_eq!(undo_len(&s), before + 1, "the set the paragraph already has records nothing");
     // The file keeps the paragraph's copy.
     let reopened = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
     let Some(NodeKind::Text(back)) = reopened.node(NodeId(id)).map(|n| &n.kind) else { panic!("text") };
@@ -182,10 +179,10 @@ fn editing_renaming_and_deleting_a_set_updates_its_users() {
     assert_eq!((listed["sets"][0]["paragraphs"].clone(), listed["sets"][0]["styles"].clone()), (json!(1), json!(1)));
 
     // Edit: 「 may end a line now, and う may start one.
-    let before = steps(&s);
+    let before = undo_len(&s);
     let edited = json!({"name": "Tight", "cannotStart": "」。、", "hanging": "、。", "inseparable": ["——"]});
     s.execute("type.kinsokuSets.set", &json!({"sets": [edited, {"name": "Other", "cannotStart": "ー"}]})).unwrap();
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     let p = text(&s, id).para_at(0).clone();
     assert_eq!(p.kinsoku_set.as_ref().unwrap().cannot_start, ['、', '。', '」']);
     assert!(p.kinsoku_set.as_ref().unwrap().cannot_end.is_empty());
@@ -200,9 +197,9 @@ fn editing_renaming_and_deleting_a_set_updates_its_users() {
     assert_eq!(style_set(&s)["name"], "Strict");
 
     // Delete: its users take Hard, in one step that undo takes back.
-    let before = steps(&s);
+    let before = undo_len(&s);
     s.execute("type.kinsokuSets.set", &json!({"sets": [{"name": "Other", "cannotStart": "ー"}]})).unwrap();
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     let p = text(&s, id).para_at(0).clone();
     assert_eq!((p.kinsoku_set.is_none(), p.kinsoku), (true, Kinsoku::Hard));
     assert_eq!(style_set(&s), Value::Null);

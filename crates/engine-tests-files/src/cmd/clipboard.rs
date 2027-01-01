@@ -10,12 +10,7 @@ pub(crate) mod resources;
 
 mod tests {
     use super::*;
-
-    fn session() -> Session {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-        s
-    }
+    use vectorcraft_engine_test_support::links::session;
 
     /// The address a browser's Copy Image puts next to the picture (#597), and text that isn't one.
     #[test]

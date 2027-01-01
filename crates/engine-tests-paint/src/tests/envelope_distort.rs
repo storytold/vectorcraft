@@ -8,19 +8,10 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::live::EnvelopeOptions;
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind, PatternDef, Symbol};
+use vectorcraft_engine_test_support::{clip::id_of, session};
 use vectorcraft_render::effects;
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
-
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
 
 fn node(s: &Session, id: NodeId) -> Node {
     s.doc().unwrap().doc.node(id).unwrap().clone()

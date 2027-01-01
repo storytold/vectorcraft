@@ -2,15 +2,10 @@
 //! Distribute spaces ruler guides selected without objects.
 
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::session;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn rect(s: &mut Session, x: f64, y: f64) -> NodeId {
     NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 40, "height": 20})).unwrap()["id"].as_u64().unwrap())

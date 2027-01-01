@@ -62,7 +62,7 @@ fn a_drag_of_a_key_that_a_command_turns_goes_on_where_the_key_is_drawn() {
             let (bar, blend) = bar_square_to_the_page(&mut s);
             drag(&mut s, bar, tool, from, to);
             assert_eq!(previewed(&s, cmd).get("drawn"), None, "{what}: the key is drawn where it is stored");
-            let steps = undo_steps(&s);
+            let steps = undo_len(&s);
 
             s.execute("object.blend.options", &json!({"id": blend.0, "orientation": "path"})).unwrap();
             // The key as `quarter_turned_bar` says it is drawn, its stored right edge at the bottom.
@@ -74,7 +74,7 @@ fn a_drag_of_a_key_that_a_command_turns_goes_on_where_the_key_is_drawn() {
 
             s.apply_actions(vec![Action::Commit]).unwrap();
             assert_at(&drawn(&s, bar), &want, &format!("{what}: after the release"));
-            assert_eq!(undo_steps(&s), steps + 2, "{what}: the command and the drag");
+            assert_eq!(undo_len(&s), steps + 2, "{what}: the command and the drag");
             s.execute("edit.undo", &json!({})).unwrap();
             assert_at(&drawn(&s, bar), &turned, &format!("{what}: Undo takes back the drag"));
         }
@@ -135,7 +135,7 @@ fn a_live_drag_in_a_key_that_a_patch_turns_goes_by_where_the_object_is_drawn() {
         let blend = s.doc().unwrap().doc.parent_of(key).unwrap();
         s.execute("object.blend.options", &json!({"id": blend.0, "orientation": began})).unwrap();
         assert_at(&drawn(&s, bar), &before, &format!("{what}: before the drag"));
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         drag(&mut s, bar, "scale", from, by);
         assert_at(&drawn(&s, bar), &stretched(&before, &previewed(&s, "object.transform")), &format!("{what}: the drag"));
 
@@ -149,7 +149,7 @@ fn a_live_drag_in_a_key_that_a_patch_turns_goes_by_where_the_object_is_drawn() {
 
         s.apply_actions(vec![Action::Commit]).unwrap();
         assert_at(&drawn(&s, bar), &want, &format!("{what}: after the release"));
-        assert_eq!(undo_steps(&s), steps + 1, "{what}: the drag alone is a step");
+        assert_eq!(undo_len(&s), steps + 1, "{what}: the drag alone is a step");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_at(&drawn(&s, bar), &after, &format!("{what}: Undo takes back the drag"));
     }

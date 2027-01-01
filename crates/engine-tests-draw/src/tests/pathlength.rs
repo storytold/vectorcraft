@@ -4,6 +4,7 @@
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeKind};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::*;
@@ -19,15 +20,11 @@ fn bounds(s: &Session, id: NodeId) -> Rect {
     s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap()
 }
 
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 /// Runs `object.setLength` with `p`, which it refuses for a reason that has `why` in it, leaving
 /// the document, the selection and the undo history as they were.
 #[track_caller]
 fn refuses(s: &mut Session, p: &Value, why: &str) {
-    let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().selection.clone(), undo_steps(s));
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().selection.clone(), undo_len(s));
     let before = state(s);
     let error = s.execute("object.setLength", p).unwrap_err().to_string();
     assert!(error.contains(why), "{p}: {error}");
@@ -38,13 +35,13 @@ fn refuses(s: &mut Session, p: &Value, why: &str) {
 fn a_path_scales_to_the_length_about_the_point_given() {
     let mut s = session();
     let r = rect(&mut s, 100.0, 100.0, 60.0, 40.0);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let reply = s.execute("object.setLength", &json!({"length": 500, "origin": [100, 100]})).unwrap();
     assert_eq!(reply["ids"], json!([r.0]));
     assert!((reply["length"].as_f64().unwrap() - 500.0).abs() < 1e-6, "{reply}");
     let b = bounds(&s, r);
     assert!((b.x0 - 100.0).abs() < 1e-9 && (b.y0 - 100.0).abs() < 1e-9 && (b.x1 - 250.0).abs() < 1e-9 && (b.y1 - 200.0).abs() < 1e-9, "{b:?}");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     // Without a point, the center of the bounding box stays.
     s.execute("object.setLength", &json!({"length": 250})).unwrap();
     let small = bounds(&s, r);
@@ -338,9 +335,9 @@ fn a_copy_gets_the_length_and_the_original_stays() {
     // The length it has already still makes a copy.
     for wanted in [80.0, 40.0] {
         select(&mut s, &[r]);
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let reply = s.execute("object.setLength", &json!({"length": wanted, "copy": true})).unwrap();
-        assert_eq!(undo_steps(&s), steps + 1);
+        assert_eq!(undo_len(&s), steps + 1);
         let copy = NodeId(reply["ids"][0].as_u64().unwrap());
         assert_ne!(copy, r);
         assert_eq!(bounds(&s, r), Rect::new(0.0, 0.0, 10.0, 10.0));
@@ -372,10 +369,10 @@ fn the_reply_measures_scaled_art_on_a_locked_artboard() {
 fn the_length_a_path_has_already_adds_no_undo_step() {
     let mut s = session();
     let r = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
-    let (before, steps) = (s.doc().unwrap().doc.clone(), undo_steps(&s));
+    let (before, steps) = (s.doc().unwrap().doc.clone(), undo_len(&s));
     let reply = s.execute("object.setLength", &json!({"length": 40})).unwrap();
     assert_eq!(reply, json!({"ids": [r.0], "length": 40.0}));
-    assert_eq!((undo_steps(&s), &s.doc().unwrap().doc), (steps, &before));
+    assert_eq!((undo_len(&s), &s.doc().unwrap().doc), (steps, &before));
 }
 
 #[test]
@@ -383,10 +380,10 @@ fn a_small_length_change_on_a_large_path_adds_an_undo_step() {
     let mut s = session();
     rect(&mut s, 0.0, 0.0, 100_000.0, 100_000.0);
     assert_length(&s, 400_000.0, "the starting perimeter");
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     s.execute("object.setLength", &json!({"length": 400_000.25})).unwrap();
     assert_length(&s, 400_000.25, "the scaled perimeter");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 }
 
 #[test]
@@ -439,12 +436,12 @@ fn press_entering_a_length(tool: &str, others: &[[f64; 4]], at: (f64, f64)) -> (
     let others = others.iter().map(|&[x, y, w, h]| rect(&mut s, x, y, w, h)).collect();
     let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
     s.select_tool(tool, no_snapping()).unwrap();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let shown = s.shown_document();
     s.execute("object.setLength", &json!({"length": 1000, "origin": [100, 100]})).unwrap();
     s.set_press_shown(shown);
     s.pointer(&PointerEvent::new(PointerKind::Down, at.0, at.1), no_snapping()).unwrap();
-    assert_eq!(undo_steps(&s), steps + 1, "the length is entered in a step of its own");
+    assert_eq!(undo_len(&s), steps + 1, "the length is entered in a step of its own");
     (s, square, others)
 }
 
@@ -469,12 +466,12 @@ fn a_press_that_enters_a_length_selects_what_was_shown_under_it() {
     for tool in ["selection", "directSelection", "groupSelection"] {
         for (i, at, moved) in [(0, (358.0, 358.0), [371.0, 361.0, 421.0, 411.0]), (1, (280.0, 280.0), [270.0, 260.0, 330.0, 320.0])] {
             let (mut s, square, ids) = press_entering_a_length(tool, &others, at);
-            let steps = undo_steps(&s);
+            let steps = undo_len(&s);
             assert_eq!(s.doc().unwrap().selection.objects, [ids[i]], "{tool} at {at:?}");
             drag_and_release(&mut s, at.0 + 20.0, at.1 + 10.0);
             assert_bounds(&s, ids[i], moved, tool);
             assert_bounds(&s, square, [100.0, 100.0, 350.0, 350.0], tool);
-            assert_eq!(undo_steps(&s), steps + 1, "{tool} at {at:?}");
+            assert_eq!(undo_len(&s), steps + 1, "{tool} at {at:?}");
         }
     }
 }
@@ -513,10 +510,10 @@ fn a_press_that_enters_a_length_drags_the_resized_art_by_what_was_shown_under_it
         ("directSelection", (200.0, 200.0), (210.0, 200.0), [110.0, 100.0, 360.0, 350.0]),
     ] {
         let (mut s, square, _) = press_entering_a_length(tool, &[], at);
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         drag_and_release(&mut s, to.0, to.1);
         assert_bounds(&s, square, want, &format!("{tool} at {at:?}"));
-        assert_eq!(undo_steps(&s), steps + 1, "{tool} at {at:?}");
+        assert_eq!(undo_len(&s), steps + 1, "{tool} at {at:?}");
     }
 }
 

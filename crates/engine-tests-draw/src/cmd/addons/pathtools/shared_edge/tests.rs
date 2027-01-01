@@ -4,15 +4,10 @@
 use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
+use vectorcraft_engine_test_support::{calls::undo_len, links::session};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::{Session, ViewInfo};
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    s
-}
 
 fn line(s: &mut Session, pts: &[(f64, f64)], closed: bool) -> NodeId {
     let anchors: Vec<Value> = pts.iter().map(|(x, y)| json!({"x": x, "y": y})).collect();
@@ -21,10 +16,6 @@ fn line(s: &mut Session, pts: &[(f64, f64)], closed: bool) -> NodeId {
 
 fn path(s: &Session, id: NodeId) -> PathData {
     s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone()
-}
-
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn points(s: &Session, id: NodeId) -> Vec<Point> {
@@ -44,17 +35,17 @@ fn merge_edge_replaces_both_stretches_as_one_undo_step() {
     let (a, b) = shapes(&mut s);
     s.execute("select.none", &json!({})).unwrap();
     let (pa, pb) = (path(&s, a), path(&s, b));
-    let n = steps(&s);
+    let n = undo_len(&s);
     let r = s.execute("addon.pathtools.mergeEdge", &json!({"a": a.0, "b": b.0, "at": [125, 100]})).unwrap();
     assert_eq!(r, json!({"a": a.0, "b": b.0, "made": "edge"}));
-    assert_eq!(steps(&s), n + 1);
+    assert_eq!(undo_len(&s), n + 1);
     assert!(path(&s, a).subpaths[0].closed && path(&s, b).subpaths[0].closed);
     assert_eq!(points(&s, a)[..3], [Point::new(100.0, 100.0), Point::new(150.0, 100.0), Point::new(200.0, 100.0)]);
     assert_eq!(points(&s, b)[..3], [Point::new(200.0, 100.0), Point::new(150.0, 100.0), Point::new(100.0, 100.0)]);
     // Nothing left to do: no step.
     let r = s.execute("addon.pathtools.mergeEdge", &json!({"a": a.0, "b": b.0, "at": [125, 100]})).unwrap();
     assert_eq!(r["made"], json!("nothing"));
-    assert_eq!(steps(&s), n + 1);
+    assert_eq!(undo_len(&s), n + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!((path(&s, a), path(&s, b)), (pa, pb));
 }
@@ -70,9 +61,9 @@ fn merge_edge_follows_the_path_asked_and_makes_ends() {
     // Ends asked for: the near anchors of two lines meet, one undo step.
     let c = line(&mut s, &[(10.0, 200.0), (50.0, 200.0)], false);
     let d = line(&mut s, &[(54.0, 200.0), (90.0, 240.0)], false);
-    let n = steps(&s);
+    let n = undo_len(&s);
     let r = s.execute("addon.pathtools.mergeEdge", &json!({"a": c.0, "b": d.0, "at": [52, 200], "ends": true})).unwrap();
-    assert_eq!((r["made"].clone(), steps(&s)), (json!("end"), n + 1));
+    assert_eq!((r["made"].clone(), undo_len(&s)), (json!("end"), n + 1));
     assert_eq!((points(&s, c)[1], points(&s, d)[0]), (Point::new(52.0, 200.0), Point::new(52.0, 200.0)));
 }
 
@@ -81,7 +72,7 @@ fn merge_edge_refuses_bad_params_and_locked_paths() {
     let mut s = session();
     let (a, b) = shapes(&mut s);
     let (i, j) = (a.0, b.0);
-    let n = steps(&s);
+    let n = undo_len(&s);
     for p in [
         json!({}),
         json!({"a": i, "b": i, "at": [125, 100]}),
@@ -99,7 +90,7 @@ fn merge_edge_refuses_bad_params_and_locked_paths() {
     ] {
         assert!(s.execute("addon.pathtools.mergeEdge", &p).is_err(), "{p}");
     }
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
     s.execute("select.set", &json!({"ids": [i]})).unwrap();
     s.execute("object.lock", &json!({})).unwrap();
     assert!(s.execute("addon.pathtools.mergeEdge", &json!({"a": i, "b": j, "at": [125, 100]})).is_err());
@@ -113,7 +104,7 @@ fn the_tool_merges_unselected_paths_on_a_click_with_shift_following_the_upper() 
     let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
     s.select_tool("sharedEdge", view).unwrap();
     let keep = path(&s, upper);
-    let n = steps(&s);
+    let n = undo_len(&s);
     let shifted = |kind| {
         let mut e = PointerEvent::new(kind, 125.0, 100.0);
         e.mods = Mods { shift: true, ..Mods::default() };
@@ -121,7 +112,7 @@ fn the_tool_merges_unselected_paths_on_a_click_with_shift_following_the_upper() 
     };
     s.pointer(&shifted(PointerKind::Down), view).unwrap();
     s.pointer(&shifted(PointerKind::Up), view).unwrap();
-    assert_eq!(steps(&s), n + 1);
+    assert_eq!(undo_len(&s), n + 1);
     assert_eq!(path(&s, upper), keep);
     assert_eq!(points(&s, lower)[1], Point::new(150.0, 96.0));
 }
@@ -143,13 +134,13 @@ fn a_slide_takes_coincident_anchors_along_in_one_step_when_the_option_is_on() {
     let b = line(&mut s, &[(200.0, 100.0), (200.0, 200.0)], false);
     let far = line(&mut s, &[(200.0, 101.0), (250.0, 200.0)], false);
     let slide = json!({"id": a.0, "anchor": 1, "t": 0.5});
-    let n = steps(&s);
+    let n = undo_len(&s);
     s.execute("addon.pathtools.slideAnchor", &slide).unwrap();
     assert_eq!(points(&s, b)[0], Point::new(200.0, 100.0), "off: it stays");
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("addon.pathtools.movePointsTogether", &json!({"enabled": true})).unwrap();
     s.execute("addon.pathtools.slideAnchor", &slide).unwrap();
-    assert_eq!(steps(&s), n + 1);
+    assert_eq!(undo_len(&s), n + 1);
     let moved = points(&s, a)[1];
     assert!(moved.distance(Point::new(250.0, 100.0)) < 1e-6, "{moved:?}");
     assert!(points(&s, b)[0].distance(moved) < 1e-9);
@@ -180,14 +171,14 @@ fn an_edit_that_takes_a_coincident_anchor_past_the_canvas_is_refused() {
         sel.anchors.insert(a, [(0, 1)].into_iter().collect());
     })
     .unwrap();
-    let (before, n) = ((path(&s, a), path(&s, b)), steps(&s));
+    let (before, n) = ((path(&s, a), path(&s, b)), undo_len(&s));
     for (command, params) in [
         ("addon.pathtools.setAnchor", json!({"x": 3_999_960})),
         ("addon.pathtools.extend", json!({"id": a.0, "end": "end", "length": 60, "mode": "bezier"})),
     ] {
         let error = s.execute(command, &params).unwrap_err().to_string();
         assert!(error.contains("coordinates out of range"), "{command}: {error}");
-        assert_eq!(((path(&s, a), path(&s, b)), steps(&s)), (before.clone(), n), "{command}");
+        assert_eq!(((path(&s, a), path(&s, b)), undo_len(&s)), (before.clone(), n), "{command}");
     }
 }
 
@@ -203,9 +194,9 @@ fn set_anchor_and_extend_take_coincident_anchors_along_but_built_in_moves_do_not
         sel.anchors.insert(a, [(0, 1)].into_iter().collect());
     })
     .unwrap();
-    let n = steps(&s);
+    let n = undo_len(&s);
     s.execute("addon.pathtools.setAnchor", &json!({"x": 220, "y": 90})).unwrap();
-    assert_eq!(steps(&s), n + 1);
+    assert_eq!(undo_len(&s), n + 1);
     assert_eq!(points(&s, b), [Point::new(220.0, 90.0), Point::new(200.0, 200.0)]);
     // An edit that moves no anchor moves none.
     s.execute("addon.pathtools.corner", &json!({})).unwrap();

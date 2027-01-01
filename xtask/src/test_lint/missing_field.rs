@@ -226,7 +226,7 @@ fn lacking(
 }
 
 /// The path of `imports` that brings in `name`.
-fn import_of<'i>(imports: &'i [(usize, String)], name: &str) -> Option<&'i str> {
+pub(super) fn import_of<'i>(imports: &'i [(usize, String)], name: &str) -> Option<&'i str> {
     imports.iter().map(|(_, path)| path.as_str()).find(|import| import.strip_suffix(name).is_some_and(|path| path.ends_with("::")))
 }
 

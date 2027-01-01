@@ -5,6 +5,7 @@
 use craft_geom::{Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeKind};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -29,11 +30,6 @@ fn angle(s: &Session, id: NodeId) -> f64 {
     s.doc().unwrap().doc.oriented_bounds(&[id], false).expect("oriented bounds").angle
 }
 
-/// How many undo steps the active document's history holds.
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 #[test]
 fn basic_shape_drags_select_new_art_by_default_and_keep_prior_selection_when_disabled() {
     for real_time in [true, false] {
@@ -47,7 +43,7 @@ fn basic_shape_drags_select_new_art_by_default_and_keep_prior_selection_when_dis
                 let seed = NodeId(s.execute("shape.rectangle", &json!({"x":20,"y":20,"width":30,"height":25})).unwrap()["id"].as_u64().unwrap());
                 assert_eq!(s.doc().unwrap().selection.objects, [seed], "programmatic creation always selects by default");
                 s.select_tool(tool, view()).unwrap();
-                let undo = undo_steps(&s);
+                let undo = undo_len(&s);
                 gesture(&mut s, NONE, &[(PointerKind::Down, 100.0, 100.0), (PointerKind::Drag, 200.0, 180.0)]);
                 if !real_time && tool == "rectangle" {
                     assert!(!s.overlays(view()).is_empty(), "the deferred drag still shows feedback");
@@ -60,7 +56,7 @@ fn basic_shape_drags_select_new_art_by_default_and_keep_prior_selection_when_dis
                 assert_ne!(new_shape, seed);
                 let picked = if auto_select { new_shape } else { seed };
                 assert_eq!(doc.selection.objects, [picked], "{tool}: real time {real_time}, auto-select {auto_select}");
-                assert_eq!(undo_steps(&s), undo + 1);
+                assert_eq!(undo_len(&s), undo + 1);
                 s.execute("edit.undo", &json!({})).unwrap();
                 assert_eq!(objects(&s), 1);
                 assert_eq!(s.doc().unwrap().selection.objects, [seed]);
@@ -77,14 +73,14 @@ fn shape_creation_checks_canvas_bounds_even_when_the_new_shape_stays_unselected(
     let mut s = new_doc();
     let prior = drawn_rect(&mut s);
     let count = objects(&s);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let boundary = vectorcraft_doc::MAX_COORD;
     for select in [true, false] {
         let params = json!({"x": boundary - 10.0, "y": 0, "width": 20, "height": 20, "select": select});
         let error = s.execute("shape.rectangle", &params).unwrap_err();
         assert!(error.to_string().contains("coordinates out of range"), "{error}");
         assert_eq!(objects(&s), count);
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
         assert_eq!(s.doc().unwrap().selection.objects, [prior]);
     }
 
@@ -101,7 +97,7 @@ fn shape_creation_checks_canvas_bounds_after_pixel_snapping() {
     let boundary = vectorcraft_doc::MAX_COORD;
     s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
     let count = objects(&s);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
 
     // The original bounds fit, but at the edge the thin rectangle snaps to a full pixel.
     for select in [true, false] {
@@ -109,7 +105,7 @@ fn shape_creation_checks_canvas_bounds_after_pixel_snapping() {
         let error = s.execute("shape.rectangle", &params).unwrap_err();
         assert!(error.to_string().contains("coordinates out of range"), "{error}");
         assert_eq!(objects(&s), count);
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
         assert_eq!(s.doc().unwrap().selection.objects, [prior]);
     }
 
@@ -118,7 +114,7 @@ fn shape_creation_checks_canvas_bounds_after_pixel_snapping() {
     let snapped = bounds(&s, id);
     assert!(snapped.width() > 0.1 && snapped.x1 <= boundary, "{snapped:?}");
     assert_eq!(s.doc().unwrap().selection.objects, [prior]);
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 }
 
 #[test]
@@ -146,12 +142,12 @@ fn a_backtick_shape_drag_keeps_draw_behind_order_and_the_old_selection() {
 
             let mut s = init();
             let prior = s.doc().unwrap().selection.objects.clone();
-            let steps = undo_steps(&s);
+            let steps = undo_len(&s);
             s.execute("prefs.set", &json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
             trail(&mut s, 0.0, true);
             assert_eq!(sizes(&s), expected_order, "Draw Behind stacks each rectangle below the previous one");
             assert_eq!(s.doc().unwrap().selection.objects, prior);
-            assert_eq!(undo_steps(&s), steps + 1);
+            assert_eq!(undo_len(&s), steps + 1);
             let (cmd, params) = s.journal.last().unwrap().clone();
             assert_eq!(cmd, "shape.drawTrail", "a saved action must keep the whole trail together");
 
@@ -164,7 +160,7 @@ fn a_backtick_shape_drag_keeps_draw_behind_order_and_the_old_selection() {
             for in_batch in [true, false] {
                 let mut replay = init();
                 let prior = replay.doc().unwrap().selection.objects.clone();
-                let baseline = undo_steps(&replay);
+                let baseline = undo_len(&replay);
                 if in_batch {
                     replay.replay("command.batch", &json!({"commands": [{"command": cmd, "params": params}]})).unwrap();
                 } else {
@@ -172,7 +168,7 @@ fn a_backtick_shape_drag_keeps_draw_behind_order_and_the_old_selection() {
                 }
                 assert_eq!(sizes(&replay), expected_order, "recorded playback keeps the same stacking");
                 assert_eq!(replay.doc().unwrap().selection.objects, prior);
-                assert_eq!(undo_steps(&replay), baseline + 1);
+                assert_eq!(undo_len(&replay), baseline + 1);
             }
         }
     }
@@ -181,14 +177,14 @@ fn a_backtick_shape_drag_keeps_draw_behind_order_and_the_old_selection() {
 #[test]
 fn a_shape_trail_rolls_back_if_a_step_is_not_a_valid_shape() {
     let mut s = new_doc();
-    let count = undo_steps(&s);
+    let count = undo_len(&s);
     let first = json!({"command": "shape.rectangle", "params": {"x": 20, "y": 20, "width": 40, "height": 40}});
     let not_shape = json!({"command": "file.new", "params": {"width": 100, "height": 100}});
     let no_geometry = json!({"command": "shape.rectangle", "params": {}});
     for second in [not_shape, no_geometry] {
         assert!(s.execute("shape.drawTrail", &json!({"commands": [first, second]})).is_err());
         assert_eq!(objects(&s), 0, "a rejected trail does not keep any preceding shape");
-        assert_eq!(undo_steps(&s), count);
+        assert_eq!(undo_len(&s), count);
     }
 }
 
@@ -253,18 +249,18 @@ fn a_shape_tool_moves_the_shape_from_its_centre_point() {
     let mut s = new_doc();
     let id = drawn_rect(&mut s);
     let before = bounds(&s, id);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     gesture(
         &mut s,
         NONE,
         &[(PointerKind::Down, 150.0, 140.0), (PointerKind::Drag, 170.0, 160.0), (PointerKind::Drag, 180.0, 170.0), (PointerKind::Up, 180.0, 170.0)],
     );
     assert_eq!(bounds(&s, id), before + Vec2::new(30.0, 30.0), "moved by the drag");
-    assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+    assert_eq!(undo_len(&s), steps + 1, "one undo step");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(bounds(&s, id), before);
     // Alt-dragging from the centre leaves a copy where the original was, in one undo step.
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     gesture(
         &mut s,
         Mods { alt: true, ..NONE },
@@ -272,7 +268,7 @@ fn a_shape_tool_moves_the_shape_from_its_centre_point() {
     );
     let objects = |s: &Session| s.doc().unwrap().doc.layers[0].children().map(|c| c.len()).unwrap_or_default();
     assert_eq!(objects(&s), 2, "a copy");
-    assert_eq!(undo_steps(&s), steps + 1, "one undo step for the copy");
+    assert_eq!(undo_len(&s), steps + 1, "one undo step for the copy");
     let copy = *s.doc().unwrap().selection.objects.first().expect("the copy is selected");
     assert_eq!(bounds(&s, id), before, "the original stays");
     assert_eq!(bounds(&s, copy), before + Vec2::new(50.0, 0.0), "the copy moved");
@@ -281,14 +277,14 @@ fn a_shape_tool_moves_the_shape_from_its_centre_point() {
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(objects(&s), 2, "redone");
     // Escape turns the drag back, and the release leaves the art alone.
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let moved = s.doc().unwrap().selection.objects.clone();
     let copy = *moved.first().expect("the copy is selected");
     let at = bounds(&s, copy);
     gesture(&mut s, NONE, &[(PointerKind::Down, 200.0, 140.0), (PointerKind::Drag, 250.0, 190.0)]);
     s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
     gesture(&mut s, NONE, &[(PointerKind::Up, 250.0, 190.0)]);
-    assert_eq!(undo_steps(&s), steps, "no step");
+    assert_eq!(undo_len(&s), steps, "no step");
     assert_eq!(s.doc().unwrap().selection.objects, moved);
     assert_eq!(bounds(&s, copy), at, "back where it was");
 }
@@ -390,7 +386,7 @@ fn a_shape_tool_turn_with_alt_turns_a_copy() {
         let id = drawn_rect(&mut s);
         s.execute("view.drawMode", &json!({"mode": mode})).unwrap();
         let before = bounds(&s, id);
-        let n = undo_steps(&s);
+        let n = undo_len(&s);
         let during = turn_shape(&mut s, if alt_during_drag { alt } else { NONE }, alt);
         let what = format!("Alt during the drag: {alt_during_drag}, {mode}");
         assert_eq!(during, if alt_during_drag { 2 } else { 1 }, "{what}: the preview copies only with Alt");
@@ -401,7 +397,7 @@ fn a_shape_tool_turn_with_alt_turns_a_copy() {
         assert_eq!(bounds(&s, id), before, "{what}: the shape stays");
         assert_eq!(angle(&s, id), 0.0, "{what}: the shape is not turned");
         assert!(angle(&s, copy).abs() > 1.0, "{what}: the copy is turned: {}", angle(&s, copy));
-        assert_eq!(undo_steps(&s), n + 1, "{what}: one undo step");
+        assert_eq!(undo_len(&s), n + 1, "{what}: one undo step");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(layer_ids(&s), vec![id], "{what}: undo removes the copy");
         // The next turn, with no Alt, turns the shape itself.
@@ -431,7 +427,7 @@ fn with_the_preference_on_a_shape_tool_keeps_the_copy_once_alt_is_released() {
             let mut s = new_doc();
             s.execute("prefs.set", &json!({"key": "altDragKeepsCopy", "value": true})).unwrap();
             let id = drawn_rect(&mut s);
-            let (before, steps) = (bounds(&s, id), undo_steps(&s));
+            let (before, steps) = (bounds(&s, id), undo_len(&s));
             gesture(&mut s, NONE, &[(PointerKind::Down, from.0, from.1)]);
             gesture(&mut s, alt, &[(PointerKind::Drag, to.0, to.1)]);
             if release_during_drag {
@@ -440,7 +436,7 @@ fn with_the_preference_on_a_shape_tool_keeps_the_copy_once_alt_is_released() {
             gesture(&mut s, NONE, &[(PointerKind::Up, to.0, to.1)]);
             assert_eq!(objects(&s), 2, "{what}: a copy");
             assert_eq!((bounds(&s, id), angle(&s, id)), (before, 0.0), "{what}: the original stays");
-            assert_eq!(undo_steps(&s), steps + 1, "{what}: one undo step");
+            assert_eq!(undo_len(&s), steps + 1, "{what}: one undo step");
             s.execute("edit.undo", &json!({})).unwrap();
             s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
             gesture(&mut s, NONE, &[(PointerKind::Down, from.0, from.1), (PointerKind::Drag, to.0, to.1), (PointerKind::Up, to.0, to.1)]);
@@ -493,21 +489,21 @@ fn a_backtick_drag_leaves_copies_of_the_shape_as_one_undo_step() {
         let mut s = new_doc();
         s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": real_time})).unwrap();
         s.select_tool("rectangle", view()).unwrap();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         trail(&mut s, 0.0, true);
         assert_eq!(sizes(&s), vec![(70.0, 50.0), (90.0, 50.0), (110.0, 70.0)], "real time {real_time}");
-        assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+        assert_eq!(undo_len(&s), steps + 1, "one undo step");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(objects(&s), 0, "Undo takes all three back");
         s.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(objects(&s), 3, "Redo puts all three back");
         // Escape takes back the copies and the shape being drawn, away from the selection.
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         trail(&mut s, 200.0, false);
         s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
         quote_gesture(&mut s, &[(PointerKind::Up, 360.0, 320.0, false)]);
         assert_eq!(objects(&s), 3, "real time {real_time}: nothing new");
-        assert_eq!(undo_steps(&s), steps, "no step");
+        assert_eq!(undo_len(&s), steps, "no step");
     }
 }
 
@@ -524,9 +520,9 @@ fn the_selection_tool_moves_an_unfilled_shape_from_its_centre_point() {
     gesture(&mut s, NONE, &[(PointerKind::Down, 150.0, 140.0), (PointerKind::Drag, 170.0, 160.0), (PointerKind::Up, 170.0, 160.0)]);
     assert_eq!(bounds(&s, id), before + Vec2::new(20.0, 20.0));
     // Away from it, a drag is still a marquee.
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     gesture(&mut s, NONE, &[(PointerKind::Down, 300.0, 300.0), (PointerKind::Drag, 350.0, 350.0), (PointerKind::Up, 350.0, 350.0)]);
-    assert_eq!(undo_steps(&s), steps, "a marquee changes no art");
+    assert_eq!(undo_len(&s), steps, "a marquee changes no art");
     assert!(s.doc().unwrap().selection.objects.is_empty(), "the marquee took nothing");
 }
 
@@ -1238,7 +1234,7 @@ fn action_studio_records_a_drag_ended_by_a_batch_selecting_its_art() {
 fn releasing_a_rectangle_drag_keeps_a_command_run_on_its_preview() {
     for select_new in [true, false] {
         let (mut s, seed) = seeded(select_new);
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         let start = s.journal.len();
         let drawn = rectangle_drag_in_a_panel_preview(&mut s);
         assert_ne!(drawn, seed);
@@ -1251,7 +1247,7 @@ fn releasing_a_rectangle_drag_keeps_a_command_run_on_its_preview() {
         let expected = [if select_new { drawn } else { seed }];
         assert_eq!(bounds(&s, newest(&s)), moved, "select new: {select_new}");
         assert_eq!(selected(&s), expected);
-        assert_eq!(undo_steps(&s), undo + 1);
+        assert_eq!(undo_len(&s), undo + 1);
         assert!(!s.in_interaction());
         let fill = s.paint.fill.clone();
         s.execute("edit.undo", &json!({})).unwrap();
@@ -1835,14 +1831,14 @@ fn drawing_tools_keep_the_prior_selection_when_select_newly_drawn_objects_is_off
                     // Its own Keep Selected option is off by default; the preference off wins over it on.
                     s.set_tool_option("keepSelected", &json!(true));
                 }
-                let steps = undo_steps(&s);
+                let steps = undo_len(&s);
                 gesture(&mut s, NONE, &stroke);
                 let what = format!("{tool}: real time {real_time}, select new {select_new}");
                 assert_eq!(objects(&s), 2, "{what}: the gesture draws");
                 let drawn = newest(&s);
                 let picked = if select_new { drawn } else { seed };
                 assert_eq!(selected(&s), [picked], "{what}");
-                assert_eq!(undo_steps(&s), steps + 1, "{what}");
+                assert_eq!(undo_len(&s), steps + 1, "{what}");
                 s.execute("edit.undo", &json!({})).unwrap();
                 assert_eq!((objects(&s), selected(&s)), (1, vec![seed]), "{what}: Undo");
                 s.execute("edit.redo", &json!({})).unwrap();
@@ -1876,7 +1872,7 @@ fn a_smart_connector_drag_follows_select_newly_drawn_objects() {
     for select_new in [true, false] {
         let (mut s, seed) = seeded(select_new);
         s.select_tool("smartConnector", view()).unwrap();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         gesture(&mut s, NONE, &[(Down, 200.0, 200.0), (Drag, 260.0, 240.0), (Up, 300.0, 260.0)]);
         let what = format!("select new {select_new}");
         assert_eq!(objects(&s), 2, "{what}: the drag draws a connector");
@@ -1884,7 +1880,7 @@ fn a_smart_connector_drag_follows_select_newly_drawn_objects() {
         assert!(s.doc().unwrap().doc.node(connector).is_some_and(|n| n.extras().connector.is_some()), "{what}");
         let picked = if select_new { connector } else { seed };
         assert_eq!(selected(&s), [picked], "{what}");
-        assert_eq!(undo_steps(&s), steps + 1, "{what}");
+        assert_eq!(undo_len(&s), steps + 1, "{what}");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!((objects(&s), selected(&s)), (1, vec![seed]), "{what}: Undo");
         s.execute("edit.redo", &json!({})).unwrap();
@@ -1906,7 +1902,7 @@ fn circle_clicks_follow_select_newly_drawn_objects() {
             s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 200, "select": false})).unwrap();
             assert_eq!(selected(&s), [seed]);
             s.select_tool(tool, view()).unwrap();
-            let steps = undo_steps(&s);
+            let steps = undo_len(&s);
             let (mods, clicks): (Mods, &[(f64, f64)]) =
                 if tool == "ellipse" { (shift, &[(400.0, 400.0), (480.0, 400.0), (400.0, 460.0)]) } else { (NONE, &[(301.0, 200.0)]) };
             for (x, y) in clicks {
@@ -1917,7 +1913,7 @@ fn circle_clicks_follow_select_newly_drawn_objects() {
             let circle = newest(&s);
             let picked = if select_new { circle } else { seed };
             assert_eq!(selected(&s), [picked], "{what}");
-            assert_eq!(undo_steps(&s), steps + 1, "{what}");
+            assert_eq!(undo_len(&s), steps + 1, "{what}");
             s.execute("edit.undo", &json!({})).unwrap();
             assert_eq!((objects(&s), selected(&s)), (2, vec![seed]), "{what}: Undo");
             s.execute("edit.redo", &json!({})).unwrap();
@@ -2203,10 +2199,10 @@ fn drawing_commands_take_select_false_and_refuse_other_values() {
     let spiral = |select: Value| json!({"cx": 200, "cy": 200, "radius": 40, "select": select});
     s.execute("shape.spiral", &spiral(json!(false))).unwrap();
     assert_eq!((objects(&s), selected(&s)), (2, vec![seed]));
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for bad in [json!("no"), json!(0), json!(null)] {
         assert!(s.execute("shape.spiral", &spiral(bad.clone())).is_err(), "{bad}");
-        assert_eq!((objects(&s), undo_steps(&s), selected(&s)), (2, steps, vec![seed]), "{bad}");
+        assert_eq!((objects(&s), undo_len(&s), selected(&s)), (2, steps, vec![seed]), "{bad}");
     }
     let grid = json!({"x": 100, "y": 100, "width": 80, "height": 60, "select": false});
     s.execute("shape.rectangularGrid", &grid).unwrap();
@@ -2281,7 +2277,7 @@ fn refuses_to_reach_past_the_canvas(first: (&str, Value), cmd: &str, from: f64, 
         let mut s = new_doc();
         let id = NodeId(s.execute(first.0, &first.1).unwrap()["id"].as_u64().unwrap());
         let before = bounds(&s, id);
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let params = |end: f64| {
             let mut p = stroke(id);
             p["points"] = json!([[edge + from, 100], [edge + end, 100]]);
@@ -2292,7 +2288,7 @@ fn refuses_to_reach_past_the_canvas(first: (&str, Value), cmd: &str, from: f64, 
 
         let error = s.execute(cmd, &params(20.0)).expect_err(&what);
         assert!(error.to_string().contains("coordinates out of range"), "{what}: {error}");
-        assert_eq!((bounds(&s, id), selected(&s), undo_steps(&s)), (before, vec![id], steps), "{what}");
+        assert_eq!((bounds(&s, id), selected(&s), undo_len(&s)), (before, vec![id], steps), "{what}");
 
         assert_eq!(s.execute(cmd, &params(-20.0)).unwrap()["id"], json!(id.0), "{what}: the stroke changes the object");
         assert!(bounds(&s, id).x1 > before.x1, "{what}");

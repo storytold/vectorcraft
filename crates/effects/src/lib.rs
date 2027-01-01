@@ -86,6 +86,8 @@ mod warp_pieces;
 mod work;
 
 #[cfg(test)]
+mod testing;
+#[cfg(test)]
 mod tests;
 
 use craft_geom::{BezPath, FillRule, PathData, Rect};

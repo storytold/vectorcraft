@@ -9,6 +9,7 @@ pub(crate) use vectorcraft_engine::cmd::mojikumi_sets::*;
 mod tests {
     use super::*;
     use vectorcraft_doc::{Mojikumi, MojikumiClass, NodeId};
+    use vectorcraft_engine_test_support::calls::undo_len;
 
     /// A rule after a line's end or before a line's start would never apply, so it is refused.
     #[test]
@@ -96,10 +97,6 @@ mod tests {
         session.doc().unwrap().doc.mojikumi_sets.iter().map(|set| set.name.clone()).collect()
     }
 
-    fn steps(session: &Session) -> usize {
-        session.doc().unwrap().history.undo.len()
-    }
-
     /// The sets named go to a file, and Import adds them to another document in one undo step. A second import finds
     /// them there, and records nothing.
     #[test]
@@ -107,23 +104,23 @@ mod tests {
         let dir = vectorcraft_testkit::TempDir::new("mojikumi-sets-file");
         let path = dir.join("sets.mjk").to_string_lossy().into_owned();
         let mut from = session();
-        let before = steps(&from);
+        let before = undo_len(&from);
         let written = from.execute(EXPORT, &json!({"path": path, "names": ["editorial"]})).unwrap();
         assert_eq!(written, json!({"path": path, "count": 1, "warnings": []}));
-        assert_eq!(steps(&from), before);
+        assert_eq!(undo_len(&from), before);
 
         let mut to = Session::new();
         to.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
         let read = to.execute(IMPORT, &json!({"path": path})).unwrap();
         assert_eq!(read["imported"], json!(["Editorial"]));
-        assert_eq!((names(&to), steps(&to)), (vec!["Editorial".to_owned()], 1));
+        assert_eq!((names(&to), undo_len(&to)), (vec!["Editorial".to_owned()], 1));
         let spacing = |session: &Session, before, after| session.doc().unwrap().doc.mojikumi_sets[0].full_spacing(before, after).ems();
         for pair in [(MojikumiClass::ClosingBracket, MojikumiClass::LineEnd), (MojikumiClass::Comma, MojikumiClass::Hiragana)] {
             assert_eq!(spacing(&to, pair.0, pair.1), spacing(&from, pair.0, pair.1), "{pair:?}");
         }
 
         to.execute(IMPORT, &json!({"path": path})).unwrap();
-        assert_eq!((names(&to), steps(&to)), (vec!["Editorial".to_owned()], 1));
+        assert_eq!((names(&to), undo_len(&to)), (vec!["Editorial".to_owned()], 1));
         to.execute("edit.undo", &json!({})).unwrap();
         assert!(names(&to).is_empty());
     }
@@ -134,12 +131,12 @@ mod tests {
         let spacing = json!({"minimum": 100, "desired": 100, "maximum": 100, "priority": 1});
         let sets = json!({"sets": [{"name": "Editorial", "base": "betaGumi", "rules": {"closingBracket": {"lineEnd": spacing}}}]});
         let before = session.execute(SET, &sets).unwrap();
-        let undo = steps(&session);
+        let undo = undo_len(&session);
         let written = session.execute(EXPORT, &json!({})).unwrap();
         let read = session.execute(IMPORT, &json!({"dataBase64": &written["dataBase64"]})).unwrap();
         assert_eq!(read["imported"], json!([]));
         assert_eq!(session.execute("type.mojikumiSets.list", &json!({})).unwrap(), before);
-        assert_eq!(steps(&session), undo);
+        assert_eq!(undo_len(&session), undo);
     }
 
     /// A set takes no name from another set or a preset, and only reading a file changes nothing.
@@ -151,24 +148,24 @@ mod tests {
         // İ is two characters in lowercase, the case that names are compared and measured in.
         let long = [named(&"長".repeat(200)), named(&"長".repeat(200)), named(&"İ".repeat(65))];
         let data = file(&[vec![named("editorial"), named("TsumeGumi"), named(" \u{7} ")], long.to_vec()].concat());
-        let before = steps(&session);
+        let before = undo_len(&session);
         let read = session.execute(IMPORT, &json!({"dataBase64": data, "apply": false})).unwrap();
         assert_eq!((&read["sets"][0]["name"], &read["imported"]), (&json!("editorial"), &json!([])));
-        assert_eq!((names(&session).len(), steps(&session)), (2, before));
+        assert_eq!((names(&session).len(), undo_len(&session)), (2, before));
 
         let read = session.execute(IMPORT, &json!({"dataBase64": data})).unwrap();
         // The two long names are cut to the same set, which is added once.
         let added = ["editorial 2".to_owned(), "TsumeGumi 2".into(), "Mojikumi Set".into(), "長".repeat(128), "İ".repeat(64)];
         assert_eq!(names(&session)[2..], added);
         assert_eq!(read["imported"], json!(added));
-        assert_eq!(steps(&session), before + 1);
+        assert_eq!(undo_len(&session), before + 1);
 
         // The sets are there now, the first two under their numbered names, and Mojikumi Settings takes all of them back.
         let read = session.execute(IMPORT, &json!({"dataBase64": data})).unwrap();
-        assert_eq!((names(&session).len(), steps(&session), &read["imported"]), (7, before + 1, &json!([])));
+        assert_eq!((names(&session).len(), undo_len(&session), &read["imported"]), (7, before + 1, &json!([])));
         let sets = session.execute("type.mojikumiSets.list", &json!({})).unwrap();
         session.execute(SET, &sets).unwrap();
-        assert_eq!(steps(&session), before + 1);
+        assert_eq!(undo_len(&session), before + 1);
     }
 
     /// A name too long for a number is cut for it, and a set with a number of its own does not stand for one whose
@@ -228,7 +225,7 @@ mod tests {
     fn mojikumi_set_files_that_cannot_be_used_are_refused() {
         let dir = vectorcraft_testkit::TempDir::new("mojikumi-sets-refused");
         let mut session = session();
-        let (before, undo) = (names(&session), steps(&session));
+        let (before, undo) = (names(&session), undo_len(&session));
         let many: Vec<_> = (0..255).map(|i| MojikumiSet::new(format!("Set {i}"), Mojikumi::YakumonoHankaku)).collect();
         let base64 = |bytes: &[u8]| vectorcraft_format::base64_encode(bytes);
         for (params, why) in [
@@ -255,6 +252,6 @@ mod tests {
             assert!(session.execute(EXPORT, &params).is_err(), "{params}");
         }
         assert!(!path.exists());
-        assert_eq!((names(&session), steps(&session)), (before, undo));
+        assert_eq!((names(&session), undo_len(&session)), (before, undo));
     }
 }

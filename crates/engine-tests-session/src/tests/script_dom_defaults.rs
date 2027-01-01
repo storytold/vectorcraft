@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::LineCap;
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -26,10 +27,6 @@ fn doc() -> (Session, NodeId) {
     (s, id)
 }
 
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
-}
-
 fn node(s: &Session, id: NodeId) -> crate::doc::Node {
     s.active().unwrap().doc.node(id).unwrap().clone()
 }
@@ -37,11 +34,11 @@ fn node(s: &Session, id: NodeId) -> crate::doc::Node {
 #[test]
 fn a_wider_default_stroke_goes_to_the_next_path_drawn() {
     let (mut s, picked) = doc();
-    let (look, steps) = (node(&s, picked).appearance, undo_steps(&s));
+    let (look, steps) = (node(&s, picked).appearance, undo_len(&s));
     let wider = s.paint.stroke_width + 1.0;
     let r = run(&mut s, "var d = app.activeDocument; d.defaultStrokeWidth += 1; vc.log(d.defaultStrokeWidth);").unwrap();
     assert_eq!(r["log"][0].as_f64(), Some(wider));
-    assert_eq!(undo_steps(&s), steps, "a default alone is no undo step");
+    assert_eq!(undo_len(&s), steps, "a default alone is no undo step");
     assert_eq!(node(&s, picked).appearance, look, "the selected path kept its stroke");
     assert_eq!(s.new_art().stroke().unwrap().width, wider);
     let out = log(&mut s, "var p = app.activeDocument.pathItems.rectangle(200, 100, 50, 50); vc.log(p.strokeWidth);");

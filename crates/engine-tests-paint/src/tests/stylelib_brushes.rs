@@ -9,6 +9,7 @@ use vectorcraft_brush::{Brush, DOC_KEY};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::shaper::{EdgeEdit, FaceEdit, FaceSelector, ShaperSpec};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, GraphSpec, Node, NodeId, OpacityMask, PatternDef, SeriesPaint, StrokeLayer};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -24,10 +25,6 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 
 fn doc(s: &Session) -> &Document {
     &s.doc().unwrap().doc
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn rect(s: &mut Session) -> NodeId {

@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{TextObject, TextStyleDef};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA};
 use crate::*;
@@ -19,10 +20,6 @@ fn failure(s: &mut Session, source: &str) -> String {
     run(s, source).map(|r| panic!("{source} ran: {r}")).unwrap_err().to_string()
 }
 
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
-}
-
 fn text_of(s: &Session, id: NodeId) -> TextObject {
     match &s.active().unwrap().doc.node(id).unwrap().kind {
         NodeKind::Text(t) => (**t).clone(),
@@ -38,7 +35,7 @@ fn runs(s: &Session, id: NodeId) -> Vec<(String, Option<String>, f64, bool)> {
 #[test]
 fn style_collections_list_the_normal_style_first_and_add_find_and_remove() {
     let (mut s, _) = doc_with("Hello");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         &format!(
@@ -54,8 +51,8 @@ fn style_collections_list_the_normal_style_first_and_add_find_and_remove() {
     assert_eq!(out[1], json!([2, "Body", "Body", "Body", "Body", "Document"]));
     assert_eq!(out[2], json!([2, "Lead", true]));
     assert_eq!(out[3], json!([1, 1, NORMAL_CHAR]));
-    assert_eq!(undo_steps(&s), before, "the script removed every style it added");
-    let undo = undo_steps(&s);
+    assert_eq!(undo_len(&s), before, "the script removed every style it added");
+    let undo = undo_len(&s);
     for (src, says) in [
         ("cs.getByName('Nope');", "Not found"),
         ("cs.index(4);", "Not found"),
@@ -66,7 +63,7 @@ fn style_collections_list_the_normal_style_first_and_add_find_and_remove() {
     ] {
         assert!(failure(&mut s, &format!("{DOC} {src}")).contains(says), "{src}");
     }
-    assert_eq!((undo_steps(&s), char_names(&s)), (undo, Vec::<String>::new()));
+    assert_eq!((undo_len(&s), char_names(&s)), (undo, Vec::<String>::new()));
 }
 
 /// `characterStyles` and `paragraphStyles`, a document's and a text range's, read with a name give
@@ -105,7 +102,7 @@ fn style_names_are_trimmed_and_checked() {
     let (mut s, _) = doc_with("Hello");
     let out = log(&mut s, &format!("{DOC} vc.log(cs.add('  Lead  ').name); vc.log(cs.add('{}').name.length);", "x".repeat(256)));
     assert_eq!(out, [json!("Lead"), json!(256)]);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let long = "x".repeat(257);
     for (src, says) in [
         ("cs.add('   ');".to_string(), "empty"),
@@ -118,7 +115,7 @@ fn style_names_are_trimmed_and_checked() {
     ] {
         assert!(failure(&mut s, &format!("{DOC} {src}")).contains(says), "{src}");
     }
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
     assert_eq!(char_names(&s).len(), 2);
     // Path characters are kept as part of the name; a style name never names a file.
     let out = log(&mut s, &format!("{DOC} vc.log(cs.add('../a/b\\\\c:*?').name);"));
@@ -131,7 +128,7 @@ fn style_names_are_trimmed_and_checked() {
 fn style_attributes_refuse_values_that_are_not_finite_or_in_range() {
     let (mut s, _) = doc_with("Hello");
     log(&mut s, &format!("{DOC} cs.add('X'); ps.add('P');"));
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     for (src, says) in [
         ("cs[1].characterAttributes.size = NaN;", "finite number"),
         ("cs[1].characterAttributes.size = Infinity;", "finite number"),
@@ -143,7 +140,7 @@ fn style_attributes_refuse_values_that_are_not_finite_or_in_range() {
     ] {
         assert!(failure(&mut s, &format!("{DOC} {src}")).contains(says), "{src}");
     }
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
     let attrs = |s: &Session| {
         s.active().unwrap().doc.char_styles.iter().chain(s.active().unwrap().doc.para_styles.iter()).map(|d| d.attrs.len()).sum::<usize>()
     };
@@ -217,13 +214,13 @@ fn a_renamed_style_keeps_its_object_and_a_removed_style_is_stale() {
 #[test]
 fn apply_to_styles_a_range_and_clearing_overrides_resets_it() {
     let (mut s, id) = doc_with("Hello world");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     log(
         &mut s,
         &format!("{DOC} var w = tf.words[0]; w.underline = true; var big = cs.add('Big'); big.characterAttributes.size = 30; big.applyTo(w);"),
     );
     assert_eq!(runs(&s, id), [("Hello".into(), Some("Big".into()), 30.0, true), (" world".into(), None, 12.0, false)]);
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     log(&mut s, &format!("{DOC} cs.getByName('Big').applyTo(tf.words[0], true);"));
     assert_eq!(runs(&s, id)[0], ("Hello".into(), Some("Big".into()), 30.0, false));
     // A whole frame, and an empty range, which changes nothing.
@@ -301,7 +298,7 @@ fn style_attributes_redefine_the_text_in_the_style() {
 #[test]
 fn a_paragraph_style_reads_and_sets_character_attributes() {
     let (mut s, id) = doc_with("ab cd ef\ngh");
-    let (before, steps) = (runs(&s, id), undo_steps(&s));
+    let (before, steps) = (runs(&s, id), undo_len(&s));
     let out = log(
         &mut s,
         &format!(
@@ -334,7 +331,7 @@ fn a_paragraph_style_reads_and_sets_character_attributes() {
     assert_eq!((t.para_at(0).space_after, t.para_at(1).space_after), (6.0, 0.0));
     let first = &t.runs[0].style;
     assert_eq!((first.leading, first.tracking, first.h_scale, first.rotation), (None, 40.0, 90.0, 15.0));
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(runs(&s, id), before);
     assert_eq!(s.active().unwrap().doc.para_styles.len(), 0);
@@ -345,16 +342,16 @@ fn a_paragraph_style_reads_and_sets_character_attributes() {
 #[test]
 fn the_normal_paragraph_style_takes_character_attributes_and_the_same_values_record_no_undo_step() {
     let (mut s, id) = doc_with("Hello");
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     log(&mut s, &format!("{DOC} ps[0].characterAttributes.size = 16;"));
     assert_eq!(runs(&s, id), [("Hello".into(), None, 16.0, false)]);
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     let set = "a.tracking = 30; a.underline = true; a.autoLeading = true; a.textFont = app.textFonts[0];";
     log(&mut s, &format!("{DOC} var a = ps[0].characterAttributes; {set}"));
-    assert_eq!(undo_steps(&s), steps + 2);
+    assert_eq!(undo_len(&s), steps + 2);
     let defs = s.active().unwrap().doc.para_styles.clone();
     log(&mut s, &format!("{DOC} var a = ps[0].characterAttributes; {set} a.size = 16; a.size = a.size; a.textFont = a.textFont;"));
-    assert_eq!(undo_steps(&s), steps + 2);
+    assert_eq!(undo_len(&s), steps + 2);
     assert_eq!(s.active().unwrap().doc.para_styles, defs);
 }
 
@@ -364,7 +361,7 @@ fn the_normal_paragraph_style_takes_character_attributes_and_the_same_values_rec
 fn a_paragraph_style_refuses_bad_character_attributes_with_nothing_changed() {
     let (mut s, _) = doc_with("Hello");
     s.execute("paraStyle.new", &json!({"name": "P", "attrs": {"space_after": 6}, "charAttrs": {"size": 20}})).unwrap();
-    let (steps, defs) = (undo_steps(&s), s.active().unwrap().doc.para_styles.clone());
+    let (steps, defs) = (undo_len(&s), s.active().unwrap().doc.para_styles.clone());
     for (src, says) in [
         ("a.size = NaN;", "finite number"),
         ("a.size = 0;", "0.1 to 1296"),
@@ -378,7 +375,7 @@ fn a_paragraph_style_refuses_bad_character_attributes_with_nothing_changed() {
         let e = failure(&mut s, &format!("{DOC} var a = ps.getByName('P').characterAttributes; {src}"));
         assert!(e.contains(says), "{src}: {e}");
     }
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert_eq!(s.active().unwrap().doc.para_styles, defs);
     for member in ["a.size;", "a.size = 9;", "a.typename;"] {
         let e = failure(&mut s, &format!("{DOC} var p = ps.getByName('P'), a = p.characterAttributes; p.remove(); {member}"));
@@ -422,12 +419,12 @@ fn another_font_on_a_style_drops_the_old_fonts_settings() {
     };
     let kept = styles(&s);
     assert!(kept[0].contains_key("fontAxes") && kept[1].contains_key("fontAxes"), "{kept:?}");
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let each = |set: &str| {
         format!("{DOC} var a = [cs.getByName('C').characterAttributes, ps.getByName('P').characterAttributes]; for (var i = 0; i < 2; i++) {set}")
     };
     log(&mut s, &each("a[i].textFont = a[i].textFont;"));
-    assert_eq!((undo_steps(&s), styles(&s)), (steps, kept));
+    assert_eq!((undo_len(&s), styles(&s)), (steps, kept));
     log(&mut s, &each("a[i].textFont = app.textFonts[0];"));
     for attrs in styles(&s) {
         let mut keys: Vec<_> = attrs.keys().map(String::as_str).collect();
@@ -480,7 +477,7 @@ const COLORS: &str = "function rgb(r, g, b) { var c = new RGBColor(); c.red = r;
 #[test]
 fn style_colors_and_stroke_weight_redefine_the_text_in_the_style() {
     let (mut s, id) = doc_with("ab cd");
-    let (before, steps) = (paints(&s, id), undo_steps(&s));
+    let (before, steps) = (paints(&s, id), undo_len(&s));
     let out = log(
         &mut s,
         &format!(
@@ -502,7 +499,7 @@ fn style_colors_and_stroke_weight_redefine_the_text_in_the_style() {
         ("cd".to_string(), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), black, 2.0),
     ];
     assert_eq!(paints(&s, id), styled);
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!((paints(&s, id), char_names(&s)), (before, Vec::<String>::new()));
 }
@@ -517,9 +514,9 @@ fn a_stroke_weight_stored_as_a_whole_number_is_the_weight_of_the_text() {
     let set = |s: &mut Session, w: f64| {
         log(s, &format!("{DOC} var a = cs.getByName('X').characterAttributes; a.strokeWeight = {w}; vc.log(a.strokeWeight);"))
     };
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     assert_eq!(set(&mut s, 2.0), [json!(2)]);
-    assert_eq!(undo_steps(&s), steps, "the weight the style has");
+    assert_eq!(undo_len(&s), steps, "the weight the style has");
     assert_eq!(set(&mut s, 5.0), [json!(5)]);
     assert_eq!(paints(&s, id)[0].3, 5.0);
 }
@@ -609,12 +606,12 @@ fn a_color_a_style_has_records_no_undo_step() {
         let vars = "var gray = new GrayColor(); gray.gray = 37.3; var a = cs.getByName('X').characterAttributes;";
         let out = log(&mut s, &format!("{DOC}{COLORS} cs.add('X'); {vars} {set} vc.log([a.fillColor.typename, a.strokeColor.typename]);"));
         assert_eq!(out, [json!([reads, "GrayColor"])], "{mode}");
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         log(
             &mut s,
             &format!("{DOC}{COLORS} {vars} {set} a.fillColor = a.fillColor; a.strokeColor = a.strokeColor; a.strokeWeight = a.strokeWeight;"),
         );
-        assert_eq!(undo_steps(&s), steps, "{mode}");
+        assert_eq!(undo_len(&s), steps, "{mode}");
     }
 }
 
@@ -632,7 +629,7 @@ fn style_colors_and_weights_refuse_bad_values_with_nothing_changed() {
     });
     s.execute("charStyle.new", &json!({"name": "X", "attrs": attrs})).unwrap();
     let vars = "var a = cs.getByName('X').characterAttributes;";
-    let (steps, defs) = (undo_steps(&s), s.active().unwrap().doc.char_styles.clone());
+    let (steps, defs) = (undo_len(&s), s.active().unwrap().doc.char_styles.clone());
     // A weight past the script's range that a command gave the style can be assigned back.
     let out = log(
         &mut s,
@@ -658,7 +655,7 @@ fn style_colors_and_weights_refuse_bad_values_with_nothing_changed() {
         let e = failure(&mut s, &format!("{DOC}{COLORS}{vars} {src}"));
         assert!(e.contains(says), "{src}: {e}");
     }
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert_eq!(s.active().unwrap().doc.char_styles, defs);
     // Both sides of each member throw once the style is gone.
     for member in

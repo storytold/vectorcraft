@@ -812,6 +812,20 @@ A test that looks for `"keep the colors they were read with"` repeats a part of 
 
 The rule does not find a raw string (`r"…"`), a message that the code makes with `format!` or writes where it gives it, or a constant of another crate. When the wording is what the test is about, write `// test-lint: allow copied-message <reason>` on the line above.
 
+### Helpers that a shared test module has
+
+The shared test modules hold the helpers that many tests need:
+
+- `crates/engine/src/tests/support/shared` for tests with a `Session`. The engine's own tests reach them as `crate::tests::calls::undo_len`, and the `engine-tests-*` crates as `vectorcraft_engine_test_support::calls::undo_len`.
+- `crates/engine-test-support`, `crates/testkit` and `crates/testkit-core`, for the crates that name them in their manifest.
+- `crates/ui-egui/src/testing.rs` and `crates/ui-egui/src/testing` for tests with a `VectorcraftApp`, and the `testing.rs` of `crates/effects`, `crates/render` and other crates for their own tests.
+
+The lint also fails on a hit of `copied-helper`, which reports a helper in test code that does the same as a function of one of these modules that the file can call. The names of the function, its parameters and its locals do not count, and neither do line breaks and the path in front of a name. Call the shared function and delete the copy. To share a new helper, move it into the module for its tests, with a doc comment.
+
+The copies that are older than the rule are in `xtask/src/test_lint/copied_helpers.txt`, one line for each file and function. Lines can only be taken away: a new copy fails the lint even with a line of its own, and a change that removes a copy has to remove its line. When a listed copy moves to another file, its line gets the new path.
+
+The rule does not find a helper that does the same in other words, or a test that writes out what a shared function does. When two helpers only look the same, write `// test-lint: allow copied-helper <reason>` on the line above the function.
+
 ### Members told by an id
 
 `member-id` reads the code of `crates/effects` and `crates/render/src/fx` that ships. It reports a closure that compares the id of each member of an object with an id from outside, whatever the name of that id is: `members.iter().filter(|c| c.id == group.id)`. The art that an effect makes of an object has the id of that object, but every object that a live object makes, such as a step of a blend, has the id 0, and so does each object in it. The comparison is then true for all of the members. Use `is_own_paint_art`, `painted_clip_inner` or `is_piece_of`, which also tell the art with the id 0. The rule does not report a function that has `NodeId(0)` in it or a closure in that function, nor an id that is written out.

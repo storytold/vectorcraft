@@ -3,23 +3,14 @@
 use craft_geom::{ParamCurve, PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_engine_test_support::{calls::undo_len, session};
 use vectorcraft_tools::{Cursor, Mods, Overlay, PointerEvent, PointerKind, ToolKey};
 
 use crate::tooling::ViewInfo;
 use crate::*;
 
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
-
 fn view() -> ViewInfo {
     ViewInfo { smart_guides: false, ..Default::default() }
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn paths(s: &Session) -> Vec<(NodeId, PathData)> {
@@ -78,16 +69,16 @@ fn clicks_draw_lines_and_arcs_one_undo_step_each() {
     let mut s = session();
     quick_pen(&mut s);
     click(&mut s, 100.0, 100.0);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     click(&mut s, 200.0, 100.0);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     key(&mut s, ToolKey::AltTap);
     assert_eq!(s.tool_options()["action"], "continuousArc");
     click(&mut s, 300.0, 200.0);
     key(&mut s, ToolKey::AltTap);
     assert_eq!(s.tool_options()["action"], "sharpArc");
     click(&mut s, 300.0, 300.0);
-    assert_eq!(undo_steps(&s), undo + 3);
+    assert_eq!(undo_len(&s), undo + 3);
     let sp = only_path(&s);
     assert!(!sp.closed);
     let ends: Vec<Point> = sp.anchors.iter().map(|a| a.p).collect();
@@ -116,10 +107,10 @@ fn c_flips_and_brackets_size_the_last_sharp_arc() {
     click(&mut s, 300.0, 300.0);
     assert!(only_path(&s).anchors.get(1).unwrap().p.distance(pt(200.0, 200.0)) < 1e-9, "above the chord");
     assert!(s.tool_claims_key(ToolKey::Letter('c'), view()));
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     key(&mut s, ToolKey::Letter('c'));
     assert!(only_path(&s).anchors.get(1).unwrap().p.distance(pt(200.0, 400.0)) < 1e-9, "below once flipped");
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     key(&mut s, ToolKey::BracketLeft);
     assert_eq!(s.tool_options()["turn"], 165.0);
     let sp = only_path(&s);
@@ -128,7 +119,7 @@ fn c_flips_and_brackets_size_the_last_sharp_arc() {
     assert_eq!(sp.anchors.len(), 3);
     let mid = sp.anchors.get(1).unwrap().p;
     assert!((mid.x - 200.0).abs() < 1e-9 && mid.y > 300.0);
-    assert_eq!(undo_steps(&s), undo + 2);
+    assert_eq!(undo_len(&s), undo + 2);
     s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": "line"})).unwrap();
     click(&mut s, 400.0, 300.0);
     assert!(!s.tool_claims_key(ToolKey::Letter('c'), view()));
@@ -143,12 +134,12 @@ fn c_flips_the_first_arc_before_and_after_placement() {
         s.prefs.pen_rubber_band = rubber_band;
         s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": action})).unwrap();
         click(&mut s, 100.0, 300.0);
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         s.pointer(&PointerEvent::new(PointerKind::Move, 300.0, 300.0), view()).unwrap();
         let preview = s.overlays(view());
         assert!(s.tool_claims_key(ToolKey::Letter('c'), view()), "{action} can flip before placement");
         key(&mut s, ToolKey::Letter('c'));
-        assert_eq!(undo_steps(&s), undo, "flipping an aimed arc adds no undo step");
+        assert_eq!(undo_len(&s), undo, "flipping an aimed arc adds no undo step");
         if rubber_band {
             assert_ne!(s.overlays(view()), preview, "{action} shows the flipped preview without another pointer move");
         }
@@ -157,7 +148,7 @@ fn c_flips_the_first_arc_before_and_after_placement() {
         assert!(s.tool_claims_key(ToolKey::Letter('c'), view()));
         key(&mut s, ToolKey::Letter('c'));
         assert!(only_path(&s).anchors.get(1).unwrap().p.distance(pt(200.0, 200.0)) < 1e-9, "{action} was flipped back above the chord");
-        assert_eq!(undo_steps(&s), undo + 2);
+        assert_eq!(undo_len(&s), undo + 2);
     }
 }
 
@@ -174,7 +165,7 @@ fn arrows_choose_the_aimed_or_dragged_arc_side() {
         quick_pen(&mut s);
         key(&mut s, ToolKey::AltTap);
         click(&mut s, start.x, start.y);
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         s.pointer(&PointerEvent::new(PointerKind::Move, end.x, end.y), view()).unwrap();
         assert!(s.tool_claims_key(ToolKey::Up, view()));
         assert!(!s.tool_claims_key_with(ToolKey::Up, Mods { shift: true, ..Mods::default() }, view()));
@@ -192,7 +183,7 @@ fn arrows_choose_the_aimed_or_dragged_arc_side() {
         key(&mut s, ToolKey::Down);
         s.pointer(&PointerEvent::new(PointerKind::Up, end.x, end.y), view()).unwrap();
         assert!(only_path(&s).anchors.get(1).unwrap().p.distance(down) < 1e-9);
-        assert_eq!(undo_steps(&s), undo + 1);
+        assert_eq!(undo_len(&s), undo + 1);
         s.pointer(&PointerEvent::new(PointerKind::Move, end.x + 40.0, end.y + 40.0), view()).unwrap();
         for k in [ToolKey::Up, ToolKey::Down, ToolKey::Letter('c')] {
             assert!(!s.tool_claims_key(k, view()), "the next arc follows the incoming curve");
@@ -287,11 +278,11 @@ fn the_piece_ends_where_the_press_is_let_go() {
     s.pointer(&PointerEvent::new(PointerKind::Drag, 180.0, 120.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 250.0, 150.0), v).unwrap();
     assert_eq!(only_path(&s).anchors.last().unwrap().p, pt(250.0, 150.0));
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 100.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 340.0, 100.0), v).unwrap();
     assert_eq!(only_path(&s).anchors.last().unwrap().p, pt(340.0, 100.0));
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
 }
 
 /// C and `[` `]` during a drag change the sharp-corner arc being dragged, within the press's one
@@ -302,7 +293,7 @@ fn c_and_brackets_during_a_drag_change_the_arc_being_dragged() {
     quick_pen(&mut s);
     s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": "sharpArc"})).unwrap();
     click(&mut s, 100.0, 300.0);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let v = view();
     s.pointer(&PointerEvent::new(PointerKind::Down, 280.0, 300.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 300.0, 300.0), v).unwrap();
@@ -321,7 +312,7 @@ fn c_and_brackets_during_a_drag_change_the_arc_being_dragged() {
     let sp = only_path(&s);
     assert_eq!(sp.anchors.len(), 3);
     assert!(sp.anchors.get(1).unwrap().p.distance(mid_165) < 1e-6, "the flip and the size stay after the release");
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
 }
 
 /// An edit made by another command during a drag ends the path: the next drag does not draw over
@@ -601,9 +592,9 @@ fn a_click_on_an_end_of_another_path_joins_the_two() {
             click(&mut s, 200.0, 100.0);
             s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": stroke.name()})).unwrap();
             let drawn = s.doc().unwrap().selection.objects[0];
-            let (before, undo) = (stored_path(&s, drawn), undo_steps(&s));
+            let (before, undo) = (stored_path(&s, drawn), undo_len(&s));
             click(&mut s, click_x, 200.0);
-            assert_eq!(undo_steps(&s), undo + 1, "{stroke:?} to {end:?}");
+            assert_eq!(undo_len(&s), undo + 1, "{stroke:?} to {end:?}");
             assert_eq!(s.doc().unwrap().selection.objects.as_slice(), [drawn]);
             let sp = only_path(&s);
             let piece = build(&before, &[Piece { to: end, stroke, turn: DEFAULT_TURN, flip: false }], false);
@@ -638,7 +629,7 @@ fn a_drag_from_an_end_adds_a_piece_instead_of_joining() {
                 click(&mut s, x, y);
             }
             let drawn = s.doc().unwrap().selection.objects[0];
-            let (before, untouched, undo) = (stored_path(&s, drawn), stored_path(&s, other), undo_steps(&s));
+            let (before, untouched, undo) = (stored_path(&s, drawn), stored_path(&s, other), undo_len(&s));
             if drags {
                 press(&mut s, &[(at.x, at.y), (at.x + 10.0, at.y + 10.0), (to.x, to.y)]);
             } else {
@@ -649,7 +640,7 @@ fn a_drag_from_an_end_adds_a_piece_instead_of_joining() {
             assert_eq!((sp.closed, sp.anchors.len()), (false, before.anchors.len() + 1), "from {at:?}, drag events: {drags}");
             assert_eq!(sp.anchors.last().unwrap().p, to);
             assert_eq!(stored_path(&s, other), untouched);
-            assert_eq!(undo_steps(&s), undo + 1);
+            assert_eq!(undo_len(&s), undo + 1);
             click(&mut s, 500.0, 400.0);
             assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(500.0, 400.0), "the drawing goes on");
             s.execute("edit.undo", &json!({})).unwrap();
@@ -672,11 +663,11 @@ fn a_slip_on_an_end_still_joins_or_closes() {
             for (x, y) in [(100.0, 100.0), (200.0, 100.0), (200.0, 160.0)] {
                 click(&mut s, x, y);
             }
-            let undo = undo_steps(&s);
+            let undo = undo_len(&s);
             press_in(&mut s, &[(at.x, at.y), (at.x + 4.0, at.y)], v);
             let drawn = s.doc().unwrap().selection.objects[0];
             assert_eq!((paths(&s).len(), stored_path(&s, drawn).closed), (left, left == 2), "at {at:?}, Smart Guides {smart_guides}");
-            assert_eq!(undo_steps(&s), undo + 1);
+            assert_eq!(undo_len(&s), undo + 1);
         }
     }
 }
@@ -692,15 +683,15 @@ fn a_press_on_an_end_waits_for_its_release() {
         for (x, y) in [(100.0, 100.0), (200.0, 100.0), (200.0, 160.0)] {
             click(&mut s, x, y);
         }
-        let (before, undo) = (paths(&s), undo_steps(&s));
+        let (before, undo) = (paths(&s), undo_len(&s));
         s.pointer(&PointerEvent::new(PointerKind::Down, at.x + 1.0, at.y), view()).unwrap();
-        assert_eq!((paths(&s), undo_steps(&s)), (before.clone(), undo), "{cursor:?}");
+        assert_eq!((paths(&s), undo_len(&s)), (before.clone(), undo), "{cursor:?}");
         assert_eq!(s.cursor(pt(at.x + 1.0, at.y), Mods::default(), view()), cursor);
         let ends_there = |o: &Overlay| matches!(o, Overlay::Path { path, .. } if path.segments().last().map(|seg| seg.eval(1.0)) == Some(at));
         assert!(s.overlays(view()).iter().any(ends_there), "the preview ends on {at:?}");
         key(&mut s, ToolKey::Escape);
         s.pointer(&PointerEvent::new(PointerKind::Up, at.x + 1.0, at.y), view()).unwrap();
-        assert_eq!((paths(&s), undo_steps(&s)), (before, undo), "{cursor:?}");
+        assert_eq!((paths(&s), undo_len(&s)), (before, undo), "{cursor:?}");
     }
 }
 
@@ -731,13 +722,13 @@ fn a_click_on_another_subpath_of_the_path_joins_it() {
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     quick_pen(&mut s);
     click(&mut s, 200.0, 100.0);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     click(&mut s, 300.0, 300.0);
     let all = paths(&s);
     assert_eq!((all.len(), all[0].1.subpaths.len()), (1, 1));
     let points: Vec<Point> = only_path(&s).anchors.iter().map(|a| a.p).collect();
     assert_eq!(points, [pt(100.0, 100.0), pt(200.0, 100.0), pt(300.0, 300.0), pt(300.0, 200.0)]);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
 }
 
 /// A locked or hidden path is not joined: the click adds a point where it is, and drawing goes on.
@@ -796,7 +787,7 @@ fn path_quick_pen_connects_to_another_path() {
     let closed = unselected_path(&mut s, "M500 400 L600 400 L600 500 Z").0;
     let locked = unselected_path(&mut s, "M500 100 L600 100").0;
     s.execute("object.lock", &json!({"ids": [locked]})).unwrap();
-    let (before, undo) = (paths(&s), undo_steps(&s));
+    let (before, undo) = (paths(&s), undo_len(&s));
     let to_b = json!({"id": b, "end": "start"});
     for bad in [
         json!({"start": [0, 0], "connect": to_b}),
@@ -813,14 +804,14 @@ fn path_quick_pen_connects_to_another_path() {
         json!({"id": a, "connect": {"id": 999_999, "end": "start"}}),
     ] {
         assert!(s.execute("path.quickPen", &bad).is_err(), "{bad}");
-        assert_eq!((paths(&s), undo_steps(&s)), (before.clone(), undo), "{bad}");
+        assert_eq!((paths(&s), undo_len(&s)), (before.clone(), undo), "{bad}");
     }
     let r = s.execute("path.quickPen", &json!({"id": a, "pieces": [[200, 150]], "connect": {"id": b, "end": "end"}})).unwrap();
     assert_eq!(r["id"], json!(a));
     let points: Vec<Point> = stored_path(&s, NodeId(a)).anchors.iter().map(|a| a.p).collect();
     assert_eq!(points, [pt(100.0, 100.0), pt(200.0, 100.0), pt(200.0, 150.0), pt(400.0, 200.0), pt(300.0, 200.0)]);
     assert!(s.doc().unwrap().doc.node(NodeId(b)).is_none(), "nothing of it is left");
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
 }
 
 /// Where the pieces do not reach the other end, or the first point of a path being closed, the segment
@@ -880,10 +871,10 @@ fn a_guide_is_not_joined() {
     click(&mut s, 303.0, 200.0);
     let drawn = s.doc().unwrap().selection.objects[0];
     assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(303.0, 200.0));
-    let (before, undo) = (paths(&s), undo_steps(&s));
+    let (before, undo) = (paths(&s), undo_len(&s));
     let p = json!({"id": drawn.0, "connect": {"id": guide.0, "end": "start"}});
     assert!(s.execute("path.quickPen", &p).unwrap_err().to_string().contains("is a guide"));
-    assert_eq!((paths(&s), undo_steps(&s)), (before, undo));
+    assert_eq!((paths(&s), undo_len(&s)), (before, undo));
 }
 
 /// The clipping path of a group is not joined, by a click on its end or by `connect`, also when it is a
@@ -918,10 +909,10 @@ fn a_clipping_path_is_not_joined() {
         click(&mut s, 303.0, 200.0);
         let drawn = s.doc().unwrap().selection.objects[0];
         assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(303.0, 200.0), "holder: {holder}");
-        let (before, undo) = (paths(&s), undo_steps(&s));
+        let (before, undo) = (paths(&s), undo_len(&s));
         let p = json!({"id": drawn.0, "connect": {"id": clip.0, "end": "start"}});
         assert!(s.execute("path.quickPen", &p).unwrap_err().to_string().contains("is a clipping path"));
-        assert_eq!((paths(&s), undo_steps(&s)), (before, undo));
+        assert_eq!((paths(&s), undo_len(&s)), (before, undo));
     }
 }
 
@@ -1172,11 +1163,11 @@ fn a_click_that_adds_nothing_keeps_a_stale_hover_hidden() {
     s.pointer(&PointerEvent::new(PointerKind::Move, 200.0, 100.0), on).unwrap();
     assert!(!only_points(&mut s, on), "the anchor's guide shows");
     assert!(only_points(&mut s, off));
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 100.0), off).unwrap();
     assert!(only_points(&mut s, off), "the guide stays hidden while the button is held");
     s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 100.0), off).unwrap();
-    assert_eq!(undo_steps(&s), steps, "the click adds nothing");
+    assert_eq!(undo_len(&s), steps, "the click adds nothing");
     assert!(only_points(&mut s, off), "the guide stays hidden");
 }
 
@@ -1324,12 +1315,12 @@ fn dragging_the_end_handle_lengthens_the_last_line() {
     quick_pen(&mut s);
     click(&mut s, 100.0, 100.0);
     click(&mut s, 200.0, 100.0);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     // The handle stands 20 screen points beyond the end, along the line.
     press(&mut s, &[(220.0, 100.0), (250.0, 130.0), (280.0, 140.0)]);
     let ends: Vec<Point> = only_path(&s).anchors.iter().map(|a| a.p).collect();
     assert_eq!(ends, [pt(100.0, 100.0), pt(260.0, 100.0)]);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     click(&mut s, 260.0, 200.0);
     let ends: Vec<Point> = only_path(&s).anchors.iter().map(|a| a.p).collect();
     assert_eq!(ends, [pt(100.0, 100.0), pt(260.0, 100.0), pt(260.0, 200.0)], "the drawing went on");
@@ -1347,26 +1338,26 @@ fn a_dragged_last_arc_still_flips() {
     s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": "sharpArc"})).unwrap();
     click(&mut s, 100.0, 300.0);
     click(&mut s, 300.0, 300.0);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     // The half circle over (200, 300) ends heading down, so its end handle is 20 points below. The
     // handle turned a quarter around the center, to (180, 400), takes the end to (200, 400).
     press(&mut s, &[(300.0, 320.0), (260.0, 400.0), (180.0, 400.0)]);
     let sp = only_path(&s);
     assert!(sp.anchors.last().unwrap().p.distance(pt(200.0, 400.0)) < 1e-6, "three quarters around: {:?}", sp.anchors.last());
     assert_eq!(sp.anchors.len(), 4);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     assert!(s.tool_claims_key(ToolKey::Letter('c'), view()));
     key(&mut s, ToolKey::Letter('c'));
     let flipped = only_path(&s);
     assert_ne!(flipped, sp);
     assert!(flipped.anchors.last().unwrap().p.distance(pt(200.0, 400.0)) < 1e-6);
-    assert_eq!(undo_steps(&s), undo + 2);
+    assert_eq!(undo_len(&s), undo + 2);
     // `]` makes the dragged arc 15° larger: it keeps its ends and gains its own undo step.
     key(&mut s, ToolKey::BracketRight);
     let larger = only_path(&s);
     assert_ne!(larger, flipped);
     assert!(larger.anchors.last().unwrap().p.distance(pt(200.0, 400.0)) < 1e-6);
-    assert_eq!(undo_steps(&s), undo + 3);
+    assert_eq!(undo_len(&s), undo + 3);
 }
 
 /// `]` with no arc to change sets the turn of the next one. A batch that makes a document, which starts the tool
@@ -1461,7 +1452,7 @@ fn the_start_handle_of_a_selected_path_shortens_its_arc() {
         .unwrap();
     s.execute("select.set", &json!({"ids": [r["id"]]})).unwrap();
     quick_pen(&mut s);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let before = only_path(&s);
     // The half circle leaves (100, 100) heading up, so its start handle is 20 points below.
     let v = view();
@@ -1471,14 +1462,14 @@ fn the_start_handle_of_a_selected_path_shortens_its_arc() {
     key(&mut s, ToolKey::Escape);
     s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 70.0), v).unwrap();
     assert_eq!(only_path(&s), before, "taken back");
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
     // The handle turned a quarter around the center, to (130, 50), takes the start to the top of
     // the circle: the arc is a quarter from there to (200, 100).
     press(&mut s, &[(100.0, 120.0), (130.0, 50.0)]);
     let sp = only_path(&s);
     assert!(sp.anchors.first().unwrap().p.distance(pt(150.0, 50.0)) < 1e-6, "{:?}", sp.anchors.first());
     assert_eq!(sp.anchors.len(), 3);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
 }
 
 /// A click on a length handle that does not drag is an ordinary click: while drawing it adds a
@@ -1489,11 +1480,11 @@ fn a_click_on_a_handle_adds_a_point() {
     quick_pen(&mut s);
     click(&mut s, 100.0, 100.0);
     click(&mut s, 200.0, 100.0);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     click(&mut s, 220.0, 100.0);
     let ends: Vec<Point> = only_path(&s).anchors.iter().map(|a| a.p).collect();
     assert_eq!(ends, [pt(100.0, 100.0), pt(200.0, 100.0), pt(220.0, 100.0)]);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     // After Escape the path stays selected with its handles; a click on one starts a new path.
     key(&mut s, ToolKey::Escape);
     assert_eq!(s.cursor(pt(240.0, 100.0), Mods::default(), view()), vectorcraft_tools::Cursor::Move);
@@ -1551,15 +1542,15 @@ fn a_length_drag_stays_on_the_canvas() {
     let x = vectorcraft_doc::MAX_COORD - 1000.0;
     click(&mut s, x, 100.0);
     click(&mut s, x + 500.0, 100.0);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let before = only_path(&s);
     // The end handle is at x + 520; a drag to x + 2000 would put the end at x + 1980, past the canvas.
     press(&mut s, &[(x + 520.0, 100.0), (x + 2000.0, 100.0)]);
     assert_eq!(only_path(&s), before);
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
     press(&mut s, &[(x + 520.0, 100.0), (x + 820.0, 100.0)]);
     assert_eq!(only_path(&s).anchors.last().unwrap().p, pt(x + 800.0, 100.0));
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     click(&mut s, x + 800.0, 200.0);
     assert_eq!(only_path(&s).anchors.len(), 3, "the drawing went on");
 }
@@ -1572,21 +1563,21 @@ fn a_length_drag_that_keeps_the_length_records_no_undo_step() {
     quick_pen(&mut s);
     click(&mut s, 100.0, 100.0);
     click(&mut s, 200.0, 100.0);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let before = only_path(&s);
     // The end handle is at (220, 100); the first drag goes straight down from it, the second out
     // along the line and back.
     for drag in [[(220.0, 100.0), (220.0, 160.0), (220.0, 160.0)], [(220.0, 100.0), (260.0, 100.0), (220.0, 100.0)]] {
         press(&mut s, &drag);
         assert_eq!(only_path(&s), before, "{drag:?}");
-        assert_eq!(undo_steps(&s), undo, "{drag:?}");
+        assert_eq!(undo_len(&s), undo, "{drag:?}");
     }
     key(&mut s, ToolKey::Escape);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     for drag in [[(220.0, 100.0), (220.0, 160.0), (220.0, 160.0)], [(220.0, 100.0), (260.0, 100.0), (220.0, 100.0)]] {
         press(&mut s, &drag);
         assert_eq!(only_path(&s), before, "{drag:?}");
-        assert_eq!(undo_steps(&s), undo, "{drag:?}");
+        assert_eq!(undo_len(&s), undo, "{drag:?}");
     }
 }
 
@@ -1654,7 +1645,7 @@ fn piece_keys_do_nothing_during_a_length_drag() {
     s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": "sharpArc"})).unwrap();
     click(&mut s, 100.0, 300.0);
     click(&mut s, 300.0, 300.0);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let v = view();
     s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 320.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 260.0, 400.0), v).unwrap();
@@ -1666,7 +1657,7 @@ fn piece_keys_do_nothing_during_a_length_drag() {
     }
     s.pointer(&PointerEvent::new(PointerKind::Drag, 180.0, 400.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 180.0, 400.0), v).unwrap();
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     assert!(only_path(&s).anchors.last().unwrap().p.distance(pt(200.0, 400.0)) < 1e-6);
 }
 
@@ -1698,19 +1689,19 @@ fn a_length_drag_ends_at_the_release_point() {
     quick_pen(&mut s);
     click(&mut s, 100.0, 100.0);
     click(&mut s, 200.0, 100.0);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let v = view();
     s.pointer(&PointerEvent::new(PointerKind::Down, 220.0, 100.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 250.0, 100.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 280.0, 100.0), v).unwrap();
     assert_eq!(only_path(&s).anchors.last().unwrap().p, pt(260.0, 100.0));
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     // A press let go away from the handle without a drag event drags too.
     s.pointer(&PointerEvent::new(PointerKind::Down, 280.0, 100.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 320.0, 100.0), v).unwrap();
     assert_eq!(only_path(&s).anchors.last().unwrap().p, pt(300.0, 100.0));
     assert_eq!(only_path(&s).anchors.len(), 2);
-    assert_eq!(undo_steps(&s), undo + 2);
+    assert_eq!(undo_len(&s), undo + 2);
 }
 
 /// `path.quickPenLength` refuses a result past the canvas, not only one past the input limit.
@@ -1721,11 +1712,11 @@ fn path_quick_pen_length_stays_on_the_canvas() {
     let r = s.execute("path.quickPen", &json!({"start": [x, 0], "pieces": [{"x": x + 10.0, "y": 0}]})).unwrap();
     let id = r["id"].as_u64().unwrap();
     let before = only_path(&s);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let e = s.execute("path.quickPenLength", &json!({"id": id, "length": 1_000_000})).unwrap_err().to_string();
     assert!(e.contains("would exceed the canvas"), "{e}");
     assert_eq!(only_path(&s), before);
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
     s.execute("path.quickPenLength", &json!({"id": id, "length": 400_000})).unwrap();
     assert_eq!(only_path(&s).anchors.last().unwrap().p, pt(x + 400_000.0, 0.0));
 }
@@ -1741,12 +1732,12 @@ fn the_start_handle_keeps_the_last_arc_a_piece() {
     s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": "sharpArc"})).unwrap();
     click(&mut s, 400.0, 300.0);
     assert!(s.tool_claims_key(ToolKey::Letter('c'), view()));
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     // The line leaves (100, 300) heading left, seen from the start, so its handle is 20 points left.
     press(&mut s, &[(80.0, 300.0), (60.0, 300.0), (50.0, 300.0)]);
     let sp = only_path(&s);
     assert_eq!(sp.anchors.first().unwrap().p, pt(70.0, 300.0));
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     assert!(s.tool_claims_key(ToolKey::Letter('c'), view()), "the last arc is still a piece");
     key(&mut s, ToolKey::Letter('c'));
     let flipped = only_path(&s);
@@ -1765,13 +1756,13 @@ fn path_quick_pen_length_sets_an_end() {
     let r = s.execute("path.quickPenLength", &json!({"id": id, "end": "start", "length": 40})).unwrap();
     assert_eq!((r["kind"].as_str(), r["length"].as_f64()), (Some("line"), Some(40.0)));
     assert_eq!(only_path(&s).anchors.first().unwrap().p, pt(60.0, 0.0));
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let r = s.execute("path.quickPenLength", &json!({"id": id, "length": std::f64::consts::PI * 50.0})).unwrap();
     assert_eq!(r["kind"], "arc");
-    assert_eq!(undo_steps(&s), undo, "unchanged");
+    assert_eq!(undo_len(&s), undo, "unchanged");
     s.execute("path.quickPenLength", &json!({"id": id, "length": std::f64::consts::PI * 25.0})).unwrap();
     assert!(only_path(&s).anchors.last().unwrap().p.distance(pt(150.0, -50.0)) < 1e-9);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     let before = paths(&s);
     let bad: [Value; 7] = [
         json!({"length": 10}),
@@ -1850,9 +1841,9 @@ fn a_drag_on_an_anchor_moves_it_and_the_arc_stays_an_arc() {
     let mut s = session();
     selected_quick_pen_path(&mut s, (100.0, 100.0), json!([{"x": 200, "y": 100}, {"x": 300, "y": 100, "action": "sharpArc", "turn": 90}]));
     assert_eq!(points(&s), [pt(100.0, 100.0), pt(200.0, 100.0), pt(300.0, 100.0)]);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     press(&mut s, &[(200.0, 100.0), (200.0, 80.0), (200.0, 50.0)]);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     let sp = only_path(&s);
     assert_eq!(sp.anchors.iter().map(|a| a.p).collect::<Vec<_>>(), [pt(100.0, 100.0), pt(200.0, 50.0), pt(300.0, 100.0)]);
     assert!(sp.segment_is_line(0), "{:?}", sp.anchors);
@@ -1891,17 +1882,17 @@ fn a_drag_on_an_open_end_moves_it() {
 fn a_release_past_the_drag_distance_moves_the_anchor() {
     let mut s = session();
     selected_quick_pen_path(&mut s, (100.0, 100.0), json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}]));
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let v = view();
     s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 100.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 102.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 150.0), v).unwrap();
     assert_eq!(points(&s), [pt(100.0, 100.0), pt(200.0, 150.0), pt(300.0, 100.0)]);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 100.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 300.0, 200.0), v).unwrap();
     assert_eq!(points(&s), [pt(100.0, 100.0), pt(200.0, 150.0), pt(300.0, 200.0)]);
-    assert_eq!(undo_steps(&s), undo + 2);
+    assert_eq!(undo_len(&s), undo + 2);
     assert_eq!(paths(&s).len(), 1, "no new path");
 }
 
@@ -1911,11 +1902,11 @@ fn a_release_past_the_drag_distance_moves_the_anchor() {
 fn a_drag_back_to_its_start_records_no_undo_step() {
     let mut s = session();
     selected_quick_pen_path(&mut s, (100.0, 100.0), json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}]));
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     for at in [(200.0, 100.0), (250.0, 100.0)] {
         press(&mut s, &[at, (at.0, at.1 + 50.0), at]);
         assert_eq!(points(&s), [pt(100.0, 100.0), pt(200.0, 100.0), pt(300.0, 100.0)], "press at {at:?}");
-        assert_eq!(undo_steps(&s), undo, "press at {at:?}");
+        assert_eq!(undo_len(&s), undo, "press at {at:?}");
     }
     // Choosing another tool during such a drag records none either.
     let v = view();
@@ -1924,7 +1915,7 @@ fn a_drag_back_to_its_start_records_no_undo_step() {
     s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 100.0), v).unwrap();
     s.select_tool("selection", v).unwrap();
     assert_eq!(points(&s), [pt(100.0, 100.0), pt(200.0, 100.0), pt(300.0, 100.0)]);
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
 }
 
 /// When another command changes the selection while the press is down, neither a click nor a drag
@@ -1936,7 +1927,7 @@ fn a_selection_change_during_an_edit_press_stops_it() {
     let v = view();
     for drag in [false, true] {
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 100.0), v).unwrap();
         s.execute("select.none", &json!({})).unwrap();
         let y = if drag { 150.0 } else { 100.0 };
@@ -1946,7 +1937,7 @@ fn a_selection_change_during_an_edit_press_stops_it() {
         s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, y), v).unwrap();
         assert!(s.doc().unwrap().selection.objects.is_empty(), "drag: {drag}");
         assert_eq!(points(&s), [pt(100.0, 100.0), pt(200.0, 100.0), pt(300.0, 100.0)], "drag: {drag}");
-        assert_eq!(undo_steps(&s), undo, "drag: {drag}");
+        assert_eq!(undo_len(&s), undo, "drag: {drag}");
     }
 }
 
@@ -1960,13 +1951,13 @@ fn an_edit_during_an_edit_press_stops_the_move() {
     for (drag, x) in [(true, 90.0), (false, 80.0)] {
         s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 100.0), v).unwrap();
         s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 0, "x": x, "y": 90})).unwrap();
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         if drag {
             s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 150.0), v).unwrap();
         }
         s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 150.0), v).unwrap();
         assert_eq!(points(&s), [pt(x, 90.0), pt(200.0, 100.0), pt(300.0, 100.0)], "drag: {drag}");
-        assert_eq!(undo_steps(&s), undo, "drag: {drag}");
+        assert_eq!(undo_len(&s), undo, "drag: {drag}");
     }
 }
 
@@ -1976,7 +1967,7 @@ fn an_edit_during_an_edit_press_stops_the_move() {
 fn an_edit_during_an_anchor_drag_stays() {
     let mut s = session();
     let id = selected_quick_pen_path(&mut s, (100.0, 100.0), json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}]));
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let v = view();
     s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 100.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 150.0), v).unwrap();
@@ -1984,7 +1975,7 @@ fn an_edit_during_an_anchor_drag_stays() {
     s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 200.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 210.0), v).unwrap();
     assert_eq!(points(&s), [pt(90.0, 90.0), pt(200.0, 150.0), pt(300.0, 100.0)], "the edit and the move as last shown");
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     assert!(!s.in_interaction(), "the step is committed");
     // Escape after such an edit keeps it too.
     s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 100.0), v).unwrap();
@@ -2020,7 +2011,7 @@ fn an_edit_during_an_edit_click_does_nothing() {
 fn clicks_select_anchors_for_delete() {
     let mut s = session();
     let id = selected_quick_pen_path(&mut s, (100.0, 100.0), json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}, {"x": 400, "y": 100}]));
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     click(&mut s, 200.0, 100.0);
     let picked = |s: &Session| s.doc().unwrap().selection.partial(id).cloned().unwrap_or_default().into_iter().collect::<Vec<_>>();
     assert_eq!(picked(&s), [(0, 1)]);
@@ -2029,7 +2020,7 @@ fn clicks_select_anchors_for_delete() {
     shift_click(&mut s, 300.0, 100.0);
     assert_eq!(picked(&s), [(0, 1)], "Shift-click takes it out again");
     shift_click(&mut s, 300.0, 100.0);
-    assert_eq!(undo_steps(&s), undo, "selecting is no edit");
+    assert_eq!(undo_len(&s), undo, "selecting is no edit");
     s.execute("edit.clear", &json!({})).unwrap();
     let left: Vec<Point> = paths(&s).iter().flat_map(|(_, pd)| pd.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p))).collect();
     assert!(!left.contains(&pt(200.0, 100.0)) && !left.contains(&pt(300.0, 100.0)), "{left:?}");
@@ -2106,7 +2097,7 @@ fn an_open_end_on_a_selected_segment_continues_its_path() {
 fn escape_takes_back_an_anchor_drag() {
     let mut s = session();
     selected_quick_pen_path(&mut s, (100.0, 100.0), json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}]));
-    let (before, undo) = (points(&s), undo_steps(&s));
+    let (before, undo) = (points(&s), undo_len(&s));
     let v = view();
     s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 100.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 150.0), v).unwrap();
@@ -2114,7 +2105,7 @@ fn escape_takes_back_an_anchor_drag() {
     key(&mut s, ToolKey::Escape);
     s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 150.0), v).unwrap();
     assert_eq!(points(&s), before);
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
     assert_eq!(paths(&s).len(), 1);
 }
 
@@ -2150,12 +2141,12 @@ fn rejected_arc_flips_preserve_the_piece_state() {
                 s.pointer(&PointerEvent::new(PointerKind::Up, 500.0, 3_999_900.0), view()).unwrap();
             }
             let before = only_path(&s);
-            let undo = undo_steps(&s);
+            let undo = undo_len(&s);
             for k in [ToolKey::Letter('c'), ToolKey::Down] {
                 s.tool_key(k, Mods::default(), view()).unwrap();
                 assert_eq!(only_path(&s), before, "rejected geometry, {action}, held={held}");
                 assert_eq!(s.tool_key_toggle_state(ToolKey::Letter('c'), view()), Some(false));
-                assert_eq!(undo_steps(&s), undo);
+                assert_eq!(undo_len(&s), undo);
             }
         }
     }
@@ -2270,11 +2261,11 @@ fn assert_near(at: &[Point], want: &[Point]) {
 fn path_quick_pen_draws_on_a_turned_key_where_the_canvas_shows_it() {
     let mut s = session();
     let (line, _) = quarter_turned_line(&mut s, false);
-    let (before, undo) = (stored_path(&s, line), undo_steps(&s));
+    let (before, undo) = (stored_path(&s, line), undo_len(&s));
     let pieces = json!([{"x": 250, "y": 300}, [250, 340]]);
     s.execute("path.quickPen", &json!({"id": line.0, "pieces": pieces, "drawn": true})).unwrap();
     assert_near(&drawn_points(&s, line), &[pt(250.0, 220.0), pt(250.0, 280.0), pt(250.0, 300.0), pt(250.0, 340.0)]);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(stored_path(&s, line), before, "one undo step");
 
@@ -2282,7 +2273,7 @@ fn path_quick_pen_draws_on_a_turned_key_where_the_canvas_shows_it() {
         let mut p = bad.clone();
         p["id"] = json!(line.0);
         assert!(s.execute("path.quickPen", &p).is_err(), "{bad}");
-        assert_eq!((stored_path(&s, line), undo_steps(&s)), (before.clone(), undo), "{bad}");
+        assert_eq!((stored_path(&s, line), undo_len(&s)), (before.clone(), undo), "{bad}");
     }
 
     s.execute("path.quickPen", &json!({"id": line.0, "pieces": [{"x": 340, "y": 250}]})).unwrap();
@@ -2328,13 +2319,13 @@ fn drawn_pieces_join_the_points_of_a_turned_key_far_from_the_origin() {
 fn path_quick_pen_length_keeps_the_place_of_a_turned_key() {
     let mut s = session();
     let (line, _) = quarter_turned_line(&mut s, false);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     assert!(s.execute("path.quickPenLength", &json!({"id": line.0, "length": 90, "drawn": "yes"})).is_err());
     s.execute("path.quickPenLength", &json!({"id": line.0, "length": 90, "drawn": true})).unwrap();
     assert_near(&drawn_points(&s, line), &[pt(250.0, 220.0), pt(250.0, 310.0)]);
     s.execute("path.quickPenLength", &json!({"id": line.0, "end": "start", "length": 100, "drawn": true})).unwrap();
     assert_near(&drawn_points(&s, line), &[pt(250.0, 210.0), pt(250.0, 310.0)]);
-    assert_eq!(undo_steps(&s), undo + 2);
+    assert_eq!(undo_len(&s), undo + 2);
 }
 
 /// The Quick Pen goes on drawing a turned blend key from the end the canvas shows: the hovered and
@@ -2348,11 +2339,11 @@ fn drawing_goes_on_from_the_shown_end_of_a_turned_key() {
     click(&mut s, 250.0, 280.0);
     let (end, way) = s.tool_drawing_end(view()).expect("the path goes on");
     assert_near(&[end, way.unwrap().to_point()], &[pt(250.0, 280.0), pt(0.0, 1.0)]);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     click(&mut s, 270.0, 280.0);
     let mut want = vec![pt(250.0, 220.0), pt(250.0, 280.0), pt(270.0, 280.0)];
     assert_near(&drawn_points(&s, line), &want);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
 
     // A half circle upward, around (270, 250).
     s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": "sharpArc"})).unwrap();
@@ -2384,11 +2375,11 @@ fn a_turned_key_joins_another_path_where_the_canvas_shows_it() {
     s.execute("select.set", &json!({"ids": [line.0]})).unwrap();
     quick_pen(&mut s);
     click(&mut s, 250.0, 280.0);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     click(&mut s, 270.0, 280.0);
     assert!(s.doc().unwrap().doc.node(other).is_none(), "joined");
     assert_near(&drawn_points(&s, line), &[pt(250.0, 220.0), pt(250.0, 280.0), pt(270.0, 280.0), pt(290.0, 260.0)]);
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
 }
 
 /// The length handles of a turned blend key stand beyond the ends the canvas shows, and a drag moves
@@ -2402,14 +2393,14 @@ fn length_handles_of_a_turned_key_follow_the_pointer() {
         if drawing {
             click(&mut s, 250.0, 280.0);
         }
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         s.pointer(&PointerEvent::new(PointerKind::Down, 250.0, 300.0), view()).unwrap();
         s.pointer(&PointerEvent::new(PointerKind::Drag, 250.0, 330.0), view()).unwrap();
         let held = s.overlays(view()).iter().any(|o| matches!(o, Overlay::Handle { p, .. } if p.distance(pt(250.0, 330.0)) < 1e-6));
         assert!(held, "the handle follows, drawing {drawing}");
         s.pointer(&PointerEvent::new(PointerKind::Up, 250.0, 330.0), view()).unwrap();
         assert_near(&drawn_points(&s, line), &[pt(250.0, 220.0), pt(250.0, 310.0)]);
-        assert_eq!(undo_steps(&s), undo + 1, "drawing {drawing}");
+        assert_eq!(undo_len(&s), undo + 1, "drawing {drawing}");
     }
 }
 
@@ -2774,8 +2765,8 @@ fn a_bent_spine_ends_the_drawing_of_a_key() {
     s.pointer(&PointerEvent::new(PointerKind::Down, 250.0, 280.0), view()).unwrap();
     bend(&mut s, blend, 50.0, 250.0);
     s.execute("select.set", &json!({"ids": [line.0]})).unwrap();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     s.pointer(&PointerEvent::new(PointerKind::Drag, 260.0, 290.0), view()).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 260.0, 290.0), view()).unwrap();
-    assert_eq!((stored_path(&s, line), undo_steps(&s)), (before, undo), "the pressed point stays");
+    assert_eq!((stored_path(&s, line), undo_len(&s)), (before, undo), "the pressed point stays");
 }

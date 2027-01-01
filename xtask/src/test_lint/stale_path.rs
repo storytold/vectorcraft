@@ -239,28 +239,14 @@ fn is_elsewhere(line: &str, from: usize, to: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{finish, git, git_search};
+    use super::super::testing::changed_repo;
+    use super::super::{finish, git_search};
     use super::{all, named, since};
 
     /// A repository with the files `base`, and then with the files `work` alone.
     fn repo(base: &[(&str, &str)], work: &[(&str, &str)]) -> (tempfile::TempDir, String, Vec<String>) {
-        let repo = tempfile::Builder::new().prefix("test-lint-stale-path-").tempdir().unwrap();
-        let root = repo.path();
-        let write = |files: &[(&str, &str)]| {
-            for (path, text) in files {
-                std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
-                std::fs::write(root.join(path), text).unwrap();
-            }
-        };
-        git(root, &["init", "--quiet"]).unwrap();
-        write(base);
-        git(root, &["add", "-A"]).unwrap();
-        let tree = git(root, &["write-tree"]).unwrap();
-        for (path, _) in base {
-            std::fs::remove_file(root.join(path)).unwrap();
-        }
-        write(work);
-        let files = crate::repo_files(root).unwrap();
+        let (repo, tree) = changed_repo(base, work);
+        let files = crate::repo_files(repo.path()).unwrap();
         (repo, tree, files)
     }
 

@@ -4,6 +4,7 @@
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -48,10 +49,6 @@ fn center(s: &Session, id: NodeId) -> Point {
 fn angle(s: &Session, id: NodeId) -> f64 {
     let c = xf(s, id).as_coeffs();
     c[1].atan2(c[0])
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn state(s: &Session) -> (Document, usize) {

@@ -4,6 +4,7 @@
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::LiveShape;
+use vectorcraft_engine_test_support::{calls::undo_len, clip::id_of};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -16,18 +17,10 @@ fn session() -> Session {
     s
 }
 
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 fn object_count(s: &Session) -> usize {
     let mut n = 0;
     s.doc().unwrap().doc.walk(|_| n += 1);
     n
-}
-
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
 }
 
 fn center_of(v: &Value) -> Point {

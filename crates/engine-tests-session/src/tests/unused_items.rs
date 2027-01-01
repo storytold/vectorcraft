@@ -2,6 +2,7 @@
 //! and swatches go together, and the used ones stay.
 
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -19,10 +20,6 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 
 fn doc(s: &Session) -> &vectorcraft_doc::Document {
     &s.doc().unwrap().doc
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// A selected 10 pt square at `x` without a stroke, filled with `fill` (`paint.setFill` params).

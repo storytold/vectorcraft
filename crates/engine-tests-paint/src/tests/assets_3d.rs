@@ -8,15 +8,12 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::cancel::{self, CancelToken};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::cmd::MeshExport;
 use crate::*;
 
 include!("../../../engine/src/tests/support/assets_3d.rs");
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
 
 #[test]
 fn export_3d_object_collects_each_3d_object_as_a_usda_asset() {

@@ -5,6 +5,7 @@
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
+use vectorcraft_engine_test_support::clip::id_of;
 use vectorcraft_tools::{Cursor, Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -17,10 +18,6 @@ fn session() -> Session {
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
-}
-
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
 }
 
 /// A rectangle filled with `color`.

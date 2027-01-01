@@ -5,14 +5,9 @@ use craft_geom::{FillRule, PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::NodeKind;
+use vectorcraft_engine_test_support::session;
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn id(v: &Value) -> NodeId {
     NodeId(v["id"].as_u64().unwrap_or_else(|| panic!("no id in {v}")))

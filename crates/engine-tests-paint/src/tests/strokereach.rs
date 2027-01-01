@@ -2,6 +2,7 @@
 //! profiles (through the Selection tool and the commands that use visual bounds).
 
 use serde_json::json;
+use vectorcraft_engine_test_support::clip::id_of;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::*;
@@ -10,10 +11,6 @@ fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
     s
-}
-
-fn id_of(v: &serde_json::Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
 }
 
 /// Click with the Selection tool at (x, y) on a 100% view: what is selected afterwards.

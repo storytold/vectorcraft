@@ -6,14 +6,9 @@ use craft_geom::kurbo::ParamCurveNearest;
 use craft_geom::{ParamCurve, PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
+use vectorcraft_engine_test_support::{calls::undo_len, session};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn path_of(s: &Session, id: NodeId) -> PathData {
     match &s.doc().unwrap().doc.node(id).unwrap().kind {
@@ -61,10 +56,6 @@ fn farthest(from: &PathData, to: &PathData) -> f64 {
         .flat_map(|sp| (0..sp.segment_count()).flat_map(move |i| (0..=10).map(move |k| sp.segment(i).eval(f64::from(k) / 10.0))))
         .map(off)
         .fold(0.0, f64::max)
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 #[test]

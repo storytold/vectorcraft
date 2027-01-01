@@ -5,6 +5,7 @@
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind, TextKind, TextObject};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_text::TextLayout;
 use vectorcraft_tools::bbox::Handle;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
@@ -56,10 +57,6 @@ fn page_frame(s: &Session, id: NodeId) -> Rect {
 
 fn layout(s: &Session, id: NodeId) -> TextLayout {
     vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text(s, id))
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn last_step(s: &Session) -> String {

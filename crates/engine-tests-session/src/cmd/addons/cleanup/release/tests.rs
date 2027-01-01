@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, LiveShape, Node, NodeId, NodeKind};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::Session;
 
@@ -13,10 +14,6 @@ const C: &str = "addon.cleanup.releaseAll";
 
 fn selected(s: &Session) -> Vec<NodeId> {
     s.doc().unwrap().selection.objects.to_vec()
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// The objects directly in layer `k`.
@@ -241,11 +238,11 @@ fn release_all_takes_apart_every_level_as_one_step() {
     let masked = clip_group(&mut s, &[clipped, clip]);
     let outer = group(&mut s, &[a, inner, masked]);
     select(&mut s, &[outer]);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let r = s.execute(C, &json!({})).unwrap();
     assert_eq!(counts(&r), (2, 1, 1), "{r}");
     assert_eq!(r["scope"], "selection");
-    assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+    assert_eq!(undo_len(&s), steps + 1, "one undo step");
     assert_eq!(s.doc().unwrap().history.undo.last().unwrap().label, "Release All Containers");
     assert_eq!(layer(&s, 0), [a, b, p, q, clipped, clip], "only paths are left, in their stacking order");
     assert!([a, b, p, q, clip, clipped].iter().all(|id| plain(&s, *id)), "the clipping path is a plain path");
@@ -373,11 +370,11 @@ fn release_all_runs_on_the_document_while_nothing_is_selected() {
     .unwrap();
     select(&mut s, &[]);
     assert!(s.execute(C, &json!({"scope": "selection"})).is_err(), "nothing selected");
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let r = s.execute(C, &json!({})).unwrap();
     assert_eq!(r["scope"], "document");
     assert_eq!(counts(&r), (2, 1, 0), "{r}");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     assert_eq!(layer(&s, 0), [a, locked, hidden, e], "locked and hidden groups stay whole");
     assert!(node(&s, plain_group).is_none() && node(&s, art_group).is_none());
     let d = &s.doc().unwrap().doc;
@@ -403,13 +400,13 @@ fn release_all_takes_named_locked_and_hidden_containers() {
     let hidden = group(&mut s, &[b]);
     change(&mut s, hidden, |n| n.visible = false);
     select(&mut s, &[locked, hidden]);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let r = s.execute(C, &json!({})).unwrap();
-    assert_eq!((counts(&r), undo_steps(&s)), ((0, 0, 0), steps), "from the selection, they stay whole");
+    assert_eq!((counts(&r), undo_len(&s)), ((0, 0, 0), steps), "from the selection, they stay whole");
     let r = s.execute(C, &json!({"ids": [locked.0, hidden.0]})).unwrap();
     assert_eq!(r["scope"], "ids");
     assert_eq!(counts(&r), (2, 0, 0), "{r}");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     let (na, nb) = (node(&s, a).unwrap(), node(&s, b).unwrap());
     assert!(na.locked && na.visible && !nb.visible && !nb.locked, "their objects become locked or hidden as they were");
     assert!(selected(&s).is_empty(), "locked and hidden objects are not selected");
@@ -421,14 +418,14 @@ fn release_all_takes_named_locked_and_hidden_containers() {
         Ok(())
     })
     .unwrap();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let r = s.execute(C, &json!({"ids": [on_board.0]})).unwrap();
-    assert_eq!((counts(&r), undo_steps(&s)), ((0, 0, 0), steps));
+    assert_eq!((counts(&r), undo_len(&s)), ((0, 0, 0), steps));
     assert!(node(&s, on_board).is_some());
     // Nor does one inside a named layer.
     let layer_id = s.doc().unwrap().doc.layers[0].id;
     let r = s.execute(C, &json!({"ids": [layer_id.0]})).unwrap();
-    assert_eq!((counts(&r), undo_steps(&s)), ((0, 0, 0), steps));
+    assert_eq!((counts(&r), undo_len(&s)), ((0, 0, 0), steps));
 }
 
 #[test]
@@ -443,9 +440,9 @@ fn release_all_leaves_masked_groups_whole_and_changes_nothing_without_a_containe
     assert!(node(&s, masked).unwrap().extras().mask.is_some());
     let c = rect(&mut s, 100.0, 10.0);
     select(&mut s, &[masked, c]);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let r = s.execute(C, &json!({})).unwrap();
-    assert_eq!((counts(&r), undo_steps(&s)), ((0, 0, 0), steps), "no step when nothing is released");
+    assert_eq!((counts(&r), undo_len(&s)), ((0, 0, 0), steps), "no step when nothing is released");
     assert_eq!(r["ids"], json!([masked.0, c.0]), "the selection stays");
     assert_eq!(layer(&s, 0), [masked, c]);
     // A compound shape is a group that stays whole too.
@@ -455,9 +452,9 @@ fn release_all_leaves_masked_groups_whole_and_changes_nothing_without_a_containe
     s.execute("object.compoundShape.make", &json!({})).unwrap();
     let shape = selected(&s)[0];
     assert!(node(&s, shape).unwrap().is_compound_shape());
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let r = s.execute(C, &json!({})).unwrap();
-    assert_eq!((counts(&r), undo_steps(&s)), ((0, 0, 0), steps));
+    assert_eq!((counts(&r), undo_len(&s)), ((0, 0, 0), steps));
     assert!(node(&s, shape).unwrap().is_compound_shape());
 }
 
@@ -469,14 +466,14 @@ fn release_all_leaves_a_picked_clipping_path_of_a_clipping_group_that_stays() {
     let f = rect(&mut s, 8.0, 8.0);
     let clip = compound(&mut s, &[e, f]);
     let masked = clip_group(&mut s, &[clipped, clip]);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for p in [json!({"ids": [clip.0]}), json!({"ids": [clip.0], "clipGroups": false})] {
         let r = s.execute(C, &p).unwrap();
-        assert_eq!((counts(&r), undo_steps(&s)), ((0, 0, 0), steps), "{p}");
+        assert_eq!((counts(&r), undo_len(&s)), ((0, 0, 0), steps), "{p}");
     }
     select(&mut s, &[clip]);
     let r = s.execute(C, &json!({})).unwrap();
-    assert_eq!((counts(&r), undo_steps(&s)), ((0, 0, 0), steps));
+    assert_eq!((counts(&r), undo_len(&s)), ((0, 0, 0), steps));
     let d = &s.doc().unwrap().doc;
     assert_eq!(d.parent_of(clip), Some(masked));
     assert!(matches!(d.node(clip).unwrap().kind, NodeKind::Compound { .. }));
@@ -493,10 +490,10 @@ fn release_all_keeps_a_directly_named_descendant_of_a_live_object() {
     change(&mut s, live, |n| n.name = Some("Live Paint Group".into()));
     change(&mut s, sources, |n| n.visible = false);
     assert!(vectorcraft_tools::builder::is_live_paint(&node(&s, live).unwrap()));
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for id in [sources, inner] {
         let r = s.execute(C, &json!({"ids": [id.0]})).unwrap();
-        assert_eq!((counts(&r), undo_steps(&s)), ((0, 0, 0), steps));
+        assert_eq!((counts(&r), undo_len(&s)), ((0, 0, 0), steps));
         assert!(vectorcraft_tools::builder::is_live_paint(&node(&s, live).unwrap()));
         assert_eq!(s.doc().unwrap().doc.parent_of(inner), Some(sources));
         assert_eq!(s.doc().unwrap().doc.parent_of(a), Some(inner));
@@ -526,7 +523,7 @@ fn release_all_keeps_appearance_effects_and_directly_targeted_descendants() {
             });
         }
         let before = s.doc().unwrap().doc.clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         for (target, params) in [
             (live, json!({})),
             (live, json!({"scope": "document"})),
@@ -539,7 +536,7 @@ fn release_all_keeps_appearance_effects_and_directly_targeted_descendants() {
             assert_eq!(counts(&r), (0, 0, 0), "{item:?}: {params}: {r}");
             assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc));
             assert_eq!(selected(&s), [target]);
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
             assert_eq!(s.doc().unwrap().doc.parent_of(inner), Some(live));
             assert_eq!(s.doc().unwrap().doc.parent_of(a), Some(inner));
         }
@@ -598,11 +595,11 @@ fn release_all_keeps_a_layer_mask_that_alone_overlaps_a_locked_artboard() {
         })
         .unwrap();
         let original_mask = s.doc().unwrap().doc.node_arc(mask).unwrap().clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let p = if named { json!({"ids": [layer_id.0]}) } else { json!({"scope": "document"}) };
         let r = s.execute(C, &p).unwrap();
         assert_eq!(counts(&r), (1, 0, 0), "{p}: {r}");
-        assert_eq!(undo_steps(&s), steps + 1);
+        assert_eq!(undo_len(&s), steps + 1);
         assert!(node(&s, layer_id).unwrap().clips());
         assert!(matches!(node(&s, mask).unwrap().kind, NodeKind::Path { clipping: true, .. }));
         assert!(std::sync::Arc::ptr_eq(&original_mask, s.doc().unwrap().doc.node_arc(mask).unwrap()));
@@ -858,12 +855,12 @@ fn release_all_keeps_a_directly_named_blend_key() {
     assert_eq!(s.doc().unwrap().doc.parent_of(key), Some(blend));
     let before = s.doc().unwrap().doc.clone();
     let selection = selected(&s);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let r = s.execute(C, &json!({"ids": [key.0]})).unwrap();
     assert_eq!(counts(&r), (0, 0, 0));
     assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc));
     assert_eq!(selected(&s), selection);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 #[test]
@@ -933,7 +930,7 @@ fn release_all_keeps_a_direct_target_inside_a_compound_clipping_mask() {
         };
         assert_eq!(node(&s, container).unwrap().clipping_path().map(|c| c.id), Some(mask));
         let before = s.doc().unwrap().doc.clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         for named in [false, true] {
             select(&mut s, &[a]);
             let p = if named { json!({"ids": [a.0]}) } else { json!({"clipGroups": false}) };
@@ -941,7 +938,7 @@ fn release_all_keeps_a_direct_target_inside_a_compound_clipping_mask() {
             assert_eq!(counts(&r), (0, 0, 0), "{p}");
             assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc));
             assert_eq!(selected(&s), [a]);
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
         }
     }
 }
@@ -954,7 +951,7 @@ fn release_all_rejects_null_options_without_editing_artwork() {
     for selection in [vec![], vec![g]] {
         select(&mut s, &selection);
         let before = s.doc().unwrap().doc.clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         for key in ["scope", "groups", "clipGroups", "compoundPaths"] {
             let mut p = json!({});
             p[key] = Value::Null;
@@ -962,7 +959,7 @@ fn release_all_rejects_null_options_without_editing_artwork() {
             assert!(matches!(error, crate::EngineError::BadParams { ref cmd, .. } if cmd == C), "{p}: {error}");
             assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc));
             assert_eq!(selected(&s), selection);
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
         }
     }
 }
@@ -975,13 +972,13 @@ fn release_all_rejects_duplicate_ids_before_traversal() {
     let b = rect(&mut s, 50.0, 10.0);
     select(&mut s, &[g]);
     let before = s.doc().unwrap().doc.clone();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for ids in [vec![g.0, g.0], vec![b.0, b.0], vec![g.0, a.0, a.0]] {
         let error = s.execute(C, &json!({"ids": ids})).unwrap_err();
         assert!(matches!(error, crate::EngineError::BadParams { ref cmd, ref msg } if cmd == C && msg.contains("duplicate")), "{error}");
         assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc));
         assert_eq!(selected(&s), [g]);
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
     }
 }
 
@@ -991,7 +988,7 @@ fn release_all_refuses_bad_params() {
     let a = rect(&mut s, 10.0, 10.0);
     let g = group(&mut s, &[a]);
     select(&mut s, &[g]);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for bad in [
         json!({"groups": false, "clipGroups": false, "compoundPaths": false}),
         json!({"groups": "yes"}),
@@ -1002,6 +999,6 @@ fn release_all_refuses_bad_params() {
     ] {
         assert!(s.execute(C, &bad).is_err(), "{bad}");
     }
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert!(node(&s, g).is_some());
 }

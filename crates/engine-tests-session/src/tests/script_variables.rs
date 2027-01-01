@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::tests_links::{Folder, RED, place, png, write};
 use crate::*;
@@ -23,10 +24,6 @@ fn failure(s: &mut Session, source: &str) -> String {
     run(s, source).map(|r| panic!("{source} ran: {r}")).unwrap_err().to_string()
 }
 
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
-}
-
 /// A document with a rectangle and, above it, a type object, so `pageItems[0]` is the type and `pageItems[1]` the rectangle.
 fn doc() -> (Session, NodeId, NodeId) {
     let mut s = Session::new();
@@ -43,7 +40,7 @@ fn variables(s: &Session) -> Vec<(String, &'static str)> {
 #[test]
 fn variables_collection_adds_finds_renames_and_removes() {
     let (mut s, _, _) = doc();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         r#"var v = app.activeDocument.variables;
@@ -69,7 +66,7 @@ fn variables_collection_adds_finds_renames_and_removes() {
         ]
     );
     assert_eq!(variables(&s), vec![("title".to_string(), "visibility")]);
-    assert_eq!(undo_steps(&s), before + 1, "one undo step for the run");
+    assert_eq!(undo_len(&s), before + 1, "one undo step for the run");
     assert!(failure(&mut s, "app.activeDocument.variables.getByName('none');").contains("Not found"));
     assert!(failure(&mut s, "app.activeDocument.variables.index(4);").contains("Not found"));
     assert!(failure(&mut s, "app.activeDocument.variables.index(true);").contains("name or an index"));
@@ -115,7 +112,7 @@ fn variable_names_and_kinds_are_checked_before_anything_changes() {
     let (mut s, _, _) = doc();
     s.execute("variable.define", &json!({"name": "a", "kind": "text"})).unwrap();
     s.execute("variable.define", &json!({"name": "b", "kind": "text"})).unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     assert!(failure(&mut s, "app.activeDocument.variables[1].name = 'a';").contains("already exists"));
     assert!(failure(&mut s, "app.activeDocument.variables[1].name = '  ';").contains("newName"));
     assert!(failure(&mut s, "app.activeDocument.variables[1].name = 5;").contains("must be a string"));
@@ -125,7 +122,7 @@ fn variable_names_and_kinds_are_checked_before_anything_changes() {
     assert!(failure(&mut s, &format!("app.activeDocument.variables[0].name = '{long}';")).contains("too long"));
     // Setting what the variable already has runs no command.
     log(&mut s, "var v = app.activeDocument.variables[0]; v.name = 'a'; v.name = ' a '; v.kind = VariableKind.TEXTUAL;");
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert_eq!(variables(&s), vec![("a".to_string(), "text"), ("b".to_string(), "text")]);
 }
 
@@ -169,7 +166,7 @@ fn content_and_visibility_variables_bind_one_variable_per_slot() {
     for (name, kind) in [("title", "text"), ("other", "text"), ("show", "visibility"), ("hide", "visibility")] {
         s.execute("variable.define", &json!({"name": name, "kind": kind})).unwrap();
     }
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         r#"var d = app.activeDocument, v = d.variables, t = d.pageItems[0], r = d.pageItems[1];
@@ -184,7 +181,7 @@ fn content_and_visibility_variables_bind_one_variable_per_slot() {
     let vars = &s.active().unwrap().doc.variables;
     assert_eq!(vars.bindings.get(&t).map(|b| b.iter().cloned().collect::<Vec<_>>()), Some(vec!["other".to_string()]));
     assert_eq!(vars.bindings.get(&r).map(|b| b.iter().cloned().collect::<Vec<_>>()), Some(vec!["hide".to_string()]));
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     // A variable of another kind is refused, and nothing changes; null unbinds that slot only.
     let e = failure(&mut s, "var d = app.activeDocument; d.pageItems[0].contentVariable = d.variables.getByName('show');");
     assert!(e.contains("visibility variable"), "{e}");
@@ -198,12 +195,12 @@ fn content_and_visibility_variables_bind_one_variable_per_slot() {
     let vars = &s.active().unwrap().doc.variables;
     assert_eq!(vars.bindings.get(&t).map(|b| b.iter().cloned().collect::<Vec<_>>()), Some(vec!["show".to_string()]));
     // Assigning the binding the object already has runs no command.
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     log(
         &mut s,
         "var d = app.activeDocument; d.pageItems[0].visibilityVariable = d.variables.getByName('show'); d.pageItems[0].contentVariable = null;",
     );
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 #[test]
@@ -237,7 +234,7 @@ fn data_sets_capture_display_update_and_remove() {
     let (mut s, t, _) = doc();
     s.execute("variable.define", &json!({"name": "title", "kind": "text"})).unwrap();
     s.execute("variable.bind", &json!({"variable": "title", "ids": [t.0]})).unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         r#"var d = app.activeDocument, sets = d.dataSets;
@@ -271,7 +268,7 @@ fn data_sets_capture_display_update_and_remove() {
     assert_eq!(vars.datasets.len(), 1);
     assert_eq!(vars.datasets[0].values.get("title"), Some(&vectorcraft_doc::DataValue::Text("Again".into())));
     assert_eq!(vars.active_dataset.as_deref(), Some("Second"));
-    assert_eq!(undo_steps(&s), before + 1, "one undo step for the run");
+    assert_eq!(undo_len(&s), before + 1, "one undo step for the run");
     let e = failure(&mut s, "var x = app.activeDocument.dataSets[0]; x.remove(); x.name;");
     assert!(e.contains("Stale data set"), "{e}");
     log(&mut s, "app.activeDocument.dataSets.removeAll(); app.activeDocument.dataSets.removeAll();");
@@ -285,9 +282,9 @@ fn update_of_a_data_set_that_holds_the_art_runs_no_command() {
     s.execute("variable.define", &json!({"name": "title", "kind": "text"})).unwrap();
     s.execute("variable.bind", &json!({"variable": "title", "ids": [t.0]})).unwrap();
     s.execute("dataset.capture", &json!({})).unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let r = run(&mut s, "var x = app.activeDocument.dataSets[0]; x.update(); x.display(); app.activeDocument.activeDataset = x;").unwrap();
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert_eq!(r["slowestCommands"], json!([]), "{r}");
 }
 
@@ -372,7 +369,7 @@ fn import_variables_replaces_the_variables_and_keeps_compatible_bindings() {
     s.execute("variable.define", &json!({"name": "title", "kind": "text"})).unwrap();
     s.execute("variable.define", &json!({"name": "gone", "kind": "text"})).unwrap();
     s.execute("variable.bind", &json!({"variable": "title", "ids": [t.0]})).unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let r = run_file(
         &mut s,
         &base,
@@ -384,7 +381,7 @@ fn import_variables_replaces_the_variables_and_keeps_compatible_bindings() {
     assert_eq!(r["log"], json!(["2,2,Two", "title"]));
     assert_eq!(variables(&s), vec![("title".to_string(), "text"), ("badge".to_string(), "visibility")]);
     assert_eq!(s.active().unwrap().doc.story_text(t), "World");
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
 }
 
 #[test]
@@ -432,13 +429,13 @@ fn refuse_hostile_libraries() {
     std::fs::write(base.join("main/twice.xml"), twice).unwrap();
     let (mut s, _, _) = doc();
     s.execute("variable.define", &json!({"name": "keep", "kind": "text"})).unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     for (file, says) in [("external.xml", "document type declaration"), ("deep.xml", "deep"), ("big.xml", "larger than"), ("twice.xml", "twice")] {
         let e = run_file(&mut s, &base, &format!("app.activeDocument.importVariables(new File('{file}'));")).unwrap_err().to_string();
         assert!(e.contains(says), "{file}: {e}");
     }
     assert_eq!(variables(&s), vec![("keep".to_string(), "text")]);
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     // Locked variables refuse a library that would delete or define one.
     s.execute("variable.lock", &json!({"locked": true})).unwrap();
     std::fs::write(base.join("main/lib.xml"), LIBRARY).unwrap();

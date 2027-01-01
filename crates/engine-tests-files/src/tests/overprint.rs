@@ -7,6 +7,7 @@ use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_render::{RenderOptions, Renderer};
 
 use crate::*;
@@ -65,10 +66,6 @@ fn cyan(p: [u8; 4]) -> bool {
 
 fn node(s: &Session, id: NodeId) -> &Node {
     s.doc().unwrap().doc.node(id).unwrap()
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 #[test]

@@ -5,17 +5,12 @@ use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, Effect, Node, NodeKind, TextObject};
+use vectorcraft_engine_test_support::session;
 
 use crate::*;
 
 /// The box of the shape that the tests cut.
 const WHOLE: Rect = Rect::new(0.0, 0.0, 100.0, 60.0);
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn made(v: &Value) -> NodeId {
     NodeId(v["id"].as_u64().unwrap_or_else(|| panic!("no id in {v}")))

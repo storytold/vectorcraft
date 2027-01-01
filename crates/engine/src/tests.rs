@@ -12,6 +12,7 @@ pub(crate) mod blendfidelity;
 mod brushlib;
 mod brushsym;
 mod build;
+pub(super) mod calls;
 mod canvas;
 pub(super) mod clip;
 mod clipboard;

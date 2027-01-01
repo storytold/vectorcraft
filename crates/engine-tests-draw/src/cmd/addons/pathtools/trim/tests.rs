@@ -5,6 +5,7 @@ use crate::Session;
 use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 include!("../../../../../../engine/src/tests/support/cmd/addons/pathtools/trim/tests.rs");
 
@@ -21,10 +22,6 @@ fn ends(s: &Session, id: NodeId) -> (Point, Point) {
 
 fn near(p: Point, x: f64, y: f64) -> bool {
     p.distance(Point::new(x, y)) < 1e-6
-}
-
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// The ids of the first layer's objects, bottom to top.
@@ -65,7 +62,7 @@ fn a_point_between_two_crossings_removes_that_stretch_and_splits_the_path() {
     let mut s = session();
     let (h, v1, v2) = across_and_uprights(&mut s);
     let look = s.doc().unwrap().doc.node(h).unwrap().appearance.clone();
-    let (before, n) = (stack(&s), steps(&s));
+    let (before, n) = (stack(&s), undo_len(&s));
     let r = s.execute(TRIM, &json!({"at": [150, 101]})).unwrap();
     assert_eq!(r["removed"], json!(1));
     let made = ids(&r);
@@ -81,7 +78,7 @@ fn a_point_between_two_crossings_removes_that_stretch_and_splits_the_path() {
     // The uprights are as they were, nothing got selected, and it is one undo step.
     assert_eq!((path(&s, v1).anchor_count(), path(&s, v2).anchor_count()), (2, 2));
     assert!(s.doc().unwrap().selection.is_empty());
-    assert_eq!(steps(&s), n + 1);
+    assert_eq!(undo_len(&s), n + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(stack(&s), before);
     assert!(near(ends(&s, h).1, 300.0, 100.0));
@@ -98,10 +95,10 @@ fn an_end_stretch_runs_to_the_open_end_and_the_rest_stays_one_path() {
     // No anchor is added at the crossing the rest runs through.
     assert_eq!(path(&s, h).anchor_count(), 2);
     // A point on no path within the tolerance removes nothing and makes no step.
-    let n = steps(&s);
+    let n = undo_len(&s);
     assert_eq!(s.execute(TRIM, &json!({"at": [250, 110]})).unwrap(), json!({"ids": [], "removed": 0}));
     assert_eq!(s.execute(TRIM, &json!({"at": [250, 110], "tolerance": 0})).unwrap()["removed"], json!(0));
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
     assert_eq!(s.execute(TRIM, &json!({"at": [250, 110], "tolerance": 12})).unwrap()["removed"], json!(1));
     assert!(near(ends(&s, h).1, 200.0, 100.0));
 }
@@ -131,21 +128,21 @@ fn a_rectangle_removes_every_stretch_it_touches_as_one_step() {
     let mut s = session();
     let (h, v1, v2) = across_and_uprights(&mut s);
     let h2 = line(&mut s, &[(0.0, 120.0), (300.0, 120.0)], false);
-    let n = steps(&s);
+    let n = undo_len(&s);
     // Over the middle of both lines across, touching neither upright.
     let r = s.execute(TRIM, &json!({"rect": [140, 90, 20, 40]})).unwrap();
     assert_eq!(r["removed"], json!(2));
     assert_eq!(ids(&r).len(), 4);
-    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(undo_len(&s), n + 1, "one undo step");
     assert!(near(ends(&s, h).1, 100.0, 100.0) && near(ends(&s, h2).1, 100.0, 120.0));
     assert_eq!((path(&s, v1).anchor_count(), path(&s, v2).anchor_count()), (2, 2));
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(near(ends(&s, h).1, 300.0, 100.0) && near(ends(&s, h2).1, 300.0, 120.0));
     // A rectangle given from its far corner is the same one; one over empty space removes nothing.
     assert_eq!(s.execute(TRIM, &json!({"rect": [160, 130, -20, -40]})).unwrap()["removed"], json!(2));
-    let n = steps(&s);
+    let n = undo_len(&s);
     assert_eq!(s.execute(TRIM, &json!({"rect": [300, 200, 50, 50]})).unwrap()["removed"], json!(0));
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
     // An upright's stretches: above the upper line, between the two, below the lower. A rectangle
     // over its top end takes the first only.
     assert_eq!(s.execute(TRIM, &json!({"rect": [95, 45, 10, 10]})).unwrap()["removed"], json!(1));
@@ -156,11 +153,11 @@ fn a_rectangle_removes_every_stretch_it_touches_as_one_step() {
 fn a_line_through_points_removes_the_stretches_it_crosses() {
     let mut s = session();
     let (h, v1, v2) = across_and_uprights(&mut s);
-    let n = steps(&s);
+    let n = undo_len(&s);
     // Down through the middle of the line across, then right through the lower end of the second upright.
     let r = s.execute(TRIM, &json!({"points": [[150, 80], [150, 130], [250, 130]]})).unwrap();
     assert_eq!(r["removed"], json!(2));
-    assert_eq!(steps(&s), n + 1);
+    assert_eq!(undo_len(&s), n + 1);
     assert!(near(ends(&s, h).1, 100.0, 100.0));
     assert!(near(ends(&s, v2).0, 200.0, 50.0) && near(ends(&s, v2).1, 200.0, 100.0));
     assert_eq!(path(&s, v1).anchor_count(), 2);
@@ -172,11 +169,11 @@ fn locked_and_hidden_paths_are_not_trimmed_and_do_not_count_as_crossing() {
     let (h, v1, v2) = across_and_uprights(&mut s);
     set_flags(&mut s, v1, true, true);
     set_flags(&mut s, v2, false, false);
-    let n = steps(&s);
+    let n = undo_len(&s);
     // On the locked upright, and a rectangle over the hidden one's top end: nothing goes.
     assert_eq!(s.execute(TRIM, &json!({"at": [100, 60]})).unwrap()["removed"], json!(0));
     assert_eq!(s.execute(TRIM, &json!({"rect": [195, 45, 10, 10]})).unwrap()["removed"], json!(0));
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
     assert_eq!((path(&s, v1).anchor_count(), path(&s, v2).anchor_count()), (2, 2));
     // Neither marks a place on the line across: with nothing else crossing it, it goes whole.
     assert_eq!(s.execute(TRIM, &json!({"at": [150, 100]})).unwrap(), json!({"ids": [], "removed": 1}));
@@ -250,11 +247,11 @@ fn the_members_of_a_compound_clipping_path_are_not_trimmed_and_do_not_count_as_c
     s.execute("select.set", &json!({"ids": [h.0, compound.0]})).unwrap();
     s.execute("object.clippingMask.make", &json!({})).unwrap();
     s.execute("select.none", &json!({})).unwrap();
-    let n = steps(&s);
+    let n = undo_len(&s);
     // A click on the clipping path's member changes nothing, and the rectangle over it neither.
     assert_eq!(s.execute(TRIM, &json!({"at": [100, 60]})).unwrap()["removed"], json!(0));
     assert_eq!(s.execute(TRIM, &json!({"rect": [245, 245, 20, 20]})).unwrap()["removed"], json!(0));
-    assert_eq!((steps(&s), path(&s, v1).anchor_count(), path(&s, extra).anchor_count()), (n, 2, 2));
+    assert_eq!((undo_len(&s), path(&s, v1).anchor_count(), path(&s, extra).anchor_count()), (n, 2, 2));
     // The clipped line across is crossed by the second upright only: its stretch from the start goes.
     assert_eq!(s.execute(TRIM, &json!({"at": [150, 100]})).unwrap()["removed"], json!(1));
     assert!(near(ends(&s, h).0, 200.0, 100.0) && near(ends(&s, h).1, 300.0, 100.0));
@@ -299,10 +296,10 @@ fn a_rectangle_over_too_many_paths_to_check_is_refused() {
         Ok(())
     })
     .unwrap();
-    let n = steps(&s);
+    let n = undo_len(&s);
     let err = s.execute(TRIM, &json!({"rect": [-10, -10, 400, 300]})).unwrap_err().to_string();
     assert!(err.contains("too many paths"), "{err}");
-    assert_eq!((steps(&s), stack(&s).len()), (n, 7072));
+    assert_eq!((undo_len(&s), stack(&s).len()), (n, 7072));
     // A rectangle over a few of them is checked.
     assert_eq!(s.execute(TRIM, &json!({"rect": [-1, -1, 5, 2]})).unwrap()["removed"], json!(2));
 }
@@ -321,10 +318,10 @@ fn a_path_too_large_to_search_is_refused_only_when_touched() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.execute(TRIM, &json!({"points": [[150, 80], [150, 120]]})).unwrap()["removed"], json!(1));
     // A rectangle on the border is refused, and changes nothing.
-    let n = steps(&s);
+    let n = undo_len(&s);
     let err = s.execute(TRIM, &json!({"rect": [-510, 0, 20, 20]})).unwrap_err().to_string();
     assert!(err.contains("too many or too tangled"), "{err}");
-    assert_eq!((steps(&s), path(&s, b).anchor_count()), (n, 10_003));
+    assert_eq!((undo_len(&s), path(&s, b).anchor_count()), (n, 10_003));
 }
 
 #[test]
@@ -332,11 +329,11 @@ fn a_path_nothing_crosses_goes_whole_open_or_closed() {
     let mut s = session();
     let open = line(&mut s, &[(0.0, 10.0), (50.0, 10.0), (50.0, 40.0)], false);
     let closed = line(&mut s, &[(100.0, 10.0), (150.0, 10.0), (150.0, 40.0)], true);
-    let n = steps(&s);
+    let n = undo_len(&s);
     assert_eq!(s.execute(TRIM, &json!({"at": [25, 10]})).unwrap(), json!({"ids": [], "removed": 1}));
     assert_eq!(s.execute(TRIM, &json!({"at": [125, 10]})).unwrap(), json!({"ids": [], "removed": 1}));
     assert!(!exists(&s, open) && !exists(&s, closed));
-    assert_eq!(steps(&s), n + 2);
+    assert_eq!(undo_len(&s), n + 2);
 }
 
 #[test]
@@ -446,7 +443,7 @@ fn the_tool_trims_on_release_as_one_step_and_escape_drops_a_drag() {
     let view = crate::ViewInfo { smart_guides: false, ..crate::ViewInfo::default() };
     s.select_tool("trimAtCrossings", view).unwrap();
     assert_eq!(s.tool_id(), "trimAtCrossings");
-    let n = steps(&s);
+    let n = undo_len(&s);
     let ev = |kind, x, y| PointerEvent::new(kind, x, y);
     let alt = Mods { alt: true, ..Mods::default() };
     // A freehand drag down through the middle of the first line across and then right through the
@@ -456,7 +453,7 @@ fn the_tool_trims_on_release_as_one_step_and_escape_drops_a_drag() {
     s.pointer(&ev(PointerKind::Drag, 250.0, 110.0), view).unwrap();
     assert!(near(ends(&s, h).1, 300.0, 100.0));
     s.pointer(&ev(PointerKind::Up, 250.0, 110.0), view).unwrap();
-    assert_eq!(steps(&s), n + 1, "one undo step for the drag");
+    assert_eq!(undo_len(&s), n + 1, "one undo step for the drag");
     // The two stretches it crossed are gone. The line's box also touches the first line's right
     // end and the upright's top, which stay.
     let pieces: Vec<(Point, Point)> = stack(&s).into_iter().map(|id| ends(&s, id)).collect();
@@ -470,26 +467,26 @@ fn the_tool_trims_on_release_as_one_step_and_escape_drops_a_drag() {
     s.pointer(&ev(PointerKind::Down, 250.0, 200.0), view).unwrap();
     s.pointer(&ev(PointerKind::Drag, 280.0, 240.0), view).unwrap();
     s.pointer(&ev(PointerKind::Up, 280.0, 240.0), view).unwrap();
-    assert_eq!(steps(&s), n + 1);
+    assert_eq!(undo_len(&s), n + 1);
     assert!(*s.doc().unwrap().doc == *before);
     // Escape during a drag: the release removes nothing.
     s.pointer(&ev(PointerKind::Down, 90.0, 40.0), view).unwrap();
     s.pointer(&ev(PointerKind::Drag, 110.0, 60.0), view).unwrap();
     s.tool_key(ToolKey::Escape, Mods::default(), view).unwrap();
     s.pointer(&ev(PointerKind::Up, 110.0, 60.0), view).unwrap();
-    assert_eq!(steps(&s), n + 1);
+    assert_eq!(undo_len(&s), n + 1);
     assert!(near(ends(&s, v1).0, 100.0, 50.0));
     // An Alt-drag removes what its rectangle touches: the second line across, between the uprights.
     s.pointer(&ev(PointerKind::Down, 140.0, 115.0).with_mods(alt), view).unwrap();
     s.pointer(&ev(PointerKind::Drag, 160.0, 125.0).with_mods(alt), view).unwrap();
     s.pointer(&ev(PointerKind::Up, 160.0, 125.0).with_mods(alt), view).unwrap();
     assert!(near(ends(&s, h2).1, 100.0, 120.0));
-    assert_eq!(steps(&s), n + 2);
+    assert_eq!(undo_len(&s), n + 2);
     // A click on the upright's top stretch removes it.
     s.pointer(&ev(PointerKind::Down, 100.0, 70.0), view).unwrap();
     s.pointer(&ev(PointerKind::Up, 100.0, 70.0), view).unwrap();
     assert!(near(ends(&s, v1).0, 100.0, 100.0));
-    assert_eq!(steps(&s), n + 3);
+    assert_eq!(undo_len(&s), n + 3);
 }
 
 /// The tool's Join option is on by default and keeps what a click leaves of the line across one path; off, the click
@@ -513,7 +510,7 @@ fn with_join_off_the_tool_leaves_each_stretch_between_crossings_a_path_of_its_ow
         s.pointer(&PointerEvent::new(PointerKind::Up, 40.0, 100.0), view).unwrap();
     };
     // On: the line keeps 100 to 300 as one path, running through the crossing at 200.
-    let n = steps(&s);
+    let n = undo_len(&s);
     click(&mut s);
     assert_eq!(stack(&s), vec![h, v1, v2]);
     assert!(near(ends(&s, h).0, 100.0, 100.0) && near(ends(&s, h).1, 300.0, 100.0));
@@ -526,7 +523,7 @@ fn with_join_off_the_tool_leaves_each_stretch_between_crossings_a_path_of_its_ow
     s.select_tool("trimAtCrossings", view).unwrap();
     // Off: 100 to 200 and 200 to 300, the first in the line's place and the second right above it.
     click(&mut s);
-    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(undo_len(&s), n + 1, "one undo step");
     let after = stack(&s);
     assert_eq!(after.len(), 4, "{after:?}");
     assert_eq!((after[0], after[2], after[3]), (h, v1, v2));
@@ -632,12 +629,12 @@ fn hovering_with_the_tool_shows_the_stretch_its_click_removes() {
     set_flags(&mut s, hidden, false, false);
     let view = crate::ViewInfo { smart_guides: false, ..crate::ViewInfo::default() };
     s.select_tool("trimAtCrossings", view).unwrap();
-    let n = steps(&s);
+    let n = undo_len(&s);
     // Over the middle of the line across: the stretch between the uprights, and nothing changes.
     s.pointer(&PointerEvent::new(PointerKind::Move, 150.0, 101.0), view).unwrap();
     let shown = highlighted(&mut s, view);
     assert!(matches!(shown.as_slice(), [(a, b)] if near(*a, 100.0, 100.0) && near(*b, 200.0, 100.0)), "{shown:?}");
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
     // Over the hidden path and over empty canvas: nothing.
     s.pointer(&PointerEvent::new(PointerKind::Move, 150.0, 200.0), view).unwrap();
     assert!(highlighted(&mut s, view).is_empty());
@@ -647,7 +644,7 @@ fn hovering_with_the_tool_shows_the_stretch_its_click_removes() {
     s.pointer(&PointerEvent::new(PointerKind::Move, 150.0, 101.0), view).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 101.0), view).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 101.0), view).unwrap();
-    assert_eq!(steps(&s), n + 1);
+    assert_eq!(undo_len(&s), n + 1);
     assert!(near(ends(&s, h).0, 0.0, 100.0) && near(ends(&s, h).1, 100.0, 100.0));
     let rest = stack(&s).into_iter().find(|id| *id != h && path(&s, *id).subpaths.len() == 1 && near(ends(&s, *id).0, 200.0, 100.0));
     assert!(rest.is_some_and(|id| near(ends(&s, id).1, 300.0, 100.0)));
@@ -737,11 +734,11 @@ fn a_line_too_long_to_check_against_the_paths_is_refused() {
     // A zigzag of 1,000 segments, and a line of 100,000 points inside its box that crosses none.
     let zigzag: Vec<(f64, f64)> = (0..=1000).map(|i| (i as f64 * 0.3, (i % 2) as f64 * 200.0)).collect();
     let z = line(&mut s, &zigzag, false);
-    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let (before, n) = (s.doc().unwrap().doc.clone(), undo_len(&s));
     let points: Vec<Value> = (0..100_000).map(|i| json!([150.0 + (i % 2) as f64 * 0.01, 150.0])).collect();
     let err = s.execute(TRIM, &json!({ "points": points })).unwrap_err().to_string();
     assert!(err.contains("too long"), "{err}");
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
     assert!(*s.doc().unwrap().doc == *before);
     // A short line there is checked, and removes nothing.
     assert_eq!(s.execute(TRIM, &json!({"points": [[150.0, 150.0], [150.01, 150.0]]})).unwrap()["removed"], json!(0));
@@ -752,7 +749,7 @@ fn a_line_too_long_to_check_against_the_paths_is_refused() {
 fn bad_params_are_refused_and_change_nothing() {
     let mut s = session();
     across_and_uprights(&mut s);
-    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let (before, n) = (s.doc().unwrap().doc.clone(), undo_len(&s));
     for bad in [
         json!({}),
         json!({"at": null}),
@@ -775,7 +772,7 @@ fn bad_params_are_refused_and_change_nothing() {
     ] {
         assert!(s.execute(TRIM, &bad).is_err(), "{bad}");
     }
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
     assert!(*s.doc().unwrap().doc == *before);
 }
 

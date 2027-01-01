@@ -3,16 +3,11 @@
 use serde_json::json;
 use vectorcraft_color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, LayerColor, NodeKind};
+use vectorcraft_engine_test_support::session;
 
 use crate::*;
 
 include!("../../../engine/src/tests/support/panelcmds.rs");
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn rect(s: &mut Session) -> NodeId {
     let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
