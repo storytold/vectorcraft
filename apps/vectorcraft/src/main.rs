@@ -1009,7 +1009,7 @@ fn main() -> std::process::ExitCode {
     if settings_report.has_problems() {
         log::warn!("the preferences were not read as saved: {}", prefs::load_problems(&settings_report));
     }
-    let unsaved = prefs::Unsaved::new(&settings_report);
+    let unsaved = prefs::Unsaved::at_start(&settings_report, original_settings.as_deref());
     // An engine preference the window's start reads before the app exists.
     let engine_pref = |key: &str| settings.lock().get().ui.engine_prefs.get(key).cloned();
     #[cfg(feature = "wgpu")]
