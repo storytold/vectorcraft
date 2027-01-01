@@ -1101,8 +1101,8 @@ impl DrawnBoxes {
 }
 
 /// Reduce `d` to the objects touching `r`, in their layers (resources are kept), opening
-/// fitted to its artboard rather than at the master file's view. `drawn` is measured from the art
-/// that `d` holds.
+/// fitted to its artboard rather than at the master file's view. Its threads keep the frames that
+/// stay ([`crate::cmd::threads::keep_held_frames`]). `drawn` is measured from the art that `d` holds.
 pub(super) fn keep_art_on(d: &mut Document, r: craft_geom::Rect, drawn: &DrawnBoxes) {
     d.last_view = None;
     d.layers_open = None;
@@ -1113,6 +1113,7 @@ pub(super) fn keep_art_on(d: &mut Document, r: craft_geom::Rect, drawn: &DrawnBo
     }
     drop(symbols);
     d.layers = layers;
+    crate::cmd::threads::keep_held_frames(d);
 }
 
 /// Keep in layer `n` (and its sublayers) only the objects touching `r`, where they are or where their
@@ -1969,6 +1970,9 @@ impl SaveJob {
                 let is_drawing = self.plan.path.as_deref().is_some_and(|path| same_file(from, path));
                 st.links_format = is_drawing.then_some(self.plan.format.id);
             }
+            // A file written over is no longer the one the document was converted from: it can have
+            // another format.
+            st.source_file.take_if(|source| is_written(&source.path));
         }
         let retargets = self.plan.retargets();
         if let (true, Some(path)) = (retargets, self.plan.path) {

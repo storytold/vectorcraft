@@ -547,7 +547,8 @@ pub(crate) fn checks_pending(app: &VectorcraftApp) -> bool {
 /// writing it activates its document, which would put it under an open dialog or file picker of
 /// another document, cancel a drag in progress in the active one, or fail while a script runs. A
 /// panel shown in an icon column's flyout asks nothing, so the save does not wait for it to close
-/// ([`VectorcraftApp::dialog_has_keys`]).
+/// ([`VectorcraftApp::dialog_has_keys`]). Nor does a save that a command of automation finishes wait for the notice
+/// about an update ([`VectorcraftApp::automation_passes_update_notice`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn held(app: &VectorcraftApp, uid: u64) -> bool {
     // An automatic save never brings its document to the front, nor cuts into anything begun
@@ -560,7 +561,7 @@ pub(crate) fn held(app: &VectorcraftApp, uid: u64) -> bool {
     }
     let active = app.session.active();
     active.map(|d| d.uid) != Some(uid)
-        && (app.dialog_has_keys()
+        && ((app.dialog_has_keys() && !app.automation_passes_update_notice())
             || app.file_dialog_open()
             || active.is_some_and(|d| d.interaction.is_some())
             || app.canvas.grab.is_some()

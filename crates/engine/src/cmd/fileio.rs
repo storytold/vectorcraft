@@ -254,7 +254,10 @@ pub(crate) use access::list_dir;
 pub(crate) use access::write_export_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub use access::write_new_file_with;
-pub(crate) use access::{READ_TOO_LARGE, check_document_data, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};
+pub(crate) use access::{
+    READ_TOO_LARGE, check_document_data, check_images_in, check_scripts_of, read_limit, set_read_limit, with_read_limit,
+    with_readable_settings_folder,
+};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
 pub use access::{

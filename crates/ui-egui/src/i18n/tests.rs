@@ -272,6 +272,43 @@ fn the_cmyk_warning_translates_converted_and_kept_image_counts() {
     assert!(shown.starts_with("ce document CMJN contient 2 couleurs RVB et 1 image RVB :"), "{shown}");
     assert!(shown.contains("il contient aussi 3 images RVB enregistrées en RVB"), "{shown}");
     assert!(shown.ends_with("ou le paramètre prédéfini PDF/X-1a:2001"), "{shown}");
+    let shown = message(lang("ru"), warning);
+    assert!(shown.starts_with("в этом документе CMYK есть 2 цвета RGB и 1 изображение RGB: они преобразуются в CMYK"), "{shown}");
+    assert!(shown.contains("; кроме того, в нём есть 3 изображения RGB, которые записываются в RGB, а не в CMYK"), "{shown}");
+    assert!(shown.ends_with("или набор PDF/X-1a:2001"), "{shown}");
+}
+
+/// The Russian rows for messages that the importers and the script host fill with words of their own
+/// leave none of those words in English.
+#[test]
+fn russian_messages_translate_the_words_the_code_fills_in() {
+    for (english, russian) in [
+        ("`miterLimit` must be from 1 to 500, not 0.5", "`miterLimit` должно быть от 1 до 500, а не 0.5"),
+        ("transform: must be a list of 6 numbers", "transform: нужен список из чисел, всего 6"),
+        ("notify: give onClick, onChange or onChanging", "notify: укажите onClick, onChange или onChanging"),
+        (
+            "font styles that aren't available were written in the closest style: Arial Bold was drawn in Inter Regular, \
+             Lora Bold was drawn in Lora Regular (pick a style the family has)",
+            "недоступные начертания шрифтов записаны в ближайшем начертании: Arial Bold заменено на Inter Regular, \
+             Lora Bold заменено на Lora Regular (выберите начертание, которое есть в семействе)",
+        ),
+        (
+            "2 pictures in the Word document were left out: missing from the document or damaged",
+            "пропущено 2 рисунка документа Word; причина: файл отсутствует в документе или повреждён",
+        ),
+        (
+            "the Word document's endnotes were placed after its text, numbered from i",
+            "концевые сноски из документа Word помещены после его текста, нумерация с i",
+        ),
+        ("internal error: its thread stopped (please report this bug)", "внутренняя ошибка: поток остановился (пожалуйста, сообщите об этой ошибке)"),
+        ("the RTF file's fields without a result were left out", "поля файла RTF без результата пропущены"),
+        (
+            "linked image 'a.svg' is too large to read: a placeholder keeps its place until it is relinked",
+            "связанное изображение 'a.svg' слишком велико для чтения: его место занимает заполнитель, пока связь не восстановлена",
+        ),
+    ] {
+        assert_eq!(message(lang("ru"), english), russian);
+    }
 }
 
 /// The languages that are not English, the source language, and have complete catalogs.

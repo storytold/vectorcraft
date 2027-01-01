@@ -17,8 +17,10 @@ use crate::import::FROM_OUTLINE;
 use vectorcraft_doc::{TextObject, TextRun};
 use vectorcraft_effects::{PixelFx, RasterFx};
 
-/// The attribute on the group of an effect that is written from the outline of its art. Its value is
-/// [`outlined_as`] of [`GLOW`] or [`FEATHER`] for one that reopens live, or [`KEPT`].
+/// The attribute on the group of an effect that is written from the outline of its art. Its value is [`GLOW`] or
+/// [`FEATHER`] for one that reopens live, with a hash of the group after it in the finished file
+/// ([`crate::import::hashed_outlines`]), or [`KEPT`]. Import compares the hash, so an effect whose art or parts
+/// another program changed stays as it is.
 pub(crate) const OUTLINED: &str = "data-vc-outlined";
 /// The last element of the group is the silhouette, with the filter that paints the glow.
 pub(crate) const GLOW: &str = "glow";
@@ -51,28 +53,6 @@ impl EffectGroup {
     }
 }
 
-/// The value of [`OUTLINED`] for an effect of `kind` that the elements with the text `parts` draw: the
-/// text of a filter or a mask is what follows its id. Import compares it, so an effect that another
-/// program changed stays as it is. Link IDs and class values are finalized after hashing. Import
-/// checks the linked parts and the CSS declarations.
-pub(crate) fn outlined_as(kind: &str, parts: &[&str]) -> String {
-    format!("{kind} {:x}", crate::fnv1a(outline_hash_text(&parts.join("\n")).as_bytes()))
-}
-
-/// The text with empty link IDs and class values.
-fn outline_hash_text(text: &str) -> String {
-    fn empty_values(text: &str, start: &str, end: char) -> String {
-        let mut pieces = text.split(start);
-        let mut out = pieces.next().unwrap_or_default().to_string();
-        for piece in pieces {
-            out.push_str(start);
-            out.push_str(piece.find(end).map_or(piece, |at| &piece[at..]));
-        }
-        out
-    }
-    empty_values(&empty_values(text, " class=\"", '"'), "url(#", ')')
-}
-
 /// The silhouette that the effects of an object start at.
 pub(super) struct Silhouette {
     /// Its path data.
@@ -90,11 +70,9 @@ impl Silhouette {
         format!("d=\"{}\"{}", self.d, if self.even_odd { " fill-rule=\"evenodd\"" } else { "" })
     }
 
-    /// The attribute, after a space, of the group of an effect of `kind` that `parts` draw from it
-    /// ([`outlined_as`]).
-    fn mark(&self, kind: &str, parts: &[&str]) -> String {
-        let value = if self.reopens { outlined_as(kind, parts) } else { KEPT.to_string() };
-        format!(" {OUTLINED}=\"{value}\"")
+    /// The attribute, after a space, of the group of an effect of `kind` that is drawn from it.
+    fn mark(&self, kind: &str) -> String {
+        format!(" {OUTLINED}=\"{}\"", if self.reopens { kind } else { KEPT })
     }
 }
 
@@ -227,13 +205,12 @@ impl Writer<'_> {
         let shape = silhouette.shape();
         let around = blur_room(f);
         let region = self.rect_attrs(region.inflate(around, around));
-        // Writes a filter, and gives its id and its text after that.
+        // Writes a filter, and gives its id.
         let filter = |w: &mut Self, more: &str, body: &str| {
             let id = w.fresh_id("filter");
-            let text =
-                format!(" filterUnits=\"userSpaceOnUse\"{region} {FROM_OUTLINE}=\"true\"{more} color-interpolation-filters=\"sRGB\">{body}</filter>");
-            w.def(1, &format!("<filter id=\"{id}\"{text}"));
-            (id, text)
+            let units = format!("filterUnits=\"userSpaceOnUse\"{region} {FROM_OUTLINE}=\"true\"{more} color-interpolation-filters=\"sRGB\"");
+            w.def(1, &format!("<filter id=\"{id}\" {units}>{body}</filter>"));
+            id
         };
         let (fades, blurs) = match f {
             RasterFx::InnerGlow { mode, opacity, blur, color, center } => {
@@ -249,7 +226,7 @@ impl Writer<'_> {
                     blend.push(("mix-blend-mode", blend_css(*mode).into()));
                     recorded = format!(" {}=\"{}\"", crate::import::BLEND, blend_css(*mode));
                 }
-                let (id, text) = filter(self, &recorded, &glow_paint(*blur, *center, &flood, None));
+                let id = filter(self, &recorded, &glow_paint(*blur, *center, &flood, None));
                 let blend = self.attrs(&blend);
                 let over = format!("<path {shape} fill=\"{GLOW_FILL}\" pointer-events=\"none\" filter=\"url(#{id})\"{blend}/>");
                 let mut fade = fade.take();
@@ -258,7 +235,7 @@ impl Writer<'_> {
                     props.push(("isolation", "isolate".into()));
                 }
                 let isolates = fade.as_ref().is_some_and(|props| !props.is_empty());
-                self.open_effect(n, &silhouette.mark(GLOW, &[&text, &over]), fade, mixes);
+                self.open_effect(n, &silhouette.mark(GLOW), fade, mixes);
                 return Some(vec![EffectGroup { over: Some(over), isolates }]);
             }
             RasterFx::Feather { radius, wide: true } => (wide_feather_filter(*radius), None),
@@ -268,19 +245,15 @@ impl Writer<'_> {
             }
             _ => return None,
         };
-        let (fades, fades_text) = filter(self, "", &fades);
+        let fades = filter(self, "", &fades);
         let mask = self.fresh_id("mask");
-        let mask_text = format!(" {MASK}{region}><path {shape} fill=\"{MASK_FILL}\" filter=\"url(#{fades})\"/></mask>");
-        self.def(1, &format!("<mask id=\"{mask}\"{mask_text}"));
+        self.def(1, &format!("<mask id=\"{mask}\" {MASK}{region}><path {shape} fill=\"{MASK_FILL}\" filter=\"url(#{fades})\"/></mask>"));
         let blurs = blurs.map(|blurs| filter(self, "", &blurs));
-        let mark = match &blurs {
-            Some((_, blurs_text)) => silhouette.mark(FEATHER, &[&fades_text, &mask_text, blurs_text]),
-            // Import does not turn the mask of a wide fade back into the effect: it stays an opacity mask.
-            None => format!(" {OUTLINED}=\"{KEPT}\""),
-        };
+        // Import does not turn the mask of a wide fade back into the effect: it stays an opacity mask.
+        let mark = silhouette.mark(if blurs.is_some() { FEATHER } else { KEPT });
         self.open_effect(n, &format!("{mark} mask=\"url(#{mask})\""), fade.take(), mixes);
         let mut groups = vec![EffectGroup::isolated()];
-        if let Some((blurs, _)) = blurs {
+        if let Some(blurs) = blurs {
             self.open_effect(n, &format!(" filter=\"url(#{blurs})\""), None, "");
             groups.push(EffectGroup::isolated());
         }

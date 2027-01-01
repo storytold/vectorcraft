@@ -623,6 +623,26 @@ fn a_guide_finds_a_layer_that_filter_regions_clip() {
     assert_eq!(guides, [(12.0, Some(back.layers[0].id))]);
 }
 
+/// A group of an SVG image is no layer and takes no guide when a marked layer of the file has the same id.
+#[test]
+fn a_guide_stays_on_its_layer_beside_an_svg_image_with_the_same_id() {
+    let image = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><g id="A"><rect width="5" height="5"/><rect x="10" width="5" height="5"/></g></svg>"#;
+    let image = vectorcraft_svg::base64_encode(image.as_bytes());
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+        <vc:guide orientation="vertical" position="12" layer-mark="1"/>
+    </vc:settings></metadata><g id="A" data-vc-layer="layer" data-vc-guide-layer="1"><rect x="40" width="20" height="20"/></g>
+    <g id="Last"><image href="data:image/svg+xml;base64,{image}" width="20" height="20"/></g></svg>"#
+    );
+    let back = import(&svg).unwrap();
+    assert_eq!(back.layers.len(), 2);
+    let guides: Vec<_> = back.ruler_guides().iter().map(|g| (g.pos, g.layer)).collect();
+    assert_eq!(guides, [(12.0, Some(back.layers[0].id))]);
+    let mut layers = 0;
+    back.walk(|n| layers += usize::from(n.is_layer()));
+    assert_eq!(layers, 2, "the group in the image is no layer");
+}
+
 /// A number that marks an element import makes no layer of (one without a layer's mark, or one in a
 /// plain group), or no element, sends its guide to the default layer.
 #[test]
