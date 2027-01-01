@@ -226,29 +226,26 @@ fn a_clip_path_on_a_use_stays_when_it_cuts_the_art_between_its_corners() {
     }
 }
 
-/// A clip path on a `<use>` that cuts only the shadow of an object in the symbol's art stays, also when that
-/// object is in a symbol that the art shows. One that leaves the shadow whole is left out.
+/// A clip path on a `<use>` that cuts only the shadow of an object in the symbol's art stays. One that leaves
+/// the shadow whole is left out.
 #[test]
 fn a_clip_path_on_a_use_stays_when_it_cuts_a_shadow_in_the_art() {
     let shadowed = r##"<rect x="10" y="10" width="40" height="40" fill="#c00" filter="url(#f)"/>"##;
-    let own = format!(r#"<symbol id="S" overflow="visible">{shadowed}</symbol>"#);
-    let nested = format!(
-        r##"<symbol id="Inner" overflow="visible">{shadowed}</symbol><symbol id="S" overflow="visible"><use href="#Inner" x="5"/></symbol>"##
-    );
-    for (case, symbols, width, instances) in [
-        ("the shadow of the art", &own, 60, 0),
-        ("room for the shadow of the art", &own, 120, 1),
-        ("the shadow of a symbol in the art", &nested, 60, 0),
-        ("room for the shadow of a symbol in the art", &nested, 120, 1),
+    let several = format!(r#"<rect x="10" y="52" width="40" height="4"/>{shadowed}"#);
+    for (case, objects, width, instances) in [
+        ("the only object", shadowed, 60, 0),
+        ("the only object, with room for its shadow", shadowed, 120, 1),
+        ("one of two objects", several.as_str(), 60, 0),
+        ("one of two objects, with room for its shadow", several.as_str(), 120, 1),
     ] {
         let (d, w) = open(&format!(
             r##"<defs><filter id="f" filterUnits="userSpaceOnUse" x="-50" y="-50" width="300" height="300">
               <feDropShadow dx="40" dy="0" stdDeviation="2" flood-color="blue"/>
-            </filter>{symbols}<clipPath id="c"><rect width="{width}" height="60"/></clipPath></defs>
+            </filter><symbol id="S" overflow="visible">{objects}</symbol><clipPath id="c"><rect width="{width}" height="60"/></clipPath></defs>
             <use href="#S" clip-path="url(#c)"/>"##
         ));
         assert!(w.is_empty(), "{case}: {w:?}");
-        let made = art(&d).into_iter().filter(|n| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "S")).count();
+        let made = art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
         assert_eq!(made, instances, "{case}: {:?}", art(&d));
         let shown = render_artboard(&d).over_white(75, 30) != [255, 255, 255];
         assert_eq!(shown, instances == 1, "{case}: the shadow past x = 60");

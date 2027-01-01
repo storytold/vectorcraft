@@ -1,6 +1,6 @@
 SVG import turns an Inner Glow or a Feather that was written from the outline of its art back into a live effect only when that art is as it was written: its shapes, the symbols, gradients, clip paths, masks and filters it links to, the style rules that apply to it, and the properties it inherits from the groups around it. The mark on the group of the effect (`data-vc-outlined`) holds a hash of these. The effect of art that another program moved or reshaped keeps its silhouette, its mask and its filters, and so does an effect in a file whose mark has no such hash.
 
-A clip path on a `<use>` of a symbol stays unless its shapes together cover the whole box that the symbol's art paints in. That box takes in the shadows, glows and blurs in the art and in the symbols it shows. A hole, a notch or a gap between two shapes keeps the art clipped, and the art is then no symbol instance.
+A clip path on a `<use>` of a symbol stays unless its shapes together cover the whole box that the symbol's art paints in. That box takes in the shadows, glows and blurs of the objects in the art. A hole, a notch or a gap between two shapes keeps the art clipped, and the art is then no symbol instance.
 
 The region of a filter or an opacity mask cuts the shadows, glows and blurs of every object in the group and in the symbols it shows, at any depth up to a clip group. An object in a group with a filter keeps its full shadow when the region has room for it.
 

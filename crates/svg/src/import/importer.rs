@@ -12,7 +12,6 @@ use crate::export::KnockoutMark;
 use crate::{SvgError, chunks};
 use craft_svg::tree::usvg;
 use kurbo::BezPath;
-use std::cell::OnceCell;
 use std::collections::HashSet;
 use vectorcraft_color::GradientSpread;
 use vectorcraft_doc::SymbolBoxes;
@@ -37,13 +36,11 @@ pub(crate) const PT_PER_IN: f64 = 72.0;
 pub(super) const CSS_PX_PER_IN: f64 = 96.0;
 
 /// A `<symbol>` made a symbol: its name, its art with no object ids (what each `<use>` has to show
-/// to be an instance of it), the box that the art paints in once a `<use>` with a clip asked for it, the
-/// instance transforms the art can stand for and whether the filters of its objects fitted
-/// ([`super::filter_budget`]).
+/// to be an instance of it), the instance transforms the art can stand for and whether the filters of its
+/// objects fitted ([`super::filter_budget`]).
 pub(super) struct SymbolMade {
     name: String,
     art: Node,
-    painted: OnceCell<Option<Rect>>,
     reuse: Reuse,
     filters: Outcomes,
 }
@@ -833,17 +830,14 @@ impl Importer {
             _ => self.named("", NodeKind::Group { children: kids, clip: false })?,
         };
         // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts what the art paints.
-        let whole = |art: &Node, painted: &OnceCell<Option<Rect>>| {
-            let measure = || region_painted_bounds(art, &self.doc.symbol_boxes(), self.glow_grow(), true);
-            let holds = |cp: &usvg::ClipPath, b: Rect| uncut(cp, ts, b, xf, &|p, m| self.clip_text(p, m), &|cp| self.clips(cp));
-            self.clip(g).is_none_or(|cp| painted.get_or_init(measure).is_some_and(|b| holds(cp, b)))
-        };
+        let whole = self.clip(g).is_none_or(|cp| {
+            let painted = region_painted_bounds(&art, &self.doc.symbol_boxes(), self.glow_grow(), true);
+            painted.is_some_and(|b| uncut(cp, ts, b, xf, &|p, m| self.clip_text(p, m), &|cp| self.clips(cp)))
+        });
         let name = match self.symbols.get(sym) {
-            Some(made) if whole(&made.art, &made.painted) && made.art == without_ids(&art) && made.reuse.allows(xf) => made.name.clone(),
+            Some(made) if whole && made.art == without_ids(&art) && made.reuse.allows(xf) => made.name.clone(),
             Some(_) => return None,
             None => {
-                let painted = OnceCell::new();
-                let whole = whole(&art, &painted);
                 let base = self.name_of(sym).to_string();
                 let names = &self.symbol_names;
                 let name = unique_name(&base, &mut self.symbol_suffixes, |n| names.contains_key(n));
@@ -851,7 +845,7 @@ impl Importer {
                 let find = |n: &str| names.get(n).and_then(|&i| doc.symbols.get(i)).filter(|s| s.name == n);
                 let reuse = Reuse::of(doc, &find, &art);
                 self.symbol_names.insert(name.clone(), self.doc.symbols.len());
-                let made = SymbolMade { name: name.clone(), art: without_ids(&art), painted, reuse, filters: count.outcomes() };
+                let made = SymbolMade { name: name.clone(), art: without_ids(&art), reuse, filters: count.outcomes() };
                 self.doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
                 self.symbols.insert(sym.to_string(), made);
                 if !whole || !reuse.allows(xf) {

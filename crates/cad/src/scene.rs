@@ -488,10 +488,9 @@ fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> (BezPath, bool) {
     };
     let (mut work, mut all_cut) = (pathtools::Work::default(), true);
     let mut outside = |path: BezPath| {
-        let (b, data) = (path.bounding_box(), PathData::from_bezpath(&path));
+        let (around, data) = (path.bounding_box().inflate(ON_OUTLINE, ON_OUTLINE), PathData::from_bezpath(&path));
         let Some(sp) = data.subpaths.first().filter(|_| path.segments().any(|seg| has_length(&seg))) else { return BezPath::new() };
-        let near = |c: &Rect| c.x0 <= b.x1 && b.x0 <= c.x1 && c.y0 <= b.y1 && b.y0 <= c.y1;
-        let edges: Vec<&PathData> = contours.iter().filter(|(_, _, c)| near(c)).map(|(_, edge, _)| edge).collect();
+        let edges: Vec<&PathData> = contours.iter().filter(|(_, _, b)| around.overlaps(*b)).map(|(_, edge, _)| edge).collect();
         if edges.is_empty() {
             return path;
         }

@@ -1263,6 +1263,7 @@ fn r12_cuts_a_thin_subpath_where_it_crosses_the_united_fill() {
         ("out and in at another place", bridge, true, vec![vec![50.0, 50.0, 30.0, 30.0], vec![30.0, 30.0, 50.0, 50.0]]),
         ("along the edge and out", along, true, vec![vec![40.0, 40.0, 40.0]]),
         ("on the edge", vec![(20.0, 60.0), (40.0, 60.0)], false, vec![]),
+        ("on the edge but for rounding", vec![(20.0, 60.001), (40.0, 60.001)], false, vec![]),
         ("on the edge and past the corner", vec![(20.0, 60.0), (100.0, 60.0)], false, vec![vec![60.0, 100.0]]),
     ] {
         let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
