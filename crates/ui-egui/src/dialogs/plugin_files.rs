@@ -155,7 +155,7 @@ impl FileRows {
             return Ok(None);
         }
         if app.automation_asked() {
-            return Err(tl!(PERSON_ONLY).into());
+            return Err(PERSON_ONLY.into());
         }
         let plugin = self.plugin().ok_or_else(|| format!("no plug-in {:?} is installed", self.manifest.id))?;
         PickedFiles::new(&plugin, &self.manifest, files).map(|files| Some(Arc::new(files))).map_err(|e| e.to_string())

@@ -1432,7 +1432,7 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             } else {
                 confirm_with_files(app, &mut open.kind, values)
             };
-            let verdict = result.map(|_| ()).map_err(Into::into);
+            let verdict = result.map(|_| ()).map_err(|why| app.refusal(id, why).into());
             dialogs.with(|host| {
                 if let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) {
                     dialog.answer_ok(verdict);

@@ -405,7 +405,7 @@ fn relink(app: &mut VectorcraftApp, ((document, reverts), params): &((u64, u64),
     };
     if let Some(reason) = refusal {
         app.status(reason);
-        return Err(tl!(reason).to_owned());
+        return Err(reason.to_owned());
     }
     crate::placing::relink_one(app, params.clone(), |app, p| {
         let r = app.run(CMD, p)?;
@@ -735,7 +735,7 @@ mod tests {
         assert_eq!(shown, expected);
     }
 
-    /// The status bar keeps the reason of a refused OK in English, and the dialog shows it in the interface language.
+    /// The status bar and a control request get the reason of a refused OK in English.
     #[test]
     fn a_refused_relink_keeps_its_status_in_english() {
         let (mut app, dir) = setup("refused-status", &[]);
@@ -744,10 +744,8 @@ mod tests {
             ((uid, reverts + 1), "The document was reverted. Reopen this dialog to continue."),
             ((uid + 1, reverts), "Relink can only change links in the document where it was opened."),
         ] {
-            crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || {
-                assert_eq!(relink(&mut app, &(opened, json!({}))), Err(tl!(reason).to_owned()));
-                assert_ne!(tl!(reason), reason);
-            });
+            let answer = crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || relink(&mut app, &(opened, json!({}))));
+            assert_eq!(answer, Err(reason.to_owned()));
             assert_eq!(app.ui.status, reason);
         }
         let _ = std::fs::remove_dir_all(dir);

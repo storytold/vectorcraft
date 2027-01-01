@@ -79,8 +79,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             .ok_label(Label::from(tl!("Package")))
             .footer_note(Label::from(tl!("Fonts whose licence doesn't allow embedding are not copied.")))
     });
-    crate::dialogs::host::open_held(app, dialog, |app, answer| confirm(app, &answer.fields).map(|_| ()).map_err(|e| crate::i18n::msg(&e)))
-        .ok_or("no window")?;
+    crate::dialogs::host::open_held(app, dialog, |app, answer| confirm(app, &answer.fields).map(|_| ())).ok_or("no window")?;
     app.package_document = Some(document);
     Ok(Value::Null)
 }
