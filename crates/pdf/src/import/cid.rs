@@ -173,6 +173,12 @@ pub(super) enum FaceMatch {
     Unlike,
 }
 
+/// The other installed versions of the family and style of `face` (a font library keeps old ones).
+pub(super) fn other_versions(face: &Arc<vectorcraft_text::FontFace>) -> impl Iterator<Item = Arc<vectorcraft_text::FontFace>> {
+    let db = vectorcraft_text::FontDb::global();
+    db.versions(face).into_iter().skip(1).take(16).filter(move |version| !db.is_document_face(version.id()))
+}
+
 /// The face of `face`'s family that draws the PDF glyph for `c`: `face` itself (or another version
 /// of it), or the style [`closest_face`] prefers (a variable font's named instances, or a family
 /// whose PostScript names don't tell its styles apart, draw a character differently in each style).
@@ -190,9 +196,8 @@ pub(super) fn matching_face(
         return matched(face.clone());
     }
     let db = vectorcraft_text::FontDb::global();
-    // Other installed versions of its family and style (a font library keeps old ones), then the
-    // family's other styles.
-    let versions = db.versions(face).into_iter().skip(1).take(16);
+    // Other installed versions of its family and style, then the family's other styles.
+    let versions = other_versions(face);
     let styles =
         db.styles(&face.family).into_iter().filter(|s| !s.eq_ignore_ascii_case(&face.style)).take(64).filter_map(|s| db.face(&face.family, &s));
     let measured = |f: Arc<vectorcraft_text::FontFace>| {

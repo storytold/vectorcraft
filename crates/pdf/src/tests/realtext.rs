@@ -645,11 +645,15 @@ fn drawn_glyphs(d: &Document) -> Vec<((u32, u32), Point)> {
 
 /// The type of `back`, the export of `d` reopened, draws the glyphs of `d` in their places.
 fn assert_same_glyphs(d: &Document, back: &Document, what: &str) {
-    let (want, got) = (drawn_glyphs(d), drawn_glyphs(back));
+    assert_glyphs_near(&drawn_glyphs(back), &drawn_glyphs(d), 0.1, what);
+}
+
+/// The glyphs `got` are those of `want` in the same order, each of them less than `reach` points from its place.
+fn assert_glyphs_near(got: &[((u32, u32), Point)], want: &[((u32, u32), Point)], reach: f64, what: &str) {
     let ids = |glyphs: &[((u32, u32), Point)]| glyphs.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-    assert_eq!(ids(&got), ids(&want), "{what}");
-    for ((id, at), (_, wanted)) in got.iter().zip(&want) {
-        assert!(at.distance(*wanted) < 0.1, "{what}: glyph {id:?} at {at:?} for {wanted:?}");
+    assert_eq!(ids(got), ids(want), "{what}");
+    for ((id, at), (_, wanted)) in got.iter().zip(want) {
+        assert!(at.distance(*wanted) < reach, "{what}: glyph {id:?} at {at:?} for {wanted:?}");
     }
 }
 
@@ -749,6 +753,37 @@ fn a_ligature_keeps_its_own_tracking() {
     assert_same_glyphs(&d, &back, "tracking after a discretionary ligature");
 }
 
+/// A discretionary ligature opens with its feature in the version of its font that draws it, where the family
+/// and style alone give a version without the ligature.
+#[test]
+fn a_ligature_of_another_version_of_the_font_comes_back() {
+    use crate::import_forms::LOST_FORMS_NOTE;
+    use vectorcraft_text::test_fonts::{named_copy, typed_ligatures_font};
+    const FAMILY: &str = "Ligature Versiontest Sans";
+    let db = FontDb::global();
+    // The family and style give the version that is added first.
+    db.add_font(named_copy(true, (FAMILY, "Regular", "Version 2.000", "LigatureVersiontestSans-Regular")).unwrap());
+    db.add_font(typed_ligatures_font(FAMILY).unwrap());
+    assert_eq!(db.face(FAMILY, "Regular").unwrap().version, "Version 2.000", "the version of the family and style");
+    let version = Some("Version 1.000".to_string());
+    let st = CharStyle { font_family: FAMILY.into(), font_version: version.clone(), features: vec!["dlig".into()], ..style(24.0) };
+    let d = doc(vec![TextObject::point(Point::new(20.0, 80.0), "qxa", st)]);
+    assert_eq!(drawn_glyphs(&d).len(), 2, "the ligature and a letter");
+    let report = import_with_report(&pdf(&d, false).bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+    let back = report.document;
+    assert_eq!(featured(&back), [("qxa".to_string(), "dlig".to_string())]);
+    let mut versions = vec![];
+    back.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            versions.extend(t.runs.iter().map(|run| run.style.font_version.clone()));
+        }
+    });
+    versions.dedup();
+    assert_eq!(versions, [version]);
+    assert_same_glyphs(&d, &back, "a ligature of another version");
+    assert!(!report.warnings.iter().any(|note| note == LOST_FORMS_NOTE), "{:?}", report.warnings);
+}
+
 /// A form that no OpenType feature of a character style gives, such as the small capital of a capital,
 /// opens as the glyph chosen for its character, each in a run of its own.
 #[test]
@@ -832,21 +867,28 @@ fn marks_of_vertical_type_come_back_in_their_vertical_forms() {
     }
 }
 
-/// A vertical glyph choice stays on a horizontal baseline at the start, middle, or end of a line.
-#[test]
-fn vertical_forms_stay_on_a_horizontal_baseline() {
+/// A line of level type at a tracking, in which each `！` is set as the glyph of its vertical form, and the
+/// glyphs of that form and of `L`.
+fn marks_in_vertical_forms(text: &str, tracking: f64) -> (TextObject, [(u32, u32); 2]) {
     use vectorcraft_text::test_fonts::{VERTICAL_PUNCTUATION_FAMILY, vertical_punctuation_font};
     let db = FontDb::global();
     db.add_font(vertical_punctuation_font(true).unwrap());
-    let plain = CharStyle { font_family: VERTICAL_PUNCTUATION_FAMILY.into(), ..style(24.0) };
     let face = db.face(VERTICAL_PUNCTUATION_FAMILY, "Regular").unwrap();
-    let gid = face.glyph_for('I');
-    let chosen = CharStyle { glyph_alternate: Some(face.choice('！', gid)), ..plain.clone() };
+    let [mark, letter] = ['I', 'L'].map(|c| face.glyph_for(c));
+    let plain = CharStyle { font_family: VERTICAL_PUNCTUATION_FAMILY.into(), tracking, ..style(24.0) };
+    let chosen = CharStyle { glyph_alternate: Some(face.choice('！', mark)), ..plain.clone() };
+    let mut t = TextObject::point(Point::new(20.0, 80.0), "", plain.clone());
+    t.runs = text.chars().map(|c| TextRun::new(c, if c == '！' { chosen.clone() } else { plain.clone() })).collect();
+    (t, [(face.id(), mark), (face.id(), letter)])
+}
+
+/// A vertical glyph choice stays on a horizontal baseline at the start, middle, or end of a line.
+#[test]
+fn vertical_forms_stay_on_a_horizontal_baseline() {
     for text in ["L！L", "！L", "L！", "！！L", "L！！L", "！！"] {
-        let mut t = TextObject::point(Point::new(20.0, 80.0), "", plain.clone());
-        t.runs = text.chars().map(|c| TextRun::new(c, if c == '！' { chosen.clone() } else { plain.clone() })).collect();
+        let (t, [mark, _]) = marks_in_vertical_forms(text, 0.0);
         let d = doc(vec![t]);
-        assert!(drawn_glyphs(&d).iter().any(|(id, _)| *id == (face.id(), gid)), "{text}");
+        assert!(drawn_glyphs(&d).iter().any(|(id, _)| *id == mark), "{text}");
         let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
         assert_eq!(texts(&back), [text]);
         back.walk(|n| {
@@ -855,6 +897,49 @@ fn vertical_forms_stay_on_a_horizontal_baseline() {
             }
         });
         assert_same_glyphs(&d, &back, text);
+    }
+}
+
+/// Level type tracked wider than a space stays one line beside a vertical glyph choice too: a space is read
+/// from each gap, and the glyphs keep their places.
+#[test]
+fn a_wide_gap_beside_a_vertical_form_reads_as_a_space() {
+    for text in ["L！L", "！L", "L！", "！！L", "L！！L", "！！"] {
+        let (t, glyphs) = marks_in_vertical_forms(text, 600.0);
+        let d = doc(vec![t]);
+        let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+        let characters: Vec<String> = text.chars().map(String::from).collect();
+        assert_eq!(texts(&back), [characters.join(" ")]);
+        back.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                assert!(!t.vertical, "{text}");
+            }
+        });
+        // The font has no space, so the spaces are glyphs of another font.
+        let inked = |d: &Document| drawn_glyphs(d).into_iter().filter(|(id, _)| glyphs.contains(id)).collect::<Vec<_>>();
+        let (got, want) = (inked(&back), inked(&d));
+        assert_eq!(want.len(), characters.len(), "{text}: the glyphs of the line");
+        assert_glyphs_near(&got, &want, 0.1, text);
+    }
+}
+
+/// A vertical glyph choice stays on a curve with the letters beside it.
+#[test]
+fn a_vertical_form_stays_on_a_curve_with_its_letters() {
+    for text in ["LLL！LL", "！LLLL", "LLLL！"] {
+        let (t, _) = marks_in_vertical_forms(text, 0.0);
+        let kind = TextKind::OnPath { path: arc(), start: 0.0, end: None };
+        let d = doc(vec![TextObject { kind, xf: Affine::IDENTITY, ..t }]);
+        let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+        assert_eq!(texts(&back), [text]);
+        let mut on_path = vec![];
+        back.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                on_path.push(matches!(t.kind, TextKind::OnPath { .. }));
+            }
+        });
+        assert_eq!(on_path, [true], "{text}");
+        assert_glyphs_near(&drawn_glyphs(&back), &drawn_glyphs(&d), 0.3, text);
     }
 }
 

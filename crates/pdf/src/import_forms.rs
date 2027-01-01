@@ -58,6 +58,7 @@ const LIKELY: [&str; 13] = ["smcp", "onum", "lnum", "pnum", "tnum", "frac", "ord
 
 /// A form of a character, or a ligature of several, that an installed face gives with its OpenType
 /// features.
+#[derive(Debug)]
 pub(crate) struct DrawnForm {
     face: Arc<FontFace>,
     /// The characters it stands for.
@@ -202,9 +203,15 @@ impl DrawnForm {
         self.column.map(|cell| Upright { top: m * cell.top, advance: Some(Vec2::new(advance, cell.advance * size / 1000.0)) })
     }
 
-    /// Is `glyph` of a layout this form?
+    /// Is `glyph` of a layout this form? A line can be set in another face than the one that the form was found
+    /// in, such as another version of it. Then the glyph with the same outline is the form.
     fn is(&self, glyph: &PositionedGlyph) -> bool {
-        glyph.font_id == self.face.id() && self.gids.contains(&glyph.gid)
+        if glyph.font_id == self.face.id() {
+            return self.gids.contains(&glyph.gid);
+        }
+        let own = self.gids.first().map(|gid| in_file_space(&self.face, *gid));
+        let drawn = FontDb::global().face_by_id(glyph.font_id).map(|face| in_file_space(&face, glyph.gid));
+        own.zip(drawn).is_some_and(|(own, drawn)| same_shape(&own, &drawn, REACH))
     }
 
     /// Does it draw `typed`, characters of a line? A bracket that is set right to left is drawn as the
@@ -344,6 +351,7 @@ impl<'a> Line<'a> {
         // Each form's likeliest set first, so that the cap leaves out the unlikely ones.
         let most = forms.values().map(|form| form.sets.len()).max().unwrap_or(0);
         let nth = (0..most).flat_map(|n| forms.values().filter_map(move |form| form.sets.get(n)));
+        // test-lint: allow silent-cut a form whose features are left out gets its glyph, or the import warns that it is lost
         let sets = nth.map(Vec::as_slice).filter(|set| seen.insert(*set)).take(MAX_SETS).collect();
         Self { type_object: t, chars, wanted, mismatched, usual: Drawn::of(t), sets }
     }
@@ -483,13 +491,13 @@ impl<'a> Line<'a> {
 /// does, in whole words where they leave the rest of a word as it is, and a character whose form no
 /// feature of a style gives gets the glyph itself. The line stays as it is when that brings it no
 /// closer to the file. It returns whether all forms match the text and are drawn in the retained runs.
-/// This includes forms supplied by default features. When the line contains a character that may
-/// be drawn out of reading order, the later comparison of the reordered line checks those forms.
+/// This includes forms supplied by default features. In a line with a character that may be drawn out of
+/// reading order, those are left to [`draws_forms`] ([`unchecked_forms`]).
 pub(crate) fn set_forms(t: &mut TextObject, forms: &BTreeMap<usize, Arc<DrawnForm>>) -> bool {
     if forms.is_empty() {
         return true;
     }
-    let skip_default = forms.values().any(|form| form.by_default) && t.runs.iter().any(|run| crate::import_syllables::may_move(&run.text));
+    let skip_default = forms.values().any(|form| form.by_default) && may_reorder(t);
     if skip_default && forms.values().all(|form| form.by_default) {
         return true;
     }
@@ -528,6 +536,36 @@ pub(crate) fn set_forms(t: &mut TextObject, forms: &BTreeMap<usize, Arc<DrawnFor
         t.runs = runs;
     }
     matched && best.0 == 0
+}
+
+/// Does line `t` have a character that the file may draw out of reading order?
+fn may_reorder(t: &TextObject) -> bool {
+    t.runs.iter().any(|run| crate::import_syllables::may_move(&run.text))
+}
+
+/// Those of the `forms` of line `t` that [`set_forms`] does not check: the forms that default features
+/// supply, in a line with a character that may be drawn out of reading order. The features give them only
+/// once the line is in reading order.
+pub(crate) fn unchecked_forms(t: &TextObject, forms: BTreeMap<usize, Arc<DrawnForm>>) -> Vec<Arc<DrawnForm>> {
+    if may_reorder(t) { forms.into_values().filter(|form| form.by_default).collect() } else { vec![] }
+}
+
+/// Does line `t` draw all of `forms`, in any place on it? Each of them needs a glyph of its own.
+pub(crate) fn draws_forms(t: &TextObject, forms: &[Arc<DrawnForm>]) -> bool {
+    if forms.is_empty() {
+        return true;
+    }
+    let mut wanted: HashMap<(u32, &[u32]), (&DrawnForm, usize)> = HashMap::new();
+    for form in forms {
+        wanted.entry((form.face.id(), form.gids.as_slice())).or_insert((form.as_ref(), 0)).1 += 1;
+    }
+    let layout = Drawn::of(t).layout;
+    let mut drawn: HashMap<(u32, u32), (&PositionedGlyph, usize)> = HashMap::new();
+    for glyph in &layout.glyphs {
+        drawn.entry((glyph.font_id, glyph.gid)).or_insert((glyph, 0)).1 += 1;
+    }
+    let count = |form: &DrawnForm| drawn.values().filter(|(glyph, _)| form.is(glyph)).map(|(_, n)| n).sum::<usize>();
+    wanted.values().all(|(form, wanted)| count(form) >= *wanted)
 }
 
 #[cfg(test)]
@@ -687,8 +725,9 @@ mod tests {
     }
 
     /// A contextual form missing from the layout takes its glyph. A form already drawn needs no
-    /// setting. A missing ligature keeps its text and reports a loss, and a line whose syllables
-    /// may need reordering defers the comparison of default forms.
+    /// setting. A missing ligature keeps its text and reports a loss. A line whose syllables may need
+    /// reordering leaves the default forms to the look at the finished line, which finds a glyph of its own
+    /// for each of them.
     #[test]
     fn forms_from_default_features_are_checked_against_the_layout() {
         use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
@@ -717,6 +756,18 @@ mod tests {
             }
             assert!(set_forms(&mut t, &contextual), "{text}");
             assert_eq!(t.runs, before, "{text}");
+            assert_eq!(unchecked_forms(&t, contextual.clone()).len(), usize::from(text != "ab"), "{text}");
+        }
+        let before_b = &contextual[&0];
+        for (text, count, drawn) in [
+            ("ab \u{0915}\u{093F}", 1, true),
+            ("a \u{0915}\u{093F}", 1, false),
+            ("abab \u{0915}\u{093F}", 2, true),
+            ("aba \u{0915}\u{093F}", 2, false),
+        ] {
+            let t = line(SUBSTITUTIONS_IN_TEXT_FAMILY, text, &[]);
+            let unchecked = unchecked_forms(&t, (0..count).map(|i| (i, before_b.clone())).collect());
+            assert_eq!((unchecked.len(), draws_forms(&t, &unchecked)), (count, drawn), "{text:?}");
         }
 
         let mut disabled = line(SUBSTITUTIONS_IN_TEXT_FAMILY, "cb", &["-liga"]);
@@ -726,6 +777,28 @@ mod tests {
         assert!(!set_forms(&mut disabled, &form("cb", ligature_gid)));
         assert_eq!(disabled.plain_text(), "cb");
         assert_eq!(disabled.runs, before);
+    }
+
+    /// A form found in one version of a font is set in a line of another version, whose glyph draws the same
+    /// outline.
+    #[test]
+    fn a_form_is_set_in_another_version_of_its_face() {
+        use vectorcraft_text::test_fonts::named_copy;
+        const FAMILY: &str = "Form Versiontest Sans";
+        let db = FontDb::global();
+        for version in ["Version 1.000", "Version 2.000"] {
+            db.add_font(named_copy(false, (FAMILY, "Regular", version, "FormVersiontestSans-Regular")).expect("the test font builds"));
+        }
+        let own = db.face(FAMILY, "Regular").expect("the test face");
+        let other = db.versions(&own).into_iter().find(|face| face.id() != own.id()).expect("the other version");
+        let forms = forms(&line(FAMILY, "No 1984", &["onum"]));
+        let wanted: Vec<_> = forms.values().cloned().collect();
+        let mut t = line(FAMILY, "No 1984", &[]);
+        t.runs[0].style.font_version = Some(other.version.clone());
+        assert!(!draws_forms(&t, &wanted), "the usual figures");
+        assert!(set_forms(&mut t, &forms));
+        assert_eq!(runs(&t), [("No ".to_string(), String::new()), ("1984".into(), "onum".into())]);
+        assert!(draws_forms(&t, &wanted), "the old style figures");
     }
 
     /// A ligature that no style feature can draw leaves its text in place and reports a missing form.

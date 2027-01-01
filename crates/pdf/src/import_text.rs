@@ -22,7 +22,7 @@ use vectorcraft_doc::{
 use vectorcraft_text::TextLayout;
 
 use crate::import_fonts::FileProgram;
-use crate::import_forms::{DrawnForm, set_forms};
+use crate::import_forms::{DrawnForm, set_forms, unchecked_forms};
 use crate::import_reach::GlyphInk;
 use crate::import_syllables;
 
@@ -915,6 +915,9 @@ pub(crate) fn outlines_glyph(path: &BezPath, ink: Rect, area: &OutlineArea) -> b
 pub(crate) struct LineFacts {
     /// Some characters are drawn in a different form from the file.
     pub lost_forms: bool,
+    /// The forms of its characters that [`draws_forms`](crate::import_forms::draws_forms) has yet to look for, once
+    /// the line is in its final order.
+    pub unchecked_forms: Vec<Arc<DrawnForm>>,
     /// [`TextLine::ink`].
     pub ink: Vec<Rect>,
     /// The box of what its glyphs and the strokes over them paint, including strokes taken off the line
@@ -1180,6 +1183,28 @@ impl<'a> DrawnLine<'a> {
 
 /// The most a glyph on a curve turns from the one before it (about 20°).
 const CURVE_TURN_COS: f64 = 0.94;
+
+/// Where a level line ends ([`TextLine::level_step`]).
+#[derive(Clone, Copy)]
+struct LevelEnd {
+    /// The origin of its last glyph.
+    last: Point,
+    /// Where the next glyph starts when nothing spaces the two.
+    next: Point,
+    /// The direction of its last glyph.
+    dir: Vec2,
+}
+
+/// How a glyph continues a level line ([`TextLine::level_step`]).
+#[derive(Clone, Copy)]
+struct LevelStep {
+    /// From the end of the last glyph to the start of this one (points along the line).
+    gap: f64,
+    /// How far above the baseline this glyph is set (points). Zero on the baseline and on a curve.
+    shift: f64,
+    /// The glyph is on the straight line. Otherwise it is turned along a curve.
+    on_line: bool,
+}
 
 impl TextLine {
     pub fn new(at: Placement, opacity: f32) -> Self {
@@ -1454,8 +1479,8 @@ impl TextLine {
         self.runs.last()?.0.fill.as_ref()
     }
 
-    /// Adds a glyph in a vertical form if it continues this column or sits on the horizontal
-    /// baseline. It returns false if the glyph starts another line.
+    /// Adds a glyph in a vertical form if it continues this column or this level line
+    /// ([`push_content`](Self::push_content)). It returns false if the glyph starts another line.
     pub fn push_upright(&mut self, look: &Look, at: Placement, opacity: f32, upright: Upright, text: &str) -> bool {
         let added = self.push_upright_content(look, at, opacity, upright, TextContent::Mapped(text));
         self.note_mapped(added, text);
@@ -1470,7 +1495,7 @@ impl TextLine {
         self.flush_stroke();
         if let Some(advance) = upright.advance {
             self.level_first_glyph(at, opacity, pen);
-            if self.upright.is_none() && !self.column && self.has_text() && self.near_level_end(at, self.next) {
+            if self.upright.is_none() && !self.column && self.has_text() {
                 return self.push_content(look, at, opacity, advance.x, content);
             }
         }
@@ -1618,45 +1643,9 @@ impl TextLine {
         }
         let bytes = self.text_bytes;
         let glyph = self.baseline.len();
-        let curved = self.curved();
-        let mut shift = 0.0;
+        let step = self.level_step(at, opacity, LevelEnd { last: self.last, next: self.next, dir: self.last_dir });
         if let Some((last, last_shift, run)) = self.runs.last_mut() {
-            let size = self.at.size.max(at.size);
-            // How far the glyph sits above the line's baseline. The file raises a superscript or
-            // lowers a subscript (text rise, `Ts`) with the glyphs turned exactly as the rest of
-            // the line (`level`): it stays on the line, shifted off its baseline. Up to half an em
-            // when it follows on from the glyph before (no wider gap than a space reads from):
-            // further apart, it is type of its own (the next cell of a table's row, its baseline a
-            // little higher).
-            let above = (at.origin - self.at.origin).dot(self.at.up());
-            let level = at.dir.dot(self.at.dir) > 1.0 - 1e-9 && !curved;
-            // Slanted type leans along the line as it rises. That is no part of the gap before the glyph:
-            // the type's own slant draws it.
-            let lean = if level { self.at.slant * (at.origin - self.last).dot(self.at.up()) } else { 0.0 };
-            let gap = (at.origin - self.next).dot(self.last_dir) - lean;
-            let on_line = opacity == self.opacity
-                && at.dir.dot(self.at.dir) > 0.9995
-                && (at.slant - self.at.slant).abs() < 1e-3
-                && (above.abs() < size * 0.15 || (level && above.abs() < size * 0.5 && gap <= size * 0.2))
-                // Proportional widths close CJK marks up by up to half an em.
-                && gap > -size * 0.6
-                && gap < size * 3.0;
-            // Within a hair of the baseline (rounding in the file) is on it; a glyph turned a
-            // little (type on a path) sits on the curve, not shifted off it.
-            if on_line && level && above.abs() > size * 0.01 {
-                shift = above;
-            }
-            // Or on a curve: turned a little from the glyph before it, and starting about where
-            // that one ends.
-            let on_curve = !on_line
-                && opacity == self.opacity
-                && (at.slant - self.at.slant).abs() < 1e-3
-                && at.dir.dot(self.last_dir) > CURVE_TURN_COS
-                && at.dir.dot(self.last_dir) < 0.99999
-                && (at.origin - self.next).hypot() < size * 0.6;
-            if !on_line && !on_curve {
-                return false;
-            }
+            let Some(LevelStep { gap, shift, on_line }) = step else { return false };
             if content.reads_gap() && !run.is_empty() && !run.ends_with(is_space) && !text.starts_with(is_space) {
                 self.gaps.push(Gap { at: bytes, width: gap, em: self.last_size.min(at.size), on_line });
             }
@@ -1714,32 +1703,50 @@ impl TextLine {
         true
     }
 
-    /// Is `at` within half an em of the expected end of a glyph and facing along the baseline?
-    fn near_level_end(&self, at: Placement, end: Point) -> bool {
-        at.dir.dot(self.at.dir) > 0.9995 && (at.origin - end).hypot() < self.at.size.max(at.size) * 0.5
+    /// How a glyph at `at` continues this level line, which ends at `end`. `None`: it starts another line.
+    fn level_step(&self, at: Placement, opacity: f32, end: LevelEnd) -> Option<LevelStep> {
+        let size = self.at.size.max(at.size);
+        // How far the glyph sits above the line's baseline. The file raises a superscript or
+        // lowers a subscript (text rise, `Ts`) with the glyphs turned exactly as the rest of
+        // the line (`level`): it stays on the line, shifted off its baseline. Up to half an em
+        // when it follows on from the glyph before (no wider gap than a space reads from):
+        // further apart, it is type of its own (the next cell of a table's row, its baseline a
+        // little higher).
+        let above = (at.origin - self.at.origin).dot(self.at.up());
+        let level = at.dir.dot(self.at.dir) > 1.0 - 1e-9 && !self.turned(end.dir);
+        // Slanted type leans along the line as it rises. That is no part of the gap before the glyph:
+        // the type's own slant draws it.
+        let lean = if level { self.at.slant * (at.origin - end.last).dot(self.at.up()) } else { 0.0 };
+        let gap = (at.origin - end.next).dot(end.dir) - lean;
+        let alike = opacity == self.opacity && (at.slant - self.at.slant).abs() < 1e-3;
+        let on_line = alike
+            && at.dir.dot(self.at.dir) > 0.9995
+            && (above.abs() < size * 0.15 || (level && above.abs() < size * 0.5 && gap <= size * 0.2))
+            // Proportional widths close CJK marks up by up to half an em.
+            && gap > -size * 0.6
+            && gap < size * 3.0;
+        // Or on a curve: turned a little from the glyph before it, and starting about where
+        // that one ends.
+        let turn = at.dir.dot(end.dir);
+        let on_curve = alike && turn > CURVE_TURN_COS && turn < 0.99999 && (at.origin - end.next).hypot() < size * 0.6;
+        // Within a hair of the baseline (rounding in the file) is on it; a glyph turned a
+        // little (type on a path) sits on the curve, not shifted off it.
+        let shift = if on_line && level && above.abs() > size * 0.01 { above } else { 0.0 };
+        (on_line || on_curve).then_some(LevelStep { gap, shift, on_line })
     }
 
-    /// Records a leading vertical form as horizontal when the next glyph continues its baseline.
+    /// Records a leading vertical form as horizontal when the next glyph continues a level line after it.
     fn level_first_glyph(&mut self, at: Placement, opacity: f32, pen: bool) {
         let Some(advance) = self.upright.and_then(|upright| upright.advance) else { return };
         if self.column || self.baseline.len() != 1 || !self.has_text() || (self.textless && !pen) {
             return;
         }
         let end = self.at.origin + self.at.dir * advance.x;
-        // Apply the horizontal line's placement limits before changing its state.
+        let Some(step) = self.level_step(at, opacity, LevelEnd { last: self.at.origin, next: end, dir: self.at.dir }) else { return };
+        // In a column whose cells are shorter than half an em, the next glyph is as little below the first
+        // one as a subscript is. A subscript is near the end of the first one.
         let size = self.at.size.max(at.size);
-        let above = (at.origin - self.at.origin).dot(self.at.up());
-        let level = at.dir.dot(self.at.dir) > 1.0 - 1e-9;
-        let lean = if level { self.at.slant * above } else { 0.0 };
-        let gap = (at.origin - end).dot(self.at.dir) - lean;
-        let on_baseline = above.abs() < size * 0.15;
-        let shifted = level && above.abs() < size * 0.5 && gap <= size * 0.2;
-        if opacity != self.opacity
-            || (at.slant - self.at.slant).abs() >= 1e-3
-            || !self.near_level_end(at, end)
-            || !(on_baseline || shifted)
-            || !(gap > -size * 0.6 && gap < size * 3.0)
-        {
+        if step.shift <= -size * 0.15 && (at.origin - end).hypot() >= size * 0.5 {
             return;
         }
         self.upright = None;
@@ -2528,7 +2535,12 @@ impl TextLine {
 
     /// Has the baseline turned (more than about 3° from the first glyph to the last)?
     fn curved(&self) -> bool {
-        self.last_dir.dot(self.at.dir) < 0.9986
+        self.turned(self.last_dir)
+    }
+
+    /// Is direction `dir` turned more than about 3° from the first glyph?
+    fn turned(&self, dir: Vec2) -> bool {
+        dir.dot(self.at.dir) < 0.9986
     }
 
     /// Which glyph origins belong to the baseline path.
@@ -3005,7 +3017,9 @@ impl TextLine {
             t.xf = Affine::IDENTITY;
         }
         place_paints(&mut t);
-        facts.lost_forms = !set_forms(&mut t, &placed_forms(self.forms, &facts.read_spaces, order.as_deref()));
+        let forms = placed_forms(self.forms, &facts.read_spaces, order.as_deref());
+        facts.lost_forms = !set_forms(&mut t, &forms);
+        facts.unchecked_forms = unchecked_forms(&t, forms);
         // The spaces read from gaps or drawn between glyphs keep their own place only in a line
         // left in the file's order (not along a path).
         let total: usize = t.runs.iter().map(|r| r.text.len()).sum();
@@ -4184,8 +4198,8 @@ fn ordered_units(chars: &[(char, usize)], authored: &[bool]) -> Vec<std::ops::Ra
 /// Hebrew or Arabic comes from a PDF in visual order (each glyph where it is drawn): put `t`'s text
 /// back in logical order, with the paragraph direction that shows it as drawn and its brackets as they are
 /// typed. The replacement text of an ActualText span is `authored`: it moves whole. A bracket without a
-/// partner is settled last, by where the line as it is read has it. The index that each character of the
-/// text had before; `None` when all of it stays as it is.
+/// partner is settled last, by where the line as it is read has it. It returns the index that each character
+/// of the text had before, or `None` when the text has no right-to-left letters.
 fn to_logical(
     t: &mut TextObject,
     authored: &[bool],
@@ -4777,6 +4791,52 @@ mod tests {
             }
             let (text, ..) = line.and_then(TextLine::finish).expect("a column");
             assert_eq!((text.plain_text().as_str(), text.vertical), ("abc", true), "{cells:?}");
+        }
+    }
+
+    /// A glyph in a vertical form and the glyph beside it are on one level line at the distances at which two
+    /// usual glyphs are, and where the second one is turned along a curve.
+    #[test]
+    fn a_vertical_form_continues_a_level_line_as_any_glyph_does() {
+        let (look, _) = filled_and_stroke();
+        let at = |x: f64, turn: f64| Placement { origin: Point::new(x, 100.0), dir: Vec2::from_angle(turn), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        // How far the second glyph is from the end of the first one, how far it is turned, and whether they are on one line.
+        for (gap, turn, joins) in [(9.9, 0.0, true), (12.0, 0.0, true), (59.0, 0.0, true), (61.0, 0.0, false), (1.0, 0.1, true), (1.0, 0.5, false)] {
+            for glyphs in [["L", "L"], ["！", "L"], ["L", "！"], ["！", "！"]] {
+                let what = format!("{glyphs:?}, {gap} points apart, turned by {turn}");
+                let mut line = TextLine::new(at(0.0, 0.0), 1.0);
+                let mut push = |at: Placement, text: &str| {
+                    if text == "！" {
+                        let top = at.origin - Vec2::new(0.0, 18.0);
+                        line.push_upright(&look, at, 1.0, Upright { top, advance: Some(Vec2::new(10.0, 20.0)) }, text)
+                    } else {
+                        line.push(&look, at, 1.0, 10.0, text)
+                    }
+                };
+                assert_eq!([push(at(0.0, 0.0), glyphs[0]), push(at(10.0 + gap, turn), glyphs[1])], [true, joins], "{what}");
+                let (text, ..) = line.finish().expect("a line of type");
+                if joins {
+                    assert_eq!((text.plain_text().replace(' ', ""), text.vertical), (glyphs.concat(), false), "{what}");
+                }
+            }
+        }
+    }
+
+    /// The glyph below a first vertical form is in a column with it, also where the cells are shorter than half
+    /// an em. A subscript after the form is on a level line with it.
+    #[test]
+    fn a_column_of_short_cells_is_not_a_level_line() {
+        let (look, _) = filled_and_stroke();
+        for (x, y, vertical) in [(50.0, 109.0, true), (55.0, 105.0, false)] {
+            let mut line = None;
+            for (text, origin) in [("a", Point::new(50.0, 100.0)), ("b", Point::new(x, y))] {
+                let at = Placement { origin, dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+                let upright = Upright { top: origin - Vec2::new(0.0, 8.0), advance: Some(Vec2::new(5.0, 9.0)) };
+                let line = line.get_or_insert_with(|| TextLine::new(at, 1.0));
+                assert!(line.push_upright(&look, at, 1.0, upright, text), "{text}, with the second glyph at {x}, {y}");
+            }
+            let (text, ..) = line.and_then(TextLine::finish).expect("a line of type");
+            assert_eq!((text.plain_text().as_str(), text.vertical), ("ab", vertical), "the second glyph at {x}, {y}");
         }
     }
 

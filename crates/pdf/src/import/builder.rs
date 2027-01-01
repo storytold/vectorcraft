@@ -1,7 +1,8 @@
 use super::actual_text::{ActualGlyph, ActualLetter};
 use super::brackets::{as_drawn, turned_brackets};
 use super::cid::{
-    CidText, FaceMatch, FontInfo, MAX_UNSURE_GLYPHS, comparable, font_chars, identify_glyph, matching_face, nearer_face, replacement, unify_radical,
+    CidText, FaceMatch, FontInfo, MAX_UNSURE_GLYPHS, comparable, font_chars, identify_glyph, matching_face, nearer_face, other_versions, replacement,
+    unify_radical,
 };
 use super::entry::{
     AI_VIEW, ALPHA_KEY, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_BLENDS_APART, GROUP_SHOWS_BELOW, GROUP_TAKEN_APART,
@@ -27,7 +28,7 @@ use super::{
 };
 use crate::import_color::weighing;
 use crate::import_fonts::{FileProgram, program_facts};
-use crate::import_forms::{DrawnForm, FormSearch};
+use crate::import_forms::{DrawnForm, FormSearch, draws_forms};
 use crate::import_reach::GlyphInk;
 use crate::import_scan::MAX_NESTING;
 use crate::import_text::{ApartLine, LineFacts, LineStrokes, StrokeOver, outlines_glyph, same_opacity};
@@ -3530,7 +3531,8 @@ impl<'p> Builder<'p> {
             let facts = LineFacts { painted, knockout_object, apart, fill_stroke, strokes_own_fills, as_drawn: None, over: Some(line), ..told };
             (t, opacity, facts)
         });
-        for (t, opacity, facts) in std::iter::once((t, opacity, facts)).chain(over) {
+        for (t, opacity, mut facts) in std::iter::once((t, opacity, facts)).chain(over) {
+            facts.lost_forms |= !draws_forms(&t, &std::mem::take(&mut facts.unchecked_forms));
             let id = if facts.over.is_some() { self.id() } else { line };
             let mut n = Node::new(id, NodeKind::Text(Box::new(t)));
             n.opacity = opacity;
@@ -4474,16 +4476,19 @@ impl<'p> Builder<'p> {
     }
 
     /// The form that glyph `o` of font `key` draws `text` in, when a feature of the installed face that
-    /// draws the font (the face of its name until its glyphs tell one) gives it.
+    /// draws the font gives it. Until the glyphs of the font tell that face, it is the face of the font's
+    /// name, or else another version of it ([`other_versions`]).
     fn glyph_form(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, text: &str) -> Option<Arc<DrawnForm>> {
         if !DrawnForm::may_be_of(text) {
             return None;
         }
-        let face = match self.matched.get(&key) {
-            Some(face) => face.clone(),
-            None => self.font_name(key, o).face,
-        }?;
-        self.forms.find((key, o.glyph_id().to_u32()), &face, text, || o.outline())
+        let glyph = (key, o.glyph_id().to_u32());
+        if let Some(face) = self.matched.get(&key) {
+            return self.forms.find(glyph, face.as_ref()?, text, || o.outline());
+        }
+        let face = self.font_name(key, o).face?;
+        let find = |face: &Arc<vectorcraft_text::FontFace>| self.forms.find(glyph, face, text, || o.outline());
+        find(&face).or_else(|| other_versions(&face).find_map(|version| find(&version)))
     }
 
     /// The characters `text` of glyph `o` of font `key` as the glyph draws them ([`as_drawn`]), if it is
@@ -5622,6 +5627,47 @@ mod tests {
         });
         TEST_MAX_FORM_SEARCHES.set(old);
         assert_eq!((used, form, cut_short), (Some(face.id()), true, false));
+    }
+
+    /// A line with a character that may be drawn out of reading order is compared with the forms of default
+    /// features when it comes in: the font draws its contextual `a` before a `b`, and not before a space.
+    #[test]
+    fn a_line_is_checked_for_default_forms_when_it_comes_in() {
+        use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+        let db = vectorcraft_text::FontDb::global();
+        db.add_font(substitutions_in_text_font().expect("the test font builds"));
+        let face = db.face(SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
+        let scale = 1000.0 / face.units_per_em();
+        let ink = Affine::scale_non_uniform(scale, -scale) * db.outline(&face, face.glyph_for('C')).as_ref().clone();
+        let look = Look {
+            font: 1,
+            family: SUBSTITUTIONS_IN_TEXT_FAMILY.into(),
+            style: "Regular".into(),
+            version: None,
+            size: 20.0,
+            h_scale: 100.0,
+            fill: Some(Paint::solid(Color::BLACK)),
+            stroke: None,
+            overprint_fill: false,
+            overprint_stroke: false,
+        };
+        let at = |i: usize| Placement::of(Affine::translate((10.0 * i as f64, 50.0)) * Affine::scale_non_uniform(0.02, -0.02)).unwrap();
+        for (text, lost) in [("ab \u{0915}\u{093F}", false), ("a \u{0915}\u{093F}", true)] {
+            let told: Vec<(bool, usize)> = with_builder(16, usize::MAX, |b| {
+                let form = b.forms.find((1, 5), &face, "a", || ink.clone());
+                assert!(form.is_some(), "the contextual form of a");
+                let mut line = TextLine::new(at(0), 1.0);
+                for (i, c) in text.chars().enumerate() {
+                    assert!(line.push(&look, at(i), 1.0, 10.0, &c.to_string()), "{c} of {text}");
+                    if c == 'a' {
+                        line.note_form(form.clone());
+                    }
+                }
+                b.end_line(line, vec![]);
+                b.lines.values().map(|facts| (facts.lost_forms, facts.unchecked_forms.len())).collect()
+            });
+            assert_eq!(told, [(lost, 0)], "{text:?}");
+        }
     }
 
     /// What `f` gives of a builder that has begun a page, with `objects` left and at most `length`
