@@ -274,7 +274,7 @@ fn with_stored_brush_art(doc: &vectorcraft_doc::Document) -> Option<vectorcraft_
     if !doc.mounted_art.is_empty() {
         return None;
     }
-    let art = vectorcraft_brush::stored_art::StoredArt::read(doc);
+    let mut art = vectorcraft_brush::stored_art::StoredArt::read(doc);
     if art.is_empty() {
         return None;
     }

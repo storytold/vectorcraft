@@ -48,6 +48,7 @@ use vectorcraft_doc::{Appearance, CanvasKind, ColorMode, Document, Node, NodeId,
 
 use super::clipboard::resources::Imported;
 use super::fileio::{Left, WriteFailed};
+use super::recovery::{FileVersion, UnflushedFile};
 use super::textstyles::StyleAttrs;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, optional_point, str_param};
 use crate::history::Holds;
@@ -2141,9 +2142,25 @@ pub(crate) fn save_item(s: &mut Session, at: &EditedItem, doc: &Document, change
         s.libraries.saved_at.insert(at.clone(), s.libraries.saves);
     }
     // The library has the art by now: a file that can't be written leaves only the links behind, until the
-    // next save, which tries again also when nothing changed since.
-    warnings.extend(s.libraries.write_links_of(at, changed));
+    // next save, which tries again also when nothing changed since. So no recovery copy waits for the flush
+    // of these files' folder.
+    let (links, _) = vectorcraft_format::noting_unflushed(|| s.libraries.write_links_of(at, changed));
+    warnings.extend(links);
     Ok(json!({ "library": at.library, "kind": at.item.kind, "item": at.item.item, "name": name, "warnings": warnings }))
+}
+
+/// Document `uid` was saved into item `at`. `unflushed` are the writes of the library's file by that save whose
+/// folder was not known to be flushed when they returned ([`super::recovery::saved`]).
+pub(crate) fn saved_item(s: &mut Session, uid: u64, at: &EditedItem, unflushed: Vec<vectorcraft_format::Unflushed>) {
+    // Without a folder the library has no file.
+    let Some(path) = s.libraries.path(&at.library) else { return };
+    let mut files = vec![];
+    if !unflushed.is_empty() {
+        // The library is as the save wrote it to its file.
+        let text = s.libraries.get(&at.library).and_then(|lib| file_text(lib).ok());
+        files.push(UnflushedFile { version: text.map(|text| FileVersion::holding(&path, text.as_bytes())), writes: unflushed });
+    }
+    super::recovery::saved(s, uid, &path, Some(at), files);
 }
 
 /// The art of `doc`, which `library.editGraphic` opened, as the graphic called `name` (its id set by

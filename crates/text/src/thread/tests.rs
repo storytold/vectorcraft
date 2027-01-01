@@ -34,6 +34,43 @@ fn closed_path_frame() -> TextObject {
     t
 }
 
+/// Type that hides text its file shows is found, with the file's count of characters or only its number
+/// of lines. White space alone isn't text that is missed (#6332).
+#[test]
+fn type_that_hides_text_its_file_shows_is_found() {
+    let db = FontDb::global();
+    let hides = |text: &str, shown: ShownText| {
+        let mut t = frame(0.0);
+        // Room for one line of 12 points.
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 18.0)) };
+        t.runs = vec![TextRun { text: text.into(), style: CharStyle::default(), inline: None }];
+        assert_eq!(layout(db, &t).lines.len(), 1, "{text:?}");
+        let mut d = Document::new(200.0, 100.0);
+        let id = d.alloc_id();
+        d.text_shown.insert(id, shown);
+        let mut n = Node::new(id, NodeKind::Text(Box::new(t)));
+        let found = hiding_shown_text(db, &d, [&n]);
+        n.visible = false;
+        assert!(hiding_shown_text(db, &d, [&n]).is_empty(), "hidden type isn't counted");
+        assert!(found.is_empty() || found == [id]);
+        !found.is_empty()
+    };
+    use ShownText::{Characters, Lines};
+    for (text, shown, hidden) in [
+        ("First\nSecond", Lines(2), true),
+        ("First\nSecond", Lines(1), false),
+        ("First\n   ", Lines(2), false),
+        ("First\n\n \u{3000}", Lines(3), false),
+        ("First", Lines(1), false),
+        ("First\nSecond", Characters(12), true),
+        ("First\nSecond", Characters(6), false),
+        ("First\n   Second", Characters(9), false),
+    ] {
+        assert_eq!(hides(text, shown), hidden, "{text:?} {shown:?}");
+    }
+    assert_eq!(hidden_text_note(0), None);
+}
+
 /// A frame that keeps the lines its file laid its text out in takes the share of a story that it
 /// shows once it is composed, not the longer one its file's lines would end at.
 #[test]

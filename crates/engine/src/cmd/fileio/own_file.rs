@@ -29,6 +29,8 @@ pub struct OwnFile {
     /// The file with `stamp` can hold other contents than those of `digest`, which decides when the file
     /// can be read.
     unverified: bool,
+    /// Without a `digest`, a file with another change time counts as changed ([`Self::by_change_time`]).
+    by_change_time: bool,
 }
 
 /// The stamp of the file at `path` now, also where automation may not read. `None` when no file is there.
@@ -57,9 +59,22 @@ pub(crate) enum Before {
 }
 
 impl OwnFile {
+    /// The version at `path` with `stamp` and contents with the SHA-256 `digest`.
+    fn version(path: &str, stamp: Option<SourceStamp>, digest: Option<[u8; 32]>) -> Self {
+        Self { path: path.to_string(), stamp, digest, unverified: false, by_change_time: false }
+    }
+
     /// The version at `path` now, whose contents aren't read. `None` when no file is there.
     pub fn now(path: &str) -> Option<Self> {
-        Some(Self { path: path.to_string(), stamp: Some(current(path)?), digest: None, unverified: false })
+        Some(Self::version(path, Some(current(path)?), None))
+    }
+
+    /// This version for a save that reads the file again when it finds another one there. While the contents of
+    /// this version aren't known, a file with another change time counts as changed, also when it has the same
+    /// size and time. On Unix every write and every change of the metadata sets that time.
+    #[must_use]
+    pub fn by_change_time(self) -> Self {
+        Self { by_change_time: true, ..self }
     }
 
     /// [`Self::now`] with the contents, when they may be read: a later version with the same size and time is
@@ -70,7 +85,7 @@ impl OwnFile {
 
     /// Records that the file at `path` changed during the read.
     pub(crate) fn changed_during_read(path: &str) -> Self {
-        Self { path: path.to_string(), stamp: None, digest: None, unverified: false }
+        Self::version(path, None, None)
     }
 
     /// The version at `path` that was read when it had `stamp`.
@@ -85,7 +100,7 @@ impl OwnFile {
         if current(path).is_none_or(|now| now != stamp || now.id != stamp.id) {
             return Self::changed_during_read(path);
         }
-        Self { path: path.to_string(), stamp: Some(stamp), digest, unverified: false }
+        Self::version(path, Some(stamp), digest)
     }
 
     /// The SHA-256 of the file on disk `input`, which [`Self::given`] takes. It is taken before a document is
@@ -139,7 +154,7 @@ impl OwnFile {
     /// The version at `path` that a write left, with the `size` and time (`modified`) of the file
     /// written and the SHA-256 of the bytes written, when it is known.
     pub fn written(path: &str, size: u64, modified: Option<SystemTime>, digest: Option<[u8; 32]>) -> Self {
-        Self { path: path.to_string(), stamp: Some(SourceStamp::new(size, modified)), digest, unverified: false }
+        Self::version(path, Some(SourceStamp::new(size, modified)), digest)
     }
 
     /// The version at `path` that a write of bytes with the SHA-256 `digest` just left. `None` when no
@@ -147,7 +162,7 @@ impl OwnFile {
     pub fn just_written(path: &str, digest: [u8; 32]) -> Option<Self> {
         // Another program may have replaced the file already: only the contents tell.
         let stamp = SourceStamp { id: None, ..current(path)? };
-        Some(Self { path: path.to_string(), stamp: Some(stamp), digest: Some(digest), unverified: false })
+        Some(Self::version(path, Some(stamp), Some(digest)))
     }
 
     /// The path of the file, as the document names it.
@@ -212,10 +227,9 @@ impl OwnFile {
                 return true;
             }
         }
-        // The contents are not known: another file has another device or inode.
-        let other_file =
-            now.id.zip(stamp.id).is_some_and(|([device, inode, ..], [was_device, was_inode, ..])| (device, inode) != (was_device, was_inode));
-        now != stamp || other_file
+        // The contents are not known: another file has another device or inode, the first two numbers of its id.
+        let other_id = |(now, was): ([u64; 4], [u64; 4])| if self.by_change_time { now != was } else { now[..2] != was[..2] };
+        now != stamp || now.id.zip(stamp.id).is_some_and(other_id)
     }
 }
 
@@ -382,16 +396,21 @@ pub fn comparing_own_file<T>(file: Option<OwnFile>, path: &str, write: impl FnOn
     (out, WRITING.take().filter(|writing| writing.written).map(|writing| writing.file))
 }
 
-/// Writes `bytes` to the file at `path` atomically (a temporary file renamed over it: a failed write never
-/// damages the file it replaces), for the apps' own writers too. Under [`comparing_own_file`] it keeps a
-/// version that another program wrote.
+/// Writes and flushes `bytes` to a temporary file before renaming it over `path`. A failure while writing
+/// or flushing the temporary file leaves the original file unchanged. Where a rename is unavailable, the
+/// writer copies the content into the destination itself. A failed copy can leave the destination cut short.
+/// The writer keeps both versions on disk, beside the destination when possible, and names them in the error.
+/// This also applies to the apps' own writers. The writer leaves a read-only file as it is
+/// ([`super::refuse_read_only`]). Under [`comparing_own_file`] it keeps a version that another program wrote.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = path.to_string_lossy();
-    if !may_replace(&name).map_err(std::io::Error::other)? {
-        return vectorcraft_format::write_atomic(path, bytes);
+    if may_replace(&name).map_err(std::io::Error::other)? {
+        return super::write_file_with(&name, &mut |w| w.write_all(bytes)).map_err(std::io::Error::other);
     }
-    super::write_file_with(&name, &mut |w| w.write_all(bytes)).map_err(std::io::Error::other)
+    let writable = || super::access::refuse_read_only_file(&name, path).map_err(std::io::Error::other);
+    writable()?;
+    vectorcraft_format::write_atomic_with_check(path, |f| std::io::Write::write_all(f, bytes), writable)
 }
 
 /// The last `check` of a write, whose path leads or led to the document's own file when `own`
@@ -462,16 +481,20 @@ pub(crate) fn will_write_beside<'a>(paths: impl IntoIterator<Item = &'a str>) {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn will_write_beside<'a>(_: impl IntoIterator<Item = &'a str>) {}
 
-/// Refuses to write the files at `paths`, before the first of them is written, when one of them leads to the
-/// file of [`over_own_file_at`] and another program changed it ([`may_replace`]).
+/// Refuses to write the files at `paths`, before the first of them is written, when one of them is read-only
+/// ([`super::refuse_read_only`]), or leads to the file of [`over_own_file_at`] and another program changed it
+/// ([`may_replace`]).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn check_own_file_among<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
-    paths.into_iter().try_for_each(|path| may_replace(path).map(drop))
+pub(crate) fn check_replaceable<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    paths.into_iter().try_for_each(|path| {
+        super::refuse_read_only(path)?;
+        may_replace(path).map(drop)
+    })
 }
 
 /// The web replaces no files.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn check_own_file_among<'a>(_: impl IntoIterator<Item = &'a str>) -> Result<()> {
+pub(crate) fn check_replaceable<'a>(_: impl IntoIterator<Item = &'a str>) -> Result<()> {
     Ok(())
 }
 
@@ -521,9 +544,7 @@ pub(super) fn replaced(path: &str, metadata: &std::fs::Metadata, digest: [u8; 32
         writing.forget(path);
         let copied = std::mem::take(&mut writing.copied);
         if writing.file.is_at(path) {
-            writing.file.stamp = Some(SourceStamp::of(metadata));
-            writing.file.digest = Some(digest);
-            writing.file.unverified = copied;
+            writing.file = OwnFile { unverified: copied, ..OwnFile::version(&writing.file.path, Some(SourceStamp::of(metadata)), Some(digest)) };
             writing.written = true;
         }
     });
@@ -624,6 +645,31 @@ mod tests {
         let modified = std::fs::metadata(path)?.modified()?;
         std::fs::write(path, bytes)?;
         std::fs::File::options().write(true).open(path)?.set_modified(modified)
+    }
+
+    /// An edit in place that keeps the size and the time counts as a change for a version whose contents are known,
+    /// and by its change time for a save that compares the contents again. For that save another change of the
+    /// metadata counts too.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_that_keeps_the_time_is_told_by_the_change_time() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let folder = vectorcraft_testkit::TempDir::new("own-file-change-time");
+        let path = folder.join("own.svg").to_string_lossy().into_owned();
+        std::fs::write(&path, b"older").unwrap();
+        let file = OwnFile::now(&path).unwrap();
+        let versions = [file.clone(), file.by_change_time(), OwnFile::now_with_contents(&path).unwrap().by_change_time()];
+        let changed = || versions.each_ref().map(OwnFile::changed);
+        let until_change_time_moves = |change: &dyn Fn()| vectorcraft_testkit::edit_until_change_time_moves(std::path::Path::new(&path), change);
+        assert_eq!(changed(), [false, false, false]);
+        assert!(
+            until_change_time_moves(&|| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap()),
+            "the file system gives a changed file another change time"
+        );
+        assert_eq!(changed(), [false, true, false], "only the metadata changed");
+        assert!(until_change_time_moves(&|| edit_in_place(&path, b"newer").unwrap()), "the file system gives a changed file another change time");
+        assert_eq!(changed(), [false, true, true], "the contents changed");
     }
 
     /// Another program edits a file in place while it is decoded, past the first bytes that the open holds, and

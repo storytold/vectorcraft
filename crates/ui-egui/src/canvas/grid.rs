@@ -31,8 +31,11 @@ pub(super) fn document_grid(app: &VectorcraftApp, st: &vectorcraft_engine::DocSt
     let prefs = &app.session.prefs;
     let (line, color) = grid_look(prefs);
     let spacing = st.doc.grid.spacing;
-    let grid =
-        CanvasGrid::new("Grid").spacing((spacing, spacing).into()).subdivisions(st.doc.grid.subdivisions).color(DataColor::new(color)).line(line);
+    let grid = CanvasGrid::new(tl!("Grid"))
+        .spacing((spacing, spacing).into())
+        .subdivisions(st.doc.grid.subdivisions)
+        .color(DataColor::new(color))
+        .line(line);
     Some((grid, prefs.grids_in_back))
 }
 
@@ -52,7 +55,7 @@ pub(super) fn pixel_grid(app: &VectorcraftApp, print: Option<f64>) -> Option<Can
         return None;
     }
     let min_zoom = PIXEL_GRID_ZOOM * crate::state::zoom_baseline(print);
-    Some(CanvasGrid::new("Pixel grid").spacing((1.0, 1.0).into()).subdivisions(1).color(DataColor::new(PIXEL_GRID)).min_zoom(min_zoom))
+    Some(CanvasGrid::new(tl!("Pixel grid")).spacing((1.0, 1.0).into()).subdivisions(1).color(DataColor::new(PIXEL_GRID)).min_zoom(min_zoom))
 }
 
 /// A `#rrggbb` colour preference, `fallback` when it doesn't parse.

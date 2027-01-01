@@ -66,6 +66,15 @@ pub(crate) fn saving(app: &VectorcraftApp, uid: u64) -> bool {
     app.autosave.saving.contains(&uid)
 }
 
+/// Document `uid`'s save compares its file again, because another version is there than the one it compared first. What
+/// would have canceled its automatic save then, if it is one, cancels it now too ([`overtaken`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn compares_again(app: &mut VectorcraftApp, uid: u64) {
+    if saving(app, uid) && !app.autosave.started.contains(&uid) {
+        app.autosave.started.push(uid);
+    }
+}
+
 /// Document `uid`'s save was canceled before it wrote: its automatic save, if it was one, has ended. A later save
 /// is not taken for it.
 #[cfg(not(target_arch = "wasm32"))]
