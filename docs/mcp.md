@@ -4382,9 +4382,10 @@ groups on a path (Objects on Path), VectorCraft opens it as an Objects on Path g
 there. A sublayer's group that is itself an object on a path stays a group. A layer with Crop Marks keeps its opacity,
 blend mode, isolation, knockout and opacity mask, and its marks open as lines in the layer. A layer that is itself 8 or
 more levels deep in opacity masks, symbols, live objects and pattern tiles loses its opacity mask in the editing data,
-with a warning: opacity masks on objects and on layers are kept 8 deep. The art of a symbol instance, an inline graphic
-or a live object that is itself 8 or more levels deep, brush art counted too, is left out of the editing data, with a
-warning. Layers in the art of an opacity mask open as layers.
+with a warning: opacity masks on objects and on layers are kept 8 deep. The art of a symbol instance that can't stay live
+(an isolated one, for example), of an inline graphic or of a live object is left out of the editing data, with a warning,
+when that object is itself 8 or more levels deep, brush art counted too. Layers in the art of an opacity mask open as
+layers.
 
 The editing copy of a CMYK document, in a PDF-compatible `.ai` file and in an EPS with `editableEps`, stores RGB and Lab colors in
 CMYK, converted through the document's color settings: fills and strokes, type, gradient stops, mesh points and the colors of
@@ -28125,7 +28126,9 @@ size, and `landscape` is given when the orientation was changed. A paper that th
 not on the job's. Setup… in the Print dialog sets Size to the paper chosen (the printer's paper of that size, else a built-in
 one, else Custom with its Width and Height; a custom size takes a paper only when each side is within 0.15 pt) and Orientation to the orientation chosen, with Auto-Rotate off; while a PPD
 supplies the paper sizes, or when Custom can't have the size (a side under 3 or over 14,400 pt), Size stays as it is. `file.print` with params does not take them from the driver, and the answer does not fit its `settings` as it is. For
-`width` and `height`, give both in `settings` with `media: "custom"` (each side 3 to 14,400 pt). For `landscape`, give
+`width` and `height`, give both in `settings` with `media: "custom"` (each side 3 to 14,400 pt). With a PPD, also one from
+the document or the preset, the job prints on the PPD's page size instead: name the matching size in `ppd.pageSize`, or give
+`ppd: {path: ""}` to print without the PPD. For `landscape`, give
 `orientation: "landscape"` when it is true and `orientation: "portrait"` when it is false, each with `autoRotate: false`:
 with Auto-Rotate on, as by default, a job does not use `orientation`. A `printer` that is
 not an installed printer is an error. A driver without such a dialog opens the printer's preferences instead, and once they open the
