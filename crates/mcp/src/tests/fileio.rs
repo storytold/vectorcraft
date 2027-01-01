@@ -669,6 +669,17 @@ fn save_file_and_export_replace_a_file_that_opened_with_losses_when_told_to() {
     assert!(dir.file("new.svg").exists(), "the longest list is accepted");
 }
 
+/// The schemas of `save_file` and `export` allow each kind of `acknowledgeLoss` that the tool takes.
+#[test]
+fn the_schemas_allow_every_answer_to_a_loss() {
+    let tools = tool_definitions();
+    for (tool, kinds) in [("save_file", &["boolean", "array", "null"][..]), ("export", &["boolean", "null"])] {
+        let schema = &tools.iter().find(|t| t["name"] == tool).unwrap()["inputSchema"]["properties"]["acknowledgeLoss"];
+        let allowed: Vec<_> = schema["anyOf"].as_array().unwrap().iter().map(|kind| kind["type"].as_str().unwrap()).collect();
+        assert_eq!(allowed, kinds, "{tool}: {schema}");
+    }
+}
+
 /// `export` passes `acknowledgeLoss` on for a raster format and for a selection too.
 #[test]
 fn export_passes_acknowledge_loss_for_rasters_and_selections() {

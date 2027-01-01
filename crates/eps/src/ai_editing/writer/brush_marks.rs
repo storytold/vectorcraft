@@ -403,6 +403,31 @@ mod tests {
         }
     }
 
+    /// A symbol whose art holds an isolated instance too deep to be written is written live. Where it can't
+    /// be, the rest of its art stays, with a warning.
+    #[test]
+    fn a_marked_symbol_with_art_nested_too_deep_is_written_live() {
+        let mut doc = pairs();
+        let mut inner = instance("Dot");
+        inner.isolate = true;
+        let art = Node::group(NodeId(0), vec![doc.symbols[0].art.clone(), Arc::new(inner)]);
+        doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
+        for isolate in [false, true] {
+            let mut piece = instance("Outer");
+            piece.isolate = isolate;
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            w.brush_marks = BrushMarks { overprint: true, live_symbols: false };
+            (w.copied, w.nest, w.drawn) = (1, MAX_NEST - 1, 1);
+            w.node(&piece);
+            assert_eq!(w.body.matches("/SymbolInstance :").count(), usize::from(!isolate), "isolated {isolate}: {}", w.body);
+            assert_eq!(w.body.lines().filter(|line| *line == "1 O").count(), usize::from(isolate), "isolated {isolate}: {}", w.body);
+            assert_eq!(w.symbols_left_out, usize::from(isolate), "isolated {isolate}");
+            let warned = |warning: &str| w.warnings.iter().any(|x| x == warning);
+            let told = (warned(super::super::DEEP_ART), warned(BRUSH_SYMBOLS_KNOCK_OUT));
+            assert_eq!(told, (isolate, !isolate), "isolated {isolate}: {:?}", w.warnings);
+        }
+    }
+
     /// An instance in overprinting brush art that is nested too deep to be written as its art stays live,
     /// with a warning.
     #[test]

@@ -4327,8 +4327,9 @@ groups on a path (Objects on Path), VectorCraft opens it as an Objects on Path g
 there. A sublayer's group that is itself an object on a path stays a group. A layer with Crop Marks keeps its opacity,
 blend mode, isolation, knockout and opacity mask, and its marks open as lines in the layer. A layer that is itself 8 or
 more levels deep in opacity masks, symbols, live objects and pattern tiles loses its opacity mask in the editing data,
-with a warning: opacity masks on objects and on layers are kept 8 deep. Layers in the art of an opacity mask open as
-layers.
+with a warning: opacity masks on objects and on layers are kept 8 deep. The art of a symbol instance, an inline graphic
+or a live object that is itself 8 or more levels deep, brush art counted too, is left out of the editing data, with a
+warning. Layers in the art of an opacity mask open as layers.
 
 The editing copy of a CMYK document, in a PDF-compatible `.ai` file and in an EPS with `editableEps`, stores RGB and Lab colors in
 CMYK, converted through the document's color settings: fills and strokes, type, gradient stops, mesh points and the colors of
@@ -6544,9 +6545,13 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   `#target` line without a value, a value of more than 4,096 bytes, or a value whose opening quote is not closed. The
   check reads a line's value by the rules of a run, listed below with the preprocessor lines.
   `misplacedEngine` is a `#targetengine` or `#engine` line after the script's
-  code or an `#include` line, or in an included file, and `repeatedEngine` is a second one. An engine line in the
-  wrong place is listed once, and its name is not checked. A `#engine` line inside braces is listed as newer syntax,
-  since a class may have a private member with that name.
+  code or an `#include` line, or in an included file, and `repeatedEngine` is a second one in the script. An engine
+  line is listed once, with the first of these codes that fits: `refusedDirective` when the opening quote of its value
+  is not closed or the value has more than 4,096 bytes; `misplacedEngine` in an included file; `repeatedEngine` for a
+  second engine line in the script, also after code and also when the first one is refused; `misplacedEngine` after code
+  or an `#include` line; and `refusedDirective` for its name. So the name of an engine line in the wrong place is not
+  checked. A `#engine` line inside braces is listed as newer syntax, since a class may have a private member with that
+  name.
 
 Each entry of `targets`, `directives`, `includes` and `problems` has the `line` it is on (a problem with the whole
 text has none) and, when it is in an included file, that file's path as `file`. `features`, `menuCommands.strings`
@@ -27888,7 +27893,10 @@ upright paper in points and are given when a paper of another size was chosen, `
 size, and `landscape` is given when the orientation was changed. A paper that the driver gives no size for is left out. It answers null when neither is given, and for the dialogs of macOS and Linux. The driver's dialog opens on the driver's default paper,
 not on the job's. Setup… in the Print dialog sets Size to the paper chosen (the printer's paper of that size, else a built-in
 one, else Custom with its Width and Height; a custom size takes a paper only when each side is within 0.15 pt) and Orientation to the orientation chosen, with Auto-Rotate off; while a PPD
-supplies the paper sizes, or when Custom can't have the size (a side under 3 or over 14,400 pt), Size stays as it is. `file.print` with params does not take them: pass them in its `settings`. A `printer` that is
+supplies the paper sizes, or when Custom can't have the size (a side under 3 or over 14,400 pt), Size stays as it is. `file.print` with params does not take them from the driver, and the answer does not fit its `settings` as it is. For
+`width` and `height`, give both in `settings` with `media: "custom"` (each side 3 to 14,400 pt). For `landscape`, give
+`orientation: "landscape"` when it is true and `orientation: "portrait"` when it is false, each with `autoRotate: false`:
+with Auto-Rotate on, as by default, a job does not use `orientation`. A `printer` that is
 not an installed printer is an error. A driver without such a dialog opens the printer's preferences instead, and once they open the
 settings kept for that printer are dropped. When the printer's preferences do not start and the system's printer settings open
 instead, the settings kept for that printer stay. While any printer's driver is still being asked for its paper sizes, the command

@@ -554,7 +554,9 @@ fn glyphs_that_stroke_with_the_external_pattern_of_their_text_warn() {
     let font = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.1 0 0 0.1 0 0] \
         /FirstChar 97 /LastChar 102 /Widths [10 10 10 10 10 10] /Encoding << /Differences [97 /line /square /red /shape /form /nested] >> \
         /CharProcs << /line 7 0 R /square 8 0 R /red 9 0 R /shape 10 0 R /form 11 0 R /nested 12 0 R >> \
-        /Resources << /Font << /T 6 0 R >> /XObject << /Line 13 0 R >> >> >>";
+        /Resources << /Font << /U 14 0 R >> /XObject << /Line 13 0 R >> >> >>";
+    let inner_font = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.1 0 0 0.1 0 0] \
+        /FirstChar 97 /LastChar 97 /Widths [10] /Encoding << /Differences [97 /line] >> /CharProcs << /line 7 0 R >> >>";
     let extra = [
         stream(EXTERNAL_TILE, b""),
         font.as_bytes().to_vec(),
@@ -563,8 +565,9 @@ fn glyphs_that_stroke_with_the_external_pattern_of_their_text_warn() {
         stream("", b"10 0 d0 1 0 0 RG 0 0 m 10 10 l S"),
         stream("", b"10 0 0 0 10 10 d1 0 0 m 10 10 l S"),
         stream("", b"10 0 d0 /Line Do"),
-        stream("", b"10 0 d0 BT /T 5 Tf (a) Tj ET"),
+        stream("", b"10 0 d0 BT /U 5 Tf (a) Tj ET"),
         stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", b"0 0 m 10 10 l S"),
+        inner_font.as_bytes().to_vec(),
     ];
     let pattern = "/Pattern CS /Tile SCN";
     for (before, glyphs, warned) in [
