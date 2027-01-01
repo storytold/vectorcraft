@@ -8,6 +8,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData};
 use vectorcraft_color::{BlendMode, Gradient};
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
+use vectorcraft_doc::pattern::{MAX_TILE_WORK, art_size};
 use vectorcraft_doc::placed_document::{BrushOwners, PlacedBrushIdentity};
 use vectorcraft_doc::{Appearance, Document, Effect, Knockout, Node, NodeId, NodeKind, ObjectAttributes, ShapeMode};
 pub use vectorcraft_engine_art::outlines::{node_path, text_outline};
@@ -334,16 +335,18 @@ pub fn stroke_brush<'a>(
 
 /// Replaces the type in `n`, art that a brush draws, whose fills and strokes are to darken one by one
 /// ([`vectorcraft_doc::CharStyle::outlines_darken`]) with its outlines. They have the blend modes of these
-/// paints, which live type has no place for. Type that clips, and type that gives no outlines, stays as it is.
-fn outline_darkened_type(d: &Document, n: &mut Node) {
+/// paints, which live type has no place for. Type that clips, and type that gives no outlines, stays as it is, and so
+/// does all type once `left` is 0. The objects and points of the outlines come off it ([`art_size`]).
+fn outline_darkened_type(d: &Document, n: &mut Node, left: &mut usize) {
     if let NodeKind::Text(t) = &n.kind {
-        let darkens = t.runs.iter().any(|run| run.style.outlines_darken) && !n.is_clipping_path();
+        let darkens = *left > 0 && t.runs.iter().any(|run| run.style.outlines_darken) && !n.is_clipping_path();
         if darkens && let Some(outlines) = outlined_text_as_drawn(d, n, false) {
+            *left = left.saturating_sub(art_size(&outlines));
             *n = outlines;
         }
     } else if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
         for child in children {
-            outline_darkened_type(d, Arc::make_mut(child));
+            outline_darkened_type(d, Arc::make_mut(child), left);
         }
     }
 }
@@ -371,7 +374,8 @@ pub fn outlined_stroke(
         }
         let (mut pieces, blend) = drawn_brush_pieces(d, &b, &path.to_bezpath(), &st, d.brush_plate.as_ref(), Default::default(), &mut budget);
         if st.darkened {
-            pieces.iter_mut().for_each(|piece| outline_darkened_type(d, piece));
+            let mut left = MAX_TILE_WORK;
+            pieces.iter_mut().for_each(|piece| outline_darkened_type(d, piece, &mut left));
         }
         let art = match pieces.len() {
             0 => return Ok(None),
@@ -1094,6 +1098,23 @@ mod tests {
         let mut blends = vec![];
         darkened(&black).walk(&mut |n| blends.extend(matches!(n.kind, NodeKind::Text(_)).then_some(n.blend)));
         assert!(!blends.is_empty() && blends.iter().all(|blend| *blend == BlendMode::Darken), "{blends:?}");
+    }
+
+    /// Type whose paints darken one by one becomes outlines until these hold as many objects and points as the limit
+    /// allows. The type after that stays live.
+    #[test]
+    fn type_past_the_limit_on_outlines_stays_live() {
+        let letter = |x: f64| {
+            let style = CharStyle { outlines_darken: true, ..Default::default() };
+            Arc::new(Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 10.0), "H", style)))))
+        };
+        for (limit, live) in [(0, [true, true]), (1, [false, true]), (MAX_TILE_WORK, [false, false])] {
+            let (mut art, mut left) = (Node::group(NodeId(0), vec![letter(0.0), letter(20.0)]), limit);
+            outline_darkened_type(&Document::new(100.0, 100.0), &mut art, &mut left);
+            let is_type: Vec<bool> = art.children().unwrap().iter().map(|n| matches!(n.kind, NodeKind::Text(_))).collect();
+            assert_eq!(is_type, live, "room for {limit} objects and points");
+            assert_eq!(left == 0, limit < 2, "room for {limit} objects and points leaves {left}");
+        }
     }
 
     /// On a print plate, the brushed strokes that one run of the flattener outlines share the limit on what
