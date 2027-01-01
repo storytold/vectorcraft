@@ -2942,18 +2942,15 @@ impl Renderer {
         // The outline cuts the pieces before they are added, as a clip does in
         // [`Self::group_offscreen`].
         let added = layer(self, ctx, None, Compose::Plus);
-        let cut = shown.map(|shown| {
-            let mut taken = layer(self, ctx, Some(shown), Compose::SrcOver);
-            // Without clip paths, the layers of a piece cover only its own pixels.
-            self.take_clip_paths(ctx, 0, &mut taken);
-            taken
-        });
+        let cut = shown.map(|shown| layer(self, ctx, Some(shown), Compose::SrcOver));
         self.nested += 1;
         let outer = std::mem::replace(&mut self.in_warp_run, true);
         for piece in &pieces {
+            // A clip path left on `ctx` has no edge in the pixels that the outline shows.
+            let cover = if cut.is_some() || self.clip_paths.is_empty() { self.piece_cover(ctx, f, piece) } else { None };
             let made = self.made_art();
-            self.knockout_pass(ctx, f, piece, Compose::DestOut);
-            self.drawing_again(made, |r| r.knockout_pass(ctx, f, piece, Compose::Plus));
+            self.knockout_pass_in(ctx, f, piece, Compose::DestOut, cover.as_ref());
+            self.drawing_again(made, |r| r.knockout_pass_in(ctx, f, piece, Compose::Plus, cover.as_ref()));
         }
         self.in_warp_run = outer;
         self.nested -= 1;

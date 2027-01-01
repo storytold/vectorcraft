@@ -3,6 +3,7 @@
 //! the clip, as it does where the clip cuts the finished art.
 
 use super::meshwarp::png_of;
+use crate::group::{CLIPS_PUSHED_AGAIN, PIECE_LAYERS};
 use crate::*;
 use craft_geom::{PathData, Point, SubPath, shapes};
 use serde_json::{Value, json};
@@ -94,6 +95,15 @@ fn distorted(d: &mut Document, alpha: u8) -> Node {
     n
 }
 
+/// A layer that holds `n` and whose Preview is off.
+fn outlined(d: &mut Document, n: Node) -> Node {
+    let mut layer = Node::layer(d.alloc_id(), "Outlined", LayerColor::Preset(0));
+    let NodeKind::Layer { children, preview, .. } = &mut layer.kind else { panic!("a layer") };
+    children.push(Arc::new(n));
+    *preview = false;
+    layer
+}
+
 /// `n` with the effect `id`.
 fn with_effect(mut n: Node, id: &str, params: Value) -> Node {
     n.appearance.effects.push(Effect { id: id.into(), params, visible: true });
@@ -113,12 +123,8 @@ fn an_object_fades_once_along_the_edge_of_a_clip() {
         ("a distorted image", |d, _| distorted(d, 255)),
         ("a distorted image that is partly transparent", |d, _| distorted(d, 160)),
         ("a distorted image in a layer whose Preview is off", |d, _| {
-            let image = Arc::new(distorted(d, 255));
-            let mut layer = Node::layer(d.alloc_id(), "Outlined", LayerColor::Preset(0));
-            let NodeKind::Layer { children, preview, .. } = &mut layer.kind else { panic!("a layer") };
-            children.push(image);
-            *preview = false;
-            layer
+            let image = distorted(d, 255);
+            outlined(d, image)
         }),
         ("a clip group", |d, _| clipped_square(d)),
         ("a clip group in a clip group", |d, blend| {
@@ -172,6 +178,35 @@ fn an_object_fades_once_along_the_edge_of_a_clip() {
             let [each, finished] = [BlendMode::Multiply, BlendMode::Normal].map(|blend| render(&page(art, blend, CIRCLE), view, threads));
             let (most, at) = most_apart(&each, &finished);
             assert!(most <= 6, "{what}, {threads} threads, {view:?}: {most} levels apart at {at:?}");
+        }
+    }
+}
+
+/// A distorted image takes a clip path off its context, and pushes it again, only where an edge of the clip runs through
+/// the image on the page. The layers of its pieces cover the pieces alone in each case.
+#[test]
+fn a_distorted_image_leaves_a_clip_path_without_an_edge_in_it_on_the_context() {
+    let rows: [(&str, Art); _] = [
+        ("in the preview", |d, _| distorted(d, 255)),
+        ("in a layer whose Preview is off", |d, _| {
+            let image = distorted(d, 255);
+            outlined(d, image)
+        }),
+    ];
+    for (what, art) in rows {
+        for (edge, clip, pushes) in [
+            ("around the image", AROUND, false),
+            ("through the image beside the page", Rect::new(-10.0, -100.0, 210.0, 200.0), false),
+            ("through the image on the page", CIRCLE, true),
+        ] {
+            PIECE_LAYERS.with_borrow_mut(Vec::clear);
+            CLIPS_PUSHED_AGAIN.set(0);
+            render(&page(art, BlendMode::Multiply, clip), Affine::IDENTITY, 0);
+            let pushed = CLIPS_PUSHED_AGAIN.get();
+            assert_eq!(pushed > 0, pushes, "{what}, the edge of the clip {edge}: {pushed} clip paths pushed again");
+            let areas = PIECE_LAYERS.with_borrow(Vec::clone);
+            let (covered, whole) = (areas.iter().sum::<f64>(), 100.0 * 100.0 * areas.len() as f64);
+            assert!(covered > 0.0 && covered < 0.5 * whole, "{what}, the edge of the clip {edge}: {covered} pixels in {} layers", areas.len());
         }
     }
 }

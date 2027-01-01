@@ -120,9 +120,7 @@ impl Renderer {
         {
             // The pieces along the edges reach past the corners: the corners clip them.
             ctx.set_transform(f.view);
-            let mut taken = self.push_clipped_layer(ctx, Some((edge, FillRule::NonZero)), BlendMode::default(), 1.0);
-            // Without clip paths, the layers of a piece cover only its own pixels.
-            self.take_clip_paths(ctx, 0, &mut taken);
+            let taken = self.push_clipped_layer(ctx, Some((edge, FillRule::NonZero)), BlendMode::default(), 1.0);
             let pieces = vectorcraft_doc::image_quad::distorted_pieces(&art);
             let read = self.read_warp_tiles(f, pieces, true);
             let outer = std::mem::replace(&mut self.in_warp_piece, true);
@@ -139,6 +137,7 @@ impl Renderer {
                         continue;
                     }
                 }
+                // A clip path left on `ctx` has no edge in the pixels inside the corners.
                 let cover = self.pixels_over(ctx, f, &region.0);
                 crate::group::push_piece_layer(ctx, cover.as_ref(), Compose::DestOut);
                 ctx.set_transform(f.view);

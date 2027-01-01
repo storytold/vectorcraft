@@ -473,9 +473,10 @@ impl Renderer {
     /// `ctx`'s transform, or everywhere without one. [`Self::pop_clipped_layer`] closes it.
     ///
     /// The clip paths of the drawing point cut the layer's own clip, and they cut each object drawn in the layer as
-    /// well. The first one that may have an edge in the pixels of `clip` and those pushed after it are taken off `ctx`
-    /// for the content, so that what the layer shows fades once along that edge. The clip paths below it stay on `ctx`:
-    /// each shows all or nothing of a pixel there, so cutting twice gives what cutting once gives.
+    /// well. The first one that may have an edge in the pixels of `clip` on `ctx` and those pushed after it are taken
+    /// off `ctx` for the content, so that what the layer shows fades once along that edge. The clip paths below it stay
+    /// on `ctx`: each shows all or nothing of a pixel there, so cutting twice gives what cutting once gives. In a filter
+    /// layer the pixels of `clip` beside `ctx` count as well.
     pub(crate) fn push_clipped_layer(
         &mut self,
         ctx: &mut RenderContext,
@@ -490,9 +491,18 @@ impl Renderer {
         let mut taken = TakenClips(vec![]);
         if let Some((path, _)) = clip
             && !self.clip_paths.is_empty()
-            && let Some(first) = self.first_clip_near(ctx.transform().transform_rect_bbox(path.control_box()))
         {
-            self.take_clip_paths(ctx, first, &mut taken);
+            let mut area = ctx.transform().transform_rect_bbox(path.control_box());
+            // A filter layer can read pixels outside the context.
+            if !self.held.filter_layer {
+                area = area.intersect(Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height())));
+            }
+            if let Some(first) = self.first_clip_near(area) {
+                taken.0 = self.clip_paths.split_off(first);
+                for _ in &taken.0 {
+                    ctx.pop_clip_path();
+                }
+            }
         }
         taken
     }
@@ -509,18 +519,6 @@ impl Renderer {
         self.first_clip_near(area).is_some()
     }
 
-    /// Take the clip paths of the drawing point from index `first` on off `ctx`, for the content of an open layer whose
-    /// clip paths `taken` holds ([`Self::push_clipped_layer`]).
-    pub(crate) fn take_clip_paths(&mut self, ctx: &mut RenderContext, first: usize, taken: &mut TakenClips) {
-        let mut clips = self.clip_paths.split_off(first);
-        for _ in &clips {
-            ctx.pop_clip_path();
-        }
-        // Those that `taken` holds were pushed after these.
-        clips.append(&mut taken.0);
-        taken.0 = clips;
-    }
-
     /// Close the layer that [`Self::push_clipped_layer`] opened and push the clip paths it took again. `ctx` keeps its
     /// transform and its fill rule.
     pub(crate) fn pop_clipped_layer(&mut self, ctx: &mut RenderContext, mut taken: TakenClips) {
@@ -529,6 +527,8 @@ impl Renderer {
             return;
         }
         let (transform, rule) = (*ctx.transform(), *ctx.fill_rule());
+        #[cfg(test)]
+        CLIPS_PUSHED_AGAIN.set(CLIPS_PUSHED_AGAIN.get() + taken.0.len());
         push_clips(ctx, &taken.0);
         self.clip_paths.append(&mut taken.0);
         ctx.set_transform(transform);
@@ -713,14 +713,16 @@ impl Renderer {
     }
 
     /// Return a pixel-aligned cover for a layer that draws only the art inside `path`.
-    /// Return no cover when the path is off the context or an active clip path would fade the art's edge twice.
+    /// Return no cover when the path is off the context.
+    /// The caller makes sure that no clip path on `ctx` has an edge in a pixel that shows of the layer: it would fade
+    /// the art twice there.
     /// An open filter layer uses a padded source viewport, so a cover clamped to the scene would cut its source.
     pub(crate) fn pixels_over(&self, ctx: &RenderContext, f: &Frame, path: &BezPath) -> Option<BezPath> {
         #[cfg(test)]
         if WHOLE_LAYERS.get() {
             return None;
         }
-        if self.held.filter_layer || !self.clip_paths.is_empty() {
+        if self.held.filter_layer {
             return None;
         }
         pixels_of(ctx, f, path.bounding_box())
@@ -741,11 +743,22 @@ impl Renderer {
     /// (`DestOut` erases what the elements below drew there, `SrcOver` draws the shape), or as
     /// itself (`Plus` adds it).
     pub(crate) fn knockout_pass(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, compose: Compose) {
-        // The layer of a piece that paints nothing outside its outline covers the piece alone: a
-        // warped image has thousands of them.
+        // A clip path of the drawing point can have an edge in the pixels of `c`.
+        let cover = if self.clip_paths.is_empty() { self.piece_cover(ctx, f, c) } else { None };
+        self.knockout_pass_in(ctx, f, c, compose, cover.as_ref());
+    }
+
+    /// The cover ([`Self::pixels_over`]) of the layers of `c`, a piece of a warped image that paints nothing outside
+    /// its outline. A warped image has thousands of them. `None` for other elements. The caller makes sure of what
+    /// [`Self::pixels_over`] says about clip paths.
+    pub(crate) fn piece_cover(&mut self, ctx: &RenderContext, f: &Frame, c: &Arc<Node>) -> Option<BezPath> {
         let outline = c.knockout_outline().filter(|o| crate::live::painted_straight(c) && paints_inside(o));
-        let cover = outline.and_then(|o| self.clip_of(f.doc, o)).and_then(|area| self.pixels_over(ctx, f, &area.0));
-        push_piece_layer(ctx, cover.as_ref(), compose);
+        outline.and_then(|o| self.clip_of(f.doc, o)).and_then(|area| self.pixels_over(ctx, f, &area.0))
+    }
+
+    /// [`Self::knockout_pass`] in a layer over the pixels in `cover`, or over the whole context without it.
+    pub(crate) fn knockout_pass_in(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, compose: Compose, cover: Option<&BezPath>) {
+        push_piece_layer(ctx, cover, compose);
         self.nested += 1;
         let shape = compose != Compose::Plus && !c.knockout_shape;
         // A piece of a mesh-warped image knocks out its whole triangle, where its neighbors
@@ -1021,6 +1034,8 @@ thread_local! {
     pub(crate) static PIECE_LAYERS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(vec![]) };
     /// Whether [`Renderer::pixels_over`] gives no cover on this thread, so every piece's layer is whole.
     pub(crate) static WHOLE_LAYERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The number of clip paths that [`Renderer::pop_clipped_layer`] pushed again on this thread.
+    pub(crate) static CLIPS_PUSHED_AGAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Open a layer composited with `compose` over the pixels in `cover` ([`Renderer::pixels_over`]), or over
