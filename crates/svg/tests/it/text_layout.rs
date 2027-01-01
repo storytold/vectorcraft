@@ -1371,6 +1371,25 @@ fn type_in_typed_order_that_overflows_its_path_is_outlined() {
     }
 }
 
+/// Area type in a Standard composer stays live where the paragraph with its right-to-left letters has no
+/// room in the frame, as live type holds only the lines with room. Where that paragraph has room, the type
+/// is written as outlines.
+#[test]
+fn right_to_left_letters_without_room_in_their_frame_leave_type_live() {
+    for (height, overflow) in [(20.0, true), (60.0, false)] {
+        let mut laid = false;
+        let d = bidi_doc("Hello\n\u{5D0}\u{5D1}", |t| {
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, height)) };
+            t.para.composer = vectorcraft_doc::Composer::StandardEveryLine;
+            laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).overflow;
+        });
+        assert_eq!(laid, overflow, "{height}");
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        let warned = out.warnings.iter().any(|w| w.contains("bidirectional"));
+        assert_eq!((out.svg.contains("Hello</"), warned), (overflow, !overflow), "{height}: {:?}: {}", out.warnings, out.svg);
+    }
+}
+
 /// A paragraph break that ends type on an open path takes no room, so a line anchored at its middle or
 /// its end is written without a space for it, also where Auto aligns the line to the path's end.
 #[test]

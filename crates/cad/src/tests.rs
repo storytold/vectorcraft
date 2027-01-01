@@ -3144,6 +3144,31 @@ fn crop_leaves_out_text_entities_whose_inline_graphic_alone_reaches_the_region()
     }
 }
 
+/// Area type whose glyphs are outside the region and whose character stroke reaches it is written when it
+/// is outlined to keep its typed order, also where the box saved with it is off the region. A text entity
+/// has no stroke, so type that stays text is left out.
+#[test]
+fn crop_keeps_type_in_typed_order_whose_stroke_reaches_the_region() {
+    use vectorcraft_doc::Composer::{EveryLine, StandardEveryLine};
+    let mut d = text_doc("\u{5D0}", 20.0);
+    let id = d.layers[0].children().unwrap()[0].id;
+    for (composer, written) in [(StandardEveryLine, true), (EveryLine, false)] {
+        for saved in [false, true] {
+            let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("the type") };
+            t.xf = Affine::IDENTITY;
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(260.0, 10.0, 350.0, 60.0)) };
+            (t.para.composer, t.para.direction, t.para.left_indent) = (composer, Some(vectorcraft_doc::ParaDirection::LeftToRight), -50.0);
+            (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 40.0);
+            t.cached_bounds = None;
+            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            assert!(layout.bounds.x0 > 200.0 && layout.bounds.x0 < 220.0, "right of the region: {:?}", layout.bounds);
+            t.cached_bounds = saved.then_some(layout.bounds);
+            let out = export(&d, &DxfOptions { preserve: Preserve::Editability, crop: true, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), written, "{composer:?}, saved box: {saved}");
+        }
+    }
+}
+
 /// A path left of the region whose 20 pt round nib paints 10 pt either side of its 1 pt red stroke,
 /// onto the region, is written as that brush art: alone, in a group, as a compound path and as a
 /// symbol's art. So is a path 40 pt left of the region whose nib is 100 pt wide, alone and as a

@@ -25044,8 +25044,9 @@ opens it in inches (2000 and later) or millimeters (R12 to R14)); `scaleLineweig
 `256` indexed colours, or `true` (default; true colour with the nearest index, DXF 2004 and later). `preserve:
 "appearance"` (default) writes type as glyph outlines and the strokes a CAD line can't draw (inside or outside,
 width profiles, arrowheads, dashes offset into their pattern) as filled outlines; `"editability"` keeps type as text
-(type in a Standard composer whose characters an app that opens the file would put in another order is written as
-outlines, with a warning) and every stroke a line. `alterPaths` writes as filled outlines those strokes (with `"editability"` too), strokes
+and every stroke a line. Type on a path is written as outlines there too, without a warning about its order. Other type
+in a Standard composer whose characters an app that opens the file would put in another order is written as outlines, with
+a warning unless `outlineText` already asks for outlines. `alterPaths` writes as filled outlines those strokes (with `"editability"` too), strokes
 wider than the widest lineweight (2.11 mm), and every stroke in R13 and R14, which have no lineweights; it keeps other
 strokes as lines. With stroke trimming on, a stroke written as a line adds a note to `warnings` when the line paints an
 inner lobe that trimming leaves out. The check uses the stroke width for polylines before 2000 and the lineweight from
@@ -30784,8 +30785,8 @@ digits (#4942): `devanagari` ०–९ (U+0966–U+096F), `bengali` ০–৯ (U
 (U+0AE6), `odia` ୦–୯ (U+0B66), `tamil` ௦–௯ (U+0BE6), `telugu` ౦–౯ (U+0C66), `kannada` ೦–೯ (U+0CE6) and `malayalam` ൦–൯
 (U+0D66); `default` leaves each digit as typed. Any other value is refused. The text keeps the digits that were typed (`text.getRange`, search,
 the caret and selection are unchanged); only the glyphs change, as with All Caps, and SVG export writes the digits as drawn.
-SVG type is written as outlines, with a warning, when a viewer would put two of its numbers in another order, as it does with
-`12 / 34` in Arabic-Indic digits.
+An SVG export that keeps type as text writes type as outlines, with a warning, when a viewer would put two of its numbers in
+another order, as it does with `12 / 34` in Arabic-Indic digits.
 A digit the font lacks comes from a fallback font. Default and saved only when set. One undo step.
 
 ```json
@@ -33983,9 +33984,9 @@ follow that order. The paragraph direction, set or taken from the first strong c
 aligns the paragraph to (vertical type on a path starts at the start bracket with Auto, whatever its direction and its
 composer are). Character Direction and the direction controls typed in the text do not change the order there, and a list has
 its marker and its indents at the left. Where an app that opens an SVG, DXF or DWG file would put the characters of such a
-paragraph in another order, as it does with Hebrew and Arabic letters, the type is written as outlines, with a warning.
-So is type on a path in an SVG file when its first paragraph runs right to left and it overflows the path or has more than
-one paragraph.
+paragraph in another order, as it does with Hebrew and Arabic letters, an export that would keep the type as text writes it
+as outlines, with a warning. An SVG export does the same with type on a path whose first paragraph runs right to left when
+the type overflows the path or has a paragraph break with text after it.
 Each composer measures the glyphs it sets, so lines in these scripts can break at different points under a Standard composer than under its shaping counterpart. The scripts a Standard composer leaves unshaped are Indic, Arabic and the
 other joining scripts (Syriac, N'Ko, Mongolian, Adlam…) and Hebrew; Latin, Greek, Cyrillic, CJK, Thai and the rest keep their
 kerning and ligatures under every composer. Letters left unshaped do not join, so Insert Kashidas adds no tatweel between them. An older VectorCraft cannot open a file that uses a composer it doesn't know (a Standard or Balanced one). `.ai`, EPS and PDF files carry no composer.

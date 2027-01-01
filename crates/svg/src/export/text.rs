@@ -783,7 +783,7 @@ impl Writer<'_> {
         } else {
             None
         };
-        if standard_rtl_letter(t) {
+        if standard_rtl_letter(t, lay) {
             self.warn(BIDI_OUTLINE_WARNING);
             return self.text_outlines(n, t, lay);
         }
@@ -2307,15 +2307,21 @@ fn without_unused_directions(t: &TextObject) -> Option<TextObject> {
     Some(undirected)
 }
 
-/// Whether a paragraph of `t` with a Standard composer holds a right-to-left letter. The composer sets it
-/// without the joining and the marks a reader gives it, also where a left-to-right override keeps the
-/// letters in typed order.
-fn standard_rtl_letter(t: &TextObject) -> bool {
-    vectorcraft_text::typed_order_can_change(t)
-        && t.plain_text()
-            .split('\n')
-            .enumerate()
-            .any(|(i, paragraph)| !t.para_at(i).composer.shapes_complex_scripts() && vectorcraft_text::has_rtl_letter(paragraph))
+/// Whether live text of `t`, laid out as `lay`, holds a right-to-left letter of a paragraph with a Standard
+/// composer. The composer sets it without the joining and the marks a reader gives it, also where a
+/// left-to-right override keeps the letters in typed order. A `<textPath>` holds all of the text, and other
+/// live text only the lines that are laid out.
+fn standard_rtl_letter(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
+    if !vectorcraft_text::typed_order_can_change(t) {
+        return false;
+    }
+    let plain = t.plain_text();
+    let holds = |paragraph: usize, text: &str| !t.para_at(paragraph).composer.shapes_complex_scripts() && vectorcraft_text::has_rtl_letter(text);
+    if matches!(t.kind, TextKind::OnPath { .. }) {
+        return plain.split('\n').enumerate().any(|(i, paragraph)| holds(i, paragraph));
+    }
+    let breaks: Vec<usize> = plain.match_indices('\n').map(|(at, _)| at).collect();
+    lay.lines.iter().any(|line| holds(breaks.partition_point(|at| *at < line.start), plain.get(line.start..line.end).unwrap_or_default()))
 }
 
 /// Whether a reader sets characters of `lines` right to left in a left-to-right `<text>`.

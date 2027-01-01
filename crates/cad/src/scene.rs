@@ -816,10 +816,10 @@ struct TextPiece<'a> {
 
 /// The text entities of type with the text `plain`, laid out as `layout`, line by line. A piece that
 /// holds only white space is left out.
-fn text_pieces<'a>(plain: &'a str, layout: &'a vectorcraft_text::TextLayout) -> Vec<TextPiece<'a>> {
-    let mut pieces = vec![];
-    for line in &layout.lines {
-        let Some(glyphs) = layout.glyphs.get(line.glyph_start..line.glyph_end) else { continue };
+fn text_pieces<'a>(plain: &'a str, layout: &'a vectorcraft_text::TextLayout) -> impl Iterator<Item = TextPiece<'a>> {
+    layout.lines.iter().flat_map(move |line| {
+        let mut pieces = vec![];
+        let Some(glyphs) = layout.glyphs.get(line.glyph_start..line.glyph_end) else { return pieces };
         let marked: Vec<(usize, &vectorcraft_text::PositionedGlyph, Option<&vectorcraft_text::ListMarker>)> =
             glyphs.iter().enumerate().map(|(k, g)| (line.glyph_start + k, g, layout.marker_of(line.glyph_start + k))).collect();
         for chunk in marked.chunk_by(|x, y| x.1.run == y.1.run && x.2.is_some() == y.2.is_some()) {
@@ -842,8 +842,8 @@ fn text_pieces<'a>(plain: &'a str, layout: &'a vectorcraft_text::TextLayout) -> 
                 pieces.push(TextPiece { glyphs, text });
             }
         }
-    }
-    pieces
+        pieces
+    })
 }
 
 /// Does an app that opens the file put the characters of a text entity of type `t` in another order than
@@ -855,7 +855,7 @@ fn loses_typed_order(t: &TextObject) -> bool {
     let plain = t.plain_text();
     let breaks: Vec<usize> = plain.match_indices('\n').map(|(at, _)| at).collect();
     let layout = vectorcraft_text::laid_out(t);
-    text_pieces(&plain, &layout).iter().any(|piece| {
+    text_pieces(&plain, &layout).any(|piece| {
         let paragraph = piece.glyphs.first().map_or(0, |g| breaks.partition_point(|at| *at < g.byte));
         if t.para_at(paragraph).composer.shapes_complex_scripts() {
             return false;

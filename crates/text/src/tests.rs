@@ -2903,7 +2903,7 @@ fn numbered_list_paragraphs_are_numbered_in_order() {
 
 /// Numbered lists: a right-to-left list paragraph's number ends its first line at the right and
 /// reads left to right, with its period at its left and the gap before the text left of that. In
-/// vertical type it reads down the column.
+/// vertical type its digits keep their order, and its period is below them.
 #[test]
 fn a_right_to_left_numbered_paragraph_has_its_period_left_of_its_number() {
     use vectorcraft_doc::text::{NumberStyle, ParaList};
@@ -2926,13 +2926,28 @@ fn a_right_to_left_numbered_paragraph_has_its_period_left_of_its_number() {
     assert!(drawn.windows(2).all(|w| w[0].origin.x < w[1].origin.x), "{drawn:?}");
     let last = drawn.last().unwrap();
     assert!((last.origin.x + last.advance - 200.0).abs() < 1e-6, "the number ends the line at the right: {last:?}");
-    // Down a column the number comes first and its digits in order, then its period.
+    // In vertical type two digits stand side by side across the column, and four follow one another
+    // down it. The period is below them.
     rtl.vertical = true;
-    let lay = layout(db(), &rtl);
-    let m = &lay.markers[0];
-    let drawn = &lay.glyphs[m.glyphs.start..m.tab];
-    assert_eq!(drawn.iter().map(|g| g.gid).collect::<Vec<_>>(), gids, "drawn from the top: 1, 2, the period");
-    assert!(drawn.windows(2).all(|w| w[0].origin.y < w[1].origin.y), "{drawn:?}");
+    for (before, text, across) in [(11, "12.", true), (2025, "2026.", false)] {
+        (ltr.list_count, rtl.list_count) = (before, before);
+        let typed = layout(db(), &ltr);
+        let gids: Vec<u32> = typed.glyphs[..typed.markers[0].tab].iter().map(|g| g.gid).collect();
+        let lay = layout(db(), &rtl);
+        let m = &lay.markers[0];
+        assert_eq!(m.text, text);
+        let drawn = &lay.glyphs[m.glyphs.start..m.tab];
+        assert_eq!(drawn.iter().map(|g| g.gid).collect::<Vec<_>>(), gids, "{text}: the digits in order, then the period");
+        // Where each glyph is drawn: the digits across the column share their pen.
+        let at: Vec<_> = drawn.iter().map(|g| g.xf.translation()).collect();
+        let (period, digits) = at.split_last().unwrap();
+        for w in digits.windows(2) {
+            let (right, down) = (w[1].x - w[0].x, w[1].y - w[0].y);
+            let (along, aside) = if across { (right, down) } else { (down, right) };
+            assert!(along > 1.0 && aside.abs() < 1e-6, "{text}: {at:?}");
+        }
+        assert!(digits.iter().all(|digit| digit.y < period.y), "{text}: the period is below the digits: {at:?}");
+    }
 }
 
 /// Bullets and Numbering › Alignment: Left puts a list paragraph's marker at the first line's
