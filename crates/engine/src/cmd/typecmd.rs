@@ -607,6 +607,23 @@ pub(crate) fn export_edge_warning(ids: &[NodeId]) -> Option<String> {
     })
 }
 
+/// The warning that type in `nodes`, art of `d` as it was read from a file, hides text that the file
+/// shows ([`vectorcraft_text::thread::hiding_shown_text`]), measured in the fonts available now and
+/// `d`'s own composite fonts; `None` when none does. `with_ids`: it names the text objects, for art
+/// that keeps the ids it has in `d`. Art that is placed or pasted gets others.
+pub(crate) fn hidden_text_warning<'a>(d: &Document, nodes: impl IntoIterator<Item = &'a Node>, with_ids: bool) -> Option<String> {
+    let db = vectorcraft_text::FontDb::global();
+    let _composites = db.lend_document_composite_fonts(&d.composite_fonts);
+    let ids = vectorcraft_text::thread::hiding_shown_text(db, d, nodes);
+    let note = vectorcraft_text::thread::hidden_text_note(ids.len())?;
+    Some(match (with_ids, ids.len(), id_list(&ids)) {
+        (false, ..) => note,
+        (true, 1, (list, _)) => format!("{note} (id {list})"),
+        (true, _, (list, 0)) => format!("{note} (ids {list})"),
+        (true, _, (list, more)) => format!("{note} (ids {list} and {more} more)"),
+    })
+}
+
 /// The first 20 of `ids`, and how many more there are.
 fn id_list(ids: &[NodeId]) -> (String, usize) {
     const NAMED: usize = 20;

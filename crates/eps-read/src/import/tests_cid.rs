@@ -2330,14 +2330,14 @@ fn characters_left_out_warn_of_a_loss_only_where_they_show() {
     }
 }
 
-/// A string whose `kshow` procedure sets a color that paints nothing has the paint it starts with: it shows, and
-/// warns of the characters left out.
+/// The characters a string shows before its `kshow` procedure sets a color that paints nothing are in the
+/// document, and those left out warn of a loss. The ones after it stay out.
 #[test]
-fn type_shows_when_its_kshow_procedure_sets_a_color_that_paints_nothing() {
+fn type_shows_up_to_where_its_kshow_procedure_sets_a_color_that_paints_nothing() {
     let none = "[/Separation /None /DeviceGray {}] setcolorspace 1 setcolor";
     // CID 34 is A in Adobe-Japan1.
     let set = "/X /Identity-H [/Ryumin-Light] composefont 20 scalefont setfont 10 20 moveto";
-    for (hex, texts, warnings) in [("00220022", vec!["AA"], vec![]), ("ffffffff", vec![], vec![super::text::MISSING_CID_FONT])] {
+    for (hex, texts, warnings) in [("00220022", vec!["A"], vec![]), ("ffffffff", vec![], vec![super::text::MISSING_CID_FONT])] {
         let r = super::tests::read(&format!("0 0 5 5 rectfill {set} {{pop pop {none}}} <{hex}> kshow"));
         assert_eq!(plain_texts(&r), texts, "{hex}: {:?}", r.warnings);
         assert_eq!(super::tests::program_warnings(&r.warnings), warnings, "{hex}");
