@@ -83,6 +83,7 @@ use vectorcraft_pdf::PdfPreset;
 use super::screen_extended;
 use super::screen_formats::{self, PresetPick, settings_formats};
 use super::{drawing_options, png_options, svg_options};
+use crate::caches::{ArtboardThumbsCache, ArtboardsKey};
 use crate::panels::asset_export;
 use crate::{VectorcraftApp, io};
 
@@ -871,25 +872,32 @@ enum Renamed {
     Asset(u64),
 }
 
-/// A small rendering of artboard `i`, kept for the document's revision and stroke trimming key.
+/// What the artboard thumbnails of document `uid` at `revision` are kept under now: the two with the stroke trimming key
+/// and what pictures show besides the document ([`crate::panels::picture_key`]).
+pub fn artboards_key(uid: u64, revision: u64) -> ArtboardsKey {
+    (uid, revision, vectorcraft_render::effects::stroke::trim_key(), crate::panels::picture_key())
+}
+
+/// A small rendering of artboard `i`, kept under [`artboards_key`].
 pub fn artboard_thumb(app: &mut VectorcraftApp, ctx: &Context, i: usize) -> Option<TextureHandle> {
     let st = app.session().active()?;
     let (uid, revision, doc) = (st.uid, st.revision, Arc::clone(&st.doc));
     cached_artboard_thumb(&doc, (uid, revision), ctx, i, app.canvas_artboard_thumbs_mut())
 }
 
-/// A cached artboard picture for a drawing snapshot and the current stroke trimming setting.
+/// The picture of artboard `i` of `doc`, whose uid and revision are `drawing`, kept in `cache` while its
+/// [`artboards_key`] stays the same.
 pub fn cached_artboard_thumb(
     doc: &Document,
     drawing: (u64, u64),
     ctx: &Context,
     i: usize,
-    cache: &mut Option<crate::caches::ArtboardThumbsCache>,
+    cache: &mut Option<ArtboardThumbsCache>,
 ) -> Option<TextureHandle> {
-    use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
 
-    let trim = trim_key();
-    let key = (drawing.0, drawing.1, trim);
+    let key = artboards_key(drawing.0, drawing.1);
+    let trim = key.2;
     let rect = doc.artboards.get(i)?.rect;
     let memo = cache.get_or_insert_with(|| (key, Vec::new()));
     if memo.0 != key {
@@ -912,7 +920,7 @@ pub fn cached_artboard_thumb(
 fn document_view(app: &mut VectorcraftApp, ctx: &Context) -> (Option<Shown>, Vec<Option<TextureHandle>>) {
     let Some(st) = app.session().active() else { return (None, Vec::new()) };
     let shown = Shown {
-        key: (st.uid, st.revision, vectorcraft_render::effects::stroke::trim_key()),
+        key: artboards_key(st.uid, st.revision),
         reverts: st.reverts,
         doc: Arc::clone(&st.doc),
         links: LinkPaths::of(st),
@@ -926,8 +934,8 @@ fn document_view(app: &mut VectorcraftApp, ctx: &Context) -> (Option<Shown>, Vec
 
 /// The document the dialog shows, as the pump last gave it.
 struct Shown {
-    /// The document's uid and revision, and the stroke trimming key for its thumbnails.
-    key: (u64, u64, u64),
+    /// What its thumbnails are kept under ([`artboards_key`]).
+    key: ArtboardsKey,
     /// Which contents of this tab were shown; File Revert preserves its uid.
     reverts: u64,
     doc: Arc<Document>,
@@ -2106,7 +2114,7 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     let id = dialog_id(KIND);
     // The export ran when OK was filed: the closed dialog's answer is not read.
     let _ = dialogs.with(|host| host.take_by_id::<ExportForScreensDialog>(id));
-    let key = app.session().active().map(|st| (st.uid, st.revision, vectorcraft_render::effects::stroke::trim_key()));
+    let key = app.session().active().map(|st| artboards_key(st.uid, st.revision));
     let contents = app.session().active().map(|st| (st.uid, st.reverts));
     let pdf_presets = pdf::presets(app.session());
     // Set before the dialog reads the preference below, so the options show in the next pass.

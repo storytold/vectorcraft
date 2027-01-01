@@ -321,7 +321,7 @@ pub(super) struct Held<'a, 'i> {
     /// The elements usvg makes of each and all it holds.
     sizes: Vec<u64>,
     /// How many times usvg makes each.
-    times: Vec<u64>,
+    pub(super) times: Vec<u64>,
 }
 
 impl<'a, 'i> Held<'a, 'i> {
@@ -412,7 +412,7 @@ impl<'a, 'i> Held<'a, 'i> {
     }
 
     /// How many times usvg makes each element as one of those `inside`, or in one of them.
-    fn times_in(&self, inside: &[bool]) -> Vec<u64> {
+    pub(super) fn times_in(&self, inside: &[bool]) -> Vec<u64> {
         let mut all = vec![0u64; self.elements.len()];
         for at in &self.order {
             if inside.get(*at) == Some(&true)
