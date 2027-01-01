@@ -771,6 +771,8 @@ struct Job {
     name: String,
     /// The file-access scope `script.run` came in, which every slice runs in, narrowed by each answer ([`Job::answered`]).
     scope: crate::file_access::ScopeHandle,
+    /// The scope that `script.run` came in held automation roots ([`Session::script_started_confined`]).
+    started_confined: bool,
     /// The script has ended, and the run waits for the person's growth answer before it is kept.
     finished: bool,
     /// The slice that ended the script gave the host its engine's palettes as the script left them.
@@ -1313,6 +1315,16 @@ impl Session {
     /// [`Self::script_pump`]? While one is, the commands that change anything are refused.
     pub fn script_running(&self) -> bool {
         self.script_key.is_some() || !self.script_queue.is_empty()
+    }
+
+    /// Did the running script start under automation roots ([`crate::file_access::confine`])? Between two runs that
+    /// `script.startup.run` queued, did that command come under them? A script started without roots stays one when a
+    /// caller under them answers its dialog. False with none running.
+    pub fn script_started_confined(&self) -> bool {
+        match &self.script_key {
+            Some(key) => with_job(key, |job| job.started_confined).unwrap_or(false),
+            None => !self.script_queue.is_empty() && self.script_queue_scope.as_ref().is_some_and(crate::file_access::ScopeHandle::is_confined),
+        }
     }
 
     /// How many runs started in this session, which is the number of the run that started last. A
@@ -1985,6 +1997,7 @@ impl Session {
             world: World::working(self),
             start_uids: open,
             name: name.clone(),
+            started_confined: scope.is_confined(),
             scope,
             finished: false,
             palettes_shown: false,
