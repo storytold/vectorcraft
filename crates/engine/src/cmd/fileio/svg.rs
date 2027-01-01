@@ -434,6 +434,7 @@ fn encode_flattening(
             }
         }
     };
+    let verified = |link: &vectorcraft_doc::LinkInfo| checks.verified(link);
     let observer = (links || !blends_lost.is_empty()).then_some(&observe as &vectorcraft_svg::ImageSourceObserver<'_>);
     // SVG Tiny leaves out the raster effects that are not images by now, so its page has no room for them.
     let unfiltered = (!filters && boards.contains(&None)).then(|| {
@@ -447,7 +448,8 @@ fn encode_flattening(
         let over = artboard.filter(|_| chosen).and_then(|b| doc.artboards.get(b)).map(|a| super::export::art_over(doc, a.rect, &mut renderer));
         let art_bounds = if artboard.is_none() { without_lobe_fallback(|| art_page_bounds(measured, opts.hidden_layers)) } else { None };
         let file = ExportOptions { artboard, art_bounds, artboard_title: chosen, ..opts.clone() };
-        let mut out = vectorcraft_svg::export_full_observing_image_sources(over.as_ref().unwrap_or(doc), &file, native.as_deref(), observer);
+        let mut out =
+            vectorcraft_svg::export_full_with_image_checks(over.as_ref().unwrap_or(doc), &file, native.as_deref(), observer, Some(&verified));
         let bytes = out.take_bytes();
         for l in out.linked {
             if !enc.linked.iter().any(|e| e.name == l.name) {
