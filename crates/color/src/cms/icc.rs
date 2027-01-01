@@ -546,7 +546,8 @@ impl IccProfile {
         Some(dst.into_iter().map(unit).collect())
     }
 
-    /// The device values of black, to measure the profile's black with. A CMYK profile's are the
+    /// The device values of black, to measure the black of a profile that converts through its tables, or
+    /// that has colorants and curves alone ([`Self::colorants_beside_tables`]). A CMYK profile's are the
     /// inks of its perceptual table: the black that the press is meant to print, where the
     /// colorimetric table may go on to darker inks. Other profiles, and one whose perceptual table
     /// has no black below L* 50, have those of the colorimetric table. They are the same for every
@@ -567,13 +568,28 @@ impl IccProfile {
     /// The device values that the sRGB `gray` converts to with `intent`. `None` when it doesn't, and
     /// when a malformed table gives values that aren't numbers, which aren't limited to 0 here.
     fn table_device(&self, gray: f32, intent: Intent) -> Option<Vec<f32>> {
-        let mut dst = vec![0.0f32; self.channels()];
-        // Exactly: sampled curves limit what isn't a number as well.
-        let options = TransformOptions { intent: cms_intent(intent), bpc: false, precise_float: false };
-        let measured = self.inverse_xf(intent).is_some();
-        let xf = measured.then(|| Transform::exact_with_options(Builtin::Srgb.profile(), &self.profile, options).ok())??;
-        eval(&xf, &[gray; 3], &mut dst)?;
-        dst.iter().all(|v| v.is_finite()).then(|| dst.into_iter().map(unit).collect())
+        self.inverse_xf(intent)?;
+        gray_device(&self.profile, gray, intent)
+    }
+
+    /// This RGB or gray profile without its tables, when colors go through its colorants and curves for
+    /// `intent` although it has tables: colors that leave the profile with `out`, else those that enter
+    /// it. `None` for a profile without tables and for one that converts through a table.
+    fn colorants_beside_tables(&self, intent: Intent, out: bool) -> Option<Profile> {
+        let p = &self.profile;
+        let has_colorants = match self.kind {
+            ProfileKind::Rgb => p.matrix.is_some() && p.trc.is_some(),
+            ProfileKind::Gray => p.gray_trc.is_some(),
+            ProfileKind::Cmyk => false,
+        };
+        let has_tables = p.a2b.iter().chain(&p.b2a).any(Option::is_some);
+        let by_table = has_table(p, intent, out) || if out { p.a2b[0].is_some() } else { p.b2a[0].is_some() };
+        if !has_colorants || !has_tables || by_table {
+            return None;
+        }
+        let mut colorants = p.clone();
+        (colorants.a2b, colorants.b2a) = Default::default();
+        Some(colorants.with_encoded_bytes())
     }
 
     /// sRGB → device values with black-point compensation when `bpc` asks for it and the intent is
@@ -782,7 +798,9 @@ impl IccProfile {
 
     /// The black-point luminances of this profile and of `dest` for `intent`, measured with the
     /// transforms into the `linear` space and out of it. That of a profile whose perceptual table
-    /// stands in place of the one for `intent` is 0, which leaves its side uncompensated.
+    /// stands in place of the one for `intent` is 0, which leaves its side uncompensated. Where colors
+    /// go through the colorants and curves of a profile, its black is that of those, whatever tables it
+    /// has for other intents.
     fn model_black_points(&self, dest: &IccProfile, linear: &Profile, [into, out_of]: [&Transform; 2], intent: Intent) -> Option<[f32; 2]> {
         let source_black = self.source_black_luminance(linear, into, intent)?;
         if dest.perceptual_in_place(intent, false) {
@@ -802,8 +820,10 @@ impl IccProfile {
             let source_black = if press { REFERENCE_MEDIUM_BLACK } else { source_black };
             return Some([source_black, dest.table_black_luminance(linear, out_of)?]);
         }
-        let dest_black = dest.black_device()?;
-        let back = transform(&dest.profile, linear, intent)?;
+        let (dest_black, back) = match dest.colorants_beside_tables(intent, false) {
+            Some(colorants) => (gray_device(&colorants, 0.0, intent)?, transform(&colorants, linear, intent)?),
+            None => (dest.black_device()?, transform(&dest.profile, linear, intent)?),
+        };
         let dest_black = black_luminance(&dest_black, linear, back.as_ref())?;
         // The press's black is that of a colorimetric table which keeps the lightness of the
         // midtones. One which does not starts elsewhere, if it has shadows to tell where.
@@ -854,18 +874,21 @@ impl IccProfile {
 
     /// The luminance of this profile's black, which `into` takes into the `linear` space with `intent`.
     /// 0, which leaves it uncompensated, when the perceptual table stands in place of the one for
-    /// `intent`, and `None` when it can't be measured.
+    /// `intent`, and `None` when it can't be measured. The black of colors that go through the
+    /// colorants and curves is the device color that those give for black.
     fn source_black_luminance(&self, linear: &Profile, into: &Transform, intent: Intent) -> Option<f32> {
         if self.perceptual_in_place(intent, true) {
             return Some(0.0);
         }
-        let rel = Intent::RelativeColorimetric;
-        let source_black = self.black_device();
+        let (source_black, forward_only) = match self.colorants_beside_tables(intent, true) {
+            Some(colorants) => (gray_device(&colorants, 0.0, intent), transform(Builtin::Srgb.profile(), &colorants, intent).is_none()),
+            None => (self.black_device(), self.inverse_xf(Intent::RelativeColorimetric).is_none()),
+        };
         let zero = [0.0; 3];
         let values = match source_black.as_deref() {
             Some(values) => values,
             // Forward-only RGB and gray profiles define device black at zero.
-            None if matches!(self.kind, ProfileKind::Rgb | ProfileKind::Gray) && self.inverse_xf(rel).is_none() => &zero[..self.channels()],
+            None if matches!(self.kind, ProfileKind::Rgb | ProfileKind::Gray) && forward_only => &zero[..self.channels()],
             None => return None,
         };
         black_luminance(values, linear, into)
@@ -934,6 +957,17 @@ impl IccProfile {
     pub(super) fn described(&self) -> bool {
         description(&self.profile).is_some()
     }
+}
+
+/// The device values of profile `p` that the sRGB `gray` converts to with `intent`. `None` when it
+/// doesn't, and when a malformed table gives values that aren't numbers, which aren't limited to 0 here.
+fn gray_device(p: &Profile, gray: f32, intent: Intent) -> Option<Vec<f32>> {
+    let mut dst = vec![0.0f32; p.channels()];
+    // Exactly: sampled curves limit what isn't a number as well.
+    let options = TransformOptions { intent: cms_intent(intent), bpc: false, precise_float: false };
+    let xf = Transform::exact_with_options(Builtin::Srgb.profile(), p, options).ok()?;
+    eval(&xf, &[gray; 3], &mut dst)?;
+    dst.iter().all(|v| v.is_finite()).then(|| dst.into_iter().map(unit).collect())
 }
 
 /// The luminance of the device `values` that `xf` takes into the `linear` space, when it is a number.

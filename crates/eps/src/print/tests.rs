@@ -2061,6 +2061,37 @@ fn a_composite_page_warns_of_image_plates_in_process_colors() {
     assert_eq!(written(&placed_dcs(vec![plate("Gold".into())], &[]), Level::Three), (0, false), "no spot swatch");
 }
 
+/// The preview of composite PostScript names the incomplete profile of an image with spot plates exactly
+/// when the page reads the image through it, because the spot inks get no DeviceN space.
+#[test]
+fn composite_postscript_names_the_profile_of_image_plates_in_process_colors() {
+    use vectorcraft_color::cms;
+
+    let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let icc = vectorcraft_testkit::icc::without_tables(&full, &[b"A2B1"]);
+    let profile = cms::IccProfile::from_bytes(None, &icc).unwrap().name;
+    let inks = |count: usize| (0..count).map(|i| format!("Spot {i}")).collect::<Vec<_>>();
+    let registration = vec![vectorcraft_color::swatch::REGISTRATION.to_string()];
+    for (names, blank, kept) in
+        [(inks(28), false, true), (inks(29), false, false), (inks(29), true, true), (inks(1), true, false), (registration, false, false)]
+    {
+        let case = format!("{} spot plates from {}, blank last plate: {blank}", names.len(), names[0]);
+        let mut plates: Vec<_> = names.iter().map(|name| dcs_plate(name, [0.0, 0.0, 1.0, 0.0], [0, 255])).collect();
+        if blank {
+            plates.last_mut().unwrap().data.fill(0);
+        }
+        let image = ImageBlob::psd_separated_tiff(&Separated::new(2, 1, plates.clone()).unwrap(), None, None, Some(&icc)).unwrap();
+        let mut d = placed_dcs(plates, &names.iter().map(String::as_str).collect::<Vec<_>>());
+        d.images.insert("dcs".into(), image);
+        let settings: vectorcraft_pdf::PrintSettings =
+            serde_json::from_value(serde_json::json!({"output": {"mode": "composite"}, "graphics": {"postscript": "3"}})).unwrap();
+        let preview = vectorcraft_pdf::preview_for_output(&d, &settings, true).unwrap();
+        let out = planned_postscript(&d, settings, Level::Three);
+        assert_eq!(text(&out).contains("/DeviceN ["), kept, "{case}");
+        assert_eq!(preview.warnings.iter().filter(|w| w.contains(&profile)).count(), usize::from(!kept), "{case}: {:?}", preview.warnings);
+    }
+}
+
 #[test]
 fn a_placed_dcs_image_on_an_in_rip_page_keeps_its_process_plates() {
     let black = dcs_plate("Black", [0.0, 0.0, 0.0, 1.0], [64, 192]);

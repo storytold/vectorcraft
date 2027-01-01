@@ -198,40 +198,32 @@ fn each_once(warnings: impl Iterator<Item = String>) -> Vec<String> {
 /// Returns warnings for embedded CMYK profiles that lack a required colorimetric table or that host
 /// separations cannot use to mix PSD spot inks into process inks. Without `all_images`, the scan
 /// includes images shown through their embedded profiles, including those in enabled opacity masks.
-/// `job` supplies the print settings and whether the output is PostScript. Print as Bitmap passes
-/// `None` when scanning the art it draws.
+/// With it, the scan includes every drawn image, and those of the masks that the job reads through
+/// their profiles ([`mask_images_in_own_profiles`]). `job` supplies the print settings and whether the
+/// output is PostScript. Print as Bitmap passes `None` when scanning the art it draws.
 fn image_profile_warnings(doc: &Document, all_images: bool, job: Option<(&PrintSettings, bool)>) -> Vec<String> {
     if !doc.images.values().any(crate::images::declares_icc) {
         return vec![];
     }
-    let read = if all_images {
-        DrawnArt::of(doc, doc).images
-    } else {
-        let mut keys = HashSet::new();
-        DrawnArt::visit(doc, doc, PRINTED, |part| {
+    let (mut drawn, mut masks) = (HashSet::new(), vec![]);
+    if all_images {
+        let found = DrawnArt::visit(doc, doc, WrittenLayers { masks: false, ..PRINTED }, |part| {
             if let ArtPart::Object(n) = part
-                && let NodeKind::Image(im) = &n.kind
-                && n.extras().embedded_profile
+                && let Some(mask) = n.extras().mask.as_deref().filter(|mask| !mask.disabled)
             {
-                keys.insert(doc.shown_image(n, im).key.clone());
+                masks.push((mask.art.clone(), true));
             }
         });
-        keys
-    };
+        drawn = found.images;
+    } else {
+        DrawnArt::visit(doc, doc, PRINTED, |part| drawn.extend(shown_in_own_profile(doc, part)));
+    }
+    let masked = mask_images_in_own_profiles(doc, masks, job);
     let separator = job.filter(|(set, _)| set.output.mode == OutputMode::Separations).map(|(set, postscript)| Separator::new(doc, set, postscript));
     let mut profiles = HashMap::new();
-    let drawn_blobs = doc.images.iter().filter(|(key, _)| read.contains(*key)).map(|(_, blob)| blob);
-    let warnings = drawn_blobs.filter_map(|blob| {
-        if job.is_some_and(|(set, postscript)| postscript && postscript_preserves_image_plates(doc, set, blob)) {
-            return None;
-        }
-        let psd = separator.as_ref().filter(|_| blob.is_psd_separated());
-        let mixes = psd.is_some_and(|sep| sep.mixes_swatches(blob));
-        // The process plates of such an image keep their amounts with Preserve CMYK Numbers, and without
-        // equivalents of its spot inks in the profile.
-        if psd.is_some_and(|sep| !blob.stores_psd_equivalents() || (sep.colors.preserve_numbers && !mixes)) {
-            return None;
-        }
+    // The warning for an image that is read through its profile. With `psd`, the image is a PSD whose
+    // plates are separated, and with `mixes` its spot inks are mixed into the process plates.
+    let mut warning_for = |blob: &ImageBlob, psd: Option<&Separator<'_>>, mixes: bool| -> Option<String> {
         let icc = blob.cmyk_icc_profile()?;
         let digest: [u8; 32] = Sha256::digest(&icc).into();
         let warning = profiles.entry((digest, psd.is_some(), mixes)).or_insert_with(|| {
@@ -239,11 +231,53 @@ fn image_profile_warnings(doc: &Document, all_images: bool, job: Option<(&PrintS
             if unused { Some(PSD_PROFILE_UNUSED.to_owned()) } else { incomplete_image_profile(&icc, mixes) }
         });
         warning.clone()
-    });
-    warnings.collect()
+    };
+    let mut warnings = vec![];
+    for (key, blob) in &doc.images {
+        if drawn.contains(key) {
+            let psd = separator.as_ref().filter(|_| blob.is_psd_separated());
+            let mixes = psd.is_some_and(|sep| sep.mixes_swatches(blob));
+            // The process plates of such an image keep their amounts with Preserve CMYK Numbers, and without
+            // equivalents of its spot inks in the profile.
+            let keeps_amounts = psd.is_some_and(|sep| !blob.stores_psd_equivalents() || (sep.colors.preserve_numbers && !mixes));
+            let warning = if keeps_amounts { None } else { warning_for(blob, psd, mixes) };
+            // Checked last, as it can read the plates.
+            let keeps_plates = || job.is_some_and(|(set, postscript)| postscript && postscript_preserves_image_plates(doc, set, blob));
+            warnings.extend(warning.filter(|_| !keeps_plates()));
+        }
+        if masked.contains(key) {
+            warnings.extend(warning_for(blob, None, false));
+        }
+    }
+    warnings
 }
 
-/// Returns whether PostScript writes the image's native plates.
+/// The key of the image that `part`, art of `doc`, shows through the CMYK profile it embeds.
+fn shown_in_own_profile(doc: &Document, part: ArtPart<'_>) -> Option<String> {
+    let ArtPart::Object(n) = part else { return None };
+    let NodeKind::Image(im) = &n.kind else { return None };
+    n.extras().embedded_profile.then(|| doc.shown_image(n, im).key.clone())
+}
+
+/// The keys of the images that `masks`, the art of opacity masks of `doc`, draws at any depth and that
+/// separations of `job` read through the CMYK profiles they embed. The PDF page of
+/// [`OutputMode::InRip`] converts every image with a profile. Art with a mask is flattened for
+/// PostScript as the canvas shows it, where an image of an RGB document shows through its own profile
+/// when its object says so. The plates of a PDF file hold the amounts of these images as they are.
+fn mask_images_in_own_profiles(doc: &Document, masks: Vec<(Arc<Node>, bool)>, job: Option<(&PrintSettings, bool)>) -> HashSet<String> {
+    let Some((set, postscript)) = job.filter(|_| !masks.is_empty()) else { return HashSet::new() };
+    let reads = if postscript { doc.color_mode != ColorMode::Cmyk } else { set.output.mode == OutputMode::InRip };
+    if !reads {
+        return HashSet::new();
+    }
+    let mut own = HashSet::new();
+    let found = DrawnArt::visit_from(masks, (doc, doc), PRINTED, |part| own.extend(shown_in_own_profile(doc, part)));
+    if postscript { own } else { found.images }
+}
+
+/// Whether PostScript writes the plates of the image instead of reading its inks through the profile it
+/// embeds. A composite page does when the spot plates can have inks of their own
+/// ([`Separated::device_n_spots`]), and the plates can be read.
 fn postscript_preserves_image_plates(doc: &Document, set: &PrintSettings, blob: &ImageBlob) -> bool {
     match set.output.mode {
         OutputMode::InRip => blob.is_separated(),
@@ -251,6 +285,7 @@ fn postscript_preserves_image_plates(doc: &Document, set: &PrintSettings, blob: 
             doc.color_mode == ColorMode::Cmyk
                 && set.graphics.postscript == PostScriptLevel::Three
                 && blob.spot_plates().iter().any(|(name, _)| spot_color(doc, name).is_some())
+                && blob.try_separated().is_ok_and(|plates| plates.is_some_and(|plates| plates.device_n_spots(doc).is_some()))
         }
         OutputMode::Separations => false,
     }
@@ -1876,15 +1911,24 @@ impl DrawnArt {
 
     /// [`Self::of`] in an output of the layers `written`. `seen` gets each object that draws and each
     /// paint that it shows.
-    fn visit(doc: &Document, source: &Document, written: WrittenLayers, mut seen: impl FnMut(ArtPart<'_>)) -> Self {
+    fn visit(doc: &Document, source: &Document, written: WrittenLayers, seen: impl FnMut(ArtPart<'_>)) -> Self {
+        Self::visit_from(doc.layers.iter().map(|n| (n.clone(), false)).collect(), (doc, source), written, seen)
+    }
+
+    /// [`Self::visit`] of the art `pending` in place of the layers, each with whether it draws when it is
+    /// hidden itself, as the art of a definition and of an opacity mask does.
+    fn visit_from(
+        mut pending: Vec<(Arc<Node>, bool)>,
+        (doc, source): (&Document, &Document),
+        written: WrittenLayers,
+        mut seen: impl FnMut(ArtPart<'_>),
+    ) -> Self {
         let mut found = Self::default();
         let brushes = BrushLookup::default();
         // An image object can show the preview of a placed file, so the files visited are kept apart.
         let (mut stamps, mut files) = (HashSet::new(), HashSet::new());
         // The first symbol of a name counts, as in [`Document::symbol`].
         let definitions: HashMap<&str, &Symbol> = doc.symbols.iter().rev().map(|s| (s.name.as_str(), s)).collect();
-        // The art to visit, and whether it draws when it is hidden itself, as that of a definition does.
-        let mut pending: Vec<(Arc<Node>, bool)> = doc.layers.iter().map(|n| (n.clone(), false)).collect();
         while let Some((root, force)) = pending.pop() {
             for (n, _) in drawn_nodes(doc, &root, (1, force), written).filter(|(n, _)| !matches!(n.kind, NodeKind::Path { guide: true, .. })) {
                 seen(ArtPart::Object(n));

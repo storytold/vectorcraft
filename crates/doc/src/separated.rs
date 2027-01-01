@@ -9,9 +9,14 @@ use std::sync::Arc;
 
 use craft_geom::PathData;
 use vectorcraft_color::cms::PROCESS_PLATES;
+use vectorcraft_color::swatch::REGISTRATION;
 
-use crate::ImageBlob;
 use crate::cmyk::{Inks, TooLarge};
+use crate::inks::spot_color;
+use crate::{Document, ImageBlob};
+
+/// The most colorants a DeviceN color space may have (PostScript's limit).
+pub const MAX_DEVICE_N: usize = 32;
 
 /// Most plates a separated image holds.
 pub const MAX_PLATES: usize = 64;
@@ -86,6 +91,11 @@ impl InkPlate {
     pub fn spot(&self) -> bool {
         !PROCESS_PLATES.contains(&self.name.as_str())
     }
+
+    /// Whether the plate has ink, of a spot swatch of `doc`.
+    pub fn prints_swatch_of(&self, doc: &Document) -> bool {
+        spot_color(doc, &self.name).is_some() && self.data.iter().any(|v| *v > 0)
+    }
 }
 
 /// The plates of a separated image, all of one size.
@@ -139,6 +149,19 @@ impl Separated {
     /// The plates of spot inks.
     pub fn spots(&self) -> impl Iterator<Item = &InkPlate> {
         self.plates.iter().filter(|p| p.spot())
+    }
+
+    /// The spot plates that Level 3 PostScript in CMYK prints on spot inks of `doc`, in one DeviceN
+    /// space with the four process inks: those with ink of a spot swatch. `None` without such a plate,
+    /// with one of a swatch that has Registration's name, whose colorant `All` no such space may name,
+    /// with more inks than [`MAX_DEVICE_N`], and when the inks hold more samples than an image of
+    /// plates may ([`Self::fits`]). The image then prints in process colors.
+    pub fn device_n_spots(&self, doc: &Document) -> Option<Vec<&InkPlate>> {
+        let spots: Vec<&InkPlate> = self.spots().filter(|p| p.prints_swatch_of(doc)).collect();
+        let inks = PROCESS_PLATES.len() + spots.len();
+        let shared =
+            !spots.is_empty() && inks <= MAX_DEVICE_N && spots.iter().all(|p| p.name != REGISTRATION) && Self::fits(self.width, self.height, inks);
+        shared.then_some(spots)
     }
 
     /// Keep the PSD's profile-specific fallback equivalents alongside the display swatches.

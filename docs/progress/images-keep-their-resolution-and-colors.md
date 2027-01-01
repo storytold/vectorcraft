@@ -7,7 +7,9 @@
   `crates/engine-tests-files/src/tests/place.rs`, and `a_resampled_or_drawn_crop_declares_its_resolution` in
   `crates/engine/src/cmd/addons/image/mask/tests.rs`.
 - Colors convert out of an RGB, gray or CMYK ICC profile and into it with its perceptual table when it has none
-  for the intent in use, and black point compensation leaves out that side. This covers HEIC, JPEG 2000, PSD,
+  for the intent in use, and black point compensation leaves out that side. Without a perceptual table too, an
+  RGB or gray profile converts with its colorants and curves, and the compensation uses the black of those
+  (`an_rgb_destination_without_a_table_for_the_intent_converts_with_its_colorants`). This covers HEIC, JPEG 2000, PSD,
   PNG, JPEG and TIFF images, Color Mask, gradient meshes made of an image, SVG export and PDF export, and the
   profiles of Color Settings, of a document and of an output. A CMYK image shows its inks through a profile
   that has tables from inks to colors alone. A HEIC file whose ICC profile converts nothing is read by its
@@ -26,7 +28,12 @@
   `crates/pdf/src/tests/print.rs`, and
   `an_export_names_the_cmyk_output_profile_of_an_image_without_a_colorimetric_table` and
   `a_print_job_names_the_cmyk_output_profile_of_an_image_without_a_colorimetric_table` in
-  `crates/pdf/src/tests/cmykimages.rs`.
+  `crates/pdf/src/tests/cmykimages.rs`. This includes an image in an opacity mask that the output reads through
+  its profile, and an image whose spot plates composite PostScript prints in process colors. Tests:
+  `a_print_job_names_the_incomplete_profile_of_an_image_in_an_opacity_mask` in
+  `crates/pdf/src/tests/cmykimages.rs` and
+  `composite_postscript_names_the_profile_of_image_plates_in_process_colors` in
+  `crates/eps/src/print/tests.rs`.
 - A spot plate of a PSD image that is written in process inks takes the color of its swatch into the profile of
   the image with the intent in use, or with relative colorimetric when the profile takes no colors with that
   intent. This covers PDF export, flattening and plates. If the profile takes colors with neither intent, PDF

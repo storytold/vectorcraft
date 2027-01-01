@@ -20,7 +20,7 @@ use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::inks::{process_plate, spot_color, stop_inks};
 use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::pattern::{NESTED_OFF_PLATE_WARNING, NESTED_WARNING};
-use vectorcraft_doc::separated::{InkPlate, PlatesStopped, Separated};
+use vectorcraft_doc::separated::{MAX_DEVICE_N, PlatesStopped, Separated};
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeKind, PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
     TextRun,
@@ -87,8 +87,6 @@ pub(crate) const DCS_SPOTS: &str = "the spot plates of placed DCS files print in
 pub(crate) const IMAGE_SPOTS: &str = "spot plates of images print in process colors: Level 3 PostScript in CMYK keeps those with a spot swatch of their ink's name, at most 28 in an image";
 /// Wedges a conic gradient is written as: one a degree.
 const CONIC_WEDGE_COUNT: usize = 360;
-/// The most colorants a DeviceN color space may have (PostScript's limit).
-const MAX_DEVICE_N: usize = 32;
 /// The warning for a missing pattern on a separation's plate, where gray is the plate's own ink.
 pub(crate) const MISSING_PATTERN_OFF_PLATE: &str = "fills and strokes with a missing pattern are left out of plates";
 const MISSING_PATTERN: &str = "missing patterns are written as mid-grey";
@@ -3710,7 +3708,7 @@ impl<'a> Scene<'a> {
                 };
                 let spot_code = plates.as_ref().and_then(|p| self.encode_spot_plates(p));
                 let lost_spots = match &plates {
-                    Some(plates) => spot_code.is_none() && plates.spots().any(|p| self.prints_spot(p)),
+                    Some(plates) => spot_code.is_none() && plates.spots().any(|p| p.prints_swatch_of(self.doc)),
                     None => spotted,
                 };
                 let plates = plates.filter(|_| self.in_rip && spot_code.is_none());
@@ -3779,21 +3777,20 @@ impl<'a> Scene<'a> {
         blob.spot_plates().iter().any(|(name, _)| vectorcraft_doc::inks::spot_color(self.doc, name).is_some())
     }
 
-    /// Whether spot plate `plate` of an image has ink, of a spot swatch of the document.
-    fn prints_spot(&self, plate: &InkPlate) -> bool {
-        vectorcraft_doc::inks::spot_color(self.doc, &plate.name).is_some() && plate.data.iter().any(|v| *v > 0)
-    }
-
     /// The plates of a separated image, such as a placed DCS file, as one image: its process plates
     /// as they are, and each spot plate with ink of a spot swatch of the document on that ink, in a
     /// DeviceN space of the four process inks and those spot inks. The other spot plates (the job
     /// converts the ink, or the document has no spot swatch of it) are laid over the process plates
-    /// in process colors. `None` without such a plate, when there is no such space
-    /// ([`Self::plates_space`]) and when the page has no room for that many samples; all the spot
-    /// plates are then in process colors.
+    /// in process colors. `None` in RGB, at Level 2, which has no DeviceN spaces, when the image has no
+    /// such plates or they can't share a space ([`Separated::device_n_spots`]) and when the page has no
+    /// room for that many samples; all the spot plates are then in process colors.
     fn encode_spot_plates(&mut self, plates: &Separated) -> Option<ImageCode> {
-        let spots: Vec<&InkPlate> = plates.spots().filter(|p| self.prints_spot(p)).collect();
-        let GradientSpace::Inks(space, n) = self.plates_space(plates, &spots)? else { return None };
+        if !self.cmyk || self.o.level == Level::Two {
+            return None;
+        }
+        let spots = plates.device_n_spots(self.doc)?;
+        let names: Vec<String> = spots.iter().map(|p| p.name.clone()).collect();
+        let GradientSpace::Inks(space, n) = self.device_n_space(&[0, 1, 2, 3], &names, Alternate::Over)? else { return None };
         let process = self.process_plates(plates, &|name| spots.iter().any(|p| p.name == name));
         // The inks of a pixel together, in the order the space names them.
         let mut samples = vec![0; process[0].len() * n];
@@ -3815,25 +3812,6 @@ impl<'a> Scene<'a> {
         let [c, m, y, k] = self.process_plates(plates, &|_| false);
         let samples: Vec<u8> = c.iter().zip(&m).zip(y.iter().zip(&k)).flat_map(|((c, m), (y, k))| [*c, *m, *y, *k, 255]).collect();
         self.encode_inks(&samples, plates.width, plates.height)
-    }
-
-    /// The DeviceN space of the process inks and the inks of `spots`, spot plates of `plates`, each
-    /// the ink of a spot swatch. `None` without any, in RGB, at Level 2, which has no DeviceN spaces,
-    /// when the inks can't share one ([`Self::device_n_space`]), when a swatch has Registration's
-    /// name, whose colorant `All` no such space may name, for an image that is too large, and when
-    /// they hold more samples than an image of plates may ([`Separated::fits`]).
-    fn plates_space(&mut self, plates: &Separated, spots: &[&InkPlate]) -> Option<GradientSpace> {
-        if spots.is_empty() || !self.cmyk || self.o.level == Level::Two || too_large(plates) {
-            return None;
-        }
-        if !Separated::fits(plates.width, plates.height, PROCESS_PLATES.len() + spots.len()) {
-            return None;
-        }
-        if spots.iter().any(|p| p.name == vectorcraft_color::swatch::REGISTRATION) {
-            return None;
-        }
-        let names: Vec<String> = spots.iter().map(|p| p.name.clone()).collect();
-        self.device_n_space(&[0, 1, 2, 3], &names, Alternate::Over)
     }
 
     /// The four process plates of `plates`, with the spot plates that `own` leaves out in them.

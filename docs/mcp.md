@@ -5527,7 +5527,7 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   read as sRGB with any other description. Colors and images that convert out of an ICC profile or into one that has
   lookup tables for that direction, but none for the intent in use, use its perceptual table, or without one its colorants
   and curves. Where the perceptual table takes the place of another one, black point compensation leaves out that
-  profile. Colors that convert into an RGB profile through its lookup tables get no black point compensation. A CMYK
+  profile. Where the colorants and curves do, the compensation uses their black. Colors that convert into an RGB profile through its lookup tables get no black point compensation. A CMYK
   profile with lookup tables from inks to colors alone shows the inks of an image that embeds it, but it can't be a
   working space or the profile of a document. A JPEG 2000
   file whose ICC profile can't be read or can't convert its pixels is refused with an error. In one without an ICC
@@ -25905,8 +25905,10 @@ over them (`null` keeps a value). `list_commands` with filter `print.setup` docu
   that print in process inks convert as in PDF export. If the profile of the image doesn't take their colors, its inks
   are read in the document's CMYK space, with a warning. In every mode, a warning also names a CMYK output profile
   without a table for the colorimetric intents (`A2B1` or `B2A1`), as in PDF export: the document's, the printer's or an
-  image's. A job that prints only spot plates in `separations` gives none of these warnings. `print.preview` gives the
-  same ones, except those for the images of a composite PDF, which come with the job.
+  image's. The profile of an image in an opacity mask counts on the PDF page of `inRipSeparations`, and in PostScript
+  when an RGB document shows the image in that profile. A PSD image whose plates PostScript prints as they are gives no
+  such warning. A job that prints only spot plates in `separations` gives none of these warnings. `print.preview` gives
+  the same ones, except those for the images of a composite PDF, which come with the job.
 - `output.mode: "inRipSeparations"` leaves the plates to the output device, as Mode's In-RIP Separations does in
   [Print color separations](https://helpx.adobe.com/illustrator/desktop/save-and-export/export-files-to-different-formats/print-color-separations.html),
   and needs a PostScript device or file. Each sheet is one composite page in CMYK and the spot inks that print as spot

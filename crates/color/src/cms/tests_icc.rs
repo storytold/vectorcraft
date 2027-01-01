@@ -1609,13 +1609,24 @@ fn an_rgb_destination_without_a_table_for_the_intent_converts_with_its_colorants
         // The colorants take black-point compensation as those of a profile without tables do.
         let black = raised_black_rgb().to_rgb_of(dest, &[0.0; 3], by_colorants, true).unwrap();
         assert!(apart(&black, &[0.0; 3]) < 0.02, "{by_colorants:?}: {black:?}");
+        // Compensation ends at the black of the colorants, not at the one that a table gives.
+        let same_model = source.to_same_model_of(dest, &[0.0; 3], by_colorants, true).unwrap();
+        let from_srgb = dest.from_srgb_with_bpc([0.0; 3], by_colorants, true).unwrap();
+        for black in [same_model, from_srgb] {
+            assert_eq!(black.len(), 3);
+            assert!(apart(&black, &[0.0; 3]) < 0.002, "{by_colorants:?}: {black:?}");
+        }
     }
-    // Compensation ends at the black of the colorants, not at the one that a table is made for.
-    let same_model = source.to_same_model_of(&saturation, &[0.0; 3], per, true).unwrap();
-    let from_srgb = saturation.from_srgb_with_bpc([0.0; 3], per, true).unwrap();
-    for black in [same_model, from_srgb] {
-        assert_eq!(black.len(), 3);
-        assert!(apart(&black, &[0.0; 3]) < 0.002, "{black:?}");
+    // Colors leave these profiles through the colorants with every intent, and the black that
+    // compensation starts from is theirs too.
+    for from in [&dest, &saturation] {
+        for intent in [per, rel, sat] {
+            let [got, expected] = [from, &plain].map(|from| from.to_rgb_of(&source, &color, intent, true).unwrap());
+            assert!(apart(&got, &expected) < 0.002, "{intent:?}: {got:?}, not {expected:?}");
+            let [got, expected] = [from, &plain].map(|from| from.to_same_model_of(&source, &color, intent, true).unwrap());
+            assert_eq!((got.len(), expected.len()), (3, 3));
+            assert!(apart(&got, &expected) < 0.002, "{intent:?}: {got:?}, not {expected:?}");
+        }
     }
     // With a table for it, the color is the table's alone, not put through the curves as well.
     let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();

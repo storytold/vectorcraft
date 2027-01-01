@@ -2199,6 +2199,60 @@ fn a_print_job_names_the_cmyk_output_profile_of_an_image_without_a_colorimetric_
     }
 }
 
+/// A black square in an RGB document, whose opacity mask is CMYK image `blob`, shown through the profile
+/// it embeds.
+fn image_as_mask_doc(blob: ImageBlob) -> Document {
+    let mut d = own_profile_doc(blob);
+    let mut mask = Node::clone(&d.layers[0].children().unwrap()[0]);
+    let id = mask.id;
+    mask.id = d.alloc_id();
+    let look = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+    *d.node_mut(id).unwrap() = square.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true))));
+    d
+}
+
+/// A print job and its preview name the incomplete profile of an image in an opacity mask when the
+/// output reads the inks through it. PostScript does where the document shows the image in that profile,
+/// also for a PSD whose plates print as they are outside a mask. The composite PDF page for an output
+/// device that separates converts each such image. The plates of a PDF hold the amounts as they are.
+#[test]
+fn a_print_job_names_the_incomplete_profile_of_an_image_in_an_opacity_mask() {
+    let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let name = cms::IccProfile::from_bytes(None, &full).unwrap().name;
+    let icc = without_tables(&full, &[b"A2B1", b"B2A1"]);
+    let masked = image_as_mask_doc(cmyk_tiff_with([0, 102, 255, 0], 4, 4, &icc));
+    let complete = image_as_mask_doc(cmyk_tiff_with([0, 102, 255, 0], 4, 4, &full));
+    let psd = image_as_mask_doc(spot_psd_doc(Some(&icc), true).images["img"].clone());
+    let change = |edit: &dyn Fn(&mut vectorcraft_doc::OpacityMask)| {
+        let mut d = masked.clone();
+        let id = d.layers[0].children().unwrap()[0].id;
+        edit(d.node_mut(id).unwrap().extras_mut().mask.as_deref_mut().unwrap());
+        d
+    };
+    let disabled = change(&|mask| mask.disabled = true);
+    let in_document_profile = change(&|mask| Arc::make_mut(&mut mask.art).extras_mut().embedded_profile = false);
+    for (what, doc, mode, postscript, named) in [
+        ("PostScript plates", &masked, "separations", true, true),
+        ("PostScript for an output device that separates", &masked, "inRipSeparations", true, true),
+        ("a PSD in such a page", &psd, "inRipSeparations", true, true),
+        ("a PDF page for an output device that separates", &masked, "inRipSeparations", false, true),
+        ("plates in a PDF", &masked, "separations", false, false),
+        ("a disabled mask", &disabled, "inRipSeparations", false, false),
+        ("PostScript plates of a disabled mask", &disabled, "separations", true, false),
+        ("PostScript plates of an image in the document's profile", &in_document_profile, "separations", true, false),
+        ("a PDF page with an image in the document's profile", &in_document_profile, "inRipSeparations", false, true),
+        ("PostScript plates with a complete profile", &complete, "separations", true, false),
+    ] {
+        let settings: PrintSettings = serde_json::from_value(json!({"output": {"mode": mode}})).unwrap();
+        let want = Vec::from_iter(named.then(|| incomplete(&name, "A2B1 or B2A1")));
+        assert_eq!(naming(&name, preview_for_output(doc, &settings, postscript).unwrap().warnings), want, "the preview of {what}");
+        let options = PrintOptions { settings, postscript, ..Default::default() };
+        let warnings = if postscript { plan(doc, &options).unwrap().warnings } else { print(doc, &options).unwrap().warnings };
+        assert_eq!(naming(&name, warnings), want, "{what}");
+    }
+}
+
 /// Plates of a PSD image whose spot plate prints in the process inks of its swatch separate that color
 /// into the profile of the image with the job's intent, or with relative colorimetric when the profile
 /// takes colors only with that one. With a profile that takes none they are those of the image without
