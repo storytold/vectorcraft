@@ -12,12 +12,11 @@ use std::sync::Arc;
 
 use craft_geom::{BezPath, Rect};
 use vectorcraft_brush::BrushLookup;
-use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, MAX_COORD, Node, NodeKind, StrokeLayer, SymbolBoxes};
 
 use super::{
-    ArtAllowance, WrittenLayers, bake, bake_art_for_export_within, discarding_losses, drawn_symbols, graphics, item_effects, keeping_spot_blends,
-    needs_bake,
+    ArtAllowance, WrittenLayers, bake, bake_art_for_export_within, blend_steps_left_out, discarding_losses, drawn_symbols, graphics, item_effects,
+    keeping_spot_blends, needs_bake, raster_staging_losses,
 };
 
 /// Bakes the brush art of the strokes that a writer draws, one stroke after another. All of them share the
@@ -39,9 +38,32 @@ struct State {
     of: (Vec<Arc<Node>>, Vec<String>, Option<vectorcraft_doc::BrushPlate>),
     /// The symbols whose art needs baking, or shows one that does.
     symbols: HashSet<String>,
+    limits: Limits,
+    /// The limits of the strokes that [`BrushArtBaker::reach`] measures, which take nothing from `limits`.
+    reach_limits: Limits,
+}
+
+/// What the strokes that share limits have left of them.
+struct Limits {
     left: Left,
     /// What was left before each stroke so far, by [`key`].
     before: HashMap<u64, Left>,
+}
+
+impl Limits {
+    fn whole() -> Self {
+        Self { left: Left::whole(), before: HashMap::new() }
+    }
+}
+
+/// What baking the art of a stroke takes from the limits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Takes {
+    /// What it makes, from the limits of the strokes that are written.
+    Written,
+    /// What it makes, from the limits of the strokes that [`BrushArtBaker::reach`] measures.
+    Reach,
+    Nothing,
 }
 
 /// What the effects in brush art may still make.
@@ -50,6 +72,13 @@ struct Left {
     art: ArtAllowance,
     /// How many objects the art of symbol instances may still have.
     symbol_nodes: u64,
+}
+
+impl Left {
+    /// What may be made while nothing is made yet.
+    fn whole() -> Self {
+        Self { art: ArtAllowance::new(vectorcraft_doc::live::max_generated()), symbol_nodes: vectorcraft_doc::MAX_SYMBOL_NODES }
+    }
 }
 
 impl Default for BrushArtBaker {
@@ -77,7 +106,7 @@ impl BrushArtBaker {
     /// each stroke baked with any incomplete effect counts once in [`crate::incomplete_brush_art`].
     pub fn bake(&self, doc: &Document, pieces: Vec<Node>) -> Vec<Node> {
         let before = crate::incomplete_bakes();
-        let pieces = self.baked(doc, pieces, true);
+        let pieces = self.baked(doc, pieces, Takes::Written);
         if crate::incomplete_bakes() != before {
             crate::geometry::note_incomplete_brush_art();
         }
@@ -87,39 +116,55 @@ impl BrushArtBaker {
     /// Bake pieces for measurement within what the limits have left. This takes nothing from the
     /// limits and leaves the warning counts unchanged.
     pub fn measure(&self, doc: &Document, pieces: Vec<Node>) -> Vec<Node> {
-        discarding_losses(|| self.baked(doc, pieces, false))
+        discarding_losses(|| self.baked(doc, pieces, Takes::Nothing))
+    }
+
+    /// [`Self::measure`] for [`Self::reach`]: the strokes it measures share limits of their own, as large as
+    /// those of the written ones, so that measuring many strokes makes no more than writing them. `None` when
+    /// what the effects in `pieces` make doesn't fit in what the strokes measured before leave.
+    fn measure_for_reach(&self, doc: &Document, pieces: Vec<Node>) -> Option<Vec<Node>> {
+        discarding_losses(|| {
+            let losses = || (raster_staging_losses(), blend_steps_left_out());
+            let before = losses();
+            let pieces = self.baked(doc, pieces, Takes::Reach);
+            (losses() == before).then_some(pieces)
+        })
     }
 
     /// The box of what the brush of `stroke` draws along `path` ([`BrushLookup::box_along`]), with the live
     /// effects in its art and the room of the raster effects among them. The pieces come off `left`.
     pub fn box_along(&self, symbols: &SymbolBoxes, brushes: &BrushLookup, path: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Option<Rect> {
-        let doc = symbols.document();
-        let (brush, stroke) = brushes.resolved_stroke(doc, stroke)?;
-        if !has_live_art(&brush) {
-            return brushes.box_along(symbols, path, &stroke, left);
-        }
-        let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, &stroke, left);
-        // Pieces that already hold too much are measured as they are.
-        let pieces = if *left == 0 { pieces } else { self.measure(doc, pieces) };
-        pieces.iter().filter_map(|piece| painted_box(symbols, piece)).reduce(|a, b| a.union(b))
+        box_along_with(symbols, brushes, (path, stroke), left, |pieces| self.measure(symbols.document(), pieces))
     }
 
     /// How far past the box of `n` that `symbols` gives the brush art of `n` and of the objects in it paints,
     /// when a brush it draws with has live effects in its art. [`vectorcraft_brush::reach`] measures that art
     /// without them, so a writer that culls or crops by it adds this. 0 when no such brush is drawn, and
-    /// [`MAX_COORD`] when the art can't be measured.
+    /// [`MAX_COORD`] when the art can't be measured, also because its effects make more than the strokes
+    /// measured before leave of the limits.
     pub fn reach(&self, symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node) -> f64 {
         if !draws_live_brush_art(symbols, brushes, n) {
             return 0.0;
         }
         let Some(b) = n.visual_bounds_with(symbols) else { return 0.0 };
         let mut left = crate::MAX_LOOKED_AT;
-        let mut brush = |path: &BezPath, stroke: &StrokeLayer, left: &mut usize| self.box_along(symbols, brushes, path, stroke, left);
+        let mut unmeasured = false;
+        let mut brush = |path: &BezPath, stroke: &StrokeLayer, left: &mut usize| {
+            box_along_with(symbols, brushes, (path, stroke), left, |pieces| {
+                self.measure_for_reach(symbols.document(), pieces).unwrap_or_else(|| {
+                    unmeasured = true;
+                    vec![]
+                })
+            })
+        };
         let grow = |b: Rect, effects: &[Effect], seed: u64| {
             let room = crate::raster::outset(effects, b, seed);
             b.inflate(room, room)
         };
         let art = discarding_losses(|| crate::brush_box::brush_art_box_grown(symbols.document(), n, &mut left, &mut brush, &grow));
+        if unmeasured {
+            return MAX_COORD;
+        }
         match art {
             Ok(Some(Some(art))) => [b.x0 - art.x0, b.y0 - art.y0, art.x1 - b.x1, art.y1 - b.y1].into_iter().fold(0.0, f64::max).min(MAX_COORD),
             Ok(Some(None)) => 0.0,
@@ -127,41 +172,72 @@ impl BrushArtBaker {
         }
     }
 
-    fn baked(&self, doc: &Document, pieces: Vec<Node>, counts: bool) -> Vec<Node> {
+    /// `pieces` baked within the limits that `takes` names.
+    fn baked(&self, doc: &Document, pieces: Vec<Node>, takes: Takes) -> Vec<Node> {
         if !pieces.iter().any(may_need_baking) {
             return pieces;
         }
         let mut state = self.state.borrow_mut();
         if let Some(old) = state.take_if(|state| !state.is_of(doc)) {
-            *state = Some(State { left: old.left, before: old.before, ..State::of(doc) });
+            *state = Some(State { limits: old.limits, reach_limits: old.reach_limits, ..State::of(doc) });
         }
         let state = state.get_or_insert_with(|| State::of(doc));
-        let rest = state.left;
+        if takes == Takes::Reach {
+            state.swap_limits();
+        }
+        let rest = state.limits.left;
         let stroke = key(&pieces);
-        let first = state.before.get(&stroke).copied();
+        let first = state.limits.before.get(&stroke).copied();
         if let Some(first) = first {
-            state.left = first;
-        } else if counts {
-            state.before.insert(stroke, rest);
+            state.limits.left = first;
+        } else if takes != Takes::Nothing {
+            state.limits.before.insert(stroke, rest);
         }
         let bake = |state: &mut State| {
             if pieces.iter().any(|piece| state.places_art(piece)) {
                 return state.bake_placing_symbols(pieces, self.clip_slices);
             }
-            let State { doc, left, .. } = state;
-            pieces.into_iter().map(|piece| bake_art_for_export_within(doc, &piece, &mut left.art).unwrap_or(piece)).collect()
+            let State { doc, limits, .. } = state;
+            pieces.into_iter().map(|piece| bake_art_for_export_within(doc, &piece, &mut limits.left.art).unwrap_or(piece)).collect()
         };
         // A separation blends spot inks one by one, once it has the pieces.
         let mut pieces = if doc.brush_plate.is_some() { keeping_spot_blends(|| bake(state)) } else { bake(state) };
-        if first.is_some() || !counts {
-            state.left = rest;
+        if first.is_some() || takes == Takes::Nothing {
+            state.limits.left = rest;
+        }
+        if takes == Takes::Reach {
+            state.swap_limits();
         }
         pieces.iter_mut().for_each(|piece| hold_new_images(piece, doc, &state.doc));
         pieces
     }
 }
 
+/// [`BrushArtBaker::box_along`] for a path and its stroke, where `measure` applies the live effects.
+fn box_along_with(
+    symbols: &SymbolBoxes,
+    brushes: &BrushLookup,
+    (path, stroke): (&BezPath, &StrokeLayer),
+    left: &mut usize,
+    measure: impl FnOnce(Vec<Node>) -> Vec<Node>,
+) -> Option<Rect> {
+    let doc = symbols.document();
+    let (brush, stroke) = brushes.resolved_stroke(doc, stroke)?;
+    if !has_live_art(&brush) {
+        return brushes.box_along(symbols, path, &stroke, left);
+    }
+    let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, &stroke, left);
+    // Pieces that already hold too much are measured as they are.
+    let pieces = if *left == 0 { pieces } else { measure(pieces) };
+    pieces.iter().filter_map(|piece| painted_box(symbols, piece)).reduce(|a, b| a.union(b))
+}
+
 impl State {
+    /// Makes the limits for [`BrushArtBaker::reach`] the ones that baking takes from, and back.
+    fn swap_limits(&mut self) {
+        std::mem::swap(&mut self.limits, &mut self.reach_limits);
+    }
+
     fn of(doc: &Document) -> Self {
         let mut scratch = doc.clone();
         scratch.layers = vec![];
@@ -179,8 +255,8 @@ impl State {
             symbols: drawn_symbols(&scratch, WRITTEN),
             of: (doc.symbols.iter().map(|s| s.art.clone()).collect(), doc.images.keys().cloned().collect(), doc.brush_plate.clone()),
             doc: scratch,
-            left: Left { art: ArtAllowance::new(vectorcraft_doc::live::max_generated()), symbol_nodes: vectorcraft_doc::MAX_SYMBOL_NODES },
-            before: HashMap::new(),
+            limits: Limits::whole(),
+            reach_limits: Limits::whole(),
         }
     }
 
@@ -205,8 +281,8 @@ impl State {
         let objects = |pieces: &[Arc<Node>]| pieces.iter().map(|piece| piece.count_with_masks()).sum::<usize>();
         self.doc.layers = pieces.into_iter().map(Arc::new).collect();
         let before = objects(&self.doc.layers);
-        let (scratch, most, allowance) = (&self.doc, self.left.symbol_nodes, self.left.art);
-        let left = &mut self.left.art;
+        let (scratch, most, allowance) = (&self.doc, self.limits.left.symbol_nodes, self.limits.left.art);
+        let left = &mut self.limits.left.art;
         let baked = crate::counting_incomplete_bakes(|| {
             // A second run starts with the same allowance.
             *left = allowance;
@@ -220,7 +296,8 @@ impl State {
                 self.doc.images.entry(key).or_insert(image);
             }
             pieces = baked.layers;
-            self.left.symbol_nodes = self.left.symbol_nodes.saturating_sub(objects(&pieces).saturating_sub(before) as u64);
+            let nodes = &mut self.limits.left.symbol_nodes;
+            *nodes = nodes.saturating_sub(objects(&pieces).saturating_sub(before) as u64);
         }
         pieces.into_iter().map(Arc::unwrap_or_clone).collect()
     }
@@ -296,32 +373,54 @@ fn has_live_art(brush: &vectorcraft_brush::Brush) -> bool {
 }
 
 /// Can `n`, an object in it or the art of a symbol or placed file they show draw with a brush whose art has
-/// live effects, or symbol instances, whose art can have them? True past the depth that art is drawn to.
+/// live effects, or symbol instances, whose art can have them?
 pub fn draws_live_brush_art(symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node) -> bool {
-    draws_live_brush_art_at(symbols, brushes, n, 0)
+    let (live, shown) = live_strokes(symbols, brushes, n);
+    live || shown.iter().any(|name| *symbols.kept("live brush art of a symbol", name, || symbol_draws_live_brush_art(symbols, brushes, name)))
 }
 
-/// [`draws_live_brush_art`] of `n` in the art of `depth` symbols, one inside another.
-fn draws_live_brush_art_at(symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node, depth: usize) -> bool {
-    if depth >= MAX_DRAWN_DEPTH {
-        return true;
+/// [`draws_live_brush_art`] of the art of the symbol `name`. The art of each symbol that it shows is looked
+/// at once, so the search ends at a symbol that shows itself, in its own art or through other symbols.
+fn symbol_draws_live_brush_art(symbols: &SymbolBoxes, brushes: &BrushLookup, name: &str) -> bool {
+    // The symbols looked through before without finding one: all that they show has none either.
+    let without = symbols.kept("symbols without live brush art", "", RefCell::<HashSet<String>>::default);
+    let mut seen = HashSet::from([name.to_owned()]);
+    let mut next = vec![name.to_owned()];
+    while let Some(name) = next.pop() {
+        if without.borrow().contains(&name) {
+            continue;
+        }
+        let look = || symbols.symbol(&name).map_or_else(Default::default, |s| live_strokes(symbols, brushes, &s.art));
+        let kept = symbols.kept("live strokes and symbols in the art of a symbol", &name, look);
+        let (live, shown) = &*kept;
+        if *live {
+            return true;
+        }
+        next.extend(shown.iter().filter(|name| seen.insert((*name).clone())).cloned());
     }
+    without.borrow_mut().extend(seen);
+    false
+}
+
+/// Whether `n`, an object in it or a placed file they show draws with a brush whose art has live effects or
+/// symbol instances, and the names of the symbols they show, as far as it looked before it found one.
+fn live_strokes(symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node) -> (bool, Vec<String>) {
     let doc = symbols.document();
-    let in_symbol = |name: &str| {
-        let looked = || symbols.symbol(name).is_some_and(|s| draws_live_brush_art_at(symbols, brushes, &s.art, depth + 1));
-        *symbols.kept("live brush art of a symbol", name, looked)
-    };
+    let mut shown = vec![];
     let live = |i: &AppearanceItem| match i {
         AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() => brushes.stroke(doc, s).is_some_and(|brush| has_live_art(&brush)),
         _ => false,
     };
-    any_with_masks(n, &mut |n| {
+    let found = any_with_masks(n, &mut |n| {
         n.appearance.items.iter().any(live)
             || match &n.kind {
-                NodeKind::SymbolInstance { symbol, .. } => in_symbol(symbol),
+                NodeKind::SymbolInstance { symbol, .. } => {
+                    shown.push(symbol.clone());
+                    false
+                }
                 NodeKind::Text(t) => {
+                    shown.extend(t.runs.iter().filter_map(|run| run.inline.as_ref()).map(|art| art.symbol.clone()));
                     t.type_path_appearance().is_some_and(|a| a.items.iter().any(live))
-                        || t.runs.iter().filter_map(|run| run.inline.as_ref()).any(|art| in_symbol(&art.symbol))
                 }
                 NodeKind::PlacedDocument(p) => {
                     let looked = || {
@@ -332,7 +431,8 @@ fn draws_live_brush_art_at(symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Nod
                 }
                 _ => false,
             }
-    })
+    });
+    (found, shown)
 }
 
 /// The box of `piece` with the room of the raster effects in it.
