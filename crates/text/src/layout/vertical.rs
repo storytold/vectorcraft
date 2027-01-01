@@ -555,7 +555,7 @@ fn baseline_steps(out: &TextLayout, cells: usize) -> Vec<usize> {
 }
 
 /// Move each line down by its distance in `by`, with its glyphs and their inline graphics.
-fn move_lines(out: &mut TextLayout, by: &[f64]) {
+pub(super) fn move_lines(out: &mut TextLayout, by: &[f64]) {
     for (l, d) in out.lines.iter_mut().zip(by) {
         l.baseline += d;
     }

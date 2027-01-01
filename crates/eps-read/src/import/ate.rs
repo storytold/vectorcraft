@@ -8902,7 +8902,8 @@ mod tests {
             let on_canvas = |t: &TextObject| (t.xf * Point::new(0.0, laid_baselines(t)[0])).y;
             let here = on_canvas(&t);
             for (by, moves) in [(0.4, false), (0.6, true), (-0.4, false), (-0.6, true)] {
-                let (placed, t) = placed_area("Heading\r", &[&options], &[here + by]);
+                // The file has its lines in the frame's own space, before the stretch.
+                let (placed, t) = placed_area("Heading\r", &[&options], &[(here + by) / y]);
                 let want = if moves { here + by } else { here };
                 assert_eq!((placed, t.area.line_shift.is_some()), (moves, moves), "{options}, {by}");
                 assert!((on_canvas(&t) - want).abs() < 1e-6, "{options}, {by}: {} for {want}", on_canvas(&t));

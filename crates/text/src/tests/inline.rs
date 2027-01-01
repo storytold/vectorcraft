@@ -478,6 +478,27 @@ fn the_first_line_by_letters_starts_at_the_top_of_a_high_graphic() {
     }
 }
 
+/// Ruby that moves the lines of area type down takes the graphics on them along, by either measure of the
+/// first baseline.
+#[test]
+fn ruby_moves_a_graphic_with_its_line() {
+    use vectorcraft_doc::{FirstBaselineMeasure, RubySpan};
+    for measure in [FirstBaselineMeasure::Font, FirstBaselineMeasure::Letters] {
+        let laid = |ruby: bool| {
+            let mut t = text("HO", art(1.0), "\nHO", 20.0);
+            t.set_measured_frame(PathData::from_bezpath(&Rect::new(0.0, 0.0, 300.0, 300.0).to_path(0.1)), measure);
+            t.ruby = if ruby { vec![RubySpan::new(0, 2, "ho")] } else { vec![] };
+            layout(db(), &t)
+        };
+        let (plain, lay) = (laid(false), laid(true));
+        let down = lay.lines[0].baseline - plain.lines[0].baseline;
+        assert!(down > 1.0, "{measure:?}: {down}");
+        let (from, to) = (&plain.inlines[0], &lay.inlines[0]);
+        assert!((to.bounds.y0 - from.bounds.y0 - down).abs() < 1e-6, "{measure:?}: {:?} to {:?}", from.bounds, to.bounds);
+        assert!((to.xf.translation().y - from.xf.translation().y - down).abs() < 1e-6, "{measure:?}: {:?} to {:?}", from.xf, to.xf);
+    }
+}
+
 /// A graphic that Character Alignment raises beside a larger character has room where it is drawn.
 #[test]
 fn a_graphic_aligned_with_a_larger_character_stays_inside_a_round_frame() {

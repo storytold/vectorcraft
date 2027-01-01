@@ -534,22 +534,10 @@ fn grow_ruby_lines(cx: &mut Ctx<'_>, t: &TextObject, placed: Vec<PlacedRuby>, ol
         }
     }
     for (index, line) in cx.out.lines.iter_mut().enumerate() {
-        line.baseline += shift.get(index).copied().unwrap_or(0.0);
         line.first_baseline += growth.get(rows.get(index).map_or(index, |row| row.0)).copied().unwrap_or(0.0);
     }
-    shift_base_glyphs(cx, &shift);
+    super::vertical::move_lines(&mut cx.out, &shift);
     append_ruby_glyphs(cx, placed, &shift);
-}
-
-fn shift_base_glyphs(cx: &mut Ctx<'_>, shift: &[f64]) {
-    for glyph in &mut cx.out.glyphs {
-        let amount = shift.get(glyph.line).copied().unwrap_or(0.0);
-        if amount != 0.0 {
-            glyph.origin.y += amount;
-            glyph.outline.apply_affine(Affine::translate((0.0, amount)));
-            glyph.xf = Affine::translate((0.0, amount)) * glyph.xf;
-        }
-    }
 }
 
 fn append_ruby_glyphs(cx: &mut Ctx<'_>, placed: Vec<PlacedRuby>, shift: &[f64]) {
