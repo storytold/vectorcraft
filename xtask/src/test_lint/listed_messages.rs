@@ -6,23 +6,27 @@
 //! message comes from a local, when the message is spelled another way and when it moves to another crate, and it
 //! runs in the shards.
 //!
-//! The step reads the texts that the tests write out for the functions of [`SCANS`], also through a local and in the
-//! lists that a loop goes through, and looks for each one among the strings in the code of its crate that ships. A
+//! The step reads the texts that an `assert!` looks for in what a function of [`SCANS`] gives: a whole message
+//! (`messages.contains(text)`) or a part of one (`messages.iter().any(|m| m.contains(part))`). The scan, its crate and
+//! the text can each be written there or come through a local or a list that a loop goes through, and a name stands for
+//! what binds it at that place. The step looks for each text among the strings in the code of its crate that ships. A
 //! string gives the text of its catalog row: a placeholder without its format, or doubled braces when it is no
 //! format string, and the text of a constant for its name in braces. The strings of a `concat!` count as one.
 //!
-//! A text that a test takes from a constant of another crate is not looked up, and neither is one that a test expects
-//! to be absent (`!engine.contains(text)`). The step does not tell whether a scan reads the place where the string
-//! stands. The test itself does.
+//! A text that a test takes from a constant of another crate is not looked up, and neither is one in a condition that
+//! can hold without it (`!`, `||` or a comparison), or one that comes through a `let mut`. The step does not tell
+//! whether a scan reads the place where the string stands. The test itself does.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
+use super::asserted::{asserted_in, parts};
 use super::catalog_rows::{I18N_TESTS, Source, Value, doubled, template};
-use super::flow::{Span, arguments, plain_let, receiver, unborrowed};
+use super::flow::{self, Callable, Span, arguments, bare, binding, callables, receiver, unborrowed, whole_call};
+use super::loops::is_word;
 use super::{
-    TestFn, calls_at, contains, enclosing_open, in_regions, is_ident, is_test_file, matching, norm, parallel, read_all, skip_ws, split_args,
-    statement_end, test_regions, tests_in, unescape, words,
+    block_tail, calls_at, closure_body_start, closure_params_end, contains, in_regions, is_ident, is_test_file, loop_body, matching, name_byte, norm,
+    parallel, read_all, skip_turbofish, skip_ws, split_args, statement_end, test_regions, tests_in, unescape, words,
 };
 
 /// The other tests of the interface's catalogs.
@@ -79,15 +83,21 @@ fn krate(path: &str) -> Option<&str> {
 /// The messages that the tests of `source` write out for one crate.
 fn expected(source: &Source) -> Vec<Expected> {
     let m = &source.m;
+    let mut tests = tests_in(m);
+    tests.retain(|t| SCANS.iter().any(|scan| contains(&m[t.open..t.close], scan.as_bytes())));
+    if tests.is_empty() {
+        return vec![];
+    }
+    let all = callables(m);
     let mut found = vec![];
-    for t in tests_in(m) {
-        let scans = calls_at(m, t.open, t.close).into_iter().filter(|(_, name, method)| !method && SCANS.contains(&name.as_str()));
-        for (at, ..) in scans {
-            let Some(&crates) = arguments(m, at).first() else { continue };
+    for t in tests {
+        for part in asserted_in(m, (t.open, t.close)).into_iter().flat_map(|assert| assert.parts) {
+            let Some((scan, texts, whole)) = asked(m, &all, part) else { continue };
+            let Some(&crates) = arguments(m, scan).first() else { continue };
             let [krate] = items(m, crates)[..] else { continue };
-            let krate = held(source, &t, krate);
-            for (text, whole) in asked(m, &t, at) {
-                let named = pairs(&krate, &held(source, &t, text)).into_iter();
+            let krate = held(source, &all, krate);
+            for text in texts {
+                let named = pairs(&krate, &held(source, &all, text)).into_iter();
                 let test = (source.path.to_owned(), t.name.clone());
                 found.extend(named.map(|(krate, text)| Expected { test: test.clone(), krate, text, whole }));
             }
@@ -102,34 +112,68 @@ fn items(m: &[u8], span: Span) -> Vec<Span> {
     if m.get(from) == Some(&b'[') && matching(m, from).is_some_and(|close| close + 1 == to) { split_args(m, from + 1, to - 1) } else { vec![] }
 }
 
-/// Where the value of the local starts that `span` of the test names: the last one of that name in the blocks around it.
-fn local_value(m: &[u8], t: &TestFn, (from, to): Span) -> Option<usize> {
-    let named = |at: usize| plain_let(m, at).filter(|(name, value)| m[from..to] == *name.as_bytes() && value.1 <= from);
-    let is_around = |at: usize| enclosing_open(m, at).and_then(|open| matching(m, open)).is_some_and(|close| from < close);
-    words(m, b"let", t.open, from).into_iter().rev().find(|&at| named(at).is_some() && is_around(at)).and_then(named).map(|(_, value)| value.0)
+/// The scan in which a part of a condition looks for texts, the texts, and whether each one is a whole message.
+/// `None` for a part that can also hold when no message has the text.
+fn asked(m: &[u8], all: &[Callable], part: Span) -> Option<(usize, Vec<Span>, bool)> {
+    let (name, of, argument) = whole_method(m, part)?;
+    if name == "contains" {
+        return Some((scan(m, all, of)?, vec![argument], true));
+    }
+    // `engine.iter().any(|m| m.contains(part))`
+    let scan = scan(m, all, iterated(m, of).filter(|_| name == "any")?)?;
+    let from = skip_ws(m, argument.0);
+    let pipe = if m[from..].starts_with(b"move") { skip_ws(m, from + "move".len()) } else { from };
+    let params = closure_params_end(m, pipe, argument.1).filter(|_| m[pipe] == b'|')?;
+    let body = closure_body_start(m, params, argument.1);
+    // The last expression of a block does not tell what a `return` before it gives.
+    if !words(m, b"return", body, argument.1).is_empty() {
+        return None;
+    }
+    let is_message = |span: Span| bound(m, all, span).is_some_and(|(by, _)| by == pipe);
+    let called = parts(m, block_tail(m, body, argument.1)).into_iter().filter_map(|part| whole_method(m, part));
+    let asked = called.filter(|(name, of, _)| name == "contains" && is_message(*of));
+    Some((scan, asked.map(|(_, _, text)| text).collect(), false))
 }
 
-/// The texts that the test looks for in what the scan at `at` gives, in the same expression or through a local, each
-/// with whether it is a whole message.
-fn asked(m: &[u8], t: &TestFn, at: usize) -> Vec<(Span, bool)> {
-    let of_scan = |span: Span| span.0 == at || local_value(m, t, span) == Some(at);
-    let mut found = vec![];
-    for (place, name, _) in calls_at(m, t.open, t.close).into_iter().filter(|(_, _, method)| *method) {
-        let Some(&argument) = arguments(m, place).first() else { continue };
-        let (from, to) = receiver(m, place);
-        // `assert!(!messages.contains(text))` expects that no string gives the text.
-        if m[..from].trim_ascii_end().ends_with(b"!") {
-            continue;
-        }
-        if name == "contains" && of_scan((from, to)) {
-            found.push((argument, true));
-        } else if name == "any" && m[from..to].strip_suffix(b".iter()").is_some_and(|scan| of_scan((from, from + scan.len()))) {
-            // `engine.iter().any(|m| m.contains(part))`
-            let inner = calls_at(m, argument.0, argument.1).into_iter().find(|(_, name, method)| *method && name == "contains");
-            found.extend(inner.and_then(|(inner, ..)| arguments(m, inner).first().copied()).map(|part| (part, false)));
-        }
+/// The name of the method whose call is all of `span`, what it is called on and its only argument.
+fn whole_method(m: &[u8], (from, to): Span) -> Option<(String, Span, Span)> {
+    let is_whole = |&(at, ref name, method): &(usize, String, bool)| {
+        method && receiver(m, at).0 == from && matching(m, skip_turbofish(m, skip_ws(m, at + name.len()))).map(|close| close + 1) == Some(to)
+    };
+    let (at, name, _) = calls_at(m, from, to).into_iter().find(is_whole)?;
+    let [argument] = arguments(m, at)[..] else { return None };
+    Some((name, receiver(m, at), argument))
+}
+
+/// The list that the iterator `span` goes through.
+fn iterated(m: &[u8], (from, to): Span) -> Option<Span> {
+    let list = [&b".into_iter()"[..], b".iter()"].into_iter().find_map(|end| m[from..to].strip_suffix(end))?;
+    Some((from, from + list.trim_ascii_end().len()))
+}
+
+/// Where the call of a function of [`SCANS`] is whose messages the expression stands for, also through a local.
+fn scan(m: &[u8], all: &[Callable], span: Span) -> Option<usize> {
+    if let Some(value) = local(m, all, span) {
+        return scan(m, all, value);
     }
-    found
+    whole_call(m, bare(m, span)).filter(|(_, name)| SCANS.contains(&name.as_str())).map(|(at, _)| at)
+}
+
+/// The value that the `let` of a local gives it, when the expression is that local. `None` for a `let mut`, which the
+/// test can change.
+fn local(m: &[u8], all: &[Callable], span: Span) -> Option<Span> {
+    let (at, source) = bound(m, all, span)?;
+    match source? {
+        flow::Source::Let(value) => words(m, b"mut", at, value.0).is_empty().then_some(value),
+        flow::Source::Param(..) => None,
+    }
+}
+
+/// What binds the name that is all of the expression, as [`binding`] gives it.
+fn bound(m: &[u8], all: &[Callable], span: Span) -> Option<(usize, Option<flow::Source>)> {
+    let (from, to) = bare(m, span);
+    let name = std::str::from_utf8(&m[from..to]).ok().filter(|name| !name.is_empty() && name.bytes().all(name_byte))?;
+    binding(m, all, name, from)
 }
 
 /// What an expression of a test stands for.
@@ -139,30 +183,34 @@ enum Held {
     Each(usize, Vec<Value>),
 }
 
-/// What the expression `span` of the test stands for: a value that is written there, the one of a local, or those
-/// that a loop takes from a list.
-fn held(source: &Source, t: &TestFn, span: Span) -> Held {
-    let m = &source.m;
-    let (from, to) = unborrowed(m, span);
-    if from == to || !m[from..to].iter().all(|&c| is_ident(c)) {
-        return Held::One(source.read(from, to));
+impl Held {
+    fn values(&self) -> &[Value] {
+        match self {
+            Held::One(value) => std::slice::from_ref(value),
+            Held::Each(_, values) => values,
+        }
     }
-    let loops = words(m, b"for", t.open, from).into_iter().rev();
-    if let Some((at, values)) = loops.into_iter().find_map(|at| Some((at, each(source, t, at, (from, to))?))) {
-        return Held::Each(at, values);
-    }
-    let name = String::from_utf8_lossy(&m[from..to]).into_owned();
-    Held::One(source.value(&name, Some(&t.name)).unwrap_or(Value::Other(name)))
 }
 
-/// The value of the name at `place` in each pass of the `for` at `at`, when it is in the body, the loop binds it and
-/// the list is written out.
-fn each(source: &Source, t: &TestFn, at: usize, place: Span) -> Option<Vec<Value>> {
+/// What the expression `span` stands for where the test has it: a value that is written there, the one of a local, or
+/// those that a loop takes from a list.
+fn held(source: &Source, all: &[Callable], span: Span) -> Held {
+    let m = &source.m;
+    if let Some(value) = local(m, all, span) {
+        return held(source, all, value);
+    }
+    let of_loop = bound(m, all, span).filter(|&(at, _)| is_word(m, at, b"for"));
+    let values = of_loop.and_then(|(at, _)| Some((at, each(source, all, at, bare(m, span))?)));
+    values.map_or_else(|| Held::One(source.read(span.0, span.1)), |(at, values)| Held::Each(at, values))
+}
+
+/// The value of the name at `place` in each pass of the `for` at `at`, which binds it, when the list of the loop is
+/// written out.
+fn each(source: &Source, all: &[Callable], at: usize, place: Span) -> Option<Vec<Value>> {
     let m = &source.m;
     let name = &m[place.0..place.1];
-    let open = at + m[at..place.0].iter().position(|&c| c == b'{')?;
-    matching(m, open).filter(|&close| place.0 < close)?;
-    let of = *words(m, b"in", at, open).first()?;
+    let of = *words(m, b"in", at, place.0).first()?;
+    let (open, _) = loop_body(m, of + "in".len())?;
     let pattern = unborrowed(m, (at + "for".len(), of));
     let field = if m[pattern.0..pattern.1] == *name {
         None
@@ -170,14 +218,8 @@ fn each(source: &Source, t: &TestFn, at: usize, place: Span) -> Option<Vec<Value
         let fields = if m[pattern.0] == b'(' { split_args(m, pattern.0 + 1, pattern.1 - 1) } else { vec![] };
         Some(fields.into_iter().map(|field| unborrowed(m, field)).position(|(from, to)| m[from..to] == *name)?)
     };
-    let (from, to) = unborrowed(m, (of + "in".len(), open));
-    let list = [&b".into_iter()"[..], b".iter()"].iter().find_map(|end| m[from..to].strip_suffix(*end)).unwrap_or(&m[from..to]);
-    let value = if list.iter().all(|&c| is_ident(c)) {
-        source.value(&String::from_utf8_lossy(list), Some(&t.name)).ok()?
-    } else {
-        source.read(from, from + list.len())
-    };
-    let Value::List(rows) = value else { return None };
+    let list = unborrowed(m, (of + "in".len(), open));
+    let Held::One(Value::List(rows)) = held(source, all, iterated(m, list).unwrap_or(list)) else { return None };
     let Some(field) = field else { return Some(rows) };
     let fields = rows.into_iter().map(|row| match row {
         Value::List(fields) => fields.into_iter().nth(field),
@@ -193,12 +235,11 @@ fn pairs(krate: &Held, text: &Held) -> Vec<(String, String)> {
         _ => None,
     };
     match (krate, text) {
-        (Held::One(krate), Held::One(text)) => both(krate, text).into_iter().collect(),
-        (Held::One(krate), Held::Each(_, texts)) => texts.iter().filter_map(|text| both(krate, text)).collect(),
         (Held::Each(of, crates), Held::Each(at, texts)) if of == at => {
             crates.iter().zip(texts).filter_map(|(krate, text)| both(krate, text)).collect()
         }
-        (Held::Each(..), _) => vec![],
+        // The values of two loops, one in the other, and one that stays the same in a loop.
+        _ => krate.values().iter().flat_map(|krate| text.values().iter().filter_map(move |text| both(krate, text))).collect(),
     }
 }
 
@@ -357,6 +398,15 @@ fn named_messages() {
     let engine = message_literals_in(&["color"]);
     assert!(engine.contains("the color book is cut short"));
 }
+#[test]
+fn messages_of_two_crates() {
+    for krate in ["svg", "pdf"] {
+        assert!(warning_literals_in(&[krate]).contains("the image is cut short"), "{krate}");
+        for m in ["a clip is left out", "a font is missing"] {
+            assert!(warning_literals_in(&[krate]).contains(m), "{krate}: {m}");
+        }
+    }
+}
 "##;
 
     fn expect(krate: &str, text: &str, whole: bool) -> Expected {
@@ -386,16 +436,207 @@ fn named_messages() {
                 ("named_messages", "engine", "page {page} has {n} page", true),
                 ("named_messages", "engine", "page {page} has {n} pages", true),
                 ("named_messages", "engine", "writes {n} other files", false),
-                ("named_messages", "engine", "the file is cut short", true),
                 ("named_messages", "render", "the picture is cut short", true),
+                ("named_messages", "engine", "the file is cut short", true),
                 ("named_messages", "color", "the color book is cut short", true),
+                ("messages_of_two_crates", "svg", "the image is cut short", true),
+                ("messages_of_two_crates", "pdf", "the image is cut short", true),
+                ("messages_of_two_crates", "svg", "a clip is left out", true),
+                ("messages_of_two_crates", "svg", "a font is missing", true),
+                ("messages_of_two_crates", "pdf", "a clip is left out", true),
+                ("messages_of_two_crates", "pdf", "a font is missing", true),
             ]
         );
         let real = |path: &str| std::fs::read_to_string(crate::root().join(path)).unwrap();
         let warnings = format!("{MORE_TESTS}warnings.rs");
-        for (path, krate) in [(I18N_TESTS, "ui-egui"), (I18N_TESTS, "text-import"), (warnings.as_str(), "svg"), (warnings.as_str(), "metafile")] {
+        for (path, krate) in [
+            (I18N_TESTS, "ui-egui"),
+            (I18N_TESTS, "text-import"),
+            (I18N_TESTS, "render"),
+            (I18N_TESTS, "engine"),
+            (warnings.as_str(), "svg"),
+            (warnings.as_str(), "metafile"),
+        ] {
             let src = real(path);
             assert!(expected(&Source::new(path, &src)).iter().any(|e| e.krate == krate), "{path}: {krate}");
+        }
+    }
+
+    /// The crate and the text of each message that a test with this `body` expects.
+    fn asked_by(body: &str) -> Vec<String> {
+        let src = format!("#[test]\nfn scans() {{\n{body}\n}}\n");
+        expected(&Source::new(I18N_TESTS, &src)).into_iter().map(|e| format!("{}: {}", e.krate, e.text)).collect()
+    }
+
+    #[test]
+    fn a_name_stands_for_what_binds_it_at_the_check() {
+        for (body, texts) in [
+            // The name of a scan goes to another scan, for the rest of the test or for a block.
+            (
+                r#"
+    let messages = message_literals_in(&["svg"]);
+    assert!(messages.contains("of svg"));
+    let messages = message_literals_in(&["pdf"]);
+    assert!(messages.contains("of pdf"));"#,
+                vec!["svg: of svg", "pdf: of pdf"],
+            ),
+            (
+                r#"
+    let messages = message_literals_in(&["svg"]);
+    {
+        let messages = message_literals_in(&["pdf"]);
+        assert!(messages.iter().any(|m| m.contains("of pdf")));
+    }
+    assert!(messages.iter().any(|m| m.contains("of svg")));"#,
+                vec!["pdf: of pdf", "svg: of svg"],
+            ),
+            // It goes to something else than a scan.
+            (
+                r#"
+    let messages = message_literals_in(&["svg"]);
+    assert!(messages.contains("of svg"));
+    for messages in [shown(), listed()] {
+        assert!(messages.contains("of a list"));
+    }
+    let messages = shown();
+    assert!(messages.contains("of the window"));"#,
+                vec!["svg: of svg"],
+            ),
+            // Another local holds the same scan.
+            (
+                r#"
+    let svg = message_literals_in(&["svg"]);
+    let messages = &svg;
+    assert!(messages.contains("of svg"));"#,
+                vec!["svg: of svg"],
+            ),
+            // The test adds messages of another crate.
+            (
+                r#"
+    let mut messages = message_literals_in(&["svg"]);
+    messages.extend(message_literals_in(&["pdf"]));
+    assert!(messages.contains("of pdf"));"#,
+                vec![],
+            ),
+            // The name of a text, of a crate or of a list goes to another one.
+            (
+                r#"
+    let text = "first";
+    assert!(message_literals_in(&["svg"]).contains(text));
+    let text = "second";
+    assert!(message_literals_in(&["svg"]).contains(text));
+    let same = text;
+    assert!(message_literals_in(&["pdf"]).contains(same));"#,
+                vec!["svg: first", "svg: second", "pdf: second"],
+            ),
+            (
+                r#"
+    let krate = "svg";
+    let messages = message_literals_in(&[krate]);
+    let krate = "pdf";
+    assert!(messages.contains("of svg"));
+    assert!(message_literals_in(&[krate]).contains("of pdf"));"#,
+                vec!["svg: of svg", "pdf: of pdf"],
+            ),
+            (
+                r#"
+    let listed = ["first"];
+    for text in listed {
+        assert!(message_literals_in(&["svg"]).contains(text));
+    }
+    let listed = [("pdf", "second"), ("eps", "third")];
+    for (krate, text) in listed.iter() {
+        assert!(message_literals_in(&[krate]).contains(text));
+    }"#,
+                vec!["svg: first", "pdf: second", "eps: third"],
+            ),
+            // A local in the body of a loop has the name that the loop gives.
+            (
+                r#"
+    for text in ["first", "second"] {
+        let text = "third";
+        assert!(message_literals_in(&["svg"]).contains(text));
+    }"#,
+                vec!["svg: third"],
+            ),
+            // The test changes the text, or a closure takes it.
+            (
+                r#"
+    let mut text = "first";
+    for next in ["second", "third"] {
+        assert!(message_literals_in(&["svg"]).contains(text));
+        text = next;
+    }
+    let check = |text: &str| assert!(message_literals_in(&["svg"]).contains(text));
+    check("fourth");"#,
+                vec![],
+            ),
+        ] {
+            assert_eq!(asked_by(body), texts, "{body}");
+        }
+        let modules = r#"
+mod svg {
+    #[test]
+    fn scans() {
+        let text = "of svg";
+        assert!(message_literals_in(&["svg"]).contains(text));
+    }
+}
+mod pdf {
+    #[test]
+    fn scans() {
+        let text = "of pdf";
+        assert!(message_literals_in(&["pdf"]).contains(text));
+    }
+}
+"#;
+        let found = expected(&Source::new(I18N_TESTS, modules));
+        let shown: Vec<_> = found.iter().map(|e| (e.krate.as_str(), e.text.as_str())).collect();
+        assert_eq!(shown, [("svg", "of svg"), ("pdf", "of pdf")], "two tests with one name");
+    }
+
+    #[test]
+    fn a_text_that_a_check_can_do_without_is_not_expected() {
+        let asks = |statement: &str| asked_by(&format!("    let js = message_literals_in(&[\"js\"]);\n    {statement}"));
+        for statement in [
+            r#"assert!(!message_literals_in(&["js"]).contains("absent"));"#,
+            r#"assert!(!(message_literals_in(&["js"]).contains("absent")));"#,
+            r#"assert!(!((js.contains("absent"))));"#,
+            r#"assert!(shown && !(js.contains("absent") || js.contains("absent too")));"#,
+            r#"assert!(!(js.iter().any(|m| m.contains("absent"))));"#,
+            r#"assert!(js.iter().any(|m| !m.contains("absent")));"#,
+            r#"assert!(js.iter().any(|m| !(m.contains("absent"))));"#,
+            r#"assert!(js.contains("absent") == false);"#,
+            r#"assert_eq!(js.contains("absent"), false);"#,
+            r#"assert!(js.contains("one") || js.contains("the other"));"#,
+            r#"assert!(js.iter().any(|m| m.contains("one") || m.contains("the other")));"#,
+            r#"assert!(js.iter().any(|m| shown.contains("another list")));"#,
+            r#"assert!(js.iter().any(|m| { let m = shown(m); m.contains("a translation") }));"#,
+            r#"assert!(js.iter().any(|m| { if m.is_empty() { return true; } m.contains("absent") }));"#,
+            r#"assert!(js.iter().map(translated).any(|m| m.contains("a translation")));"#,
+            r#"assert!(js.iter().all(|m| m.contains("any")) == js.is_empty());"#,
+            r#"if js.contains("absent") { panic!("{js:?}"); }"#,
+        ] {
+            assert_eq!(asks(statement), Vec::<String>::new(), "{statement}");
+        }
+        for (statement, texts) in [
+            (r#"assert!((js.contains("one") && (js).contains("two")));"#, ["js: one", "js: two"]),
+            (r#"assert!(js.into_iter().any(|m| (m.contains("one") && m.contains("two"))), "{js:?}");"#, ["js: one", "js: two"]),
+            (r#"assert!(js.iter().any(|m: &String| { let two = "two"; m.contains("one") && m.contains(two) }));"#, ["js: one", "js: two"]),
+            (r#"assert!(js.iter().any(move |m| m.contains("one")) && js.contains("two"));"#, ["js: one", "js: two"]),
+            (
+                r#"assert!(
+        js.contains("one")
+            && js
+                .iter()
+                .any(|m| m.contains(
+                    "two",
+                ))
+    );"#,
+                ["js: one", "js: two"],
+            ),
+        ] {
+            assert_eq!(asks(statement), texts, "{statement}");
         }
     }
 

@@ -442,6 +442,8 @@ mod tests {
         let helper = "fn after_move(app: &mut App, at: Point) -> Option<Rect> {\nsend(app, &[PointerKind::Move], at);\noutline_box(app, at)\n}\n";
         let asked = "app.select_tool(\"rotate\");\nassert!(after_move(&mut app, at).is_some());";
         assert_eq!(hovered(CANVAS, asked, helper), [5]);
+        let again = helper.replace("send(", "if app.is_busy() {\nafter_move(app, at);\n}\nsend(");
+        assert_eq!(hovered(CANVAS, asked, &again), [5], "a function that calls itself");
         let sends = "fn move_to(app: &mut App, at: Point) {\nsend(app, &[PointerKind::Move], at);\n}\n";
         let after_move = helper.replace("send(app, &[PointerKind::Move], at);", "move_to(app, at);");
         assert_eq!(hovered(CANVAS, asked, &format!("{sends}{after_move}")), [5], "a move through two functions");
