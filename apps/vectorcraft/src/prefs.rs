@@ -563,18 +563,15 @@ impl Unsaved {
 
     /// Clear the displayed failure and keep any notice before it.
     fn saved(&mut self, app: &mut VectorcraftApp) -> bool {
-        let shown = self.shown.take();
-        // The notice of the start still tells the other things it is about.
-        if app.ui.status.contains(NOT_KEPT) {
-            self.message = None;
-            app.status(app.ui.status.replace(NOT_KEPT, KEPT_LATER));
-            return true;
-        }
-        let Some(message) = self.message.take().filter(|_| shown == Some(app.ui.status_sets)) else { return false };
+        let shown = self.shown.take().is_some_and(|sets| sets == app.ui.status_sets);
+        // The notice of the start still tells the other things it is about, also before the message of a file that the
+        // start opened.
+        let reworded = start_notices::reword(app, NOT_KEPT, KEPT_LATER);
+        let Some(message) = self.message.take().filter(|_| shown) else { return reworded };
         let remaining = if app.ui.status == message {
             ""
         } else {
-            let Some(prefix) = app.ui.status.strip_suffix(&message).and_then(|prefix| prefix.strip_suffix("; ")) else { return false };
+            let Some(prefix) = app.ui.status.strip_suffix(&message).and_then(|prefix| prefix.strip_suffix("; ")) else { return reworded };
             prefix
         };
         app.status(remaining.to_owned());
@@ -1005,28 +1002,40 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
     }
 
     /// The notice of the start stays after a save that fails for the reason it tells, and no longer says so once a later
-    /// save made the copy.
+    /// save made the copy, also when the message of a file that the start opened follows it. That message stays.
     #[test]
     fn the_notice_about_a_failed_copy_changes_once_the_copy_is_made() {
-        let dir = temp();
-        for (file, text) in [("config.toml", "schema_version = 1\n[ui]\nhelp_bar = \"Client\"\n"), ("full", "")] {
-            std::fs::write(dir.path().join(file), text).unwrap();
+        const OPENED: &str = "Opened drawing.svg";
+
+        for opened in [false, true] {
+            let dir = temp();
+            for (file, text) in [("config.toml", "schema_version = 1\n[ui]\nhelp_bar = \"Client\"\n"), ("full", "")] {
+                std::fs::write(dir.path().join(file), text).unwrap();
+            }
+            let (store, report, files) = open_copying(OpenOptions::new(Location::Dir(dir.path().into())), copy_unless_full);
+            let original = keep_original(&report, &files);
+            let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::at_start(&report, original.as_deref()));
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.ui = (*store.lock().get().ui).clone();
+            app.ui.status = "Safe Mode".into();
+            tell_reset(&mut app, &report, original.as_deref());
+            let mut clock = SampleClock::new();
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert_eq!(app.ui.status, format!("{SOME_READ}: ui.help_bar. {NOT_KEPT}; Safe Mode"));
+            if opened {
+                start_notices::keep(&mut app);
+                app.status(OPENED);
+            }
+            std::fs::remove_file(dir.path().join("full")).unwrap();
+            clock.advance(Duration::from_secs(3600));
+            let due = save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert_eq!(due, Some(clock.now()), "the changed notice is drawn at once");
+            let status = if opened { OPENED.to_owned() } else { format!("{SOME_READ}: ui.help_bar. {KEPT_LATER}; Safe Mode") };
+            assert_eq!(app.ui.status, status);
+            assert!(!start_notices::reword(&mut app, NOT_KEPT, NOT_KEPT), "no notice says so any more");
+            assert!(start_notices::reword(&mut app, KEPT_LATER, KEPT_LATER), "the notice tells of the copy");
+            assert_eq!(kept_files(dir.path()).len(), 1);
         }
-        let (store, report, files) = open_copying(OpenOptions::new(Location::Dir(dir.path().into())), copy_unless_full);
-        let original = keep_original(&report, &files);
-        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::at_start(&report, original.as_deref()));
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.ui = (*store.lock().get().ui).clone();
-        app.ui.status = "Safe Mode".into();
-        tell_reset(&mut app, &report, original.as_deref());
-        let mut clock = SampleClock::new();
-        save_tick(&mut app, &store, &mut unsaved, clock.now());
-        assert_eq!(app.ui.status, format!("{SOME_READ}: ui.help_bar. {NOT_KEPT}; Safe Mode"));
-        std::fs::remove_file(dir.path().join("full")).unwrap();
-        clock.advance(Duration::from_secs(3600));
-        save_tick(&mut app, &store, &mut unsaved, clock.now());
-        assert_eq!(app.ui.status, format!("{SOME_READ}: ui.help_bar. {KEPT_LATER}; Safe Mode"));
-        assert_eq!(kept_files(dir.path()).len(), 1);
     }
 
     /// An empty or damaged file stays while the backup used for it has unread settings and cannot be copied. So the next

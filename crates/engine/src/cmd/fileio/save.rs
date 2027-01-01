@@ -2479,7 +2479,8 @@ mod tests_own_file {
     use crate::{EngineError, Session};
 
     /// A template whose name gets its extension is saved through a hard link to the document's file: the
-    /// file that another program puts in the link's place once the template is encoded stays.
+    /// file that another program puts in the link's place once the template is encoded stays. Such a link may be
+    /// replaced with a template when reading the document's file left something out and the request accepts that.
     #[test]
     fn a_template_keeps_a_file_put_in_the_place_of_a_hard_link() {
         let folder = vectorcraft_testkit::TempDir::new("template-hard-link");
@@ -2487,13 +2488,16 @@ mod tests_own_file {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
         s.execute("document.save", &json!({"path": own.to_string_lossy()})).unwrap();
+        let st = s.doc_mut().unwrap();
+        st.imported_from = Some(own.to_string_lossy().into_owned());
+        st.import_losses = vec!["hidden text".into()];
         std::fs::hard_link(&own, &link).unwrap();
         let mut before_write = |path: &str| {
             assert_eq!(std::path::Path::new(path), link);
             std::fs::remove_file(&link).unwrap();
             std::fs::write(&link, "another program's version").unwrap();
         };
-        let params = json!({"path": folder.join("copy").to_string_lossy()});
+        let params = json!({"path": folder.join("copy").to_string_lossy(), "acknowledgeLoss": true});
         let saved = save_unless(&mut s, SaveMode::Template, &params, |_, _, _| None, &mut before_write);
         assert!(matches!(saved, Err(EngineError::ChangedOnDisk)), "{saved:?}");
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "another program's version");
