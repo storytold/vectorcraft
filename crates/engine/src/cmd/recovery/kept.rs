@@ -289,7 +289,8 @@ pub(super) fn is_kept(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &st
 }
 
 /// Only Unix flushes the folder of a file.
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use std::path::{Path, PathBuf};
 

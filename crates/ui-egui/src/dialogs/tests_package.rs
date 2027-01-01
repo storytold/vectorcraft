@@ -171,7 +171,7 @@ fn a_package_waits_when_its_save_finds_a_file_written_meanwhile() {
         if !written.swap(true, std::sync::atomic::Ordering::SeqCst) {
             std::fs::write(p, OTHER).unwrap();
         }
-        vectorcraft_engine::cmd::fileio::write_file(p, b).map_err(|e| e.to_string())
+        vectorcraft_engine::cmd::fileio::write_save_file(p, b).map_err(|e| e.to_string())
     }));
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     package_dialog(&mut app, &out);

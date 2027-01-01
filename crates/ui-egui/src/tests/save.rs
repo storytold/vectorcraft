@@ -1042,7 +1042,7 @@ fn saved_then_changed(tag: &str, name: &str, before: impl Fn(&str) + Send + Sync
     rect(&mut app);
     app.services.write_shared = Some(std::sync::Arc::new(move |p: &str, b: &[u8]| {
         before(p);
-        vectorcraft_engine::cmd::fileio::write_file(p, b).map_err(|e| e.to_string())
+        vectorcraft_engine::cmd::fileio::write_save_file(p, b).map_err(|e| e.to_string())
     }));
     (d, path, app)
 }

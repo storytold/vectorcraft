@@ -1843,7 +1843,7 @@ impl SaveJob {
         let mut images = images.peekable();
         let Some((first, _)) = images.peek() else { return };
         // A flush that fails is one of those noted. The images are in place.
-        let (_, unflushed) = vectorcraft_format::noting_unflushed(|| vectorcraft_format::parent_flushed(std::path::Path::new(first)));
+        let (_, unflushed) = vectorcraft_format::noting_unflushed(|| super::folder_flushed(first));
         for (path, bytes) in images {
             self.note_unflushed(unflushed.clone(), || Some(FileVersion::holding(path, bytes)));
         }
