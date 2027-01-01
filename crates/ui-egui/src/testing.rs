@@ -13,6 +13,7 @@
 
 pub mod actions;
 pub mod background;
+pub mod black_on_screen;
 pub mod clipboard;
 pub mod control_bar;
 pub mod folder;

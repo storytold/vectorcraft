@@ -31,6 +31,7 @@ mod library_linked;
 mod library_notes;
 mod library_roots;
 mod library_text;
+mod library_two_windows;
 mod library_type;
 pub(super) mod menucmds;
 #[cfg(not(target_arch = "wasm32"))]
