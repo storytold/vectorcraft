@@ -28545,7 +28545,8 @@ the same amount). A cell with a single line justifies to the top, and a full or 
 less-than-a-line of space it has left. In rectangular frames without text wrap the lines just move; in other
 frames (and around wrap objects) the text flows again starting lower until it settles, never losing text that fit
 top-aligned. Vertical type aligns along its block axis (`bottom` is the frame's left edge). Exports lay type out
-again, so SVG, PDF and EPS show the aligned text.
+again, so SVG, PDF and EPS show the aligned text. An `.ai` file saved with editing data keeps the alignment, and
+opening an `.ai` file reads it.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.areaOptions","params":{"verticalAlign":"center"}}}
@@ -28578,6 +28579,25 @@ https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/add
 ```json
 {"name":"run_command","arguments":{"command":"text.areaOptions","params":{"firstBaseline":"emBoxHeight","firstBaselineMin":6}}}
 ```
+
+Area type opened from an `.ai` file keeps the file's First Baseline and vertical alignment. Where the file has the
+lines a little higher or lower than these two put them, the type's area options have a `lineShift` with the difference:
+`first` is how much lower the first line is, as a share of its ascent, and with `top`, `center` and `bottom` the other
+lines go as far. With `justify`, `last` is how much lower the last line is, as a share of the first line's ascent too
+(measured in a frame of one row and one column only), and the lines between them go by their part of both. Justified
+lines stay at least their leading apart. The distances grow and shrink with the type. `text.areaOptions` reports
+`lineShift` and does not set it.
+
+It counts only with the `firstBaseline` and `verticalAlign` that it names (`top` and `justify` share the first line's),
+so with another First Baseline or alignment the lines are where they are in new type. In a frame that isn't a
+rectangle and around wrap objects, type that isn't aligned to the top flows again with its lines there, and stays where
+its alignment puts it when it doesn't fit. Auto Size takes the `lineShift` off type that isn't aligned to the top,
+since a frame as tall as its lines has no room to align them in. Type in a frame that Auto Size can't fit keeps it.
+
+Some type has no `lineShift`, and its lines are not where the file has them. With `center` and `bottom` that is type
+with another number of lines than in the file, with a line in another row or column, or with a first line farther from
+its place than its ascent. With `top` and `justify`, a first line that far away opens with a `fixed` First Baseline at
+its place in the file when that place is below the frame's top and the file's frame has no First Baseline of its own.
 
 ## Fitting area type: Auto Size, Shrink Text to Fit, overflow
 
