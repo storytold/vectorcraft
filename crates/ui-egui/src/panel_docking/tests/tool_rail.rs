@@ -750,6 +750,31 @@ fn a_group_dragged_off_its_flyout_opens_in_a_row_under_the_preference() {
     assert!(window.distance_to_pos(drop) < row[0].height(), "the strip follows the press to {drop:?}: {window:?}");
 }
 
+/// Tools grouped on a toolbar made with New Toolbar share a button there, and holding it opens the group's flyout, where a
+/// click picks the tool behind.
+#[test]
+fn a_group_on_a_new_toolbar_opens_its_flyout() {
+    use egui::accesskit::Role;
+    let mut h = settled();
+    run(&mut h, "window.toolbar.new", json!({"name": "Mine"}));
+    run(&mut h, "toolbar.addTool", json!({"tool": "ellipse", "toolbar": "Mine"}));
+    run(&mut h, "toolbar.addTool", json!({"tool": "slice", "toolbar": "Mine", "slot": 0, "place": "group"}));
+    assert_eq!(crate::custom_toolbars::find(&h.app.ui, "Mine").expect("the toolbar is made").slots, [["ellipse", "slice"]]);
+    let (_, buttons, _) = mine_at(&mut h, 1, &["Ellipse Tool"]);
+    let group = buttons[0].center();
+    h.frame(vec![Event::PointerMoved(group), button(group, true)]);
+    h.frames(20);
+    h.frame(vec![button(group, false)]);
+    h.frames(2);
+    assert!(h.named("Tear Off Group", Role::Button).is_some(), "the held press opens the flyout");
+    let slice = [Role::MenuItemRadio, Role::MenuItemCheckBox, Role::MenuItem].into_iter().find_map(|role| h.named("Slice Tool", role));
+    let slice = slice.expect("the flyout lists the tool behind").center();
+    h.frame(vec![Event::PointerMoved(slice), button(slice, true)]);
+    h.frame(vec![button(slice, false)]);
+    h.frames(2);
+    assert_eq!(h.app.session.tool_id(), "slice", "a click in the flyout picks the tool");
+}
+
 /// After each of a long series of changes in a mixed order, the replayed rail is what a fresh run shows, in every frame:
 /// with the replay audit on, a frame that would replay the rail runs it too and compares the two.
 #[test]
