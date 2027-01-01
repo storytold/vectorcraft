@@ -31,13 +31,15 @@ impl OwnFiles {
 
     /// Runs `write`, which writes `bytes` to `path`. When `path` leads to the own file of an open document, the
     /// writers of this module compare that file just before they replace it, and refuse when another
-    /// program changed it since the app read or wrote it ([`comparing_own_file`]). The document then knows the
-    /// version written, so its next save replaces it.
+    /// program changed it since the app read or wrote it ([`comparing_own_file`]). Every document of that file then
+    /// knows the version written, so its next save replaces it.
     pub(crate) fn replacing<T>(&self, path: &str, bytes: &[u8], write: impl FnOnce() -> T) -> T {
         let mut own = self.at(path);
         // Documents can share a file, and one of them can have written it since another one read it.
-        if own.len() > 1 && self.check(path).is_ok() {
-            own.retain(|(_, file)| file.check_at(path).is_ok());
+        if own.len() > 1
+            && let Some(known) = own.iter().position(|(_, file)| file.check_at(path).is_ok())
+        {
+            own.swap(0, known);
         }
         let Some(((cell, file), others)) = own.split_first() else { return write() };
         let (out, written) = comparing_own_file(Some(file.clone()), path, write);
