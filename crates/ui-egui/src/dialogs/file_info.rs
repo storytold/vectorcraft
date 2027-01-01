@@ -2,9 +2,10 @@
 //! copyright, with the created and modified dates.
 //!
 //! Fields: what `file.info` reports (and takes back) plus `__keyword`, the keyword being typed
-//! (OK keeps it too). OK writes the edited fields over the document's current fields in one
-//! `file.info` undo step. Setting a field through automation counts as an edit even if the value
-//! stays the same. On an error the dialog stays open and says why.
+//! (OK keeps it too). OK writes the edited fields over the document's current fields and adds the
+//! keyword being typed to the keywords, in one `file.info` undo step. Setting a field through
+//! automation counts as an edit even if the value stays the same. On an error the dialog stays open
+//! and says why.
 //!
 //! The ≡ menu at the top saves the fields as a metadata template (`file.info.saveTemplate`), imports
 //! one (`file.info.applyTemplate`, after a choice of how to merge it into the fields), lists the
@@ -59,14 +60,14 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let fields = document_fields(app)?;
     let source = app.session.active().ok_or("no document")?;
     let document = (source.uid, source.reverts);
-    let ok = |app: &mut VectorcraftApp, ((uid, generation), fields): &((u64, u64), Info)| {
+    let ok = |app: &mut VectorcraftApp, ((uid, generation), fields, typed): &((u64, u64), Info, String)| {
         let source = app.session.active().filter(|st| st.uid == *uid).ok_or(tl!("File Info can only change the document it was opened for."))?;
         if source.reverts != *generation {
             return Err(tl!("Reopen File Info after reverting the drawing").into());
         }
         let mut filed = document_fields(app)?;
         filed.extend(fields.clone());
-        app.run("file.info", Value::Object(filed)).map(|_| ())
+        app.run("file.info", Value::Object(with_keywords(&filed, typed))).map(|_| ())
     };
     crate::dialogs::host::open_held(app, FileInfoDialog::new(document, fields), ok).ok_or("no window")?;
     Ok(Value::Null)
@@ -94,11 +95,15 @@ fn merge_keywords<'a>(mut list: Vec<String>, typed: impl IntoIterator<Item = &'a
     list
 }
 
-/// `fields` with the keywords typed in `draft` (comma- or semicolon-separated) added to the list.
+/// The keywords typed in `draft`, which commas or semicolons separate.
+fn typed_keywords(draft: &str) -> impl Iterator<Item = &str> {
+    draft.split([',', ';']).map(str::trim).filter(|k| !k.is_empty())
+}
+
+/// `fields` with the keywords typed in `draft` added to the list.
 fn with_keywords(fields: &Info, draft: &str) -> Info {
     let mut fields = fields.clone();
-    let typed = draft.split([',', ';']).map(str::trim).filter(|k| !k.is_empty());
-    let list = merge_keywords(keywords(&fields), typed);
+    let list = merge_keywords(keywords(&fields), typed_keywords(draft));
     fields.insert("keywords".into(), json!(list));
     fields
 }
@@ -426,7 +431,8 @@ fn import_options(ui: &mut egui::Ui, mode: &mut &'static str) -> Option<bool> {
 }
 
 impl HoldsOk for FileInfoDialog {
-    type Answer = ((u64, u64), Info);
+    /// The document the dialog was opened for, the edited fields and the keyword being typed.
+    type Answer = ((u64, u64), Info, String);
 
     fn held_ok(mut self) -> Self {
         self.hold = true;
@@ -435,7 +441,12 @@ impl HoldsOk for FileInfoDialog {
 
     fn take_ok(&mut self) -> Option<Self::Answer> {
         let fields = self.held.take()?;
-        Some((self.document, self.edited(fields)))
+        let mut edited = self.edited(fields);
+        // The keyword being typed joins the document's keywords, unless the list in the form replaces them.
+        if self.value.get("keywords") == self.opened.get("keywords") {
+            edited.remove("keywords");
+        }
+        Some((self.document, edited, self.keyword.clone()))
     }
 
     fn answer_ok(&mut self, answer: Result<(), Label>) {
@@ -654,18 +665,19 @@ fn download_template(app: &mut VectorcraftApp, fields: Info) -> Result<(), Strin
 }
 
 /// Merges the template into the draft using the requested mode. Unedited fields follow the active source document.
-/// The keyword being typed joins the keywords and counts as an edit of them. Edited fields stay marked as edits, also
-/// when the document has the same value by now.
+/// The keyword being typed joins the keywords and counts as an edit of them, also when they have it already. Edited
+/// fields stay marked as edits, also when the document has the same value by now.
 fn import(app: &mut VectorcraftApp, d: &mut FileInfoDialog, source: Info, mode: &str) -> Result<(), String> {
     let (mut opened, mut fields) = (d.opened.clone(), d.value.clone());
     if app.session.active().is_some_and(|st| (st.uid, st.reverts) == d.document) {
         let edited = d.edited(d.value.clone());
-        // OK would file the keyword being typed as well, so it marks the keywords as edited.
-        let filed = d.edited(d.filed_fields());
         opened = document_fields(app)?;
         fields = opened.clone();
-        opened.retain(|key, _| !edited.contains_key(key) && !filed.contains_key(key));
+        opened.retain(|key, _| !edited.contains_key(key));
         fields.extend(edited);
+    }
+    if typed_keywords(&d.keyword).next().is_some() {
+        opened.remove("keywords");
     }
     let mut p = Value::Object(source);
     p["mode"] = json!(mode);
@@ -944,6 +956,30 @@ mod tests {
         assert_eq!(app.session.active().unwrap().doc.metadata.author, "Hedy", "setting the opening value replaces the command's value");
     }
 
+    /// OK adds a typed keyword to the keywords the document has then, also when the dialog opened with that keyword.
+    /// Keywords edited in the form replace the document's, with the typed one added.
+    #[test]
+    fn ok_adds_a_typed_keyword_to_the_keywords_the_document_has() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        for (edited, typed, written) in [
+            (None, "print", json!(["draft", "print"])),
+            (None, "poster", json!(["draft", "poster"])),
+            (Some(json!(["blue"])), "print", json!(["blue", "print"])),
+        ] {
+            app.run("file.info", json!({"keywords": ["poster"]})).unwrap();
+            app.run("ui.fileInfoDialog", json!({})).unwrap();
+            if let Some(list) = &edited {
+                with_dialog(&app, |d| d.value.insert("keywords".into(), list.clone())).unwrap();
+            }
+            set(&app, PENDING, json!(typed)).unwrap();
+            app.run("file.info", json!({"keywords": ["draft"]})).unwrap();
+            assert!(press_ok(&mut app), "typed {typed:?}, edited {edited:?}");
+            let metadata = &app.session.active().unwrap().doc.metadata;
+            assert_eq!(json!(metadata.keywords), written, "typed {typed:?}, edited {edited:?}");
+        }
+    }
+
     /// A template merges with the fields the document has when it is imported.
     #[test]
     fn a_template_import_uses_the_documents_current_fields() {
@@ -1011,12 +1047,13 @@ mod tests {
         }
     }
 
-    /// A template import counts the keyword being typed as an edit of the keywords, also when the document has it at the
-    /// import. It joins the keywords the document has then, and OK writes them although the document's keywords changed
-    /// again. With no keyword typed, OK leaves the document's keywords as they are.
+    /// A template import counts a typed keyword as an edit of the keywords, also when the document has it at the import or
+    /// the dialog opened with it. It joins the keywords the document has then, and OK writes them although the document's
+    /// keywords changed again. With no keyword typed, OK leaves the document's keywords as they are.
     #[test]
     fn a_template_import_keeps_a_typed_keyword_that_the_document_has() {
-        for (typed, written) in [("print", json!(["poster", "print", "blue"])), ("", json!(["draft"]))] {
+        let merged = json!(["poster", "print", "blue"]);
+        for (typed, written) in [("print", merged.clone()), ("poster", merged.clone()), (", ", json!(["draft"]))] {
             let dir = vectorcraft_testkit::TempDir::new("ui-file-info-template-keyword");
             let mut app = windowed();
             app.session.attach_metadata_templates_dir(dir.join("Metadata Templates"));
@@ -1026,7 +1063,7 @@ mod tests {
             app.run("file.info", json!({"keywords": ["poster"]})).unwrap();
             app.run("ui.fileInfoDialog", json!({})).unwrap();
             set(&app, PENDING, json!(typed)).unwrap();
-            app.run("file.info", json!({"keywords": ["poster", "print", "blue"]})).unwrap();
+            app.run("file.info", json!({"keywords": merged})).unwrap();
             with_dialog(&app, |d| {
                 super::wait_for_template(&mut d.import, "Studio".into());
                 super::ask_import(&mut d.templates, &d.import, "keep");
@@ -1035,7 +1072,7 @@ mod tests {
             let ctx = app.ui_ctx.clone().unwrap_or_default();
             super::pump(&mut app, &ctx);
             let imported = with_dialog(&app, |d| (d.value["keywords"].clone(), d.keyword.clone())).unwrap();
-            assert_eq!(imported, (json!(["poster", "print", "blue"]), String::new()), "typed {typed:?}");
+            assert_eq!(imported, (merged.clone(), String::new()), "typed {typed:?}");
 
             app.run("file.info", json!({"keywords": ["draft"]})).unwrap();
             assert!(press_ok(&mut app), "typed {typed:?}");

@@ -1072,10 +1072,11 @@ File Info: File → File Info… (`file.info` from the menu or Cmd+Alt+Shift+I; 
 `keywords` (the list of keyword chips), `rating`, `copyrightStatus`, `copyrightNotice`, `copyrightUrl`; `created` and
 `modified` are shown read-only) plus `__keyword`, keywords typed but not added yet (comma-separated; OK adds them).
 `ui.dialog.confirm` runs `file.info` with the edited fields as one undo step. Other fields keep the values the document has
-at OK, also when a command changed them while the dialog was open. A field set through `ui.dialog.set` counts as edited,
-even when it matches the opening value. Importing a metadata template preserves that field's edited status. The
-template merges with the edited fields and with the active document's current values for the other fields. The import
-first adds the keywords in `__keyword` to `keywords`, as an edit of that field, and clears `__keyword`.
+at OK, also when a command changed them while the dialog was open. OK adds the keywords in `__keyword` to the edited
+`keywords`, or to those the document has then when that field was not edited. A field set through `ui.dialog.set` counts
+as edited, even when it matches the opening value. Importing a metadata template preserves that field's edited status.
+The template merges with the edited fields and with the active document's current values for the other fields. The
+import first adds the keywords in `__keyword` to `keywords`, as an edit of that field, and clears `__keyword`.
 `ui.dialog.set` refuses a `keywords` value that is not a list of texts and leaves the dialog's fields intact.
 A value refused at OK reports an error and leaves the dialog open.
 
