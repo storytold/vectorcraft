@@ -4924,12 +4924,10 @@ mod tests {
         d.swatches = (0..N).map(|i| gray(&format!("Ink{i}"), 0.1)).collect::<Vec<_>>().into();
         // Half merge with the document's, half come in.
         let pasted: Vec<Swatch> = (0..N).map(|i| gray(&format!("Ink{}", i + N / 2), 0.9)).collect();
-        // Those in color groups included.
-        let held = d.swatches_iter().count();
         let before = vectorcraft_doc::swatches::swatch_scans();
         paste_swatches(&mut d, pasted, &SwatchChoices::default(), false);
-        // One pass finds the conflicts.
-        assert_eq!(vectorcraft_doc::swatches::swatch_scans() - before, held);
+        // The index finds them: no name is compared with those of the document's swatches in turn.
+        assert_eq!(vectorcraft_doc::swatches::swatch_scans() - before, 0);
         assert_eq!(d.swatches.len(), N + N / 2);
     }
 
