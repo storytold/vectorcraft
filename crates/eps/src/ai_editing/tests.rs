@@ -15341,10 +15341,12 @@ fn type_attributes_the_data_cant_hold_are_reported() {
     // left-to-right direction set on it, Optical Margin Alignment, a font that isn't
     // installed whose name doesn't come back (a hyphen in its family), a Lab color,
     // small capitals at another size, right-to-left letters aligned to the start of a paragraph
-    // without a direction of its own, tracking that isn't a whole number.
+    // without a direction of its own, tracking that isn't a whole number, the space before a line's
+    // first character.
     for edit in [
         (|t: &mut vectorcraft_doc::TextObject| t.runs[0].style.no_break = true) as fn(&mut vectorcraft_doc::TextObject),
         |t| t.runs[0].style.tracking = 12.5,
+        |t| t.runs[0].style.kerning_before = 40.0,
         |t| t.para.direction = Some(vectorcraft_doc::ParaDirection::LeftToRight),
         |t| t.optical_margin = true,
         |t| t.runs[0].style.font_family = "my-missing font".into(),
@@ -17051,6 +17053,39 @@ fn type_made_of_a_frame_of_a_thread_keeps_its_lines() {
         assert_eq!(indents, [[0.0, 30.0]], "{place}");
         same_picture(&back, &doc, place);
     }
+}
+
+/// A repeat mark that starts a vertical frame of a thread comes back as the character it is drawn as, in the same
+/// place: in the story that character starts where the mark's own glyph does, off the middle of the column, and the
+/// data holds that as a baseline shift, with nothing reported.
+#[test]
+fn a_repeat_mark_in_a_vertical_frame_of_a_thread_keeps_its_place() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    use vectorcraft_text::test_fonts::{RARE_REPEAT_MARK_FAMILY, rare_repeat_mark_font};
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(rare_repeat_mark_font().unwrap());
+    // 々 is drawn as 龘, whose glyph is 44 units narrower in this font.
+    let st = CharStyle { font_family: RARE_REPEAT_MARK_FAMILY.into(), ..style(20.0, Color::BLACK) };
+    let mut frame = TextObject::point(craft_geom::Point::ZERO, "々龘", st);
+    frame.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)) };
+    (frame.xf, frame.vertical) = (Affine::IDENTITY, true);
+    frame.para.kurikaeshi_moji_shori = true;
+    (frame.first_para_continues, frame.first_para_lead) = (true, Some('龘'));
+    let doc = one_text(frame);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let back = only_text(&read_back(&doc));
+    assert_eq!(back.plain_text(), "龘龘");
+    assert_eq!(back.runs.iter().map(|r| r3(r.style.baseline_shift)).collect::<Vec<_>>(), ["-0.440", "0.000"]);
+    // Each glyph, and where it is drawn from its pen.
+    let drawn = |t: &TextObject| -> Vec<(u32, String, String)> {
+        let from_pen = |g: &vectorcraft_text::PositionedGlyph| {
+            let at = g.xf.translation() - g.origin.to_vec2();
+            (g.gid, r3(at.x), r3(at.y))
+        };
+        vectorcraft_text::layout(db, t).glyphs.iter().map(from_pen).collect()
+    };
+    assert_eq!(drawn(&back), drawn(&only_text(&doc)));
 }
 
 /// Type whose opacity mask doesn't fit within the object limit stays type without the mask, with a

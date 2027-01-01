@@ -599,10 +599,14 @@ fn threaded(f: &TextObject, p: &Slice) -> TextObject {
 
 /// Type `own` draws the glyphs and list markers that type `was` draws, in the same places.
 fn assert_same_look(db: &FontDb, was: &TextObject, own: &TextObject, case: &str) {
+    use craft_geom::Point;
     let (was, own) = (layout(db, was), layout(db, own));
     let gids = |l: &crate::TextLayout| l.glyphs.iter().map(|g| g.gid).collect::<Vec<_>>();
     assert_eq!(gids(&own), gids(&was), "{case}");
-    let moved = was.glyphs.iter().zip(&own.glyphs).map(|(a, b)| (a.origin, b.origin)).find(|(a, b)| (*a - *b).hypot() > 1e-6);
+    // A glyph's pen, and where its outline is drawn: the corner and the sides of a square of 1,000 font units.
+    let drawn = |g: &PositionedGlyph| [g.origin, g.xf * Point::ZERO, g.xf * Point::new(1000.0, 0.0), g.xf * Point::new(0.0, 1000.0)];
+    let differ = |(a, b): &([Point; 4], [Point; 4])| a.iter().zip(b).any(|(a, b)| (*a - *b).hypot() > 1e-6);
+    let moved = was.glyphs.iter().zip(&own.glyphs).map(|(a, b)| (drawn(a), drawn(b))).find(differ);
     assert_eq!(moved, None, "{case}");
     let markers = |l: &crate::TextLayout| l.markers.iter().map(|m| m.text.clone()).collect::<Vec<_>>();
     assert_eq!(markers(&own), markers(&was), "{case}");
@@ -712,23 +716,33 @@ fn a_list_paragraph_set_in_two_directions_keeps_its_look_in_frames_taken_out_of_
     }
 }
 
-/// A repeat mark drawn as a character of the frame before becomes that character when its frame is taken out of
-/// the story, with the combining voicing mark drawn with it. It starts the frame, or a later line with nothing
-/// before it there that it can repeat. The character is as wide as the mark, so the text after it stays where
-/// it is. A mark that is drawn as itself stays.
-#[test]
-fn a_repeat_mark_keeps_its_look_in_a_frame_taken_out_of_its_story() {
+/// The font whose repeat marks and the characters they repeat have glyphs of different widths, and 20 pt type in it.
+fn repeat_mark_type() -> (FontDb, CharStyle) {
     use crate::test_fonts::{REPEAT_MARK_FAMILY, repeat_mark_font};
     let db = FontDb::with_font_dirs(vec![]);
     db.add_font(repeat_mark_font().expect("test font"));
     let style = CharStyle { size: 20.0, font_family: REPEAT_MARK_FAMILY.into(), font_style: "Regular".into(), ..CharStyle::default() };
-    let after = |lead: char, mut t: TextObject, text: &str| {
-        t.runs = vec![TextRun { text: text.into(), style: style.clone(), inline: None }];
-        t.para.kurikaeshi_moji_shori = true;
-        t.first_para_continues = true;
-        t.first_para_lead = Some(lead);
-        t
-    };
+    (db, style)
+}
+
+/// Frame `t` of a story with `text` in style `style`, in a paragraph with Kurikaeshi Moji Shori that goes on from the
+/// frame before, where `lead` is the last character that a repeat mark can repeat.
+fn after_lead(lead: char, mut t: TextObject, text: &str, style: &CharStyle) -> TextObject {
+    t.runs = vec![TextRun { text: text.into(), style: style.clone(), inline: None }];
+    t.para.kurikaeshi_moji_shori = true;
+    t.first_para_continues = true;
+    t.first_para_lead = Some(lead);
+    t
+}
+
+/// A repeat mark drawn as a character of the frame before becomes that character when its frame is taken out of
+/// the story, with the combining voicing mark drawn with it. It starts the frame, or a later line with nothing
+/// before it there that it can repeat. The character is as wide as the mark and drawn in its place, so the text
+/// after it stays where it is. A mark that is drawn as itself stays.
+#[test]
+fn a_repeat_mark_keeps_its_look_in_a_frame_taken_out_of_its_story() {
+    let (db, style) = repeat_mark_type();
+    let after = |lead: char, t: TextObject, text: &str| after_lead(lead, t, text, &style);
     let cases = [
         // 々 repeats a Han character, and ゝ a hiragana, voiced with U+3099.
         ("々す\n々", '時', "時す\n々"),
@@ -759,6 +773,88 @@ fn a_repeat_mark_keeps_its_look_in_a_frame_taken_out_of_its_story() {
     let next = own[1].as_ref().expect("changed");
     assert_eq!(next.plain_text(), "時す");
     assert_same_look(&db, &held[1], next, "the second frame");
+}
+
+/// The character in place of a repeat mark is drawn where the story draws it, in the place of the mark's own glyph,
+/// also where its own glyph would be elsewhere: centered across a column, set closer by Tsume, or turned. This is so
+/// in area type and on a path, also with Stair Step on a path that runs to the left, where upright characters turn
+/// half a turn.
+#[test]
+fn a_repeated_character_is_drawn_in_the_place_of_its_mark() {
+    use vectorcraft_doc::PathEffect;
+    let (db, plain) = repeat_mark_type();
+    let mut leftward = path_frame(300.0);
+    leftward.kind = TextKind::OnPath { path: shapes::line((300.0, 0.0).into(), (0.0, 60.0).into()), start: 0.0, end: None };
+    leftward.path_effect = PathEffect::StairStep;
+    for (t, kind) in [(frame(0.0), "area"), (curved_path_frame(), "path"), (leftward, "leftward path")] {
+        for vertical in [false, true] {
+            for (tsume, rotation) in [(0.0, 0.0), (50.0, 0.0), (0.0, 30.0), (50.0, -75.0)] {
+                let case = format!("{kind} type, vertical {vertical}, Tsume {tsume}, turned by {rotation}");
+                let style = CharStyle { tsume, rotation, ..plain.clone() };
+                let t = after_lead('時', TextObject { vertical, ..t.clone() }, "々す", &style);
+                let own = alone(&db, &t).expect("changed");
+                assert_eq!(own.plain_text(), "時す", "{case}");
+                assert_same_look(&db, &t, &own, &case);
+            }
+        }
+    }
+    // Centered across the column, the narrower glyph of 時 starts farther right than that of 々 by half the difference
+    // in their widths. A baseline shift takes it back, and nothing else changes.
+    let half = half_width(&db, &plain);
+    let t = after_lead('時', TextObject { vertical: true, ..frame(0.0) }, "々す", &plain);
+    let held = alone(&db, &t).expect("changed").runs[0].clone();
+    assert_eq!((held.text.as_str(), held.style.kerning, held.style.kerning_before), ("時", None, 0.0));
+    assert!(half('時') < half('々') - 0.1, "{} {}", half('時'), half('々'));
+    assert!((held.style.baseline_shift - (half('時') - half('々'))).abs() < 1e-5, "{}", held.style.baseline_shift);
+}
+
+/// Half the width of the glyph of a character in style `style`, in points.
+fn half_width(db: &FontDb, style: &CharStyle) -> impl Fn(char) -> f64 {
+    let (face, size) = (db.style_face(style).expect("face"), style.size);
+    move |c| face.advance(face.glyph_for(c)) / face.units_per_em() * size / 2.0
+}
+
+/// The character in place of a repeat mark that is alone on a centered or right-aligned line stays where it is: the
+/// line leaves the tracking after it out of its length, as it does after the mark, but not the kerning that makes it as
+/// wide as the mark.
+#[test]
+fn a_repeated_character_alone_on_an_aligned_line_stays_in_place() {
+    let (db, plain) = repeat_mark_type();
+    let style = CharStyle { tracking: 100.0, ..plain };
+    for (t, kind) in [(frame(0.0), "area"), (path_frame(300.0), "path")] {
+        for justify in [Justify::Left, Justify::Center, Justify::Right] {
+            let case = format!("{kind} type, {justify:?}");
+            let mut t = after_lead('時', t.clone(), "々", &style);
+            t.para.justify = justify;
+            let own = alone(&db, &t).expect("changed");
+            assert_eq!(own.plain_text(), "時", "{case}");
+            assert_same_look(&db, &t, &own, &case);
+        }
+    }
+}
+
+/// A repeat mark can also start a line that wraps before it, after a mark of another kind. Layout sets no space before
+/// a character there, so a turned one in a column stands off the mark's place by that space alone. It keeps the space
+/// in its style, so that a file that can't hold such a space is written with a warning.
+#[test]
+fn a_repeated_character_after_a_wrap_holds_the_space_that_its_place_needs() {
+    let (db, plain) = repeat_mark_type();
+    let style = CharStyle { rotation: 30.0, ..plain };
+    // One character fits in a column.
+    let mut t = after_lead('時', sized(0.0, 200.0, 25.0), "ゝ々す", &style);
+    (t.vertical, t.para.kinsoku) = (true, vectorcraft_doc::Kinsoku::Soft);
+    let own = alone(&db, &t).expect("changed");
+    assert_eq!(own.plain_text(), "ゝ時す");
+    let at = "ゝ".len();
+    // Turned with its glyph, half the difference in the two widths goes across the column and down it.
+    let half = half_width(&db, &style);
+    let gap = craft_geom::rotate_deg(-style.rotation) * craft_geom::Point::new(half('時') - half('々'), 0.0);
+    let held = style_at(&own.runs, at + "時".len());
+    assert_eq!(held.kerning, None);
+    assert!((held.baseline_shift - gap.x).abs() < 1e-5, "{} {gap:?}", held.baseline_shift);
+    assert!((held.kerning_before - gap.y / style.size * 1000.0).abs() < 1e-3, "{} {gap:?}", held.kerning_before);
+    let off = place_at(&db, &t, at).expect("drawn") - place_at(&db, &own, at).expect("drawn");
+    assert!((off - Vec2::new(0.0, gap.y)).hypot() < 1e-5, "{off:?} {gap:?}");
 }
 
 /// The character that takes the place of a repeat mark stays in the font that the type's file carried, with the

@@ -4025,8 +4025,9 @@ preview. Swatches and patterns named in a plug-in effect's settings count as use
 plug-in effect on the objects gives its own paints (`paintOutput`). A stored brush entry that does
 not read as a brush is left out. Saved selections, collected assets, variables and data sets keep what is about
 the exported objects. A cropped export keeps the slices that meet the crop. A frame of a threaded story whose other
-frames are left out keeps the text it shows, with its lines where they are in the document. Frames that follow each
-other in the story stay threaded unless they need different indents for a paragraph that they share. Saved views,
+frames are left out keeps the text it shows, with its lines where they are in the document. A run of frames that follow
+each other in the story stays threaded. When two neighbors in it need different indents for a paragraph that they share,
+every frame of that run becomes a story of its own. Saved views,
 print and export settings, the document's material and Repeater style lists and the data that plug-ins stored in the document
 are left out. This holds for `document.exportSelection`, `selectedOnly`, `assets.export` and
 `document.exportForScreens` with `selection`,

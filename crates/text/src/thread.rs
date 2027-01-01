@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 
-use craft_geom::Affine;
+use craft_geom::{Affine, Vec2};
 use vectorcraft_doc::text::{ListCounts, ParaList, text_hash};
 use vectorcraft_doc::{CharStyle, ParaStyle, PolytonicEnds, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
 
@@ -677,9 +677,10 @@ pub fn holds_frame_state(t: &TextObject) -> bool {
 /// first line and its list marker there, so here it gets the indents of its later lines and leaves its
 /// list. Each frame sets its part of a list paragraph without a direction of its own by the text in the
 /// frame, so the indents of two frames differ where one part runs right to left and the other doesn't. A
-/// repeat mark drawn as a character of the frames before becomes that character, as wide as the mark
-/// ([`TextObject::first_para_lead`]). A numbered list paragraph counted on from a frame before `frames` is
-/// given the number it shows ([`ParaList::start`]). [`TextObject::polytonic_ends`] stays as it is.
+/// repeat mark drawn as a character of the frames before becomes that character, as wide as the mark and
+/// drawn in its place ([`TextObject::first_para_lead`]). A numbered list paragraph counted on from a frame
+/// before `frames` is given the number it shows ([`ParaList::start`]). [`TextObject::polytonic_ends`] stays
+/// as it is.
 pub fn apart(db: &FontDb, frames: &[&TextObject]) -> Vec<Option<TextObject>> {
     if !frames.iter().any(|t| holds_frame_state(t)) {
         return vec![None; frames.len()];
@@ -764,8 +765,8 @@ fn glyph_at(lay: &TextLayout, at: usize) -> Option<&PositionedGlyph> {
 
 /// `own`, which holds the text of `t`, with the character `drawn` in place of the repeat mark at `mark`
 /// ([`drawn_repeat`]). It is set in the font that draws the mark, also in one that the type's file carried
-/// ([`TextObject::file_fonts_in_use`]), and gets the tracking that makes it as wide as the mark: the text after it
-/// is set where it is in `t`.
+/// ([`TextObject::file_fonts_in_use`]). In `t` it takes the width and the place of the mark's own glyph, so it gets
+/// that width here ([`as_wide`]), which leaves the text after it where it is in `t`, and that place ([`in_place`]).
 fn with_repeat(db: &FontDb, t: &TextObject, mut own: TextObject, (mark, drawn): (Range<usize>, char)) -> TextObject {
     replace_text(&mut own, mark.start, mark.end, drawn.encode_utf8(&mut [0; 4]), None);
     if !t.file_fonts_in_use().is_empty()
@@ -773,22 +774,75 @@ fn with_repeat(db: &FontDb, t: &TextObject, mut own: TextObject, (mark, drawn): 
     {
         fonts.text = text_hash(own.runs.iter().map(|r| r.text.as_str()));
     }
-    // Point type breaks no line and justifies none.
-    let advance = |t: &TextObject| {
-        let line = TextObject { kind: TextKind::Point, ..t.clone() };
-        glyph_at(&layout(db, &line), mark.start).map(|g| g.advance)
+    let (Some(width), Some(place)) = (width_at(db, t, mark.start), place_at(db, t, mark.start)) else { return own };
+    let at = mark.start..mark.start + drawn.len_utf8();
+    in_place(db, as_wide(db, own, &at, width), &at, width, place)
+}
+
+/// The width that the character at byte `at` of `t` takes on its line. Point type breaks no line and justifies none.
+fn width_at(db: &FontDb, t: &TextObject, at: usize) -> Option<f64> {
+    let line = TextObject { kind: TextKind::Point, ..t.clone() };
+    glyph_at(&layout(db, &line), at).map(|g| g.advance)
+}
+
+/// Where the character at byte `at` of `t` is drawn, from its pen.
+fn place_at(db: &FontDb, t: &TextObject, at: usize) -> Option<Vec2> {
+    glyph_at(&layout(db, t), at).map(|g| g.xf.translation() - g.origin.to_vec2())
+}
+
+/// `t` with the style of its text at bytes `at` changed by `edit`.
+fn restyled(t: &TextObject, at: &Range<usize>, edit: impl Fn(&mut CharStyle)) -> TextObject {
+    let mut next = t.clone();
+    style_range(&mut next.runs, at.start, at.end, edit);
+    next
+}
+
+/// `v` without the rounding errors of the measures it comes from.
+fn rounded(v: f64) -> f64 {
+    (v * 1e6).round() / 1e6
+}
+
+/// `t` with the manual kerning that makes its character at bytes `at` `width` wide. An aligned line counts the
+/// kerning after its last character in its length, and leaves the tracking there out, so a line of this character
+/// alone stays where it is too.
+fn as_wide(db: &FontDb, t: TextObject, at: &Range<usize>, width: f64) -> TextObject {
+    if width_at(db, &t, at.start).is_none_or(|own| (own - width).abs() < 1e-6) {
+        return t;
+    }
+    let kerned = |by: f64| restyled(&t, at, |s| s.kerning = Some(s.kerning.unwrap_or(0.0) + by));
+    let (Some(plain), Some(wider)) = (width_at(db, &kerned(0.0), at.start), width_at(db, &kerned(1000.0), at.start)) else { return t };
+    let by = rounded((width - plain) / (wider - plain) * 1000.0);
+    // Type with no size has no em to kern by.
+    if by.is_finite() { kerned(by) } else { t }
+}
+
+/// `t` with its character at bytes `at`, `width` wide, drawn at `place` from its pen: a baseline shift moves it across
+/// its line, and space before it along the line ([`CharStyle::kerning_before`]). Layout sets that space only before a
+/// character that starts a line by itself. Where the line wraps before it, the character is drawn without the space
+/// and keeps it in its style, so that a file with no place for the space is written with the warning about it.
+fn in_place(db: &FontDb, t: TextObject, at: &Range<usize>, width: f64, place: Vec2) -> TextObject {
+    let moved = |up: f64, along: f64| {
+        let next = restyled(&t, at, |s| {
+            s.baseline_shift += up;
+            s.kerning_before += along;
+        });
+        as_wide(db, next, at, width)
     };
-    let tracked = |by: f64| {
-        let mut next = own.clone();
-        style_range(&mut next.runs, mark.start, mark.start + drawn.len_utf8(), |s| s.tracking += by);
-        next
-    };
-    let (Some(width), Some(natural), Some(wider)) = (advance(t), advance(&own), advance(&tracked(1000.0))) else { return own };
-    // Type with no size has no em. Some formats hold only whole numbers of tracking, so one that is whole but for
-    // the rounding of the measures is made whole.
-    let em = wider - natural;
-    let by = if em > 1e-9 { ((width - natural) / em * 1e9).round() / 1e6 } else { 0.0 };
-    if by == 0.0 { own } else { tracked(by) }
+    let Some(own) = place_at(db, &t, at.start) else { return t };
+    let gap = place - own;
+    if gap.hypot() < 1e-6 {
+        return t;
+    }
+    // How far a baseline shift of one point moves it, and a space of one em.
+    let (Some(up), Some(em)) = (place_at(db, &moved(1.0, 0.0), at.start), place_at(db, &moved(0.0, 1000.0), at.start)) else { return t };
+    let (up, em) = (up - own, em - own);
+    // The space does nothing after a wrap: the em of the character that ends at `at.end`, along the line.
+    let em = if em.hypot() > 1e-6 { em } else { Vec2::new(-up.y, up.x) * crate::edit::style_at(&t.runs, at.end).size };
+    // The shares of the two that add up to the gap.
+    let area = up.cross(em);
+    let (raise, space) = (rounded(gap.cross(em) / area), rounded(up.cross(gap) / area * 1000.0));
+    // Type with no size has no em to move it by.
+    if raise.is_finite() && space.is_finite() { moved(raise, space) } else { t }
 }
 
 /// The story `runs` (with paragraph styles `paras`, one per story paragraph; empty = each

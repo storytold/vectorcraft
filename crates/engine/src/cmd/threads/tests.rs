@@ -2753,7 +2753,8 @@ fn a_copy_without_a_frame_of_a_thread_threads_the_neighbors_that_are_left() {
     assert!(std::sync::Arc::ptr_eq(&whole.layers[0], &doc.layers[0]));
 }
 
-/// Frames that need different indents for a shared paragraph stand alone and keep their glyph positions.
+/// When two neighbors need different indents for a shared paragraph, every frame of the run they are in stands alone,
+/// also the last one, which agrees with the frame before it. Each keeps its glyph positions.
 #[test]
 fn a_copy_keeps_opposite_direction_list_continuations_in_separate_frames() {
     use vectorcraft_doc::text::{Bullet, ParaList};
@@ -2765,9 +2766,9 @@ fn a_copy_keeps_opposite_direction_list_continuations_in_separate_frames() {
         list: Some(ParaList::bulleted(Bullet::Dot)),
         ..Default::default()
     };
-    let mut doc = Document::new(720.0, 60.0);
+    let mut doc = Document::new(960.0, 60.0);
     let layer = doc.default_layer().unwrap();
-    let ids = [(0.0, "Start "), (240.0, "שלום עולם "), (480.0, "Hello world")].map(|(x, text)| {
+    let ids = [(0.0, "Start "), (240.0, "שלום עולם "), (480.0, "Hello world "), (720.0, "and more")].map(|(x, text)| {
         let mut t = TextObject::point(kurbo::Point::ZERO, text, vectorcraft_doc::CharStyle::default());
         t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 240.0, 60.0)) };
         t.set_all_paras(listed.clone());
@@ -2777,7 +2778,7 @@ fn a_copy_keeps_opposite_direction_list_continuations_in_separate_frames() {
         id
     });
     doc.text_threads = vec![ids.to_vec()];
-    let [first, second, third] = ids;
+    let [first, second, third, fourth] = ids;
     let glyphs = |doc: &Document, id| {
         let t = text_of(doc, id).unwrap();
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
@@ -2790,12 +2791,17 @@ fn a_copy_keeps_opposite_direction_list_continuations_in_separate_frames() {
     reflow(&Document::new(1.0, 1.0), &mut copy);
     restart_all_unthreaded_counts(&mut copy);
     mark_continued(&mut copy);
-    assert!(copy.text_threads.is_empty());
-    for id in [second, third] {
+    assert!(copy.text_threads.is_empty(), "{:?}", copy.text_threads);
+    for id in [second, third, fourth] {
         let expected = glyphs(&doc, id);
         assert!(!expected.is_empty());
         assert_eq!(glyphs(&copy, id), expected, "frame {}", id.0);
     }
+    // The last two frames agree: without the one that differs, they stay threaded.
+    let mut copy = doc.clone();
+    copy.remove(second).unwrap();
+    keep_held_frames(&mut copy);
+    assert_eq!(copy.text_threads, [[third, fourth]]);
 }
 
 /// Kurikaeshi Moji Shori: the leads of a thread whose frames hold only repeat marks come from one
