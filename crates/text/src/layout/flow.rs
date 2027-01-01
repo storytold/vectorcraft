@@ -11,8 +11,8 @@ use super::vertical::{
 };
 use super::{
     Affine, BidiInfo, Burasagari, CharStyle, Ctx, EPS, Flex, Justify, KinsokuShoriType, LeadingModel, LineFit, LineInfo, ListMarker, ParaStyle,
-    Params, Point, Punct, Range, SGlyph, SingleWordJustify, TextObject, apply_desired, cap_x_heights, compose, fit_line, hyphen_glyph, is_cjk,
-    is_word_space, kashida, mark_word_ends, style_metrics,
+    Params, Point, Punct, Range, SGlyph, SingleWordJustify, TextObject, VerticalAlign, apply_desired, cap_x_heights, compose, fit_line, hyphen_glyph,
+    is_cjk, is_word_space, kashida, mark_word_ends, style_metrics,
 };
 use crate::justify::{flex_within, is_format_control};
 use crate::shape::{
@@ -477,6 +477,8 @@ pub(super) fn flow(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, reg
         pending: 0.0,
         fb: cx.opts.first_baseline,
         fb_min: cx.opts.first_baseline_min,
+        // Lines aligned otherwise go lower once they are aligned (`lower_lines`).
+        lower: if cx.opts.vertical_align == VerticalAlign::Top { cx.opts.lines_lower.0 } else { 0.0 },
         queued: vec![],
         above: Default::default(),
         model: t.para_at(0).leading_model,
@@ -1029,12 +1031,12 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &PlacementConte
         }
         baseline += if !settle || same_baseline || (pen.regions.is_none() && first_in_region) {
             0.0
-        } else if pen.model == LeadingModel::EmBoxTop {
-            // The em box top is fixed (the frame's top, or the line above's): the baseline
-            // hangs from it by this line's tallest em box.
-            if first_in_region { m.top.max(pen.fb_min) - est.top.max(pen.fb_min) } else { m.top - est.top }
         } else if first_in_region {
-            m.first_baseline(pen.fb, pen.fb_min) - est.first_baseline(pen.fb, pen.fb_min)
+            pen.first_line(m) - pen.first_line(est)
+        } else if pen.model == LeadingModel::EmBoxTop {
+            // The em box top is fixed (the line above's): the baseline hangs from it by this line's
+            // tallest em box.
+            m.top - est.top
         } else {
             m.lead - est.lead
         };
@@ -2281,11 +2283,7 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         trailing: justification.trailing,
         ascent: position.m.asc,
         descent: position.m.desc,
-        first_baseline: if pen.model == LeadingModel::EmBoxTop {
-            position.m.top.max(pen.fb_min)
-        } else {
-            position.m.first_baseline(pen.fb, pen.fb_min)
-        },
+        first_baseline: pen.first_line(position.m),
         start: if index < sg.len() { sg[index].byte } else { paragraph.pr.end },
         end: if position.end >= sg.len() { paragraph.pr.end } else { sg[position.end].byte },
         glyph_start,

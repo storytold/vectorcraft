@@ -159,6 +159,10 @@ pub struct LayoutOptions {
     pub first_baseline_min: f64,
     /// Vertical alignment of the lines in each row/column (Area Type Options "Align").
     pub vertical_align: VerticalAlign,
+    /// How much lower the first and the last line of each row/column go than the two options above
+    /// put them, as shares of the first line's ascent
+    /// ([`vectorcraft_doc::AreaOptions::lines_lower`]).
+    pub lines_lower: (f64, f64),
     /// Area Type Options "Text Flow": by columns (down each column, then across) or by rows.
     pub flow: TextFlow,
     /// Area type only: Shrink Text to Fit scales overflowing text down at layout time (see
@@ -182,6 +186,7 @@ impl Default for LayoutOptions {
             first_baseline: FirstBaseline::Ascent,
             first_baseline_min: 0.0,
             vertical_align: VerticalAlign::Top,
+            lines_lower: (0.0, 0.0),
             flow: TextFlow::Columns,
             fit: AreaFit::None,
             composer: None,
@@ -436,7 +441,9 @@ pub struct LineInfo {
     /// Area type: how far the line's baseline sits below the top of its frame cell (inside the
     /// inset, with the lines aligned to the top) when the line starts the cell: the metric of the
     /// line that Area Type Options › First Baseline picks (the em box top with top-to-top leading),
-    /// at least the First Baseline minimum. When layout moves a line on from the cell before and
+    /// at least the First Baseline minimum. With Top alignment it includes the first line's share
+    /// of [`LayoutOptions::lines_lower`]. Other alignments apply their shifts after alignment and
+    /// leave them out of this field. When layout moves a line on from the cell before and
     /// the line's first character has smaller metrics than the rest of it, or moves the line down
     /// to where it has room (in a frame that is not a rectangle, or beside wrap objects), the line
     /// can sit elsewhere. It is 0 for type on a path.

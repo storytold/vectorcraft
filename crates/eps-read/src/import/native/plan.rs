@@ -297,7 +297,7 @@ pub(super) fn make_slots(
     notes: &mut TypeNotes,
     mut bind_fonts: impl FnMut(&mut vectorcraft_doc::TextObject) -> bool,
 ) -> Vec<Option<Made>> {
-    infos
+    let mut made: Vec<Option<Made>> = infos
         .iter()
         .enumerate()
         .map(|(k, info)| {
@@ -319,7 +319,40 @@ pub(super) fn make_slots(
             }
             Some((Box::new(node), region))
         })
-        .collect()
+        .collect();
+    share_line_shift(infos, stories, &mut made);
+    made
+}
+
+/// The file keeps where the lines of a story's first frame are, and those of no other. The frames after
+/// it in `made`, the type of the slots `infos` with their `stories`, set their lines as much lower as
+/// the first one does ([`Story::place_first_line`]) where they have its First Baseline and its vertical
+/// alignment, are area type and have no saved shift of their own.
+fn share_line_shift(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], made: &mut [Option<Made>]) {
+    let mut shifts: BTreeMap<u32, vectorcraft_doc::LineShift> = BTreeMap::new();
+    for ((info, story), made) in infos.iter().zip(stories).zip(made.iter()) {
+        if info.frame == 0
+            && story.as_ref().is_some_and(|s| s.has_line_starts())
+            && let (Some(index), Some((node, _))) = (info.story, made)
+            && let NodeKind::Text(t) = &node.kind
+            && matches!(t.kind, TextKind::Area { .. })
+            && let Some(shift) = t.area.line_shift
+        {
+            shifts.insert(index, shift);
+        }
+    }
+    for (info, made) in infos.iter().zip(made) {
+        if info.frame > 0
+            && let Some(shift) = info.story.and_then(|index| shifts.get(&index))
+            && let Some((node, _)) = made
+            && let NodeKind::Text(t) = &mut node.kind
+            && matches!(t.kind, TextKind::Area { .. })
+            && t.area.line_shift.is_none()
+            && (t.area.first_baseline, t.area.vertical_align) == (shift.first_baseline, shift.vertical_align)
+        {
+            t.area.line_shift = Some(*shift);
+        }
+    }
 }
 
 /// The empty text object a slot of a blank story in an area frame or on a path comes in as, placed

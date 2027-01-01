@@ -1111,6 +1111,62 @@ fn text_flow_is_saved_only_when_by_rows() {
     assert!(serde_json::from_value::<AreaOptions>(serde_json::json!({"flow": "diagonal"})).is_err());
 }
 
+/// A line shift counts with the First Baseline and the vertical alignment it was measured with. Top
+/// and Justify share the first line's, and only Justify has one for the last line.
+#[test]
+fn a_line_shift_counts_with_the_options_it_was_measured_with() {
+    use VerticalAlign::{Bottom, Center, Justify, Top};
+    let with = |measured: VerticalAlign, now: VerticalAlign, (first, last): (f64, f64)| AreaOptions {
+        first_baseline: FirstBaseline::CapHeight,
+        vertical_align: now,
+        line_shift: Some(LineShift { first_baseline: FirstBaseline::CapHeight, vertical_align: measured, first, last }),
+        ..AreaOptions::default()
+    };
+    for (measured, now, shares, want) in [
+        (Top, Top, (0.25, 0.5), (0.25, 0.0)),
+        (Center, Center, (-0.25, 0.5), (-0.25, 0.0)),
+        (Bottom, Bottom, (0.25, 0.5), (0.25, 0.0)),
+        (Justify, Justify, (0.25, -0.5), (0.25, -0.5)),
+        (Justify, Top, (0.25, -0.5), (0.25, 0.0)),
+        (Top, Justify, (0.25, 0.0), (0.25, 0.0)),
+        (Top, Center, (0.25, 0.0), (0.0, 0.0)),
+        (Center, Top, (0.25, 0.0), (0.0, 0.0)),
+        (Center, Bottom, (0.25, 0.0), (0.0, 0.0)),
+        (Bottom, Justify, (0.25, 0.0), (0.0, 0.0)),
+    ] {
+        assert_eq!(with(measured, now, shares).lines_lower(), want, "{shares:?} of {measured:?} with {now:?}");
+    }
+    let other = AreaOptions { first_baseline: FirstBaseline::XHeight, ..with(Top, Top, (0.25, 0.0)) };
+    assert_eq!(other.lines_lower(), (0.0, 0.0), "another First Baseline");
+    assert_eq!(AreaOptions::default().lines_lower(), (0.0, 0.0), "type without a shift");
+}
+
+/// Area type is saved with its line shift only when it has one, and comes back with it. A share past
+/// the limit is read as 0.
+#[test]
+fn a_line_shift_is_saved_only_when_set() {
+    use serde_json::json;
+    assert_eq!(serde_json::to_value(AreaOptions::default()).unwrap().get("lineShift"), None);
+    let mut shift = LineShift { first_baseline: FirstBaseline::CapHeight, vertical_align: VerticalAlign::Justify, first: 0.25, last: -0.5 };
+    for (last, saved) in [
+        (-0.5, json!({"firstBaseline": "capHeight", "verticalAlign": "justify", "first": 0.25, "last": -0.5})),
+        (0.0, json!({"firstBaseline": "capHeight", "verticalAlign": "justify", "first": 0.25})),
+    ] {
+        shift.last = last;
+        let value = serde_json::to_value(AreaOptions { line_shift: Some(shift), ..AreaOptions::default() }).unwrap();
+        assert_eq!(value["lineShift"], saved);
+        assert_eq!(serde_json::from_value::<AreaOptions>(value).unwrap().line_shift, Some(shift));
+    }
+    for (first, last, read) in [(1.0, -1.0, (1.0, -1.0)), (1.001, 0.5, (0.0, 0.5)), (0.5, -2.0, (0.5, 0.0))] {
+        let area: AreaOptions = serde_json::from_value(json!({
+            "verticalAlign": "justify",
+            "lineShift": {"verticalAlign": "justify", "first": first, "last": last}
+        }))
+        .unwrap();
+        assert_eq!(area.lines_lower(), read, "{first}, {last}");
+    }
+}
+
 /// First Baseline Em Box Height saves as `emBoxHeight` with its minimum and reads back; files from
 /// before it read their own first baseline as they did, Ascent when they have none.
 #[test]
