@@ -193,10 +193,13 @@ impl<'a> HeldImages<'a> {
         }
     }
 
-    /// Adds the images of the current and saved documents, their history, and any states set aside by an open undo group.
+    /// Adds the images of the current and saved documents, their history, and any states set aside by an open undo group or
+    /// a preview.
     fn add_state(&mut self, st: &'a DocState) {
         let baseline = st.interaction.as_ref().map(|it| &it.doc);
-        let set_aside = st.undo_group.iter().flat_map(|group| group.saved_redo().map(|e| &e.doc).chain(group.symbol_edit_return.documents()));
+        let in_preview = st.interaction.iter().filter_map(|it| it.symbol_return.as_ref()).flat_map(|back| back.documents());
+        let in_group = st.undo_group.iter().flat_map(|group| group.saved_redo().map(|e| &e.doc).chain(group.symbol_edit_return.documents()));
+        let set_aside = in_group.chain(in_preview);
         let mut last: Option<&BTreeMap<String, ImageBlob>> = None;
         for doc in [&st.doc, &st.saved_doc].into_iter().chain(baseline).chain(st.history.documents()).chain(set_aside) {
             // Few steps change the images.

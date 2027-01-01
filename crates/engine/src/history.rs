@@ -834,11 +834,19 @@ pub(crate) struct Holds<'a> {
     baseline: Option<&'a Arc<Document>>,
     /// The open undo group, which can give back the redo steps it set aside.
     group: Option<&'a crate::UndoGroup>,
+    /// The symbol editing return that a canceled preview puts back.
+    preview_return: Option<&'a crate::cmd::symboledit::Return>,
 }
 
 impl<'a> Holds<'a> {
     pub(crate) fn new(now: &'a Arc<Document>, interaction: Option<&'a crate::Interaction>, group: Option<&'a crate::UndoGroup>) -> Self {
-        Holds { now, baseline: interaction.map(|it| &it.doc), group }
+        let preview_return = interaction.and_then(|it| it.symbol_return.as_ref());
+        Holds { now, baseline: interaction.map(|it| &it.doc), group, preview_return }
+    }
+
+    /// The symbol editing returns that canceling the undo group or the preview puts back.
+    fn returns(self) -> impl Iterator<Item = &'a crate::cmd::symboledit::Return> {
+        self.group.map(|g| &g.symbol_edit_return).into_iter().chain(self.preview_return)
     }
 }
 
@@ -1299,7 +1307,7 @@ impl History {
             self.steps().filter(other).chain(group.into_iter().flat_map(crate::UndoGroup::saved_redo))
         };
         let returns = std::iter::once(&self.symbol_edit_return)
-            .chain(group.map(|g| &g.symbol_edit_return))
+            .chain(holds.returns())
             .flat_map(|top| reachable_returns(top, |back| steps().any(|e| back.entered_by(e))))
             .collect::<Vec<_>>();
         let seen = self
@@ -1477,7 +1485,7 @@ impl History {
     fn trimmed_bytes(&self, e: &HistoryEntry, redo: bool, holds: Holds<'_>) -> usize {
         let own = if !redo && self.swatch_prefix.is_some() { e.bytes.saturating_sub(e.metadata_bytes) } else { e.bytes };
         let entered = std::iter::once(&self.symbol_edit_return)
-            .chain(holds.group.map(|g| &g.symbol_edit_return))
+            .chain(holds.returns())
             .flat_map(crate::cmd::symboledit::Return::chain)
             .any(|back| !back.redo.is_empty() && back.entered_by(e));
         if !self.bookmarks.iter().any(|b| entered || b.marks(&e.doc)) {

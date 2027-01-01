@@ -317,6 +317,27 @@ fn leaving_symbol_editing_after_a_change_discards_the_saved_redo_bookmark() {
     assert!(st.history.bookmark(id).is_none());
 }
 
+/// Cancel gives back the redo steps that a previewed batch let go by leaving, with the bookmark on one of them.
+#[test]
+fn canceling_a_preview_that_left_symbol_editing_keeps_the_saved_redo_bookmark() {
+    for later_preview in [false, true] {
+        let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();
+        let moved = json!({"command": "object.move", "params": {"dx": 10, "dy": 0}});
+        s.begin_interaction("Preview").unwrap();
+        s.preview("command.batch", &json!({"commands": [moved, {"command": "symbol.exitEditing", "params": {}}]})).unwrap();
+        assert!(s.doc().unwrap().doc.symbol_edit.is_none(), "another preview: {later_preview}");
+        if later_preview {
+            s.preview("command.batch", &json!({"commands": [moved]})).unwrap();
+        }
+        s.cancel_interaction().unwrap();
+        s.execute("symbol.exitEditing", &json!({})).unwrap();
+
+        let r = s.execute("history.bookmarks", &json!({})).unwrap();
+        assert_eq!(r["bookmarks"][0]["id"], json!(id), "another preview: {later_preview}");
+        assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1), "another preview: {later_preview}");
+    }
+}
+
 /// Leaving is part of the undo step of the last edit made in the mode, so a bookmark on the state after that edit is on
 /// the state after leaving, and stays with it through Undo.
 #[test]
