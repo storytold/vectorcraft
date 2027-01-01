@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 use craft_geom::kurbo::{Cap, Circle, Join, Line, ParamCurve, ParamCurveNearest, PathEl, Shape, Stroke, flatten};
 use craft_geom::{BezPath, CubicBez, FillRule, PathData, Point, Vec2};
+use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
 
 use super::{MAX_SURFACE_CUTS, SURFACE_TOLERANCE};
 
@@ -1171,11 +1172,18 @@ fn normalized(path: &BezPath, rule: FillRule) -> Option<BezPath> {
 /// The part of `path`, filled under `rule`, inside `area`, filled under Non-zero: a path to fill
 /// under Non-zero, or `None` if the intersection fails.
 pub(super) fn inside(path: &BezPath, rule: FillRule, area: &PathData) -> Option<BezPath> {
-    use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
+    combined(path, rule, area, BoolOp::Intersect)
+}
 
-    try_boolean(&PathData::from_bezpath(path), rule, area, FillRule::NonZero, BoolOp::Intersect, DEFAULT_PRECISION)
-        .ok()
-        .map(|cut| without_spurs(&cut))
+/// The part of `path` outside `area`, both filled under Non-zero: a path to fill under Non-zero, or
+/// `None` if the cut fails.
+fn without(path: &BezPath, area: &PathData) -> Option<BezPath> {
+    combined(path, FillRule::NonZero, area, BoolOp::Difference)
+}
+
+fn combined(path: &BezPath, rule: FillRule, area: &PathData, op: BoolOp) -> Option<BezPath> {
+    let cut = try_boolean(&PathData::from_bezpath(path), rule, area, FillRule::NonZero, op, DEFAULT_PRECISION);
+    cut.ok().map(|cut| without_spurs(&cut))
 }
 
 /// How far apart two points may lie to count as one, in points on the page.

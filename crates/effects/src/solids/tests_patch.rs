@@ -701,6 +701,34 @@ fn overlapping_faces_in_a_patch_show_the_last_face() {
     }
 }
 
+/// Where one of two such faces ends at a curve, or both do, a strip shows the art on the one that is drawn
+/// last up to its outline, and the art on the other one past that.
+#[test]
+fn a_face_in_a_patch_shows_up_to_the_curve_of_the_one_drawn_after_it() {
+    let page = corners(Rect::new(10.0, 0.0, 12.0, 10.0));
+    let [narrow, wide] = [14.0, 30.0].map(|x| corners(Rect::new(10.0, 0.0, x, 10.0)));
+    // The top edge curves down from the corner at the left: it is at y = 1.12 where x = 10.4.
+    let curve = PathData::from_bezpath(&BezPath::from_svg("M10 0C10 1 11 2 12 2L12 10L10 10Z").unwrap());
+    for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+        for (first, last) in [(None, Some(&curve)), (Some(&curve), None), (Some(&curve), Some(&curve))] {
+            let mut edges = edges_of(&[(0, LEFT, LEFT)]);
+            add(&mut edges, 0, (&narrow, &page), first);
+            add(&mut edges, 0, (&wide, &page), last);
+            let patch = patch_of(&edges, 0, None);
+            // Inside the curve, and above it.
+            let shown = |from: f64, to: f64| {
+                let shown = part_on(&patch, &art(vec![corners(Rect::new(from, -2.0, to, 12.0))], rule));
+                [5.0, 0.5].map(|y| covers(&shown, (10.4, y)))
+            };
+            let case = format!("{rule:?}, curves: {} {}", first.is_some(), last.is_some());
+            // The first two show at x = 10.4 on one of the faces alone.
+            assert_eq!(shown(13.8, 14.2), [true, last.is_none()], "on the last one, {case}");
+            assert_eq!(shown(10.7, 10.9), [false, last.is_some() && first.is_none()], "on the first one, {case}");
+            assert_eq!(shown(-2.0, 32.0), [true, first.is_none() || last.is_none()], "on both, {case}");
+        }
+    }
+}
+
 /// Two bars that cross get points where they meet when a patch cuts them to a curved outline, and when it
 /// sweeps them along with a ring cut at a side of the face. Those points count as drawn, and as points of
 /// the face itself.

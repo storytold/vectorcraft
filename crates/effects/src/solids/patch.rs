@@ -13,7 +13,7 @@ use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use craft_geom::kurbo::{Join, PathEl, Stroke};
+use craft_geom::kurbo::{Join, PathEl, Shape, Stroke};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2, shapes};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_three_d::FacetCut;
@@ -22,7 +22,7 @@ use super::super::map_art::{Mapper, beyond, box_of, clip_convex};
 use super::super::{MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, SURFACE_TOLERANCE, Unrolled, anchors, takes_lap, worked};
 use super::{
     Beside, Corner, Cuts, EDGE_TOLERANCE, Edge, Edges, Face, Reach, SURFACE_LAP, UNDER_LAP, WHOLE, beside, bridged, clip_side, convex, corner,
-    edge_key, ends_of, inside, joined, normalized, points_in, turn,
+    edge_key, ends_of, inside, joined, normalized, points_in, turn, without,
 };
 use crate::revolve::{MAX_PAINT_COPIES, paint_bytes};
 use crate::solids::{MAX_FACE_CUTS, passes, rects_overlap};
@@ -731,7 +731,7 @@ impl Edges {
                 let reach = TileReach { limits: side.as_slice(), band: near_band.as_ref() };
                 let area = Area { page: &strip, rim: None, place: &region.place };
                 if let Some(part) = area.clipped(reach, (id, false), None) {
-                    part.lay(&mut tiles, &part.page, paint, work)?;
+                    part.lay(&mut tiles, &part.page, part.outline(work)?, paint)?;
                 }
             }
         }
@@ -815,13 +815,13 @@ impl Edges {
         });
         let (mut tiles, mut positions, mut ahead) = (vec![], vec![], vec![]);
         for (index, area) in order {
-            if area.curved() {
-                area.lay(&mut tiles, &area.page, paint, work)?;
-            } else {
-                for part in area.visible(&ahead, work)? {
-                    area.lay(&mut tiles, &part, paint, work)?;
-                    ahead.push((box_of(&part)?, part));
-                }
+            let rim = area.outline(work)?;
+            let pages = if rim.is_some() { vec![area.page.clone()] } else { area.visible(&ahead, work)? };
+            for page in pages {
+                let mut laid = Laid { bounds: box_of(&page)?, page, rim: rim.clone(), shape: None };
+                let cut = laid.outline_past(&mut ahead, work)?;
+                area.lay(&mut tiles, &laid.page, cut, paint)?;
+                ahead.push(laid);
             }
             positions.resize(tiles.len(), index);
         }
@@ -982,17 +982,79 @@ fn collect_area<'a>(areas: &mut Vec<Covered<'a>>, area: Area<'a>, reach: TileRea
     Some(())
 }
 
-impl Covered<'_> {
-    /// Is the art on it cut to a curve, within the polygon?
-    fn curved(&self) -> bool {
-        self.rim.is_some() || self.band.is_some()
+/// What a tile covers on the page, alone or together with the tiles that come before it in
+/// [`Edges::lay_areas`].
+struct Laid {
+    /// The convex polygon that holds it, and the box of that.
+    page: Vec<Point>,
+    bounds: Rect,
+    /// The outline that it ends at within the polygon. One without an outline covers all of that.
+    rim: Option<Arc<PathData>>,
+    /// The area that it covers, to fill under Non-zero, once [`Self::shape`] has worked it out.
+    shape: Option<PathData>,
+}
+
+impl Laid {
+    /// The area that it covers. `None` past the limits of `work` and where the cut to its outline fails.
+    fn shape(&mut self, work: &mut PatchWork) -> Option<&PathData> {
+        if self.shape.is_none() {
+            let sides = self.page.iter().enumerate().map(|(k, p)| if k == 0 { PathEl::MoveTo(*p) } else { PathEl::LineTo(*p) });
+            let mut shape: BezPath = sides.chain([PathEl::ClosePath]).collect();
+            if let Some(rim) = self.rim.as_deref() {
+                work.sweep(self.page.len().saturating_add(anchors(rim)))?;
+                shape = inside(&shape, FillRule::NonZero, rim)?;
+            }
+            self.shape = Some(PathData::from_bezpath(&shape));
+        }
+        self.shape.as_ref()
     }
 
-    /// The parts of it that lie over none of the polygons `ahead`, each with its box, by more than
+    /// The outline that the art on it is cut to: its own, or that of what is left of it where it lies over
+    /// the ones `ahead` by more than [`OVERLAP_AREA`]. Two without outlines do not overlap
+    /// ([`Covered::visible`]). `None` past the limits of `work` and where a cut fails.
+    fn outline_past(&mut self, ahead: &mut [Laid], work: &mut PatchWork) -> Option<Option<Arc<PathData>>> {
+        let mut left: Option<BezPath> = None;
+        for other in ahead {
+            let curved = self.rim.is_some() || other.rim.is_some();
+            if !curved || !rects_overlap(self.bounds, other.bounds) || turn(&clip_convex(&self.page, &other.page)) <= 2.0 * OVERLAP_AREA {
+                continue;
+            }
+            let from = match left.take() {
+                Some(left) => left,
+                None => self.shape(work)?.to_bezpath(),
+            };
+            let cover = other.shape(work)?;
+            work.sweep(from.elements().len().saturating_add(anchors(cover)))?;
+            let rest = without(&from, cover)?;
+            let gone = rest.elements().is_empty();
+            left = Some(rest);
+            if gone {
+                break;
+            }
+        }
+        let Some(left) = left else { return Some(self.rim.clone()) };
+        let over = self.shape(work)?.to_bezpath().area().abs() - left.area().abs();
+        Some(if over > OVERLAP_AREA { Some(Arc::new(PathData::from_bezpath(&left))) } else { self.rim.clone() })
+    }
+}
+
+impl Covered<'_> {
+    /// The outline that the art on it is cut to, within the polygon. `None` past the limits of `work` and
+    /// where the cut of the one to the other fails.
+    fn outline(&self, work: &mut PatchWork) -> Option<Option<Arc<PathData>>> {
+        let (Some(rim), Some(band)) = (self.rim, self.band.as_ref()) else {
+            return Some(self.rim.or(self.band.as_ref()).cloned());
+        };
+        work.sweep(anchors(rim).saturating_add(anchors(band)))?;
+        let cut = inside(&rim.to_bezpath(), FillRule::NonZero, band)?;
+        Some(Some(Arc::new(PathData::from_bezpath(&cut))))
+    }
+
+    /// The parts of it that lie over none of the polygons `ahead` without an outline by more than
     /// [`OVERLAP_AREA`]. `None` past the limits of `work` and for more than [`MAX_TILES`] parts.
-    fn visible(&self, ahead: &[(Rect, Vec<Point>)], work: &mut PatchWork) -> Option<Vec<Vec<Point>>> {
+    fn visible(&self, ahead: &[Laid], work: &mut PatchWork) -> Option<Vec<Vec<Point>>> {
         let mut parts = vec![self.page.clone()];
-        for (bounds, other) in ahead.iter().filter(|(bounds, _)| rects_overlap(*bounds, self.bounds)) {
+        for Laid { page: other, bounds, .. } in ahead.iter().filter(|laid| laid.rim.is_none() && rects_overlap(laid.bounds, self.bounds)) {
             let mut next = vec![];
             for part in parts {
                 if rects_overlap(box_of(&part)?, *bounds) && turn(&clip_convex(&part, other)) > 2.0 * OVERLAP_AREA {
@@ -1010,10 +1072,13 @@ impl Covered<'_> {
         Some(parts)
     }
 
-    /// Add a tile on the part `page` of it to `tiles`, in a patch whose own face places gradients by
-    /// `paint`. `None` for more than [`MAX_TILES`], where the map does not reach, and past the limits of
-    /// `work`.
-    fn lay(&self, tiles: &mut Vec<Tile>, page: &[Point], paint: Affine, work: &mut PatchWork) -> Option<()> {
+    /// Add a tile on the part `page` of it, cut to the outline `rim` there, to `tiles`, in a patch whose own
+    /// face places gradients by `paint`. `None` for more than [`MAX_TILES`] and where the map does not
+    /// reach.
+    fn lay(&self, tiles: &mut Vec<Tile>, page: &[Point], rim: Option<Arc<PathData>>, paint: Affine) -> Option<()> {
+        if rim.as_ref().is_some_and(|rim| rim.is_empty()) {
+            return Some(());
+        }
         if tiles.len() >= MAX_TILES {
             return None;
         }
@@ -1032,17 +1097,6 @@ impl Covered<'_> {
             Some(unrolled(&within(page, &half))?)
         } else {
             None
-        };
-        let rim = match (self.rim, self.band.as_ref()) {
-            (Some(rim), Some(band)) => {
-                work.sweep(anchors(rim).saturating_add(anchors(band)))?;
-                let cut = inside(&rim.to_bezpath(), FillRule::NonZero, band)?;
-                if cut.elements().is_empty() {
-                    return Some(());
-                }
-                Some(Arc::new(PathData::from_bezpath(&cut)))
-            }
-            (rim, band) => rim.or(band).cloned(),
         };
         tiles.push(Tile { own: self.own, window, bounds, place: place.clone(), under, rim });
         Some(())
