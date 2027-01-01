@@ -453,7 +453,7 @@ impl StackDialog for GradientStopPopover {
     fn show(&mut self, ui: &mut Ui, _stack: &DialogStack) -> Option<DialogResult<PopoverAnswer>> {
         let Self { feed: Some(feed), tab, panel, filed, at, view_size, .. } = self else { return None };
         let mut open = true;
-        let shown = Popover::new("Gradient stop", Bind::bound(&mut open))
+        let shown = Popover::new(tl!("Gradient stop"), Bind::bound(&mut open))
             .overlay(|overlay| overlay.anchor(OverlayAnchor::Rect(*at)))
             // A title bar the popover is moved by: only the bar moves it, never a press on a control in the body.
             .header(|ui, cx| {

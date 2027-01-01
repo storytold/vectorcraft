@@ -402,7 +402,7 @@ pub fn tag_icc(doc: &mut Document, bytes: &[u8], model: ColorMode) -> Result<(),
     // A profile already available under the description, with other bytes, is not the file's: the
     // file's is the document's own, named with its digest.
     if cms::profile(&name).is_some() && cms::icc_bytes(&name).ok().is_none_or(|known| *known != *bytes) {
-        name = format!("{name} (document ICC {:x})", Sha256::digest(bytes));
+        name = format!("{name} (document ICC {})", cms::sha256_hex(bytes));
     }
     let (info, owner) = cms::register_document_icc(bytes, &name)?;
     match (model, info.kind) {

@@ -34,12 +34,11 @@ use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::text::TextField;
 use serde_json::{Map, Value, json};
-use vectorcraft_color::Color;
-use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::fileio::{self, ScreenSize};
 use vectorcraft_engine::cmd::params::screen_formats;
 
 use super::export_for_screens::{NAMING_KEYS, drop_unread_screen_settings, editable_row, folders};
+use super::row_color::{ColorForm, asked, same_color};
 use super::{drawing_options, form, png_options, svg_options};
 use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
@@ -219,7 +218,8 @@ pub fn save_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>, focus: &mut
 /// Import Preset…: the presets of a picked file are added to the saved ones; `then` gets the names
 /// added, or the error (`cancelled` when no file was picked). Browser picks use the file's contents.
 pub fn import_presets(app: &mut VectorcraftApp, then: impl FnOnce(&mut VectorcraftApp, Result<Vec<String>, String>) + 'static) {
-    let request = PickRequest::open("export-presets").filter("Export presets", fileio::SCREEN_EXPORT_PRESET_EXTS);
+    let request = PickRequest::open("export-presets")
+        .filter(crate::i18n::tr_ctx(crate::i18n::current(), "file-filter", "Export presets"), fileio::SCREEN_EXPORT_PRESET_EXTS);
     // `then` reports its own result, so the continuation never fails (a failure would reach the status line twice).
     let _ = file_asks::ask(app, request, Owner::Free, move |app, picked| {
         let result = file_asks::open_params(&picked).ok_or_else(|| "cancelled".to_owned()).and_then(|mut params| {
@@ -624,20 +624,14 @@ pub(crate) fn settings(
 ) -> Option<(&'static str, ColorRequest)> {
     let id = shown_format(fields);
     let mut mine = fields.get("settings").and_then(|all| all.get(id)).and_then(Value::as_object).cloned().unwrap_or_default();
-    // The color rows read their named choices and `"#rrggbb"` text. The export takes a color in other forms too,
-    // and `none` and `transparent` alike for no color. An edit of another row keeps the color in the form it has.
+    // The export takes `none` and `transparent` alike for no color, and each color row has one of the two words. An edit
+    // of another row keeps the word the format has.
     let stored = ["background", "matte"].map(|key| (key, mine.get(key).cloned()));
     for (key, choices) in [("background", png_options::BACKGROUNDS), ("matte", png_options::MATTES)] {
-        let Some(value) = mine.get_mut(key) else { continue };
-        if value.as_str().is_some_and(|text| ["none", "transparent"].iter().any(|word| text.eq_ignore_ascii_case(word))) {
-            *value = json!(choices[0]);
-        } else if !value.as_str().is_some_and(|text| choices.iter().any(|choice| text.eq_ignore_ascii_case(choice)))
-            && let Some(color) = color_value(value)
+        if let Some(value) = mine.get_mut(key)
+            && value.as_str().is_some_and(|text| ["none", "transparent"].iter().any(|word| text.eq_ignore_ascii_case(word)))
         {
-            *value = json!(match color {
-                Color::Rgb { r, g, b } => Srgba::rgb(r, g, b).to_hex(),
-                _ => color.to_hex(),
-            });
+            *value = json!(choices[0]);
         }
     }
     let tiny = mine.get("profile").and_then(Value::as_str) == Some("tiny12");
@@ -744,8 +738,9 @@ pub(crate) fn settings(
     picking
 }
 
-/// Writes the color picked for option `key` of `format` ([`settings`]) as the `"#rrggbb"` text the export reads. A
-/// format without settings gets them, as an edit of its rows gives it.
+/// Writes the color picked for the row that asked under `key` ([`settings`]) into the settings of `format`, as the
+/// export reads it ([`ColorForm::picked`]). The color that the row showed as it asked changes nothing. A format without
+/// settings gets them, as an edit of its rows gives it.
 pub(crate) fn answer_color(fields: &mut Map<String, Value>, format: &str, key: &str, color: Srgba) {
     /// The map in `value`, an empty one in place of anything else (a preset can hold `null`).
     fn map_in(value: &mut Value) -> Option<&mut Map<String, Value>> {
@@ -754,9 +749,14 @@ pub(crate) fn answer_color(fields: &mut Map<String, Value>, format: &str, key: &
         }
         value.as_object_mut()
     }
+    let ((row, held), rgb) = (asked(key), color.to_rgb_array());
+    if held.is_some_and(|held| same_color(held, rgb)) {
+        return;
+    }
     let options = map_in(fields.entry("settings").or_insert(Value::Null)).and_then(|all| map_in(all.entry(format).or_insert(Value::Null)));
     if let Some(options) = options {
-        options.insert(key.into(), json!(Srgba { a: 1.0, ..color }.to_hex()));
+        let picked = ColorForm::Command.picked(options.get(row).unwrap_or(&Value::Null), rgb);
+        options.insert(row.into(), picked);
     }
 }
 

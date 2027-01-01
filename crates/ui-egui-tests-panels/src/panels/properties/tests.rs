@@ -1119,7 +1119,7 @@ fn properties_remove_effect_requires_the_whole_symbol_instance() {
 /// The Properties panel with the Transform panel below it, as when both are open.
 fn properties_and_transform(app: &mut VectorcraftApp, ui: &mut Ui) {
     show(app, ui);
-    ui.separator();
+    craft::ui::contract::Show::show(craft::ui::display::Divider::horizontal(), ui);
     crate::panels::transform::show(app, ui);
 }
 

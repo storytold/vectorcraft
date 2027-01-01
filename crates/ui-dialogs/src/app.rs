@@ -4,7 +4,7 @@ mod calls;
 mod hooks;
 mod records;
 
-use craft::color_ui::ui::PickerSwatches;
+use craft::color_ui::ui::ColorPickerDialog;
 use craft::ui::shell::WindowDialogs;
 use craft_geom::Rect;
 use serde_json::Value;
@@ -77,8 +77,8 @@ pub trait HostApp: HeldHost + HostCalls + HostHooks + HostRecords {
     /// The canvas of the window that shows the active document, for a dialog that previews on it.
     fn preview_canvas(&self) -> Option<egui::Id>;
 
-    /// The document's swatches as the Color Picker lists them.
-    fn picker_swatches(&self) -> PickerSwatches;
+    /// `picker`, a Color Picker for a screen color, with the document's swatches and the swatch libraries.
+    fn with_picker_swatches(&self, picker: ColorPickerDialog) -> ColorPickerDialog;
 
     /// Opens Simplify's dialog at `tolerance`, for the strip's More Options button.
     fn open_simplify_options(&mut self, tolerance: f64);

@@ -35,16 +35,6 @@ impl Document {
         }
     }
 
-    /// Move the stored setting when a symbol is renamed.
-    pub fn rename_symbol_pixel_aligned(&mut self, from: &str, to: &str) {
-        if from == to {
-            return;
-        }
-        let on = self.symbol_pixel_aligned(from);
-        self.set_symbol_pixel_aligned(from, false);
-        self.set_symbol_pixel_aligned(to, on);
-    }
-
     /// The names of the pixel-aligned symbols the document holds (empty for most documents).
     pub fn pixel_aligned_symbols(&self) -> HashSet<String> {
         let Some(o) = self.unknown.get(SYMBOL_PIXEL_ALIGNED).and_then(|m| m.as_object()) else { return HashSet::new() };
@@ -70,7 +60,7 @@ mod tests {
         assert!(d.symbol_pixel_aligned("A"));
         assert_eq!(d.pixel_aligned_symbols(), HashSet::from(["A".to_string()]));
         d.symbols[0].name = "B".into();
-        d.rename_symbol_pixel_aligned("A", "B");
+        d.rename_symbol_settings("A", "B");
         assert!(!d.symbol_pixel_aligned("A"));
         assert!(d.symbol_pixel_aligned("B"));
         d.set_symbol_pixel_aligned("B", false);
