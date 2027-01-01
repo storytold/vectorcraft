@@ -191,6 +191,27 @@ fn a_library_brush_whose_name_is_taken_gets_a_number() {
     assert!(doc(&target).unknown[DOC_KEY].as_array().unwrap().contains(&junk));
 }
 
+/// A library brush that gets a number keeps its random variation, which starts from the name it has in the library.
+#[test]
+fn a_renamed_library_brush_keeps_its_random_variation() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    nib(&mut target, "Nib", 4.0);
+    let library = loaded(&mut target, &data);
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 2"));
+    assert_eq!(["Nib", "Nib 2"].map(|name| vectorcraft_brush::seed_name(doc(&target), name)), ["Nib", "Nib"]);
+
+    let steps = undo_len(&target);
+    let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!((&again["existing"], &again["added"]), (&json!(["Inked"]), &json!([])));
+    assert_eq!((undo_len(&target), brush(&target, "Nib 3")), (steps, None));
+}
+
 /// The number a library brush gets skips the names of missing brushes, so a style that uses one
 /// keeps its warning and isn't drawn with the brush that came in.
 #[test]

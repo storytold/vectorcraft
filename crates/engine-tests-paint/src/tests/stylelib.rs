@@ -847,6 +847,58 @@ fn a_plain_library_gives_its_new_pattern_fresh_ids_and_reuses_it_on_repeat() {
     assert!(doc(&target).node(existing).is_some());
 }
 
+/// An object here, or a style of the library, names a pattern that neither the document nor the library has. A
+/// pattern of the library does not come in under that name, so neither is painted with it. Added again, the style is
+/// the one that came in.
+#[test]
+fn a_library_pattern_takes_no_name_that_art_or_a_style_gives_for_a_missing_one() {
+    for (of_library, name) in [(false, "Dots 2"), (true, "Dots 3")] {
+        let mut source = session();
+        add_pattern(&mut source, "Dots", 4.0);
+        let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+        let mut styles = vec![];
+        if of_library {
+            styles.push("Lost");
+            source
+                .edit("Fill", |d, _| {
+                    d.node_mut(shape).unwrap().appearance.set_fill(pattern("Dots 2"));
+                    Ok(())
+                })
+                .unwrap();
+            run(&mut source, "graphicStyle.new", json!({"name": "Lost", "id": shape.0}));
+        }
+        styles.push("Dotted");
+        run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+        run(&mut source, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+        let saved = run(&mut source, "graphicStyle.saveLibrary", json!({"names": styles}));
+
+        let mut target = session();
+        let ours = rect(&mut target, 0.0, 0.0, 30.0, 30.0);
+        target
+            .edit("Fill", |d, _| {
+                d.node_mut(ours).unwrap().appearance.set_fill(pattern("Dots"));
+                Ok(())
+            })
+            .unwrap();
+        let library = run(&mut target, "graphicStyle.loadLibrary", json!({"data": saved["data"], "name": "dots.vcstyles"}))["library"].clone();
+        let first = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+        assert_eq!(first["added"], json!(styles), "{first}");
+        let painted = |style: &str| doc(&target).graphic_style(style).unwrap().appearance.fill_paint();
+        assert_eq!(painted("Dotted"), pattern(name), "{first}");
+        if of_library {
+            assert_eq!(painted("Lost"), pattern("Dots 2"), "{first}");
+        }
+        assert_eq!(doc(&target).node(ours).unwrap().appearance.fill_paint(), pattern("Dots"), "{first}");
+        let patterns: Vec<&str> = doc(&target).patterns.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(patterns, [name], "{first}");
+
+        let steps = undo_len(&target);
+        let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+        assert_eq!((&again["existing"], &again["added"]), (&json!(styles), &json!([])), "{first}");
+        assert_eq!(undo_len(&target), steps, "{first}");
+    }
+}
+
 /// The connector in a library pattern's tile stays attached to a square in a clip group of the tile
 /// and to one beside it. The pattern matches the library's wherever each keeps the clipping path.
 #[test]

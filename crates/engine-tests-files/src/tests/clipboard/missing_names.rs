@@ -274,9 +274,8 @@ fn a_pattern_keeps_its_name_when_a_style_that_paints_with_it_comes_in_first() {
     new_doc(&mut s);
     let v = paste(&mut s);
     assert_eq!(v["renamed"], json!([]), "{v}");
-    let painted = style_pattern(&s, "Accent");
-    assert_eq!((painted.as_deref(), doc(&s).patterns.len()), (Some("Dots"), 1), "{v}");
-    assert!(doc(&s).pattern("Dots").is_some());
+    let patterns: Vec<&str> = doc(&s).patterns.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!((style_pattern(&s, "Accent").as_deref(), patterns), (Some("Dots"), vec!["Dots"]), "{v}");
 }
 
 /// A brush that gets a number keeps its random variation, which starts from the name it had: a stroke pasted in place
