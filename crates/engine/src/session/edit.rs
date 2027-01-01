@@ -2374,9 +2374,8 @@ impl Session {
         if st.interaction.is_some() {
             return Ok(());
         }
-        static NEXT_INTERACTION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         st.interaction = Some(Interaction {
-            id: NEXT_INTERACTION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id: crate::interaction::new_step_id(),
             label: label.to_string(),
             swatch_edits: vec![],
             delivered_swatch_edits: vec![],

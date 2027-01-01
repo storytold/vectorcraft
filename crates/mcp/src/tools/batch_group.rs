@@ -15,6 +15,9 @@ pub(super) struct BatchGroup {
     /// Whether the app began the group, as it said. It begins none while another group is open or a step is being made, and
     /// the batch's edits belong to that one then. `None` for an app that does not say.
     began: Option<bool>,
+    /// The number of the group or step that the edits belong to when the app began none. `None` for an app that gives no
+    /// number.
+    joined: Option<u64>,
 }
 
 impl BatchGroup {
@@ -22,7 +25,7 @@ impl BatchGroup {
     /// whether the app began the group, as a cancel does, the group is ended again.
     pub(super) fn begin(b: &mut dyn Backend, label: &Value) -> Result<Self, String> {
         let params = json!({"label": label});
-        let mut group = Self { owner: Some(new_owner()?), began: None };
+        let mut group = Self { owner: Some(new_owner()?), began: None, joined: None };
         let mut begun = group.run(b, BEGIN, params.clone());
         if begun.as_ref().is_err_and(|error| error.contains("unknown parameter `owner`")) {
             group.owner = None;
@@ -31,6 +34,7 @@ impl BatchGroup {
         match begun {
             Ok(reply) => {
                 group.began = reply["began"].as_bool();
+                group.joined = reply["joined"].as_u64();
                 Ok(group)
             }
             Err(error) if never_ran(&error) => Err(error),
@@ -46,7 +50,7 @@ impl BatchGroup {
     /// the batch's edits joined is over.
     pub(super) fn end(&self, b: &mut dyn Backend, by_a_step: bool) -> Result<(), String> {
         if self.began == Some(false) {
-            return if by_a_step { Ok(()) } else { Self::check_joined(b) };
+            return if by_a_step { Ok(()) } else { self.check_joined(b) };
         }
         let reply = self.run(b, END, json!({})).map_err(|error| self.left_open(&error))?;
         if self.began == Some(true) && reply["ended"] == false && !by_a_step {
@@ -55,15 +59,16 @@ impl BatchGroup {
         Ok(())
     }
 
-    /// An error when the group or step that the edits of a batch joined is over. The app begins a new group only then, and
-    /// that one ends again without an edit.
-    fn check_joined(b: &mut dyn Backend) -> Result<(), String> {
-        let group = Self::begin(b, &Value::Null)
+    /// An error when the group or step that the edits of the batch joined is over, also when another one is open instead. The
+    /// app begins a new group only when none is open, and that one ends again without an edit.
+    fn check_joined(&self, b: &mut dyn Backend) -> Result<(), String> {
+        let now = Self::begin(b, &Value::Null)
             .map_err(|error| format!("the undo step that the batch's edits joined may have ended before the batch did: {error}"))?;
-        if group.began != Some(true) {
+        if now.began == Some(true) {
+            now.end(b, false)?;
+        } else if now.joined == self.joined {
             return Ok(());
         }
-        group.end(b, false)?;
         Err("the undo step that the batch's edits joined ended before the batch did. Edits made after that are not in it".into())
     }
 

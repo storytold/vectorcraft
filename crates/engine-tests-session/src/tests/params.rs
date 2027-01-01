@@ -64,7 +64,7 @@ fn an_unknown_key_is_named_with_the_nearest_accepted_one() {
         ("file.newPresets.save", json!({"name": "a", "width": 300})),
         ("document.export", json!({"format": "png", "styling": "style"})),
         // The options of an imported PDF that Place reads too.
-        ("file.place", json!({"cropTo": "media", "colorMode": "cmyk", "grays": "black", "editingData": false, "embeddedFonts": false})),
+        ("file.place", json!({"cropTo": "media", "editingData": false, "embeddedFonts": false})),
         // Not a command: running it says so.
         ("no.such", json!({"x": 1})),
     ] {

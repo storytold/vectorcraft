@@ -1760,7 +1760,7 @@ fn a_begin_with_an_owner_joins_the_undo_group_that_is_open() {
         s.execute("edit.undoGroup.begin", &open).unwrap();
         s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
         let joined = s.execute("edit.undoGroup.begin", &json!({"label": "Batch", "owner": "b"})).unwrap();
-        assert_eq!(joined, json!({"began": false}), "{open}");
+        assert_eq!(joined["began"], false, "{open}");
         s.execute("shape.rectangle", &rect_step(30)["params"]).unwrap();
         assert_eq!(s.execute("edit.undoGroup.end", &json!({"owner": "b"})).unwrap(), json!({"ended": false}), "{open}");
         s.execute("shape.rectangle", &rect_step(50)["params"]).unwrap();
@@ -1781,7 +1781,7 @@ fn a_begin_with_an_owner_joins_the_step_that_is_made_in_the_document() {
     let before = s.doc().unwrap().doc.node_count();
     let scope = s.begin_undo_scope().unwrap();
     let owner = json!({"owner": "batch"});
-    assert_eq!(s.execute("edit.undoGroup.begin", &owner).unwrap(), json!({"began": false}));
+    assert_eq!(s.execute("edit.undoGroup.begin", &owner).unwrap()["began"], false);
     assert_eq!(s.undo_group_owner(), None);
     s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
     assert_eq!(s.execute("edit.undoGroup.end", &owner).unwrap(), json!({"ended": false}));
@@ -1804,7 +1804,7 @@ fn a_begin_with_an_owner_begins_no_group_during_a_live_preview() {
         s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
         s.begin_interaction(label).unwrap();
         s.preview("transparency.set", &json!({"opacity": 50})).unwrap();
-        assert_eq!(s.execute("edit.undoGroup.begin", &begin).unwrap(), json!({ "began": began }), "{label}");
+        assert_eq!(s.execute("edit.undoGroup.begin", &begin).unwrap()["began"], began, "{label}");
         assert_eq!(s.undo_group_owner(), began.then_some("batch"), "{label}");
     }
 
@@ -1820,6 +1820,55 @@ fn a_begin_with_an_owner_begins_no_group_during_a_live_preview() {
     let batch = json!({"commands": [{"command": "edit.undoGroup.begin", "params": begin}, rect_step(30)]});
     assert_eq!(s.execute("command.batch", &batch).unwrap()["results"][0], json!({"began": true}));
     assert_eq!(s.undo_group_owner(), Some("batch"));
+}
+
+/// A begin with an owner that begins no group gives the number of the open group or step that its edits join. The number
+/// stays the same until that one ends, and no later group or step gets it.
+#[test]
+fn a_begin_that_joins_an_open_step_gives_the_number_of_that_step() {
+    let joined = |s: &mut Session| {
+        let reply = s.execute("edit.undoGroup.begin", &json!({"owner": "batch"})).unwrap();
+        assert_eq!(reply["began"], false, "{reply}");
+        reply["joined"].as_u64().expect("the number of the open step")
+    };
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    let mut numbers = std::collections::BTreeSet::new();
+
+    for begin in [json!({}), json!({"owner": "a"}), json!({"owner": "a"})] {
+        s.execute("edit.undoGroup.begin", &begin).unwrap();
+        let group = joined(&mut s);
+        s.execute("edit.undoGroup.begin", &json!({"label": "Joined"})).unwrap();
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+        assert_eq!(joined(&mut s), group, "{begin}: the group is open in the new document too");
+        s.execute("edit.undoGroup.end", &json!({})).unwrap();
+        assert!(numbers.insert(group), "{begin}: {group} was another group");
+    }
+
+    // A group that begins while the user drags a number takes no edits of the document until the drag ends.
+    for _ in 0..2 {
+        let drag = s.begin_undo_scope().unwrap();
+        let step = joined(&mut s);
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        assert_eq!(joined(&mut s), step, "the drag goes on");
+        s.end_undo_scope(drag, false);
+        assert!(numbers.insert(step), "{step} was another step");
+        let group = joined(&mut s);
+        s.execute("edit.undoGroup.end", &json!({})).unwrap();
+        assert!(numbers.insert(group), "{group} was another step");
+    }
+
+    for opacity in [50, 70] {
+        s.begin_interaction("Opacity").unwrap();
+        s.preview("transparency.set", &json!({"opacity": opacity})).unwrap();
+        let preview = joined(&mut s);
+        s.preview("transparency.set", &json!({"opacity": opacity + 1})).unwrap();
+        assert_eq!(joined(&mut s), preview, "the preview goes on");
+        s.commit_interaction().unwrap();
+        assert!(numbers.insert(preview), "{preview} was another step");
+    }
 }
 
 /// The end of a group with an owner closes it in the documents that were created and reopened since the begin too: the next

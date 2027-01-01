@@ -2844,6 +2844,30 @@ fn an_undo_group_stays_open_while_a_value_is_dragged_in_it() {
     }
 }
 
+/// Keys and pointer moves that a control request queued and that no pass has taken yet keep the undo group of a control client
+/// open, because the edits that they make belong to it. The group ends a minute after the last one.
+#[test]
+fn an_undo_group_stays_open_while_queued_input_waits() {
+    let (mut app, _tx) = controlled();
+    let ctx = app.ui_ctx().clone().expect("the app's window");
+    app.now_override = Some(0.0);
+    app.run("edit.undoGroup.begin", json!({"owner": "client"})).unwrap();
+    app.run_control(&ctx);
+    let host = craft::ui::runtime::windows::WindowHost::of(&ctx);
+    host.inject_move(egui::ViewportId::ROOT, egui::pos2(20.0, 20.0), Default::default(), 0.0);
+    for now in [60.0, 150.0] {
+        app.now_override = Some(now);
+        app.run_control(&ctx);
+        assert_eq!(app.session.undo_group_owner(), Some("client"), "{now}: the move waits");
+    }
+    host.end_injection();
+    for (now, owner) in [(209.0, Some("client")), (210.0, None)] {
+        app.now_override = Some(now);
+        app.run_control(&ctx);
+        assert_eq!(app.session.undo_group_owner(), owner, "{now}: no input waits");
+    }
+}
+
 /// A request that runs past its deadline ends the undo group with an owner, because its client got an error in place of the
 /// reply. A request that ends in time leaves the group open.
 #[test]
