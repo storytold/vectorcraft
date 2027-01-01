@@ -2523,9 +2523,13 @@ fn html_label_paragraph_alignment() {
 
 #[test]
 fn html_label_partial_alpha() {
-    let (doc, warnings) = import_html_label(r#"<span style="color:rgba(255,0,0,0.5)">A</span>B"#);
-    assert_eq!(texts(&doc)[0].plain_text(), "AB");
-    assert!(warnings.iter().any(|w| w.contains("simplified")), "{warnings:?}");
+    let label = foreign("fill-opacity='0.2'", r#"<div xmlns="http://www.w3.org/1999/xhtml"><span style="color:rgba(255,0,0,0.5)">A</span>B</div>"#);
+    let (doc, warnings) = import_with_report(&svg(&label)).unwrap();
+    let text = texts(&doc)[0];
+    assert_eq!(text.plain_text(), "AB");
+    assert!((text.runs[0].style.fill_opacity - 0.5).abs() < 0.003);
+    assert_eq!(text.runs[1].style.fill_opacity, 1.0);
+    assert!(!warnings.iter().any(|w| w.contains("simplified")), "{warnings:?}");
 }
 
 #[test]

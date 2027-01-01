@@ -212,9 +212,9 @@ impl Label {
         let mut style = cx.elem(parent).style.clone();
         let color = cx.prop(parent, "color").unwrap_or_else(|| "black".into());
         let color = svgtypes::Color::from_str(&color).ok()?;
-        // Native solid character paint has no partial alpha.
-        self.simplified |= matches!(color.alpha, 1..=254);
-        style.fill = if color.alpha == 0 { Paint::None } else { solid(color) };
+        let (fill, _, opacity) = solid(color, 1.0);
+        style.fill = if color.alpha == 0 { Paint::None } else { fill };
+        style.fill_opacity = opacity;
         style.stroke = Paint::None;
         style.no_break = matches!(space.as_deref(), Some("nowrap" | "pre"));
         if let Some(last) = self.runs.last_mut().filter(|last| last.style == style) {
