@@ -2701,8 +2701,10 @@ impl<'a> Printed<'a> {
         // On plates, every image that a brush draws counts.
         let skips = around.skip_overprints.filter(|_| !self.separations && object_draws_art_as_is(path));
         // The raster effects of a fill or stroke draw it alone where the output draws each on its own. The
-        // own fills and strokes of a group or layer are objects of their own beside its members.
-        let split = matches!(path.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || super::rasterfx::splits_items(path);
+        // own fills and strokes of a group or layer are objects of their own beside its members. One image of all
+        // of them draws every stroke in it.
+        let split = matches!(path.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+            || (super::rasterfx::splits_items(path) && !super::rasterfx::one_image_on_white(self.d, path));
         let apart = split && object.iter().all(|e| !e.visible || effects::is_geometry(&e.id));
         let (in_effect, overprints) = (self.in_effect, self.skip_overprints);
         let (brushes, d) = (self.brushes.clone(), self.d);

@@ -17098,11 +17098,15 @@ inner glow replaces an object or a group with an image, the image replaces its c
 the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
 glow replaces the object with the image). When each copy that a Transform effect makes has the shadow or glow, of the
-object or of a fill or stroke, each copy gets an image of it under itself, and the image lies on the copies below. With a white
-raster effects background, the shadows and glows of a path, compound path, type, image or symbol instance, and those of
-its fills and strokes, stay in one image under all the copies, unless they all use Multiply, all use Darken or all use
-Color Burn. When a group, layer or blend whose members knock each other out has such a
-shadow or glow of its own, its members go in a knockout group of their own above the image, except in a layer with
+object or of a fill or stroke, each copy gets an image of it under itself, and the image lies on the copies below. With the
+white background of the Document Raster Effects Settings, one image holds all raster effects of an object where the white
+of an image for each copy, fill or stroke would cover the object's paint. That image lies under all copies, fills and
+strokes when it holds only shadows and outer glows, and otherwise it replaces the object. White covers nothing in the
+Multiply, Darken and Color Burn modes, so shadows and glows that all use the same one of these modes keep an image for
+each copy, fill and stroke. With Clipping Mask on, so do shadows of full opacity without blur that opaque fills and strokes
+cast: they cover the white that lies under them. PDF and SVG export, which make an image for each blend mode, treat the
+fills and strokes of a path, compound path or type in the same way (VectorCraft's own rule). When a group, layer or blend whose members knock
+each other out has such a shadow or glow of its own, its members go in a knockout group of their own above the image, except in a layer with
 sublayers or with a clipping path that paints, and in a live group such as a graph or a Live Paint group: there the
 image is one of the members that knock each other out. The pieces of any other object never knock each other out, so the object
 stays one element of a knockout group around it. When a fill or stroke of a path, compound path or type has a blend mode, or
@@ -23813,7 +23817,9 @@ effects such as shadows, glows, blurs and feathers. The settings are `resolution
 (the document's `rgb`/`cmyk`, `grayscale` or `bitmap`),
 `background` (`white` makes the images opaque), `antiAlias` (off: hard edges), `clippingMask` (the white stays under
 the art only), `addAround` (0 to 1,000 points of room around the art; a file's value outside that range opens as the
-nearer end) and `preserveSpotColors` (below). When the document's `bitmap` model is applied to an effect image,
+nearer end) and `preserveSpotColors` (below). The canvas draws effects without the white background. Expand Appearance
+above describes the one image that an object gets where the white of several images would cover its paint. When the
+document's `bitmap` model is applied to an effect image,
 pixels drawn on white become black or white. On a transparent background, dark pixels with at least 50% alpha
 become opaque black and the rest become transparent. The description of Effect › Rasterize below explains when
 its own Bitmap conversion can keep partial alpha. These settings also provide the defaults of `object.rasterize`,

@@ -2,7 +2,7 @@
 
 use craft_geom::{FillRule, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeKind, PatternDef};
+use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeKind, PatternDef, StrokeLayer, TextKind};
 use vectorcraft_render::Rendered;
 use vectorcraft_render::effects::new_effect;
 
@@ -19,14 +19,24 @@ fn red_object(s: &mut Session, kind: &str) -> NodeId {
     }
     let id = square(s, 40, 40, Color::rgb(1.0, 0.0, 0.0));
     select(s, &[id]);
+    // The object that `command` makes of the square and a smaller one in it.
+    let with_inner = |s: &mut Session, command: &str, params: Value| {
+        let inner = square(s, 50, 10, Color::rgb(1.0, 0.0, 0.0));
+        select(s, &[id, inner]);
+        made(s, command, params)
+    };
     match kind {
-        "compound path" => {
-            let hole = square(s, 50, 10, Color::rgb(1.0, 0.0, 0.0));
-            select(s, &[id, hole]);
-            made(s, "object.compoundPath.make", json!({}))
-        }
+        "compound path" => with_inner(s, "object.compoundPath.make", json!({})),
+        "group" => with_inner(s, "object.group", json!({})),
+        "blend" => with_inner(s, "object.blend.make", json!({"spacing": "steps", "steps": 1})),
+        "layer" => s.doc().unwrap().doc.layers[0].id,
         "image" => made(s, "object.rasterize", json!({"ppi": 72})),
         "symbol instance" => made(s, "symbol.new", json!({"name": "Red"})),
+        "3D object" => {
+            let front = json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "depth": 20, "shade": false});
+            apply_effect(s, id, None, "threeD.extrude", front);
+            id
+        }
         _ => id,
     }
 }
@@ -198,6 +208,180 @@ fn multiplied_and_darkened_shadows_stay_with_each_copy_on_a_white_background() {
             let off = far_apart(&before, &render(&s));
             assert!(off < 20, "{what}: {off} pixels off the canvas");
         }
+    }
+}
+
+/// The lowest object of `art`, which paints first.
+fn lowest(art: &Node) -> &Node {
+    art.children().and_then(|c| c.first()).map_or(art, |c| lowest(c))
+}
+
+/// How many of the pixels that `art` paints on the white page look different in `shown`.
+fn changed_paint(art: &Rendered, shown: &Rendered) -> usize {
+    let (art, shown) = (art.pixels.as_chunks::<4>().0, shown.pixels.as_chunks::<4>().0);
+    assert_eq!(art.len(), shown.len());
+    let painted = |p: &[u8; 4]| p[..3].iter().any(|v| *v < 64);
+    let differs = |p: &[u8; 4], q: &[u8; 4]| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 128);
+    art.iter().zip(shown).filter(|(p, q)| painted(p) && differs(p, q)).count()
+}
+
+/// On a white background one image below both copies holds the shadows of a group, a layer, a live object or an object
+/// with a 3D effect too. A Multiply shadow falls on the copy under it, as on the canvas.
+#[test]
+fn an_object_of_any_kind_keeps_one_image_below_its_copies_on_a_white_background() {
+    for kind in ["path", "group", "layer", "blend", "3D object"] {
+        for mode in ["normal", "multiply"] {
+            let what = format!("{kind}, {mode}");
+            let mut s = session();
+            let id = red_object(&mut s, kind);
+            copy(&mut s, id, 20, 5);
+            let plain = render(&s);
+            undo(&mut s);
+            on_white(&mut s);
+            let shadow = json!({"x": 20, "y": 20, "blur": 0, "opacity": 100, "mode": mode});
+            apply_effect(&mut s, id, None, "stylize.dropShadow", shadow);
+            copy(&mut s, id, 20, 5);
+            let live = render(&s);
+            let fallen = changed_paint(&plain, &live);
+            assert!(fallen > 100, "{what}: the canvas draws a shadow on the copy under it: {fallen} pixels");
+            run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+            let (art, shown) = (node(&s, id), render(&s));
+            if mode == "multiply" {
+                let off = far_apart(&live, &shown);
+                assert!(off < 20, "{what}: {off} pixels off the canvas");
+                continue;
+            }
+            assert_eq!(images_in(&art), 1, "{what}: one image for both copies");
+            assert!(matches!(lowest(&art).kind, NodeKind::Image(_)), "{what}: the image lies below both copies");
+            let hidden = changed_paint(&plain, &shown);
+            assert!(hidden < 20, "{what}: both copies show whole: {hidden} pixels do not");
+            assert!(shown.pixel(110, 90)[0] < 16, "{what}: the shadow shows beside the copies");
+        }
+    }
+}
+
+/// An image with the shadow of a stroke over other paint would hide that paint with white. One image below the whole
+/// object holds the shadow then, also without copies. Shadows of two modes share a Normal image.
+#[test]
+fn the_shadow_of_an_upper_stroke_hides_no_paint_of_its_object_on_a_white_background() {
+    let cases: [(_, &[_]); _] = [
+        ("path", &["normal"]),
+        ("path", &["multiply", "darken"]),
+        ("compound path", &["normal"]),
+        ("type", &["normal"]),
+        ("type in a painted frame", &["normal"]),
+        ("group", &["normal"]),
+        ("layer", &["normal"]),
+    ];
+    for (kind, modes) in cases {
+        let what = format!("{kind}, {}", modes.join(" and "));
+        let framed = kind == "type in a painted frame";
+        let mut s = session();
+        let id = if framed || kind == "type" {
+            made(&mut s, "text.create", json!({"x": 30, "y": 140, "text": "H", "size": 120, "color": "#ff0000"}))
+        } else {
+            red_object(&mut s, kind)
+        };
+        if framed {
+            put_in_green_frame(&mut s, id);
+        }
+        let item = stroke_on_top(&mut s, id);
+        let plain = render(&s);
+        on_white(&mut s);
+        for &mode in modes {
+            let shadow = json!({"x": 6, "y": 6, "blur": 0, "opacity": 100, "mode": mode});
+            apply_effect(&mut s, id, Some(item), "stylize.dropShadow", shadow);
+        }
+        let fallen = changed_paint(&plain, &render(&s));
+        assert!(fallen > 100, "{what}: the canvas draws the shadow on the paint under the stroke: {fallen} pixels");
+        run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+        let (art, shown) = (node(&s, id), render(&s));
+        assert_eq!(images_in(&art), 1, "{what}: one image");
+        assert!(matches!(lowest(&art).kind, NodeKind::Image(_)), "{what}: the image lies below the object");
+        let hidden = changed_paint(&plain, &shown);
+        assert!(hidden < 20, "{what}: the object shows whole: {hidden} pixels do not");
+        // The frame covers all of the shadow.
+        let dark = count(&shown, |p| p[..3].iter().all(|v| *v < 16));
+        assert_eq!(dark > 50, !framed, "{what}: the shadow shows beside the stroke: {dark} pixels");
+    }
+}
+
+/// With Clipping Mask the white lies only under the pixels that a shadow draws. A hard shadow of full opacity covers that
+/// white, so it falls on the fill under its stroke and on the copy under it, as on the canvas. A translucent one shows
+/// the white and stays below all paint.
+#[test]
+fn a_shadow_that_covers_the_white_of_a_clipping_mask_falls_on_the_paint_under_it() {
+    for (on_copies, opacity) in [(true, 100), (true, 50), (false, 100), (false, 50)] {
+        let what = format!("copies {on_copies}, opacity {opacity}");
+        let mut s = session();
+        let id = red_object(&mut s, "path");
+        let item = (!on_copies).then(|| stroke_on_top(&mut s, id));
+        if on_copies {
+            copy(&mut s, id, 20, 5);
+        }
+        let plain = render(&s);
+        if on_copies {
+            undo(&mut s);
+        }
+        run(&mut s, "document.rasterEffectsSettings", json!({"background": "white", "clippingMask": true, "antiAlias": false}));
+        let shadow = json!({"x": 10, "y": 10, "blur": 0, "opacity": opacity, "mode": "normal"});
+        apply_effect(&mut s, id, item, "stylize.dropShadow", shadow);
+        if on_copies {
+            copy(&mut s, id, 20, 5);
+        }
+        let live = render(&s);
+        let fallen = red_pixels(&plain) - red_pixels(&live);
+        assert!(fallen > 100, "{what}: the canvas draws the shadow on the paint under it: {fallen} pixels");
+        run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+        let shown = render(&s);
+        if opacity == 100 {
+            let off = far_apart(&live, &shown);
+            assert!(off < 20, "{what}: {off} pixels off the canvas");
+        } else {
+            assert_eq!(red_pixels(&shown), red_pixels(&plain), "{what}: all paint shows whole");
+        }
+    }
+}
+
+/// Put the type `id` in a frame with a green fill, larger than the type and its shadow.
+fn put_in_green_frame(s: &mut Session, id: NodeId) {
+    s.edit("Frame", |d, _| {
+        let NodeKind::Text(text) = &mut d.node_mut(id).unwrap().kind else { panic!("the object is type") };
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(-10.0, -130.0, 130.0, 50.0)) };
+        text.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0)));
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Put a blue stroke of 4 pt over the other paint of `id`. Returns its place among the fills and strokes.
+fn stroke_on_top(s: &mut Session, id: NodeId) -> usize {
+    s.edit("Stroke", |d, _| {
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        d.node_mut(id).unwrap().appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(blue, 4.0)));
+        Ok(())
+    })
+    .unwrap();
+    node(s, id).appearance.items.len() - 1
+}
+
+/// The image of a blurred object replaces it. One image holds both copies on a white background, as the image of the upper
+/// copy alone would hide the lower one.
+#[test]
+fn blurred_copies_share_one_image_on_a_white_background() {
+    for kind in ["group", "layer", "blend"] {
+        let mut s = session();
+        let id = red_object(&mut s, kind);
+        on_white(&mut s);
+        apply_effect(&mut s, id, None, "blur.gaussian", json!({"radius": 4}));
+        copy(&mut s, id, 20, 5);
+        let live = render(&s);
+        run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+        assert_eq!(images_in(&node(&s, id)), 1, "{kind}: one image for both copies");
+        let off = far_apart(&live, &render(&s));
+        assert!(off < 20, "{kind}: {off} pixels off the canvas");
+        undo(&mut s);
+        assert_eq!(node(&s, id).appearance.effects.len(), 2, "{kind}: one undo step brings back both effects");
     }
 }
 
