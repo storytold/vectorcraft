@@ -95,6 +95,10 @@ struct Start<'r> {
     to: usize,
     m: Option<Metrics>,
     em: f64,
+    /// Whether those glyphs hold an inline graphic that a larger character moves.
+    moves_art: bool,
+    /// The same metrics with each graphic held to its own raise.
+    measured: Option<Metrics>,
 }
 
 /// A line set from a [`Start`]: its width, the pen after it, the width of the span it was set
@@ -139,8 +143,19 @@ struct Para<'a> {
     /// The width a line starting with each glyph gives back (Mojikumi's flush opening bracket).
     start_credit: &'a dyn Fn(usize) -> f64,
     mirror: bool,
+    /// Indices of the graphics Character Alignment can raise.
+    raises: Vec<usize>,
     /// The baseline steps left to the search.
     steps: Rc<Cell<usize>>,
+}
+
+impl Para<'_> {
+    /// Those of [`Self::raises`] among glyphs `from..end`.
+    fn raised_in(&self, from: usize, end: usize) -> &[usize] {
+        let a = self.raises.partition_point(|&i| i < from);
+        let b = self.raises.partition_point(|&i| i < end);
+        self.raises.get(a..b).unwrap_or_default()
+    }
 }
 
 /// The measures of a paragraph's lines in a frame where they depend on the lines above.
@@ -193,8 +208,9 @@ impl<'a, 'r> Shaped<'a, 'r> {
             rest[k] = Some(rest[k + 1].map_or(m, |r: Metrics| r.union(m)));
             rest_em[k] = largest_em(std::slice::from_ref(g)).max(rest_em[k + 1]);
         }
+        let raises = sg.iter().enumerate().filter(|(_, g)| g.inline.is_some_and(|art| art.raise > 0.0)).map(|(i, _)| i).collect();
         Self {
-            para: Para { sg, line_end, para, start_credit, mirror, steps },
+            para: Para { sg, line_end, para, start_credit, mirror, raises, steps },
             continued,
             pen,
             starts: vec![],
@@ -215,7 +231,7 @@ impl<'a, 'r> Shaped<'a, 'r> {
         if let Some(&id) = self.known.get(&k) {
             return id;
         }
-        self.starts.push(Start { pos, first, pen, span, past, placed: vec![], to: pos, m: None, em: 0.0 });
+        self.starts.push(Start { pos, first, pen, span, past, placed: vec![], to: pos, m: None, em: 0.0, moves_art: false, measured: None });
         let id = self.starts.len() - 1;
         self.known.insert(k, id);
         id
@@ -243,19 +259,18 @@ impl Measure for Shaped<'_, '_> {
     /// A longer line is placed as this one is, and gets the same room, unless a glyph after it
     /// changes the line's tallest metrics, or is a character larger than all of the line's, which
     /// moves the line's inline graphics: its em box top can be the lower one, in a font whose em box
-    /// lies lower. Past the frame's end every line is as wide.
+    /// lies lower. A raised graphic after the line can also move its first baseline down. Past the
+    /// frame's end every line is as wide.
     fn may_widen(&mut self, &id: &usize, pos: usize, end: usize) -> bool {
         let Some(start) = self.starts.get(id).filter(|start| !start.past) else { return false };
-        let (m, em) = if start.pos == pos && start.to == end {
-            (start.m, start.em)
-        } else {
-            let line = self.para.sg.get(pos..end).unwrap_or_default();
-            (Metrics::max(line), largest_em(line))
-        };
-        match (m, self.rest.get(end).copied().flatten()) {
-            (Some(m), Some(rest)) => m.union(rest) != m || (m.has_art() && self.rest_em.get(end).is_some_and(|rest| *rest > em)),
-            _ => false,
+        if start.pos != pos || start.to != end {
+            return true;
         }
+        let (Some(m), Some(rest)) = (start.measured, self.rest.get(end).copied().flatten()) else { return false };
+        let first = start.pen.first();
+        m.union(Metrics { raised: (0.0, 0.0), ..rest }) != m
+            || first.baseline(Metrics { raised: rest.raised, ..m }) > first.baseline(m)
+            || (self.rest_em.get(end).is_some_and(|rest| *rest > start.em) && (start.moves_art || !self.para.raised_in(pos, end).is_empty()))
     }
 }
 
@@ -277,23 +292,39 @@ fn line<'r>(p: &Para<'_>, start: &mut Start<'r>, pos: usize, end: usize) -> Resu
     if start.past {
         return Ok(past_end(p, start));
     }
-    // The line's tallest metrics, measured on from the glyphs already measured.
+    // Extend the measured prefix. Only a larger em can move earlier graphics, and only
+    // a change in em or unraised baseline requires evaluating their raises again.
     if end != start.to {
         let more = p.sg.get(start.to..end).unwrap_or_default();
-        let em = start.em.max(largest_em(more));
-        // A larger character moves the graphics before it.
-        let moved = em > start.em && start.m.is_some_and(Metrics::has_art);
-        if end < start.to || moved {
-            let line = p.sg.get(pos..end).unwrap_or_default();
-            (start.m, start.em) = (Metrics::max(line), largest_em(line));
+        let rewind = end < start.to;
+        let em = if rewind { largest_em(p.sg.get(pos..end).unwrap_or_default()) } else { start.em.max(largest_em(more)) };
+        let reset = rewind || (em > start.em && start.moves_art);
+        let from = if reset { pos } else { start.to };
+        let more = p.sg.get(from..end).unwrap_or_default();
+        #[cfg(test)]
+        if !p.raises.is_empty() {
+            super::count_layout_work(more.len());
+        }
+        let metrics = if reset {
+            Metrics::max_beside(more, em)
         } else {
             let more = Metrics::max_beside(more, em);
-            start.m = start.m.zip(more).map(|(m, more)| m.union(more)).or(start.m).or(more);
-            start.em = em;
-        }
+            start.m.zip(more).map(|(m, more)| m.union(more)).or(start.m).or(more)
+        };
+        let Some(m) = metrics else { return Ok(None) };
+        let first = start.pen.first();
+        let previous = start.measured.filter(|old| !rewind && em == start.em && first.unraised(*old) == first.unraised(m));
+        let raises = p.raised_in(previous.map_or(pos, |_| start.to), end);
+        #[cfg(test)]
+        super::count_layout_work(raises.len());
+        let raised = previous.into_iter().chain(raises.iter().filter_map(|&i| p.sg.get(i)).map(|g| Metrics::beside(g, em)));
+        start.measured = Some(first.pair_raises(m, raised));
+        start.moves_art = (!reset && start.moves_art) || more.iter().any(|g| g.inline.is_some_and(|art| art.align != 0.0));
+        start.m = Some(m);
+        start.em = em;
         start.to = end;
     }
-    let Some(m) = start.m else { return Ok(None) };
+    let Some(m) = start.measured else { return Ok(None) };
     if let Some((_, placed)) = start.placed.iter().find(|(at, _)| *at == m) {
         return Ok(placed.clone());
     }

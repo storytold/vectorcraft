@@ -68,19 +68,21 @@ fn measures_art(t: &TextObject, regions: Option<&[Region]>) -> bool {
         && regions.is_some_and(|r| r.iter().any(|r| !r.rect && !r.polys.is_empty() && r.wraps.is_empty()))
 }
 
-/// Let the inline graphics of `sg` not decide where a line goes ([`measures_art`]).
+/// Let the inline graphics of `sg` not decide where a line goes ([`measures_art`]). Those that
+/// Character Alignment raises still move the first line of a cell down.
 fn clear_art(sg: &mut [SGlyph]) {
     for graphic in sg.iter_mut().filter_map(|glyph| glyph.inline.as_mut()) {
         (graphic.reach, graphic.align) = ((0.0, 0.0), 0.0);
     }
 }
 
-/// Set how Character Alignment moves the inline graphics of `sg` ([`crate::shape::InlineBox::align`]).
+/// Set how Character Alignment moves the inline graphics of `sg` ([`crate::shape::InlineBox::align`]
+/// and [`crate::shape::InlineBox::raise`]).
 fn align_art(cx: &Ctx<'_>, sg: &mut [SGlyph]) {
     for glyph in sg.iter_mut().filter(|glyph| glyph.inline.is_some()) {
         let share = align_share(glyph, cx.style_at(glyph.byte).char_align, cx.vertical);
         if let Some(graphic) = &mut glyph.inline {
-            graphic.align = share;
+            (graphic.align, graphic.raise) = (share, share);
         }
     }
 }
@@ -163,7 +165,11 @@ fn compose_para(
         return None;
     }
     let (alone_end, full_alone_end) = alone_ends();
-    let shaped = !constant_width(pen.regions) && sg.iter().any(|g| Metrics::of(g) != m);
+    let moves_art = || {
+        sg.iter().any(|g| g.inline.is_some_and(|art| art.align != 0.0 || art.raise > 0.0))
+            && sg.iter().any(|g| super::vertical::glyph_em(g) != super::vertical::glyph_em(&sg[0]))
+    };
+    let shaped = !constant_width(pen.regions) && (sg.iter().any(|g| Metrics::of(g) != m) || moves_art());
     let total: f64 = sg.iter().map(|g| g.adv).sum();
     // The same rule as the line loop below: an opening bracket starting a wrapped line gives up
     // the space before it.
@@ -327,7 +333,7 @@ pub(super) fn source_breaks(
         if !placed {
             continue;
         }
-        let m = Metrics::max(sg.get(from..end)?)?;
+        let m = sim.first().measure(sg.get(from..end)?)?;
         let (ind_l, ind_r) = line_indents(para, from == 0, false);
         // A paragraph whose Mojikumi controls gaps doesn't keep its file's lines.
         let start_credit = sg.get(from).map_or(0.0, |g| line_start_credit(para, g, None, false, false));
@@ -727,9 +733,8 @@ fn prepare_paragraph<'a, 'text>(
             glyph.leading = auto_leading(cx.style_at(glyph.byte));
         }
     }
-    if measures_art(t, pen.regions) {
-        align_art(cx, &mut sg);
-    } else {
+    align_art(cx, &mut sg);
+    if !measures_art(t, pen.regions) {
         clear_art(&mut sg);
     }
     let pm = {
@@ -739,7 +744,7 @@ fn prepare_paragraph<'a, 'text>(
         let style = cx.style_at(pr.start);
         let (cap, xh) = cap_x_heights(face.as_deref(), style);
         let centre = face.map_or(EM_CENTER, |face| face.ideographic_centre());
-        Metrics { asc, desc, lead, cap, xh, top: (centre + 0.5) * style.size * style.v_scale / 100.0, art: (0.0, 0.0) }
+        Metrics { asc, desc, lead, cap, xh, top: (centre + 0.5) * style.size * style.v_scale / 100.0, art: (0.0, 0.0), raised: (0.0, 0.0) }
     };
     if pi > 0 {
         pen.pending += para.space_before;
@@ -900,7 +905,7 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &PlacementConte
         pen.measure_caps(*cap_lines);
     }
     let mut est = match composed.as_ref().and_then(|lines| lines.get(*para_line)) {
-        Some(&(end, _)) if end > *i && !constant_width(pen.regions) => sg.get(*i..end).and_then(Metrics::max).unwrap_or(est),
+        Some(&(end, _)) if end > *i && !constant_width(pen.regions) => sg.get(*i..end).and_then(|line| pen.first().measure(line)).unwrap_or(est),
         _ => est,
     };
     // A line broken here in such a frame is placed again when it turns out taller than it was
@@ -910,11 +915,12 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &PlacementConte
     // next row/column if it no longer fits).
     loop {
         let before = refit.then(|| pen.clone());
-        let first_in_region = pen.prev.is_none();
         let Some((mut baseline, mut x0, mut x1, same_baseline)) = pen.place(est, ind_l, ind_r, word) else {
             cx.out.overflow = cx.text.len() > if *i < n { sg[*i].byte } else { pr.start };
             return None;
         };
+        // Of the cell the line was placed in, which can be one after the cell the pen was in.
+        let first_in_region = pen.prev.is_none();
         let hyphenate = (para.hyphenate && (*hyphen_limit == 0 || *hyphen_run < *hyphen_limit)).then_some((&para.hyphenation, *zone));
         let glyphs: &[SGlyph] = sg;
         let custom_pairs = *custom_pairs;
@@ -982,7 +988,8 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &PlacementConte
             _ => (n, false, false),
         };
         let (mut end, mut hyph, mut pushed_in) = break_in(x1 - x0 - ind_l - ind_r);
-        let metrics = |end: usize| glyphs.get(*i..end).and_then(Metrics::max).unwrap_or(*pm);
+        let first = pen.first();
+        let metrics = |end: usize| glyphs.get(*i..end).and_then(|line| first.measure(line)).unwrap_or(*pm);
         let m = metrics(end);
         // The baseline moves from where `est` placed it to where the line's metrics set it, unless
         // the line was placed at metrics of its own (below).
@@ -1037,12 +1044,12 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &PlacementConte
         }
         baseline += if !settle || same_baseline || (pen.regions.is_none() && first_in_region) {
             0.0
-        } else if pen.model == LeadingModel::EmBoxTop {
-            // The em box top is fixed (the frame's top, or the line above's): the baseline
-            // hangs from it by this line's tallest em box.
-            if first_in_region { m.top.max(pen.fb_min) - est.top.max(pen.fb_min) } else { m.top - est.top }
         } else if first_in_region {
-            m.first_baseline(pen.fb, pen.fb_min) - est.first_baseline(pen.fb, pen.fb_min)
+            pen.first_line(m) - pen.first_line(est)
+        } else if pen.model == LeadingModel::EmBoxTop {
+            // The em box top is fixed (the line above's): the baseline hangs from it by this line's
+            // tallest em box.
+            m.top - est.top
         } else {
             m.lead - est.lead
         };
@@ -2289,11 +2296,7 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         trailing: justification.trailing,
         ascent: position.m.asc,
         descent: position.m.desc,
-        first_baseline: if pen.model == LeadingModel::EmBoxTop {
-            position.m.top.max(pen.fb_min)
-        } else {
-            position.m.first_baseline(pen.fb, pen.fb_min)
-        },
+        first_baseline: pen.first_line(position.m),
         start: if index < sg.len() { sg[index].byte } else { paragraph.pr.end },
         end: if position.end >= sg.len() { paragraph.pr.end } else { sg[position.end].byte },
         glyph_start,

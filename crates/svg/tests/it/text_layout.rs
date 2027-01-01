@@ -229,7 +229,7 @@ fn the_space_before_the_first_character_on_a_path_is_its_dx() {
     let out = doc(vec![run("HO\n", style(12.0)), run("H", before.clone())]);
     assert!(!out.svg.contains("<textPath") && out.warnings.iter().any(|w| w.contains("line break")), "{:?}", out.warnings);
     // A soft hyphen draws nothing and takes no space, at the start and after a line break.
-    let out = doc(vec![run("\u{ad}HO\n", before.clone()), run("\u{ad}H", before.clone())]);
+    let out = doc(vec![run("\u{ad}HO\u{2028}", before.clone()), run("\u{ad}H", before.clone())]);
     assert!(out.svg.contains("<textPath") && out.warnings.is_empty(), "{:?}: {}", out.warnings, out.svg);
     assert_eq!(tspans(&out.svg).iter().map(|t| attr(t, "dx")).collect::<Vec<_>>(), [None, None], "{}", out.svg);
     // The space of a character XML can't hold goes to the first one the file has.
