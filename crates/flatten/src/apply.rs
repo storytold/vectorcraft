@@ -4425,12 +4425,17 @@ struct Inked<'a> {
 }
 
 impl<'a> Inked<'a> {
-    /// The art `art` of `doc` for its image of `region`, drawn at `scale` pixels per point.
-    fn of(doc: &'a Document, art: &[Node], o: &FlattenOptions, (region, scale): (Rect, f64)) -> Self {
+    /// The art `art` of `doc` for its image of `region`, drawn at `scale` pixels per point and clipped to
+    /// `clip`.
+    fn of(doc: &'a Document, art: &[Node], o: &FlattenOptions, (region, clip): (Rect, Option<&PathData>), scale: f64) -> Self {
         let overprints = o.composited_overprints(doc);
         let mut printing = |d: &Document, art: &Node, spots: &mut spots::Spots, most: usize| {
             spots.overprints = overprints.clone();
-            printed_inks(d, art, spots, (region, None), scale, most).ok()
+            // The image is clipped a pixel further out. One without plates only has to know whether an ink
+            // prints in it.
+            let clip = clip.map(|c| grown_clip(c.clone(), 1.0 / scale, po::Join::Miter));
+            let most = if o.process_images { 1 } else { most };
+            printed_inks(d, art, spots, (region, clip.as_ref()), (scale, false), most).ok()
         };
         let art = Node::group(NodeId(0), art.iter().cloned().map(Arc::new).collect());
         let mut inked = Self { doc: Cow::Borrowed(doc), art, spots: FlattenedSpots::None, missed_registration: FlattenedSpots::None };
@@ -4498,7 +4503,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     let (width, height) = vectorcraft_render::region_pixels(region, scale);
     // The spot inks the art keeps, and the art with its process inks alone, for an ink image that
     // can hold their plates.
-    let Inked { doc: inked, art: whole, spots, missed_registration } = Inked::of(doc, art, o, (region, scale));
+    let Inked { doc: inked, art: whole, spots, missed_registration } = Inked::of(doc, art, o, (region, shown.as_ref()), scale);
     let (spots, missed_registration) = (spots.overprinting(overprints.clone()), missed_registration.overprinting(overprints));
     // A canceled job leaves plates of images unread.
     vectorcraft_doc::cancel::check()?;
@@ -4715,20 +4720,20 @@ fn prints_spots(doc: &Document, art: &Node, spots: &FlattenedSpots, region: Rect
         FlattenedSpots::Mixed => return Ok(true),
         FlattenedSpots::Kept(spots) | FlattenedSpots::Process(spots) => spots,
     };
-    Ok(!printed_inks(doc, art, spots, (region, clip), scale, 1)?.is_empty())
+    Ok(!printed_inks(doc, art, spots, (region, clip), (scale.min(2.0), true), 1)?.is_empty())
 }
 
-/// The first `most` of the inks of `spots` that print in the part of `region` that `clip` shows, as
-/// [`prints_spots`] finds them.
+/// The first `most` of the inks of `spots` that print in the part of `region` that `clip` shows, drawn at
+/// `scale` pixels per point with smooth edges. With `closer`, the pixels on the edge of the clip are drawn
+/// again to tell whether the ink in them shows. Without, it counts.
 fn printed_inks(
     doc: &Document,
     art: &Node,
     spots: &spots::Spots,
     (region, clip): (Rect, Option<&PathData>),
-    scale: f64,
+    (scale, closer): (f64, bool),
     most: usize,
 ) -> Result<Vec<String>> {
-    let scale = scale.min(2.0);
     let draw = |d: &Document, art: Node, region: Rect, scale: f64, anti_alias: vectorcraft_render::AntiAlias| {
         let opts = vectorcraft_render::RenderOptions {
             background: Some([255; 4]),
@@ -4754,8 +4759,10 @@ fn printed_inks(
         let (mut d, plate) = spots.plate(doc, art, ink);
         let (inked, width) = draw(&d, plate.clone(), region, scale, Default::default())?;
         let Some((clip, shown)) = &shown else { return Ok(inked.iter().any(|v| *v > 0)) };
-        if inked.iter().zip(shown).any(|(ink, clip)| *ink > 0 && *clip == 255) {
-            return Ok(true);
+        let least = if closer { 255 } else { 1 };
+        let prints = inked.iter().zip(shown).any(|(ink, clip)| *ink > 0 && *clip >= least);
+        if prints || !closer {
+            return Ok(prints);
         }
         // A pixel on the clip's edge can hold art beside the clip only. Those pixels are drawn again,
         // larger and with hard edges, which the clip and the art beside it share.
@@ -12525,29 +12532,37 @@ mod tests {
         }
     }
 
+    /// The rectangle `bounds` in `tint` of a new spot ink `name` of `d`.
+    fn in_new_ink(d: &mut Document, name: &str, tint: f32, bounds: Rect) -> Arc<Node> {
+        let color = Color::cmyk(0.0, 0.5, 0.5, 0.0);
+        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        let look = Appearance::basic(spot_tint(name, color, tint), Paint::None, 0.0);
+        Arc::new(Node::path(d.alloc_id(), shapes::rectangle(bounds), look))
+    }
+
     /// An image of a part of an object with many spot inks has a plate for each ink that prints there, those
-    /// under art that overprints among them. One where more print than it holds, or whose object has more
-    /// than are looked for, has none and notes it. One where none prints has nothing to note.
+    /// under art that overprints among them. Inks beside its clipping path don't count. One where more
+    /// print than it holds, or whose object has more than are looked for, has none and notes it. One where
+    /// none prints has nothing to note.
     #[test]
     fn an_image_counts_only_the_spot_inks_that_print_in_it() {
-        for (strips, all, covered, keeps) in [
-            (0_u32, 30_u32, false, true),
-            (1, 30, false, true),
-            (28, 30, false, true),
-            (28, 30, true, true),
-            (29, 30, false, false),
-            (1, 128, false, true),
-            (1, 129, false, false),
+        for (strips, all, covered, clipped, keeps) in [
+            (0_u32, 30_u32, false, false, true),
+            (1, 30, false, false, true),
+            (28, 30, false, false, true),
+            (28, 30, true, false, true),
+            (28, 30, false, true, true),
+            (29, 30, false, false, false),
+            (29, 30, false, true, false),
+            (1, 128, false, false, true),
+            (1, 129, false, false, false),
         ] {
             let mut d = Document::new(8.0 * f64::from(all), 20.0);
             d.color_mode = ColorMode::Cmyk;
             let mut members = vec![];
             for i in 0..all {
-                let (name, color) = (format!("Ink {i}"), Color::cmyk(0.0, 0.5, 0.5, 0.0));
                 let x = 8.0 * f64::from(i);
-                let look = Appearance::basic(spot_tint(&name, color, 1.0), Paint::None, 0.0);
-                members.push(Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 8.0, 20.0)), look)));
-                d.swatches.push(Swatch { name, paint: Paint::solid(color), global: true, spot: true });
+                members.push(in_new_ink(&mut d, &format!("Ink {i}"), 1.0, Rect::new(x, 0.0, x + 8.0, 20.0)));
             }
             if covered {
                 let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0);
@@ -12558,13 +12573,40 @@ mod tests {
             let art = Node::group(d.alloc_id(), members);
             let o = FlattenOptions { ink_images: true, prints_overprints: true, ..Default::default() };
             // The image reaches a pixel of 1 pt past its area, up to 1 pt before the next strip.
-            let area = Rect::new(-10.0, 0.0, 8.0 * f64::from(strips) - 2.0, 20.0);
+            let shown = Rect::new(-10.0, 0.0, 8.0 * f64::from(strips) - 2.0, 20.0);
+            let (area, around) = if clipped {
+                let around = Around { clip: Some(shapes::rectangle(shown)), ..Default::default() };
+                (Rect::new(-10.0, 0.0, 8.0 * f64::from(all), 20.0), Some(around))
+            } else {
+                (shown, None)
+            };
 
-            let raster = render_raster(&d, &[art], area, 72.0, None, &o).unwrap();
+            let raster = render_raster(&d, &[art], area, 72.0, around, &o).unwrap();
 
             let expected: BTreeSet<String> = if keeps { (0..strips).map(|i| format!("Ink {i}")).collect() } else { BTreeSet::new() };
-            assert_eq!((plate_names(&raster), raster.mixed_spots), (expected, !keeps), "{strips} strips of {all}, covered: {covered}");
+            let case = format!("{strips} strips of {all}, covered: {covered}, clipped: {clipped}");
+            assert_eq!((plate_names(&raster), raster.mixed_spots), (expected, !keeps), "{case}");
         }
+    }
+
+    /// A faint mark as large as one pixel of a fine image has a plate there, also when the object has more
+    /// spot inks beside the image than one image holds.
+    #[test]
+    fn a_fine_image_keeps_the_plate_of_a_faint_mark() {
+        let mut d = Document::new(300.0, 20.0);
+        d.color_mode = ColorMode::Cmyk;
+        let mut members = vec![in_new_ink(&mut d, "Faint", 0.02, Rect::new(1.0, 1.0, 1.125, 1.125))];
+        for i in 0..29_u32 {
+            let x = 20.0 + 8.0 * f64::from(i);
+            members.push(in_new_ink(&mut d, &format!("Ink {i}"), 1.0, Rect::new(x, 0.0, x + 8.0, 20.0)));
+        }
+        let art = Node::group(d.alloc_id(), members);
+        let o = FlattenOptions { ink_images: true, ..Default::default() };
+
+        // Eight pixels a point.
+        let raster = render_raster(&d, &[art], Rect::new(0.0, 0.0, 2.0, 2.0), 576.0, None, &o).unwrap();
+
+        assert_eq!((plate_names(&raster), raster.mixed_spots), (BTreeSet::from(["Faint".to_owned()]), false));
     }
 
     /// A symbol instance that the plan leaves as it is is drawn only in the images that it can paint in,
