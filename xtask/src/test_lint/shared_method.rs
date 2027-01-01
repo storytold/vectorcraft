@@ -709,7 +709,7 @@ const OVERLAP_KEEPS: &[Keep] = &[
 const REID_KEEPS: &[Keep] = &[
     Keep { file: "crates/addons/src/cleanup/release.rs", function: "Release::split", why: "it copies one path for each subpath" },
     Keep { file: "crates/engine/src/cmd/addons/cleanup/text.rs", function: "replace_with_pieces", why: "it copies one type object" },
-    Keep { file: "crates/engine/src/cmd/addons/pathtools.rs", function: "expand_dashes", why: "it copies one path" },
+    Keep { file: "crates/engine/src/cmd/addons/pathtools.rs", function: "put_dashes", why: "it copies one path" },
     Keep { file: "crates/engine/src/cmd/addons/pathtools/bridge.rs", function: "bridge", why: "it copies one path" },
     Keep { file: "crates/engine/src/cmd/arrowheads.rs", function: "starter", why: "it copies a built-in arrowhead" },
     Keep { file: "crates/engine/src/cmd/bevels.rs", function: "starter", why: "it copies a built-in bevel" },
@@ -718,7 +718,7 @@ const REID_KEEPS: &[Keep] = &[
     Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "clip_around_templates", why: "it copies one clipping path" },
     Keep {
         file: "crates/engine/src/cmd/fileio/legacy_ai/symbols.rs",
-        function: "Placer::art_of",
+        function: "Placer::copy_art",
         why: "the older file that it writes has no connectors",
     },
     Keep {
@@ -743,7 +743,6 @@ const REID_KEEPS: &[Keep] = &[
     Keep { file: "crates/flatten/src/apply.rs", function: "take_hidden", why: "it copies a layer without its members" },
     Keep { file: "crates/flatten/src/apply.rs", function: "take_unflattened", why: "it copies a layer without its members" },
     Keep { file: "crates/flatten/src/outline.rs", function: "styled_copy", why: "it copies one path" },
-    Keep { file: "crates/graph/src/columns.rs", function: "column_art", why: "it copies the type of a total" },
     Keep { file: "crates/graph/src/labels.rs", function: "shadow_of", why: "it copies one shape that a graph draws" },
 ];
 
@@ -824,7 +823,7 @@ fn check_rows(root: &Path, files: &[String], rows: &[Row]) -> Result<(), String>
     if !paths.is_empty() {
         // A `cfg` on the `mod` of a file is in another file, so those files are read again with it.
         let read = cached_read(|path| read_small(root, path));
-        let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read), files));
+        let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read)?, files));
         found.retain(|direct| !cfgs.contains_key(&direct.path));
         found.extend(cfgs.iter().flat_map(|(path, preds)| read(path).map_or(vec![], |src| direct_calls(rows, path, &src, preds))));
         found.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
@@ -1625,7 +1624,7 @@ mod tests {
         assert_eq!(told("crates/doc/src/document_guides.rs", copy), [(0, ""); 0], "the shared methods are in this crate");
         let attached = "fn stepped(d: &mut Document, n: &Node) -> Node {\n    d.reid_with_connectors(n)\n}\n";
         assert_eq!(told("crates/engine/src/cmd/edit.rs", attached), [(0, ""); 0]);
-        let dashes = "fn expand_dashes(d: &mut Document, n: &Node) -> Node {\n    d.reid(n)\n}\n";
+        let dashes = "fn put_dashes(d: &mut Document, n: &Node) -> Node {\n    d.reid(n)\n}\n";
         assert_eq!(told("crates/engine/src/cmd/addons/pathtools.rs", dashes), [(0, ""); 0]);
     }
 
@@ -1994,6 +1993,7 @@ mod tests {
     fn a_kept_call_becomes_unused_when_its_module_moves_to_tests() {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
+        git(root, &["init", "--quiet"]).unwrap();
         let parent = "crates/ui-egui/src/lib.rs";
         let kept = ROWS[0].keeps[0].file;
         std::fs::create_dir_all(root.join("crates/ui-egui/src")).unwrap();

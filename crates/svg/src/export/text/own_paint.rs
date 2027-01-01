@@ -78,6 +78,7 @@ pub(super) fn own_paint(n: &Node, t: &TextObject, lay: &TextLayout, to_user: Aff
     if let Some(f) = fill {
         for r in &mut text.runs {
             r.style.fill = f.paint.clone();
+            r.style.fill_opacity = 1.0;
             r.style.fill_source_inks = f.source_inks.clone();
         }
     }
@@ -86,7 +87,8 @@ pub(super) fn own_paint(n: &Node, t: &TextObject, lay: &TextLayout, to_user: Aff
         if (painted || fill.is_some()) && glyphs_overlap(lay, s, width) {
             return None;
         }
-        let drawn = StrokeLayer { width, ..s.clone() };
+        // The element has the opacity of a stroke alone.
+        let drawn = StrokeLayer { width, opacity: 1.0, ..s.clone() };
         for r in &mut text.runs {
             r.style.set_stroke_layer(&drawn);
         }
@@ -153,7 +155,7 @@ fn shaped_alike(t: &TextObject, lay: &TextLayout) -> bool {
 /// Whether `c` is of a script written from left to right that a Standard composer sets unshaped
 /// (the Indic scripts, Mongolian and Phags-pa). Type with right-to-left characters is written by
 /// its own rules.
-fn is_complex(c: char) -> bool {
+pub(super) fn is_complex(c: char) -> bool {
     matches!(c, '\u{900}'..='\u{dff}' | '\u{1800}'..='\u{18af}' | '\u{1cd0}'..='\u{1cff}' | '\u{a840}'..='\u{a87f}' | '\u{a8e0}'..='\u{a8ff}')
 }
 

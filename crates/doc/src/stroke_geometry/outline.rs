@@ -559,8 +559,9 @@ impl Corner {
 
 /// The outlines that show what a stroke with a width profile paints at a corner. The inner side of
 /// the corner joins the widths of the two ends that meet there in one of two ways: they meet on the
-/// line that halves the corner, or both run on through the corner, which paints more. Which one
-/// depends on how long the flattened pieces beside the corner are, and so on the tolerance.
+/// line that halves the corner, or both run on through the corner, which paints more. They always run on
+/// where the width steps. Elsewhere it depends on how long the flattened pieces beside the corner are,
+/// and so on the tolerance.
 struct CornerOutline {
     /// The corner, how far the stroke reaches from it at full width, the stroke layer and the trimming key.
     key: (Corner, f64, StrokeLayer, u64),

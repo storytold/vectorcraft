@@ -373,8 +373,8 @@ impl Interp<'_> {
         // Drawn again, the cell leaves the stacks as they were: a pattern with one swatch runs its
         // `PaintProc` only once.
         let stacks = if other.is_some() {
-            self.spend_bytes(self.stack.len() + self.dicts.len())?;
-            Some((self.stack.clone(), self.dicts.clone()))
+            self.spend_bytes(self.stack.len() + self.dicts.len() + self.glyph_dicts.len())?;
+            Some((self.stack.clone(), self.dicts.clone(), self.glyph_dicts.clone()))
         } else {
             None
         };
@@ -423,8 +423,8 @@ impl Interp<'_> {
                 Ok(art) => art.is_empty() || !images.as_whole_as(&first) || self.out.half_drawn(),
                 Err(_) => true,
             };
-            if let Some((stack, dicts)) = stacks {
-                (self.stack, self.dicts) = (stack, dicts);
+            if let Some((stack, dicts, glyph_dicts)) = stacks {
+                (self.stack, self.dicts, self.glyph_dicts) = (stack, dicts, glyph_dicts);
             }
             if failed {
                 if art.is_err() {

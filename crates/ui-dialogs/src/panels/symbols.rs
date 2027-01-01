@@ -107,8 +107,6 @@ fn symbol_thumbs(ctx: &egui::Context) -> Thumbnails<SymbolThumb> {
 thread_local! {
     /// The art for each painted [`Thumbs`] key, tracked until the art is gone even if its picture leaves the store.
     static PAINTED_ART: RefCell<HashMap<u64, Weak<Node>>> = RefCell::new(HashMap::new());
-    /// The lists that showed symbol pictures since [`forget_dropped_symbols`] last dropped one ([`note_list`]).
-    static PICTURE_LISTS: RefCell<HashSet<egui::Id>> = RefCell::new(HashSet::new());
 }
 
 impl SymbolThumb {
@@ -131,13 +129,9 @@ fn note_art(doc: &Document, name: &str, thumb: &SymbolThumb) {
     });
 }
 
-/// Notes that the list `list` shows symbol pictures, for [`forget_dropped_symbols`].
-pub fn note_list(list: egui::Id) {
-    PICTURE_LISTS.with_borrow_mut(|lists| lists.insert(list));
-}
-
-/// Drops notes and thumbnails whose art is gone. The lists' kept drawings can hold pictures after eviction, so removing
-/// a note invalidates those drawings even if the thumbnail is already gone.
+/// Drops notes and thumbnails whose art is gone. A kept drawing can hold a picture after the store evicted it, so
+/// removing a note also drops every drawing noted for the context ([`crate::graphics::forget_drawings`]), those without
+/// symbols included: each view that painted document pictures runs once more when it next shows.
 pub fn forget_dropped_symbols(ctx: &egui::Context) {
     let mut dropped = HashSet::new();
     PAINTED_ART.with_borrow_mut(|painted| {
@@ -151,9 +145,7 @@ pub fn forget_dropped_symbols(ctx: &egui::Context) {
     });
     if !dropped.is_empty() {
         symbol_thumbs(ctx).retain(ctx, |thumb| !dropped.contains(&thumb.symbol()));
-        for list in PICTURE_LISTS.take() {
-            craft::ui::runtime::invalidate_owner(ctx, list);
-        }
+        crate::graphics::forget_drawings(ctx);
     }
 }
 

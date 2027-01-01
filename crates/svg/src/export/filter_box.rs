@@ -2,7 +2,7 @@
 //! the box that the filter's region is measured against, with brushed strokes counted by their art.
 
 use super::paint::{MAX_BOX_OBJECTS, has_raster, holds_effects, without_brushed_strokes};
-use super::{Affine, AppearanceItem, Arc, Color, FontDb, Node, NodeId, NodeKind, Paint, Rect};
+use super::{Affine, AppearanceItem, Arc, Color, Node, NodeId, NodeKind, Paint, Rect};
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_doc::{Appearance, Effect, SymbolBoxes};
 
@@ -77,7 +77,7 @@ fn with_inline_art(symbols: &SymbolBoxes, n: &Node) -> Node {
     {
         let doc = symbols.document();
         let t = doc.inline_resolved(t);
-        let lay = vectorcraft_text::layout(FontDb::global(), &t);
+        let lay = vectorcraft_text::laid_out(&t);
         let instances = lay.inlines.iter().filter_map(|ig| {
             let art = t.runs.get(ig.run)?.inline.as_ref()?;
             symbols.symbol(&art.symbol)?;

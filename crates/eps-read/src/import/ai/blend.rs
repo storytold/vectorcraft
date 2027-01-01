@@ -55,7 +55,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientPaint, Paint};
 use vectorcraft_doc::blend::{
     Lerp, appearance_weight, blend_expand, blend_expand_within, blend_key_transforms, blend_steps, blend_steps_made, counts_by_color,
     depends_on_start, lies_on_a_line, member_pairs_of, pairs_read_to_count,
@@ -2747,11 +2747,9 @@ fn outline(n: &Node) -> Outline {
 fn same_outline(a: &[(Fill, SubPath)], b: &[(Fill, SubPath)], tolerance: f64) -> bool {
     let on = |from: &[(Fill, SubPath)], to: &[(Fill, SubPath)]| {
         from.iter().all(|(f, s)| {
-            // Fills the check can't compare (gradients, patterns) are compared with each other by
-            // their outline alone.
-            let to = PathData::new(
-                to.iter().filter(|(g, _)| same_fill(*f, *g) || (*f == Fill::Other && *g == Fill::Other)).map(|(_, t)| t.clone()).collect(),
-            );
+            // Gradients and patterns are compared with each other by their outline alone.
+            let varied = |f: &Fill| matches!(f, Fill::Gradient(_) | Fill::Other);
+            let to = PathData::new(to.iter().filter(|(g, _)| same_fill(*f, *g) || (varied(f) && varied(g))).map(|(_, t)| t.clone()).collect());
             let near = |p: Point| to.nearest(p).is_some_and(|(.., d)| d <= tolerance);
             s.anchors.iter().all(|p| near(p.p))
                 && (0..s.segment_count()).all(|i| {
@@ -2770,23 +2768,46 @@ enum Fill {
     None,
     /// A solid colour, as RGB.
     Solid([f32; 3]),
-    /// A fill this can't compare (a gradient, a pattern): the blend isn't made live.
+    /// A linear, radial, conic or diamond gradient of a path or compound path, as the RGB color and
+    /// opacity it has at each of [`GRADIENT_PLACES`].
+    Gradient([[f32; 4]; GRADIENT_PLACES.len()]),
+    /// A fill this can't compare (another gradient, a pattern): the blend isn't made live.
     Other,
 }
 
+/// Where the gradient fills of two objects are compared, as fractions of the width and height of
+/// each one's bounds. They lie unevenly, so that turning or reflecting a gradient changes its colors
+/// at some of them.
+const GRADIENT_PLACES: [(f64, f64); 9] =
+    [(0.07, 0.11), (0.46, 0.05), (0.91, 0.17), (0.13, 0.58), (0.53, 0.47), (0.86, 0.62), (0.04, 0.93), (0.39, 0.84), (0.95, 0.97)];
+
 /// An object's first fill.
 fn fill(n: &Node) -> Fill {
-    n.appearance
-        .items
-        .iter()
-        .find_map(|i| match i {
-            AppearanceItem::Fill(f) => Some(paint(&f.paint)),
-            _ => None,
-        })
-        .unwrap_or(Fill::None)
+    let first = n.appearance.items.iter().find_map(|i| match i {
+        AppearanceItem::Fill(f) => Some(&f.paint),
+        _ => None,
+    });
+    match first {
+        None => Fill::None,
+        Some(Paint::Gradient(g)) if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) => gradient_fill(g, n).unwrap_or(Fill::Other),
+        Some(p) => paint(p),
+    }
 }
 
-/// Paint `p` as the check compares it.
+/// The gradient fill `g` of path or compound path `n` as the check compares it. `None` for a freeform
+/// or contour gradient, one without stops and that of an object without bounds.
+fn gradient_fill(g: &GradientPaint, n: &Node) -> Option<Fill> {
+    let bounds = n.geometric_bounds()?;
+    let places = GRADIENT_PLACES.map(|(x, y)| Point::new(bounds.x0 + bounds.width() * x, bounds.y0 + bounds.height() * y));
+    let mut colors = [[0.0; 4]; GRADIENT_PLACES.len()];
+    for (at, (color, opacity)) in colors.iter_mut().zip(g.colors_at(bounds, &places)?) {
+        let [r, g, b] = color.to_rgb();
+        *at = [r, g, b, opacity];
+    }
+    Some(Fill::Gradient(colors))
+}
+
+/// Paint `p` as the check compares it, whatever it is on: a gradient isn't compared.
 fn paint(p: &Paint) -> Fill {
     match p {
         Paint::None => Fill::None,
@@ -2795,10 +2816,12 @@ fn paint(p: &Paint) -> Fill {
     }
 }
 
-/// Do two fills match: both none, or solid colours within the tolerance?
+/// Do two fills match: both none, solid colours within the tolerance, or gradients whose colors and
+/// opacities are within it at each of [`GRADIENT_PLACES`]?
 fn same_fill(a: Fill, b: Fill) -> bool {
     match (a, b) {
         (Fill::None, Fill::None) => true,
+        (Fill::Gradient(a), Fill::Gradient(b)) => a.as_flattened().iter().zip(b.as_flattened()).all(|(x, y)| (x - y).abs() <= COLOR_TOLERANCE),
         (Fill::Solid(a), Fill::Solid(b)) => a.iter().zip(b).all(|(x, y)| (x - y).abs() <= COLOR_TOLERANCE),
         _ => false,
     }
@@ -5529,6 +5552,39 @@ mod tests {
             let mut budget = 10;
             let Some(NodeKind::Blend { spec, .. }) = live_blend(&edit, &drawn, &record, &roles, &mut budget) else { panic!("a live blend") };
             assert_eq!(spec.orientation, want, "{named:?}");
+        }
+    }
+
+    /// Steps filled with a gradient match those drawn in the same colors, fitted to the object or
+    /// placed there, and none with other colors, turned, at half opacity or in one color.
+    #[test]
+    fn gradient_steps_are_compared_by_their_colors() {
+        use vectorcraft_color::{Gradient, GradientKind, GradientStop};
+        let circle = |fill: Paint| {
+            let path = craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+            Node::path(NodeId(0), path, Appearance::basic(fill, Paint::None, 0.0))
+        };
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let ramp = |to: Color, angle: f64, opacity: f32| {
+            let stops = vec![GradientStop::new(0.0, red), GradientStop { opacity, ..GradientStop::new(1.0, to) }];
+            GradientPaint { angle, ..GradientPaint::new(Gradient::new(GradientKind::Linear, stops)) }
+        };
+        let of = |g: GradientPaint| circle(Paint::Gradient(Box::new(g)));
+        let blue = Color::rgb(0.0, 0.0, 1.0);
+        let laid = [of(ramp(blue, 0.0, 1.0))];
+        let matches = |drawn: Node| [false, true].map(|turned| how_far(&laid, &[drawn_as(&drawn).unwrap()], turned).is_some());
+        let mut placed = ramp(blue, 0.0, 1.0);
+        placed.pin(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+        let cases = [
+            ("the same", of(ramp(blue, 0.0, 1.0)), true),
+            ("placed", of(placed), true),
+            ("to green", of(ramp(Color::rgb(0.0, 1.0, 0.0), 0.0, 1.0)), false),
+            ("turned", of(ramp(blue, 90.0, 1.0)), false),
+            ("half opaque", of(ramp(blue, 0.0, 0.5)), false),
+            ("one color", circle(Paint::solid(red)), false),
+        ];
+        for (what, drawn, same) in cases {
+            assert_eq!(matches(drawn), [same; 2], "{what}");
         }
     }
 

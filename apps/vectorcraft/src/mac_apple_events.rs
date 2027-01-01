@@ -9,12 +9,16 @@
 //!
 //! The bundle names the dictionary (`OSAScriptingDefinition`) and turns scripting on
 //! (`NSAppleScriptEnabled`) in its `Info.plist`. AppKit then has a handler of its own for each command in
-//! the dictionary, set when the dictionary loads; the handlers here replace those.
+//! the dictionary, set when the dictionary loads. It loads with the first event that has no handler, such
+//! as AppleScript's `log`, and not when the app starts, as that takes about 100 ms. The handlers here are
+//! set again before each event ([`before_event`]), so they replace AppKit's. Where the system does not
+//! take that function, the dictionary loads when the app starts, before the handlers are set.
 //!
 //! Descriptors and suspended events have no safe API, hence the scoped `unsafe_code` allowance.
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -25,6 +29,7 @@ use objc2::runtime::NSObject;
 use objc2::{AnyThread, define_class, msg_send, sel};
 use objc2_app_kit::NSApplicationWillFinishLaunchingNotification;
 use objc2_core_foundation::{CFString, CFURL, CFURLPathStyle};
+use objc2_core_services::{AEEventHandlerUPP, AEGetSpecialHandler, AEInstallSpecialHandler, AppleEvent, keyPreDispatch};
 use objc2_foundation::{
     NSAppleEventDescriptor, NSAppleEventManager, NSAppleEventManagerSuspensionID, NSNotification, NSNotificationCenter, NSObjectProtocol,
     NSScriptSuiteRegistry, NSString, NSURL,
@@ -35,12 +40,16 @@ use vectorcraft_ui_egui::apple_events::{Desc, EVENTS, Event, EventError, EventRe
 const MAX_DEPTH: usize = 16;
 /// The most values one event may hold.
 const MAX_VALUES: usize = 10_000;
+/// The result of a call before an event that leaves the event to its handler (`errAEEventNotHandled`).
+const NOT_HANDLED: i16 = -1708;
 
 /// What the main thread keeps between events.
 #[derive(Default)]
 struct State {
     /// Kept here because the event manager does not retain its handlers.
     handler: Option<Retained<Handler>>,
+    /// The function called before each event until [`before_event`] took its place, which calls it.
+    earlier: AEEventHandlerUPP,
     queue: Option<Sender<EventRequest>>,
     /// The other end of `queue`, until the app takes it.
     requests: Option<Receiver<EventRequest>>,
@@ -88,22 +97,49 @@ pub fn install() {
     }
 }
 
-/// Sets the handler of each event.
+/// Sets the handler of each event, and has them set again before each event. A second call does nothing.
 fn register() {
-    // Loads the dictionary now. Otherwise the first event without a handler, such as AppleScript's `log`,
-    // loads it, and AppKit's handlers replace the ones set here.
-    NSScriptSuiteRegistry::sharedScriptSuiteRegistry();
+    if STATE.with_borrow(|state| state.handler.is_some()) {
+        return;
+    }
     // SAFETY: `NSObject`'s `init` takes no arguments and returns the object.
     let handler: Retained<Handler> = unsafe { msg_send![Handler::alloc(), init] };
+    let mut earlier: AEEventHandlerUPP = None;
+    // SAFETY: `earlier` is valid for the write. It stays `None` when no function is installed.
+    unsafe { AEGetSpecialHandler(keyPreDispatch, &raw mut earlier, false) };
+    STATE.with_borrow_mut(|state| {
+        state.handler = Some(handler);
+        state.earlier = earlier;
+    });
+    // SAFETY: `before_event` has the signature the Apple Event Manager calls and lives as long as the app.
+    if unsafe { AEInstallSpecialHandler(keyPreDispatch, Some(before_event), false) } != 0 {
+        // With the dictionary loaded, no later event brings AppKit's handlers.
+        NSScriptSuiteRegistry::sharedScriptSuiteRegistry();
+    }
+    set_handlers();
+    // Events sent while the window is being made wait for the app in the queue.
+    ensure_queue();
+}
+
+/// Makes the handler here the one of each event in [`EVENTS`].
+fn set_handlers() {
+    let Some(handler) = STATE.with_borrow(|state| state.handler.clone()) else { return };
     let manager = NSAppleEventManager::sharedAppleEventManager();
     for (class, id) in EVENTS {
         // SAFETY: the handler implements the selector with the signature the manager calls, and
         // `STATE` keeps it alive for the life of the app.
         unsafe { manager.setEventHandler_andSelector_forEventClass_andEventID(&handler, sel!(handleEvent:withReplyEvent:), class, id) };
     }
-    STATE.with_borrow_mut(|state| state.handler = Some(handler));
-    // Events sent while the window is being made wait for the app in the queue.
-    ensure_queue();
+}
+
+/// The Apple Event Manager calls this on the main thread before it looks up the handler of an event.
+/// The event before it may have loaded the dictionary, whose handlers replaced the ones set here.
+unsafe extern "C-unwind" fn before_event(event: *const AppleEvent, reply: *mut AppleEvent, context: *mut c_void) -> i16 {
+    let earlier = STATE.with_borrow(|state| state.earlier);
+    // SAFETY: `earlier` was installed for the same call, whose arguments these are.
+    let result = earlier.map_or(NOT_HANDLED, |earlier| unsafe { earlier(event, reply, context) });
+    set_handlers();
+    result
 }
 
 /// Makes the queue if there is none.
@@ -320,6 +356,8 @@ fn write(value: &Desc) -> Retained<NSAppleEventDescriptor> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use objc2_foundation::NSData;
 
     use super::*;
@@ -546,19 +584,43 @@ mod tests {
             assert!(output.status.success() && shown.contains("1 passed"), "{shown}{}", String::from_utf8_lossy(&output.stderr));
             return;
         }
+        static EARLIER: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C-unwind" fn earlier(_: *const AppleEvent, _: *mut AppleEvent, _: *mut c_void) -> i16 {
+            EARLIER.fetch_add(1, Ordering::Relaxed);
+            NOT_HANDLED
+        }
+        // SAFETY: `earlier` has the signature the Apple Event Manager calls.
+        assert_eq!(unsafe { AEInstallSpecialHandler(keyPreDispatch, Some(earlier), false) }, 0);
+        register();
         register();
         // As AppKit does for the first event that has no handler.
         NSScriptSuiteRegistry::sharedScriptSuiteRegistry();
         // An event that `receive` refuses at once, so no window has to answer it.
         let too_deep = (0..=MAX_DEPTH).fold(Desc::Int(1), |inner, _| Desc::List(vec![inner]));
         let event = sent(&[(b"----", too_deep)]);
+        let error_of = |reply: &NSAppleEventDescriptor| {
+            reply.paramDescriptorForKeyword(code(b"errs")).and_then(|text| text.stringValue()).map(|text| text.to_string())
+        };
+        // This way past `before_event` finds AppKit's handler: the dictionary loaded just now, not in `register`.
+        let reply = sent(&[]);
+        let (raw_event, raw_reply) = (NonNull::new(event.aeDesc().cast_mut()).unwrap(), NonNull::new(reply.aeDesc().cast_mut()).unwrap());
+        // SAFETY: both point at the events of the descriptors above, which outlive the call; handlers take no context.
+        let status = unsafe {
+            NSAppleEventManager::sharedAppleEventManager().dispatchRawAppleEvent_withRawReply_handlerRefCon(
+                raw_event,
+                raw_reply,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, 0, "a handler ran");
+        assert_ne!(error_of(&reply).as_deref(), Some("The command holds too many values."));
         const WAIT_FOR_REPLY: usize = 3;
         let no_error: *mut *mut NSObject = std::ptr::null_mut();
         // SAFETY: the argument types are the method's: `NSUInteger` options, seconds and an optional error pointer.
         let reply: Option<Retained<NSAppleEventDescriptor>> =
             unsafe { msg_send![&event, sendEventWithOptions: WAIT_FOR_REPLY, timeout: 10.0_f64, error: no_error] };
-        let message = reply.unwrap().paramDescriptorForKeyword(code(b"errs")).and_then(|text| text.stringValue()).map(|text| text.to_string());
-        assert_eq!(message.as_deref(), Some("The command holds too many values."));
+        assert_eq!(error_of(&reply.unwrap()).as_deref(), Some("The command holds too many values."));
+        assert_eq!(EARLIER.load(Ordering::Relaxed), 1, "the function installed before is called too");
     }
 
     // Through the event manager itself, in this process: the event is suspended until the app answers.

@@ -698,6 +698,9 @@ impl Out {
         if unsure.no_glyph {
             self.warn(NO_NOTDEF);
         }
+        if unsure.unread_name {
+            self.warn(super::super::text::UNREAD_NAMES);
+        }
     }
 
     /// Clip `c` is made of the outlines of characters that may differ from the file's, as `unsure`

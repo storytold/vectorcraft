@@ -59,7 +59,7 @@ fn an_accent_in_its_own_color_is_not_composed() {
     assert_eq!((composed.font_id, composed.gid), (face.id(), face.glyph_for('é')));
     assert_eq!((letter.run, accent.run), (0, 1));
     assert!([letter, accent].iter().all(|g| g.font_id != face.id() && g.gid != 0));
-    assert_eq!(undrawn_in_runs(&t.runs, |_| Some(face.clone())), ['\u{301}']);
+    assert_eq!(undrawn_in_text(&t, |_| Some(face.clone())), ['\u{301}']);
 }
 
 #[test]
@@ -75,7 +75,7 @@ fn a_joiner_is_left_out_of_missing_characters_without_a_face() {
     let text = "e\u{301}\u{200D}";
     let st = in_test_font();
     assert_eq!(undrawn_chars(None, text, &st), ['e', '\u{301}']);
-    assert_eq!(undrawn_in_runs(&[TextRun::new(text, st)], |_| None), ['e', '\u{301}']);
+    assert_eq!(undrawn_in_text(&point(text, st), |_| None), ['e', '\u{301}']);
 }
 
 /// The fallback font can be one with the composed letter alone. No bundled font has Balinese letters.

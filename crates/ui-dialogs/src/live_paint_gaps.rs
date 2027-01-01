@@ -41,6 +41,7 @@ const SIZES: [(&str, &str); 4] = [("small", "Small Gaps"), ("medium", "Medium Ga
 pub(crate) static SPEC: OptionSpec = OptionSpec {
     key: KIND,
     title: || tl!("Gap Options").to_owned(),
+    tool: None,
     keys: &["detect", "size", "custom", "color", "closeGaps"],
     colors: &["color"],
     preview: true,

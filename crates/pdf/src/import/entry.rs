@@ -11,7 +11,7 @@ use vectorcraft_text::with_deep_stack;
 use super::cid::drawn_paths;
 use super::layer_clips::clip_layers;
 use super::reshaped::KeptFonts;
-use super::state::{Builder, OutlinedLines, touches};
+use super::state::{Builder, OutlinedLines};
 use super::turns::{GroupArt, Turns, paint_turns};
 use super::{
     Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
@@ -62,12 +62,13 @@ pub(super) const OUTLINE_MEMORY: u64 = 64;
 /// and their opacity masks, lines of type, and the copies of mask art each masked object takes. It is
 /// half of what a saved document of one chunk may hold to open again
 /// ([`vectorcraft_doc::node::MAX_READ_NODES`]: 4M, 512K in the web build), leaving room for the
-/// groups, clips and layers around them. A page of a million paths still comes in whole, as an
+/// groups, clips and layers around them. A page of a million short paths still comes in whole, as an
 /// SVG or CAD drawing of two million objects does. What it stops is a small file drawing one form
 /// over and over, which neither the scan's operator limit nor the interpreter's budgets bound
 /// (#3569: 1 KB drawing 25 squares 32,000 times took 877 MB, about 1 KB an object, so this is
-/// about 2 GB). The objects made only to mask objects that overlap one by one are not among them: they
-/// are a quarter as many at most ([`Builder::split_objects_left`]).
+/// about 2 GB). A long path drawn, or a long clip round art, counts as more objects
+/// ([`Builder::charge`]). The objects made only to mask objects that overlap one by one are not among
+/// them: they are a quarter as many at most ([`Builder::split_objects_left`]).
 const MAX_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 2;
 
 /// Warning: the import reached [`MAX_OBJECTS`].
@@ -153,6 +154,11 @@ pub(crate) const MASKS_SHOW_BELOW: &str = "art with a soft mask stays in a form 
 /// an explicit mask or an image mask bounds.
 pub(crate) const MASK_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
      in a knockout group, the art under the clear parts of some images and image masks is hidden";
+
+/// Warning: [`MAX_OBJECTS`] left no room for the group of an element of a knockout group whose opacity or soft
+/// mask is part of its shape.
+pub(super) const SHAPE_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
+     in a knockout group, some see-through art hides all of the art below it, some of which it should show";
 
 /// Warning: the limits of an import left no room for a copy of a soft mask on each of two objects that
 /// overlap.
@@ -1009,12 +1015,12 @@ fn read_pages(
             drop_page_fill(&mut parts, xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop)));
             b.warn(OFF_ARTBOARD_NOTE);
         }
-        // A file with several artboards writes, on each page, the art of its neighbours that
+        // A file with several artboards writes, on each page, the art of its neighbors that
         // reaches into the page's box: art lying wholly outside this page is theirs (each page
         // draws it shifted by its own artboard spacing), so keep it only where it belongs.
         if picked.len() > 1 {
             for (_, art) in &mut parts {
-                art.retain(|n| crate::import_lines::page_art_bounds(n, &b.pages.round_strokes).is_none_or(|r| touches(r, ab)));
+                art.retain(|n| b.shows_on(ab, n));
             }
             parts.retain(|(_, art)| !b.only_unpainted_lines(art));
         }
@@ -1058,6 +1064,7 @@ fn read_pages(
         if opts.crop == CropTo::Bounding
             && let Some(art) = shown_bounds(&children, &b.outlined_lines)
         {
+            let art = on_page(art, shown, ai);
             right = right.max(art.x1);
             if ai && pages.len() == 1 {
                 bounding_source = Some(ab);
@@ -1121,6 +1128,8 @@ fn read_pages(
     if only_text && !art_boxes {
         return Err(PdfError::PlaceholderOnly);
     }
+    // The first id after the pages' own objects.
+    let art_end = vectorcraft_doc::NodeId(b.next);
     // The groups' layers stack as the pages mark them (the art outside them stays where it was
     // drawn): a group that first paints on a later page doesn't go on top of the others. Art that
     // overlaps keeps the order the pages paint it in, where some order of the layers does that.
@@ -1233,6 +1242,7 @@ fn read_pages(
         user_unit,
         srgb_but,
         apart,
+        art_pages: crate::ArtPages::new(b.pages.starts, art_end),
     })))
 }
 
@@ -1271,6 +1281,18 @@ fn shown_bounds(nodes: &[Arc<Node>], outlined: &OutlinedLines) -> Option<Rect> {
         _ => n.geometric_bounds().map(|b| outlined.get(&n.id).map_or(b, |(along, _)| along.bounding_box())),
     });
     bounds.reduce(|a, b| a.union(b))
+}
+
+/// `art`, the box of a page's art, limited to the page's box, `shown`. Type may reach past the page
+/// with its own box and not be clipped ([`clip_past_page`]). A box within the page edge tolerance is
+/// kept, and one that shares no area with the page gives `shown`. Art of a PDF-compatible `.ai` (`ai`)
+/// isn't clipped to the page (#646), so its box is kept.
+fn on_page(art: Rect, shown: Rect, ai: bool) -> Rect {
+    if ai || contains(shown.inflate(PAGE_EDGE_TOLERANCE, PAGE_EDGE_TOLERANCE), art) {
+        return art;
+    }
+    let on_page = art.intersect(shown);
+    if on_page.area() > 0.0 { on_page } else { shown }
 }
 
 /// Is this art text and nothing else (in groups and clips), with some text?
@@ -1440,7 +1462,7 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
         // What the page's lines of type were is told where their glyphs are (the outlines
         // stroked on them are looked for there), so that moves with them.
         for (_, facts) in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id) {
-            for ink in facts.ink.iter_mut().chain(&mut facts.undrawn_ink) {
+            for ink in facts.ink.iter_mut().chain(&mut facts.painted).chain(&mut facts.undrawn_ink) {
                 *ink = *ink + kurbo::Vec2::new(dx, 0.0);
             }
             for ink in &mut facts.ink_turned {
@@ -1457,7 +1479,7 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
     dx
 }
 
-/// Clips each object reaching past `page_box` to `shown`. Tells whether any did.
+/// Clips each object that [paints past](Builder::paints_past) `page_box` to `shown`. Tells whether any did.
 fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<'_>, shown: Rect, page_box: Rect) -> bool {
     let mut clipped = false;
     for (_, art) in parts.iter_mut() {
@@ -1465,7 +1487,7 @@ fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder
             if b.out_of_memory() {
                 return clipped;
             }
-            if crate::import_lines::page_art_bounds(n, &b.pages.round_strokes).is_some_and(|r| !contains(page_box, r)) {
+            if b.paints_past(page_box, n) {
                 let clip = Arc::new(b.clip_node(&shown.to_path(0.1), FillRule::NonZero));
                 *n = Arc::new(Node::new(b.id(), NodeKind::Group { children: vec![clip, n.clone()], clip: true }));
                 b.pages.clips.insert(n.id);
@@ -1587,6 +1609,22 @@ mod tests {
         let result = cancel::scope(&token, None, || read(&bytes, &ImportOptions::default()));
         assert!(matches!(result, Err(PdfError::Cancelled)));
         assert!(!ASSEMBLES_PAGES.get(), "cancellation stops before layers and text are assembled");
+    }
+
+    /// Art that ends within the tolerance keeps its box, other art stops at the page, and art wholly off
+    /// the page has the page's box.
+    #[test]
+    fn the_box_of_a_pages_art_stops_at_the_page() {
+        let page = Rect::new(0.0, 0.0, 100.0, 50.0);
+        for (art, want) in [
+            (Rect::new(-0.005, 10.0, 40.0, 20.0), Rect::new(-0.005, 10.0, 40.0, 20.0)),
+            (Rect::new(10.0, 10.0, 20.0, 10.0), Rect::new(10.0, 10.0, 20.0, 10.0)),
+            (Rect::new(-10.0, 10.0, 40.0, 60.0), Rect::new(0.0, 10.0, 40.0, 50.0)),
+            (Rect::new(200.0, 10.0, 240.0, 20.0), page),
+        ] {
+            assert_eq!(on_page(art, page, false), want, "{art:?}");
+            assert_eq!(on_page(art, page, true), art, "the art of an .ai keeps its box");
+        }
     }
 
     #[test]

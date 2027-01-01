@@ -1192,6 +1192,23 @@ fn a_canceled_search_stops_before_reading_a_file() {
     assert!(unloaded(&db, "Retype Copy J"), "nothing was loaded");
 }
 
+/// Before the first font scan ends, canceled work is given no installed fonts. A search ends as
+/// canceled then, and not as one that found nothing.
+#[test]
+fn a_search_canceled_before_the_font_scan_ends_is_canceled() {
+    let shapes = glyphs(&FontDb::with_font_dirs(vec![]), "z");
+    let refs: Vec<&BezPath> = shapes.iter().collect();
+    let (db, _held) = vectorcraft_text::test_fonts::held_scan(vec![vectorcraft_testkit::temp_dir("retype-installed-held")]);
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    vectorcraft_doc::cancel::scope(&token, None, || {
+        assert!(matches!(search(&db, &refs, false), Err(crate::EngineError::Cancelled)));
+        // The count of the fonts a full list leaves out.
+        assert!(matches!(super::unloaded(&db, None), Err(crate::EngineError::Cancelled)));
+    });
+    assert!(!db.installed_fonts_ready());
+}
+
 /// The shapes of `text` set in Source Sans 3 and outlined, as `type.retype` collects them.
 fn pieces(text: &str) -> Vec<super::super::Piece> {
     let mut s = Session::new();
@@ -1428,7 +1445,7 @@ fn an_installed_face_whose_glyphs_paint_otherwise_than_the_shape_is_not_found() 
     let mut budget = super::super::MAX_SPLIT_TOTAL_CONTOURS;
     let groups = super::super::split_groups(&word, &mut budget);
     assert_eq!(groups.len(), 2);
-    let even_odd = super::Sought { path: &word, groups: &groups, fill: Some(false), once: true };
+    let even_odd = super::Sought { path: &word, groups: &groups, fill: Some(false), once: true, stroked: false };
     let found = super::search_for(&db, &[even_odd], 0.0, false).unwrap();
     assert_eq!((found.read, found.faces.len()), (1, 0), "the o's paint the overlap");
     assert!(unloaded(&db, "Retype Copy Paint"));
@@ -2194,6 +2211,13 @@ fn the_letter_refit_allowance_counts_each_incomplete_face_once() {
     let fits = |found: &super::Installed| found.letter_matches.iter().map(|m| m.glyphs.len()).collect::<Vec<_>>();
     assert_eq!(fits(&found), [8, 8]);
 
+    // One face counts already, for its glyphs' outsides.
+    let mut counted = found.clone();
+    counted.skipped = 1;
+    counted.outsides_left.insert(counted.faces[0].id());
+    super::super::complete_installed_letters(&db, &paths, &mut counted, tolerance, None, &[], 2).unwrap();
+    assert_eq!(counted.skipped, 2, "no face counts twice");
+
     super::super::complete_installed_letters(&db, &paths, &mut found, tolerance, None, &[], 2).unwrap();
     assert_eq!((found.faces.len(), found.skipped), (2, 2), "each face has two unchecked letters");
     assert_eq!(fits(&found), [8, 8], "verified fits remain available");
@@ -2228,16 +2252,19 @@ fn a_partial_sample_counts_once_until_the_refit_finishes() {
     let tolerance = super::super::image::DEFAULT_TOLERANCE;
     let limits = Limits { file: u64::MAX, read: u64::MAX, glyphs: usize::MAX, letters: 1 << 16, faces: 1, script: None };
     let how = super::Search { beside: &[], tolerance: 0.0, every: true, limits, listed: &|_| true };
-    for (tag, work, skipped) in [("partial", 0, 1), ("complete", super::super::LETTER_REFIT_WORK, 0)] {
+    let all = super::super::LETTER_REFIT_WORK;
+    // `outsides`: a limit left out some of the outsides of the face's glyphs too, so it stays counted.
+    for (tag, work, outsides, skipped, fits) in [("partial", 0, false, 1, 1), ("complete", all, false, 0, 2), ("outsides", all, true, 1, 2)] {
         let db = FontDb::with_font_dirs(vec![slanted_dir(tag, &[("Retype Partial Sample T", "T", SLANT)]).0]);
         let letters = super::Letters::new(&paths, tolerance, true);
         let mut found = super::search_sought(&db, &[], letters, &how).unwrap();
         assert_eq!((found.read, found.skipped, found.faces.len()), (1, 1, 1));
         assert_eq!(found.letter_matches[0].glyphs.len(), 1);
+        found.outsides_left.extend(outsides.then(|| found.faces[0].id()));
 
         super::super::complete_installed_letters(&db, &paths, &mut found, tolerance, None, &[], work).unwrap();
         assert_eq!(found.skipped, skipped, "{tag}");
-        assert_eq!(found.letter_matches[0].glyphs.len(), 2 - skipped, "{tag}");
+        assert_eq!(found.letter_matches[0].glyphs.len(), fits, "{tag}");
     }
 }
 
@@ -2600,6 +2627,34 @@ fn a_font_written_again_before_it_loads_is_not_found_for_an_image_s_letters() {
     let families: Vec<String> = found.unwrap().faces.iter().map(|f| f.family.clone()).collect();
     assert_eq!(families, ["Retype Slant Kept"], "the next best font takes its place");
     assert!(!db.loaded_faces().iter().any(|f| f.family == "Retype Slant Rewritten"));
+}
+
+/// The installed fonts are searched for the shape without a stroke alone: the stroked one is the outside of a glyph of
+/// a font compared first.
+#[test]
+fn a_stroked_shape_that_a_loaded_font_has_is_not_searched_for() {
+    let (db, face, pieces) = super::super::outside::tests::loaded_with_outlines();
+    let unmatched = [vec![], vec![]];
+    let (open, glyphs) = super::still_open(&db, &pieces, &unmatched, std::slice::from_ref(&face)).unwrap();
+    assert_eq!(open, [false, true]);
+    assert_eq!(glyphs.iter().map(|m| (m.face.id(), m.ch)).collect::<Vec<_>>(), [(face.id(), 'H')]);
+    let (open, _) = super::still_open(&db, &pieces, &unmatched, &[]).unwrap();
+    assert_eq!(open, [true, true], "no font holds either");
+}
+
+/// Loading the fonts found can move a loaded font out of those the panel compares, so it is handed in with them.
+#[test]
+fn a_loaded_font_with_a_stroked_shape_as_the_outside_of_a_glyph_is_handed_in() {
+    let (db, face, [stroked, _]) = super::super::outside::tests::loaded_with_outlines();
+    let other = db.face("Inter", "Regular").unwrap();
+    assert_ne!(other.id(), face.id());
+    let faces = super::faces_with_outsides(&db, &[other, face.clone()], std::iter::once(&stroked.path), None).unwrap();
+    assert_eq!(faces.iter().map(|f| f.id()).collect::<Vec<_>>(), [face.id()]);
+
+    // Of a few fonts more glyphs are compared than a search draws of each.
+    let (db, face, stroked) = super::super::outside::tests::loaded_with_late_outline();
+    let faces = super::faces_with_outsides(&db, std::slice::from_ref(&face), std::iter::once(&stroked.path), None).unwrap();
+    assert_eq!(faces.iter().map(|f| f.id()).collect::<Vec<_>>(), [face.id()], "a late glyph");
 }
 
 #[test]

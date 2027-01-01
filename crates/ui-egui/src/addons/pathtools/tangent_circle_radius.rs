@@ -1,19 +1,25 @@
-//! The Tangent Circle Tool's radius dialog, which a click on the second segment opens when the
-//! tool's Ask For Circle Radius option is on. It starts at the radius of the circle the click found,
-//! and each radius previews on the canvas the circle of that radius touching the two segments
-//! nearest the click ([`tangent_circle::radius_circle`]). A radius that gives no circle there shows
-//! the tool's note and leaves OK off, as does an edit to either segment after the click. OK draws
-//! the circle with `shape.circleThroughPoints` in one undo step, and with Auto-Update Default on
-//! also sets the tool's `radius` to the one given when it is in the tool's range; Cancel draws nothing.
+//! The Tangent Circle Tool's radius dialog, which opens when a click on the second segment finds a
+//! circle and Ask For Circle Radius is on. Its Diameter and Radius, each of which updates the
+//! other, start at the size of the circle the click found, and each radius previews on the canvas
+//! the circle of that radius touching the two segments nearest the click
+//! ([`tangent_circle::radius_circle`]). A radius that gives no circle there shows the tool's note
+//! and leaves OK off, as does an edit to either segment after the click. OK draws the circle with
+//! `shape.circleThroughPoints` in one undo step, which also adds an anchor point where the circle
+//! touches each segment when Add Points to Existing Paths was in effect at the click
+//! ([`tangent_circle::RadiusCircle::command`]); the preview shows only the circle. With Auto-Update
+//! Default on, OK also sets the tool's `radius` if the given radius is in the tool's range. Cancel
+//! draws nothing.
 
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamResult};
+use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog, ParamResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_tools::addons::tangent_circle;
+use vectorcraft_tools::DrawingSelection;
+use vectorcraft_tools::addons::tangent_circle::{self, RadiusCircle};
 
+use super::tangent_circle::{size_fields, size_rows};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 use crate::dialogs::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
@@ -25,6 +31,8 @@ pub const KIND: &str = tangent_circle::RADIUS_DIALOG;
 const DRAW: &str = "shape.circleThroughPoints";
 /// The error for a radius outside the tool's range.
 const RADIUS_RANGE: &str = "`radius` must be from 0.01 to 1000000 pt";
+/// The same range as a diameter, shown with [`RADIUS_RANGE`].
+const DIAMETER_RANGE: &str = "`diameter` must be from 0.02 to 2000000 pt";
 
 /// The open radius dialog: the dialog, what the tool found (the segments, the click and its circle), the id of the
 /// document the click was in (`DocState::uid`), the circle last looked for and the live preview.
@@ -32,9 +40,9 @@ pub(crate) struct Open {
     id: DialogId,
     click: Value,
     doc: Option<u64>,
-    /// The radius and the document's coordinate limit the circle was last looked for at, and the circle's parameters
-    /// for [`DRAW`] (`None`: no circle).
-    tried: Option<((f64, f64), Option<Value>)>,
+    /// The radius and the document's coordinate limit the circle was last looked for at, and the circle (`None`: no
+    /// circle).
+    tried: Option<((f64, f64), Option<RadiusCircle>)>,
     /// Why there is no circle at the radius the dialog held at the last frame (in English), which the dialog shows
     /// under its rows with OK off; `None` while there is one.
     note: Option<String>,
@@ -63,12 +71,11 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) {
         take_preview(app, &mut old).cancel(app);
     }
     let lengths = general_lengths(app);
-    let fields = DialogFields::from_pairs([("radius", FieldValue::Number(radius))]);
-    // The field has no bounds: a radius typed outside the tool's range is kept as typed and shows [`RADIUS_RANGE`].
+    let fields = DialogFields::from_pairs(size_fields(radius));
+    // The fields have no bounds, so an out-of-range value stays as typed and the dialog shows both field ranges.
     let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
-        let rows = vec![Param::number("radius", tl!("Radius:"), radius, 1.0, 2).length(lengths)];
-        ParamDialog::new(KIND, tl!("Tangent Circle"), rows).values(Bind::bound(fields)).previews_on(true, canvas)
+        ParamDialog::new(KIND, tl!("Tangent Circle"), size_rows(radius, lengths).to_vec()).values(Bind::bound(fields)).previews_on(true, canvas)
     });
     let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(|app| {
         if let Some(mut open) = app.addon_dialogs.tangent_radius.take() {
@@ -117,11 +124,11 @@ fn radius(open: &Open, fields: &DialogFields) -> Result<f64, String> {
     fields.number("radius").filter(|r| in_range(*r) || Some(*r) == found).ok_or_else(|| RADIUS_RANGE.to_string())
 }
 
-/// The radius `fields` hold and the circle of that radius, as [`DRAW`]'s parameters. `Err` says why there is none:
+/// The radius `fields` hold and the circle of that radius, with [`DRAW`]'s parameters. `Err` says why there is none:
 /// a radius outside the tool's range, no document clicked in, either segment in it no longer the one clicked (a
 /// control request edited or removed its path), or no circle of that radius there. The circle is looked for again
 /// only when the radius or the document's coordinate limit changed.
-fn circle(app: &VectorcraftApp, open: &mut Open, fields: &DialogFields) -> Result<(f64, Value), String> {
+fn circle(app: &VectorcraftApp, open: &mut Open, fields: &DialogFields) -> Result<(f64, RadiusCircle), String> {
     let r = radius(open, fields)?;
     let no_circle = || tangent_circle::NO_CIRCLE.to_string();
     if !doc(app, open).is_some_and(|doc| tangent_circle::segments_unchanged(doc, &open.click)) {
@@ -138,11 +145,33 @@ fn circle(app: &VectorcraftApp, open: &mut Open, fields: &DialogFields) -> Resul
             found
         }
     };
-    let mut params = found.ok_or_else(no_circle)?;
+    let mut circle = found.ok_or_else(no_circle)?;
     if !app.session.prefs.select_newly_drawn_objects {
-        params["select"] = json!(false);
+        circle.params["select"] = json!(false);
     }
-    Ok((r, params))
+    Ok((r, circle))
+}
+
+/// The command that draws `circle`, with its parameters, and the selection to give back once it ran: with Select
+/// Newly Drawn Objects off, the one from before the anchor points it adds, which change the selection. `Err` when a
+/// path that gets an anchor point cannot be edited now ([`anchor_refusal`]).
+fn command(app: &VectorcraftApp, open: &Open, circle: RadiusCircle) -> Result<(&'static str, Value, Option<DrawingSelection>), String> {
+    if let Some(why) = anchor_refusal(app, open, &circle) {
+        return Err(why);
+    }
+    let st = app.session.doc().map_err(|e| e.to_string())?;
+    // The command replaces the preview, so it starts from the selection the preview started from.
+    let selection = st.interaction.as_ref().map_or(&st.selection, |it| &*it.selection);
+    let (cmd, params) = circle.command(&st.doc, selection, &open.click);
+    let give_back = cmd != DRAW && !app.session.prefs.select_newly_drawn_objects;
+    Ok((cmd, params, give_back.then(|| DrawingSelection::new(&st.doc, selection.clone()))))
+}
+
+/// Selects `before` again in the active document, without the point and segment picks on paths that changed.
+fn select_again(app: &mut VectorcraftApp, before: DrawingSelection) -> Result<(), String> {
+    let st = app.session.doc().map_err(|e| e.to_string())?;
+    let (uid, selection) = (st.uid, before.into_selection(&st.doc));
+    app.session.restore_tool_selection(uid, selection).map_err(|e| e.to_string())
 }
 
 /// Why the active document cannot take a new circle now: its target layer is locked or hidden. The draw would be
@@ -151,9 +180,29 @@ fn target_refusal(app: &VectorcraftApp) -> Option<String> {
     app.session.doc().ok()?.target_parent().err().map(|e| e.to_string())
 }
 
+/// Why the anchor points of `circle` cannot be added now: a path that gets one is locked, hidden, outside
+/// isolation, or a guide that cannot be picked in the current view.
+fn anchor_refusal(app: &VectorcraftApp, open: &Open, circle: &RadiusCircle) -> Option<String> {
+    let st = app.session.doc().ok()?;
+    // Draw Inside can wrap the new art in a clipping group during preview. Measure the original
+    // art with its starting exemptions against the current artboards.
+    let locks = match st.interaction.as_ref().filter(|_| open.preview.owns(app)) {
+        Some(it) => it.doc.locked_artboards_from(&st.doc.artboards).with_new_art(&it.selection),
+        None => st.doc.locked_artboards(),
+    };
+    let editable = |id| st.doc.is_editable_with(&locks, id);
+    let guides_unpickable = !app.session.guides_pickable(app.ui.view.guides_shown());
+    circle.refusal(&st.doc, editable, st.isolation, guides_unpickable, &open.click).map(str::to_string)
+}
+
 /// The words the dialog shows for `why` ([`circle`]'s error), in the interface's language.
 fn shown(why: &str) -> String {
     if why == tangent_circle::NO_CIRCLE { tl!(tangent_circle::NO_CIRCLE).to_string() } else { crate::i18n::msg(why) }
+}
+
+/// The lines the dialog shows under its rows for `why`: a radius outside the tool's range gives the range of each field.
+fn note_lines(why: &str) -> Vec<String> {
+    if why == RADIUS_RANGE { vec![shown(DIAMETER_RANGE), shown(RADIUS_RANGE)] } else { vec![shown(why)] }
 }
 
 /// Once a frame: previews the circle of the radius the dialog holds, or rolls the preview back and shows why there
@@ -173,44 +222,55 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let found = circle(app, &mut open, &fields);
     // Without a circle the preview rolls back; the preview reports its own failures on the status line.
     let previewed = match &found {
-        Ok((_, params)) => (previewing, params.clone()),
+        Ok((_, circle)) => (previewing, circle.params.clone()),
         Err(_) => (false, Value::Null),
     };
     let _ = preview.run(app, previewed.0, "Tangent Circle", DRAW, &previewed.1);
     open.preview = preview;
     open.shown_in = active_uid(app);
-    // A target layer locked or hidden after the circle previewed refuses the draw: OK stays off. The preview stays,
-    // since rolling it back would also roll back the edit that locked or hid the layer.
-    open.note = found.err().or_else(|| target_refusal(app));
-    let ready = open.note.as_deref().map_or(Ok(()), |why| Err(Label::from(shown(why))));
+    // A target layer, or a path that gets an anchor point, locked or hidden after the circle previewed refuses the
+    // draw: OK stays off. The preview stays, since rolling it back would also roll back the edit that locked or hid it.
+    open.note = match found {
+        Err(why) => Some(why),
+        Ok((_, circle)) => target_refusal(app).or_else(|| anchor_refusal(app, &open, &circle)),
+    };
+    let notes = open.note.as_deref().map_or_else(Vec::new, note_lines);
+    let ready = if notes.is_empty() { Ok(()) } else { Err(Label::from(notes.join(" "))) };
     app.addon_dialogs.tangent_radius = Some(open);
     host.with(|h| {
         if let Some(d) = h.get_mut_by_id::<HostedParamDialog>(id) {
-            d.set_notes(ready.as_ref().err().cloned().into_iter().collect());
+            d.set_notes(notes.into_iter().map(Label::from).collect());
             d.set_ready(ready);
         }
     });
 }
 
-/// OK: draw the circle (keeping its preview) and close; with Auto-Update Default on, the radius
-/// becomes the tool's when it is in the tool's range. Without a circle the dialog stays open.
+/// OK: draw the circle in place of its preview, with the anchor points it adds, and close; with Auto-Update
+/// Default on, the radius becomes the tool's when it is in the tool's range. Without a circle the dialog stays open.
 fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
     let Some(mut open) = app.addon_dialogs.tangent_radius.take() else { return Err(shown(tangent_circle::NO_CIRCLE)) };
-    let (r, params) = match circle(app, &mut open, &result.fields) {
+    let found = circle(app, &mut open, &result.fields).and_then(|(r, circle)| Ok((r, command(app, &open, circle)?)));
+    let (r, (cmd, params, before)) = match found {
         Ok(found) => found,
         Err(why) => {
             app.addon_dialogs.tangent_radius = Some(open);
-            return Err(shown(&why));
+            return Err(note_lines(&why).join(" "));
         }
     };
     let auto = app.session.tool_options_of(tangent_circle::ID).get("autoUpdateDefault").and_then(Value::as_bool) == Some(true);
     // A failed commit leaves the interaction running: the dialog keeps its preview, so Cancel still ends it.
     let outer = app.session.set_drawn_by_hand(true);
-    let drawn = open.preview.clone().commit(app, DRAW, params);
+    let drawn = open.preview.clone().commit(app, cmd, params);
     app.session.set_drawn_by_hand(outer);
     if let Err(e) = drawn {
         app.addon_dialogs.tangent_radius = Some(open);
         return Err(e);
+    }
+    // The circle is drawn: a selection that cannot come back does not keep the dialog open.
+    if let Some(before) = before
+        && let Err(e) = select_again(app, before)
+    {
+        app.status(e);
     }
     if auto && in_range(r) {
         app.run("tool.setOption", json!({ "tool": tangent_circle::ID, "key": "radius", "value": r }))?;
@@ -220,6 +280,7 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use craft::ui::contract::Role;
     use serde_json::{Value, json};
     use vectorcraft_engine::{Session, ViewInfo};
     use vectorcraft_tools::addons::tangent_circle as tool;
@@ -227,6 +288,7 @@ mod tests {
 
     use crate::VectorcraftApp;
     use crate::addons::dialogs::tests::{cancel, confirm, dialog_id, frame, read, set};
+    use crate::testing::panel_harness::Panel;
 
     fn count(app: &VectorcraftApp) -> usize {
         app.session.doc().unwrap().doc.layers[0].children().unwrap().len()
@@ -321,6 +383,276 @@ mod tests {
         }
     }
 
+    /// With Add Points to Existing Paths on, OK adds the anchor points and the circle in one undo step, with its
+    /// preview on or off, and the selection follows Select Newly Drawn Objects as in a direct draw.
+    #[test]
+    fn ok_adds_the_anchor_points_with_the_circle_in_one_undo_step() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        for (select_new, preview) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut app = app_with_lines(&[100, 140, 240]);
+            app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": select_new})).unwrap();
+            app.run("tool.setOption", json!({"tool": tool::ID, "key": "addPoints", "value": true})).unwrap();
+            let lines: Vec<_> = app.session.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect();
+            let (touched, other) = (lines[0], lines[2]);
+            // An anchor picked on a line that gets a point, and one on a line that does not.
+            let first_anchor = BTreeSet::from([(0, 0)]);
+            let picks = BTreeMap::from([(touched, first_anchor.clone()), (other, first_anchor.clone())]);
+            app.session
+                .select(|_, sel| {
+                    sel.set([touched, other]);
+                    sel.anchors.clone_from(&picks);
+                })
+                .unwrap();
+            let steps = undo_steps(&app);
+            let anchors = |app: &VectorcraftApp| {
+                let doc = &app.session.doc().unwrap().doc;
+                [lines[0], lines[1], lines[2]].map(|id| doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.len())
+            };
+            click(&mut app, 150.0, 100.0, false);
+            click(&mut app, 200.0, 140.0, false);
+            let id = dialog_id(&app);
+            set(&app, id, "preview", json!(preview));
+            frame(&mut app);
+            assert_eq!((count(&app), anchors(&app)), (if preview { 4 } else { 3 }, [2, 2, 2]), "the preview adds no anchors");
+
+            assert!(press_ok(&mut app), "{}", app.ui.status);
+            let case = format!("select_new {select_new}, preview {preview}: {}", app.ui.status);
+            assert_eq!((count(&app), anchors(&app), undo_steps(&app)), (4, [3, 3, 2], steps + 1), "{case}");
+            assert!(!app.session.in_interaction(), "{case}");
+            let st = app.session.doc().unwrap();
+            let circle = st.doc.layers[0].children().unwrap().last().unwrap().id;
+            let after = if select_new { (vec![circle], BTreeMap::new()) } else { (vec![touched, other], BTreeMap::from([(other, first_anchor)])) };
+            assert_eq!((&st.selection.objects, &st.selection.anchors), (&after.0, &after.1), "{case}");
+
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!((count(&app), anchors(&app), undo_steps(&app)), (3, [2, 2, 2], steps), "{case}");
+            let st = app.session.doc().unwrap();
+            assert_eq!((&st.selection.objects, &st.selection.anchors), (&vec![touched, other], &picks), "{case}");
+            app.run("edit.redo", json!({})).unwrap();
+            assert_eq!((count(&app), anchors(&app)), (4, [3, 3, 2]), "{case}");
+            let st = app.session.doc().unwrap();
+            assert_eq!((&st.selection.objects, &st.selection.anchors), (&after.0, &after.1), "{case}");
+        }
+    }
+
+    #[test]
+    fn the_recorded_radius_dialog_draws_behind_and_selects_its_circle() {
+        let mut app = app_with_lines(&[100, 140, 240]);
+        let lines = app.session.doc().unwrap().doc.layers[0].children().unwrap();
+        let (first, second, other) = (lines[0].id, lines[1].id, lines[2].id);
+        app.run("select.set", json!({"ids": [other.0]})).unwrap();
+        app.run("view.drawMode", json!({"mode": "behind"})).unwrap();
+        app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+        app.run("tool.setOption", json!({"tool": tool::ID, "key": "addPoints", "value": true})).unwrap();
+        app.run("actionStudio.setRecording", json!({"paused": false})).unwrap();
+
+        click(&mut app, 150.0, 100.0, false);
+        click(&mut app, 200.0, 140.0, false);
+        let id = dialog_id(&app);
+        set(&app, id, "preview", json!(true));
+        frame(&mut app);
+        assert_eq!(count(&app), 4);
+        assert!(press_ok(&mut app), "{}", app.ui.status);
+        assert_eq!(app.session.doc().unwrap().selection.objects, [other]);
+
+        let list = app.run("actionStudio.list", json!({})).unwrap();
+        let entry =
+            list["actionStudio"]["nodes"].as_array().unwrap().iter().find(|n| n["kind"] == "entry" && n["command"] == "command.batch").unwrap();
+        let id = entry["id"].as_u64().unwrap();
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(count(&app), 3);
+        assert_eq!(app.session.doc().unwrap().selection.objects, [other]);
+        app.run("actionStudio.play", json!({"id": id})).unwrap();
+
+        let st = app.session.doc().unwrap();
+        for id in [first, second] {
+            assert_eq!(st.doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.len(), 3);
+        }
+        let [circle] = st.selection.objects[..] else { panic!("{:?}", st.selection.objects) };
+        assert!(![first, second, other].contains(&circle));
+        let (circle_parent, circle_index, _) = st.doc.position(circle).unwrap();
+        let (other_parent, other_index, _) = st.doc.position(other).unwrap();
+        assert_eq!((count(&app), circle_parent, circle_index + 1), (4, other_parent, other_index));
+    }
+
+    #[test]
+    fn ok_splits_the_other_path_when_a_locked_contact_is_already_an_anchor() {
+        let mut app = app_with_lines(&[100]);
+        app.run("path.create", json!({"anchors": [{"x": 100, "y": 140}, {"x": 350, "y": 140}]})).unwrap();
+        let touched = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+        app.run("tool.setOption", json!({"tool": tool::ID, "key": "addPoints", "value": true})).unwrap();
+
+        // The tangent points are (300, 100), an existing endpoint, and (300, 140), inside the longer line.
+        click(&mut app, 300.0, 100.0, false);
+        click(&mut app, 299.0, 140.0, false);
+        let id = dialog_id(&app);
+        set(&app, id, "preview", json!(false));
+        frame(&mut app);
+        app.run("object.setProps", json!({"ids": [touched.0], "locked": true})).unwrap();
+        frame(&mut app);
+        assert_eq!(note(&app), None);
+        assert!(press_ok(&mut app), "{}", app.ui.status);
+
+        let children = app.session.doc().unwrap().doc.layers[0].children().unwrap();
+        assert_eq!(children.len(), 3);
+        assert!(children[0].locked);
+        assert_eq!(children[0].path_data().unwrap().subpaths[0].anchors.len(), 2);
+        assert_eq!(children[1].path_data().unwrap().subpaths[0].anchors.len(), 3);
+    }
+
+    /// A touched path locked or left out of isolation while the dialog is open gets no anchor point. The dialog
+    /// says why, with OK off, until the path can be edited again. These changes only matter when adding anchors.
+    #[test]
+    fn a_locked_path_that_would_get_an_anchor_leaves_ok_off() {
+        for add_points in [true, false] {
+            let mut app = app_with_lines(&[100, 140, 240]);
+            app.run("tool.setOption", json!({"tool": tool::ID, "key": "addPoints", "value": add_points})).unwrap();
+            let lines = app.session.doc().unwrap().doc.layers[0].children().unwrap();
+            let (touched, other) = (lines[0].id, lines[2].id);
+            click(&mut app, 150.0, 100.0, false);
+            click(&mut app, 200.0, 140.0, false);
+            let id = dialog_id(&app);
+            set(&app, id, "preview", json!(false));
+            frame(&mut app);
+            assert_eq!(note(&app), None);
+
+            let check_refusal = |app: &mut VectorcraftApp, why| {
+                frame(app);
+                assert_eq!(note(app).as_deref(), add_points.then_some(why));
+                if add_points {
+                    press_ok_while_off(app);
+                }
+            };
+            app.run("object.isolate", json!({"id": other.0})).unwrap();
+            check_refusal(&mut app, tool::OUTSIDE_ISOLATION);
+            app.run("object.exitIsolation", json!({})).unwrap();
+            frame(&mut app);
+            assert_eq!(note(&app), None);
+
+            app.run("view.guides.lock", json!({"locked": false})).unwrap();
+            app.run("select.set", json!({"ids": [touched.0]})).unwrap();
+            app.run("view.guides.make", json!({})).unwrap();
+            frame(&mut app);
+            assert_eq!(note(&app), None);
+            app.run("view.guides.lock", json!({"locked": true})).unwrap();
+            check_refusal(&mut app, tool::PATH_LOCKED);
+            app.run("view.guides.lock", json!({"locked": false})).unwrap();
+            frame(&mut app);
+            assert_eq!(note(&app), None);
+            app.run("view.guides", json!({})).unwrap();
+            check_refusal(&mut app, tool::PATH_LOCKED);
+            app.run("view.guides", json!({})).unwrap();
+            frame(&mut app);
+            assert_eq!(note(&app), None);
+            app.run("view.guides.release", json!({"ids": [touched.0]})).unwrap();
+
+            set(&app, id, "preview", json!(true));
+            frame(&mut app);
+            app.run("object.setProps", json!({"ids": [touched.0], "locked": true})).unwrap();
+            check_refusal(&mut app, tool::PATH_LOCKED);
+            if add_points {
+                app.run("object.setProps", json!({"ids": [touched.0], "locked": false})).unwrap();
+                frame(&mut app);
+                assert_eq!(note(&app), None);
+            }
+            assert!(press_ok(&mut app), "{}", app.ui.status);
+            assert_eq!(count(&app), 4);
+        }
+    }
+
+    /// OK draws the circle on the current layer, where the preview shows it, also when it puts back a selection on
+    /// another layer; and it shows the warning of an anchor point that expands Live Corners.
+    #[test]
+    fn ok_with_anchor_points_keeps_the_layer_and_shows_the_warning() {
+        let mut app = app_with_lines(&[300]);
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+        app.run("object.setLiveShape", json!({"radius": 40})).unwrap();
+        app.run("path.create", json!({"anchors": [{"x": 250, "y": 20}, {"x": 250, "y": 200}]})).unwrap();
+        app.run("tool.setOption", json!({"tool": tool::ID, "key": "addPoints", "value": true})).unwrap();
+        let line = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+        app.run("layer.new", json!({"top": true})).unwrap();
+        let top = app.session.doc().unwrap().doc.layers[1].id;
+        app.run("select.set", json!({"ids": [line.0]})).unwrap();
+        app.run("layer.setCurrent", json!({"id": top.0})).unwrap();
+        // The middle of the top right corner's curve, 40 pt from (160, 140), and the line beside it.
+        let reach = 40.0 * std::f64::consts::FRAC_1_SQRT_2;
+        click(&mut app, 160.0 + reach, 140.0 - reach, false);
+        click(&mut app, 250.0, 86.0, false);
+        frame(&mut app);
+        let on_top = |app: &VectorcraftApp| app.session.doc().unwrap().doc.layers[1].children().unwrap().len();
+        assert_eq!((count(&app), on_top(&app)), (3, 1), "{}", app.ui.status);
+        app.status("");
+        assert!(press_ok(&mut app), "{}", app.ui.status);
+        assert_eq!((count(&app), on_top(&app)), (3, 1));
+        let st = app.session.doc().unwrap();
+        assert_eq!((st.current_layer(), st.highlighted_rows()), (Some(top), vec![top]));
+        assert!(app.ui.status.contains("Live Corners"), "{}", app.ui.status);
+    }
+
+    #[test]
+    fn a_new_path_on_a_locked_artboard_can_be_split_with_or_without_preview() {
+        for (preview, draw_inside) in [(false, false), (true, false), (true, true)] {
+            let mut app = app_with_lines(&[140]);
+            app.run("artboard.setProps", json!({"index": 0, "height": 120})).unwrap();
+            app.run("artboard.setProps", json!({"index": 0, "locked": true})).unwrap();
+            app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": true})).unwrap();
+            let path = if draw_inside { "M100 100 H300 V130 H100 Z" } else { "M100 100 H300" };
+            let added = app.run("path.create", json!({"d": path})).unwrap();
+            let new_path = vectorcraft_doc::NodeId(added["id"].as_u64().unwrap());
+            let st = app.session.doc().unwrap();
+            let parent = st.doc.parent_of(new_path);
+            assert!(st.selection.new_art.contains(&new_path));
+            assert!(st.doc.is_editable(new_path));
+            if draw_inside {
+                app.run("view.drawMode", json!({"mode": "inside"})).unwrap();
+            }
+            app.run("tool.setOption", json!({"tool": tool::ID, "key": "addPoints", "value": true})).unwrap();
+
+            click(&mut app, 150.0, 100.0, false);
+            click(&mut app, 200.0, 140.0, false);
+            let id = dialog_id(&app);
+            set(&app, id, "preview", json!(preview));
+            frame(&mut app);
+            let st = app.session.doc().unwrap();
+            // The previewed circle becomes the selected new art. In Draw Inside its clipping group does, with the path in it.
+            assert_eq!(st.doc.is_editable(new_path), !preview || draw_inside, "preview {preview}, Draw Inside {draw_inside}");
+            assert_eq!(st.doc.parent_of(new_path) != parent, draw_inside, "only Draw Inside wraps the path");
+            assert_eq!(count(&app), if preview && !draw_inside { 3 } else { 2 });
+            assert_eq!(note(&app), None, "preview {preview}, Draw Inside {draw_inside}");
+            assert!(press_ok(&mut app), "preview {preview}: {}", app.ui.status);
+            let doc = &app.session.doc().unwrap().doc;
+            assert_eq!(count(&app), if draw_inside { 2 } else { 3 });
+            assert_eq!(doc.node(new_path).unwrap().path_data().unwrap().subpaths[0].anchors.len(), if draw_inside { 5 } else { 3 });
+        }
+    }
+
+    #[test]
+    fn ok_refuses_a_path_hidden_after_the_last_frame() {
+        let mut app = app_with_lines(&[100, 140]);
+        app.run("tool.setOption", json!({"tool": tool::ID, "key": "addPoints", "value": true})).unwrap();
+        click(&mut app, 150.0, 100.0, false);
+        click(&mut app, 200.0, 140.0, false);
+        let id = dialog_id(&app);
+        set(&app, id, "preview", json!(false));
+        frame(&mut app);
+        assert_eq!(note(&app), None);
+
+        let touched = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+        app.run("object.setProps", json!({"ids": [touched.0], "visible": false})).unwrap();
+        let steps = undo_steps(&app);
+        assert!(confirm(&app, id), "OK was enabled in the last frame");
+        frame(&mut app);
+        frame(&mut app);
+
+        assert!(is_open(&app));
+        assert_eq!(note(&app).as_deref(), Some(tool::PATH_LOCKED));
+        assert_eq!((count(&app), undo_steps(&app)), (2, steps));
+        for line in app.session.doc().unwrap().doc.layers[0].children().unwrap() {
+            assert_eq!(line.path_data().unwrap().subpaths[0].anchors.len(), 2);
+        }
+    }
+
     #[test]
     fn the_radius_dialog_previews_says_when_there_is_none_cancels_and_draws_on_ok() {
         let mut app = app_with_lines(&[100, 140]);
@@ -343,15 +675,30 @@ mod tests {
         press_ok_while_off(&mut app);
         assert_eq!(count(&app), paths);
         // A radius outside the tool's range (as a control request can set it) is an error.
-        for bad in [json!(0), json!(-20), json!(2e6)] {
-            set(&app, id, "radius", bad.clone());
+        for (key, bad) in [
+            ("radius", json!(0)),
+            ("radius", json!(-20)),
+            ("radius", json!(2e6)),
+            ("radius", json!(f64::MAX)),
+            ("radius", json!(f64::MIN)),
+            ("diameter", json!(0.01)),
+            ("diameter", json!(2_000_002)),
+        ] {
+            set(&app, id, key, bad.clone());
+            let diameter = read(&app, id, |f| f.number("diameter")).unwrap();
+            assert!(diameter.is_finite(), "{bad}");
+            assert_eq!(diameter.is_sign_negative(), bad.as_f64().unwrap().is_sign_negative(), "{bad}");
             frame(&mut app);
             assert_eq!(note(&app).as_deref(), Some(super::RADIUS_RANGE), "{bad}");
             press_ok_while_off(&mut app);
             assert_eq!(count(&app), paths, "{bad}");
         }
-        // Back at 20, previewed again; Cancel draws nothing and leaves no undo step.
-        set(&app, id, "radius", json!(20));
+        // Each field updates the other. Back at a radius of 20, previewed again; Cancel draws nothing and leaves no
+        // undo step.
+        set(&app, id, "radius", json!(15));
+        assert_eq!(read(&app, id, |f| f.number("diameter")), Some(30.0));
+        set(&app, id, "diameter", json!(40));
+        assert_eq!(read(&app, id, |f| f.number("radius")), Some(20.0));
         frame(&mut app);
         assert_eq!(count(&app), paths + 1);
         cancel(&app, id);
@@ -374,7 +721,7 @@ mod tests {
         click(&mut app, 150.0, 300.0, false);
         click(&mut app, 300.0, 350.0, true);
         let id = dialog_id(&app);
-        assert_eq!(read(&app, id, |f| f.number("radius")), Some(tool::RADIUS));
+        assert_eq!(read(&app, id, |f| (f.number("diameter"), f.number("radius"))), (Some(2.0 * tool::RADIUS), Some(tool::RADIUS)));
         set(&app, id, "radius", json!(12));
         frame(&mut app);
         cancel(&app, id);
@@ -382,11 +729,42 @@ mod tests {
         assert_eq!(app.session.tool_options_of(tool::ID)["radius"], json!(tool::RADIUS));
         click(&mut app, 300.0, 350.0, true);
         let id = dialog_id(&app);
-        set(&app, id, "radius", json!(10));
+        set(&app, id, "diameter", json!(20));
         frame(&mut app);
         assert!(press_ok(&mut app), "{}", app.ui.status);
         assert_eq!((count(&app), undo_steps(&app)), (paths + 2, steps + 2));
         assert_eq!(app.session.tool_options_of(tool::ID)["radius"], json!(10.0));
+    }
+
+    #[test]
+    fn the_radius_dialog_shows_both_ranges_until_the_diameter_is_corrected() {
+        let mut panel = Panel::new(app_with_lines(&[100, 140]), crate::testing::picks::dialogs);
+        panel.room(egui::vec2(800.0, 600.0));
+        let paths = count(&panel.app());
+        click(&mut panel.app(), 150.0, 100.0, false);
+        click(&mut panel.app(), 200.0, 140.0, false);
+        panel.frame();
+        let id = dialog_id(&panel.app());
+        assert_eq!(count(&panel.app()), paths + 1);
+
+        let type_diameter = |panel: &mut Panel, text: &str| {
+            panel.click_role("Diameter", Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text(text);
+            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+            panel.frame();
+        };
+        type_diameter(&mut panel, "2000002 pt");
+        assert_eq!(read(&panel.app(), id, |f| f.number("diameter")), Some(2_000_002.0));
+        assert_eq!(count(&panel.app()), paths);
+        for reason in [super::DIAMETER_RANGE, super::RADIUS_RANGE].map(super::shown) {
+            assert!(!panel.painted(&reason).is_empty(), "missing dialog note {reason}");
+        }
+        assert!(!panel.enabled("OK"));
+        type_diameter(&mut panel, "40 pt");
+        assert_eq!(read(&panel.app(), id, |f| f.number("diameter")), Some(40.0));
+        assert_eq!(count(&panel.app()), paths + 1);
+        assert!(panel.enabled("OK"));
     }
 
     #[test]
@@ -639,9 +1017,12 @@ mod tests {
         click(&mut app, 200.0, 140.0, false);
         let id = dialog_id(&app);
         let ctx = crate::addons::dialogs::tests::ctx(&app);
-        for bad in [json!("x"), Value::Null] {
-            assert!(app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, "radius", bad.clone())).is_err(), "{bad}");
+        let sizes = |app: &VectorcraftApp| read(app, id, |f| (f.number("diameter"), f.number("radius")));
+        let opened = sizes(&app);
+        for (key, bad) in [("radius", json!("x")), ("radius", Value::Null), ("diameter", json!("x")), ("diameter", Value::Null)] {
+            assert!(app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, key, bad.clone())).is_err(), "{key} {bad}");
             frame(&mut app);
+            assert_eq!(sizes(&app), opened, "{key} {bad}");
             assert_eq!(note(&app), None, "{bad}");
             assert_eq!(count(&app), paths + 1, "{bad}");
         }

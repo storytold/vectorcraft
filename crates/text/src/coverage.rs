@@ -4,6 +4,7 @@
 
 use icu_normalizer::properties::{CanonicalDecomposition, Decomposed};
 use unicode_normalization::char::is_combining_mark;
+use vectorcraft_doc::Digits;
 
 use crate::FontFace;
 use crate::shaper_rules::{ShaperRules, mark_class, move_meteg};
@@ -188,13 +189,24 @@ pub(crate) fn undrawn(cluster: &str, whole: bool, face: Option<&FontFace>, has: 
 }
 
 impl FontFace {
+    /// Does the face have a glyph that draws `c`: its own, or where it is `mirrored`
+    /// ([`crate::MirroredBytes`]) that of the character that mirrors it?
+    pub fn draws_char(&self, c: char, mirrored: bool) -> bool {
+        self.covers(c) || (mirrored && crate::mirrored_char(c).is_some_and(|mirror| self.covers(mirror)))
+    }
+
     /// The characters of `cluster`, a grapheme cluster in the numeral system and case it is drawn in
     /// ([`crate::cased_text`]), that the face has no glyph for: none when the cluster is `whole`, in
     /// one style, and the face draws its letters composed with their marks or taken apart.
     /// Characters that show nothing are left out when the face has a space or they share a cluster
-    /// with a letter.
-    pub fn undrawn_in_cluster(&self, cluster: &str, whole: bool) -> Vec<char> {
+    /// with a letter. A bracket is left out where it is `mirrored` ([`crate::MirroredBytes`]) and the face
+    /// has the one that mirrors it.
+    pub fn undrawn_in_cluster(&self, cluster: &str, whole: bool, mirrored: bool) -> Vec<char> {
         let map = self.character_map();
+        let bracket = mirrored && map.is_some() && cluster.chars().any(|c| crate::mirrored_char(c).is_some());
+        if bracket && crate::shape::drawn_chars(cluster, Digits::Default).all(|c| crate::shape::draws(map.as_ref(), c, true)) {
+            return vec![];
+        }
         undrawn(cluster, whole, Some(self), |c| map.as_ref().is_some_and(|m| m.map(c).is_some()))
     }
 

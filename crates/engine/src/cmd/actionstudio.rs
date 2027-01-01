@@ -299,15 +299,28 @@ fn set_collapsed(s: &mut Session, p: &Value) -> Result<Value> {
 const STEP_FLAGS: [&str; 3] = ["standalonePaints", crate::cmd::fileio::RESTORED_SELECTION, crate::cmd::fileio::KEEP_NEW_ART_PAINTS];
 
 /// `command` with `params`, drawn by hand while Select Newly Drawn Objects is off, as the list
-/// records it with the preference on. The list leaves selection changes out, so the entries after a
-/// drawing act on the new art only when the drawing selects it. The `select: false` of a drawing
-/// and the steps that select the prior art again go, and a shape trail becomes the batch it was.
+/// records it with the preference on. The `select: false` of a drawing and the steps that restore
+/// the selection after it go, so later entries act on the new art. Restoring steps before the first
+/// drawing stay, since they can set up Draw Behind. With no drawing, all restoring steps go.
+/// A shape trail becomes the batch it was.
 pub(crate) fn selecting_new_art(command: &str, mut params: Value) -> (&str, Value) {
     let command = if command == "shape.drawTrail" { "command.batch" } else { command };
     if command != "command.batch" {
         crate::tooling::select_on_shape_draw(command, &mut params);
     } else if let Some(steps) = params.get_mut("commands").and_then(Value::as_array_mut) {
-        steps.retain(|step| step[crate::cmd::fileio::RESTORED_SELECTION] != true);
+        let mut before_draw = steps
+            .iter()
+            .position(|step| {
+                let command = step["command"].as_str().unwrap_or_default();
+                let draw = if command == "perspective.draw" { step["params"]["command"].as_str().unwrap_or_default() } else { command };
+                crate::tooling::draws_selectable_art(draw) || STROKES.contains(&command)
+            })
+            .unwrap_or_default();
+        steps.retain(|step| {
+            let keep = before_draw > 0 || step[crate::cmd::fileio::RESTORED_SELECTION] != true;
+            before_draw = before_draw.saturating_sub(1);
+            keep
+        });
         // A step of its own (`standalonePaints`) is a drawing on show or a command run on it. The
         // restoring steps put its selection back, so any `select: false` in it is the command's own.
         for step in steps.iter_mut().filter(|step| step["standalonePaints"] != true) {
@@ -635,10 +648,11 @@ struct Carry<'a> {
 }
 
 /// Convert a pure-rotation `object.transform` parameter object into `object.rotate`'s params
-/// (dropping the artboard-space matrix translation). Leaves commands with explicit `ids` or
-/// `anchors: true` unchanged.
+/// (dropping the artboard-space matrix translation). Leaves commands with explicit `ids`,
+/// `anchors: true` or `keyObjectEach: true` unchanged: `object.rotate` turns the selection as one.
 pub(crate) fn rotate_params_from_transform(params: &Value, origin_rel: Option<[f64; 2]>) -> Option<Value> {
-    if params.get("ids").is_some_and(|v| !v.is_null()) || params.get("anchors").and_then(Value::as_bool) == Some(true) {
+    let on = |key: &str| params.get(key).and_then(Value::as_bool) == Some(true);
+    if params.get("ids").is_some_and(|v| !v.is_null()) || on("anchors") || on(crate::cmd::object::KEY_OBJECT_EACH) {
         return None;
     }
     let coeffs: Vec<f64> = params.get("matrix")?.as_array()?.iter().filter_map(Value::as_f64).collect();
@@ -777,8 +791,14 @@ pub(crate) fn resolve_effect_origin(s: &Session, params: &mut Value) {
 
 /// Resolve an `originRel` offset on a played `object.scale`, `object.reflect`, `object.shear`
 /// or `object.transform` step against the current selection's oriented bounding box. Always drops
-/// any stale absolute `origin` / `originRel`.
+/// any stale absolute `origin` / `originRel`. A `keyObjectEach` step uses the key object's box when
+/// eligible and measures the box in canvas coordinates when `drawn` is true.
 pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut Value) {
+    let selected = s.active().map(|st| st.selection.objects.clone()).unwrap_or_default();
+    let key = (command == "object.transform").then(|| crate::cmd::object::transforms_each_by(s, params, &selected).ok().flatten()).flatten();
+    let drawn = command == "object.transform"
+        && params.get(crate::cmd::object::KEY_OBJECT_EACH).and_then(Value::as_bool) == Some(true)
+        && super::oncanvas::is_drawn(params);
     let Some(obj) = params.as_object_mut() else { return };
     obj.remove("origin");
     let Some((rx, ry)) = obj.remove("originRel").and_then(|v| {
@@ -787,8 +807,11 @@ pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut 
     }) else {
         return;
     };
-    let Some(ids) = s.active().map(|st| st.selection.objects.clone()).filter(|ids| !ids.is_empty()) else { return };
-    let Some(origin) = crate::cmd::object::resolve_relative_pivot(s, &ids, craft_geom::Point::new(rx, ry)) else { return };
+    if selected.is_empty() {
+        return;
+    }
+    let Some(b) = crate::cmd::object::transform_pivot_box(s, &selected, key, drawn) else { return };
+    let Some(origin) = crate::cmd::object::resolve_relative_pivot(b, craft_geom::Point::new(rx, ry)) else { return };
     if command == "object.transform" {
         let Some(coeffs) = obj.get("matrix").and_then(Value::as_array) else { return };
         if coeffs.len() != 6 {

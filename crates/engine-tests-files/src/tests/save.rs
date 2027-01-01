@@ -7,7 +7,7 @@ use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::SavedView;
 
-use crate::cmd::fileio::{SaveMode, save_plan};
+use crate::cmd::fileio::{SaveMode, save_plan, screen_file_names, screen_first_file_at};
 use crate::*;
 
 fn session() -> Session {
@@ -38,6 +38,66 @@ fn b64(v: &Value) -> Vec<u8> {
 
 fn objects(s: &Session) -> usize {
     s.doc().unwrap().doc.node_count()
+}
+
+/// The exports and libraries of a document without a file take its whole name, less a file extension
+/// the app knows: `project.v2` keeps its last part and `Poster.svg` gives `Poster`.
+#[test]
+fn exports_and_libraries_of_an_unsaved_document_keep_every_part_of_its_name() {
+    let d = dir("dotted-names");
+    for (title, stem) in [("project.v2", "project.v2"), ("Poster.svg", "Poster")] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2, "name": title})).unwrap();
+        rect(&mut s);
+        let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let names = |r: &Value| r["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let boards = names(&run("document.export", json!({"format": "png", "useArtboards": true})));
+        assert_eq!(boards, [format!("{stem}-Artboard-1.png"), format!("{stem}-Artboard-2.png")]);
+        let screens = names(&run("document.exportForScreens", json!({"range": "1", "name": "<filename>", "formats": [{"format": "svg"}]})));
+        assert_eq!(screens, [format!("{stem}.svg")]);
+        let screens = json!({"range": "1", "name": "<filename>", "formats": [{"format": "svg"}]});
+        assert_eq!(screen_first_file_at(&s, &screens, None).unwrap(), format!("{stem}.svg"));
+        assert_eq!(screen_file_names(&s, &screens).unwrap(), [format!("{stem}.svg")]);
+        let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let web = names(&run("document.exportForWeb", json!({"output": "html", "outputSettings": {"fileName": "<document>-web"}})));
+        assert_eq!(web, [format!("{stem}.html"), format!("images/{stem}-web.gif")]);
+        assert_eq!(run("css.export", json!({"scope": "all", "unnamed": true}))["name"], format!("{stem}.css"));
+        let copies = run("addon.document.exportAllOpen", json!({"folder": d, "format": "svg"}));
+        assert_eq!(copies["failed"], json!([]));
+        assert!(d.join(format!("{stem}.svg")).is_file(), "{copies}");
+        for id in ["swatch.library.save", "graphicStyle.saveLibrary"] {
+            let library: Value = serde_json::from_str(run(id, json!({}))["data"].as_str().unwrap()).unwrap();
+            assert_eq!(library["name"], stem, "{id}");
+        }
+        run("symbol.new", json!({"name": "Mark"}));
+        for id in ["brush.saveLibrary", "symbol.saveLibrary"] {
+            assert_eq!(vectorcraft_format::load(&b64(&run(id, json!({})))).unwrap().title, stem, "{id}");
+        }
+        run("object.slice.create", json!({"x": 0, "y": 0, "width": 20, "height": 30}));
+        assert_eq!(run("slice.list", json!({}))["slices"][0]["name"], format!("{stem}_01"));
+        assert_eq!(names(&run("document.exportForWeb", json!({})))[0], format!("images/{stem}_01.gif"));
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A document with only its default title exports under the stem of its saved file.
+#[test]
+fn exports_of_a_saved_untitled_document_use_its_file_stem() {
+    let d = dir("saved-untitled-export");
+    let mut s = Session::new();
+    let title = s.peek_untitled();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    rect(&mut s);
+    assert_eq!(s.doc().unwrap().doc.title, title);
+    s.execute("file.saveAs", &json!({"path": path(&d, "project.v2.vectorcraft")})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.title, title);
+
+    for cmd in ["document.export", "document.serialize"] {
+        let r = s.execute(cmd, &json!({"format": "png", "useArtboards": true})).unwrap();
+        let names: Vec<_> = r["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["project.v2-Artboard-1.png", "project.v2-Artboard-2.png"], "{cmd}");
+    }
+    let _ = std::fs::remove_dir_all(d);
 }
 
 /// A client confined by automation roots: a save without a path writes the document's own file, and

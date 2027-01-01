@@ -7914,6 +7914,29 @@ fn layers_reorder_of_an_object_named_like_the_sources_group_keeps_the_live_paint
     assert_eq!(s.doc().unwrap().doc.parent_of(a), Some(g), "the object stays where it was drawn");
 }
 
+#[test]
+fn layers_move_below_live_paint_sources_keeps_order_and_redo() {
+    use vectorcraft_tools::builder::{SOURCES_NAME, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let src = sources(&node(&s, g)).unwrap().id;
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    let a = line_across(&mut s, 50.0);
+    s.execute("object.setProps", &json!({"id": a.0, "name": SOURCES_NAME})).unwrap();
+    s.execute("node.move", &json!({"id": a.0, "parent": g.0, "index": 1})).unwrap();
+    s.execute("object.setProps", &json!({"id": a.0, "name": "Line"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let order = |s: &Session| node(s, g).children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
+    let before = order(&s);
+    let undo = s.doc().unwrap().history.undo.len();
+    assert_eq!(before[..2], [src, a]);
+    s.execute("layer.move", &json!({"ids": [a.0], "target": src.0, "place": "below"})).unwrap();
+    assert_eq!(order(&s), before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(node(&s, a).name.as_deref(), Some("Line"));
+}
+
 /// A path named `Face` that is dragged into a Live Paint group is not one of its faces: the face it
 /// covers keeps its own fill.
 #[test]
@@ -7983,7 +8006,7 @@ fn layers_drag_refuses_type_into_a_live_paint_group() {
     assert!(s.execute("node.move", &json!({"id": text.0, "parent": g.0, "index": 0})).is_err());
     assert!(s.doc().unwrap().doc == before.0, "nothing moved");
     assert_eq!(s.doc().unwrap().history.undo.len(), before.1);
-    s.execute("layer.move", &json!({"ids": [a.0, text.0], "target": g.0, "place": "above"})).unwrap();
+    s.execute("layer.move", &json!({"ids": [a.0, text.0], "target": g.0, "place": "below"})).unwrap();
     assert_eq!(undo_label(&s).as_deref(), Some("Move Rows"));
     assert_eq!(s.doc().unwrap().doc.parent_of(text), layer);
     assert_eq!(faces(&node(&s, g)).len(), 3);
@@ -8814,7 +8837,7 @@ fn live_paint_bucket_stroke_drag_no_op_keeps_history() {
     let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
     let all = edges_in(&s, g, Rect::new(-1.0, -1.0, 101.0, 51.0));
     paint_parts(&mut s, &all, &green, &[]);
-    paint_parts(&mut s, &all, &green, &[]);
+    paint_parts(&mut s, &all, &Paint::solid(Color::from_hex("#0000ff").unwrap()), &[]);
     s.execute("edit.undo", &json!({})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let (undo, redo) = (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
@@ -10036,6 +10059,60 @@ fn image_trace_release_and_expand() {
     assert!(n.name.is_none());
     assert!(n.children().unwrap().iter().all(|c| !matches!(c.kind, NodeKind::Image(_))));
     assert!(s.execute("imageTrace.release", &json!({})).is_err());
+}
+
+/// An envelope maps an image, its tracing in every view and the released image from the box of the image. The
+/// traced disc covers less than the image, and the views that show the image cover all of it.
+#[test]
+fn tracing_an_image_in_an_envelope_keeps_the_box_of_the_envelope() {
+    let mut s = session();
+    let img = image_doc(&mut s);
+    let env = NodeId(s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap()["id"].as_u64().unwrap());
+    let place = Rect::new(50.0, 50.0, 250.0, 250.0);
+    let check = |s: &Session, what: &str, fills_box: bool| {
+        let n = node(s, env);
+        let NodeKind::Envelope { options, .. } = &n.kind else { panic!("{what}: the envelope stays") };
+        let b = vectorcraft_doc::live::envelope_source(&n).unwrap().bounds;
+        let off = [b.x0 - place.x0, b.y0 - place.y0, b.x1 - place.x1, b.y1 - place.y1].into_iter().fold(0.0, |most: f64, side| most.max(side.abs()));
+        assert!(off < 1e-6, "{what}: the envelope maps from {b:?}");
+        let shift = options.bounds_shift;
+        let as_expected = if fills_box { shift == [0.0; 4] } else { shift.iter().fold(f64::INFINITY, |least, side| least.min(*side)) > 0.0 };
+        assert!(as_expected, "{what}: {shift:?}");
+    };
+    check(&s, "image", true);
+    let traced = |s: &mut Session, command: &str, id: NodeId| {
+        NodeId(s.execute(command, &json!({"id": id.0, "params": {"ignoreWhite": true}})).unwrap()["id"].as_u64().unwrap())
+    };
+    let tracing = traced(&mut s, "imageTrace.make", img);
+    check(&s, "tracing", false);
+    for (view, shows_image) in [("sourceImage", true), ("outlines", false), ("split", true)] {
+        s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": view})).unwrap();
+        check(&s, view, shows_image);
+    }
+    let tracing = traced(&mut s, "imageTrace.make", tracing);
+    check(&s, "tracing again in the split view", true);
+    s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": "tracingResult"})).unwrap();
+    check(&s, "tracing result", false);
+    // A trace that makes no paths leaves the hidden image alone in the envelope.
+    let without_paths = |s: &mut Session, id: NodeId| {
+        let made = s.execute("imageTrace.make", &json!({"id": id.0, "params": {"keepColors": ["#00ff00"]}})).unwrap();
+        assert_eq!(made["paths"], json!(0));
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let tracing = without_paths(&mut s, tracing);
+    check(&s, "tracing without paths", true);
+    let tracing = traced(&mut s, "imageTrace.make", tracing);
+    check(&s, "paths after a tracing without paths", false);
+    let tracing = without_paths(&mut s, tracing);
+    check(&s, "tracing without paths again", true);
+    s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": "sourceImage"})).unwrap();
+    check(&s, "source image of a tracing without paths", true);
+    s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": "tracingResult"})).unwrap();
+    check(&s, "result of a tracing without paths", true);
+    assert_eq!(ids(&s.execute("imageTrace.release", &json!({"id": tracing.0})).unwrap()), [img]);
+    check(&s, "released image", true);
+    traced(&mut s, "imageTrace.makeAndExpand", img);
+    check(&s, "expanded paths", false);
 }
 
 /// Image Trace moves the text wrap of an image to the tracing, whose hidden image has none, and

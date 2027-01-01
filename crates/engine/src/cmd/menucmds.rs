@@ -111,6 +111,15 @@ pub fn specs() -> Vec<CommandSpec> {
             transform_each
         ),
         cmd!(
+            "object.transformEachByKey",
+            "Transform Each with Key Object",
+            [],
+            None,
+            "{on?: bool (omitted: toggle)} the Control bar's Transform Each switch, shown in Object Options with two or more outermost whole objects selected, no selected ruler guides, and a key object with bounds among those objects (select.key); saved with the preferences, off by default. When on for an eligible selection, the Selection tool's bounding box is the key object's, and a drag of its handles or with the Rotate, Scale, Shear or Reflect tool transforms the key object, and each other selected object as much about its own center (keyObjectEach of object.transform); a move, a copy (Alt), a drag of pattern tiles alone and the transform commands act on the selection as one → {on}",
+            super::always,
+            transform_each_by_key
+        ),
+        cmd!(
             "object.resetBoundingBox",
             "Reset Bounding Box",
             ["Object", "Transform"],
@@ -637,6 +646,14 @@ fn scale_factor(target: f64, current: f64) -> f64 {
     if current.abs() > 1.0e-9 { (target / current).clamp(-1.0e7, 1.0e7) } else { 1.0 }
 }
 
+/// `object.transformEachByKey`: turns the Control bar's Transform Each switch on or off.
+fn transform_each_by_key(s: &mut Session, p: &Value) -> Result<Value> {
+    let on = switch_or(p, "on", !s.prefs.transform_key_object_each, "object.transformEachByKey")?;
+    s.prefs.transform_key_object_each = on;
+    s.note_journal("on", json!(on));
+    Ok(json!({ "on": on }))
+}
+
 fn transform_each(s: &mut Session, p: &Value) -> Result<Value> {
     transform_each_as(s, p, "Transform Each")
 }
@@ -896,13 +913,14 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         Ok(targets)
     };
     let ids = s.edit_with_mesh_transforms_validated(label, edit, |stage| extent_check.validate(stage, label))?;
+    let in_batch = s.batch_stash.is_some();
     let st = s.doc_mut()?;
-    if st.interaction.is_none() {
+    if crate::history::TransformAgain::keeps_step(st, in_batch) {
         let mut params = repeated_each_params(p, st.doc.coord_limit());
         if sc.strokes {
             params["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
         }
-        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Each(params)), None);
+        crate::history::TransformAgain::record_step(st, in_batch, true, Some(crate::LastTransform::Each(params)), None);
     }
     Ok(ids_json(&ids))
 }
@@ -1999,13 +2017,14 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
             * Affine::translate(-o)
             * bi.xf;
     }
+    let read_png = |png: &[u8]| image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(|e| bad(C, e.to_string()));
     // The image drawn as a PNG, with its size and drawing warnings.
     let draw = |tmp: vectorcraft_doc::Document| -> Result<(Vec<u8>, u32, u32, Vec<&'static str>)> {
         let (png, w, h, warnings) =
             render_png(&tmp, region, scale, &RasterExportOptions::default().render_options(RasterFormat::Png), RasterColorModel::Document)?;
         // At a resolution asked for, the drawing is resampled to the box's size at that resolution.
         let Some(t) = target else { return Ok((png, w, h, warnings)) };
-        let drawn = image::load_from_memory(&png).map_err(|e| bad(C, e.to_string()))?.into_rgba8();
+        let drawn = read_png(&png)?.into_rgba8();
         // Only the decoded pixels are held while they are resampled.
         drop(png);
         let (tw, th) = ((r.width() * t).round().max(1.0) as u32, (r.height() * t).round().max(1.0) as u32);
@@ -2027,11 +2046,10 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
             let mut tmp = isolated_doc(&st.doc, vec![bare]);
             tmp.images.insert(key, blob);
             let (masked, _, _, masked_warnings) = draw(tmp)?;
-            let read = |png: &[u8]| image::load_from_memory(png).map_err(|e| bad(C, e.to_string()));
             // Masked pixels that can't be decoded draw nothing: the mask is made again after the edit.
             if masked_warnings != warnings {
                 None
-            } else if hides_any(&read(&png)?, &read(&masked)?) {
+            } else if hides_any(&read_png(&png)?, &read_png(&masked)?) {
                 Some(MaskPixels::Masked(vectorcraft_doc::ImageBlob::new("image/png", masked)))
             } else {
                 Some(MaskPixels::Own)

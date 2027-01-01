@@ -12,12 +12,6 @@ use vectorcraft_render::effects::{builds_faces, in_faces};
 use crate::own_paint::{PaintScope, before_samples, linked_in_envelopes, repeats_sampled};
 use crate::symbols::InstanceClip;
 
-/// Fresh-id deep copies of `nodes`. A connector among them is attached to the copies of its objects
-/// ([`Document::reid_connector_parts`]).
-pub fn copies(d: &mut Document, nodes: &[Arc<Node>]) -> Vec<Node> {
-    d.reid_connector_parts(nodes)
-}
-
 fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>, tracked: &mut HashMap<NodeId, Vec<NodeId>>) {
     let original = n.id;
     d.set_fresh_id(n);
@@ -60,7 +54,7 @@ fn nested_group(d: &mut Document, n: &Node, solid: bool, expanded: Option<(Node,
     // The existing mask keeps the IDs that seed its random effects.
     let mask = group.extras_if_any().and_then(|extras| extras.mask.take());
     let id = group.id;
-    let mut group = d.reid_drawn_with_connectors(group, id);
+    let mut group = d.reid_placed_copies(n, group, |d, group| d.reid_drawn_with_connectors(group, id));
     if let Some(mask) = mask {
         group.extras_mut().mask = Some(mask);
     }
@@ -213,10 +207,14 @@ impl<'a> RepeatExpansion<'a> {
     ) -> Result<Node> {
         let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
         crate::envelope::keep_own_look(d, n, &mut group, false, false);
-        d.with_connectors_kept(&mut group, |d, group| {
-            for child in group.children_mut().into_iter().flatten() {
-                fix_ids(d, Arc::make_mut(child), self.placed, tracked);
-            }
+        let placed = &mut *self.placed;
+        let mut group = d.reid_placed_copies(n, group, |d, mut group| {
+            d.with_connectors_kept(&mut group, |d, group| {
+                for child in group.children_mut().into_iter().flatten() {
+                    fix_ids(d, Arc::make_mut(child), placed, tracked);
+                }
+            });
+            group
         });
         d.release_moved_connector_ends(&mut group);
         Ok(group)

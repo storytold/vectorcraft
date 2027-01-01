@@ -13,6 +13,7 @@ mod pages;
 use std::collections::HashMap;
 
 use pages::{put_pages_on_layers, scattered};
+use vectorcraft_pdf::ArtPages;
 
 use super::ai::slot_frame;
 use super::build::undrawn;
@@ -86,15 +87,16 @@ pub(super) struct OnLayers {
 }
 
 /// Put the art of `visible`, the PDF part of a `.ai`, on the layers of `data`, its editing data as read.
-/// `texts`: the text document of that data. `unit`: the size in points of a unit of the page's user space.
+/// `art_pages`: the page that drew each object of `visible`. `texts`: the text document of that data.
+/// `unit`: the size in points of a unit of the page's user space.
 /// `None`, with the layers of `visible` as they were, when [`put_art_on_layers`], for one page on one layer
 /// named for it, or [`put_pages_on_layers`], for several pages, gives that. `None` too when the data has
 /// only one layer for one page, when the art of several pages already is on the file's layers
 /// ([`scattered`]), or when the artboards of the data aren't the pages.
-pub(super) fn put_on_layers(visible: &mut Document, data: &Structure, texts: Option<&Texts>, unit: f64) -> Option<OnLayers> {
+pub(super) fn put_on_layers(visible: &mut Document, art_pages: &ArtPages, data: &Structure, texts: Option<&Texts>, unit: f64) -> Option<OnLayers> {
     if visible.artboards.len() > 1 {
         let to_pages = to_pages(visible, &data.doc, unit).filter(|_| scattered(&visible.layers, &data.doc.layers))?;
-        return put_pages_on_layers(visible, data, texts, &to_pages);
+        return put_pages_on_layers(visible, art_pages, data, texts, &to_pages);
     }
     let [page_layer] = visible.layers.as_slice() else { return None };
     if !is_page_layer(page_layer) || layer_count(&data.doc.layers) < 2 {
@@ -239,7 +241,7 @@ fn to_pages(visible: &Document, data: &Document, unit: f64) -> Option<Vec<Affine
 
 /// The characters of `text` that a page draws, in lower case: small capitals and capitals can come out of
 /// a page as either. Spaces and line ends are left out.
-fn letters(text: &str) -> Arc<str> {
+pub(in super::super) fn letters(text: &str) -> Arc<str> {
     text.chars().filter(|c| !c.is_whitespace() && !c.is_control()).flat_map(char::to_lowercase).collect::<String>().into()
 }
 

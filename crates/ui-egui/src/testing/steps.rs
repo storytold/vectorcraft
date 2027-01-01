@@ -338,13 +338,17 @@ pub mod dialogs {
         pub const KEY: &str = crate::dialogs::relink::KEY;
     }
 
-    pub mod repeater_style {
-        pub fn open(app: &mut crate::VectorcraftApp) -> Result<(), String> {
-            crate::dialogs::repeater_style::open(app)
-        }
+    /// Repeat Options for a Repeater.
+    pub mod repeater_options {
+        /// The dialog's key in the window's dialogs.
+        pub const KEY: &str = crate::dialogs::repeater_options::KEY;
 
-        pub mod adjustment {
-            pub const KEY: &str = vectorcraft_ui_dialogs::repeater_style::adjustment::testing::KEY;
+        /// The reason Resize Changes Copy Count gives for a Repeater that has a template.
+        pub const RESIZE_COUNT_TEMPLATE_NOTE: &str = vectorcraft_ui_dialogs::panels::repeater::RESIZE_COUNT_TEMPLATE_NOTE;
+
+        /// Opens the dialog on the first selected Repeater.
+        pub fn open(app: &mut crate::VectorcraftApp) -> Result<(), String> {
+            crate::dialogs::repeater_options::open(app)
         }
     }
 

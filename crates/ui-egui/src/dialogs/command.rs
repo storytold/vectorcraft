@@ -25,6 +25,8 @@ pub(crate) type UndoStep = (u64, u64, (u64, u64));
 /// the make's command id, for taking it and Cancel's Undo back out of the journal.
 struct CancelUndo {
     step: UndoStep,
+    /// The make left the document as it was and recorded no undo step: Cancel takes only its journal entry back.
+    unchanged: bool,
     journal: Range<usize>,
     /// The journal's rewrite count after the make. `journal` names the make's entries only while the count is the same.
     rewrites: u64,
@@ -277,17 +279,66 @@ pub(crate) fn standalone_undo_step(app: &VectorcraftApp) -> Option<UndoStep> {
 
 /// Makes Cancel in the open dialog also undo the make that opened it, when the make recorded an undo step of its own
 /// in the same document: `before` and `after` are [`standalone_undo_step`] around the make. Cancel undoes it only while
-/// that document is active and the step is still its last one. A dialog that replaces this one keeps the make.
-pub(crate) fn cancel_undoes(app: &mut VectorcraftApp, before: Option<UndoStep>, after: Option<UndoStep>, journal: Range<usize>, id: &str) {
+/// that document is active and the step is still its last one. A dialog that replaces this one keeps the make. A make
+/// that left the document `unchanged` recorded no step: a step between `before` and `after` is typing that it ended,
+/// which Cancel keeps.
+pub(crate) fn cancel_undoes(
+    app: &mut VectorcraftApp,
+    before: Option<UndoStep>,
+    after: Option<UndoStep>,
+    unchanged: bool,
+    journal: Range<usize>,
+    id: &str,
+) {
     if let (Some((uid, reverts, (previous, _))), Some(step @ (made_uid, made_reverts, (made, _)))) = (before, after)
         && (uid, reverts) == (made_uid, made_reverts)
-        && made != 0
-        && made != previous
+        && (unchanged || (made != 0 && made != previous))
     {
         let (rewrites, recording) = (app.session.journal.rewrites(), crate::panels::actions::recording_id(app));
         let Some(open) = app.command_dialog.open.as_mut() else { return };
-        open.undoes = Some(CancelUndo { step, journal, rewrites, recording, in_action: false, command: id.to_owned() });
+        open.undoes = Some(CancelUndo { step, unchanged, journal, rewrites, recording, in_action: false, command: id.to_owned() });
     }
+}
+
+/// Whether `make` is still the journal's last command, under the numbers noted after it.
+fn make_is_last(app: &VectorcraftApp, make: &CancelUndo) -> bool {
+    let journal = &app.session.journal;
+    journal.rewrites() == make.rewrites
+        && journal.len() == make.journal.end
+        && !make.journal.is_empty()
+        && journal.get(make.journal.end - 1).is_some_and(|(id, _)| id == &make.command)
+}
+
+/// Whether a recording in progress started after `make`. Taking the make out of the journal would number the
+/// recording's steps down past its start.
+fn recorded_after(app: &VectorcraftApp, make: &CancelUndo) -> bool {
+    crate::panels::actions::recording_start(app).is_some_and(|start| start > make.journal.start)
+}
+
+/// Has the recording in progress count its steps again before the next one: taking entries back keeps the journal's
+/// rewrite count.
+fn recount_recording(app: &mut VectorcraftApp) {
+    app.ui.recording_tail = None;
+    app.ui.recording_checked = None;
+}
+
+/// Takes `make`, which changed nothing and recorded no undo step, back out of the journal, so that a recording does
+/// not play a make the user canceled. The status bar tells when a recording keeps it: one already in an Action, or
+/// one in progress that recorded another step since.
+fn forget_unchanged_make(app: &mut VectorcraftApp, make: &CancelUndo) {
+    if !make.in_action {
+        if recorded_after(app, make) {
+            return;
+        }
+        if make_is_last(app, make) && app.session.take_back_journaled(make.journal.start, &make.command).is_some() {
+            recount_recording(app);
+            return;
+        }
+        if crate::panels::actions::recording_start(app).is_none() {
+            return;
+        }
+    }
+    app.status("Cancel did not undo the repeat because an Action has recorded it.");
 }
 
 /// After Stop Playing/Recording put the steps of the last recording in an Action: Cancel in the open dialog no longer
@@ -456,44 +507,45 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
 /// ([`cancel_undoes`]) while that document is active and the make is still its last edit. The status bar explains
 /// when another document is active, the history changed after the make, another edit is in progress, or a
 /// stopped recording put the make in an Action. When both the make and Undo will be taken out of the journal, Cancel
-/// needs no free recording step.
+/// needs no free recording step. A make that changed nothing has no step to undo.
 fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
     let Some(mut open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)) else { return };
     open.centerline.stop(app);
     if on_document(app, &open) && !reverted(app, &open) {
         open.preview.cancel(app);
     }
-    let Some(CancelUndo { step: (uid, reverts, step), journal, rewrites, recording: _, in_action, command }) = open.undoes else { return };
+    let Some(make) = open.undoes else { return };
+    if make.unchanged {
+        forget_unchanged_make(app, &make);
+        return;
+    }
+    let (uid, reverts, step) = make.step;
     // An edit a tool computes on another thread is applied before the history is checked: Undo would apply it
     // first and then take it back instead of the make.
     let requests = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, requests);
     let Some(st) = app.session.active().filter(|st| st.uid == uid) else {
-        app.status(tl!("Cancel did not undo the repeat because another document is active."));
+        app.status("Cancel did not undo the repeat because another document is active.");
         return;
     };
     if st.reverts != reverts {
         return;
     }
     if st.history.step() != step {
-        app.status(tl!("Cancel did not undo the repeat because the history changed after it was made."));
+        app.status("Cancel did not undo the repeat because the history changed after it was made.");
         return;
     }
     if st.undo_group.is_some() || st.interaction.is_some() {
-        app.status(tl!("Cancel did not undo the repeat because another edit is in progress."));
+        app.status("Cancel did not undo the repeat because another edit is in progress.");
         return;
     }
-    if in_action {
-        app.status(tl!("Cancel did not undo the repeat because an Action has recorded it."));
+    if make.in_action {
+        app.status("Cancel did not undo the repeat because an Action has recorded it.");
         return;
     }
     let undo_at = app.session.journal.len();
-    // Whether the make is still the journal's last command, under the numbers noted after it.
-    let make_is_last = app.session.journal.rewrites() == rewrites
-        && undo_at == journal.end
-        && !journal.is_empty()
-        && app.session.journal.get(journal.end - 1).is_some_and(|(id, _)| id == &command);
-    let discard_recorded_steps = make_is_last && crate::panels::actions::recording_start(app).is_some_and(|start| start <= journal.start);
+    let make_is_last = make_is_last(app, &make);
+    let discard_recorded_steps = make_is_last && crate::panels::actions::recording_start(app).is_some_and(|start| start <= make.journal.start);
     // Neither step belongs in the recording in this case. Suspend its capacity checks during Undo
     // so a failed Undo can leave the original journal entry in place.
     let result = if discard_recorded_steps {
@@ -509,8 +561,8 @@ fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
         return;
     }
     // A recording that started after the make keeps both commands in the journal and records Cancel's Undo as it
-    // records Edit > Undo: taking the make out would number the recording's steps down past its start.
-    if crate::panels::actions::recording_start(app).is_some_and(|start| start > journal.start) {
+    // records Edit > Undo.
+    if recorded_after(app, &make) {
         return;
     }
     // Remove both commands and the redo entry. The history check above identifies the make. Undo gives it a fresh
@@ -518,11 +570,9 @@ fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
     if make_is_last
         && app.session.journal.len() == undo_at + 1
         && app.session.take_back_journaled(undo_at, "edit.undo").is_some()
-        && app.session.take_back_journaled(journal.start, &command).is_some()
+        && app.session.take_back_journaled(make.journal.start, &make.command).is_some()
     {
-        // Taking back entries preserves the journal's rewrite count. Recount before the next recorded step.
-        app.ui.recording_tail = None;
-        app.ui.recording_checked = None;
+        recount_recording(app);
         if let Some(st) = app.session.active_mut().filter(|st| st.uid == uid)
             && st.history.redo.last().is_some_and(|entry| entry.serial() != step.1)
         {
@@ -708,7 +758,7 @@ fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Se
         "object.path.offsetPath" | "object.textWrap.make" | "addon.arrange.artboardGuides" => &["offset"],
         "object.path.simplify" => &["tolerance"],
         "object.rasterize" | "document.rasterEffectsSettings" => &["addAround"],
-        "text.setFormat" => &["leftIndent", "rightIndent", "firstLineIndent", "spaceBefore", "spaceAfter"],
+        "text.setFormat" => &["leftIndent", "rightIndent", "firstLineIndent", "leftIndentPosition", "firstLinePosition", "spaceBefore", "spaceAfter"],
         "object.repeat.radial" => &["radius"],
         "object.repeat.grid" => &["hSpacing", "vSpacing"],
         "object.repeat.mirror" => &["offset"],
@@ -1015,7 +1065,7 @@ fn previews(command: &str) -> bool {
 /// Does Repeat Options preview, whichever fields the dialog opened with? The first selected repeat decides, as it
 /// decides the dialog's fields ([`crate::panels::pattern_options::repeat_fields`]). A Grid, Radial or Mirror repeat
 /// does. The public page for the grid options lists a Preview checkbox; the one for radial and mirror repeats is
-/// VectorCraft's own. A Repeater does not: its options are in Repeater Style.
+/// VectorCraft's own. A Repeater does not: it has a dialog of its own (`repeater_options`).
 fn first_selected_previews(app: &VectorcraftApp) -> bool {
     let first = vectorcraft_engine::cmd::selected_repeats(&app.session).first().copied();
     let Some(NodeKind::Repeat(spec)) = first.and_then(|id| app.session.active()?.doc.node(id)).map(|node| &node.kind) else { return false };
@@ -1280,6 +1330,19 @@ mod tests {
             let joined: Vec<&str> = rows.iter().filter(|row| **row == (*row).clone().beside_next()).map(|row| row.key.as_str()).collect();
             assert_eq!(joined, paired, "{command}: {params:?}");
         }
+    }
+
+    /// The indents and marker positions of a recorded format step are distances, and its other numbers are not.
+    #[test]
+    fn a_recorded_formats_marker_positions_are_distances() {
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let Value::Object(params) = json!({"leftIndent": 6.0, "leftIndentPosition": 36.0, "firstLinePosition": 48.0, "hScale": 90.0}) else {
+            panic!("an object")
+        };
+        let mut distances: Vec<&String> =
+            params.keys().filter(|key| step_units("text.setFormat", key, &params, Setting::of(&app)).is_some()).collect();
+        distances.sort();
+        assert_eq!(distances, ["firstLinePosition", "leftIndent", "leftIndentPosition"]);
     }
 
     #[test]

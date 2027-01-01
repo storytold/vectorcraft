@@ -79,6 +79,7 @@ mod mem;
 pub use mem::{appearance_heap_bytes, paint_heap_bytes};
 pub mod metadata;
 pub mod mockup;
+mod mojikumi_names;
 mod nearest;
 pub use nearest::NearestFinder;
 pub mod node;
@@ -91,13 +92,14 @@ pub mod pattern;
 pub mod perspective;
 mod pixels;
 pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, NotCmyk, PixelPick, bilevel_coverage, header_size};
+mod painted_styles;
 pub mod placed_document;
 pub mod plugin_data;
 pub mod png_rows;
 pub mod ppi;
 pub mod process_setting;
 pub mod profiles;
-mod pucker_bloat;
+pub mod pucker_bloat;
 pub mod puppet;
 pub mod random_transform;
 pub mod range;
@@ -139,7 +141,7 @@ pub use stored_brush::find_stored_brush;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
-pub use symbols::{ArtChange, BrushReach, EmptyInstances, SymbolBoxes, SymbolIndex, SymbolState, without_hidden_members};
+pub use symbols::{ArtChange, BrushReach, EmptyInstances, NodeBoxes, SymbolBoxes, SymbolIndex, SymbolState, without_hidden_members};
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
 pub use symbols::{art_boxes_measured, symbols_read};
@@ -193,6 +195,7 @@ pub use node::{
     split_clipping_path,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
+pub use node::{MAX_THREE_D_MEMBERS, fewest_solid_members};
 pub use node::{RepeaterExtent, Scaling};
 pub use orient::OrientedBox;
 pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, StandIn, TileType};
@@ -252,7 +255,7 @@ pub use canvas_range::BeyondCanvas;
 pub use clipping_paths::{ClippingPathAt, ClippingPathCache, child_index_after_move};
 #[cfg(test)]
 use document_ext::free_id;
-pub use document_guides::{AngledGuides, GuideTransform};
+pub use document_guides::{AngledGuides, GuideTransform, SYMBOL_SET, is_symbol_set, with_settled_symbol_sets};
 pub use graphic_style::{DEFAULT_GRAPHIC_STYLE, GraphicStyle};
 pub use guides::{GridPrefs, Guide, RulerMode};
 #[cfg(test)]

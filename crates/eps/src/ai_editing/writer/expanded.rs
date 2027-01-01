@@ -10,13 +10,14 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Vec2};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::random_transform::number;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, NineSliceMap, Node, NodeId, NodeKind, Symbol, charge_symbol_art};
 use vectorcraft_effects::{BakedCopies, noting_incomplete_effects_as_drawn, with_copied_anchor_limit};
 
 use super::blends::symbols_shown;
 use super::copies::copied_anchor_limit;
 use super::styles::{StyledMap, bakes_members, candidate, change_id, inline_type, is_type, members, styled_in, with_live_type, with_objects};
-use super::{INCOMPLETE_EFFECTS, MAX_NEST, SYMBOL_LIMIT, SYMBOL_SIZE_EFFECTS, SYMBOL_SLICE_EFFECTS, Writer, symbols};
+use super::{INCOMPLETE_EFFECTS, MAX_NEST, SYMBOL_LIMIT, SYMBOL_SIZE_EFFECTS, SYMBOL_SLICE_EFFECTS, Writer, symbols, texts};
 use crate::ai_editing::bake_art_keeping_hidden;
 
 /// The type that [`type_back`] put back that may be written with an art style, as it is before baking:
@@ -29,8 +30,13 @@ pub(in crate::ai_editing) type ExpandedType = HashMap<NodeId, StyledMap>;
 /// of its own. Threaded type, type in perspective, type with inline graphics and clipping paths stay
 /// outlines, and so does type whose Transforms' copies don't fit in the room that `copies`, those of
 /// `baked`, leave. Returns the type that may be written with an art style and whether baking the
-/// type put back left an effect incomplete.
-pub(in crate::ai_editing) fn type_back(doc: &Document, baked: &mut Document, copies: BakedCopies) -> (ExpandedType, bool) {
+/// type put back left an effect incomplete. Records the ids of type with moved strokes in `placed_strokes`.
+pub(in crate::ai_editing) fn type_back(
+    doc: &Document,
+    baked: &mut Document,
+    copies: BakedCopies,
+    placed_strokes: &mut HashSet<NodeId>,
+) -> (ExpandedType, bool) {
     let mut out = ExpandedType::new();
     let mut found = HashMap::new();
     doc.layers.iter().for_each(|l| find_moved(l, &mut found));
@@ -38,7 +44,7 @@ pub(in crate::ai_editing) fn type_back(doc: &Document, baked: &mut Document, cop
         return (out, false);
     }
     let threaded = doc.text_threads.iter().flatten().copied().collect();
-    let mut placing = Placing { doc, threaded, room: copied_anchor_limit().saturating_sub(copies.anchors), incomplete: false };
+    let mut placing = Placing { doc, threaded, room: copied_anchor_limit().saturating_sub(copies.anchors), incomplete: false, placed_strokes };
     let mut layers = std::mem::take(&mut baked.layers);
     for layer in &mut layers {
         let changed = with_objects(layer, &mut |n| {
@@ -405,8 +411,7 @@ fn has_length(e: &Effect) -> bool {
     let params = vectorcraft_effects::merged_params(&e.id, &e.params);
     let mut scaled = Effect { params: params.clone(), ..e.clone() };
     vectorcraft_effects::scale_effect(&mut scaled, 2.0);
-    let number = |params: &serde_json::Value, key: &str| params[key].as_f64();
-    params[vectorcraft_effects::STROKE_BOUNDS] == true
+    vectorcraft_effects::flag(&params, vectorcraft_effects::STROKE_BOUNDS, false)
         || scaled.params.as_object().is_some_and(|all| all.keys().any(|key| number(&scaled.params, key) != number(&params, key)))
 }
 
@@ -700,6 +705,8 @@ struct Placing<'a> {
     room: usize,
     /// Whether baking the type put back left an effect incomplete.
     incomplete: bool,
+    /// The fresh ids of type whose character stroke moves to the object.
+    placed_strokes: &'a mut HashSet<NodeId>,
 }
 
 impl Placing<'_> {
@@ -740,7 +747,9 @@ impl Placing<'_> {
         let mut own = (**adjusted.children()?.first()?).clone();
         // Baking has made the art of its opacity mask what it draws.
         own.extras_mut().mask.clone_from(&outlines.extras().mask);
-        let own = Arc::new(own);
+        let moved = texts::with_own_stroke(&own);
+        let has_moved = moved.is_some();
+        let own = Arc::new(moved.unwrap_or(own));
         let as_baked = if vectorcraft_effects::needs_bake(&own) {
             // Random effects draw by the id that the type has in the symbol.
             let first_id = baked.peek_next_id();
@@ -757,6 +766,9 @@ impl Placing<'_> {
             (*own).clone()
         };
         let id = baked.alloc_id();
+        if has_moved {
+            self.placed_strokes.insert(id);
+        }
         let with_id = |mut n: Node| {
             change_id(&mut n, own.id, id);
             n
@@ -977,6 +989,22 @@ mod tests {
         assert!(with_lengths.iter().any(|(id, _)| *id == vectorcraft_effects::TRAP), "{with_lengths:?}");
         let missed: Vec<&str> = with_lengths.iter().filter(|(_, known)| !known).map(|(id, _)| *id).collect();
         assert_eq!(missed, Vec::<&str>::new());
+    }
+
+    /// Stroke Bounds stored as a number and a length stored as text count as they are drawn: a Warp has a
+    /// length only with its stroke in its bounds.
+    #[test]
+    fn a_length_and_stroke_bounds_are_known_however_they_are_stored() {
+        use serde_json::json;
+        for (id, params, length) in [
+            ("warp.arc", json!({"strokeBounds": 1}), true),
+            ("warp.arc", json!({"strokeBounds": 0}), false),
+            ("path.offsetPath", json!({"offset": "6 pt"}), true),
+            ("path.offsetPath", json!({"offset": "0 pt"}), false),
+        ] {
+            let effect = Effect { id: id.into(), params, visible: true };
+            assert_eq!(has_length(&effect), length, "{effect:?}");
+        }
     }
 
     /// When a Pathfinder effect joins placed objects, the instance fits with room for exactly the

@@ -158,11 +158,46 @@ fn variant_for(d: &mut Document, base: &str, swaps: &[SymbolSwap], wrap: &mut Wr
     let name = d.unique_symbol_name(&variant_name(base, swaps));
     // Its area type flows around the new symbols that are wrap objects, or are in one, as on the canvas.
     let art = refresh_changed_stored_wrap(&art, d.art_with_swaps(&art, swaps), wrap)?;
-    let art = Arc::new(d.reid_with_connectors(&art));
+    let art = Arc::new(d.reid_stored(&art));
     d.symbols.push(Symbol { name: name.clone(), art, dynamic });
     SymbolOptions::of(d, base).give(d, &name);
     d.set_symbol_variant(&name, Some(&SymbolVariant { of: base.to_string(), swaps: swaps.to_vec() }));
     Ok(name)
+}
+
+/// Follow symbols `names`, whose art became `by` times as large, across and down, in the replacements of
+/// variants. One of them that is a replacement is drawn that much larger. What replaces an instance of one
+/// keeps its size, although the replaced instance is scaled by `by`.
+pub(super) fn resize_replacements(d: &mut Document, names: &[String], by: [f64; 2]) {
+    let lookup = VariantLookup::default();
+    let mut resized = vec![];
+    for (variant, mut v) in d.symbol_variants() {
+        let Some(base) = lookup.symbol(d, &v.of) else { continue };
+        let mut changed = false;
+        for swap in &mut v.swaps {
+            let Some(NodeKind::SymbolInstance { symbol: own, .. }) = symbol_overrides::part(&base.art, &swap.path).map(|n| &n.kind) else {
+                continue;
+            };
+            let [x, y] = match (names.contains(own), names.contains(&swap.symbol)) {
+                (true, false) => [1.0 / by[0], 1.0 / by[1]],
+                (false, true) => by,
+                _ => continue,
+            };
+            let scale = [swap.scale[0] * x, swap.scale[1] * y];
+            // The scale that a new replacement gets has none of the rounding of this one, and [`variant_for`]
+            // finds a variant by an equal scale.
+            let new = d.symbol_swap(vec![], own, &swap.symbol).scale;
+            let near = scale.iter().zip(&new).all(|(a, b)| (a - b).abs() <= 1e-9 * b.abs());
+            swap.scale = if near { new } else { scale };
+            changed = true;
+        }
+        if changed {
+            resized.push((variant, v));
+        }
+    }
+    for (variant, v) in resized {
+        d.set_symbol_variant(&variant, Some(&v));
+    }
 }
 
 /// The document keys that hold a setting of each symbol, by name.
@@ -175,6 +210,13 @@ const SETTINGS: [&str; 6] = [
     vectorcraft_doc::SYMBOL_PIXEL_ALIGNED,
 ];
 
+/// Whether `doc` has the symbols of `before`, with the very art and the settings they have there.
+pub(crate) fn same_symbols(before: &Document, doc: &Document) -> bool {
+    before.symbols.len() == doc.symbols.len()
+        && before.symbols.iter().zip(&doc.symbols).all(|(a, b)| Arc::ptr_eq(&a.art, &b.art) && a.name == b.name && a.dynamic == b.dynamic)
+        && SETTINGS.iter().all(|k| before.unknown.get(*k) == doc.unknown.get(*k))
+}
+
 /// Work the variants out again after an edit of `before` that changed a symbol or a setting of one
 /// ([`derive_variants`]). A document without variants is left at once. The variants of a symbol whose art
 /// the edit has yet to write back from its editing layer keep theirs until then
@@ -183,10 +225,7 @@ pub(crate) fn refresh_symbol_variants(before: &Document, doc: &mut Arc<Document>
     if !doc.unknown.contains_key(vectorcraft_doc::SYMBOL_VARIANTS) {
         return Ok(());
     }
-    let same = before.symbols.len() == doc.symbols.len()
-        && before.symbols.iter().zip(&doc.symbols).all(|(a, b)| Arc::ptr_eq(&a.art, &b.art) && a.name == b.name && a.dynamic == b.dynamic)
-        && SETTINGS.iter().all(|k| before.unknown.get(*k) == doc.unknown.get(*k));
-    if same {
+    if same_symbols(before, doc) {
         return Ok(());
     }
     let waits = crate::cmd::symboledit::waits_for_sync(before, doc);
@@ -262,7 +301,7 @@ pub(super) fn derive_edited_variants(
     for name in &edited {
         let Some(art) = staged.symbols.iter().find(|s| s.name == *name).map(|s| s.art.clone()) else { continue };
         let Some(place) = d.symbols.iter().position(|s| s.name == *name && !Arc::ptr_eq(&s.art, &art)) else { continue };
-        d.symbols[place].art = Arc::new(d.reid_with_connectors(&art));
+        d.symbols[place].art = Arc::new(d.reid_stored(&art));
     }
     Ok(())
 }
@@ -372,11 +411,11 @@ fn derive_each(d: &mut Document, mut lay_out: impl FnMut(&str, &Arc<Node>, &Arc<
         let Some(own) = d.symbols.get(place).map(|s| s.art.clone()) else { continue };
         // Comparing the art below copies its masks too.
         check_shared_masks([&*art])?;
-        let swapped = variants.art_with_swaps(d, &art, &v.swaps);
+        let swapped = crate::cmd::connector::on_ports(d, &v.of, variants.art_with_swaps(d, &art, &v.swaps), &variants);
         let art = lay_out(&name, &art, &own, swapped)?;
         // The art keeps its objects' ids while it draws the same.
         let same = same_but_ids(std::slice::from_ref(&own), std::slice::from_ref(&art));
-        let art = if same { own } else { Arc::new(d.reid_with_connectors(&art)) };
+        let art = if same { own } else { Arc::new(d.reid_stored(&art)) };
         if let Some(own) = d.symbols.get_mut(place) {
             (own.art, own.dynamic) = (art, dynamic);
         }

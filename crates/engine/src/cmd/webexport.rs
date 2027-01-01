@@ -754,6 +754,7 @@ pub struct WebRender {
 /// `include_artboard_fill` is off). With `rich_black`, pure CMYK black is drawn as RGB black
 /// (Appearance of Black › Printing / Exporting).
 pub fn render(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result::Result<WebRender, String> {
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let doc = doc.without_edit_modes();
     let drawn = doc.without_template_sublayers();
     let (art, region_warning) = super::rasterfx::with_opened_clip_warning(|| art_measured(&drawn, s));
@@ -1308,14 +1309,15 @@ pub struct WebFiles {
 /// slice (`images/<slice name>.<ext>`), and with HTML output the page (`<stem>.html`, its image and
 /// a copied background file in `images/`). [`WebSettings::output_settings`] gives the image names
 /// (`when` is the date and time their patterns write) and the folder. The page comes first. Without a page, slices
-/// that are all No Image or HTML Text are an error.
+/// that are all No Image or HTML Text are an error. `name` is the document's name in those patterns
+/// and in the names of unnamed slices ([`crate::DocState::title_file_stem`]).
 /// `rich_black` is [`render`]'s.
 pub fn export_files(
     doc: &Document,
     selected: &[NodeId],
     s: &WebSettings,
     rich_black: bool,
-    stem: &str,
+    (name, stem): (&str, &str),
     when: [i64; 6],
 ) -> std::result::Result<WebFiles, String> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
@@ -1325,10 +1327,11 @@ pub fn export_files(
     }
     // Read first: a background file that cannot be used stops the export before the drawing.
     let background = if html { s.output_settings.read_background().map_err(|e| e.to_string())? } else { None };
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let r = render(doc, s, rich_black)?;
     let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(|| slice_areas(doc, s, &r));
     let cells = cells(&areas, selected, s, &r)?;
-    let mut names = Names::new(doc, s, when);
+    let mut names = Names::new(name, s, when);
     let mut images = vec![];
     let mut written = vec![];
     // (cell, image file name) for the page.
@@ -1367,7 +1370,7 @@ pub fn export_files(
             images.push(WebFile { whole: false, name: name.clone(), bytes });
             name
         });
-        let page = Page { stem, size: (r.width, r.height), placed: &placed, background: copied.as_deref() };
+        let page = Page { stem, document: name, size: (r.width, r.height), placed: &placed, background: copied.as_deref() };
         files.push(WebFile { whole: false, name: format!("{stem}.html"), bytes: page.bytes(doc, s, &mut warnings) });
     }
     files.extend(images);
@@ -1433,10 +1436,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let selected = super::slices::selected_slices(&st.doc, &st.selection);
     let path = str_param(p, "path").filter(|p| !p.trim().is_empty());
+    let name = st.title_file_stem();
     let stem = match path {
         Some(p) => super::fileio::file_stem(p),
         // Without a path the files are named after the title, following Windows' file-naming rules.
-        None => super::fileio::safe_file_name(&super::fileio::file_stem(&st.doc.title)),
+        None => super::fileio::safe_file_name(&name),
     };
     let stem = if stem.trim().is_empty() { "Untitled".to_string() } else { stem };
     // Siblings keep the path's own separators.
@@ -1446,8 +1450,9 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let uncut_before = uncut_strokes();
     let contours = super::rasterfx::contour_counts();
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let (WebFiles { files, size: (width, height), drawn, shown, warnings: page_warnings }, mut warnings) =
-        render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, &stem, when)).map_err(|e| bad(C, e))?;
+        render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, (&name, &stem), when)).map_err(|e| bad(C, e))?;
     warnings.extend(written_contour_warnings(&st.doc, &settings, rich, drawn, &shown, contours));
     warnings.extend(written_strokes_warning(&st.doc, &shown, uncut_before));
     warnings.extend(long_packet_warning(&st.doc, &settings).filter(|_| !shown.is_empty()));
@@ -1616,6 +1621,7 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
     let contours = super::rasterfx::contour_counts();
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let (r, mut warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;
     let look_up = count_images || slice.is_some();
     let measured = || if look_up { slice_areas(doc, settings, &r) } else { vec![] };
@@ -2061,6 +2067,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
     let contours = super::rasterfx::contour_counts();
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let (r, mut warnings) = render_with_warnings(|| render(doc, &settings, rich)).map_err(|e| bad(O, e))?;
     let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(|| slice_areas(doc, &settings, &r));
     let selected = super::slices::selected_slices(doc, &st.selection);

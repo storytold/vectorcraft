@@ -73,7 +73,7 @@ pub fn open(app: &mut VectorcraftApp) {
         return;
     }
     let Some(ctx) = app.ui_ctx.clone() else {
-        app.status(tl!("There is no window to show Proof Setup in."));
+        app.status("There is no window to show Proof Setup in.");
         return;
     };
     let before = proof::view();
@@ -94,7 +94,7 @@ pub fn open(app: &mut VectorcraftApp) {
     let options = HeldOptions { cancel: Some(Box::new(cancel)), ..Default::default() };
     match open_held_with(app, dialog, |app, result: &ParamResult| confirm(app, &result.fields), options) {
         Some(id) => app.ui.proof_setup = Some(Open { id, opening: Arc::new(()), before, shown: None, sent: None }),
-        None => app.status(tl!("There is no window to show Proof Setup in.")),
+        None => app.status("There is no window to show Proof Setup in."),
     }
 }
 

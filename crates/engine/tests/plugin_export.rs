@@ -179,6 +179,14 @@ fn the_exporter_is_given_its_parameters_and_the_file_it_writes() {
     assert_eq!((&got["_context"]["mode"], &got["_context"]["extension"]), (&json!("export"), &json!("tsp")));
     let title = s.doc().unwrap().doc.title.clone();
     assert_eq!(got["_context"]["name"], json!(title));
+    // Data Recovery's name for a document has no extension: the exporter gets the name of the file.
+    let st = s.doc_mut().unwrap();
+    std::sync::Arc::make_mut(&mut st.doc).title = "logo.svg".into();
+    st.mark_recovered();
+    for cmd in ["document.export", "document.exportSelection", "document.serialize"] {
+        let r = s.execute(cmd, &json!({"format": "plugin.test.params"})).unwrap();
+        assert_eq!(sent(&r)["_context"]["name"], "logo.svg", "{cmd}");
+    }
 
     // Given ones, clamped as a filter's are, and the path's extension when the exporter lists it.
     let path = dir.join("Poster.tsq");

@@ -195,7 +195,8 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     // What the in-window labels read.
     let (prefs, v) = (&s.prefs, &app.ui.view);
     (prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english, crate::workspaces::current_name(&app.ui)).hash(&mut h);
-    prefs.repeat_options_on_make.hash(&mut h);
+    // The second one decides whether Ungroup is on for a selected clip group.
+    (prefs.repeat_options_on_make, prefs.ungroup_keeps_clipping_masks).hash(&mut h);
     crate::application_frame::menu_key(app).hash(&mut h);
     (prefs.menu_toggle_checkmarks, prefs.window_panels_in_one_list).hash(&mut h);
     // View › Smart Guides and View › Snapping: their checks, and the tooltip of a row that needs Smart Guides on.
@@ -203,7 +204,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     super::smart_guides::steps(prefs).map(f64::to_bits).hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
     (v.live_paint_gaps, v.curvature_comb, v.font_metric_guides, v.artboards, v.rulers, v.video_rulers).hash(&mut h);
-    (v.bounding_box, v.guides, v.grid).hash(&mut h);
+    (v.object_centers, v.bounding_box, v.guides, v.grid).hash(&mut h);
     (app.outline_view(), s.guides_locked(), s.slices_hidden()).hash(&mut h);
     // The Align To choice: Object › Align's checks and the Distribute buttons with the Artboard tool.
     app.ui.align_to.hash(&mut h);
@@ -1465,6 +1466,35 @@ mod tests {
         let before = rows_key(&app, None);
         app.session.execute("prefs.set", &json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
         assert_ne!(rows_key(&app, None), before);
+    }
+
+    /// Ungroup and Release Clipping Mask are on only while the selection has a group or a clipping mask, and Ungroup
+    /// follows Ungroup Keeps Clipping Masks with the same selection.
+    #[test]
+    fn ungroup_and_release_rows_follow_the_selection_and_the_preference() {
+        let (mut app, ctx) = app_with_document();
+        let rect = |app: &mut VectorcraftApp, x: i32| {
+            app.run("shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap()
+        };
+        let path = rect(&mut app, 0);
+        let (a, b) = (rect(&mut app, 30), rect(&mut app, 40));
+        let group = app.run("object.group", json!({"ids": [a, b]})).unwrap()["id"].as_u64().unwrap();
+        let (art, mask) = (rect(&mut app, 70), rect(&mut app, 80));
+        let clip = app.run("object.clippingMask.make", json!({"ids": [art, mask]})).unwrap()["id"].as_u64().unwrap();
+        let rows = |app: &mut VectorcraftApp| {
+            refresh(app, &ctx);
+            ["object.ungroup", "object.clippingMask.release"].map(|id| {
+                let on = app.menus.states.get(&CommandRef::new(id)).unwrap().is_enabled();
+                assert_eq!(why_off(app, id).is_none(), on, "{id}");
+                on
+            })
+        };
+        for (id, expected) in [(path, [false, false]), (group, [true, false]), (clip, [true, true])] {
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            assert_eq!(rows(&mut app), expected, "{id}");
+        }
+        app.session.execute("prefs.set", &json!({"key": "ungroupKeepsClippingMasks", "value": true})).unwrap();
+        assert_eq!(rows(&mut app), [false, true], "Ungroup keeps the selected clip group whole");
     }
 
     /// An app with a document and its window's keymap. The fonts and plug-ins the tree lists are the whole process's, so

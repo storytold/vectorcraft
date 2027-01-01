@@ -466,6 +466,38 @@ fn redefining_with_locked_art_keeps_the_text_edit_open() {
     assert_eq!(s.doc().unwrap().doc, before);
 }
 
+/// Redefining a symbol while another symbol that holds an instance of it is edited scales that instance
+/// once, on the editing layer and in the stored art, also after the mode is left.
+#[test]
+fn redefining_a_symbol_in_the_art_being_edited_scales_its_instance_once() {
+    let (mut s, first, _) = two_instances();
+    let plain = id(&run(&mut s, "shape.rectangle", json!({"x": 10, "y": 200, "width": 30, "height": 30})));
+    let wide = id(&run(&mut s, "shape.rectangle", json!({"x": 100, "y": 220, "width": 120, "height": 20})));
+    let card = id(&run(&mut s, "symbol.new", json!({"name": "Card", "ids": [first.0, plain.0]})));
+    // The transform of the instance of Box in `nodes`.
+    let nested = |nodes: &[std::sync::Arc<Node>]| {
+        nodes.iter().find_map(|n| match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } if symbol == "Box" => Some(*xf),
+            _ => None,
+        })
+    };
+    let stored = |s: &Session| nested(s.doc().unwrap().doc.symbol("Card").unwrap().art.children().unwrap()).unwrap();
+    let near = |a: craft_geom::Affine, b: craft_geom::Affine| a.as_coeffs().iter().zip(b.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9);
+    let was = stored(&s);
+    run(&mut s, "symbol.edit", json!({"id": card.0}));
+
+    run(&mut s, "symbol.update", json!({"name": "Box", "ids": [wide.0], "keepArt": true}));
+    // Box was 80 × 40, and its new art is 120 × 20.
+    let scaled = was * craft_geom::Affine::scale_non_uniform(1.5, 0.5);
+    let d = &s.doc().unwrap().doc;
+    let edit = d.symbol_edit.as_ref().expect("Card is still edited");
+    let on_layer = nested(d.node(edit.layer).unwrap().children().unwrap()).unwrap();
+    assert!(near(on_layer, edit.xf * scaled), "{on_layer:?} for {scaled:?}");
+    assert!(near(stored(&s), scaled), "{:?} for {scaled:?}", stored(&s));
+    run(&mut s, "symbol.exitEditing", json!({}));
+    assert!(near(stored(&s), scaled), "{:?} for {scaled:?} after the edit", stored(&s));
+}
+
 /// Redefining the symbol being edited with `keepArt: true` also leaves symbol editing mode in the
 /// same step; the art outside the editing layer stays ordinary art and stays selected, and the
 /// art on the editing layer still can't redefine it.

@@ -1,6 +1,7 @@
 //! Shaping: text runs -> positioned glyphs in points (before line breaking).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -17,10 +18,11 @@ use skrifa::MetadataProvider;
 use skrifa::instance::Size;
 use vectorcraft_doc::color::Color;
 use vectorcraft_doc::text::{INLINE_CHAR, MAX_AKI, MAX_TSUME};
-use vectorcraft_doc::{CharStyle, Digits, InlineArt, OpticalSpacing, SourceSpacing, TextRun};
+use vectorcraft_doc::{CharStyle, Digits, InlineArt, OpticalSpacing, SourceSpacing, TextObject, TextRun};
 
 use crate::features::{OtFeatures, ligatures_suppressed_by};
 use crate::fontdb::{FontDb, FontFace};
+use crate::layout::MirroredBytes;
 use crate::shaper_rules::ShaperRules;
 
 /// A shaped glyph with all character-style effects resolved, in points (y down).
@@ -34,6 +36,8 @@ pub(crate) struct SGlyph {
     pub run: usize,
     /// Advance in points (tracking, manual kerning and horizontal scale applied).
     pub adv: f64,
+    /// The glyph was shaped without an advance of its own, as a mark on its cluster's letter is.
+    pub mark: bool,
     /// The tracking `adv` holds after the glyph's character, in points: on the last glyph of its
     /// cluster, 0 on the others. An aligned line leaves its last character's out of its width
     /// ([`crate::layout`]).
@@ -63,8 +67,9 @@ pub(crate) struct SGlyph {
     /// Outline scale (font units -> points).
     pub sx: f64,
     pub sy: f64,
-    /// The em the glyph's spacing was shaped in, unscaled in vertical type. Mojikumi's space
-    /// between Japanese and Latin text is a share of it.
+    /// The em the glyph's spacing is measured in, unscaled in vertical type. In a paragraph's lines
+    /// it is at the Desired glyph scaling. Mojikumi's space between characters without space of
+    /// their own is a share of it.
     pub spacing_em: f64,
     /// The tracking, manual kerning, space before a line's first character and Insert Aki `adv`
     /// holds as shaped, in points: on the last glyph of its cluster, 0 on the others.
@@ -301,7 +306,7 @@ impl SGlyph {
     /// A space between words. Spaces inside a tate-chu-yoko or warichu block are set with the block
     /// and take no part in justifying or breaking its line.
     pub fn is_space(&self) -> bool {
-        self.inline.is_none() && self.tcy.is_none() && self.wari.is_none() && matches!(self.ch, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}')
+        self.inline.is_none() && self.tcy.is_none() && self.wari.is_none() && crate::is_line_space(self.ch)
     }
     /// A line may break after this glyph.
     pub fn break_after(&self) -> bool {
@@ -387,8 +392,7 @@ pub(crate) fn hyphen_source(g: &SGlyph) -> Option<(&Arc<FontFace>, u32)> {
 /// cluster (zero source length) for a line broken inside a word. Without a face that has a hyphen
 /// it is glyph 0 with no advance, which the layout doesn't draw.
 pub(crate) fn hyphen_glyph(g: &SGlyph) -> SGlyph {
-    let mut h = g.clone();
-    (h.gid, h.adv) = (0, 0.0);
+    let mut h = SGlyph { gid: 0, adv: 0.0, mark: false, ..g.clone() };
     if let Some((face, gid)) = hyphen_source(g) {
         // The glyph's scale holds its face's units per em.
         let units = g.face.upem / face.upem;
@@ -982,7 +986,9 @@ pub(crate) fn shape_runs(
             let face = if seg.face.id() != primary.id() && takes_unseen(&seg.face, cluster) {
                 // Keep hidden characters with the fallback letters.
                 seg.face.clone()
-            } else if cluster_chars(cluster, st).all(|c| in_face(pmap.as_ref(), c)) || drawn_by_choice(own_runs, i, cluster, &primary) {
+            } else if cluster_chars(cluster, st).all(|c| draws(pmap.as_ref(), c, level.is_rtl() && !feats.unshaped_complex))
+                || drawn_by_choice(own_runs, i, cluster, &primary)
+            {
                 primary.clone()
             } else {
                 let whole = !starts_inside(own_runs, |(r, _)| r.start, &(i..i + cluster.len()));
@@ -1508,6 +1514,7 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         stroke_source_inks: _,
         fill_plate_source: _,
         stroke_plate_source: _,
+        outlines_darken,
         font_family,
         font_style,
         file_font_id,
@@ -1529,7 +1536,9 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         v_scale,
         rotation,
         fill,
+        fill_opacity,
         stroke,
+        stroke_opacity,
         stroke_width,
         underline,
         strikethrough,
@@ -1598,7 +1607,9 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         && v_scale == &b.v_scale
         && rotation == &b.rotation
         && fill == &b.fill
+        && fill_opacity == &b.fill_opacity
         && stroke == &b.stroke
+        && stroke_opacity == &b.stroke_opacity
         && stroke_width == &b.stroke_width
         && underline == &b.underline
         && strikethrough == &b.strikethrough
@@ -1606,6 +1617,7 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         && style_name == &b.style_name
         && overprint_fill == &b.overprint_fill
         && overprint_stroke == &b.overprint_stroke
+        && outlines_darken == &b.outlines_darken
         && stroke_cap == &b.stroke_cap
         && stroke_join == &b.stroke_join
         && stroke_miter_limit == &b.stroke_miter_limit
@@ -1657,6 +1669,7 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         stroke_source_inks: _,
         fill_plate_source: _,
         stroke_plate_source: _,
+        outlines_darken: _,
         font_family,
         font_style,
         file_font_id,
@@ -1680,7 +1693,9 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         v_scale,
         rotation: _,
         fill: _,
+        fill_opacity: _,
         stroke: _,
+        stroke_opacity: _,
         stroke_width: _,
         underline: _,
         strikethrough: _,
@@ -1778,6 +1793,8 @@ pub(crate) struct Piece<'a> {
     /// The style of the first run in this piece.
     pub st: &'a CharStyle,
     text: Cow<'a, str>,
+    /// Where the piece starts in the text of all the runs.
+    start: usize,
     /// Where each run after the first starts in `text`.
     starts: Vec<usize>,
     /// Whether this piece draws an inline graphic.
@@ -1787,14 +1804,17 @@ pub(crate) struct Piece<'a> {
 /// `runs` in the pieces of [`shaped_texts`], inline graphics included.
 pub(crate) fn shaped_pieces(runs: &[TextRun]) -> Vec<Piece<'_>> {
     let mut pieces: Vec<Piece<'_>> = vec![];
+    let mut end = 0;
     for r in runs.iter().filter(|r| !r.text.is_empty()) {
+        let start = end;
+        end += r.text.len();
         let inline = r.inline.is_some();
         match pieces.last_mut() {
             Some(last) if !last.inline && !inline && shapes_alike(last.st, &r.style) => {
                 last.starts.push(last.text.len());
                 last.text.to_mut().push_str(&r.text);
             }
-            _ => pieces.push(Piece { st: &r.style, text: Cow::Borrowed(&r.text), starts: vec![], inline }),
+            _ => pieces.push(Piece { st: &r.style, text: Cow::Borrowed(&r.text), start, starts: vec![], inline }),
         }
     }
     pieces
@@ -1811,15 +1831,20 @@ fn starts_inside<T>(runs: &[T], start: impl Fn(&T) -> usize, cluster: &Range<usi
 /// of them without a face). A letter and its marks need no glyphs of their own in a face that has
 /// the composed letter: `e` and U+0301 are drawn with the glyph of `é`. A U+FFFD that starts
 /// `text` and that the face draws with a chosen glyph ([`CharStyle::glyph_alternate`]) needs none.
+/// The text has no paragraph, so its brackets are taken as set left to right ([`undrawn_in_text`]).
 pub fn undrawn_chars(face: Option<&FontFace>, text: &str, st: &CharStyle) -> Vec<char> {
     let Some(face) = face else { return cased_chars(text, st).collect() };
-    undrawn_in(face, face.character_map().as_ref(), text, &[], st).collect()
+    undrawn_in(face, face.character_map().as_ref(), text, &[], st, |_| false).collect()
 }
 
 impl Piece<'_> {
-    /// Each grapheme cluster of the piece as typed, and whether one run holds all of it.
-    pub(crate) fn clusters(&self) -> impl Iterator<Item = (&str, bool)> {
-        self.text.grapheme_indices(true).map(move |(at, cluster)| (cluster, !starts_inside(&self.starts, |s| *s, &(at..at + cluster.len()))))
+    /// Each grapheme cluster of the piece as typed, whether one run holds all of it, and where it starts
+    /// in the text of all the runs.
+    pub(crate) fn clusters(&self) -> impl Iterator<Item = (&str, bool, usize)> {
+        self.text.grapheme_indices(true).map(move |(at, cluster)| {
+            let whole = !starts_inside(&self.starts, |s| *s, &(at..at + cluster.len()));
+            (cluster, whole, self.start + at)
+        })
     }
 
     /// `cluster`, one of [`Self::clusters`], as the shaper reads it ([`cased_text`]).
@@ -1828,13 +1853,18 @@ impl Piece<'_> {
     }
 }
 
-/// [`undrawn_chars`] of each of [`shaped_texts`] of `runs`, in the face that `face_of` gives for its
-/// style. A letter and a mark in two runs each need a glyph, also when they are in one text.
-pub fn undrawn_in_runs(runs: &[TextRun], face_of: impl Fn(&CharStyle) -> Option<Arc<FontFace>>) -> Vec<char> {
+/// [`undrawn_chars`] of each of [`shaped_texts`] of the runs of `t`, in the face that `face_of` gives for
+/// its style. A letter and a mark in two runs each need a glyph, also when they are in one text. A bracket
+/// set right to left needs its own glyph or that of the one that mirrors it ([`MirroredBytes`]).
+pub fn undrawn_in_text(t: &TextObject, face_of: impl Fn(&CharStyle) -> Option<Arc<FontFace>>) -> Vec<char> {
+    let mirrored = MirroredBytes::of(t);
     let mut undrawn = vec![];
-    for Piece { st, text, starts, .. } in shaped_pieces(runs).into_iter().filter(|p| !p.inline) {
+    for Piece { st, text, start, starts, .. } in shaped_pieces(&t.runs).into_iter().filter(|p| !p.inline) {
         match face_of(st) {
-            Some(face) => undrawn.extend(undrawn_in(&face, face.character_map().as_ref(), &text, &starts, st)),
+            Some(face) => {
+                let map = face.character_map();
+                undrawn.extend(undrawn_in(&face, map.as_ref(), &text, &starts, st, |at| mirrored.holds(start + at)));
+            }
             None => undrawn.extend(cased_chars(&text, st)),
         }
     }
@@ -1842,17 +1872,19 @@ pub fn undrawn_in_runs(runs: &[TextRun], face_of: impl Fn(&CharStyle) -> Option<
 }
 
 /// [`undrawn_chars`] of `text`, whose runs after the first start at `starts`, in `face`, whose
-/// character map is `map`.
+/// character map is `map`. `mirrored` says whether a bracket at a byte of `text` is drawn as the one that
+/// mirrors it.
 fn undrawn_in<'a>(
     face: &'a FontFace,
     map: Option<&'a CharacterMap<'_>>,
     text: &'a str,
     starts: &'a [usize],
     st: &'a CharStyle,
+    mirrored: impl Fn(usize) -> bool + 'a,
 ) -> impl Iterator<Item = char> {
     let has = move |c| in_face(map, c);
     text.grapheme_indices(true).flat_map(move |(at, cluster)| {
-        if cluster_chars(cluster, st).all(has) || drawn_by_choice(&[(0..text.len(), st)], at, cluster, face) {
+        if cluster_chars(cluster, st).all(|c| draws(map, c, mirrored(at))) || drawn_by_choice(&[(0..text.len(), st)], at, cluster, face) {
             return vec![];
         }
         let whole = !starts_inside(starts, |s| *s, &(at..at + cluster.len()));
@@ -1911,6 +1943,13 @@ fn in_face(map: Option<&CharacterMap<'_>>, c: char) -> bool {
     map.is_none_or(|m| m.map(c).is_some())
 }
 
+/// Does the face with character map `map` draw `c`, `mirrored` or not? The shaper draws a bracket that is set
+/// right to left with the glyph of the one that mirrors it, so the face needs either of the two. A complex
+/// script that isn't shaped is drawn with the glyphs of its own characters.
+pub(crate) fn draws(map: Option<&CharacterMap<'_>>, c: char, mirrored: bool) -> bool {
+    in_face(map, c) || (mirrored && crate::mirrored_char(c).is_some_and(|mirror| in_face(map, mirror)))
+}
+
 /// Is the grapheme cluster `cluster` made of hidden characters, which a line break isn't, and does
 /// `face` have glyphs for them or hide them ([`crate::coverage::hides`])?
 fn takes_unseen(face: &FontFace, cluster: &str) -> bool {
@@ -1918,19 +1957,22 @@ fn takes_unseen(face: &FontFace, cluster: &str) -> bool {
     cluster.chars().all(|c| crate::coverage::is_hidden(c) && (has(c) || crate::coverage::hides(c, has)))
 }
 
-/// Does shaping `piece` with primary face `face` send a visible character to a fallback face, because
-/// `face` has no glyph for it ([`undrawn_chars`])? White space and format controls
-/// ([`crate::justify::is_format_control`]) show nothing, so they don't count; a combining mark does.
-pub(crate) fn lacks_a_glyph(face: &FontFace, piece: &Piece<'_>) -> bool {
+/// Does shaping `piece`, of a text with the bytes `mirrored`, with primary face `face` send a visible
+/// character to a fallback face, because `face` has no glyph for it ([`undrawn_in_text`])? White space and
+/// format controls ([`crate::justify::is_format_control`]) show nothing, so they don't count; a combining
+/// mark does.
+pub(crate) fn lacks_a_glyph(face: &FontFace, piece: &Piece<'_>, mirrored: &MirroredBytes) -> bool {
     let map = face.character_map();
-    undrawn_in(face, map.as_ref(), &piece.text, &piece.starts, piece.st).any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c))
+    let mut undrawn = undrawn_in(face, map.as_ref(), &piece.text, &piece.starts, piece.st, |at| mirrored.holds(piece.start + at));
+    undrawn.any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c))
 }
 
 /// The face of a grapheme cluster drawn as `drawn` ([`cased_text`]) that the primary face
 /// (character map `pmap`) lacks a character of. The primary face draws it when it has the letters
 /// composed with their marks ([`crate::coverage`]) and the cluster is `whole`, in one run. Otherwise
-/// it is the first fallback face that draws all of it, so that a letter's marks are shaped with it
-/// and attach to it (#4491); when there is none, the face its first character takes on its own.
+/// it is the first fallback face of one of its characters that draws all of it, else any loaded face
+/// that does, so that a letter's marks are shaped with it and attach to it (#4491); when there is
+/// none, the face its first character takes on its own.
 fn cluster_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&CharacterMap<'_>>, drawn: &str, whole: bool) -> Arc<FontFace> {
     let draws = |face: &FontFace, has: &dyn Fn(char) -> bool| crate::coverage::undrawn(drawn, whole, Some(face), has).is_empty();
     if draws(primary, &|c| in_face(pmap, c)) {
@@ -1943,11 +1985,20 @@ fn cluster_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&CharacterMap
     let composes = whole && typed.len() > 1;
     let composed = typed.iter().copied().nfc().filter(|_| composes);
     let others = std::iter::once_with(|| crate::coverage::characters_of_other_fonts(drawn)).filter(|_| composes).flatten();
-    let wanted = typed.iter().copied().chain(composed).chain(others);
+    let candidates = typed.iter().copied().chain(composed).chain(others);
     // Each character and each face is tried once, so that a long run of marks takes linear time.
-    let (mut seen, mut tried) = (HashSet::new(), HashSet::new());
-    let mut faces = wanted.filter(|c| seen.insert(*c)).filter_map(fallback).filter(|face| tried.insert(face.id()));
-    if let Some(face) = faces.find(|face| draws(face, &|c| face.covers(c))) {
+    let mut seen = HashSet::new();
+    let mut wanted = Vec::new();
+    let tried = RefCell::new(HashSet::new());
+    let draws_all = |face: &FontFace| tried.borrow_mut().insert(face.id()) && draws(face, &|c| face.covers(c));
+    if let Some(face) = candidates.filter(|c| seen.insert(*c)).inspect(|&c| wanted.push(c)).filter_map(fallback).find(|face| draws_all(face)) {
+        return face;
+    }
+    // The fonts of the single characters can each have only a part of the cluster while another
+    // loaded font has all of it. Such a font has the cluster's letter in one of its forms.
+    let whole_face = |c| db.loaded_fallback_matching(c, primary.id(), primary.weight, primary.italic, &draws_all);
+    let letters = wanted.into_iter().enumerate().filter(|&(i, c)| typed.len() > 1 && (i == 0 || !is_mark(c)));
+    if let Some(face) = letters.map(|(_, c)| c).find_map(whole_face) {
         return face;
     }
     let own = typed.first().copied().filter(|&c| !in_face(pmap, c)).and_then(fallback);
@@ -2071,6 +2122,7 @@ fn inline_glyph(
         len: range.len().max(1),
         run,
         adv: if adv.is_finite() { adv } else { 0.0 },
+        mark: false,
         tracking: if adv.is_finite() { tracking } else { 0.0 },
         dx: 0.0,
         dy: 0.0,
@@ -2156,7 +2208,7 @@ struct Shaped {
 /// another value, and each of `base` that `own` leaves out, back at the value the shaper has
 /// without it (on for the default features, off for the rest).
 fn ranged_features(base: &[Feature], own: &[Feature], range: Range<usize>, out: &mut Vec<Feature>) {
-    const ON_BY_DEFAULT: [&[u8; 4]; 9] = [b"kern", b"liga", b"clig", b"calt", b"apkn", b"vkrn", b"vapk", b"ccmp", b"locl"];
+    const ON_BY_DEFAULT: [&[u8; 4]; 10] = [b"kern", b"liga", b"clig", b"rlig", b"calt", b"apkn", b"vkrn", b"vapk", b"ccmp", b"locl"];
     for f in own.iter().filter(|f| !base.iter().any(|b| b.tag == f.tag && b.value == f.value)) {
         out.push(feature_over(f.tag, f.value, &range));
     }
@@ -2669,6 +2721,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
         let (mut tracked, mut spacing) = (0.0, 0.0);
         let (mut aki_shift, mut aki_in_adv) = (0.0, 0.0);
         let invisible = ch == SOFT_HYPHEN || ch == '\u{2028}';
+        let mark = adv == 0.0;
         if invisible {
             adv = 0.0;
         } else {
@@ -2701,6 +2754,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             len: end.saturating_sub(cl).max(1),
             run,
             adv,
+            mark,
             tracking: tracked,
             dx,
             dy,
@@ -2896,17 +2950,13 @@ pub(crate) fn painted_box(db: &FontDb, g: &SGlyph) -> Option<kurbo::Rect> {
     if g.inline.is_some() || g.is_soft_hyphen() || g.ch.is_control() || g.ch == '\u{2028}' || crate::justify::is_format_control(g.ch) {
         return None;
     }
-    let image_box = |image: &crate::GlyphImage| image.xf.transform_rect_bbox(image.rect());
-    let b = match db.glyph_colour(&g.face, g.gid, vectorcraft_doc::color::Color::BLACK.into(), None) {
+    let b = match db.colour_content(&g.face, g.gid, vectorcraft_doc::color::Color::BLACK) {
         Some(crate::colr::ColourContent::Art(art)) => art.geometric_bounds(),
-        Some(crate::colr::ColourContent::Image(image)) => Some(image_box(&image)),
-        None => match db.glyph_image(&g.face, g.gid) {
-            Some(image) => Some(image_box(&image)),
-            None => {
-                let outline = db.outline(&g.face, g.gid);
-                (!outline.elements().is_empty()).then(|| outline.bounding_box())
-            }
-        },
+        Some(crate::colr::ColourContent::Image(image)) => Some(image.xf.transform_rect_bbox(image.rect())),
+        None => {
+            let outline = db.outline(&g.face, g.gid);
+            (!outline.elements().is_empty()).then(|| outline.bounding_box())
+        }
     };
     b.filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) && (b.width() > 0.0 || b.height() > 0.0))
 }

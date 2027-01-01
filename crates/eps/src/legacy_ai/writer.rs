@@ -11,12 +11,12 @@ use super::{
     TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
 };
 use super::{
-    CONIC, CONIC_WEDGES, DEEP_ART, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, MIDPOINTS, MIXES_PAST_LIMIT, OMITTED_SYMBOL,
-    PERCEPTUAL_STOPS, RASTER_FX, SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TILES_KNOCK_OUT, TYPE_STROKES,
+    CONIC, CONIC_WEDGES, DEEP_ART, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, MIDPOINTS, MIXES_PAST_LIMIT, PERCEPTUAL_STOPS, RASTER_FX,
+    SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TILES_KNOCK_OUT, TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_run_colors};
-use crate::scene::{PATTERN_TILES, colorized_coverage, joined_page_pieces};
+use crate::scene::{PATTERN_TILES, SYMBOLS_LEFT_OUT, TYPE_GRAPHICS, colorized_coverage, joined_page_pieces};
 use vectorcraft_doc::PatternDef;
 use vectorcraft_doc::open_fills::fills_only_closed;
 use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, TypePieces, TypeStrokes, type_as_outlines};
@@ -123,6 +123,18 @@ fn valid_stroke_width(s: &StrokeLayer) -> bool {
     s.width > 0.0 && s.width.is_finite()
 }
 
+/// How many objects and path points `pieces` hold together.
+fn objects_and_points(pieces: &[Node]) -> usize {
+    let mut held = 0usize;
+    for piece in pieces {
+        piece.walk(&mut |n| {
+            let points: usize = n.path_data().map_or(0, |path| path.subpaths.iter().map(|sub| sub.anchors.len()).sum());
+            held = held.saturating_add(points.saturating_add(1));
+        });
+    }
+    held
+}
+
 /// `st` along a path drawn `k` times larger: its width and dashes with it.
 fn scaled_stroke(st: &StrokeLayer, k: f64) -> StrokeLayer {
     let mut s = st.clone();
@@ -192,6 +204,8 @@ pub(super) struct Writer<'a> {
     locked: bool,
     /// Symbols and live objects being written inside one another.
     pub(super) nest: u32,
+    /// Objects that the symbol instances written held, together ([`Self::symbol_art`]).
+    pub(super) symbol_nodes: u64,
     /// Pattern tiles being written inside one another ([`Self::tiles`]).
     pattern_depth: u32,
     /// What to do with hidden objects.
@@ -258,6 +272,8 @@ pub(super) struct Writer<'a> {
     mixed_ink_ramps: ai_ops::MixedInkRamps,
     /// The brushes that strokes draw with, those of placed files included, once one asks for them.
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in the art of those brushes.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     /// How many more objects and path points of brush art the file may hold.
     pub(super) brush_room: usize,
     /// Objects left to look at for the raster effects warning.
@@ -282,6 +298,7 @@ impl<'a> Writer<'a> {
             written_type: vectorcraft_text::WrittenType::default(),
             locked: false,
             nest: 0,
+            symbol_nodes: 0,
             pattern_depth: 0,
             hidden: o.hidden,
             outline_text: o.outline_text,
@@ -312,6 +329,7 @@ impl<'a> Writer<'a> {
             tile_work: TileWork::default(),
             mixed_ink_ramps: ai_ops::MixedInkRamps::default(),
             brushes: vectorcraft_brush::BrushLookup::default(),
+            brush_effects: Default::default(),
             brush_room: vectorcraft_doc::pattern::MAX_TILE_WORK,
             look_left: vectorcraft_effects::MAX_LOOKED_AT,
             brush_overprints: false,
@@ -500,7 +518,7 @@ impl<'a> Writer<'a> {
     /// Warn when `n` or a fill or stroke of it has a raster effect that draws something: the file holds
     /// `n` without it. The effects of the document's own objects are images by then where they fit, but
     /// those in the art of live objects are not.
-    fn note_raster_effects(&mut self, n: &Node) {
+    pub(super) fn note_raster_effects(&mut self, n: &Node) {
         // Asked until the first warning: it can take the art of brushes.
         if !self.warnings.iter().any(|w| w == RASTER_FX) && self.has_raster_effects(n) {
             self.warn(RASTER_FX);
@@ -667,17 +685,12 @@ impl<'a> Writer<'a> {
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 self.warn(LIVE);
-                let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol) else { return };
-                if self.nest >= MAX_NEST {
-                    self.warn(DEEP_ART);
-                } else if let Some(mut art) = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf) {
+                if let Some(mut art) = self.symbol_art(n, symbol, *xf) {
                     art.visible = true;
                     self.mark_expanded(n, &mut art);
                     self.nest += 1;
                     self.node(&art, locked);
                     self.nest -= 1;
-                } else {
-                    self.warn(OMITTED_SYMBOL);
                 }
             }
             NodeKind::Blend { .. }
@@ -709,6 +722,34 @@ impl<'a> Writer<'a> {
             // Ruler guides are kept in the document's native copy only.
             NodeKind::RulerGuide { .. } => {}
         }
+    }
+
+    /// The art of `n`, an instance of `symbol` placed by `xf`, within the objects that the symbol
+    /// instances of the file may hold together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]). `None`, with a
+    /// warning, past that and past [`MAX_NEST`]. An instance that does not fit takes nothing from what
+    /// the later ones have left.
+    fn symbol_art(&mut self, n: &Node, symbol: &str, xf: Affine) -> Option<Node> {
+        let doc = self.doc;
+        if self.symbol_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES {
+            self.warn(SYMBOLS_LEFT_OUT);
+            return None;
+        }
+        let sym = doc.symbols.iter().find(|s| s.name == symbol)?;
+        if self.nest >= MAX_NEST {
+            self.warn(DEEP_ART);
+            return None;
+        }
+        let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+        let most = doc.symbol_slice_map(symbol, xf).map_or_else(|| art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
+        let placed = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
+            let placed = doc.place_symbol_art(symbol, &art, xf);
+            let count = placed.as_ref().map_or(0, |a| a.count_with_masks() as u64);
+            (placed, count)
+        });
+        if placed.is_none() {
+            self.warn(SYMBOLS_LEFT_OUT);
+        }
+        placed.flatten()
     }
 
     /// Make `art`, which `n` is written as, overprint where `n` is in the art of an overprinting brush
@@ -977,7 +1018,7 @@ impl<'a> Writer<'a> {
     /// Stroke `s` of `path` as a group of the art its brush draws. False, with nothing written, when
     /// its library has no such brush, inside too many symbols and live objects for all of the art, and when
     /// the art has more than the file has room for ([`Self::brush_room`]). The symbols and live objects in it
-    /// count as the art they are written as.
+    /// count as the art they are written as, and so do the live effects.
     fn brush_art(&mut self, path: &PathData, s: &StrokeLayer) -> bool {
         if self.brush_room == 0 || s.brush.is_none() || self.nest >= MAX_NEST {
             return false;
@@ -985,26 +1026,30 @@ impl<'a> Writer<'a> {
         let Some((brush, s)) = self.brushes.resolved_stroke(self.doc, s) else { return false };
         // The budget includes one extra unit so the writer detects when the art exceeds the limit.
         let mut left = self.brush_room.saturating_add(1);
-        let mut pieces = vectorcraft_brush::stroke_pieces_within(self.doc, &brush, &path.to_bezpath(), &s, &mut left);
+        let pieces = vectorcraft_brush::stroke_pieces_within(self.doc, &brush, &path.to_bezpath(), &s, &mut left);
         // Brushes with their own art count pieces as they generate them.
         if !brush.has_art() {
-            for piece in &pieces {
-                piece.walk(&mut |n| {
-                    let points: usize = n.path_data().map_or(0, |path| path.subpaths.iter().map(|sub| sub.anchors.len()).sum());
-                    left = left.saturating_sub(points.saturating_add(1));
-                });
-            }
+            left = left.saturating_sub(objects_and_points(&pieces));
         }
         if left == 0 {
             return false;
         }
+        // Art that there is no room for takes nothing off what the effects in other strokes' art may make.
+        let measured = self.brush_effects.measure(self.doc, pieces.clone());
+        left = left.saturating_sub(objects_and_points(&measured).saturating_sub(objects_and_points(&pieces)));
+        if left == 0 {
+            return false;
+        }
+        let measured: Vec<Arc<Node>> = measured.into_iter().map(Arc::new).collect();
+        let Some(room) = self.room_after_expanding(&measured, left - 1) else { return false };
+        drop(measured);
+        self.brush_room = room;
+        let mut pieces = self.brush_effects.bake(self.doc, pieces);
         let overprints = s.overprint && s.blend == BlendMode::Normal;
         if overprints {
             pieces.iter_mut().for_each(vectorcraft_brush::mark_brush_overprints);
         }
         let pieces: Vec<Arc<Node>> = pieces.into_iter().map(Arc::new).collect();
-        let Some(room) = self.room_after_expanding(&pieces, left - 1) else { return false };
-        self.brush_room = room;
         let outer = std::mem::replace(&mut self.brush_overprints, overprints);
         self.nest += 1;
         self.group(&pieces, false, self.locked);
@@ -1173,14 +1218,17 @@ impl<'a> Writer<'a> {
             type_strokes: TypeStrokes::Outlined,
             conic_wedges: CONIC_WEDGES,
             diamond_quadrants: true,
+            inline_depth: vectorcraft_doc::MAX_INLINE_DEPTH,
             ..TileWriter::default()
         }
         .drawn_under(placed);
         let doc = self.doc;
-        let brushes = &self.brushes;
+        let (brushes, effects) = (&self.brushes, &self.brush_effects);
         let mut brush_art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let ((brush, st), path) = (brushes.resolved_stroke(doc, st)?, path?);
-            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, &st, left))
+            let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, &st, left);
+            // Pieces that already hold too much are measured as they are.
+            Some(if *left == 0 { pieces } else { effects.measure(doc, pieces) })
         };
         work.reserve_typed(doc, def, count, writer, &mut brush_art, &mut |n, t| {
             if writable(doc, t) { n.type_path_shape().map(TypePieces::from) } else { type_as_outlines(n, t, writer.type_strokes) }
@@ -1617,7 +1665,7 @@ impl<'a> Writer<'a> {
                 self.warn(ROTATED_TYPE);
             }
         }
-        self.outlines(t);
+        self.outlines(n, t);
     }
 
     /// A text object (§15): `type To`, the text path (`a b c d tx ty startPt Tp`, an area's frame
@@ -1861,10 +1909,11 @@ impl<'a> Writer<'a> {
     /// `XL` where Standard Vertical Roman Alignment, Tate-chu-yoko or the language changes (a language
     /// without a number is written as the default one). A text object with the alignment mark on
     /// some characters also writes `1 TV` before characters without it that come first.
-    /// When `japanese` is true, `font` ([`font_of`]) is set in its Japanese form.
+    /// When `japanese` is true, `font` ([`font_of`]) is set in its Japanese form. A fill or stroke at
+    /// opacity 0 draws nothing and is left out.
     fn char_style(&mut self, st: &CharStyle, p: &ParaStyle, font: &(String, bool, f64, f64), japanese: bool, needs_initial_roman: bool) {
-        let fill = !st.fill.is_none();
-        let stroke = st.has_stroke();
+        let fill = !st.fill.is_none() && st.fill_opacity > 0.0;
+        let stroke = st.has_stroke() && st.stroke_opacity > 0.0;
         let render = match (fill, stroke) {
             (true, false) => 0,
             (false, true) => 1,
@@ -1989,10 +2038,13 @@ impl<'a> Writer<'a> {
     }
 
     /// Type as its glyphs' outlines with their underline and strikethrough bars: a group of the
-    /// paths of each run ([`Self::run_art`]) over the run's color glyphs.
-    fn outlines(&mut self, t: &TextObject) {
+    /// paths of each run ([`Self::run_art`]) over the run's color glyphs, then the art of the inline
+    /// graphics over the characters ([`Self::inline_graphics`]). `n` is the object that holds `t`.
+    fn outlines(&mut self, n: &Node, t: &TextObject) {
+        let resolved = self.doc.inline_resolved(t);
+        let t = &*resolved;
         let db = vectorcraft_text::FontDb::global();
-        let layout = vectorcraft_text::layout(db, t);
+        let layout = vectorcraft_text::laid_out(t);
         let carried = carried_styles(t);
         self.written_type.note_outlined(db, t, &layout, &|_| true, &|st| carries(&carried, st));
         let bars = vectorcraft_text::decorations(&layout, db, t);
@@ -2032,7 +2084,30 @@ impl<'a> Writer<'a> {
                 self.run_art(PathData::from_bezpath(outlined.stroke()), &stroke, layout.bounds, t.xf);
             }
         }
+        self.inline_graphics(n);
         self.line("U");
+    }
+
+    /// The art of the symbols that type `n` shows as inline graphics, where the type places it
+    /// ([`vectorcraft_effects::inline_graphics_art`]). When a limit leaves some of it out, none of the
+    /// graphics of `n` are written, with a warning.
+    fn inline_graphics(&mut self, n: &Node) {
+        if vectorcraft_effects::inline_symbols(n).next().is_none() {
+            return;
+        }
+        let Some(graphics) = vectorcraft_effects::inline_graphics_art(self.doc, n) else {
+            self.warn(TYPE_GRAPHICS);
+            return;
+        };
+        let locked = self.locked;
+        for mut art in graphics {
+            self.warn(LIVE);
+            if self.brush_overprints {
+                vectorcraft_brush::mark_brush_overprints(&mut art);
+            }
+            self.node(&art, locked);
+        }
+        self.lock(locked);
     }
 
     // ---------- images ----------

@@ -31,7 +31,9 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::is_format_control;
 
+use super::super::super::glyph_list::{letter_named, names_nothing};
 use super::super::super::predefined_cmap::{self, CMapCodes, composite_font};
+use super::super::super::text::UNREAD_NAMES;
 use super::super::obj::V;
 use super::art::path_data;
 use super::containers::{FRAME_TRANSPARENCY, close, keep_frame_transparency, look_of};
@@ -63,12 +65,12 @@ pub const HYPHENATION_LANGUAGES: [&str; 11] = ["en-GB", "fr", "de", "es", "nl", 
 /// run and into the frames of its linked areas after the first. The runs, paragraphs and frames past
 /// it take the default stops, with a warning.
 pub const MAX_STORY_TABS: usize = 1 << 20;
-/// The warning when [`MAX_STORY_TABS`] leaves tab stops out.
-const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
+/// The warning when [`MAX_TABS`] or [`MAX_STORY_TABS`] leaves tab stops out.
+pub(super) const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
 /// A pattern on the frame or path of type that isn't read: that fill or stroke is left out.
-const TYPE_PATH_PATTERN_LEFT_OUT: &str = "pattern fills on the frame or path of type were left out";
+pub(super) const TYPE_PATH_PATTERN_LEFT_OUT: &str = "pattern fills on the frame or path of type were left out";
 /// Characters are filled or stroked with a pattern that isn't read: that fill or stroke is black.
-const TYPE_PATTERN_BLACK: &str = "type painted with a pattern that couldn't be read opens in black";
+pub(super) const TYPE_PATTERN_BLACK: &str = "type painted with a pattern that couldn't be read opens in black";
 /// Most values read before one operator in a re-encoding section.
 const MAX_ENCODING_VALUES: usize = 1024;
 /// Most text paths read in one text object (its linked areas); the frames of others are left out,
@@ -79,7 +81,7 @@ const MAX_TEXT_PATHS: usize = 4096;
 /// warning.
 const MAX_THREAD_WORK: usize = MAX_CHARS;
 /// The warning when [`MAX_TEXT_PATHS`] or [`MAX_THREAD_WORK`] leaves frames of linked areas out.
-const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits were left out";
+pub(super) const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits were left out";
 /// The warning when type set in a mask rendering mode can't be a clipping path, or not of all the
 /// file clips with it: area type in wraparound text after another one in the same container
 /// ([`Reader::end_wraparound`]), type in a compound path past the reader's limits ([`Reader::type_shape`]),
@@ -117,17 +119,18 @@ const MAX_HORIZONTAL_BLOCKS: usize = 1 << 16;
 /// VectorCraft's own limit.
 const MAX_STYLES: usize = MAX_CHARS * 64;
 /// The warning when [`MAX_STYLES`] leaves part of a run's style out ([`TypeTotals::kept`]).
-const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links of type past VectorCraft's limits were left out";
+pub(super) const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links of type past VectorCraft's limits were left out";
 /// The warning when `Tv` changes inside a text object and a horizontal block of it doesn't open as
 /// Tate-chu-yoko: the object keeps the direction of its first character.
-const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
+pub(super) const DIRECTION_CHANGE_LEFT_OUT: &str =
+    "type that changes writing direction inside a text object opens in the direction of its first character";
 
 /// The notes for text that a definition keeps with reduced attributes or without its last characters.
 pub(super) const DEFINITION_TEXT_NOTES: [&str; 4] = [FONT_NAMES_CUT, TABS_LEFT_OUT, STYLES_LEFT_OUT, TYPE_CUT];
 /// The warning when visible East Asian type is read while a line breaking value (`TG`) is set.
-const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type was left out";
+pub(super) const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type was left out";
 /// The warning when a visible text object has characters set with Japanese layout rules (`Xu`, `Tu`) on.
-const JAPANESE_LAYOUT_LEFT_OUT: &str = "the Japanese layout rules of legacy type were left out";
+pub(super) const JAPANESE_LAYOUT_LEFT_OUT: &str = "the Japanese layout rules of legacy type were left out";
 /// The warning when the transparency (`Xy`) changes between the painted characters of a visible text object.
 const TRANSPARENCY_CHANGE_LEFT_OUT: &str = "type whose transparency changes inside a text object opens with that of its first characters";
 /// The manual kerning range `text.setRangeStyle` takes, in 1/1000 em.
@@ -180,9 +183,9 @@ struct PendingBreak {
     vertical: bool,
     /// [`TypeState::japanese_layout`] at the break.
     japanese_layout: bool,
-    /// The attributes and [`TypeState::tabs_version`] of the empty paragraph the break ends, when
-    /// it ends one that no character started.
-    para: Option<(ParaStyle, u64)>,
+    /// The attributes, [`TypeState::tabs_version`] and [`TypeState::tabs_cut`] of the empty paragraph
+    /// the break ends, when it ends one that no character started.
+    para: Option<(ParaStyle, u64, bool)>,
 }
 
 /// A text object being read.
@@ -207,7 +210,7 @@ pub(super) struct LegacyText {
     paras: Vec<ParaRun>,
     /// The tab stops that the runs in `paras` hold.
     tab_stops: usize,
-    /// [`MAX_STORY_TABS`] left tab stops out.
+    /// [`MAX_TABS`] or [`MAX_STORY_TABS`] left tab stops out.
     tabs_left_out: bool,
     /// The current paragraph's attributes are in `paras`.
     para_taken: bool,
@@ -222,6 +225,9 @@ pub(super) struct LegacyText {
     rotation_set: bool,
     /// Characters were read by a stand-in for their CMap ([`TypeState::near_cmap`]).
     near_cmap: bool,
+    /// Characters were read by their codes, as their glyph names say no letter
+    /// ([`TypeState::has_unread_name`]).
+    unread_name: bool,
     /// Characters were left out, as their CMap can't be read ([`TypeState::unread_cmap`]).
     unread_cmap: bool,
     /// Characters were left out so, or past [`MAX_CHARS`], in any rendering mode: the letters that stay aren't the whole
@@ -254,7 +260,9 @@ impl LegacyText {
     /// A paragraph starts, with the attributes `para` at [`TypeState::tabs_version`]
     /// `tabs_version`. When they are those of the paragraph before it, it joins that paragraph's
     /// run; else a new run starts, with the tab stops that [`MAX_STORY_TABS`] leaves room for.
-    fn begin_para(&mut self, para: &mut ParaStyle, tabs_version: u64) {
+    /// `tabs_cut`: the tab definition of `para` has more stops than it keeps ([`TypeState::tabs_cut`]).
+    fn begin_para(&mut self, para: &mut ParaStyle, tabs_version: u64, tabs_cut: bool) {
+        self.tabs_left_out |= tabs_cut;
         if let Some(run) = self.paras.last_mut() {
             // No tab definition since the run's last paragraph started: the stops are the same.
             let same = if run.tabs_version == tabs_version { same_but_tabs(&mut run.style, para) } else { run.style == *para };
@@ -838,6 +846,45 @@ fn each_paragraph(runs: Vec<ParaRun>, copied: &mut usize, left_out: &mut bool) -
     each
 }
 
+/// What the encoding of a font says of one code.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum NamedCode {
+    /// It gives the code no name.
+    #[default]
+    Unnamed,
+    /// Its glyph name stands for a code that shows nothing (such as `.notdef` or `controlHT`).
+    Empty,
+    /// The letter its glyph name says.
+    Letter(char),
+    /// Its glyph name says no letter ([`letter_named`]).
+    Unread,
+    /// It gives the code no name, but has names after a number that is no code, one of which can be its own.
+    LeftOut,
+}
+
+impl NamedCode {
+    /// Glyph name `name` at code `code`, read as in Windows-1252, else as [`letter_named`] has it.
+    fn of(code: u8, name: &str) -> Self {
+        match latin::glyph(code, name).or_else(|| letter_named(code, name)) {
+            Some(c) => Self::Letter(c),
+            None if names_nothing(name) => Self::Empty,
+            None => Self::Unread,
+        }
+    }
+
+    /// Return the letter named by the code.
+    fn letter(self) -> Option<char> {
+        if let Self::Letter(c) = self { Some(c) } else { None }
+    }
+}
+
+/// What `encodings` say of code `b`: the first letter or unread name, skipping names like `.notdef`.
+fn named_code(encodings: &[&[NamedCode]], b: u8) -> NamedCode {
+    let said = |b: u8| encodings.iter().filter_map(move |names| names.get(usize::from(b)).copied());
+    let named = said(b).find(|n| matches!(n, NamedCode::Letter(_) | NamedCode::Unread));
+    named.or_else(|| said(b).find(|n| *n == NamedCode::LeftOut)).unwrap_or_default()
+}
+
 /// The modal type attributes of the legacy format, which last from one text object to the next.
 #[derive(Debug)]
 pub(super) struct TypeState {
@@ -846,6 +893,8 @@ pub(super) struct TypeState {
     /// How many tab definitions set `para`'s tab stops: paragraphs that start at the same count
     /// start with the same stops.
     tabs_version: u64,
+    /// The tab definition that set `para`'s tab stops has more than [`MAX_TABS`].
+    tabs_cut: bool,
     /// The active font's name is cut short.
     font_name_cut: bool,
     /// `Tr`.
@@ -865,13 +914,13 @@ pub(super) struct TypeState {
     line_breaking: bool,
     /// Japanese layout rules (`Xu`, `Tu`) are on: VectorCraft has no setting for them.
     japanese_layout: bool,
-    /// The encoding strings are in, by code (`TE`); None where it says nothing.
-    encoding: Vec<Option<char>>,
+    /// The encoding strings are in, by code (`TE`).
+    encoding: Vec<NamedCode>,
     /// Re-encoded fonts' original names (`%AI3_BeginEncoding: _new old`, or `TZ`'s).
     fonts: Vec<(String, FontName)>,
     /// Re-encoded fonts' own encodings (`TZ`), by the new font's name: what its encoding pairs
-    /// change, by code (None where they say nothing), and whether `TE`'s encoding applies to it.
-    font_encodings: Vec<(String, Vec<Option<char>>, bool)>,
+    /// change, by code, and whether `TE`'s encoding applies to it.
+    font_encodings: Vec<(String, Vec<NamedCode>, bool)>,
     /// The new fonts' names whose `TZ` gives encoding pairs, which no composite font has.
     paired_fonts: Vec<String>,
     /// The font `Tf` set last, as the file names it.
@@ -890,6 +939,8 @@ pub(super) struct TypeState {
     cmaps: Vec<(String, Option<Arc<CMapCodes>>)>,
     /// Between `Xb` and `XB`: the tab stops of the tab definition read so far.
     tabs: Option<Vec<TabStop>>,
+    /// That definition has more than [`MAX_TABS`] stops.
+    tabs_past_limit: bool,
     chars: usize,
     /// The horizontal blocks marked and the bytes of the styles in the text objects read so far,
     /// those of the definitions the file holds included ([`Reader::lend_budgets`]).
@@ -902,6 +953,7 @@ impl Default for TypeState {
             style: CharStyle::default(),
             para: ParaStyle::default(),
             tabs_version: 0,
+            tabs_cut: false,
             render: 0,
             vertical: false,
             upright_roman: None,
@@ -909,7 +961,7 @@ impl Default for TypeState {
             kumi_recorded: false,
             line_breaking: false,
             japanese_layout: false,
-            encoding: vec![None; 256],
+            encoding: vec![NamedCode::Unnamed; 256],
             fonts: vec![],
             font_encodings: vec![],
             paired_fonts: vec![],
@@ -921,6 +973,7 @@ impl Default for TypeState {
             multibyte: None,
             cmaps: vec![],
             tabs: None,
+            tabs_past_limit: false,
             chars: 0,
             totals: TypeTotals::default(),
         }
@@ -1003,20 +1056,42 @@ impl TypeState {
                 return text.replace('\r', "\n");
             }
         }
-        let own = self.font.as_ref().and_then(|f| self.font_encodings.iter().find(|(n, _, _)| n == f));
-        let (own, te) = own.map_or((None, true), |(_, e, te)| (Some(e.as_slice()), *te));
+        let encodings = self.encodings();
         bytes
             .iter()
             .map(|&b| {
                 if b == b'\r' {
                     return '\n';
                 }
-                own.and_then(|e| e.get(usize::from(b)).copied().flatten())
-                    .or_else(|| if te { self.encoding.get(usize::from(b)).copied().flatten() } else { None })
-                    // A 0x03 that no encoding names is a forced line break.
-                    .unwrap_or_else(|| if b == 3 { '\u{2028}' } else { latin::decode(b) })
+                let named = named_code(&encodings, b).letter();
+                // A 0x03 that no encoding names is a forced line break.
+                named.unwrap_or_else(|| if b == 3 { '\u{2028}' } else { latin::decode(b) })
             })
             .collect()
+    }
+
+    /// The encodings of strings in the current font, by code: the font's own (`TZ`), then `TE`'s; empty
+    /// for one that doesn't apply.
+    fn encodings(&self) -> [&[NamedCode]; 2] {
+        let own = self.font.as_ref().and_then(|f| self.font_encodings.iter().find(|(n, _, _)| n == f));
+        match own {
+            Some((_, names, true)) => [names, &self.encoding],
+            Some((_, names, false)) => [names, &[]],
+            None => [&[], &self.encoding],
+        }
+    }
+
+    /// Does string `bytes`, in the current font, show a code whose glyph name says no letter, or one that may
+    /// have a name that was left out ([`Self::decode`] gives another letter for it)?
+    fn has_unread_name(&self, bytes: &[u8]) -> bool {
+        if self.cmap.is_some() || self.multibyte.is_some() {
+            return false;
+        }
+        let encodings = self.encodings();
+        bytes.iter().filter(|b| **b != b'\r').any(|&b| match named_code(&encodings, b) {
+            NamedCode::Unread | NamedCode::LeftOut => true,
+            NamedCode::Unnamed | NamedCode::Empty | NamedCode::Letter(_) => false,
+        })
     }
 
     /// How strings in a font with predefined CMap `cmap` decode; `None` when the CMap can't be read.
@@ -1108,16 +1183,27 @@ fn chinese_font_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
     }
 }
 
-/// Encoding pairs (§3.3.1): codes, each followed by the glyph names from it on, into `table`.
-fn encoding_pairs(table: &mut [Option<char>], vals: &[V]) {
+/// Encoding pairs (§3.3.1): codes, each followed by the glyph names from it on, into `table`
+/// ([`NamedCode::of`]). Names after a number that is no code are left out: the codes that no pair names are
+/// then [`NamedCode::LeftOut`], unless the number is a whole one past the last code. Did they give any code
+/// a name?
+fn encoding_pairs(table: &mut [NamedCode], vals: &[V]) -> bool {
     let mut code: Option<usize> = None;
+    let (mut no_code, mut left_out) = (false, false);
+    let mut named = false;
     for v in vals {
         match v {
-            V::Num(n) if n.is_finite() && (0.0..256.0).contains(n) => code = Some(*n as usize),
+            V::Num(n) => {
+                let whole = *n >= 0.0 && n.fract() == 0.0;
+                code = (whole && *n < 256.0).then_some(*n as usize);
+                no_code = !whole;
+            }
             V::Name(name) => {
+                left_out |= no_code;
                 if let Some(c) = code {
                     if let (Some(slot), Ok(b)) = (table.get_mut(c), u8::try_from(c)) {
-                        *slot = latin::glyph(b, name);
+                        *slot = NamedCode::of(b, name);
+                        named = true;
                     }
                     code = Some(c + 1);
                 }
@@ -1125,6 +1211,11 @@ fn encoding_pairs(table: &mut [Option<char>], vals: &[V]) {
             _ => {}
         }
     }
+    if left_out {
+        let unnamed = table.iter_mut().filter(|slot| **slot == NamedCode::Unnamed);
+        unnamed.for_each(|slot| *slot = NamedCode::LeftOut);
+    }
+    named
 }
 
 /// An operator's `N` operands, the last `N` values before it, when each is a finite number.
@@ -1194,9 +1285,8 @@ impl Reader<'_> {
         // The pairs start after the `[` that opens them.
         let pairs = vals.get(..new_at).unwrap_or_default();
         let pairs = pairs.iter().rposition(|v| matches!(v, V::Mark)).map_or(pairs, |m| pairs.get(m + 1..).unwrap_or_default());
-        let mut table = vec![None; 256];
-        encoding_pairs(&mut table, pairs);
-        if pairs.iter().any(|v| matches!(v, V::Name(_))) {
+        let mut table = vec![NamedCode::Unnamed; 256];
+        if encoding_pairs(&mut table, pairs) {
             st.paired_fonts.push(new.to_string());
         }
         st.font_encodings.push((new.into_owned(), table, te));
@@ -1571,11 +1661,12 @@ impl Reader<'_> {
             // the default stops. The dot-leader distance, the count and the two reserved operands are
             // not read. A description whose type is not 1 to 4 (left, center, right, decimal) or
             // whose position is not a number from 0 to [`MAX_TAB_POSITION`] is skipped, and so is one
-            // outside a tab definition or past the first [`MAX_TABS`] of one. A text object's `To`
-            // ends a definition that an earlier object left open.
-            "Xb" => st.tabs = Some(vec![]),
+            // outside a tab definition or past the first [`MAX_TABS`] of one, which type and paragraphs set
+            // with that definition have a warning for. A text object's `To` ends a definition that an earlier
+            // object left open.
+            "Xb" => (st.tabs, st.tabs_past_limit) = (Some(vec![]), false),
             "Xe" => {
-                let Some(tabs) = st.tabs.as_mut().filter(|t| t.len() < MAX_TABS) else { return };
+                let Some(tabs) = st.tabs.as_mut() else { return };
                 let Some([kind, position]) = nums::<2>(vals) else { return };
                 let align = match kind {
                     1.0 => TabAlign::Left,
@@ -1584,7 +1675,12 @@ impl Reader<'_> {
                     4.0 => TabAlign::Decimal,
                     _ => return,
                 };
-                if (0.0..=MAX_TAB_POSITION).contains(&position) {
+                if !(0.0..=MAX_TAB_POSITION).contains(&position) {
+                    return;
+                }
+                if tabs.len() >= MAX_TABS {
+                    st.tabs_past_limit = true;
+                } else {
                     tabs.push(TabStop { position, align, leader: String::new(), align_on: '.' });
                 }
             }
@@ -1593,6 +1689,7 @@ impl Reader<'_> {
                     tabs.sort_by(|a, b| a.position.total_cmp(&b.position));
                     tabs.dedup_by(|a, b| (a.position - b.position).abs() < 1e-6);
                     st.para.tabs = tabs;
+                    st.tabs_cut = st.tabs_past_limit;
                     st.tabs_version = st.tabs_version.wrapping_add(1);
                 }
             }
@@ -1620,6 +1717,7 @@ impl Reader<'_> {
         let Some(t) = self.text.as_mut() else { return };
         // Control codes are the same characters in the stand-in.
         t.near_cmap |= self.type_state.near_cmap && bytes.iter().any(|b| !b.is_ascii_control());
+        t.unread_name |= self.type_state.unread_cmap.is_none() && self.type_state.has_unread_name(&bytes);
         let decoded = match &self.type_state.unread_cmap {
             Some(cmap) => {
                 let (text, left_out) = predefined_cmap::unread_text(cmap, &bytes);
@@ -1688,7 +1786,7 @@ impl Reader<'_> {
         // Overflow text ending the story with a paragraph break (`(\r) TX`) adds no paragraph.
         if overflow && decoded == "\n" {
             if t.pending_break.is_none() {
-                let para = (!t.para_taken).then(|| (st.para.clone(), st.tabs_version));
+                let para = (!t.para_taken).then(|| (st.para.clone(), st.tabs_version, st.tabs_cut));
                 t.pending_break = Some(PendingBreak { vertical: st.vertical, japanese_layout: st.japanese_layout, para });
             }
             return;
@@ -1702,6 +1800,7 @@ impl Reader<'_> {
         let decoded: String = decoded.chars().take(room).collect();
         st.chars += breaks + decoded.chars().count();
         t.uses_cut_font_name |= st.font_name_cut;
+        t.tabs_left_out |= st.tabs_cut;
         // A break read before these characters keeps the direction, layout rules and paragraph
         // attributes it was read with, and is the story's first character when nothing came before it.
         let brk = t.pending_break.take();
@@ -1752,8 +1851,8 @@ impl Reader<'_> {
         (style.overprint_fill, style.overprint_stroke) = (gs.overprint_fill, gs.overprint_stroke);
         let mut text = String::new();
         if let Some(brk) = brk {
-            if let Some((mut para, tabs_version)) = brk.para {
-                t.begin_para(&mut para, tabs_version);
+            if let Some((mut para, tabs_version, tabs_cut)) = brk.para {
+                t.begin_para(&mut para, tabs_version, tabs_cut);
             }
             text.push('\n');
             t.para_taken = false;
@@ -1762,13 +1861,13 @@ impl Reader<'_> {
         let at = text.len();
         for c in decoded.chars() {
             if c != '\n' && !t.para_taken {
-                t.begin_para(&mut st.para, st.tabs_version);
+                t.begin_para(&mut st.para, st.tabs_version, st.tabs_cut);
                 t.para_taken = true;
             }
             text.push(c);
             if c == '\n' {
                 if !t.para_taken {
-                    t.begin_para(&mut st.para, st.tabs_version);
+                    t.begin_para(&mut st.para, st.tabs_version, st.tabs_cut);
                 }
                 t.para_taken = false;
             }
@@ -1880,9 +1979,6 @@ impl Reader<'_> {
             })
             .collect();
         let areas_left_out = t.kind == 1 && (t.past_limit || all_areas > placed.len());
-        if areas_left_out {
-            self.warn(LINKED_AREAS_LEFT_OUT);
-        }
         let (vertical, direction_left_out) = settle_direction(&mut t.runs, &t.directions, &mut self.type_state.totals);
         // Horizontal type set before the file's first `TV` has no mark for upright Roman characters.
         if !vertical && !t.rotation_set {
@@ -1890,17 +1986,17 @@ impl Reader<'_> {
                 run.style.standard_vertical_roman = false;
             }
         }
-        if direction_left_out {
-            self.warn(DIRECTION_CHANGE_LEFT_OUT);
-        }
         if shows {
             let line_breaking = self.type_state.line_breaking
                 && t.runs.iter().any(|run| (t.clips || run_paints(run)) && run.text.chars().any(vectorcraft_text::is_east_asian_character));
             let notes = [
+                (areas_left_out, LINKED_AREAS_LEFT_OUT),
+                (direction_left_out, DIRECTION_CHANGE_LEFT_OUT),
                 (line_breaking, LINE_BREAKING_LEFT_OUT),
                 (t.japanese_layout, JAPANESE_LAYOUT_LEFT_OUT),
                 (t.transparency_changes, TRANSPARENCY_CHANGE_LEFT_OUT),
                 (frame_differs, FRAME_TRANSPARENCY),
+                (t.unread_name, UNREAD_NAMES),
             ];
             for (_, note) in notes.into_iter().filter(|(applies, _)| *applies) {
                 self.warn_once_shown(note);
@@ -1913,8 +2009,8 @@ impl Reader<'_> {
         // started: it takes the attributes in force at the overflow break that ends it, else here.
         if !t.para_taken {
             match t.pending_break.take().and_then(|b| b.para) {
-                Some((mut para, tabs_version)) => t.begin_para(&mut para, tabs_version),
-                None => t.begin_para(&mut self.type_state.para, self.type_state.tabs_version),
+                Some((mut para, tabs_version, tabs_cut)) => t.begin_para(&mut para, tabs_version, tabs_cut),
+                None => t.begin_para(&mut self.type_state.para, self.type_state.tabs_version, self.type_state.tabs_cut),
             }
         }
         let mut paras = std::mem::take(&mut t.paras);
@@ -1961,8 +2057,8 @@ impl Reader<'_> {
             nodes.push((node, unread));
         }
         let notes = [(t.tabs_left_out, TABS_LEFT_OUT), (t.styles_left_out, STYLES_LEFT_OUT), (t.uses_cut_font_name, FONT_NAMES_CUT)];
-        for (_, note) in notes.into_iter().filter(|(applies, _)| *applies) {
-            self.warn(note);
+        for (_, note) in notes.into_iter().filter(|(applies, _)| *applies && shows) {
+            self.warn_once_shown(note);
         }
         let frames: Vec<NodeId> = nodes.iter().map(|(n, _)| n.id).collect();
         self.no_linked_type_in_tile(frames.len() > 1 || areas_left_out);
