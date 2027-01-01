@@ -1623,7 +1623,9 @@ impl<'a> Writer<'a> {
 
     /// Type: a text object when the format can hold it as text, else its outlines (type with
     /// rotated characters among them, which keeps their rotation). The node supplies the type
-    /// path and excludes its paint when the text is attached to perspective.
+    /// path and excludes its paint when the text is attached to perspective. A text object holds a story
+    /// of its own, so a frame of threaded type is written in one as type that shows the same without the
+    /// frames before it ([`vectorcraft_text::thread::alone`]). Its outlines are those of the frame.
     fn text(&mut self, n: &Node, t: &TextObject) {
         // Type too small for that in its own space is written in a tile whose placement enlarges it to
         // a scale that the four decimals of a text object's matrix hold.
@@ -1636,7 +1638,9 @@ impl<'a> Writer<'a> {
         if t.dynamic_text && !matches!(t.kind, TextKind::Point) {
             self.warn(DYNAMIC_TEXT);
         }
-        let as_text = !self.outline_text && writable(self.doc, t);
+        let alone = if self.outline_text { None } else { vectorcraft_text::thread::alone(vectorcraft_text::FontDb::global(), t) };
+        let own = alone.as_ref().unwrap_or(t);
+        let as_text = !self.outline_text && writable(self.doc, own);
         // The type path's own fills and strokes, behind the characters: painted on the text
         // object's frame or path when it holds them there, else as a path object of their own.
         let frame = n.type_path_shape();
@@ -1654,11 +1658,11 @@ impl<'a> Writer<'a> {
         }
         if !self.outline_text {
             if as_text {
-                let carried = carried_styles(t);
-                self.written_type.note_live(vectorcraft_text::FontDb::global(), t, &|st| carries(&carried, st));
-                return self.text_object(t, frame.is_some());
+                let carried = carried_styles(own);
+                self.written_type.note_live(vectorcraft_text::FontDb::global(), own, &|st| carries(&carried, st));
+                return self.text_object(own, frame.is_some());
             }
-            if !holds_as_text(t) {
+            if !holds_as_text(own) {
                 self.warn(TYPE);
             }
             if rotated(t) {

@@ -8047,16 +8047,22 @@ fn placed_pages_of_one_file_keep_images_of_their_own() {
     assert!(keys.iter().all(|k| r.doc.images.contains_key(k)) && r.doc.images.len() == 2, "{keys:?}");
 }
 
-/// A placed file's preview has straight alpha in the data of the app the format comes from, and colors
-/// multiplied by their alpha in other data.
+/// A placed file's preview has straight alpha in the data of the app the format comes from and in
+/// VectorCraft's whose header says so, and colors multiplied by their alpha in other data.
 #[test]
 fn a_placed_files_preview_keeps_the_colors_of_its_translucent_pixels() {
+    use crate::ai_editing::{CREATOR_TEXT, STRAIGHT_PREVIEWS};
+
     let preview = [&b"2 1 8 32 17 "[..], &[128, 30, 60, 120, 9, 59, 118, 194]].concat();
     let data = placed(true, "[5 0 0 -5 0 200]", "a.png", Some(&preview), "");
     let at = data.windows(15).position(|w| w == b"%%Creator: test").unwrap();
+    let own = format!("%%Creator: {CREATOR_TEXT}");
+    let (straight, multiplied) = ([[30, 60, 120, 128], [59, 118, 194, 9]], [[59, 119, 239, 128], [255, 255, 255, 9]]);
     for (creator, want) in [
-        ("%%Creator: Adobe Illustrator(R) 24.0", [[30, 60, 120, 128], [59, 118, 194, 9]]),
-        ("%%Creator: test", [[59, 119, 239, 128], [255, 255, 255, 9]]),
+        ("%%Creator: Adobe Illustrator(R) 24.0", straight),
+        ("%%Creator: test", multiplied),
+        (own.as_str(), multiplied),
+        (format!("{own}\n%{STRAIGHT_PREVIEWS}").as_str(), straight),
     ] {
         let mut data = data.clone();
         data.splice(at..at + 15, creator.bytes());

@@ -144,9 +144,9 @@ fn samples_of(p: &[u8], n: usize) -> Vec<&[u8]> {
 
 /// The RGB samples of an image are written as numbers in the document's RGB profile, from the space
 /// they are in: sRGB without a profile of their own, and a wide one straight, without a loss to
-/// sRGB. Samples in the document's space and gray samples are the image's own. Data without the
-/// profile has those of an image in another space in sRGB. The data with the profile always says that
-/// its images are in it.
+/// sRGB. Samples in the document's space are the image's own, as are the gray samples of an image
+/// without a profile. Data without the profile has those of an image in another space in sRGB. The data
+/// with the profile always says that its images are in it.
 #[test]
 fn rgb_images_are_written_in_the_documents_rgb_profile() {
     use vectorcraft_color::cms::{DISPLAY_P3, SRGB, WIDE_GAMUT_RGB};
@@ -312,7 +312,7 @@ fn images_are_converted_to_the_documents_own_profile() {
 
 /// An image tagged with another profile is written in the colors it shows, and its tints as an ink
 /// come from those colors too: the ProPhoto RGB gray 109, linear 0.217 at its gamma of 1.8, is
-/// sRGB 128. In a document in ProPhoto RGB its own numbers are written.
+/// sRGB 128. Gray samples have no profile in the data, so they are the same in a document in ProPhoto RGB.
 #[test]
 fn tagged_images_are_written_in_the_colors_they_show() {
     use vectorcraft_color::cms::{self, PROPHOTO_RGB};
@@ -334,9 +334,35 @@ fn tagged_images_are_written_in_the_colors_they_show() {
         let at = program.windows(4).position(|w| w == b"XI\r\n").unwrap() + 4;
         program[at]
     };
-    assert!(gray_of(None, false).abs_diff(128) <= 1, "{}", gray_of(None, false));
-    assert_eq!(gray_of(Some(PROPHOTO_RGB), false), 109);
-    assert!(gray_of(None, true).abs_diff(255 - 128) <= 1, "{}", gray_of(None, true));
+    for working in [None, Some(PROPHOTO_RGB)] {
+        for (colorize, want) in [(false, 128), (true, 255 - 128)] {
+            let gray = gray_of(working, colorize);
+            assert!(gray.abs_diff(want) <= 1, "{working:?}, colorized {colorize}: {gray}");
+        }
+    }
+}
+
+/// An image of gray pixels tagged with the document's own wide RGB profile opens from the editing data
+/// showing the gray it showed, whether or not the data holds the profile.
+#[test]
+fn a_gray_image_in_the_documents_wide_profile_opens_showing_the_same() {
+    use vectorcraft_color::cms::PROPHOTO_RGB;
+
+    let blob = ImageBlob::png(plain_png([109; 3], Some(PROPHOTO_RGB)));
+    let shown = blob.rgba().unwrap().2;
+    assert!(shown[0].abs_diff(109) > 10, "the profile's gray is not sRGB's: {shown:?}");
+    let mut doc = Document::new(200.0, 100.0);
+    let im = image_node(&mut doc, blob, (3, 2), Affine::scale(10.0), None);
+    put(&mut doc, im);
+    for embed_profiles in [true, false] {
+        let back = tagged_rgb(&mut doc, PROPHOTO_RGB, |doc| {
+            let (p, _) = private_data(doc, &AiEditingOptions { embed_profiles, ..opts() }).unwrap();
+            crate::ai_alone(&p.data).unwrap().0
+        });
+        let NodeKind::Image(im) = &back.layers[0].children().unwrap()[0].kind else { panic!("not an image") };
+        let got = back.images[&im.key].rgba().unwrap().2;
+        assert!(got.len() == shown.len() && got.iter().zip(&shown).all(|(a, b)| a.abs_diff(*b) <= 1), "embedded {embed_profiles}: {got:?}");
+    }
 }
 
 /// `doc` written, then read back from the private data alone.
@@ -9569,7 +9595,7 @@ fn a_linked_image_is_a_placed_file_with_a_preview() {
         ]
     );
     assert_eq!(&lines[11..13], ["%AI17_Begin_Content_if_version_gt:24 5", "%AI26_BeginPlacedObjectPreview"]);
-    // 3 × 3 pixels of premultiplied ARGB.
+    // 3 × 3 pixels of ARGB.
     assert_eq!(lines[13], "3 3 12 32 17 <36 bytes>");
     assert_eq!(&lines[14..], ["%AI26_EndPlacedObjectPreview", "%AI17_End_Versioned_Content", "~"]);
 }
@@ -9623,6 +9649,72 @@ fn a_large_linked_image_has_a_smaller_preview_over_its_pixels() {
     let bounds = im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, 256.0, 128.0));
     assert_eq!((r3(bounds.x0), r3(bounds.y0), r3(bounds.x1), r3(bounds.y1)), (r3(20.0), r3(30.0), r3(122.4), r3(81.2)));
     assert_eq!(im.link.as_ref().map(|l| l.path.as_str()), Some("/tmp/big.png"));
+}
+
+/// Where the `len` bytes of the preview that `head` begins (`w h rowBytes 32 17 `) are in the program `p`.
+fn preview_at(p: &[u8], head: &[u8], len: usize) -> std::ops::Range<usize> {
+    let at = p.windows(head.len()).position(|w| w == head).unwrap() + head.len();
+    at..at + len
+}
+
+/// A linked image's preview has the colors of its translucent pixels as they are, with straight alpha,
+/// under a header comment that says so. Data written before that has them multiplied by the alpha,
+/// without the comment, and opens showing the same colors.
+#[test]
+fn a_linked_images_preview_has_straight_alpha_and_earlier_data_keeps_its_colors() {
+    let mark = format!("%{STRAIGHT_PREVIEWS}\r\n");
+    let pixels = [[200, 100, 50, 64], [200, 100, 50, 128], [12, 240, 90, 255]];
+    let img = image::RgbaImage::from_fn(3, 1, |x, _| image::Rgba(pixels[x as usize]));
+    let mut doc = Document::new(200.0, 100.0);
+    let link = Some(vectorcraft_doc::LinkInfo::new("/tmp/soft.png"));
+    let im = image_node(&mut doc, ImageBlob::png(png_of(img.into())), (3, 1), Affine::scale(10.0), link);
+    put(&mut doc, im);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(String::from_utf8_lossy(&out.header).contains(&mark));
+    let preview = preview_at(&out.program, b"3 1 12 32 17 ", 12);
+    assert_eq!(out.program[preview.clone()], pixels.map(|[r, g, b, a]| [a, r, g, b]).concat());
+    let mut earlier = out.program.clone();
+    let multiplied = pixels.map(|[r, g, b, a]| {
+        let by_alpha = |v: u8| ((u32::from(v) * u32::from(a) + 127) / 255) as u8;
+        [a, by_alpha(r), by_alpha(g), by_alpha(b)]
+    });
+    earlier[preview].copy_from_slice(&multiplied.concat());
+    let at = earlier.windows(mark.len()).position(|w| w == mark.as_bytes()).unwrap();
+    earlier.drain(at..at + mark.len());
+    for (what, data, off) in [("marked", out.program, 0), ("earlier", earlier, 3)] {
+        let back = crate::ai_alone(&data).unwrap().0;
+        let NodeKind::Image(im) = &back.layers[0].children().unwrap()[0].kind else { panic!("{what}: not an image") };
+        let (got, want) = (back.images[&im.key].rgba().unwrap().2, pixels.concat());
+        assert!(got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= off), "{what}: {got:?}");
+    }
+    // Art without a linked image has no comment.
+    let mut plain = Document::new(200.0, 100.0);
+    let im = image_node(&mut plain, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+    put(&mut plain, im);
+    assert!(!String::from_utf8_lossy(&export_ai_editing(&plain, &opts()).unwrap().header).contains(&mark));
+}
+
+/// Each pixel of a smaller preview has the color of the pixels under it that show, at the share of it
+/// they cover. One over clear pixels alone is 0.
+#[test]
+fn a_smaller_preview_takes_no_color_from_clear_pixels() {
+    // Columns of the color and of clear black, but for 2 × 2 clear pixels of another color.
+    let img = image::RgbaImage::from_fn(512, 256, |x, y| {
+        image::Rgba(match (x, y) {
+            (0..2, 0..2) => [9, 9, 9, 0],
+            _ if x % 2 == 0 => [200, 100, 50, 255],
+            _ => [0; 4],
+        })
+    });
+    let mut doc = Document::new(200.0, 100.0);
+    let link = Some(vectorcraft_doc::LinkInfo::new("/tmp/columns.png"));
+    let im = image_node(&mut doc, ImageBlob::png(png_of(img.into())), (512, 256), Affine::scale(0.1), link);
+    put(&mut doc, im);
+    let p = export_ai_editing(&doc, &opts()).unwrap().program;
+    let preview = &p[preview_at(&p, b"256 128 1024 32 17 ", 256 * 128 * 4)];
+    let (clear, others) = preview.split_at(4);
+    assert_eq!(clear, [0; 4]);
+    assert!(others.as_chunks::<4>().0.iter().all(|px| *px == [128, 200, 100, 50]), "{:?}", others.get(..8));
 }
 
 /// Samples that hold the bytes of `%%EndData` without a line end after them are read whole.
@@ -16854,6 +16946,61 @@ fn masked_type_in_a_symbols_art_stays_type() {
     assert!(bounds(tag).is_some());
 }
 
+/// Type made of a frame in the middle of a thread, in a symbol's art, a pattern's tile or an opacity mask, comes
+/// back with its lines where they were: the paragraph that goes on from the frame before has no first-line
+/// indent. So does a symbol's type with the id of a frame that is still in a thread.
+#[test]
+fn type_made_of_a_frame_of_a_thread_keeps_its_lines() {
+    use vectorcraft_doc::{ParaStyle, TextKind, TextObject};
+    let mut frame = TextObject::point(craft_geom::Point::ZERO, "goes on from the frame before\nNext", style(8.0, Color::BLACK));
+    frame.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(4.0, 4.0, 76.0, 56.0)) };
+    frame.xf = Affine::IDENTITY;
+    frame.set_paragraph_styles(vec![ParaStyle { first_line_indent: 30.0, ..ParaStyle::default() }; 2]);
+    frame.first_para_continues = true;
+    let as_symbol = |doc: &mut Document, art: Node| {
+        doc.symbols.push(Symbol { dynamic: false, name: "Story".into(), art: Arc::new(art) });
+        let one = instance(doc, "Story", Affine::translate((20.0, 42.0)));
+        put(doc, one);
+    };
+    for place in ["a symbol", "a symbol with a frame's id", "a pattern's tile", "an opacity mask"] {
+        let mut doc = Document::new(200.0, 100.0);
+        match place {
+            "a symbol" => {
+                let art = text_node(&mut doc, frame.clone());
+                as_symbol(&mut doc, art);
+            }
+            "a symbol with a frame's id" => {
+                let [first, second] = threaded_frames(&mut doc);
+                let art = Node::new(second.id, NodeKind::Text(Box::new(frame.clone())));
+                put(&mut doc, first);
+                put(&mut doc, second);
+                as_symbol(&mut doc, art);
+            }
+            "a pattern's tile" => doc = typed_pattern(|doc| vec![text_node(doc, frame.clone())]),
+            _ => {
+                let art = text_node(&mut doc, frame.clone());
+                let n = masked_square(&mut doc, art);
+                put(&mut doc, n);
+            }
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{place}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let mut indents = vec![];
+        for root in back.art_roots() {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                if let NodeKind::Text(t) = &n.kind
+                    && t.plain_text().starts_with("goes on")
+                {
+                    indents.push(t.paragraph_styles().iter().map(|p| p.first_line_indent).collect::<Vec<_>>());
+                }
+            });
+        }
+        assert_eq!(indents, [[0.0, 30.0]], "{place}");
+        same_picture(&back, &doc, place);
+    }
+}
+
 /// Type whose opacity mask doesn't fit within the object limit stays type without the mask, with a
 /// warning; with room for the mask it keeps it.
 #[test]
@@ -23510,13 +23657,12 @@ fn own_styles_within(program: &str) -> usize {
     own_styles(&program.replace("\n%_", "\n"))
 }
 
-/// A symbol instance and a clipping group with a drop shadow, a feather or a geometry effect are
+/// A symbol instance and a clipping group with a drop shadow, a feather, a blur or a geometry effect are
 /// written with an art style in both versions' forms: they come back an instance of the symbol, placed
 /// as it was, and a clipping group with its members, with the effect live and their transparency.
 #[test]
 fn symbol_instances_and_clipping_groups_keep_their_live_effects() {
-    let effects =
-        [drop_shadow(), fx("stylize.feather", serde_json::json!({"radius": 4.0})), fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}))];
+    let effects = [drop_shadow(), feather(), blurred(), fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}))];
     for effect in effects {
         let doc = placed_and_cut(std::slice::from_ref(&effect));
         for (version, form) in [(AiVersion::default(), "current"), (AiVersion::V14, "version 14")] {
@@ -24027,13 +24173,12 @@ fn a_rounded_instance_scaled_past_the_limit_leaves_the_room_to_what_is_above_it(
     assert_eq!(above(&export_within(&doc, &opts(), read - 1).unwrap().program), 6);
 }
 
-/// A symbol instance that no art style would hold, with a Gaussian Blur, or isolated or a scaled
-/// rounded rectangle and written as its art, gives the effects' warning alone when its file has room
-/// for just its objects: the limit leaves nothing out.
+/// A symbol instance that no art style would hold, with a Gaussian Blur in linear light, or isolated or
+/// a scaled rounded rectangle and written as its art, gives the effects' warning alone when its file has
+/// room for just its objects: the limit leaves nothing out.
 #[test]
 fn an_instance_without_an_art_style_gives_no_limit_warning() {
-    let blur = fx("blur.gaussian", serde_json::json!({"radius": 2.0}));
-    for (what, effect) in [("blurred", blur), ("isolated", drop_shadow()), ("scaled", drop_shadow())] {
+    for (what, effect) in [("blurred", blurred_in_linear_light()), ("isolated", drop_shadow()), ("scaled", drop_shadow())] {
         let mut doc = one_swatch_document(200.0, 100.0);
         let mut art = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
         if what == "scaled" {
@@ -24154,14 +24299,15 @@ fn live_art(effects: &[vectorcraft_doc::Effect]) -> Document {
 /// The warnings a save gives of a live object written as its art, or without its effects.
 const NOT_KEPT_LIVE: [&str; 5] = [writer::EFFECTS, writer::MESHES, writer::BLENDS, writer::ENVELOPES, writer::LIVE];
 
-/// A gradient mesh, a blend and an envelope with a drop shadow, a glow or a feather are written
+/// A gradient mesh, a blend and an envelope with a drop shadow, a glow, a feather or a blur are written
 /// with an art style in both versions' forms: they come back a mesh, a blend and an envelope as
 /// they were, with the effect live and their transparency.
 #[test]
 fn gradient_meshes_blends_and_envelopes_keep_their_live_effects() {
     let effects = [
         drop_shadow(),
-        fx("stylize.feather", serde_json::json!({"radius": 4.0})),
+        feather(),
+        blurred(),
         fx("stylize.innerGlow", serde_json::json!({"source": "center", "blur": 3.0})),
         fx("stylize.outerGlow", serde_json::json!({"blur": 9.0, "opacity": 50.0})),
     ];
@@ -24451,11 +24597,12 @@ fn assert_live_group(got: &Node, want: &Node, what: &str) {
 }
 
 /// A group and a clipping group of a gradient mesh, a blend, an envelope and a symbol instance keep a
-/// drop shadow or a feather live in both versions' forms, and their members come back as they were.
+/// drop shadow, a feather or a blur live in both versions' forms, and their members come back as they
+/// were.
 #[test]
 fn a_group_of_live_art_keeps_its_live_effects() {
     for clip in [false, true] {
-        for effect in [drop_shadow(), fx("stylize.feather", serde_json::json!({"radius": 4.0}))] {
+        for effect in [drop_shadow(), feather(), blurred()] {
             let (mut doc, held) = live_group(std::slice::from_ref(&effect), clip);
             put(&mut doc, held.clone());
             for (version, form) in [(AiVersion::default(), "current"), (AiVersion::V14, "version 14")] {
@@ -24562,6 +24709,15 @@ fn feather() -> vectorcraft_doc::Effect {
     fx("stylize.feather", serde_json::json!({"radius": 4.0}))
 }
 
+fn blurred() -> vectorcraft_doc::Effect {
+    fx("blur.gaussian", serde_json::json!({"radius": 2.5}))
+}
+
+/// A Gaussian Blur that no art style holds.
+fn blurred_in_linear_light() -> vectorcraft_doc::Effect {
+    fx("blur.gaussian", serde_json::json!({"radius": 2.5, "linear": true}))
+}
+
 /// Type `text` of `kind` in document coordinates.
 fn type_of(doc: &mut Document, text: &str, kind: vectorcraft_doc::TextKind) -> Node {
     let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, text, style(10.0, Color::BLACK));
@@ -24648,7 +24804,7 @@ fn assert_same_art(got: &Node, want: &Node, what: &str) {
 fn a_group_with_effects_keeps_them_around_type_images_and_members_with_effects() {
     let (doc, members) = effect_group_members();
     for (member, art) in &members {
-        for effects in [vec![drop_shadow()], vec![feather(), drop_shadow()]] {
+        for effects in [vec![drop_shadow()], vec![blurred()], vec![feather(), drop_shadow()]] {
             for (version, form) in [(AiVersion::default(), "current"), (AiVersion::V14, "version 14")] {
                 let what = format!("{member} in a group with {} effects in the {form} form", effects.len());
                 let mut doc = doc.clone();
@@ -28000,8 +28156,8 @@ fn hidden_named<'a>(roots: impl IntoIterator<Item = &'a Arc<Node>>, name: &str) 
 }
 
 /// The other effects of a group whose Pathfinder effect is written applied are read back live on the
-/// group of its pieces, with a warning about the Pathfinder effect: a shadow, a glow or a feather, for
-/// an operation on type and for one that the reader doesn't read.
+/// group of its pieces, with a warning about the Pathfinder effect: a shadow, a glow, a feather or a
+/// blur, for an operation on type and for one that the reader doesn't read.
 #[test]
 fn the_effects_beside_an_applied_pathfinder_effect_stay_live() {
     use serde_json::json;
@@ -28029,6 +28185,7 @@ fn the_effects_beside_an_applied_pathfinder_effect_stay_live() {
         fx("stylize.innerGlow", json!({"source": "center", "blur": 2.5})),
         fx("stylize.outerGlow", json!({})),
         fx("stylize.feather", json!({"radius": 7.0})),
+        blurred(),
     ];
     for (id, params, typed) in operations {
         let (plain, warnings, _) = read_one(|doc| make(doc, typed, vec![fx(id, params.clone())]));
@@ -28252,14 +28409,12 @@ fn an_applied_pathfinder_group_without_a_style_takes_no_object_in_a_masks_art() 
 
 /// The other effects of a group whose Pathfinder effect is written applied are left out with the
 /// warning when a style can't be read back on it: with type kept beside the pieces, hidden or
-/// under a Trap, and with a Gaussian Blur.
+/// under a Trap, and with a Gaussian Blur in linear light.
 #[test]
 fn an_applied_pathfinder_group_a_style_cannot_hold_is_warned_about() {
-    for (id, hidden, other) in [
-        ("pathfinder.trim", true, drop_shadow()),
-        ("pathfinder.trap", false, drop_shadow()),
-        ("pathfinder.trim", false, fx("blur.gaussian", serde_json::json!({}))),
-    ] {
+    for (id, hidden, other) in
+        [("pathfinder.trim", true, drop_shadow()), ("pathfinder.trap", false, drop_shadow()), ("pathfinder.trim", false, blurred_in_linear_light())]
+    {
         let what = format!("{id}, hidden {hidden}, {}", other.id);
         let (n, warnings, p) = read_one(|doc| {
             let mut label = ann(doc);
@@ -28459,8 +28614,8 @@ fn a_hidden_sublayer_read_back_as_a_group_keeps_its_template_art() {
 
 /// The group at the root of an opacity mask's art is written as its members, and the warnings are the
 /// ones it gives on the layers: about its hidden member, which its Transform effect doesn't move, and
-/// about a Gaussian Blur. In a symbol's art, the hidden type in such a group is left out with the
-/// warning.
+/// about a Gaussian Blur in linear light. In a symbol's art, the hidden type in such a group is left out
+/// with the warning.
 #[test]
 fn a_masks_art_warns_about_the_effects_its_group_loses() {
     use serde_json::json;
@@ -28483,7 +28638,7 @@ fn a_masks_art_warns_about_the_effects_its_group_loses() {
 
     let mut doc = Document::new(200.0, 100.0);
     let label = ann(&mut doc);
-    let art = with_member(&mut doc, label, vec![fx("blur.gaussian", json!({}))]);
+    let art = with_member(&mut doc, label, vec![blurred_in_linear_light()]);
     let n = masked_square(&mut doc, art);
     put(&mut doc, n);
     let out = export_ai_editing(&doc, &opts()).unwrap();
@@ -42219,15 +42374,15 @@ fn an_envelope_of_type_with_a_shadow_is_written_as_its_art() {
 /// The reader's notes of an envelope that isn't live.
 const OPENED_AS_DRAWN: [&str; 2] = [crate::import::ENVELOPE_TYPE_DRAWN, crate::import::ENVELOPE_DRAWN];
 
-/// An envelope of type with a drop shadow or a feather keeps the effect live: a warp, a mesh and a
-/// top object envelope, with Edit Contents off and on, open as the same live envelope with the effect,
+/// An envelope of type with a drop shadow, a feather or a blur keeps the effect live: a warp, a mesh and
+/// a top object envelope, with Edit Contents off and on, open as the same live envelope with the effect,
 /// its transparency and the type in its contents, no copy of the type and no drawn look left on the
 /// layer.
 #[test]
 fn an_envelope_of_type_keeps_its_live_effects() {
     for (name, kind) in live_envelope_kinds() {
         for editing in [false, true] {
-            for effect in [drop_shadow(), fx("stylize.feather", serde_json::json!({"radius": 4.0}))] {
+            for effect in [drop_shadow(), feather(), blurred()] {
                 let what = format!("{name}, editing {editing}, {}", effect.id);
                 let mut doc = Document::new(200.0, 100.0);
                 let envelope = see_through(typed_envelope_node(&mut doc, kind.clone(), editing), 0.6, BlendMode::Multiply);

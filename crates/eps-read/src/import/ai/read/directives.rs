@@ -74,11 +74,12 @@ impl<'a> Reader<'a> {
 
     /// Takes the header comment `c` when it is one that says how VectorCraft wrote the data.
     fn header_mark(&mut self, c: &[u8]) -> bool {
-        use crate::ai_editing::{PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, TEMPLATE_LAYERS_FLAGGED};
+        use crate::ai_editing::{PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, STRAIGHT_PREVIEWS, TEMPLATE_LAYERS_FLAGGED};
         let marks = [
             (PATTERN_RASTER_CANVAS, &mut self.pattern_raster_canvas),
             (TEMPLATE_LAYERS_FLAGGED, &mut self.template_layers_flagged),
             (SCRIBBLE_ANGLES, &mut self.scribble_angles_marked),
+            (STRAIGHT_PREVIEWS, &mut self.straight_previews),
         ];
         let Some((_, mark)) = marks.into_iter().find(|(text, _)| c == text.as_bytes()) else { return false };
         *mark = true;

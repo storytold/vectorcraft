@@ -81,7 +81,7 @@ pub(super) use styles::{
     baked_copies_lose_warp, defined_groups, distorted_tiles, style_links, styled_definitions, styled_objects, unbaked_type, unstyled_distorts,
     unstyled_warps, warped_patterns,
 };
-pub(super) use texts::{CHARACTER_STYLES, PARAGRAPH_STYLES, in_styles, with_own_strokes, wraps_held};
+pub(super) use texts::{CHARACTER_STYLES, PARAGRAPH_STYLES, in_styles, with_frames_apart, with_own_strokes, wraps_held};
 pub(super) use variables::marked_objects;
 
 #[cfg(test)]

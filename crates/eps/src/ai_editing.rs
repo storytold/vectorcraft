@@ -22,7 +22,8 @@
 //!   ([`PATTERN_RASTER_CANVAS`]); in an EPS, `%%VectorCraftTemplateLayers: Flagged`
 //!   ([`TEMPLATE_LAYERS_FLAGGED`]); with a text document, `%%VectorCraftLastLines: Direction`
 //!   ([`LAST_LINES_BY_DIRECTION`]); with a Scribble, `%%VectorCraftScribbleAngles: Counterclockwise`
-//!   ([`SCRIBBLE_ANGLES`]).
+//!   ([`SCRIBBLE_ANGLES`]); with a linked image's preview, `%%VectorCraftPlacedPreviews: StraightAlpha`
+//!   ([`STRAIGHT_PREVIEWS`]).
 //! - Setup: the gradients the art uses as `n Bn` and a definition of each (§3.5: `%AI5_BeginGradient:
 //!   (name)`, `(name) type stops Bd`, `[`, each stop on a `%_` line as `color style opacity 6 midpoint
 //!   rampPoint Bs`, `BD`, `%AI5_EndGradient`), those only the swatches use in a non-printing block
@@ -108,7 +109,8 @@
 //!   channel; flags 0 gray, 1 RGB, 2 CMYK, 16 more with an alpha channel), `%%BeginData:` counting
 //!   `XI`, its line end and the color samples, `XI`, the samples in binary (8 bits, rows from the
 //!   top, CMYK images with their ink amounts, RGB images as numbers in the document's RGB profile
-//!   when the data holds one) followed by the alpha channel, `%%EndData`, `XH`,
+//!   when the data holds one, and those of gray pixels alone as the levels they show in sRGB)
+//!   followed by the alpha channel, `%%EndData`, `XH`,
 //!   `%AI5_EndRaster`, `N`. The matrix (to ten decimals) is an art-space matrix applied to the
 //!   pixels with their rows running downwards; in a pattern's tile, it is in the canvas's space
 //!   turned y up about art space's origin, as the reader takes it. In a part on `%_` lines, `XI`
@@ -131,7 +133,7 @@
 //!   `%%FileType: 1`, `[matrix] llx lly urx ury 4 4 0` and `(path)` with `` ` ``, `%%IncludeFile:`,
 //!   the folder relative to the document's between `%AI28_BeginPlacedRelativePath` and its end,
 //!   a preview of at most 256 pixels a side between `%AI26_BeginPlacedObjectPreview` and its end
-//!   (`w h rowBytes 32 17 `, then rows of premultiplied ARGB), each in versioned content, `~`,
+//!   (`w h rowBytes 32 17 `, then rows of ARGB with straight alpha), each in versioned content, `~`,
 //!   `%AI5_EndPlace`. The box is the file's pixels at art space's origin on the canvas; the matrix
 //!   takes it into art space. In opacity masks, pattern tiles and symbols, linked images are
 //!   embedded.
@@ -377,7 +379,7 @@ mod writer;
 mod zstd;
 pub(crate) use vectorcraft_eps_read::ai_editing::{
     COMPACT_UNLINKED_MASK, CREATOR_TEXT, IMAGES_IN_PROFILE, LAST_LINES_BY_DIRECTION, LAYER_DIM_ALL_ART_KEY, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS,
-    SCRIBBLE_ANGLES, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
+    SCRIBBLE_ANGLES, STRAIGHT_PREVIEWS, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
 };
 pub(crate) use writer::walk_placed;
 
@@ -535,8 +537,9 @@ struct Written {
 /// ([`vectorcraft_brush::carry_placed_brushes`]). When the copies that all the clipping paths make do not
 /// fit in the limit on generated objects, the clipping paths are written without them. A stroke that
 /// the characters of type have inside or outside their outlines is written as the type object's own where
-/// an art style holds it ([`writer::with_own_strokes`]). The data that objects keep
-/// ([`crate::object_data`]) is left out with a warning.
+/// an art style holds it ([`writer::with_own_strokes`]). Type made of a frame of a thread, such as that in a
+/// symbol's art, is written as type that shows the same on its own ([`writer::with_frames_apart`]). The data that
+/// objects keep ([`crate::object_data`]) is left out with a warning.
 fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool, eps_page: Option<Rect>) -> Result<Written, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
@@ -546,6 +549,8 @@ fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep
     // The writer holds the region of each clip group.
     let fits = vectorcraft_effects::measured_without_clip_copies(&source);
     let source = fits.as_ref().unwrap_or(&source);
+    let apart = writer::with_frames_apart(source);
+    let source = apart.as_ref().unwrap_or(source);
     let own_strokes = writer::with_own_strokes(source);
     let (source, own_strokes) = own_strokes.as_ref().map_or((source, None), |(doc, ids)| (doc, Some(ids)));
     let refused = Refused { own_strokes: own_strokes.cloned().unwrap_or_default(), ..Refused::default() };
@@ -2070,6 +2075,9 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     }
     if w.scribbles {
         let _ = writeln!(s, "%{SCRIBBLE_ANGLES}");
+    }
+    if w.places_files() {
+        let _ = writeln!(s, "%{STRAIGHT_PREVIEWS}");
     }
     // The user and the organization (§2.1.1).
     ps::push_comment(&mut s, "%%For: ", &format!("{} ()", ps::bytes(doc.metadata.author.as_bytes())));

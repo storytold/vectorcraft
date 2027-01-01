@@ -1420,6 +1420,39 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
     }
 }
 
+/// `doc` with the type that is written as a story of its own, and that holds what a frame of a thread has from the
+/// frames before it ([`vectorcraft_text::thread::holds_frame_state`]), as type that shows the same without them
+/// ([`vectorcraft_text::thread::alone`]). That is type in the art of symbols, and the type elsewhere that no
+/// thread lists, such as a pattern's tile or an opacity mask made of a frame. `None` when there is none.
+pub(in crate::ai_editing) fn with_frames_apart(doc: &Document) -> Option<Document> {
+    use vectorcraft_doc::{edit_branches_where, swatches::walk_with_masks};
+    use vectorcraft_text::thread::{alone, holds_frame_state};
+
+    let threaded: HashSet<NodeId> = doc.text_threads.iter().flatten().copied().collect();
+    let frame = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if holds_frame_state(t));
+    let unlisted = |n: &Node| frame(n) && !threaded.contains(&n.id);
+    let mut any = doc.any_node(unlisted);
+    for s in &doc.symbols {
+        walk_with_masks(&s.art, &mut |n| any |= frame(n));
+    }
+    if !any {
+        return None;
+    }
+    let mut apart = |n: &mut Node| {
+        if let NodeKind::Text(t) = &mut n.kind
+            && let Some(own) = alone(vectorcraft_text::FontDb::global(), t)
+        {
+            **t = own;
+        }
+    };
+    let mut out = doc.clone();
+    for s in &mut out.symbols {
+        edit_branches_where(&mut s.art, &frame, &mut apart);
+    }
+    out.edit_nodes_where(unlisted, apart);
+    Some(out)
+}
+
 /// `doc` with the stroke that the characters of a type object in one run have inside or outside their outlines
 /// as a stroke of the object's own ([`with_own_stroke`]): an art style holds its side, and the text
 /// document has no place for it. That is type on the layers, in their groups too, outside threads and

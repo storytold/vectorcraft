@@ -2702,6 +2702,85 @@ fn a_frame_that_leaves_its_thread_takes_its_greek_spelling_along() {
     assert_eq!(greek_breaks(&d, a), ((false, false), Some(4)));
 }
 
+/// A copy of a document without the second of four frames of a story threads the last two ([`keep_held_frames`]).
+/// Each frame that is left has its text, and draws it where it did also after the copy is opened as a file. A copy
+/// with every frame stays as it is.
+#[test]
+fn a_copy_without_a_frame_of_a_thread_threads_the_neighbors_that_are_left() {
+    let (mut s, [a, b, c]) = three_frames(&TEXT.repeat(4), 60.0);
+    s.execute("text.setFormat", &json!({"ids": [a, b, c], "firstLineIndent": 20})).unwrap();
+    s.execute("text.thread.add", &json!({"from": c, "rect": [200, 100, 150, 120]})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let d = doc.text_threads[0][3].0;
+    let look = |doc: &Document, id: u64| {
+        let t = text_of(doc, NodeId(id)).unwrap();
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let glyphs: Vec<_> = lay.glyphs.iter().map(|g| (g.gid, [g.origin.x, g.origin.y].map(|v| (v * 1e3).round()))).collect();
+        (t.plain_text(), glyphs)
+    };
+    assert!(!text(&s, d).is_empty() && [b, c, d].iter().all(|id| text_of(&doc, NodeId(*id)).unwrap().first_para_continues));
+
+    let mut copy = (*doc).clone();
+    copy.remove(NodeId(b)).unwrap();
+    keep_held_frames(&mut copy);
+    assert_eq!(copy.text_threads, [[NodeId(c), NodeId(d)]]);
+    restart_all_unthreaded_counts(&mut copy);
+    mark_continued(&mut copy);
+    for id in [a, c, d] {
+        assert_eq!(look(&copy, id), look(&doc, id), "frame {id}");
+    }
+
+    let mut whole = (*doc).clone();
+    keep_held_frames(&mut whole);
+    assert_eq!(whole.text_threads, doc.text_threads);
+    assert!(std::sync::Arc::ptr_eq(&whole.layers[0], &doc.layers[0]));
+}
+
+/// Frames that need different indents for a shared paragraph stand alone and keep their glyph positions.
+#[test]
+fn a_copy_keeps_opposite_direction_list_continuations_in_separate_frames() {
+    use vectorcraft_doc::text::{Bullet, ParaList};
+
+    let listed = ParaStyle {
+        left_indent: 18.0,
+        first_line_indent: -18.0,
+        right_indent: 6.0,
+        list: Some(ParaList::bulleted(Bullet::Dot)),
+        ..Default::default()
+    };
+    let mut doc = Document::new(720.0, 60.0);
+    let layer = doc.default_layer().unwrap();
+    let ids = [(0.0, "Start "), (240.0, "שלום עולם "), (480.0, "Hello world")].map(|(x, text)| {
+        let mut t = TextObject::point(kurbo::Point::ZERO, text, vectorcraft_doc::CharStyle::default());
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 240.0, 60.0)) };
+        t.set_all_paras(listed.clone());
+        t.first_para_continues = x > 0.0;
+        let id = doc.alloc_id();
+        doc.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        id
+    });
+    doc.text_threads = vec![ids.to_vec()];
+    let [first, second, third] = ids;
+    let glyphs = |doc: &Document, id| {
+        let t = text_of(doc, id).unwrap();
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        layout.glyphs.iter().map(|g| (g.gid, [g.origin.x, g.origin.y].map(|v| (v * 1e3).round()))).collect::<Vec<_>>()
+    };
+
+    let mut copy = doc.clone();
+    copy.remove(first).unwrap();
+    keep_held_frames(&mut copy);
+    reflow(&Document::new(1.0, 1.0), &mut copy);
+    restart_all_unthreaded_counts(&mut copy);
+    mark_continued(&mut copy);
+    assert!(copy.text_threads.is_empty());
+    for id in [second, third] {
+        let expected = glyphs(&doc, id);
+        assert!(!expected.is_empty());
+        assert_eq!(glyphs(&copy, id), expected, "frame {}", id.0);
+    }
+}
+
 /// Kurikaeshi Moji Shori: the leads of a thread whose frames hold only repeat marks come from one
 /// pass over the frames, each frame's text gone through once, not once for every frame after it.
 #[test]

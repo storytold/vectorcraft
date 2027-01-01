@@ -250,15 +250,15 @@ private editing data. VectorCraft:
   holds as outlines are not reproduced (opacity and blend changes are). Paths, compound paths and groups with live effects keep them as art styles: the drawn look, the object
   itself and the style it names, for fills and strokes in solid colors and gradient fills of different gradients (a stroke on a path or compound path
   with its variable-width profile and its alignment inside or outside the path), filled by the non-zero or the even-odd rule, with Drop Shadow, Inner Glow, Outer Glow, Feather,
-  Round Corners, Scribble, Convert to Shape, Offset Path, Outline Object or Outline Stroke, and groups with a
+  Gaussian Blur (other than in linear light), Round Corners, Scribble, Convert to Shape, Offset Path, Outline Object or Outline Stroke, and groups with a
   [Pathfinder effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)
   other than Trap, with its Precision (0.001 to 10 pt), its Remove Redundant Points and Soft Mix's Mixing Rate. Divide and
   Outline also keep Divide and Outline Will Remove Unpainted Artwork; the other operations don't use it, and the file doesn't
-  keep it for them. A group that holds type, an image, a symbol instance, a gradient mesh, a blend or an envelope at any depth is written with the operation applied. Trap is always written applied. A group written with the operation applied keeps its shadows, glows and feathers
+  keep it for them. A group that holds type, an image, a symbol instance, a gradient mesh, a blend or an envelope at any depth is written with the operation applied. Trap is always written applied. A group written with the operation applied keeps its shadows, glows, feathers and blurs
   live on the pieces, whatever members the operation cuts, with a warning that the Pathfinder effect is applied. They are left out with a warning when the group or an object in it
   is bound to a variable; when a member that stays beside the pieces (a hidden one, or any member under Trap alone) is not a
   path, a compound path or a group of them, or has a shadow, glow, feather or blur of its own; when the group also has an
-  effect that an object's own style can't hold, such as Gaussian Blur, or Crop Marks; and when the group's opacity defines
+  effect that an object's own style can't hold, such as a Gaussian Blur in linear light, or Crop Marks; and when the group's opacity defines
   the knockout shape, or it is in a group or layer with effects that change its members, in art cut to a clipping object
   that isn't a path, in a graph or another live object, or in a symbol's or a pattern's art outside an opacity mask. They are
   also left out when the group does not fit within the object limit with them, which writes the pieces twice; the pieces are
@@ -560,7 +560,7 @@ private editing data. VectorCraft:
   effects, are left out. A path or compound path keeps several fills or strokes, opaque or not, and the opacity and
   blending mode of each of its fills and strokes, in
   an art style when they are solid colors or shown gradient fills of different gradients, without brushes or
-  effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
+  effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform effect or blur in linear light on the object. A
   stroke inside or outside the path, or with a width profile, stays live in an art style, also as the only paint of a path
   or beside one fill, and so does such a stroke of a type object's own appearance. A width profile needs version 15
   or later. A solid stroke inside or outside the characters of eligible single-run type is written as a stroke of

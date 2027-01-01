@@ -64,7 +64,8 @@
 //! - Placed (linked) files, as written in files users sent: `%AI5_BeginPlace`, `[matrix] llx lly urx
 //!   ury … (path)` and the operator `` ` ``, the file's preview between `%AI26_BeginPlacedObjectPreview`
 //!   and its end (`w h rowBytes 32 n `, then rows of ARGB, the top one first, with straight alpha in
-//!   Illustrator's data and premultiplied in VectorCraft's), `~`. The
+//!   Illustrator's data and in VectorCraft's whose header says so
+//!   ([`crate::ai_editing::STRAIGHT_PREVIEWS`]), and premultiplied in other data), `~`. The
 //!   box is as large as the file has pixels; the matrix takes them into art space from the canvas
 //!   (y down, its centre the template box's), where they start at the point of art space's origin,
 //!   the first row the top one. Each is a linked image showing the preview until its file is found.
@@ -1684,8 +1685,8 @@ struct Reader<'a> {
     symbol_guides: Vec<(String, Option<crate::symbol_guides::Grid>)>,
     /// The header's `%%Creator` names Illustrator.
     illustrator_creator: bool,
-    /// The previews of placed files have straight alpha, as Illustrator writes them, not colors
-    /// multiplied by it ([`preview_png`]).
+    /// The previews of placed files have straight alpha, as Illustrator writes them and VectorCraft
+    /// under [`crate::ai_editing::STRAIGHT_PREVIEWS`], not colors multiplied by it ([`preview_png`]).
     straight_previews: bool,
     /// [`Structure::says_hidden`].
     says_hidden: bool,
