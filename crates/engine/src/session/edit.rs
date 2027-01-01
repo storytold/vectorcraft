@@ -2862,6 +2862,7 @@ impl Session {
         self.restore_baseline_text_place(text_place);
         let paint = self.paint.clone();
         let plugin_tool = vectorcraft_tools::plugin_tool::plugin_id(self.tool.id()).is_some();
+        let in_batch = self.batch_stash.is_some() && !self.previewing;
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         if let Some(err) = it.rejected.take() {
@@ -2869,6 +2870,11 @@ impl Session {
         }
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
+            // The steps that a running batch has made are kept as an undo step, which an Undo step can take back.
+            if in_batch && !Arc::ptr_eq(&it.doc, &st.doc) {
+                st.keep_batch_steps(it, &paint);
+                return Ok(());
+            }
             it.note_not_kept();
             st.history.follow_current(&st.doc);
             st.note_edit_after_entry(&it.doc);

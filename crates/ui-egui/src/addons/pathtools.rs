@@ -38,7 +38,7 @@ use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, par
 use crate::canvas::rulers::general_lengths;
 use crate::dialogs::host::open_held;
 use crate::dialogs::tool_options::{ToolRows, default_options};
-use crate::edits::{EditPath, apply_event};
+use crate::edits::apply_scoped_number;
 use crate::field_grid::{NARROW_PANEL, controls_line};
 use crate::menus::{Sep, c, cp};
 use crate::panels::empty_state;
@@ -237,7 +237,7 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
     let enabled = anchor.is_some();
     // An anchor field drops an unfinished value when other anchors are selected.
     let target = selection_target(app);
-    // A cleared field sends no params, and its gesture still begins and ends.
+    // A cleared field sends no params: the anchors go back to what they were when its gesture began.
     let length = |ui: &mut Ui, salt: &'static str, field: NumberField<'static>, to: &dyn Fn(f64) -> Value| {
         field.id_salt(salt).enabled(enabled).edit_target(target).show(ui).edit.events.map(|v| v.map(to))
     };
@@ -299,12 +299,8 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
     app.addon_panels.inspector.points_per_segment = points;
     app.addon_panels.inspector.angles = typed_angles;
     // One undo step per gesture; a cancel reverts it.
-    for event in edits.iter().flatten() {
-        apply_event(app, event, &EditPath::Scope, &mut |app, p: &Option<Value>, _| {
-            if let Some(p) = p {
-                run(app, "addon.pathtools.setAnchor", p.clone());
-            }
-        });
+    for events in &edits {
+        apply_scoped_number(app, events, |app, p: &Value| run(app, "addon.pathtools.setAnchor", p.clone()));
     }
     if let Some((id, p)) = action {
         run(app, id, p);

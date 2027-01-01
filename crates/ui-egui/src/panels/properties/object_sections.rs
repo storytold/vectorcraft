@@ -161,17 +161,16 @@ pub(super) fn objects_on_path_section(app: &mut VectorcraftApp, ui: &mut Ui, oop
                 .range(-360.0..=f64::INFINITY)
                 .stepper(crate::fields::stops_stepper(15.0, &transform::ANGLE_PRESETS, |v| format!("{v:.2}")))
                 .show(ui);
-            crate::edits::apply_edits(app, &out.edit, crate::edits::EditPath::Scope, |app, v: &Option<f64>, _| {
-                if let Some(a) = *v
-                    && app.session.active().is_some_and(|st| {
-                        oop.ids.iter().any(|id| {
-                            st.doc
-                                .node(vectorcraft_doc::NodeId(*id))
-                                .and_then(|n| n.extras().objects_on_path.as_deref())
-                                .is_some_and(|rec| rec.rotate != a)
-                        })
+            crate::edits::apply_scoped_number(app, &out.edit.events, |app, a: &f64| {
+                let differs = app.session.active().is_some_and(|st| {
+                    oop.ids.iter().any(|id| {
+                        st.doc
+                            .node(vectorcraft_doc::NodeId(*id))
+                            .and_then(|n| n.extras().objects_on_path.as_deref())
+                            .is_some_and(|rec| rec.rotate != *a)
                     })
-                {
+                });
+                if differs {
                     set(app, json!({ "rotate": a }));
                 }
             });

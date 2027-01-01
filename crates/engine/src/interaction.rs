@@ -692,6 +692,9 @@ pub(crate) struct BatchStash {
     /// The documents of `open` that library items were opened in and that had no file of their own when it started
     /// ([`crate::cmd::library::Libraries::opened`]).
     pub(crate) item_docs: Vec<u64>,
+    /// The documents, by [`crate::DocState::uid`], whose undo histories it holds ([`crate::History::hold`]) until it
+    /// joins the undo steps it made into one.
+    pub(crate) held: Vec<u64>,
     /// The new art on locked artboards that was selected in the documents of `open` when it started
     /// ([`Selection::new_art`]), by [`crate::DocState::uid`] and [`crate::DocState::reverts`]: a step that puts the
     /// selection back can keep it editable, until a Revert replaces the document.

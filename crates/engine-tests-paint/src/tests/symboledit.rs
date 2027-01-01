@@ -405,12 +405,13 @@ fn a_batch_that_changes_other_art_and_leaves_keeps_the_change() {
     }
 }
 
-/// A batch that enters the mode, changes other art and leaves again keeps the change and adds one undo step, the
-/// leaving: undoing it goes back into the mode and keeps the change.
+/// A batch that enters the mode, changes other art and leaves again keeps the change and adds one undo step: undoing it
+/// goes back to the document from before the batch.
 #[test]
-fn a_batch_that_enters_changes_other_art_and_leaves_keeps_the_change() {
+fn a_batch_that_enters_changes_other_art_and_leaves_is_one_undo_step() {
     for leave in ["symbol.exitEditing", "object.exitIsolation"] {
         let (mut s, first, square) = instance_and_red_square();
+        let before = s.doc().unwrap().doc.clone();
         let steps = s.doc().unwrap().history.undo.len();
         let commands = json!([
             {"command": "symbol.edit", "params": {"id": first.0}},
@@ -423,8 +424,7 @@ fn a_batch_that_enters_changes_other_art_and_leaves_keeps_the_change() {
         assert_eq!(fill_of(&s, square), "#00ff00", "{leave}");
         assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{leave}");
         run(&mut s, "edit.undo", json!({}));
-        assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "{leave}: Undo");
-        assert_eq!(fill_of(&s, square), "#00ff00", "{leave}: Undo");
+        assert_eq!(s.doc().unwrap().doc, before, "{leave}: Undo");
         run(&mut s, "edit.redo", json!({}));
         assert_eq!(s.doc().unwrap().doc, left, "{leave}: Redo");
     }

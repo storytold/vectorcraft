@@ -1675,6 +1675,27 @@ fn finish_with_one(panel: &mut Panel) {
     panel.key(Key::Enter, Modifiers::NONE);
 }
 
+/// Rotate is blank while the selected Objects on Path groups differ in it. Clearing the field after a typed angle gives
+/// each group its own angle back, and a field left blank records no undo step.
+#[test]
+fn a_cleared_rotate_gives_each_objects_on_path_group_its_own_back() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    let groups = [(150.0, 30.0), (250.0, 45.0)].map(|(y, rotate)| objects_on_path(&mut app, y, rotate));
+    app.run("select.set", json!({"ids": groups})).unwrap();
+    let depth = undo_depth(&app);
+    let mut panel = Panel::new(app, objects_on_path_options);
+    let rotates = |panel: &Panel| groups.each_ref().map(|group| pivot_rotate(&panel.app(), group).1);
+    panel.click_role("Rotate", Role::SPIN_BUTTON);
+    panel.type_text("11");
+    assert_eq!(rotates(&panel), [11.0; 2]);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.key(Key::Backspace, Modifiers::NONE);
+    assert_eq!(rotates(&panel), [30.0, 45.0], "cleared");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!((rotates(&panel), undo_depth(&panel.app())), ([30.0, 45.0], depth), "left blank");
+}
+
 /// A Rotate value typed for one Objects on Path group and not yet entered stays with that group:
 /// with the selection unchanged, `3+` then `1` and Enter gives 4°. After another group with the
 /// same Rotate is selected, the field shows that group's value and `1` and Enter gives it 1°. The

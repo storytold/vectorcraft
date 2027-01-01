@@ -17,8 +17,9 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind};
 
 use crate::VectorcraftApp;
+use crate::caches::ShapeNumbers;
 use crate::canvas::rulers::general_lengths;
-use crate::edits::{EditPath, apply_edits};
+use crate::edits::{EditPath, apply_edits, apply_scoped_number};
 use crate::panels::{apply_corner_kind, corner_entries, corner_radius_field, corner_radius_row, corner_style};
 
 /// What a number row counts, which sets its unit, decimals and range.
@@ -37,8 +38,8 @@ const SIDES_SLIDER: RangeInclusive<f64> = 3.0..=20.0;
 
 /// A live rectangle's, polygon's, star's, ellipse's or line's properties (Transform and Properties panels, and for
 /// the first four the Contextual Task Bar). `headed` adds the Rectangle, Polygon and Star Properties headings; an
-/// ellipse's and a line's heading always show. Returns false, drawing nothing, for other live shapes, and for a line unless
-/// every selected object is one.
+/// ellipse's and a line's heading always show. A number is blank while the selected shapes of the kind differ in it.
+/// Returns false, drawing nothing, for other live shapes, and for a line unless every selected object is one.
 pub(crate) fn live_shape_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, live: &LiveShape, headed: bool) -> bool {
     match live {
         LiveShape::Rectangle { .. } => under_heading(ui, headed.then(|| tl!("Rectangle Properties:")), |ui| {
@@ -54,10 +55,11 @@ pub(crate) fn live_shape_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, l
             let target = shape_edit_target(app);
             star_rows(app, ui, live, target);
         }),
-        LiveShape::Ellipse { pie, .. } => under_heading(ui, Some(tl!("Ellipse Properties:")), |ui| {
+        LiveShape::Ellipse { .. } => under_heading(ui, Some(tl!("Ellipse Properties:")), |ui| {
             let target = shape_edit_target(app);
+            let (_, [start, end, _]) = shared_numbers(app, live);
             angle_row(app, ui, live, "ellipseAngle", target);
-            pie_rows(app, ui, *pie, target);
+            pie_rows(app, ui, (start, end), target);
         }),
         LiveShape::Line { .. } => return line_rows(app, ui, live),
         _ => return false,
@@ -107,8 +109,9 @@ fn set_live_shape(app: &mut VectorcraftApp, params: Value) -> bool {
     }
 }
 
-/// One labelled number field whose edits send `params(number)` to `object.setLiveShape`; a scrub is one undo step.
-/// `target` is the field's [`shape_edit_target`].
+/// One labelled number field, blank for no `value`, whose edits send `params(number)` to `object.setLiveShape`. A scrub
+/// and a typed number are one undo step each, and clearing the field gives each shape its own number back
+/// ([`apply_scoped_number`]). `target` is the field's [`shape_edit_target`].
 fn number_row(
     app: &mut VectorcraftApp,
     ui: &mut Ui,
@@ -129,53 +132,92 @@ fn number_row(
         edit = Some(field.edit_target(target).show(ui).edit);
     });
     if let Some(edit) = edit {
-        // `Scope`, not `Preview`: `Preview` names one command, and each field sends its own params.
-        apply_edits(app, &edit, EditPath::Scope, |app, v, _| {
-            if let Some(v) = v {
-                set_live_shape(app, params(*v));
-            }
+        apply_scoped_number(app, &edit.events, |app, v| {
+            set_live_shape(app, params(*v));
         });
     }
 }
 
-/// A live rectangle's, ellipse's or polygon's Angle row (counterclockwise): the angle the selected shapes of its
-/// kind share, blank when they differ. `key` is the `object.setLiveShape` param an edit sets, which turns each of
-/// them about its own center.
+/// A live rectangle's, ellipse's or polygon's Angle row (counterclockwise). `key` is the `object.setLiveShape` param an
+/// edit sets, which turns each selected shape of its kind about its own center.
 fn angle_row(app: &mut VectorcraftApp, ui: &mut Ui, live: &LiveShape, key: &'static str, target: IdSalt) {
-    let angle = shared_shape_angle(app, live);
+    let (angle, _) = shared_numbers(app, live);
     number_row(app, ui, tl!("Angle"), angle, Quantity::Degrees, target, |a| json!({ key: a }));
 }
 
-/// The angle ([`LiveShape::shape_angle`]) every selected live shape of `live`'s kind shares, `None` when they
-/// differ. Measured once per (document uid, revision) and kind: the panels read it every frame, and Select All can
-/// select hundreds of thousands of shapes.
-fn shared_shape_angle(app: &mut VectorcraftApp, live: &LiveShape) -> Option<f64> {
-    let st = app.session.active()?;
+/// The [`ShapeNumbers`] of one shape.
+fn row_numbers(live: &LiveShape) -> ShapeNumbers {
+    let rows = match live {
+        LiveShape::Polygon { sides, .. } => {
+            let radius = live.polygon_radius();
+            let side = radius.map(|r| 2.0 * r * (std::f64::consts::PI / f64::from((*sides).max(3))).sin());
+            [Some(f64::from(*sides)), radius, side]
+        }
+        LiveShape::Star { .. } => [live.star_points().map(f64::from), live.star_ratio(), None],
+        LiveShape::Ellipse { pie, .. } => [Some(pie.0), Some(pie.1), None],
+        LiveShape::Line { .. } => return (Some(live.line_angle().unwrap_or(0.0)), [live.line_length(), None, None]),
+        _ => [None; 3],
+    };
+    (live.shape_angle(), rows)
+}
+
+/// A number of several shapes: the first one found, and whether another differs from it.
+#[derive(Clone, Copy, Default)]
+struct Shared {
+    first: Option<f64>,
+    differs: bool,
+}
+
+impl Shared {
+    /// Counts the number of one more shape, which `same` compares with the first; a shape without one does not count.
+    fn add(&mut self, number: Option<f64>, same: fn(f64, f64) -> bool) {
+        match (self.first, number) {
+            (Some(first), Some(number)) => self.differs |= !same(first, number),
+            (None, _) => self.first = number,
+            (Some(_), None) => {}
+        }
+    }
+
+    /// The number, `None` when there is none or the shapes differ.
+    fn value(self) -> Option<f64> {
+        self.first.filter(|_| !self.differs)
+    }
+}
+
+/// Whether two angles in degrees point the same way.
+fn same_angle(a: f64, b: f64) -> bool {
+    let d = (a - b).rem_euclid(360.0);
+    d.min(360.0 - d) < 1e-9
+}
+
+/// Whether two measured numbers differ by no more than the rounding of measuring them.
+fn same_number(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+/// The numbers every selected live shape of `live`'s kind shares, each `None` when they differ, and `live`'s own with no
+/// shape of its kind selected. Measured once per (document uid, revision) and kind: the panels read them every frame,
+/// and Select All can select hundreds of thousands of shapes.
+fn shared_numbers(app: &mut VectorcraftApp, live: &LiveShape) -> ShapeNumbers {
+    let Some(st) = app.session.active() else { return row_numbers(live) };
     let key = (st.uid, st.revision, std::mem::discriminant(live));
-    if let Some((k, angle)) = &app.canvas.shape_angle
+    if let Some((k, numbers)) = &app.canvas.shape_numbers
         && *k == key
     {
-        return *angle;
+        return *numbers;
     }
-    let mut angles = st
-        .selection
-        .objects
-        .iter()
-        .filter_map(|id| st.doc.node(*id)?.live_shape())
-        .filter(|l| std::mem::discriminant(*l) == key.2)
-        .filter_map(LiveShape::shape_angle);
-    // With no shape of its kind selected, the panel shows `live`'s own angle.
-    let angle = match angles.next() {
-        None => live.shape_angle(),
-        Some(first) => angles
-            .all(|a| {
-                let d = (a - first).rem_euclid(360.0);
-                d.min(360.0 - d) < 1e-9
-            })
-            .then_some(first),
-    };
-    app.canvas.shape_angle = Some((key, angle));
-    angle
+    let shapes = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)?.live_shape()).filter(|l| std::mem::discriminant(*l) == key.2);
+    let (mut found, mut angle, mut rows) = (false, Shared::default(), [Shared::default(); 3]);
+    for (turned, numbers) in shapes.map(row_numbers) {
+        found = true;
+        angle.add(turned, same_angle);
+        for (row, number) in rows.iter_mut().zip(numbers) {
+            row.add(number, same_number);
+        }
+    }
+    let numbers = if found { (angle.value(), rows.map(Shared::value)) } else { row_numbers(live) };
+    app.canvas.shape_numbers = Some((key, numbers));
+    numbers
 }
 
 /// Whether every selected object is a live line (and one is selected).
@@ -194,9 +236,9 @@ fn line_rows(app: &mut VectorcraftApp, ui: &mut Ui, live: &LiveShape) -> bool {
         return false;
     }
     let target = shape_edit_target(app);
+    let (angle, [length, ..]) = shared_numbers(app, live);
     under_heading(ui, Some(tl!("Line Properties:")), |ui| {
-        number_row(app, ui, tl!("Line Length"), live.line_length(), Quantity::Length, target, |l| json!({ "lineLength": l }));
-        let angle = Some(live.line_angle().unwrap_or(0.0));
+        number_row(app, ui, tl!("Line Length"), length, Quantity::Length, target, |l| json!({ "lineLength": l }));
         number_row(app, ui, tl!("Line Angle"), angle, Quantity::Degrees, target, |a| json!({ "lineAngle": a }));
     });
     true
@@ -205,13 +247,13 @@ fn line_rows(app: &mut VectorcraftApp, ui: &mut Ui, live: &LiveShape) -> bool {
 /// An ellipse's Pie Start and End Angle (degrees, counterclockwise from 3 o'clock; 0 to 360 is the whole
 /// ellipse), the Constrain Pie Angle link beside them, and Invert Pie, which shows the other part of it. With the
 /// link on, a typed angle moves the other one by as much, so each selected ellipse keeps its span.
-fn pie_rows(app: &mut VectorcraftApp, ui: &mut Ui, pie: (f64, f64), target: IdSalt) {
+fn pie_rows(app: &mut VectorcraftApp, ui: &mut Ui, pie: (Option<f64>, Option<f64>), target: IdSalt) {
     let constrain = app.ui.constrain_pie_angle;
     // The link sits halfway between the two fields, with no bracket drawn to them.
     Row::new().bracket(Bracket::Unlinked).show(ui, |ui, _| {
         Stack::new().show(ui, |ui, _| {
             for (label, key, v) in [(tl!("Pie Start Angle"), "pieStart", pie.0), (tl!("Pie End Angle"), "pieEnd", pie.1)] {
-                number_row(app, ui, label, Some(v), Quantity::Degrees, target, |a| {
+                number_row(app, ui, label, v, Quantity::Degrees, target, |a| {
                     if constrain { json!({ key: a, "constrainPie": true }) } else { json!({ key: a }) }
                 });
             }
@@ -226,10 +268,8 @@ fn pie_rows(app: &mut VectorcraftApp, ui: &mut Ui, pie: (f64, f64), target: IdSa
 /// A live polygon's Polygon Properties: its side count (a field and a slider), angle (counterclockwise), corner
 /// type and radius, radius (center to vertex) and side length, and Make Sides Equal, which an uneven scale enables.
 fn polygon_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, live: &LiveShape, target: IdSalt) {
-    let LiveShape::Polygon { sides, .. } = live else { return };
-    let radius = live.polygon_radius();
-    let side = radius.map(|r| 2.0 * r * (std::f64::consts::PI / f64::from((*sides).max(3))).sin());
-    sides_row(app, ui, *sides, target);
+    let (_, [sides, radius, side]) = shared_numbers(app, live);
+    sides_row(app, ui, sides, target);
     angle_row(app, ui, live, "polygonAngle", target);
     corner_kind_row(app, ui, corner_style(app, n).1);
     Field::new(tl!("Corner Radius")).show(ui, |ui, _| corner_radius_field(app, ui, n));
@@ -240,48 +280,38 @@ fn polygon_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, live: &LiveShap
     }
 }
 
-/// Polygon Properties' Sides row for a polygon of `sides` sides: a field that takes 3 to 1000, and after it a slider
-/// over [`SIDES_SLIDER`]. A typed count is one undo step. A slider drag previews the count and its release records
-/// one undo step; Escape during the drag puts the count back. A click on the rail or an arrow key sets the count in
-/// one undo step. A count above 20 puts the thumb at the rail's right end, and screen readers read the real count.
-fn sides_row(app: &mut VectorcraftApp, ui: &mut Ui, sides: u32, target: IdSalt) {
+/// Polygon Properties' Sides row for polygons of `sides` sides: a field that takes 3 to 1000, and after it a slider
+/// over [`SIDES_SLIDER`]. A typed count is one undo step, and clearing the field gives each polygon its own count back.
+/// A slider drag previews the count and its release records one undo step; Escape during the drag puts the count back. A
+/// click on the rail or an arrow key sets the count in one undo step. A count above 20 puts the thumb at the rail's
+/// right end, and screen readers read the real count. With no one count, the field is blank and the slider has no thumb.
+fn sides_row(app: &mut VectorcraftApp, ui: &mut Ui, sides: Option<f64>, target: IdSalt) {
     count_row(app, ui, tl!("Sides"), "sides", sides, 3.0, target);
 }
 
 /// A count row (Polygon Properties' Sides, Star Properties' Points) whose edits set `key`: a field that takes `min`
 /// to 1000 and a slider over [`SIDES_SLIDER`], as [`sides_row`] describes. The field drops an unfinished value when
 /// `target` changes.
-fn count_row(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, key: &'static str, sides: u32, min: f64, target: IdSalt) {
-    let count = f64::from(sides);
+fn count_row(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, key: &'static str, count: Option<f64>, min: f64, target: IdSalt) {
     let (mut typed, mut slid) = (None, None);
     Field::new(label).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
             typed = Some(
-                NumberField::new(label, Bind::given(Some(count)))
-                    .range(min..=1000.0)
-                    .fixed_decimals(0)
-                    .id_salt("field")
-                    .edit_target(target)
-                    .show(ui)
-                    .edit,
+                NumberField::new(label, Bind::given(count)).range(min..=1000.0).fixed_decimals(0).id_salt("field").edit_target(target).show(ui).edit,
             );
             let (lo, hi) = (*SIDES_SLIDER.start(), *SIDES_SLIDER.end());
-            slid = Some(
-                Slider::new(Bind::given(count.clamp(lo, hi)), SIDES_SLIDER)
-                    .step(1.0)
-                    .short(true)
-                    .value_text(sides.to_string())
-                    .label(label)
-                    .id_salt("slider")
-                    .show(ui),
-            );
+            let thumb = count.map_or(Mixed::Mixed, |count| Mixed::Same(count.clamp(lo, hi)));
+            let slider = Slider::new(Bind::given(thumb), SIDES_SLIDER).step(1.0).short(true).label(label).id_salt("slider");
+            let slider = match count {
+                Some(count) => slider.value_text(format!("{count:.0}")),
+                None => slider,
+            };
+            slid = Some(slider.show(ui));
         });
     });
     if let Some(edit) = typed {
-        apply_edits(app, &edit, EditPath::Scope, |app, v, _| {
-            if let Some(v) = v {
-                set_live_shape(app, json!({ key: *v as u64 }));
-            }
+        apply_scoped_number(app, &edit.events, |app, v| {
+            set_live_shape(app, json!({ key: *v as u64 }));
         });
     }
     if let Some(edit) = slid {
@@ -295,9 +325,12 @@ fn count_row(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, key: &'
 /// ratio (inner radius over outer radius, 0.001 to 1). Its corners stay with Live Corners and Direct Selection, as any
 /// path's do.
 fn star_rows(app: &mut VectorcraftApp, ui: &mut Ui, live: &LiveShape, target: IdSalt) {
-    let Some(points) = live.star_points() else { return };
+    if live.star_points().is_none() {
+        return;
+    }
+    let (_, [points, ratio, _]) = shared_numbers(app, live);
     count_row(app, ui, tl!("Points"), "points", points, 2.0, target);
-    number_row(app, ui, tl!("Ratio"), live.star_ratio(), Quantity::Ratio, target, |r| json!({ "ratio": r }));
+    number_row(app, ui, tl!("Ratio"), ratio, Quantity::Ratio, target, |r| json!({ "ratio": r }));
 }
 
 /// The polygon's Corner type select, blank while `kind` is `None` (the corners differ), as wide as its widest kind so

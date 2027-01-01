@@ -299,9 +299,55 @@ impl Clone for HistoryEntry {
 }
 
 /// The next [`HistoryEntry::serial`]: 1 for the first step made, so 0 never names a step.
-fn next_serial() -> u64 {
+pub(crate) fn next_serial() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How a batch began, for the undo step it leaves in each document ([`crate::DocState::join_batch_steps`]).
+pub(crate) struct BatchBegan<'a> {
+    /// The documents that were open, as they were.
+    pub(crate) docs: &'a [crate::DocState],
+    /// The selected gradient stop, midpoint diamond and freeform point.
+    pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
+    /// The active Appearance row.
+    pub(crate) appearance_item: &'a Option<crate::cmd::appearance::ActiveItem>,
+}
+
+impl HistoryEntry {
+    /// Joins `later`, the undo step right after this one, into this step. The caller then estimates the memory of the
+    /// joined step ([`HistoryEntry::recost_paints`], [`HistoryEntry::recost`]).
+    pub(crate) fn join(&mut self, later: Self) {
+        self.unrecorded = Arc::new(self.unrecorded.moved(&crate::cmd::Unrecorded::of(&later.doc), &later.unrecorded));
+        self.swatch_edits.extend(later.swatch_edits);
+        if let Some(paints) = later.color_mode_paints {
+            match &mut self.color_mode_paints {
+                Some((_, after)) => *after = paints.1,
+                slot => *slot = Some(paints),
+            }
+        }
+        if let Some(weight) = later.new_art_weight {
+            match &mut self.new_art_weight {
+                Some((_, after)) => *after = weight.1,
+                slot => *slot = Some(weight),
+            }
+        }
+        if self.appearance_item.is_none() {
+            self.appearance_item = later.appearance_item;
+        }
+        self.appearance_item_changed |= later.appearance_item_changed;
+        self.appearance_item_remaps = self.appearance_item_remaps.saturating_add(later.appearance_item_remaps);
+    }
+
+    /// Estimates the step with `next` as its next document and gives it a new serial.
+    pub(crate) fn recost(&mut self, next: &Document) {
+        let (before, after) = self.doc.retained_bytes_each(next);
+        self.bytes = before.saturating_add(self.metadata_bytes);
+        self.next_bytes = after.saturating_add(self.metadata_bytes);
+        self.next = std::ptr::from_ref(next) as usize;
+        self.next_symbol_editing = next.symbol_edit.is_some();
+        self.serial = next_serial();
+    }
 }
 
 /// The name of the undo step that applies or edits built-in effect `id`: its menu label without
@@ -888,7 +934,8 @@ pub struct History {
     /// The undo steps let go while the document kept what they did (trimmed, or removed by Clear
     /// History).
     pub(crate) kept: KeptSteps,
-    /// Between [`History::mark`] and [`History::release`] or [`History::put_back`].
+    /// Between [`History::hold`] and [`History::let_go`], or [`History::mark`] and
+    /// [`History::release`] or [`History::put_back`].
     pub(crate) held: bool,
     /// The redo steps a new step cleared while held ([`History::clear_redo`]).
     pub(crate) set_aside: Option<Vec<HistoryEntry>>,
@@ -1361,10 +1408,14 @@ impl History {
 
     /// Enforces the undo step limit, then the memory budget. For the budget, parked redo steps go
     /// first ([`trim_parked_redo`]), then the oldest undo steps, then the furthest ahead redo steps.
-    /// Bookmarks on unreachable states are pruned before each budget check.
+    /// Bookmarks on unreachable states are pruned before each budget check. A history that is held
+    /// ([`History::hold`]) lets no step go.
     pub(crate) fn trim(&mut self, holds: Holds<'_>) {
         self.release_unreachable_returns(holds);
         self.prune_bookmarks(holds);
+        if self.held {
+            return;
+        }
         let over = self.undo.len().saturating_sub(self.limit);
         if over > 0 {
             self.trim_undo(over, holds);
@@ -1465,9 +1516,28 @@ impl History {
         self.bookmarks.iter().filter(|b| !kept.contains(&b.state.as_ptr())).fold(own, |bytes, b| bytes.saturating_add(b.bytes()))
     }
 
-    /// A [`HistoryMark`] of the history now. Until [`History::release`] or [`History::put_back`],
-    /// [`History::trim`] lets no step go, so the steps under the newest one stay where they are, and
-    /// [`History::clear_redo`] sets the redo steps aside.
+    /// Holds the history until [`History::let_go`]: [`History::trim`] lets no step go, also when the
+    /// limits change meanwhile, and [`History::clear_redo`] sets the redo steps aside. → `false` when
+    /// it is held already: what holds it also lets it go.
+    pub(crate) fn hold(&mut self) -> bool {
+        if self.held {
+            return false;
+        }
+        self.held = true;
+        self.set_aside = None;
+        true
+    }
+
+    /// Ends what [`History::hold`] began: the limits apply again.
+    pub(crate) fn let_go(&mut self, holds: Holds<'_>) {
+        self.held = false;
+        self.set_aside = None;
+        self.trim(holds);
+    }
+
+    /// A [`HistoryMark`] of the history now, which is held ([`History::hold`]) until
+    /// [`History::release`] or [`History::put_back`], so the steps under the newest one stay where
+    /// they are.
     /// While the history is already held, the mark is nested: releasing it leaves the enclosing
     /// hold in place, and putting it back restores the stacks and keeps that hold.
     pub(crate) fn mark(&mut self) -> HistoryMark {
@@ -1481,14 +1551,9 @@ impl History {
             nested: None,
             seen_now: self.seen_now.clone(),
         };
-        if self.held {
+        if !self.hold() {
             mark.nested = Some(Nested { set_aside: self.set_aside.is_some() });
-            return mark;
         }
-        self.limit = usize::MAX;
-        self.byte_budget = usize::MAX;
-        self.held = true;
-        self.set_aside = None;
         mark
     }
 
@@ -1508,16 +1573,22 @@ impl History {
         }
     }
 
-    /// Keeps the history as it is now: the limits `mark` held back apply again.
-    pub(crate) fn release(&mut self, mark: &HistoryMark, holds: Holds<'_>) {
-        if mark.nested.is_some() {
-            return;
+    /// Puts back the redo steps that the first new step since [`History::hold`] set aside, unless an Undo has left others.
+    /// For a document that is as it was before that step.
+    pub(crate) fn put_back_redo(&mut self) {
+        if self.redo.is_empty()
+            && let Some(redo) = self.set_aside.take()
+        {
+            self.redo = redo;
         }
-        self.held = false;
-        self.set_aside = None;
-        self.limit = mark.limit;
-        self.byte_budget = mark.byte_budget;
-        self.trim(holds);
+    }
+
+    /// Keeps the history as it is now: the limits that `mark` held back apply again, with the values
+    /// they have now.
+    pub(crate) fn release(&mut self, mark: &HistoryMark, holds: Holds<'_>) {
+        if mark.nested.is_none() {
+            self.let_go(holds);
+        }
     }
 
     /// Gives the history back as it was at `mark`. → `false` when that is not possible: an undo or
@@ -1546,16 +1617,12 @@ impl History {
         intact
     }
 
-    /// Estimate the newest undo step again, its next state now being `now` (the steps after it were
-    /// merged into it, or an undo group extended it). It takes a new number ([`History::step`]).
+    /// Estimate the newest undo step again, its next state now being `now` (the steps after it were merged into it, or an
+    /// undo group extended it). It takes a new number ([`History::step`]) and the state that `now` has for what commands
+    /// change without an undo step.
     pub(crate) fn recost_last(&mut self, now: &Document) {
         if let Some(e) = self.undo.last_mut() {
-            let (before, after) = e.doc.retained_bytes_each(now);
-            e.bytes = before.saturating_add(e.metadata_bytes);
-            e.next_bytes = after.saturating_add(e.metadata_bytes);
-            e.next = std::ptr::from_ref(now) as usize;
-            e.next_symbol_editing = now.symbol_edit.is_some();
-            e.serial = next_serial();
+            e.recost(now);
             e.unrecorded = Arc::new(crate::cmd::Unrecorded::of(now));
         }
     }
