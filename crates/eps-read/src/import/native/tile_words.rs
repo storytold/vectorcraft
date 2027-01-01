@@ -1123,8 +1123,9 @@ mod tests {
         fn style(t: &mut TextObject) -> &mut CharStyle {
             &mut t.runs[0].style
         }
+        // A line of type of 40 points is higher than that: a frame of 40 points would show no letters.
         fn frame(t: &mut TextObject) {
-            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, -40.0, 150.0, 0.0)) };
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, -40.0, 150.0, 20.0)) };
         }
         fn paint_path(t: &mut TextObject) {
             t.type_path_paint = Some(Box::new(Appearance::basic(pattern_paint("Words"), Paint::None, 0.0)));
@@ -1328,7 +1329,8 @@ mod tests {
         second.transform(Affine::translate(along.to_vec2()), false);
         let doc = tiled(vec![turned("Words", 8.0), Arc::new(second)], &|n| {
             *n = {
-                let mut whole = rectangle(0.0, 0.0, 200.0, 200.0);
+                // The type runs up past the top of the page, and the pattern paints all of it.
+                let mut whole = rectangle(-200.0, -200.0, 200.0, 200.0);
                 whole.appearance = n.appearance.clone();
                 whole
             }

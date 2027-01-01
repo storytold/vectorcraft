@@ -2173,7 +2173,7 @@ fn writes_object_data(doc: &Document, hidden: HiddenObjects) -> bool {
         strokes: HashSet::new(),
     };
     for layer in &mounted.layers {
-        art.left.push((layer.clone(), Around { with_hidden: !omits || !layer.visible, as_paths: false, redrawn: false }, true));
+        art.left.push((layer.clone(), Around { with_hidden: !omits || !layer.visible, only_clips: false, redrawn: false }, true));
     }
     art.any(keeps_data)
 }
@@ -2183,11 +2183,12 @@ fn writes_object_data(doc: &Document, hidden: HiddenObjects) -> bool {
 struct Around {
     /// Hidden objects are written, as in a hidden layer.
     with_hidden: bool,
-    /// Type is written as paths that effects or an envelope reshaped, with the art of its inline graphics
-    /// ([`writes_as_paths`]). Other type is written without that art.
-    as_paths: bool,
-    /// Paths can be written with other ends and corners than the document has them with: reshaped, blended,
-    /// reflected or stretched, in the copies of a Repeat or along the stroke of a brush.
+    /// The object is the clipping path of a group, or is in it, and paints nothing there. Type gives its
+    /// outlines without its inline graphics.
+    only_clips: bool,
+    /// Paths can be written with other ends and corners than the document has them with: reshaped
+    /// ([`reshapes_art`]), blended, reflected or stretched, in the copies of a Repeat, in type as an inline
+    /// graphic or along the stroke of a brush.
     redrawn: bool,
 }
 
@@ -2226,12 +2227,16 @@ impl WrittenObjects<'_> {
             if wants(&n) || lends_outline(&n, &wants) {
                 return true;
             }
-            let as_paths = around.as_paths || writes_as_paths(&n);
-            let redrawn = around.redrawn || as_paths || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_));
-            let around = Around { as_paths, redrawn, ..around };
+            let redrawn = around.redrawn || reshapes_art(&n) || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_));
+            let around = Around { redrawn, ..around };
             // The members of a compound path give it their outlines and are not painted themselves.
             if !matches!(n.kind, NodeKind::Compound { .. }) {
-                self.left.extend(n.children().into_iter().flatten().map(|c| (c.clone(), around, false)));
+                let clip = n.unpainted_clip_index();
+                let children = n.children().into_iter().flatten().enumerate();
+                self.left.extend(children.map(|(i, c)| {
+                    let only_clips = around.only_clips || Some(i) == clip;
+                    (c.clone(), Around { only_clips, ..around }, false)
+                }));
             }
             self.add_shown_by(&n, around);
         }
@@ -2245,9 +2250,14 @@ impl WrittenObjects<'_> {
                 self.add(ShownArt::Symbol(symbol.clone()), Around { redrawn: around.redrawn || !keeps_corners(*xf), ..around });
             }
             NodeKind::PlacedDocument(p) => self.add(ShownArt::File(p.key.clone()), around),
-            NodeKind::Text(_) if around.as_paths => {
-                for symbol in vectorcraft_effects::inline_symbols(n) {
-                    self.add(ShownArt::Symbol(symbol.to_owned()), around);
+            // Type with inline graphics is written as its outlines and the art of the graphics, which the type can
+            // turn and stretch. Those that don't fit in the type's frame are not written.
+            NodeKind::Text(t) if !around.only_clips && vectorcraft_effects::inline_symbols(n).next().is_some() => {
+                let t = self.doc.inline_resolved(t);
+                for graphic in &vectorcraft_text::laid_out(&t).inlines {
+                    if let Some(art) = t.runs.get(graphic.run).and_then(|r| r.inline.as_ref()) {
+                        self.add(ShownArt::Symbol(art.symbol.clone()), Around { redrawn: true, ..around });
+                    }
                 }
             }
             _ => {}
@@ -2338,9 +2348,9 @@ fn keeps_corners(xf: Affine) -> bool {
     size > 0.0 && (a - d).abs().max((b + c).abs()) <= 1e-9 * size
 }
 
-/// Is type that is `n`, or in it, written as paths with the art of its inline graphics: under an effect that
-/// reshapes or recolors art, in perspective, or in an envelope?
-fn writes_as_paths(n: &Node) -> bool {
+/// Can `n` and the objects in it be written as other paths than they have: under an effect that reshapes or
+/// recolors art, in perspective, or in an envelope?
+fn reshapes_art(n: &Node) -> bool {
     let reshapes = |id: &str| !vectorcraft_effects::is_raster(id) && id != vectorcraft_effects::CROP_MARKS;
     matches!(n.kind, NodeKind::Envelope { .. })
         || n.is_compound_shape()
