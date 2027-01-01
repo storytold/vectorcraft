@@ -167,6 +167,7 @@ fn path_kind(d: &mut Document, path: PathData, rule: FillRule) -> NodeKind {
     }
 }
 
+// Not carried: one bake sets and reads the statics here that [`crate::carry`] does not have.
 thread_local! {
     /// How many symbol instances deep [`bake_node`] is baking, through the art of instances whose
     /// effects reshape it.
@@ -1806,6 +1807,7 @@ struct Placing {
     clip_elements: OnceCell<HashSet<NodeId>>,
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Whether [`without_slice_clips`] runs.
     static UNCLIPPED_SLICES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3790,6 +3792,7 @@ pub(crate) fn bends_with_three_d_art(doc: Option<&Document>, n: &Node) -> bool {
     builds_three_d_art(doc, n)
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Is an object on this thread asked about ([`Asked`])?
     static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -5196,6 +5199,7 @@ pub fn fresh_ids(d: &mut Document, n: &mut Node, seen: &mut std::collections::Ha
 
 type SharedMaskPieces = HashMap<vectorcraft_doc::MaskId, (Weak<Node>, Arc<Node>)>;
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     static SHARED_MASK_PIECES: std::cell::RefCell<Option<SharedMaskPieces>> = const { std::cell::RefCell::new(None) };
 }

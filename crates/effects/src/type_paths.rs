@@ -269,6 +269,7 @@ enum GroupStroke {
     StrokeOnly,
 }
 
+// Not carried: one effect sets them and reads them, on one thread.
 thread_local! {
     /// Do the fills and strokes of type that is outlined share a path ([`TypeOnOnePath`])?
     static ON_ONE_PATH: Cell<bool> = const { Cell::new(false) };

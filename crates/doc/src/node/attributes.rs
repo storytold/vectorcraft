@@ -75,6 +75,7 @@ impl Clone for ObjectAttributes {
     }
 }
 
+// Not carried: only tests read it.
 thread_local! {
     /// [`attribute_copies`] of this thread.
     static ATTRIBUTE_COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };

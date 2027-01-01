@@ -24,6 +24,7 @@ use craft_geom::{Anchor, FillRule, PathData, Point};
 use crate::random_transform::BlendRoom;
 use crate::{Appearance, AppearanceItem, Node, NodeId, NodeKind, RepeatKind};
 
+// Not carried: one call sets them and reads them, on one thread.
 thread_local! {
     /// Are the copies of raised members marked ([`MarkRaised`])?
     static MARK_RAISED: Cell<bool> = const { Cell::new(false) };

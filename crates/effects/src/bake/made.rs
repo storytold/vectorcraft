@@ -73,6 +73,7 @@ impl Counts {
     }
 }
 
+// Not carried: one effect sets them and reads them, on one thread.
 thread_local! {
     /// What baking has added so far.
     static COUNTS: Cell<Counts> = const { Cell::new(Counts { instances: (0, 0), objects: (0, 0) }) };

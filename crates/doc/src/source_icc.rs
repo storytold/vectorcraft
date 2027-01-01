@@ -7,6 +7,8 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use image::DynamicImage;
+#[cfg(not(target_arch = "wasm32"))]
+use vectorcraft_color::cms::RetainedProfile;
 use vectorcraft_color::cms::{Cms, IccProfile, Intent};
 
 /// The converter processes this many pixels at a time.
@@ -191,11 +193,14 @@ pub fn watch_inks_within<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) 
 }
 
 /// The color settings in effect on a thread that hands work over to another one
-/// ([`crate::depth::with_deep_stack`]), and whether it watches the inks that become RGB.
+/// ([`crate::depth::with_deep_stack`]), the profiles it finds by name before those of the app, and whether it
+/// watches the inks that become RGB.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Handed {
     /// The settings of [`vectorcraft_color::cms::with_active`], if the thread is inside it.
     settings: Option<Arc<Cms>>,
+    /// The profiles of [`RetainedProfile::with_lookups`].
+    profiles: Vec<RetainedProfile>,
     watched: bool,
 }
 
@@ -203,15 +208,18 @@ pub(crate) struct Handed {
 impl Handed {
     /// Those of this thread.
     pub(crate) fn over() -> Self {
-        Self { settings: vectorcraft_color::cms::scoped(), watched: WATCHED.with(|watched| watched.borrow().is_some()) }
+        let watched = WATCHED.with(|watched| watched.borrow().is_some());
+        Self { settings: vectorcraft_color::cms::scoped(), profiles: RetainedProfile::lookups(), watched }
     }
 
     /// Runs `work` on the other thread under them → its result, and the [`HandedInks`] noted there for
     /// [`Self::take_back`].
     pub(crate) fn run<R>(self, work: impl FnOnce() -> R) -> (R, HandedInks) {
-        let work = || match self.settings {
-            Some(settings) => vectorcraft_color::cms::with_active(settings, work),
-            None => work(),
+        let work = || {
+            RetainedProfile::with_lookups(self.profiles, || match self.settings {
+                Some(settings) => vectorcraft_color::cms::with_active(settings, work),
+                None => work(),
+            })
         };
         let (r, noted) = if self.watched { watch(work) } else { (work(), Noted::default()) };
         (r, HandedInks(noted))

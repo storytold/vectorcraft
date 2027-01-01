@@ -1406,6 +1406,7 @@ thread_local! {
     pub(crate) static OFFSET_SUBPATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Whether the current caller requires complete live stroke outlines, and whether one failed.
     static LIVE_OUTLINE_FAILED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -1448,6 +1449,7 @@ fn with_outline_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (
     (output, LIVE_OUTLINE_FAILED.get())
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Is the art evaluated now art that does not draw ([`HiddenArt`])?
     static HIDDEN_ART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1486,6 +1488,7 @@ pub fn live_outlines_failed() -> bool {
     LIVE_OUTLINE_FAILED.get() == Some(true)
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// How the art being evaluated is placed ([`with_outlines_placed`]).
     static OUTLINES_PLACED: std::cell::Cell<craft_geom::Affine> = const { std::cell::Cell::new(craft_geom::Affine::IDENTITY) };

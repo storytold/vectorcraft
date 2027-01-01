@@ -463,6 +463,7 @@ struct Sources {
     kept: VecDeque<(usize, Node, Option<Rect>)>,
 }
 
+// Not carried: one drawing sets it and reads it, on one thread.
 thread_local! {
     static SOURCES: RefCell<Sources> = RefCell::default();
 }

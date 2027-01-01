@@ -167,6 +167,7 @@ impl FileBrushes {
     }
 }
 
+// Not carried: one call sets it and reads it, on one thread.
 thread_local! {
     /// The limits on what the effects in brush art make, while [`OneBrushLimit`] is held.
     static BRUSH_EFFECTS: RefCell<Option<Rc<BrushArtBaker>>> = const { RefCell::new(None) };
@@ -209,6 +210,7 @@ pub(crate) fn note_incomplete_brush_art(d: &Document, art: &Node, shows: impl Fn
     baker.note_incomplete(d, art, shows);
 }
 
+// Not carried: one call sets it and reads it, on one thread.
 thread_local! {
     /// The brushes of placed files read while [`KeptBrushes`] is alive on this thread.
     static FILE_BRUSHES: RefCell<Option<FileBrushes>> = const { RefCell::new(None) };

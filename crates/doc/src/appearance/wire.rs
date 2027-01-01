@@ -127,6 +127,7 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for ReplayFirst<'de, A> {
 /// Give the typed reader the remaining fields after the tag.
 struct StreamedRow<A>(A);
 
+// Not carried: one call sets it and reads it, on one thread.
 thread_local! {
     static STREAMING: Cell<bool> = const { Cell::new(false) };
 }

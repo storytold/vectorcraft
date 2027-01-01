@@ -874,6 +874,7 @@ fn reshaped_type_bounds(d: &Document, n: &Node) -> Option<Rect> {
     without_carried_marks(&art).visual_bounds_with(&symbols)
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Do the outlines of type mark the characters that Crop Marks leave out ([`MarkedLetters`])?
     static MARKED_LETTERS: Cell<bool> = const { Cell::new(false) };

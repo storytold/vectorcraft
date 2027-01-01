@@ -49,6 +49,7 @@ struct Answer {
     found: bool,
 }
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// Menus ask [`has_fold_line`] on every refresh, and its answer changes only with the
     /// document, its revision and the objects looked at.

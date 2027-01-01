@@ -829,6 +829,24 @@ mod tests {
     use super::*;
     use crate::{CharStyle, InlineArt, NodeId, OpacityMask, TextObject, TextRun};
 
+    /// A profile that the app no longer has is found by its name on a thread with a deep stack too, while the
+    /// thread that asked for it keeps the profile.
+    #[test]
+    fn a_deep_stack_thread_finds_the_retained_profiles() {
+        let name = "Deep Stack Retained Profile";
+        cms::register_icc(&cms::icc_bytes(cms::DISPLAY_P3).unwrap(), Some(name.into())).unwrap();
+        let kept = cms::RetainedProfile::resolve(name).unwrap();
+        assert!(cms::unregister_icc(name));
+        let found = || (cms::profile(name).map(|profile| profile.name), std::thread::current().id());
+        assert_eq!(with_deep_stack(found).0, None);
+        let (here, there) = cms::RetainedProfile::with_lookups(vec![kept], || (found(), with_deep_stack(found)));
+        assert_eq!(here.0.as_deref(), Some(name));
+        assert_eq!(there.0, here.0);
+        if cfg!(not(target_arch = "wasm32")) {
+            assert_ne!(there.1, here.1, "the work ran on a thread of its own");
+        }
+    }
+
     /// A thread with a deep stack converts colors as the thread that asked for it does.
     #[test]
     fn a_deep_stack_thread_keeps_the_color_settings() {

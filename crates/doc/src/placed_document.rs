@@ -1084,16 +1084,19 @@ pub fn set_scope_capture(f: fn() -> Scoped) {
 pub fn capture_scope() -> Scoped {
     let access = read_access();
     let scope = SCOPE_CAPTURE.get().map(|capture| capture());
-    Box::new(move |f| {
-        let mut run = || {
-            let _access = ReadAccess::enter(access);
-            f();
-        };
-        match scope {
-            Some(scope) => scope(&mut run),
-            None => run(),
-        }
-    })
+    Box::new(move |f| run_captured(access, scope, f))
+}
+
+/// Runs `f` with the file access and in the scope that [`capture_scope`] read on another thread.
+fn run_captured(access: u64, scope: Option<Scoped>, f: &mut dyn FnMut()) {
+    let mut run = || {
+        let _access = ReadAccess::enter(access);
+        f();
+    };
+    match scope {
+        Some(scope) => scope(&mut run),
+        None => run(),
+    }
 }
 
 /// The most bytes of files read again kept.
@@ -3196,6 +3199,7 @@ fn read_preview(key: &str, frame: Rect, bytes: &Arc<Vec<u8>>) -> Option<Arc<Read
     Some(cache.insert(None, e, size))
 }
 
+// Not carried: one call sets it and reads it, on one thread.
 thread_local! {
     /// Whether [`PlacedDocument::art`] gives the crossed box on this thread ([`Crossed`]).
     static CROSSED: Cell<bool> = const { Cell::new(false) };
@@ -3226,6 +3230,7 @@ pub fn crossed() -> bool {
     CROSSED.with(Cell::get)
 }
 
+// Not carried: one call sets it and reads it, on one thread.
 thread_local! {
     /// Whether [`PlacedDocument::art`] names the file of each brushed stroke on this thread
     /// ([`BrushOwners`]).
@@ -4771,6 +4776,7 @@ impl ReadPlacements {
     }
 }
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static READ_PLACEMENTS: RefCell<Option<Arc<ReadPlacements>>> = const { RefCell::new(None) };
 }
