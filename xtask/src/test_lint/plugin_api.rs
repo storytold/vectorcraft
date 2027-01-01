@@ -13,18 +13,19 @@
 //!
 //! - whose level the text does not tell: `"api": TOOL_API`, or no `api` in a text with a `{more}` among its keys;
 //! - in a `let mut`, which the test can change;
-//! - in a test that expects an error, and in a function or a constant that such a test of the file names.
+//! - that the app is expected to refuse: its statement names an error (`unwrap_err`, `is_err`, `Err(…)`), or a
+//!   later statement that gets its value through a local, a constant, a closure or a function of the file.
 //!
 //! The rule does not read the parameters of a plug-in, or a manifest that is put together from several strings.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use super::flow::Span;
-use super::loops::test_only;
+use super::flow::{Span, callables, holder};
+use super::loops::{loops, test_only};
 use super::{
-    File, Hit, Rule, TestFn, contains, file_consts, find, in_regions, int_literal, is_ident, item_at, literals_in, mask, matching, norm, read_all,
-    skip_ws, split_args, statement_start, unescape, words,
+    File, Hit, Rule, contains, enclosing_open, file_consts, find, in_regions, int_literal, is_ident, let_pattern_end, literals_in, mask, matching,
+    norm, norm_words, pattern_names, read_all, skip_ws, split_args, statement_end, statement_start, unescape, words,
 };
 
 /// The crate of the plug-ins, and its files with the constants that hold the levels.
@@ -105,8 +106,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String], levels: &Levels) -> Vec<
     for ((at, end), text) in objects(file, &in_tests) {
         let Some(note) = Manifest::of(text).and_then(|manifest| manifest.fault(levels)) else { continue };
         // The test can change a manifest in a `let mut` before it installs the plug-in.
-        let statement = skip_ws(&file.m, statement_start(&file.m, 0, at));
-        if file.m[statement..].starts_with(b"let mut ") || is_refused(file, at) {
+        let first = skip_ws(&file.m, statement(&file.m, at).0);
+        if file.m[first..].starts_with(b"let mut ") || is_refused(file, at) {
             continue;
         }
         let mut hit = file.hit(at, Rule::PluginApi, file.test_at(at), note);
@@ -159,14 +160,16 @@ fn filled(text: &str) -> String {
     out + rest
 }
 
+/// The keys of an object with the places of their values.
+type Entries = Vec<(String, Span)>;
+
 /// A plug-in manifest in a test.
 struct Manifest {
     /// Its JSON, with a `?` for each value that a `format!` fills in.
     text: String,
     /// The text with empty strings ([`mask`]).
     m: Vec<u8>,
-    /// Its keys with the places of their values.
-    entries: Vec<(String, Span)>,
+    entries: Entries,
     /// Whether a `?` among the keys can stand for more of them.
     open: bool,
 }
@@ -176,7 +179,7 @@ impl Manifest {
     fn of(text: String) -> Option<Manifest> {
         let m = mask(&text);
         let parts = split_args(&m, 1, matching(&m, 0)?);
-        let entries: Vec<(String, Span)> = parts.iter().filter_map(|&part| entry(&text, &m, part)).collect();
+        let entries = entries(&text, &m, &parts);
         let more = |&(from, to): &Span| to - from > 1 && m[from..to].ends_with(b"?");
         let open = entries.len() < parts.len() || entries.iter().any(|(_, value)| more(value));
         let manifest = Manifest { text, m, entries, open };
@@ -228,47 +231,82 @@ impl Manifest {
 
     /// Whether the manifest or one of its commands has an `inputScope` other than `selection`.
     fn reads_more(&self) -> bool {
-        let quotes: Vec<usize> = (0..self.m.len()).filter(|&at| self.m[at] == b'"').collect();
-        quotes.as_chunks::<2>().0.windows(2).any(|pair| {
-            let ([key, end], [value, close]) = (pair[0], pair[1]);
-            let scope = &self.text[value + 1..close];
-            &self.text[key + 1..end] == "inputScope" && norm(&self.m[end + 1..value]) == ":" && scope != "selection" && !scope.contains('?')
-        })
+        let (text, m) = (&self.text, &self.m);
+        // The items of a list or an object.
+        let items = |at: usize| matching(m, at).map_or_else(Vec::new, |close| split_args(m, at + 1, close));
+        let commands = self.value("commands").map_or_else(Vec::new, |(from, _)| items(from));
+        let commands = commands.into_iter().flat_map(|(from, _)| entries(text, m, &items(skip_ws(m, from))));
+        let scopes = self.entries.iter().cloned().chain(commands).filter(|(key, _)| key == "inputScope");
+        scopes.map(|(_, value)| self.strings(value)).any(|scope| matches!(&scope[..], [scope] if scope != "selection" && !scope.contains('?')))
     }
 }
 
-/// The key of the entry in `part` of an object, and where its value stands. `None` for an entry without a key
-/// in quotes.
-fn entry(text: &str, m: &[u8], part: Span) -> Option<(String, Span)> {
-    let (from, to) = (skip_ws(m, part.0), part.1);
-    let end = find(m, b"\"", from + 1).filter(|&end| end < to && m[from] == b'"')?;
-    let colon = skip_ws(m, end + 1);
-    let value = skip_ws(m, colon + 1).min(to);
-    (m[colon] == b':').then(|| (text[from + 1..end].to_owned(), (value, value + m[value..to].trim_ascii_end().len())))
+/// The entries in the `parts` of an object that have a key in quotes.
+fn entries(text: &str, m: &[u8], parts: &[Span]) -> Entries {
+    let entry = |&(from, to): &Span| {
+        let from = skip_ws(m, from);
+        let end = find(m, b"\"", from + 1).filter(|&end| end < to && m[from] == b'"')?;
+        let colon = skip_ws(m, end + 1);
+        let value = skip_ws(m, colon + 1).min(to);
+        (m[colon] == b':').then(|| (text[from + 1..end].to_owned(), (value, value + m[value..to].trim_ascii_end().len())))
+    };
+    parts.iter().filter_map(entry).collect()
 }
 
-/// Whether the manifest at `at` is in a test that expects an error, or in a function or a constant that such a
-/// test names.
+/// Whether the code that gets the value of the manifest at `at` expects an error.
 fn is_refused(file: &File, at: usize) -> bool {
     let m = &file.m;
-    let expects = |test: &TestFn| REFUSALS.iter().any(|word| !words(m, word, test.open, test.close).is_empty());
-    if let Some(test) = file.tests.iter().find(|test| (test.attr..=test.close).contains(&at)) {
-        return expects(test);
+    let all = callables(m);
+    let expects = |(from, to): Span| REFUSALS.iter().any(|word| !words(m, word, from, to).is_empty());
+    // `let refused = |text: &str| parse(text).unwrap_err();`
+    let checks: Vec<&[u8]> = all.iter().filter(|c| expects(c.body)).map(|c| c.name.as_bytes()).collect();
+    let (mut places, mut seen) = (vec![at], HashSet::new());
+    while let Some(at) = places.pop() {
+        let (from, to) = statement(m, at);
+        if expects((from, to)) || checks.iter().any(|name| !words(m, name, from, to).is_empty()) {
+            return true;
+        }
+        if !seen.insert(from) {
+            continue;
+        }
+        let around = holder(&all, at).map(|index| &all[index]);
+        let end = around.map_or(m.len(), |c| c.body.1);
+        places.extend(given_names(m, from, at).iter().flat_map(|name| words(m, name.as_bytes(), to, end)));
+        // What a closure or a helper gives goes where the file calls it.
+        if let Some(c) = around.filter(|c| file.tests.iter().all(|test| test.open != c.body.0)) {
+            let (from, to) = c.scope.unwrap_or((0, m.len()));
+            places.extend(words(m, c.name.as_bytes(), from, to).into_iter().filter(|call| !(c.span.0..c.span.1).contains(call)));
+        }
     }
-    let Some(name) = holder(m, at) else { return false };
-    file.tests.iter().any(|test| !words(m, name, test.open, test.close).is_empty() && expects(test))
+    false
 }
 
-/// The name of the constant whose value holds `at`, or else of the function around it.
-fn holder(m: &[u8], at: usize) -> Option<&[u8]> {
-    let statement = statement_start(m, 0, at);
-    let constant = ["const", "static"].iter().find_map(|word| Some(words(m, word.as_bytes(), statement, at).first()? + word.len()));
-    if let Some(end) = constant {
-        let name = &m[skip_ws(m, end)..];
-        return Some(&name[..name.iter().take_while(|&&c| is_ident(c)).count()]);
+/// The statement around `at`: a loop when `at` is in its head, or else the code from the statement before it up
+/// to its `;` or the end of its block.
+fn statement(m: &[u8], mut at: usize) -> Span {
+    if let Some(around) = loops(m).iter().rev().find(|l| (l.start..l.open).contains(&at)) {
+        return (around.start, around.close);
     }
-    let around = |&start: &usize| item_at(m, start).filter(|&(_, _, open, close)| open < at && at < close);
-    words(m, b"fn", 0, at).iter().rev().find_map(around).map(|(name, ..)| name)
+    let mut block = enclosing_open(m, at);
+    // The brackets of a call or a list, and the braces of a `json!`, are in the statement.
+    let is_part = |open: usize| m[open] != b'{' || matches!(m[..open].trim_ascii_end().last(), Some(b'(' | b'[' | b'{' | b',' | b':'));
+    while let Some(open) = block.filter(|&open| is_part(open)) {
+        at = open;
+        block = enclosing_open(m, open);
+    }
+    let to = block.and_then(|open| matching(m, open)).unwrap_or(m.len());
+    (statement_start(m, block.map_or(0, |open| open + 1), at), statement_end(&m[..to], at))
+}
+
+/// The names that the `let`, the `const` or the `static` in `from..at` gives its value.
+fn given_names(m: &[u8], from: usize, at: usize) -> Vec<String> {
+    let keyword = [&b"let"[..], b"const", b"static"].iter().find_map(|word| Some(words(m, word, from, at).first()? + word.len()));
+    let Some(start) = keyword else { return vec![] };
+    let pattern = norm_words(&m[start..let_pattern_end(m, start)]);
+    let pattern = pattern.strip_prefix("mut ").unwrap_or(&pattern);
+    let (name, rest) = pattern.split_at(pattern.bytes().take_while(|&c| is_ident(c)).count());
+    let is_name = !name.is_empty() && (rest.is_empty() || rest.starts_with(':'));
+    if is_name { vec![name.to_owned()] } else { pattern_names(pattern).collect() }
 }
 
 #[cfg(test)]
@@ -334,8 +372,9 @@ mod tests {
             r##"r#"{"id":"a","kind":"filter","api":7,"permissions":["doc.read"],"inputScope":"document"}"#"##,
             // These ask for nothing that is newer.
             r##"r#"{"id":"a","kind":"filter","inputScope":"selection","inputs":[],"permissions":["doc.read"]}"#"##,
-            // The app ignores these below their level, and the `context` of a `menu` is not the one of the manifest.
+            // The app ignores these below their level, and keys of other objects are not the ones of the manifest.
             r##"r#"{"id":"a","kind":"filter","iconSvg":"<svg/>","commands":[{"id":"c","menu":{"context":["canvas"]}}]}"#"##,
+            r##"r#"{"id":"a","kind":"filter","metadata":{"inputScope":"document"}}"#"##,
             // The text does not tell the level, or what a key asks for.
             r#"json!({"id": "a", "kind": "tool", "api": TOOL_API})"#,
             r##"format!(r#"{{"id":"a","kind":"tool","api":{api}}}"#)"##,
@@ -358,16 +397,25 @@ mod tests {
         for refused in [
             in_test(&format!("let e = install({OLD}).unwrap_err();")),
             in_test(&format!("let Err(e) = install({OLD}) else {{ panic!() }};")),
+            in_test(&format!("let data = encode({OLD});\n    let done = run(&json!({{\"data\": data}}));\n    assert!(done.is_err());")),
+            in_test(&format!("for (old, says) in [({OLD}, \"level 8\")] {{\n        assert_eq!(install(old).unwrap_err(), says);\n    }}")),
+            in_test(&format!("let refused = |old: &str| install(old).unwrap_err();\n    assert_eq!(refused({OLD}), \"level 8\");")),
+            in_test(&format!("let installed = || install({OLD});\n    assert!(installed().is_err());")),
             format!("{helper}{}", in_test("assert!(install(old()).is_err());")),
             format!("{constant}{}", in_test("assert!(install(MANIFEST).is_err());")),
         ] {
             assert!(hits(&refused).is_empty(), "{refused}");
         }
-        // The test that expects an error does not name the manifest.
+        // The error is the one of something else.
         let other = "#[test]\nfn other() {\n    assert!(f().is_err());\n}\n";
-        for (manifest, install, line) in [(helper, "install(old());", 2), (constant, "install(MANIFEST);", 1)] {
-            let found: Vec<usize> = hits(&format!("{manifest}{}{other}", in_test(install))).iter().map(|hit| hit.line).collect();
-            assert_eq!(found, [line], "{install}");
+        for (src, line) in [
+            (in_test(&format!("let plugin = install({OLD});\n    let e = run(\"file.new\").unwrap_err();")), 3),
+            (in_test(&format!("for old in [{OLD}] {{\n        install(old);\n    }}\n    assert!(run(\"file.new\").is_err());")), 3),
+            (format!("{helper}{}{other}", in_test("install(old());")), 2),
+            (format!("{constant}{}{other}", in_test("install(MANIFEST);")), 1),
+        ] {
+            let found: Vec<usize> = hits(&src).iter().map(|hit| hit.line).collect();
+            assert_eq!(found, [line], "{src}");
         }
     }
 

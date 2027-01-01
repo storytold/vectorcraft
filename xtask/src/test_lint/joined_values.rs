@@ -15,8 +15,8 @@
 //! Where the interface's tests look for a message, the rule reports every text that no row can match, however
 //! few words it has, and a constant is a placeholder like any other. The lists of those tests ([`Places`]) name
 //! the crates, the code before a message (`Err(`, `.status(`) and the helpers that take one
-//! (`bad(cmd, …)`). The argument of an error's variant (`PsError::Limit(…)`) and the value of a closure given to
-//! `.map_err` are such places too. The text of a message that a local holds first is not read this way.
+//! (`bad(cmd, …)`). The argument of an error's variant (`PsError::Limit(…)`) and what a closure given to
+//! `.map_err` returns are such places too. The text of a message that a local holds first is not read this way.
 //!
 //! The rule does not find a value beside the text of another `format!`, or placeholders that stand side by
 //! side in a string that is not the text of a `format!`. Raw strings (`r"…"`) hold markup, paths and JSON in
@@ -27,7 +27,10 @@ use std::path::Path;
 use super::catalog_rows::{I18N_TESTS, Pick, Source, matchable, texts};
 use super::flow::{path_start, unborrowed};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, contains, enclosing_open, is_ident, literals_in, matching, norm, read_all, skip_ws, split_args, unescape};
+use super::{
+    File, Hit, Rule, calls_at, contains, enclosing_open, is_ident, literals_in, matching, norm, read_all, skip_ws, split_args, statement_start,
+    unescape,
+};
 
 /// The fewest words that a message has besides its values.
 const MIN_WORDS: usize = 3;
@@ -113,14 +116,11 @@ impl Places {
             self.helpers.iter().any(|helper| helper.krate == krate && helper.before == index && ends_with_start(code, &helper.start))
         };
         // The start of a helper can hold the `format!(` itself, as `let label = format!(` does.
-        if self.markers.iter().any(|marker| before.ends_with(marker.trim_end().as_bytes())) || helper(&m[..=open], 0) {
+        if self.markers.iter().any(|marker| before.ends_with(marker.trim_end().as_bytes())) || helper(&m[..=open], 0) || is_mapped(m, from) {
             return true;
         }
         let Some(outer) = enclosing_open(m, from).filter(|&outer| m[outer] == b'(') else { return false };
         let call = &m[..=outer];
-        if before.ends_with(b"|") && call.ends_with(b".map_err(") {
-            return true;
-        }
         let arguments = matching(m, outer).map_or_else(Vec::new, |close| split_args(m, outer + 1, close));
         let index = arguments.into_iter().position(|span| unborrowed(m, span).0 == from);
         index.is_some_and(|index| helper(call, index) || self.before_message(call) == Some(index))
@@ -136,6 +136,22 @@ impl Places {
         (takes && (path.ends_with(b"Error::") || path.ends_with(b"Fail::")))
             .then(|| self.later.iter().find(|(name, _)| is(name)).map_or(0, |&(_, before)| before))
     }
+}
+
+/// Whether a closure given to `.map_err` gives the value at `from`: alone, with a `return`, or as the value of a
+/// block, of an `if` or of an arm of a `match` in it that no `let` takes.
+fn is_mapped(m: &[u8], from: usize) -> bool {
+    let before = m[..from].trim_ascii_end();
+    let starts = [&b"|"[..], b"{", b"}", b";", b"=>"].iter().any(|end| before.ends_with(end)) || last_name(before) == b"return";
+    let mut open = enclosing_open(m, from);
+    while let Some(block) = open.filter(|&open| m[open] == b'{') {
+        open = enclosing_open(m, block);
+        let statement = statement_start(m, open.map_or(0, |open| open + 1), block);
+        if m[skip_ws(m, statement)..].starts_with(b"let ") {
+            return false;
+        }
+    }
+    starts && open.is_some_and(|open| m[..=open].ends_with(b".map_err("))
 }
 
 /// The rows of the constant `name`, as `read` takes them from their values.
@@ -409,6 +425,9 @@ Err(bad(cmd, format!(\"{why}{others}\")))";
             (ENGINE, "bad(cmd, format!(\"{TOO_DEEP}{place}, where the art is\"))", pair("{TOO_DEEP}{place}")),
             (ENGINE, "self.budget.over(&format!(\"{n}{unit}\"))", pair("{n}{unit}")),
             (ENGINE, "read(path).map_err(|e| format!(\"{e}\"))?;", alone("{e}")),
+            (ENGINE, "let text = read(path).map_err(|e| { self.clear(); format!(\"{e}\") })?;", alone("{e}")),
+            (ENGINE, "read(path).map_err(|e| match e { Error::Io(e) => format!(\"{e}\"), other => other.to_string() })?;", alone("{e}")),
+            (ENGINE, "read(path).map_err(|e| { if gone { return format!(\"{e}\"); } bad(cmd, e) })?;", alone("{e}")),
             (ENGINE, "fonts.first().ok_or_else(|| format!(\"{family:?}\"))?;", alone("{family:?}")),
         ] {
             assert_eq!(with_lists(LISTS, path, body), [(2, note)], "{body}");
@@ -432,6 +451,9 @@ Err(bad(cmd, format!(\"{why}{others}\")))";
             // Keys, names and paths.
             (ENGINE, "let key = format!(\"{group}{name}\");"),
             (ENGINE, "names.push(format!(\"{family}\"));"),
+            (ENGINE, "read(path).map_err(|e| { let key = format!(\"{group}{name}\"); self.close(&format!(\"{key}\")); bad(cmd, e) })?;"),
+            (ENGINE, "read(path).map_err(|e| { let key = if old { format!(\"{name}\") } else { String::new() }; self.fail(key, e) })?;"),
+            (ENGINE, "names.map(|name| { self.seen += 1; format!(\"{name}\") })"),
             (INTERFACE, "let text = fmt(\"{a}{b}\", &[]);"),
             // Code whose messages the tests do not read.
             ("crates/pdf/src/save.rs", "Err(format!(\"{a}{b}\"))"),
