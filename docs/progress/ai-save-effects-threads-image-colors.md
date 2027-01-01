@@ -8,12 +8,12 @@ Tests: `symbol_instances_and_clipping_groups_keep_their_live_effects`, `gradient
 
 ## Frames of a threaded story
 
-When an export holds only some of a story's frames, formats that support type keep each frame as type, with its lines where they are in the document. Other formats draw it as the document shows it. This applies to each artboard's own file (`separateArtboards`), Export Selection, `selectedOnly`, `assets.export` and Export for Screens. The editing data of an `.ai` file leaves out list attributes with a warning, as it does for other type.
+When an export holds only some of a story's frames, formats that support type keep each frame as they keep other type, with its lines where they are in the document. Other formats draw it as the document shows it. This applies to each artboard's own file (`separateArtboards`), Export Selection, `selectedOnly`, `assets.export` and Export for Screens. The editing data of an `.ai` file leaves out list attributes with a warning, as it does for other type. It also has outlines of area type that wraps around an object that the file doesn't hold.
 
 - Frames that follow each other in the story stay threaded, unless they need different indents for a paragraph that they share.
 - A paragraph that goes on from a frame that the file doesn't hold gets the indents of its later lines and no list marker.
-- A numbered paragraph gets the number it shows as its start number when a frame that the file doesn't hold counts toward it.
-- A repeat mark that is drawn as a character of the frame before (Kurikaeshi Moji Shori) becomes that character, with the tracking that makes it as wide as the mark. When the mark is alone on its line, an aligned line moves by the difference in the two characters' widths, and a custom Kinsoku set that keeps the character off the end of a line can change the break after it.
+- A numbered paragraph gets the number it shows as its start number when a frame that the file doesn't hold counts toward it. A start number is at most 999,999,999.
+- A repeat mark that is drawn as a character of the frame before (Kurikaeshi Moji Shori) becomes that character, with the tracking that makes it as wide as the mark. When the mark is alone on its line, an aligned line moves by the difference in the two characters' widths, and a custom Kinsoku set that keeps the character off the end of a line can change the break after it. In a composite font with a custom character set that holds only one of the two characters, the character is set in the font of its own set.
 
 The editing data has no threads in symbols, pattern tiles and opacity masks. Type there that was made from a frame of a story is written in the same way. So is each frame in a version 7 `.ai` file, where every frame is a text object of its own.
 

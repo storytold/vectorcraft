@@ -494,10 +494,10 @@ private editing data. VectorCraft:
   document's defaults and the normal character style carry 1. A run with both Tate-chu-yoko and Standard Vertical Roman
   Alignment is written as Tate-chu-yoko, with the type attributes warning. Type in a symbol's art is written as type; an
   envelope of type in a symbol's art is written as its art, with a warning. Type in the opacity masks of objects on
-  the layers and in the tiles of patterns is written as type. Threaded type in opacity masks and pattern tiles and type
-  there with attributes the text document does
-  not hold, type in the opacity masks of symbols' art, type in the pattern tiles of a large canvas, in patterns that an envelope distorts and in art cut to a
-  clipping object, type in the art of a symbol instance that is in perspective or has geometry effects, color adjustments
+  the layers and in the tiles of patterns is written as type. Threaded type in opacity masks, type there and in pattern
+  tiles with attributes the text document does not hold, type in the opacity masks of symbols' art, type in the pattern
+  tiles of a large canvas, in patterns that an envelope distorts and in art cut to a clipping object, type in the art of
+  a symbol instance that is in perspective or has geometry effects, color adjustments
   or effects on a fill or stroke of its own, or in a group or another instance with color adjustments or with geometry
   effects other than Transform (type without a thread, outside live objects and nested symbols, stays type
   in the art of an instance on the layers, a large canvas aside, that has only color adjustments and Transforms that
@@ -560,9 +560,10 @@ private editing data. VectorCraft:
   effects, are left out. A path or compound path keeps several fills or strokes, opaque or not, and the opacity and
   blending mode of each of its fills and strokes, in
   an art style when they are solid colors or shown gradient fills of different gradients, without brushes or
-  effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform effect or blur in linear light on the object. A
-  stroke inside or outside the path, or with a width profile, stays live in an art style, also as the only paint of a path
-  or beside one fill, and so does such a stroke of a type object's own appearance. A width profile needs version 15
+  effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect
+  on the object, other than a Gaussian Blur that isn't in linear light. A stroke inside or outside the path, or with a
+  width profile, stays live in an art style, also as the only paint of a path or beside one fill, and so does such a
+  stroke of a type object's own appearance. A width profile needs version 15
   or later. A solid stroke inside or outside the characters of eligible single-run type is written as a stroke of
   the type object, on the layers, in a symbol's art and in an envelope's contents. A visible Pathfinder
   or other stroke-reading effect on the object or on one of its fills or strokes prevents that move. Where type can be

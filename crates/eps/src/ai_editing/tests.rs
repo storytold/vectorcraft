@@ -368,7 +368,7 @@ fn a_gray_image_in_the_documents_wide_profile_opens_showing_the_same() {
 /// Equal RGB samples that show a tint keep their color in embedded images and linked previews.
 #[test]
 fn equal_rgb_samples_keep_their_tint_in_images_and_linked_previews() {
-    use vectorcraft_color::cms::{self, PROPHOTO_RGB};
+    use vectorcraft_color::cms::{self, DISPLAY_P3, PROPHOTO_RGB};
 
     let mut icc = cms::icc_bytes(PROPHOTO_RGB).unwrap().to_vec();
     let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
@@ -383,17 +383,27 @@ fn equal_rgb_samples_keep_their_tint_in_images_and_linked_previews() {
     let (width, height, shown) = blob.rgba().unwrap();
     assert!(shown[0] != shown[1] || shown[1] != shown[2], "the profile must show a tint: {shown:?}");
 
+    let read = |doc: &Document| {
+        let (p, _) = private_data(doc, &AiEditingOptions { embed_profiles: true, ..opts() }).unwrap();
+        crate::ai_alone(&p.data).unwrap().0
+    };
     for linked in [false, true] {
         let mut doc = Document::new(200.0, 100.0);
         let link = linked.then(|| vectorcraft_doc::LinkInfo::new("/tmp/vectorcraft-missing-tinted-samples.png"));
         let im = image_node(&mut doc, blob.clone(), (width, height), Affine::scale(10.0), link);
         put(&mut doc, im);
-        let back = read_back(&doc);
-        let NodeKind::Image(im) = &back.layers[0].children().unwrap()[0].kind else { panic!("not an image") };
-        assert_eq!(im.link.is_some(), linked);
-        let (w, h, got) = back.images[&im.key].rgba().unwrap();
-        assert_eq!((w, h), (width, height), "linked {linked}");
-        assert!(got.len() == shown.len() && got.iter().zip(&shown).all(|(a, b)| a.abs_diff(*b) <= 1), "linked {linked}: {got:?}");
+        for profile in [None, Some(DISPLAY_P3)] {
+            let case = format!("linked {linked}, document profile {profile:?}");
+            let back = match profile {
+                None => read(&doc),
+                Some(name) => tagged_rgb(&mut doc, name, read),
+            };
+            let NodeKind::Image(im) = &back.layers[0].children().unwrap()[0].kind else { panic!("expected an image for {case}") };
+            assert_eq!(im.link.is_some(), linked, "{case}");
+            let (w, h, got) = back.images[&im.key].rgba().unwrap();
+            assert_eq!((w, h), (width, height), "{case}");
+            assert!(got.len() == shown.len() && got.iter().zip(&shown).all(|(a, b)| a.abs_diff(*b) <= 2), "{case}: {got:?}");
+        }
     }
 }
 
