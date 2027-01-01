@@ -1660,19 +1660,35 @@ pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
 /// file systems give a name.
 const MAX_STEM_NAME: usize = 180;
 
+/// The stem that earlier versions gave every file with a long name. Nothing says which file it is for.
+pub(crate) const GENERIC_STEM: &str = "vectorcraft";
+
 /// The part of [`temp_path`]'s name that says which file it is for: the file's name, or the start of one
 /// that is too long with [`name_letters`]. `None` for a path without a file name.
 ///
-/// Earlier versions wrote `vectorcraft` for every file with a long name. Nothing says which file those are
-/// for, so no file has that stem: one that is named `vectorcraft`, in any case, has letters too. So has one
-/// whose name ends as a stem with letters does, which would be the stem of another file.
+/// No file has the [`GENERIC_STEM`]: one with that name, in any case, has letters too. So has one whose name
+/// ends as a stem with letters does, which would be the stem of another file.
 pub(crate) fn temp_stem(target: &Path) -> Option<String> {
     let exact = target.file_name()?;
     let name = exact.to_string_lossy();
-    if name.len() <= MAX_STEM_NAME && !name.eq_ignore_ascii_case("vectorcraft") && !ends_in_letters(&name) {
+    if name.len() <= MAX_STEM_NAME && !name.eq_ignore_ascii_case(GENERIC_STEM) && !ends_in_letters(&name) {
         return Some(name.into_owned());
     }
     Some(format!("{}~{}", &name[..name.floor_char_boundary(MAX_STEM_NAME)], name_letters(exact)))
+}
+
+/// The stems that the files of a save of `target` can have: the one of [`temp_stem`], and the name alone when it
+/// is short and has letters there, which earlier versions left out. A name that is the stem of another file too
+/// does not say whose the files are.
+pub(crate) fn stems_of(target: &Path) -> Vec<String> {
+    let Some(stem) = temp_stem(target) else { return Vec::new() };
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let of_another = || {
+        let other = name.rsplit_once('~').and_then(|(start, _)| temp_stem(Path::new(start)));
+        other.is_some_and(|other| other.eq_ignore_ascii_case(&name))
+    };
+    let earlier = (stem != name && name.len() <= MAX_STEM_NAME && !of_another()).then(|| name.to_string());
+    [stem].into_iter().chain(earlier).collect()
 }
 
 /// Whether `name` ends in a `~` and sixteen letters, as [`name_letters`] gives them.
@@ -1686,7 +1702,10 @@ fn ends_in_letters(name: &str) -> bool {
 fn name_letters(name: &std::ffi::OsStr) -> String {
     // FNV-1a.
     let hash = |bytes: &[u8]| bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
-    let (letters, capitals) = (hash(name.to_string_lossy().to_lowercase().as_bytes()), hash(name.as_encoded_bytes()));
+    // Each character on its own, as a file system compares names: in a text, a Σ at the end of a word becomes ς
+    // and not σ.
+    let lower: String = name.to_string_lossy().chars().flat_map(char::to_lowercase).collect();
+    let (letters, capitals) = (hash(lower.as_bytes()), hash(name.as_encoded_bytes()));
     let letter = |at: u32| {
         let letter = char::from(b'a' + ((letters >> (4 * at)) & 15) as u8);
         if (capitals >> at) & 1 == 1 { letter.to_ascii_uppercase() } else { letter }

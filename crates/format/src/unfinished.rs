@@ -3,7 +3,8 @@
 //! kept for recovery. An `unfinished` file that says `{process}-{n}w{host}` marks the `.tmp` file of that
 //! save, which is still being written: cleanup removes no other. An empty `keep` file marks a `.tmp`
 //! file whose whole content an error named.
-//! A name that is too long for these files is cut ([`temp_stem`]).
+//! A name that is too long for these files is cut ([`temp_stem`]). Earlier versions named some of them another way
+//! ([`stems_of`]).
 //! The host hash identifies which computer can clean up a `.tmp` file.
 //! Legacy stems omit the hash, and some omit the `w` too. Cleanup keeps both forms.
 
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use crate::atomic::{KEPT_MARK, UNFINISHED_MARK, file_there, marks_unfinished, open_mark, temp_stem};
+use crate::atomic::{GENERIC_STEM, KEPT_MARK, UNFINISHED_MARK, file_there, marks_unfinished, open_mark, stems_of, temp_stem};
 
 /// The eight-digit FNV-1a hash of this computer's name.
 pub(crate) fn host_hash() -> &'static str {
@@ -98,18 +99,20 @@ fn folder_of(target: &Path) -> &Path {
     target.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
-/// The files in `folder` that saves of a file named `stem` left there. The name can differ in case where
-/// the file system ignores case. `may_read` is asked before the folder, and then each file, is looked at.
-fn left_in(folder: &Path, stem: &str, may_read: &dyn Fn(&Path) -> bool) -> Vec<Left> {
+/// The files in `folder` that saves of a file with one of `stems` left there. The name can differ in case where
+/// the file system ignores case, but one with the [`GENERIC_STEM`] is no file's. `may_read` is asked before the
+/// folder, and then each file, is looked at.
+fn left_in(folder: &Path, stems: &[String], may_read: &dyn Fn(&Path) -> bool) -> Vec<Left> {
     if !may_read(folder) {
         return Vec::new();
     }
     let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
     let left = entries.take(MAX_ENTRIES).flatten().filter_map(|entry| {
         let name = entry.file_name().into_string().ok()?;
-        let named = stem_in(&name)?;
+        let named = stem_in(&name).filter(|named| *named != GENERIC_STEM)?;
         let (process, ext, disposable, legacy_unmarked) = parts(&name, named)?;
-        if !may_read(&entry.path()) || (named != stem && !same_with_stem(&entry.path(), &name, named, stem)) {
+        let has = |stem: &String| named == stem || same_with_stem(&entry.path(), &name, named, stem);
+        if !may_read(&entry.path()) || !stems.iter().any(has) {
             return None;
         }
         let about = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
@@ -126,15 +129,18 @@ fn left_in(folder: &Path, stem: &str, may_read: &dyn Fn(&Path) -> bool) -> Vec<L
 /// computer's hash or no `w`. Only folders and files that `may_read` allows are looked at.
 pub fn copies_left_by_a_save(path: &Path, may_read: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let target = file_there(path).unwrap_or_else(|_| path.to_path_buf());
-    let Some(stem) = temp_stem(&target) else { return Vec::new() };
+    let stems = stems_of(&target);
+    if stems.is_empty() {
+        return Vec::new();
+    }
     let folder = folder_of(&target);
-    let mut left = left_in(folder, &stem, &may_read);
+    let mut left = left_in(folder, &stems, &may_read);
     let elsewhere = std::env::temp_dir();
     if elsewhere != folder {
         // It can be the same folder by another path (a relative one, a link).
         let beside: HashSet<_> = left.iter().filter_map(|l| std::fs::canonicalize(&l.path).ok()).collect();
         let is_listed = |l: &Left| std::fs::canonicalize(&l.path).is_ok_and(|file| beside.contains(&file));
-        left.extend(left_in(&elsewhere, &stem, &may_read).into_iter().filter(|l| !is_listed(l)));
+        left.extend(left_in(&elsewhere, &stems, &may_read).into_iter().filter(|l| !is_listed(l)));
     }
     let copied: HashSet<_> = left.iter().filter(|l| l.ext == Ext::Old).map(|l| l.save.clone()).collect();
     let is_marked = |l: &Left| {
@@ -172,7 +178,8 @@ fn remove_unfinished_of(target: &Path, may_read: &dyn Fn(&Path) -> bool, may_wri
     let elsewhere = std::env::temp_dir();
     let Some(stem) = temp_stem(target).filter(|_| may_read(target) && may_read(&elsewhere)) else { return };
     let Some(before) = std::fs::metadata(target).and_then(|m| m.modified()).ok().and_then(|saved| saved.checked_sub(MIN_AGE)) else { return };
-    let left = left_in(folder_of(target), &stem, may_read);
+    // The files that earlier versions named another way have no mark that names their save, so none of them can go.
+    let left = left_in(folder_of(target), &[stem], may_read);
     // Only a name that is not there says that the file can go: one that can't be looked at does not.
     let is_there = |file: PathBuf| !matches!(std::fs::symlink_metadata(file), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     let is_kept = |l: &&Left| {
@@ -431,6 +438,57 @@ mod tests {
         std::fs::write(&copy, b"old").unwrap();
         let alike = temp_stem(&named).unwrap();
         assert_eq!([found("vectorcraft"), found(&alike)], [vec![copy], vec![]], "{alike}");
+    }
+
+    /// Earlier versions named the copies after a short name alone, also where the stem has letters now. Those copies
+    /// are found too, but not by a name that is the stem of another file, and the ones with the stem of every long
+    /// name are no file's.
+    #[test]
+    fn copies_that_earlier_versions_named_after_a_short_name_are_found() {
+        let dir = vectorcraft_testkit::TempDir::new("copies-of-earlier-versions");
+        let leave = |n: u32, stem: &str| {
+            let copy = dir.join(format!(".{stem}.{}-{n}w{}.old", std::process::id(), host_hash()));
+            std::fs::write(&copy, b"old").unwrap();
+            copy
+        };
+        // Sorted by name, since the copies come in the order of their times.
+        let found = |name: &str| {
+            let mut copies = copies_left_by_a_save(&dir.join(name), |file| file.starts_with(&*dir));
+            copies.sort();
+            copies
+        };
+        let draft = "draft~abcdefghijklmnop";
+        let now = temp_stem(&dir.join(draft)).unwrap();
+        assert_ne!(now, draft);
+        let copies = [leave(1, draft), leave(2, &now)];
+        assert_eq!(found(draft), copies);
+        for other in ["draft", now.as_str()] {
+            assert_eq!(found(other), Vec::<PathBuf>::new(), "{other}");
+        }
+
+        let capitals = vec![leave(3, "VectorCraft")];
+        leave(4, "vectorcraft");
+        std::fs::write(dir.join("probe"), b"").unwrap();
+        let ignores_case = dir.join("PROBE").exists();
+        assert_eq!(found("VectorCraft"), capitals);
+        assert_eq!(found("vectorcraft"), if ignores_case { capitals } else { vec![] });
+    }
+
+    /// A Σ at the end of a word becomes ς in a text in lower case, and the file systems that ignore case take it for
+    /// σ. The copies of a long name that ends in one are found by the other where the file system does.
+    #[test]
+    fn copies_of_a_long_name_that_ends_in_a_sigma_are_found_in_another_case() {
+        let dir = vectorcraft_testkit::TempDir::new("copies-of-a-sigma");
+        let [capital, small] = ["\u{3a3}", "\u{3c3}"].map(|sigma| dir.join(format!("{}{sigma}", "-long".repeat(40))));
+        let stems = [&capital, &small].map(|path| temp_stem(path).unwrap());
+        assert_eq!(stems[0].to_ascii_lowercase(), stems[1].to_ascii_lowercase());
+        assert_ne!(stems[0], stems[1], "a file system that minds case tells them apart");
+        let copy = crate::atomic::temp_path(&capital).unwrap().with_extension("old");
+        std::fs::write(&copy, b"old").unwrap();
+        std::fs::write(dir.join("\u{3a3}"), b"").unwrap();
+        let one_letter = dir.join("\u{3c3}").exists();
+        let found = copies_left_by_a_save(&small, |file| file.starts_with(&*dir));
+        assert_eq!(found, if one_letter { vec![copy] } else { vec![] });
     }
 
     /// Content that an error named under its `.tmp` name is found while its process runs, by the mark
