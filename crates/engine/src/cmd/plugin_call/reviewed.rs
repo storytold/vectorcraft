@@ -240,6 +240,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "graphicStyle.sortByName",
     "graphicStyle.unused",
     "guide.add",
+    "guide.grid",
     "guide.list",
     "guide.move",
     "guide.remove",
