@@ -2964,6 +2964,7 @@ mod tests {
 
     /// A feature file inside the UFO folder that the drawing came from is replaced only after its own question. It is refused
     /// without one while a save or export given up on can still replace it.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_feature_file_of_the_imported_folder_is_replaced_after_a_question() -> Result<(), String> {
         use crate::tests::picks;

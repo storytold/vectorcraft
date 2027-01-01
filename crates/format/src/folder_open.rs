@@ -26,8 +26,8 @@ const OPEN_WAIT: Duration = FLUSH_WAIT;
 /// one more.
 const MOST_UNANSWERED: usize = 4;
 
-/// For each folder, by the path it is opened with, how many opens were given up on since the last
-/// time such an open answered.
+/// For each folder, by the path it is opened with, how many opens were given up on whose
+/// threads still open the folder or close it again. A folder without such opens has no entry.
 static UNANSWERED: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 
 /// Notified when an open that was given up on has answered.
@@ -64,18 +64,23 @@ fn open_within(parent: &Path, wait: Duration, open: impl Fn(&Path) -> io::Result
     let started = start(move || {
         let opened = opener(&folder);
         // Sent under the lock, so an answer is either received or finds its folder in `UNANSWERED`.
-        let late = {
-            let mut unanswered = unanswered();
-            let late = answer.send(opened);
-            if late.is_err() {
-                unanswered.remove(&folder);
-                #[cfg(test)]
-                ANSWERED.notify_all();
-            }
-            late
+        let sent = {
+            let _unanswered = unanswered();
+            answer.send(opened)
         };
-        // Closing a folder can take as long as opening it, so one that came too late is closed here.
-        drop(late);
+        if let Err(late) = sent {
+            // Closing a folder can take as long as opening it, so this thread counts until that is done.
+            drop(late);
+            let mut unanswered = unanswered();
+            if let Some(given_up) = unanswered.get_mut(&folder) {
+                *given_up = given_up.saturating_sub(1);
+                if *given_up == 0 {
+                    unanswered.remove(&folder);
+                }
+            }
+            #[cfg(test)]
+            ANSWERED.notify_all();
+        }
     });
     if started.is_err() {
         return open(parent);
@@ -94,14 +99,14 @@ fn after_timeout(parent: &Path, answered: mpsc::Receiver<io::Result<OwnedFd>>) -
         return opened;
     }
     *unanswered.entry(parent.to_path_buf()).or_default() += 1;
-    // Dropped under the lock: the open then finds nobody waiting and takes its folder off `UNANSWERED`.
+    // Dropped under the lock: the open then finds nobody waiting and takes itself off `UNANSWERED`.
     drop(answered);
     Err(no_answer(parent))
 }
 
 /// The error of a write into `parent`, which did not open in time.
 fn no_answer(parent: &Path) -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, format!("{}: the folder does not answer, so nothing was written", parent.display()))
+    io::Error::new(io::ErrorKind::TimedOut, format!("{}: the folder does not answer, so the file was not written", parent.display()))
 }
 
 /// Runs `work` on a thread of its own.
@@ -170,8 +175,10 @@ mod tests {
         })
     }
 
-    fn wait_until_answered(folder: &Path) {
-        drop(ANSWERED.wait_while(unanswered(), |unanswered| unanswered.contains_key(folder)).unwrap_or_else(PoisonError::into_inner));
+    /// Waits until at most `left` opens of `folder` that were given up on have not answered.
+    fn wait_until_answered(folder: &Path, left: usize) {
+        let more = |unanswered: &mut BTreeMap<PathBuf, usize>| unanswered.get(folder).is_some_and(|given_up| *given_up > left);
+        drop(ANSWERED.wait_while(unanswered(), more).unwrap_or_else(PoisonError::into_inner));
     }
 
     fn replace(path: &Path, content: &[u8]) -> io::Result<()> {
@@ -216,14 +223,15 @@ mod tests {
         assert_eq!(names(&dir), ["doc.txt"]);
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         drop(release);
-        wait_until_answered(&dir);
+        wait_until_answered(&dir, 0);
+        assert!(!unanswered().contains_key(&*dir));
         replace(&path, b"second").unwrap();
         create(&new, b"third").unwrap();
         assert_eq!((std::fs::read(&path).unwrap(), std::fs::read(&new).unwrap()), (b"second".to_vec(), b"third".to_vec()));
     }
 
     /// Writes into a folder that never answers do not pile up threads, and other folders still open. One late
-    /// answer is enough for the folder to be opened again.
+    /// answer is enough for the folder to be opened again, and the opens that still wait keep counting.
     #[test]
     fn a_folder_that_never_answers_is_not_opened_without_end() {
         let (dir, other) = (TempDir::new("open-limit"), TempDir::new("open-limit-other"));
@@ -241,9 +249,15 @@ mod tests {
         assert_eq!((error.kind(), STARTED.get()), (io::ErrorKind::TimedOut, started), "the folder was opened once more");
         with_open(Duration::MAX, opened, || replace(&other.join("doc.txt"), b"elsewhere")).unwrap();
         drop(release);
-        wait_until_answered(&dir);
+        wait_until_answered(&dir, MOST_UNANSWERED - 1);
         with_open(Duration::MAX, opened, || replace(&path, b"last")).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"last");
+
+        let (_never, open) = held();
+        with_open(Duration::ZERO, open, || replace(&path, b"more")).unwrap_err();
+        let started = STARTED.get();
+        with_open(Duration::MAX, opened, || replace(&path, b"refused")).unwrap_err();
+        assert_eq!(STARTED.get(), started, "the other opens still wait for an answer");
     }
 
     /// An open that stops without an answer fails the write, and the folder does not count as one that does not answer.

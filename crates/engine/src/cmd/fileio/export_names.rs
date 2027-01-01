@@ -276,16 +276,7 @@ pub(super) fn write_image_again<T>(_: &str, _: &[u8], f: impl FnOnce() -> T) -> 
 pub(super) fn distinct_write_targets<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let mut targets = std::collections::HashSet::new();
     for path in paths {
-        let real = crate::file_access::resolve(path)
-            .ok()
-            .or_else(|| dangling_target(path))
-            .or_else(|| std::path::absolute(path).ok())
-            .unwrap_or_else(|| std::path::PathBuf::from(path));
-        let key = match (real.parent(), real.file_name().and_then(|n| n.to_str())) {
-            (Some(dir), Some(name)) => dir.join(super::screens::fold(name)),
-            _ => real,
-        };
-        if !targets.insert(key) {
+        if !targets.insert(export_destination_key(path)) {
             return Err(EngineError::Other("output destinations resolve to the same file".into()));
         }
     }
@@ -370,8 +361,8 @@ pub(crate) fn replaces_reply(files: &[String]) -> Value {
 /// The file a write to `path` creates when `path` is a link (or a chain of at most 40 links) that
 /// leads to a file that does not exist yet.
 #[cfg(not(target_arch = "wasm32"))]
-fn dangling_target(path: &str) -> Option<std::path::PathBuf> {
-    let mut at = std::path::PathBuf::from(path);
+fn dangling_target(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut at = path.to_path_buf();
     let mut followed = false;
     for _ in 0..40 {
         if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -387,16 +378,25 @@ fn dangling_target(path: &str) -> Option<std::path::PathBuf> {
     if !followed {
         return None;
     }
-    // Resolved as the primary destination is; a name that is not UTF-8 keeps its bytes, with its
-    // folder's links followed.
-    match at.to_str() {
-        Some(text) => crate::file_access::resolve(text).ok(),
-        None => {
-            let folder = std::fs::canonicalize(at.parent()?).ok()?;
-            Some(folder.join(at.file_name()?))
-        }
+    // Resolved as the primary destination is.
+    real_path(&at).or_else(|| std::path::absolute(&at).ok())
+}
+
+/// `path` with its links followed. The file need not be there, unless `path` is a link. A path that is not
+/// UTF-8 keeps its bytes, and its folder has to be there.
+#[cfg(not(target_arch = "wasm32"))]
+fn real_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Some(text) = path.to_str() {
+        return crate::file_access::resolve(text).ok();
     }
-    .or_else(|| std::path::absolute(&at).ok())
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Some(real);
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let absolute = std::path::absolute(path).ok()?;
+    Some(std::fs::canonicalize(absolute.parent()?).ok()?.join(absolute.file_name()?))
 }
 
 /// `a` with the fields of `b`.
@@ -579,19 +579,16 @@ mod tests {
 /// A destination compared by its resolved parent, including parents not yet created.
 /// File names follow export case folding; resolved parent identities keep their case.
 pub fn export_destination_key(path: &str) -> std::path::PathBuf {
-    destination_key_by(path, super::screens::fold)
+    destination_key_by(std::path::Path::new(path), super::screens::fold)
 }
 
 /// The destination `path` with its parent resolved as [`export_destination_key`] resolves it, and `key` of its file name.
-pub(super) fn destination_key_by(path: &str, key: impl FnOnce(&str) -> String) -> std::path::PathBuf {
+/// A name that is not UTF-8 stays as it is.
+pub(super) fn destination_key_by(path: &std::path::Path, key: impl FnOnce(&str) -> String) -> std::path::PathBuf {
     #[cfg(not(target_arch = "wasm32"))]
-    let path = crate::file_access::resolve(path)
-        .ok()
-        .or_else(|| dangling_target(path))
-        .or_else(|| std::path::absolute(path).ok())
-        .unwrap_or_else(|| std::path::PathBuf::from(path));
+    let path = real_path(path).or_else(|| dangling_target(path)).or_else(|| std::path::absolute(path).ok()).unwrap_or_else(|| path.to_path_buf());
     #[cfg(target_arch = "wasm32")]
-    let path = std::path::PathBuf::from(path);
+    let path = path.to_path_buf();
     match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
         (Some(dir), Some(name)) => dir.join(key(name)),
         _ => path,

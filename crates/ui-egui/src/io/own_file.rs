@@ -274,7 +274,7 @@ fn holds(_: &str, _: [u8; 32]) -> bool {
 /// file at `path` ([`refuse_unended`]).
 pub(super) fn before_export(app: &mut VectorcraftApp, uid: Option<u64>, path: Option<&str>) -> Result<Option<Reached>, String> {
     let Some(path) = path else { return Ok(None) };
-    refuse_unended(app, false, path)?;
+    refuse_unended(app, true, path)?;
     let Some(uid) = uid else { return Ok(None) };
     wait_for_save_to(app, uid, path, false);
     #[cfg(not(target_arch = "wasm32"))]
@@ -284,7 +284,7 @@ pub(super) fn before_export(app: &mut VectorcraftApp, uid: Option<u64>, path: Op
     {
         keeping_front(app, |app| super::background::wait_for_files_of(app, uid));
     }
-    refuse_unended(app, false, path)?;
+    refuse_unended(app, true, path)?;
     Ok(OwnTarget::unchecked(app, uid, path).reached.pop())
 }
 
@@ -306,11 +306,11 @@ pub(super) fn before_files(app: &mut VectorcraftApp, paths: &[String]) -> OwnTar
 /// from [`before_export`]: a file that another program put at `path` during the encoding is not replaced, nor is one
 /// that a save or export given up on can still replace ([`refuse_unended`]).
 pub(super) fn for_export(app: &mut VectorcraftApp, uid: Option<u64>, path: &str, reached: Option<&Reached>) -> Result<OwnTarget, String> {
-    refuse_unended(app, false, path)?;
+    refuse_unended(app, true, path)?;
     let Some(uid) = uid else { return Ok(OwnTarget::default()) };
     before_write_at_once(app, uid, path, false);
     // The app can have given up on a write that this waited for.
-    refuse_unended(app, false, path)?;
+    refuse_unended(app, true, path)?;
     let mut target = OwnTarget::unchecked(app, uid, path);
     if target.reached.is_empty() {
         target.reached.extend(reached.cloned());

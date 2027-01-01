@@ -151,6 +151,10 @@ pub fn write_atomic_with(path: &Path, fill: impl FnOnce(&mut File) -> io::Result
 /// What a caller of [`write_atomic_with_check`] does as the file is put in place. A closure is its
 /// [`Self::check`].
 pub trait Replacing {
+    /// Runs before anything is written, with the file that the write replaces: the path, with a link at its
+    /// end followed.
+    fn resolved(&self, _target: &Path) {}
+
     /// Runs just before the staged file is renamed or the destination is written in place.
     fn check(&self) -> io::Result<()>;
 
@@ -315,6 +319,7 @@ fn write_checked_in(
     let real = opened_folder_path(&dir, parent)?;
     let target = real.join(stored_name(&dir, &real, &name));
     allowed(&target)?;
+    before_replace.resolved(&target);
     // Only whether a file is there: its permissions are read again once it is about to be replaced.
     let replacing = rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW).is_ok();
     let tmp_name = temp_path(&target)?.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
@@ -805,6 +810,7 @@ fn write_atomic_staged(
         hook();
     }
     let target = &resolved.target;
+    before_replace.resolved(target);
     let check = || still_leads_to(path, resolved).and_then(|()| check());
     let beside = temp_path(target)?;
     // `refused`: why the folder takes no temporary file (it is in the system's folder then).
@@ -3799,6 +3805,42 @@ mod tests {
             assert_eq!(leftovers(&d, ""), [""; 0], "{way}");
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A writer names the file that it replaces before it writes anything: the one that a link at the path leads to.
+    #[cfg(unix)]
+    #[test]
+    fn a_caller_learns_which_file_is_replaced() {
+        struct Named<'a>(&'a std::cell::RefCell<Vec<PathBuf>>);
+        impl Replacing for Named<'_> {
+            fn resolved(&self, target: &Path) {
+                self.0.borrow_mut().push(target.to_path_buf());
+            }
+            fn check(&self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for (scoped, name) in [(false, "doc.txt"), (false, "link.txt"), (true, "doc.txt"), (true, "link.txt")] {
+            let (d, root, _) = checked_folders("replaced-file");
+            let file = root.join("inside/doc.txt");
+            std::fs::write(&file, b"old").unwrap();
+            std::os::unix::fs::symlink(&file, root.join("inside/link.txt")).unwrap();
+            let path = root.join("inside").join(name);
+            let named = std::cell::RefCell::default();
+            let fill = |f: &mut File| {
+                assert_eq!(*named.borrow(), std::slice::from_ref(&file), "{name}, scoped: {scoped}");
+                f.write_all(b"new")
+            };
+            let replacing = Named(&named);
+            let r = if scoped {
+                write_atomic_checked_with(&path, fill, under(&root), replacing)
+            } else {
+                write_atomic_with_check(&path, fill, replacing)
+            };
+            r.unwrap_or_else(|e| panic!("{name}, scoped: {scoped}: {e}"));
+            assert_eq!(std::fs::read(&file).unwrap(), b"new");
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     /// A new file is checked once its content is closed, just before it is created.

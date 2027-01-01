@@ -21,8 +21,8 @@ use crate::{autosave, file_asks, io};
 /// The file of the document in front.
 const OWN: &str = "a.vectorcraft";
 
-/// That file by another path.
-const OWN_ELSEWHERE: &str = "./a.vectorcraft";
+/// That file by another path, through the folder that [`Stuck::with`] makes. Paths that differ in a `.` alone are equal.
+const OWN_ELSEWHERE: &str = "sub/../a.vectorcraft";
 
 /// Another file that the document is saved to or exported as.
 const NEW: &str = "new.vectorcraft";
@@ -45,6 +45,8 @@ struct Hold {
     stopped: SyncSender<()>,
     /// The names of the files that were written, in order.
     written: Arc<Mutex<Vec<String>>>,
+    /// Whether the writer that replaces a file fails once it has done so, as when the folder can't be flushed.
+    fails: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Hold {
@@ -90,7 +92,7 @@ impl Stuck {
     /// `app` with the writers of [`Hold`].
     fn with(mut app: VectorcraftApp) -> Self {
         let (stopped, stops) = sync_channel(1);
-        let hold = Hold { next: Arc::default(), gate: Gate::default(), stopped, written: Arc::default() };
+        let hold = Hold { next: Arc::default(), gate: Gate::default(), stopped, written: Arc::default(), fails: Arc::default() };
         let (replaces, creates, writes) = (hold.clone(), hold.clone(), hold.clone());
         app.services.write_shared = Some(Arc::new(move |path: &str, bytes: &[u8]| {
             let written = replaces.run(path, |stop| {
@@ -100,7 +102,8 @@ impl Stuck {
                     Ok(())
                 })
             });
-            written.map_err(|e| e.to_string())
+            written.map_err(|e| e.to_string())?;
+            if replaces.fails.load(SeqCst) { Err("the folder was not flushed".into()) } else { Ok(()) }
         }));
         app.services.write_new = Some(Arc::new(move |path: &str, bytes: &[u8]| {
             let created = creates.run(path, |stop| {
@@ -117,7 +120,9 @@ impl Stuck {
             Some(Box::new(move |path: &str, bytes: &[u8]| writes.run(path, |_| fileio::write_save_file(path, bytes)).map_err(|e| e.to_string())));
         threaded(&mut app);
         app.now_override = Some(0.0);
-        Self { app, dir: TempDir::new("unended-write"), hold, stops }
+        let dir = TempDir::new("unended-write");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        Self { app, dir, hold, stops }
     }
 
     /// The path of the file `name` in the folder.
@@ -231,6 +236,8 @@ fn the_file_of_a_write_given_up_on_is_refused_until_it_ends() {
         let refused = stuck.run(later, name).unwrap_err();
         // The writer, which is not asked here, names the file in its refusal.
         assert!(refused.contains(UNENDED_WRITE) && !refused.contains(name), "{case}: {refused}");
+        let title = if matches!(later, "file.exportAs" | AT_ONCE) { "Can't export" } else { "Can't save" };
+        assert!(stuck.app.told.0[0].0.starts_with(title), "{case}: {:?}", stuck.app.told.0);
         let mut messages = 1;
         if later != "file.save" {
             // The writer looks up what file this path leads to.
@@ -323,6 +330,7 @@ fn an_export_to_the_picked_file_of_a_write_given_up_on_asks_nothing() {
             assert_eq!(asks, (ended && !losses, ended && losses), "{picked}: {}", stuck.app.ui.status);
             let told = stuck.told();
             assert!(matches!(told[..], [reason] if reason.contains(UNENDED_WRITE)), "{picked}: {told:?}");
+            assert!(stuck.app.told.0[0].0.starts_with("Can't export"), "{picked}: {:?}", stuck.app.told.0);
         }
         assert_eq!(std::fs::read(&file).unwrap(), b"old", "{picked}");
     }
@@ -430,6 +438,46 @@ fn a_late_write_is_not_taken_for_a_later_version_of_the_file() {
         let found = if automated { saved.is_err_and(|e| e.contains(CHANGED_ON_DISK)) } else { io::save::asks(&stuck.app, uid) };
         let keeps_other = std::fs::read(&own).unwrap() == OTHER;
         assert_eq!((found, keeps_other, stuck.is_dirty()), (unknown, unknown, unknown), "{case}: {}", stuck.app.ui.status);
+    }
+}
+
+/// The app knows that version too when the save could only write in the folder and not read there, and when the writer fails
+/// after it replaced the file. A late copy that took the place of another name of the document's file is not that file.
+#[test]
+fn a_late_write_leaves_the_app_the_version_of_the_documents_file() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    type Link = fn(&str, &str) -> std::io::Result<()>;
+    /// The canceled write and its path, what makes that path another name of the document's file, whether the write replaces
+    /// that file, whether it may only write, and whether its writer fails.
+    type Row = (&'static str, &'static str, Option<Link>, bool, bool, bool);
+    let rows: &[Row] = &[
+        ("file.save", OWN, None, true, true, false),
+        ("file.save", OWN, None, true, false, true),
+        ("file.saveCopy", NEW, Some(|own, path| std::fs::hard_link(own, path)), false, false, false),
+        #[cfg(unix)]
+        ("file.saveCopy", NEW, Some(|own, path| std::os::unix::fs::symlink(own, path)), true, false, false),
+    ];
+    for &(command, name, link, replaces_own, write_only, fails) in rows {
+        let case = format!("{command}, replaces the document's file: {replaces_own}, write only: {write_only}, fails: {fails}");
+        let mut stuck = Stuck::new();
+        let (own, path) = (stuck.path(OWN), stuck.path(name));
+        if let Some(link) = link {
+            link(&own, &path).unwrap();
+        }
+        let first = std::fs::read(&own).unwrap();
+        let roots = AutomationRoots::new(&[], &[&stuck.dir]).unwrap().filter(|_| write_only);
+        stuck.hold.fails.store(fails, SeqCst);
+        stuck.give_up_on(At::Replaced, |stuck| confine(roots.as_ref(), || stuck.run(command, name)));
+        assert_ne!(std::fs::read(&path).unwrap(), first, "{case}: the write replaced the file");
+        assert_eq!(std::fs::read(&own).unwrap() != first, replaces_own, "{case}");
+        stuck.end();
+        stuck.hold.fails.store(false, SeqCst);
+        rect(&mut stuck.app);
+        let uid = stuck.app.session.active().unwrap().uid;
+        stuck.run("file.save", OWN).unwrap();
+        background::wait_all(&mut stuck.app);
+        assert_eq!((io::save::asks(&stuck.app, uid), stuck.is_dirty()), (false, false), "{case}: {}", stuck.app.ui.status);
     }
 }
 
@@ -559,10 +607,12 @@ fn an_export_of_several_files_is_refused_before_the_first_one() {
         assert!(fileio::is_unended(&path), "{case}");
         let before = std::fs::read(&held).ok();
         let questions = stuck.app.saves.replace_count;
-        export_into(&mut stuck.app, id, &refused).unwrap();
+        let started = export_into(&mut stuck.app, id, &refused);
         background::wait_all(&mut stuck.app);
-        let told = stuck.told();
-        assert!(matches!(told[..], [reason] if reason.contains(UNENDED_WRITE)), "{case}: {told:?}");
+        // The files of the joint export are known only once its work runs. The other export knows them before it starts.
+        assert_eq!(started.is_ok(), id == JOINT, "{case}: {started:?}");
+        let reasons: Vec<String> = started.err().into_iter().chain(stuck.told().into_iter().map(str::to_owned)).collect();
+        assert!(matches!(&reasons[..], [reason] if reason.contains(UNENDED_WRITE)), "{case}: {reasons:?}");
         assert_eq!(stuck.app.saves.replace_count, questions, "{case}");
         assert!(confirm::open_replace_files(&stuck.app).is_none(), "{case}");
         stuck.end();

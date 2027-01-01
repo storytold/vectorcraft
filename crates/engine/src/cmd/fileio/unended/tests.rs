@@ -94,6 +94,40 @@ fn the_file_of_a_job_given_up_on_is_written_by_nobody_else() {
     }
 }
 
+/// The refusal comes before the file is looked up, here to see whether it is read-only.
+#[test]
+fn the_file_of_a_job_given_up_on_is_refused_without_a_lookup() {
+    use super::super::{check_replaceable, write_file};
+
+    let dir = TempDir::new("unended-no-lookup");
+    let [first, path] = ["first.svg", "drawing.svg"].map(|name| dir.join(name).to_str().unwrap().to_owned());
+    for file in [&first, &path] {
+        std::fs::write(file, b"old").unwrap();
+    }
+    let stuck = Stuck::replacing(&path);
+    assert!(stuck.job.give_up(stuck.job.begun()));
+    let writable = std::fs::metadata(&path).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    for file in [&first, &path] {
+        std::fs::set_permissions(file, read_only.clone()).unwrap();
+    }
+    let refusals = [
+        ("several files", check_replaceable([first.as_str(), path.as_str()])),
+        ("bytes", write_file(&path, b"new")),
+        ("an export", write_file_with(&path, &mut |w| w.write_all(b"new"))),
+        ("a save", write_save_file(&path, b"new")),
+    ];
+    for file in [&first, &path] {
+        std::fs::set_permissions(file, writable.clone()).unwrap();
+    }
+    for (name, refused) in refusals {
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(UNENDED_WRITE), "{name}: {refused}");
+    }
+    assert!(matches!(stuck.end(), Err(EngineError::Cancelled)));
+}
+
 /// A new file that a job given up on was about to create is not created, and no other writer creates it meanwhile.
 #[test]
 fn a_new_file_of_a_job_given_up_on_is_not_created() {
@@ -174,6 +208,118 @@ fn the_other_names_of_the_file_are_refused() {
     write_save_file(&other, b"new").unwrap();
     assert!(!Path::new(&first).exists());
     assert_eq!(std::fs::read(other).unwrap(), b"new");
+}
+
+/// The folder of a path can lead elsewhere once the write has begun. The file there is refused while a job given up on can
+/// still replace it.
+#[cfg(unix)]
+#[test]
+fn a_file_that_the_path_leads_to_later_is_refused() {
+    type Writer = fn(&str, &dyn Fn()) -> Result<()>;
+    let writers: [(&str, Writer); 2] = [
+        ("a replacement", |path, swap| {
+            write_file_with(path, &mut |w| {
+                w.write_all(b"new")?;
+                swap();
+                Ok(())
+            })
+        }),
+        ("a new file", |path, swap| {
+            let fill = |f: &mut std::fs::File| f.write_all(b"new").map(|()| swap());
+            write_new_file_with(path, fill).map_err(|e| EngineError::Other(e.to_string()))
+        }),
+    ];
+    for (name, write) in writers {
+        let dir = TempDir::new("unended-swapped");
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        for folder in ["a", "b"] {
+            std::fs::create_dir(at(folder)).unwrap();
+        }
+        std::os::unix::fs::symlink(at("a"), at("folder")).unwrap();
+        let swap = || {
+            std::fs::remove_file(at("folder")).unwrap();
+            std::os::unix::fs::symlink(at("b"), at("folder")).unwrap();
+        };
+        let stuck = Stuck::replacing(&at("b/x.svg"));
+        assert!(stuck.job.give_up(stuck.job.begun()));
+        let refused = write(&at("folder/x.svg"), &swap).unwrap_err().to_string();
+        assert!(refused.contains(UNENDED_WRITE), "{name}: {refused}");
+        assert!(matches!(stuck.end(), Err(EngineError::Cancelled)), "{name}");
+        assert!(!Path::new(&at("a/x.svg")).exists() && !Path::new(&at("b/x.svg")).exists(), "{name}");
+    }
+}
+
+/// A write that goes to another file than the one it began with holds both until it ends, and is still one write.
+#[test]
+fn both_files_of_a_write_that_goes_elsewhere_are_refused() {
+    let dir = TempDir::new("unended-goes-elsewhere");
+    let [first, second] = ["first.svg", "second.svg"].map(|name| dir.join(name));
+    let job = WriteJob::unique();
+    let begun = job.run(|| {
+        let begun = begin(&first).unwrap();
+        begun.goes_to(&second).unwrap();
+        begun
+    });
+    assert_eq!(job.begun(), 1);
+    assert!(job.give_up(1));
+    assert_eq!(begun.goes_to(&second).unwrap_err().to_string(), Cancelled.to_string());
+    for path in [&first, &second] {
+        let refused = write_save_file(path.to_str().unwrap(), b"new").unwrap_err().to_string();
+        assert!(refused.contains(UNENDED_WRITE), "{refused}");
+    }
+    drop(begun);
+    for path in [&first, &second] {
+        write_save_file(path.to_str().unwrap(), b"new").unwrap();
+    }
+}
+
+/// A name that is not UTF-8 stands for its own file alone, which is refused under a link to it too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_whose_name_is_not_utf_8_is_refused() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = TempDir::new("unended-not-utf-8");
+    let file = dir.join(std::ffi::OsStr::from_bytes(b"a\xff.svg"));
+    let [link, other] = ["link.svg", "a\u{fffd}.svg"].map(|name| dir.join(name).to_str().unwrap().to_owned());
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    for there in [false, true] {
+        if there {
+            std::fs::write(&file, b"old").unwrap();
+        }
+        let job = WriteJob::unique();
+        let begun = job.run(|| begin(&file)).unwrap();
+        assert!(job.give_up(1));
+        let by_link = write_save_file(&link, b"new").unwrap_err().to_string();
+        let by_name = write_atomic(&file, b"new").unwrap_err().to_string();
+        for refused in [by_link, by_name] {
+            assert!(refused.contains(UNENDED_WRITE), "the file is there: {there}: {refused}");
+        }
+        write_save_file(&other, b"other").unwrap();
+        drop(begun);
+    }
+    write_atomic(&file, b"new").unwrap();
+    assert_eq!((std::fs::read(&file).unwrap(), std::fs::read(&other).unwrap()), (b"new".to_vec(), b"other".to_vec()));
+}
+
+/// A job knows the file that it put in place, also when that file has changed since.
+#[test]
+fn a_job_knows_the_file_that_it_put_in_place() {
+    type Writer = fn(&str, &[u8]) -> Result<()>;
+    let writers: [(&str, Writer); 2] = [("a save", write_save_file), ("an export", |path, bytes| write_file_with(path, &mut |w| w.write_all(bytes)))];
+    let dir = TempDir::new("unended-placed");
+    for (name, write) in writers {
+        let [path, other] = ["drawing.svg", "other.svg"].map(|file| dir.join(format!("{name} {file}")).to_str().unwrap().to_owned());
+        let length = |path: &str| placed(path).map(|metadata| metadata.len());
+        write(&path, b"before").unwrap();
+        WriteJob::unique().run(|| {
+            assert_eq!(length(&path), None, "{name}: written outside the job");
+            write(&path, b"new").unwrap();
+            std::fs::write(&path, b"another program's").unwrap();
+            assert_eq!((length(&path), length(&other)), (Some(3), None), "{name}");
+        });
+        assert_eq!(length(&path), None, "{name}: the job has ended");
+    }
 }
 
 /// No job is given up on between the answer whether it was and what is noted after that.

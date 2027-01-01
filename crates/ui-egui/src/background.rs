@@ -1167,6 +1167,11 @@ fn start_queued(app: &mut VectorcraftApp) -> bool {
     started
 }
 
+/// Whether [`start_queued`] would start any work now.
+fn can_start_queued(app: &VectorcraftApp) -> bool {
+    (0..app.background.queue.len()).any(|i| ready(app, i))
+}
+
 /// Whether the queued work at `i` can start now.
 fn ready(app: &VectorcraftApp, i: usize) -> bool {
     let bg = &app.background;
@@ -1340,7 +1345,8 @@ pub(crate) fn wait_given_up(app: &mut VectorcraftApp) {
 /// A canceled save or export that the app gives up on can still write after this returns.
 pub fn wait_all(app: &mut VectorcraftApp) {
     loop {
-        wait_until(app, |_| false);
+        // Queued work can start while a job of another track, such as a recovery copy, still runs.
+        wait_until(app, can_start_queued);
         if !start_queued(app) {
             return;
         }
@@ -1377,7 +1383,7 @@ pub(crate) fn wait_to_close(app: &mut VectorcraftApp, uid: u64) {
 #[cfg(not(target_arch = "wasm32"))]
 fn wait_while(app: &mut VectorcraftApp, busy: impl Fn(&Background) -> bool) {
     while busy(&app.background) {
-        wait_until(app, |app| !busy(&app.background));
+        wait_until(app, |app| !busy(&app.background) || can_start_queued(app));
         if busy(&app.background) && !start_queued(app) {
             return;
         }

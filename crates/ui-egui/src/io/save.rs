@@ -878,10 +878,17 @@ type Wrote = (FileStamp, Option<[u8; 32]>, u64);
 
 /// The stamp of the file that was just written at `path`. `read_back` is asked once the stamp is taken, and a write after
 /// that gives the file another one. When it says so, a file that does not hold the bytes `digest` was taken of has no stamp.
+/// Where the file access in force allows no read, the stamp is then the one of the file that the writer put in place
+/// ([`fileio::placed`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn written_stamp(path: &Path, digest: Option<[u8; 32]>, read_back: impl FnOnce() -> bool) -> Option<FileStamp> {
     let stamp = FileStamp::at(path)?;
-    (!read_back() || digest.is_none_or(|written| holds(path, written))).then_some(stamp)
+    let Some(written) = digest.filter(|_| read_back()) else { return Some(stamp) };
+    let name = path.to_string_lossy();
+    if vectorcraft_engine::file_access::check_read(&name).is_err() {
+        return fileio::placed(&name).map(|placed| FileStamp::of(&placed));
+    }
+    holds(path, written).then_some(stamp)
 }
 
 /// Whether the file at `path` holds the bytes `digest` was taken of. A file that the file access in force may not read, that
@@ -948,14 +955,14 @@ fn written_path(out: &Result<Value, String>) -> Option<&str> {
     out.as_ref().ok().filter(|v| v.get("cancelled").is_none()).and_then(|v| v["path"].as_str())
 }
 
-/// Takes in the result `r` of a canceled save or copy over the file `own` of document `uid` that comes after the app gave up
+/// Takes in the end of a canceled save or copy over the file `own` of document `uid` that comes after the app gave up
 /// on it ([`background::Background::note_late`]). The document stays as modified as it is. When the file was replaced after
-/// all, the watcher gets the version that was written (`wrote`), and the next save does not ask about that one. It keeps the
-/// one it has when the app has read or written another version since, or when the document has another file by now. Nothing
-/// is looked up on disk: the folder may have stopped answering again.
+/// all, the watcher gets the version that was written (`wrote`), and the next save does not ask about that one, also when
+/// the write failed after that. It keeps the one it has when the app has read or written another version since, or when the
+/// document has another file by now. Nothing is looked up on disk: the folder may have stopped answering again.
 #[cfg(not(target_arch = "wasm32"))]
-fn ended_late(app: &mut VectorcraftApp, (uid, own): (u64, &str), scope: &ScopeHandle, r: &Result<Value, String>, wrote: Option<Wrote>) {
-    let (Some(_), Some((stamp, Some(digest), newest))) = (written_path(r), wrote) else { return };
+fn ended_late(app: &mut VectorcraftApp, (uid, own): (u64, &str), scope: &ScopeHandle, wrote: Option<Wrote>) {
+    let Some((stamp, Some(digest), newest)) = wrote else { return };
     let document = app.session.documents().iter().find(|d| d.uid == uid && d.path.as_deref() == Some(own));
     if !document.is_some_and(|d| d.own_file_cell().newest() == newest) {
         return;
@@ -4194,6 +4201,14 @@ fn write_claimed(
     let finishing = finished.clone();
     let rewritten = finished_before.clone();
     let asks_losing = source_files.is_some();
+    // The path that the document has for its file when the save goes there. The save may spell it in another way.
+    #[cfg(not(target_arch = "wasm32"))]
+    let own = app.session.documents().iter().find(|d| d.uid == uid && over_own).and_then(|d| d.path.clone());
+    // Whether the save wrote that file.
+    #[cfg(not(target_arch = "wasm32"))]
+    let own_written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(not(target_arch = "wasm32"))]
+    let (document_file, wrote_own) = (own.clone(), Arc::clone(&own_written));
     let write_file = move |write: Writer| {
         // The writes before this one have ended.
         let own_file = own_path.as_deref().map_or_else(OwnTarget::default, |path| {
@@ -4335,9 +4350,13 @@ fn write_claimed(
             return Err(error);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let (Ok(v), Some(path)) = (&r, job.plan().path.as_deref())
-            && (v.get("replaces").is_none() || v.get("path").is_some())
+        if let Some(path) = job.plan().path.as_deref()
+            // A save can fail after it put this file in place, as at a later file.
+            && r.as_ref().map_or_else(|_| fileio::placed(path).is_some(), |v| v.get("replaces").is_none() || v.get("path").is_some())
         {
+            // A copy over another name of the document's file can have put a file of its own there.
+            let is_own = document_file.as_deref().is_some_and(|own| fileio::same_file(path, own));
+            wrote_own.store(is_own, std::sync::atomic::Ordering::Relaxed);
             let stamp = written_stamp(Path::new(path), digest, || read_back || fileio::is_given_up());
             *stamped.lock().unwrap_or_else(PoisonError::into_inner) = stamp.map(|s| (s, digest, own_file.newest()));
         }
@@ -4479,12 +4498,10 @@ fn write_claimed(
     #[cfg(not(target_arch = "wasm32"))]
     let late = {
         let (stamp, scope) = (Arc::clone(&stamp), finish_scope.clone());
-        // The path that the document has for its file. The save may spell it in another way.
-        let own = app.session.documents().iter().find(|d| d.uid == uid && over_own).and_then(|d| d.path.clone());
-        move |app: &mut VectorcraftApp, r: &Result<Value, String>| {
+        move |app: &mut VectorcraftApp, _: &Result<Value, String>| {
             let wrote = stamp.lock().unwrap_or_else(PoisonError::into_inner).take();
-            if let Some(own) = &own {
-                ended_late(app, (uid, own), &scope, r, wrote);
+            if let Some(own) = own.filter(|_| own_written.load(std::sync::atomic::Ordering::Relaxed)) {
+                ended_late(app, (uid, &own), &scope, wrote);
             }
         }
     };
@@ -4567,11 +4584,44 @@ mod tests {
             });
             assert_eq!(stamp.is_some(), !changed);
         }
-        let stamp = super::written_stamp(&path, None, || {
+        let stamp = super::written_stamp(&path, Some([0; 32]), || {
             std::fs::remove_file(&path).unwrap();
             false
         });
         assert!(stamp.is_some());
+    }
+
+    /// A save given up on that may not read its file gets the stamp of the file that it put in place, also when another
+    /// program has written the file by then. A writer that tells of no such file gives no stamp.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_late_write_that_may_not_read_its_file_has_the_stamp_of_what_it_wrote() {
+        use vectorcraft_engine::cmd::fileio::{WriteJob, write_save_file};
+        use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+        let dir = vectorcraft_testkit::TempDir::new("save-stamp-write-only");
+        let path = dir.join("own.svg");
+        let roots = AutomationRoots::new(&[], &[&dir]).unwrap();
+        for (by_engine, changed) in [(true, false), (true, true), (false, false)] {
+            let (ours, stamp) = WriteJob::unique().run(|| {
+                confine(roots.as_ref(), || {
+                    if by_engine {
+                        write_save_file(path.to_str().unwrap(), b"saved").unwrap();
+                    } else {
+                        std::fs::write(&path, b"saved").unwrap();
+                    }
+                    let ours = super::FileStamp::of(&std::fs::metadata(&path).unwrap());
+                    let stamp = super::written_stamp(&path, Some(super::content_digest(b"saved")), || {
+                        if changed {
+                            std::fs::write(&path, b"other bytes").unwrap();
+                        }
+                        true
+                    });
+                    (ours, stamp)
+                })
+            });
+            assert!(stamp == by_engine.then_some(ours), "by the engine: {by_engine}, changed: {changed}");
+        }
     }
 
     /// A save that ends in the background after Revert read a newer version of the file leaves that one as the
@@ -4621,7 +4671,7 @@ mod tests {
             if later {
                 cell.set(super::OwnFile::just_written(&path, digest).unwrap());
             }
-            super::ended_late(&mut app, (uid, &path), &scope, &Ok(json!({"path": path})), Some(wrote));
+            super::ended_late(&mut app, (uid, &path), &scope, Some(wrote));
             assert_eq!(super::wait_for_contents(&app).is_some(), later, "a later save: {later}");
         }
     }

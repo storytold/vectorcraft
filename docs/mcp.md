@@ -3928,7 +3928,8 @@ When several saves at once have stopped waiting for their flushes, the first flu
 the directory again and waits up to two seconds for it, even if another flush has still not answered.
 If the system cannot start a thread for the flush, the save waits for as long as the flush takes.
 A save or export that a script makes, and one that a server without a window writes into the `--automation-write-root` folders,
-opens the destination directory first. On Unix, it fails and writes nothing when the directory does not open within two seconds.
+opens the destination directory of each file first. On Unix, it fails when that directory does not open within two seconds. The
+file is then not written. Files that the same save or export wrote before stay.
 If the system cannot start a thread to open the directory, the save or export waits for as long as that takes.
 Once the app has given up on a canceled save or export, other saves and exports to the same file fail with an error that says so
 until the canceled one ends.

@@ -214,7 +214,7 @@ pub(crate) use screens_last::first_folders as first_screen_folders;
 pub(crate) use svg::{
     art_page_bounds as svg_art_page_bounds, lost_artboards_warning as svg_lost_artboards_warning, preserves_editing as svg_preserves_editing,
 };
-pub use unended::{UNENDED_WRITE, WriteJob, is_given_up, is_unended, with_given_up};
+pub use unended::{UNENDED_WRITE, WriteJob, is_given_up, is_unended, placed, with_given_up};
 pub use vectorcraft_import::psdsource::PsdSource;
 
 /// Does a save in `format` (a format id) with options `p` write a legacy version 7 `.ai` file,

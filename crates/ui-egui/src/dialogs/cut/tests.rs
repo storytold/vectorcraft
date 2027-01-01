@@ -594,6 +594,7 @@ fn ok_asks_about_a_file_that_only_its_writer_finds() {
 }
 
 /// A picked file that a save or export given up on can still replace is refused without the question about what is lost.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn the_picked_file_of_a_write_given_up_on_is_refused_without_a_question() {
     use super::super::tests_export::{answer_saves, save_panel};

@@ -2,4 +2,4 @@ In the desktop app, a canceled save or export whose write has not ended after 10
 
 Recovery copies, prints and the clipboard's formats each run on a thread of their own. None of them holds up a save or an export, and Copy and Cut make the clipboard's formats in the background while a save runs. A recovery copy that was started before a save and ends after it is not kept as the copy of the changes made after that save.
 
-On macOS and Linux, a save or export that a script makes, and one that a server without a window writes into the `--automation-write-root` folders, fails and writes nothing when its folder does not open within two seconds. It waits for as long as the folder takes when the system cannot start a thread to open it.
+On macOS and Linux, a save or export that a script makes, and one that a server without a window writes into the `--automation-write-root` folders, fails when the folder of a file does not open within two seconds. That file is not written, and files that the same save or export wrote before stay. It waits for as long as the folder takes when the system cannot start a thread to open it.

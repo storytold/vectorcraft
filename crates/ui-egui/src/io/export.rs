@@ -1136,7 +1136,7 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     match given {
         Some(p) => finish(app, p),
         None => target_path(app, None, "pdf", move |app, picked| {
-            refuse_unended(app, false, &picked)?;
+            refuse_unended(app, true, &picked)?;
             if let Some(r) = crate::dialogs::export_as::scoped(app, export_as_scope, |app| {
                 ask_export_before_losing(app, &picked, "file.export.pdf", &params, made_at)
             }) {

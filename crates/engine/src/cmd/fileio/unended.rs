@@ -2,8 +2,9 @@
 //! ([`WriteJob::give_up`]). That write can still replace its file, so until it ends no other writer here
 //! writes the file, and the job begins no other one.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -30,6 +31,8 @@ thread_local! {
 struct Writes {
     /// The files that it writes now.
     files: Vec<WrittenFile>,
+    /// The metadata of the files that it put in place, each by the path it was written to.
+    placed: BTreeMap<String, Metadata>,
     /// How many files it has begun to write.
     begun: u64,
     given_up: bool,
@@ -56,10 +59,10 @@ struct WrittenFile {
 
 impl WrittenFile {
     /// The file that a write to `path` creates or replaces. The folders and links of `path` are looked up.
-    fn at(path: &str) -> Self {
+    fn at(path: &Path) -> Self {
         let file = created_file_key(path);
         let folder = file.parent().and_then(entry_identity);
-        Self { path: path.into(), file, folder, there: file_id(Path::new(path)) }
+        Self { path: path.into(), file, folder, there: file_id(path) }
     }
 
     /// Whether a write to `target`, looked up now, writes this file, which a job began to write before. A writer that has
@@ -166,55 +169,101 @@ fn any_unended() -> bool {
 
 /// An error while a job given up on can still replace the file that `path` leads to.
 pub(super) fn refuse_unended(path: &str) -> Result<()> {
-    let refused = is_unended(path)
-        || any_unended() && {
-            let target = WrittenFile::at(path);
-            jobs().values().flat_map(Writes::unended).any(|unended| unended.is_written_by(&target))
-        };
-    if refused { Err(EngineError::Other(format!("{path}: {UNENDED_WRITE}"))) } else { Ok(()) }
+    refuse_named(path)?;
+    let refused = any_unended() && {
+        let target = WrittenFile::at(Path::new(path));
+        jobs().values().flat_map(Writes::unended).any(|unended| unended.is_written_by(&target))
+    };
+    if refused { Err(unended_write(path)) } else { Ok(()) }
+}
+
+/// An error while a job given up on still writes the file at this very `path` ([`is_unended`]). The writers ask this
+/// before they look the file up, which can take forever in the folder that the job waits for.
+pub(super) fn refuse_named(path: &str) -> Result<()> {
+    if is_unended(path) { Err(unended_write(path)) } else { Ok(()) }
+}
+
+fn unended_write(path: &str) -> EngineError {
+    EngineError::Other(format!("{path}: {UNENDED_WRITE}"))
 }
 
 /// Notes that the job of this thread, if any, writes the file at `path` until the value returned is dropped. An error
 /// for a job given up on, and while such a job can still replace that file.
-pub(super) fn begin(path: &str) -> std::io::Result<BegunWrite> {
-    let running = RUNNING.get();
-    if running.is_none() && !any_unended() {
-        return Ok(BegunWrite(None));
-    }
-    let target = WrittenFile::at(path);
-    let mut jobs = jobs();
-    if running.and_then(|job| jobs.get(&job)).is_some_and(|writes| writes.given_up) {
-        return Err(std::io::Error::other(Cancelled));
-    }
-    if jobs.values().flat_map(Writes::unended).any(|unended| unended.is_written_by(&target)) {
-        return Err(std::io::Error::other(UNENDED_WRITE));
-    }
-    let Some((job, writes)) = running.and_then(|job| Some((job, jobs.get_mut(&job)?))) else { return Ok(BegunWrite(None)) };
-    writes.begun += 1;
-    writes.files.push(target.clone());
-    Ok(BegunWrite(Some((job, target))))
+pub(super) fn begin(path: &Path) -> std::io::Result<BegunWrite> {
+    let begun = BegunWrite { job: RUNNING.get(), files: RefCell::default() };
+    begun.note(path, true)?;
+    Ok(begun)
 }
 
-/// A file that a job, given by its number, writes until this is dropped. `None` on a thread without a job.
-pub(super) struct BegunWrite(Option<(u64, WrittenFile)>);
+/// Notes that the job of this thread, if any, put the file with `metadata` in place at `path`.
+pub(super) fn note_placed(path: &str, metadata: &Metadata) {
+    if let Some(job) = RUNNING.get()
+        && let Some(writes) = jobs().get_mut(&job)
+    {
+        writes.placed.insert(path.to_owned(), metadata.clone());
+    }
+}
+
+/// The metadata of the file that the job whose work runs on this thread put in place at `path`, by the path that it gave
+/// the writer. Nothing is looked up on disk, so a file that is put there later is never taken for that one.
+pub fn placed(path: &str) -> Option<Metadata> {
+    let job = RUNNING.get()?;
+    jobs().get(&job)?.placed.get(path).cloned()
+}
+
+/// A write that has begun, until this is dropped.
+pub(super) struct BegunWrite {
+    /// The number of the job that writes. `None` on a thread without a job.
+    job: Option<u64>,
+    /// The files that the job notes for this write.
+    files: RefCell<Vec<WrittenFile>>,
+}
 
 impl BegunWrite {
-    /// An error when the job was given up on. The writer asks right before it creates or replaces the file.
-    pub(super) fn check(&self) -> std::io::Result<()> {
-        match &self.0 {
-            Some((job, _)) if given_up(*job) => Err(std::io::Error::other(Cancelled)),
-            _ => Ok(()),
+    /// Notes that the write replaces or creates the file that `target` leads to now, which can be another one than when
+    /// the write began. The writer calls this right before it does so. An error when the job was given up on, and while
+    /// another job given up on can still replace that file.
+    pub(super) fn goes_to(&self, target: &Path) -> std::io::Result<()> {
+        self.note(target, false)
+    }
+
+    /// Notes the file at `path` for this write, which `begins` with it or goes on.
+    fn note(&self, path: &Path, begins: bool) -> std::io::Result<()> {
+        if self.job.is_none() && !any_unended() {
+            return Ok(());
         }
+        // Without a lookup, which can take long in a network folder.
+        if self.job.is_some_and(given_up) {
+            return Err(std::io::Error::other(Cancelled));
+        }
+        let target = WrittenFile::at(path);
+        let mut jobs = jobs();
+        if self.job.and_then(|job| jobs.get(&job)).is_some_and(|writes| writes.given_up) {
+            return Err(std::io::Error::other(Cancelled));
+        }
+        if jobs.values().flat_map(Writes::unended).any(|unended| unended.is_written_by(&target)) {
+            return Err(std::io::Error::other(UNENDED_WRITE));
+        }
+        let Some(writes) = self.job.and_then(|job| jobs.get_mut(&job)) else { return Ok(()) };
+        writes.begun += u64::from(begins);
+        let mut files = self.files.borrow_mut();
+        if !files.contains(&target) {
+            writes.files.push(target.clone());
+            files.push(target);
+        }
+        Ok(())
     }
 }
 
 impl Drop for BegunWrite {
     fn drop(&mut self) {
-        let Some((job, file)) = self.0.take() else { return };
+        let Some(job) = self.job else { return };
         let mut jobs = jobs();
         let Some(writes) = jobs.get_mut(&job) else { return };
-        if let Some(at) = writes.files.iter().position(|open| *open == file) {
-            writes.files.remove(at);
+        for file in self.files.take() {
+            if let Some(at) = writes.files.iter().position(|open| *open == file) {
+                writes.files.remove(at);
+            }
         }
     }
 }

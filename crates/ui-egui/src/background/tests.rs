@@ -197,6 +197,56 @@ fn the_jobs_of_one_kind_wait_for_no_other_kind() {
     }
 }
 
+/// A wait starts the queued save of a document once the save before it has ended, while a recovery copy of another document
+/// still runs. Only the wait for everything waits for that copy.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_wait_starts_the_queued_save_while_a_recovery_copy_runs() {
+    type Wait = fn(&mut crate::VectorcraftApp, u64);
+    // The wait, and whether the queued save has run when the wait first blocks. `None`: it does not block.
+    let rows: [(&str, Wait, Option<bool>); _] = [
+        ("to close", super::wait_to_close, None),
+        ("for the files", super::wait_for_files_of, None),
+        ("for everything", |app, _| super::wait_all(app), Some(true)),
+    ];
+    for (name, wait, expected) in rows {
+        let mut app = crate::tests::background::app(Gate::default()).0;
+        let [other, uid] = [(); 2].map(|()| {
+            app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+            app.session.active().unwrap().uid
+        });
+        with_jobs(&mut app, Arc::new(LaterAtOnce::default()));
+        let gate = Gate::default();
+        let holds = gate.clone();
+        let copy = move |_: Writer| {
+            holds.wait();
+            Ok(json!(1))
+        };
+        super::run_on(&mut app, Track::Recovery, true, "Copy".into(), Some(other), copy, |_, r| r).unwrap();
+        super::run_on(&mut app, Track::Files, true, "Save".into(), Some(uid), |_| Ok(json!(2)), |_, r| r).unwrap();
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (runs, seen) = (ran.clone(), ran.clone());
+        let queued = move |_: &mut crate::VectorcraftApp| {
+            runs.set(true);
+            Ok(json!(3))
+        };
+        super::queue_for(&mut app, uid, super::Waits::Document, super::Kind::Save, "Queued".into(), queued);
+        assert!(app.background.busy_with(uid) && !ran.get(), "{name}");
+        let blocked = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (blocks, opens) = (blocked.clone(), gate.clone());
+        super::ON_WAIT.set(Some(Box::new(move || {
+            blocks.set(Some(seen.get()));
+            opens.open();
+        })));
+        wait(&mut app, uid);
+        super::ON_WAIT.set(None);
+        assert_eq!((blocked.get(), ran.get()), (expected, true), "{name}");
+        gate.open();
+        super::wait_all(&mut app);
+        assert!(app.background.idle(), "{name}");
+    }
+}
+
 /// A print that is made at once is sent after the ones in the background.
 #[test]
 fn a_print_made_at_once_follows_the_ones_in_the_background() {
