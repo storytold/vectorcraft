@@ -2097,6 +2097,7 @@ mod tests {
         assert_eq!((s[1].color.to_hex(), s[1].opacity, (s[1].offset * 100.0).round()), ("#ff0000".to_string(), 0.4, 80.0));
         assert!(!is_open(&app));
         // Moving it past the last stop keeps it selected at its new index.
+        app.run("paint.editGradient", json!({"stop": {"index": 2, "offset": 0.9}})).unwrap();
         open_popover(&mut app);
         set(&app, "location", json!(100)).unwrap();
         confirm(&mut app);
@@ -2595,6 +2596,7 @@ mod tests {
     #[test]
     fn the_popover_keeps_editing_the_stop_after_moving_it() {
         let mut app = app();
+        app.run("paint.editGradient", json!({"stop": {"index": 2, "offset": 0.9}})).unwrap();
         open_popover(&mut app);
         app.dialogs().unwrap().with(|host| {
             host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.fields.location = Some(100.0);

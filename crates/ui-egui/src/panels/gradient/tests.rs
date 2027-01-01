@@ -29,6 +29,13 @@ fn two_ramps() -> (VectorcraftApp, [NodeId; 2]) {
     (app, [first, second])
 }
 
+/// The stop shown as selected, as the target of a color pick. [`target_now`](crate::panels::color::target_now) names no
+/// stop while the selected objects' gradients differ.
+fn shown_stop_target(app: &VectorcraftApp) -> crate::panels::color::Target {
+    let index = app.session.shown_stop().expect("a stop is selected");
+    crate::panels::color::Target::stop(app, active_paint(app), index)
+}
+
 /// The stops of the gradient fills of `ids`.
 fn ramps_of(app: &VectorcraftApp, ids: [NodeId; 2]) -> [Vec<GradientStop>; 2] {
     let doc = &app.session.doc().unwrap().doc;
@@ -2730,7 +2737,7 @@ fn a_typed_location_moves_the_stop_of_each_selected_ramp() {
 /// back, and a color chosen meanwhile recolors that stop only.
 #[test]
 fn a_location_scrub_moves_and_recolors_the_stop_of_each_selected_ramp() {
-    use crate::panels::color::{apply as apply_color, target_now};
+    use crate::panels::color::apply as apply_color;
     let (mut app, ids) = two_ramps();
     let original = ramps_of(&app, ids);
     let undo = app.session.doc().unwrap().history.undo.len();
@@ -2749,7 +2756,7 @@ fn a_location_scrub_moves_and_recolors_the_stop_of_each_selected_ramp() {
         for stops in &mut recolored {
             stops[1].color = color;
         }
-        let target = target_now(&app);
+        let target = shown_stop_target(&app);
         apply_color(&mut app, &target, color, Live::Dragging, false);
         let mut update = EditEvents::new();
         update.push(EditEvent::update(id, Some(percent)));
@@ -2874,14 +2881,13 @@ fn a_swatch_dropped_on_a_stop_recolors_it_in_each_selected_ramp() {
 /// other stops.
 #[test]
 fn a_chosen_color_recolors_the_stop_of_each_selected_ramp() {
-    use crate::panels::color::target_now;
     use crate::panels::color_wheel::{Used, apply_typed, apply_used};
     let (mut app, ids) = two_ramps();
     app.run("swatch.new", json!({"name": "Ink", "color": "#ff8000", "global": true})).unwrap();
     let mut expected = ramps_of(&app, ids);
 
     let blue = Color::from_hex("#0080ff").unwrap();
-    let target = target_now(&app);
+    let target = shown_stop_target(&app);
     apply_typed(&mut app, &target, blue, None);
     for stops in &mut expected {
         stops[1].set_color(blue, None);
@@ -2890,7 +2896,7 @@ fn a_chosen_color_recolors_the_stop_of_each_selected_ramp() {
 
     let half = app.session.active().unwrap().doc.tint_paint("Ink", 0.5).unwrap().color().unwrap();
     let used = Used { color: half, hex: half.to_hex(), count: 1, link: Some(("Ink".into(), 0.5)) };
-    let target = target_now(&app);
+    let target = shown_stop_target(&app);
     apply_used(&mut app, &target, &used, false);
     for stops in &mut expected {
         stops[1].set_color(half, Some(("Ink".into(), 0.5)));
