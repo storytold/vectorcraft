@@ -119,7 +119,12 @@ mod decoder {
             return Err(too_large());
         }
         let max_pixels = max_alloc / 4;
-        let decoded = match tile_nclx(&ctx).or_else(|| stream_nclx(&ctx)) {
+        let primary = ctx.meta.primary;
+        // When neither the grid, its first tile nor that tile's stream describes a color, use the
+        // default color. The profile lookup ([`source_profile`]) ignores later tiles' colors too.
+        let grid_fallback = ctx.props(primary).is_ok_and(|p| p.nclx.is_none()) && ctx.grid(primary).is_ok_and(|g| g.is_some());
+        let chosen = tile_nclx(&ctx).or_else(|| stream_nclx(&ctx)).or_else(|| grid_fallback.then(Nclx::default));
+        let decoded = match chosen {
             Some(nclx) => decode_with_nclx(&ctx, nclx, max_pixels),
             None => heic_rs::decode(bytes, &DecodeOptions::default().with_layout(PixelLayout::Rgba8).with_max_pixels(Some(max_pixels))),
         }
