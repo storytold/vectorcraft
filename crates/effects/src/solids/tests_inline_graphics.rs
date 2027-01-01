@@ -310,7 +310,8 @@ fn a_graphic_past_the_limit_leaves_the_others_in_the_solid() {
     let mut d = document();
     // The members are shared, so the art takes little memory.
     let many = |rows: usize, across: usize| {
-        let row = Arc::new(Node::group(NodeId(0), vec![Arc::new(Node::group(NodeId(0), vec![])); across]));
+        let empty = Arc::new(Node::group(NodeId(0), vec![]));
+        let row = Arc::new(Node::group(NodeId(0), vec![empty; across]));
         let mut members = vec![row; rows];
         members.push(d.symbols[0].art.clone());
         Arc::new(Node::group(NodeId(0), members))
