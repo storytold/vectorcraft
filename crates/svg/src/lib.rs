@@ -360,16 +360,17 @@ pub struct ExportOptions {
     pub encoding: Encoding,
     pub profile: Profile,
     /// Embed the fonts type uses as `@font-face` rules, each subset to the characters used where
-    /// its licence allows (whole where it forbids subsetting or the type has Thai marks, which a
-    /// subset can't place, left out where it forbids embedding). Not with outlined text or the Tiny
-    /// profile. Type in a font only the document carries is written as outlines, with a warning,
-    /// unless the font is embedded here with every glyph the type uses. Bidirectional type that needs the kerning, ligatures or joined, mirrored
-    /// or placed glyphs a subset leaves out, or that uses a font left out of the file, is written as
-    /// outlines, with a warning, too.
+    /// its licence allows (whole where it forbids subsetting or the type has the marks of Thai, Lao,
+    /// Khmer, Myanmar, Tibetan or an Indic script or the joined letters of Mongolian or Phags-pa,
+    /// which a subset can't set, left out where it forbids embedding). Not with outlined text or the
+    /// Tiny profile. Type in a font only the document carries is written as outlines, with a warning,
+    /// unless the font is embedded here with every glyph the type uses. Bidirectional type that needs
+    /// the kerning, ligatures or joined, mirrored or placed glyphs a subset leaves out, or that uses a
+    /// font left out of the file, is written as outlines, with a warning, too.
     pub embed_fonts: bool,
     /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
     /// with a warning, and bidirectional type that uses it is written as outlines. A font it refuses
-    /// that would be whole for its Thai marks alone, and that can be subset, is subset with a warning.
+    /// that would be whole for such marks and letters alone, and that can be subset, is subset with a warning.
     /// `None` embeds them all. A font only the document carries is not one of them: it has just some of
     /// its font's glyphs, so its type is written as outlines where the license forbids subsetting. Callers set it, so it
     /// is not deserialized.

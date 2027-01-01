@@ -1,6 +1,6 @@
 use super::para_style::ParaDirection;
 use super::{Affine, Appearance, AppearanceItem, Color, Dash, Deserialize, FillLayer, LineCap, LineJoin, Paint, Serialize, StrokeAlign, StrokeLayer};
-use crate::color::ContourGradient;
+use crate::color::{BlendMode, ContourGradient};
 
 /// Character attributes (the Character panel).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -95,6 +95,12 @@ pub struct CharStyle {
     /// Transient source inks of a stained character stroke; never serialized.
     #[serde(skip)]
     pub stroke_source_inks: crate::PaintSources,
+    /// Whether the outlines of the characters draw a fill or stroke that overprints with Darken
+    /// ([`Self::appearance`]), as the characters themselves are drawn, and their color glyphs and
+    /// inline graphics with it as pictures. Set in the art of a brush on an overprinting stroke, as
+    /// the previews draw it; never serialized.
+    #[serde(skip)]
+    pub outlines_darken: bool,
     #[serde(default)]
     pub stroke: Paint,
     /// Character stroke opacity from 0 to 1, independent of the text object's opacity. A file without it
@@ -760,6 +766,7 @@ impl Default for CharStyle {
             stroke_plate_source: None,
             fill_source_inks: None,
             stroke_source_inks: None,
+            outlines_darken: false,
             font_family: "Source Sans 3".into(),
             font_style: "Regular".into(),
             file_font_id: None,
@@ -997,9 +1004,11 @@ impl CharStyle {
     /// The characters' paint as an object appearance (their outlines'): the fill, plus the
     /// stroke when it draws one, overprinting as the characters do.
     pub fn appearance(&self) -> Appearance {
-        let mut a = Appearance { items: vec![AppearanceItem::Fill(self.fill_layer())], ..Default::default() };
+        let blend = |overprint: bool| if self.outlines_darken && overprint { BlendMode::Darken } else { BlendMode::Normal };
+        let fill = FillLayer { blend: blend(self.overprint_fill), ..self.fill_layer() };
+        let mut a = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
         if self.has_stroke() {
-            a.items.push(AppearanceItem::Stroke(self.stroke_layer()));
+            a.items.push(AppearanceItem::Stroke(StrokeLayer { blend: blend(self.overprint_stroke), ..self.stroke_layer() }));
         }
         a
     }

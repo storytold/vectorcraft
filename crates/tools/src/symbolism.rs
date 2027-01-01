@@ -606,6 +606,10 @@ impl Tool for BrushPaintTool {
     fn busy(&self) -> bool {
         self.inner.busy()
     }
+    /// The path end the Paintbrush stroke continues.
+    fn continued_end(&self, cx: &ToolContext) -> Option<crate::ContinuedEnd> {
+        self.inner.continued_end(cx)
+    }
     fn readout(&self, cx: &ToolContext) -> Option<crate::Readout> {
         Some(crate::Readout::Brush { name: self.brush_name(cx) })
     }

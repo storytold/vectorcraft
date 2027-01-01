@@ -38,6 +38,7 @@ mod movedstroke;
 mod objectfx;
 mod outlinetype;
 mod overprintblend;
+mod overprintbrush;
 mod paintedbrush;
 mod paintedlook;
 pub(crate) mod placed_document;

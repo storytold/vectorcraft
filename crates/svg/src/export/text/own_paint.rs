@@ -155,7 +155,7 @@ fn shaped_alike(t: &TextObject, lay: &TextLayout) -> bool {
 /// Whether `c` is of a script written from left to right that a Standard composer sets unshaped
 /// (the Indic scripts, Mongolian and Phags-pa). Type with right-to-left characters is written by
 /// its own rules.
-fn is_complex(c: char) -> bool {
+pub(super) fn is_complex(c: char) -> bool {
     matches!(c, '\u{900}'..='\u{dff}' | '\u{1800}'..='\u{18af}' | '\u{1cd0}'..='\u{1cff}' | '\u{a840}'..='\u{a87f}' | '\u{a8e0}'..='\u{a8ff}')
 }
 

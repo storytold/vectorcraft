@@ -335,6 +335,45 @@ fn mixed_text_ends_in_one_family_with_its_own_or_the_given_style() {
     assert!(kept.iter().all(|f| f == &expected), "{kept:?}");
 }
 
+/// A font with `(` alone draws `)` where it is set right to left. There Compare Fonts and Find Font count no
+/// missing glyph, Missing Glyph Protection keeps no earlier font, and the font counts as taken.
+#[test]
+fn a_right_to_left_bracket_needs_only_the_glyph_of_the_one_that_mirrors_it() {
+    const FULL: &str = "Compare Brackets Full 16990";
+    const SHORT: &str = "Compare Brackets Short 16990";
+    add_font(FULL, &['א', 'a', '(', ')']);
+    add_font(SHORT, &['א', 'a', '(']);
+    let set_in = |text: &str, family: &str| {
+        TextObject::point(Point::ZERO, text, CharStyle { font_family: family.into(), font_style: "Regular".into(), ..Default::default() })
+    };
+    for (text, missing) in [("א)", vec![]), ("a)", vec![")"])] {
+        let mut s = session();
+        point_type(&mut s, text);
+        s.execute("text.setStyle", &json!({"font": FULL})).unwrap();
+        s.execute("prefs.set", &json!({"key": "missingGlyphProtection", "value": false})).unwrap();
+        let r = s.execute("text.compareFonts", &json!({"fonts": [{"font": FULL}, {"font": SHORT}]})).unwrap();
+        assert_eq!(r["fonts"][1]["missing"], json!(missing), "{text}");
+        s.execute("text.setStyle", &json!({"font": SHORT})).unwrap();
+        let inventory = s.execute("text.fonts", &json!({})).unwrap();
+        let row = inventory.as_array().unwrap().iter().find(|f| f["family"] == SHORT).unwrap();
+        assert_eq!(row["missingGlyphs"], missing.len(), "{inventory}");
+
+        let kept = super::super::textedit::protect_missing_glyphs(&set_in(text, FULL), &mut set_in(text, SHORT));
+        let bracket = text.find(')').unwrap();
+        let expected = if missing.is_empty() { vec![] } else { vec![(bracket, bracket + 1)] };
+        assert_eq!(kept, expected, "{text}");
+    }
+    // A bracket alone takes the direction of its paragraph.
+    for (direction, drawn) in [(Some(vectorcraft_doc::ParaDirection::RightToLeft), true), (None, false)] {
+        let mut after = set_in(")", SHORT);
+        after.para.direction = direction;
+        let mut taken = super::super::textedit::FamilyTaken::default();
+        // With a range kept in the earlier font, only a character the new font draws counts.
+        taken.add(&set_in(")", FULL).runs, &after, &[(0, 1)]);
+        assert_eq!(taken.any(), drawn, "{direction:?}");
+    }
+}
+
 /// Lists missing glyphs once each and skips format controls with protection on or off.
 #[test]
 fn missing_characters_are_listed_with_protection_on_or_off() {

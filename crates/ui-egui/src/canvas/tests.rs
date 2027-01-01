@@ -7624,9 +7624,11 @@ fn rotated_view_cross_guide_shows_only_while_dragging_and_latches_past_shift_rel
 
     // Eyedropper sampling with Rotate View selected must not show the cross.
     app.select_tool("rotateView");
-    app.run("window.panel", json!({"panel": "findReplaceArt", "open": true})).unwrap();
+    let fill = vectorcraft_engine::cmd::search_replace::ConditionField::FillColor;
+    app.ui.search_replace_panel.conditions[0].set_field(fill);
+    app.run("window.panel", json!({"panel": "advancedSearchReplace", "open": true})).unwrap();
     run(&mut app, &ctx, vec![]);
-    let field = crate::color_fields::ColorField::FindReplaceArt { row: 1, replace: false };
+    let field = crate::color_fields::ColorField::SearchReplace { row: 1, replace: false };
     crate::color_fields::activate(&mut app, field);
     crate::color_fields::set_sampling(&mut app, field, true);
     run(&mut app, &ctx, vec![]);
@@ -7653,7 +7655,7 @@ fn rotated_view_cross_guide_shows_only_while_dragging_and_latches_past_shift_rel
     assert_eq!(red_cross_lines(&eyedropper_rotate_done, red).len(), 0, "cross hides on release");
     run(&mut app, &ctx, vec![egui::Event::ModifiersChanged(none), key(egui::Key::Space, false, none)]);
     crate::color_fields::set_sampling(&mut app, field, false);
-    app.run("window.panel", json!({"panel": "findReplaceArt", "open": false})).unwrap();
+    app.run("window.panel", json!({"panel": "advancedSearchReplace", "open": false})).unwrap();
     app.run("view.rotateReset", json!({})).unwrap();
     run(&mut app, &ctx, vec![]);
 

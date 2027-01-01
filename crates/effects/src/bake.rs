@@ -20,11 +20,13 @@
 //! the caller).
 
 mod copies;
+pub(crate) mod gradient_meshes;
 mod graphics;
 mod left_clips;
 mod made;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 pub(crate) use copies::{Mark as CopiesMark, Spent};
+pub use gradient_meshes::finding_gradient_meshes;
 pub use graphics::{inline_placement_key, inline_symbols, reserved_symbol_names, with_own_inline_symbols};
 pub use left_clips::{
     ClipRoom, HiddenClips, MeasuredClips, OpenedClip, clip_copies, clip_copies_pass_limit, clip_region, clip_without_copies, clips_by_copies,
@@ -1377,8 +1379,10 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
             None
         })
     };
+    let meshes = gradient_meshes::mark();
     let (baked, incomplete) = crate::trial_effects(|| charged(d));
     if baked.is_none() {
+        gradient_meshes::drop_since(meshes);
         placed.drop_since();
         graphics::discard_since(d, symbols);
     }
@@ -1949,6 +1953,17 @@ impl WrittenLayers {
         match n.kind {
             NodeKind::Layer { template, printable, .. } => template || !(printable || self.non_printing) || !(n.visible || self.hidden),
             _ => !(n.visible || self.hidden_objects),
+        }
+    }
+
+    /// These and what `other` has.
+    fn and_what(self, other: Self) -> Self {
+        Self {
+            hidden: self.hidden || other.hidden,
+            non_printing: self.non_printing || other.non_printing,
+            hidden_objects: self.hidden_objects || other.hidden_objects,
+            masks: self.masks || other.masks,
+            tiles: self.tiles || other.tiles,
         }
     }
 
@@ -2700,11 +2715,37 @@ fn baking_tiles<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// The patterns of `d` whose tiles [`bake_document_placing_symbols`] bakes, each by its place in the
-/// document with how deep its tiles draw: those that the written art uses and whose art needs it,
-/// when the export writes tiles. The one to bake first is the last: the one whose tiles draw the
-/// least deep.
-fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
-    let Some(layers) = PLACING.with(|p| p.borrow().as_ref().map(|p| p.layers.get())).filter(|l| l.tiles) else { return vec![] };
+/// document with how deep its tiles draw and what the export writes in any of the layers that show it: those
+/// that the written art uses and whose art needs it, when the export writes tiles. `by_layer`: what the
+/// export writes in each layer. The one to bake first is the last: the one whose tiles draw the least deep.
+fn tiles_to_bake(d: &Document, by_layer: &[WrittenLayers]) -> Vec<(usize, usize, WrittenLayers)> {
+    let mut found: HashMap<usize, (usize, WrittenLayers)> = HashMap::new();
+    let mut looked = HashSet::new();
+    for &written in by_layer.iter().filter(|written| written.tiles) {
+        if !looked.insert(written) {
+            continue;
+        }
+        enter_written(written);
+        let alike = d.layers.iter().zip(by_layer).filter(|(_, other)| **other == written).map(|(layer, _)| layer);
+        for (i, level) in tiles_shown(d, alike.collect(), written.masks) {
+            let (deepest, any) = found.entry(i).or_insert((level, written));
+            *deepest = (*deepest).max(level);
+            *any = any.and_what(written);
+        }
+    }
+    let mut tiles: Vec<_> = found.into_iter().map(|(i, (level, written))| (i, level, written)).collect();
+    tiles.sort_by_key(|&(i, level, _)| std::cmp::Reverse((level, i)));
+    tiles
+}
+
+/// The patterns of `d` that `layers` show and whose art needs baking, each by its place in the document with
+/// how deep its tiles draw. The export writes the same in each of `layers`, which [`Placing::layers`] has.
+/// Layers without objects show none, also none that a brush names.
+fn tiles_shown(d: &Document, mut layers: Vec<&Arc<Node>>, masks: bool) -> Vec<(usize, usize)> {
+    layers.retain(|l| l.children().is_some_and(|objects| !objects.is_empty()));
+    if layers.is_empty() {
+        return vec![];
+    }
     let mut seen = HashSet::new();
     // The first of two patterns of one name is the one drawn.
     let first = d.patterns.iter().enumerate().filter(|(_, p)| seen.insert(p.name.as_str()));
@@ -2713,10 +2754,8 @@ fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
     if live.is_empty() {
         return vec![];
     }
-    let levels = drawn_levels(d, layers.masks);
-    let mut tiles: Vec<(usize, usize)> = live.into_iter().filter_map(|(i, name)| Some((i, *levels.get(&(true, name))?))).collect();
-    tiles.sort_by_key(|&(i, level)| std::cmp::Reverse((level, i)));
-    tiles
+    let levels = drawn_levels_in(d, layers, masks);
+    live.into_iter().filter_map(|(i, name)| Some((i, *levels.get(&(true, name))?))).collect()
 }
 
 /// How deep the art of the symbols (`false`) and patterns (`true`) of `d` that its written art uses
@@ -2727,7 +2766,12 @@ fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
 /// opacity masks is written. The art of brushes is stored outside the document's trees, as `brushes` in
 /// [`Document::unknown`], where any text can be such a name: those count as used
 /// [`vectorcraft_doc::depth::MAX_DEPTH`] deep.
-fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), usize> {
+fn drawn_levels(d: &Document, masks: bool) -> HashMap<(bool, &str), usize> {
+    drawn_levels_in(d, d.layers.iter().collect(), masks)
+}
+
+/// [`drawn_levels`] of the art that `layers` of `d` use.
+fn drawn_levels_in<'a>(d: &'a Document, layers: Vec<&'a Arc<Node>>, masks: bool) -> HashMap<(bool, &'a str), usize> {
     use vectorcraft_doc::depth::{MAX_DEPTH, MAX_DRAWN_DEPTH};
     use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
     /// Whether an object is drawn when it is hidden.
@@ -2772,7 +2816,7 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
     for p in &d.patterns {
         arts.entry((true, p.name.as_str())).or_insert(&p.art);
     }
-    let mut stack: Left<'a> = d.layers.iter().map(|l| (&**l, At { level: 1, tiles: 0 }, Hidden::LeftOut)).collect();
+    let mut stack: Left<'a> = layers.into_iter().map(|l| (&**l, At { level: 1, tiles: 0 }, Hidden::LeftOut)).collect();
     let mut levels: HashMap<(bool, &'a str), Vec<At>> = HashMap::new();
     let mut drawn = |stack: &mut Left<'a>, pattern: bool, name: &'a str, at: At| {
         let at = At { tiles: at.tiles + u32::from(pattern), ..at };
@@ -2992,7 +3036,10 @@ fn bake_node(d: &mut Document, n: &Node) -> Option<Node> {
     if made::refused() {
         return None;
     }
-    if n.extras().drawn_instance { bake_drawn_instance(d, n) } else { copies::counted(d, n, |d| bake_within_limit(d, n)) }
+    let meshes = gradient_meshes::mark();
+    let out = if n.extras().drawn_instance { bake_drawn_instance(d, n) } else { copies::counted(d, n, |d| bake_within_limit(d, n)) };
+    gradient_meshes::settle(meshes, n, out.is_some());
+    out
 }
 
 /// [`bake_node`] for the art of an instance drawn with its own effects.
@@ -5872,9 +5919,11 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
 /// is given as the art [`reshape`] makes of it. `None` when `n` has neither a stroke to
 /// outline nor a geometry effect, so bending first changes nothing. Inside an evaluation that
 /// requires complete outlines ([`try_live_outlines`](crate::try_live_outlines)), a stroke too
-/// complex to outline completely is reported as that evaluation's failure.
+/// complex to outline completely is reported as that evaluation's failure. [`finding_gradient_meshes`] is told
+/// of the meshes it makes.
 pub fn bake_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, Some(|path, rule, st| Ok(Some(crate::geometry::live_outline_region(path, rule, st))))).ok().flatten()
+    let outline: OutlineStroke = |path, rule, st| Ok(Some(crate::geometry::live_outline_region(path, rule, st)));
+    bake_appearance_as(doc, n, Some(outline), &|g, meshes| gradient_meshes::note(doc, n, g, meshes)).ok().flatten()
 }
 
 /// [`bake_appearance`] for art that effects then reshape, move or copy: a stroke with a gradient
@@ -5885,13 +5934,19 @@ pub(crate) fn bake_appearance_for_effects(doc: Option<&Document>, n: &Node) -> O
         let keep = st.path_gradient().is_some() || st.opacity <= 0.0;
         Ok((!keep).then(|| crate::geometry::live_outline_region(path, rule, st)))
     };
-    bake_appearance_as(doc, n, Some(outline)).ok().flatten()
+    bake_appearance_as(doc, n, Some(outline), &|_, _| {}).ok().flatten()
 }
 
 /// [`bake_appearance`] with an error if a stroke it outlines is too complex to outline completely.
 pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<Node>, TooComplex> {
+    try_bake_appearance_noting_meshes(doc, n, &|_, _| {})
+}
+
+/// Bakes the appearance and reports each gradient stroke converted to meshes, including the points it kept.
+/// The caller keeps these observations only when it uses the baked art.
+pub fn try_bake_appearance_noting_meshes(doc: Option<&Document>, n: &Node, note: &GradientMeshes<'_>) -> Result<Option<Node>, TooComplex> {
     let outline: OutlineStroke = |path, rule, st| crate::geometry::try_live_outline_region(path, rule, st).map(Some);
-    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(outline)))?
+    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(outline), note))?
 }
 
 /// [`bake_appearance`] for the glyph outlines of type in an envelope with Distort Appearance:
@@ -5901,7 +5956,7 @@ pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<No
 /// at its own weight, as `.ai` files draw the strokes of type in an envelope (#6644). `None` when
 /// it has no geometry effect, so bending first changes nothing.
 pub fn bake_type_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, None).ok().flatten()
+    bake_appearance_as(doc, n, None, &|_, _| {}).ok().flatten()
 }
 
 /// [`bake_appearance`] for group or layer `n` in an envelope with Distort Appearance, such as the
@@ -5993,7 +6048,10 @@ fn bakes_to_its_shape(doc: Option<&Document>, n: &Node) -> bool {
     }
 }
 
-/// The filled outline of a stroke along a path; `None` for a stroke that stays a stroke.
+/// A callback with the input gradient and the meshes baked from its stroke.
+type GradientMeshes<'a> = dyn Fn(&vectorcraft_doc::color::Gradient, &[vectorcraft_doc::live::GradientMesh]) + 'a;
+
+/// The filled outline of a stroke along a path, or `None` for a stroke that stays a stroke.
 type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<Option<PathData>, TooComplex>;
 
 /// Bake path appearance using `outline` for unbrushed strokes, or preserve the strokes if it is `None`.
@@ -6001,7 +6059,12 @@ type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<Option<Path
 /// is a stroke that `outline` keeps and that has no geometry effect: it is its own art already. When a
 /// limit leaves out flat art that a 3D effect would make a solid of ([`crate::reshape::flat_art_drawn`])
 /// and the rest gives no solid, the art without it.
-fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineStroke>) -> Result<Option<Node>, TooComplex> {
+fn bake_appearance_as(
+    doc: Option<&Document>,
+    n: &Node,
+    outline: Option<OutlineStroke>,
+    note: &GradientMeshes<'_>,
+) -> Result<Option<Node>, TooComplex> {
     use vectorcraft_doc::live::{generation_refusals, reserve_placement_work};
 
     if !reserve_placement_work(|| 0) {
@@ -6042,7 +6105,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         if object.is_some() {
             crate::reshape::mark_source(&mut m, object, false);
         }
-        bake_appearance_pieces(doc, &mut m, outline)?;
+        bake_appearance_pieces(doc, &mut m, outline, note)?;
         return Ok(reserve_placement_work(|| 0).then_some(m));
     }
     let outlined = |i: &AppearanceItem| outline.is_some() && paints(i) && matches!(i, AppearanceItem::Stroke(s) if s.brush.is_none());
@@ -6087,7 +6150,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
                 };
                 match st.path_gradient() {
                     // A gradient along or across the stroke: its gradient meshes clipped to the outline.
-                    Some(g) => match bake_gradient_stroke(n.id, &ig, rule, st, &g.gradient, outline) {
+                    Some(g) => match bake_gradient_stroke(n.id, &ig, rule, st, &g.gradient, outline, note) {
                         Some(group) => Arc::new(group),
                         None => return Ok(None),
                     },
@@ -6135,6 +6198,7 @@ fn bake_gradient_stroke(
     stroke: &vectorcraft_doc::StrokeLayer,
     gradient: &vectorcraft_doc::color::Gradient,
     outline: PathData,
+    note: &GradientMeshes<'_>,
 ) -> Option<Node> {
     use vectorcraft_doc::live::reserve_placement_work;
 
@@ -6150,6 +6214,9 @@ fn bake_gradient_stroke(
     if !reserve_placement_work(|| 0) {
         return None;
     }
+    if stroke.opacity > 0.0 {
+        note(gradient, &meshes);
+    }
     let meshes = meshes.into_iter().map(|mesh| Node::new(id, NodeKind::Mesh(mesh)));
     let children = std::iter::once(clip).chain(meshes).map(Arc::new).collect();
     let mut group = Node::new(id, NodeKind::Group { children, clip: true });
@@ -6160,9 +6227,9 @@ fn bake_gradient_stroke(
 
 /// [`bake_appearance_as`] every path and compound path in `n` that it changes, in place.
 /// On error, members baked before the error stay baked. The caller drops `n`.
-fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<OutlineStroke>) -> Result<(), TooComplex> {
+fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<OutlineStroke>, note: &GradientMeshes<'_>) -> Result<(), TooComplex> {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-        if let Some(m) = bake_appearance_as(doc, n, outline)? {
+        if let Some(m) = bake_appearance_as(doc, n, outline, note)? {
             *n = m;
         }
         return Ok(());
@@ -6171,7 +6238,7 @@ fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<
         if !vectorcraft_doc::live::reserve_placement_work(|| 0) {
             break;
         }
-        bake_appearance_pieces(doc, Arc::make_mut(c), outline)?;
+        bake_appearance_pieces(doc, Arc::make_mut(c), outline, note)?;
     }
     Ok(())
 }
@@ -6638,18 +6705,15 @@ fn bake_with(
     Some(baked)
 }
 
-/// Collects the symbols to bake for each set of layer export settings.
-fn placing_for(placed: &Document, clip_slices: bool, most_nodes: u64, layers: LayersOf<'_>) -> Placing {
+/// Collects the symbols to bake for each set of layer export settings. `by_layer`: what the export writes
+/// in each layer of `placed`.
+fn placing_for(placed: &Document, clip_slices: bool, most_nodes: u64, by_layer: &[WrittenLayers]) -> Placing {
     let mut symbols = HashSet::new();
     // Tracks symbols that show Repeaters, including through placed files.
     let mut repeaters: Vec<(WrittenLayers, RepeaterSymbols)> = vec![];
-    let mut seen = HashSet::new();
-    for layer in &placed.layers {
-        let layers = layers(layer);
-        if seen.insert(layers) {
-            symbols.extend(drawn_symbols(placed, layers));
-            repeaters.push((layers, repeater_symbols(placed, layers)));
-        }
+    for layers in written_together(by_layer) {
+        symbols.extend(drawn_symbols(placed, layers));
+        repeaters.push((layers, repeater_symbols(placed, layers)));
     }
     let mut symbol_ids = HashSet::new();
     for s in &placed.symbols {
@@ -6658,7 +6722,7 @@ fn placing_for(placed: &Document, clip_slices: bool, most_nodes: u64, layers: La
         });
     }
     // The placed files are baked before the first layer is entered.
-    let layers = std::cell::Cell::new(placed.layers.first().map(|l| layers(l)).unwrap_or_default());
+    let layers = std::cell::Cell::new(by_layer.first().copied().unwrap_or_default());
     let (masks, graphics, symbol_names, graphic_objects, live_masks, in_tiles) = Default::default();
     Placing {
         symbols,
@@ -6691,18 +6755,20 @@ fn bake_all(
     let replacement = probe.as_mut().and_then(|probe| probe.replacement.take());
     let replacing_layers = replacement.is_some();
     let written = placing.map(|(_, _, layers)| layers);
-    let (placing, heights) = {
+    let (placing, heights, by_layer) = {
         let replaced = replacement.as_ref().map(|(layers, _)| {
             let mut d = placed.as_ref().clone();
             d.layers = layers.clone();
             d
         });
         let art = replaced.as_ref().unwrap_or(&placed);
-        let placing = placing.map(|(clip_slices, most_nodes, layers)| placing_for(art, clip_slices, most_nodes, layers));
+        let by_layer: Vec<WrittenLayers> = written.map_or_else(Vec::new, |layers| art.layers.iter().map(|l| layers(l)).collect());
+        let placing = placing.map(|(clip_slices, most_nodes, _)| placing_for(art, clip_slices, most_nodes, &by_layer));
         // Measure placed art before baking tiles.
         let heights = placing.as_ref().filter(|p| !p.symbols.is_empty()).map_or_else(OnceCell::new, |_| DrawnHeights::of(art).into());
-        (placing, heights)
+        (placing, heights, by_layer)
     };
+    let in_any = by_layer.iter().copied().reduce(WrittenLayers::and_what);
     let enter_layer = |l: &Node| {
         if let Some(written) = written {
             PLACING.with(|p| p.borrow().iter().for_each(|p| p.layers.set(written(l))));
@@ -6754,7 +6820,12 @@ fn bake_all(
         enter_layer(l);
         needs_bake(l) || holds_export_art(l)
     };
-    if !placed.layers.iter().any(to_bake) && tiles_to_bake(&placed).is_empty() {
+    let tiles_left = || {
+        let left = !tiles_to_bake(&placed, &by_layer).is_empty();
+        in_any.into_iter().for_each(enter_written);
+        left
+    };
+    if !placed.layers.iter().any(to_bake) && !tiles_left() {
         let Cow::Owned(mut d) = placed else { return None };
         if let Some(files) = &mut files {
             files.bake_others(&mut d);
@@ -6774,7 +6845,8 @@ fn bake_all(
             })
             .collect()
     });
-    bake_tiles(&mut d, probe.map(|probe| &mut probe.resources.patterns));
+    bake_tiles(&mut d, &by_layer, probe.map(|probe| &mut probe.resources.patterns));
+    in_any.into_iter().for_each(enter_written);
     if let Some(files) = &mut files {
         files.bake_others(&mut d);
     }
@@ -6810,20 +6882,42 @@ fn bake_layer(d: &mut Document, layer: &Arc<Node>, faces: &[bool], mut incomplet
     layer
 }
 
-/// Bake the tiles of the patterns that the baked layers of `d` use: an effect can add or drop a use of one. The
+/// Set what the export writes to `written` for the art that is looked at or baked next, which no one layer
+/// holds.
+fn enter_written(written: WrittenLayers) {
+    PLACING.with(|p| p.borrow().iter().for_each(|p| p.layers.set(written)));
+}
+
+/// What the export writes in each layer, as `by_layer` gives it, and in any of several of them, each value
+/// once.
+fn written_together(by_layer: &[WrittenLayers]) -> Vec<WrittenLayers> {
+    let (mut all, mut seen) = (Vec::<WrittenLayers>::new(), HashSet::new());
+    for &layers in by_layer {
+        if seen.contains(&layers) {
+            continue;
+        }
+        let with_others: Vec<_> = all.iter().map(|other| other.and_what(layers)).collect();
+        all.extend(std::iter::once(layers).chain(with_others).filter(|written| seen.insert(*written)));
+    }
+    all
+}
+
+/// Bake the tiles of the patterns that the baked layers of `d` use: an effect can add or drop a use of one. Each is
+/// baked with what the export writes in any of the layers that show it, which `by_layer` gives for each layer. The
 /// names of those with an effect left incomplete go to `incomplete`.
 /// The outer ones come first: once baked, they can draw the tiles in them deeper, which counts for
 /// the symbol art placed in those.
-fn bake_tiles(d: &mut Document, mut incomplete: Option<&mut HashSet<String>>) {
+fn bake_tiles(d: &mut Document, by_layer: &[WrittenLayers], mut incomplete: Option<&mut HashSet<String>>) {
     let places = PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| !p.symbols.is_empty()));
-    let mut tiles = tiles_to_bake(d);
+    let mut tiles = tiles_to_bake(d, by_layer);
     let mut done = HashSet::new();
-    while let Some((i, level)) = tiles.pop() {
+    while let Some((i, level, written)) = tiles.pop() {
         if !done.insert(i) {
             continue;
         }
         let Some((name, art)) = d.patterns.get(i).map(|p| (p.name.clone(), p.art.clone())) else { continue };
         LEVEL.with(|c| c.set(level));
+        enter_written(written);
         let mut bake_tile = |n: &Arc<Node>| bake_node(d, n).map(Arc::new).unwrap_or_else(|| n.clone());
         let mut bake = || -> Vec<Arc<Node>> { baking_tiles(|| crate::drawing_three_d_members(false, || art.iter().map(&mut bake_tile).collect())) };
         let baked = if let Some(names) = incomplete.as_deref_mut() {
@@ -6842,7 +6936,7 @@ fn bake_tiles(d: &mut Document, mut incomplete: Option<&mut HashSet<String>>) {
             p.art = baked;
         }
         if again {
-            tiles = tiles_to_bake(d);
+            tiles = tiles_to_bake(d, by_layer);
         }
     }
 }

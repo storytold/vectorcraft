@@ -17,7 +17,7 @@
 
 use std::sync::{Arc, Mutex};
 use vectorcraft_ui_dialogs::graphics::{EPOCH, RENDERER, render_region};
-pub(crate) use vectorcraft_ui_dialogs::graphics::{ShownPictures, TexCache, region_image_overprints};
+pub(crate) use vectorcraft_ui_dialogs::graphics::{ShownPictures, TexCache, note_drawing, region_image_overprints};
 
 use craft::theme::ModeChoice;
 

@@ -2,8 +2,8 @@
 //!
 //! A stroke with `brush: Some(name)` is painted as the filled art `vectorcraft_brush::stroke_pieces`
 //! generates. Pieces are cached per (node id, stroke item, path) and validated by the path, the
-//! stroke layer and the brush definition (an `Arc` from the per-frame parsed library), so edits to
-//! any of them regenerate the art and nothing else does. The copies of an object that share its id
+//! stroke layer, the brush definition (an `Arc` from the per-frame parsed library) and, in the previews of
+//! overprints and separations, the inks they show, so edits to any of them regenerate the art and nothing else does. The copies of an object that share its id
 //! (symbol instances, inline graphics, repeat copies) have their own paths, so each keeps its own
 //! pieces. The pieces keep their `Arc`s while they are cached, so their stroke outlines, live-effect
 //! geometry and the evaluations of live objects come from the renderer's caches too. Brush art
@@ -18,9 +18,12 @@ use std::sync::{Arc, Weak};
 
 use craft_geom::{BezPath, PathEl, Point, Rect};
 use vectorcraft_brush::{Brush, BrushKind};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes, brush_room::Reshaping};
+use vectorcraft_color::{Swatch, SwatchGroup};
+use vectorcraft_doc::overprint::DiscardWhite;
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, Shared, StrokeLayer, SymbolBoxes, brush_room::Reshaping};
 use vello_cpu::RenderContext;
 
+use crate::frame::InlineSizes;
 use crate::lru::{self, FrameCache};
 use crate::node_checks::HeldThreeD;
 use crate::proof::Separation;
@@ -34,9 +37,31 @@ pub(crate) struct Entry {
     /// The definitions the pieces were made with, when they can show symbol or pattern art
     /// ([`shows_definitions`]).
     definitions: Option<Arc<Definitions>>,
+    /// The inline bounds used to lay out type before placing the pieces.
+    inlines: InlineSizes,
     /// The plates of Separations Preview the pieces were separated for. Other plates take pieces of
     /// their own.
     separation: Option<Separation>,
+    /// The whites that knock out in the art of an overprinting stroke ([`shows_overprinting`]).
+    overprints: Option<Arc<DiscardWhite>>,
+    /// Whether the art of an overprinting stroke holds one of those whites.
+    knocks_out: bool,
+}
+
+/// What [`Renderer::brush_pieces`] gives.
+struct BrushPieces {
+    pieces: Arc<Vec<Arc<Node>>>,
+    /// Whether the cache keeps the pieces.
+    kept: bool,
+    /// [`Entry::knocks_out`].
+    knocks_out: bool,
+}
+
+/// Whether the art of stroke `st`'s brush shows overprinting in frame `f`: each paint of the art then
+/// darkens what is below it ([`vectorcraft_brush::darken_overprinting_art`]), not the art as a whole. Not
+/// that of a stroke in a white that Discard White Overprint knocks out: its art knocks out too, as printed.
+fn shows_overprinting(f: &Frame, st: &StrokeLayer) -> bool {
+    crate::proof::overprints(f.opts) && st.overprint && st.darkened
 }
 
 /// The cache key of brush art: node id, stroke item index, [`path_key`] of the stroked path,
@@ -97,6 +122,22 @@ struct FileBrushes {
     brushes: HashMap<String, Option<(Arc<Brush>, bool)>>,
     /// The frame that last looked one up.
     used: u64,
+    /// [`BrushCache::fonts`] of these brushes.
+    fonts: Option<u64>,
+}
+
+/// Whether the fonts and hyphenation exceptions are those of `fonts`, or no brush is sized by type.
+fn same_fonts(fonts: Option<u64>) -> bool {
+    fonts.is_none_or(|fonts| fonts == vectorcraft_text::layout_inputs())
+}
+
+/// The whites that knock out in a document, with what they were read from: Discard White Overprint, the
+/// swatches and the swatch groups. Placed files have their own.
+struct Whites {
+    on: bool,
+    swatches: Shared<Vec<Swatch>>,
+    groups: Shared<Vec<SwatchGroup>>,
+    white: Arc<DiscardWhite>,
 }
 
 /// Parsed brush library and generated brush art.
@@ -116,6 +157,10 @@ pub(crate) struct BrushCache {
     /// The brushes drawn from placed files that the document does not mount, by placement
     /// ([`Self::file_brush`]).
     files: HashMap<String, FileBrushes>,
+    /// The fonts and hyphenation exceptions ([`vectorcraft_text::layout_inputs`]) the library was read with,
+    /// when type in the art of a brush sizes it ([`vectorcraft_brush::is_sized_by_type`]): with others, the
+    /// library is read again, so that no art made with the brushes before is used.
+    fonts: Option<u64>,
     /// Whether brush art or an opacity mask there has a visible plug-in effect.
     plugins: bool,
     /// Whether brush art or an opacity mask there holds a placed document, whose art can have
@@ -130,6 +175,9 @@ pub(crate) struct BrushCache {
     /// The areas of the brush art of strokes with effects of their own, kept apart from the art so
     /// that a frame that draws a kept image needs no art, whether or not `entries` has room for it.
     pub(crate) bounds: FrameCache<BrushKey, ArtBounds>,
+    /// The whites that knock out in the document last drawn with overprinting brush art
+    /// ([`Renderer::discard_white`]).
+    white: Option<Whites>,
     /// How many times [`Renderer::brush_pieces`] made brush art.
     #[cfg(test)]
     pub(crate) made: usize,
@@ -150,11 +198,13 @@ impl Default for BrushCache {
             lib: HashMap::new(),
             mounted: HashMap::new(),
             files: HashMap::new(),
+            fonts: None,
             plugins: false,
             placed: false,
             definitions: Default::default(),
             entries: FrameCache::new(lru::made_budget(lru::BRUSH_BUDGET), 512),
             bounds: FrameCache::new(lru::BRUSH_BOUNDS_BUDGET, 0),
+            white: None,
             #[cfg(test)]
             made: 0,
             #[cfg(test)]
@@ -191,7 +241,8 @@ impl BrushCache {
         let cur = doc.unknown.get(vectorcraft_brush::DOC_KEY);
         let mounted = doc.mounted_brush_identity();
         let hidden = doc.hides_open_fills();
-        if self.src.as_ref().is_some_and(|s| s.as_ref() == cur) && self.mounted_src == mounted && self.open_fills_hidden == hidden {
+        let same_source = self.src.as_ref().is_some_and(|s| s.as_ref() == cur) && self.mounted_src == mounted;
+        if same_source && self.open_fills_hidden == hidden && same_fonts(self.fonts) {
             return;
         }
         self.src = Some(cur.cloned());
@@ -201,7 +252,6 @@ impl BrushCache {
         hidden.hash(&mut hash);
         cur.map(|v| vectorcraft_brush::serde_json::to_string(v).unwrap_or_default()).hash(&mut hash);
         self.mounted_src.hash(&mut hash);
-        self.key = hash.finish();
 
         self.lib = index_brushes(vectorcraft_brush::library(doc));
         self.mounted = vectorcraft_brush::mounted_libraries(doc)
@@ -210,6 +260,9 @@ impl BrushCache {
         let brushes = || self.lib.values().chain(self.mounted.values().flat_map(HashMap::values));
         self.plugins = brushes().any(|b| b.art().into_iter().any(crate::holds_plugin_effect));
         self.placed = brushes().any(|b| b.art().into_iter().any(crate::holds_placed_document));
+        self.fonts = brushes().any(|b| vectorcraft_brush::is_sized_by_type(b)).then(vectorcraft_text::layout_inputs);
+        self.fonts.hash(&mut hash);
+        self.key = hash.finish();
     }
 
     /// The brush `stroke` draws with in `doc`, whose library was validated last ([`Self::library`]),
@@ -233,9 +286,9 @@ impl BrushCache {
     fn file_brush(&mut self, doc: &Document, key: &str, name: &str) -> Option<(Arc<Brush>, bool)> {
         let file = doc.placed_brush_owner(key)?;
         let used = self.checked.0;
-        if self.files.get(key).is_none_or(|kept| !std::ptr::eq(kept.file.as_ptr(), Arc::as_ptr(&file))) {
+        if self.files.get(key).is_none_or(|kept| !std::ptr::eq(kept.file.as_ptr(), Arc::as_ptr(&file)) || !same_fonts(kept.fonts)) {
             self.files.retain(|_, kept| kept.file.strong_count() > 0);
-            self.files.insert(key.to_owned(), FileBrushes { file: Arc::downgrade(&file), brushes: HashMap::new(), used });
+            self.files.insert(key.to_owned(), FileBrushes { file: Arc::downgrade(&file), brushes: HashMap::new(), used, fonts: None });
         }
         let kept = self.files.get_mut(key)?;
         kept.used = used;
@@ -243,6 +296,9 @@ impl BrushCache {
             return brush.clone();
         }
         let brush = vectorcraft_brush::placed_brush_with_resources(doc, key, name);
+        if brush.as_ref().is_some_and(|(brush, _)| vectorcraft_brush::is_sized_by_type(brush)) {
+            kept.fonts = Some(vectorcraft_text::layout_inputs());
+        }
         kept.brushes.insert(name.to_owned(), brush.clone());
         brush
     }
@@ -497,6 +553,23 @@ impl Renderer {
         self.brushes.stroke(f.doc, st)
     }
 
+    /// The whites of `doc` that Discard White Overprint knocks out: those the frame was prepared with, else read
+    /// once while the setting and the swatches stay the same.
+    fn discard_white(&mut self, doc: &Document) -> Arc<DiscardWhite> {
+        if let Some(white) = self.proof_art.as_ref().and_then(|prepared| prepared.discard_white_for(doc)) {
+            return white;
+        }
+        let on = doc.setup.discard_white_overprint;
+        let same = |w: &Whites| w.on == on && Shared::ptr_eq(&w.swatches, &doc.swatches) && Shared::ptr_eq(&w.groups, &doc.swatch_groups);
+        if let Some(kept) = self.brushes.white.as_ref().filter(|w| same(w)) {
+            return kept.white.clone();
+        }
+        let white = Arc::new(DiscardWhite::of(doc));
+        let (swatches, groups) = (doc.swatches.clone(), doc.swatch_groups.clone());
+        self.brushes.white = Some(Whites { on, swatches, groups, white: white.clone() });
+        white
+    }
+
     /// Does a visible stroke of `n` draw with a brush whose art can be several shapes? The object's
     /// opacity then has to fade that art as a whole: folded into the paints, it would show the shapes
     /// through each other where they overlap, and those in groups would not take it. A Calligraphic
@@ -525,7 +598,8 @@ impl Renderer {
     ) -> Option<BrushArea> {
         st.brush.as_ref()?;
         // The inputs hold the key of the brush library, so a hit needs no brush: another document
-        // drawn in the frame (a placed file) parses the library again with new brushes.
+        // drawn in the frame (a placed file) parses the library again with new brushes. The
+        // inputs also hash the symbols' natural sizes.
         let inputs = self.raster_inputs(f, n, crate::fx::Reads::of(n));
         let at = (crate::effects::stroke::trim_key(), vectorcraft_doc::placed_document::reads_revision());
         let (key, stamp) = (brush_key(f, n, bp, source), self.stamp);
@@ -542,7 +616,7 @@ impl Renderer {
         {
             self.brushes.measured += 1;
         }
-        let (pieces, _) = self.brush_pieces(f, n, bp, st, source)?;
+        let BrushPieces { pieces, .. } = self.brush_pieces(f, n, bp, st, source)?;
         // Drawing the art notes any stroke lobe fallback in it.
         let area = crate::effects::stroke::without_lobe_fallback(|| {
             let bounds = crate::fx::pieces_bounds(f.symbols, &pieces)?;
@@ -562,23 +636,25 @@ impl Renderer {
         area
     }
 
-    /// The brush art of stroke `st` of `n` along `bp`, from the brush cache when it holds it, and
-    /// whether the cache keeps it. `source` is the item of `n` that `st` comes from. `None` when the
-    /// stroke has no brush or an unknown one.
-    fn brush_pieces(&mut self, f: &Frame, n: &Node, bp: &BezPath, st: &StrokeLayer, source: &AppearanceItem) -> Option<(Arc<Vec<Arc<Node>>>, bool)> {
+    /// The brush art of stroke `st` of `n` along `bp`, from the brush cache when it holds it. `source`
+    /// is the item of `n` that `st` comes from. `None` when the stroke has no brush or an unknown one.
+    fn brush_pieces(&mut self, f: &Frame, n: &Node, bp: &BezPath, st: &StrokeLayer, source: &AppearanceItem) -> Option<BrushPieces> {
         let (brush, st) = self.stroke_brush(f, st)?;
         let st = st.as_ref();
         let (key, stamp) = (brush_key(f, n, bp, source), self.stamp);
         let separation = self.separation(f, f.doc);
+        let overprints = shows_overprinting(f, st).then(|| self.discard_white(f.doc));
         let definitions = &self.brushes.definitions[0];
         if let Some(e) = self.brushes.entries.get(&key, stamp)
             && Arc::ptr_eq(&e.brush, &brush)
             && e.definitions.as_ref().is_none_or(|made_with| Arc::ptr_eq(made_with, definitions))
+            && e.inlines.hold_in(f.doc)
             && e.separation == separation
+            && e.overprints == overprints
             && e.stroke == *st
             && e.path == *bp
         {
-            return Some((e.pieces.clone(), true));
+            return Some(BrushPieces { pieces: e.pieces.clone(), kept: true, knocks_out: e.knocks_out });
         }
         #[cfg(test)]
         {
@@ -588,9 +664,19 @@ impl Renderer {
         // made from the paint it had before and separated then.
         let own = st.plate_source.as_deref().filter(|_| separation.is_some()).map(|paint| StrokeLayer { paint: paint.clone(), ..st.clone() });
         let mut made = vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, own.as_ref().unwrap_or(st));
-        // Separating the art gives it these modes too.
-        if own.is_none() && crate::proof::shows_spot_plates_alone(f.opts) {
+        // Before the overprints: a paint whose mode becomes Normal overprints as any other.
+        if crate::proof::shows_spot_plates_alone(f.opts) {
             made.iter_mut().for_each(crate::proof::blend_generated_on_spot_plates);
+        }
+        // While the paints have their own inks: a color with none on the visible plates looks white too.
+        let mut knocks_out = false;
+        if let Some(white) = &overprints {
+            knocks_out = made.iter().any(|piece| vectorcraft_brush::art_knocks_out(piece, &|paint| white.discards(paint)));
+            let remakes = |fx: &[Effect]| {
+                fx.iter().any(|e| e.visible && crate::effects::is_three_d(&e.id))
+                    || crate::effects::raster_effects(fx).iter().any(crate::effects::changes_pixels)
+            };
+            vectorcraft_brush::darken_overprinting_art(&mut made, &|paint| white.discards(paint), &remakes);
         }
         let mut pieces: Vec<Arc<Node>> = made.into_iter().map(Arc::new).collect();
         let definitions = shows_definitions(&brush, st).then(|| definitions.clone());
@@ -601,10 +687,12 @@ impl Renderer {
             crate::proof::separate_generated(f.doc, f.opts, &mut pieces, three_d);
         }
         let pieces = Arc::new(pieces);
-        let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
-        let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions, separation };
+        let inlines = if vectorcraft_brush::is_sized_by_type(&brush) { InlineSizes::of_all(f.doc, brush.art()) } else { InlineSizes::default() };
+        let bytes = size_of::<Entry>() + lru::path_bytes(bp) + inlines.bytes() + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
+        let entry =
+            Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions, inlines, separation, overprints, knocks_out };
         let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
-        Some((pieces, kept))
+        Some(BrushPieces { pieces, kept, knocks_out })
     }
 
     /// Paint stroke `st` of `n` (outline `bp`) with its brush. Returns false when the brush is
@@ -620,28 +708,42 @@ impl Renderer {
         st: &StrokeLayer,
         source: &AppearanceItem,
     ) -> bool {
-        let (pieces, kept, blend) = if let Some(plate) = f.brush_plate {
+        let (BrushPieces { pieces, kept, knocks_out }, blend) = if let Some(plate) = f.brush_plate {
             let Some((brush, st)) = self.stroke_brush(f, st) else { return false };
             let (pieces, blend) = vectorcraft_brush::drawing_pieces(f.doc, &brush, bp, &st, Some(plate));
-            (Arc::new(pieces.into_iter().map(Arc::new).collect()), false, blend)
+            (BrushPieces { pieces: Arc::new(pieces.into_iter().map(Arc::new).collect()), kept: false, knocks_out: false }, blend)
         } else {
-            let Some((pieces, kept)) = self.brush_pieces(f, n, bp, st, source) else { return false };
-            (pieces, kept, st.blend)
+            let Some(made) = self.brush_pieces(f, n, bp, st, source) else { return false };
+            // The paints of overprinting art darken what is below one by one.
+            let blend = if shows_overprinting(f, st) { vectorcraft_color::BlendMode::Normal } else { st.blend };
+            (made, blend)
         };
-        let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| r.draw_brush_pieces(c, fr, &pieces, kept);
+        let shows_overprints = f.brush_plate.is_none() && shows_overprinting(f, st);
+        let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| {
+            let outer = std::mem::replace(&mut r.brush_overprints, shows_overprints);
+            r.draw_brush_pieces(c, fr, &pieces, kept);
+            r.brush_overprints = outer;
+        };
         if st.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal {
             self.render_queued(ctx);
             // On a drawn PostScript plate, brush art that overprints by itself shows the ink below too.
             let overprints = |plate: &vectorcraft_doc::BrushPlate| {
                 st.overprint || plate.is_drawn() && pieces.iter().any(|p| vectorcraft_doc::overprint::any_overprints(p))
             };
-            let blends = blend == vectorcraft_color::BlendMode::Normal && f.brush_plate.is_some_and(overprints);
+            let overprints = f.brush_plate.map_or_else(|| shows_overprinting(f, st), overprints);
+            let blends = blend == vectorcraft_color::BlendMode::Normal && overprints;
             let editor_marks =
                 f.editor_probe.is_some() && !f.neutral_editor_marks && pieces.iter().any(|p| crate::proof::raster_can_hold_editor_marks(f, p));
             // A piece without bounds leaves the group without them.
-            let bounds =
-                if editor_marks { pieces.iter().map(|p| self.offscreen_bounds_of(f, p)).reduce(|a, b| Some(a?.union(b?))).flatten() } else { None };
-            let comp = crate::group::Composite { blend, editor_marks, opacity: st.opacity, blends, bounds, ..Default::default() };
+            let bounds = if blends || editor_marks {
+                pieces.iter().map(|p| self.offscreen_bounds_of(f, p)).reduce(|a, b| Some(a?.union(b?))).flatten()
+            } else {
+                None
+            };
+            // Overprinting art whose paints can't reach what is below darkens it as a whole, unless a white
+            // of it knocks out: that art covers what is below.
+            let layer_blend = (shows_overprints && !knocks_out).then_some(st.blend);
+            let comp = crate::group::Composite { blend, editor_marks, opacity: st.opacity, blends, layer_blend, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut draw);
         } else {
             draw(self, ctx, f);
@@ -965,6 +1067,31 @@ mod tests {
             let img = render(&mut renderer, &d);
             assert_eq!(img.pixel(100, 50), [255, 255, 255, 255]);
         }
+    }
+
+    /// Brush entries check the symbol sizes used by point type in linked masks.
+    #[test]
+    fn brush_inline_sizes_follow_the_symbols_in_mask_type() {
+        use super::{Arc, InlineSizes};
+        use vectorcraft_doc::{CharStyle, NodeId, NodeKind, OpacityMask, Symbol, TextObject, TextRun, text::InlineArt};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let shape = |width| {
+            let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, width, 20.0)), look)
+        };
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+        text.runs = vec![TextRun::inline(InlineArt::new("Block"), CharStyle::default())];
+        let mask = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+        let art = shape(100.0).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        let sizes = InlineSizes::of_all(&doc, [&art]);
+        assert!(sizes.hold_in(&doc));
+        doc.symbols.push(Symbol { name: "Block".into(), art: Arc::new(shape(10.0)), dynamic: false });
+        assert!(!sizes.hold_in(&doc));
+        let sizes = InlineSizes::of_all(&doc, [&art]);
+        assert!(sizes.hold_in(&doc));
+        doc.symbols[0].art = Arc::new(shape(30.0));
+        assert!(!sizes.hold_in(&doc));
     }
 
     /// A proof that preserves the colors' numbers proofs an art brush's own colors, as it proofs

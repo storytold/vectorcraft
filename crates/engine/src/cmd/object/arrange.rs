@@ -1,3 +1,5 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use super::align::choice;
 use super::{Arc, Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, json, object_param, ok, selected_roots};
 use crate::cmd::textwrap_results::{WRAPS_DROPPED, warn_dropped, with_dropped};
@@ -113,6 +115,7 @@ pub(super) fn group(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
     let (gid, wrap_dropped) = with_dropped(|| {
         s.edit("Group", |d, sel| {
+            let ids = take_clips_whole(d, &ids)?;
             // The group goes where the topmost object was, which can be in an Intertwine group.
             crate::cmd::intertwine::check_joining(d, &ids, "object.group")?;
             let gid = crate::cmd::intertwine::joining_with_wraps_fitted(d, &ids, |d| group_nodes(d, &ids))?;
@@ -159,13 +162,136 @@ pub(super) fn new_group(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "id": gid.0 }))
 }
 
-/// Put `ids` (top-level objects, in paint order) in a new group where the front-most one was.
+/// A clip group or clipping layer that a group takes whole ([`whole_clips`]).
+struct WholeClip {
+    /// The clip group or clipping layer.
+    clip: NodeId,
+    /// Its clipping path.
+    path: NodeId,
+    /// Its members to group, in paint order, the clipping path included.
+    members: Vec<NodeId>,
+}
+
+/// Whether `n` holds shown art that `taken` leaves out. Guides, which are locked by default, are not in the art that
+/// prints and exports. The members of plain groups and layers count one by one, a live group as one object.
+fn clip_art_left_out(n: &Node, taken: &HashSet<NodeId>) -> bool {
+    if taken.contains(&n.id) || !n.visible || n.is_guide() {
+        return false;
+    }
+    let extra = n.extras();
+    match &n.kind {
+        NodeKind::Layer { children, .. } => children.iter().any(|c| clip_art_left_out(c, taken)),
+        NodeKind::Group { children, .. }
+            if !children.is_empty()
+                && !n.is_compound_shape()
+                && !vectorcraft_tools::builder::is_live_paint(n)
+                && !vectorcraft_doc::is_trace_group(n)
+                && extra.shaper.is_none()
+                && extra.graph.is_none()
+                && extra.objects_on_path.is_none()
+                && extra.dimension.is_none()
+                && extra.flare.is_none()
+                && extra.generated.is_none() =>
+        {
+            children.iter().any(|c| clip_art_left_out(c, taken))
+        }
+        _ => true,
+    }
+}
+
+/// The clip groups and clipping layers whose clipping path is among `ids` (top-level objects, in paint order) with
+/// all the art it clips ([`clip_art_left_out`]). Of clips inside one another, only the innermost.
+fn whole_clips(d: &Document, ids: &[NodeId]) -> Vec<WholeClip> {
+    if ids.len() < 2 {
+        return Vec::new();
+    }
+    let taken: HashSet<_> = ids.iter().copied().collect();
+    let paths = d.index_paths(ids.iter().copied());
+    let mut selected: Vec<_> = ids.iter().enumerate().filter_map(|(i, id)| Some((paths.get(id)?.as_slice(), i))).collect();
+    selected.sort_unstable();
+    // Every candidate is the parent of a selected mask.
+    let parents: BTreeSet<_> = selected.iter().filter_map(|(path, _)| path.split_last().map(|(_, up)| up)).collect();
+    let mut clips = Vec::new();
+    let mut inner: Option<&[usize]> = None;
+    for up in parents.into_iter().rev() {
+        if inner.is_some_and(|p| p.starts_with(up)) {
+            continue;
+        }
+        let Some(clip) = d.node_at(up) else { continue };
+        let Some(path) = clip.clipping_path().filter(|path| taken.contains(&path.id)) else { continue };
+        // Descendants occupy one range in the sorted paths.
+        let start = selected.partition_point(|(p, _)| *p <= up);
+        let count = selected[start..].partition_point(|(p, _)| p.starts_with(up));
+        if count < 2 || clip.children().into_iter().flatten().any(|c| clip_art_left_out(c, &taken)) {
+            continue;
+        }
+        let mut members: Vec<_> = selected[start..start + count].iter().map(|(_, i)| *i).collect();
+        members.sort_unstable();
+        clips.push(WholeClip { clip: clip.id, path: path.id, members: members.into_iter().map(|i| ids[i]).collect() });
+        inner = Some(up);
+    }
+    clips.reverse();
+    clips
+}
+
+/// The objects to group for `ids` (top-level objects, in paint order) so that each clipping path taken with all the
+/// art it clips clips that art and nothing else. When `ids` holds other objects too, a clip group stands for its
+/// members, those left out of `ids` included, and a new clip group in a clipping layer for the layer's. A command
+/// that checks what it groups checks these.
+pub(crate) fn take_clips_whole(d: &mut Document, ids: &[NodeId]) -> Result<Vec<NodeId>> {
+    let mut ids = ids.to_vec();
+    // Each pass takes clips inside other clips one level up.
+    loop {
+        let clips = whole_clips(d, &ids);
+        if clips.iter().all(|clip| clip.members.len() == ids.len()) {
+            return Ok(ids);
+        }
+        let mut stand_ins: HashMap<NodeId, Option<NodeId>> = HashMap::new();
+        for WholeClip { clip, path, members } in clips {
+            let whole = if d.node(clip).is_some_and(Node::is_layer) { join(d, &members, Some(path))? } else { clip };
+            stand_ins.extend(members.iter().enumerate().map(|(i, id)| (*id, (i == 0).then_some(whole))));
+        }
+        ids = ids.into_iter().filter_map(|id| stand_ins.get(&id).copied().unwrap_or(Some(id))).collect();
+    }
+}
+
+/// Put `ids` in a new group where the last of them was. `path`: the one of them the group clips by.
+fn join(d: &mut Document, ids: &[NodeId], path: Option<NodeId>) -> Result<NodeId> {
+    let gid = d.alloc_id();
+    let group = |children| {
+        let mut group = Node::group(gid, children);
+        if let Some(path) = path {
+            for child in group.children_mut().into_iter().flatten().filter(|c| c.id == path) {
+                Arc::make_mut(child).set_clipping_path(true);
+            }
+            group.set_clips(true);
+        }
+        group
+    };
+    Ok(crate::cmd::textwrap::wrap_objects(d, ids, group)?)
+}
+
+/// Put `ids` (top-level objects, in paint order) in a new group where the front-most one was. A clipping path
+/// among them with all the art it clips goes on clipping that art ([`take_clips_whole`]): when they are all of
+/// `ids`, the new group is a clip group.
 pub(crate) fn group_nodes(d: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
     if ids.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
-    let gid = d.alloc_id();
-    Ok(crate::cmd::textwrap::wrap_objects(d, ids, |children| Node::group(gid, children))?)
+    let ids = take_clips_whole(d, ids)?;
+    let path = whole_clips(d, &ids).first().map(|clip| clip.path);
+    join(d, &ids, path)
+}
+
+/// Whether `ids` hold a clipping path and all the art it clips, so that [`group_nodes`] keeps the clip.
+pub(crate) fn has_whole_clip(d: &Document, ids: &[NodeId]) -> bool {
+    !whole_clips(d, ids).is_empty()
+}
+
+/// Put `ids` in a new plain group where the front-most one was, for a Pathfinder effect on it. The effect combines the
+/// members of a plain group and leaves a clip group as it is, so a clipping path among them becomes a member.
+pub(crate) fn group_operands(d: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
+    join(d, ids, None)
 }
 
 /// The status message of an Ungroup that leaves every selected group whole because each is a clip group or the
@@ -662,7 +788,7 @@ fn leave_isolation(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NodeId, Session, json};
+    use super::{Arc, Node, NodeId, Session, group_nodes, json, whole_clips};
 
     fn clipped_art() -> (Session, NodeId, NodeId, NodeId) {
         let mut s = Session::new();
@@ -676,6 +802,98 @@ mod tests {
         s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
         s.execute("object.arrange.sendToBack", &json!({})).unwrap();
         (s, group, art, mask)
+    }
+
+    /// A clipping path that only its place identifies is marked in the clip group that Group makes.
+    #[test]
+    fn grouping_a_whole_clip_marks_an_unmarked_mask_under_the_art() {
+        let (mut s, clip, art, mask) = clipped_art();
+        s.edit("Unmark the mask", |d, _| {
+            d.node_mut(mask).unwrap().set_clipping_path(false);
+            Ok(())
+        })
+        .unwrap();
+        let made = s.edit("Group", |d, _| group_nodes(d, &[mask, art])).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let path = d.node(made).unwrap().clipping_path().unwrap();
+        assert_eq!((path.id, path.is_clipping_path()), (mask, true));
+        assert_eq!(d.node(made).unwrap().children().unwrap().last().unwrap().id, art, "the paint order stays");
+        assert!(!d.node(clip).unwrap().clips());
+    }
+
+    #[test]
+    fn a_whole_clip_includes_selected_art_from_a_hidden_group() {
+        let (mut s, clip, art, mask) = clipped_art();
+        s.edit("Hide a group in the clip", |d, _| {
+            let [held, id] = [(); 2].map(|()| d.alloc_id());
+            let mut hidden = Node::group(id, vec![Arc::new(Node::group(held, vec![]))]);
+            hidden.visible = false;
+            d.insert(Some(clip), usize::MAX, hidden)?;
+            assert_eq!(whole_clips(d, &[mask, art])[0].members, [mask, art]);
+            assert_eq!(whole_clips(d, &[mask, art, held])[0].members, [mask, art, held]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_clip_is_whole_when_all_art_in_its_subgroup_is_selected() {
+        let (mut s, clip, art, mask) = clipped_art();
+        s.edit("Add a subgroup in the clip", |d, _| {
+            let [group, other] = [(); 2].map(|()| d.alloc_id());
+            d.insert(Some(clip), usize::MAX, Node::group(group, vec![Arc::new(Node::group(other, vec![]))]))?;
+            d.move_node(art, Some(group), 0)?;
+            assert!(whole_clips(d, &[mask, art]).is_empty());
+            let whole = whole_clips(d, &[mask, art, other]);
+            assert_eq!(whole.len(), 1);
+            assert_eq!((whole[0].clip, whole[0].path), (clip, mask));
+            assert_eq!(whole[0].members, [mask, art, other]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_live_paint_group_in_a_clip_counts_as_one_object() {
+        let (mut s, clip, art, mask) = clipped_art();
+        let id = s.execute("livePaint.make", &json!({"ids": [art.0]})).unwrap()["id"].as_u64().unwrap();
+        let live = NodeId(id);
+        let d = &s.doc().unwrap().doc;
+        let group = d.node(live).unwrap();
+        assert_eq!(d.parent_of(live), Some(clip));
+        let whole = whole_clips(d, &[mask, live]);
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].clip, clip);
+        let mut parts = vec![mask];
+        group.walk(&mut |n| {
+            if n.id != live {
+                parts.push(n.id);
+            }
+        });
+        assert!(parts.len() > 1);
+        assert!(whole_clips(d, &parts).is_empty());
+    }
+
+    /// A sublayer left out of a clipping layer's members counts once it holds shown art.
+    #[test]
+    fn an_empty_sublayer_does_not_keep_a_clip_from_being_whole() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let whole = s
+            .edit("Clipping layer", |d, _| {
+                let layer = d.default_layer();
+                let [a, b, sublayer, art] = [(); 4].map(|()| d.alloc_id());
+                for id in [a, b] {
+                    d.insert(layer, usize::MAX, Node::group(id, vec![]))?;
+                }
+                d.insert(layer, usize::MAX, Node::layer(sublayer, "Sublayer", vectorcraft_doc::LayerColor::Preset(0)))?;
+                layer.and_then(|id| d.node_mut(id)).unwrap().set_clips(true);
+                let empty = whole_clips(d, &[a, b]).len();
+                d.insert(Some(sublayer), 0, Node::group(art, vec![]))?;
+                Ok((empty, whole_clips(d, &[a, b]).len(), whole_clips(d, &[a, b, art]).len()))
+            })
+            .unwrap();
+        assert_eq!(whole, (1, 0, 1));
     }
 
     #[test]
