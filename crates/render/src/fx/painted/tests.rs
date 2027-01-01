@@ -441,7 +441,8 @@ fn a_see_through_cover_shows_the_guide_below_it_alone() {
     let [screen, _] = screen_and_export(&members, &filter, [0, 0, 255]);
     for (x, wanted) in [(35, [0, 0, 255]), (65, [0, 0, 128])] {
         let [r, g, b, _] = screen.pixel(x, 50);
-        assert!([r, g, b].iter().zip(wanted).all(|(is, wanted)| is.abs_diff(wanted) < 3), "at {x}: {:?}, not {wanted:?}", [r, g, b]);
+        let near = [r, g, b].iter().zip(wanted).filter(|(is, wanted)| is.abs_diff(*wanted) < 3).count();
+        assert_eq!(near, 3, "at {x}: {:?}, not {wanted:?}", [r, g, b]);
     }
 }
 
