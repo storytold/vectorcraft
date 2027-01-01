@@ -576,3 +576,30 @@ fn a_centered_paste_refused_for_another_reason_is_not_moved() {
     assert_eq!(st.doc, before);
     assert_eq!(st.history.undo.len(), steps);
 }
+
+/// Pasted objects go onto the canvas together with their guides. An object as wide as the canvas fits at one place, and a
+/// wider one nowhere. A guide at an angle moves the objects along both axes, and they stay on the canvas then.
+#[test]
+fn pasted_objects_go_onto_the_canvas_with_their_guides() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::Guide;
+
+    let limit = Document::new(400.0, 300.0).coord_limit();
+    let moved = |bounds: Rect, guide: Option<Guide>| {
+        let mut d = Document::new(400.0, 300.0);
+        let (layer, id) = (d.layers[0].id, d.alloc_id());
+        d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(bounds), Default::default())).unwrap();
+        let guides: Vec<_> = guide.iter().map(|guide| d.add_ruler_guide(guide)).collect();
+        fitting_move(&d, &[id], &guides, Vec2::ZERO)
+    };
+    let full = moved(Rect::new(100.0 - limit, 0.0, 100.0 + limit, 20.0), None).unwrap();
+    assert!(within(full - Vec2::new(-100.0, 0.0), 1e-6), "{full:?}");
+    assert_eq!(moved(Rect::new(-limit, 0.0, limit + 1.0, 20.0), None), None);
+
+    // The guide runs down to the right, 1000 pt too far down to the left. The square is in the lower right corner, where it
+    // can only go up to take the guide onto the canvas.
+    let guide = Guide { angle: -45.0, ..Guide::new(false, limit + 1000.0) };
+    let corner = Rect::new(limit - 10.0, limit - 10.0, limit + 10.0, limit + 10.0);
+    let by = moved(corner, Some(guide)).unwrap();
+    assert!(within(by - Vec2::new(-10.0, -10.0 - 1000.0 * 2f64.sqrt()), 0.01), "{by:?}");
+}

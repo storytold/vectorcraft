@@ -2569,23 +2569,34 @@ fn run_paste(
     Ok(pasted)
 }
 
-/// For the pasted objects `ids` and ruler guides `guides` of `d`, which reach past the coordinate limit: the move that
-/// takes them as close as they fit to the place `off` away, where they are centered. `None` when the objects are too large
-/// to fit anywhere.
+/// For the pasted objects `ids` and ruler guides `guides` of `d`, which reach past the coordinate limit: a move that takes
+/// all of them onto the canvas, next to the place `off` away, where the objects are centered. `None` when the objects are
+/// too large to fit anywhere.
 fn fitting_move(d: &Document, ids: &[NodeId], guides: &[NodeId], off: Vec2) -> Option<Vec2> {
+    let limit = d.coord_limit();
     // What the pixel grid moves can end up to a point further on after another move. The rest is room for rounding.
-    let grid = if grid_moves(d, ids) == GridMoves::Nothing { 0.0 } else { 1.0 };
-    let limit = d.coord_limit() - ON_POINT - grid;
-    let fit = |from: f64, to: f64, off: f64| {
-        let (least, most) = (-limit - from, limit - to);
-        (least <= most).then(|| off.clamp(least, most))
+    let margin = if grid_moves(d, ids) == GridMoves::Nothing { ON_POINT } else { 1.0 + ON_POINT };
+    // The move nearest to `by` along one direction that takes what reaches from `from` to `to` there between the limits.
+    let fit = |from: f64, to: f64, by: f64| {
+        let room = limit - (to - from) / 2.0;
+        let edge = limit - margin.min(room);
+        (room >= 0.0).then(|| by.max(-edge - from).min(edge - to))
     };
     let b = ids.iter().filter_map(|id| d.node(*id)?.geometric_bounds()).reduce(|a, b| a.union(b))?;
-    let mut by = Vec2::new(fit(b.x0, b.x1, off.x)?, fit(b.y0, b.y1, off.y)?);
-    // The guides move with the objects, and have to end on the canvas too.
-    for guide in guides.iter().filter_map(|id| d.ruler_guide(*id)) {
-        let pos = guide.moved(by).pos;
-        by -= guide.normal() * (pos - pos.clamp(-limit, limit));
+    let guides: Vec<_> = guides.iter().filter_map(|id| d.ruler_guide(*id)).collect();
+    let mut by = off;
+    // The guides move with the objects. One at an angle moves them along both axes, which can take them past the limit
+    // again, and each turn gets closer to where all of them fit.
+    for _ in 0..1000 {
+        let was = by;
+        by = Vec2::new(fit(b.x0, b.x1, by.x)?, fit(b.y0, b.y1, by.y)?);
+        for guide in &guides {
+            let along = guide.normal().dot(by);
+            by += guide.normal() * (fit(guide.pos, guide.pos, along)? - along);
+        }
+        if within(by - was, 1e-6) {
+            break;
+        }
     }
     Some(by)
 }
