@@ -162,7 +162,7 @@ mod tests {
         objects.whole.insert(NodeId(rect));
         let (left, whole) = (objects.left, objects.whole.clone());
 
-        let mut unrestored = EffectObjects { left, whole: whole.clone(), held: HashSet::new() };
+        let mut unrestored = EffectObjects { left, whole: whole.clone(), held: HashSet::new(), shaped: HashSet::new() };
         let error = expand_appearance_except(&mut s, &json!({}), &mut Vec::new(), true, &mut unrestored).unwrap_err();
         assert_eq!(error.to_string(), TOO_DEEP);
         assert!(unrestored.left < left, "the refused expansion spent part of the object budget");

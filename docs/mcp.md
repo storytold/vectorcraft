@@ -16677,6 +16677,8 @@ With `removeUnpainted`, a Divide effect of the clipping path or of a group in it
 path, compound shape or type that takes part as the path such a fill paints. A nested group with a geometry effect, or inside
 one with such an effect, a blend, an envelope, a repeat or another live object, does not pass its fill on there: its
 members go by their own fills. A Divide effect of that group itself still keeps the pieces its fill paints.
+Expand Appearance and Expand leave an object in a group with such an effect as it is when the objects they would make of
+it would change what the effect draws (see [Expand Appearance](#expand-appearance)).
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"params":{"precision":1,"removeRedundantPoints":true}}}}
@@ -17258,6 +17260,20 @@ When a compound shape, or a group around it, is selected, `object.path.outlineSt
 change its area. A member selected on its own is outlined by `object.path.outlineStroke` and `object.expand`, for example
 a line that has to add an area to the shape.
 
+In a group or layer with a visible Pathfinder effect other than Trap, or with a visible Vector Bevel, Expand Appearance
+leaves an object as it is when its art would change what that effect draws, with a warning, or an error when nothing else
+expands. A path with a fill and a stroke takes part in the effect as one shape, while an object for its fill and one for
+its stroke would take part as two. An object also stays when its art has other shapes, such as the image of a blur or the
+art of a brush, and when its art has other colors, such as those of a color adjustment. In Add, Intersect, Exclude,
+Subtract and Minus Back, the fills, strokes and colors count only for the object that gives the result its appearance: the
+one at the back in Subtract, and the one in front in the others. Hard Mix and Soft Mix take only the top fill of an
+object, so a path with one fill and strokes expands there, unless the fill or a stroke has an opacity or a blend mode of
+its own. `object.expand` leaves the same objects, and it leaves the strokes, gradient fills and pattern fills of
+everything in such a group while the effect stays live. No object stays for this reason in a compound shape, which takes
+only the areas of its members. `object.path.outlineStroke` outlines the strokes of an object in such a group, and each
+outline then takes part in the effect as an object of its own. To get the shapes that the effect draws as objects, expand
+the group or layer with the effect (VectorCraft's own rule).
+
 ```json
 {"name":"run_command","arguments":{"command":"effect.expandAppearance","params":{"ids":[12]}}}
 ```
@@ -17721,7 +17737,8 @@ a stroke, a gradient fill or a pattern fill that nothing else in the selection h
 only their art or that group holds it, which Fill and Stroke reach only with `object` on;
 `strokeArt: {fill, gradient}`, present when only a compound shape with a stroke of its own holds such a fill, which Fill
 expands only with `stroke` on, since that makes the shape a path; the objects, type, fills and strokes that `object.expand`
-leaves to keep the faces of a 3D effect around the selection do not count, nor do the symbol instances, placed documents,
+leaves to keep the faces of a 3D effect around the selection, or what a Pathfinder or Vector Bevel effect around it draws,
+do not count, nor do the symbol instances, placed documents,
 blends, Repeats, Intertwine groups, envelopes, type and strokes that it leaves because a fill or stroke of a group around
 them stays), and
 `object.mesh.create` on a gradient-filled object colours the mesh points as the gradient paints them, with the colors Object › Expand gives them.

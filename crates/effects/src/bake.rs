@@ -44,7 +44,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
-use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::depth::{DrawnHeights, MAX_DEPTH, MAX_DRAWN_DEPTH};
 use vectorcraft_doc::live::{MAX_HOOK_DEPTH, hidden_member_states, shows_hidden_members};
 use vectorcraft_doc::marks::MarkedFramesLeftOut;
@@ -54,7 +54,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, K
 
 use crate::adjust::{adjusts_evaluated_art, has_inline_graphics, moves_placed_instances, with_adjustments_of};
 use crate::distort::{transform_move, transform_offsets};
-use crate::group::{has_own_paint, makes_piece, paints, paints_when_shown};
+use crate::group::{TakenPaint, has_own_paint, makes_piece, paints, paints_when_shown};
 use crate::member_images::{placing_images, without_places};
 use crate::reshape::{
     as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, move_clip_appearance,
@@ -3458,13 +3458,42 @@ pub fn in_faces(doc: &Document, id: NodeId) -> bool {
 /// with it. Clipping paths are left out, as are hidden objects unless the steps of a blend can show
 /// them. Returns whether `n` is or holds a listed object.
 pub fn list_face_readers(doc: &Document, n: &Node, solids: bool, out: &mut HashSet<NodeId>) -> bool {
+    let left = |n: &Node, solids: bool, made: MadeArt, only_shapes: bool| {
+        shows_more_than_faces(doc, n, solids, made, only_shapes) || places_more_than_faces(doc, n, solids, only_shapes) || reads_other_paint(doc, n)
+    };
+    list_left(doc, n, solids, &left, out)
+}
+
+/// Adds to `out` the objects in `n`, itself included, that Expand Appearance leaves as they are because a
+/// Pathfinder or Vector Bevel effect around `n` would draw something else from their art: those whose art
+/// has other shapes ([`gives_other_shapes`]), and those whose art has other fills and strokes
+/// ([`gives_other_paint`]) than the effect takes from them (`taken`). An object whose expansion makes art of
+/// such a member is listed with it. Clipping paths and hidden objects are left out as in
+/// [`list_face_readers`]. Returns whether `n` is or holds a listed object.
+pub fn list_split_shapes(doc: &Document, n: &Node, taken: &TakenPaint, out: &mut HashSet<NodeId>) -> bool {
+    let left = |n: &Node, splits: bool, made: MadeArt, only_shapes: bool| {
+        splits
+            && !only_shapes
+            && !n.is_guide()
+            && (gives_other_shapes(doc, n) || (gives_other_paint(doc, n, taken, made) && taken.takes(doc, n)) || places_other_shapes(doc, n, taken))
+    };
+    list_left(doc, n, true, &left, out)
+}
+
+/// Does an object stay as it is? It gets the object, whether becoming one object for each of its fills and
+/// strokes counts, how the object becomes art, and whether an enclosing compound supplies its paint.
+type Left<'a> = &'a dyn Fn(&Node, bool, MadeArt, bool) -> bool;
+
+/// Adds to `out` the objects in `n`, itself included, that `left` picks, and those whose expansion makes
+/// art of one. Returns whether `n` is or holds one. `splits` is the second argument of `left`.
+fn list_left(doc: &Document, n: &Node, splits: bool, left: Left, out: &mut HashSet<NodeId>) -> bool {
     let chain = doc.ancestry(n.id).into_iter().flatten().filter_map(|id| doc.node(id));
     let in_blend = hidden_member_states(chain).last().unwrap_or(false);
     let only_shapes = doc.appearance_owner(n).id != n.id;
-    (n.visible || in_blend) && list_face_readers_in(doc, n, (solids, MadeArt::Alone, in_blend, only_shapes), out)
+    (n.visible || in_blend) && list_left_in(n, (splits, MadeArt::Alone, in_blend, only_shapes), left, out)
 }
 
-/// How Expand Appearance makes art of an object that [`list_face_readers`] looks at.
+/// How Expand Appearance makes art of an object that [`list_left`] looks at.
 #[derive(Clone, Copy, PartialEq)]
 enum MadeArt {
     /// From the object's own appearance, if that expands.
@@ -3505,25 +3534,19 @@ impl MadeArt {
     }
 }
 
-/// [`list_face_readers`] of `n`, which becomes art as `made`. `in_blend` is as for [`shows_hidden_members`].
-fn list_face_readers_in(
-    doc: &Document,
-    n: &Node,
-    (solids, made, in_blend, only_shapes): (bool, MadeArt, bool, bool),
-    out: &mut HashSet<NodeId>,
-) -> bool {
-    let mut listed =
-        shows_more_than_faces(doc, n, solids, made, only_shapes) || places_more_than_faces(doc, n, solids, only_shapes) || reads_other_paint(doc, n);
+/// [`list_left`] of `n`, which becomes art as `made`. `in_blend` is as for [`shows_hidden_members`].
+fn list_left_in(n: &Node, (splits, made, in_blend, only_shapes): (bool, MadeArt, bool, bool), left: Left, out: &mut HashSet<NodeId>) -> bool {
+    let mut listed = left(n, splits, made, only_shapes);
     if !listed {
         let clip = n.clipping_path_index();
         let within = made.of_members(n);
-        // Members of a live object that stays live make no solids of their own.
+        // Members of a live object that stays live do not become objects of their own.
         let stays = vectorcraft_doc::live::is_live(n) && !within.splits_paths();
-        let solids = solids && !stays;
+        let splits = splits && !stays;
         let only_shapes = only_shapes || vectorcraft_doc::owns_members_appearance(n);
         let in_blend = shows_hidden_members(n, in_blend);
         for (_, c) in n.children().into_iter().flatten().enumerate().filter(|(i, c)| clip != Some(*i) && (c.visible || in_blend)) {
-            listed |= list_face_readers_in(doc, c, (solids, within, in_blend, only_shapes), out);
+            listed |= list_left_in(c, (splits, within, in_blend, only_shapes), left, out);
         }
         let joins = vectorcraft_doc::live::is_live(n)
             || n.is_compound_shape()
@@ -3648,6 +3671,79 @@ fn places_more_than_faces(doc: &Document, n: &Node, solids: bool, only_shapes: b
             0,
             &mut HashMap::new(),
         )
+}
+
+/// Does the art that Expand Appearance makes of `n` give a Pathfinder or Vector Bevel effect around it
+/// other shapes than `n` does? A raster effect that does not lie below the art makes an image, which has
+/// no shape. Crop marks, a brush, a Vector Bevel, a Vector Halftone and a 3D effect draw other paths.
+/// Where the fills and strokes of a path draw different shapes, the effect around it takes the path
+/// without their geometry effects ([`crate::group::shaped_by_paint`]), and the art has those shapes. Any
+/// effect on a fill or stroke of type or of a symbol instance counts. An image gives no shape either way.
+fn gives_other_shapes(doc: &Document, n: &Node) -> bool {
+    if has_crop_marks(n) {
+        return true;
+    }
+    if matches!(n.kind, NodeKind::Image(_)) {
+        return false;
+    }
+    let reshaped = |n: &Node| n.appearance.items.iter().any(|i| paints(i) && has_geometry(i.effects()));
+    let on_paint = |i: &AppearanceItem| crate::draws_effects(n, i) && i.effects().iter().any(|e| e.visible && !is_pathfinder(&e.id));
+    crate::raster_fx_below(n, n.appearance.items.len()).iter().any(|fx| !fx.is_below())
+        || paints_with_a_brush(n)
+        || crate::has_vector_bevel(n)
+        || crate::addons::halftone::has_halftone(n)
+        || builds_faces(doc, n)
+        || (draws_own_path(n) && reshaped(n) && reshaped(&crate::measuring_effects(|| crate::group::shaped_by_paint(Some(doc), n.clone()))))
+        || (matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) && n.appearance.items.iter().any(on_paint))
+}
+
+/// Does the art of `n` have other fills and strokes than a Pathfinder or Vector Bevel effect around `n`
+/// takes from it (`taken`)? The own fills and strokes of a group or layer become paths. The effect leaves out
+/// the color adjustments and the traps of `n`, which its art has. Separate objects for the fills and strokes
+/// of a path give a mix the top fill of each, and the other effects the fills and strokes of one of them
+/// ([`splits_solids`]). A fill or stroke can also look different when an object has it alone
+/// ([`looks_different_alone`]). `made` is how `n` becomes art.
+fn gives_other_paint(doc: &Document, n: &Node, taken: &TakenPaint, made: MadeArt) -> bool {
+    let left_out = |e: &Effect| e.visible && (e.id == crate::trap::TRAP || crate::is_adjustment(&e.id));
+    let mixes = matches!(taken, TakenPaint::TopFills);
+    let fills = |n: &Node| n.appearance.items.iter().filter(|i| i.is_fill() && paints(i)).count();
+    let splits = || if mixes { draws_own_path(n) && fills(&doc.leaf_with_open_fills_hidden(n)) > 1 } else { splits_solids(doc, n, made) };
+    (has_own_paint(n) && !n.is_compound_shape() && (!mixes || fills(n) > 0))
+        || n.appearance.effects.iter().any(left_out)
+        || (!vectorcraft_doc::live::is_live(n) && n.appearance.items.iter().any(|i| looks_different_alone(n, i, taken)))
+        || (!matches!(n.kind, NodeKind::Text(_)) && splits())
+}
+
+/// Does a Pathfinder or Vector Bevel effect around `n` that takes `taken` draw `item`, a fill or stroke of `n`,
+/// in another way when an object has it alone? Its shadow or glow is an image then, which the effect leaves out.
+/// Its color adjustments are in its color then. A mix otherwise takes the color without them, and a Vector Bevel
+/// takes the adjusted color without the other effects. The object also has the opacity and blend mode of `item`
+/// ([`hoists_blend`]), which a mix and the facets of a bevel leave out.
+fn looks_different_alone(n: &Node, item: &AppearanceItem, taken: &TakenPaint) -> bool {
+    let counts = |e: &Effect| match taken {
+        TakenPaint::All | TakenPaint::Of(_) => crate::is_raster(&e.id),
+        TakenPaint::TopFills => crate::is_adjustment(&e.id),
+        TakenPaint::Facets => !is_pathfinder(&e.id) && !crate::is_adjustment(&e.id),
+    };
+    let by_object = matches!(taken, TakenPaint::TopFills | TakenPaint::Facets);
+    let moves = || paints(item) && hoists_blend(item) && (item.opacity(), item.blend()) != (1.0, BlendMode::Normal);
+    crate::draws_effects(n, item) && (item.effects().iter().any(|e| e.visible && counts(e)) || (by_object && moves()))
+}
+
+/// Has `n` a visible effect, with which Expand Appearance makes art of the symbol or the file `n` places,
+/// and does an object in that art give other shapes ([`gives_other_shapes`]), or other fills and strokes
+/// ([`gives_other_paint`]) than an effect around `n` that takes `taken`? Placed documents count as having such
+/// an effect.
+fn places_other_shapes(doc: &Document, n: &Node, taken: &TakenPaint) -> bool {
+    if !matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)) || !n.appearance.effects.iter().any(|e| e.visible) {
+        return false;
+    }
+    let painted = taken.takes(doc, n);
+    let picked = |c: &Node, ap: &Appearance, only_shapes: bool| {
+        let own: &Appearance = &c.appearance;
+        std::ptr::eq(ap, own) && !only_shapes && (gives_other_shapes(doc, c) || (painted && gives_other_paint(doc, c, taken, MadeArt::Whole)))
+    };
+    draws_with(doc, n, (false, false), &picked, 0, &mut HashMap::new())
 }
 
 /// Has `n`, a group, layer, symbol instance or live object, an effect that reads other strokes or fills

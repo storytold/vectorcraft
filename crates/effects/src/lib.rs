@@ -112,7 +112,7 @@ pub use bake::{
     expand_with_undistorted_copies, finding_gradient_meshes, fresh_ids, fresh_ids_with, group_effects_kept, group_effects_left_out, hoists_blend,
     holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document, inline_placement_key, inline_symbols,
     is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, keeps_spot_blends, keeps_spot_blends_in_scope,
-    layers_left_incomplete, leaves_effect_incomplete, list_face_readers, needs_bake, needs_reshaping, paints_twice,
+    layers_left_incomplete, leaves_effect_incomplete, list_face_readers, list_split_shapes, needs_bake, needs_reshaping, paints_twice,
     paints_type_in_more_than_one_look, paints_with_a_brush, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work,
     replay_raster_staging_losses, reserved_symbol_names, resources_left_incomplete, separate_type_path, settle_document_pieces, settle_object_pieces,
     settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, try_bake_appearance_noting_meshes, with_copied_anchor_limit,
@@ -140,16 +140,17 @@ pub use distort::{
 pub use drawn::{BrushArt, MAX_LOOKED_AT, any_blend_step, art_draws, crop_marks_draw, item_draws};
 pub use group::{
     OutlineHook, OwnPaintShapes, PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_MAX_SEGMENTS,
-    PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PaintRows, PathfinderEffectOptions, SharedSymbolArt, SymbolArtBudget, after_paint_matters,
-    applies_after_paint, clipped_area, clips_result, combines_members, compound_shape_area, compound_shape_art, compound_shape_too_complex,
-    counting_three_d_members, cuts_members, draw_three_d_on_page, drawing_three_d_members, draws, draws_effects, draws_member_solids,
-    each_own_paint_art, each_own_paint_art_in, evaluate_container, evaluate_container_rows, evaluate_container_unprojected,
+    PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PaintRows, PathfinderEffectOptions, SharedSymbolArt, SymbolArtBudget, TakenPaint,
+    after_paint_matters, applies_after_paint, clipped_area, clips_result, combines_members, compound_shape_area, compound_shape_art,
+    compound_shape_too_complex, counting_three_d_members, cuts_members, draw_three_d_on_page, drawing_three_d_members, draws, draws_effects,
+    draws_member_solids, each_own_paint_art, each_own_paint_art_in, evaluate_container, evaluate_container_rows, evaluate_container_unprojected,
     evaluate_container_with_paint_budget, finish_solids, has_container_appearance, has_own_paint, has_pathfinder, has_paths_only_effects_around,
     has_plain_group_paint, holds_or_clips_members, holds_pathfinder, holds_shapes, is_clear_path, is_pathfinder, is_unpainted_path,
     keeps_members_three_d, leaves_members_apart, measuring_three_d_members, member_leaves, member_shapes, merged_from, only_holds_members,
     own_paint_shapes, paint_groups, paints, paints_when_shown, pathfinder_children, pinned_container_appearance, raised_weaves, reaches_instances,
     remakes_members, remakes_members_expanded, replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art,
-    shape_art_with_raised_copies, solids_may_carry_raster, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    shape_art_with_raised_copies, solids_may_carry_raster, taken_paint, takes_part, takes_pathfinder_options,
+    within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};

@@ -263,6 +263,68 @@ pub fn replaces_members(e: &Effect) -> bool {
     e.visible && op_of(&e.id).is_some() && !e.leaves_members()
 }
 
+/// What the Pathfinder or Vector Bevel effect of a group or layer takes of the fills and strokes of the
+/// objects in it ([`taken_paint`]).
+#[derive(Debug)]
+pub enum TakenPaint {
+    /// Those of each object.
+    All,
+    /// Those of the objects with these ids. The other objects give it only their shapes.
+    Of(HashSet<NodeId>),
+    /// The top fill that paints of each object, which Hard Mix and Soft Mix mix.
+    TopFills,
+    /// The color of that fill for the facets of a Vector Bevel, with the strokes over them.
+    Facets,
+}
+
+impl TakenPaint {
+    /// Does the effect take fills or strokes of `n`, an object of `doc`, or of an object in or around it?
+    pub(crate) fn takes(&self, doc: &Document, n: &Node) -> bool {
+        let Self::Of(ids) = self else { return true };
+        let mut found = doc.ancestry(n.id).into_iter().flatten().any(|id| ids.contains(&id));
+        n.walk(&mut |c| found |= ids.contains(&c.id));
+        found
+    }
+}
+
+/// What the effect of `n` takes of the fills and strokes of the objects in it, when `n` is a group or layer
+/// of `doc` with a Pathfinder effect that gives its members other shapes ([`replaces_members`]) or with a
+/// Vector Bevel. Add, Intersect, Exclude, Subtract and Minus Back take those of one member. `None` for a
+/// compound shape, for any other object, and for a group that draws its members as they are
+/// ([`leaves_members_apart`]).
+pub fn taken_paint(doc: &Document, n: &Node) -> Option<TakenPaint> {
+    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || n.is_compound_shape() {
+        return None;
+    }
+    if crate::has_vector_bevel(n) {
+        return Some(TakenPaint::Facets);
+    }
+    let operations = || n.appearance.effects.iter().filter(|e| replaces_members(e)).filter_map(|e| op_of(&e.id));
+    let first = operations().next()?;
+    let hook = |c: &Node| crate::outline_object(Some(doc), c);
+    let measured = || crate::measuring_effects(|| pathfinder_result(Some(doc), n, Some(&hook)));
+    let (pieces, combined) = crate::stroke::without_lobe_fallback(measured)?;
+    if !combined {
+        return None;
+    }
+    // A later operation takes the faces of the first one.
+    if matches!(first, PathfinderOp::HardMix | PathfinderOp::SoftMix) {
+        return Some(TakenPaint::TopFills);
+    }
+    if !operations().all(is_shape_mode) {
+        return Some(TakenPaint::All);
+    }
+    let mut ids = HashSet::new();
+    for piece in &pieces {
+        piece.walk(&mut |c| {
+            ids.insert(c.id);
+        });
+    }
+    // The art of symbols and type can have ids that no object of the document has.
+    let known = ids.iter().all(|id| doc.node(*id).is_some());
+    Some(if known { TakenPaint::Of(ids) } else { TakenPaint::All })
+}
+
 /// Make evaluated art `n` art of a document: the copies of raised members keep their marks where a
 /// compound shape or a Pathfinder effect, Trap included, is around them, in `n` or, under
 /// [`MarkRaised`], outside it, and lose them elsewhere
