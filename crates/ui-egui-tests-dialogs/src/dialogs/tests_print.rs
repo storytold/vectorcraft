@@ -941,8 +941,9 @@ fn a_windows_paper_side_is_cut_to_tenths_of_a_millimeter_before_it_is_rounded() 
     let papers = crate::print::windows_papers(&sizes);
     let keys: Vec<&str> = papers.iter().map(|p| p.key.as_str()).collect();
     assert_eq!(keys, ["Envelope\t412x950", "Envelope\t387x750", "Envelope\t827x1169", "Envelope\t850x1100"]);
-    // The size after the name is the one in the key.
-    assert_eq!(papers[0].label, "Envelope (4.12 x 9.5 in)");
+    // The name stays the driver's: the dialog writes the sides after it, in the language of the interface.
+    let names: Vec<&str> = papers.iter().map(|p| p.label.as_str()).collect();
+    assert_eq!(names, ["Envelope"; 4]);
 }
 
 #[test]
@@ -1159,9 +1160,8 @@ fn windows_paper_sizes_that_share_a_name_are_all_listed() {
     let out = "Custom\t400\t600\nCustom\t500\t1181\nCustom\t400\t600\nCustom 500x1181\t520\t720\nCustom (4 x 6 in)\t300\t300\n";
     let papers = crate::print::windows_papers(&driver_sizes(out));
     let labels: Vec<&str> = papers.iter().map(|p| p.label.as_str()).collect();
-    // Both sizes named Custom are listed, with their sizes; the repeat of the first size is left out,
-    // and a shown name another form already has gets a number.
-    assert_eq!(labels, ["Custom (4 x 6 in) 2", "Custom (5 x 11.81 in)", "Custom 500x1181", "Custom (4 x 6 in)"]);
+    // Both sizes named Custom are listed under the driver's name for them, and the repeat of the first size is left out.
+    assert_eq!(labels, ["Custom", "Custom", "Custom 500x1181", "Custom (4 x 6 in)"]);
     let mut keys: Vec<&str> = papers.iter().map(|p| p.key.as_str()).collect();
     keys.sort_unstable();
     keys.dedup();
@@ -1596,22 +1596,48 @@ fn done_right_after_a_printer_change_keeps_the_size_of_a_paper_the_new_list_offe
     assert!((setup["width"].as_f64().unwrap() - 791.4).abs() < 0.001, "{setup}");
 }
 
+/// The name of a driver's size is cut to 128 characters. Sizes whose names are the same up to there keep keys of their own.
 #[test]
-fn long_windows_paper_labels_keep_dimensions_and_collision_numbers() {
-    let name = "é".repeat(128);
-    let suffix = " (4 x 6 in)";
-    let prefix: String = name.chars().take(128 - suffix.chars().count()).collect();
-    let collision = format!("{prefix}{suffix}");
-    let out = format!("{name}\t400\t600\n{name}\t500\t700\n{collision}\t300\t300\n");
-    let papers = crate::print::windows_papers(&driver_sizes(&out));
-    assert_eq!(papers.len(), 3);
-    assert!(papers.iter().all(|p| p.label.chars().count() <= 128));
-    assert!(papers[0].label.ends_with(" (4 x 6 in) 2"), "{:?}", papers[0]);
-    assert!(papers[1].label.ends_with(" (5 x 7 in)"), "{:?}", papers[1]);
-    assert_eq!(papers[2].label, collision);
-    for (i, paper) in papers.iter().enumerate() {
-        assert!(papers[i + 1..].iter().all(|p| p.label != paper.label));
-    }
+fn long_windows_paper_names_are_cut_and_their_sizes_are_all_listed() {
+    let name = "é".repeat(130);
+    let other = format!("{}x", "é".repeat(129));
+    let papers = crate::print::windows_papers(&driver_sizes(&format!("{name}\t400\t600\n{name}\t500\t700\n{other}\t300\t300\n")));
+    let labels: Vec<&str> = papers.iter().map(|p| p.label.as_str()).collect();
+    assert_eq!(labels, ["é".repeat(128).as_str(); 3]);
+    let keys: Vec<&str> = papers.iter().map(|p| p.key.as_str()).collect();
+    assert_eq!(keys, [format!("{name}\t400x600"), format!("{name}\t500x700"), other]);
+}
+
+/// The Russian text of the interface for `text`.
+fn in_russian(text: &str) -> &str {
+    use crate::i18n::LangExt as _;
+    let language = crate::i18n::Lang::from_code("ru").expect("ru registered");
+    let translated = crate::i18n::tr(language, text);
+    assert_ne!(translated, text, "ru translates {text}");
+    translated
+}
+
+/// Changes the language of the interface to Russian and draws the two frames in which an open dialog takes it over.
+fn show_in_russian(app: &mut VectorcraftApp) {
+    app.run("prefs.set", json!({"key": "interfaceLanguage", "value": "ru"})).unwrap();
+    pump(app);
+    pump(app);
+}
+
+/// Sizes of one name show their width and height in inches in the Size list, and the row that is pressed chooses the size
+/// of its sides. The sides follow the language of the interface while the dialog is open.
+#[test]
+fn windows_sizes_of_one_name_are_picked_by_their_sides_in_the_interface_language() {
+    let mut app = driver_papers_app(&[driver_size("Card", 101_600, 152_400), driver_size("Card", 127_000, 177_800)]);
+    app.run("file.print", json!({})).unwrap();
+    window_texts_in(&mut app, egui::vec2(800.0, 1300.0));
+    press_control(&mut app, json!({"name": "Size", "role": "ComboBox"}));
+    press(&mut app, "Card (4 x 6 in)");
+    assert_eq!(fields(&app)["media"], "printer:Card\t400x600", "{}", fields(&app));
+    show_in_russian(&mut app);
+    press_control(&mut app, json!({"name": in_russian("Size"), "role": "ComboBox"}));
+    press(&mut app, &format!("Card (5 x 7 {})", in_russian("in")));
+    assert_eq!(fields(&app)["media"], "printer:Card\t500x700", "{}", fields(&app));
 }
 
 /// A print queue that puts each page on the paper as it is, as `lp` does.
@@ -2773,8 +2799,9 @@ fn printer_option_names(app: &mut VectorcraftApp) -> Vec<String> {
     nodes.iter().filter_map(|(_, n)| n.label().map(str::to_string)).collect()
 }
 
-/// Two driver options of one name show their keys at each width of the window. The name is whole in a window of 1400
-/// points, and it is shortened when the window narrows to 800 points while the dialog is open.
+/// Two driver options of one name show their keys after the whole name at each width of the window. Two choices of each
+/// option have that long name too. The open list shows it whole before the keyword in a window of 1400 points, and it
+/// shows a shortened name when the window narrows to 800 points while the dialog is open.
 #[test]
 fn the_printer_options_follow_the_window_width() {
     const NAME: &str = "Heavy card stock for full bleed printing on coated paper";
@@ -2801,7 +2828,7 @@ fn the_printer_options_follow_the_window_width() {
                     key: key.into(),
                     label: NAME.into(),
                     group: "General".into(),
-                    choices: vec![("Plain".into(), "Plain Paper".into())],
+                    choices: [("Plain", "Plain Paper"), ("GlossA", NAME), ("GlossB", NAME)].map(|(c, l)| (c.to_string(), l.to_string())).to_vec(),
                     default: "Plain".into(),
                 })
                 .collect()
@@ -2813,15 +2840,17 @@ fn the_printer_options_follow_the_window_width() {
     window_texts_in(&mut app, egui::vec2(1400.0, 1300.0));
     app.run("file.print", json!({})).unwrap();
     set(&mut app, "printer", json!("Office"));
-    let wide = printer_option_names(&mut app);
-    window_texts_in(&mut app, egui::vec2(800.0, 1300.0));
-    let narrow = printer_option_names(&mut app);
-    for key in KEYS {
-        let whole = format!("{NAME} ({key})");
-        let cut = format!("… ({key})");
-        assert!(wide.contains(&whole), "{whole} at 1400 points: {wide:?}");
-        assert!(narrow.iter().any(|name| name.ends_with(&cut)), "a shortened name with {key} at 800 points: {narrow:?}");
-        assert!(!narrow.contains(&whole), "{whole} at 800 points: {narrow:?}");
+    for (width, choice, row) in [(1400.0, "GlossA", format!("{NAME} (GlossA)")), (800.0, "GlossB", "Heavy card stock for full… (GlossB)".to_string())]
+    {
+        window_texts_in(&mut app, egui::vec2(width, 1300.0));
+        let names = printer_option_names(&mut app);
+        for key in KEYS {
+            let whole = format!("{NAME} ({key})");
+            assert!(names.contains(&whole), "{whole} at {width} points: {names:?}");
+        }
+        press_control(&mut app, json!({"name": format!("{NAME} (StockA)"), "role": "ComboBox"}));
+        press(&mut app, &row);
+        assert_eq!(fields(&app)["printerOptions"], json!({"StockA": choice}), "the choice pressed at {width} points");
     }
 }
 
@@ -2866,30 +2895,78 @@ fn the_printer_options_section_lists_the_chosen_printers_options_and_prints_with
 /// language while the dialog is open. The section stays shown when the language and then the width of the window change.
 #[test]
 fn the_printer_options_follow_the_interface_language() {
-    use crate::i18n::LangExt as _;
-    // The interface language is process-wide.
-    if !crate::testing::in_own_process("dialogs::tests_print::the_printer_options_follow_the_interface_language") {
-        return;
-    }
-    let language = crate::i18n::Lang::from_code("ru").expect("ru registered");
-    let [section, russian] = ["Printer Options", "Printer Default"].map(|text| {
-        let translated = crate::i18n::tr(language, text);
-        assert_ne!(translated, text, "ru translates {text}");
-        translated
-    });
     let (mut app, _jobs) = driver_app();
     app.run("file.print", json!({})).unwrap();
     pump(&mut app);
     set(&mut app, "printer", json!("Office"));
     let names = printer_option_names(&mut app);
     assert!(names.iter().any(|n| n == "Paper Source"), "Office's tray in {names:?}");
-    app.run("prefs.set", json!({"key": "interfaceLanguage", "value": "ru"})).unwrap();
-    pump(&mut app);
+    show_in_russian(&mut app);
     window_texts_in(&mut app, egui::vec2(900.0, 1300.0));
-    assert_eq!(fields(&app)["section"], section, "the shown section");
+    assert_eq!(fields(&app)["section"], in_russian("Printer Options"), "the shown section");
     press_control(&mut app, json!({"name": "Paper Source", "role": "ComboBox"}));
-    press(&mut app, russian);
+    press(&mut app, in_russian("Printer Default"));
     assert_eq!(fields(&app)["printerOptions"]["InputSlot"], "", "{}", fields(&app));
+}
+
+/// The Summary of the open dialog is written again when the language of the interface changes: the count of the pages, and
+/// the options that are set.
+#[test]
+fn the_summary_follows_the_interface_language() {
+    let (mut app, _jobs) = driver_app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "marks.trim", json!(true));
+    pump(&mut app);
+    // `on` is the word after an option that is switched on.
+    let check = |app: &VectorcraftApp, pages: &str, on: &str| {
+        let fields = fields(app);
+        assert_eq!(fields["__summary.pages"], crate::i18n::fmt(pages, &[("pages", "1"), ("count", "1")]));
+        let options = fields["__summary.options"].as_str().unwrap();
+        assert!(options.lines().any(|line| line.ends_with(&format!(" {on}"))), "the trim marks are {on} in {options}");
+    };
+    let (pages, on) = ("{pages} in all, {count} per copy", "On");
+    check(&app, pages, on);
+    show_in_russian(&mut app);
+    check(&app, in_russian(pages), in_russian(on));
+}
+
+/// The name of PDF File in the Printer row follows the language of the interface while the dialog is open. So does Send PDF
+/// directly, which Windows shows above the sections.
+#[test]
+fn the_rows_above_the_sections_follow_the_interface_language() {
+    let (mut app, _jobs) = driver_app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("PDF File"));
+    show_in_russian(&mut app);
+    let texts = window_texts_in(&mut app, egui::vec2(900.0, 1300.0));
+    let direct = cfg!(windows).then_some("Send PDF directly (bypass driver)");
+    for text in std::iter::once("PDF File").chain(direct) {
+        let russian = in_russian(text);
+        assert!(texts.iter().any(|(shown, _)| shown == russian), "{russian} in {texts:?}");
+    }
+}
+
+/// A choice that is set from outside and that the printer does not have stays when the width of the window or the language
+/// of the interface changes, so Print still refuses it.
+#[test]
+fn a_choice_the_printer_lacks_stays_until_print_refuses_it() {
+    let (mut app, jobs) = driver_app();
+    window_texts_in(&mut app, egui::vec2(1400.0, 1300.0));
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("Office"));
+    pump(&mut app);
+    let choice = json!({"InputSlot": "Tray9"});
+    set(&mut app, "printerOptions", choice.clone());
+    window_texts_in(&mut app, egui::vec2(900.0, 1300.0));
+    assert_eq!(fields(&app)["printerOptions"], choice, "after the window narrows");
+    show_in_russian(&mut app);
+    assert_eq!(fields(&app)["printerOptions"], choice, "after the language changes");
+    confirm(&mut app);
+    assert!(is_open(&app), "a refused Print leaves the dialog open: {}", app.ui.status);
+    assert!(jobs.borrow().is_empty(), "no job is sent: {:?}", jobs.borrow());
 }
 
 #[test]
