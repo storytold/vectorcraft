@@ -6,17 +6,20 @@
 
 use std::cell::Cell;
 
+use craft_geom::shapes::convex_hull;
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_effects::preview::encloses_area;
 
-use super::paint::{Painted, Part};
-use super::{BezPath, FillRule, HashMap, Interp, Live, Obj, Op, Rc, Rect, Res, Shape, Space, ps_err};
+use super::paint::{Painted, Part, polygon};
+use super::state::sane;
+use super::{BezPath, FillRule, HashMap, Interp, Live, Obj, Op, Point, Rc, Rect, Res, Shape, Space, ps_err};
 
 /// The warning for an image whose transfer functions fail, or take too long.
 pub(crate) const TRANSFER_UNREAD: &str = "images whose transfer functions couldn't be read came in without them";
-/// The longest path, in elements, that [`Interp::covers_area`] measures.
-const MAX_MEASURED: usize = 50;
+/// Most elements of a path that [`Interp::covers_area`] measures. A clip without an area is measured again for
+/// each art in it.
+const MAX_MEASURED: usize = 16;
 
 /// The transfer functions a program set.
 #[derive(Debug)]
@@ -107,8 +110,8 @@ impl Interp<'_> {
         })
     }
 
-    /// [`Self::note_art`] for `meshes`, which an image mask shows only within `mask`. They are art only where one
-    /// of them paints: the bounds of them all hold more.
+    /// [`Self::note_art`] for `meshes`, which an image mask shows only within `mask`. They are art only where the
+    /// hull of the points of one of them shows: the bounds of them all hold more.
     pub(crate) fn note_meshes(&mut self, meshes: &[GradientMesh], mask: Option<Rect>) -> Res {
         if !self.awaits_first_art() {
             return Ok(());
@@ -117,11 +120,25 @@ impl Interp<'_> {
         self.spend(meshes.iter().map(|mesh| 5 * mesh.points.len() as u64).sum())?;
         let meshes: Vec<(&GradientMesh, Rect)> = meshes.iter().filter_map(|mesh| Some((mesh, mesh.bounds()?))).collect();
         let Some(bounds) = meshes.iter().map(|(_, bounds)| *bounds).reduce(|a, b| a.union(b)) else { return Ok(()) };
-        self.note_painted(false, mask.map_or(bounds, |mask| bounds.intersect(mask)), |it, shown| {
+        let area = mask.map_or(bounds, |mask| bounds.intersect(mask));
+        // Points too far away to measure, or that no number holds.
+        if !sane(bounds) {
+            return self.note_art(area);
+        }
+        self.note_painted(false, area, |it, shown| {
             for (mesh, _) in meshes.iter().filter(|(_, bounds)| bounds.overlaps(shown)) {
-                let outline = Painted::new(mesh.outline().to_bezpath(), FillRule::NonZero, shown);
-                it.spend(outline.work())?;
-                if outline.part_of(shown) != Part::Nothing && it.covers_area(&outline.path, outline.rule)? {
+                // Not the outline of the mesh: a patch that folds over paints past it.
+                let points: Vec<Point> =
+                    mesh.points.iter().flat_map(|p| std::iter::once(p.p).chain(p.handles.iter().map(move |h| p.p + *h))).collect();
+                it.spend_elements(points.len())?;
+                let corners = convex_hull(points);
+                // Points on one line have no area between them.
+                if corners.len() < 3 {
+                    continue;
+                }
+                let hull = Painted::new(polygon(&corners), FillRule::NonZero, shown);
+                it.spend(hull.work())?;
+                if hull.part_of(shown) != Part::Nothing && it.covers_area(&hull.path, hull.rule)? {
                     return Ok(true);
                 }
             }
@@ -148,7 +165,7 @@ impl Interp<'_> {
             self.spend_elements(path.elements().len())?;
             area = area.intersect(path.bounding_box());
         }
-        if area.is_zero_area() {
+        if area.is_zero_area() || !paints(self, area)? {
             return Ok(());
         }
         for (path, rule) in regions() {
@@ -156,9 +173,7 @@ impl Interp<'_> {
                 return Ok(());
             }
         }
-        if paints(self, area)? {
-            self.note_first(image);
-        }
+        self.note_first(image);
         Ok(())
     }
 
