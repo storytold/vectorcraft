@@ -43,7 +43,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::Duration;
 
@@ -818,6 +818,8 @@ pub struct Recovery {
     slots: Vec<Weak<CopySlot>>,
     /// The saves whose folder is not known to be flushed, with the copies kept for them.
     unflushed: Vec<kept::UnflushedSave>,
+    /// A look at saved files that has no answer yet holds a clone of it ([`kept::is_kept`]).
+    looking: Arc<()>,
 }
 
 /// A copy that jobs still have to write or finish. Its name is taken although the store may not have it yet, and an
@@ -833,6 +835,9 @@ struct CopySlot {
     made: AtomicU64,
     /// The number of the last job that stored it.
     stored: AtomicU64,
+    /// The document needs the copy no more ([`kept::retire`]). Its jobs then write nothing more, and a newer
+    /// job writes a copy with another name.
+    retired: AtomicBool,
 }
 
 impl Recovery {
@@ -1030,10 +1035,10 @@ fn drop_left(s: &mut Session, uid: u64) {
     }
 }
 
-/// Whether a job that is not done yet writes copy `file` of `store`.
-fn being_written(s: &Session, store: &dyn RecoveryStore, file: &str) -> bool {
+/// The slot of copy `file` of `store`, while a job for it is not done yet.
+fn slot_of(s: &Session, store: &dyn RecoveryStore, file: &str) -> Option<Arc<CopySlot>> {
     let location = store.location();
-    s.recovery.slots.iter().filter_map(Weak::upgrade).any(|slot| slot.file == file && slot.location == location)
+    s.recovery.slots.iter().filter_map(Weak::upgrade).find(|slot| slot.file == file && slot.location == location)
 }
 
 /// A copy may have been left because another instance took the lock. Retry after it lets go.
@@ -1536,15 +1541,15 @@ pub struct RecoveryJob {
 }
 
 impl RecoveryJob {
-    /// Has a job made later stored the copy already?
+    /// Has a job made later stored the copy already, or does the document need it no more?
     fn superseded(&self) -> bool {
-        self.slot.stored.load(Ordering::SeqCst) > self.order
+        self.slot.retired.load(Ordering::SeqCst) || self.slot.stored.load(Ordering::SeqCst) > self.order
     }
 
     /// Encode the snapshot and store it with its details and the images the area doesn't have
     /// yet, in the store the job was made for → `{file, title, bytes (the document's), imageBytes
-    /// (images written now)}`. When a job made later has stored the copy already, it stays as it is →
-    /// `{file, title, superseded: true}`.
+    /// (images written now)}`. When a job made later has stored the copy already, or the document was
+    /// saved or closed since, the copy stays as it is → `{file, title, superseded: true}`.
     pub fn write(&self) -> std::result::Result<Value, String> {
         self.write_in(|| Ok(WRITES.lock().unwrap_or_else(PoisonError::into_inner)))
     }
@@ -1627,11 +1632,18 @@ impl RecoveryJob {
     /// area the session left meanwhile (`keep_hold`), and its document gets a new one. The copy of a job
     /// made later stays as that job left it.
     pub fn finish(self, s: &mut Session) {
+        if self.slot.retired.load(Ordering::SeqCst) {
+            let stored = self.slot.stored.load(Ordering::SeqCst) == self.order;
+            // The job is done with the copy.
+            drop(self.slot);
+            if stored {
+                kept::finish_retired(s, &self.store, &self.file);
+            }
+            return;
+        }
         if self.superseded() {
             return;
         }
-        // The job can have written over a copy that was kept since it was made.
-        kept::take_back(s, self.store.as_ref(), &self.file);
         // If a valid write finished just before the folder changed, don't delete that old-root
         // copy when the completion arrives. The live document will be copied to the new root.
         if self.store.in_folder() && store(s).is_none_or(|now| now.location() != self.store.location()) {
@@ -1641,8 +1653,6 @@ impl RecoveryJob {
         let copy = RecoveryCopy { file: self.file.clone(), doc: snapshot };
         let area = self.file.split_once('/').map(|(a, _)| a);
         let current = s.recovery.own.as_ref().is_some_and(|o| o.store.location() == self.store.location() && Some(o.area.as_str()) == area);
-        // The job is done with the copy.
-        drop(self.slot);
         match s.document_mut(self.uid).filter(|st| st.has_unsaved_work()) {
             Some(st) if current => {
                 st.recovery = Some(copy);
@@ -1821,7 +1831,11 @@ fn jobs_skipping(
             // fail again at every later save.
             Some(c) if owns_copy(store.as_ref(), &c.file) => c.file.clone(),
             _ => {
-                let usable = |slot: &&Arc<CopySlot>| slot.uid == st.uid && (owns_copy(store.as_ref(), &slot.file) || store.available(&slot.file));
+                let usable = |slot: &&Arc<CopySlot>| {
+                    slot.uid == st.uid
+                        && !slot.retired.load(Ordering::SeqCst)
+                        && (owns_copy(store.as_ref(), &slot.file) || store.available(&slot.file))
+                };
                 match slots.iter().rev().find(usable) {
                     Some(slot) => slot.file.clone(),
                     None => {
@@ -1833,8 +1847,8 @@ fn jobs_skipping(
             }
         };
         let slot = slots.iter().find(|slot| slot.uid == st.uid && slot.file == file).cloned().unwrap_or_else(|| {
-            let (made, stored) = Default::default();
-            Arc::new(CopySlot { uid: st.uid, file: file.clone(), location: location.clone(), made, stored })
+            let (made, stored, retired) = Default::default();
+            Arc::new(CopySlot { uid: st.uid, file: file.clone(), location: location.clone(), made, stored, retired })
         });
         let order = slot.made.fetch_add(1, Ordering::SeqCst) + 1;
         // Written as a save writes it, links relative to the document's own file.

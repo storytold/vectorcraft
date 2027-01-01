@@ -396,8 +396,11 @@ pub fn comparing_own_file<T>(file: Option<OwnFile>, path: &str, write: impl FnOn
     (out, WRITING.take().filter(|writing| writing.written).map(|writing| writing.file))
 }
 
-/// Writes `bytes` to the file at `path` atomically (a temporary file renamed over it: a failed write never
-/// damages the file it replaces), for the apps' own writers too. It leaves a read-only file as it is
+/// Writes and flushes `bytes` to a temporary file before renaming it over `path`. A failure while writing
+/// or flushing the temporary file leaves the original file unchanged. Where a rename is unavailable, the
+/// writer copies the content into the destination itself. A failed copy can leave the destination cut short.
+/// The writer keeps both versions on disk, beside the destination when possible, and names them in the error.
+/// This also applies to the apps' own writers. The writer leaves a read-only file as it is
 /// ([`super::refuse_read_only`]). Under [`comparing_own_file`] it keeps a version that another program wrote.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
