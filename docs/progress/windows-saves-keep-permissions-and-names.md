@@ -16,7 +16,8 @@
   none.
 - The first save of a document in a session removes the unfinished `.tmp` files of ended processes of
   the same computer beside it, once they are an hour older than the document. Only a `.tmp` file with an
-  `.unfinished` file beside it counts as unfinished: a save makes that file while it writes the content,
-  and removes it before the content is put in place or an error can name it. A `.tmp` file that a save
+  `.unfinished` file beside it that names the same save counts as unfinished: a save makes that file while
+  it writes the content, and removes it before the content is put in place or an error can name it.
+  Another file that got the name of a moved `.unfinished` file marks nothing. A `.tmp` file that a save
   error named also has an empty `.keep` file beside it, or in the system's temporary folder, and stays.
 - `vectorcraft-cli.exe` and `vectorcraft_thumbnail_handler.dll` have a version resource.

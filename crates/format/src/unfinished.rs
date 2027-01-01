@@ -1,7 +1,8 @@
 //! A save uses the stem `.{name}.{process}-{n}w{host}` for its temporary and recovery files. The extension
 //! is `tmp` for new content, `old` for a copy of the original content, or `new` for whole new content
-//! kept for recovery. An `unfinished` file marks a `.tmp` file that is still being written: cleanup
-//! removes no other. An empty `keep` file marks a `.tmp` file whose whole content an error named.
+//! kept for recovery. An `unfinished` file that says `{process}-{n}w{host}` marks the `.tmp` file of that
+//! save, which is still being written: cleanup removes no other. An empty `keep` file marks a `.tmp`
+//! file whose whole content an error named.
 //! The host hash identifies which computer can clean up a `.tmp` file.
 //! Legacy stems omit the hash, and some omit the `w` too. Cleanup keeps both forms.
 
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use crate::atomic::{KEPT_MARK, UNFINISHED_MARK, file_there, temp_stem};
+use crate::atomic::{KEPT_MARK, UNFINISHED_MARK, file_there, marks_unfinished, open_mark, temp_stem};
 
 /// The eight-digit FNV-1a hash of this computer's name.
 pub(crate) fn host_hash() -> &'static str {
@@ -151,8 +152,9 @@ pub fn copies_left_by_a_save(path: &Path, may_read: impl Fn(&Path) -> bool) -> V
 
 /// Removes this computer's `.tmp` files beside `path` that an `.unfinished` file marks as not whole, if the
 /// process has ended and neither an `.old` copy nor a `.keep` file, which marks content that an error named,
-/// exists. A file without the `.unfinished` mark, or with an empty one, can be the only whole copy and
-/// stays. A candidate must be more than an hour older than the saved file.
+/// exists. A file without the `.unfinished` mark can be the only whole copy and stays, also when an empty
+/// file or one that does not name its save has the mark's name. A candidate must be more than an hour older
+/// than the saved file.
 /// The first call for a file in this process looks at its folder. Nothing is removed unless `may_read`
 /// allows the file itself and the system's temporary folder, where the old content can be, and
 /// `may_write` is asked about each file. Best effort.
@@ -178,7 +180,7 @@ fn remove_unfinished_of(target: &Path, may_read: &dyn Fn(&Path) -> bool, may_wri
     };
     let is_unfinished = |l: &&Left| {
         let mark = l.path.with_extension(UNFINISHED_MARK);
-        may_read(&mark) && std::fs::symlink_metadata(mark).is_ok_and(|mark| mark.is_file() && mark.len() > 0)
+        may_read(&mark) && marks_unfinished(open_mark(&mark), &l.path)
     };
     let old = left.iter().filter(|l| l.disposable && l.ext == Ext::Tmp && l.modified.is_some_and(|m| m < before) && !process_runs(l.process));
     for l in old.filter(|l| is_unfinished(l) && !is_kept(l) && may_write(&l.path)) {
@@ -307,7 +309,8 @@ mod tests {
     }
 
     /// Whole content stays when nothing says that it is unfinished: the mark that an error's file got was
-    /// never made or is gone, or the unfinished mark could only be emptied.
+    /// never made or is gone, or the unfinished mark could only be emptied, also after it was moved and
+    /// another save's mark got its name.
     #[test]
     fn a_temporary_file_without_an_unfinished_mark_is_not_removed() {
         let dir = vectorcraft_testkit::TempDir::new("no-unfinished-mark");
@@ -315,19 +318,30 @@ mod tests {
         std::fs::write(&path, b"saved").unwrap();
         let saved = std::fs::metadata(&path).unwrap().modified().unwrap();
         let (gone, host) = (ended(), host_hash());
-        let files = [1, 2, 3].map(|n| {
+        let files = [1, 2, 3, 4].map(|n| {
             let tmp = dir.join(format!(".no-unfinished-mark.vectorcraft.{gone}-{n}w{host}.tmp"));
             std::fs::write(&tmp, b"new").unwrap();
             std::fs::File::options().write(true).open(&tmp).unwrap().set_modified(saved - MIN_AGE * 2).unwrap();
             tmp
         });
-        let [named, emptied, unfinished] = &files;
+        let [named, emptied, replaced, unfinished] = &files;
         crate::atomic::mark_kept(named, crate::atomic::create_private);
         std::fs::remove_file(named.with_extension(KEPT_MARK)).unwrap();
         std::fs::write(emptied.with_extension(UNFINISHED_MARK), b"").unwrap();
         crate::atomic::mark_unfinished(unfinished, crate::atomic::create_private).unwrap();
+
+        let marked = crate::atomic::mark_unfinished(replaced, crate::atomic::create_private);
+        let mark = replaced.with_extension(UNFINISHED_MARK);
+        std::fs::rename(&mark, dir.join("moved")).unwrap();
+        let another = std::fs::read(unfinished.with_extension(UNFINISHED_MARK)).unwrap();
+        std::fs::write(&mark, &another).unwrap();
+        let denied = |_: &Path| -> std::io::Result<()> { Err(std::io::ErrorKind::PermissionDenied.into()) };
+        crate::atomic::unmark_filled(Ok(()), Some(marked), replaced, denied, open_mark).unwrap();
+
         remove_unfinished_of(&path, &|_| true, &|_| true);
-        assert_eq!(files.each_ref().map(|tmp| std::fs::read(tmp).ok()), [Some(b"new".to_vec()), Some(b"new".to_vec()), None]);
+        let whole = || Some(b"new".to_vec());
+        assert_eq!(files.each_ref().map(|tmp| std::fs::read(tmp).ok()), [whole(), whole(), whole(), None]);
+        assert_eq!(std::fs::read(mark).unwrap(), another);
     }
 
     /// Recovery files are listed once when the document's folder is the system's temporary folder by

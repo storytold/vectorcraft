@@ -22,7 +22,7 @@
 //! `fsync` works: [`sync_file`] falls back to the plain one there (#1620).
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -388,8 +388,11 @@ fn write_checked_in(
             let marked =
                 mark_unfinished(Path::new(&tmp_name), |mark| Ok(File::from(rustix::fs::openat(&dir, mark, new_file, Mode::RUSR | Mode::WUSR)?)));
             let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
-            let filled = unmark_filled(filled, Some(marked), Path::new(&tmp_name), |file| {
-                rustix::fs::unlinkat(&dir, file, AtFlags::empty()).map_err(io::Error::from)
+            let unlink = |file: &Path| rustix::fs::unlinkat(&dir, file, AtFlags::empty()).map_err(io::Error::from);
+            // `O_NONBLOCK`: a FIFO at the name of the mark doesn't hold the save.
+            let read = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let filled = unmark_filled(filled, Some(marked), Path::new(&tmp_name), unlink, |file| {
+                Ok(File::from(rustix::fs::openat(&dir, file, read, Mode::empty())?))
             });
             // Checked before the temporary file takes the old file's wider permissions, and again
             // right before the rename.
@@ -781,7 +784,7 @@ fn write_atomic_staged(
     let marked = refused.is_none().then(|| mark_unfinished(&tmp, create_private));
     let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
     drop(f);
-    let filled = unmark_filled(filled, marked, &tmp, |file| std::fs::remove_file(file));
+    let filled = unmark_filled(filled, marked, &tmp, |file| std::fs::remove_file(file), open_mark);
     if let Err(e) = filled.and_then(|()| check()) {
         // Best effort: the temporary file is all there is to clean up.
         let _ = std::fs::remove_file(&tmp);
@@ -888,21 +891,50 @@ pub(crate) fn mark_kept(tmp: &Path, beside: impl FnOnce(&Path) -> io::Result<Fil
 pub(crate) const KEPT_MARK: &str = "keep";
 
 /// Makes a file with the name of the new file `tmp` and the extension [`UNFINISHED_MARK`]. While it is
-/// there and not empty, `tmp` is not whole, so a later save may remove it once this process has ended
-/// ([`crate::remove_unfinished`]). `beside` makes it in the folder of `tmp`, and never in place of another
-/// file. The save goes on without it: a `tmp` without a mark is never removed.
+/// there and says so ([`marks_unfinished`]), `tmp` is not whole, so a later save may remove it once this
+/// process has ended ([`crate::remove_unfinished`]). `beside` makes it in the folder of `tmp`, and never
+/// in place of another file. The save goes on without it: a `tmp` without a mark is never removed.
 pub(crate) fn mark_unfinished(tmp: &Path, beside: impl FnOnce(&Path) -> io::Result<File>) -> io::Result<File> {
     let mut mark = beside(&tmp.with_extension(UNFINISHED_MARK))?;
-    // Best effort: an empty mark says nothing, as none does.
-    let _ = mark.write_all(b"unfinished");
+    // Best effort: a mark that is empty or cut short says nothing, as none does.
+    let _ = mark.write_all(&unfinished_text(tmp));
     Ok(mark)
 }
 
+/// What the mark of `tmp` says. It names the save by the part of the name that no other save has, and not
+/// by the whole name, which a file system can give back in another form.
+fn unfinished_text(tmp: &Path) -> Vec<u8> {
+    let save = tmp.file_stem().unwrap_or_default().as_encoded_bytes();
+    let id = save.rsplit(|byte| *byte == b'.').next().unwrap_or_default();
+    [&b"unfinished "[..], id].concat()
+}
+
+/// Whether `mark`, the file at the name of the mark of `tmp`, says that `tmp` is not whole. An emptied
+/// mark does not, and neither does another file that has the name by now.
+pub(crate) fn marks_unfinished(mark: io::Result<File>, tmp: &Path) -> bool {
+    let text = unfinished_text(tmp);
+    // A byte more than a mark has tells a longer file, of which no more is read.
+    let (most, mut said) = (text.len() as u64 + 1, Vec::new());
+    mark.is_ok_and(|mark| mark.take(most).read_to_end(&mut said).is_ok()) && said == text
+}
+
+/// Opens what has the name of a mark, to read it. A link is no mark, and neither is a FIFO, whose opening
+/// waits for a writer.
+pub(crate) fn open_mark(mark: &Path) -> io::Result<File> {
+    if std::fs::symlink_metadata(mark)?.is_file() { File::open(mark) } else { Err(io::ErrorKind::InvalidData.into()) }
+}
+
 /// `filled`, which says whether `tmp` has its whole content, once what [`mark_unfinished`] made is taken
-/// back: before the content is put in place and before an error can name it. An error when the mark
-/// stays. Content that is not whole is removed first, and keeps its mark when it can't be. `remove`
-/// removes a file in the folder of `tmp`.
-fn unmark_filled(filled: io::Result<()>, marked: Option<io::Result<File>>, tmp: &Path, remove: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+/// back: before the content is put in place and before an error can name it. An error when a mark of
+/// `tmp` stays. Content that is not whole is removed first, and keeps its mark when it can't be.
+/// `remove` removes a file in the folder of `tmp`, and `open` opens one there to read it.
+pub(crate) fn unmark_filled(
+    filled: io::Result<()>,
+    marked: Option<io::Result<File>>,
+    tmp: &Path,
+    remove: impl Fn(&Path) -> io::Result<()>,
+    open: impl Fn(&Path) -> io::Result<File>,
+) -> io::Result<()> {
     let remove = |file: &Path| match remove(file) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -915,8 +947,12 @@ fn unmark_filled(filled: io::Result<()>, marked: Option<io::Result<File>>, tmp: 
         return Err(e);
     }
     match marked {
-        // Through the open file: another one may have its name by now.
-        Ok(made) => remove(&mark).or_else(|_| made.set_len(0)),
+        // Emptied through the open file first: a mark that was moved can get its name back. What has the name
+        // by then can stay when it can't be removed, unless it says the same, as a copy of the mark does.
+        Ok(made) => {
+            let emptied = made.set_len(0).is_ok();
+            remove(&mark).or_else(|denied| if emptied && !marks_unfinished(open(&mark), tmp) { Ok(()) } else { Err(denied) })
+        }
         // One that an earlier process with the same id left would mark this content too.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => remove(&mark),
         Err(_) => Ok(()),
@@ -1149,7 +1185,7 @@ fn write_new_staged(
     let marked = refused.is_none().then(|| mark_unfinished(&tmp, create_private));
     let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
     drop(f);
-    let placed = unmark_filled(filled, marked, &tmp, |file| std::fs::remove_file(file)).and_then(|()| match refused {
+    let placed = unmark_filled(filled, marked, &tmp, |file| std::fs::remove_file(file), open_mark).and_then(|()| match refused {
         Some(refused) => match create_held(path) {
             Ok(to) => copy_to_new(&tmp, path, to),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(mark_name_taken(e)),
@@ -2257,8 +2293,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
-    /// Every writer marks its temporary file as unfinished while it is filled. Neither the mark nor the
-    /// temporary file is there afterwards, also when the content can't be written.
+    /// Every writer marks its temporary file as unfinished while it is filled, with a mark that names the
+    /// save. Neither the mark nor the temporary file is there afterwards, also when the content can't be
+    /// written.
     #[test]
     fn a_temporary_file_has_an_unfinished_mark_only_while_it_is_filled() {
         let d = dir("unfinished-mark");
@@ -2267,7 +2304,9 @@ mod tests {
             for entry in std::fs::read_dir(&d)? {
                 let mark = entry?.path();
                 if mark.extension().is_some_and(|ext| ext == UNFINISHED_MARK) {
-                    seen.borrow_mut().push((mark.with_extension("tmp").exists(), std::fs::read(&mark)?));
+                    let (_, save) = mark.file_stem().unwrap().to_str().unwrap().rsplit_once('.').unwrap();
+                    let names_it = std::fs::read_to_string(&mark)? == format!("unfinished {save}");
+                    seen.borrow_mut().push((mark.with_extension("tmp").exists(), names_it));
                 }
             }
             f.write_all(b"new")
@@ -2285,7 +2324,7 @@ mod tests {
             write_atomic_checked(&checked, fail, |_| Ok(())),
         ];
         assert_eq!(failed.map(|r| r.unwrap_err().to_string()), ["no more"; 4]);
-        assert_eq!(seen.into_inner(), vec![(true, b"unfinished".to_vec()); 8]);
+        assert_eq!(seen.into_inner(), vec![(true, true); 8]);
         let mut names: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
         names.sort();
         assert_eq!(names, ["checked.txt", "doc.txt"]);
@@ -2293,7 +2332,8 @@ mod tests {
     }
 
     /// A mark that can't be removed is emptied through its open file, also when its name leads to another
-    /// file by then. The mark of partial content stays while that content does.
+    /// file by then, which marks nothing. A copy of the mark at its name still marks the content, so that
+    /// may not be used. The mark of partial content stays while that content does.
     #[test]
     fn a_mark_that_cannot_be_removed_says_whether_the_content_is_whole() {
         let d = dir("unfinished-mark-emptied");
@@ -2301,23 +2341,34 @@ mod tests {
         let mark = tmp.with_extension(UNFINISHED_MARK);
         let denied = |_: &Path| -> io::Result<()> { Err(io::ErrorKind::PermissionDenied.into()) };
         let marked = mark_unfinished(&tmp, create_private);
+        assert!(marks_unfinished(open_mark(&mark), &tmp));
         std::fs::rename(&mark, &moved).unwrap();
         std::fs::write(&mark, b"another file").unwrap();
-        unmark_filled(Ok(()), Some(marked), &tmp, denied).unwrap();
+        unmark_filled(Ok(()), Some(marked), &tmp, denied, open_mark).unwrap();
         assert_eq!([&moved, &mark].map(|file| std::fs::read(file).unwrap()), [b"".to_vec(), b"another file".to_vec()]);
+        assert_eq!([&moved, &mark].map(|file| marks_unfinished(open_mark(file), &tmp)), [false, false]);
         // A mark that is not of this write is not emptied, so its content may not be used.
-        let stays = unmark_filled(Ok(()), Some(mark_unfinished(&tmp, create_private)), &tmp, denied);
+        let stays = unmark_filled(Ok(()), Some(mark_unfinished(&tmp, create_private)), &tmp, denied, open_mark);
         assert_eq!(stays.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read(&mark).unwrap(), b"another file");
         std::fs::remove_file(&mark).unwrap();
 
+        let marked = mark_unfinished(&tmp, create_private);
+        let copy = std::fs::read(&mark).unwrap();
+        std::fs::rename(&mark, &moved).unwrap();
+        std::fs::write(&mark, copy).unwrap();
+        let stays = unmark_filled(Ok(()), Some(marked), &tmp, denied, open_mark);
+        assert_eq!(stays.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        std::fs::remove_file(&mark).unwrap();
+
         let (marked, asked) = (mark_unfinished(&tmp, create_private), std::cell::RefCell::new(Vec::new()));
-        let failed = unmark_filled(Err(io::Error::other("no more")), Some(marked), &tmp, |file| {
+        let refused = |file: &Path| {
             asked.borrow_mut().push(file.to_path_buf());
             denied(file)
-        });
+        };
+        let failed = unmark_filled(Err(io::Error::other("no more")), Some(marked), &tmp, refused, open_mark);
         assert_eq!((failed.unwrap_err().to_string(), asked.into_inner()), ("no more".to_string(), vec![tmp]));
-        assert_eq!(std::fs::read(&mark).unwrap(), b"unfinished");
+        assert_eq!(std::fs::read(&mark).unwrap(), b"unfinished a");
         let _ = std::fs::remove_dir_all(d);
     }
 
