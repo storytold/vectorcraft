@@ -21,8 +21,8 @@ use std::path::Path;
 use super::catalog_rows::{I18N_TESTS, Source, Value, doubled, template};
 use super::flow::{Span, arguments, plain_let, receiver, unborrowed};
 use super::{
-    TestFn, calls_at, contains, in_regions, is_ident, is_test_file, matching, norm, parallel, read_all, skip_ws, split_args, statement_end,
-    test_regions, tests_in, unescape, words,
+    TestFn, calls_at, contains, enclosing_open, in_regions, is_ident, is_test_file, matching, norm, parallel, read_all, skip_ws, split_args,
+    statement_end, test_regions, tests_in, unescape, words,
 };
 
 /// The other tests of the interface's catalogs.
@@ -102,11 +102,17 @@ fn items(m: &[u8], span: Span) -> Vec<Span> {
     if m.get(from) == Some(&b'[') && matching(m, from).is_some_and(|close| close + 1 == to) { split_args(m, from + 1, to - 1) } else { vec![] }
 }
 
+/// Where the value of the local starts that `span` of the test names: the last one of that name in the blocks around it.
+fn local_value(m: &[u8], t: &TestFn, (from, to): Span) -> Option<usize> {
+    let named = |at: usize| plain_let(m, at).filter(|(name, value)| m[from..to] == *name.as_bytes() && value.1 <= from);
+    let is_around = |at: usize| enclosing_open(m, at).and_then(|open| matching(m, open)).is_some_and(|close| from < close);
+    words(m, b"let", t.open, from).into_iter().rev().find(|&at| named(at).is_some() && is_around(at)).and_then(named).map(|(_, value)| value.0)
+}
+
 /// The texts that the test looks for in what the scan at `at` gives, in the same expression or through a local, each
 /// with whether it is a whole message.
 fn asked(m: &[u8], t: &TestFn, at: usize) -> Vec<(Span, bool)> {
-    let local = words(m, b"let", t.open, at).into_iter().filter_map(|from| plain_let(m, from)).find(|(_, value)| value.0 == at);
-    let of_scan = |(from, to): Span| from == at || local.as_ref().is_some_and(|(name, _)| m[from..to] == *name.as_bytes());
+    let of_scan = |span: Span| span.0 == at || local_value(m, t, span) == Some(at);
     let mut found = vec![];
     for (place, name, _) in calls_at(m, t.open, t.close).into_iter().filter(|(_, _, method)| *method) {
         let Some(&argument) = arguments(m, place).first() else { continue };
@@ -243,23 +249,23 @@ fn given(path: &str, src: &str, expected: &[Expected]) -> Given {
 /// The strings outside the test code in `regions`, with each `concat!` of strings as one.
 fn strings(source: &Source, regions: &[Span]) -> Vec<String> {
     let m = &source.m;
+    let calls = if contains(m, b"concat!") { calls_at(m, 0, m.len()) } else { vec![] };
+    let calls = calls.into_iter().filter(|(at, name, _)| name == "concat!" && !in_regions(regions, *at));
+    let joined = calls.filter_map(|(at, ..)| {
+        let close = matching(m, skip_ws(m, skip_ws(m, at + "concat".len()) + 1))?;
+        match source.read(at, close + 1) {
+            Value::Text(text) => Some(((at, close), text)),
+            _ => None,
+        }
+    });
+    let (joined, mut found): (Vec<Span>, Vec<String>) = joined.unzip();
     let quotes: Vec<usize> = (0..m.len()).filter(|&at| m[at] == b'"').collect();
     let literal = |&[open, close]: &[usize; 2]| {
         let hashes = m[..open].iter().rev().take_while(|&&c| c == b'#').count();
-        let text = source.src.get(open + 1..close).filter(|_| !in_regions(regions, open))?;
+        let text = source.src.get(open + 1..close).filter(|_| !in_regions(regions, open) && !in_regions(&joined, open))?;
         Some(if m[..open - hashes].ends_with(b"r") { text.to_owned() } else { unescape(text) })
     };
-    let mut found: Vec<String> = quotes.as_chunks::<2>().0.iter().filter_map(literal).collect();
-    if contains(m, b"concat!") {
-        let calls = calls_at(m, 0, m.len()).into_iter().filter(|(at, name, _)| name == "concat!" && !in_regions(regions, *at));
-        found.extend(calls.filter_map(|(at, ..)| {
-            let open = skip_ws(m, skip_ws(m, at + "concat".len()) + 1);
-            match source.read(at, matching(m, open)? + 1) {
-                Value::Text(text) => Some(text),
-                _ => None,
-            }
-        }));
-    }
+    found.extend(quotes.as_chunks::<2>().0.iter().filter_map(literal));
     found
 }
 
@@ -343,6 +349,13 @@ fn named_messages() {
     }
     assert!(!engine.contains("a message that no string may give"));
     assert!(!message_literals_in(&["js"]).iter().any(|m| m.contains("a part that no string may give")));
+    {
+        let engine = message_literals_in(&["render"]);
+        assert!(engine.contains("the picture is cut short"));
+    }
+    assert!(engine.contains("the file is cut short"));
+    let engine = message_literals_in(&["color"]);
+    assert!(engine.contains("the color book is cut short"));
 }
 "##;
 
@@ -373,6 +386,9 @@ fn named_messages() {
                 ("named_messages", "engine", "page {page} has {n} page", true),
                 ("named_messages", "engine", "page {page} has {n} pages", true),
                 ("named_messages", "engine", "writes {n} other files", false),
+                ("named_messages", "engine", "the file is cut short", true),
+                ("named_messages", "render", "the picture is cut short", true),
+                ("named_messages", "color", "the color book is cut short", true),
             ]
         );
         let real = |path: &str| std::fs::read_to_string(crate::root().join(path)).unwrap();
@@ -396,6 +412,7 @@ fn named_messages() {
             (EPS, format!("#[cfg(test)]\nmod tests {{\n{whole}}}\n")),
             (EPS, whole.replace("notes.push", "// notes.push")),
             (EPS, whole.replace("{why}", "{reason}")),
+            (EPS, format!("const NOTE: &str = concat!(\"{FROM_PDF}\", \", without its hidden layers\");\n")),
         ] {
             assert!(!gives(FROM_PDF, &[(path, &src)]), "{path}: {src}");
         }

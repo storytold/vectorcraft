@@ -9,7 +9,7 @@
 //! scan runs there too.
 //!
 //! The rule reads the tests that read `menus.rebuilds`, `menus.tree_builds` or `dock_runs()`,
-//! themselves or through a function of the test code of their file that they call. It reports one
+//! themselves or through the functions of the test code of their file that they call. It reports one
 //! when, up to the first count, neither the test nor any function or method of the file with a name
 //! that it calls, itself or through another one, waits for the scan:
 //! `FontDb::global().family_list()`, `wait_for_installed()` or another call that lists the installed
@@ -23,6 +23,8 @@
 //!
 //! A test that calls a function of another file with `settle` or `steady` in its name
 //! (`settled_app()`) is not reported.
+
+use std::collections::HashSet;
 
 use super::document_date::{Code, Source, Span};
 use super::flow::{Callable, callables, path_start};
@@ -65,7 +67,29 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     hits
 }
 
-/// The hit for the first place that `find` gives in the test or in a function of the test code that it calls.
+/// The way from `code` to the first place that `find` gives in it or in the functions of the test code that it calls:
+/// `code` and each function on the way, with the place in it where the way goes on or ends. The functions in `seen`
+/// are not read again.
+fn way(
+    file: &File,
+    source: &Source,
+    code: Code,
+    find: &impl Fn(&Source, Code) -> Option<usize>,
+    seen: &mut HashSet<usize>,
+) -> Option<Vec<(Code, usize)>> {
+    let own = find(source, code).map(|at| vec![(code, at)]);
+    let called = calls_at(source.m, code.body.0, code.body.1).into_iter().filter(|(_, _, method)| !method).find_map(|(at, name, _)| {
+        let [(helper, _)] = source.functions.get(&name)?[..] else { return None };
+        if !in_regions(&file.regions, helper.body.0) || !seen.insert(helper.body.0) {
+            return None;
+        }
+        let rest = way(file, source, helper, find, seen)?;
+        Some([(code, at)].into_iter().chain(rest).collect::<Vec<_>>())
+    });
+    own.into_iter().chain(called).min_by_key(|way| way.first().map(|&(_, at)| at))
+}
+
+/// The hit for the first place that `find` gives in the test or in the functions of the test code that it calls.
 /// `None` when something waits for the scan before it, or when `matters` is false for the code that runs after it.
 fn unwaited(
     file: &File,
@@ -76,16 +100,14 @@ fn unwaited(
     note: &str,
 ) -> Option<Hit> {
     let test = Code { params: (t.open, t.open), body: (t.open + 1, t.close) };
-    let own = find(source, test).map(|at| (at, at, None));
-    let called = calls_at(source.m, test.body.0, test.body.1).into_iter().filter(|(_, _, method)| !method).find_map(|(at, name, _)| {
-        let [(helper, _)] = source.functions.get(&name)?[..] else { return None };
-        in_regions(&file.regions, helper.body.0).then(|| find(source, helper)).flatten().map(|inner| (at, inner, Some(helper)))
-    });
-    let (at, inner, helper) = own.into_iter().chain(called).min_by_key(|&(at, ..)| at)?;
-    let mut first = before(source, test, at);
-    if let Some(helper) = helper {
+    let way = way(file, source, test, &find, &mut HashSet::new())?;
+    let (at, inner) = (way.first()?.1, way.last()?.1);
+    let mut first = vec![];
+    for (step, &(code, at)) in way.iter().enumerate() {
+        first.extend(before(source, code, at));
+        let Some(&(helper, inner)) = way.get(step + 1) else { break };
         let run = before(source, helper, inner);
-        first.extend(arguments(source, test, at, |index| {
+        first.extend(arguments(source, code, at, |index| {
             // The helper can call this argument before that place, itself or through another function.
             let params = split_args(source.m, helper.params.0, helper.params.1);
             let Some(&(from, to)) = params.get(index) else { return false };
@@ -94,15 +116,16 @@ fn unwaited(
             let name = &param[..param.iter().take_while(|&&c| is_ident(c)).count()];
             !name.is_empty() && run.iter().any(|code| !words(source.m, name, code.body.0, code.body.1).is_empty())
         }));
-        first.extend(run);
     }
     let run = reached(source, first, inner);
     if run.iter().any(|&code| waits(source, code)) {
         return None;
     }
-    let end = at + source.m[at..].iter().take_while(|&&c| is_ident(c)).count();
-    let rest = helper.map(|helper| Code { body: (inner, helper.body.1), ..helper });
-    if !matters([Code { body: (end, test.body.1), ..test }].into_iter().chain(rest).collect()) {
+    let after = way.iter().map(|&(code, at)| {
+        let end = at + source.m[at..].iter().take_while(|&&c| is_ident(c)).count();
+        Code { body: (end, code.body.1), ..code }
+    });
+    if !matters(after.collect()) {
         return None;
     }
     let mut hit = file.hit(at, Rule::FontScan, &t.name, note.to_owned());
@@ -417,7 +440,15 @@ mod tests {
             assert_eq!(hovered(CANVAS, body, ""), [line], "{body}");
         }
         let helper = "fn after_move(app: &mut App, at: Point) -> Option<Rect> {\nsend(app, &[PointerKind::Move], at);\noutline_box(app, at)\n}\n";
-        assert_eq!(hovered(CANVAS, "app.select_tool(\"rotate\");\nassert!(after_move(&mut app, at).is_some());", helper), [5]);
+        let asked = "app.select_tool(\"rotate\");\nassert!(after_move(&mut app, at).is_some());";
+        assert_eq!(hovered(CANVAS, asked, helper), [5]);
+        let sends = "fn move_to(app: &mut App, at: Point) {\nsend(app, &[PointerKind::Move], at);\n}\n";
+        let after_move = helper.replace("send(app, &[PointerKind::Move], at);", "move_to(app, at);");
+        assert_eq!(hovered(CANVAS, asked, &format!("{sends}{after_move}")), [5], "a move through two functions");
+        let late = after_move.replace("outline_box(", "FontDb::global().wait_for_installed();\noutline_box(");
+        assert_eq!(hovered(CANVAS, asked, &format!("{sends}{late}")), [5], "a wait after the move");
+        let early = after_move.replace("move_to(", "FontDb::global().wait_for_installed();\nmove_to(");
+        assert!(hovered(CANVAS, asked, &format!("{sends}{early}")).is_empty(), "a wait before the move");
     }
 
     #[test]

@@ -28,8 +28,8 @@ use super::catalog_rows::{I18N_TESTS, Pick, Source, matchable, texts};
 use super::flow::{path_start, unborrowed};
 use super::loops::shipped;
 use super::{
-    File, Hit, Rule, calls_at, contains, enclosing_open, is_ident, literals_in, matching, norm, read_all, skip_ws, split_args, statement_start,
-    unescape,
+    File, Hit, Rule, calls_at, contains, enclosing_open, is_ident, literals_in, matching, norm, read_all, skip_ws, split_args, statement_end,
+    statement_start, unescape,
 };
 
 /// The fewest words that a message has besides its values.
@@ -139,13 +139,18 @@ impl Places {
 }
 
 /// Whether a closure given to `.map_err` gives the value at `from`: alone, with a `return`, or as the value of a
-/// block, of an `if` or of an arm of a `match` in it that no `let` takes.
+/// block, of an `if` or of an arm of a `match` in it that no `let` takes and no `;` ends.
 fn is_mapped(m: &[u8], from: usize) -> bool {
     let before = m[..from].trim_ascii_end();
-    let starts = [&b"|"[..], b"{", b"}", b";", b"=>"].iter().any(|end| before.ends_with(end)) || last_name(before) == b"return";
-    let mut open = enclosing_open(m, from);
+    let returned = last_name(before) == b"return";
+    let starts = returned || [&b"|"[..], b"{", b"}", b";", b"=>"].iter().any(|end| before.ends_with(end));
+    let (mut at, mut open) = (from, enclosing_open(m, from));
     while let Some(block) = open.filter(|&open| m[open] == b'{') {
-        open = enclosing_open(m, block);
+        let to = matching(m, block).unwrap_or(m.len());
+        if !returned && statement_end(&m[..to], at) < to {
+            return false;
+        }
+        (at, open) = (block, enclosing_open(m, block));
         let statement = statement_start(m, open.map_or(0, |open| open + 1), block);
         if m[skip_ws(m, statement)..].starts_with(b"let ") {
             return false;
@@ -453,6 +458,8 @@ Err(bad(cmd, format!(\"{why}{others}\")))";
             (ENGINE, "names.push(format!(\"{family}\"));"),
             (ENGINE, "read(path).map_err(|e| { let key = format!(\"{group}{name}\"); self.close(&format!(\"{key}\")); bad(cmd, e) })?;"),
             (ENGINE, "read(path).map_err(|e| { let key = if old { format!(\"{name}\") } else { String::new() }; self.fail(key, e) })?;"),
+            (ENGINE, "read(path).map_err(|e| { format!(\"{dir}{name}\").clone_into(&mut self.failed); e })?;"),
+            (ENGINE, "read(path).map_err(|e| { match kind { _ => format!(\"{name}\") }.clone_into(&mut self.failed); e })?;"),
             (ENGINE, "names.map(|name| { self.seen += 1; format!(\"{name}\") })"),
             (INTERFACE, "let text = fmt(\"{a}{b}\", &[]);"),
             // Code whose messages the tests do not read.

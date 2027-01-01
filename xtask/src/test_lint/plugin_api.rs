@@ -21,7 +21,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use super::flow::{Span, callables, holder};
+use super::flow::{Callable, Span, callables, holder};
 use super::loops::{loops, test_only};
 use super::{
     File, Hit, Rule, contains, enclosing_open, file_consts, find, in_regions, int_literal, is_ident, let_pattern_end, literals_in, mask, matching,
@@ -257,13 +257,14 @@ fn entries(text: &str, m: &[u8], parts: &[Span]) -> Entries {
 fn is_refused(file: &File, at: usize) -> bool {
     let m = &file.m;
     let all = callables(m);
-    let expects = |(from, to): Span| REFUSALS.iter().any(|word| !words(m, word, from, to).is_empty());
+    let scope = |c: &Callable| c.scope.unwrap_or((0, m.len()));
     // `let refused = |text: &str| parse(text).unwrap_err();`
-    let checks: Vec<&[u8]> = all.iter().filter(|c| expects(c.body)).map(|c| c.name.as_bytes()).collect();
+    let checks: Vec<&Callable> = all.iter().filter(|c| expects(m, c.body)).collect();
     let (mut places, mut seen) = (vec![at], HashSet::new());
     while let Some(at) = places.pop() {
         let (from, to) = statement(m, at);
-        if expects((from, to)) || checks.iter().any(|name| !words(m, name, from, to).is_empty()) {
+        let calls = |c: &&Callable| !words(m, c.name.as_bytes(), from.max(scope(c).0), to.min(scope(c).1)).is_empty();
+        if expects(m, (from, to)) || checks.iter().any(calls) {
             return true;
         }
         if !seen.insert(from) {
@@ -274,11 +275,22 @@ fn is_refused(file: &File, at: usize) -> bool {
         places.extend(given_names(m, from, at).iter().flat_map(|name| words(m, name.as_bytes(), to, end)));
         // What a closure or a helper gives goes where the file calls it.
         if let Some(c) = around.filter(|c| file.tests.iter().all(|test| test.open != c.body.0)) {
-            let (from, to) = c.scope.unwrap_or((0, m.len()));
+            let (from, to) = scope(c);
             places.extend(words(m, c.name.as_bytes(), from, to).into_iter().filter(|call| !(c.span.0..c.span.1).contains(call)));
         }
     }
     false
+}
+
+/// Whether the code in `from..to` expects an error. An arm that fails the test for one (`Err(e) => panic!(…)`) does
+/// not count.
+fn expects(m: &[u8], (from, to): Span) -> bool {
+    let fails = |at: usize| {
+        let Some(close) = m[at..].strip_prefix(b"Err").and_then(|_| matching(m, skip_ws(m, at + "Err".len()))) else { return false };
+        let arm = m[close + 1..].trim_ascii_start().strip_prefix(b"=>").unwrap_or_default().trim_ascii_start();
+        arm.starts_with(b"panic!") || arm.starts_with(b"unreachable!")
+    };
+    REFUSALS.iter().flat_map(|word| words(m, word, from, to)).any(|at| !fails(at))
 }
 
 /// The statement around `at`: a loop when `at` is in its head, or else the code from the statement before it up
@@ -406,9 +418,11 @@ mod tests {
         ] {
             assert!(hits(&refused).is_empty(), "{refused}");
         }
-        // The error is the one of something else.
-        let other = "#[test]\nfn other() {\n    assert!(f().is_err());\n}\n";
+        // The error is the one of something else, or fails the test.
+        let other = "#[test]\nfn other() {\n    let installed = || f().unwrap_err();\n    assert_eq!(installed(), \"level 8\");\n}\n";
         for (src, line) in [
+            (in_test(&format!("match install({OLD}) {{\n        Ok(plugin) => run(&plugin),\n        Err(e) => panic!(\"{{e}}\"),\n    }}")), 3),
+            (format!("{}{other}", in_test(&format!("let installed = || install({OLD});\n    installed().unwrap();"))), 3),
             (in_test(&format!("let plugin = install({OLD});\n    let e = run(\"file.new\").unwrap_err();")), 3),
             (in_test(&format!("for old in [{OLD}] {{\n        install(old);\n    }}\n    assert!(run(\"file.new\").is_err());")), 3),
             (format!("{helper}{}{other}", in_test("install(old());")), 2),
