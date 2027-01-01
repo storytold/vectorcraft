@@ -390,6 +390,60 @@ fn an_image_past_the_pixels_left_stays_unmade() {
     assert!(super::raster_image(&mut d, &n, rows, false, &mut budget).is_err(), "no image is left");
 }
 
+/// An effect on a fill of type leaves out its inline graphics. In a group with a 3D effect, editing that effect and
+/// expanding the group warn of it only when the group draws its members, because of an image beside the type.
+#[test]
+fn the_effect_that_draws_type_decides_the_warning_about_its_graphics() {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Point, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, ImageObject, InlineArt, Node, Symbol, TextObject, TextRun};
+
+    const LETTERS_ALONE: &str = "leaves out the inline graphics";
+    for beside_image in [false, true] {
+        let mut d = Document::new(300.0, 300.0);
+        let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let dot = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), black());
+        d.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+        let style = CharStyle { size: 40.0, ..Default::default() };
+        let mut text = TextObject::point(Point::new(20.0, 60.0), "H", style.clone());
+        text.runs.push(TextRun::inline(InlineArt::new("Dot"), style));
+        let mut type_ = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        type_.appearance = black().into();
+        let extrude = || effects::new_effect(effects::EXTRUDE, &json!({"depth": 20})).unwrap();
+        type_.appearance.fill_mut().unwrap().effects.push(extrude());
+        let item = type_.appearance.items.iter().position(|item| matches!(item, AppearanceItem::Fill(_))).unwrap();
+        let id = type_.id;
+        let mut members = vec![Arc::new(type_)];
+        if beside_image {
+            let image =
+                ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+            members.push(Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))));
+        }
+        let mut group = Node::group(d.alloc_id(), members);
+        group.appearance.effects.push(extrude());
+        let around = group.id;
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), 0, group).unwrap();
+
+        let told: Vec<NodeId> = super::without_graphics(&d, &[around]).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(told, if beside_image { vec![id] } else { vec![] }, "beside an image: {beside_image}");
+        let told: Vec<NodeId> = super::without_graphics(&d, &[id]).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(told, [id], "the type alone expands its own effect");
+
+        let mut s = Session::new();
+        s.add_document(d, None);
+        let edit = json!({"ids": [id.0], "index": 0, "item": item, "params": {"depth": 10}});
+        let reply = s.execute("effect.setParams", &edit).unwrap();
+        assert_eq!(reply["warning"].to_string().contains(LETTERS_ALONE), beside_image, "{reply}");
+        if !beside_image {
+            let reply = s.execute("effect.expandAppearance", &json!({"ids": [around.0]})).unwrap();
+            assert!(!reply.to_string().contains(LETTERS_ALONE), "{reply}");
+        }
+    }
+}
+
 /// A 10 pt square whose fill makes 19 copies of it, 20 pt apart.
 fn copying_square(d: &mut vectorcraft_doc::Document) -> vectorcraft_doc::Node {
     let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));

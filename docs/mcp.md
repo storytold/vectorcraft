@@ -15341,7 +15341,9 @@ With visible Crop Marks and no painted fill or stroke on the frame, the effects 
 A 3D effect on the type, or on an object around it, builds each graphic beside the letters in the graphic's own colors. It
 leaves out a graphic that builds no solid, such as one with an image in its art, and an effect on a fill or stroke of the
 type builds from the letters alone. `text.insertInline`, `effect.apply`, `effect.setParams` and `effect.expandAppearance`
-then give the reason in `warning`, and `assets.export3D` gives it in `warnings`.
+then give the reason in `warning`, and `assets.export3D` gives it in `warnings`. When several objects around the type have
+3D effects, the outermost one whose solids can be built draws the type and decides. `text.insertInline` warns about the
+inserted graphic alone, in the frame that shows it after the insertion.
 
 ## Flatten Transparency
 

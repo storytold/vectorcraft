@@ -1100,6 +1100,9 @@ enum InlineArt {
     /// A 3D effect builds its solids from the characters and from the graphics that it can build
     /// ([`Printed::shows_graphic`]).
     InSolid,
+    /// As [`Self::InSolid`], inside a clipping group that the solids are cut to. The clip can hide the image that
+    /// would keep a graphic out of them, so every graphic counts.
+    InClippedSolid,
     /// A 3D effect on a fill or stroke of the type builds its solid from the characters alone.
     LeftOut,
     /// They count also under a 3D effect: an object around the type can draw their outlines.
@@ -2199,7 +2202,7 @@ impl<'a> Printed<'a> {
     /// they can't be built from, such as one with an image in its art.
     fn shows_graphic(&mut self, name: &str) -> bool {
         match self.inline_art {
-            InlineArt::Drawn | InlineArt::Counted => true,
+            InlineArt::Drawn | InlineArt::Counted | InlineArt::InClippedSolid => true,
             InlineArt::LeftOut => false,
             InlineArt::InSolid => {
                 let d = self.d;
@@ -2236,11 +2239,12 @@ impl<'a> Printed<'a> {
         if matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::Intertwine { .. }) || clips_to_art || has_pathfinder(n) || drafted {
             return InlineArt::Counted;
         }
-        if around != InlineArt::Drawn {
-            return around;
-        }
-        if solid {
-            return if solids_take_graphics(n) { InlineArt::InSolid } else { InlineArt::LeftOut };
+        let in_solid = if n.clips() { InlineArt::InClippedSolid } else { InlineArt::InSolid };
+        match around {
+            InlineArt::Drawn if solid => return if solids_take_graphics(n) { in_solid } else { InlineArt::LeftOut },
+            InlineArt::Drawn => {}
+            InlineArt::InSolid => return in_solid,
+            _ => return around,
         }
         let takes_outlines = !matches!(n.kind, NodeKind::Text(_)) && (has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(paints));
         if takes_outlines { InlineArt::Counted } else { InlineArt::Drawn }

@@ -109,16 +109,17 @@ fn orm(imported: &mut Imported, bytes: &[u8], ao: bool) -> ReadResult<()> {
 /// folder, and the name of every map in `set` is its name with more words, as in `Metal001.png` beside
 /// `Metal001_1K_Color.png`. The last word of a picture's name is a word with a number, such as `Metal001`. A file
 /// whose name ends in the word for a map, such as `Metal.png` or `Old_Metal.png`, is that map, and so is one with a
-/// map's word and resolution, such as `Metal128.png`.
+/// map's word and resolution, such as `Metal128.png` or `Old_Metal128.png`: a resolution is not in the stem of its set.
 #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
 fn is_picture_of(picture: &TextureSet<'_>, set: &TextureSet<'_>) -> bool {
     let [file] = picture.maps.as_slice() else { return false };
     let name = file_stem(file.name);
     let last = name.rsplit(|c: char| !c.is_alphanumeric()).next().unwrap_or(name);
-    let numbered = last.ends_with(|c: char| c.is_ascii_digit()) && last.contains(char::is_alphabetic);
+    let number = last.strip_prefix(last.trim_end_matches(|c: char| c.is_ascii_digit())).unwrap_or_default();
+    let numbered = !number.is_empty() && last.contains(char::is_alphabetic);
     let named = |rest: &str| rest.starts_with(|c: char| !c.is_alphanumeric());
     numbered
-        && !picture.stem.is_empty()
+        && picture.stem.ends_with(number)
         && picture.folder == set.folder
         && set.maps.iter().all(|map| file_stem(map.name).strip_prefix(name).is_some_and(named))
 }

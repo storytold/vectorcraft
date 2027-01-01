@@ -1384,6 +1384,47 @@ fn a_solid_names_no_type_or_image_of_the_inline_graphics_in_it() {
     }
 }
 
+/// A clipping path that hides the image of an inline graphic lets a solid show the type in the graphic, which is
+/// named. The effect is on the clipping group or on a group around it.
+#[test]
+fn a_solid_names_the_type_of_a_graphic_whose_image_is_clipped_away() {
+    for around in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let label = type_in(&mut s, 0.0, 15.0, "Nonexistent Sans Probe");
+        let image = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+        s.edit("Move the image", |d, _| {
+            let NodeKind::Image(image) = &mut d.node_mut(image).unwrap().kind else { panic!("an image") };
+            image.xf = craft_geom::Affine::translate((120.0, 0.0));
+            Ok(())
+        })
+        .unwrap();
+        let instance = s.execute("symbol.new", &json!({"name": "Graphic", "ids": [label, image.0]})).unwrap()["id"].clone();
+        s.execute("edit.clear", &json!({"ids": [instance]})).unwrap();
+        let text = plain_type(&mut s, "H", 60.0);
+        s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Graphic"})).unwrap();
+        // The image is the last 16 points of the line.
+        let shown = s.doc().unwrap().doc.node(text).unwrap().geometric_bounds().unwrap();
+        let clip = json!({"x": shown.x0, "y": shown.y0, "width": shown.width() - 30.0, "height": shown.height()});
+        let clip = NodeId(s.execute("shape.rectangle", &clip).unwrap()["id"].as_u64().unwrap());
+        let mut id = clip_group(&mut s, [clip, text], true);
+        if around {
+            id = NodeId(s.execute("object.group", &json!({"ids": [id.0]})).unwrap()["id"].as_u64().unwrap());
+        }
+        s.edit("Add an effect", |d, _| {
+            let effect = vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: json!({"depth": 20}), visible: true };
+            d.node_mut(id).unwrap().appearance.effects.push(effect);
+            Ok(())
+        })
+        .unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let left_out = vectorcraft_render::effects::left_out_graphics(doc, doc.node(id).unwrap());
+        assert_eq!(left_out, None, "in a group: {around}");
+        let warnings = preview_fallback(&mut s, json!({}));
+        assert_eq!(warnings.len(), 1, "in a group: {around}: {warnings:?}");
+    }
+}
+
 /// A Vector Bevel after a 3D effect draws the object with its brushes, so their type is named. The solid
 /// leaves out the brushes, and shows an inline graphic of type, whose type is named with and without the bevel.
 #[test]

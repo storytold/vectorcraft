@@ -244,7 +244,7 @@ fn the_effect_that_draws_the_type_tells_what_is_left_out() {
         let members = std::iter::once(Arc::new(inner.clone())).chain(photo).collect();
         let outer = with(Node::group(NodeId(2), members), EXTRUDE, json!({}));
         let what = format!("{symbol}, an image beside it: {image}");
-        let why = left_out_where_drawn(&d, &[&outer, &inner]);
+        let why = left_out_where_drawn(&d, &[&outer, &inner], None);
         assert_eq!(why.is_some_and(|why| why.starts_with(LEFT_OUT)), left_out, "{what}");
         assert_eq!(left_out_graphics(&d, &outer).is_some(), left_out && !image, "{what}: the group alone");
     }
@@ -253,12 +253,12 @@ fn the_effect_that_draws_the_type_tells_what_is_left_out() {
     inner.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
     inner.appearance.fill_mut().unwrap().effects.push(crate::new_effect(EXTRUDE, &json!({})).unwrap());
     let outer = with(in_group(inner.clone()), EXTRUDE, json!({}));
-    assert_eq!(left_out_where_drawn(&d, &[&outer, &inner]), None, "the group builds the graphic");
+    assert_eq!(left_out_where_drawn(&d, &[&outer, &inner], None), None, "the group builds the graphic");
     {
         let _limit = super::tests::FaceLimit::set(1);
         assert!(solid_art_in(Some(&d), &outer).is_none());
         assert!(solid_art_in(Some(&d), &inner).is_none());
-        assert_eq!(left_out_where_drawn(&d, &[&outer, &inner]), None, "both effects fall back to flat type");
+        assert_eq!(left_out_where_drawn(&d, &[&outer, &inner], None), None, "both effects fall back to flat type");
     }
     let first_drawing = (2..=128)
         .find(|&limit| {
@@ -268,7 +268,70 @@ fn the_effect_that_draws_the_type_tells_what_is_left_out() {
         .expect("the fill's Extrude fits before 128 faces");
     let _limit = super::tests::FaceLimit::set(first_drawing);
     assert!(solid_art_in(Some(&d), &outer).is_none(), "only the fill's Extrude fits");
-    assert_eq!(left_out_where_drawn(&d, &[&outer, &inner]).as_deref(), Some(source::LETTERS_ALONE));
+    assert_eq!(left_out_where_drawn(&d, &[&outer, &inner], None).as_deref(), Some(source::LETTERS_ALONE));
+}
+
+/// In a solid of several objects, only what is left out of the object asked about counts, and for one graphic of
+/// type only that graphic, also when what builds no solid is a graphic in its own type.
+#[test]
+fn a_graphic_left_out_is_told_of_its_own_object_and_run() {
+    let mut d = document();
+    d.symbols.push(Symbol { dynamic: false, name: "Album".into(), art: Arc::new(type_with(&["Photo"])) });
+    let text = |id: u64, symbols: &[&str]| {
+        let mut n = type_with(symbols);
+        n.id = NodeId(id);
+        Arc::new(n)
+    };
+    let (good, bad, both) = (text(11, &["Mark"]), text(12, &["Photo"]), text(13, &["Photo", "Mark", "Album"]));
+    let instance = |id: u64, symbol: &str| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY }));
+    let (shows_photo, shows_mark) = (instance(14, "Album"), instance(15, "Mark"));
+    let members = vec![good.clone(), bad.clone(), both.clone(), shows_photo.clone()];
+    let outer = with(Node::group(NodeId(2), members), EXTRUDE, json!({}));
+    for (what, object, run, left_out) in [
+        ("type whose graphic is built", &good, None, false),
+        ("type whose graphic has an image", &bad, None, true),
+        ("the graphic with an image", &both, Some(1), true),
+        ("the graphic after it", &both, Some(2), false),
+        ("a graphic that shows type with an image", &both, Some(3), true),
+        ("an instance of type with an image", &shows_photo, None, true),
+    ] {
+        let why = left_out_where_drawn(&d, &[&outer, object], run);
+        assert_eq!(why.as_deref().is_some_and(|why| why.starts_with(LEFT_OUT)), left_out, "{what}: {why:?}");
+    }
+    let alone = with(Node::group(NodeId(2), vec![good, shows_mark.clone()]), EXTRUDE, json!({}));
+    assert_eq!(left_out_where_drawn(&d, &[&alone, &shows_mark], None), None, "nothing in the solid is left out");
+    assert_eq!(left_out_where_drawn(&d, &[&bad], None), None, "type without a 3D effect");
+}
+
+/// A graphic with more objects than one solid reads is left out alone. Beside one, a graphic that leaves no room to
+/// list its art is left out too, and the letters are built.
+#[test]
+fn a_graphic_past_the_limit_leaves_the_others_in_the_solid() {
+    let mut d = document();
+    // The members are shared, so the art takes little memory.
+    let many = |rows: usize, across: usize| {
+        let row = Arc::new(Node::group(NodeId(0), vec![Arc::new(Node::group(NodeId(0), vec![])); across]));
+        let mut members = vec![row; rows];
+        members.push(d.symbols[0].art.clone());
+        Arc::new(Node::group(NodeId(0), members))
+    };
+    let (huge, large) = (many(600, 600), many(400, 400));
+    assert!(huge.count_with_masks() > source::MAX_WORK);
+    assert!(large.count_with_masks() < source::MAX_WORK && 2 * large.count_with_masks() > source::MAX_WORK);
+    for (name, art) in [("Huge", huge), ("Large", large)] {
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+    }
+    let solid = |symbols: &[&str]| with(type_with(symbols), EXTRUDE, json!({}));
+    let rows: [(&[&str], &[&str]); 3] = [(&["Mark", "Huge", "Mark"], &["Mark", "Mark"]), (&["Huge", "Mark"], &["Mark"]), (&["Large", "Huge"], &[])];
+    for (symbols, built) in rows {
+        let what = format!("{symbols:?}");
+        assert_eq!(meshes(&d, &solid(symbols), &what), meshes(&d, &solid(built), &what), "{what}");
+    }
+    let n = solid(&["Mark", "Huge", "Mark"]);
+    for (run, left_out) in [(1, false), (2, true), (3, false)] {
+        let why = left_out_where_drawn(&d, &[&n], Some(run));
+        assert_eq!(why.as_deref().is_some_and(|why| why.starts_with(LEFT_OUT)), left_out, "graphic {run}: {why:?}");
+    }
 }
 
 /// A graphic that the document does not have, and one that shows itself, leave the letters built.

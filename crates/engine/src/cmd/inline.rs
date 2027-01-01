@@ -2,7 +2,7 @@
 //! (beyond Illustrator; InDesign's inline anchored objects). See [`vectorcraft_doc::InlineArt`].
 
 use serde_json::{Value, json};
-use vectorcraft_doc::text::INLINE_MAX_SCALE;
+use vectorcraft_doc::text::{INLINE_CHAR, INLINE_MAX_SCALE};
 use vectorcraft_doc::{Document, InlineArt, InlineMeasured, Node, NodeId, NodeKind, TextRun};
 use vectorcraft_render::effects;
 use vectorcraft_text::edit;
@@ -150,7 +150,8 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
         len
     };
     let (a, b) = range(len)?;
-    let caret = s.edit("Insert Inline Symbol", |d, _| {
+    let frames = if story.is_empty() { vec![id] } else { story };
+    let (caret, before) = s.edit("Insert Inline Symbol", |d, _| {
         let mut art = InlineArt { scale, baseline_shift: shift, ..InlineArt::new(symbol.clone()) };
         art.bounds = d.inline_art_bounds(&symbol);
         let styles = vectorcraft_doc::text::TypeStyles::of(d);
@@ -161,26 +162,52 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
         let caret = edit::replace_text(t, a, b, "", Some(&[TextRun::inline(art, style)]));
         around.follow(t, caret, true, &styles);
         refresh_bounds(t);
-        Ok(caret)
+        Ok((caret, graphics_before(d, &frames, (id, caret.saturating_sub(INLINE_CHAR.len_utf8())))))
     })?;
     if from_tool {
         s.set_tool_option("select", &json!({"start": caret, "end": caret}));
     }
     let mut reply = json!({"id": id.0, "caret": caret});
-    let frames = if story.is_empty() { vec![id] } else { story };
-    if let Some(why) = left_out_of_solid(&s.doc()?.doc, &frames) {
+    // The insertion can move the graphic to another frame of its story.
+    let d = &s.doc()?.doc;
+    if let Some(why) = nth_graphic(d, &frames, before).and_then(|(frame, run)| left_out_of_solid(d, frame, run)) {
         append_warning(&mut reply, &why);
     }
     Ok(reply)
 }
 
-/// Why a 3D effect leaves an inline graphic of the type `frames` out of its solids. The effect that draws a frame is
-/// its own or that of an object around it, the outermost one whose solids can be built.
-fn left_out_of_solid(d: &Document, frames: &[NodeId]) -> Option<String> {
-    let solid = |n: &&Node| effects::has_solid(n) || effects::has_revolve(n);
-    let around = |frame: &NodeId| -> Vec<&Node> { d.ancestry(*frame).into_iter().flatten().filter_map(|id| d.node(id)).filter(solid).collect() };
-    let mut solids: Vec<Vec<&Node>> = frames.iter().map(around).collect();
-    solids.dedup_by(|a, b| a.iter().map(|n| n.id).eq(b.iter().map(|n| n.id)));
-    let within = effects::three_d_document(d, solids.iter().flatten().copied());
-    solids.iter().find_map(|around| effects::left_out_where_drawn(&within, around))
+/// How many inline graphics the story in `frames` has before byte `at` of its frame `id`.
+fn graphics_before(d: &Document, frames: &[NodeId], (id, at): (NodeId, usize)) -> usize {
+    let mut count = 0;
+    for frame in frames {
+        let Some(t) = super::threads::text_of(d, *frame) else { continue };
+        let mut start = 0;
+        for run in &t.runs {
+            if *frame == id && start >= at {
+                break;
+            }
+            count += usize::from(run.inline.is_some());
+            start += run.text.len();
+        }
+        if *frame == id {
+            break;
+        }
+    }
+    count
+}
+
+/// The frame and the text run of the inline graphic that `before` others come before in the story in `frames`.
+fn nth_graphic(d: &Document, frames: &[NodeId], before: usize) -> Option<(NodeId, usize)> {
+    let runs = |frame: &NodeId| super::threads::text_of(d, *frame).map_or(&[][..], |t| t.runs.as_slice());
+    let graphics = frames.iter().flat_map(|frame| runs(frame).iter().enumerate().map(move |(run, r)| (*frame, run, r)));
+    graphics.filter(|(.., r)| r.inline.is_some()).nth(before).map(|(frame, run, _)| (frame, run))
+}
+
+/// Why a 3D effect leaves the inline graphic in text run `run` of the type `frame` out of its solids. The effect that
+/// draws a frame is its own or that of an object around it, the outermost one whose solids can be built.
+fn left_out_of_solid(d: &Document, frame: NodeId, run: usize) -> Option<String> {
+    let around: Vec<&Node> = d.ancestry(frame).into_iter().flatten().filter_map(|id| d.node(id)).collect();
+    let solids = around.iter().copied().filter(|n| effects::has_solid(n) || effects::has_revolve(n));
+    let within = effects::three_d_document(d, solids);
+    effects::left_out_where_drawn(&within, &around, Some(run))
 }

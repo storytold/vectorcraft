@@ -300,14 +300,19 @@ fn refresh_deferred(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Report the first rendered 3D effect that keeps its shaded faces after an edit, and the first 3D effect
-/// whose solids leave out an inline graphic of type.
+/// whose solids leave out an inline graphic of type in one of the objects `ids`: its own, or that of an object around
+/// it that draws it ([`effects::left_out_where_drawn`]).
 fn with_render_warning(s: &Session, ids: &[NodeId], mut out: Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let nodes = || ids.iter().filter_map(|id| d.node(*id));
-    let within = effects::three_d_document(d, nodes().filter(|n| holds_solids(d, n)));
+    let solid = |n: &&Node| effects::has_solid(n) || effects::has_revolve(n);
+    let around = |n: &Node| -> Vec<&Node> { d.ancestry(n.id).into_iter().flatten().filter_map(|id| d.node(id)).collect() };
+    let drawn: Vec<Vec<&Node>> = if d.symbols.is_empty() { vec![] } else { nodes().filter(solid).map(around).collect() };
+    let shown = drawn.iter().flatten().copied().filter(solid);
+    let within = effects::three_d_document(d, nodes().filter(|n| holds_solids(d, n)).chain(shown));
     let rendered = |n: &Node| effects::rendered_warning(&within, n).or_else(|| effects::members_rendered_warning(&within, n));
-    let left_out = |n: &Node| effects::left_out_graphics(&within, n);
-    for message in [nodes().find_map(rendered), nodes().find_map(left_out)].iter().flatten() {
+    let left_out = drawn.iter().find_map(|around| effects::left_out_where_drawn(&within, around, None));
+    for message in [nodes().find_map(rendered), left_out].iter().flatten() {
         append_warning(&mut out, message);
     }
     Ok(out)
@@ -4868,14 +4873,30 @@ fn nothing_expanded(raster: &RasterBudget, held: bool) -> EngineError {
 }
 
 /// The objects in `roots`, at any depth, whose 3D effect leaves an inline graphic of type out of its solids,
-/// each with the reason.
+/// each with the reason. An object whose solids are drawn stands for the objects in it, whose own 3D effects draw
+/// nothing then.
 fn without_graphics(d: &Document, roots: &[NodeId]) -> Vec<(NodeId, String)> {
+    if d.symbols.is_empty() {
+        return vec![];
+    }
+    let solid = |n: &Node| effects::has_solid(n) || effects::has_revolve(n);
     let mut solids: Vec<&Node> = vec![];
     for n in roots.iter().filter_map(|id| d.node(*id)) {
-        n.walk(&mut |c| solids.extend((effects::has_solid(c) || effects::has_revolve(c)).then_some(c)));
+        n.walk(&mut |c| solids.extend(solid(c).then_some(c)));
     }
     let within = effects::three_d_document(d, solids.iter().copied());
-    solids.into_iter().filter_map(|n| Some((n.id, effects::left_out_graphics(&within, n)?))).collect()
+    let mut found = vec![];
+    let mut left: Vec<&Node> = roots.iter().rev().filter_map(|id| d.node(*id)).collect();
+    while let Some(n) = left.pop() {
+        if solid(n)
+            && let Some(why) = effects::drawn_left_out(&within, n)
+        {
+            found.extend(why.map(|why| (n.id, why)));
+            continue;
+        }
+        left.extend(n.children().into_iter().flatten().rev().map(|c| &**c));
+    }
+    found
 }
 
 /// Bake the appearance of the target objects using the current trimming setting, keeping the
