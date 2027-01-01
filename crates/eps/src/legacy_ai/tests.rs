@@ -8306,22 +8306,39 @@ fn data_in_the_art_of_shown_symbols_and_patterns_gives_a_warning() {
     assert!(warned(&doc), "the pattern with a note on characters");
 }
 
-/// The art of an inline graphic is written only where the type that shows it is written as paths that an
-/// effect reshaped, on the type itself or on a group around it. Data in that art gives a warning there alone.
+/// The art of an inline graphic is written with the outlines of the type that shows it, also where an effect
+/// reshapes them, but not for type that only clips or where it doesn't fit in the type's frame. Data in that art
+/// gives a warning where it is written.
 #[test]
 fn data_in_an_inline_graphic_gives_a_warning_where_its_art_is_written() {
     let moved = || effect("distort.transform", serde_json::json!({"moveH": 5}));
-    for (what, on_type, on_group, written) in [("no effect", false, false, false), ("the type", true, false, true), ("a group", false, true, true)] {
+    // The frame has room for the letter on its first line, and none for a second line.
+    let small = || vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 30.0)) };
+    // The clipping type with its paint, and whether it is marked as the clipping path.
+    for (what, on_type, on_group, clip, frame, written) in [
+        ("type", false, false, None, None, true),
+        ("type with an effect", true, false, None, None, true),
+        ("type in a group with an effect", false, true, None, None, true),
+        ("type in a frame that is too small", false, false, None, Some(small()), false),
+        ("type that clips and paints", false, false, Some((red(), true)), None, true),
+        ("type that only clips", false, false, Some((Paint::None, true)), None, false),
+        ("type that only clips, as the first object", false, false, Some((Paint::None, false)), None, false),
+    ] {
         let mut doc = Document::new(400.0, 100.0);
         let mut mark = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None);
         mark.edit_attrs(|a| a.note = "Cut twice".into());
         doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
-        let style = CharStyle { size: 20.0, fill: red(), ..CharStyle::default() };
+        let (clips, marked) = (clip.is_some(), clip.as_ref().is_some_and(|(_, marked)| *marked));
+        let style = CharStyle { size: 20.0, fill: clip.map_or_else(red, |(paint, _)| paint), ..CharStyle::default() };
         let mut t = TextObject::point(Point::new(20.0, 50.0), "O", style.clone());
+        t.kind = frame.unwrap_or(t.kind);
         t.runs.push(TextRun::inline(vectorcraft_doc::InlineArt::new("Mark"), style));
         let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
         text.appearance.effects.extend(on_type.then(moved));
-        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(text)]);
+        text.set_clipping_path(marked);
+        let clipped = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 100.0)), red(), Paint::None);
+        let children = vec![Arc::new(text), Arc::new(clipped)];
+        let mut group = Node::new(doc.alloc_id(), NodeKind::Group { children, clip: clips });
         group.appearance.effects.extend(on_group.then(moved));
         doc.insert(doc.default_layer(), 0, group).unwrap();
         doc.resolve_inline_art();
@@ -8331,7 +8348,7 @@ fn data_in_an_inline_graphic_gives_a_warning_where_its_art_is_written() {
             let color = n.appearance.fill().and_then(|f| f.paint.color());
             blue |= color.is_some_and(|c| c.to_rgba8(1.0)[2] > c.to_rgba8(1.0)[0]);
         });
-        assert_eq!(blue, written, "the graphic is in the file, with an effect on {what}");
-        assert_eq!(out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), written, "with an effect on {what}: {:?}", out.warnings);
+        assert_eq!(blue, written, "the graphic is in the file, in {what}");
+        assert_eq!(out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), written, "in {what}: {:?}", out.warnings);
     }
 }
