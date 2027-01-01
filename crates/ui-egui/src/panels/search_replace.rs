@@ -1393,7 +1393,8 @@ fn tint_color(base: egui::Color32, tint: egui::Color32, amount: f32) -> egui::Co
 }
 
 /// A compact `and` / `or` dropdown with a tinted pill behind it. `and` uses the good status colour,
-/// `or` the warning colour; the focused control keeps a visible focus edge.
+/// `or` the warning colour; the focused control keeps its tone border and gains a separate focus
+/// ring, so the `or` pill still matches the divider segments drawn in the warning solid.
 fn show_logic_pill(ui: &mut Ui, idx: usize, op: &mut LogicOp) -> egui::Rect {
     let entries = [Entry::new(LogicOp::And, tl!("and")), Entry::new(LogicOp::Or, tl!("or"))];
     let background = ui.painter().add(egui::Shape::Noop);
@@ -1411,10 +1412,11 @@ fn show_logic_pill(ui: &mut Ui, idx: usize, op: &mut LogicOp) -> egui::Rect {
     let radius = tokens.shape.radius.control;
     let panel = token_color(tokens.color.surface.panel);
     ui.painter().set(background, egui::Shape::rect_filled(rect, radius, tint_color(panel, tint, amount)));
-    let focused = out.response.has_focus();
-    let border = if focused { token_color(tokens.color.line.focus) } else { border };
-    let width = if focused { tokens.stroke.focus } else { tokens.stroke.medium };
-    ui.painter().rect_stroke(rect, radius, Stroke::new(width, border), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(rect, radius, Stroke::new(tokens.stroke.medium, border), egui::StrokeKind::Inside);
+    if out.response.has_focus() {
+        let ring = token_color(tokens.color.line.focus);
+        ui.painter().rect_stroke(rect.expand(2.0), radius, Stroke::new(tokens.stroke.thin, ring), egui::StrokeKind::Inside);
+    }
     rect
 }
 
