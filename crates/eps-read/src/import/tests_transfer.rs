@@ -9,12 +9,18 @@ use super::graphics::{GState, Out, TRANSFER_UNREAD};
 use super::interp::Interp;
 use super::obj::{Op, PsError};
 use super::tests::{all, check, fill, objects, read};
+use super::tests_generators::pixel;
 use super::tests_images::{blob, first_image, gray_samples, inks, pixels};
 use super::tests_strings::after;
 
 /// A 4 × 1 gray image of the samples `data`, in hexadecimal.
 fn gray_image(data: &str) -> String {
-    format!("gsave 40 10 scale 4 1 8 [4 0 0 -1 0 1] <{data}> image grestore ")
+    gray_image_from(&format!("<{data}>"))
+}
+
+/// A 4 × 1 gray image that reads its samples from `source`.
+fn gray_image_from(source: &str) -> String {
+    format!("gsave 40 10 scale 4 1 8 [4 0 0 -1 0 1] {source} image grestore ")
 }
 
 /// The samples of the gray images here, in hexadecimal and as bytes, and the bytes inverted.
@@ -33,9 +39,23 @@ fn shading(axis: &str) -> String {
 /// Paints a triangle in a mesh shading, 10 points wide and high from the origin.
 const MESH: &str = "<< /ShadingType 4 /ColorSpace /DeviceGray /DataSource [0 0 0 0 0 10 0 1 0 0 10 0] >> shfill";
 
+/// A mesh shading of 4098 triangles, which is left out with a warning: it has more than are read.
+const LARGE_MESH: &str = "<< /ShadingType 5 /ColorSpace /DeviceGray /VerticesPerRow 2 /BitsPerCoordinate 8 /BitsPerComponent 8 \
+     /Decode [0 1 0 1 0 1] /DataSource 12300 string >>";
+
+/// Paints an image mask, 80 points wide and 10 high from the origin, in a pattern of [`LARGE_MESH`].
+fn large_mesh_mask() -> String {
+    format!("<< /PatternType 2 /Shading {LARGE_MESH} >> matrix makepattern setpattern 80 10 scale 8 1 true [8 0 0 1 0 0] <f0> imagemask")
+}
+
 /// The dictionary of a 2 × 1 image with the samples `data`, in hexadecimal, of `bits` bits each.
 fn image_dict(bits: u32, data: &str) -> String {
-    format!("<< /ImageType 1 /Width 2 /Height 1 /BitsPerComponent {bits} /Decode [0 1] /ImageMatrix [2 0 0 -1 0 1] /DataSource <{data}> >>")
+    image_dict_from(bits, &format!("<{data}>"))
+}
+
+/// The dictionary of a 2 × 1 image that reads samples of `bits` bits each from `source`.
+fn image_dict_from(bits: u32, source: &str) -> String {
+    format!("<< /ImageType 1 /Width 2 /Height 1 /BitsPerComponent {bits} /Decode [0 1] /ImageMatrix [2 0 0 -1 0 1] /DataSource {source} >>")
 }
 
 /// The gray of each pixel of the last image in `r`, which is 4 × 1.
@@ -93,6 +113,29 @@ fn each_component_of_an_image_goes_through_its_own_function() {
     assert_eq!(inks(&r).data, [255, 102, 0, 0, 0, 0, 0, 0]);
 }
 
+/// The numbers of 8-bit RGB samples stay as they are in any working RGB space. Those that the functions give
+/// are in the same space, so a function that changes nothing, or that fails, leaves the samples.
+#[test]
+fn rgb_samples_go_through_the_functions_in_their_own_space() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3};
+
+    let shown = |set: &str| {
+        let r = read(&format!("{set} 10 10 scale 1 1 8 [1 0 0 -1 0 1] <339966> false 3 colorimage"));
+        pixel(&r.document, 0, 0)
+    };
+    cms::with_active(cms::for_document(Some(DISPLAY_P3), None), || {
+        assert_ne!(Color::rgb(0.2, 0.6, 0.4).to_rgba8(1.0), [0x33, 0x99, 0x66, 255], "sRGB has other numbers for the color");
+        for (set, want) in [
+            ("", [0x33, 0x99, 0x66, 255]),
+            ("{0 add} settransfer", [0x33, 0x99, 0x66, 255]),
+            ("{pop} settransfer", [0x33, 0x99, 0x66, 255]),
+            ("{1 exch sub} settransfer", [0xcc, 0x66, 0x99, 255]),
+        ] {
+            assert_eq!(shown(set), want, "{set}");
+        }
+    });
+}
+
 /// Only a halftone dictionary has functions for spot inks, so the tints of one stay. Those of a process ink
 /// go through the function of that ink.
 #[test]
@@ -121,7 +164,8 @@ fn masks_go_through_no_function() {
 
 /// A file can set functions for its whole page, for the press it was made for or to print as a negative. Its
 /// images keep their colors then, as its other art does: when the first art that the functions paint isn't
-/// an image.
+/// an image. `erasepage` paints the whole page, whatever the clip is. A mesh that is left out because it is
+/// too large counts as painted.
 #[test]
 fn an_image_keeps_its_colors_under_the_functions_of_the_page() {
     let negative = "{1 exch sub} settransfer 1 0 0 setrgbcolor";
@@ -134,6 +178,10 @@ fn an_image_keeps_its_colors_under_the_functions_of_the_page() {
         MESH,
         "gsave 80 10 scale 8 1 true [8 0 0 1 0 0] <f0> imagemask grestore",
         "erasepage",
+        "gsave newpath clip erasepage grestore",
+        "gsave 900 900 10 10 rectclip erasepage grestore",
+        &format!("{LARGE_MESH} shfill"),
+        &format!("gsave {} grestore", large_mesh_mask()),
     ] {
         let r = read(&format!("{negative} {first} {}", gray_image(DATA)));
         assert_eq!(grays(&r), SAMPLES, "{first}");
@@ -141,6 +189,39 @@ fn an_image_keeps_its_colors_under_the_functions_of_the_page() {
     // Functions set for one image under them are its own.
     let r = read(&format!("{{}} settransfer 0 0 5 5 rectfill gsave {negative} {} grestore", gray_image(DATA)));
     assert_eq!(grays(&r), INVERTED);
+}
+
+/// The procedures that an image reads its data from, and its mask's, run before the image paints, so what they
+/// paint comes before it.
+#[test]
+fn art_that_the_data_of_an_image_paints_comes_before_the_image() {
+    let gives = |data: &str| format!("{{<{data}>}}");
+    let paints = |data: &str| format!("{{gsave 0 0 5 5 rectfill grestore <{data}>}}");
+    let negative = "{1 exch sub} settransfer";
+    for (source, want) in [(gives(DATA), INVERTED), (paints(DATA), SAMPLES)] {
+        let r = read(&format!("{negative} {}", gray_image_from(&source)));
+        assert_eq!(grays(&r), want, "{source}: {:?}", r.warnings);
+    }
+
+    // The data of an image with a mask: by sample and by row, the mask's first, and from sources of their own.
+    let inverted = [[255, 255, 255, 255], [0xbf, 0xbf, 0xbf, 255]];
+    let as_stored = [[0, 0, 0, 255], [0x40, 0x40, 0x40, 255]];
+    for (interleave, image, mask, want) in [
+        (1, gives("00000040"), gives("00"), inverted),
+        (1, paints("00000040"), gives("00"), as_stored),
+        (2, gives("000040"), gives("00"), inverted),
+        (2, paints("000040"), gives("00"), as_stored),
+        (3, gives("0040"), gives("00"), inverted),
+        (3, paints("0040"), gives("00"), as_stored),
+        (3, gives("0040"), paints("00"), as_stored),
+    ] {
+        let r = read(&format!(
+            "{negative} 20 10 scale << /ImageType 3 /InterleaveType {interleave} /DataDict {} /MaskDict {} >> image",
+            image_dict_from(8, &image),
+            image_dict_from(1, &mask)
+        ));
+        assert_eq!(pixels(&r, 2, 1), want, "InterleaveType {interleave}, {image}, {mask}");
+    }
 }
 
 /// What paints nothing isn't the first art that the functions paint: an image in the ink None or with clear
@@ -167,6 +248,7 @@ fn what_paints_nothing_is_not_the_first_art_under_the_functions() {
         (format!("gsave {clip} 0 0 5 5 rectfill grestore"), INVERTED),
         (format!("gsave {clip} /Helvetica findfont 9 scalefont setfont 0 0 moveto (a) show grestore"), INVERTED),
         (format!("gsave {clip} {MESH} grestore"), INVERTED),
+        (format!("gsave {clip} {} grestore", large_mesh_mask()), INVERTED),
         (format!("gsave {clip} {} grestore 0 0 5 5 rectfill", gray_image(DATA)), SAMPLES),
         ("gsave 2 2 10 10 rectclip 0 0 5 5 rectfill grestore".into(), SAMPLES),
         ("gsave nulldevice erasepage grestore".into(), INVERTED),

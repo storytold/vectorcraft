@@ -1,8 +1,8 @@
 use super::filters::{Cost, Filter, Predictor, Stream, decode, decode_into, encoded_len, fax_settings, io};
-use super::pixels::{ImageColors, Pixels, Plates, Spec, by_rows, by_samples, ink_amount, masked, source};
+use super::pixels::{ImageColors, Pixels, Plates, Samples, Spec, by_rows, by_samples, ink_amount, masked, source};
 use super::{
     Affine, Color, ColorCounts, DictRef, ImageBlob, ImageObject, Inks, Interp, Key, Lexer, Node, NodeId, NodeKind, Obj, Op, OpacityMask, Paint,
-    PsError, Rc, RefCell, Res, Shared, Space, find, matrix_of, paint_bytes, process, ps_err,
+    PsError, Rc, RefCell, Res, Shared, Space, Tones, find, matrix_of, paint_bytes, process, ps_err,
 };
 use crate::import::graphics::spot_bytes;
 use kurbo::{Rect, Shape};
@@ -873,8 +873,8 @@ impl Interp<'_> {
         Ok(Some(rows.kept))
     }
 
-    /// Leave out image `s` (too large to read), skipping its data: `None`, the image it gives.
-    fn leave_out(&mut self, s: &Spec) -> Res<Option<Pixels>> {
+    /// Leave out image `s` (too large to read), skipping its data: `None`, what it gives.
+    fn leave_out<T>(&mut self, s: &Spec) -> Res<Option<T>> {
         self.out.warn(TOO_LARGE);
         self.out.leave_out();
         let n = if s.stencil.is_some() { 1 } else { s.space.n() };
@@ -1062,7 +1062,8 @@ impl Interp<'_> {
         (stencil.space, stencil.tones) = (Space::Gray, None);
         let n = image.space.n();
         // Interleaved data is read into this decoder's own buffers, split into the two images'
-        // samples: each one's stop counting once it is decoded (its pixels still count).
+        // samples: the image's stop counting once they are read from there, the mask's once both
+        // are decoded (the pixels still count).
         let mut charged = (0, 0);
         if interleave != 3.0 {
             let src = image.sources.first().cloned().ok_or(PsError::Ps("undefined", "DataSource".into()))?;
@@ -1091,19 +1092,12 @@ impl Interp<'_> {
             stencil.sources = vec![Source::Str(pixels)];
             image.sources = vec![Source::Str(samples)];
         }
-        let decoded = self.decode_image(image);
+        let samples = self.read_image(image);
         self.unalloc(charged.1);
-        let decoded = match decoded {
-            Ok(Some(img)) => match self.decode_image(stencil) {
-                Ok(m) => Ok(Some((img, m))),
-                Err(e) => {
-                    // The image goes with its mask: its pixels stop counting too.
-                    self.unalloc(img.bytes());
-                    Err(e)
-                }
-            },
+        let decoded = match samples {
+            Ok(Some(samples)) => self.masked_pixels(samples, stencil).map(Some),
             // The mask's own data (`InterleaveType` 3) is skipped with the image's.
-            Ok(None) => self.leave_out(&stencil).map(|_| None),
+            Ok(None) => self.leave_out(&stencil),
             Err(e) => Err(e),
         };
         self.unalloc(charged.0);
@@ -1135,6 +1129,16 @@ impl Interp<'_> {
         }
         self.unalloc(mask_bytes);
         Ok(Some(img))
+    }
+
+    /// The pixels of an image whose samples are read, and those of its `mask`, unless that is too large to
+    /// read. The mask's data is read before the image's colors are made, as its procedures can paint other art
+    /// too ([`Tones::for_images`]). Nothing stays counted when one of them fails.
+    fn masked_pixels(&mut self, image: Samples, mask: Spec) -> Res<(Pixels, Option<Pixels>)> {
+        let mask = self.read_image(mask).inspect_err(|_| self.unalloc(image.bytes))?;
+        let image = self.image_pixels(image).inspect_err(|_| self.unalloc(mask.as_ref().map_or(0, |mask| mask.bytes)))?;
+        let mask = mask.map(|mask| self.image_pixels(mask)).transpose().inspect_err(|_| self.unalloc(image.bytes()))?;
+        Ok((image, mask))
     }
 
     /// Whether `image`, whose data `src` interleaves with its mask's, is left out before any of it
@@ -1272,22 +1276,29 @@ impl Interp<'_> {
     /// The image's pixels and any CMYK or DeviceN ink amounts, in rows from the first one read.
     /// The returned buffers still count against the program's memory limit.
     fn decode_image(&mut self, s: Spec) -> Res<Option<Pixels>> {
-        let mut held = 0;
-        let img = self.decode_holding(s, &mut held);
-        self.unalloc(held);
-        img
+        let samples = self.read_image(s)?;
+        samples.map(|samples| self.image_pixels(samples)).transpose()
     }
 
-    /// [`Self::decode_image`], with the bytes counted for buffers that are dropped when it returns,
-    /// also when it fails, in `held`.
-    fn decode_holding(&mut self, mut s: Spec, held: &mut usize) -> Res<Option<Pixels>> {
+    /// The image's samples, read from its data sources: `None` when it is left out. They still count
+    /// against the program's memory limit ([`Samples::bytes`]).
+    fn read_image(&mut self, s: Spec) -> Res<Option<Samples>> {
+        let mut held = 0;
+        let samples = self.read_holding(s, &mut held);
+        if !matches!(samples, Ok(Some(_))) {
+            self.unalloc(held);
+        }
+        samples
+    }
+
+    /// [`Self::read_image`], with the bytes counted for the samples, also when it fails, in `held`.
+    fn read_holding(&mut self, mut s: Spec, held: &mut usize) -> Res<Option<Samples>> {
         if !DEPTHS.contains(&s.bpc) {
             return ps_err("rangecheck", "BitsPerComponent");
         }
         // An image of more pixels than the cap is read at a lower resolution: every `step`th
         // sample of every `step`th row (the middle one of each `step` × `step` block).
         let step = reduction(s.w, s.h);
-        let (ow, oh) = (s.w.div_ceil(step), s.h.div_ceil(step));
         let n = if s.stencil.is_some() { 1 } else { s.space.n() };
         let bpc = usize::from(s.bpc);
         // A reduced image compressed last with Flate or LZW keeps only the rows it reads, as they
@@ -1339,11 +1350,8 @@ impl Interp<'_> {
         // The sample planes (or the rows kept) are this decoder's own and live only while the
         // image is decoded: they stop counting once it is (the pixels made from them still
         // count). What the data source procedures allocate is the program's and stays counted.
-        let (planes, plane_bytes) = match streamed {
-            Some(rows) => {
-                let kept = rows.len();
-                (vec![rows], kept)
-            }
+        let planes = match streamed {
+            Some(rows) => vec![rows],
             None => {
                 // More samples than the reader holds: a reduced image is left out (its data
                 // skipped), while one within the pixel cap whose samples are still too much data
@@ -1362,9 +1370,28 @@ impl Interp<'_> {
                 for p in &mut planes {
                     self.pad(p, row * s.h);
                 }
-                (planes, plane_bytes)
+                planes
             }
         };
+        // Strings given as the data aren't needed any more.
+        s.sources.clear();
+        Ok(Some(Samples { image: s, planes, bytes: *held, rows_kept, row, n, bpc, space, as_declared }))
+    }
+
+    /// The pixels made of `samples`, which stop counting. The returned buffers still count.
+    fn image_pixels(&mut self, samples: Samples) -> Res<Pixels> {
+        let mut held = samples.bytes;
+        let img = self.pixels_holding(samples, &mut held);
+        self.unalloc(held);
+        img
+    }
+
+    /// [`Self::image_pixels`], with the bytes counted for buffers that are dropped when it returns,
+    /// also when it fails, in `held`.
+    fn pixels_holding(&mut self, samples: Samples, held: &mut usize) -> Res<Pixels> {
+        let Samples { image: mut s, planes, bytes, rows_kept, row, n, bpc, space, as_declared } = samples;
+        let step = reduction(s.w, s.h);
+        let (ow, oh) = (s.w.div_ceil(step), s.h.div_ceil(step));
         // An image mask comes in as a grayscale image of what it paints (black, the rest white).
         // The art it becomes counts the memory of its copy of the paint, when it becomes any.
         let paint = s.stencil.map(|_| self.g.paint.clone());
@@ -1388,8 +1415,10 @@ impl Interp<'_> {
                 _ => (u32::from(plane.get(byte).copied().unwrap_or(0)) >> (8 - bpc - bit % 8)) & ((1 << bpc) - 1),
             }
         };
+        // All of the image's data is read: what its procedures painted comes before the image.
+        let tones = s.tones.take().filter(Tones::for_images);
         // The Decode array is for the components of the image's color space.
-        let mut colors = ImageColors::new(space, bpc, as_declared.then_some(s.decode.as_slice()), s.tones.take());
+        let mut colors = ImageColors::new(space, bpc, as_declared.then_some(s.decode.as_slice()), tones);
         if s.stencil.is_none() {
             self.keep_inks(&mut colors, (ow, oh), held)?;
         }
@@ -1417,11 +1446,11 @@ impl Interp<'_> {
         let ink = if colors.one_ink { Some(self.paint_of(&colors.space, &[1.0])?) } else { None };
         let ImageColors { space, inks, plates, .. } = colors;
         // The pixels are the image's from here: they still count.
-        *held = plane_bytes;
+        *held = bytes;
         // The reduced samples cover the image's area: image space scaled to them.
         let reduced = Affine::scale_non_uniform(ow as f64 / s.w as f64, oh as f64 / s.h as f64);
         let (matrix, interpolate) = (reduced * s.matrix, s.interpolate);
-        Ok(Some(Pixels {
+        Ok(Pixels {
             w: ow as u32,
             h: oh as u32,
             rgba,
@@ -1436,7 +1465,7 @@ impl Interp<'_> {
             fine_mask: None,
             interpolate,
             mask_interpolate: interpolate,
-        }))
+        })
     }
 
     /// Make room in `colors` for the ink amounts of an image of `w` × `h` pixels in CMYK or in a DeviceN
@@ -1459,7 +1488,7 @@ impl Interp<'_> {
     /// What a pixel whose samples are `raw` shows, in RGB. Its ink amounts join those `colors` keeps.
     /// Plates that the colors don't agree with are dropped, and no longer counted in `held`.
     fn shown_pixel(&mut self, colors: &mut ImageColors, raw: &[u32], held: &mut usize) -> Res<[u8; 3]> {
-        if colors.as_stored {
+        if colors.as_stored && colors.tones.is_none() {
             return Ok(match *raw {
                 [r, g, b] => [r as u8, g as u8, b as u8],
                 _ => [raw.first().copied().unwrap_or(0) as u8; 3],
@@ -1479,6 +1508,9 @@ impl Interp<'_> {
         }
         let shown = if colors.one_ink {
             [255 - ink_amount(colors.comps.first().copied().unwrap_or(0.0)); 3]
+        } else if colors.as_stored {
+            // The functions give numbers of the space the samples are in, which aren't converted either.
+            colors.as_sample()
         } else {
             let color = self.sample_color(&colors.space, &colors.comps)?;
             *held -= self.drop_unmixed(&mut colors.plates, color, &colors.comps);
@@ -1684,13 +1716,15 @@ impl Interp<'_> {
     }
 
     /// The `w` × `h` CMYK image of the ink amounts `inks`. When it can't be made, the amounts no longer count
-    /// and a warning says that the image loses its inks.
+    /// and a warning says that the image loses its inks. It has the RGB of its pixels alone then, so the color
+    /// settings that gave it are noted, as [`shown_sample`] does for an image that keeps no inks.
     fn cmyk_image(&mut self, inks: Vec<u8>, w: u32, h: u32) -> Option<ImageBlob> {
         let bytes = inks.len();
         let blob = Inks::new(w, h, inks).and_then(|i| i.into_cmyk_tiff(None, None));
         if blob.is_none() {
             self.unalloc(bytes);
             self.out.warn(LOST_CMYK);
+            cmyk_source(None);
         }
         blob
     }

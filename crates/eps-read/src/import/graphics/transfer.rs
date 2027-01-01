@@ -50,6 +50,14 @@ pub(crate) struct Tones {
     given: HashMap<(usize, u64), f64>,
 }
 
+impl Tones {
+    /// Are its functions for images still ([`Transfer::for_images`])? The procedures an image reads its data
+    /// from can paint other art before the image paints.
+    pub(crate) fn for_images(&self) -> bool {
+        self.transfer.for_images()
+    }
+}
+
 /// Which of [`Transfer::functions`] component `i` of a color in `space` goes through, and whether the
 /// component is an amount of ink. `None` for a spot ink: only a halftone dictionary has functions for
 /// those (PLRM 3rd ed., §7.3).
@@ -84,6 +92,13 @@ impl Interp<'_> {
         self.note_painted(false, area)
     }
 
+    /// Note that the whole page is painted, as `erasepage` does whatever the clip is.
+    pub(super) fn note_erased_page(&self) {
+        if self.awaits_first_art() {
+            self.note_first(false);
+        }
+    }
+
     /// Note that an `image` or other art is painted within `area`, unless the bounds of the clips leave
     /// none of it.
     fn note_painted(&mut self, image: bool, mut area: Rect) -> Res {
@@ -95,10 +110,17 @@ impl Interp<'_> {
             self.spend_elements(path.elements().len())?;
             area = area.intersect(path.bounding_box());
         }
-        if let Some(transfer) = self.g.transfer.as_ref().filter(|_| !area.is_zero_area()) {
-            transfer.image_first.set(Some(image));
+        if !area.is_zero_area() {
+            self.note_first(image);
         }
         Ok(())
+    }
+
+    /// Note whether the first art that the functions in force paint is an `image`.
+    fn note_first(&self, image: bool) {
+        if let Some(transfer) = &self.g.transfer {
+            transfer.image_first.set(Some(image));
+        }
     }
 
     /// `settransfer`, or `setcolortransfer` when `op` is that.
@@ -127,8 +149,9 @@ impl Interp<'_> {
         functions.into_iter().skip(first).try_for_each(|f| self.push(f))
     }
 
-    /// The transfer functions for an image that is read now, when there are any for images.
-    /// [`Self::note_image`] notes the image once it paints.
+    /// The transfer functions for an image that is read now, when there are any for images. Its data isn't read
+    /// yet: [`Tones::for_images`] says whether they still are once it is. [`Self::note_image`] notes the image
+    /// once it paints.
     pub(crate) fn image_tones(&self) -> Option<Tones> {
         let transfer = self.g.transfer.as_ref().filter(|transfer| !self.g.null && transfer.for_images())?;
         Some(Tones { transfer: transfer.clone(), given: HashMap::new() })

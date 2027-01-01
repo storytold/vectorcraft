@@ -1912,6 +1912,8 @@ fn an_image_that_fails_stops_counting_its_buffers() {
             "[/DeviceN [/A /B] /DeviceGray {{ bad {{ stop }} if pop }}] setcolorspace /bad true def \
              << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1 0 1] /ImageMatrix {M} /DataSource <c0> >> image"
         ),
+        // The same once the samples of the image's mask are counted too.
+        format!("[/DeviceN [/A /B] /DeviceGray {{ bad {{ stop }} if pop }}] setcolorspace /bad true def {}", masked(3, "<c0>", "<00>")),
         // The same once the image's ink amounts are counted too: no ink at all fails, each ink alone
         // doesn't.
         format!(
@@ -2332,29 +2334,37 @@ fn a_devicen_image_stays_rgb_when_its_temporary_planes_do_not_fit() {
     assert_eq!(with_plates - rgb_only, 2 * PIXELS + super::graphics::spot_bytes("S"));
 }
 
-/// A CMYK image falls back to RGB when its inks exceed the import memory or raster size limit.
+/// A CMYK image falls back to RGB when its inks exceed the import memory or raster size limit. The color
+/// settings that the RGB comes from are noted then, and aren't for an image that keeps its inks.
 #[test]
 fn a_cmyk_image_stays_rgb_when_its_ink_amounts_do_not_fit() {
+    use vectorcraft_doc::source_icc::{InkSource, watch_inks};
+
     const SIDE: u32 = 512;
     const PIXELS: usize = SIDE as usize * SIDE as usize;
     let left = 6 * PIXELS;
+    let through_settings = |noted: Option<InkSource>| noted.is_some_and(|inks| inks.settings().is_some());
     for (space, components) in [("[/Indexed /DeviceCMYK 1 <0a141e2800667f08>]", 1), ("/DeviceCMYK", 4)] {
         let program = devicen_image(space, components, (SIDE, SIDE), "", "55").replace("/BitsPerComponent 8", "/BitsPerComponent 1");
-        let (with_inks, image, warnings) = run_with_memory(&program, MEMORY_LIMIT);
+        let ((with_inks, image, warnings), noted) = watch_inks(|| run_with_memory(&program, MEMORY_LIMIT));
         assert!(image.is_cmyk() && warnings.is_empty(), "{space}: {warnings:?}");
+        assert!(noted.is_none(), "{space}: {noted:?}");
 
-        let (rgb_only, image, warnings) = run_with_memory(&program, left);
+        let ((rgb_only, image, warnings), noted) = watch_inks(|| run_with_memory(&program, left));
         assert_eq!(image.mime, "image/png", "{space}");
         assert_eq!(warnings, [LOST_CMYK], "{space}");
+        assert!(through_settings(noted), "{space}");
         // Decoding holds 4 RGBA bytes per pixel and one sample bit per component.
         let samples = PIXELS * components / 8;
         assert!(rgb_only + samples <= left && with_inks + samples > left, "{space}");
         assert_eq!(with_inks - rgb_only, 4 * PIXELS, "{space}");
 
         let raster_limit = 4 * (PIXELS as u64 - 1);
-        let (rgb_only, image, warnings) = vectorcraft_doc::with_max_raster_alloc(raster_limit, || run_with_memory(&program, MEMORY_LIMIT));
+        let ((rgb_only, image, warnings), noted) =
+            watch_inks(|| vectorcraft_doc::with_max_raster_alloc(raster_limit, || run_with_memory(&program, MEMORY_LIMIT)));
         assert_eq!(image.mime, "image/png", "{space} at the raster limit");
         assert_eq!(warnings, [LOST_CMYK], "{space} at the raster limit");
+        assert!(through_settings(noted), "{space} at the raster limit");
         assert_eq!(with_inks - rgb_only, 4 * PIXELS, "{space} at the raster limit");
     }
 }

@@ -131,7 +131,8 @@ impl Interp<'_> {
         let function = get("Function");
         let meshes = if kind == 1.0 { self.function_mesh(sh, &space, m)? } else { self.patch_mesh(sh, kind, &space, function.as_ref(), m)? };
         let Some(meshes) = meshes else {
-            self.note_art(self.out.frame)?;
+            // How far it reaches isn't known: all of what it is seen through counts.
+            self.note_art(mask_area.unwrap_or(self.out.frame))?;
             self.out.warn(TOO_MANY_PATCHES);
             return Ok(None);
         };

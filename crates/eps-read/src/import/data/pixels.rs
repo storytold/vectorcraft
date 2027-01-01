@@ -33,6 +33,28 @@ impl Spec {
     }
 }
 
+/// The samples of an image, read from its sources. Its pixels aren't made yet.
+pub(super) struct Samples {
+    /// The image, without its sources.
+    pub(super) image: Spec,
+    /// The data of each source.
+    pub(super) planes: Vec<Vec<u8>>,
+    /// The bytes counted for the planes.
+    pub(super) bytes: usize,
+    /// Do the planes have only the rows that an image read at a lower resolution takes?
+    pub(super) rows_kept: bool,
+    /// The bytes a row takes in a plane.
+    pub(super) row: usize,
+    /// The samples of a pixel.
+    pub(super) n: usize,
+    /// The bits of a sample.
+    pub(super) bpc: usize,
+    /// The space the samples are in: a JPEG's own when its channels aren't the components of the image's.
+    pub(super) space: Space,
+    /// Are they in the image's own space, which its Decode array is for?
+    pub(super) as_declared: bool,
+}
+
 /// Data of an ImageType 3 interleaved by row, split into the mask's and the image's: the one
 /// with fewer rows gives one row before each run of the other's (`(row bytes, rows)` each).
 pub(super) fn by_rows(raw: &[u8], (mrow, mh): (usize, usize), (drow, dh): (usize, usize)) -> (Vec<u8>, Vec<u8>) {
@@ -95,7 +117,8 @@ pub(super) struct ImageColors {
     decode: Vec<f64>,
     /// The greatest value a sample can have.
     max: f64,
-    /// Do 8-bit gray or RGB samples show as they are?
+    /// Are the samples 8-bit amounts of gray or RGB, which show with no color conversion: as they are, or as
+    /// the transfer functions change them ([`Self::as_sample`])?
     pub(super) as_stored: bool,
     /// Are the colors tints of one ink? Its pixels are gray then: white without ink, black in all of it.
     pub(super) one_ink: bool,
@@ -123,7 +146,7 @@ impl ImageColors {
             None => [0.0, 1.0].repeat(samples),
         };
         let whole = decode.iter().zip([0.0, 1.0].iter().cycle()).all(|(value, all)| value == all);
-        let as_stored = matches!(space, Space::Gray | Space::Rgb) && bits == 8 && whole && tones.is_none();
+        let as_stored = matches!(space, Space::Gray | Space::Rgb) && bits == 8 && whole;
         let (space, table) = match space {
             Space::Indexed { base, table, hival } => (base, Some((table, hival))),
             space => (Rc::new(space), None),
@@ -145,6 +168,14 @@ impl ImageColors {
                 self.comps.iter_mut().enumerate().for_each(|(c, slot)| *slot = value(c));
                 Ok(())
             }
+        }
+    }
+
+    /// The color read last as 8-bit gray or RGB samples have it, in the same numbers of the space.
+    pub(super) fn as_sample(&self) -> [u8; 3] {
+        match *self.comps.as_slice() {
+            [r, g, b] => [r, g, b].map(ink_amount),
+            _ => [ink_amount(self.comps.first().copied().unwrap_or(0.0)); 3],
         }
     }
 
@@ -220,7 +251,7 @@ impl Pixels {
     }
 }
 
-/// The 8-bit amount stored for a decoded tint.
+/// The 8-bit amount stored for a decoded tint, or for another component of a color.
 pub(super) fn ink_amount(tint: f64) -> u8 {
     (tint.clamp(0.0, 1.0) * 255.0).round() as u8
 }

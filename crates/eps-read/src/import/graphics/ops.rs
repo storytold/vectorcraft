@@ -339,8 +339,8 @@ impl Interp<'_> {
             }
             ShowPage => return Err(PsError::Quit),
             CopyPage => {}
-            // It paints the page white through the transfer functions (PLRM 3rd ed., `erasepage`).
-            ErasePage => self.note_art(self.out.frame)?,
+            // It paints the page white through the transfer functions, outside the clip too (PLRM 3rd ed., `erasepage`).
+            ErasePage => self.note_erased_page(),
             Matrix => self.push(matrix_obj(Affine::IDENTITY))?,
             IdentMatrix | DefaultMatrix => {
                 let items = self.pop_array()?;

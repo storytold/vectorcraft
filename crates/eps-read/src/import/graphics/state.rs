@@ -153,7 +153,7 @@ pub(crate) struct GState {
     /// The clips `clipsave` saved, for `cliprestore`.
     pub saved_clips: Vec<Rc<[Arc<Clip>]>>,
     pub overprint: bool,
-    /// The transfer functions set, unless they change nothing.
+    /// The transfer functions set last. `None` for the device's own.
     pub transfer: Option<Rc<Transfer>>,
     pub font: Option<DictRef>,
     /// `nulldevice`: painting draws nothing.
