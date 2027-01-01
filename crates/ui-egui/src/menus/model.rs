@@ -2353,7 +2353,7 @@ mod tests {
             ("original to edit", |app| app.session.active().is_some_and(|st| crate::place::selected_original_link(st).is_some())),
             ("traced image", image_trace::any_trace_selected),
             ("Live Paint group", |app| crate::dialogs::live_paint_gaps::can_open(app)),
-            ("edited envelope", |app| super::super::labels::flip_state(app, "object.envelope.editContents") == Some(true)),
+            ("edited envelope", |app| super::super::labels::action_state(app, "object.envelope.editContents") == Some(true)),
             ("type", |app| character::first_selected_text(app).is_some()),
             ("horizontal type", |app| crate::menus::checked(app, "type.orientation.horizontal", &json!({})) == Some(true)),
             ("Dynamic Text", |app| crate::menus::checked(app, "type.dynamicText", &json!({})) == Some(true)),

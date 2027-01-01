@@ -25,6 +25,7 @@ fn canvas_stops_measuring_only_for_visible_damage_that_needs_a_whole_frame() {
     use vectorcraft_doc::color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Effect};
 
+    let _view = crate::testing::DefaultProofView::new();
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 64, "height": 64})).unwrap();
     app.run("shape.rectangle", json!({"x": 52, "y": 30, "width": 4, "height": 4})).unwrap();
