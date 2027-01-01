@@ -1668,7 +1668,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resul
     let done = match id {
         "ui.links.relinkToFolder" if app.session.active().is_none() => Err(vectorcraft_engine::EngineError::NoDocument.to_string()),
         "ui.links.relinkToFolder" => acted(app, Act::RelinkToFolder, None),
-        "ui.links.goTo" => acted(app, Act::GoTo, p.get("id").and_then(Value::as_u64)),
+        "ui.links.goTo" => crate::menus::opt_id(p, "id").and_then(|id| acted(app, Act::GoTo, id)),
         "ui.links.update" => acted(app, Act::Update, None),
         "ui.links.embed" => {
             let cache = Arc::clone(&app.ui.links.cache);

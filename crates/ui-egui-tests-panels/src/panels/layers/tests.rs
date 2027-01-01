@@ -7,6 +7,25 @@ use craft::keymap::Chord;
 
 include!("../../../../ui-egui/src/tests/support/panels/layers/tests.rs");
 
+/// `ui.layersExpand` changes only the rows that `ids` names, and its `count` leaves out an id that the
+/// document does not have.
+#[test]
+fn layers_expand_changes_only_the_rows_it_is_given() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let [first, second] = ["First", "Second"].map(|name| app.run("layer.new", json!({"name": name})).unwrap()["id"].as_u64().unwrap());
+    app.run("ui.layersExpand", json!({"open": false})).unwrap();
+    for (params, count, open) in [
+        (json!({"ids": [first, 999_999]}), 1, [true, false]),
+        (json!({"ids": [first, second], "open": true}), 2, [true, true]),
+        (json!({"ids": [first], "open": false}), 1, [false, true]),
+    ] {
+        assert_eq!(app.run("ui.layersExpand", params.clone()), Ok(json!({"count": count})), "{params}");
+        let rows = &app.session.active().unwrap().layers_open;
+        assert_eq!([first, second].map(|id| rows.contains(NodeId(id))), open, "{params}");
+    }
+}
+
 /// Rows `layer.delete` refuses are refused without a question, and OK deletes nothing once another
 /// document is active.
 #[test]

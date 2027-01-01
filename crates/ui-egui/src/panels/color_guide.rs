@@ -629,7 +629,7 @@ fn drag_payload(tints: &[(usize, Paint)], spot: Option<(usize, usize)>, color: S
 /// `ui.colorGuideLimit {library}`: limit the panel's colours to a swatch library (an id or name),
 /// the document's swatches ("document"), or nothing (`""` or null). → {limitTo, name}
 pub(crate) fn set_limit(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    let key = match p.get("library").and_then(Value::as_str).unwrap_or_default() {
+    let key = match crate::menus::opt_text(p, "library")?.unwrap_or_default() {
         "" => String::new(),
         l => limit_key(app, l)?,
     };

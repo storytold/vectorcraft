@@ -630,8 +630,8 @@ pub fn printers(app: &mut VectorcraftApp) -> Value {
 
 /// `print.printerOptions`: the driver options of `printer` (default: the system's default printer).
 pub fn printer_options(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let name = opt_text(p, "printer")?.filter(|n| !n.is_empty()).map(str::to_string);
     let service = app.services.print.as_mut().ok_or("printing isn't available here")?;
-    let name = p.get("printer").and_then(Value::as_str).filter(|n| !n.is_empty()).map(str::to_string);
     let Some(name) = name.or_else(|| default_printer(service.as_mut())) else {
         return Ok(json!({ "printer": null, "options": [] }));
     };

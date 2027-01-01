@@ -1535,6 +1535,7 @@ impl ThumbSource<GraphicThumb> for GraphicPicture<'_> {
     }
 
     /// Decoded on the UI thread, which the store limits to a few decodes a pass.
+    // test-lint: allow ignored-key a `GraphicPicture` holds the thumbnail of the one graphic that its key names
     fn render(&self, _: &GraphicThumb, request: &ThumbRequest) -> ThumbRender {
         ThumbRender::Ready(thumbnail_image(self.png, request.side))
     }

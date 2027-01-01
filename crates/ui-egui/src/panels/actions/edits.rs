@@ -417,12 +417,12 @@ pub fn action_options(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
         },
     };
     // `cmd` and `shift` left out keep the modifiers of the action's key.
-    let flag = |k: &str, kept: bool| p.get(k).and_then(Value::as_bool).unwrap_or(kept);
+    let (cmd, shift) = (crate::menus::opt_bool(p, "cmd")?, crate::menus::opt_bool(p, "shift")?);
     let with_mods =
-        |k: FunctionKey| FunctionKey { cmd: flag("cmd", had.is_some_and(|h| h.cmd)), shift: flag("shift", had.is_some_and(|h| h.shift)), ..k };
+        |k: FunctionKey| FunctionKey { cmd: cmd.unwrap_or(had.is_some_and(|h| h.cmd)), shift: shift.unwrap_or(had.is_some_and(|h| h.shift)), ..k };
     let key = if p.get("key").is_some() {
         Some(FunctionKey::from_params(p)?.map(with_mods))
-    } else if p.get("cmd").is_some() || p.get("shift").is_some() {
+    } else if cmd.is_some() || shift.is_some() {
         had.map(|h| Some(with_mods(h)))
     } else {
         None

@@ -66,6 +66,7 @@ impl ThumbSource<PaneKey> for PaneSource {
         self.frame.revision
     }
 
+    // test-lint: allow ignored-key a `PaneSource` holds the frame of the one pane that its key names
     fn render(&self, _: &PaneKey, _: &ThumbRequest) -> ThumbRender {
         let f = &self.frame;
         let (doc, opts, display, cms, cache, (w, h), view) =

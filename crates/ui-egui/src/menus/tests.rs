@@ -31,6 +31,82 @@ fn ui_commands_refuse_an_optional_text_of_another_type() {
     assert!(app.any_dialog_open(), "the manager opened");
 }
 
+/// A command of a panel, a dialog or a window refuses an optional param of another type: no dialog opens, no window
+/// floats, and the document and the panels stay as they are. A null is a param left out, but Import and Export
+/// Workspace refuse a null path.
+#[test]
+fn panel_and_dialog_commands_refuse_a_param_of_another_type() {
+    use super::run::run_ui_command;
+    const AT: &str = "`at` must be [x, y] numbers";
+    const COLORS: &str = "`colors` must be a count of at least 1 or a list of colors";
+    const INDEX: &str = "`index` must be a whole number of 0 or more";
+    const LINK: &str = "`id` must be a whole number of 0 or more";
+    const NAME: &str = "`name` must be a string";
+    const STROKE: &str = "`stroke` must be true or false";
+    const VIEW: &str = "`view` needs the `index` of its document";
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    app.run("file.new", json!({})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+    app.run("ui.docInfo.category", json!({"category": "objects"})).unwrap();
+    let state = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        let panels = (app.ui.doc_info.category.clone(), app.ui.color_guide_limit.clone(), st.layers_open.generation());
+        (st.history.undo.len(), app.any_dialog_open(), app.ui.floating.len(), crate::workspaces::names(&app.ui), panels)
+    };
+    let before = state(&app);
+    let ids = format!("`ids` must be an array of object ids, not [{id},\"a\"]");
+    for (command, params, refused) in [
+        ("window.arrange.floatInWindow", json!({"at": "10,10"}), AT),
+        ("window.arrange.floatInWindow", json!({"at": [10, null]}), AT),
+        ("window.arrange.floatInWindow", json!({"at": [1e300, 0]}), "`at` is out of range"),
+        ("window.arrange.floatInWindow", json!({"view": "1"}), VIEW),
+        ("window.arrange.floatInWindow", json!({"index": null, "view": 1}), VIEW),
+        ("window.arrange.consolidateAllWindows", json!({"view": 1}), VIEW),
+        ("window.workspace", json!({"name": 5}), NAME),
+        ("window.workspace.new", json!({"name": 5}), NAME),
+        ("window.workspace.delete", json!({"name": 5}), NAME),
+        ("window.workspace.rename", json!({"name": 5, "to": "A"}), NAME),
+        ("window.workspace.rename", json!({"name": "Essentials", "to": ["A"]}), "`to` must be a string"),
+        ("window.workspace.export", json!({"name": 5, "path": "no-such-folder/a.vcworkspace"}), NAME),
+        ("window.workspace.import", json!({"path": null}), "`path` must be a string"),
+        ("window.workspace.export", json!({"path": null}), "`path` must be a string"),
+        ("print.printerOptions", json!({"printer": 3}), "`printer` must be a string"),
+        ("attributes.openUrl", json!({"url": ["https://example.com"]}), "`url` must be a string"),
+        ("ui.colorGuideLimit", json!({"library": 5}), "`library` must be a string"),
+        ("docInfo.save", json!({"selectionOnly": "yes"}), "`selectionOnly` must be true or false"),
+        ("docInfo.save", json!({"category": 2}), "`category` must be a string"),
+        ("ui.docInfo.category", json!({"category": 2}), "`category` must be a string"),
+        ("ui.links.goTo", json!({"id": "7"}), LINK),
+        ("ui.links.goTo", json!({"id": 1.5}), LINK),
+        ("ui.recolorDialog", json!({"colors": "3"}), COLORS),
+        ("ui.recolorDialog", json!({"colors": 0}), COLORS),
+        ("ui.recolorDialog", json!({"colors": ["#ff0000", 5]}), "bad color 5"),
+        ("ui.recolorDialog", json!({"colors": ["#ff0000"], "group": "Reds"}), crate::dialogs::recolor::LIST_WITH_GROUP),
+        ("ui.recolorDialog", json!({"colors": [], "group": "Reds"}), crate::dialogs::recolor::LIST_WITH_GROUP),
+        ("ui.colorPicker", json!({"stroke": "yes"}), STROKE),
+        ("ui.colorPicker", json!({"stroke": 1, "color": "#ff0000"}), STROKE),
+        ("ui.svgFilterDialog", json!({"index": "0"}), INDEX),
+        ("effect.dialog", json!({"effect": "convertToShape.ellipse", "index": -1}), INDEX),
+        ("ui.widthPointEdit", json!({"id": id, "index": 0, "adjustAdjoining": 1}), "`adjustAdjoining` must be true or false"),
+        ("ui.layersExpand", json!({"open": "no"}), "`open` must be true or false"),
+        ("ui.layersExpand", json!({"ids": 7}), "`ids` must be an array of object ids, not 7"),
+        ("ui.layersExpand", json!({"ids": [id, "a"]}), ids.as_str()),
+        ("ui.perspectivePlane", json!({"plane": 1}), "`plane` must be a string"),
+    ] {
+        let given = run_ui_command(&mut app, command, &params);
+        assert_eq!(given.and_then(Result::err).as_deref(), Some(refused), "{command} {params}");
+        assert_eq!(state(&app), before, "{command} {params}");
+    }
+    for (command, params) in [
+        ("ui.docInfo.category", json!({"category": null})),
+        ("ui.layersExpand", json!({"ids": null, "open": null})),
+        ("window.arrange.floatInWindow", json!({"at": null})),
+    ] {
+        run_ui_command(&mut app, command, &params).unwrap().unwrap();
+    }
+    assert_eq!((app.ui.doc_info.category.as_str(), app.ui.floating.len()), ("", 1));
+}
+
 #[test]
 fn snapping_presets_apply_only_the_named_switches_and_track_custom_state() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());

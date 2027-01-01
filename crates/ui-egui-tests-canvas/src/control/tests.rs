@@ -508,6 +508,17 @@ fn requests_refuse_params_that_are_not_an_object() {
     assert_eq!(app.ui.image_trace_preview, !preview);
 }
 
+/// `app.export` refuses a `format` of another type, with and without a file to write.
+#[test]
+fn an_export_request_refuses_a_format_of_another_type() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    for params in [json!({"path": "no-such-folder/art.svg", "format": 5}), json!({"format": ["svg"]})] {
+        let r = input_request(&mut app, "app.export", params.clone());
+        assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!("`format` must be a string")), "{params}");
+    }
+}
+
 /// A request with a parameter that the command's description does not name is refused and changes nothing, for the app's own
 /// commands too. An empty object and null params run the command.
 #[test]

@@ -1973,9 +1973,9 @@ fn save_or_export(app: &mut VectorcraftApp, method: &str, p: &Value) -> Result<V
     if method == "app.save" {
         return app.run("file.save", p.clone());
     }
-    let s = |k: &str| p.get(k).and_then(Value::as_str);
-    match s("path") {
-        Some(path) => crate::io::export(app, s("format"), Some(path.to_string()), p),
+    let format = crate::menus::opt_text(p, "format")?;
+    match crate::menus::opt_text(p, "path")? {
+        Some(path) => crate::io::export(app, format, Some(path.to_string()), p),
         // No save dialog for an agent: the bytes come back, as in headless mode.
         None => app.run("document.export", p.clone()),
     }

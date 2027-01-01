@@ -5614,7 +5614,9 @@ plug-in's manifest defines the types of its parameters. The same types are read 
 (`textureImage: {path}`). A saved step that gives such a value to a key its command reads is an error too when it plays.
 
 Only the top level is checked, except for the export and save commands below: the keys of an object inside a value
-(`artboardLayout: {…}`) are the command's to read. Another exception is an effect's `params`: `effect.apply` (and `appearance.addEffect`) and `effect.setParams`
+(`artboardLayout: {…}`) are the command's to read. Another exception is `options` in `object.flattenTransparency`,
+`flattener.preview` and `flattener.presets.save`, which takes only the flattener's option keys: another key is refused
+with its path (`options.balnce`). A third is an effect's `params`: `effect.apply` (and `appearance.addEffect`) and `effect.setParams`
 check them against the effect's own entry in `effect.list`, its `defaults` and the keys its `params` text names. A key
 the effect doesn't take, or a value of another type than the effect reads (a string for a number, a number for a
 switch), is refused the same way:
@@ -5737,11 +5739,20 @@ The values of the app's own commands are not checked against their descriptions,
 `ui.graphicStyleOptions` (`name`),
 `ui.printPresetDialog` and `ui.pdfPresetDialog` (`name`, `preset`), `ui.printPresetsDialog`, `ui.pdfPresetsDialog`,
 `ui.flattenerPresetsDialog`, `ui.tracingPresetsDialog` and `ui.perspectivePresetsDialog` (`selected`),
-`ui.batchDialog` (`set`, `action`) and `file.exportSelection` (`multiple`). So do the
+`ui.batchDialog` (`set`, `action`), `file.exportSelection` (`multiple`), `window.arrange.floatInWindow` (`index`,
+`view`, `at`), `window.arrange.consolidateAllWindows` (`index`, `view`),
+`window.workspace`, `window.workspace.new`, `window.workspace.delete` and `window.workspace.export` (`name`),
+`window.workspace.rename` (`name`, `to`), `print.printerOptions` (`printer`), `attributes.openUrl` (`url`),
+`docInfo.save` (`selectionOnly`, `category`), `ui.docInfo.category` (`category`), `ui.links.goTo` (`id`),
+`ui.colorGuideLimit` (`library`), `ui.recolorDialog` (`colors`, and each color in it), `ui.colorPicker` (`stroke`),
+`effect.dialog` and `ui.svgFilterDialog` (`index`), `ui.widthPointEdit` (`adjustAdjoining`), `ui.action.new` and
+`ui.action.options` (`cmd`, `shift`), `ui.layersExpand` (`ids`, `open`) and `ui.perspectivePlane` (`plane`). So does
+`app.export` for its `format`, and so do the
 control channel's `ui.key`, `ui.move`, `ui.wheel`, `ui.click`, `ui.drag`, `ui.pointer`, `ui.resize`, `ui.screenshot`,
 `ui.render` and `ui.set` for their numbers, switches and `mods`, and the headless session's key, pointer and screenshot
 calls. Omitting a param or giving null keeps its default, with these exceptions: `ui.click`'s `count`, `ui.drag`'s
-`count` and `steps` and a pointer packet's or event's `backquote` refuse null, and a pointer event other than `leave`
+`count` and `steps`, the `path` of `window.workspace.import` and `window.workspace.export` and a pointer packet's or
+event's `backquote` refuse null, and a pointer event other than `leave`
 needs its `x` and `y`. A pointer event's `pressure`,
 `holdMs`, `tiltX`, `tiltY`, `rotation` and `wheel` must be numbers and its `space` must be `doc` or `screen`. The `mods`
 of a pointer packet or event take only `shift`, `alt`, `cmd`, `ctrl` and `space`, and those of `press_key` only the first
@@ -15435,7 +15446,8 @@ visible sublayer that is a template or prints differently from the layer, leaves
 sublayer is kept whole, with its settings.
 `preset` is `high`, `medium` (the default) or `low`; option keys (`balance` 0–100, `lineArtPpi`, `gradientPpi`,
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
-override it, at the top level or in `options`. With `antiAlias` off, as in `high`, the areas that become images get hard
+override it, at the top level or in `options`. A key that the command doesn't take is an error in both places, and
+nothing changes. With `antiAlias` off, as in `high`, the areas that become images get hard
 edges, but raster effects such as a Drop Shadow, a glow, a blur or a Feather, and images with partly transparent pixels or
 with an image as their opacity mask, keep their fades, also in the tiles of a pattern. A path or type that fades by an
 opacity mask still gets a hard edge. When a
@@ -17264,7 +17276,8 @@ above covers Perceptual gradients and gradients mixed around the hue wheel.
 
 `flattener.presets.list` lists the built-in presets (High, Medium and Low Resolution, `builtIn: true`) and the saved
 ones, each with its `options`. `flattener.presets.save {name?, newName?, preset?, …options}` creates or changes a saved
-preset (a change starts from the preset's own options; `newName` renames it; built-in presets can't change);
+preset (a change starts from the preset's own options; `newName` renames it; built-in presets can't change). Its options
+are the option keys of `object.flattenTransparency`, at the top level or in `options`, and any other key is an error.
 `flattener.presets.delete {name}` deletes one. `flattener.presets.export {names?, path?}` writes them as a
 `.vcflattener` JSON file (without `path` it returns `data`), and `flattener.presets.import {path? | data? |
 dataBase64?, replace?}` adds a file's presets (names in use get a number unless `replace`). Saved presets live with
@@ -22660,8 +22673,8 @@ rotation, artboard and Outline or Preview, makes it the current window and retur
 Each view has a tab of its own; while a document has more than one view, its tabs and windows show the view's number
 after the name ("Name:2"). It opens in a floating window when the view it came from is in one. With no document open
 it fails with "no document open". The Arrange commands treat each view as a window: `floatInWindow` and
-`consolidateAllWindows` take `view` beside `index` (the document's current view without it), and Tile and Cascade
-count views. `file.close` without an `index` closes the current view, and the document's last view closes the document;
+`consolidateAllWindows` take `view` beside `index` (the document's current view without it; a `view` without an `index`
+is an error), and Tile and Cascade count views. `file.close` without an `index` closes the current view, and the document's last view closes the document;
 with an `index` it closes the document and all its views. `window.nextDocument` and `window.previousDocument` step
 through the views in tab order and add `view` to their reply for a document with more than one view. `ui.inspect`
 reports `windows` (every window as `[document index, view number]`, in tab order), `currentWindow` and each pane's
