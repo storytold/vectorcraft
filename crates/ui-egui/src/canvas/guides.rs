@@ -73,7 +73,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, w
     let env = Env::of(ui);
     let Some((mut guides, selected, key)) = shown(app, st, env.tokens.tokens()) else { return };
     // The edits of a display-only control are none: the local copy is dropped.
-    let control = Guides::new("Ruler guides", super::canvas_id(win), Bind::bound(&mut guides)).selected_guides(&selected).interactive(false);
+    let control = Guides::new(tl!("Ruler guides"), super::canvas_id(win), Bind::bound(&mut guides)).selected_guides(&selected).interactive(false);
     match key {
         Some(key) => control.key_guide(key),
         None => control,

@@ -3785,6 +3785,20 @@ fn mask_art(n: &Node) -> &Arc<Node> {
     &n.extras().mask.as_deref().unwrap().art
 }
 
+#[test]
+fn counting_nested_shared_masks_includes_each_use_and_saturates() {
+    let nest = |inner: Node, level: u64| {
+        let mask = OpacityMask::new(inner, true);
+        let masked = |id: u64| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone()))));
+        Node::group(NodeId(10 * level), vec![masked(10 * level + 1), masked(10 * level + 2)])
+    };
+    let once = nest(plain_square(1), 1);
+    assert_eq!(once.count_with_masks(), 5);
+
+    let nested = (2..=70).fold(once, nest);
+    assert_eq!(nested.count_with_masks(), usize::MAX);
+}
+
 /// A linked mask shared by graph design art and regular art moves once and stays shared.
 #[test]
 fn graph_design_and_regular_art_share_a_transformed_linked_mask() {

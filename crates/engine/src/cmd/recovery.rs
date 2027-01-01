@@ -1355,7 +1355,7 @@ struct Meta {
 
 /// What a copy of document `st` says about it besides its content, for the restored document. What
 /// belongs to the copy itself stays empty: when it was written, the fonts its type was laid out in,
-/// its images and the files of the save for which it is kept.
+/// its images and the files of a save that it is kept for.
 fn details_of(st: &DocState) -> Meta {
     let native = matches!(st.format, "vectorcraft" | "template");
     let native_choice = |key: &str| st.save_options.get(key).and_then(Value::as_bool).filter(|_| native);
@@ -1386,6 +1386,7 @@ fn details_of(st: &DocState) -> Meta {
         svg_open_restored: st.svg_open_restored,
         svg_open_physical: st.svg_open_physical,
         svg_save_options: matches!(st.format, "svg" | "svgz").then(|| super::fileio::remembered_save_options(st)),
+        // Named once a save leaves the document without unsaved work.
         saved_files: Vec::new(),
     }
 }
@@ -1916,8 +1917,7 @@ fn jobs_skipping(
         // Read before the copy is laid out: the fonts may be read meanwhile.
         let before_installed_fonts = st.awaits_fonts();
         let save = fileio::job_for(s, st, plan)?;
-        // The images are filled in as the copy is written, and the saved files are named once a save leaves the
-        // document without unsaved work.
+        // The images are filled in as the copy is written.
         let meta = Meta { saved, unresolved_fonts: save.doc().unresolved_fonts.clone(), before_installed_fonts, ..details_of(st) };
         let hold = s.recovery.own.as_ref().and_then(|own| own.hold.as_ref()).map(Arc::downgrade);
         out.push(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone(), hold, slot, order });
