@@ -5160,15 +5160,24 @@ CSS palette export skips contour swatches.
 `paint.editGradient {kind: "freeform"}` places four or more colour points inside each selected
 object (coloured along the stops; `mode: "points"|"lines"` is the Draw toggle). `paint.freeform.get` lists the points
 (document coordinates), lines and the selected point; `paint.freeform.addPoint {at, color?, opacity?, spread?,
-line?, from?, lineIndex?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`, `connectPoints {from, to, line?}`,
+line?, from?, fromAt?, lineIndex?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`,
+`connectPoints {from, to, fromAt?, toAt?, line?}`,
 `splitLine {line, segment, t?}` and `selectPoint {index|null}` edit them (`index` defaults to the selected
 point; each edit is one undo step). After adding a point to several gradients with different point counts, an
 edit without `index` takes each gradient's newly added point. An explicit numeric index keeps its literal meaning.
 `connectPoints` extends the line ending or starting at `from` (else starts a line there) and selects `to`; with
 `line`, it extends that line at `from` instead (or starts a new line when `from` is not an end of the line), so
-another line at `from` stays as it is. `addPoint` with `line: true` joins the new point to `from`, or else to the selected point, on
-`lineIndex` when given, else on the line ending or starting there; without `from` or a selected point, `line: true` is an
-error (a saved step recorded before this check, with no `lineIndex`, adds the point without joining a line);
+another line at `from` stays as it is. `fromAt` and `toAt` give the endpoints of `connectPoints` in document
+coordinates, and must be given together: each edited gradient finds its own points there (so a type object with
+several runs, or a point added to several gradients, uses each gradient's own indices), preferring the given
+`from`/`to` index when points share the place. An error is returned when only one of them is given, when no point
+of a gradient lies at a given position, or when `line` is not a line of a gradient; a refused call changes no
+gradient and selects no point. The returned `line` is a line that changed. `addPoint` with `line: true` joins the
+new point to `from`, or else to the selected point, on
+`lineIndex` when given, else on the line ending or starting there; without `from`, `fromAt` or a selected point,
+`line: true` is an error (a saved step recorded before this check, with no `lineIndex`, adds the point without
+joining a line); `fromAt` gives the start point in document coordinates and each gradient finds its own point
+there, while a gradient without that point gets the new point unjoined;
 `lineIndex` extends that line only when the start point is one of its ends, else it starts a new line from the
 start point. A point already on another line is shared, and lines are never merged.
 `opacity` and `spread` take 0 to 1, or a percentage up to 100, and `t` takes 0 to 1. A number outside its range is

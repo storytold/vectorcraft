@@ -16,8 +16,8 @@ use craft_geom::{Point, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::LineHit;
 use vectorcraft_color::{Color, Freeform, FreeformMode, FreeformPoint};
-use vectorcraft_doc::NodeId;
 use vectorcraft_doc::hit::{HitOptions, hit_test_visible_skipping};
+use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::{Action, Cursor, Overlay, ToolContext, ToolKey};
 
@@ -381,6 +381,9 @@ struct AddJoin {
     /// The start point was added to several gradients at once, where its index can differ: the join
     /// leaves out `from` and `lineIndex` so each gradient finds its own start point.
     from_added: bool,
+    /// The join edits more than one gradient, where the start point can be at another index: an
+    /// existing start point is sent in document coordinates (`fromAt`) without `from`/`lineIndex`.
+    each: bool,
     /// The line to extend at the selected point (None: the engine picks the line there).
     line: Option<usize>,
     /// The line that continues after the new point joins it.
@@ -500,6 +503,25 @@ fn on_press_proxy(cx: &ToolContext, g: &Gesture, params: Value) -> Value {
 fn edits_each(cx: &ToolContext, id: NodeId) -> bool {
     let named = on_proxy(cx, id, None, json!({}));
     cx.freeform_point_added && named.get("ids").is_none() && named.get("typePath").is_none()
+}
+
+/// Whether a join or extension of the shown gradient edits more than one gradient: either the
+/// selected point was added to several gradients, or the edit targets whole type with several
+/// runs, whose points can be at other indices in each run. Indices are then omitted or the
+/// endpoints are given in document coordinates.
+fn joins_each(cx: &ToolContext, id: NodeId, item: Option<usize>) -> bool {
+    let named = on_proxy(cx, id, item, json!({}));
+    if named.get("typePath").is_some() {
+        return false;
+    }
+    if cx.freeform_point_added && named.get("ids").is_none() {
+        return true;
+    }
+    item.is_none()
+        && cx.doc.node(id).is_some_and(|n| match &n.kind {
+            NodeKind::Text(t) => t.proxy_styles().count() > 1,
+            _ => false,
+        })
 }
 
 /// `params` aimed at point `index` of the paint behind the active proxy, or with `added` at the selected point of each
@@ -636,7 +658,8 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, lines: &Lines, p: Point) ->
         Grab::Point(i) | Grab::Spread { index: i, .. } => cx.freeform_point == Some(i) && edits_each(cx, a.id),
         _ => false,
     };
-    let each = edits_each(cx, a.id);
+    let added_each = edits_each(cx, a.id);
+    let each = joins_each(cx, a.id, a.item);
     let mode = a.freeform.mode;
     let was_open = mode == FreeformMode::Lines && lines.open;
     // In Lines mode, a click on another existing point joins it to the open line: prepare the
@@ -682,7 +705,7 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, lines: &Lines, p: Point) ->
                 Some((next, points)) => (next, Some(points)),
                 None => (predicted, None),
             };
-            AddJoin { from, from_added: each, line, next, active }
+            AddJoin { from, from_added: added_each, each, line, next, active }
         }),
         _ => None,
     };
@@ -817,9 +840,9 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                 }
                 let mut params = json!({ "from": j.from, "to": j.to });
                 if j.each {
-                    // Each gradient the selected point was added to can have both points at
-                    // another index, and the active line at another line index: give the points
-                    // in document coordinates and let each gradient find its own line there.
+                    // Each edited gradient can have both points at another index, and the active
+                    // line at another line index: give the points in document coordinates and let
+                    // each gradient find its own line there.
                     params["fromAt"] = json!([g.points[j.from].at.x, g.points[j.from].at.y]);
                     params["toAt"] = json!([g.points[j.to].at.x, g.points[j.to].at.y]);
                 } else if let Some(l) = j.line {
@@ -867,7 +890,11 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
             // added to several gradients has another index in each: leave the indices out so each
             // gradient finds its own start point by the selection tag and its own line there.
             let mut params = json!({ "at": at, "line": true });
-            if !j.from_added {
+            if j.each && !j.from_added {
+                // The start point exists at another index in each gradient: find it by position.
+                let from = g.points[j.from].at;
+                params["fromAt"] = json!([from.x, from.y]);
+            } else if !j.from_added {
                 params["from"] = json!(j.from);
                 if let Some(l) = j.line {
                     params["lineIndex"] = json!(l);

@@ -819,11 +819,68 @@ fn the_gradient_tool_draws_lines_through_points_added_to_each_run_of_type() {
         }
     }
     let after = ramps(&s);
-    for (i, was) in before.into_iter().enumerate() {
+    for (i, &was) in before.iter().enumerate() {
         let f = &after[i];
         assert_eq!(f.points.len(), was + 3, "run {i} gets a point from each click");
         let want: Vec<usize> = (was..was + 3).collect();
         assert_eq!(f.lines.iter().filter(|l| **l == want).count(), 1, "run {i} has one line through its own three new points: {:?}", f.lines);
+    }
+    let click_at = |s: &mut Session, p: Point| {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
+        }
+    };
+    let find_art = |s: &Session| -> Point {
+        let shown = node(s, id).proxy_freeform(false, None).unwrap().0;
+        let b = node(s, id).geometric_bounds().unwrap();
+        for j in 0..15 {
+            for i in 0..15 {
+                let p = Point::new(b.x0 + b.width() * (0.04 + 0.92 * i as f64 / 14.0), b.y0 + b.height() * (0.04 + 0.92 * j as f64 / 14.0));
+                if shown.points.iter().any(|pt| pt.at.distance(p) <= 12.0) || shown.nearest_on_lines(p).is_some_and(|h| h.distance <= 15.0) {
+                    continue;
+                }
+                return p;
+            }
+        }
+        panic!("found no art click away from the points and lines");
+    };
+    // Close the open line by clicking off the art.
+    let b = node(&s, id).geometric_bounds().unwrap();
+    click_at(&mut s, Point::new(b.x0 - 40.0, b.y0 - 40.0));
+    // Click an existing point (the first run's last new point, at another index in the second
+    // run) and then the art: both runs join the new point to their own point.
+    let shown = node(&s, id).proxy_freeform(false, None).unwrap().0;
+    click_at(&mut s, shown.points[before[0] + 2].at);
+    let art = find_art(&s);
+    click_at(&mut s, art);
+    let after = ramps(&s);
+    for (i, &was) in before.iter().enumerate() {
+        let f = &after[i];
+        assert_eq!(f.points.len(), was + 4, "run {i} gets a point after continuing from an existing point");
+        assert_eq!(f.lines, vec![vec![was, was + 1, was + 2, was + 3]], "run {i} extends its own line from its own point: {:?}", f.lines);
+    }
+    // With the line open, join the added point to a shared existing point, then click the art:
+    // the join and the continuation reach each run at its own indices.
+    let shown = node(&s, id).proxy_freeform(false, None).unwrap().0;
+    click_at(&mut s, shown.points[1].at);
+    let after = ramps(&s);
+    for (i, &was) in before.iter().enumerate() {
+        let shared = if i == 0 { 1 } else { 0 };
+        assert_eq!(after[i].points.len(), was + 4, "joining existing points adds no point in run {i}");
+        assert_eq!(after[i].lines, vec![vec![was, was + 1, was + 2, was + 3, shared]], "run {i} joins the two existing points: {:?}", after[i].lines);
+    }
+    let art = find_art(&s);
+    click_at(&mut s, art);
+    let after = ramps(&s);
+    for (i, &was) in before.iter().enumerate() {
+        let shared = if i == 0 { 1 } else { 0 };
+        assert_eq!(after[i].points.len(), was + 5, "run {i} gets a point after the join");
+        assert_eq!(
+            after[i].lines,
+            vec![vec![was, was + 1, was + 2, was + 3, shared, was + 4]],
+            "run {i} continues its line after the join: {:?}",
+            after[i].lines
+        );
     }
 }
 
@@ -1014,6 +1071,57 @@ fn connect_points_link_existing_points_without_merging_lines() {
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(points(&s, id).lines, vec![vec![d, a, b, c], vec![b, e, f]]);
     assert_eq!(s.selected_freeform_point(), Some(f));
+}
+
+/// `connectPoints` refuses unpaired or missing endpoint positions and an out-of-range line, and
+/// changes nothing on refusal; a position pair connects the points at it.
+#[test]
+fn connect_points_positions_and_line_are_refused_when_they_do_not_match() {
+    let (mut s, id) = freeform_rect();
+    let start = points(&s, id);
+    let (a_at, b_at) = (start.points[0].at, start.points[1].at);
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": 0}));
+    let selected = s.selected_freeform_point();
+    let before = points(&s, id);
+    let bad = [
+        json!({"from": 0, "to": 1, "fromAt": [a_at.x, a_at.y]}),
+        json!({"from": 0, "to": 1, "toAt": [b_at.x, b_at.y]}),
+        json!({"from": 0, "to": 1, "fromAt": [9999.0, 9999.0], "toAt": [b_at.x, b_at.y]}),
+        json!({"from": 0, "to": 1, "fromAt": [a_at.x, a_at.y], "toAt": [9999.0, 9999.0]}),
+        json!({"from": 0, "to": 1, "line": 9}),
+        json!({"from": 0, "to": 1, "fromAt": [a_at.x, a_at.y], "toAt": [b_at.x, b_at.y], "line": 9}),
+    ];
+    for p in bad {
+        assert!(s.execute("paint.freeform.connectPoints", &p).is_err(), "{p}");
+        assert_eq!(points(&s, id), before, "{p}");
+        assert_eq!(s.selected_freeform_point(), selected, "{p}");
+    }
+    let p = json!({"from": 0, "to": 1, "fromAt": [a_at.x, a_at.y], "toAt": [b_at.x, b_at.y]});
+    assert_eq!(run(&mut s, "paint.freeform.connectPoints", p)["line"], json!(0));
+    assert_eq!(points(&s, id).lines, vec![vec![0, 1]]);
+    let after = points(&s, id);
+    let p = json!({"from": 0, "to": 1, "fromAt": [a_at.x, a_at.y], "toAt": [b_at.x, b_at.y], "line": 9});
+    assert!(s.execute("paint.freeform.connectPoints", &p).is_err());
+    assert_eq!(points(&s, id), after);
+}
+
+/// When points share a place, `connectPoints` with positions uses the given `from`/`to` index
+/// first instead of the lower point at that place.
+#[test]
+fn connect_points_positions_prefer_the_given_index_at_a_shared_place() {
+    let (mut s, id) = freeform_rect();
+    let add =
+        |s: &mut Session, x: f64, y: f64| -> usize { run(s, "paint.freeform.addPoint", json!({"at": [x, y]}))["index"].as_u64().unwrap() as usize };
+    let (a, b, c, d) = (add(&mut s, 150.0, 150.0), add(&mut s, 150.0, 150.0), add(&mut s, 170.0, 150.0), add(&mut s, 130.0, 150.0));
+    let f = points(&s, id);
+    let (shared, c_at, d_at) = (f.points[a].at, f.points[c].at, f.points[d].at);
+    assert_eq!(f.points[b].at, shared, "the two points share a place");
+    let p = json!({"from": b, "to": c, "fromAt": [shared.x, shared.y], "toAt": [c_at.x, c_at.y]});
+    assert_eq!(run(&mut s, "paint.freeform.connectPoints", p)["line"], json!(0));
+    assert_eq!(points(&s, id).lines, vec![vec![b, c]], "the given start index wins over the lower point");
+    let p = json!({"from": d, "to": b, "fromAt": [d_at.x, d_at.y], "toAt": [shared.x, shared.y]});
+    assert_eq!(run(&mut s, "paint.freeform.connectPoints", p)["line"], json!(1));
+    assert_eq!(points(&s, id).lines, vec![vec![b, c], vec![d, b]], "the given end index wins over the lower point");
 }
 
 /// `connectPoints` with an `id` that is not selected edits that object but selects no point on
@@ -1680,6 +1788,43 @@ fn a_fill_point_is_selected_while_the_stroke_row_is_active() {
     s.pointer(&PointerEvent::new(PointerKind::Drag, at.x, at.y), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
     assert_eq!(s.selected_freeform_point(), Some(p), "the dragged-out-and-back point is selected again");
+    // In Lines mode, two clicks on the art join the second new point to the first.
+    let (mut s, id) = prepare("lines");
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let f = points(&s, id);
+    let mut clicks = Vec::new();
+    'grid: for j in 0..9 {
+        for i in 0..9 {
+            let p = Point::new(105.0 + 90.0 * i as f64 / 8.0, 105.0 + 90.0 * j as f64 / 8.0);
+            if f.points.iter().any(|pt| pt.at.distance(p) <= 12.0) || clicks.iter().any(|q: &Point| q.distance(p) <= 15.0) {
+                continue;
+            }
+            clicks.push(p);
+            if clicks.len() == 2 {
+                break 'grid;
+            }
+        }
+    }
+    assert_eq!(clicks.len(), 2, "found two art clicks");
+    for at in &clicks {
+        click(&mut s, v, *at);
+    }
+    let f = points(&s, id);
+    let n = f.points.len();
+    assert!(f.lines.iter().any(|l| l.as_slice() == [n - 2, n - 1]), "the second new point is joined to the first: {:?}", f.lines);
+    // Two unjoined points clicked in Lines mode join and the clicked one is selected.
+    let (mut s, id) = prepare("lines");
+    let (a, b) = (add(&mut s, [130.0, 130.0]), add(&mut s, [170.0, 130.0]));
+    let f = points(&s, id);
+    assert!(f.lines.is_empty());
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let (a_at, b_at) = (f.points[a].at, f.points[b].at);
+    click(&mut s, v, a_at);
+    click(&mut s, v, b_at);
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
+    assert_eq!(s.selected_freeform_point(), Some(b), "the clicked point is selected after a join");
 }
 
 /// A command that selects a point on another line drops the active line, so the next click on the
