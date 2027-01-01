@@ -26,9 +26,10 @@ use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind};
 use vectorcraft_three_d::{Extrude, FaceMap, Facet, MapCell, MeshFace, PlanarFace, Revolve, SolidSurface, SurfaceKind, View};
 
+use super::layers::{self, SurfaceArt};
 use super::{
-    MAX_ELEMENTS, MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, NotMapped, SURFACE_TOLERANCE, SymbolArt, Unrolled, anchors, counterclockwise, lap, levels,
-    map_front, straight_pieces, takes_lap, triangle_map,
+    MAX_ELEMENTS, MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, NotMapped, SURFACE_TOLERANCE, SymbolArt, Unrolled, anchors, copies_paints,
+    counterclockwise, lap, map_front, outline, planned_levels, straight_pieces, takes_lap, triangle_map,
 };
 
 /// The effect parameter that holds the maps.
@@ -317,7 +318,23 @@ pub(crate) struct MapArt<'a> {
     pub(crate) shade: bool,
     /// Invisible Geometry: only the mapped art is drawn.
     pub(crate) invisible: bool,
+    /// Whether the pieces from the first one on that is not opaque go on layers over the faces
+    /// ([`layers::Plan`]). Off for a new map art.
+    pub(crate) layered: bool,
 }
+
+/// The art of a map on one numbered surface laid out flat.
+struct Flat {
+    pieces: Vec<Unrolled>,
+    plan: Option<layers::Plan>,
+    /// How many layers of the art on other surfaces lie below the layers of `plan`.
+    below: usize,
+    /// The edges between the cells of the surface ([`cell_edges`]), for the parts on layers.
+    edges: Option<CellEdges>,
+}
+
+/// The [`cell_edges`] of a solid's facets.
+type CellEdges = (lap::Edges, Vec<Option<usize>>);
 
 impl<'a> MapArt<'a> {
     /// The maps of 3D effect `id` with parameters `p`. `None` without a document, for an effect
@@ -330,6 +347,7 @@ impl<'a> MapArt<'a> {
             maps,
             shade: flag(MAP_SHADE),
             invisible: flag(MAP_INVISIBLE),
+            layered: false,
         })
     }
 
@@ -338,13 +356,14 @@ impl<'a> MapArt<'a> {
     }
 
     /// The mapped art that falls on each of `facets`, one solid's facets in drawing order, for an
-    /// object with id `id`: for each facet, the nodes to draw right after it. Only facets turned
+    /// object with id `id`: for each facet, the nodes to draw right after it, and the layers over all of
+    /// them when the art is [`layered`](Self::layered). Only facets turned
     /// toward the viewer carry art. `shade` gives a color as its facet shades it, for Shade
     /// Artwork. A map whose symbol is missing or fails to read draws nothing. The maps share
     /// a work limit for reading symbols. `None` when the art is past the drawing limits the maps
     /// of one object share, or the copies of its paints take `copies` past the object's allowance:
     /// the solid then draws without mapped art.
-    pub(crate) fn parts(
+    pub(crate) fn art_on(
         &self,
         id: NodeId,
         facets: &[Facet],
@@ -352,12 +371,16 @@ impl<'a> MapArt<'a> {
         shade: &dyn Fn(&Facet, Color) -> Color,
         budget: &mut MapBudget,
         copies: &mut usize,
-    ) -> Option<Vec<Vec<Arc<Node>>>> {
-        let mut out: Vec<Vec<Arc<Node>>> = vec![vec![]; facets.len()];
-        let mut flat: HashMap<usize, Vec<Unrolled>> = HashMap::new();
+    ) -> Option<SurfaceArt> {
+        // Without the facets drawn, the art on one shows through the art on a nearer one.
+        let carries = |f: &&Facet| !f.away && (f.cell.is_some() || f.end.is_some());
+        let layered =
+            self.layered && !(self.invisible && layers::overlapping(&facets.iter().filter(carries).map(outline).collect::<Vec<_>>()));
+        let mut out = SurfaceArt::on(facets.len());
+        let mut flat: HashMap<usize, Flat> = HashMap::new();
         let mut edges = None;
         let mut ends = HashMap::new();
-        for (index, (f, parts)) in facets.iter().zip(out.iter_mut()).enumerate() {
+        for (index, f) in facets.iter().enumerate() {
             if f.away {
                 continue;
             }
@@ -382,37 +405,91 @@ impl<'a> MapArt<'a> {
                     if budget.elements > MAX_ELEMENTS || *copies > crate::revolve::MAX_PAINT_COPIES {
                         return None;
                     }
-                    parts.push(clip_end_art(id, f, Arc::clone(&art.node)));
+                    let node = clip_end_art(id, f, Arc::clone(&art.node));
+                    out.draw(None, std::iter::once(layers::Part { face: index, node, coverage: None }));
                 }
             } else if let Some(cell) = f.cell.as_deref() {
                 let (Some(m), Some(surface)) = (self.map_of(layout.first + cell.surface), layout.surfaces.get(cell.surface)) else { continue };
                 if let Entry::Vacant(e) = flat.entry(cell.surface) {
-                    e.insert(self.unrolled(m, surface, budget)?);
+                    e.insert(self.flat(m, (cell.surface, surface), (facets, layered), budget, &mut out)?);
                 }
-                let Some(pieces) = flat.get(&cell.surface).filter(|pieces| !pieces.is_empty()) else { continue };
-                let (edges, ids) = edges.get_or_insert_with(|| cell_edges(facets));
-                let outline = own_outline(f, cell);
-                // Without the facets drawn, no seam of theirs covers the art.
-                let seam = if self.invisible { 0.0 } else { crate::solids::seam_width(f) };
-                let highlighted = !self.invisible && crate::lighting::shows_highlight(f.highlight);
-                let own = lap::Face { surface: cell.surface, uv: &cell.uv, page: &cell.page, outline: outline.as_ref(), highlighted };
-                let mut reaching = edges.reach(own, seam);
-                let laps = lap::Laps::of(seam, highlighted, &reaching);
-                let at = ids.get(index).copied().flatten().filter(|_| !budget.patches.spent());
-                let strips = at.and_then(|at| edges.strips(at, laps[0]));
-                let patched = at.filter(|_| strips.is_some_and(|strips| budget.takes_patch(&strips, pieces)));
-                let patches = patched.and_then(|at| {
-                    let clear = !pieces.iter().all(takes_lap);
-                    let laps = [Some(laps[0]), clear.then_some(laps[1])];
-                    edges.patches(at, None, laps, &mut budget.patches)
-                });
-                for (reach, patch) in reaching.iter_mut().zip(patches.into_iter().flatten()) {
-                    reach.patch = patch;
+                let Some(on) = flat.get(&cell.surface).filter(|on| !on.pieces.is_empty()) else { continue };
+                let edges = edges.get_or_insert_with(|| cell_edges(facets, None));
+                let clear = on.plan.is_none() && !on.pieces.iter().all(takes_lap);
+                let mut reaching = self.reaching((f, cell, index), edges, (&on.pieces, clear), budget);
+                if let Some(edges) = &on.edges {
+                    let [alone, _] = self.reaching((f, cell, index), edges, (&on.pieces, false), budget);
+                    reaching[1] = alone;
                 }
-                parts.extend(cell_art(id, pieces, (cell, &reaching), f, &recolor, budget, copies)?);
+                let plan = on.plan.as_ref().map(|plan| (plan, on.below));
+                draw_cell(id, (&on.pieces, plan), (cell, &reaching), (f, index), &recolor, (&mut *budget, &mut *copies), &mut out)?;
             }
         }
         Some(out)
+    }
+
+    /// The nodes of [`MapArt::art_on`] to draw right after each facet, for art without layers.
+    #[cfg(test)]
+    pub(crate) fn parts(
+        &self,
+        id: NodeId,
+        facets: &[Facet],
+        layout: &SolidLayout,
+        shade: &dyn Fn(&Facet, Color) -> Color,
+        budget: &mut MapBudget,
+        copies: &mut usize,
+    ) -> Option<Vec<Vec<Arc<Node>>>> {
+        self.art_on(id, facets, layout, shade, budget, copies).map(|art| art.parts)
+    }
+
+    /// The art of map `m` on `surface`, number `number` of the solid with the facets `facets`. When it is
+    /// `layered`, its layers are added to `out`. `None` past the limit of [`MapArt::unrolled`].
+    fn flat(
+        &self,
+        m: &SurfaceMap,
+        (number, surface): (usize, &SolidSurface),
+        (facets, layered): (&[Facet], bool),
+        budget: &mut MapBudget,
+        out: &mut SurfaceArt,
+    ) -> Option<Flat> {
+        let mut pieces = self.unrolled(m, surface, budget)?;
+        let of_surface = |f: &&Facet| !f.away && f.end.is_none() && f.cell.as_deref().is_some_and(|cell| cell.surface == number);
+        let overlapping = || layers::overlapping(&facets.iter().filter(of_surface).map(outline).collect::<Vec<_>>());
+        let doc = self.symbols.borrow().document();
+        let plan = if layered { layers::Plan::of(&mut pieces, facets.len(), doc, &overlapping) } else { None };
+        let edges = plan.as_ref().map(|_| cell_edges(facets, Some(number)));
+        let below = out.add_layers(plan.as_ref());
+        Some(Flat { pieces, plan, below, edges })
+    }
+
+    /// How far the art `pieces` on facet `f`, number `index` of its solid, reaches past the edges of its
+    /// cell `cell` that `edges` holds: an opaque piece on its own, and when `clear`, one under art that is
+    /// not opaque ([`lap::Edges::reach`]).
+    fn reaching(
+        &self,
+        (f, cell, index): (&Facet, &MapCell, usize),
+        (edges, ids): &CellEdges,
+        (pieces, clear): (&[Unrolled], bool),
+        budget: &mut MapBudget,
+    ) -> [lap::Reach; 2] {
+        let outline = own_outline(f, cell);
+        // Without the facets drawn, no seam of theirs covers the art.
+        let seam = if self.invisible { 0.0 } else { crate::solids::seam_width(f) };
+        let highlighted = !self.invisible && crate::lighting::shows_highlight(f.highlight);
+        let own = lap::Face { surface: cell.surface, uv: &cell.uv, page: &cell.page, outline: outline.as_ref(), highlighted };
+        let mut reaching = edges.reach(own, seam);
+        let laps = lap::Laps::of(seam, highlighted, &reaching);
+        let at = ids.get(index).copied().flatten().filter(|_| !budget.patches.spent());
+        let strips = at.and_then(|at| edges.strips(at, laps[0]));
+        let patched = at.filter(|_| strips.is_some_and(|strips| budget.takes_patch(&strips, pieces)));
+        let patches = patched.and_then(|at| {
+            let laps = [Some(laps[0]), clear.then_some(laps[1])];
+            edges.patches(at, None, laps, &mut budget.patches)
+        });
+        for (reach, patch) in reaching.iter_mut().zip(patches.into_iter().flatten()) {
+            reach.patch = patch;
+        }
+        reaching
     }
 
     /// Project a planar end's art before clipping it to its facets. An empty group is omitted.
@@ -767,12 +844,12 @@ fn paint_map(cell: &MapCell, regions: &[(Vec<Point>, Mapper)]) -> Affine {
     regions.first().zip(box_of(&cell.uv)).map_or(Affine::IDENTITY, |((_, mapper), area)| mapper.local(area))
 }
 
-/// The edges of the cells of `facets` that are turned toward the viewer, with the maps of their
-/// regions, and the index there of each facet that has a cell.
-fn cell_edges(facets: &[Facet]) -> (lap::Edges, Vec<Option<usize>>) {
+/// The edges of the cells of `facets` that are turned toward the viewer, or only those on surface `on`
+/// of the solid, with the maps of their regions, and the index there of each facet with such a cell.
+fn cell_edges(facets: &[Facet], on: Option<usize>) -> CellEdges {
     let mut edges = lap::Edges::default();
     let add = |f: &Facet| {
-        let cell = f.cell.as_deref().filter(|_| !f.away && f.end.is_none())?;
+        let cell = f.cell.as_deref().filter(|cell| !f.away && f.end.is_none() && on.is_none_or(|on| on == cell.surface))?;
         let outline = own_outline(f, cell);
         let face = lap::Face { surface: cell.surface, uv: &cell.uv, page: &cell.page, outline: outline.as_ref(), highlighted: false };
         let regions = regions(cell);
@@ -1011,23 +1088,40 @@ impl CellCuts<'_> {
     }
 }
 
-/// The parts of `pieces`, a map's art on its flat surface, that fall on `cell`, the cell of facet
-/// `f`, drawn on the page. An opaque part reaches past the edges of the cell as the first of
-/// `reaching` says ([`lap::Edges::reach`]), and as the second under art that is not opaque. `None`
-/// past the limits.
+/// The parts of `pieces` on the cell of `f` that [`draw_cell`] draws right after it.
+#[cfg(test)]
 fn cell_art(
     id: NodeId,
     pieces: &[Unrolled],
-    (cell, reaching): (&MapCell, &[lap::Reach; 2]),
+    on: (&MapCell, &[lap::Reach; 2]),
     f: &Facet,
     recolor: &dyn Fn(Color) -> Color,
     budget: &mut MapBudget,
     copies: &mut usize,
 ) -> Option<Vec<Arc<Node>>> {
+    let mut out = SurfaceArt::on(1);
+    draw_cell(id, (pieces, None), on, (f, 0), recolor, (budget, copies), &mut out)?;
+    out.parts.pop()
+}
+
+/// Draws the parts of `pieces`, a map's art on its flat surface, that fall on `cell`, the cell of facet
+/// `f`, number `index` of its solid, into `out`. They go right after the facet, or where the plan says
+/// that comes with the number of layers below its own. An opaque part right after the facet reaches past
+/// the edges of the cell as the first of `reaching` says ([`lap::Edges::reach`]), and as the second under
+/// art that is not opaque. A part on a layer reaches as the second says. `None` past the limits.
+fn draw_cell(
+    id: NodeId,
+    (pieces, plan): (&[Unrolled], Option<(&layers::Plan, usize)>),
+    (cell, reaching): (&MapCell, &[lap::Reach; 2]),
+    (f, index): (&Facet, usize),
+    recolor: &dyn Fn(Color) -> Color,
+    (budget, copies): (&mut MapBudget, &mut usize),
+    out: &mut SurfaceArt,
+) -> Option<()> {
     if cell.uv.len() != cell.page.len() || !(3..=4).contains(&cell.uv.len()) {
-        return Some(vec![]);
+        return Some(());
     }
-    let Some(reach) = box_of(&cell.uv) else { return Some(vec![]) };
+    let Some(reach) = box_of(&cell.uv) else { return Some(()) };
     // A facet cut after it was built, or one whose edges follow the profile's curves, draws only the
     // part of the art inside its own outline, which the regions reach where it bows out of the cell.
     let whole = is_whole(f, cell);
@@ -1059,12 +1153,12 @@ fn cell_art(
     let outline = own_outline(f, cell);
     let lapped_outlines = reaching.each_ref().map(|reach| lap::with_strips(outline.as_ref(), &cell.page, reach));
     let cuts = CellCuts { regions, lapped, within, outline, lapped_outlines };
-    let near: Vec<&Unrolled> = pieces.iter().filter(|p| p.bounds.overlaps(within)).collect();
-    let near = levels(near);
+    let (plan, below) = plan.map_or((None, 0), |(plan, below)| (Some(plan), below));
+    let numbers: Vec<usize> = pieces.iter().enumerate().filter(|(_, p)| p.bounds.overlaps(within)).map(|(k, _)| k).collect();
+    let near = planned_levels(pieces, &numbers, plan, 1);
     let mut on_patch = lap::patched(patches, near.iter().copied(), &mut budget.patches).unwrap_or_default().into_iter();
-    let mut out = vec![];
     let local = paint_map(cell, regions);
-    for (piece, level) in near {
+    for ((piece, level), k) in near.into_iter().zip(numbers) {
         let shown = match on_patch.next().flatten() {
             Some(shown) => shown,
             None => lap::Shown::from(cuts.part(piece, level, budget)?),
@@ -1073,15 +1167,18 @@ fn cell_art(
         if shown.is_empty() {
             continue;
         }
-        if !crate::revolve::paint_copies_add(copies, 1, &piece.paint) {
+        let coverage = plan.and_then(|plan| plan.coverage(k));
+        if !copies_paints(copies, piece, coverage) {
             return None;
         }
-        let node = |(path, rule, map): (PathData, FillRule, Affine)| {
-            Arc::new(piece_node(id, piece.paint.clone(), (piece.opacity, piece.blend), (path, rule), map * piece.place, recolor))
+        let part = |(path, rule, map): (PathData, FillRule, Affine)| layers::Part {
+            face: index,
+            coverage: coverage.map(|paint| Arc::new(layers::coverage(id, paint, (path.clone(), rule), map * piece.place))),
+            node: Arc::new(piece_node(id, piece.paint.clone(), (piece.opacity, piece.blend), (path, rule), map * piece.place, recolor)),
         };
-        out.extend(shown.parts(local).map(node));
+        out.draw(plan.and_then(|plan| plan.layer(k)).map(|layer| below + layer), shown.parts(local).map(part));
     }
-    Some(out)
+    Some(())
 }
 
 fn el_is_finite(el: &craft_geom::kurbo::PathEl) -> bool {

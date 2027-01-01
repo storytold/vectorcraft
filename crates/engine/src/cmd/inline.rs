@@ -3,10 +3,12 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::text::INLINE_MAX_SCALE;
-use vectorcraft_doc::{Document, InlineArt, InlineMeasured, NodeId, NodeKind, TextRun};
+use vectorcraft_doc::{Document, InlineArt, InlineMeasured, Node, NodeId, NodeKind, TextRun};
+use vectorcraft_render::effects;
 use vectorcraft_text::edit;
 
 use super::brushsym::current_symbol;
+use super::textwrap_results::append_warning;
 use super::typecmd::refresh_bounds;
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, id_param, in_range, str_param};
 
@@ -164,5 +166,21 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
     if from_tool {
         s.set_tool_option("select", &json!({"start": caret, "end": caret}));
     }
-    Ok(json!({"id": id.0, "caret": caret}))
+    let mut reply = json!({"id": id.0, "caret": caret});
+    let frames = if story.is_empty() { vec![id] } else { story };
+    if let Some(why) = left_out_of_solid(&s.doc()?.doc, &frames) {
+        append_warning(&mut reply, &why);
+    }
+    Ok(reply)
+}
+
+/// Why a 3D effect leaves an inline graphic of the type `frames` out of its solids. The effect that draws a frame is
+/// its own or that of an object around it, the outermost one that has any.
+fn left_out_of_solid(d: &Document, frames: &[NodeId]) -> Option<String> {
+    let solid = |n: &&Node| effects::has_solid(n) || effects::has_revolve(n);
+    let drawn_by = |frame: &NodeId| d.ancestry(*frame)?.into_iter().filter_map(|id| d.node(id)).find(solid);
+    let mut solids: Vec<&Node> = frames.iter().filter_map(drawn_by).collect();
+    solids.dedup_by_key(|n| n.id);
+    let within = effects::three_d_document(d, solids.iter().copied());
+    solids.into_iter().find_map(|n| effects::left_out_graphics(&within, n))
 }

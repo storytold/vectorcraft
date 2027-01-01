@@ -4319,7 +4319,7 @@ fn darkens_as_picture(run: &vectorcraft_doc::TextRun, picture: &Node) -> bool {
 
 /// The art that `place_inline` makes of the inline graphics of type laid out as `t` in `layout`, whose
 /// symbols are looked up in `symbols`.
-fn inline_pieces<E>(
+pub(crate) fn inline_pieces<E>(
     symbols: &SymbolBoxes,
     t: &TextObject,
     layout: &vectorcraft_text::TextLayout,

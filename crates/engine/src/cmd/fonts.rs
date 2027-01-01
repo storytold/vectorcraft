@@ -1097,7 +1097,10 @@ impl WithoutClipCopies {
 enum InlineArt {
     /// They are drawn, unless a 3D effect draws the type.
     Drawn,
-    /// A 3D effect around the type builds its solid from the characters alone.
+    /// A 3D effect builds its solids from the characters and from the graphics that it can build
+    /// ([`Printed::shows_graphic`]).
+    InSolid,
+    /// A 3D effect on a fill or stroke of the type builds its solid from the characters alone.
     LeftOut,
     /// They count also under a 3D effect: an object around the type can draw their outlines.
     Counted,
@@ -1294,6 +1297,8 @@ struct Printed<'a> {
     live_room: Rc<vectorcraft_render::BrushRoom>,
     /// What becomes of the inline graphics in the object walked next.
     inline_art: InlineArt,
+    /// For the symbol of each inline graphic found in the type of a solid, whether the solid leaves it out.
+    unbuilt: HashMap<String, bool>,
     trace_options: Option<&'a vectorcraft_render::RenderOptions>,
 }
 
@@ -1629,6 +1634,7 @@ impl<'a> Printed<'a> {
             live_left: Cell::new(LIVE_BRUSH_ART),
             live_room: Rc::default(),
             inline_art: InlineArt::Drawn,
+            unbuilt: HashMap::new(),
             trace_options: None,
         }
     }
@@ -2181,10 +2187,23 @@ impl<'a> Printed<'a> {
         // Inline graphics draw their symbols' art, which adds nothing to a clipping region.
         for &r in &drawn.runs {
             if !self.region_only
-                && self.inline_art != InlineArt::LeftOut
                 && let Some(art) = r.inline.as_ref().filter(|_| draws_inline(r))
+                && self.shows_graphic(&art.symbol)
             {
                 self.symbol(&art.symbol);
+            }
+        }
+    }
+
+    /// Does the type walked show an inline graphic of symbol `name`? The solids of a 3D effect leave out one that
+    /// they can't be built from, such as one with an image in its art.
+    fn shows_graphic(&mut self, name: &str) -> bool {
+        match self.inline_art {
+            InlineArt::Drawn | InlineArt::Counted => true,
+            InlineArt::LeftOut => false,
+            InlineArt::InSolid => {
+                let d = self.d;
+                !*self.unbuilt.entry(name.to_owned()).or_insert_with(|| vectorcraft_render::effects::solids_leave_out(d, name))
             }
         }
     }
@@ -2206,11 +2225,12 @@ impl<'a> Printed<'a> {
     }
 
     /// What becomes of the inline graphics in what `n` shows, `around` being the same for `n`. `solid`: a
-    /// 3D effect of `n` draws it. A solid takes type as the outlines of its characters, without inline
-    /// graphics. An envelope or Intertwine, a Pathfinder operation, a Vector Bevel, a clipping path, and the
-    /// effects, fills and strokes of a container can take the graphics' outlines before a solid is built.
+    /// 3D effect of `n` draws it. Its solids take the characters of type and the graphics beside them, and one on
+    /// a fill or stroke of type takes the characters alone. An envelope or Intertwine, a Pathfinder operation, a
+    /// Vector Bevel, a clipping path, and the effects, fills and strokes of a container can take the graphics'
+    /// outlines before a solid is built.
     fn inline_art_in(n: &Node, around: InlineArt, solid: bool) -> InlineArt {
-        use vectorcraft_render::effects::{addons::halftone::has_halftone, has_geometry, has_pathfinder, has_vector_bevel};
+        use vectorcraft_render::effects::{addons::halftone::has_halftone, has_geometry, has_pathfinder, has_vector_bevel, solids_take_graphics};
         let clips_to_art = n.clipping_path().is_some_and(|c| !matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
         let drafted = has_vector_bevel(n) || has_halftone(n);
         if matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::Intertwine { .. }) || clips_to_art || has_pathfinder(n) || drafted {
@@ -2220,7 +2240,7 @@ impl<'a> Printed<'a> {
             return around;
         }
         if solid {
-            return InlineArt::LeftOut;
+            return if solids_take_graphics(n) { InlineArt::InSolid } else { InlineArt::LeftOut };
         }
         let takes_outlines = !matches!(n.kind, NodeKind::Text(_)) && (has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(paints));
         if takes_outlines { InlineArt::Counted } else { InlineArt::Drawn }

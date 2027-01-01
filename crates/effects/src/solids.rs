@@ -26,7 +26,7 @@ pub use classic::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, ROTATE_SURFACES, SHADING_COLO
 
 pub(crate) mod bent_type;
 mod source;
-pub use source::{any_placed_document, shows_placed_document, three_d_document};
+pub use source::{any_placed_document, left_out_graphics, shows_placed_document, solids_leave_out, solids_take_graphics, three_d_document};
 pub(crate) use source::{
     placing_work, resolve, resolve_for, resolves, resolves_live, spend_art_anchors, spend_sliced_anchors, spend_symbol_anchors,
     without_idle_pathfinder,
@@ -37,6 +37,7 @@ pub use graphics::map_art::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MAX_RUN_SURFACES, MeshMap, SIDE_STAYS_WHOLE,
     SurfaceMap, maps_runs, surface_maps, takes_map_art, validate as validate_map_art, with_surface_map,
 };
+use graphics::layers::{self, Over, SurfaceArt};
 use graphics::map_art::{MapArt, MapBudget, MapSource, MeshMaps, SolidEnds, SolidLayout};
 pub use graphics::{
     GRAPHICS, GraphicFrame, MAX_GRAPHICS, MappedGraphic, MeshGraphics, SymbolArt, graphic_symbols, mapped_graphics, mesh_graphics_art,
@@ -597,7 +598,11 @@ fn validate_solid_for(doc: Option<&Document>, n: &Node, id: &str, p: &Value, at:
         graphics::validate_symbols(&mut symbols, p)?;
     }
     let label = label_of(id);
-    let n = &*source::resolve_for(doc, n, label, Some((id, p)))?;
+    let resolved = match at.0 {
+        Some(_) => source::resolve_for_item(doc, n, label, (id, p)),
+        None => source::resolve_for(doc, n, label, Some((id, p))),
+    };
+    let n = &*resolved?;
     let effects = &n.appearance.effects;
     let index = match at {
         (None, Some(index)) => index,
@@ -644,7 +649,7 @@ fn visible(item: &AppearanceItem, member: f32) -> bool {
 
 /// An error when the graphics of Inflate `id` with parameters `p`, with the symbols of `doc`, are
 /// past their limits on the front and puffed back of the solids of `shapes`: their art, or the
-/// parts they draw on its pieces ([`graphics::surface_parts`]), or when the solids can't be built
+/// parts they draw on its pieces ([`graphics::surface_art`]), or when the solids can't be built
 /// with their pieces carrying the graphics. They are built as the art builds them
 /// ([`surfaces_with`]). Without `doc` nothing is drawn, and nothing is checked. In wireframe mode no
 /// graphics are drawn, and none are checked.
@@ -911,6 +916,9 @@ pub(crate) struct Profile {
     /// What the Transform effects so far scaled the strokes of its object by, for a Warp or Twist that
     /// measures them. `None` for a member of a group, whose effects measure no strokes.
     pub(crate) stroke_scale: Option<f64>,
+    /// Is it the art of an inline graphic of type, which the effects of that type do not measure
+    /// ([`carried::reshape`])?
+    pub(crate) beside: bool,
 }
 
 impl Profile {
@@ -935,6 +943,7 @@ impl Profile {
             share: 1,
             is_copy: false,
             stroke_scale: Some(1.0),
+            beside: false,
         }
     }
 
@@ -979,8 +988,8 @@ const MAX_FACE_COMPOSITES: usize = 30_720;
 /// The shapes Revolve on group or layer `n` builds its solids from ([`solid_members`] for the
 /// other 3D effects): every visible path,
 /// compound path and type in it (after [`resolve`] gives it the art of its symbol instances, live
-/// objects and clipping groups), at any depth of its groups, each through its own geometry
-/// effects, then those of each group it is in (on that group's members together), and painted
+/// objects, clipping groups and inline graphics), at any depth of its groups, each through its own
+/// geometry effects, then those of each group it is in (on that group's members together), and painted
 /// with its own fills and strokes. Like the effect on a group in the
 /// reference app, they turn about one shared axis (the centre of their bounds together) rather
 /// than each about its own. The original shapes of a Shaper group, its first member, are not drawn
@@ -1011,6 +1020,7 @@ fn members_apart(n: &Node, label: &str, room: Room) -> Result<Vec<Profile>, Stri
     }
     fn walk(n: &Node, opacity: f32, scopes: &[Scope], w: &mut Walk) -> Result<(), String> {
         let label = w.label;
+        let letters = carried::letters_beside_graphics(n);
         // The original shapes of a Shaper group are not drawn, so they make no solid.
         for c in n.editing_children() {
             if !c.visible || c.is_guide() {
@@ -1029,12 +1039,17 @@ fn members_apart(n: &Node, label: &str, room: Room) -> Result<Vec<Profile>, Stri
                 // The shapes they make take the place of those members.
                 let mut shapes = w.out.split_off(first);
                 carried::reshape(&c.appearance.effects, &mut shapes, &GeomContext::of(c), w.room());
+                carried::onto_plane(c, &mut shapes);
+                let beside = c.extras().inline_art;
+                shapes.iter_mut().for_each(|s| (s.beside, s.stroke_scale) = (beside, None));
                 w.out.append(&mut shapes);
                 continue;
             }
             let Some((path, rule)) = profile(c) else {
                 let what = match &c.kind {
                     NodeKind::Image(_) => return Err(source::image_refusal(label)),
+                    // Type that holds inline graphics and no letters.
+                    NodeKind::Text(t) if t.runs.iter().any(|run| run.inline.is_some()) => continue,
                     NodeKind::Path { clipping: true, .. } => "clipping paths",
                     _ => "other objects",
                 };
@@ -1047,10 +1062,14 @@ fn members_apart(n: &Node, label: &str, room: Room) -> Result<Vec<Profile>, Stri
             }
             let mut shapes = vec![Profile { opacity, scopes, ..carried::profile_of(c, path, rule, solid_paints(c)) }];
             carried::reshape(&c.appearance.effects, &mut shapes, &GeomContext::of(c), w.room());
-            carried::onto_plane(c, &mut shapes);
-            // The effects of the groups around it measure no strokes, as on flat art: `strokeBounds` takes
-            // in the strokes of a path under its own effects alone.
-            shapes.iter_mut().for_each(|s| s.stroke_scale = None);
+            // The group of letters and inline graphics has the effects of the type, which measure its
+            // strokes, and goes on its plane after them.
+            if !letters.is_some_and(|letters| std::ptr::eq(letters, &**c)) {
+                carried::onto_plane(c, &mut shapes);
+                // The effects of the groups around it measure no strokes, as on flat art: `strokeBounds`
+                // takes in the strokes of a path under its own effects alone.
+                shapes.iter_mut().for_each(|s| s.stroke_scale = None);
+            }
             if union_bounds(&shapes).is_some() {
                 w.objects += 1;
                 w.out.append(&mut shapes);
@@ -1122,13 +1141,14 @@ pub fn validate_three_d_params(id: &str, p: &Value) -> Result<(), String> {
 /// opaque under one mask of its transparency, placed once on all the facets when it has no
 /// placement of its own ([`crate::lighting::opaque_surface_paint`]).
 fn surface(n: &Node, facets: Vec<Facet>, paint: &Paint, opacity: f32, blend: BlendMode, colored: bool, faces: bool) -> Node {
-    surface_with_parts(n, facets, paint, (opacity, blend), colored, faces, vec![])
+    surface_with_parts(n, facets, paint, (opacity, blend), colored, faces, (vec![], false))
 }
 
 /// [`surface`] with each face followed by the parts of the graphics that `parts` holds for its
-/// facet (on Extrude & Bevel's side [`graphics::surface_parts`], on Inflate's front and back
-/// [`membrane_parts`]): a face with parts becomes a group of the face and its parts, so nearer
-/// faces drawn after it cover them too, and a material's highlight lies over both. A surface
+/// facet (on Extrude & Bevel's side [`graphics::surface_art`], on Inflate's front and back
+/// [`membrane_art`]): a face with parts becomes a group of the face and its parts, so nearer
+/// faces drawn after it cover them too, and a material's highlight lies over both, unless `lifted`
+/// leaves the highlights to the art over the faces ([`SurfaceArt::lifts`]). A surface
 /// painted with a pattern takes no material highlight: a white coverage paint does not keep the
 /// transparency of the pattern's tiles. `parts` is left out unless it holds one list for each facet.
 fn surface_with_parts(
@@ -1138,7 +1158,7 @@ fn surface_with_parts(
     (opacity, blend): (f32, BlendMode),
     colored: bool,
     faces: bool,
-    parts: Vec<Vec<Arc<Node>>>,
+    (parts, lifted): (Vec<Vec<Arc<Node>>>, bool),
 ) -> Node {
     let mut parts = if parts.len() == facets.len() { parts } else { vec![] }.into_iter();
     if !faces && composites_facets(&facets, paint, colored) {
@@ -1160,7 +1180,7 @@ fn surface_with_parts(
             let extra = parts.next().unwrap_or_default();
             let lit = |art: Node| {
                 let art = if extra.is_empty() { art } else { Node::group(n.id, std::iter::once(Arc::new(art)).chain(extra).collect()) };
-                if matches!(paint, Paint::Pattern { .. }) {
+                if lifted || matches!(paint, Paint::Pattern { .. }) {
                     return Arc::new(art);
                 }
                 Arc::new(crate::lighting::highlighted(n.id, art, &path, seam, face.highlight))
@@ -1194,29 +1214,28 @@ fn surface_with_parts(
     group
 }
 
-/// The parts of `graphics` that fall on each of `facets`, the facets of one of Inflate's solids in
+/// The art of `graphics` on `facets`, the facets of one of Inflate's solids in
 /// drawing order, built with their front and puffed back carrying the graphics
 /// ([`vectorcraft_three_d::Inflate::map_surface`]): for each facet, the parts of the graphics on
-/// its face to draw right after it ([`graphics::surface_parts`]), shaded as a solid color is on
+/// its face to draw right after it, and the art over all of them when `layered`
+/// ([`graphics::surface_art`]), shaded as a solid color is on
 /// that facet. `copies` counts the bytes of the paint copies of the object's graphics. `None`
 /// past the graphics' limits.
-fn membrane_parts(
+fn membrane_art(
     symbols: &mut SymbolArt<'_>,
     id: NodeId,
     graphics: &[MappedGraphic],
     facets: &[Facet],
     copies: &mut usize,
-) -> Option<Vec<Vec<Arc<Node>>>> {
+    layered: bool,
+) -> Option<SurfaceArt> {
     let shade = |f: &graphics::OnFace<'_>, c: vectorcraft_doc::color::Color| Paint::solid(crate::lighting::shade(c, f.facet.illumination));
-    let mut out: Vec<Vec<Arc<Node>>> = vec![vec![]; facets.len()];
+    let mut out = SurfaceArt::on(facets.len());
     for face in [PlanarFace::Front, PlanarFace::Back].into_iter().filter(|face| graphics.iter().any(|g| g.face == *face)) {
         let on: Vec<graphics::OnFace<'_>> = facets.iter().map(|facet| graphics::OnFace { facet, face }).collect();
-        let parts = graphics::surface_parts(symbols, id, (graphics, face), &on, &shade, copies)?;
-        for (slot, extra) in out.iter_mut().zip(parts) {
-            slot.extend(extra);
-        }
+        out.add(graphics::surface_art(symbols, id, (graphics, face), &on, &shade, copies, layered)?);
     }
-    Some(out)
+    Some(out.drawn())
 }
 
 /// The bounds of every facet of `facets` together (`Rect::ZERO` when none has any).
@@ -2870,12 +2889,14 @@ fn graphic_caps(facets: &[Facet], paint: &Paint) -> Vec<Facet> {
 }
 
 /// One solid's surface as [`surfaces_for`] builds it: its faces' depths, its art, its member's
-/// scopes, and for each face the end of a solid it is, when the viewer sees it.
-type BuiltSurface<'s> = (Vec<Placed>, Node, &'s [Scope], Vec<Option<PlanarFace>>);
+/// scopes, for each face the end of a solid it is, when the viewer sees it, and the mapped art over its
+/// faces.
+type BuiltSurface<'s> = (Vec<Placed>, Node, &'s [Scope], Vec<Option<PlanarFace>>, Over);
 
-/// [`with_graphics`] of built surfaces, each drawn whole.
-fn whole_surfaces<'s>(surfaces: Vec<BuiltSurface<'s>>, arts: &[Placement]) -> Vec<(&'s [Scope], Arc<Node>)> {
-    with_graphics(surfaces.into_iter().map(|(_, s, scopes, _)| (scopes, Arc::new(s))).collect(), 0, arts)
+/// A built surface drawn whole, with the art over its faces and with its faces over an underlay of
+/// themselves when `seal` ([`underlaid_surface`]).
+fn whole_surface<'s>(id: NodeId, (_, s, scopes, _, over): BuiltSurface<'s>, seal: bool) -> (&'s [Scope], Arc<Node>) {
+    (scopes, Arc::new(over.whole(id, s, |s| underlaid_surface(id, s, seal))))
 }
 
 /// `surfaces` (those from index `first`) drawn whole, each with its scopes, and the graphics `arts`
@@ -2987,7 +3008,7 @@ fn surfaces_with(
     let mut built = vec![];
     // With mapped art, each solid's place among the object's numbered surfaces: the surfaces are
     // counted through the parts in order, those of a part whose solid is left out too.
-    let map_art = MapArt::of(symbols.document(), &fx.id, &p).filter(|_| fx.id == CLASSIC_EXTRUDE);
+    let mut map_art = MapArt::of(symbols.document(), &fx.id, &p).filter(|_| fx.id == CLASSIC_EXTRUDE);
     let mut layouts: Vec<SolidLayout> = vec![];
     let mut surfaces_before = 0usize;
     let made = built_solids_cast(&fx.id, &p, &parts, bounds, object_face_limit(), cast, membrane, carrier);
@@ -3102,6 +3123,12 @@ fn surfaces_with(
     let split =
         split && solids.iter().filter(|(item, _, _, f, _)| composite(item, f)).map(|(.., f, _)| f.len()).sum::<usize>() <= MAX_FACE_COMPOSITES;
     let members: Vec<usize> = solids.iter().map(|s| s.4).collect();
+    // Whether mapped art that is not opaque goes on layers over the faces. With Invisible Geometry the
+    // art on one solid shows through the art on another, so only that of a lone solid does.
+    let layered = solids.iter().all(|(item, ..)| layers::takes_layers(paint_ref(item)));
+    if let Some(art) = &mut map_art {
+        art.layered = layered && !(art.invisible && solids.len() > 1);
+    }
     // The classic surfaces of the solids, with mapped art when the effect has maps. When the art of
     // any solid is past the limits the object's maps share, every solid draws without mapped art.
     let mut classic_arts = if classic {
@@ -3117,9 +3144,9 @@ fn surfaces_with(
                     budget: &mut budget,
                     copies: &mut *copies,
                 });
-                let (art, left_out) = classic::surface(n, f, &paint, (opacity, blend), &p, mapped);
+                let (art, over, left_out) = classic::surface(n, f, &paint, (opacity, blend), &p, mapped);
                 dropped |= left_out;
-                arts.push(art);
+                arts.push((art, over));
             }
             (arts, dropped)
         };
@@ -3146,31 +3173,33 @@ fn surfaces_with(
             let depths: Vec<Placed> = f.iter().map(|f| Placed::of(f, shape, paints)).collect();
             let ends = f.iter().map(|f| f.end.filter(|_| !f.away)).collect();
             let (paint, opacity, blend) = paint_of(item, member);
+            if classic {
+                let (art, over) = classic_arts.next().unwrap_or_else(|| (Node::group(n.id, vec![]), Over::default()));
+                return (depths, art, scopes, ends, over);
+            }
             // The pieces of Inflate's front and back, and the carrier's pieces of Extrude & Bevel's
             // side, draw the parts of the graphics that fall on them; past the graphics' limits the
             // solid draws without them.
-            let parts = if !f.iter().any(|f| f.surface.is_some()) {
-                vec![]
+            let art = if !f.iter().any(|f| f.surface.is_some()) {
+                Some(SurfaceArt::default())
             } else if !membrane_graphics.is_empty() {
-                let parts = membrane_parts(symbols, n.id, &membrane_graphics, &f, &mut graphic_copies);
-                *dropped |= parts.is_none();
-                parts.unwrap_or_default()
+                membrane_art(symbols, n.id, &membrane_graphics, &f, &mut graphic_copies, layered)
             } else if !side_graphics.is_empty() {
                 let shade = |f: &Facet, c: vectorcraft_doc::color::Color| Paint::solid(crate::lighting::shade(c, f.illumination));
-                let parts = graphics::surface_parts(symbols, n.id, (&side_graphics, PlanarFace::Side), &f, &shade, &mut graphic_copies);
-                *dropped |= parts.is_none();
-                parts.unwrap_or_default()
+                graphics::surface_art(symbols, n.id, (&side_graphics, PlanarFace::Side), &f, &shade, &mut graphic_copies, layered)
             } else {
-                vec![]
+                Some(SurfaceArt::default())
             };
-            let drawn = parts.iter().any(|p| !p.is_empty());
-            let art = if classic {
-                classic_arts.next().unwrap_or_else(|| Node::group(n.id, vec![]))
+            *dropped |= art.is_none();
+            let mut art = art.unwrap_or_default();
+            let faces = !art.is_empty() || (split && shared.get(shape).copied().unwrap_or(false));
+            let lifted = art.lifts();
+            let over = if membrane_graphics.is_empty() && side_graphics.is_empty() {
+                Over::default()
             } else {
-                let faces = drawn || (split && shared.get(shape).copied().unwrap_or(false));
-                surface_with_parts(n, f, &paint, (opacity, blend), colored, faces, parts)
+                art.over(f.iter().map(|f| graphics::outline(f).lit(f.highlight.filter(|_| lifted))).collect())
             };
-            (depths, art, scopes, ends)
+            (depths, surface_with_parts(n, f, &paint, (opacity, blend), colored, faces, (art.parts, lifted)), scopes, ends, over)
         })
         .collect();
     let sealed = match fx.id.as_str() {
@@ -3181,7 +3210,7 @@ fn surfaces_with(
     // One order takes a plain group of faces from each solid, one face for each facet. A lone
     // solid's surface can instead be one clipped composite of all its facets ([`surface`]), which
     // has no faces to order, so it draws whole.
-    let plain = |(depths, s, _, _): &BuiltSurface| matches!(&s.kind, NodeKind::Group { children, clip: false } if children.len() == depths.len());
+    let plain = |(depths, s, ..): &BuiltSurface| matches!(&s.kind, NodeKind::Group { children, clip: false } if children.len() == depths.len());
     if masks {
         // Each member's surfaces, in the scopes of its opacity mask or blending: its faces in one
         // order when it is opaque and plain, otherwise each surface whole.
@@ -3199,16 +3228,15 @@ fn surfaces_with(
                 let seals = seals.get(range).unwrap_or_default();
                 out.push((scopes, Arc::new(Node::group(n.id, in_one_order(n.id, run, first, &arts, sealed, seals)))));
             } else {
-                let run = run.into_iter().zip(range).map(|((_, s, scopes, _), k)| (scopes, Arc::new(underlaid_surface(n.id, s, seal(k..k + 1)))));
+                let run = run.into_iter().zip(range).map(|(s, k)| whole_surface(n.id, s, seal(k..k + 1)));
                 out.extend(with_graphics(run.collect(), first, &arts));
             }
         }
         return Some((masked(n.id, out), built));
     }
     if !opaque || !surfaces.iter().all(plain) {
-        let surfaces =
-            surfaces.into_iter().enumerate().map(|(k, (d, s, scopes, e))| (d, underlaid_surface(n.id, s, seal(k..k + 1)), scopes, e)).collect();
-        return Some((whole_surfaces(surfaces, &arts).into_iter().map(|(_, s)| s).collect(), built));
+        let surfaces = surfaces.into_iter().enumerate().map(|(k, s)| whole_surface(n.id, s, seal(k..k + 1))).collect();
+        return Some((with_graphics(surfaces, 0, &arts).into_iter().map(|(_, s)| s).collect(), built));
     }
     Some((vec![Arc::new(Node::group(n.id, in_one_order(n.id, surfaces, 0, &arts, sealed, &seals)))], built))
 }
@@ -3232,28 +3260,43 @@ fn underlaid_surface(id: NodeId, surface: Node, seal: bool) -> Node {
 /// carries an opacity mask: its faces go in runs ([`in_runs`]), each carrying the mask, and each of
 /// its graphics carries the mask too ([`with_graphics`]), so a graphic is hidden where its cap is.
 /// The faces of the surfaces that `seals` marks lie over underlays of themselves
-/// ([`underlaid_runs`], [`underlaid_surface`]).
+/// ([`underlaid_runs`], [`underlaid_surface`]). With mapped art right after some faces, the faces with
+/// art go as late as they can ([`layers::around_art`]), and the layers of mapped art go over all of the
+/// faces ([`layers::drawn_over`]).
 fn in_one_order(id: NodeId, surfaces: Vec<BuiltSurface<'_>>, first: usize, arts: &[Placement], sealed: bool, seals: &[bool]) -> Vec<Arc<Node>> {
-    let masks: Vec<Option<Box<OpacityMask>>> = surfaces.iter().map(|(_, s, _, _)| s.extras().mask.clone()).collect();
+    let masks: Vec<Option<Box<OpacityMask>>> = surfaces.iter().map(|(_, s, ..)| s.extras().mask.clone()).collect();
     let arts: Vec<&Placement> = arts.iter().filter(|(_, at, ..)| (first..first + surfaces.len()).contains(at)).collect();
     let (mut placed, mut faces, mut ends) = (vec![], vec![], vec![]);
-    for (surface, (depths, s, _, e)) in surfaces.into_iter().enumerate() {
+    // The place of each face among the faces of its surface, and the mapped art over each surface.
+    let (mut listed, mut overs) = (vec![], vec![]);
+    for (surface, (depths, s, _, e, over)) in surfaces.into_iter().enumerate() {
         if let NodeKind::Group { children, .. } = s.kind {
             placed.extend(depths);
+            listed.extend((0..children.len()).map(|face| (surface, face)));
             faces.extend(children.into_iter().map(|face| Some((surface, face))));
             ends.extend(e.into_iter().map(|end| end.map(|end| (surface, end))));
         }
+        overs.push(over);
+    }
+    // Is a graphic drawn on the end `end` of a surface? It is on the faces of the surfaces that share it
+    // ([`placed_graphics`]): those from the first of them to its own.
+    let on = |(from, at, face, _): &Placement, end: &Option<(usize, PlanarFace)>| {
+        end.is_some_and(|(surface, end)| end == *face && (from.saturating_sub(first)..=at - first).contains(&surface))
+    };
+    if overs.iter().any(Over::carries_art) {
+        for ((surface, face), _) in listed.iter().zip(&ends).filter(|(_, end)| arts.iter().any(|art| on(art, end))) {
+            if let Some(over) = overs.get_mut(*surface) {
+                over.carry(*face);
+            }
+        }
     }
     let order = draw_order(&placed, sealed);
-    // Each graphic goes right after the last of the faces it is drawn on, among the surfaces that
-    // share it ([`placed_graphics`]): those from the first of them to its own.
-    let last: Vec<Option<usize>> = arts
-        .iter()
-        .map(|(from, at, face, _)| {
-            let (from, at) = (from.saturating_sub(first), at - first);
-            order.iter().rposition(|k| ends.get(*k).copied().flatten().is_some_and(|(surface, end)| end == *face && (from..=at).contains(&surface)))
-        })
-        .collect();
+    let place = |k: &usize| listed.get(*k).copied().unwrap_or_default();
+    let around = layers::around_art(&overs, &order.iter().map(place).collect::<Vec<_>>());
+    let order: Vec<usize> = around.into_iter().filter_map(|at| order.get(at).copied()).collect();
+    let over = layers::drawn_over(id, &overs, &order.iter().map(place).collect::<Vec<_>>());
+    // Each graphic goes right after the last of the faces it is drawn on.
+    let last: Vec<Option<usize>> = arts.iter().map(|art| order.iter().rposition(|k| ends.get(*k).is_some_and(|end| on(art, end)))).collect();
     let mut drawn: Vec<(usize, Arc<Node>)> = Vec::with_capacity(order.len() + arts.len());
     for (at, k) in order.into_iter().enumerate() {
         drawn.extend(faces.get_mut(k).and_then(Option::take));
@@ -3279,9 +3322,10 @@ fn in_one_order(id: NodeId, surfaces: Vec<BuiltSurface<'_>>, first: usize, arts:
                 }
                 _ => run,
             })
+            .chain(over)
             .collect();
     }
-    underlaid_runs(id, drawn, takes_underlay).into_iter().map(|(_, face)| face).collect()
+    underlaid_runs(id, drawn, takes_underlay).into_iter().map(|(_, face)| face).chain(over).collect()
 }
 
 /// `faces` in their drawing order, each with the index of its surface. Each run of consecutive
@@ -4312,7 +4356,7 @@ fn sort_triangles(
 /// face that carries graphics (Extrude & Bevel's caps, the plane) the triangles on it as a mesh of
 /// their own with the art point of each corner ([`MeshGraphics`]), then those of Extrude & Bevel's
 /// side that carry the side's graphics, with the point of the side unrolled each corner shows, by
-/// which the canvas places the graphics ([`graphics::surface_parts`]). `side` holds those points
+/// which the canvas places the graphics ([`graphics::surface_art`]). `side` holds those points
 /// for each triangle ([`MeshedSolid::mesh_surface`]) of the solid that carries the side's graphics
 /// ([`side_carrier`]); it is empty for any other solid. Revolve's meshes are split by their side
 /// instead (`revolve::surface_meshes`), so a Revolve's mesh stays plain here.

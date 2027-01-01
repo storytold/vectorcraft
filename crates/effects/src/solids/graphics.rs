@@ -12,7 +12,7 @@
 //! On Revolve the graphics lie on the swept side surface, unrolled flat
 //! ([`vectorcraft_three_d::SurfaceCell`]): x and y are the offset of the graphic's center from the
 //! middle of that surface, x around the axis and y along the profile, and each face of the side
-//! draws the part of the graphics that falls on it ([`surface_parts`]). Graphics on Extrude &
+//! draws the part of the graphics that falls on it ([`surface_art`]). Graphics on Extrude &
 //! Bevel's side (face `side`) lie on its walls and bevels unrolled the same way, x along the
 //! outline and y from the front toward the back, drawn on the pieces of the side of the solid with
 //! the longest outline.
@@ -40,6 +40,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_three_d::{DepthPlane, FaceMap, Facet, FacetCut, PlanarFace};
 
+use layers::{Outline, SurfaceArt};
 use map_art::{MeshMap, SurfaceMap};
 
 /// The effect parameter that holds the graphics.
@@ -1146,7 +1147,7 @@ pub(crate) fn validate_surface_symbols(symbols: &mut SymbolArt<'_>, p: &Value, f
     Err("The graphics are too complex: simplify the symbols' art".into())
 }
 
-/// A face of a surface that graphics are drawn on ([`surface_parts`]): a face of Revolve's swept
+/// A face of a surface that graphics are drawn on ([`surface_art`]): a face of Revolve's swept
 /// side, a piece of Extrude & Bevel's walls and bevels, or a piece of Inflate's front or back.
 pub(crate) trait SurfaceFace {
     /// Where the face lies on the surface, when it carries graphics and shows the surface's outside
@@ -1474,40 +1475,68 @@ impl TriangleCuts<'_> {
 /// `copies`, the bytes of the copies of the object's graphics so far, past Revolve's budget for
 /// them: commands refuse such graphics, and a loaded file draws the surface without them.
 /// The effect shares `symbols` across its surfaces.
-pub(crate) fn surface_parts<F: SurfaceFace>(
+///
+/// With `layered`, for a surface whose paint [`layers::takes_layers`], the pieces from the first one on
+/// that is not opaque go on layers over all of the faces ([`layers::Plan`]), and the other ones right
+/// after their faces.
+pub(crate) fn surface_art<F: SurfaceFace>(
     symbols: &mut SymbolArt<'_>,
     id: NodeId,
     (graphics, face): (&[MappedGraphic], PlanarFace),
     faces: &[F],
     shade: &dyn Fn(&F, vectorcraft_doc::color::Color) -> Paint,
     copies: &mut usize,
-) -> Option<Vec<Vec<Arc<Node>>>> {
+    layered: bool,
+) -> Option<SurfaceArt> {
+    let Some(mut listed) = Listed::new(unrolled(symbols, graphics, face)?) else { return Some(SurfaceArt::default()) };
+    let overlapping = || layers::overlapping(&faces.iter().filter(|face| drawn_cell(*face).is_some()).map(outline).collect::<Vec<_>>());
+    let plan = if layered { layers::Plan::of(&mut listed.pieces, faces.len(), symbols.document(), &overlapping) } else { None };
     let mut spent = Spent { patches: lap::PatchWork::with_paints(symbols.tint_bytes), ..Spent::default() };
-    let out = draw_surface_parts(symbols, id, (graphics, face), faces, shade, copies, &mut spent);
+    let out = draw_surface_parts((&mut listed, plan.as_ref()), id, faces, shade, copies, &mut spent);
     symbols.tint_bytes = spent.patches.paints();
-    out
+    out.map(SurfaceArt::drawn)
 }
 
-/// The [`surface_parts`], with what they take and the tints on them counted in `spent`.
-fn draw_surface_parts<F: SurfaceFace>(
+/// The parts of [`surface_art`] on each face, all of them drawn right after it.
+#[cfg(test)]
+pub(crate) fn surface_parts<F: SurfaceFace>(
     symbols: &mut SymbolArt<'_>,
     id: NodeId,
-    (graphics, face): (&[MappedGraphic], PlanarFace),
+    on: (&[MappedGraphic], PlanarFace),
+    faces: &[F],
+    shade: &dyn Fn(&F, vectorcraft_doc::color::Color) -> Paint,
+    copies: &mut usize,
+) -> Option<Vec<Vec<Arc<Node>>>> {
+    let art = surface_art(symbols, id, on, faces, shade, copies, false)?;
+    Some(if art.is_empty() { vec![vec![]; faces.len()] } else { art.parts })
+}
+
+/// The drawn outline of `face`.
+pub(crate) fn outline<F: SurfaceFace>(face: &F) -> Outline {
+    Outline::new(face.outline_path(), face.seam())
+}
+
+/// The [`surface_art`] of the pieces in `listed`, drawn as the plan that comes with them says, with what
+/// it takes and the tints on it counted in `spent`.
+fn draw_surface_parts<F: SurfaceFace>(
+    (listed, plan): (&mut Listed, Option<&layers::Plan>),
+    id: NodeId,
     faces: &[F],
     shade: &dyn Fn(&F, vectorcraft_doc::color::Color) -> Paint,
     copies: &mut usize,
     spent: &mut Spent,
-) -> Option<Vec<Vec<Arc<Node>>>> {
-    let mut out: Vec<Vec<Arc<Node>>> = vec![vec![]; faces.len()];
-    let Some(mut listed) = Listed::new(unrolled(symbols, graphics, face)?) else { return Some(out) };
+) -> Option<SurfaceArt> {
+    let mut out = SurfaceArt::on(faces.len());
+    out.add_layers(plan);
     let copied = *copies;
-    let clear = !listed.pieces.iter().all(takes_lap);
+    let clear = plan.is_none() && !listed.pieces.iter().all(takes_lap);
     let (edges, ids) = surface_edges(faces, listed.pieces.iter().any(takes_lap));
-    for ((face, parts), at) in faces.iter().zip(out.iter_mut()).zip(ids) {
+    for (index, (face, at)) in faces.iter().zip(ids).enumerate() {
         let Some(cell) = drawn_cell(face) else { continue };
         let curved = face.curved();
-        // How far an opaque part reaches, and one under clear art.
-        let highlighted = crate::lighting::shows_highlight(face.highlight());
+        // How far an opaque part reaches, and one under clear art. Over layers the highlight of the
+        // material is not on the faces.
+        let highlighted = !out.lifts() && crate::lighting::shows_highlight(face.highlight());
         let reaching = edges.reach(lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: curved.as_deref(), highlighted }, face.seam());
         let laps = lap::Laps::of(face.seam(), highlighted, &reaching);
         let at = at.filter(|_| !spent.patches.spent());
@@ -1555,10 +1584,10 @@ fn draw_surface_parts<F: SurfaceFace>(
                 edges.patches(at, Some(number), [Some(alone), clear.then_some(under)], &mut spent.patches)
             });
             let on_patches = || patches.iter().flatten().flatten();
-            let near = listed.near(on_patches().map(lap::Patch::bounds).fold(reach, |a, b| a.union(b)));
-            let near = near.into_iter().filter_map(|k| listed.pieces.get(k));
-            let on = |piece: &&Unrolled| piece.bounds.overlaps(reach) || on_patches().any(|patch| patch.meets(piece.bounds));
-            let near = levels(near.filter(on).collect());
+            let mut numbers = listed.near(on_patches().map(lap::Patch::bounds).fold(reach, |a, b| a.union(b)));
+            let on = |piece: &Unrolled| piece.bounds.overlaps(reach) || on_patches().any(|patch| patch.meets(piece.bounds));
+            numbers.retain(|k| listed.pieces.get(*k).is_some_and(on));
+            let near = planned_levels(&listed.pieces, &numbers, plan, 0);
             if near.is_empty() {
                 continue;
             }
@@ -1597,7 +1626,7 @@ fn draw_surface_parts<F: SurfaceFace>(
             let windows = [kept[0].then_some(alone.as_slice()), kept[1].then_some(under.as_slice())];
             let cuts = TriangleCuts { map, own: &window, windows, reach, exact_rim, rims };
             let mut on_patch = on_patch.unwrap_or_default().into_iter();
-            for (piece, level) in near {
+            for ((piece, level), k) in near.into_iter().zip(numbers) {
                 let reaches = level.and_then(|l| reaching.get(l)).map_or(0.0, |reach| reach.most().max(past(reach.diagonal)));
                 let (shown, reaches) = match on_patch.next().flatten() {
                     Some(shown) => (shown, reaches.max(laps[0].own)),
@@ -1607,12 +1636,16 @@ fn draw_surface_parts<F: SurfaceFace>(
                 if shown.is_empty() {
                     continue;
                 }
-                // Each part copies its paint into its fill.
-                if !crate::revolve::paint_copies_add(copies, 1, &piece.paint) {
+                let coverage = plan.and_then(|plan| plan.coverage(k));
+                if !copies_paints(copies, piece, coverage) {
                     return None;
                 }
-                let shown = shown.parts(map);
-                parts.extend(shown.map(|(path, rule, map)| Arc::new(surface_piece(id, piece, (path, rule), (map, reaches), face, shade))));
+                let part = |(path, rule, map): (PathData, FillRule, Affine)| layers::Part {
+                    face: index,
+                    coverage: coverage.map(|paint| Arc::new(layers::coverage(id, paint, (path.clone(), rule), map * piece.place))),
+                    node: Arc::new(surface_piece(id, piece, (path, rule), (map, reaches), face, shade)),
+                };
+                out.draw(plan.and_then(|plan| plan.layer(k)), shown.parts(map).map(part));
             }
         }
     }
@@ -1697,6 +1730,26 @@ fn levels(near: Vec<&Unrolled>) -> Vec<(&Unrolled, Option<usize>)> {
     let clear = near.iter().rposition(|piece| !takes_lap(piece));
     let under = |place: usize| usize::from(clear.is_some_and(|c| place < c));
     near.into_iter().enumerate().map(|(place, piece)| (piece, takes_lap(piece).then(|| under(place)))).collect()
+}
+
+/// The pieces `near` of `pieces`, each with the lap it takes on a face: [`levels`] without a plan. With
+/// one, 0 for a piece drawn right after the face, `on_layers` for one on a layer, and `None` for one whose
+/// parts end at the edges ([`layers::Plan::laps`]).
+fn planned_levels<'p>(
+    pieces: &'p [Unrolled],
+    near: &[usize],
+    plan: Option<&layers::Plan>,
+    on_layers: usize,
+) -> Vec<(&'p Unrolled, Option<usize>)> {
+    let near = near.iter().filter_map(|k| Some((*k, pieces.get(*k)?)));
+    let Some(plan) = plan else { return levels(near.map(|(_, piece)| piece).collect()) };
+    near.map(|(k, piece)| (piece, plan.laps(k).then(|| if plan.layer(k).is_some() { on_layers } else { 0 }))).collect()
+}
+
+/// Counts the copies of the paint of `piece` and of its `coverage` in one of its parts. `false` when
+/// they take `copies` past the allowance.
+fn copies_paints(copies: &mut usize, piece: &Unrolled, coverage: Option<&Paint>) -> bool {
+    std::iter::once(&piece.paint).chain(coverage).all(|paint| crate::revolve::paint_copies_add(copies, 1, paint))
 }
 
 /// A region far larger than the face on the side of the line through `a` and `b` that `toward` is
@@ -1801,7 +1854,7 @@ fn in_triangle(t: &[Point; 3], q: Point) -> bool {
 }
 
 /// The pieces of Extrude & Bevel's side that show their outside to the viewer, as the graphics are
-/// drawn on them ([`surface_parts`]): each piece's corners on the side unrolled and on the page, the
+/// drawn on them ([`surface_art`]): each piece's corners on the side unrolled and on the page, the
 /// outline its parts are cut to when that is not the polygon of its corners, and its depth (larger
 /// is nearer).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1834,7 +1887,7 @@ impl SideFrame {
     /// Point `p` of the side unrolled mapped onto the page, or with `from_page` a page point mapped
     /// onto the side unrolled, through the nearest piece whose drawn part holds it: within the
     /// triangle of its corners on the same side of its diagonal from corner 0 to corner 2, grown and
-    /// cut to its outline as [`surface_parts`] cuts the parts. `None` when no piece holds it.
+    /// cut to its outline as [`surface_art`] cuts the parts. `None` when no piece holds it.
     fn map(&self, p: Point, from_page: bool) -> Option<Point> {
         let mut best: Option<(Point, f64)> = None;
         for piece in &self.pieces {
@@ -1871,7 +1924,7 @@ impl SideFrame {
 }
 
 /// The pieces of Inflate's front and puffed back that show their outside to the viewer, as the
-/// graphics are drawn on them ([`surface_parts`]): each piece's face, its corners in the art's plane
+/// graphics are drawn on them ([`surface_art`]): each piece's face, its corners in the art's plane
 /// (offsets from the center of the object's bounds) and on the page, its depth (larger is nearer)
 /// and its plane, for its depth at a point of the page. The other facets the viewer sees (the
 /// sides, and pieces that show the surface's inside) are kept as `covers`, for where they hide
@@ -2225,6 +2278,9 @@ pub fn with_graphic(p: &Value, g: &MappedGraphic) -> Value {
 
 #[path = "lap.rs"]
 mod lap;
+
+#[path = "layers.rs"]
+pub(crate) mod layers;
 
 #[path = "map_art.rs"]
 pub(crate) mod map_art;

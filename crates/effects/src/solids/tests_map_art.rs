@@ -503,7 +503,7 @@ fn cells_at_two_scales(collapsed: bool) -> [Facet; 2] {
 
 /// The strips beside the first of `facets`, if it has any, and how far its art reaches, with its patch.
 fn patched_reach(facets: &[Facet]) -> (Option<lap::Strips>, [lap::Reach; 2]) {
-    let (edges, ids) = cell_edges(facets);
+    let (edges, ids) = cell_edges(facets, None);
     let cell = facets[0].cell.as_deref().unwrap();
     let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: facets[0].outline.as_ref(), highlighted: false };
     let (at, mut reaching) = (ids[0].unwrap(), edges.reach(face, 0.75));

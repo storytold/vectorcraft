@@ -608,7 +608,7 @@ fn meshes_3d(d: &Document, ids: &[u64], size: u32, budget: &mut TextureBudget) -
 }
 
 /// The files of the 3D asset `a`, with names that are not in `taken`, and the warnings of its
-/// library materials ([`meshes_3d`]).
+/// library materials and of the inline graphics that its type leaves out ([`meshes_3d`]).
 fn mesh_3d<'a>(
     d: &'a Document,
     a: &ExportAsset,
@@ -621,6 +621,7 @@ fn mesh_3d<'a>(
     let format = a.format_3d.as_deref().unwrap_or(DEFAULT_FORMAT_3D);
     let nodes = a.nodes.iter().map(|node| d.node(*node).ok_or_else(|| bad(C, format!("no such object {0}", node.0)))).collect::<Result<Vec<_>>>()?;
     let refused = |e: String| bad(C, format!("{} can't be exported in 3D: {e}", a.name));
+    let left_out: Vec<String> = nodes.iter().filter_map(|n| vectorcraft_render::effects::left_out_graphics(d, n)).collect();
     // The asset's objects share one budget of triangles.
     let (mut parts, unmapped) = vectorcraft_render::effects::three_d_meshes_to_export(d, nodes).map_err(refused)?;
     budget.unmapped |= unmapped;
@@ -640,7 +641,9 @@ fn mesh_3d<'a>(
         k += 1;
         stem = format!("{base}-{k}");
     }
-    mesh_files_in(&stem, format, &parts, &pictures, library).map_err(|e| bad(C, e))
+    let (files, mut warnings) = mesh_files_in(&stem, format, &parts, &pictures, library).map_err(|e| bad(C, e))?;
+    warnings.extend(left_out);
+    Ok((files, warnings))
 }
 
 /// Param `textureSize` of command `cmd`: the pixels along the longer side of each face's texture,

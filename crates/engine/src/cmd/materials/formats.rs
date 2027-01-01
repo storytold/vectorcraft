@@ -3,12 +3,16 @@ use std::io::Cursor;
 
 use craft_pbr::{TextureBinding, TextureEncoding, TextureInput, TextureSource};
 #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
-use craft_texture::texture_set::{MapRole, NameLimits, recognize};
+use craft_texture::texture_set::{MapRole, NameLimits, TextureSet, recognize};
 use vectorcraft_doc::{ImageBlob, MaterialAlpha, MaterialMap, MaterialMapRole as Role, MaterialPreset, MaterialWrap, SurfaceMaterial};
 
 pub(super) const MAX_BYTES: usize = 128 << 20;
 const MAX_TOTAL_BYTES: u64 = 512 << 20;
 const MAX_MAP_ALLOC: u64 = 256 << 20;
+
+/// The message for file names that hold no texture set, or more than one.
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
+pub(super) const ONE_TEXTURE_SET: &str = "Choose exactly one named texture set";
 
 pub(super) type ReadResult<T> = Result<T, String>;
 
@@ -61,10 +65,14 @@ impl Imported {
     }
 }
 
+/// The name of the file at `path` without its extension.
+fn file_stem(path: &str) -> &str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.rsplit_once('.').map_or(name, |(stem, _)| stem)
+}
+
 fn name_of(name: &str) -> String {
-    let stem = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let stem = stem.rsplit_once('.').map_or(stem, |(stem, _)| stem);
-    let stem: String = stem.chars().filter(|c| !c.is_control()).take(60).collect();
+    let stem: String = file_stem(name).chars().filter(|c| !c.is_control()).take(60).collect();
     if stem.trim().is_empty() { "Material".into() } else { stem }
 }
 
@@ -97,10 +105,25 @@ fn orm(imported: &mut Imported, bytes: &[u8], ao: bool) -> ReadResult<()> {
     Ok(())
 }
 
+/// Whether `picture` is a picture of the material whose maps are in `set`: a single file in the same
+/// folder, and the name of every map in `set` is its name with more words, as in `Metal001.png` beside
+/// `Metal001_1K_Color.png`. A file whose name only says which map it holds, such as `Metal.png`, is a map.
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
+fn is_picture_of(picture: &TextureSet<'_>, set: &TextureSet<'_>) -> bool {
+    let [file] = picture.maps.as_slice() else { return false };
+    let named = |rest: &str| rest.starts_with(|c: char| !c.is_alphanumeric());
+    !picture.stem.is_empty()
+        && picture.folder == set.folder
+        && set.maps.iter().all(|map| file_stem(map.name).strip_prefix(file_stem(file.name)).is_some_and(named))
+}
+
+/// The material of the one texture set among the files `names`. A picture of that material beside its
+/// maps is left out.
 #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
 pub(super) fn texture_set(names: &[String], mut read: impl FnMut(&str) -> ReadResult<Vec<u8>>) -> ReadResult<Imported> {
     let found = recognize(names.iter().map(String::as_str), &NameLimits::default()).map_err(failure)?;
-    let [set] = found.sets.as_slice() else { return Err("Choose exactly one named texture set".into()) };
+    let others_are_pictures = |set: &&TextureSet<'_>| found.sets.iter().all(|other| std::ptr::eq(other, *set) || is_picture_of(other, set));
+    let set = found.sets.iter().find(others_are_pictures).ok_or(ONE_TEXTURE_SET)?;
     let surface = SurfaceMaterial::default();
     let mut imported = Imported::new(if set.stem.is_empty() { "Material".into() } else { name_of(&set.stem) }, surface);
     let has_gl = set.maps.iter().any(|map| map.role == MapRole::Normal && map.convention == Some(craft_texture::normal::NormalConvention::OpenGl));

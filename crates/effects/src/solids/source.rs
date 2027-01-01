@@ -4,8 +4,10 @@
 //! flat-colored pieces Expand cuts it into, an Intertwine its members with the parts raised over
 //! others, a placed document the art of its file inside its crop, a clipping group (or a layer with a
 //! clipping mask) its art inside the clipping path, a compound shape the area its members make, in
-//! its own paint. Each becomes a plain group of that art, keeping its transparency, so the solids
-//! build from what the object shows. Images build no solid: they are traced first.
+//! its own paint, type its letters with the art of its inline graphics beside them. Each becomes a
+//! plain group of that art, keeping its transparency, so the solids build from what the object
+//! shows. Images build no solid: they are traced first. An inline graphic that holds one is left out
+//! of the solids of its type ([`left_out_graphics`]).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -13,18 +15,26 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
-use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::intertwine::tier_areas;
 use vectorcraft_doc::live::PlacementCharges;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::{BrushOwners, KnownFiles};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeKind, PlacedDocument, SymbolBoxes, fewest_solid_members};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Document, FillLayer, MAX_INLINE_DEPTH, Node, NodeId, NodeKind, PlacedDocument, SymbolBoxes, TextObject,
+    fewest_solid_members,
+};
 use vectorcraft_three_d::{spend_boolean_work, spend_face_work, spend_geometry_work};
 
-use super::{Adrift, MAX_MEMBERS, Room, Scope, bent_type, carried, is_container, members_apart, mesh_paint, profile, region, solid_paints};
+use super::{
+    Adrift, MAX_MEMBERS, Room, Scope, bent_type, built_label, builds_revolve, carried, is_container, members_apart, mesh_paint, profile, region,
+    solid_paints,
+};
 use crate::geometry::ANCHOR_WORK;
-use crate::{GeomContext, is_geometry, is_pathfinder};
+use crate::live::makes_solid;
+use crate::reshape::inline_pieces;
+use crate::{GeomContext, is_geometry, is_pathfinder, is_three_d};
 
 /// The deepest nesting of objects that [`resolves`] takes resolved for one 3D effect.
 const MAX_DEPTH: usize = 64;
@@ -49,6 +59,10 @@ const SHOWN_AREA: f64 = 1e-9;
 /// than this, so it is far below [`po::DEFAULT_PRECISION`], and a strip of the image much
 /// narrower than a hundredth of a point still counts as shown.
 const CUT_PRECISION: f64 = 1e-6;
+
+/// What [`left_out_graphics`] gives for a 3D effect on a fill or stroke of type.
+pub(super) const LETTERS_ALONE: &str =
+    "A 3D effect on a fill or stroke of type leaves out the inline graphics. Apply the effect to the type itself to build them too.";
 
 /// The error for an image a 3D effect is asked to build from.
 pub(crate) fn image_refusal(label: &str) -> String {
@@ -182,11 +196,35 @@ fn builds_area(n: &Node) -> bool {
     n.is_compound_shape() && n.appearance.items.iter().any(crate::paints)
 }
 
-/// Is `n`, or a visible member of `n` at any depth of its groups and layers, one [`resolves`] takes?
+/// Is `n` type that shows inline graphics?
+fn shows_graphics(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().filter_map(|run| run.inline.as_ref()).any(|art| !art.symbol.is_empty()))
+}
+
+/// Is `n` the art of an inline graphic, which the solids of its type leave out when it builds none?
+fn is_graphic(n: &Node) -> bool {
+    n.extras().inline_art && is_container(n)
+}
+
+/// Do the 3D effects of `n` build from its letters alone: is `n` type with them on its fills and strokes, and
+/// none on the type itself? `fx` is one that is checked for the type itself.
+fn builds_letters(n: &Node, fx: Option<Fx<'_>>) -> bool {
+    matches!(n.kind, NodeKind::Text(_)) && fx.is_none() && !n.appearance.effects.iter().any(|e| e.visible && is_three_d(&e.id))
+}
+
+/// Do the solids of the 3D effects of `n` take the inline graphics of the type in `n`, `n` itself included? An
+/// effect on a fill or stroke of type builds from the letters alone. A graphic that builds no solid
+/// ([`solids_leave_out`]) is left out of the others too.
+pub fn solids_take_graphics(n: &Node) -> bool {
+    !builds_letters(n, None)
+}
+
+/// Is `n`, or a visible member of `n` at any depth of its groups and layers, one [`resolves`] takes, type
+/// that shows inline graphics, or the art of one?
 pub(super) fn needs(n: &Node) -> bool {
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
-        if resolves(n) {
+        if resolves(n) || shows_graphics(n) || is_graphic(n) {
             return true;
         }
         if is_container(n) {
@@ -197,13 +235,14 @@ pub(super) fn needs(n: &Node) -> bool {
 }
 
 /// `n` as a 3D effect builds from it: unchanged when neither it nor a visible member of its groups
-/// is one [`resolves`] takes, otherwise a group with `n`'s id, appearance and transparency holding
-/// that art (a symbol instance's symbol art from `doc`). A Shaper group becomes a plain group
-/// without its original shapes, which are not drawn, so the first piece of the art made from it is
-/// not taken for them. An error names what can't be resolved: an image, a missing symbol, a placed
-/// document whose file isn't read, art nested or numbering past the limits, or a clipping path too
-/// complex to cut the art with. `label` is the effect's name. The art is cut for the solid effect `n`
-/// carries ([`resolve_for`]).
+/// is one [`resolves`] takes or type with inline graphics, otherwise a group with `n`'s id, appearance
+/// and transparency holding that art (a symbol instance's symbol art from `doc`). A Shaper group
+/// becomes a plain group without its original shapes, which are not drawn, so the first piece of the
+/// art made from it is not taken for them. An error names what can't be resolved: an image, a missing
+/// symbol, a placed document whose file isn't read, art nested or numbering past the limits, or a
+/// clipping path too complex to cut the art with. In an inline graphic, these leave out the graphic
+/// alone ([`left_out_graphics`]). `label` is the effect's name. The art is cut for the solid effect
+/// `n` carries ([`resolve_for`]).
 pub(crate) fn resolve<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
     resolve_for(doc, n, label, carried_solid(n))
 }
@@ -222,21 +261,58 @@ fn carried_solid(n: &Node) -> Option<Fx<'_>> {
 /// Pathfinder effects of an object that they do nothing on ([`ignores_pathfinder`]) are hidden in the
 /// group: they keep their places in the list, by which callers name the 3D effect.
 pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>) -> Result<Cow<'a, Node>, String> {
-    resolve_with(doc, n, label, fx, false, false)
+    resolve_with(doc, n, label, fx, (false, false), &mut None)
+}
+
+/// [`resolve_for`] for a 3D effect `fx` on a fill or stroke of `n`, which builds from the letters of type
+/// alone.
+pub(super) fn resolve_for_item<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Fx<'_>) -> Result<Cow<'a, Node>, String> {
+    if shows_graphics(n) { Ok(recolored(doc, n, false)) } else { resolve_for(doc, n, label, Some(fx)) }
 }
 
 /// The plain art of `n` for its Revolve (`revolves`) or its other 3D effect, with the object's own color
 /// adjustments applied.
 pub(super) fn resolve_recolored<'a>(doc: Option<&Document>, n: &'a Node, revolves: bool) -> Result<Cow<'a, Node>, String> {
     let fx = if revolves { None } else { carried_solid(n) };
-    resolve_with(doc, n, "", fx, false, true)
+    resolve_with(doc, n, "", fx, (false, true), &mut None)
+}
+
+/// Why the solids of `n` leave out an inline graphic of its type, in English, to be translated when displayed.
+/// `None` when they leave none out, for an object without a 3D effect and for one whose solids can't be built.
+pub fn left_out_graphics(doc: &Document, n: &Node) -> Option<String> {
+    if doc.symbols.is_empty() || !makes_solid(n) {
+        return None;
+    }
+    if builds_letters(n, None) {
+        return shows_graphics(n).then(|| LETTERS_ALONE.into());
+    }
+    let revolves = builds_revolve(n);
+    let fx = if revolves { None } else { carried_solid(n) };
+    let mut left_out = None;
+    resolve_with(Some(doc), n, built_label(n, revolves), fx, (false, false), &mut left_out).ok()?;
+    left_out.map(|why| format!("An inline graphic is left out of the solid. {why}"))
+}
+
+/// Do the solids of type leave out an inline graphic of the symbol of `doc` named `symbol`, as they do one with an
+/// image in its art? No for one that is built without a graphic in the type of its own art, for a symbol that `doc`
+/// does not hold, and for art past the limits of one object, whose type draws no solid at all.
+pub fn solids_leave_out(doc: &Document, symbol: &str) -> bool {
+    let Some(symbol) = doc.symbols.iter().find(|s| s.name == symbol) else { return false };
+    let mut art = Node::clone(&symbol.art);
+    art.visible = true;
+    let mut graphic = Node::group(NodeId(0), vec![Arc::new(art)]);
+    graphic.extras_mut().inline_art = true;
+    let holder = Node::group(NodeId(0), vec![Arc::new(graphic)]);
+    let mut left_out = None;
+    let built = resolve_with(Some(doc), &holder, "", None, (false, false), &mut left_out);
+    left_out.is_some() && built.is_ok_and(|art| !kids(&art).iter().any(|part| is_graphic(part)))
 }
 
 /// [`resolve`] for the meshes of the solids, with the gradients of the art placed where it is
 /// painted without the 3D effect ([`mesh_paint::settled`]). The color adjustments of the object are applied
 /// too, as nothing recolors the meshes afterward.
 pub(super) fn resolve_placed<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
-    let resolved = resolve_with(doc, n, label, carried_solid(n), true, true)?;
+    let resolved = resolve_with(doc, n, label, carried_solid(n), (true, true), &mut None)?;
     Ok(mesh_paint::settled(&resolved, false).map_or(resolved, Cow::Owned))
 }
 
@@ -244,19 +320,41 @@ pub(super) fn resolve_placed<'a>(doc: Option<&Document>, n: &'a Node, label: &st
 /// is set. Type in it that an envelope has bent is joined into one object first
 /// ([`bent_type::joined`]), as [`Resolver::content`] joins the type that the envelopes in it bend. The color
 /// adjustments of its fills, strokes and members are applied, and with `own`, so are those of the object itself.
-fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool, own: bool) -> Result<Cow<'a, Node>, String> {
+/// `left_out` is given why the first inline graphic that is left out builds no solid.
+fn resolve_with<'a>(
+    doc: Option<&Document>,
+    n: &'a Node,
+    label: &str,
+    fx: Option<Fx<'_>>,
+    (place, own): (bool, bool),
+    left_out: &mut Option<String>,
+) -> Result<Cow<'a, Node>, String> {
     match bent_type::joined(n) {
-        Some(joined) => resolve_plain(doc, &joined, label, fx, place, own).map(|art| Cow::Owned(art.into_owned())),
-        None => resolve_plain(doc, n, label, fx, place, own),
+        Some(joined) => resolve_plain(doc, &joined, label, fx, (place, own), left_out).map(|art| Cow::Owned(art.into_owned())),
+        None => resolve_plain(doc, n, label, fx, (place, own), left_out),
     }
+}
+
+/// `n`, art that needs nothing resolved, with the color adjustments that [`resolve_with`] applies.
+fn recolored<'a>(doc: Option<&Document>, n: &'a Node, own: bool) -> Cow<'a, Node> {
+    let plain = without_originals(n);
+    crate::adjust::solid_source_recolored(doc, &plain, own).map_or(plain, Cow::Owned)
 }
 
 /// The plain art of `n` with its fill, stroke and member adjustments applied, and with `own` also
 /// its object adjustments. Swatches come from the document that supplies the art, with its placed resources.
-fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool, own: bool) -> Result<Cow<'a, Node>, String> {
-    if !needs(n) {
-        let plain = without_originals(n);
-        return Ok(crate::adjust::solid_source_recolored(doc, &plain, own).map_or(plain, Cow::Owned));
+/// Type stays type when its 3D effects build from its letters alone ([`builds_letters`]), also because none of its
+/// inline graphics builds a solid.
+fn resolve_plain<'a>(
+    doc: Option<&Document>,
+    n: &'a Node,
+    label: &str,
+    fx: Option<Fx<'_>>,
+    (place, own): (bool, bool),
+    left_out: &mut Option<String>,
+) -> Result<Cow<'a, Node>, String> {
+    if !needs(n) || builds_letters(n, fx) {
+        return Ok(recolored(doc, n, own));
     }
     let _shapes = crate::TypeOnOnePath::enter();
     let every_fill = fx.is_some_and(|(id, _)| super::is_plane(id));
@@ -276,6 +374,8 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
         apart: false,
         shown: None,
         file: None,
+        inlines: 0,
+        left_out: None,
     };
     let room = Room::of(n, fx.map_or(crate::REVOLVE, |(id, _)| id));
     let charges = PlacementCharges::now();
@@ -298,7 +398,7 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
         shapes.is_ok_and(|shapes| carried::past_limits(fx, &shapes))
     };
     let refused = match &children {
-        Ok(kids) => r.apart && past(kids),
+        Ok(kids) => r.apart && (r.left_out.is_some() || past(kids)),
         Err(_) => r.apart,
     };
     if refused {
@@ -310,10 +410,17 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     }
     #[cfg(test)]
     WORK.with(|w| w.set(r.work));
+    let children = children?;
+    if left_out.is_none() {
+        *left_out = r.left_out.take();
+    }
+    if matches!(n.kind, NodeKind::Text(_)) && !children.iter().any(|c| is_graphic(c)) {
+        return Ok(recolored(doc, n, own));
+    }
     let mut out = n.clone();
     out.extras_mut().shaper = None;
     out.extras_mut().compound_shape = false;
-    out.kind = NodeKind::Group { children: children?, clip: false };
+    out.kind = NodeKind::Group { children, clip: false };
     if ignores_pathfinder(n) {
         for e in out.appearance.effects.iter_mut().filter(|e| is_pathfinder(&e.id)) {
             e.visible = false;
@@ -387,6 +494,10 @@ struct Resolver<'a> {
     shown: Option<Shown>,
     /// Inside the art of a placed document, the name of its file, for the refusal of an image there.
     file: Option<String>,
+    /// How many inline graphics, one inside another, hold the art being listed.
+    inlines: u32,
+    /// Why the first inline graphic left out builds no solid ([`Self::graphic`]).
+    left_out: Option<String>,
 }
 
 /// The clipping paths around the art being listed, outermost first, with the box of what they
@@ -572,13 +683,17 @@ impl Resolver<'_> {
                 // A member in perspective shows on its plane, its own geometry effects applied first
                 // ([`Self::list`] leaves them out). An instance with a 3D effect of its own, a member or
                 // the one the solid is made for, has the solid of its flat art.
-                if let Some(h) = n.projection().filter(|_| depth > 0 && !crate::live::makes_solid(n)) {
+                if let Some(h) = n.projection().filter(|_| depth > 0 && !makes_solid(n)) {
                     let mut member = Node::group(n.id, vec![Arc::new(placed)]);
                     member.appearance.effects = crate::reshape::geometry_effects(n).into_iter().cloned().collect();
                     self.draw_on_plane(&mut member, h)?;
                     placed = member;
                 }
                 Ok(self.list(&[Arc::new(placed)], depth + 1)?.0)
+            }
+            NodeKind::Text(t) => {
+                let members = self.type_parts(n, t)?;
+                Ok(self.list(&members, depth + 1)?.0)
             }
             NodeKind::Blend { children, spec } => {
                 // Counted before the steps are made, so a blend past the limit is never expanded.
@@ -705,11 +820,86 @@ impl Resolver<'_> {
         Ok(self.list(&art, depth + 1)?.0)
     }
 
+    /// The parts that the solids of type `n` (`t`) are built from: its letters ([`letters_alone`]) and, after
+    /// them, the group of each of its inline graphics ([`Self::placed_graphics`]).
+    fn type_parts(&mut self, n: &Node, t: &TextObject) -> Result<Vec<Arc<Node>>, String> {
+        let (graphics, made) = self.placed_graphics(n, t)?;
+        match made {
+            Some(made) => self.spend(made)?,
+            None => self.note_left_out(self.too_much_work()),
+        }
+        Ok(std::iter::once(Arc::new(letters_alone(n))).chain(graphics).collect())
+    }
+
+    /// The art of the inline graphics of type `n` (`t`), each where the type shows it, in a group with the id of
+    /// `n`, and how many objects that read and copied. Without the art and `None` when those are more than
+    /// [`MAX_WORK`] has left. Type in inline graphics nested as deep as type draws them has none.
+    fn placed_graphics(&self, n: &Node, t: &TextObject) -> Result<(Vec<Arc<Node>>, Option<usize>), String> {
+        let Some(doc) = self.doc().filter(|_| self.inlines < MAX_INLINE_DEPTH) else { return Ok((vec![], Some(0))) };
+        let room = MAX_WORK.saturating_sub(self.work);
+        let bounds = doc.inline_bounds();
+        let Some(measured) = bounds.measure_within(t, room as u64) else { return Ok((vec![], None)) };
+        let t = bounds.resolve(t);
+        // Counted before the art is copied, so graphics past the limit are never copied.
+        let mut made = Some(usize::try_from(measured).unwrap_or(room));
+        let graphics = inline_pieces(&doc.symbol_boxes(), &t, &vectorcraft_text::laid_out(&t), &mut |symbol, placement| {
+            made = made.map(|made| made.saturating_add(symbol.art.count_with_masks())).filter(|made| *made <= room);
+            if made.is_none() {
+                return Ok(None);
+            }
+            self.spend_anchors(anchors_to_place(&symbol.art))?;
+            let mut art = Node::clone(&symbol.art);
+            // The canvas draws an inline graphic whatever the visibility of its symbol's art.
+            art.visible = true;
+            placement.place(&mut art);
+            let mut graphic = Node::group(n.id, vec![Arc::new(art)]);
+            graphic.extras_mut().inline_art = true;
+            Ok::<_, String>(Some(Arc::new(graphic)))
+        })?;
+        Ok(if made.is_some() { (graphics, made) } else { (vec![], None) })
+    }
+
+    /// Keep `why`, the reason an inline graphic builds no solid, when it is the first.
+    fn note_left_out(&mut self, why: String) {
+        self.left_out.get_or_insert(why);
+    }
+
+    /// The inline graphic `c` of type, a group that [`is_graphic`] takes, with plain art. `None` when it shows
+    /// nothing, and when a solid can't be built from it, which [`Self::left_out`] then tells: the solids of the
+    /// type are built without it.
+    fn graphic(&mut self, c: &Node, depth: usize) -> Result<Option<Arc<Node>>, String> {
+        let leaves = self.leaves;
+        self.inlines += 1;
+        let listed = self.inside(c, |r| r.list(c.editing_children(), depth + 1));
+        self.inlines -= 1;
+        let built = listed.and_then(|(kids, _)| {
+            let mut graphic = with_effects(wrap(c, kids), c);
+            graphic.extras_mut().inline_art = true;
+            if all_build(&graphic) { Ok(graphic) } else { members_apart(&graphic, self.label, self.room).map(|_| graphic) }
+        });
+        match built {
+            Ok(graphic) => Ok((!kids(&graphic).is_empty()).then(|| Arc::new(graphic))),
+            Err(why) if self.work > MAX_WORK => Err(why),
+            Err(why) => {
+                self.leaves = leaves;
+                self.note_left_out(why);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Type `c` with inline graphics as plain art: a group of its parts ([`Self::type_parts`]) with its
+    /// transparency and effects, or `c` itself when none of its graphics builds a solid.
+    fn type_member(&mut self, c: &Arc<Node>, depth: usize) -> Result<Arc<Node>, String> {
+        let parts = self.inside(c, |r| r.content(c, depth))?;
+        Ok(if parts.iter().any(|part| is_graphic(part)) { Arc::new(with_effects(wrap(c, parts), c)) } else { c.clone() })
+    }
+
     /// The visible members of `children` as plain art: images refused, guides and the original
     /// shapes of a Shaper group among them left out, objects that [`resolves`] takes resolved into
-    /// groups with their transparency and geometry effects, groups holding them rebuilt. Also whether
-    /// any member changed: a group whose members did not is kept as it is. Each object is visited
-    /// once.
+    /// groups with their transparency and geometry effects, type with inline graphics made a group of
+    /// its parts, groups holding them rebuilt. Also whether any member changed: a group whose members
+    /// did not is kept as it is. Each object is visited once.
     fn list(&mut self, children: &[Arc<Node>], depth: usize) -> Result<(Vec<Arc<Node>>, bool), String> {
         let mut out = Vec::with_capacity(children.len());
         let mut changed = false;
@@ -731,11 +921,22 @@ impl Resolver<'_> {
             if resolves(c) {
                 let kids = self.inside(c, |r| r.content(c, depth))?;
                 let mut shown = with_effects(wrap(c, kids), c);
-                if c.projection().is_some() && !crate::live::makes_solid(c) {
+                if c.projection().is_some() && !makes_solid(c) {
                     // Its art is on its plane, with its geometry effects applied.
                     shown.appearance.effects.retain(|e| !is_geometry(&e.id));
                 }
                 out.push(Arc::new(shown));
+                changed = true;
+                continue;
+            }
+            if shows_graphics(c) {
+                let shown = self.type_member(c, depth)?;
+                changed |= !Arc::ptr_eq(&shown, c);
+                out.push(shown);
+                continue;
+            }
+            if is_graphic(c) {
+                out.extend(self.graphic(c, depth)?);
                 changed = true;
                 continue;
             }
@@ -794,15 +995,17 @@ impl Resolver<'_> {
         self.spend(1)?;
         if is_container(n) {
             let mut kids = vec![];
-            if n.appearance.effects.iter().any(|e| e.visible && is_geometry(&e.id)) {
+            if n.appearance.effects.iter().any(|e| e.visible && is_geometry(&e.id)) || carried::plane_of(n).is_some() {
                 // The group's geometry effects reshape its members together before the clip cuts
-                // them, as they are drawn: each member becomes its reshaped outline.
+                // them, as they are drawn: each member becomes its reshaped outline. Type with inline
+                // graphics in perspective then goes on its plane with them.
                 if nested_past(n, MAX_DEPTH.saturating_sub(depth)) {
                     return Err(self.too_deep());
                 }
                 let mut shapes = members_apart(n, self.label, self.room)?;
                 carried::reshape(&n.appearance.effects, &mut shapes, &GeomContext::of(n), self.room);
                 carried::pin_frames(&mut shapes);
+                carried::onto_plane(n, &mut shapes);
                 // Copies cut as shapes of their own count beside the objects counted already.
                 self.count_apart(shapes.iter().filter(|s| s.is_copy).count())?;
                 let mut cut = vec![];
@@ -900,6 +1103,36 @@ impl Resolver<'_> {
             }
         }
         Ok((!pieces.is_empty()).then(|| wrap(n, pieces)))
+    }
+}
+
+/// The letters of type `n` with its fills, strokes and type path, and without its inline graphics, which
+/// keep their room in the lines. The group of the letters and the graphics has the transparency and the
+/// effects of `n`. The letters keep the Pathfinder effects that combine them, and a 3D effect, which tells that
+/// the solid is that of the flat type ([`carried::plane_of`]).
+fn letters_alone(n: &Node) -> Node {
+    let combined = n.combines_letters();
+    let mut letters = n.clone();
+    (letters.opacity, letters.blend) = (1.0, BlendMode::Normal);
+    if let Some(extras) = letters.extras_if_any() {
+        extras.mask = None;
+        extras.exclude_effect_paint = false;
+    }
+    letters.appearance.effects.retain(|e| is_three_d(&e.id) || combined && is_pathfinder(&e.id));
+    if let NodeKind::Text(t) = &mut letters.kind {
+        t.runs.iter_mut().filter_map(|run| run.inline.as_mut()).for_each(|art| art.symbol.clear());
+    }
+    letters
+}
+
+/// Does each shape in `n`, plain art, have the outline that a solid is built from ([`super::members`])? Type
+/// is outlined to answer.
+fn all_build(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => n.editing_children().iter().filter(|c| c.visible && !c.is_guide()).all(|c| all_build(c)),
+        NodeKind::Path { clipping, .. } => !clipping,
+        NodeKind::Compound { .. } => true,
+        _ => profile(n).is_some(),
     }
 }
 

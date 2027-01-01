@@ -299,14 +299,16 @@ fn refresh_deferred(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"refreshed": counts.refreshed, "stillDeferred": counts.still_deferred, "failed": counts.failed}))
 }
 
-/// Report the first rendered 3D effect that keeps its shaded faces after an edit.
+/// Report the first rendered 3D effect that keeps its shaded faces after an edit, and the first 3D effect
+/// whose solids leave out an inline graphic of type.
 fn with_render_warning(s: &Session, ids: &[NodeId], mut out: Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let nodes = || ids.iter().filter_map(|id| d.node(*id));
     let within = effects::three_d_document(d, nodes().filter(|n| holds_solids(d, n)));
-    let warning = |n: &Node| effects::rendered_warning(&within, n).or_else(|| effects::members_rendered_warning(&within, n));
-    if let Some(message) = nodes().find_map(warning) {
-        out["warning"] = json!(message);
+    let rendered = |n: &Node| effects::rendered_warning(&within, n).or_else(|| effects::members_rendered_warning(&within, n));
+    let left_out = |n: &Node| effects::left_out_graphics(&within, n);
+    for message in [nodes().find_map(rendered), nodes().find_map(left_out)].iter().flatten() {
+        append_warning(&mut out, message);
     }
     Ok(out)
 }
@@ -4865,6 +4867,17 @@ fn nothing_expanded(raster: &RasterBudget, held: bool) -> EngineError {
     EngineError::Other(reason.unwrap_or("Expand Appearance: the selection has a basic appearance").into())
 }
 
+/// The objects in `roots`, at any depth, whose 3D effect leaves an inline graphic of type out of its solids,
+/// each with the reason.
+fn without_graphics(d: &Document, roots: &[NodeId]) -> Vec<(NodeId, String)> {
+    let mut solids: Vec<&Node> = vec![];
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        n.walk(&mut |c| solids.extend((effects::has_solid(c) || effects::has_revolve(c)).then_some(c)));
+    }
+    let within = effects::three_d_document(d, solids.iter().copied());
+    solids.into_iter().filter_map(|n| Some((n.id, effects::left_out_graphics(&within, n)?))).collect()
+}
+
 /// Bake the appearance of the target objects using the current trimming setting, keeping the
 /// sampled copies `linked` lists linked. A clipping path that holds a copy linked only because it
 /// adds nothing to the region expands as it does with any other symbol instance in it. `objects` is as for
@@ -4917,6 +4930,7 @@ fn expand_appearance_of(
     let contours = rasterfx::contour_counts();
     let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
     let held = held_by_faces(&s.doc()?.doc, &roots);
+    let left_out = without_graphics(&s.doc()?.doc, &roots);
     let mut raster = RasterBudget { objects_left: objects.left, ..RasterBudget::new() };
     let expand = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<(Vec<NodeId>, Vec<NodeId>)> {
         let before = d.clone();
@@ -4987,6 +5001,8 @@ fn expand_appearance_of(
     raster.wrap_dropped |= peers_dropped;
     linked.extend(copies);
     let mut out = json!({ "ids": ids_json(&ids) });
+    let expanded = |(id, _): &&(NodeId, String)| d.node(*id).is_none_or(|n| !effects::has_solid(n) && !effects::has_revolve(n));
+    let graphic_left_out = left_out.iter().find(expanded).map(|(_, why)| why.as_str());
     // Raster effects become images rendered from the art.
     let warnings: Vec<&str> = rasterfx::undecoded_warning(failed)
         .into_iter()
@@ -5001,6 +5017,7 @@ fn expand_appearance_of(
         .chain(raster.wrap_dropped.then_some(WRAPS_DROPPED))
         .chain(raster.blends_lost.then_some(rasterfx::BLENDS_LOST))
         .chain(raster.random_blend_refused.then_some(vectorcraft_flatten::placed::RANDOM_BLEND_REFUSED))
+        .chain(graphic_left_out)
         .collect();
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));

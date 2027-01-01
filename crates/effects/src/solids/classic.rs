@@ -9,6 +9,7 @@ use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Node};
 use vectorcraft_three_d::{Bevel, ClassicShading, ClassicSurface, Extrude, Facet, Light};
 
+use super::graphics::layers::{Outline, Over};
 use super::graphics::map_art::{self, MapArt, MapBudget, SolidLayout};
 use crate::util::{flag, num, text};
 
@@ -280,7 +281,8 @@ pub(crate) fn stroke_width(face: &Facet, p: &Value) -> f64 {
 /// and Invisible Geometry leaves the faces out: a face is then a group of its art alone. Wireframe
 /// draws no mapped art.
 ///
-/// Returns the group, and whether `mapped` art was left out past the limits.
+/// Returns the group, the art that goes over all of its faces, and whether `mapped` art was left out past
+/// the limits.
 pub(crate) fn surface(
     n: &Node,
     facets: &[Facet],
@@ -288,7 +290,7 @@ pub(crate) fn surface(
     (opacity, blend): (f32, BlendMode),
     p: &Value,
     mapped: Option<Mapped<'_, '_>>,
-) -> (Node, bool) {
+) -> (Node, Over, bool) {
     let shading = classic_shading(p);
     let lights = lights(p);
     let shade = shading_color(p);
@@ -300,22 +302,24 @@ pub(crate) fn surface(
     // The mapped art of each facet, and whether the faces themselves are left out. Art past the
     // limits is left out, and the faces draw; the copies and the points of art left out do not
     // count against the art of later solids.
-    let (mut parts, invisible, dropped) = match mapped.filter(|_| !wire) {
+    let (mut parts, over, invisible, dropped) = match mapped.filter(|_| !wire) {
         Some(m) => {
             let shaded_as = |f: &Facet, c: Color| {
                 let (tone, spec) = shading.tone(f.normal, &lights);
                 shaded(c, tone, spec, shade)
             };
             let (mut used, mut budget) = (*m.copies, m.budget.clone());
-            match m.art.parts(n.id, facets, m.layout, &shaded_as, &mut budget, &mut used) {
-                Some(parts) => {
+            match m.art.art_on(n.id, facets, m.layout, &shaded_as, &mut budget, &mut used) {
+                Some(mut art) => {
                     (*m.copies, *m.budget) = (used, budget);
-                    (parts, m.art.invisible, false)
+                    let outline = |f: &Facet| if m.art.invisible { Outline::default() } else { super::graphics::outline(f) };
+                    let over = art.over(facets.iter().map(outline).collect());
+                    (art.parts, over, m.art.invisible, false)
                 }
-                None => (vec![], false, true),
+                None => (vec![], Over::default(), false, true),
             }
         }
-        None => (vec![], false, false),
+        None => (vec![], Over::default(), false, false),
     };
     let children = facets
         .iter()
@@ -342,7 +346,7 @@ pub(crate) fn surface(
         let coverage = Node::path(n.id, craft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
         group.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(coverage, true)));
     }
-    (group, dropped)
+    (group, over, dropped)
 }
 
 /// One face of a solid in paint `paint` (opaque: [`surface`] masks a gradient's transparency),
