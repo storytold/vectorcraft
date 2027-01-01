@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -44,7 +45,7 @@ class RaiseVersionTests(unittest.TestCase):
         self.start_patch(patch.object(raise_version, "run", self.stand_in(raise_version.run)))
         # What GitHub has found out about the pull requests after a wait, and the number of waits.
         self.found, self.waits = "MERGEABLE", 0
-        self.start_patch(patch.object(raise_version.time, "sleep", self.wait))
+        self.start_patch(patch.object(raise_version, "time", SimpleNamespace(sleep=self.wait)))
 
     def wait(self, _):
         self.waits += 1
