@@ -1384,6 +1384,9 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
     };
     let placed = SymbolCounts::now();
     let (symbols, lost) = (d.symbols.len(), ART_LOST.get());
+    // What the copies add to the document when their blends that stay live can turn out too many. The mask art of
+    // such copies can use the images that are taken back.
+    let attempt = keeps_spot_blends(d, n).then(|| (copies::ImageAdditions::start(d), FreshMasks::enter()));
     let mut no_room = false;
     let mut charged = |d: &mut Document| {
         if in_repeater() {
@@ -1411,12 +1414,12 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
     // The blends that stay live in the copies draw their steps in each of them. When these are too many, `n`
     // stays as it is, as in [`bake_kept_members`]. What the copies took of the allowances stays taken, so many
     // such objects can't each make that much.
-    if keeps_spot_blends(d, n) {
+    if let Some((images, _masks)) = attempt {
         let drawn = drawn_objects(d, &baked);
         if drawn > made::limit() && drawn > drawn_objects(d, n) {
             gradient_meshes::drop_since(meshes);
             placed.drop_since();
-            graphics::discard_since(d, symbols);
+            images.discard(d);
             ART_LOST.set(lost);
             left_clips::note_left();
             crate::note_incomplete_effect();
@@ -1462,7 +1465,10 @@ fn same_places(a: &Node, b: &Node, spots: &[String]) -> bool {
         });
         links.windows(2).all(|pair| pair[0] == pair[1])
     };
-    if std::mem::discriminant(&a.kind) != std::mem::discriminant(&b.kind) || !rows(&a.appearance, &b.appearance) || order(a) != order(b) {
+    // A blend morphs a path and a compound path through their outlines.
+    let path = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let same_kind = std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind) || (path(a) && path(b));
+    if !same_kind || !rows(&a.appearance, &b.appearance) || order(a) != order(b) {
         return false;
     }
     match (&a.kind, &b.kind) {

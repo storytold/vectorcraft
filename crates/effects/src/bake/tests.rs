@@ -8232,6 +8232,21 @@ fn blends_of_several_spot_colors_are_kept_live() {
             assert!(!found(&out, out.node(NodeId(810)).unwrap()), "a writer would leave the distortion out");
         }
     }
+    // A path and a compound path pair by their outlines.
+    let look = Appearance::basic(Paint::Solid { color: ink, swatch: Some("Ink A".into()), tint: 1.0 }, Paint::solid(Color::BLACK), 1.0);
+    let mut first = square(820, look.clone());
+    first.appearance.effects.push(fx("distort.roughen", json!({"size": 10})));
+    let hole = Node::path(NodeId(842), shapes::rectangle(Rect::new(5.0, 105.0, 15.0, 115.0)), Appearance::default());
+    let outer = Node::path(NodeId(841), shapes::rectangle(Rect::new(0.0, 100.0, 20.0, 120.0)), Appearance::default());
+    let mut last = Node::new(NodeId(840), NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(hole)], rule: FillRule::EvenOdd });
+    last.appearance = look.into();
+    let mut n = blend(first.clone());
+    *n.children_mut().unwrap() = vec![Arc::new(first), Arc::new(last)];
+    d.insert(Some(layer), 0, n).unwrap();
+    d.fix_next_id();
+    let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
+    assert!(!is_live(&out, 810));
+    assert_eq!(out.layers, bake_document(&d).unwrap().layers, "a path and a compound path: the steps of composite output");
 }
 
 /// The objects in the keys of a blend that its steps copy whole: those that pair with nothing at their place.
@@ -8456,15 +8471,31 @@ fn a_repeat_around_a_kept_spot_blend_counts_the_steps_of_all_its_copies() {
     let mut key = widened_square(821);
     key.appearance.set_fill(Paint::Solid { color: Color::BLACK, swatch: Some("Ink A".into()), tint: 1.0 });
     key.appearance.effects.push(fx("distort.transform", json!({"moveH": 60, "copies": 1})));
-    let mut n = blend(key);
+    let picture = vectorcraft_doc::ImageObject {
+        key: "picture".into(),
+        width: 2,
+        height: 2,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut recolored = Node::new(NodeId(822), NodeKind::Image(Box::new(picture)));
+    recolored.appearance.effects.push(fx("adjust.brightnessContrast", json!({"brightness": 20})));
+    let mut n = blend(Node::group(NodeId(820), vec![Arc::new(key), Arc::new(recolored)]));
     let NodeKind::Blend { spec, .. } = &mut n.kind else { panic!("a blend") };
     spec.spacing = vectorcraft_doc::BlendSpacing::Steps(50);
     let mut d = doc_with(grid(n));
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([90, 90, 90, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    d.images.insert("picture".into(), vectorcraft_doc::ImageBlob::new("image/png", png.into_inner()));
     d.swatches.push(vectorcraft_color::Swatch { name: "Ink A".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
     let baked = |limit: usize| {
         let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
         let out = keeping_spot_blends(|| bake_document(&d)).unwrap_or_else(|| d.clone());
         made::LIMIT.set(before);
+        // The recolored images in the document are those that its art shows.
+        assert_eq!(out.images.len(), if vectorcraft_doc::live::is_live(out.node(NodeId(800)).unwrap()) { 1 } else { 2 });
         (out.node(NodeId(800)).unwrap().clone(), art_left_out() - lost)
     };
     let (whole, lost) = baked(usize::MAX);
