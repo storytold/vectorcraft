@@ -282,9 +282,14 @@ impl Interp<'_> {
     /// is a gradient that stops at an end inside `area`, one more around what it paints. `None` when
     /// it paints none of `area`. Art painted with it in a row shares the clip.
     pub(in super::super) fn painted_clips(&mut self, area: Rect) -> Res<Option<Vec<Arc<Clip>>>> {
+        self.painted_clips_through(area, area)
+    }
+
+    /// [`Self::painted_clips`] for art of which only what is in `shown` shows.
+    fn painted_clips_through(&mut self, area: Rect, shown: Rect) -> Res<Option<Vec<Arc<Clip>>>> {
         let mut clips = self.g.clips.clone();
         let Some((sh, m)) = self.g.shading.clone().filter(|_| area.is_finite()) else {
-            self.note_art(area)?;
+            self.note_art(shown)?;
             return Ok(Some(clips));
         };
         let key = ends_key(&sh);
@@ -318,8 +323,8 @@ impl Interp<'_> {
             }
         }
         let painted = match &ends.paints {
-            Some(p) if self.awaits_first_art() => area.intersect(p.path.bounding_box()),
-            _ => area,
+            Some(p) if self.awaits_first_art() => shown.intersect(p.path.bounding_box()),
+            _ => shown,
         };
         self.out.ends = Some(ends);
         if part == Part::Nothing {
@@ -330,10 +335,12 @@ impl Interp<'_> {
     }
 
     /// Fill `area` with `paint`, a pattern paint (the mesh of a mesh pattern in its place), seen
-    /// through `mask`: an image mask painted with a pattern.
-    pub(in super::super) fn fill_area(&mut self, paint: Paint, area: BezPath, mask: Option<OpacityMask>) -> Res {
+    /// through `mask`: an image mask painted with a pattern, and the bounds of what shows through it.
+    pub(in super::super) fn fill_area(&mut self, paint: Paint, area: BezPath, mask: Option<(OpacityMask, Rect)>) -> Res {
+        let bounds = area.bounding_box();
+        let (mask, shown) = mask.map_or((None, bounds), |(mask, shown)| (Some(mask), shown));
         if let Some((sh, m)) = self.g.mesh.clone() {
-            let Some((node, mode)) = self.mesh_art(&sh, m, Some(area.bounding_box()))? else { return Ok(()) };
+            let Some((node, mode)) = self.mesh_art(&sh, m, Some(shown))? else { return Ok(()) };
             let clips = self.g.clips.clone();
             // The opacity mask hides what lies past the image.
             if mask.is_none() {
@@ -343,7 +350,7 @@ impl Interp<'_> {
             self.out.push_colored(node.with_mask(mask.map(Box::new)), &inside, ColorCounts::of_mesh(mode));
             return Ok(());
         }
-        let Some(inside) = self.painted_clips(area.bounding_box())? else { return Ok(()) };
+        let Some(inside) = self.painted_clips_through(bounds, shown)? else { return Ok(()) };
         let bytes = super::paint_bytes(&paint);
         self.keep(bytes)?;
         let colors = ColorCounts::of_paint(&paint);

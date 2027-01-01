@@ -1749,9 +1749,11 @@ impl Interp<'_> {
         };
         let (shows, colors) = (img.shows(), img.colors());
         let square = Rect::new(0.0, 0.0, f64::from(img.w), f64::from(img.h));
+        // A clip can leave the clear pixels alone, and then the image paints nothing.
+        let shown = xf.transform_rect_bbox(if self.awaits_first_art() { img.shown() } else { square });
         // An image mask is noted where it paints, below.
         if shows && img.paint.is_none() {
-            self.note_image(xf.transform_rect_bbox(square))?;
+            self.note_image(shown)?;
         }
         // A coarse image is drawn with hard pixels, and so is its mask, each by its own samples
         // and `Interpolate`. A file VectorCraft wrote says `Interpolate false` for its pixelated
@@ -1824,10 +1826,10 @@ impl Interp<'_> {
                 let mut art = self.image_node(ImageBlob::new("image/png", png), img.w, img.h, xf, pixelated);
                 art.id = self.out.doc.alloc_id();
                 art.extras_mut().colorize = Some(Box::new(Paint::solid(Color::WHITE)));
-                return self.fill_area(paint, area, Some(OpacityMask::new(art, true)));
+                return self.fill_area(paint, area, Some((OpacityMask::new(art, true), shown)));
             }
             if shows {
-                self.note_art(xf.transform_rect_bbox(square))?;
+                self.note_art(shown)?;
             }
             let image = self.image_node(ImageBlob::new("image/png", png), img.w, img.h, xf, pixelated);
             return self.add_colorized_image(image, paint, false, colors);

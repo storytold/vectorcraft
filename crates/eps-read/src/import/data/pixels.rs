@@ -1,3 +1,4 @@
+use kurbo::Rect;
 use vectorcraft_doc::ColorMode;
 use vectorcraft_doc::cmyk::reserved;
 use vectorcraft_doc::separated::{InkPlate, Separated, mixes_inks};
@@ -240,6 +241,18 @@ impl Pixels {
         }
     }
 
+    /// The bounds of the pixels that show, in pixels of the image. They have no area when none does.
+    pub(super) fn shown(&self) -> Rect {
+        match (&self.paint, &self.fine_mask) {
+            (Some(_), _) => bounds_of(&self.rgba, self.w, 1, |v| v != 255),
+            (None, Some((alpha, w, h))) => {
+                let grid = Affine::scale_non_uniform(f64::from(self.w) / f64::from(*w), f64::from(self.h) / f64::from(*h));
+                grid.transform_rect_bbox(bounds_of(alpha, *w, 1, |v| v > 0))
+            }
+            (None, None) => bounds_of(&self.rgba, self.w, 4, |v| v > 0),
+        }
+    }
+
     /// What it counts for in the color mode of the document: its ink, or the mode its colors are in. An
     /// image mask has colors in neither mode, and an image that doesn't show counts for nothing.
     pub(super) fn colors(&self) -> ColorCounts {
@@ -249,6 +262,19 @@ impl Pixels {
             None => ColorCounts::of_image(self.mode),
         }
     }
+}
+
+/// The bounds of the pixels whose last byte `shows`, in `data` with `w` pixels a row and `bytes` bytes a pixel.
+/// They have no area when there are none.
+fn bounds_of(data: &[u8], w: u32, bytes: usize, shows: impl Fn(u8) -> bool) -> Rect {
+    let rows = data.chunks_exact((w as usize * bytes).max(1)).enumerate();
+    let shown = rows.filter_map(|(y, row)| {
+        let mut pixels = row.chunks_exact(bytes).map(|pixel| pixel.last().is_some_and(|v| shows(*v)));
+        let first = pixels.position(|shows| shows)?;
+        let last = pixels.rposition(|shows| shows).map_or(first, |more| first + 1 + more);
+        Some(Rect::new(first as f64, y as f64, last as f64 + 1.0, y as f64 + 1.0))
+    });
+    shown.reduce(|all, row| all.union(row)).unwrap_or_default()
 }
 
 /// The 8-bit amount stored for a decoded tint, or for another component of a color.

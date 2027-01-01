@@ -224,6 +224,35 @@ fn art_that_the_data_of_an_image_paints_comes_before_the_image() {
     }
 }
 
+/// An image, or an image mask in any paint, is art only where a clip shows pixels that it paints. Its clear
+/// pixels are none.
+#[test]
+fn the_clear_pixels_of_an_image_are_not_the_first_art_under_the_functions() {
+    let pattern = |shading: &str| format!("<< /PatternType 2 /Shading {shading} >> matrix makepattern setpattern");
+    let mesh = "<< /ShadingType 4 /ColorSpace /DeviceGray /DataSource [0 0 0 0 0 80 0 1 0 0 10 0] >>";
+    // The left half of each of these masks paints, 40 points wide.
+    for paint in [String::new(), pattern(&shading("0 0 80 0")), pattern(mesh), pattern(LARGE_MESH)] {
+        for (left, want) in [(30, SAMPLES), (50, INVERTED)] {
+            let mask = format!("gsave {left} 0 10 10 rectclip {paint} 80 10 scale 8 1 true [8 0 0 1 0 0] <f0> imagemask grestore");
+            let r = read(&format!("{{1 exch sub}} settransfer {mask} {}", gray_image(DATA)));
+            assert_eq!(grays(&r), want, "{mask}: {:?}", r.warnings);
+        }
+    }
+    // The right half of each of these images is clear: by its color, by a mask, and by a mask that is finer.
+    let masked = |mask: &str| format!("<< /ImageType 3 /InterleaveType 3 /DataDict {} /MaskDict {mask} >>", image_dict(8, "0040"));
+    for image in [
+        image_dict(8, "0040").replace("/ImageType 1", "/ImageType 4 /MaskColor [64 64]"),
+        masked(&image_dict(1, "40")),
+        masked(&image_dict(1, "30").replace("/Width 2", "/Width 4").replace("[2 0 0", "[4 0 0")),
+    ] {
+        for (left, want) in [(0, INVERTED), (10, SAMPLES)] {
+            let drawn = format!("gsave {left} 0 10 10 rectclip 20 10 scale {image} image grestore 0 0 5 5 rectfill");
+            let r = read(&format!("{{1 exch sub}} settransfer {drawn} {}", gray_image(DATA)));
+            assert_eq!(grays(&r), want, "{drawn}: {:?}", r.warnings);
+        }
+    }
+}
+
 /// What paints nothing isn't the first art that the functions paint: an image in the ink None or with clear
 /// pixels alone, an image mask without a bit that paints, a gradient that ends before the art or outside the
 /// clip, art outside the clip, or art on the null device.

@@ -123,7 +123,8 @@ impl Interp<'_> {
     }
 
     /// The object [`Self::mesh_fill`] adds and the color mode its colors are in ([`Space::mode`]);
-    /// `None` when the shading has no mesh to draw. `mask_area`: the area of the image mask it paints.
+    /// `None` when the shading has no mesh to draw. `mask_area`: the bounds of what shows through the
+    /// image mask it paints.
     pub fn mesh_art(&mut self, sh: &DictRef, m: Affine, mask_area: Option<Rect>) -> Res<Option<(Node, Option<ColorMode>)>> {
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let kind = get("ShadingType").and_then(|o| o.as_num()).unwrap_or(0.0);
