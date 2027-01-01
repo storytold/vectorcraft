@@ -534,8 +534,8 @@ fn off_outline(piece: &[Line], edges: &[Line]) -> Option<Point> {
 /// What the subpaths of `bp` with no area, or an area too thin to survive cleanup, draw outside the
 /// united `outline`, closed as [`closed_fill`] closes them. Each is cut where it crosses the outline, and
 /// the first stretch of a piece that is not on the outline tells whether the piece lies outside. A piece on
-/// the outline is left out. A subpath too complex to find its crossings is one piece, and a piece too complex
-/// to compare with the outline is kept. The flag beside the result is then false.
+/// the outline is left out. A subpath too complex to find its crossings is one piece, and one with a piece too
+/// complex to compare with the outline is kept whole. The flag beside the result is then false.
 fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> (BezPath, bool) {
     let contours: Vec<(BezPath, PathData, Rect)> = outline
         .elements()
@@ -575,10 +575,10 @@ fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> (BezPath, bool) {
         all_cut &= places.is_some();
         let places: Vec<_> = places.into_iter().flatten().map(|(_, segment, t)| (segment, t)).collect();
         let stretches = pathtools::spans(sp, &places);
-        let found: Vec<Option<bool>> = stretches.iter().map(|&stretch| is_outside(pathtools::slice(sp, stretch))).collect();
-        all_cut &= found.iter().all(Option::is_some);
-        let inside: Vec<bool> = found.iter().map(|outside| *outside == Some(false)).collect();
-        pathtools::without_spans(sp, &stretches, &inside).map_or(path, |pieces| PathData::new(pieces).to_bezpath())
+        let inside: Option<Vec<bool>> = stretches.iter().map(|&stretch| Some(!is_outside(pathtools::slice(sp, stretch))?)).collect();
+        all_cut &= inside.is_some();
+        let pieces = inside.and_then(|inside| pathtools::without_spans(sp, &stretches, &inside));
+        pieces.map_or(path, |pieces| PathData::new(pieces).to_bezpath())
     };
     let mut out = BezPath::new();
     for sub in subpaths(bp) {
@@ -2276,7 +2276,8 @@ mod budget_tests {
     use super::*;
     use vectorcraft_doc::{CharStyle, NodeId, RepeatSpec};
 
-    /// A line near more edges than a piece is compared with is kept whole and counts as not cut.
+    /// A line near more edges than a piece is compared with is kept whole and counts as not cut. So is one with other
+    /// pieces that can be compared.
     #[test]
     fn a_thin_subpath_beside_too_many_edges_is_kept() {
         for (edges, all_cut) in [(100, true), (MAX_POINTS as u32 + 1, false)] {
@@ -2290,6 +2291,15 @@ mod budget_tests {
             line.move_to((0.0, 0.0));
             line.line_to((70.0, 9.99));
             assert_eq!(thin_subpaths(&line, &outline), (line, all_cut), "{edges} edges");
+
+            // Ten of the 95 points of this line are in a square in front of these edges.
+            outline.extend(Rect::new(-20.0, 0.0, -10.0, 20.0).to_path(0.1));
+            let mut through = BezPath::new();
+            through.move_to((-25.0, 9.995));
+            through.line_to((70.0, 9.995));
+            let (drawn, cut) = thin_subpaths(&through, &outline);
+            let length = if all_cut { 85.0 } else { 95.0 };
+            assert!(cut == all_cut && (drawn.perimeter(1e-3) - length).abs() < 1e-6, "{edges} edges: {cut}, {drawn:?}");
         }
     }
 
