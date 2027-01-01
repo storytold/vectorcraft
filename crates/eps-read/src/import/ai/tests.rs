@@ -25032,7 +25032,7 @@ pub(super) fn drawn_content(kind: &vectorcraft_doc::live::EnvelopeKind) -> Strin
 
 /// What envelope `kind`, mapping from box `src`, draws of a red rectangle `rect`, as in
 /// [`drawn_content`].
-fn drawn_box(kind: &vectorcraft_doc::live::EnvelopeKind, src: Rect, rect: Rect) -> String {
+pub(super) fn drawn_box(kind: &vectorcraft_doc::live::EnvelopeKind, src: Rect, rect: Rect) -> String {
     let map = vectorcraft_doc::live::envelope_mapper(kind, src);
     let corners = [Point::new(rect.x0, rect.y0), Point::new(rect.x1, rect.y0), Point::new(rect.x1, rect.y1), Point::new(rect.x0, rect.y1)];
     let mut s = RED.to_string();

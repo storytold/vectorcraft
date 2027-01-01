@@ -2940,22 +2940,40 @@ mod tests {
         assert_eq!(read_in(moved_tapered(1.0), 2), (true, 1), "one check for a masked path, its centered widths included");
     }
 
-    /// Envelopes in symbols' definitions are checked within the import's one count of checks.
+    /// Envelopes in symbols' definitions are checked within the import's one count of checks. One whose grid
+    /// can't be placed, in a file without a template box, isn't checked.
     #[test]
     fn envelopes_in_symbol_definitions_spend_the_imports_checks() {
-        use crate::import::ai::tests::{drawn_content, envelope_content, envelope_of, straight_mesh, warp_keys};
+        use crate::import::ai::tests::{drawn_box, envelope_content, envelope_of, straight_mesh, warp_keys};
         use vectorcraft_doc::live::EnvelopeKind;
-        let want = EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: vectorcraft_doc::live::WARP_NET };
-        let envelope =
-            envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), &warp_keys(1, 0.5, 0.0, 0.0, 0), &envelope_content(), 1, &drawn_content(&want));
-        let mut reader = Reader::new(b"");
-        reader.define_symbol(symbol_section("One", &envelope).as_bytes());
-        assert_eq!(reader.envelope_checks, crate::import::ai::envelope::MAX_CHECKED - 1);
-        let mut reader = Reader::new(b"");
-        reader.envelope_checks = 1;
-        reader.define_symbol(symbol_section("One", &envelope).as_bytes());
-        reader.define_symbol(symbol_section("Two", &envelope).as_bytes());
-        assert_eq!(reader.envelope_checks, 0);
+        // With art space's origin at (0, 50) on the canvas, the contents (y down about it) and the grid (y up
+        // about it) are both on the box 40 -30 160 30 of the definition. What the envelope draws is written
+        // in the definition's own space, y down: for `drawn_box`, which writes y up, upside down.
+        let center = crate::import::ate::CANVAS_CENTRE;
+        let template = Some([center, 50.0 - center, center, 50.0 - center]);
+        let mirrored =
+            EnvelopeKind::Warp { style: "arc".into(), bend: -50.0, h: 0.0, v: 0.0, horizontal: true, version: vectorcraft_doc::live::WARP_NET };
+        let on = Rect::new(40.0, 70.0, 160.0, 130.0);
+        let (grid, keys) = (straight_mesh(1, 1, (120.0, 60.0)), warp_keys(1, 0.5, 0.0, 0.0, 0));
+        let envelope = envelope_of(&grid, &keys, &envelope_content(), 1, &drawn_box(&mirrored, on, on));
+        // How many of `checks` are left after the definitions `names`, in a file with the template box
+        // `template`, and how many envelopes are live.
+        let define = |checks: usize, template: Option<[f64; 4]>, names: &[&str]| {
+            let mut reader = Reader::new(b"");
+            (reader.template, reader.envelope_checks) = (template, checks);
+            for name in names {
+                reader.define_symbol(symbol_section(name, &envelope).as_bytes());
+            }
+            let mut live = 0;
+            for symbol in &reader.doc.symbols {
+                symbol.art.walk(&mut |n| live += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
+            }
+            (reader.envelope_checks, live)
+        };
+        let all = crate::import::ai::envelope::MAX_CHECKED;
+        assert_eq!(define(all, template, &["One"]), (all - 1, 1));
+        assert_eq!(define(1, template, &["One", "Two"]), (0, 1));
+        assert_eq!(define(all, None, &["One"]), (all, 0));
     }
 
     /// Outlines in symbols' definitions are checked within the import's one total: with what one
