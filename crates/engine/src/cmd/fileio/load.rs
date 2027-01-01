@@ -4676,11 +4676,13 @@ fn is_loss(note: &str) -> bool {
 /// preview, partial-program and damaged-editing fallbacks must ask before overwriting the richer
 /// source they could not fully read. Every warning of a `.cdr` drawing or a `.cmx` file names
 /// content the import left out or changed. SVG, CAD and metafile import tell which of their warnings do.
+/// Art of a PDF or `.ai` file nested too deep was merged or left out.
 pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
     is_loss(note)
         || match format {
             "cdr" | "cdt" | "cmx" => true,
             "psd" | "psb" => super::psdlayers::is_loss(note),
+            "pdf" | "ai" | "ait" => note == vectorcraft_doc::depth::merged_note() || note == vectorcraft_doc::depth::symbols_note(),
             "eps" => {
                 matches!(note, EDITING_DAMAGED | EDITING_STALE)
                     || note.starts_with("this file's PostScript couldn't be read")
@@ -4986,6 +4988,18 @@ fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
 mod document_font_tests {
     use super::*;
     use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    /// Art nested too deep that a PDF or `.ai` import merged or left out counts as a loss. A note on art
+    /// that came in whole doesn't.
+    #[test]
+    fn art_merged_or_left_out_for_its_depth_is_a_loss_of_a_pdf() {
+        use vectorcraft_doc::depth::{merged_note, symbols_note};
+        for format in ["pdf", "ai", "ait"] {
+            assert!(is_loss_of(format, &merged_note()), "{format}");
+            assert!(is_loss_of(format, &symbols_note()), "{format}");
+            assert!(!is_loss_of(format, vectorcraft_pdf::OUTLINED_TEXT_NOTE), "{format}");
+        }
+    }
 
     #[test]
     fn shapes_in_the_text_of_layers_and_patterns_go_back_on_the_baseline() {

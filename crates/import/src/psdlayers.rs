@@ -1487,8 +1487,9 @@ pub const LAYER_WARNINGS: [(&str, &str); 14] = [
 /// The warning for layers merged with the layers below them, `{modes}` the blend modes' names.
 pub const MERGED_WARNING: &str = "layers in blend modes VectorCraft doesn't have ({modes}) were merged with the layers below them";
 
-/// Does the warning report layers left out, merged or drawn without a part of their look? Type that came in
-/// as pixels and CMYK layers that came in as RGB do not count.
+/// Does the warning report layers left out, merged or drawn without a part of their look or of the chosen
+/// layer comp, or slices that can't be read? Type that came in as pixels, CMYK layers that came in as RGB
+/// and slices without a place on the canvas do not count.
 pub fn is_loss(note: &str) -> bool {
     fn matches_template(note: &str, template: &str, field: &str, valid: impl FnOnce(&str) -> bool) -> bool {
         template.split_once(field).and_then(|(start, end)| note.strip_prefix(start)?.strip_suffix(end)).is_some_and(valid)
@@ -1497,8 +1498,11 @@ pub fn is_loss(note: &str) -> bool {
     LAYER_WARNINGS
         .into_iter()
         .filter(|w| ![TYPE_AS_PIXELS, INKS_AS_RGB].contains(w))
+        .chain([COMP_SETTINGS_UNREAD, PLACED_LAYER_COMPS])
         .any(|(one, many)| note == one || matches_template(note, many, "{n}", |count| count.parse::<usize>().is_ok_and(|n| n > 1)))
         || matches_template(note, MERGED_WARNING, "{modes}", |modes| !modes.is_empty())
+        || note == UNCHECKED_WARNING
+        || note.starts_with(super::psdslices::SLICES_UNREAD)
         || note == vectorcraft_doc::depth::merged_note()
 }
 
@@ -4308,7 +4312,7 @@ pub(super) fn import_comp(
 }
 
 /// The warning for layers whose layer comp settings can't be read, for one layer and for more.
-const COMP_SETTINGS_UNREAD: (&str, &str) = (
+pub(super) const COMP_SETTINGS_UNREAD: (&str, &str) = (
     "1 layer's settings for the layer comp can't be read: it came in as the file stores it",
     "{n} layers' settings for the layer comp can't be read: they came in as the file stores them",
 );
@@ -4317,7 +4321,8 @@ const COMP_SETTINGS_UNREAD: (&str, &str) = (
 pub(super) const UNCHECKED_WARNING: &str =
     "checking which layers draw nothing needs more memory than allowed: adjustment layers and knockouts may not be applied where they should be";
 
-const PLACED_LAYER_COMPS: (&str, &str) = (
+/// The warning for placed layers whose own layer comp the chosen comp picks, for one layer and for more.
+pub(super) const PLACED_LAYER_COMPS: (&str, &str) = (
     "1 placed layer shows its stored pixels, not the layer comp the comp picks for it",
     "{n} placed layers show their stored pixels, not the layer comps the comp picks for them",
 );

@@ -3310,6 +3310,7 @@ fn layer_comps_that_show_nothing_or_cant_be_read_are_said() {
     let f = file_in(4, 4, &[cut, layer("Fine", [2, 2, 4, 4], [1, 2, 3, 255])], 8, (false, false), 3, &comps_resource(&[(1, "Any", "", 7)]));
     let (s, r) = open(&f, json!({"layerComp": "Any"}));
     assert_eq!(r["warnings"], json!(["1 layer's settings for the layer comp can't be read: it came in as the file stores it"]));
+    assert!(super::load::is_loss_of("psd", r["warnings"][0].as_str().unwrap()));
     assert_eq!(s.doc().unwrap().doc.layers.len(), 2);
     let (_, r) = open(&f, json!({}));
     assert_eq!(r["warnings"], json!([]));
@@ -3483,6 +3484,7 @@ fn a_layer_comp_warns_when_it_picks_internal_comps_for_placed_layers() {
         let f = file_in(4, 4, &layers[..=i], 8, (false, false), 3, &resources);
         let (_, r) = open(&f, json!({"layerComp": 1}));
         assert_eq!(r["warnings"], json!([warning]));
+        assert!(super::load::is_loss_of("psd", warning));
         let (_, r) = open(&f, json!({"layerComp": 2}));
         assert_eq!(r["warnings"], json!([]));
     }

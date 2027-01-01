@@ -159,8 +159,7 @@ impl Builder<'_> {
             _ => {
                 if self.route && self.aligned {
                     self.aligned = false;
-                    let went = if self.unsure { "a hidden, non-printing layer of its page" } else { "its page's layer" };
-                    self.warn(&format!("some art couldn't be told apart by layer and went to {went}"));
+                    self.warn(if self.unsure { super::note_kind::UNSORTED_ART_HIDDEN } else { super::note_kind::UNSORTED_ART_SHOWN });
                 }
                 self.unsure.then_some(UNSORTED)
             }

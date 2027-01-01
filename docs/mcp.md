@@ -5811,8 +5811,8 @@ once more about a finished one that has changed meanwhile. A file that appears a
 be written, is kept, and the save or export fails with an error instead of asking; files written before it stay. On a
 volume without hard links the save first creates an empty file at the name; what another program puts there in the moment
 between the check of that empty file and the rename over it is replaced. Reading a file left things out when one of its
-import warnings says that art, text, a layer, an image or a part of the picture is missing from the document or was
-changed, which PDF, DXF, DWG, HP-GL, EMF, WMF, PICT, TIFF, PNG, JPEG, GIF and PSD files can give as SVG, EPS and `.ai`
+import warnings says that art, text, a layer, an image, the slices or a part of the picture is missing from the document
+or was changed, which PDF, DXF, DWG, HP-GL, EMF, WMF, PICT, TIFF, PNG, JPEG, GIF and PSD files can give as SVG, EPS and `.ai`
 files do. The PDF warnings that text was converted to outlines and that mixed inks were imported as RGB, and the PSD
 warnings that type layers came in as pixels and that CMYK layers came in as RGB, do not count. The engine's `document.exportForScreens`, `assets.export`,
 `assets.export3D`, `document.exportForWeb` and `css.export` replace them without asking, but for one file: when a file
@@ -22754,7 +22754,9 @@ can't be read" and places nothing; `clipboard.importImage` fails the same way. A
 pixels still decode. Both keep the decoded pixels (except a CMYK JPEG's) in the image store the renderers share, so the first render
 that draws the image does not decode the file again. `document.open` can open a PNG, JPEG or GIF file that ends early,
 or a PSD file that ends in its merged image, when it can read the header and the samples it needs. A warning says that
-part of the picture may be missing. A GIF cut after its first frame opens without this warning.
+part of the picture may be missing. A GIF cut after its first frame opens without this warning. So does a PSD file
+opened as its layers whose ZIP-compressed merged image ends after the part that is checked: the check unpacks no more of
+it than the decode allowance (see `note` of `links.list`).
 Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK ICC profile, resolution, and
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
 report CMYK for these images. The inks are kept when the ICC profile and twice the ink samples fit in the decode
