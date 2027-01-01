@@ -262,20 +262,19 @@ pub(super) fn preview_params(app: &VectorcraftApp, mode: Mode, selection: bool, 
     Ok(super::export_as::exported(selection, json!({ "svg": written_options(&app.session, mode, f)? })))
 }
 
-type SelectionCrop = fn(&vectorcraft_engine::DocState, &str, &str) -> vectorcraft_engine::Result<(vectorcraft_doc::Document, craft_geom::Rect)>;
-
 /// The SVG file that the SVG options `svg` write for one page of the document `st`, and the
 /// document it is drawn from. With `selection` (Export Selection) the page is the selection alone,
-/// cropped to it. Otherwise it is the first artboard the options choose, checked against the
-/// document's artboards as OK checks them, or what the options write without artboards (also for
+/// cropped to it by `crop`. Otherwise it is the first artboard the options choose, checked against
+/// the document's artboards as OK checks them, or what the options write without artboards (also for
 /// a document that has none). Linked scripts and images are checked against the read roots in
-/// force first.
+/// force first. The page is measured and drawn with one read of each of its linked files.
 pub(crate) fn encode_page<'a>(
     st: &'a vectorcraft_engine::DocState,
     svg: &Value,
     selection: bool,
-    crop: SelectionCrop,
+    crop: impl FnOnce(&vectorcraft_engine::DocState, &str, &str) -> vectorcraft_engine::Result<(vectorcraft_doc::Document, craft_geom::Rect)>,
 ) -> Result<(Cow<'a, vectorcraft_doc::Document>, fileio::Encoded), String> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let mut opts = svg.clone();
     if let Some(o) = opts.as_object_mut() {
         if selection {

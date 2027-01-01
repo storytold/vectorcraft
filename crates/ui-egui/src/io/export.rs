@@ -2675,18 +2675,47 @@ mod tests {
         assert_eq!(reply["warnings"], json!([STROKE_OUTLINE_LOBES]));
     }
 
+    /// An app with `services` and a document that holds only the preview of a file in `dir`, as one that
+    /// was opened does: a placed document, which is selected. Returns the app, the path of the file, which
+    /// has a blue outline, and its bytes.
+    fn app_with_a_linked_file(dir: &std::path::Path, services: crate::Services) -> (VectorcraftApp, std::path::PathBuf, Vec<u8>) {
+        let linked = dir.join("linked.vectorcraft");
+        let mut file = vectorcraft_engine::Session::new();
+        file.execute("file.new", &json!({"width": 60, "height": 60})).unwrap();
+        file.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+        file.execute("paint.setFill", &json!({"none": true})).unwrap();
+        file.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+        let bytes = vectorcraft_format::save_file(&file.active().unwrap().doc);
+        std::fs::write(&linked, &bytes).unwrap();
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("file.place", json!({"path": linked.to_string_lossy(), "at": [200, 150]})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        for blob in Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).images.values_mut() {
+            blob.bytes = blob.proxy.clone().unwrap();
+        }
+        (app, linked, bytes)
+    }
+
+    /// [`fileio::selection_doc`], after which the file `gone` is removed.
+    fn cropped_before_removal(
+        gone: Option<&std::path::Path>,
+    ) -> impl FnOnce(&vectorcraft_engine::DocState, &str, &str) -> Result<(vectorcraft_doc::Document, craft_geom::Rect), EngineError> {
+        move |st, cmd, format| {
+            let selected = fileio::selection_doc(st, cmd, format);
+            if let Some(gone) = gone {
+                std::fs::remove_file(gone).unwrap();
+            }
+            selected
+        }
+    }
+
     /// A selection is written with the linked files as they were read to measure it, also when a file is
     /// removed before the writer runs.
     #[test]
     fn a_selection_is_written_with_the_linked_files_it_was_measured_with() {
         let dir = vectorcraft_testkit::TempDir::new("measured-selection");
-        let linked = dir.join("linked.vectorcraft");
-        let mut file = vectorcraft_engine::Session::new();
-        file.execute("file.new", &json!({"width": 60, "height": 60})).unwrap();
-        file.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
-        let bytes = vectorcraft_format::save_file(&file.active().unwrap().doc);
-        std::fs::write(&linked, &bytes).unwrap();
-
         let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let log = written.clone();
         let write = move |_: &str, bytes: &[u8]| {
@@ -2694,25 +2723,46 @@ mod tests {
             Ok(())
         };
         let services = crate::Services { write: Some(Box::new(write)), ..Default::default() };
-        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
-        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-        app.run("file.place", json!({"path": linked.to_string_lossy(), "at": [200, 150]})).unwrap();
-        app.run("select.all", json!({})).unwrap();
-        // The document has the preview of the file alone, as one that was opened does.
-        for blob in Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).images.values_mut() {
-            blob.bytes = blob.proxy.clone().unwrap();
-        }
+        let (mut app, linked, bytes) = app_with_a_linked_file(&dir, services);
 
         let params = json!({"exportSelection": true, "includeLinked": true});
-        export_with_crop(&mut app, Some("vectorcraft"), Some("/out/sel.vectorcraft".into()), &params, |st, cmd, format| {
-            let selected = fileio::selection_doc(st, cmd, format);
-            std::fs::remove_file(&linked).unwrap();
-            selected
-        })
-        .unwrap();
+        let path = Some("/out/sel.vectorcraft".into());
+        export_with_crop(&mut app, Some("vectorcraft"), path, &params, cropped_before_removal(Some(&linked))).unwrap();
         let saved = vectorcraft_format::load(&written.borrow()).unwrap();
         let held: Vec<bool> = saved.images.values().map(|blob| *blob.bytes == bytes).collect();
         assert_eq!(held, [true], "the written file holds the linked one");
+    }
+
+    /// The SVG page that SVG Options shows in the browser and as code is drawn with the linked files as
+    /// they were read to measure it, also when a file is removed before the page is drawn.
+    #[test]
+    fn an_svg_page_is_drawn_with_the_linked_files_it_was_measured_with() {
+        let dir = vectorcraft_testkit::TempDir::new("measured-svg-page");
+        let (app, linked, _) = app_with_a_linked_file(&dir, crate::Services::default());
+        let st = app.session.active().unwrap();
+        let page = |gone: Option<&std::path::Path>| {
+            let (_, encoded) = crate::dialogs::svg_options::encode_page(st, &json!({}), true, cropped_before_removal(gone)).unwrap();
+            let files: Vec<String> = encoded.files.iter().map(|(_, bytes)| String::from_utf8(bytes.clone()).unwrap()).collect();
+            (encoded.notes(), files)
+        };
+        let there = page(None);
+        assert_eq!(page(Some(&linked)), there);
+        assert_ne!(page(None), there, "the file is missing from the start");
+    }
+
+    /// Pen Table in HP-GL Options starts from the pens of the linked files as they were read to measure the
+    /// selection, also when a file is removed before its pens are found.
+    #[test]
+    fn hpgl_pens_are_those_of_the_linked_files_the_selection_was_measured_with() {
+        let dir = vectorcraft_testkit::TempDir::new("measured-pens");
+        let (app, linked, _) = app_with_a_linked_file(&dir, crate::Services::default());
+        let st = app.session.active().unwrap();
+        let pens = |gone: Option<&std::path::Path>| {
+            let fields = craft::ui::patterns::form_dialogs::DialogFields::new();
+            crate::dialogs::hpgl_options::pens_with_crop(st, &fields, true, cropped_before_removal(gone)).unwrap()
+        };
+        assert_eq!([pens(None), pens(Some(&linked))], [["#0000ff"], ["#0000ff"]]);
+        assert_eq!(pens(None), Vec::<String>::new(), "the file is missing from the start");
     }
 
     #[test]

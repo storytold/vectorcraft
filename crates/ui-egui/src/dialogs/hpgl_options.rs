@@ -25,6 +25,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use craft::ui::text::TextField;
 use serde_json::{Map, Value, json};
 use vectorcraft_cad::hpgl::write::MAX_PENS;
+use vectorcraft_doc::placed_document::OutputReads;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_ui_dialogs::drawing_options::{hpgl_defaults, hpgl_rows};
@@ -292,18 +293,31 @@ pub(super) fn pen_ask(app: &mut VectorcraftApp, id: DialogId, selection: bool) {
 /// when there is no document or the export refuses those.
 pub(super) fn automatic_pens(app: &VectorcraftApp, fields: &DialogFields, selection: bool) -> Result<Vec<String>, String> {
     let st = app.session.active().ok_or("no document")?;
-    let (doc, params) = source(st, fields, selection)?;
+    pens_with_crop(st, fields, selection, fileio::selection_doc)
+}
+
+/// [`automatic_pens`] of the document `st`, using `crop` to measure and isolate the selection. The pens are those of
+/// the linked files as they were read to measure it.
+pub(crate) fn pens_with_crop(
+    st: &vectorcraft_engine::DocState,
+    fields: &DialogFields,
+    selection: bool,
+    crop: impl FnOnce(&vectorcraft_engine::DocState, &str, &str) -> vectorcraft_engine::Result<(vectorcraft_doc::Document, craft_geom::Rect)>,
+) -> Result<Vec<String>, String> {
+    let _output = OutputReads::begin();
+    let (doc, params) = source(st, fields, selection, crop)?;
     fileio::hpgl::automatic_pens(&doc, &params, LinkBase::of(st))
 }
 
 /// The document an export from a dialog holding `fields` writes and the export params it reads, as
 /// [`io::export`] takes them ([`io::take_selection`]): with Export Selection the selection alone,
-/// without the artboard choice, else the whole document or, with Export Selected Art Only, its
-/// selected objects.
+/// which `crop` measures and isolates, without the artboard choice, else the whole document or,
+/// with Export Selected Art Only, its selected objects.
 fn source<'a>(
     st: &'a vectorcraft_engine::DocState,
     fields: &DialogFields,
     selection: bool,
+    crop: impl FnOnce(&vectorcraft_engine::DocState, &str, &str) -> vectorcraft_engine::Result<(vectorcraft_doc::Document, craft_geom::Rect)>,
 ) -> Result<(std::borrow::Cow<'a, vectorcraft_doc::Document>, Value), String> {
     let params = Value::Object(form::json_of(&rows(), fields));
     let (selection, params) = io::take_selection(&super::export_as::exported(selection, params))?;
@@ -311,7 +325,7 @@ fn source<'a>(
         let doc = fileio::export_source(st, &params).map_err(|e| e.to_string())?;
         return Ok((doc, params));
     }
-    let (doc, _) = fileio::selection_doc(st, "document.exportSelection", "hpgl").map_err(|e| e.to_string())?;
+    let (doc, _) = crop(st, "document.exportSelection", "hpgl").map_err(|e| e.to_string())?;
     Ok((std::borrow::Cow::Owned(doc), params))
 }
 
@@ -375,8 +389,11 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     let params = Value::Object(map.clone());
     let st = app.session.active().ok_or("no document")?;
     // A bad option or artboard choice, nothing selected, or no art to export keeps the dialog open.
-    let (source, checked) = source(st, fields, open.selection)?;
-    fileio::hpgl::check(&source, &checked, LinkBase::of(st))?;
+    {
+        let _output = OutputReads::begin();
+        let (source, checked) = source(st, fields, open.selection, fileio::selection_doc)?;
+        fileio::hpgl::check(&source, &checked, LinkBase::of(st))?;
+    }
     let remembered = Value::Object(map.into_iter().filter(|(k, _)| !PER_EXPORT.contains(&k.as_str())).collect());
     let exported = super::export_as::exported(open.selection, params);
     let f = fileio::format("hpgl").ok_or("no HP-GL encoder")?;

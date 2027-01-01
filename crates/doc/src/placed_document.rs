@@ -995,7 +995,8 @@ pub(crate) fn caller_scope() -> Option<Arc<dyn ReadScope>> {
     READ_SCOPE.get().map(|capture| capture())
 }
 
-/// The most callers that [`caller_number`] knows apart at a time.
+/// The most callers that [`caller_number`] knows apart at a time, and that have reads of their own in one
+/// output ([`ReadForOutput`]).
 const MAX_CALLERS: usize = 64;
 
 /// A number for what the calling thread may read: the same one for callers that may read the same
@@ -1151,26 +1152,22 @@ fn keep_bytes(key: &str, path: &str, bytes: &Arc<Vec<u8>>) {
             keeping.files.insert(file, bytes.clone());
         }
     });
-    OUTPUT.with_borrow_mut(|output| {
-        if let Some(output) = output
-            && output.read.given.len() < MAX_UNREADABLE
-        {
-            output.read.given.entry(Arc::as_ptr(bytes) as usize).or_insert_with(|| (Arc::downgrade(bytes), Reader::here()));
-        }
-    });
+    add_to_output(
+        |caller| caller.given.len(),
+        |caller| {
+            caller.given.entry(Arc::as_ptr(bytes) as usize).or_insert_with(|| Arc::downgrade(bytes));
+        },
+    );
 }
 
 /// Whether this caller was given `bytes`, those of a file read again, for the output being made on this
 /// thread ([`OutputReads`]).
 fn given_for_output(bytes: &Arc<Vec<u8>>) -> bool {
-    OUTPUT.with_borrow(|output| {
-        let given = output.as_ref().and_then(|output| output.read.given.get(&(Arc::as_ptr(bytes) as usize)));
-        given.is_some_and(|(_, reader)| reader.is_here())
-    })
+    of_output(|caller| caller.given.contains_key(&(Arc::as_ptr(bytes) as usize)))
 }
 
 /// The file's bytes: stored, read again already, or read again now ([`set_file_reader`]). `None`
-/// when only the preview can be had. A file that could not be read is tried once for each output
+/// when only the preview can be had. A caller tries a file that it could not read once for each output
 /// ([`OutputReads`]).
 pub fn full_bytes(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> {
     if let Some(b) = full_bytes_cached(p, blob) {
@@ -1238,41 +1235,42 @@ pub struct LinkedFile {
     pub modified: Option<u64>,
 }
 
-/// A caller that was given a file for an output: what it may read ([`caller_scope`]).
-#[derive(Clone)]
-struct Reader(Option<Arc<dyn ReadScope>>);
-
-impl Reader {
-    /// The caller on the calling thread.
-    fn here() -> Self {
-        Self(caller_scope())
-    }
-
-    /// Whether the calling thread may read the same files.
-    fn is_here(&self) -> bool {
-        self.0.as_ref().is_none_or(|scope| scope.same_here())
-    }
-}
-
-/// What was read for an output, and what could not be read for it ([`OutputReads`]).
+/// What was read for an output, and what could not be read for it ([`OutputReads`]). Each caller has reads of
+/// its own.
 #[derive(Clone, Default)]
 pub struct ReadForOutput {
-    /// The files that could not be read again for it, up to [`MAX_UNREADABLE`].
-    failed: HashSet<FileTry>,
-    /// [`path_failed_for_output`], up to [`MAX_UNREADABLE`].
-    paths: HashMap<String, u64>,
-    /// [`path_hash_for_output`], up to [`MAX_UNREADABLE`].
-    hashes: HashMap<String, (u64, String)>,
-    /// [`file_read_for_output`], up to [`MAX_UNREADABLE`] files that take [`KEPT_BYTES`] together, each with
-    /// the caller that read it.
-    files: HashMap<String, (LinkedFile, Reader)>,
-    /// The addresses of the buffers of `files`: one that several paths share counts once.
+    /// The callers that read a file for it, or tried to, up to [`MAX_CALLERS`].
+    callers: Vec<CallerReads>,
+    /// The addresses of the buffers of the files of all callers: one that several files share counts once.
     buffers: HashSet<usize>,
     /// The size of the buffers, with their spare room.
     bytes: usize,
-    /// [`given_for_output`]: the bytes by the address of their buffer, each with the first caller that was
-    /// given them, up to [`MAX_UNREADABLE`]. Weak references keep the addresses reserved.
-    given: HashMap<usize, (Weak<Vec<u8>>, Reader)>,
+}
+
+/// What one caller read for an output, and what it could not read. All callers together have up to
+/// [`MAX_UNREADABLE`] entries of each kind.
+#[derive(Clone, Default)]
+struct CallerReads {
+    /// What the caller may read ([`caller_scope`]).
+    scope: Option<Arc<dyn ReadScope>>,
+    /// The files that it could not read again.
+    failed: HashSet<FileTry>,
+    /// [`path_failed_for_output`].
+    paths: HashMap<String, u64>,
+    /// [`path_hash_for_output`].
+    hashes: HashMap<String, (u64, String)>,
+    /// [`file_read_for_output`]. The files of all callers take up to [`KEPT_BYTES`].
+    files: HashMap<String, LinkedFile>,
+    /// [`given_for_output`]: the bytes by the address of their buffer. Weak references keep the addresses
+    /// reserved.
+    given: HashMap<usize, Weak<Vec<u8>>>,
+}
+
+impl CallerReads {
+    /// Whether the calling thread may read the same files.
+    fn is_here(&self) -> bool {
+        self.scope.as_ref().is_none_or(|scope| scope.same_here())
+    }
 }
 
 impl ReadForOutput {
@@ -1282,12 +1280,35 @@ impl ReadForOutput {
         OUTPUT.with_borrow(|output| output.as_ref().map(|output| output.read.clone())).unwrap_or_default()
     }
 
-    /// Whether the file at `path` is not kept yet and there is a place for it.
-    fn has_place_for(&self, path: &str) -> bool {
-        self.files.len() < MAX_UNREADABLE && !self.files.contains_key(path)
+    /// The reads of the caller on the calling thread.
+    fn here(&self) -> Option<&CallerReads> {
+        self.callers.iter().find(|caller| caller.is_here())
     }
 
-    /// Keeps `file`, which was read at `path`, when the files then take at most `most` bytes.
+    /// [`Self::here`] to add an entry to, while the entries that `entries` counts are fewer than
+    /// [`MAX_UNREADABLE`] in all callers together. `None` as well for a new caller past [`MAX_CALLERS`].
+    fn here_with_room(&mut self, entries: impl Fn(&CallerReads) -> usize) -> Option<&mut CallerReads> {
+        if self.callers.iter().map(entries).sum::<usize>() >= MAX_UNREADABLE {
+            return None;
+        }
+        let at = match self.callers.iter().position(CallerReads::is_here) {
+            Some(at) => at,
+            None if self.callers.len() < MAX_CALLERS => {
+                self.callers.push(CallerReads { scope: caller_scope(), ..CallerReads::default() });
+                self.callers.len() - 1
+            }
+            None => return None,
+        };
+        self.callers.get_mut(at)
+    }
+
+    /// Whether the file at `path` is not kept yet for this caller and there is a place for it.
+    fn has_place_for(&self, path: &str) -> bool {
+        self.callers.iter().map(|caller| caller.files.len()).sum::<usize>() < MAX_UNREADABLE
+            && self.here().is_none_or(|caller| !caller.files.contains_key(path))
+    }
+
+    /// Keeps `file`, which this caller read at `path`, when the files then take at most `most` bytes.
     fn keep(&mut self, most: usize, path: &str, file: LinkedFile) {
         if !self.has_place_for(path) {
             return;
@@ -1295,10 +1316,12 @@ impl ReadForOutput {
         let buffer = Arc::as_ptr(&file.bytes) as usize;
         let added = if self.buffers.contains(&buffer) { 0 } else { file.bytes.capacity() };
         let bytes = self.bytes.saturating_add(added);
-        if bytes <= most {
-            self.bytes = bytes;
+        if bytes <= most
+            && let Some(caller) = self.here_with_room(|caller| caller.files.len())
+        {
+            caller.files.insert(path.to_owned(), file);
             self.buffers.insert(buffer);
-            self.files.insert(path.to_owned(), (file, Reader::here()));
+            self.bytes = bytes;
         }
     }
 }
@@ -1307,10 +1330,10 @@ thread_local! {
     static OUTPUT: RefCell<Option<OutputTries>> = const { RefCell::new(None) };
 }
 
-/// While alive, what this thread measures, draws and writes is one output: a placed file that could not
-/// be read again for it is not tried again ([`full_bytes`]), and the file of a placed document that was
-/// read for it stays as it was read ([`file_read_for_output`]). One made while another is alive belongs
-/// to the output of that one.
+/// While alive, what this thread measures, draws and writes is one output: a placed file that a caller
+/// could not read again for it is not tried again for that caller ([`full_bytes`]), and the file of a placed
+/// document that a caller read for it stays as it was read ([`file_read_for_output`]). One made while another
+/// is alive belongs to the output of that one.
 #[must_use]
 pub struct OutputReads {
     outermost: bool,
@@ -1353,6 +1376,22 @@ pub fn output_reads() -> Option<u64> {
     OUTPUT.with_borrow(|output| output.as_ref().map(|output| output.number))
 }
 
+/// What `find` finds in the reads of this caller for the output being made on this thread, or the default
+/// without any.
+fn of_output<T: Default>(find: impl FnOnce(&CallerReads) -> T) -> T {
+    OUTPUT.with_borrow(|output| output.as_ref().and_then(|output| output.read.here()).map(find).unwrap_or_default())
+}
+
+/// Runs `add` on the reads of this caller for the output being made on this thread, while there is room for
+/// one more of the entries that `entries` counts ([`ReadForOutput::here_with_room`]).
+fn add_to_output(entries: fn(&CallerReads) -> usize, add: impl FnOnce(&mut CallerReads)) {
+    OUTPUT.with_borrow_mut(|output| {
+        if let Some(caller) = output.as_mut().and_then(|output| output.read.here_with_room(entries)) {
+            add(caller);
+        }
+    });
+}
+
 /// The output tries of this thread ([`OutputReads`]), for [`crate::depth::with_deep_stack`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn output_tries() -> Option<OutputTries> {
@@ -1392,73 +1431,68 @@ pub fn skips_known_files() -> bool {
     KNOWN_FILES.get() && output_reads().is_none()
 }
 
-/// Whether `p`'s file could not be read again for the output being made on this thread.
+/// Whether this caller could not read `p`'s file again for the output being made on this thread.
 fn failed_for_output(p: &PlacedDocument) -> bool {
-    OUTPUT.with_borrow(|output| {
-        let read = output.as_ref().map(|output| &output.read);
-        read.is_some_and(|read| !read.failed.is_empty() && read.failed.contains(&file_try(p)))
-    })
+    of_output(|caller| !caller.failed.is_empty() && caller.failed.contains(&file_try(p)))
 }
 
-/// Note that `p`'s file could not be read again for the output being made on this thread.
+/// Note that this caller could not read `p`'s file again for the output being made on this thread.
 fn note_failed_for_output(p: &PlacedDocument) {
-    OUTPUT.with_borrow_mut(|output| {
-        if let Some(output) = output
-            && output.read.failed.len() < MAX_UNREADABLE
-        {
-            output.read.failed.insert(file_try(p));
-        }
-    });
+    add_to_output(
+        |caller| caller.failed.len(),
+        |caller| {
+            caller.failed.insert(file_try(p));
+        },
+    );
 }
 
-/// The size limit that [`note_path_failed_for_output`] was given for `path`, when nothing could be read
-/// there for the output being made on this thread ([`OutputReads`]).
+/// The size limit that this caller gave [`note_path_failed_for_output`] for `path`, when it could read
+/// nothing there for the output being made on this thread ([`OutputReads`]). A caller that may read other
+/// files has to try the path.
 pub fn path_failed_for_output(path: &str) -> Option<u64> {
-    OUTPUT.with_borrow(|output| output.as_ref()?.read.paths.get(path).copied())
+    of_output(|caller| caller.paths.get(path).copied())
 }
 
-/// Note that no file of up to `most` bytes could be read at `path` for the output being made on this
-/// thread.
+/// Note that this caller could read no file of up to `most` bytes at `path` for the output being made on
+/// this thread.
 pub fn note_path_failed_for_output(path: &str, most: u64) {
-    OUTPUT.with_borrow_mut(|output| {
-        if let Some(output) = output
-            && output.read.paths.len() < MAX_UNREADABLE
-        {
-            output.read.paths.insert(path.to_owned(), most);
-        }
-    });
+    add_to_output(
+        |caller| caller.paths.len(),
+        |caller| {
+            caller.paths.insert(path.to_owned(), most);
+        },
+    );
 }
 
-/// The size and the fingerprint that [`note_path_hash_for_output`] was given for `path`, when the file
-/// there was read for the output being made on this thread ([`OutputReads`]).
+/// The size and the fingerprint that this caller gave [`note_path_hash_for_output`] for `path`, when it read
+/// the file there for the output being made on this thread ([`OutputReads`]). A caller that may read other
+/// files has to read the file that the path leads to now.
 pub fn path_hash_for_output(path: &str) -> Option<(u64, String)> {
-    OUTPUT.with_borrow(|output| output.as_ref()?.read.hashes.get(path).cloned())
+    of_output(|caller| caller.hashes.get(path).cloned())
 }
 
-/// Note that the file read at `path` for the output being made on this thread has `size` bytes and the
-/// fingerprint that `hash` makes. `hash` runs only while an output is being made.
+/// Note that the file that this caller read at `path` for the output being made on this thread has `size`
+/// bytes and the fingerprint that `hash` makes. `hash` runs only while an output is being made.
 pub fn note_path_hash_for_output(path: &str, size: u64, hash: impl FnOnce() -> String) {
-    OUTPUT.with_borrow_mut(|output| {
-        if let Some(output) = output
-            && output.read.hashes.len() < MAX_UNREADABLE
-        {
-            output.read.hashes.insert(path.to_owned(), (size, hash()));
-        }
-    });
+    add_to_output(
+        |caller| caller.hashes.len(),
+        |caller| {
+            caller.hashes.insert(path.to_owned(), (size, hash()));
+        },
+    );
 }
 
-/// The linked file at `path` as [`keep_file_for_output`] was given it for the output being made on this
-/// thread ([`OutputReads`]). Only the caller that read it gets it, also when the path is refused by now, such
-/// as a link that leads nowhere. Any other caller has to read the file that the path leads to now.
+/// The linked file at `path` as this caller gave it to [`keep_file_for_output`] for the output being made on
+/// this thread ([`OutputReads`]), also when the path is refused by now, such as a link that leads nowhere. A
+/// caller that may read other files has to read the file that the path leads to now.
 pub fn file_read_for_output(path: &str) -> Option<LinkedFile> {
-    let (file, reader) = OUTPUT.with_borrow(|output| output.as_ref()?.read.files.get(path).cloned())?;
-    reader.is_here().then_some(file)
+    of_output(|caller| caller.files.get(path).cloned())
 }
 
-/// Keeps the file at `path`, which a placed document links to, as `file` gives it for the output being
-/// made on this thread: a page that was measured with the file is drawn with the same bytes, also when
-/// the file is changed or removed in between. `file` runs only for an output that does not keep the file
-/// yet. Past [`KEPT_BYTES`], the file is read again for each use.
+/// Keeps the file that this caller read at `path`, which a placed document links to, as `file` gives it for
+/// the output being made on this thread: a page that was measured with the file is drawn with the same bytes,
+/// also when the file is changed or removed in between. `file` runs only when the output does not keep the
+/// file for this caller yet. Past [`KEPT_BYTES`], the file is read again for each use.
 pub fn keep_file_for_output(path: &str, file: impl FnOnce() -> LinkedFile) {
     if !OUTPUT.with_borrow(|output| output.as_ref().is_some_and(|output| output.read.has_place_for(path))) {
         return;
@@ -6775,6 +6809,50 @@ pub(crate) mod tests {
         assert_eq!(scan_tries(key), 4, "each try outside an output reads the file");
     }
 
+    /// Each caller tries a file that it can't read once for an output.
+    #[test]
+    fn a_missing_file_is_tried_once_for_each_caller_of_an_output() {
+        set_file_reader(read_scan_files_again);
+        let key = "scan-gone-callers";
+        let missing = placed(key);
+        let _output = OutputReads::begin();
+        let tries = [1, 1, 2, 2, 1].map(|caller| {
+            stand_for(caller);
+            assert_eq!(full_bytes(&missing, &preview_only()), None);
+            scan_tries(key)
+        });
+        assert_eq!(tries, [1, 1, 2, 2, 2]);
+        stand_for(0);
+    }
+
+    /// The file, the fingerprint and the failed try that an output keeps for a path are those of the caller
+    /// that asks, also on the thread where the output goes on. A caller that did not read the path gets none.
+    #[test]
+    fn each_caller_has_its_own_reads_in_an_output() {
+        const PATH: &str = "/kept/by-caller";
+        let reads = |caller: u8| {
+            stand_for(caller);
+            (file_read_for_output(PATH).map(|file| file.hash), path_hash_for_output(PATH), path_failed_for_output(PATH))
+        };
+        let _output = OutputReads::begin();
+        for (caller, name, size) in [(1, "first", 5), (2, "other", 7)] {
+            stand_for(caller);
+            keep_file_for_output(PATH, || LinkedFile { bytes: Arc::new(name.into()), hash: name.to_owned(), modified: None });
+            note_path_hash_for_output(PATH, size, || name.to_owned());
+            note_path_failed_for_output(PATH, size);
+        }
+        let own = |name: &str, size: u64| (Some(name.to_owned()), Some((size, name.to_owned())), Some(size));
+        let expected = [own("first", 5), own("other", 7), (None, None, None)];
+        assert_eq!([1, 2, 3].map(reads), expected);
+        let so_far = ReadForOutput::so_far();
+        let there = || {
+            let _output = OutputReads::go_on(&so_far);
+            [1, 2, 3].map(reads)
+        };
+        assert_eq!(std::thread::scope(|threads| threads.spawn(there).join()).unwrap(), expected);
+        stand_for(0);
+    }
+
     /// A linked file stays as it was first read for its output, also on another thread, until the output
     /// ends. The caller that read it gets it even when its path is refused by now. Another caller does not get
     /// it, even when it may read the path.
@@ -6804,22 +6882,23 @@ pub(crate) mod tests {
             assert_eq!([read("/kept/a"), read("/guarded/b"), read("/kept/c")], [None, None, None]);
             ReadForOutput::so_far()
         };
+        stand_for(1);
         assert_eq!(read("/kept/a"), None, "the output has ended");
         let there = |caller| {
             stand_for(caller);
             let _output = OutputReads::go_on(&so_far);
             (read("/kept/a"), read("/guarded/b"), path_failed_for_output("/kept/c"))
         };
-        for (caller, kept) in [(1, first), (2, None)] {
+        for (caller, kept, failed) in [(1, first, Some(7)), (2, None, None)] {
             let files = std::thread::scope(|threads| threads.spawn(|| there(caller)).join()).unwrap();
-            assert_eq!(files, (kept.clone(), kept, Some(7)));
+            assert_eq!(files, (kept.clone(), kept, failed));
         }
         stand_for(0);
     }
 
-    /// Bytes read before an output and used for it stay at hand for it, also on another thread, when their
-    /// path is refused afterward. Another caller, and the next output, get them only from a path that they may
-    /// read.
+    /// Bytes read before an output and used for it stay at hand for each caller that was given them, also on
+    /// another thread, when their path is refused afterward. Any other caller, and the next output, get them
+    /// only from a path that they may read.
     #[test]
     fn bytes_at_hand_stay_for_their_output_once_their_path_is_refused() {
         refuse_guarded();
@@ -6835,38 +6914,65 @@ pub(crate) mod tests {
         let so_far = {
             let _output = OutputReads::begin();
             assert_eq!([at_hand(1, false), at_hand(1, true), at_hand(1, false)], [false, true, true]);
-            assert_eq!([at_hand(2, false), at_hand(2, true)], [false, true], "another caller");
+            assert_eq!([at_hand(2, false), at_hand(2, true), at_hand(2, false)], [false, true, true], "another caller");
             ReadForOutput::so_far()
         };
-        assert!(!at_hand(1, false), "the output has ended");
+        assert_eq!([at_hand(1, false), at_hand(2, false)], [false, false], "the output has ended");
         let there = || {
             let _output = OutputReads::go_on(&so_far);
-            [at_hand(1, false), at_hand(2, false)]
+            [1, 2, 3].map(|caller| at_hand(caller, false))
         };
-        assert_eq!(std::thread::scope(|threads| threads.spawn(there).join()).unwrap(), [true, false]);
+        assert_eq!(std::thread::scope(|threads| threads.spawn(there).join()).unwrap(), [true, true, false]);
         stand_for(0);
     }
 
-    /// The files kept for an output take at most the bytes given for them, with the spare room of their buffers,
-    /// and there are at most [`MAX_UNREADABLE`]. Paths whose files share one buffer count it once.
+    /// The files kept for an output take at most the bytes given for them in all callers together, with the
+    /// spare room of their buffers. Files that share one buffer count it once. A caller past [`MAX_CALLERS`]
+    /// keeps none.
     #[test]
     fn the_files_kept_for_an_output_are_limited() {
         let file = |size: usize| LinkedFile { bytes: Arc::new(vec![0; size]), hash: String::new(), modified: None };
         let shared = file(4);
         let roomy = LinkedFile { bytes: Arc::new(Vec::with_capacity(7)), ..file(0) };
+        let files = [(1, "a", shared.clone()), (2, "b", file(7)), (2, "c", shared), (1, "roomy", roomy), (2, "d", file(6)), (1, "e", file(1))];
         let mut kept = ReadForOutput::default();
-        for (path, file) in [("a", shared.clone()), ("b", file(7)), ("c", shared), ("roomy", roomy), ("d", file(6)), ("e", file(1))] {
+        for (caller, path, file) in files {
+            stand_for(caller);
             kept.keep(10, path, file);
         }
-        let mut paths: Vec<&str> = kept.files.keys().map(String::as_str).collect();
-        paths.sort_unstable();
-        assert_eq!((paths, kept.bytes), (vec!["a", "c", "d"], 10));
+        let paths: Vec<BTreeSet<&str>> = kept.callers.iter().map(|caller| caller.files.keys().map(String::as_str).collect()).collect();
+        assert_eq!((paths, kept.bytes), (vec![BTreeSet::from(["a"]), BTreeSet::from(["c", "d"])], 10));
 
         let mut many = ReadForOutput::default();
+        let keeps: Vec<bool> = (0..=MAX_CALLERS as u8)
+            .map(|caller| {
+                stand_for(caller);
+                many.keep(10, "one", file(0));
+                many.here().is_some_and(|caller| caller.files.contains_key("one"))
+            })
+            .collect();
+        assert_eq!(keeps, [vec![true; MAX_CALLERS], vec![false]].concat());
+        stand_for(0);
+    }
+
+    /// An output keeps at most [`MAX_UNREADABLE`] files for all callers together, and as many notes of each
+    /// other kind.
+    #[test]
+    fn what_is_noted_for_an_output_is_limited() {
+        let _output = OutputReads::begin();
         for i in 0..=MAX_UNREADABLE {
-            many.keep(10, &format!("file-{i}"), file(0));
+            stand_for(u8::from(i % 2 == 0));
+            let path = format!("/noted/{i}");
+            let bytes = Arc::new(Vec::new());
+            note_failed_for_output(&placed(&path));
+            note_path_failed_for_output(&path, 1);
+            note_path_hash_for_output(&path, 1, String::new);
+            keep_bytes(&path, &path, &bytes);
+            keep_file_for_output(&path, || LinkedFile { bytes, hash: String::new(), modified: None });
         }
-        assert_eq!(many.files.len(), MAX_UNREADABLE);
+        let noted = |caller: &CallerReads| [caller.failed.len(), caller.paths.len(), caller.hashes.len(), caller.given.len(), caller.files.len()];
+        assert_eq!(ReadForOutput::so_far().callers.iter().map(noted).collect::<Vec<_>>(), [[MAX_UNREADABLE / 2; 5]; 2]);
+        stand_for(0);
     }
 
     /// Run `work` on another thread while this one holds the turn to read file `key`, until `work` waits

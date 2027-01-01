@@ -553,8 +553,8 @@ fn forget_other_file<'a>(path: &str, hash: impl FnOnce() -> &'a String) {
     }
 }
 
-/// Whether the file at `path` was read for the output being made on this thread
-/// ([`vectorcraft_doc::placed_document::OutputReads`]) and `expected` is false for its size and its
+/// Whether this caller read the file at `path` for the output being made on this thread
+/// ([`vectorcraft_doc::placed_document::path_hash_for_output`]) and `expected` is false for its size and its
 /// fingerprint: reading it again gives the same file.
 fn other_file_for_output(path: &str, expected: impl FnOnce(u64, &str) -> bool) -> bool {
     let Some((size, hash)) = vectorcraft_doc::placed_document::path_hash_for_output(path) else { return false };
@@ -585,7 +585,7 @@ impl FileRead {
     }
 }
 
-/// The linked file at `path` as it was read for the output being made on this thread
+/// The linked file at `path` as this caller read it for the output being made on this thread
 /// ([`vectorcraft_doc::placed_document::file_read_for_output`]), else as it is now.
 fn linked_file(path: &str) -> Option<FileRead> {
     match vectorcraft_doc::placed_document::file_read_for_output(path) {
@@ -595,8 +595,8 @@ fn linked_file(path: &str) -> Option<FileRead> {
 }
 
 /// The linked file at `path` as it is now, when it can be read and is no longer than its [`file_room`].
-/// One output tries a path where there is none once
-/// ([`vectorcraft_doc::placed_document::OutputReads`]).
+/// A caller tries a path where it can read none once for an output
+/// ([`vectorcraft_doc::placed_document::path_failed_for_output`]).
 fn read_linked_file(path: &str) -> Option<FileRead> {
     use vectorcraft_doc::placed_document::{note_path_failed_for_output, path_failed_for_output};
 
@@ -2865,6 +2865,14 @@ mod tests {
         }
     }
 
+    /// What a caller that may read only the files in `folder` gets when it reads `placed`'s file again. A
+    /// [`crate::Session`] has to be there, which registers how the document model asks what may be read.
+    fn read_in(folder: &std::path::Path, placed: &PlacedDocument) -> Option<String> {
+        let roots = crate::file_access::AutomationRoots::new(&[folder], &[]).unwrap();
+        let bytes = crate::file_access::confine(roots.as_ref(), || super::read_file_again(placed))?;
+        Some(String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
     /// Writes `bytes` to the file at `path`, and gives it the time `seconds` after the Unix epoch.
     fn write_at(path: &str, bytes: &[u8], seconds: u64) {
         std::fs::write(path, bytes).unwrap();
@@ -3033,7 +3041,7 @@ mod tests {
 
     /// A symbolic link that an output read a file through can lead to another file later. A caller that may
     /// read the same folders still gets the first file. One that may read another folder gets the file that the
-    /// link leads to then.
+    /// link leads to then, or none when the placed document shows the first file by its fingerprint.
     #[cfg(unix)]
     #[test]
     fn a_file_read_through_a_link_stays_only_for_the_caller_that_read_it() {
@@ -3044,19 +3052,49 @@ mod tests {
         let (first, other, path) = (dir.file("first.pdf"), dir.file("open/other.pdf"), dir.file("open/card.pdf"));
         std::fs::write(&first, b"first").unwrap();
         std::fs::write(&other, b"other").unwrap();
-        std::os::unix::fs::symlink(&first, &path).unwrap();
-        let placed = linked_to(&path);
-        let read_in = |folder: &std::path::Path| {
-            let roots = crate::file_access::AutomationRoots::new(&[folder], &[]).unwrap();
-            crate::file_access::confine(roots.as_ref(), || super::read_file_again(&placed)).map(|bytes| bytes.to_vec())
-        };
+        for (hash, elsewhere) in [(None, Some("other")), (Some(super::hash_bytes(b"first")), None)] {
+            let placed = PlacedDocument { link: LinkInfo { hash, ..LinkInfo::new(path.as_str()) }, ..linked_to(&path) };
+            std::os::unix::fs::symlink(&first, &path).unwrap();
+            let _output = OutputReads::begin();
+            let before = read_in(&dir.0, &placed);
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            let shown = [before, read_in(&open, &placed), read_in(&dir.0, &placed)];
+            assert_eq!(shown.each_ref().map(Option::as_deref), [Some("first"), elsewhere, Some("first")]);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
 
-        let _output = OutputReads::begin();
-        let before = read_in(&dir.0);
-        std::fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(&other, &path).unwrap();
-        let shown = [before, read_in(&open), read_in(&dir.0)];
-        assert_eq!(shown, [b"first", b"other", b"first"].map(|bytes| Some(bytes.to_vec())));
+    /// In one output, a caller gets again what it read at a path, and nothing again where it could read
+    /// nothing. Another caller, which may read other folders, reads the file that is there then.
+    #[test]
+    fn a_path_in_an_output_is_read_for_each_caller() {
+        let _session = crate::Session::new();
+        let dir = Folder::new("read-by-caller");
+        for folder in ["open", "closed"] {
+            std::fs::create_dir(dir.file(folder)).unwrap();
+        }
+        let path = dir.file("open/card.pdf");
+        // The file that the placed document shows, when it stores a fingerprint. The folder that the first caller
+        // may read. The file that is there for that caller, and the one that is there after that. What the first
+        // caller, one that may read only the folder of the file, and the first one again get.
+        let rows = [
+            (None, ".", ["first", "other"], [Some("first"), Some("other"), Some("first")]),
+            (Some("first"), ".", ["first", "other"], [Some("first"), None, Some("first")]),
+            (Some("first"), ".", ["other", "first"], [None, Some("first"), None]),
+            (None, "closed", ["first", "first"], [None, Some("first"), None]),
+        ];
+        for (shown, folder, [before, after], wanted) in rows {
+            let hash = shown.map(|bytes| super::hash_bytes(bytes.as_bytes()));
+            let placed = PlacedDocument { link: LinkInfo { hash, ..LinkInfo::new(path.as_str()) }, ..linked_to(&path) };
+            let read = |folder: &str| read_in(&dir.0.join(folder), &placed);
+            let _output = OutputReads::begin();
+            std::fs::write(&path, before).unwrap();
+            let first = read(folder);
+            std::fs::write(&path, after).unwrap();
+            let got = [first, read("open"), read(folder)];
+            assert_eq!(got.each_ref().map(Option::as_deref), wanted, "{shown:?} shown, {folder} read, {before} and then {after}");
+        }
     }
 
     /// Objects that show different pages of one linked file show one read of it in an output, also when the
