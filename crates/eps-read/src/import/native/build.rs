@@ -3534,9 +3534,9 @@ fn replace_objects(
     let unread_ids: BTreeSet<NodeId> = unread.iter().map(|(id, _)| *id).collect();
     let mut live = LiveArt::default();
     let unread_bounds: Vec<Option<Rect>> = {
-        let symbols = doc.symbol_boxes();
+        let (symbols, in_knockout_page) = (doc.symbol_boxes(), doc.layers_in_knockout_page());
         for layer in &doc.layers {
-            collect_live(layer, &symbols, &unread_ids, frame.non_printing, doc.page_knockout, &mut live);
+            collect_live(layer, &symbols, &unread_ids, frame.non_printing, in_knockout_page(layer.id), &mut live);
         }
         unread.iter().map(|(id, _)| doc.node(*id).and_then(|n| drawn_bounds(n, &symbols, frame.non_printing))).collect()
     };
