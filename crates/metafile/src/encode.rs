@@ -22,15 +22,25 @@ pub(crate) const UNRESOLVED_FILLS: &str = "non-zero fills too complex to resolve
 /// The warning for a PICT fill that cannot be cut to the frame and reaches beyond the coordinate range.
 pub(crate) const UNCUT_FILLS: &str = "fills too complex to cut to the artboard that reach far outside it may be written distorted";
 
-/// The size in points of a device unit of a picture of `region`. The points of a path are rounded to these
-/// units.
-pub(crate) fn device_unit(region: Rect, kind: Kind) -> f64 {
+/// The device units a point in a picture of `region`, as its writer calculates them. The points of a path are
+/// rounded to these units.
+pub(crate) fn units_per_point(region: Rect, kind: Kind) -> f64 {
     match kind {
         // 0.01 mm.
-        Kind::Emf => 72.0 / 2540.0,
+        Kind::Emf => 2540.0 / 72.0,
         // 1440 units an inch, or as many as keep the longer side within 16 bits.
-        Kind::Wmf => 72.0 / (f64::from(i16::MAX) * 72.0 / region.width().max(region.height())).floor().clamp(1.0, 1440.0),
-        Kind::Pict => crate::pict::device_unit(region),
+        Kind::Wmf => (f64::from(i16::MAX) / (region.width().max(region.height()) / 72.0)).floor().clamp(1.0, 1440.0) / 72.0,
+        Kind::Pict => crate::pict::units_per_point(region.width().round(), region.height().round()),
+    }
+}
+
+/// The largest coordinate in device units that the writer of `kind` gives a point of a path: it limits each
+/// one to that. Infinite for a PICT, whose art is cut to the frame first.
+pub(crate) fn most_units(kind: Kind) -> f64 {
+    match kind {
+        Kind::Emf => 1e9,
+        Kind::Wmf => f64::from(i16::MAX),
+        Kind::Pict => f64::INFINITY,
     }
 }
 

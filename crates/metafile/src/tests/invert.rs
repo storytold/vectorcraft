@@ -127,7 +127,7 @@ fn page(nodes: Vec<Node>) -> Document {
 /// What a writer that inverts, and that clips if `clips`, gets of `d`, and the warnings about what looks
 /// different.
 fn written(d: &Document, clips: bool) -> (Vec<Op>, Vec<String>) {
-    let (ops, mut warnings) = Scene::new(d, PAGE, clips).with_inversions(1.0 / 16.0).run();
+    let (ops, mut warnings) = Scene::new(d, PAGE, clips).with_inversions(16.0, f64::INFINITY).run();
     warnings.retain(|w| !keeps_look(w));
     (ops, warnings)
 }
@@ -254,6 +254,7 @@ fn white_art_inverts_where_a_shape_lies_under_all_of_it() {
         ("a larger rectangle, in Exclusion", vec![ground(), in_mode(rect(SHAPE, white()), BlendMode::Exclusion)], SHAPE),
         ("a larger rectangle, under a half opaque one", vec![ground(), faint(ground()), shape()], SHAPE),
         ("a larger rectangle, over a half opaque one", vec![faint(ground()), ground(), shape()], SHAPE),
+        ("a rectangle whose four sides it reaches", vec![rect(SHAPE, red()), difference(oval())], SHAPE),
         ("the same curved outline", vec![oval(), difference(oval())], SHAPE),
         ("the same outline in an equal clip", vec![clipped(SHAPE, oval()), clipped(SHAPE, difference(oval()))], SHAPE),
         ("a clipping group under an equal clipping group", vec![clipped(SHAPE, ground()), difference(clipped(SHAPE, rect(SHAPE, white())))], SHAPE),
@@ -280,6 +281,67 @@ fn white_art_inverts_where_a_shape_lies_under_all_of_it() {
             assert_eq!(warnings.iter().filter(|w| *w == BLENDING).count(), 0, "{name}, clips={clips}: {warnings:?}");
         }
     }
+}
+
+/// In device units, the red triangle is written with the corners (1, 1), (101, 1) and (1, 101), so it ends where
+/// x + y = 102. The white one is 0.04, 1.8 or 2.2 units inside this slanted side. In the first case, it would be
+/// written with the corners (51, 52) and (2, 101), which are past it.
+#[test]
+fn white_art_near_a_slanted_side_stays_white_in_each_format() {
+    let non_zero = |bp: &BezPath, fill: Paint| path(PathData::from_bezpath(bp), fill, Paint::None, 0.0);
+    let by_rule: [fn(&BezPath, Paint) -> Node; 2] = [even_odd, non_zero];
+    for (kind, units) in [(Kind::Emf, 2540.0 / 72.0), (Kind::Wmf, 20.0), (Kind::Pict, 16.0)] {
+        let triangle = |corners: [(f64, f64); 3]| polygon(corners.map(|(x, y)| (x / units, y / units)));
+        let below = triangle([(1.1, 1.1), (101.1, 1.1), (1.1, 101.1)]);
+        for (up, inverts) in [(0.0, false), (2.5, false), (3.0, true)] {
+            let above = triangle([(50.6, 51.55 - up), (1.6, 100.55 - up), (1.6, 51.55 - up)]);
+            for fill in by_rule {
+                let out = export(&page(vec![fill(&below, red()), difference(fill(&above, white()))]), PAGE, kind).unwrap();
+                if inverts {
+                    assert!(out.warnings.is_empty(), "{kind:?}: {:?}", out.warnings);
+                    let drawn = figure(&out, kind);
+                    let end = drawn.elements().iter().filter_map(|el| el.end_point()).map(|p| p.x + p.y).fold(0.0, f64::max);
+                    assert!((95.0..=102.0).contains(&end), "{kind:?}: it ends where x + y = {end}");
+                } else {
+                    assert_eq!(out.warnings, [BLENDING], "{kind:?}, {up} units up");
+                }
+            }
+        }
+    }
+}
+
+/// A WMF holds coordinates up to 1,638 points from the top left corner of the page. It limits those of the first
+/// triangle, which turns the slanted side over the white shape. The second triangle ends before that, on a page that
+/// is farther from the origin.
+#[test]
+fn a_slanted_side_past_the_coordinates_of_a_wmf_has_no_inversion_below_it() {
+    let first = [(-4000.0, 0.0), (4000.0, 144.0), (0.0, 4000.0)];
+    let second = [(0.0, 0.0), (144.0, 10.0), (0.0, 1600.0)];
+    for (left, corners, in_wmf) in [(0.0, first, false), (2000.0, second, true)] {
+        let to_page = Vec2::new(left, 0.0);
+        let triangle = polygon(corners.map(|(x, y)| (x + left, y)));
+        let shape = Rect::new(60.0, 74.0, 84.0, 100.0) + to_page;
+        let d = page(vec![even_odd(&triangle, red()), difference(rect(shape, white()))]);
+        for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
+            let (ops, warnings) = scene_for(&d, PAGE + to_page, kind).run();
+            let want = if in_wmf || kind != Kind::Wmf { (vec![shape], vec![]) } else { (vec![], vec![BLENDING.to_string()]) };
+            assert_eq!((inverted(&ops), warnings), want, "{kind:?}, {left}");
+        }
+    }
+}
+
+/// The units of a WMF of this width are 1/224 inch. The top of the red shape goes from row 100 of them to row 101,
+/// and would stay in row 101 of units of 1/225 inch.
+#[test]
+fn a_shape_is_inverted_by_the_units_that_its_wmf_has() {
+    let wide = Rect::new(0.0, 0.0, 10_485.44, 100.0);
+    let below = polygon([(0.0, 32.207), (10_000.0, 32.319), (10_000.0, 90.0), (0.0, 90.0)]);
+    let above = rect(Rect::new(1000.0, 32.3, 8000.0, 80.0), white());
+    let d = doc_with(wide.width(), wide.height(), vec![even_odd(&below, red()), difference(above)]);
+    let out = export(&d, wide, Kind::Wmf).unwrap();
+    // The header has the units an inch.
+    assert_eq!(u16_at(&out.bytes, 14), 224);
+    assert_eq!(out.warnings, [BLENDING]);
 }
 
 /// Write `cases` for a writer that inverts: nothing is inverted, the art is what a writer gets that can't
@@ -324,6 +386,7 @@ fn other_art_in_a_blending_mode_stays_as_it_is_with_a_warning() {
         ("a rectangle clipped to half of it", vec![clipped(half, ground()), shape()]),
         ("a line over the same line", vec![line(10.0), difference(line(10.0))]),
         ("two clipping groups", vec![ground(), difference(group(vec![clipped(half, rect(SHAPE, white())), clipped(SHAPE, rect(SHAPE, white()))]))]),
+        ("a clipping group beside a path", vec![ground(), difference(group(vec![clipped(half, rect(SHAPE, white())), rect(middle, white())]))]),
         ("the middle of a star", vec![even_odd(&star, red()), difference(rect(middle, white()))]),
         ("a rectangle above", vec![shape(), ground()]),
         ("a rectangle below its isolated group", vec![ground(), isolated(group(vec![shape()]))]),
@@ -510,10 +573,11 @@ fn overlapping_shapes_of_one_object_invert_once() {
     assert_ne!(inversions[0].winding(SHAPE.center()), 0);
 }
 
-fn pattern_page(cell: Rect, art: Vec<Node>, above: Option<Node>) -> Document {
+/// The page filled with a pattern of `art` in tiles of `cell`, placed by `xf`.
+fn pattern_page(xf: Affine, cell: Rect, art: Vec<Node>, above: Option<Node>) -> Document {
     let mut def = PatternDef::new("tile", art.into_iter().map(Arc::new).collect());
     def.tile = cell;
-    let paint = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+    let paint = Paint::Pattern { pattern: "tile".into(), xf };
     let mut nodes = vec![rect(PAGE, paint)];
     nodes.extend(above);
     let mut d = page(nodes);
@@ -526,7 +590,7 @@ fn pattern_page(cell: Rect, art: Vec<Node>, above: Option<Node>) -> Document {
 fn white_art_in_a_pattern_inverts_the_tile_below_it() {
     let cell = Rect::new(0.0, 0.0, 72.0, 72.0);
     let middle = Rect::new(18.0, 18.0, 54.0, 54.0);
-    let d = pattern_page(cell, vec![rect(cell, red()), difference(rect(middle, white()))], None);
+    let d = pattern_page(Affine::IDENTITY, cell, vec![rect(cell, red()), difference(rect(middle, white()))], None);
     let (ops, warnings) = written(&d, true);
     assert!(warnings.is_empty(), "{warnings:?}");
     let found = inverted(&ops);
@@ -536,11 +600,25 @@ fn white_art_in_a_pattern_inverts_the_tile_below_it() {
     }
 }
 
+/// The white rectangle reaches three sides of the red one. They are slanted on the page where the pattern is
+/// turned, and level or upright where it is mirrored. The page shows four mirrored tiles.
+#[test]
+fn white_art_in_a_placed_pattern_inverts_by_the_sides_on_the_page() {
+    let cell = Rect::new(0.0, 0.0, 72.0, 72.0);
+    let (below, above) = (Rect::new(10.0, 10.0, 62.0, 62.0), Rect::new(10.0, 10.0, 36.0, 62.0));
+    for (xf, inversions, want) in [(Affine::FLIP_X, 4, vec![]), (Affine::rotate(0.5), 0, vec![BLENDING])] {
+        let d = pattern_page(xf, cell, vec![rect(below, red()), difference(rect(above, white()))], None);
+        let (ops, warnings) = written(&d, true);
+        assert_eq!(inverted(&ops).len(), inversions, "{xf:?}: {ops:?}");
+        assert_eq!(warnings, want, "{xf:?}");
+    }
+}
+
 #[test]
 fn strokes_and_groups_of_multiple_paths_in_a_tile_stay_white() {
     let other = Rect::new(84.0, 36.0, 120.0, 108.0);
     for art in [line(10.0), group(vec![rect(SHAPE, white()), rect(other, white())])] {
-        let d = pattern_page(PAGE, vec![ground(), difference(art)], None);
+        let d = pattern_page(Affine::IDENTITY, PAGE, vec![ground(), difference(art)], None);
         let (ops, warnings) = written(&d, true);
         assert!(inverted(&ops).is_empty(), "{ops:?}");
         let white_fill = fills(&ops).iter().any(|(_, rgb)| *rgb == WHITE);
@@ -552,7 +630,7 @@ fn strokes_and_groups_of_multiple_paths_in_a_tile_stay_white() {
 
 #[test]
 fn a_pattern_fill_does_not_cover_an_inversion_outside_its_tile() {
-    let d = pattern_page(PAGE, vec![ground()], Some(clipped(PAGE, shape())));
+    let d = pattern_page(Affine::IDENTITY, PAGE, vec![ground()], Some(clipped(PAGE, shape())));
     let (ops, warnings) = written(&d, true);
     assert!(inverted(&ops).is_empty(), "{ops:?}");
     assert_eq!(fills(&ops).iter().map(|(_, rgb)| *rgb).collect::<Vec<_>>(), [[255, 0, 0], WHITE]);

@@ -28,7 +28,7 @@ use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, str
 
 use craft_metafile::write::Image;
 
-use backdrop::Backdrop;
+use backdrop::{Backdrop, Device};
 
 /// How deep symbols, brush art and pattern tiles may nest in one another (deeper art is left out).
 const MAX_NEST: u32 = 8;
@@ -343,8 +343,9 @@ pub(crate) struct Scene<'a> {
     clips: bool,
     /// The writer outlines plain strokes at a minimum device width (PICT).
     outline_pen: bool,
-    /// For a writer that can invert what is below a path ([`Op::Invert`]): the size of a device unit (points).
-    inverts: Option<f64>,
+    /// For a writer that can invert what is below a path ([`Op::Invert`]): its device units, which the document
+    /// is mapped to.
+    inverts: Option<Device>,
     ops: Vec<Op>,
     /// What lies under the current object in its transparency group.
     backdrop: Backdrop,
@@ -461,10 +462,12 @@ impl<'a> Scene<'a> {
     }
 
     /// The scene for a writer that can invert what is below a path ([`Op::Invert`]) and rounds the points of a
-    /// path to device units of `unit` points. The scene has the clips of the art ([`Op::Clip`]) for a writer
-    /// that doesn't clip too.
-    pub fn with_inversions(mut self, unit: f64) -> Self {
-        self.inverts = Some(unit);
+    /// path to device units, `units` a point, counted from the top left corner of the region. The writer limits
+    /// each coordinate to `most` units on either side of that corner. The scene has the clips of the art
+    /// ([`Op::Clip`]) for a writer that doesn't clip too.
+    pub fn with_inversions(mut self, units: f64, most: f64) -> Self {
+        let to_dev = Affine::scale(units) * Affine::translate(-self.region.origin().to_vec2());
+        self.inverts = Some(Device { unit: 1.0 / units, to_dev, most });
         self
     }
 
@@ -903,7 +906,7 @@ impl<'a> Scene<'a> {
     /// transparency group ([`Backdrop::covers`]). In a pattern's tile the art must be one filled path. →
     /// whether the art is an inversion now.
     fn invert(&mut self, first: usize, changes: usize) -> bool {
-        let Some(unit) = self.inverts.filter(|_| !self.knockout && self.changes == changes) else { return false };
+        let Some(device) = self.inverts.filter(|_| !self.knockout && self.changes == changes) else { return false };
         let Some(mut art) = self.ops.get(first..) else { return false };
         let mut start = first;
         while let [Op::Clip { .. }, inside @ .., Op::Unclip] = art {
@@ -914,11 +917,13 @@ impl<'a> Scene<'a> {
             return false;
         }
         let end = start + art.len();
-        let areas = || art.iter().map(|op| white_area(op, unit)).collect::<Option<Vec<_>>>();
+        let areas = || art.iter().map(|op| white_area(op, device.unit)).collect::<Option<Vec<_>>>();
         let (Some(areas), lobes) = stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(areas)) else { return false };
         let below = &self.ops[..start];
         self.backdrop.read(below);
-        if !art.iter().zip(&areas).all(|(op, (area, _))| self.backdrop.covers(below, op, area, unit)) {
+        // The art of a pattern's tile is in a space of its own.
+        let device = Device { to_dev: device.to_dev * self.placed, ..device };
+        if !art.iter().zip(&areas).all(|(op, (area, _))| self.backdrop.covers(below, op, area, &device)) {
             return false;
         }
         let Some((path, rule)) = united(areas) else { return false };

@@ -71,14 +71,9 @@ enum Ink {
 
 /// The device units a point for a picture `w` × `h` points: the most, up to [`MAX_SCALE`], that
 /// keep its size within 16 bits.
-fn units_per_point(w: f64, h: f64) -> f64 {
+pub(crate) fn units_per_point(w: f64, h: f64) -> f64 {
     let side = w.max(h);
     if side > 0.0 { (MAX_I16 / side).floor().clamp(1.0, MAX_SCALE) } else { MAX_SCALE }
-}
-
-/// The size of a device unit of a picture of `region`, in points.
-pub(crate) fn device_unit(region: Rect) -> f64 {
-    1.0 / units_per_point(region.width().round(), region.height().round())
 }
 
 /// The error for a region the picture frame can't hold: a side over 32,767 points.
@@ -109,7 +104,7 @@ struct Writer {
     to_dev: Affine,
     /// Device units a point.
     k: f64,
-    /// The frame in document space, a little larger: art is cut to it.
+    /// The frame in document space, a little larger where 16 bits have room: art is cut to it.
     cut: Rect,
     /// The frame in device units.
     frame: Rect,
@@ -128,11 +123,13 @@ pub(crate) fn write(ops: &[Op], region: Rect) -> Result<Pict, String> {
     let k = units_per_point(f64::from(w), f64::from(h));
     let units = k as i16;
     let pic = PictWriter::new(w, h, units).ok_or("PICT pictures are at most 32,767 points on a side")?;
+    // Where the cut ends, in points: one past the frame, or the last that 16 bits reach.
+    let end = |side: i16| (f64::from(side) + 1.0).min(MAX_I16 / k);
     let mut wr = Writer {
         pic,
         to_dev: Affine::scale(k) * Affine::translate(-region.origin().to_vec2()),
         k,
-        cut: Rect::from_origin_size(region.origin(), (f64::from(w), f64::from(h))).inflate(1.0, 1.0),
+        cut: Rect::new(-1.0, -1.0, end(w), end(h)) + region.origin().to_vec2(),
         frame: Rect::new(0.0, 0.0, f64::from(w) * k, f64::from(h) * k),
         lost: Pict::default(),
     };
@@ -169,7 +166,7 @@ impl Writer {
                 None => {
                     self.lost.unresolved_fills |= rule == FillRule::NonZero;
                     let d = self.to_dev.transform_rect_bbox(b);
-                    self.lost.uncut_fills |= [d.x0, d.y0, d.x1, d.y1].iter().any(|v| v.abs() > MAX_I16);
+                    self.lost.uncut_fills |= [d.x0, d.y0, d.x1, d.y1].iter().any(|v| v.round().abs() > MAX_I16);
                     path.clone()
                 }
             }

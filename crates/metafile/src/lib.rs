@@ -190,7 +190,9 @@ fn write_region(doc: &Document, region: Rect, kind: Kind) -> Result<Output, Stri
 
 /// The scene of `doc` over `region` as the writer of `kind` takes it.
 fn scene_for(doc: &Document, region: Rect, kind: Kind) -> scene::Scene<'_> {
-    scene::Scene::new(doc, region, kind == Kind::Emf).with_outlined_pen(kind == Kind::Pict).with_inversions(encode::device_unit(region, kind))
+    scene::Scene::new(doc, region, kind == Kind::Emf)
+        .with_outlined_pen(kind == Kind::Pict)
+        .with_inversions(encode::units_per_point(region, kind), encode::most_units(kind))
 }
 
 /// A fill or a stroke of the visible art, in document space ([`painted_layers`]).

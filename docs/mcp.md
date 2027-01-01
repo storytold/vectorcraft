@@ -26052,6 +26052,12 @@ An inverted stroke is at least 1.4 device units wide. A CMYK document inverts ea
 picture's inversion, so a warning comes with it. WMF leaves out an inversion of more than 65,535 points in one outline or
 2,000,000 in all, with a warning. `document.open` reads the inverted shapes of an EMF or WMF as white ones.
 
+Some white art over such a fill is written white too, with the warning. The points of a path are rounded to whole device
+units (0.01 mm in an EMF, 1/1440 inch or more in a WMF), so a path over one of the filled polygons has to stay at least 2
+device units inside its slanted sides. It can reach the sides that are level or upright in the picture. In a WMF, no
+slanted side of the polygon may go past the coordinates, which end 32,767 units from the left and top edges of the
+artboard. A clipping path in the art has to clip all of it: a group of two clipping groups is not inverted.
+
 The symbol instances of one picture, those inside symbols included, are written with at most 16,000,000 objects in all. An
 instance whose art could pass the limit is left out, with a warning, and later instances that fit are still written. Instances
 whose art is expanded first for the live effects in it are counted apart, with a limit of their own. The same limits and
@@ -26199,7 +26205,7 @@ the frame within 16-bit coordinates. The writer follows the opcodes and data lay
   Each figure counts two points more than its outline holds. A fill of several figures that still counts more than
   8,189 points after that is written as several polygons; a figure of more than 8,187 points keeps that many points,
   evenly spaced, so a fill of one such figure stays one polygon. Each of these adds a warning.
-- White art that EMF and WMF write as an inversion is an inverted polygon (`InvertPoly`), which opens again as a white
+- White art is inverted as in an EMF, by the device units of the PICT, with a polygon (`InvertPoly`) that opens as a white
   shape in Difference. Its curves are not flattened more coarsely. Several figures that count more than 8,189 points are
   written as several polygons, without a warning: an area in two of them is inverted twice, which leaves it as it was, so
   holes stay open. A figure of more than 8,187 points keeps that many points, and a non-zero fill too complex to resolve
