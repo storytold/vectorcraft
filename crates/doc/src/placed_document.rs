@@ -1128,19 +1128,21 @@ fn full_bytes_cached_key(key: &str, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> {
     bytes_read_again(key)
 }
 
-/// The bytes read again already of the file of `key`, of which only the preview is stored: those from a path
-/// that this caller may read, and those that it was given for the output being made on this thread
-/// ([`OutputReads`]), also when their path is refused by now. It is given none while a setting that lets it
-/// read files is off ([`ReadScope::could_read`]).
+/// The bytes read again already of the file of `key`, of which only the preview is stored. First come those
+/// that this caller was given for the output being made on this thread ([`OutputReads`]), also when their path
+/// is refused by now. Then come those from a path that it may read: the ones that [`KeptReads`] holds on this
+/// thread, and the newest ones. Bytes used before are thus used again when the file has changed since. The
+/// caller is given none while a setting that lets it read files is off ([`ReadScope::could_read`]).
 pub fn bytes_read_again(key: &str) -> Option<Arc<Vec<u8>>> {
-    // Copy the candidates, newest first, so the filesystem checks run without the lock.
-    let mut candidates: Vec<(String, Arc<Vec<u8>>)> =
-        full().iter().rev().filter(|(k, _, _)| k == key).map(|(_, path, b)| (path.clone(), b.clone())).collect();
-    KEEPING.with_borrow(|keeping| {
+    // Copy the candidates, so the filesystem checks run without the lock.
+    let mut candidates: Vec<(String, Arc<Vec<u8>>)> = KEEPING.with_borrow(|keeping| {
         let kept = keeping.iter().flat_map(|keeping| keeping.files.range((key.to_owned(), String::new())..));
-        candidates.extend(kept.take_while(|((k, _), _)| k == key).map(|((_, path), b)| (path.clone(), b.clone())));
+        kept.take_while(|((k, _), _)| k == key).map(|((_, path), b)| (path.clone(), b.clone())).collect()
     });
-    let (path, bytes) = candidates.into_iter().find(|(path, bytes)| given_for_output(bytes) || may_read(path))?;
+    candidates.extend(full().iter().rev().filter(|(k, _, _)| k == key).map(|(_, path, b)| (path.clone(), b.clone())));
+    let given = candidates.iter().position(|(_, bytes)| given_for_output(bytes));
+    let at = given.or_else(|| candidates.iter().position(|(path, _)| may_read(path)))?;
+    let (path, bytes) = candidates.swap_remove(at);
     keep_bytes(key, &path, &bytes);
     Some(bytes)
 }
@@ -11127,6 +11129,43 @@ pub(crate) mod tests {
         drop(measuring);
         assert_eq!(bytes_read_again(key), None);
         assert_ne!(reads_revision(), revision);
+    }
+
+    /// A measurement and an output use the bytes that they were given first when the file is read once more with
+    /// other contents, also when the first bytes are kept for them alone. The next output gets the newest ones.
+    #[test]
+    fn the_first_bytes_of_a_changed_file_are_used_to_the_end() {
+        let key = "read-before-a-change";
+        let path = placed(key).link.path;
+        let [old, new] = ["old", "new"].map(|text| Arc::new(text.as_bytes().to_vec()));
+        let read = |bytes: &Arc<Vec<u8>>| full().push((key.into(), path.clone(), bytes.clone()));
+        let forget = |bytes: &Arc<Vec<u8>>| full().retain(|(_, _, b)| !Arc::ptr_eq(b, bytes));
+
+        for measures in [true, false] {
+            read(&old);
+            let first = {
+                let _measuring = measures.then(KeptReads::begin);
+                let _output = (!measures).then(OutputReads::begin);
+                let before = bytes_read_again(key);
+                read(&new);
+                [before, bytes_read_again(key)]
+            };
+            assert_eq!(first, [Some(old.clone()), Some(old.clone())], "a measurement: {measures}");
+            assert_eq!(bytes_read_again(key), Some(new.clone()), "after it");
+            forget(&old);
+            forget(&new);
+        }
+
+        read(&old);
+        let measuring = KeptReads::begin();
+        let output = OutputReads::begin();
+        assert_eq!(bytes_read_again(key), Some(old.clone()));
+        read(&new);
+        forget(&old);
+        assert_eq!(bytes_read_again(key), Some(old), "the first bytes are only kept for these two");
+        drop((output, measuring));
+        assert_eq!(bytes_read_again(key), Some(new.clone()));
+        forget(&new);
     }
 
     /// A scan of a file placed in another that was read from bytes held for a measurement alone, and that
