@@ -4,12 +4,14 @@
 
 use super::clip::with_effect;
 use super::meshwarp::png_of;
-use crate::geometry::{EDGE_SEGMENTS_READ, FillEdge};
+use crate::geometry::{EDGE_ELEMENTS_READ, FillEdge};
 use crate::group::{CLIPS_PUSHED_AGAIN, ClipPath, PIECE_LAYERS};
+use crate::kept_paths::RUN;
 use crate::*;
 use craft_geom::{PathData, Point, SubPath, Vec2, shapes};
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::live::mesh_warp_image;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Arrowhead, ImageBlob, ImageObject, LayerColor, StrokeAlign, StrokeGradientMode, StrokeLayer, Symbol,
 };
@@ -131,11 +133,35 @@ fn stroke_outside(d: &mut Document) -> Node {
     stroked(d, shapes::rectangle(Rect::new(30.0, 10.0, 90.0, 90.0)), st)
 }
 
+/// Make a line across the left side of [`CIRCLE`] that ends inside it, with the arrowhead `end`. The gradient of its
+/// stroke runs from black to blue, along or across the line as `mode` says.
+fn gradient_line(d: &mut Document, mode: StrokeGradientMode, width: f64, end: Option<Arrowhead>) -> Node {
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let gradient = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    let mut st = StrokeLayer::new(Paint::Gradient(Box::new(gradient)), width);
+    st.gradient_mode = mode;
+    st.end_arrow = end;
+    stroked(d, PathData::single(SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(70.0, 50.0)], false)), st)
+}
+
 /// Make an instance of a symbol that shows a black square inside [`CIRCLE`]. The blurred shadow of the instance lies on
 /// the left side of that circle.
 fn square_with_shadow(d: &mut Document) -> Node {
     let art = filled(d, Rect::new(45.0, 35.0, 65.0, 65.0), Color::BLACK);
     shadowed_instance(d, "Square", art, (-30.0, 2.5))
+}
+
+/// Make an instance of a symbol that holds a clip group of `object` and a small square drawn with `blend`. Its blurred
+/// shadow spreads onto the left side of the page from `object`, which lies across that side. Left of the page, the clip
+/// covers a half of each pixel in the columns 2 to 21, so art that it cuts twice is half as dark as art cut once.
+fn shadowed_bars(d: &mut Document, blend: BlendMode, object: Node) -> Node {
+    // Each bar covers a half of two columns. The last rectangle holds the small square.
+    let bars = (1..=10).map(|i| -2.0 * f64::from(i)).map(|x| Rect::new(x - 0.5, 0.0, x + 0.5, 100.0));
+    let rects = bars.chain([Rect::new(40.0, 40.0, 60.0, 60.0)]);
+    let clip = PathData::new(rects.flat_map(|r| shapes::rectangle(r).subpaths).collect());
+    let art = vec![small_square(d, blend), object];
+    let group = clip_group(d, clip, art);
+    shadowed_instance(d, "Bars", group, (0.0, 10.0))
 }
 
 /// Each kind of object that is drawn in clipped layers or blurred fades once along the edge of a clip, whether the
@@ -149,10 +175,27 @@ fn an_object_fades_once_along_the_edge_of_a_clip() {
             let image = distorted(d, 255);
             outlined(d, image)
         }),
+        ("an image in a mesh warp", |d, _| {
+            let flat = image(d, png_of(32, [0, 0, 0, 160]), 32, Affine::translate((10.0, 10.0)) * Affine::scale(2.5));
+            let NodeKind::Image(object) = &flat.kind else { panic!("an image") };
+            mesh_warp_image(&flat, object, &|p| p, 4, false, false)
+        }),
         ("a clip group", |d, _| clipped_square(d)),
+        ("a clip group with an edge in the same pixels", |d, _| {
+            // The left side of this clip lies beside that of the circle, in the same column of pixels.
+            let art = filled(d, SQUARE, Color::BLACK);
+            clip_group(d, shapes::rectangle(Rect::new(25.6, 48.0, 60.0, 51.0)), vec![art])
+        }),
         ("a clip group in a clip group", |d, blend| {
             let art = vec![clipped_square(d), small_square(d, blend)];
             clip_group(d, shapes::ellipse(Rect::new(5.4, 24.6, 65.4, 84.6)), art)
+        }),
+        ("a clipping layer", |d, _| {
+            let mut group = clipped_square(d);
+            let mut layer = Node::layer(d.alloc_id(), "Clipped", LayerColor::Preset(0));
+            layer.children_mut().unwrap().append(group.children_mut().unwrap());
+            layer.set_clips(true);
+            layer
         }),
         ("a stroke inside its path", |d, _| {
             let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 60.0);
@@ -160,19 +203,22 @@ fn an_object_fades_once_along_the_edge_of_a_clip() {
             stroked(d, shapes::rectangle(SQUARE), st)
         }),
         ("a stroke outside its path", |d, _| stroke_outside(d)),
-        ("a gradient along a line with an arrowhead", |d, _| {
-            let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
-            let gradient = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
-            let mut st = StrokeLayer::new(Paint::Gradient(Box::new(gradient)), 6.0);
-            st.gradient_mode = StrokeGradientMode::Along;
-            // The arrowhead lies inside the circle.
-            st.end_arrow = Some(Arrowhead::Triangle);
-            stroked(d, PathData::single(SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(70.0, 50.0)], false)), st)
-        }),
+        ("a gradient along a line with an arrowhead", |d, _| gradient_line(d, StrokeGradientMode::Along, 6.0, Some(Arrowhead::Triangle))),
+        ("a gradient across a line", |d, _| gradient_line(d, StrokeGradientMode::Across, 20.0, None)),
         // The objects that glow are as white as the page, so that only the glow shows.
         ("an inner glow of a path", |d, _| glowing(filled(d, SQUARE, Color::WHITE))),
         ("an inner glow of an image", |d, _| glowing(image(d, png_of(32, [255; 4]), 32, Affine::translate((10.0, 10.0)) * Affine::scale(2.5)))),
         ("a shadow of a symbol instance", |d, _| square_with_shadow(d)),
+        ("a shadow at half strength that multiplies", |d, _| {
+            // A cyan shadow that multiplies darkens the red square below it. It adds no green and no blue.
+            let below = filled(d, SQUARE, Color::rgb(1.0, 0.0, 0.0));
+            let mut above = square_with_shadow(d);
+            let shadow = &mut above.appearance.effects[0].params;
+            for (name, value) in [("color", json!("#00ffff")), ("mode", json!("multiply")), ("opacity", json!(50))] {
+                shadow[name] = value;
+            }
+            Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(below), Arc::new(above)], clip: false })
+        }),
         ("the mark of an image that can't be decoded", |d, _| {
             // The lines from corner to corner cross in the pixel (25, 49).
             let n = image(d, vec![1, 2, 3], 200, Affine::translate((-74.5, -50.5)));
@@ -182,7 +228,7 @@ fn an_object_fades_once_along_the_edge_of_a_clip() {
     let middle = Affine::translate((50.0, 50.0));
     let turned = middle * craft_geom::rotate_deg(30.0) * Affine::scale(1.2) * middle.inverse();
     for (what, art) in rows {
-        // The circle covers a part of the pixel (25, 49), and the art covers all of it.
+        // The circle covers a part of the pixel (25, 49), and the art covers all or a part of it.
         let [cut, whole] = [CIRCLE, AROUND].map(|clip| render(&page(art, BlendMode::Normal, clip), Affine::IDENTITY, 0).pixel(25, 49)[0]);
         assert!(whole.saturating_add(20) < cut && cut < 235, "{what}: {cut} at the edge of the circle, {whole} inside a clip");
         for (view, threads) in [(Affine::IDENTITY, 0), (Affine::IDENTITY, 2), (turned, 0)] {
@@ -270,12 +316,12 @@ fn a_long_clip_path_is_read_once_for_all_its_objects() {
         }
         clip_group(d, clip, art)
     };
-    EDGE_SEGMENTS_READ.set(0);
+    EDGE_ELEMENTS_READ.set(0);
     CLIPS_PUSHED_AGAIN.set(0);
     render(&page(art, BlendMode::Multiply, AROUND), Affine::IDENTITY, 0);
     assert_eq!(CLIPS_PUSHED_AGAIN.get(), 1, "the clip paths that the strokes take off the context");
-    let read = EDGE_SEGMENTS_READ.get();
-    assert!(read < 2 * LINES, "{read} segments read for 21 strokes");
+    let read = EDGE_ELEMENTS_READ.get();
+    assert!(read < 2 * LINES, "{read} path elements read for 21 strokes");
 }
 
 /// An object that lies inside a clip is a few pixels from its edge. A glow from the sides of the object is as strong there
@@ -321,6 +367,28 @@ fn art_in_the_source_of_a_shadow_is_cut_once_by_a_clip() {
             (39, 50),
             30,
         ),
+        (
+            "a clip group across the side of the page",
+            |d, blend| {
+                let art = filled(d, Rect::new(-40.0, 0.0, 15.0, 100.0), Color::BLACK);
+                let object = clip_group(d, shapes::rectangle(Rect::new(-30.0, 10.0, 5.0, 90.0)), vec![art]);
+                shadowed_bars(d, blend, object)
+            },
+            (0, 50),
+            225,
+        ),
+        (
+            "a stroke outside its path across the side of the page",
+            |d, blend| {
+                // The left part of the stroke lies from -21 to 1.
+                let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 22.0);
+                st.align = StrokeAlign::Outside;
+                let object = stroked(d, shapes::rectangle(Rect::new(1.0, 10.0, 15.0, 90.0)), st);
+                shadowed_bars(d, blend, object)
+            },
+            (0, 50),
+            225,
+        ),
     ];
     for (what, art, (x, y), lightest) in rows {
         for threads in [0, 2] {
@@ -361,7 +429,8 @@ fn a_blur_in_an_uneven_view_is_drawn_to_its_end() {
 
 /// Once a layer with a clip is closed, the clip paths of its context cut what is drawn next, in the transform and with
 /// the fill rule that were set last. While the layer is open, the first clip path that may have an edge in the pixels of
-/// the layer's clip is off the context with those pushed after it, and the others stay.
+/// the layer's clip is off the context with those pushed after it, and the others stay. The pixels beside the context
+/// count only in the source of a filter.
 #[test]
 fn a_closed_layer_leaves_the_clip_paths_on_its_context() {
     let middle = Affine::translate((50.0, 50.0));
@@ -375,16 +444,18 @@ fn a_closed_layer_leaves_the_clip_paths_on_its_context() {
     let clip_paths = vec![
         ClipPath::new(with_hole(Rect::new(20.0, 20.0, 80.0, 80.0), Rect::new(55.0, 55.0, 65.0, 65.0)), FillRule::EvenOdd, turned, AntiAlias::Art),
         ClipPath::new(shapes::ellipse(CIRCLE).to_bezpath(), FillRule::NonZero, Affine::IDENTITY, AntiAlias::Art),
+        ClipPath::new(shapes::rectangle(Rect::new(0.5, -50.0, 60.25, 150.0)).to_bezpath(), FillRule::NonZero, Affine::IDENTITY, AntiAlias::Art),
     ];
     let art = with_hole(SQUARE, Rect::new(40.0, 50.0, 50.0, 60.0));
-    let drawn = |layer: Option<Rect>| {
+    let drawn = |layer: Option<(Rect, bool)>| {
         let mut r = Renderer::new();
         let mut ctx = crate::single_threaded_context(100, 100);
         r.clip_paths.clone_from(&clip_paths);
         r.push_clip_paths(&mut ctx);
         ctx.set_transform(turned);
-        let taken = layer.map(|area| {
+        let taken = layer.map(|(area, in_filter)| {
             let clip = shapes::rectangle(area).to_bezpath();
+            r.held.filter_layer = in_filter;
             r.push_clipped_layer(&mut ctx, Some((&clip, FillRule::NonZero)), peniko::BlendMode::default(), 1.0)
         });
         let open = r.clip_paths.len();
@@ -398,13 +469,19 @@ fn a_closed_layer_leaves_the_clip_paths_on_its_context() {
         (pixels, [open, r.clip_paths.len()])
     };
     let (alone, _) = drawn(None);
-    assert_eq!([(45, 42), (55, 62)].map(|(x, y)| alone[y * 100 + x].a), [255, 0], "the art inside the clip paths, and in the hole of the first");
-    for (what, layer, clip_paths) in [
-        ("a layer over the edges of the hole in the first", Rect::new(45.0, 45.0, 70.0, 70.0), [0, 2]),
-        ("a layer over the edge of the second", Rect::new(25.0, 47.0, 27.0, 51.0), [1, 2]),
-        ("a layer between the edges", Rect::new(40.0, 40.0, 48.0, 48.0), [2, 2]),
+    let places = [(45, 42), (55, 62), (70, 45)].map(|(x, y)| alone[y * 100 + x].a);
+    assert_eq!(places, [255, 0, 0], "the art inside the clip paths, in the hole of the first, and right of the third");
+    let above = Rect::new(-13.0, -47.0, 7.0, -27.0);
+    for (what, layer, in_filter, clip_paths) in [
+        ("a layer over the edges of the hole in the first", Rect::new(45.0, 45.0, 70.0, 70.0), false, [0, 3]),
+        ("a layer over the edge of the second", Rect::new(25.0, 47.0, 27.0, 51.0), false, [1, 3]),
+        ("a layer over the edge of the third", Rect::new(-6.0, 47.0, 0.0, 53.0), false, [2, 3]),
+        ("a layer between the edges", Rect::new(40.0, 40.0, 48.0, 48.0), false, [3, 3]),
+        ("a layer left of the context, near the edge of the third", Rect::new(-15.0, 47.0, -9.0, 53.0), false, [3, 3]),
+        ("a layer above the context, over the edge of the third", above, false, [3, 3]),
+        ("the layer above the context in the source of a filter", above, true, [2, 3]),
     ] {
-        let (after, counts) = drawn(Some(layer));
+        let (after, counts) = drawn(Some((layer, in_filter)));
         assert_eq!(counts, clip_paths, "{what}: the clip paths on the context while it is open and after it");
         assert!(after == alone, "{what}: the art drawn after it");
     }
@@ -414,6 +491,8 @@ fn a_closed_layer_leaves_the_clip_paths_on_its_context() {
 /// lie in a box that is inside the shape, outside it, or only in the bounds of one of its segments.
 #[test]
 fn the_edge_of_a_shape_lies_where_its_outline_runs() {
+    // The lines of a long arc. With the MoveTo at its start, the elements of its path fill six runs.
+    const LINES: usize = 6 * RUN - 1;
     let at = |x: f64, y: f64| Rect::new(x - 2.0, y - 2.0, x + 2.0, y + 2.0);
     let corners = [(50.0, 0.0), (100.0, 50.0), (50.0, 100.0), (0.0, 50.0)].map(|(x, y)| Point::new(x, y));
     let path = |points: &[Point], closed: bool| PathData::single(SubPath::polyline(points, closed)).to_bezpath();
@@ -436,12 +515,22 @@ fn the_edge_of_a_shape_lies_where_its_outline_runs() {
         ("the way from the diamond to the square", &two, at(150.0, 12.5), false),
         ("a path without points", &BezPath::new(), at(0.0, 0.0), false),
     ] {
-        assert_eq!(FillEdge::new(shape).may_meet(area), expected, "{what}");
+        assert_eq!(FillEdge::new(shape).may_meet(shape, area), expected, "{what}");
     }
-    // The arc covers three quarters of a circle in 750 lines. A fill closes it with a line from the top to the right side.
-    let arc: Vec<Point> = (0..=750).map(|i| Point::new(50.0, 50.0) + Vec2::from_angle((0.36 * f64::from(i)).to_radians()) * 50.0).collect();
-    let edge = FillEdge::new(&path(&arc, false));
-    assert_eq!(arc.iter().position(|p| !edge.may_meet(at(p.x, p.y))), None, "the points of a long arc");
-    let others = [(75.0, 25.0), (50.0, 50.0), (90.0, 10.0)].map(|(x, y)| edge.may_meet(at(x, y)));
-    assert_eq!(others, [true, false, false], "the line that closes the arc, the middle of the circle, and a place beyond that line");
+    // The arc covers three quarters of a circle. A fill closes it with a line from the top to the right side. That line lies
+    // in the run after those of the arc.
+    let corner = |i: usize| Point::new(500.0, 500.0) + Vec2::from_angle((270.0 * i as f64 / LINES as f64).to_radians()) * 500.0;
+    let arc: Vec<Point> = (0..=LINES).map(corner).collect();
+    let open_arc = path(&arc, false);
+    let (mut closed_arc, mut arc_and_square) = (open_arc.clone(), open_arc.clone());
+    closed_arc.close_path();
+    arc_and_square.extend(shapes::rectangle(Rect::new(2000.0, 0.0, 3000.0, 1000.0)).to_bezpath().iter());
+    for (what, shape) in [("an open arc", open_arc), ("a closed arc", closed_arc), ("an arc beside a square", arc_and_square)] {
+        let edge = FillEdge::new(&shape);
+        let meets = |p: Point| edge.may_meet(&shape, Rect::from_center_size(p, (1.0, 1.0)));
+        let missed = arc.windows(2).position(|line| !meets(line[0].midpoint(line[1])));
+        assert_eq!(missed, None, "{what}: the lines along the arc");
+        let others = [(750.0, 250.0), (500.0, 500.0), (900.0, 100.0)].map(|(x, y)| meets(Point::new(x, y)));
+        assert_eq!(others, [true, false, false], "{what}: the line that closes it, the middle of the circle, and a place beyond that line");
+    }
 }

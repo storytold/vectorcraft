@@ -1,5 +1,5 @@
 use super::{BezPath, Rect, kurbo};
-use crate::kept_paths::{RUN, segment_controls};
+use crate::kept_paths::{RUN, end, segment_controls};
 
 /// Most dashes a dotted guide is drawn with (1.5 on, 2.5 off on screen); a longer one is solid.
 pub(crate) const MAX_GUIDE_DASHES: f64 = 100_000.0;
@@ -65,46 +65,81 @@ pub(crate) fn rects_overlap(a: Rect, b: Rect) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// How many segments each [`FillEdge`] read on this thread: all of its path once, and those of a run again for
-    /// each area that meets the box of the run.
-    pub(crate) static EDGE_SEGMENTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many path elements each [`FillEdge`] read on this thread: all of its path once, and then, for each area that
+    /// meets the box of a run, those of the run up to the first that may lie in the area.
+    pub(crate) static EDGE_ELEMENTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The edge of the area that a path fills. [`Self::may_meet`] skips each run of segments whose box is not near.
+/// The edge of the area that a path fills: the segments of the path and the lines that close its subpaths. It holds a box
+/// for each run of elements of the path, and [`Self::may_meet`] reads the elements of a run again where its box is near.
 #[derive(Clone)]
 pub(crate) struct FillEdge {
-    /// The segments of the path and the lines that close its subpaths.
-    segments: Vec<kurbo::PathSeg>,
-    /// The box around each run of [`RUN`] segments. The last run can be shorter.
-    runs: Vec<Rect>,
+    runs: Vec<EdgeRun>,
+}
+
+/// The edge along [`RUN`] elements of a path. The last run can be shorter.
+#[derive(Clone)]
+struct EdgeRun {
+    /// The place on the edge where the run starts.
+    from: EdgePoint,
+    /// The box around that place and the edge along the run.
+    bounds: Rect,
+}
+
+/// A point on the edge of a filled path and the first point of its subpath.
+#[derive(Clone, Copy)]
+struct EdgePoint {
+    at: kurbo::Point,
+    start: kurbo::Point,
+}
+
+impl EdgePoint {
+    /// Move along `el`, the next element of the path, and return the segment of the edge there. A fill closes each
+    /// subpath with a line from its last point to its first, also where a MoveTo or the end of the path follows it.
+    fn follow(&mut self, el: kurbo::PathEl) -> Option<kurbo::PathSeg> {
+        #[cfg(test)]
+        EDGE_ELEMENTS_READ.set(EDGE_ELEMENTS_READ.get() + 1);
+        let Self { at, start } = *self;
+        let (segment, to) = match el {
+            kurbo::PathEl::LineTo(p) => (kurbo::PathSeg::Line(kurbo::Line::new(at, p)), p),
+            kurbo::PathEl::QuadTo(a, p) => (kurbo::PathSeg::Quad(kurbo::QuadBez::new(at, a, p)), p),
+            kurbo::PathEl::CurveTo(a, b, p) => (kurbo::PathSeg::Cubic(kurbo::CubicBez::new(at, a, b, p)), p),
+            kurbo::PathEl::MoveTo(_) | kurbo::PathEl::ClosePath => {
+                let next = end(&el).unwrap_or(start);
+                *self = Self { at: next, start: next };
+                return (at != start).then_some(kurbo::PathSeg::Line(kurbo::Line::new(at, start)));
+            }
+        };
+        self.at = to;
+        Some(segment)
+    }
+}
+
+/// The elements of run number `run` of `path`. A ClosePath follows the last element of the path.
+fn run_elements(path: &BezPath, run: usize) -> impl Iterator<Item = kurbo::PathEl> {
+    path.elements().iter().copied().chain([kurbo::PathEl::ClosePath]).skip(run * RUN).take(RUN)
 }
 
 impl FillEdge {
     pub(crate) fn new(path: &BezPath) -> Self {
-        // A fill closes each subpath with a line from its last point to its first.
         let els = path.elements();
-        let closed = els.iter().enumerate().flat_map(|(i, el)| {
-            let ends_another = i > 0 && matches!(el, kurbo::PathEl::MoveTo(_));
-            ends_another.then_some(kurbo::PathEl::ClosePath).into_iter().chain([*el])
+        let Some(first) = els.first().and_then(end) else { return Self { runs: vec![] } };
+        let mut place = EdgePoint { at: first, start: first };
+        let runs = (0..=els.len() / RUN).map(|run| {
+            let from = place;
+            let segments = run_elements(path, run).filter_map(|el| place.follow(el));
+            let bounds = segments.map(segment_controls).fold(Rect::from_points(from.at, from.at), |a, b| a.union(b));
+            EdgeRun { from, bounds }
         });
-        let end = (!els.is_empty()).then_some(kurbo::PathEl::ClosePath);
-        let segments: Vec<_> = kurbo::segments(closed.chain(end)).collect();
-        #[cfg(test)]
-        EDGE_SEGMENTS_READ.set(EDGE_SEGMENTS_READ.get() + segments.len());
-        let runs = segments.chunks(RUN).filter_map(|run| run.iter().copied().map(segment_controls).reduce(|a, b| a.union(b))).collect();
-        Self { segments, runs }
+        Self { runs: runs.collect() }
     }
 
-    /// Can the edge lie in `r`? False only when none of it does: an edge that passes close to `r` can count as well,
-    /// since a segment is halved at most six times to follow it.
-    pub(crate) fn may_meet(&self, r: Rect) -> bool {
-        self.segments.chunks(RUN).zip(&self.runs).any(|(run, bounds)| {
-            if !rects_overlap(*bounds, r) {
-                return false;
-            }
-            #[cfg(test)]
-            EDGE_SEGMENTS_READ.set(EDGE_SEGMENTS_READ.get() + run.len());
-            run.iter().any(|segment| segment_may_meet(*segment, r, 6))
+    /// Can the edge lie in `r`? `path` is the path that the edge was measured from. False only when none of the edge lies
+    /// there: an edge that passes close to `r` can count as well, since a segment is halved at most six times to follow it.
+    pub(crate) fn may_meet(&self, path: &BezPath, r: Rect) -> bool {
+        self.runs.iter().enumerate().any(|(i, run)| {
+            let mut place = run.from;
+            rects_overlap(run.bounds, r) && run_elements(path, i).filter_map(|el| place.follow(el)).any(|segment| segment_may_meet(segment, r, 6))
         })
     }
 }

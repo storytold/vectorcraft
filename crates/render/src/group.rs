@@ -87,7 +87,7 @@ impl ClipPath {
     /// Can an edge of the clip path lie in `pixels` of its context?
     fn edge_may_meet(&self, pixels: Rect) -> bool {
         let edge = self.edge.get_or_init(|| FillEdge::new(&self.path));
-        edge.may_meet(self.transform.inverse().transform_rect_bbox(pixels))
+        edge.may_meet(&self.path, self.transform.inverse().transform_rect_bbox(pixels))
     }
 }
 
@@ -527,7 +527,10 @@ impl Renderer {
             if !self.held.filter_layer {
                 area = area.intersect(Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height())));
             }
-            if let Some(first) = self.first_clip_near(area, |clip| !clip.hard_edges) {
+            // A layer whose clip has no area there shows nothing.
+            if !area.is_zero_area()
+                && let Some(first) = self.first_clip_near(area, |clip| !clip.hard_edges)
+            {
                 return self.take_clips_from(ctx, first);
             }
         }
