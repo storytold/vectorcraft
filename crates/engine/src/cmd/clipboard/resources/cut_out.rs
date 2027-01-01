@@ -20,10 +20,12 @@ use super::super::super::textstyles::{NORMAL_CHAR, NORMAL_PARA};
 use super::{Brushes, Defs, Ref, Res, Source, Used, appearance_filter_names, node_filter_names};
 
 /// A copy of `doc` for a file or the clipboard, with `layers`, which hold some of its objects, in
-/// place of its own, and with only the resources those objects use ([`with_used_resources`]).
+/// place of its own, with the threads of the frames they hold ([`crate::cmd::threads::keep_held_frames`])
+/// and with only the resources those objects use ([`with_used_resources`]).
 pub(in crate::cmd) fn cut_to_layers(doc: &Document, layers: Vec<Arc<Node>>) -> Document {
     let mut d = doc.clone();
     d.layers = layers;
+    crate::cmd::threads::keep_held_frames(&mut d);
     with_used_resources(d)
 }
 

@@ -163,6 +163,7 @@ impl Writer<'_> {
     /// group's record. False, writing nothing, when `g` isn't such a group or is written as a plain
     /// group, with a warning. The record is left out, with the warning, when a member wasn't written
     /// as itself or its path as one path: the reader passes over ids no record names.
+    #[inline(never)]
     pub(super) fn on_path_members(&mut self, g: &Node, children: &[Arc<Node>]) -> bool {
         // An object's drawn look and art drawn for an object aren't the document's own group.
         let Some(on_path) = g.extras().objects_on_path.as_deref().filter(|_| !self.in_look && self.drawn == 0) else { return false };
