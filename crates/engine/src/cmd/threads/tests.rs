@@ -1128,6 +1128,25 @@ fn numbers_count_on_from_a_frame_that_the_same_patch_edits() {
     }
 }
 
+/// `story` threaded through area type frames side by side, 150 points wide and as high as `heights`. A frame with no
+/// room for a line stays empty.
+fn threaded_through(story: &str, heights: &[u32]) -> (Session, Vec<u64>) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 1000, "height": 300})).unwrap();
+    let mut ids: Vec<u64> = vec![];
+    for (i, height) in heights.iter().enumerate() {
+        let (x, text) = (10 + 190 * i, if i == 0 { story } else { "" });
+        let area = json!({"x": x, "y": 10, "text": text, "area": {"width": 150, "height": height}});
+        let id = new_id(s.execute("text.create", &area).unwrap());
+        if let Some(from) = ids.last() {
+            s.execute("text.thread.add", &json!({"from": from, "to": id})).unwrap();
+        }
+        ids.push(id);
+    }
+    assert_eq!(threads(&s), [ids.clone()]);
+    (s, ids)
+}
+
 /// A paragraph that two frames hold takes the attributes that a patch gives it in one of them. When that takes it out
 /// of its list, and the same patch takes a later frame without numbers out of the thread or makes point type of it, the
 /// frames before that one count as the story now does, and the frame after it keeps the numbers it shows.
@@ -1176,7 +1195,7 @@ fn a_frame_after_a_cut_keeps_its_numbers_when_the_patch_takes_a_shared_paragraph
     ] {
         for as_point_type in [false, true] {
             let case = format!("heights {heights:?}, frame {restyled}, point type {as_point_type}");
-            let (mut s, frames) = frames_of(&story, &heights);
+            let (mut s, frames) = threaded_through(&story, &heights);
             s.execute("text.setFormat", &json!({"ids": frames, "list": "number"})).unwrap();
             let markers = |s: &Session| frames.iter().map(|id| marker_texts(s, *id)).collect::<Vec<_>>();
             assert_eq!(markers(&s), before, "{case}");
