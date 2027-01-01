@@ -41,9 +41,11 @@ const SEAM_FILLS_NAME: &str = "Seam Fills";
 const SEAMS_TOO_DEEP: &str =
     "The image is nested too deep for its tracing to have seam fills, so thin lines of the background can show where two colors meet.";
 
-/// The warning of a trace that gets no seam fills because of the anchor limit ([`seams_within`]).
+/// The warning for a trace whose anchor limit leaves out seam fills ([`seams_within`]). The trace
+/// gets this warning whether or not two paths share an edge, because checking for shared edges
+/// takes as much memory as making the seam fills.
 const SEAMS_OVER_LIMIT: &str =
-    "The tracing has too many anchor points to have seam fills as well, so thin lines of the background can show where two colors meet.";
+    "The tracing has too many anchor points for seam fills. If colors in it touch, thin lines of the background can show between them.";
 
 /// Whether `n` can be a trace's seam fills group: a clip group named as one, or a clip group whose
 /// members after the clipping path are all stroked paths without fills, or all filled paths
@@ -668,13 +670,16 @@ fn traced_color(to: Option<&crate::cmd::paint::StoreIn>, display: Option<&Cms>, 
 
 /// Auto Grouping: `nodes` (one per traced path, bottom-most first) with each path that has others
 /// inside it (`parents`, as the tracer gives them) in a group with them, in the order they had:
-/// abutting paths painted in another order would show a seam where they meet. Without parents,
-/// the nodes as they are.
+/// abutting paths painted in another order would show a seam where they meet. If no path has a
+/// parent, returns each node in an `Arc` in its original order and `false`.
 ///
 /// The groups go at most `levels` levels deep, their paths included: a path on the last level gets
 /// no group of its own, and the paths inside it join the group around it. Also returns whether any
-/// path did.
+/// path joins the group around it because of the depth limit.
 fn grouped(d: &mut Document, nodes: Vec<Node>, parents: &[Option<usize>], levels: usize) -> (Vec<Arc<Node>>, bool) {
+    if !parents.iter().any(Option::is_some) {
+        return (nodes.into_iter().map(Arc::new).collect(), false);
+    }
     let n = nodes.len();
     let mut inside: Vec<Vec<usize>> = vec![vec![]; n];
     let mut roots = vec![];
@@ -1707,7 +1712,7 @@ fn seam_unit(img_xf: craft_geom::Affine, xf: craft_geom::Affine) -> Option<f64> 
 /// have more than half of `max` less four gets none. Outlines, which have more anchors, are
 /// counted as each is made, and none is made when [`SEAM_OUTLINE_ANCHORS`] times the strokes'
 /// anchors would not fit, or once those made so far no longer fit. Returns [`SEAMS_OVER_LIMIT`]
-/// when the trace has shared edges eligible for seam fills and the anchor budget leaves them out.
+/// when the settings allow seam fills and the anchor budget stops the function from making them.
 /// Returns [`EngineError::Cancelled`] when `steps` returns `false`.
 fn seams_within(
     res: &tr::TraceResult,
@@ -1718,7 +1723,7 @@ fn seams_within(
     steps: &(dyn Fn(u64, u64) -> bool + Sync),
 ) -> Result<(Option<tr::SeamFills>, Option<&'static str>)> {
     if res.anchor_count().saturating_mul(2).saturating_add(SEAM_CLIP_ANCHORS) > max {
-        return Ok((None, tr::has_seams(&res.paths, params).then_some(SEAMS_OVER_LIMIT)));
+        return Ok((None, tr::makes_seam_fills(params).then_some(SEAMS_OVER_LIMIT)));
     }
     let Some(mut seams) = tr::seam_fills(&res.paths, params, size) else { return Ok((None, None)) };
     if outlined {
@@ -2641,15 +2646,6 @@ mod trace_limit_tests {
         // Overlapping makes no seam fills, so the limit leaves none out.
         let overlapping = tr::TraceParams { method: tr::Method::Overlapping, ..params.clone() };
         assert_eq!(seams_within(&res, &overlapping, (24, 16), short, false, &go).unwrap(), (None, None));
-        // With Ignore White, the two black squares have no shared edge.
-        let squares = tr::Raster::from_fn(32, 24, |x, y| {
-            if (6..16).contains(&y) && ((3..13).contains(&x) || (19..29).contains(&x)) { [0, 0, 0, 255] } else { [255; 4] }
-        });
-        let bw = tr::TraceParams { mode: tr::Mode::BlackAndWhite, method: tr::Method::Abutting, ignore_white: true, ..tr::TraceParams::default() };
-        let separate = tr::trace(&squares, &bw);
-        assert!(separate.paths.len() >= 2, "{separate:?}");
-        let short = 2 * separate.anchor_count() + SEAM_CLIP_ANCHORS - 1;
-        assert_eq!(seams_within(&separate, &bw, (32, 24), short, false, &go).unwrap(), (None, None));
         // Outlined, the seam fills are filled paths, within SEAM_OUTLINE_ANCHORS of the strokes'
         // anchors each.
         let strokes = |f: &tr::SeamFills| f.strokes.iter().map(|tp| tp.path.anchor_count()).sum::<usize>();

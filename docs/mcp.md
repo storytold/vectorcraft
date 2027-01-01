@@ -12789,7 +12789,7 @@ already walks Image Trace. Short agent entry points:
   became live shapes (`shapes`) take no part. The traced paths and their shared edges are the same with or without
   the group. A trace whose paths have more than about half of the trace's anchor limit (8,000,000,
   2,000,000 on the web) has no seam fills, and neither has the trace of an image that is itself nested 31 deep (see
-  `autoGrouping` below); `warnings` says so if two of its paths share an edge. Both Expand commands keep the group, and
+  `autoGrouping` below); `warnings` tells of both cases. Both Expand commands keep the group, and
   `byColor` leaves it under every color's group; `byColor` refuses a trace whose seam fills' group was moved above a
   path. The strokes are separate objects, in a trace and after Expand: recoloring, moving or deleting a traced path
   leaves them as they are, and deleting the group removes them. The reply's `paths` and `anchors` count the traced
