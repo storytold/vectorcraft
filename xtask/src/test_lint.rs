@@ -574,6 +574,7 @@ mod last_by_name;
 mod letter_paper;
 mod link_on_ui;
 mod link_time;
+mod listed_messages;
 mod loaded;
 mod local_tag_length;
 mod loops;

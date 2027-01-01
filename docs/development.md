@@ -400,6 +400,12 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   names, and a new test that needs a row in every catalog gets an entry there. The strings of these lists have to be
   written out as literals. The step does not see strings that a test collects while it runs, such as the menus of
   palette results that share a name, or a banner message that is not the argument of a `bad` call.
+  The step also reads the messages that a test expects of a crate, as in `message_literals_in(&["color"])` or
+  `warning_literals_in(&[krate])` with a list of crates and texts, and fails when no string in the code of that crate
+  that ships gives one of them. Those tests read the strings of the sources, so a message has to be written in one
+  string or one `concat!`. The name of a constant can stand in its braces. A local there is a value: a sentence whose
+  end comes from `{now}` is another message. The step does not look up a text that the list takes from a constant of
+  another crate.
 - `cargo xtask icons`, a step of `cargo xtask ci`, reads the sources and fails when a button has no icon: a command that
   a custom toolbar can hold, a panel, an effect, or a button of the Control bar, the bars at the selection and the
   Properties panel. It also fails on an icon name that nothing draws, an icon that two commands share, and a command
