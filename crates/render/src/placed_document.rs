@@ -35,7 +35,8 @@
 //!
 //! A document opened with only its placed documents' previews ([`ImageBlob::is_proxy`]) shows them
 //! up to their resolution in the color settings they were made or first drawn in, when drawing from
-//! bitmaps. Past that resolution, and in other color settings, the file is read again
+//! bitmaps. Past that resolution, in other color settings, and in a frame that shows pure CMYK black
+//! in another way than the preview ([`preview_black`]), the file is read again
 //! in the background ([`vectorcraft_doc::placed_document::full_bytes`]). The preview stands in
 //! until then and remains if the file can't be found. A canvas frame that defers its reads
 //! ([`reads_later`], not in the browser) and draws the file exactly, as in a pattern tile or in
@@ -249,12 +250,61 @@ pub fn preview_shows(key: &str, bytes: &Arc<Vec<u8>>, cms: &vectorcraft_color::c
     kept.previews.contains_key(&id).then(|| kept.of(id).contains(&now))
 }
 
-/// [`preview_shows`] in the active color settings. A preview of which nothing was ever known, as one of a
-/// document just opened, counts as made with those it is first drawn in.
-fn preview_shows_now(key: &str, bytes: &Arc<Vec<u8>>) -> bool {
+/// The comments that record which black a saved preview shows for pure CMYK black
+/// ([`with_black`]): the color of the ink, or RGB black.
+const PREVIEW_BLACKS: [&str; 2] = ["VectorCraft accurate black", "VectorCraft rich black"];
+
+/// `preview` (a PNG or JPEG file) with a comment after its header that records whether it shows pure CMYK
+/// black as RGB black (`rich`) or in the color of the ink ([`render_inside`]). [`preview_black`] reads it,
+/// also from a document saved with the preview. The newest comment comes first, so it takes precedence.
+pub fn with_black(preview: Vec<u8>, rich: bool) -> Vec<u8> {
+    let comment = PREVIEW_BLACKS[usize::from(rich)];
+    if preview.starts_with(&[0xff, 0xd8]) {
+        crate::encode::web::jpeg_comment(preview, comment)
+    } else {
+        crate::encode::png::with_text(preview, &[("Comment", comment.into())])
+    }
+}
+
+/// Whether the saved preview `bytes` records pure CMYK black as RGB black ([`with_black`]). The
+/// comment must be the PNG `Comment` text chunk immediately after IHDR, or the JPEG comment
+/// immediately after SOI or its initial APP0 segment. Returns `None` if that comment is missing,
+/// cut off, or has other text.
+pub fn preview_black(bytes: &[u8]) -> Option<bool> {
+    let comment = if let Some(jpeg) = bytes.strip_prefix(b"\xff\xd8") {
+        let jpeg = if jpeg.starts_with(b"\xff\xe0") { jpeg_segment(jpeg)?.1 } else { jpeg };
+        if !jpeg.starts_with(b"\xff\xfe") {
+            return None;
+        }
+        jpeg_segment(jpeg)?.0
+    } else {
+        let ihdr = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")?;
+        let chunk = ihdr.get(17..)?; // 13 bytes of IHDR data and 4 of CRC.
+        let len = usize::try_from(u32::from_be_bytes(chunk.get(..4)?.try_into().ok()?)).ok()?;
+        let text = chunk.get(4..)?.strip_prefix(b"tEXt")?;
+        let (data, rest) = text.split_at_checked(len)?;
+        rest.get(..4)?; // The chunk includes a CRC.
+        data.strip_prefix(b"Comment\0")?
+    };
+    PREVIEW_BLACKS.iter().position(|text| text.as_bytes() == comment).map(|rich| rich == 1)
+}
+
+/// A JPEG segment's payload and the bytes after it. The length includes its own two bytes.
+fn jpeg_segment(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let len = usize::from(u16::from_be_bytes(bytes.get(2..4)?.try_into().ok()?));
+    let (segment, rest) = bytes.get(2..)?.split_at_checked(len)?;
+    Some((segment.get(2..)?, rest))
+}
+
+/// Whether the saved preview `bytes` shows file `key` as a frame does now that has the active color
+/// settings and shows pure CMYK black as RGB black when `rich_black` is set. A preview of which
+/// nothing was ever known, as one of a document just opened, counts as made with the color settings it is
+/// first drawn in.
+fn preview_shows_now(key: &str, bytes: &Arc<Vec<u8>>, rich_black: bool) -> bool {
     let cms = vectorcraft_color::cms::active();
     let (id, now) = (file_preview(key, bytes), preview_colors(&cms));
-    lock(&PREVIEW_COLORS).shows_now(id, now)
+    let same_colors = lock(&PREVIEW_COLORS).shows_now(id, now);
+    same_colors && preview_black(bytes).unwrap_or(false) == rich_black
 }
 
 /// How a bitmap's images are drawn: (marked when undecoded, smoothed
@@ -1228,10 +1278,19 @@ pub(crate) fn enter_layer(n: &Node) -> Option<InMode> {
 }
 
 /// Render `art` of a placed document's file (`doc`, its resources) into `w`×`h` transparent
-/// display-color pixels through `view`, matching exact placement in a display frame, with the
-/// placed documents inside it one level deeper.
-pub fn render_inside(r: &mut Renderer, doc: &vectorcraft_doc::Document, art: &Arc<Node>, w: u16, h: u16, view: Affine) -> Option<crate::Rendered> {
-    render_inside_marked(r, doc, art, w, h, view, (false, (true, false), true, false))
+/// display-color pixels through `view`, matching exact placement in a display frame that shows pure
+/// CMYK black as `rich_black` says ([`crate::RenderOptions::rich_black`]), with the placed documents
+/// inside it one level deeper.
+pub fn render_inside(
+    r: &mut Renderer,
+    doc: &vectorcraft_doc::Document,
+    art: &Arc<Node>,
+    w: u16,
+    h: u16,
+    view: Affine,
+    rich_black: bool,
+) -> Option<crate::Rendered> {
+    render_inside_marked(r, doc, art, w, h, view, (false, (true, false), true, rich_black))
 }
 
 /// [`render_inside`], drawing images whose pixels can't be decoded as crossed boxes when
@@ -1262,15 +1321,15 @@ fn render_inside_marked(
 }
 
 /// `object`'s file (`blob`) as a bitmap of `step` device pixels per point of its box: from its
-/// preview when that is all there is, is fine enough and shows the active color settings
-/// ([`preview_shows_now`]), else from the file (read again when needed; the preview when it can't be).
-/// Images whose pixels can't be decoded are drawn as crossed boxes when its first flag is set, and
-/// images are smoothed when its second is. With it, what the art read from outside the file
-/// ([`Inputs`]), taken before the art is drawn.
+/// preview when that is all there is, is fine enough and shows the active color settings and the pure
+/// CMYK black of `images` ([`preview_shows_now`]), else from the file (read again when needed; the
+/// preview when it can't be). Images whose pixels can't be decoded are drawn as crossed boxes when its
+/// first flag is set, and images are smoothed when its second is. With it, what the art read from
+/// outside the file ([`Inputs`]), taken before the art is drawn.
 fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, images: Images) -> Option<(Pixmap, Inputs)> {
     let (w, h) = (pixels(object.width * step), pixels(object.height * step));
     let preview = if blob.is_proxy() { Some(blob.bytes.clone()) } else { blob.proxy.clone() };
-    let other_colors = preview.as_ref().is_some_and(|preview| !preview_shows_now(&object.key, preview));
+    let other_colors = preview.as_ref().is_some_and(|preview| !preview_shows_now(&object.key, preview, images.3));
     let wanted_file = !blob.is_proxy() || other_colors || step > preview_density(object, &blob.bytes) * 1.01;
     let stand_ins = Some(vectorcraft_doc::placed_document::stand_ins_revision());
     let (ended, paused) = (pauses_ended(), PAUSED_READS.get());
@@ -2651,6 +2710,9 @@ pub(crate) struct CompositeProof {
     read: Weak<ReadDocument>,
     /// Discard White Overprint of the document that shows the file.
     discard_white: bool,
+    /// The layout inputs of type with which the marks of a brush decided for a stroke of the file, when any did
+    /// ([`crate::proof::Prepared::brush_marks`]).
+    brush_marks: Option<u64>,
     /// None when preparation uses the original art unchanged and the file has that setting too.
     doc: Option<Arc<Document>>,
 }
@@ -2659,9 +2721,12 @@ impl CompositeProof {
     /// A weak reference keeps the read's allocation, even after its contents have been dropped.
     const OVERHEAD: usize = size_of::<ReadDocument>() + size_of::<Self>() + size_of::<usize>();
 
-    /// Whether this is the proof of `read` in a document whose Discard White Overprint is `discard_white`.
+    /// Whether this is the proof of `read` in a document whose Discard White Overprint is `discard_white`, as the type
+    /// in the marks of its brushes is laid out now.
     fn is_of(&self, read: &Weak<ReadDocument>, discard_white: bool) -> bool {
-        Weak::ptr_eq(&self.read, read) && self.discard_white == discard_white
+        Weak::ptr_eq(&self.read, read)
+            && self.discard_white == discard_white
+            && self.brush_marks.is_none_or(|was| was == vectorcraft_text::layout_inputs())
     }
 
     /// About how many bytes the proof keeps once its read is dropped. `None` when the estimate cannot
@@ -3070,13 +3135,15 @@ impl Renderer {
         file.drop_editable_read();
         file.setup.discard_white_overprint = discard_white;
         file.layers = vec![read.art.clone()];
-        let prepared = match crate::proof::prepare(&file, opts, &mut None) {
+        let mut kept = None;
+        let prepared = match crate::proof::prepare(&file, opts, &mut kept) {
             std::borrow::Cow::Owned(prepared) => Some(prepared),
             std::borrow::Cow::Borrowed(_) => None,
         };
+        let brush_marks = kept.and_then(|kept| kept.brush_marks);
         // Characters and the files placed in this one read the setting as they are drawn.
         let doc = prepared.or_else(|| (read.doc.setup.discard_white_overprint != discard_white).then(|| file.clone())).map(Arc::new);
-        let proof = CompositeProof { read: weak, discard_white, doc: doc.clone() };
+        let proof = CompositeProof { read: weak, discard_white, brush_marks, doc: doc.clone() };
         let bytes = proof.bytes().filter(|&bytes| bytes <= crate::lru::PLACED_COMPOSITE_PROOF_BUDGET);
         let cached = bytes.is_some_and(|bytes| self.placed_composite_proof.insert(key, proof.clone(), bytes, self.stamp));
         if !cached {
@@ -3894,9 +3961,14 @@ mod tests {
         let mut look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0);
         look.fill_mut().expect("a fill").overprint = true;
         let square = Node::path(vectorcraft_doc::NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        read_of(key, file, square)
+    }
+
+    /// The read of `file` showing `art`, held by nothing else.
+    fn read_of(key: &str, file: Document, art: Node) -> Arc<ReadDocument> {
         let placed = placed_file(key);
         let mut host = Document::new(100.0, 100.0);
-        host.keep_placed_read(&placed, Arc::new(key.as_bytes().to_vec()), (file, square, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        host.keep_placed_read(&placed, Arc::new(key.as_bytes().to_vec()), (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
         let _reads = host.use_prepared_placed_reads();
         placed.art_read(Some(&host)).0.expect("the read kept by the host")
     }
@@ -4028,6 +4100,45 @@ mod tests {
         renderer.frame_placed_composite_proofs.drawn(&read);
         assert_eq!(proof.strong_count(), 0);
         assert_eq!(renderer.frame_placed_composite_proofs.bytes, 0);
+    }
+
+    /// A font that is added later can draw a white letter of a brush as a color glyph. A white stroke of a placed file then
+    /// overprints by that mark, so the proof kept from an earlier frame is prepared again.
+    #[test]
+    fn an_added_font_prepares_the_overprint_proof_of_a_brushed_file_again() {
+        use craft_geom::Point;
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::text::{CharStyle, TextObject};
+        use vectorcraft_doc::{Appearance, NodeId};
+        use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_PPEM, colour_bitmap_font_as, solid_png};
+
+        let _adding = crate::tests_fontchange::adding_fonts();
+        let family = "Placed Brush Overprint Font Change";
+        let white = Paint::solid(Color::gray(0.0));
+        let style = CharStyle { font_family: family.into(), fill: white.clone(), ..Default::default() };
+        let letter = TextObject::point(Point::ZERO, &COLOUR_CHAR.to_string(), style);
+        let art = Node::new(NodeId(1), NodeKind::Text(Box::new(letter)));
+        let mut file = Document::new(40.0, 20.0);
+        let kind = BrushKind::Scatter(Scatter { art, ..Default::default() });
+        vectorcraft_brush::store(&mut file, &[Brush { name: "Letter".into(), kind }]);
+        let mut look = Appearance::basic(Paint::None, white, 1.0);
+        let stroke = look.stroke_mut().expect("a stroke");
+        (stroke.brush, stroke.overprint) = (Some("Letter".into()), true);
+        let line = Node::path(NodeId(2), craft_geom::shapes::line(Point::new(0.0, 10.0), Point::new(40.0, 10.0)), look);
+        let read = read_of("overprint-letter", file, line);
+
+        let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+        let mut renderer = Renderer::new();
+        let mut darkens = || {
+            renderer.begin_frame();
+            let proof = renderer.composite_placed_proof(&read, true, &opts);
+            proof.is_some_and(|proof| proof.layers[0].appearance.stroke().is_some_and(|stroke| stroke.darkened))
+        };
+        assert!(!darkens(), "the white letter knocks out with the stroke");
+        let png = solid_png(COLOUR_PPEM.into(), [0, 255, 255, 255]);
+        assert!(vectorcraft_text::FontDb::global().add_font(colour_bitmap_font_as(family, true, &png).unwrap()) > 0);
+        assert!(darkens(), "the color glyph overprints");
     }
 
     /// A file drawn in the art of an opacity mask is not prepared, but reading it can let earlier reads go.

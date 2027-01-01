@@ -63,6 +63,7 @@ mod rasterfilters;
 mod recolor;
 mod scale_symbol_art_strokes;
 mod scalestrokes;
+mod stored_entries;
 mod strokegeom;
 mod strokegradient;
 mod strokereach;

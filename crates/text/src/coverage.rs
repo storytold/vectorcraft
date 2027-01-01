@@ -224,6 +224,20 @@ impl FontFace {
         let mut steps = vec![];
         if composed_in_steps(cluster, ShaperRules::of(self, cluster), has, &mut steps).is_some() { steps } else { vec![] }
     }
+
+    /// Does the face draw `cluster` with a part beside its first character: a combining mark that doesn't
+    /// compose with its letter, or a jamo vowel or trailing consonant of a syllable that stays in jamo? No
+    /// when the face lacks a character of the cluster.
+    pub(crate) fn leaves_parts_apart(&self, cluster: &str) -> bool {
+        let is_part = |c: char| is_combining_mark(c) || matches!(c, '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FB}');
+        if !cluster.chars().skip(1).any(is_part) {
+            return false;
+        }
+        let map = self.character_map();
+        let has = |c| map.as_ref().is_some_and(|m| m.map(c).is_some());
+        let drawn = composed(cluster, ShaperRules::of(self, cluster), has);
+        drawn.is_some_and(|drawn| drawn.iter().skip(1).any(|&c| needs_glyph(c) && is_part(c)))
+    }
 }
 
 #[cfg(test)]

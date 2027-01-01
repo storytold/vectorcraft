@@ -1,5 +1,6 @@
-//! Writes over the document's own file that nobody can be asked about: a save or an export that
-//! automation wants leaves a version that another program wrote as it is ([`OwnFile::check`]).
+//! Writes over the document's own file that compare it just before they replace it ([`OwnFile::check`]): a save
+//! or an export that automation wants leaves a version that another program wrote as it is, and a save that
+//! compared the file before it was to write compares a later version again ([`OwnTarget::for_compared`]).
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -21,10 +22,12 @@ pub(super) struct OwnTarget {
     /// Automation asked for the write and nobody answered a question about the file, so a changed one is
     /// not replaced.
     unasked: bool,
+    /// The save that writes compared the file before ([`Self::for_compared`]), so a later version is not replaced.
+    compared: bool,
     /// The paths that led to the file, each with the version it had there ([`Self::reaching`]).
     reached: Vec<Reached>,
-    /// The version there at the OK of the question about replacing the file ([`note_approved`]). That one
-    /// may be replaced, a later one not.
+    /// The version there at the OK of the question about replacing the file ([`note_approved`]), or the one
+    /// that the save compared. That one may be replaced, a later one not.
     approved: Option<OwnFile>,
     /// What the answers of a save panel and of questions allow the write to replace.
     picked: PickedOwn,
@@ -43,7 +46,7 @@ pub(crate) struct PickedOwn(Arc<Vec<Reached>>);
 impl PickedOwn {
     /// What the write that starts now may replace so.
     pub(crate) fn of(app: &VectorcraftApp) -> Self {
-        app.saves.picked_own.clone()
+        app.saves.allowed_own.clone()
     }
 
     /// What a save panel allows that just answered `path`: the version there now of the own file of each open document
@@ -62,10 +65,10 @@ impl PickedOwn {
 
     /// Runs `write`, which goes on with the answer.
     pub(crate) fn run<R>(self, app: &mut VectorcraftApp, write: impl FnOnce(&mut VectorcraftApp) -> R) -> R {
-        let before = std::mem::replace(&mut app.saves.picked_own, self);
+        let before = std::mem::replace(&mut app.saves.allowed_own, self);
         // A panic caught further up still takes the permission back.
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(app)));
-        app.saves.picked_own = before;
+        app.saves.allowed_own = before;
         r.unwrap_or_else(|e| std::panic::resume_unwind(e))
     }
 }
@@ -124,19 +127,18 @@ impl OwnTarget {
         Self { file: known, unasked: true, ..Self::default() }
     }
 
-    /// The file of document `uid`, for a write that starts now. `answered`: the changed file was asked
-    /// about before.
-    pub(super) fn capture(app: &VectorcraftApp, uid: u64, answered: bool) -> Self {
-        let file = app.session.documents().iter().find(|st| st.uid == uid).map(|st| st.own_file_cell()).unwrap_or_default();
+    /// The file of document `uid`, for a write that starts now.
+    pub(super) fn capture(app: &VectorcraftApp, uid: u64) -> Self {
+        let file = own_file_cell(app, uid);
         let replaces = |file: &OwnFile| app.saves.replace_files_ok.iter().any(|path| file.is_at(path));
         let version = |file: OwnFile| app.saves.approved_own.iter().find(|approved| approved.path() == file.path()).cloned();
         let own = file.get();
         let approved = own.clone().filter(replaces).and_then(version);
-        let (unasked, picked) = (!answered && app.automation_asked(), PickedOwn::of(app));
+        let (unasked, picked) = (app.automation_asked(), PickedOwn::of(app));
         // Another program can have put another file at the path that the save panel's answer named.
         let led_there = |(_, version): &&Reached| own.as_ref().is_some_and(|own| own.path() == version.path());
         let reached = picked.0.iter().filter(|_| unasked).filter(led_there).cloned().collect();
-        Self { file, began: Cell::new(FileMoment::now()), unasked, reached, approved, picked }
+        Self { file, began: Cell::new(FileMoment::now()), unasked, compared: false, reached, approved, picked }
     }
 
     /// Notes that the write of one file starts now, after the writes before it. The write can have waited for them,
@@ -153,17 +155,39 @@ impl OwnTarget {
 
     /// [`Self::capture`] for a write to `path`. An error when `path` is that file and must not be
     /// replaced.
-    pub(super) fn of(app: &VectorcraftApp, uid: u64, path: &str, answered: bool) -> Result<Self, String> {
-        let target = Self::unchecked(app, uid, path, answered);
+    pub(super) fn of(app: &VectorcraftApp, uid: u64, path: &str) -> Result<Self, String> {
+        let target = Self::unchecked(app, uid, path);
         target.check(path).map_err(|e| e.to_string())?;
         Ok(target)
     }
 
     /// [`Self::of`] without the comparison.
-    fn unchecked(app: &VectorcraftApp, uid: u64, path: &str, answered: bool) -> Self {
-        let target = Self::capture(app, uid, answered);
+    fn unchecked(app: &VectorcraftApp, uid: u64, path: &str) -> Self {
+        let target = Self::capture(app, uid);
         // A write of the document still in progress may put the app's own file at `path` first.
         if app.background.writes_for(uid) { target } else { target.reaching(path) }
+    }
+
+    /// The file of document `uid` at `path`, for a save that compared it or asked about it: the writer replaces
+    /// the version that the app read or wrote last, and `version`, the one that the save compared or that the
+    /// answer allowed. `None`: no file was there.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn for_compared(app: &VectorcraftApp, uid: u64, path: &str, version: Option<OwnFile>) -> Self {
+        let file = own_file_cell(app, uid);
+        // Without a version that the app knows, the file is compared with this one alone.
+        let alone = version.clone().filter(|_| file.get().is_none_or(|known| !known.is_at(path)));
+        let reached = alone.map(|version| (path.to_string(), version)).into_iter().collect();
+        Self { file, began: Cell::new(FileMoment::now()), compared: true, reached, approved: version, ..Self::default() }
+    }
+
+    /// Whether the save that writes compared the file before ([`Self::for_compared`]).
+    pub(super) fn is_compared(&self) -> bool {
+        self.compared
+    }
+
+    /// Whether a version that came unseen is left as it is.
+    fn compares(&self) -> bool {
+        self.unasked || self.compared
     }
 
     /// The target for a write to `path` that is encoded next: when `path` leads to the document's file now,
@@ -171,7 +195,7 @@ impl OwnTarget {
     /// then.
     pub(super) fn reaching(&self, path: &str) -> Self {
         let mut target = self.clone();
-        if self.unasked
+        if self.compares()
             && let Some(file) = self.known_at(path)
         {
             target.reached.retain(|(reached, _)| reached != path);
@@ -181,7 +205,8 @@ impl OwnTarget {
     }
 
     /// [`Self::reaching`] for each link to the document's file in the folders of `paths`: for an export whose
-    /// files there get their names only once they are encoded.
+    /// files there get their names only once they are encoded. A person is asked about such files, so only a
+    /// write that automation wants looks for them.
     pub(super) fn reaching_beside<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Self {
         let mut target = self.clone();
         if let Some(file) = self.file.get().filter(|_| self.unasked) {
@@ -211,13 +236,17 @@ impl OwnTarget {
         self.file_at(path).map(|file| self.known(file, path))
     }
 
-    /// The version that the document's file `file`, to which `path` leads, is compared with: the approved one once the
-    /// file is another than the app knows.
+    /// The version that the document's file `file`, to which `path` leads, is compared with: the approved one while that
+    /// is there, or once the file is another than the app knows.
     fn known(&self, file: OwnFile, path: &str) -> OwnFile {
         let picked = self.picked.0.iter().filter(|(picked, _)| picked == path).map(|(_, version)| version);
-        // The OK of a question is later than the answer of the save panel.
-        let approved = self.approved.iter().chain(picked).find(|approved| approved.path() == file.path());
-        approved.filter(|_| file.changed()).cloned().unwrap_or(file)
+        // The OK of a question is later than the answer of the save panel. What a save compared is the document's file,
+        // however its path is spelled.
+        let approved = self.approved.iter().chain(picked).find(|approved| self.compared || approved.path() == file.path());
+        // A file that may hold other contents is left for the next comparison, which reads it.
+        let file = if self.compared { file.by_change_time() } else { file };
+        // The approved one first: it can often be told without reading the file.
+        approved.filter(|approved| !approved.changed() || file.changed()).cloned().unwrap_or(file)
     }
 
     /// The place in `reached` of the path that names the entry at `path`, also with another spelling: the folder
@@ -238,23 +267,28 @@ impl OwnTarget {
     }
 
     /// The version that a write to `path` is compared with: `path` leads to the document's file, or did
-    /// earlier ([`Self::reaching`]), and nobody was asked about it.
+    /// earlier ([`Self::reaching`]), and the write compares it.
     fn compared_at(&self, path: &str) -> Option<OwnFile> {
         let reached = || self.reached_at(path).map(|at| self.reached[at].1.clone());
-        if self.unasked { self.known_at(path).or_else(reached) } else { None }
+        if self.compares() { self.known_at(path).or_else(reached) } else { None }
     }
 
-    /// `fill`, which encodes into the file at `path`, with [`Self::check`] once it is encoded: that takes a
-    /// while, and another program may have written the file meanwhile, or put another one at `path`.
+    /// `fill`, which encodes into the file at `path`. What automation asked for gets [`Self::check`] once it is
+    /// encoded: that takes a while, and another program may have written the file meanwhile, or put another one at
+    /// `path`. The file of a save that compared it is checked by [`Self::replacing`], just before the writer
+    /// replaces it.
     pub(super) fn checking_fill<'a>(
         &self,
         path: &'a str,
         fill: &'a mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
     ) -> impl FnMut(&mut dyn std::io::Write) -> std::io::Result<()> + 'a {
-        let target = self.reaching(path);
+        let target = self.unasked.then(|| self.reaching(path));
         move |w| {
             fill(w)?;
-            target.check(path).map_err(std::io::Error::other)
+            if let Some(target) = &target {
+                target.check(path).map_err(std::io::Error::other)?;
+            }
+            Ok(())
         }
     }
 
@@ -311,6 +345,11 @@ impl OwnTarget {
     }
 }
 
+/// The versions of document `uid`'s file, shared with the document.
+fn own_file_cell(app: &VectorcraftApp, uid: u64) -> OwnFileCell {
+    app.session.documents().iter().find(|st| st.uid == uid).map(|st| st.own_file_cell()).unwrap_or_default()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn holds(path: &str, digest: [u8; 32]) -> bool {
     super::save::holds(std::path::Path::new(path), digest)
@@ -334,7 +373,7 @@ pub(super) fn before_export(app: &mut VectorcraftApp, uid: Option<u64>, path: Op
     {
         keeping_front(app, |app| super::background::wait_for_files_of(app, uid));
     }
-    OwnTarget::unchecked(app, uid, path, false).reached.into_iter().find(|(reached, _)| reached == path)
+    OwnTarget::unchecked(app, uid, path).reached.into_iter().find(|(reached, _)| reached == path)
 }
 
 /// The active document's own file, before an export is encoded that writes at once into the folders of `paths`
@@ -347,7 +386,7 @@ pub(super) fn before_files(app: &mut VectorcraftApp, paths: &[String]) -> OwnTar
     if app.automation_asked() && app.background.writes_for(uid) {
         keeping_front(app, |app| super::background::wait_for_files_of(app, uid));
     }
-    let target = OwnTarget::capture(app, uid, false).reaching_beside(paths.iter().map(String::as_str));
+    let target = OwnTarget::capture(app, uid).reaching_beside(paths.iter().map(String::as_str));
     paths.iter().fold(target, |target, path| target.reaching(path))
 }
 
@@ -356,7 +395,7 @@ pub(super) fn before_files(app: &mut VectorcraftApp, paths: &[String]) -> OwnTar
 pub(super) fn for_export(app: &mut VectorcraftApp, uid: Option<u64>, path: &str, reached: Option<&Reached>) -> Result<OwnTarget, String> {
     let Some(uid) = uid else { return Ok(OwnTarget::default()) };
     before_write_at_once(app, uid, path, false);
-    let mut target = OwnTarget::unchecked(app, uid, path, false);
+    let mut target = OwnTarget::unchecked(app, uid, path);
     if target.reached_at(path).is_none() {
         target.reached.extend(reached.cloned());
     }
@@ -566,7 +605,7 @@ mod tests {
         for (automated, kept) in [(true, "another program's version"), (false, "ours")] {
             let _ = std::fs::remove_file(&link);
             std::fs::hard_link(&own, &link).unwrap();
-            let target = crate::file_asks::as_automated(&mut app, automated, |app| OwnTarget::of(app, uid, &path, false)).unwrap();
+            let target = crate::file_asks::as_automated(&mut app, automated, |app| OwnTarget::of(app, uid, &path)).unwrap();
             std::fs::remove_file(&link).unwrap();
             std::fs::write(&link, "another program's version").unwrap();
             let written = target.replacing(&path, || fileio::write_atomic(&link, b"ours"));
@@ -620,7 +659,7 @@ mod tests {
         app.session.execute("document.save", &json!({"path": own.to_string_lossy()})).unwrap();
         std::fs::hard_link(&own, &link).unwrap();
         let uid = app.session.active().unwrap().uid;
-        let mut target = crate::file_asks::as_automated(&mut app, true, |app| OwnTarget::of(app, uid, &path, false)).unwrap();
+        let mut target = crate::file_asks::as_automated(&mut app, true, |app| OwnTarget::of(app, uid, &path)).unwrap();
         std::fs::write(&own, "another program's version").unwrap();
         let refused = |target: &OwnTarget| matches!(target.check(&path), Err(vectorcraft_engine::EngineError::ChangedOnDisk));
         assert!(refused(&target), "nobody agreed");
@@ -653,7 +692,7 @@ mod tests {
         app.session.execute("document.save", &json!({"path": own.to_string_lossy()})).unwrap();
         std::fs::hard_link(&own, &link).unwrap();
         let uid = app.session.active().unwrap().uid;
-        let mut target = crate::file_asks::as_automated(&mut app, true, |app| OwnTarget::of(app, uid, &path, false)).unwrap();
+        let mut target = crate::file_asks::as_automated(&mut app, true, |app| OwnTarget::of(app, uid, &path)).unwrap();
         std::fs::remove_file(&link).unwrap();
         let agreed = agreed_now(&mut app, &path);
         target.approve(&path, &agreed);
@@ -676,7 +715,7 @@ mod tests {
         app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
         app.session.execute("document.save", &json!({"path": own})).unwrap();
         let uid = app.session.active().unwrap().uid;
-        let mut target = || crate::file_asks::as_automated(&mut app, true, |app| OwnTarget::of(app, uid, &own, false));
+        let mut target = || crate::file_asks::as_automated(&mut app, true, |app| OwnTarget::of(app, uid, &own));
         let writing = target().unwrap();
         std::fs::remove_file(&own).unwrap();
         writing.written_after(&own, true, || Some([7; 32]));
@@ -1029,7 +1068,7 @@ mod tests {
         app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
         app.session.execute("document.save", &json!({"path": own})).unwrap();
         let uid = app.session.active().unwrap().uid;
-        let refused = |app: &mut VectorcraftApp| crate::file_asks::as_automated(app, true, |app| OwnTarget::of(app, uid, &own, false).is_err());
+        let refused = |app: &mut VectorcraftApp| crate::file_asks::as_automated(app, true, |app| OwnTarget::of(app, uid, &own).is_err());
         let agree = |app: &mut VectorcraftApp, file: &str| {
             let agreed = agreed_now(app, file);
             note_approved(app, &[file.to_string()], &agreed);
@@ -1368,7 +1407,7 @@ mod tests {
         // Whether a write to the document's file, and one to the link, may go on: a single file, and one of several.
         let allowed = |app: &mut VectorcraftApp| {
             let several = before_files(app, &[own.clone(), link.clone()]);
-            [&own, &link].map(|path| (OwnTarget::of(app, uid, path, false).is_ok(), several.for_file(path).check(path).is_ok()))
+            [&own, &link].map(|path| (OwnTarget::of(app, uid, path).is_ok(), several.for_file(path).check(path).is_ok()))
         };
         let (no, yes) = ((false, false), (true, true));
         std::fs::write(&own, THEIRS).unwrap();
@@ -1387,5 +1426,55 @@ mod tests {
             assert!(std::panic::catch_unwind(failed).is_err(), "the write panicked");
             assert_eq!(allowed(app), [no, no], "after the write");
         });
+    }
+
+    /// A save that compared the document's file replaces the version it compared and the one that the app wrote last, and
+    /// no other. Without a version that the app knows, it replaces the one it compared alone.
+    #[test]
+    fn a_save_that_compared_its_file_replaces_no_later_version() {
+        let folder = vectorcraft_testkit::TempDir::new("own-target-compared");
+        let own = folder.join("own.svg");
+        let path = own.to_string_lossy().into_owned();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        app.session.execute("document.save", &json!({"path": path})).unwrap();
+        let written = std::fs::read(&own).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        let no_document = uid + 1;
+        for (uid, knows) in [(uid, true), (no_document, false)] {
+            std::fs::write(&own, "another program's version").unwrap();
+            let target = OwnTarget::for_compared(&app, uid, &path, OwnFile::now(&path));
+            let refused = || matches!(target.check(&path), Err(vectorcraft_engine::EngineError::ChangedOnDisk));
+            assert!(target.is_compared() && !refused(), "the version it compared");
+            std::fs::write(&own, "a later version of another program").unwrap();
+            assert!(refused(), "a version written after that");
+            std::fs::write(&own, &written).unwrap();
+            assert_eq!(refused(), !knows, "the contents that the app wrote last");
+        }
+    }
+
+    /// The app does not know the contents of a large file that it opened. A save that compared such a file does not
+    /// replace it once it was edited, also when the edit kept its size and time.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_compared_a_file_of_unknown_contents_goes_by_its_change_time() {
+        let folder = vectorcraft_testkit::TempDir::new("own-target-change-time");
+        let own = folder.join("own.svg");
+        let path = own.to_string_lossy().into_owned();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        app.session.execute("document.save", &json!({"path": path})).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        app.session.note_own_file(uid, &path, OwnFile::now(&path).unwrap(), FileMoment::now());
+        let target = OwnTarget::for_compared(&app, uid, &path, OwnFile::now(&path).map(OwnFile::by_change_time));
+        target.check(&path).expect("the version it compared");
+        let compared = std::fs::metadata(&own).unwrap();
+        let edited = vec![b'x'; usize::try_from(compared.len()).unwrap()];
+        let moved = vectorcraft_testkit::edit_until_change_time_moves(&own, || {
+            std::fs::write(&own, &edited).unwrap();
+            std::fs::File::options().write(true).open(&own).unwrap().set_modified(compared.modified().unwrap()).unwrap();
+        });
+        assert!(moved, "the file system gives a changed file another change time");
+        assert!(matches!(target.check(&path), Err(vectorcraft_engine::EngineError::ChangedOnDisk)));
     }
 }

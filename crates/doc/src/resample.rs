@@ -119,21 +119,23 @@ fn covered(t: u32, n: u32, tn: u32) -> impl Iterator<Item = (usize, f64)> {
     })
 }
 
-/// Each 4-channel pixel of `px` with all four channels multiplied by its value in `alpha` (one
+/// Each `N`-channel pixel of `px` with all its channels multiplied by its value in `alpha` (one
 /// sample a pixel, 0 to 255): ink amounts or colors made ready for scaling beside a separate alpha
-/// channel. Pixels past the end of `alpha` are left as they are.
-pub fn premultiply(px: &mut [u8], alpha: &[u8]) {
-    for (p, &a) in px.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
+/// channel. `N` is at least 1. Pixels past the end of `alpha` and bytes after the last whole pixel
+/// are left as they are.
+pub fn premultiply<const N: usize>(px: &mut [u8], alpha: &[u8]) {
+    for (p, &a) in px.as_chunks_mut::<N>().0.iter_mut().zip(alpha) {
         for c in p {
             *c = times_alpha(*c, a);
         }
     }
 }
 
-/// [`premultiply`] undone after scaling: each 4-channel pixel of `px` divided by its value in the
-/// scaled `alpha`, and 0 where that is 0.
-pub fn unpremultiply(px: &mut [u8], alpha: &[u8]) {
-    for (p, &a) in px.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
+/// [`premultiply`] undone after scaling: each `N`-channel pixel of `px` divided by its value in the
+/// scaled `alpha`, and 0 where that is 0. `N` is at least 1. Pixels past the end of `alpha` and bytes
+/// after the last whole pixel are left as they are.
+pub fn unpremultiply<const N: usize>(px: &mut [u8], alpha: &[u8]) {
+    for (p, &a) in px.as_chunks_mut::<N>().0.iter_mut().zip(alpha) {
         for c in p {
             *c = over_alpha(*c, a);
         }
@@ -248,11 +250,11 @@ mod tests {
     fn premultiply_and_unpremultiply_scale_beside_a_separate_alpha() {
         // Two pixels of inks, the second clear: averaged, the first one's inks remain.
         let mut px = vec![40, 80, 120, 160, 0, 0, 0, 0];
-        premultiply(&mut px, &[255, 0]);
+        premultiply::<4>(&mut px, &[255, 0]);
         let img = RgbaImage::from_raw(2, 1, px).unwrap();
         let mut out = image::imageops::thumbnail(&img, 1, 1).into_raw();
         let alpha = image::imageops::thumbnail(&image::GrayImage::from_raw(2, 1, vec![255, 0]).unwrap(), 1, 1).into_raw();
-        unpremultiply(&mut out, &alpha);
+        unpremultiply::<4>(&mut out, &alpha);
         let want = [40, 80, 120, 160];
         assert_eq!(out.len(), 4);
         assert!(out.iter().zip(want).all(|(&c, w)| times_alpha(c, alpha[0]).abs_diff(times_alpha(w, alpha[0])) <= 1), "{out:?} {alpha:?}");
