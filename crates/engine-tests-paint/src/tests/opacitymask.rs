@@ -1064,7 +1064,7 @@ fn entering_a_mask_whose_art_snaps_to_the_pixel_grid_is_a_change_to_save() {
 }
 
 /// A symbol set made with the Symbol Sprayer has its Symbol Set Density recorded by its id. Looking at a mask or
-/// a symbol that holds one records nothing for the copy on the editing layer, so the document stays saved.
+/// a symbol that holds one leaves no record for the copy on the editing layer, so the document stays saved.
 #[test]
 fn looking_at_a_mask_or_symbol_that_holds_a_symbol_set_keeps_the_document_saved() {
     let mut s = session();
@@ -1090,8 +1090,9 @@ fn looking_at_a_mask_or_symbol_that_holds_a_symbol_set_keeps_the_document_saved(
     ];
     for (enter, params, leave) in visits {
         s.execute(enter, &params).unwrap();
-        assert_eq!(doc(&s).unknown.get(Document::SYMBOL_SET_DENSITY_KEY), recorded.as_ref(), "{enter}");
+        assert!(!dirty(&s) || enter == "symbol.edit", "{enter}");
         s.execute(leave, &json!({})).unwrap();
+        assert_eq!(doc(&s).unknown.get(Document::SYMBOL_SET_DENSITY_KEY), recorded.as_ref(), "{leave}");
         assert!(!dirty(&s) && std::sync::Arc::ptr_eq(&saved, &s.doc().unwrap().doc), "{leave}");
     }
 }

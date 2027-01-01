@@ -285,10 +285,13 @@ pub(crate) fn take_entering_back(st: &mut crate::DocState) -> Option<Return> {
     st.take_freed_svg_source_targets(now.peek_next_id());
     // What changed outside the undo history while editing (the current symbol and brush, the
     // perspective grid's view, export settings, the grid preferences) stays as it is now.
-    if st.doc.unknown != now.unknown || st.doc.export_settings != now.export_settings || st.doc.grid != now.grid {
+    let unknown = unknown_after_visit(&st.doc, &now);
+    if unknown.is_some() || st.doc.export_settings != now.export_settings || st.doc.grid != now.grid {
         let back = Arc::as_ptr(&st.doc);
         let d = Arc::make_mut(&mut st.doc);
-        d.unknown = now.unknown.clone();
+        if let Some(unknown) = unknown {
+            *d.unknown = unknown;
+        }
         d.export_settings = now.export_settings.clone();
         d.grid = now.grid.clone();
         // A bookmark on the restored state stays on it.
@@ -302,6 +305,20 @@ pub(crate) fn take_entering_back(st: &mut crate::DocState) -> Option<Return> {
     st.rollbacks += 1;
     st.symbol_entries_taken_back.push(st.doc.peek_next_id()..now.peek_next_id());
     Some(back.outer.map(Arc::unwrap_or_clone).unwrap_or_default())
+}
+
+/// The `unknown` entries of `now`, left without an edit for `back`, when they differ from those of `back`. The
+/// Symbol Set Densities stay those of `back`: the others are of the copies on the editing layer, which goes.
+fn unknown_after_visit(back: &Document, now: &Document) -> Option<serde_json::Map<String, Value>> {
+    if back.unknown == now.unknown {
+        return None;
+    }
+    let mut unknown = (*now.unknown).clone();
+    match back.unknown.get(Document::SYMBOL_SET_DENSITY_KEY) {
+        Some(densities) => unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), densities.clone()),
+        None => unknown.remove(Document::SYMBOL_SET_DENSITY_KEY),
+    };
+    (unknown != *back.unknown).then_some(unknown)
 }
 
 /// [`Session::edit`] with a step that leaves symbol or opacity mask editing when `leaving`. The redo
