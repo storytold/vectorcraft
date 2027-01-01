@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, ParamCurve, PathData, Point, Rect, Shape, shapes};
+use craft_geom::{Affine, ParamCurve, PathData, Point, Rect, Shape, SubPath, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Dash, Document, ImageBlob, ImageObject, Node, NodeKind, TextObject, Unit};
 
@@ -1249,21 +1249,20 @@ fn r12_omits_a_thin_subpath_inside_the_united_fill() {
 /// R12 cuts a thin subpath at the outline of the fill and writes the parts of it that lie outside.
 #[test]
 fn r12_cuts_a_thin_subpath_where_it_crosses_the_united_fill() {
-    // Level lines beside a square from 10 to 60, each part by the x of its points. A closed line goes out and back.
-    for (case, from, to, closed, outside) in [
-        ("through the square", 0.0, 100.0, false, vec![vec![0.0, 10.0], vec![60.0, 100.0]]),
-        ("from inside", 30.0, 100.0, false, vec![vec![60.0, 100.0]]),
-        ("to inside", 0.0, 30.0, false, vec![vec![0.0, 10.0]]),
-        ("backward", 100.0, 0.0, false, vec![vec![100.0, 60.0], vec![10.0, 0.0]]),
-        ("up to the square", 0.0, 10.0, false, vec![vec![0.0, 10.0]]),
-        ("closed", 30.0, 100.0, true, vec![vec![60.0, 100.0, 60.0]]),
+    // Lines beside a square from 10 to 60, and the x of the points of each part. A closed line goes out and back.
+    let level = |from: f64, to: f64| vec![(from, 30.0), (to, 30.0)];
+    let bridge = vec![(30.0, 30.0), (30.0, 0.0), (50.0, 0.0), (50.0, 30.0), (50.0, 0.0), (30.0, 0.0)];
+    for (case, points, closed, outside) in [
+        ("through the square", level(0.0, 100.0), false, vec![vec![0.0, 10.0], vec![60.0, 100.0]]),
+        ("from inside", level(30.0, 100.0), false, vec![vec![60.0, 100.0]]),
+        ("to inside", level(0.0, 30.0), false, vec![vec![0.0, 10.0]]),
+        ("backward", level(100.0, 0.0), false, vec![vec![100.0, 60.0], vec![10.0, 0.0]]),
+        ("up to the square", level(0.0, 10.0), false, vec![vec![0.0, 10.0]]),
+        ("closed", level(30.0, 100.0), true, vec![vec![60.0, 100.0, 60.0]]),
+        ("out and in at another place", bridge, true, vec![vec![30.0, 30.0, 50.0, 50.0], vec![50.0, 50.0, 30.0, 30.0]]),
     ] {
         let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
-        bp.move_to((from, 30.0));
-        bp.line_to((to, 30.0));
-        if closed {
-            bp.close_path();
-        }
+        bp.extend(PathData::single(SubPath::polyline(&points.iter().map(|&p| p.into()).collect::<Vec<_>>(), closed)).to_bezpath());
         let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
         let e = entities(&export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap());
         let parts: Vec<Vec<f64>> = (0..e.len())

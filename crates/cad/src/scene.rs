@@ -455,9 +455,9 @@ fn non_zero_area(bp: &BezPath) -> Result<f64, craft_pathops::PathOpsError> {
 }
 
 /// What the subpaths of `bp` with no area, or an area too thin to survive cleanup, draw outside the
-/// united `outline`. Each is cut where it crosses the outline, and the midpoint of the first nonzero
-/// segment of a piece tells whether the piece lies outside. A subpath with too many crossings to find is
-/// one piece.
+/// united `outline`, closed as [`closed_fill`] closes them. Each is cut where it crosses the outline, and
+/// the midpoint of the first nonzero segment of a piece tells whether the piece lies outside. A subpath
+/// with too many crossings to find is one piece.
 fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> BezPath {
     let contours: Vec<(&[PathEl], PathData, Rect)> = outline
         .elements()
@@ -489,7 +489,7 @@ fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> BezPath {
         // The area of an open path depends on where the path lies, so a single line is closed here too.
         let mut closed = path.clone();
         closed.close_path();
-        let path = if sub.closed { closed.clone() } else { path };
+        let path = if sub.closed { closed.clone() } else { closed_fill(&path) };
         let wide = 2.0 * closed.area().abs() >= craft_pathops::DEFAULT_PRECISION * closed.perimeter(1e-3);
         let thin = || craft_pathops::try_normalize(&PathData::from_bezpath(&closed), FillRule::NonZero).is_ok_and(|area| area.is_empty());
         if !wide && thin() {
@@ -1554,10 +1554,10 @@ impl<'a> Scene<'a> {
                 self.warn(UNRESOLVED_OUTLINES);
             }
             match united {
-                Some(Ok(mut outline)) => {
-                    let outside = thin_subpaths(bp, &outline);
-                    outline.extend(outside);
-                    self.lines(&closed_fill(&outline), style, 0.0, None);
+                Some(Ok(outline)) => {
+                    let mut drawn = closed_fill(&outline);
+                    drawn.extend(thin_subpaths(bp, &outline));
+                    self.lines(&drawn, style, 0.0, None);
                 }
                 _ => self.lines(&closed_fill(bp), style, 0.0, None),
             }
