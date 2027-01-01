@@ -5913,9 +5913,9 @@ mod tests {
                     .animated(false)
                     .show(ui, |ui| {
                         for index in 0..24 {
-                            ui.label(format!("Glyph metric {index}"));
+                            Text::new(format!("Glyph metric {index}")).show(ui);
                         }
-                        let row = ui.button(LABEL);
+                        let row = Button::new(LABEL).show(ui).response;
                         if ui.input(|input| input.key_pressed(egui::Key::End)) {
                             row.request_focus();
                         }
