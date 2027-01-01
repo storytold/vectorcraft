@@ -4015,6 +4015,32 @@ fn a_failed_batch_leaves_the_render_threads_of_another_session() {
     }
 }
 
+/// Appearance of Black › On Screen reaches the previews of art when it is set, reset or loaded. A failed batch puts it
+/// back, and a change of another preference leaves the choice that another session made.
+#[test]
+fn the_black_on_screen_reaches_the_previews() {
+    // The choice is the whole process's: other tests draw previews with it.
+    if !crate::tests::in_own_process("tests::prefs::the_black_on_screen_reaches_the_previews") {
+        return;
+    }
+    let rich = vectorcraft_render::rich_black_on_screen;
+    let mut s = new_doc();
+    assert!(rich(), "the default");
+    let accurate = json!({"command": "prefs.set", "params": {"key": "blackOnScreen", "value": "accurate"}});
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    s.execute("command.batch", &json!({"commands": [accurate, fails]})).unwrap_err();
+    assert!(rich(), "a failed batch");
+    s.execute("command.batch", &json!({"commands": [accurate]})).unwrap();
+    assert!(!rich(), "set");
+    set_pref(&mut new_doc(), "keyboardIncrement", json!(7));
+    assert!(!rich(), "another preference of another session");
+    let saved = s.prefs.clone();
+    s.execute("prefs.reset", &json!({"category": "Appearance of Black"})).unwrap();
+    assert!(rich(), "reset");
+    Session::new().apply_prefs(saved);
+    assert!(!rich(), "loaded");
+}
+
 /// #1274: View › Snap to Point lands the anchor a selection is grabbed by (a press within a few
 /// pixels of it) on another object's anchor, with Smart Guides on or off, not the pressed spot
 /// beside it.

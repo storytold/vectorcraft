@@ -4605,6 +4605,53 @@ fn on_screen_a_file_is_read_again_when_its_preview_shows_other_color_settings() 
     }
 }
 
+/// A preview's file, a PNG or a JPEG, tells which black the preview shows, and has the pixels that it had without that.
+#[test]
+fn the_file_of_a_preview_tells_its_black() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, decode, encode};
+    let image = Image::from_raw(16, 16, ChannelLayout::Rgb, SampleType::U8, [200, 30, 90].repeat(16 * 16)).unwrap();
+    for format in [Format::Png, Format::Jpeg] {
+        let file = encode(&image, format, &EncodeOptions::default()).unwrap();
+        assert_eq!(placed_document::preview_black(&file), None, "{format:?}");
+        for rich in [false, true] {
+            let told = placed_document::with_black(file.clone(), rich);
+            assert_eq!(placed_document::preview_black(&told), Some(rich), "{format:?}");
+            assert!(decode(&told).unwrap().to_rgba8() == decode(&file).unwrap().to_rgba8(), "{format:?}");
+        }
+    }
+}
+
+/// A saved preview stands for its file with the pure CMYK black that it tells, and one that tells none shows the
+/// color of the ink. A frame that shows the other black reads the file again, though the preview is fine enough.
+#[test]
+fn on_screen_a_file_is_read_again_when_its_preview_shows_the_other_black() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+    for (key, told) in [("later-accurate-black", Some(false)), ("later-rich-black", Some(true)), ("later-untold-black", None)] {
+        let mut blob = fine_preview(red);
+        if let Some(rich) = told {
+            blob.bytes = Arc::new(placed_document::with_black(blob.bytes.to_vec(), rich));
+            blob.proxy = Some(blob.bytes.clone());
+        }
+        let made_rich = told == Some(true);
+        let mut d = doc_with(key, b"later black");
+        d.images.insert(key.into(), blob);
+        let shown = |rich_black| {
+            let opts = RenderOptions { background: Some([255; 4]), progressive_placed: true, rich_black, ..Default::default() };
+            let frame = || Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+            frame();
+            settle();
+            frame().pixel(50, 30)
+        };
+        let before = later_reads(key).len();
+        assert_eq!(shown(made_rich), red, "{key}: the preview");
+        assert_eq!(later_reads(key).len(), before, "{key}: not read for it");
+        assert_eq!(shown(!made_rich), blue, "{key}: the file");
+        assert!(later_reads(key).len() > before, "{key}: read for the other black");
+    }
+}
+
 /// A bitmap made for a caller is not shown to another one, which may read other linked files.
 #[test]
 fn on_screen_callers_that_may_read_other_files_have_bitmaps_of_their_own() {
@@ -5410,13 +5457,13 @@ fn placed_bitmaps_keep_the_source_effect_color_mode() {
             params: serde_json::json!({"maxRadius": 4, "channel4": angle}),
             visible: true,
         });
-        placed_document::render_inside(&mut Renderer::new(), &d, &Arc::new(art), 64, 64, Affine::IDENTITY).unwrap().pixels
+        placed_document::render_inside(&mut Renderer::new(), &d, &Arc::new(art), 64, 64, Affine::IDENTITY, false).unwrap().pixels
     };
     assert_ne!(picture(ColorMode::Cmyk, 45), picture(ColorMode::Cmyk, 30), "a CMYK effect keeps its fourth channel");
     assert_eq!(picture(ColorMode::Rgb, 45), picture(ColorMode::Rgb, 30), "an RGB effect has no fourth channel");
     let d = Document::new_with_mode(64.0, 64.0, ColorMode::Cmyk);
     let empty = Arc::new(Node::group(NodeId(999), Vec::new()));
-    let blank = placed_document::render_inside(&mut Renderer::new(), &d, &empty, 64, 64, Affine::IDENTITY).unwrap();
+    let blank = placed_document::render_inside(&mut Renderer::new(), &d, &empty, 64, 64, Affine::IDENTITY, false).unwrap();
     assert_eq!(blank.pixel(32, 32), [0; 4], "missing art stays transparent in display ink");
 }
 

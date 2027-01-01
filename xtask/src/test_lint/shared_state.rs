@@ -4,9 +4,9 @@
 //! The pull request gate runs each test in a process of its own. The Windows and FreeBSD runs use
 //! `cargo test`, where the tests of one binary are threads of one process and run side by side, so
 //! these tests fail only there. The rule reads the calls of [`SETTERS`] in a test, those of a
-//! `Drop` it declares included, the hyphenation exceptions given to `set_pref` or `prefs.set`, and,
-//! in an integration test, `i18n::set_current` with another language than English. The app's unit
-//! tests each have a language of their own.
+//! `Drop` it declares included, the [`PREFERENCES`] given to `set_pref` or `prefs.set`, and, in an
+//! integration test, `i18n::set_current` with another language than English. The app's unit tests
+//! each have a language of their own.
 //!
 //! In a unit test of an engine crate it also reads the changes of the fonts and the Language packs:
 //! the calls of [`RAISERS`] and [`USE_FONTS`], the commands of [`FONT_COMMANDS`], the `fontsFolder`
@@ -50,6 +50,7 @@ const FUEL: usize = 4;
 const SETTERS: &[(&str, &str)] = &[
     ("set_hyphenation_exceptions", "hyphenation_exceptions"),
     ("set_trim_inner_lobes", "trims_inner_lobes"),
+    ("set_rich_black_on_screen_by", "rich_black_on_screen"),
     ("set_user_font_dirs", "user_font_dirs"),
     ("proof::set_view", "view"),
     ("packs::set_backend", "backend"),
@@ -59,8 +60,9 @@ const SETTERS: &[(&str, &str)] = &[
 
 const LANGUAGE: &str = "i18n::set_current";
 
-/// The preference that `set_hyphenation_exceptions` passes on.
-const EXCEPTIONS: &[u8] = b"\"hyphenationExceptions\"";
+/// The preferences that a session passes on to one of these settings, and the value each setting
+/// starts with, both written with their quotes.
+const PREFERENCES: &[(&[u8], &str)] = &[(b"\"hyphenationExceptions\"", "\"\""), (b"\"blackOnScreen\"", "\"rich\"")];
 
 /// The functions of the engine that count a change of the fonts or the Language packs. The documents
 /// of every session in the process are laid out again after it.
@@ -99,7 +101,8 @@ pub(super) fn hits(file: &File, allows: &[(usize, Rule)]) -> Vec<Hit> {
             || [USE_FONTS, LOAD_FIELD].iter().any(|name| contains(&file.m, name))
             || FONT_COMMANDS.iter().any(|command| contains(file.src, command))
             || [FONTS_FOLDER, LOAD_FONTS].iter().any(|key| contains(file.src, key)));
-    if !engine && !SETTERS.iter().any(|(setter, _)| last(setter)) && !last(LANGUAGE) && !contains(file.src, EXCEPTIONS) {
+    let sets = || SETTERS.iter().any(|(setter, _)| last(setter)) || PREFERENCES.iter().any(|(key, _)| contains(file.src, key));
+    if !engine && !last(LANGUAGE) && !sets() {
         return vec![];
     }
     // A file in the `tests` folder itself is a program of its own, unless it has modules in other files.
@@ -113,7 +116,8 @@ pub(super) fn hits(file: &File, allows: &[(usize, Rule)]) -> Vec<Hit> {
     for t in file.tests.iter().filter(|t| !ignored(file, t)) {
         let changes = SETTERS.iter().flat_map(|&(setter, reader)| changes(file, t, setter, reader));
         let languages = changes_of_language(file, t).into_iter().filter(|_| !unit);
-        let changes = changes.chain(languages).chain(preferences(file, t, EXCEPTIONS, Some("\"\"")));
+        let passed_on = PREFERENCES.iter().flat_map(|&(key, start)| preferences(file, t, key, Some(start)));
+        let changes = changes.chain(languages).chain(passed_on);
         // A lock does not help a test that starts another one: it does not come to the change.
         let idle = |at: usize| runs(file, t, at, false, false, FUEL).iter().any(|place| starts_another(file, t, place.0));
         let shared = |at: usize, locks: bool| {
@@ -659,6 +663,14 @@ mod tests {
             ("packs::set_backend(Some(fake.clone()));\nassert!(offered());".to_owned(), 3),
             ("set_pref(&mut s, \"hyphenationExceptions\", json!(\"\"));\nset_pref(&mut s, \"hyphenationExceptions\", json!(\"a-b\"));".to_owned(), 4),
             ("s.execute(\"prefs.set\", &json!({\"key\": \"hyphenationExceptions\", \"value\": \"a-b\"})).unwrap();".to_owned(), 3),
+            ("vectorcraft_render::set_rich_black_on_screen_by(false, Setter::unique());".to_owned(), 3),
+            (
+                "app.run(\"prefs.set\", json!({\"key\": \"blackOnScreen\", \"value\": \"rich\"})).unwrap();\n\
+                 app.run(\"prefs.set\", json!({\"key\": \"blackOnScreen\", \"value\": \"accurate\"})).unwrap();"
+                    .to_owned(),
+                4,
+            ),
+            ("s.execute(\"prefs.set\", &json!({\"values\": {\"blackOnScreen\": other}})).unwrap();".to_owned(), 3),
             ("let _dir = tempfile::tempdir().unwrap();\nproof::set_view(cmyk());".to_owned(), 4),
             ("let _session = Session::new();\nproof::set_view(cmyk());".to_owned(), 4),
             ("proof::set_view(cmyk());\nlet _serial = serial();".to_owned(), 3),
@@ -755,6 +767,8 @@ mod tests {
             "view.set_active(None);\nregistry::set_active(None);\nset_view(1);".to_owned(),
             "s.execute(\"prefs.get\", &json!({\"key\": \"hyphenationExceptions\"})).unwrap();".to_owned(),
             "s.execute(\"prefs.set\", &json!({\"key\": \"hyphenationExceptions\", \"value\": 1})).unwrap_err();".to_owned(),
+            "s.execute(\"prefs.set\", &json!({\"key\": \"blackOnScreen\", \"value\": \"rich\"})).unwrap();".to_owned(),
+            "s.execute(\"prefs.set\", &json!({\"values\": {\"blackOnScreen\": \"rich\", \"blackOutput\": \"accurate\"}})).unwrap();".to_owned(),
         ] {
             assert!(unit(&body).is_empty(), "{body}");
         }

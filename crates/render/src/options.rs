@@ -306,6 +306,19 @@ pub struct RenderOptions {
 }
 
 impl RenderOptions {
+    /// The options of a preview that stands for what the canvas shows, such as a thumbnail in a panel: the defaults,
+    /// with pure CMYK black as the canvas shows it ([`crate::rich_black_on_screen`]). A picture kept between frames has
+    /// that setting in its key, and a job that draws one later gets the options made when it was asked for.
+    pub fn for_preview() -> Self {
+        Self { rich_black: crate::rich_black_on_screen(), ..Self::default() }
+    }
+
+    /// The options of [`crate::Renderer::render_region`] for such a preview ([`Self::for_preview`]), transparent or on
+    /// white.
+    pub fn for_region_preview(white: bool) -> Self {
+        Self { rich_black: crate::rich_black_on_screen(), ..crate::renderer::region_options(white) }
+    }
+
     /// The options that decide how images are sampled, for the keys of pixels kept between frames.
     pub(crate) fn image_smoothing(&self) -> (bool, bool) {
         (self.smooth_images, self.smooth_shrunk_images)

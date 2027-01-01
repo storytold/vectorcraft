@@ -762,24 +762,98 @@ fn a_preview_in_an_opened_file_is_made_again_after_a_profile_is_assigned() {
     let (card, host) = (dir.file("card.vectorcraft"), dir.file("host.vectorcraft"));
     card_with_image(&dir, &card, true);
     let (mut s, key, [_, new]) = placed_before_a_profile(&card, cms::DEVICE_CMYK);
-    save(&mut s, &host);
-    // A preview that was never seen before.
-    let mut d = vectorcraft_format::load(&std::fs::read(&host).unwrap()).unwrap();
+    let (mut s, unseen) = opened_with_an_unseen_preview(&mut s, &host, &key);
+    assert!(stored_preview(&s, &key) == unseen, "the document's own color settings");
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+    let other = stored_preview(&s, &key);
+    assert!(other != unseen && other != new, "another profile");
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+    assert!(stored_preview(&s, &key) == unseen, "the first profile again");
+}
+
+/// Saves `s` to `host` and opens it in a session of its own, with a red preview of placed file `key` that was never
+/// seen before → (the session, that preview).
+fn opened_with_an_unseen_preview(s: &mut Session, host: &str, key: &str) -> (Session, std::sync::Arc<Vec<u8>>) {
+    save(s, host);
+    let mut d = vectorcraft_format::load(&std::fs::read(host).unwrap()).unwrap();
     let mut blob = vectorcraft_doc::ImageBlob::new("image/png", crate::tests_links::png(31, 3, RED));
     blob.proxy = Some(blob.bytes.clone());
-    d.images.insert(key.clone(), blob.clone());
-    write(&host, &vectorcraft_format::save_file(&d));
+    d.images.insert(key.to_owned(), blob.clone());
+    write(host, &vectorcraft_format::save_file(&d));
+    (opened(host), blob.bytes)
+}
+
+/// A session that opened `host` and has the bytes of its placed files at hand.
+fn opened(host: &str) -> Session {
+    let mut s = session();
+    open(&mut s, host);
+    let d = &s.doc().unwrap().doc;
+    d.visit_placed(|_, p| assert!(vectorcraft_doc::placed_document::full_bytes(p, &d.images[&p.key]).is_some()));
+    s
+}
+
+/// The preview of placed file `key` that a save of the front document of `s` stores.
+fn stored_preview(s: &Session, key: &str) -> std::sync::Arc<Vec<u8>> {
+    vectorcraft_doc::placed_document::saved_preview(&cmd::links::with_previews_apart(&s.doc().unwrap().doc).images[key]).unwrap().clone()
+}
+
+/// The preview of a placed file shows pure CMYK black as the canvas does. After Appearance of Black › On Screen
+/// changes, a save stores a new one, also of an opened document, and so does placing the file again. A save keeps a
+/// preview that does not tell its black.
+#[test]
+fn the_preview_of_a_placed_file_follows_the_black_on_screen() {
+    if !crate::tests::in_own_process("tests::placed_document::the_preview_of_a_placed_file_follows_the_black_on_screen") {
+        return;
+    }
+    let ink = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let gray = ink.to_rgb().map(|v| (v * 255.0).round() as u8);
+    assert!(!near(gray, [0; 3]), "the profile shows the ink as a dark gray: {gray:?}");
+    let shows = |preview: &[u8], black: [u8; 3]| {
+        let picture = image::load_from_memory(preview).unwrap().to_rgb8();
+        near(picture.get_pixel(picture.width() / 2, picture.height() / 2).0, black)
+    };
+    let choose = |s: &mut Session, black: &str| {
+        s.execute("prefs.set", &json!({"key": "blackOnScreen", "value": black})).unwrap();
+    };
+    let dir = Folder::new("placed-black-on-screen");
+    let (card, host) = (dir.file("card.vectorcraft"), dir.file("host.vectorcraft"));
+    let mut d = Document::new_with_mode(100.0, 50.0, vectorcraft_doc::ColorMode::Cmyk);
+    let art = Appearance::basic(Paint::solid(ink), Paint::None, 0.0);
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(d.artboards[0].rect), art)).unwrap();
+    write(&card, &vectorcraft_format::save_file(&d));
 
     let mut s = session();
-    open(&mut s, &host);
-    let stored = |s: &Session| cmd::links::with_previews_apart(&s.doc().unwrap().doc).images[&key].bytes.clone();
-    s.doc().unwrap().doc.visit_placed(|_, p| assert!(vectorcraft_doc::placed_document::full_bytes(p, &blob).is_some()));
-    assert!(stored(&s) == blob.bytes, "the document's own color settings");
-    s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
-    let other = stored(&s);
-    assert!(other != blob.bytes && other != new, "another profile");
-    s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
-    assert!(stored(&s) == blob.bytes, "the first profile again");
+    let id = place(&mut s, &card);
+    let key = placed(&s, id).key;
+    let own = |s: &Session| s.doc().unwrap().doc.images[&key].proxy.clone().unwrap();
+    let rich = own(&s);
+    assert!(shows(&rich, [0; 3]), "RGB black by default");
+    assert!(stored_preview(&s, &key) == rich);
+    choose(&mut s, "accurate");
+    let accurate = stored_preview(&s, &key);
+    assert!(shows(&accurate, gray), "a save stores the ink's color");
+    assert!(own(&s) == rich, "the open document keeps its own");
+    place(&mut s, &card);
+    assert!(own(&s) == accurate, "placing the file again brings the new one");
+    choose(&mut s, "rich");
+    assert!(stored_preview(&s, &key) == rich);
+
+    save(&mut s, &host);
+    let mut other = opened(&host);
+    assert!(own(&other) == rich, "what the save stored");
+    choose(&mut other, "accurate");
+    assert!(stored_preview(&other, &key) == accurate, "an opened document");
+    choose(&mut other, "rich");
+    assert!(stored_preview(&other, &key) == rich);
+
+    let (mut older, untold) = opened_with_an_unseen_preview(&mut s, &host, &key);
+    for black in ["accurate", "rich"] {
+        choose(&mut older, black);
+        assert!(stored_preview(&older, &key) == untold, "{black}: as it was in the file");
+    }
+    place(&mut older, &card);
+    assert!(own(&older) == rich, "placing the file replaces it");
 }
 
 /// Placing a file again after a profile was assigned gives the document the preview made then.

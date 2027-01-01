@@ -613,9 +613,11 @@ fn postscript_info(bytes: &[u8], p: &Value, size: f64) -> Result<Value> {
     Ok(out)
 }
 
-/// A PNG of `doc`'s first artboard, `size` px on its longer side, base64.
+/// A PNG of `doc`'s first artboard, `size` px on its longer side, base64, with pure CMYK black as the
+/// canvas shows it.
 fn thumbnail(doc: &Document, size: f64) -> Result<String> {
     let r = doc.artboards.first().map(|a| a.rect).ok_or_else(|| err("the page has no area"))?;
-    let png = super::encode(doc, "png", &json!({"scale": size / r.width().max(r.height()).max(1.0)}))?;
+    let scale = size / r.width().max(r.height()).max(1.0);
+    let png = super::encode(doc, "png", &json!({"scale": scale, "richBlack": vectorcraft_render::rich_black_on_screen()}))?;
     Ok(vectorcraft_format::base64_encode(&png))
 }

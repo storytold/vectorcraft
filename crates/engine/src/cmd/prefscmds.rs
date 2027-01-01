@@ -1184,6 +1184,7 @@ impl Session {
         }
         self.follow_prefs(&was);
         self.publish_type_prefs(&was);
+        self.publish_black_on_screen(&was);
         vectorcraft_render::set_default_threads_by(u16::try_from(self.prefs.render_threads).ok(), self.setter);
         for st in &mut self.docs {
             if history_changed {
@@ -1258,6 +1259,15 @@ impl Session {
         }
     }
 
+    /// Hand Appearance of Black › On Screen, when it is another choice than that of `was`, to the previews
+    /// of art ([`vectorcraft_render::RenderOptions::for_preview`]), which the whole process shares.
+    fn publish_black_on_screen(&self, was: &Prefs) {
+        let rich = |prefs: &Prefs| prefs.black_on_screen == "rich";
+        if rich(&self.prefs) != rich(was) {
+            vectorcraft_render::set_rich_black_on_screen_by(rich(&self.prefs), self.setter);
+        }
+    }
+
     /// Once the fonts were scanned, scan again now: the fonts of the folder set last appear (or go) in
     /// the font menus, and type in them lays out again. The first scan reads it anyway. The web has no
     /// font folders.
@@ -1282,13 +1292,14 @@ impl Session {
 }
 
 /// A time that a session can take what it sets from then on back to, of the settings the whole process shares: the
-/// stroke trimming, the render thread count, the fonts folder and the hyphenation exceptions. Another session can have
-/// changed them since this one read its own copies.
+/// stroke trimming, the render thread count, the fonts folder, the hyphenation exceptions and the pure black that
+/// previews show. Another session can have changed them since this one read its own copies.
 struct SavedShared {
     stroke_trimming: SavedSetting,
     render_threads: SavedSetting,
     fonts_folder: vectorcraft_text::SavedFontDirs,
     hyphenation_exceptions: SavedSetting,
+    black_on_screen: SavedSetting,
 }
 
 impl SavedShared {
@@ -1298,6 +1309,7 @@ impl SavedShared {
             render_threads: vectorcraft_render::save_default_threads(s.setter),
             fonts_folder: vectorcraft_text::save_user_font_dirs(s.setter),
             hyphenation_exceptions: vectorcraft_text::save_hyphenation_exceptions(s.setter),
+            black_on_screen: vectorcraft_render::save_rich_black_on_screen(s.setter),
         }
     }
 
@@ -1306,6 +1318,7 @@ impl SavedShared {
     fn take_back(&self, s: &mut Session) {
         vectorcraft_render::effects::stroke::take_back_trim_inner_lobes(&self.stroke_trimming);
         vectorcraft_render::take_back_default_threads(&self.render_threads);
+        vectorcraft_render::take_back_rich_black_on_screen(&self.black_on_screen);
         if vectorcraft_text::take_back_user_font_dirs(&self.fonts_folder) {
             s.fonts_folder_changed();
         }

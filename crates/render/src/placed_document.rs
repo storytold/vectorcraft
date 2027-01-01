@@ -35,7 +35,8 @@
 //!
 //! A document opened with only its placed documents' previews ([`ImageBlob::is_proxy`]) shows them
 //! up to their resolution in the color settings they were made or first drawn in, when drawing from
-//! bitmaps. Past that resolution, and in other color settings, the file is read again
+//! bitmaps. Past that resolution, in other color settings, and in a frame that shows pure CMYK black
+//! in another way than the preview ([`preview_black`]), the file is read again
 //! in the background ([`vectorcraft_doc::placed_document::full_bytes`]). The preview stands in
 //! until then and remains if the file can't be found. A canvas frame that defers its reads
 //! ([`reads_later`], not in the browser) and draws the file exactly, as in a pattern tile or in
@@ -249,12 +250,42 @@ pub fn preview_shows(key: &str, bytes: &Arc<Vec<u8>>, cms: &vectorcraft_color::c
     kept.previews.contains_key(&id).then(|| kept.of(id).contains(&now))
 }
 
-/// [`preview_shows`] in the active color settings. A preview of which nothing was ever known, as one of a
-/// document just opened, counts as made with those it is first drawn in.
-fn preview_shows_now(key: &str, bytes: &Arc<Vec<u8>>) -> bool {
+/// The comments that tell which black the file of a saved preview shows for pure CMYK black
+/// ([`with_black`]): the color of the ink, or RGB black.
+const PREVIEW_BLACKS: [&str; 2] = ["VectorCraft accurate black", "VectorCraft rich black"];
+
+/// `preview` (a PNG or JPEG file) with a comment after its header that tells whether it shows pure CMYK
+/// black as RGB black (`rich`) or in the color of the ink ([`render_inside`]). [`preview_black`] reads it,
+/// also from a document saved with the preview.
+pub fn with_black(preview: Vec<u8>, rich: bool) -> Vec<u8> {
+    let comment = PREVIEW_BLACKS[usize::from(rich)];
+    if preview.starts_with(&[0xff, 0xd8]) {
+        crate::encode::web::jpeg_comment(preview, comment)
+    } else {
+        crate::encode::png::with_text(preview, &[("Comment", comment.into())])
+    }
+}
+
+/// Whether the saved preview `bytes` shows pure CMYK black as RGB black, as its comment tells
+/// ([`with_black`]). `None` without the comment, as in the previews of earlier versions, which show the
+/// color of the ink.
+pub fn preview_black(bytes: &[u8]) -> Option<bool> {
+    /// The header and the comment of either format end before this.
+    const START: usize = 256;
+    let start = &bytes[..bytes.len().min(START)];
+    let holds = |comment: &str| start.windows(comment.len()).any(|part| part == comment.as_bytes());
+    PREVIEW_BLACKS.iter().position(|comment| holds(comment)).map(|rich| rich == 1)
+}
+
+/// Whether the saved preview `bytes` shows file `key` as a frame does now that has the active color
+/// settings and shows pure CMYK black as RGB black when `rich_black` is set. A preview of which
+/// nothing was ever known, as one of a document just opened, counts as made with the color settings it is
+/// first drawn in.
+fn preview_shows_now(key: &str, bytes: &Arc<Vec<u8>>, rich_black: bool) -> bool {
     let cms = vectorcraft_color::cms::active();
     let (id, now) = (file_preview(key, bytes), preview_colors(&cms));
-    lock(&PREVIEW_COLORS).shows_now(id, now)
+    let same_colors = lock(&PREVIEW_COLORS).shows_now(id, now);
+    same_colors && preview_black(bytes).unwrap_or(false) == rich_black
 }
 
 /// How a bitmap's images are drawn: (marked when undecoded, smoothed
@@ -1228,10 +1259,19 @@ pub(crate) fn enter_layer(n: &Node) -> Option<InMode> {
 }
 
 /// Render `art` of a placed document's file (`doc`, its resources) into `w`×`h` transparent
-/// display-color pixels through `view`, matching exact placement in a display frame, with the
-/// placed documents inside it one level deeper.
-pub fn render_inside(r: &mut Renderer, doc: &vectorcraft_doc::Document, art: &Arc<Node>, w: u16, h: u16, view: Affine) -> Option<crate::Rendered> {
-    render_inside_marked(r, doc, art, w, h, view, (false, (true, false), true, false))
+/// display-color pixels through `view`, matching exact placement in a display frame that shows pure
+/// CMYK black as `rich_black` says ([`crate::RenderOptions::rich_black`]), with the placed documents
+/// inside it one level deeper.
+pub fn render_inside(
+    r: &mut Renderer,
+    doc: &vectorcraft_doc::Document,
+    art: &Arc<Node>,
+    w: u16,
+    h: u16,
+    view: Affine,
+    rich_black: bool,
+) -> Option<crate::Rendered> {
+    render_inside_marked(r, doc, art, w, h, view, (false, (true, false), true, rich_black))
 }
 
 /// [`render_inside`], drawing images whose pixels can't be decoded as crossed boxes when
@@ -1262,15 +1302,15 @@ fn render_inside_marked(
 }
 
 /// `object`'s file (`blob`) as a bitmap of `step` device pixels per point of its box: from its
-/// preview when that is all there is, is fine enough and shows the active color settings
-/// ([`preview_shows_now`]), else from the file (read again when needed; the preview when it can't be).
-/// Images whose pixels can't be decoded are drawn as crossed boxes when its first flag is set, and
-/// images are smoothed when its second is. With it, what the art read from outside the file
-/// ([`Inputs`]), taken before the art is drawn.
+/// preview when that is all there is, is fine enough and shows the active color settings and the pure
+/// CMYK black of `images` ([`preview_shows_now`]), else from the file (read again when needed; the
+/// preview when it can't be). Images whose pixels can't be decoded are drawn as crossed boxes when its
+/// first flag is set, and images are smoothed when its second is. With it, what the art read from
+/// outside the file ([`Inputs`]), taken before the art is drawn.
 fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, images: Images) -> Option<(Pixmap, Inputs)> {
     let (w, h) = (pixels(object.width * step), pixels(object.height * step));
     let preview = if blob.is_proxy() { Some(blob.bytes.clone()) } else { blob.proxy.clone() };
-    let other_colors = preview.as_ref().is_some_and(|preview| !preview_shows_now(&object.key, preview));
+    let other_colors = preview.as_ref().is_some_and(|preview| !preview_shows_now(&object.key, preview, images.3));
     let wanted_file = !blob.is_proxy() || other_colors || step > preview_density(object, &blob.bytes) * 1.01;
     let stand_ins = Some(vectorcraft_doc::placed_document::stand_ins_revision());
     let (ended, paused) = (pauses_ended(), PAUSED_READS.get());

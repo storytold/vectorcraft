@@ -375,8 +375,8 @@ impl<'a> Pictures<'a> {
 }
 
 impl ThumbSource<PictureKey> for Pictures<'_> {
-    /// A copy never changes: its picture does with the view, the color settings, the installed plug-ins, the monitor's
-    /// profile, stroke trimming and the text layout inputs.
+    /// A copy never changes: its picture does with the view, what pictures in the document's color settings show besides
+    /// it ([`crate::panels::picture_key_of`]), the monitor's profile, stroke trimming and the text layout inputs.
     fn revision(&self, _: &PictureKey, _: &ThumbRequest) -> Revision {
         let view = self.linear.as_coeffs().map(f64::to_bits);
         let drawn = (crate::panels::picture_key_of(&self.cms), self.display_key);
@@ -387,6 +387,8 @@ impl ThumbSource<PictureKey> for Pictures<'_> {
         let (Some(shown), Some(copy)) = (self.shown_box(key.copy), self.comparison.copies.get(key.copy)) else { return ThumbRender::Blank };
         let (side, linear, cms, trim) = (request.side, self.linear, self.cms.clone(), self.trim & 1 != 0);
         let (doc, node, display) = (self.comparison.doc.clone(), copy.node.clone(), self.display.clone());
+        // The job shows pure black as the canvas does now.
+        let opts = vectorcraft_render::RenderOptions::for_preview();
         let canceled = tl!("Canceled");
         let failed = tl!("The text could not be drawn in this font");
         #[cfg(test)]
@@ -400,7 +402,7 @@ impl ThumbSource<PictureKey> for Pictures<'_> {
                 return Err(LoadFailure::Message(failed.to_owned()));
             }
             let _fonts = FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
-            let draw = || draw_copy(&doc, &node, shown, linear, side);
+            let draw = || draw_copy(&doc, &node, shown, linear, side, &opts);
             let picture = vectorcraft_color::cms::with_active(cms, || with_trim_inner_lobes(trim, draw));
             let mut picture = picture.ok_or_else(|| LoadFailure::Message(failed.to_owned()))?;
             let (width, paper) = (picture.width, paper(&node));
@@ -412,8 +414,15 @@ impl ThumbSource<PictureKey> for Pictures<'_> {
 }
 
 /// The picture of `node`, turned and scaled by `linear`, which puts it in `shown`: that box alone, with its
-/// longest side `side` pixels.
-fn draw_copy(doc: &Document, node: &Arc<Node>, shown: DocRect, linear: Affine, side: u32) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
+/// longest side `side` pixels, drawn with `opts`.
+fn draw_copy(
+    doc: &Document,
+    node: &Arc<Node>,
+    shown: DocRect,
+    linear: Affine,
+    side: u32,
+    opts: &vectorcraft_render::RenderOptions,
+) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
     thread_local! {
         static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
     }
@@ -421,7 +430,7 @@ fn draw_copy(doc: &Document, node: &Arc<Node>, shown: DocRect, linear: Affine, s
     // Rounded up, so that no ink at the far edge is cut off; the longest side can come out a hair over `side`.
     let pixels = |length: f64| (length * scale - 1e-6).ceil().clamp(1.0, f64::from(u16::MAX)) as u16;
     let view = Affine::scale(scale) * Affine::translate((-shown.x0, -shown.y0)) * linear;
-    RENDERER.with(|r| r.borrow_mut().render_node_words(doc, node, pixels(shown.width()), pixels(shown.height()), view))
+    RENDERER.with(|r| r.borrow_mut().render_node_words_with(doc, node, pixels(shown.width()), pixels(shown.height()), view, opts))
 }
 
 /// Where the copies go, in screen points: `cells` in rows of equal columns, `gap` apart, to the right of

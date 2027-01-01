@@ -2291,7 +2291,8 @@ fn headless_render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it(
     let pixels = |v: &Value| image::load_from_memory(&vectorcraft_format::base64_decode(v.as_str().unwrap()).unwrap()).unwrap().to_rgb8();
     for (output, screen) in [("accurate", "rich"), ("rich", "accurate")] {
         h.session.execute("prefs.set", &json!({"key": "blackOutput", "value": output})).unwrap();
-        h.session.execute("prefs.set", &json!({"key": "blackOnScreen", "value": screen})).unwrap();
+        // Setting `blackOnScreen` with `prefs.set` would change the previews that other tests of this process draw.
+        h.session.prefs.black_on_screen = screen.to_owned();
         let drawn = pixels(&h.call("ui.render", json!({})).unwrap()["pngBase64"]);
         assert_eq!(drawn.get_pixel(5, 10).0 == [0, 0, 0], output == "rich", "{output}: {:?}", drawn.get_pixel(5, 10));
         let exported = pixels(&h.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap()["dataBase64"]);
