@@ -891,7 +891,8 @@ fn a_placed_symbol_instance_is_measured_by_its_art() {
     assert!(close(frame.width(), 200.0) && close(frame.height(), 20.0), "{frame:?}");
 }
 
-/// Crop "crop" still frames the art by its artboard (an SVG by its viewBox), hidden members or not.
+/// Crop "crop" still frames the art by its artboard (an SVG by its viewBox), hidden members or not. `cropTo` is
+/// the same as `crop`.
 #[test]
 fn crop_placement_keeps_the_artboard_with_a_hidden_member() {
     let (mut src, _) = group_with_a_hidden_member();
@@ -900,10 +901,12 @@ fn crop_placement_keeps_the_artboard_with_a_hidden_member() {
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><g><rect x="20" y="20" width="40" height="40"/><rect x="100" y="100" width="170" height="42" style="display:none"/></g></svg>"#;
     let cases: [(&str, &[u8]); 3] = [("pair.eps", &eps), ("pair.vectorcraft", &native), ("pair.svg", svg)];
     for (name, bytes) in cases {
-        let mut s = session();
-        assert_eq!(info_size(&mut s, name, bytes, json!({"crop": "crop"})), (400.0, 300.0), "{name}");
-        let r = place(&mut s, name, bytes, json!({"crop": "crop"}));
-        assert_eq!((r["width"].as_f64(), r["height"].as_f64()), (Some(400.0), Some(300.0)), "{name}: {r}");
+        for params in [json!({"crop": "crop"}), json!({"cropTo": "crop"})] {
+            let mut s = session();
+            assert_eq!(info_size(&mut s, name, bytes, params.clone()), (400.0, 300.0), "{name} {params}");
+            let r = place(&mut s, name, bytes, params.clone());
+            assert_eq!((r["width"].as_f64(), r["height"].as_f64()), (Some(400.0), Some(300.0)), "{name} {params}: {r}");
+        }
     }
 }
 

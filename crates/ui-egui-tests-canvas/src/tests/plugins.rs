@@ -360,6 +360,47 @@ fn control_plugin_confirmation_reports_failure_and_keeps_fields() {
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
 }
 
+/// A filter's dialog, and the dialog of its command, previews and runs with the answers that another version of the
+/// plug-in, installed meanwhile, still takes: without the one of a parameter it lost, and with a value brought into its
+/// new range.
+#[test]
+fn a_filter_replaced_while_its_dialog_is_open_runs_with_what_it_still_takes() {
+    let mut h = window(app());
+    let id = "test.ui.cmds.replaced";
+    let size = vectorcraft_engine::cmd::plugin::command_id(id, "size");
+    let row = |max: u32| json!({"type": "int", "min": 0, "max": max, "default": 2});
+    let (wide, narrow) = (json!({"by": row(100), "gone": row(9)}), json!({"by": row(10)}));
+    let install = |h: &mut Window, params: &Value| {
+        let commands = json!([{"id": "size", "label": "Size", "params": params}]);
+        let manifest = json!({"id": id, "name": "Replaced", "kind": "filter", "params": params, "commands": commands}).to_string();
+        let triangle = r#"{"objects":[{"path":{"subpaths":[{"closed":true,"anchors":[{"p":[0,0]},{"p":[5,0]},{"p":[5,5]}]}]}}]}"#;
+        let refused = r#"{"error":"Choose another size"}"#;
+        let wasm = wat::parse_str(tpl::when_given_else(&manifest, tpl::Given::Params, r#""by":10"#, triangle, refused)).unwrap();
+        h.state_mut().run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "replace": true})).unwrap();
+    };
+    for (command, params) in [("plugin.dialog", json!({"id": id})), (size.as_str(), json!({}))] {
+        for preview in [true, false] {
+            install(&mut h, &wide);
+            let before = red_rect(h.state_mut());
+            let undo = h.state().session.doc().unwrap().history.undo.len();
+            menus::invoke(h.state_mut(), command, params.clone());
+            step(&mut h);
+            set_field(&mut h, "preview", json!(preview)).unwrap();
+            set_field(&mut h, "by", json!(80)).unwrap();
+            step(&mut h);
+            install(&mut h, &narrow);
+            step(&mut h);
+            let previewed = h.state().session.doc().unwrap().doc.node(before).is_none();
+            assert_eq!(previewed, preview, "{command}");
+            answer(&mut h, true);
+            let state = h.state().session.doc().unwrap();
+            assert!(state.doc.node(before).is_none(), "{command}, preview {preview}: the triangle replaces the rectangle");
+            assert_eq!(state.history.undo.len(), undo + 1, "{command}, preview {preview}");
+        }
+    }
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// An action's step can't grant what only a person approves: a played `plugin.install` with `grant`
 /// is refused at Accelerated and at Step by Step, and nothing is installed.
 #[test]

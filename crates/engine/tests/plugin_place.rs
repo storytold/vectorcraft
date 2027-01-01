@@ -331,6 +331,11 @@ fn the_importer_is_told_it_places() {
         s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "replace": i > 0})).unwrap();
         let r = place(&mut s, "Shapes.tpm", b"not json", json!({"params": {"density": 12}}));
         assert_eq!(r.map(|r| r["format"].clone()).map_err(|e| e.to_string()), Ok(json!("plugin.test.place.mode")), "{needle}");
+        // The place cursor reads a file with the importer and the parameters it is given.
+        let file = json!({"name": "Shapes.tpm", "dataBase64": vectorcraft_format::base64_encode(b"not json")});
+        let files = json!({"files": [file], "importer": "plugin.test.place.mode", "params": {"density": 12}});
+        let q = s.execute("file.place.queue", &files).unwrap();
+        assert_eq!(q["files"][0]["format"], "plugin.test.place.mode", "{needle}: {q}");
     }
     let before = state(&mut s);
     let e = place(&mut s, "Shapes.tpm", b"", json!({"params": {"density": "lots"}})).unwrap_err();

@@ -73,12 +73,6 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(key) = NOT_FOR_NEW_TYPE.iter().find(|k| given(p, k).is_some()) {
         return Err(bad(ID, format!("`{key}` is not a character setting for new type")));
     }
-    // `text.setRangeStyle` passes over keys it does not know, so the keys are checked here.
-    let range = crate::find_command("text.setRangeStyle").map_or("", |c| c.params);
-    let mut keys = p.as_object().into_iter().flat_map(Map::keys);
-    if let Some(key) = keys.find(|k| *k != "reset" && !super::params::takes_key(range, k)) {
-        return Err(bad(ID, format!("unknown parameter `{key}`; the command takes `reset` and the character settings of text.setRangeStyle")));
-    }
     let reset = switch_or(p, "reset", false, ID)?;
     let st = s.doc()?;
     let mut change = CharChange::parse(p, ID, &st.doc.setup)?;

@@ -2140,11 +2140,18 @@ fn a_file_whose_pdf_part_cant_be_read_places_from_its_editing_data() {
         let placed = s.doc().unwrap().doc.layers[0].children().unwrap().last().unwrap().clone();
         assert_eq!(names(&placed.children().unwrap()[..3]), ["Pair", "Ring", "Window"], "{name}: under the clipping path");
         assert_eq!(placed.clipping_path_index(), Some(3), "{name}");
+        let info = s.execute("file.place.info", &json!({"name": name, "dataBase64": data, "link": false})).unwrap();
+        assert_eq!((&info["width"], &info["height"]), (&r["width"], &r["height"]), "{name}: {info}");
         for off in [json!({"editingData": false}), json!({"layers": false})] {
             let mut p = json!({"name": name, "dataBase64": data, "link": false});
             p.as_object_mut().unwrap().extend(off.as_object().unwrap().clone());
             let e = s.execute("file.place", &p).unwrap_err().to_string();
             assert!(e.contains("decode parameters"), "{name}: {off}: {e}");
+            if off.get("editingData").is_some() {
+                let info = s.execute("file.place.info", &p).unwrap_err().to_string();
+                let reason = e.strip_prefix("invalid parameters for `file.place`: ").unwrap();
+                assert_eq!(info, format!("invalid parameters for `file.place.info`: {reason}"), "{name}");
+            }
         }
     }
     let [(name, file), _] = refused_files(&typed_data(), "");

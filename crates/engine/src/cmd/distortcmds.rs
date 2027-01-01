@@ -112,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Define Perspective Grid",
             [],
             None,
-            "{kind?: 1|2|3, origin?: [x,y], horizon?, vpLeft?, vpRight?, vpVertical?: [x,y], distance?, cell?, extent?, height?, visible?, plane?, leftOffset?, rightOffset?, groundOffset?: pt (planes moved along their normals), reproject?: bool, …the other fields of the grid as its reply lists them} merge into the document's grid. Objects in perspective stay where they are, as in the reference app; with reproject they move with the grid (each keeps its place on its plane)",
+            "{kind?: 1|2|3, origin?: [x,y], horizon?, vpLeft?, vpRight?, vpVertical?: [x,y], distance?, cell?, extent?, height?, visible?, plane?, leftOffset?, rightOffset?, groundOffset?: pt (planes moved along their normals), name?: the preset the grid came from (\"\": custom), units?, scale?, angle?, leftColor?, rightColor?, groundColor?, opacity? (as perspective.grid.define takes them), extentRight?: pt (the extent of the right plane; null: extent), locked?: bool (Lock Grid), lockStation?: bool (Lock Station Point), snap?: bool (Snap to Grid), rulers?: bool (Show Rulers), inferred?: ignored (the reply holds it; perspective.plane.infer sets it), reproject?: bool} merge into the document's grid (the reply can be passed back). Objects in perspective stay where they are, as in the reference app; with reproject they move with the grid (each keeps its place on its plane)",
             has_doc,
             grid_set
         ),

@@ -39,9 +39,7 @@ proptest! {
                 "removeParagraphReturns": paras,
                 "replaceSpaces": spaces,
             });
-            let p = json!({"name": "fuzz.txt", "dataBase64": vectorcraft_format::base64_encode(&data), "text": text, "thumbnail": 8});
-            let _ = no_panic(s.execute("file.place.info", &p));
-            let _ = no_panic(s.execute("file.place", &p));
+            read_and_place(&mut s, &json!({"name": "fuzz.txt", "dataBase64": vectorcraft_format::base64_encode(&data), "text": text}));
         });
         prop_assert!(r.is_ok(), "panicked: {:?}", r.err());
     }
@@ -58,9 +56,7 @@ proptest! {
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-            let p = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&data), "thumbnail": 8});
-            let _ = no_panic(s.execute("file.place.info", &p));
-            let _ = no_panic(s.execute("file.place", &p));
+            read_and_place(&mut s, &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&data)}));
         });
         prop_assert!(r.is_ok(), "panicked: {:?}", r.err());
     }
@@ -138,9 +134,7 @@ proptest! {
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-            let p = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&data), "thumbnail": 8});
-            let _ = no_panic(s.execute("file.place.info", &p));
-            let _ = no_panic(s.execute("file.place", &p));
+            read_and_place(&mut s, &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&data)}));
         });
         prop_assert!(r.is_ok(), "panicked: {:?}", r.err());
     }
@@ -194,9 +188,7 @@ proptest! {
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-            let p = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&data), "thumbnail": 8});
-            let _ = no_panic(s.execute("file.place.info", &p));
-            let _ = no_panic(s.execute("file.place", &p));
+            read_and_place(&mut s, &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&data)}));
         });
         prop_assert!(r.is_ok(), "panicked: {:?}", r.err());
     }
@@ -232,11 +224,21 @@ proptest! {
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-            let p = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&data), "thumbnail": 8});
-            let _ = no_panic(s.execute("file.place.info", &p));
-            let _ = no_panic(s.execute("file.place", &p));
+            read_and_place(&mut s, &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&data)}));
         });
         prop_assert!(r.is_ok(), "panicked: {:?}", r.err());
+    }
+}
+
+/// Read `file`, its name and bytes with its options, for its size and a thumbnail, then place it. Either may fail, but
+/// not for a key the command does not take, which ends the call before the file is read.
+fn read_and_place(s: &mut vectorcraft_engine::Session, file: &serde_json::Value) {
+    let mut info = file.clone();
+    info["thumbnail"] = json!(8);
+    for (command, p) in [("file.place.info", &info), ("file.place", file)] {
+        if let Err(e) = no_panic(s.execute(command, p)) {
+            assert!(!e.to_string().contains("unknown parameter"), "{command}: {e}");
+        }
     }
 }
 

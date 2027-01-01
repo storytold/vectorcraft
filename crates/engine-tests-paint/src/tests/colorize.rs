@@ -208,8 +208,8 @@ fn colorized_alpha_image_rejects_a_recolored_spot_but_accepts_inverted_black() {
     let id = image(&mut s, "alpha", gray(true));
     s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
     let before = colorize(&s, id);
-    for cmd in ["paint.invert", "paint.complement", "edit.colors.invert"] {
-        let e = s.execute(cmd, &json!({"includeImages": false})).unwrap_err().to_string();
+    for (cmd, p) in [("paint.invert", json!({})), ("paint.complement", json!({})), ("edit.colors.invert", json!({"includeImages": false}))] {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
         assert!(e.contains("a process color can't colorize a grayscale image with transparency"), "{cmd}: {e}");
         assert_eq!(colorize(&s, id), before, "{cmd}");
     }

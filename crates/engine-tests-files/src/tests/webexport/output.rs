@@ -432,8 +432,9 @@ fn one_rule_decides_which_background_files_a_confined_request_sees() {
         let o = json!({"backgroundImage": image, "copyBackground": false});
         // A request keeps only a file it may see, for the person at the keyboard to export with later.
         run(&mut s, "webExport.settings", json!({"reset": true}));
-        for command in ["webExport.settings", "webExport.presets.save"] {
-            let p = json!({"name": "Kept", "outputSettings": o});
+        for (command, p) in
+            [("webExport.settings", json!({"outputSettings": o})), ("webExport.presets.save", json!({"name": "Kept", "outputSettings": o}))]
+        {
             let refusal = confine(roots.as_ref(), || s.execute(command, &p)).err().map(|e| e.to_string());
             assert_eq!(refusal.is_none(), settings, "{command} of {image}: {refusal:?}");
             assert!(refusal.is_none_or(|e| e.contains("outside the read roots") && !e.contains("clients")), "{command} of {image}");

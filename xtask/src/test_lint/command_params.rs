@@ -1,15 +1,14 @@
 //! The `unlisted-param` rule: a test that gives a command a parameter which the command's params
 //! text does not list.
 //!
-//! `s.execute("text.setFormat", &json!({"ids": [t], "tabs": tabs})).unwrap()` sets no tabs: the
-//! command does not read `tabs`. The commands in `UNCHECKED` of `crates/engine/src/cmd/params.rs`,
-//! and the ones whose text refers to one of those, are not checked for unlisted keys, so the test goes
-//! on without the setting it is about.
+//! `s.execute("text.setFormat", &json!({"ids": [t], "tabs": tabs})).unwrap()` fails: the command does
+//! not take `tabs`, and the engine refuses a key that the text of a command does not list. The rule
+//! reports the key without running the test.
 //!
 //! The rule takes the id and the params text of each command from the engine's source
 //! ([`super::command_specs`]), and reads the text with the engine's own reader: the keys of the params
 //! object, of the objects it can take instead (`{…} or {…}`)
-//! and of the commands that a `…` entry names. In test code, it checks the keys written in the
+//! and of the commands that a `…` entry names, less the ones the entry leaves out. In test code, it checks the keys written in the
 //! `json!` of an `execute` or a `preview` whose failure fails the test (`unwrap()`, `expect(…)`, `?`,
 //! `unwrap_or_else` with a panic), also when a function or a closure of the file passes the id or the
 //! parameters on to it, or gives its error to a caller that needs it to succeed, directly or through
@@ -1134,8 +1133,9 @@ fn accepted(texts: &HashMap<&str, &str>, text: &str, depth: usize) -> Option<BTr
         if named.is_empty() || depth > MAX_DEPTH {
             return None;
         }
+        let left_out: Vec<&str> = text::left_out(entry).collect();
         for text in named {
-            keys.extend(accepted(texts, text, depth + 1)?);
+            keys.extend(accepted(texts, text, depth + 1)?.into_iter().filter(|key| !left_out.contains(&key.as_str())));
         }
     }
     Some(keys)
@@ -1206,6 +1206,20 @@ pub fn specs() -> Vec<CommandSpec> {
         assert!(text::doc_keys("no object").is_err() && text::doc_keys("{a").is_err() && text::doc_keys("{1}").is_err());
         let elsewhere = listed(&[("crates/ui-egui/src/cmd.rs".to_owned(), COMMANDS.to_owned())]);
         assert!(elsewhere.is_empty(), "a command of the window has its own parameters: {elsewhere:?}");
+    }
+
+    #[test]
+    fn a_params_text_leaves_out_the_keys_after_without() {
+        let source = r#"
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        cmd!("text.setStyle", "Style", [], None, "{ids?|id?, tracking?: 1/1000 em, weight?} sets it", ok, run),
+        cmd!("text.keepStyle", "Keep", [], None, "{name, …settings of text.setStyle without ids and id (a style has none)} keeps it", ok, run),
+    ]
+}
+"#;
+        let params = listed(&[("crates/engine/src/cmd/text.rs".to_owned(), source.to_owned())]);
+        assert_eq!(params["text.keepStyle"].iter().collect::<Vec<_>>(), ["name", "tracking", "weight"]);
     }
 
     #[test]

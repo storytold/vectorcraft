@@ -311,10 +311,15 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
     };
     let ask = show.unwrap_or(true);
     let paths = given_paths(p)?;
+    if paths.is_some() && ["path", "dataBase64"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
+        return Err("give one file (`path` or `dataBase64`) or `paths`, not both".into());
+    }
     let mut p = p.clone();
     let mut set_aside = None;
     if let Some(o) = p.as_object_mut() {
         o.remove("showImportOptions");
+        // The engine's `file.place` takes one file.
+        o.remove("paths");
         set_aside = o.remove(SET_ASIDE);
     }
     // A file placed with an importer plug-in `importer` names goes to that importer, without the

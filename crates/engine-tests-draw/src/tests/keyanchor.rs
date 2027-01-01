@@ -187,6 +187,13 @@ fn distribute_with_a_spacing_places_the_points_from_the_key_anchor() {
     assert_eq!(pts(&s, id)[1].0, 80.0);
 }
 
+/// `p` for `cmd`, `object.distribute` or `object.distributeSpacing`, along x. Distribute goes by the `edge` of the objects.
+fn along_x(cmd: &str, edge: &str, mut p: serde_json::Value) -> serde_json::Value {
+    let (key, value) = if cmd == "object.distribute" { ("horizontal", edge) } else { ("axis", "horizontal") };
+    p[key] = json!(value);
+    p
+}
+
 #[test]
 fn distribute_uses_a_key_anchor_only_when_aligning_to_key() {
     for cmd in ["object.distribute", "object.distributeSpacing"] {
@@ -197,7 +204,7 @@ fn distribute_uses_a_key_anchor_only_when_aligning_to_key() {
             s.execute("select.key", &json!({"id": id.0, "anchor": [0, 1]})).unwrap();
             let before = pts(&s, id);
             let history = super::history(&s);
-            let mut params = json!({"horizontal": "left", "axis": "horizontal", "spacing": 5});
+            let mut params = along_x(cmd, "left", json!({"spacing": 5}));
             if let Some(to) = to {
                 params["to"] = json!(to);
             }
@@ -285,7 +292,7 @@ fn align_keeps_a_key_group_and_a_key_path_with_selected_points_in_place() {
     s.execute("edit.undo", &json!({})).unwrap();
     for cmd in ["object.distribute", "object.distributeSpacing"] {
         let before = (pts(&s, c), pts(&s, d));
-        s.execute(cmd, &json!({"horizontal": "left", "axis": "horizontal", "spacing": 10, "bounds": "geometric"})).unwrap();
+        s.execute(cmd, &along_x(cmd, "left", json!({"spacing": 10, "bounds": "geometric"}))).unwrap();
         assert_eq!((pts(&s, c), pts(&s, d)), before, "{cmd}: the selected group stays");
         assert!((pts(&s, b)[0].0 - (before.0[0].0 - 10.0)).abs() < 1e-9, "{cmd}: spacing starts at the group's left edge");
         s.execute("edit.undo", &json!({})).unwrap();
@@ -332,7 +339,7 @@ fn explicit_distribution_targets_keep_key_objects_only_with_spacing() {
                 let (mut s, key, b) = key_object_and_points(&json!([[0, 0], [0, 1], [0, 2]]));
                 let before = pts(&s, b);
                 let history = super::history(&s);
-                let mut params = json!({"horizontal": "left", "axis": "horizontal", "to": to, "bounds": "geometric"});
+                let mut params = along_x(cmd, "left", json!({"to": to, "bounds": "geometric"}));
                 if let Some(spacing) = spacing {
                     params["spacing"] = json!(spacing);
                 }
@@ -364,7 +371,7 @@ fn negative_spacing_crosses_the_key_reference_and_reverses_point_order() {
         let (mut s, key, b) = key_object_and_points(&json!([[0, 0], [0, 1], [0, 2]]));
         let before = pts(&s, b);
         let reference = if cmd == "object.distribute" { KEY_RECT[1].0 } else { KEY_RECT[0].0 };
-        s.execute(cmd, &json!({"horizontal": "right", "axis": "horizontal", "spacing": -10, "bounds": "geometric"})).unwrap();
+        s.execute(cmd, &along_x(cmd, "right", json!({"spacing": -10, "bounds": "geometric"}))).unwrap();
         let after = pts(&s, b);
         assert_eq!(pts(&s, key), KEY_RECT, "{cmd}: the key stays");
         assert!(after[..3].iter().all(|p| p.0 > reference), "{cmd}: points cross the reference");

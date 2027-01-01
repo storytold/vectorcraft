@@ -2,10 +2,31 @@
 
 use serde_json::{Value, json};
 
-use crate::cmd::params::{UNCHECKED, accepted_keys, check_params, doc_keys};
-use crate::{EngineError, Session, find_command};
+use crate::cmd::params::{accepted_keys, check_params, doc_keys, left_out, named_ids};
+use crate::{EngineError, Session, command_specs, find_command};
 
 include!("support/params.rs");
+
+/// A `…` entry leaves out only keys that the commands it names take: a misspelled one after `without` would leave the
+/// key in the entry.
+#[test]
+fn an_entry_leaves_out_only_keys_of_the_commands_it_names() {
+    let (mut left, mut unknown) = (vec![], vec![]);
+    for spec in command_specs() {
+        for more in doc_keys(spec.params).unwrap().more {
+            let named: Vec<_> = named_ids(more).filter_map(find_command).collect();
+            if named.is_empty() {
+                continue;
+            }
+            let keys: Vec<&str> = named.iter().filter_map(|c| accepted_keys(c.params)).flatten().collect();
+            let (known, other): (Vec<_>, Vec<_>) = left_out(more).map(|key| (spec.id, key)).partition(|(_, key)| keys.contains(key));
+            left.extend(known);
+            unknown.extend(other);
+        }
+    }
+    assert!(left.contains(&("webExport.settings", "path")), "{left:?}");
+    assert!(unknown.is_empty(), "{unknown:?}");
+}
 
 /// The check passes each key `document.formats` lists, each key a command's own description names,
 /// and each field of the PDF settings and the flattener options. A key an encoder reads that none
@@ -24,19 +45,19 @@ fn export_options_pass_every_listed_key() {
             assert!(check_params(id, &json!({o.name: null})).is_ok(), "{id} {}", o.name);
         }
     }
-    for id in [
-        "document.export",
-        "document.exportSelection",
-        "document.serialize",
-        "document.exportPdf",
-        "document.pdfSettings",
-        "pdf.preset.save",
-        "document.exportEps",
-        "document.exportDxf",
-    ] {
-        // An export reads these two when it writes over the file a lossy document came from. The
-        // PDF settings and preset commands take them through document.exportPdf's description.
+    let exports =
+        ["document.export", "document.exportSelection", "document.serialize", "document.exportPdf", "document.exportEps", "document.exportDxf"];
+    let no_file = ["document.pdfSettings", "pdf.preset.save"];
+    for id in exports {
+        // An export reads these two when it writes over the file a lossy document came from.
         check_params(id, &json!({"path": "a", "acknowledgeLoss": true})).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    // The PDF settings and a preset take the options of document.exportPdf, and write no file.
+    for (id, key) in no_file.into_iter().flat_map(|id| ["path", "format", "acknowledgeLoss"].map(|key| (id, key))) {
+        let e = refusal(id, json!({key: null}));
+        assert!(e.starts_with(&format!("unknown parameter `{key}`")), "{id}: {e}");
+    }
+    for id in exports.into_iter().chain(no_file) {
         let keys = doc_keys(find_command(id).unwrap().params).unwrap().keys;
         let refused: Vec<&str> = keys.into_iter().filter(|key| check_params(id, &json!({*key: null})).is_err()).collect();
         // `document.exportPdf`'s description explains the page boxes as `BleedBox = …` between its
@@ -162,7 +183,6 @@ fn transparency_set_and_set_props_refuse_an_unknown_key() {
     };
     let step = |id: &str, params| json!({"commands": [{"command": "select.all", "params": {}}, {"command": id, "params": params}]});
     for (id, takes) in TRANSPARENCY_KEYS {
-        assert!(!UNCHECKED.contains(&id), "{id}");
         let mut named = accepted_keys(find_command(id).unwrap().params).unwrap();
         named.sort_unstable();
         assert_eq!(named, takes, "{id}");

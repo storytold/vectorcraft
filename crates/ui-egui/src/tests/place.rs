@@ -373,6 +373,29 @@ fn the_place_dialog_lists_the_files_and_loads_the_cursor_with_several() {
     assert!(thumbs.contains(&"a.png") && thumbs.contains(&"b.png"), "{thumbs:?}");
 }
 
+/// `file.place` takes one file or a list of files: a list beside a file is refused, and a null list beside one is left out.
+#[test]
+fn place_takes_a_file_or_a_list_of_files() {
+    let mut app = app();
+    let dir = Folder::new("ui-place-file-or-list");
+    let bytes = png(30, 15, 72.0);
+    let path = dir.file("a.png", &bytes);
+    let given = [json!({"path": path}), json!({"name": "b.png", "dataBase64": vectorcraft_format::base64_encode(&bytes)})];
+    for (placed, file) in given.into_iter().enumerate() {
+        for paths in [json!([path]), json!([])] {
+            let mut both = file.clone();
+            both["paths"] = paths;
+            let error = app.run("file.place", both).unwrap_err();
+            assert_eq!(error, "give one file (`path` or `dataBase64`) or `paths`, not both", "{file}");
+            assert!(dialog_kind(&app).is_none() && images(&app, 0) == placed, "{file}");
+        }
+        let mut one = file.clone();
+        one["paths"] = json!(null);
+        app.run("file.place", one).unwrap();
+        assert_eq!(images(&app, 0), placed + 1, "{file}");
+    }
+}
+
 /// The centre of the Control bar's control whose accessible name starts with `name`, read from the accessibility tree
 /// of one Control bar frame.
 fn control_named(app: &mut VectorcraftApp, ctx: &egui::Context, name: &str) -> Pos2 {

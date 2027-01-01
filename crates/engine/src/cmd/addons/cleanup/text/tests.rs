@@ -304,16 +304,15 @@ fn written_hyphens_take_no_aki_or_tsume_and_leave_glyph_choices() {
 fn written_hyphens_leave_right_aligned_kerned_and_tracked_lines_in_place() {
     let original = "Internationalization of typography requires extraordinary consideration";
     // Manual kerning throughout in both cases, so no font pair sets the written hyphen apart from the drawn one.
-    for format in [json!({"kerning": 100}), json!({"kerning": 0, "tracking": -50})] {
+    for (kerning, tracking) in [(100.0, 0.0), (0.0, -50.0)] {
         let mut s = session();
         let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": 400}, "text": original}));
-        s.execute("text.setFormat", &json!({"ids": [id.0], "hyphenate": true})).unwrap();
-        let mut params = format.clone();
-        params["ids"] = json!([id.0]);
-        s.execute("text.setFormat", &params).unwrap();
-        s.execute("text.setStyle", &json!({"ids": [id.0], "justify": "right"})).unwrap();
+        s.execute("text.setFormat", &json!({"ids": [id.0], "hyphenate": true, "kerning": kerning})).unwrap();
+        s.execute("text.setStyle", &json!({"ids": [id.0], "justify": "right", "tracking": tracking})).unwrap();
+        let style = obj(&s, id).runs[0].style.clone();
+        assert_eq!((style.kerning, style.tracking), (Some(kerning), tracking));
         let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
-        assert!(lay.lines.iter().skip(1).any(|l| !original[..l.start].ends_with(' ')), "{format}: a word is hyphenated");
+        assert!(lay.lines.iter().skip(1).any(|l| !original[..l.start].ends_with(' ')), "{kerning}, {tracking}: a word is hyphenated");
         let was = glyphs(&s, &[id]);
         select(&mut s, &[id]);
         let converted = ids(&s.execute("type.convertToPointType", &json!({})).unwrap());

@@ -9,7 +9,7 @@
 use serde_json::{Value, json};
 
 use crate::backend::Backend;
-use crate::prompts::Live;
+use crate::prompts::{Live, entries};
 
 /// The active document's summary: artboards, layer tree, selection, history.
 pub const DOC_URI: &str = "vectorcraft://document";
@@ -232,15 +232,8 @@ fn read_object(b: &mut dyn Backend, id: &str) -> Result<Option<Value>, String> {
 
 /// The item in a query command's array whose `field` equals `value`.
 fn find_in(reply: Value, key: Option<&str>, field: &str, value: &str) -> Option<Value> {
-    let items = match key {
-        Some(k) => reply.get(k).and_then(Value::as_array).map_or(&[][..], Vec::as_slice),
-        None => reply.as_array().map_or(&[][..], Vec::as_slice),
-    };
-    items.iter().take(MAX_CATALOGUE).find(|i| i.get(field).and_then(Value::as_str) == Some(value)).cloned()
+    entries(&reply, key).iter().find(|i| i.get(field).and_then(Value::as_str) == Some(value)).cloned()
 }
-
-/// Catalogs come from the app, but never trust one that grew without bound.
-const MAX_CATALOGUE: usize = 20_000;
 
 #[cfg(test)]
 mod tests {
@@ -298,6 +291,25 @@ mod tests {
         }
         fn describe(&self) -> String {
             "fixed".into()
+        }
+    }
+
+    /// The last swatch of a long list reads like the first, and its name is suggested. A reply lists
+    /// the first 100 names that match and counts them all.
+    #[test]
+    fn a_swatch_late_in_a_long_list_is_found() {
+        let swatches: Vec<Value> = (0..=20_000).map(|i| json!({"name": format!("Ink {i}")})).collect();
+        let mut b = Fixed(Ok(json!({ "swatches": swatches })));
+        assert_eq!(read(&mut b, "vectorcraft://swatch/Ink%2020000").unwrap(), json!({"name": "Ink 20000"}));
+        let mut suggested = |typed: &str| {
+            let argument = json!({"name": "name", "value": typed});
+            let params = json!({"ref": {"type": "ref/resource", "uri": "vectorcraft://swatch/{name}"}, "argument": argument});
+            crate::prompts::complete(&mut b, &params)["completion"].clone()
+        };
+        assert_eq!(suggested("ink 2000"), json!({"values": ["Ink 2000", "Ink 20000"], "total": 2, "hasMore": false}));
+        let first: Vec<String> = (0..100).map(|i| format!("Ink {i}")).collect();
+        for typed in ["ink", "nk"] {
+            assert_eq!(suggested(typed), json!({"values": first, "total": 20_001, "hasMore": true}), "{typed}");
         }
     }
 

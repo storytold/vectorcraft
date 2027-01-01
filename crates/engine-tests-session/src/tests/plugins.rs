@@ -401,6 +401,59 @@ fn a_batch_checks_the_params_of_a_command_whose_plugin_it_installs() {
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
+/// A filter `id` with the one parameter `name`, which its command `count` has too.
+fn with_parameter(id: &str, name: &str) -> Vec<u8> {
+    let params = json!({name: {"type": "number", "min": 0, "max": 10, "default": 0}});
+    let commands = json!([{"id": "count", "label": "Count", "params": params}]);
+    let manifest = json!({"id": id, "name": "Parameter Test", "version": "1", "kind": "filter", "params": params, "commands": commands});
+    wat::parse_str(tpl::returning(&manifest.to_string(), r#"{"objects":[]}"#)).unwrap()
+}
+
+/// A batch step that runs a plug-in which an earlier step replaces takes the parameters of the new version, and is
+/// refused with one that only the version before it took.
+#[test]
+fn a_batch_checks_a_run_against_the_version_an_earlier_step_installs() {
+    let mut s = session();
+    let id = "test.engine.batch.replaced";
+    let count = crate::cmd::plugin::command_id(id, "count");
+    let data = vectorcraft_format::base64_encode(&with_parameter(id, "after"));
+    let replace = json!({"command": "plugin.install", "params": {"dataBase64": data, "replace": true}});
+    for (command, named) in [("plugin.run", json!({"id": id, "ids": []})), (count.as_str(), json!({"ids": []}))] {
+        let batch = |name: &str| {
+            let mut params = named.clone();
+            params["params"] = json!({name: 1});
+            json!({"commands": [replace, {"command": command, "params": params}]})
+        };
+        install(&mut s, &with_parameter(id, "before"));
+        let ran = run(&mut s, "command.batch", batch("after"));
+        assert_eq!(ran["results"][1]["plugin"], id, "{command}: {ran}");
+        install(&mut s, &with_parameter(id, "before"));
+        let refused = s.execute("command.batch", &batch("before")).unwrap_err().to_string();
+        assert!(refused.contains("batch step 1") && refused.contains("unknown parameter `params.before`"), "{command}: {refused}");
+    }
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// While a newer version of a plug-in is still loading, a parameter that only this version takes passes the check made
+/// before the run, which installs the version first. One that it does not take is refused once it is installed.
+#[test]
+fn a_run_is_checked_against_the_version_that_is_still_loading() {
+    let id = "test.engine.loading.params";
+    let (folder, path) = store_with("plugin-loading-params", id);
+    std::fs::write(&path, with_parameter(id, "after")).unwrap();
+    let mut s = session();
+    install(&mut s, &with_parameter(id, "before"));
+    s.load_plugins_in_background(true);
+    s.attach_plugin_store(folder.0.clone());
+    assert!(s.plugins_loading(), "the stored version loads in the background");
+    let params = |name: &str| json!({"id": id, "ids": [], "params": {name: 1}});
+    assert_eq!(s.check_params("plugin.run", &params("after")).map_err(|e| e.to_string()), Ok(()));
+    assert_eq!(run(&mut s, "plugin.run", params("after"))["plugin"], id);
+    let refused = s.check_params("plugin.run", &params("before")).unwrap_err().to_string();
+    assert!(refused.contains("unknown parameter `params.before`"), "{refused}");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
 #[test]
 fn live_effect_plugins_reshape_editable_art_and_expand() {
     let mut s = session();

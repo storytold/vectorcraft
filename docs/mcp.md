@@ -2068,9 +2068,11 @@ write root. The command does not change the document, and it is not available in
 `completion/complete` answers for a prompt argument (`ref/prompt`) or a template variable
 (`ref/resource`), ranked by prefix and then by substring, capped at 100 values with `total` and
 `hasMore`. The values are read from the live catalogues, so they follow the app: `formats` suggests
-what the engine writes, `preset` the Image Trace presets, `effect` the effect ids, `{id}` the layer
-and object ids in the document, `{name}` its swatch names. An unknown reference comes back empty
-rather than as an error, since a completion is asked for mid-typing.
+what the engine writes, `preset` the Image Trace presets, `effect` the effect ids, `{id}` the ids
+of its template (the layers and objects in the document, every command, or every effect), `{name}`
+the document's swatch names. `total` counts every value that matches, also those past the first 100.
+An unknown reference comes back empty rather than as an error, since a completion is asked for
+mid-typing.
 
 ### Logging
 
@@ -4498,9 +4500,10 @@ does the same. A box checked or cleared by hand keeps that state until the other
 `document.open` refuses `linkPages` for a file that is not a PDF or a PDF-compatible `.ai`, for a file given as
 `dataBase64` without a path, with a `password`, with `textAs: "outlines"` and for a file over 256 MB, and rejects a `linkPages` that is not
 true or false. Save then asks for a name.
-`document.open`, `file.place` and `document.pdfInfo` reject a `cropTo`, `crop`, `password`, `colorMode` or `textAs`
-that is not a string, and `document.pdfInfo` rejects a `thumbnailSize` that is not a number. The error names the param,
-and nothing opens or is placed. Leaving a param out or giving null keeps its default.
+`document.open` rejects a `cropTo`, `crop`, `password`, `colorMode` or `textAs` that is not a string, null included.
+`file.place`, `file.place.info` and `document.pdfInfo` do the same for their `cropTo`, `crop`, `password` and `textAs`.
+`document.pdfInfo` also rejects a `thumbnailSize` that is not a number. The error names
+the param, and nothing opens or is placed. A param that is left out keeps its default.
 Imported colours keep their model:
 DeviceCMYK and CMYK ICC colours stay CMYK (a file painted mostly in CMYK opens as a CMYK document), DeviceGray is Gray,
 and Separation and DeviceN inks become spot swatches the art links to at its tint (gradient stops too). A gradient from one
@@ -5698,10 +5701,22 @@ value themselves in the same way, and a document saved with one draws it at the 
 A number outside the range the effect documents is still stored as given and clamped when the effect draws. A
 plug-in effect's parameters are resolved against its manifest instead. `effect.setParams` as a step of
 `command.batch` is checked when the step runs, against the effects the steps before it added, and the batch then
-fails with no change. A description with a `…` entry takes more keys than it lists: those of the command it names
-(`…settings as file.new`), or, except for the export and save commands below, any key when it names none (one
-object can carry several formats' options). A command that takes its own reply back
-(`document.setup`, `text.areaOptions`) says so the same way.
+fails with no change. A description with a `…` entry takes more keys than it lists: those of the commands it names after
+`as` or `of` (`…settings as file.new`), less the ones after `without` (`…the settings of document.exportForWeb without
+path and acknowledgeLoss`). A `…` entry that names no command stands for the options of the file formats in the export
+and save commands below, and for the parameters of the plug-in in `plugin.run`.
+
+`plugin.run` and the commands of a plug-in check the keys in `params` against the parameters that the plug-in declares:
+
+```json
+{"id": "plugin.run", "params": {"id": "org.vectorcraft.example.desaturate", "params": {"amout": 50}}}
+→ invalid parameters for `plugin.run`: unknown parameter `params.amout`; did you mean `params.amount`?
+```
+
+The parameters stand in `params`, or at the top level in its place: one at the top level beside `params` is an error too.
+A batch checks them before its first step runs. A step after `plugin.install`, `plugin.remove`, `plugin.reload`,
+`plugin.retry`, `prefs.set` or `prefs.reset` is checked when it runs, against the plug-in that is installed then.
+A replayed journal or action plays with a parameter that the plug-in no longer declares, and leaves it out.
 
 The app's own commands are not checked against their descriptions, but those listed here refuse a value of the wrong
 type and change nothing: `view.setZoom` (`zoom`, `center`), `view.screenMode` (`mode`), `window.panel` (`toggle`,
@@ -15380,10 +15395,10 @@ visible sublayer that is a template or prints differently from the layer, leaves
 sublayer is kept whole, with its settings.
 `preset` is `high`, `medium` (the default) or `low`; option keys (`balance` 0–100, `lineArtPpi`, `gradientPpi`,
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
-override it, at the top level or in `options`. With `antiAlias` off, as in `high`, the areas that become images get hard
-edges, but raster effects such as a Drop Shadow, a glow, a blur or a Feather, and images with partly transparent pixels or
-with an image as their opacity mask, keep their fades, also in the tiles of a pattern. A path or type that fades by an
-opacity mask still gets a hard edge. When a
+override it, at the top level or in `options`, where any other key is an error. With `antiAlias` off, as in `high`, the
+areas that become images get hard edges, but raster effects such as a Drop Shadow, a glow, a blur or a Feather, and
+images with partly transparent pixels or with an image as their opacity mask, keep their fades, also in the tiles of a
+pattern. A path or type that fades by an opacity mask still gets a hard edge. When a
 raster effect or image keeps its fade, the rest of the art in the same flattened image has smooth edges too. When the
 command outlines type or replaces a symbol instance with its art, type and instances on a perspective plane become the
 art drawn on the plane, their geometry effects applied before the projection. Type that is the clipping path of a group
@@ -22954,8 +22969,9 @@ name for a placed composite font"; or an error for an invalid definition as stor
 "`<name>` can't name a composite font", "a composite font keeps at most 64 character sets" or a part's size out of range.
 Placement does not trim composite font or character set names as `type.compositeFonts.set` does.
 
-`file.place.info` describes a file without placing it, read with the `text`, `dxf`, `importer` and `params` that
-`file.place` takes, and `image.info` reports a placed image's link, colour mode and
+`file.place.info` describes a file without placing it, read with the same import options as `file.place` (`page`,
+`crop`, `textAs`, `embeddedFonts`, `text`, `dxf`, `importer`, `params` and the others its params text names), and
+`image.info` reports a placed image's link, colour mode and
 effective ppi. `file.place.queue` loads the place cursor (the `place` tool) with several files: headless, drive it
 with `pointer_gesture` (a click places at 100% with the top-left corner there, except an HP-GL plot is centered
 where its queued box would be, with pages left out from the first that would pass the canvas edge and a warning;
@@ -22978,10 +22994,12 @@ number, naming the key, and place nothing; null is the same as leaving the key o
 In the app, `file.place` asks for a file's import options before placing it: a text file without `text` (Text Import
 Options), a DXF drawing without `dxf` (DXF Import Options), a PDF, `.ai` or `.ait` file with several pages or a
 password and no `page` (Place PDF), and a PSD or PSB file embedded without `layers` that has two layers or more or
-slices (Place PSD). `showImportOptions: false` places such a file without asking, with the options last confirmed in
+slices (Place PSD). Place PDF starts on the box that `cropTo` (or `crop`) gives, and OK places the box chosen there. A
+box that does not exist is refused without a dialog. `showImportOptions: false` places a file without asking, with the
+options last confirmed in
 its dialog: the text options, the DXF fit, lineweight, centering and layer choices with the drawing at 1:1 in its own
 unit, and the PSD conversion, hidden-layer and Import Slices choices. A PDF is placed on page 1 (or `page`) and its
-crop box, and an encrypted PDF given no
+crop box (or `cropTo`), and an encrypted PDF given no
 `password` (or an empty one) still asks for the password. An encrypted PDF given a `page` and no `password` asks for the password with
 Show Import Options on too, and places that page. A `showImportOptions` that is not true or false is refused, and nothing is placed. The
 Place dialog (File › Place, or `file.place {paths}`) has a Show Import Options checkbox after Link, Template and
@@ -26949,7 +26967,8 @@ would find nothing to collect: a layer with nothing in it but ruler guides and e
 
 `assets.export {assets?, folder?, zip?}` writes each asset's art alone, cropped to it and named after it, in every
 format row of the document's export settings, the ones Export for Screens remembers (`document.exportSettings`); any
-`formats`, `preset`, `settings`, `prefix`, `artboardSize`, `subfolders` or `folders` given win for that export. With
+`formats`, `preset`, `settings`, `prefix`, `artboardSize`, `subfolders` or `folders` given win for that export. `name`,
+`counterStart`, `counterPer` and `date` name its files as they do in `document.exportForScreens`. With
 `artboardSize: true` (the panel's Use Artboard Size) each file has the size of the artboard its art is on. `assets.settings.set` changes
 those shared settings (not an undo step); its `subfolders: true` sets Export for Screens' Folders to a folder per row,
 and `subfolders: false` sets a folder per row (without `exportPreset`, also a folder per format or item) back to All
@@ -27189,8 +27208,8 @@ writes the `.css` file with the PNGs of rasterized art next to it (no path: `dat
 an error when no other object has one. A path without a fill or stroke, also as a clipping path, has a box and keeps its
 rule. A left-out
 `scope` exports the selection; a `path` or `scope` given as anything but a string, `null` included, is an error, and
-nothing is written. `css.generate` and `css.export {scope: "all"}` do not use `ids` or `id`, but a malformed one is still
-an error. Its `warnings` add the PNGs' notes to the CSS's, each once (an image that couldn't be decoded,
+nothing is written. `css.generate` and `css.export {scope: "all"}` do not use `ids` or `id`, but one that is malformed or
+names no object is still an error. Its `warnings` add the PNGs' notes to the CSS's, each once (an image that couldn't be decoded,
 type written in the fallback font…). In the app, `css.copy` copies the CSS and returns
 `{css, rules, skipped, warnings}`, with the first warning and their number in the status bar. One warning says that a rule refers to a picture of
 rasterized art, which a copy does not write. `css.exportFile` writes it through a save panel (the web
@@ -32028,8 +32047,8 @@ A filter or live effect may declare commands of its own ([plugins.md](plugins.md
 (`commands: [{id, command, label, params, paramsSchema, menu?}]`; `menu`, `{path?, after?, placed?, context?}`, is the
 menu its manifest places it in, with `placed: false` when the command stays in its plug-in's submenu, see
 [plugins.md](plugins.md#placing-a-command-in-another-menu), and `context`, `[{menu, when?}]`, lists the context menus
-that also list it, see [plugins.md](plugins.md#context-menus)). Run it with `{ids?, params?}` (its parameters may also
-be top-level keys) → `{plugin, command, ids, notice?, pluginName?}`, with `notice` and `pluginName` as `plugin.run`
+that also list it, see [plugins.md](plugins.md#context-menus)). Run it with `{ids?, params?}` (its parameters may
+be top-level keys in the place of `params`) → `{plugin, command, ids, notice?, pluginName?}`, with `notice` and `pluginName` as `plugin.run`
 returns them: the parameters are checked before the plug-in runs, a run is one undo step named after the
 command, and a run that traps or runs out of its instruction budget returns an error that starts with the plug-in's
 name and the command's label and leaves the document and the undo history as they were. For `plugin.run` and plug-in

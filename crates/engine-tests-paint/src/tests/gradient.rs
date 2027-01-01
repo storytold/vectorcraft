@@ -293,10 +293,7 @@ fn bad_gradients_are_rejected_without_editing() {
         json!({"aspect": "wide"}),
     ] {
         assert!(s.execute("paint.setFill", &json!({ "gradient": bad })).is_err(), "accepted {bad}");
-        // `start` isn't a paint.editGradient param (it would just apply the gradient).
-        if bad.get("start").is_none() {
-            assert!(s.execute("paint.editGradient", &bad).is_err(), "editGradient accepted {bad}");
-        }
+        assert!(s.execute("paint.editGradient", &bad).is_err(), "editGradient accepted {bad}");
     }
     assert_eq!(node(&s, id).appearance, before);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);

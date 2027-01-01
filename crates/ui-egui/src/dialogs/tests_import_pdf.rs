@@ -652,8 +652,9 @@ fn pdf_page_footer_ok_places_the_chosen_page_unless_dismissed() {
 fn placing_a_pdf_page_asks_for_the_page_and_crop_box() {
     let mut app = app();
     let bytes = three_pages();
-    place(&mut app, &bytes, json!({"at": [100, 120], "link": false})).unwrap();
-    assert_eq!((field(&app, "mode"), field(&app, "cropTo")), (json!("place"), json!("crop")));
+    // Crop To starts on the given box, and the box picked in the dialog replaces it.
+    place(&mut app, &bytes, json!({"at": [100, 120], "link": false, "cropTo": "media"})).unwrap();
+    assert_eq!((field(&app, "mode"), field(&app, "cropTo")), (json!("place"), json!("media")));
     assert_eq!(field(&app, "__place"), json!({"at": [100, 120], "link": false}), "the other place params wait in the dialog");
     set(&mut app, "page", json!(2));
     set(&mut app, "cropTo", json!("art"));
@@ -678,6 +679,43 @@ fn placing_a_pdf_page_asks_for_the_page_and_crop_box() {
     place(&mut app, &pdf(&[PdfPage::new(80.0, 40.0, "0 g 0 0 10 10 re f")], None), json!({})).unwrap();
     assert!(!is_open(&app));
     assert_eq!(placed(&app).1.width(), 80.0);
+}
+
+/// A place starts Crop To on the box it gives as `crop` or `cropTo`. One that `file.place` refuses opens no dialog
+/// and places nothing, also for an encrypted file.
+#[test]
+fn placing_a_pdf_uses_a_valid_crop_and_refuses_an_invalid_crop_without_a_dialog() {
+    let bytes = three_pages();
+    let encrypted = pdf(&[PdfPage::new(120.0, 60.0, "0 g 0 0 10 10 re f")], Some("pw"));
+    for key in ["crop", "cropTo"] {
+        let mut placed_app = app();
+        let mut params = json!({"link": false});
+        params[key] = json!("bounding");
+        place(&mut placed_app, &bytes, params).unwrap();
+        assert!(is_open(&placed_app), "{key}");
+        assert_eq!(field(&placed_app, "cropTo"), "bounding", "{key}");
+        assert_eq!(field(&placed_app, "__place"), json!({"link": false}), "{key}");
+        confirm(&mut placed_app).unwrap();
+        assert!(!is_open(&placed_app), "{key}");
+        let (_, bounds) = placed(&placed_app);
+        assert_eq!((bounds.width(), bounds.height()), (10.0, 10.0), "{key}");
+
+        let type_error = format!("`{key}` must be a string");
+        for (pdf_bytes, mut params, value, fault) in [
+            (&bytes, json!({}), json!("medai"), "cropTo must be one of"),
+            (&bytes, json!({}), json!(42), type_error.as_str()),
+            (&bytes, json!({}), json!(null), type_error.as_str()),
+            (&encrypted, json!({"showImportOptions": false}), json!("medai"), "cropTo must be one of"),
+        ] {
+            let mut app = app();
+            let nodes = app.session.doc().unwrap().doc.node_count();
+            params[key] = value;
+            let err = place(&mut app, pdf_bytes, params).unwrap_err();
+            assert!(err.contains(fault), "{key}: {err}");
+            assert!(!is_open(&app), "{key}: {err}");
+            assert_eq!(app.session.doc().unwrap().doc.node_count(), nodes, "{key}: {err}");
+        }
+    }
 }
 
 /// Two pages, the second `width` pt wide.
@@ -2421,19 +2459,25 @@ fn pdf_bytes_without_a_pdf_name_take_the_pdf_text_preference() {
 }
 
 /// With Show Import Options off, an encrypted PDF placed with an empty `password` asks for its
-/// password, as one placed without a `password` does.
+/// password, as one placed without a `password` does. A box given as `crop` or `cropTo` is kept.
 #[test]
 fn an_empty_password_asks_for_the_password_of_an_encrypted_pdf() {
-    let mut app = app();
     let bytes = pdf(&[PdfPage::new(120.0, 60.0, "1 0 0 rg 0 0 20 20 re f")], Some("pw"));
-    place(&mut app, &bytes, json!({"password": "", "showImportOptions": false})).unwrap();
-    assert_eq!((field(&app, "__locked"), field(&app, "__passwordOnly")), (json!(true), json!(true)));
-    set(&mut app, "password", json!("pw"));
-    confirm(&mut app).unwrap();
-    assert!(!is_open(&app));
-    let st = app.session.active().unwrap();
-    let b = st.doc.node(st.selection.objects[0]).and_then(|n| n.geometric_bounds()).unwrap();
-    assert!((b.width() - 120.0).abs() < 0.01, "placed once unlocked: {}", b.width());
+    for (given, width) in [(None, 120.0), (Some("crop"), 20.0), (Some("cropTo"), 20.0)] {
+        let mut app = app();
+        let mut params = json!({"password": "", "showImportOptions": false});
+        if let Some(key) = given {
+            params[key] = json!("bounding");
+        }
+        place(&mut app, &bytes, params).unwrap();
+        assert_eq!((field(&app, "__locked"), field(&app, "__passwordOnly")), (json!(true), json!(true)));
+        set(&mut app, "password", json!("pw"));
+        confirm(&mut app).unwrap();
+        assert!(!is_open(&app));
+        let st = app.session.active().unwrap();
+        let b = st.doc.node(st.selection.objects[0]).and_then(|n| n.geometric_bounds()).unwrap();
+        assert!((b.width() - width).abs() < 0.01, "{given:?}, placed once unlocked: {}", b.width());
+    }
 }
 
 /// `file.place` reads an empty or omitted `password` as none: a place from a path with Link on stays
