@@ -59,6 +59,8 @@ pub(crate) const UNRESOLVED_FILLS: &str =
     "fills that could not be united are written with every outline they are made of, and their hatches may leave the overlaps unfilled";
 /// [`UNRESOLVED_FILLS`] for a fill written without a hatch.
 pub(crate) const UNRESOLVED_OUTLINES: &str = "fills that could not be united are written with every outline they are made of";
+/// The warning for a line of an R12 fill that crosses the edge of the fill in more ways than are searched.
+pub(crate) const UNCUT_LINES: &str = "lines too complex to cut at the edge of the fill they belong to are written or left out as a whole";
 const WIDE_LINES: &str =
     "lines wider than 2.11 mm (the widest lineweight) are written at 2.11 mm: Alter Paths for Appearance writes their true width";
 const STROKE_EXTRAS: &str = "stroke alignment, width profiles, arrowheads and brushes are left out (Maximize Editability writes strokes as lines)";
@@ -457,8 +459,8 @@ fn non_zero_area(bp: &BezPath) -> Result<f64, craft_pathops::PathOpsError> {
 /// What the subpaths of `bp` with no area, or an area too thin to survive cleanup, draw outside the
 /// united `outline`, closed as [`closed_fill`] closes them. Each is cut where it crosses the outline, and
 /// the midpoint of the first nonzero segment of a piece tells whether the piece lies outside. A subpath
-/// with too many crossings to find is one piece.
-fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> BezPath {
+/// too complex to find its crossings is one piece, and the flag beside the result is then false.
+fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> (BezPath, bool) {
     let contours: Vec<(&[PathEl], PathData, Rect)> = outline
         .elements()
         .chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_)))
@@ -472,14 +474,16 @@ fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> BezPath {
         let piece = PathData::single(piece).to_bezpath();
         piece.segments().find(|seg| seg.arclen(1e-3) > 0.0).is_some_and(|seg| winding(seg.eval(0.5)) == 0)
     };
-    let mut work = pathtools::Work::default();
+    let (mut work, mut all_cut) = (pathtools::Work::default(), true);
     let mut outside = |path: BezPath| {
         let (b, data) = (path.bounding_box(), PathData::from_bezpath(&path));
         let Some(sp) = data.subpaths.first().filter(|sp| sp.segment_count() > 0) else { return BezPath::new() };
         let near = |c: &Rect| c.x0 <= b.x1 && b.x0 <= c.x1 && c.y0 <= b.y1 && b.y0 <= c.y1;
         let edges: Vec<&PathData> = contours.iter().filter(|(_, _, c)| near(c)).map(|(_, edge, _)| edge).collect();
-        let places = pathtools::crossings_on_within(&data, &edges, &mut work).unwrap_or_default();
-        let stretches = pathtools::spans(sp, &places.into_iter().map(|(_, segment, t)| (segment, t)).collect::<Vec<_>>());
+        let places = pathtools::crossings_on_within(&data, &edges, &mut work);
+        all_cut &= places.is_some();
+        let places: Vec<_> = places.into_iter().flatten().map(|(_, segment, t)| (segment, t)).collect();
+        let stretches = pathtools::spans(sp, &places);
         let inside: Vec<bool> = stretches.iter().map(|&stretch| !is_outside(pathtools::slice(sp, stretch))).collect();
         pathtools::without_spans(sp, &stretches, &inside).map_or(path, |pieces| PathData::new(pieces).to_bezpath())
     };
@@ -496,7 +500,7 @@ fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> BezPath {
             out.extend(outside(path));
         }
     }
-    out
+    (out, all_cut)
 }
 
 /// The most pixels of an image written (it is held decoded, as RGBA and encoded at once).
@@ -1556,7 +1560,11 @@ impl<'a> Scene<'a> {
             match united {
                 Some(Ok(outline)) => {
                     let mut drawn = closed_fill(&outline);
-                    drawn.extend(thin_subpaths(bp, &outline));
+                    let (lines, all_cut) = thin_subpaths(bp, &outline);
+                    drawn.extend(lines);
+                    if !all_cut {
+                        self.warn(UNCUT_LINES);
+                    }
                     self.lines(&drawn, style, 0.0, None);
                 }
                 _ => self.lines(&closed_fill(bp), style, 0.0, None),

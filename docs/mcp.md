@@ -24852,7 +24852,8 @@ before 2000), curved ones cubic splines through every anchor, fills their outlin
 solid hatches (laser and cutter software reads the outlines and skips hatches; R12 has no hatches: the outlines
 alone; an open path's fill outline is closed, as the fill is, and the overlaps of a non-zero fill are united in every
 version when possible, with all of the fill's outlines and a warning written if the union fails; R12 also writes a line
-of the fill that encloses no area, cut to the parts outside the filled area), strokes lines with
+of the fill that encloses no area, cut to the parts outside the filled area, or writes it or leaves it out as a whole
+with a warning when it is too complex to cut), strokes lines with
 their lineweight and a linetype per dash pattern, and placed images image entities linked
 to PNG or JPEG files (`rasterFormat`) written next to the drawing (`linked` in the result). `includeImages: false`
 leaves placed images out, with no image entity, no linked file and no decoding of their pixels, and `includeHatches:

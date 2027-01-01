@@ -1277,6 +1277,21 @@ fn r12_cuts_a_thin_subpath_where_it_crosses_the_united_fill() {
     }
 }
 
+/// A line with more points than the search for its crossings takes is not cut, and a warning says so.
+#[test]
+fn r12_reports_a_thin_subpath_that_is_too_complex_to_cut() {
+    let most = craft_pathops::addons::pathtools::MAX_CROSSING_SEGMENTS as u32;
+    for (segments, parts, warned) in [(200, 2, false), (most + 1, 1, true)] {
+        let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
+        bp.move_to((0.0, 30.0));
+        (1..=segments).for_each(|i| bp.line_to((100.0 * f64::from(i) / f64::from(segments), 30.0)));
+        let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+        let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+        assert_eq!(kinds(&out).iter().filter(|k| *k == "POLYLINE").count(), 1 + parts, "{segments}");
+        assert_eq!(art_warnings(&out).contains(&crate::scene::UNCUT_LINES), warned, "{segments}");
+    }
+}
+
 /// R12 keeps the line in the hole and omits the line in the filled ring.
 #[test]
 fn r12_keeps_a_thin_subpath_in_a_hole() {

@@ -2851,6 +2851,9 @@ mod tests {
         let read = || read_links(&["a.svg"], &served, 0, before);
         let (_, files) = with_free(Some(0), None, || chunks::with_at_least(2, || chunks::reading("<svg/>", read)));
         assert!(!matches!(files.sources.get("a.svg"), Some(Source::Svg(_))), "the file is let go");
+        // The links of the placeholder in the file and of the one for the file, each with its place still taken.
+        assert_eq!(files.links.len(), 2);
+        assert!(files.links.iter().all(|(place, (bytes, _))| bytes.as_ptr() as usize == *place));
         // Enough that one of them gets the place of the placeholder when that is free.
         let others: Vec<Arc<Vec<u8>>> = (0..4096u32).map(|i| Arc::new(i.to_le_bytes().to_vec())).collect();
         let linked = others.iter().filter(|b| files.linked(&ImageKind::PNG(Arc::clone(b))).is_some()).count();

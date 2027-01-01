@@ -15,6 +15,7 @@ use crate::{FNV_SEED, fnv1a_from};
 use craft_geom::Affine;
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::str::FromStr;
 
 /// The CSS property with the blend mode of an Inner Glow.
@@ -42,7 +43,7 @@ impl<'a, 'i> Looks<'a, 'i> {
     /// it set applies to the finished effect and does not count.
     fn value(&self, g: XNode<'a, 'i>, kind: &str) -> String {
         let parts = elements(g).chain(self.of(g, "mask"));
-        let hash = parts.fold(self.passed_on(g), |hash, n| add(hash, &self.hash_of(n).to_le_bytes()));
+        let hash = parts.fold(FNV_SEED, |hash, n| add(hash, &self.hash_of(n).to_le_bytes()));
         format!("{kind} {hash:016x}")
     }
 
@@ -62,8 +63,8 @@ impl<'a, 'i> Looks<'a, 'i> {
                 let parts = self.leads_to(n).into_iter().map(|m| drawn.get(&m.id()).copied().flatten().unwrap_or_default());
                 let hash = parts.fold(self.own_hash(n), |hash, part| add(hash, &part.to_le_bytes()));
                 drawn.insert(n.id(), Some(hash));
-            } else if !drawn.contains_key(&n.id()) {
-                drawn.insert(n.id(), None);
+            } else if let Entry::Vacant(new) = drawn.entry(n.id()) {
+                new.insert(None);
                 todo.push((n, true));
                 todo.extend(self.leads_to(n).into_iter().map(|m| (m, false)));
             }
@@ -71,10 +72,10 @@ impl<'a, 'i> Looks<'a, 'i> {
         drawn.get(&root.id()).copied().flatten().unwrap_or_default()
     }
 
-    /// The hash of `n` without the elements in it: its name, its settings and its text.
+    /// The hash of `n` without the elements in it: its name, its settings, the properties it inherits and its text.
     fn own_hash(&self, n: XNode<'a, 'i>) -> u64 {
         let tag = n.tag_name();
-        let mut hash = add(add(FNV_SEED, tag.namespace().unwrap_or_default().as_bytes()), tag.name().as_bytes());
+        let mut hash = add(add(self.passed_on(n), tag.namespace().unwrap_or_default().as_bytes()), tag.name().as_bytes());
         self.settings(n, |name, value| {
             hash = add(hash, name.as_bytes());
             let mut from = 0;
@@ -96,21 +97,27 @@ impl<'a, 'i> Looks<'a, 'i> {
         to
     }
 
-    /// The hash of the properties that the elements in `n` inherit from it and the elements around it.
+    /// The hash of the properties that the elements in `n` inherit from it and the elements around it. Each element
+    /// of the document is read for it once.
     fn passed_on(&self, n: XNode<'a, 'i>) -> u64 {
         let mut passed = self.passed.borrow_mut();
-        let around: Vec<_> = n.ancestors().filter(XNode::is_element).collect();
-        around.into_iter().rev().fold(FNV_SEED, |before, a| {
-            *passed.entry(a.id()).or_insert_with(|| {
-                let mut hash = before;
-                self.settings(a, |name, value| {
-                    if is_inherited(name) {
-                        hash = add(add(hash, name.as_bytes()), value.as_bytes());
-                    }
-                });
-                hash
-            })
-        })
+        let (mut hash, mut new) = (FNV_SEED, vec![]);
+        for a in n.ancestors().filter(XNode::is_element) {
+            if let Some(known) = passed.get(&a.id()) {
+                hash = *known;
+                break;
+            }
+            new.push(a);
+        }
+        for a in new.into_iter().rev() {
+            self.settings(a, |name, value| {
+                if is_inherited(name) {
+                    hash = add(add(hash, name.as_bytes()), value.as_bytes());
+                }
+            });
+            passed.insert(a.id(), hash);
+        }
+        hash
     }
 
     /// Gives `each` the name and the value of what sets the look of `n`: its attributes, then what CSS sets by

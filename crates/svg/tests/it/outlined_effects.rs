@@ -639,6 +639,7 @@ fn a_changed_outlined_group_is_not_reopened() {
         ("moved art under a feather", &feathered, feathered.replace(art, &art.replace("x=\"60\"", "x=\"70\""))),
         ("art that a style sheet changes", &glowing, glowing.replace("</defs>", "</defs><style>rect { stroke-width: 24 }</style>")),
         ("round corners from around the group", &feathered, feathered.replace(layer, &format!("{layer} stroke-linejoin=\"round\""))),
+        ("half opacity from around the mask", &feathered, feathered.replace("<defs>", "<defs fill-opacity=\"0.5\">")),
         ("art that links to itself", &glowing, glowing.replace(art, &format!(r##"<g id="loop">{art}<use href="#loop"/></g>"##))),
         ("a moved glow", &glowing, glowing.replace(group, &moved)),
         ("a different glow blend", &glowing, glowing.replace(group, &blended)),
