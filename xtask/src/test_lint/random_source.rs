@@ -31,8 +31,8 @@ use super::reach::param_spans;
 use super::thread_spawn::{Import, builds, ends_with_word, imports, parameter_list};
 use super::{
     CfgSpan, File, Hit, Rule, angle_end, annotation_start, block_like_close, calls_at, cfg_spans_of, contains, enclosing_block, enclosing_open,
-    inline_module_name, is_assignment, is_ident, let_pattern_end, matching, name_at, norm, pattern_names, skip_ws, split_args, stamp_after_attrs,
-    statement_end, statement_start, turbofish_head, words,
+    inline_module_name, is_assignment, is_ident, let_pattern_end, matching, name_at, norm, pattern_names, skip_turbofish, skip_ws, split_args,
+    stamp_after_attrs, statement_end, statement_start, turbofish_head, words,
 };
 
 type Span = (usize, usize);
@@ -75,6 +75,12 @@ const FOLDS: &[&str] = &["fold", "rfold", "scan", "try_fold", "try_rfold"];
 
 /// The other methods whose value is only what their closure makes of its parameter.
 const MAPS: &[&str] = &["and_then", "filter_map", "flat_map", "map", "map_or", "map_or_else", "map_while"];
+
+/// The methods that give their closure the error of what they are called on. `map_or_else` gives it to its first one.
+const ERRORS: &[&str] = &["inspect_err", "is_err_and", "map_err", "or_else", "unwrap_or_else"];
+
+/// The methods that put an error of their own in the place of a failure.
+const NEW_ERRORS: &[&str] = &["map_err", "ok_or", "ok_or_else", "or", "or_else"];
 
 /// The methods that give a failure on when the value they are called on has one.
 const PASSES: &[&str] = &["and_then", "copied", "filter", "flatten", "inspect", "inspect_err", "map", "map_err", "ok", "ok_or", "ok_or_else"];
@@ -270,8 +276,9 @@ impl<'a> Timed<'a> {
             if CHOICES.contains(&name) {
                 return Some((at, (given.first()?.0, given.last()?.1)));
             }
-            let hands_over = (MAPS.contains(&name) || FOLDS.contains(&name)) && given.iter().any(|&argument| closure_body(m, argument).is_some());
-            hands_over.then(|| (at, receiver(m, at)))
+            // The last argument gets the value. `map_or_else(|_| 0, mix)` gives it to a function.
+            let to_closure = given.last().is_some_and(|&last| closure_body(m, last).is_some());
+            (to_closure && (MAPS.contains(&name) || FOLDS.contains(&name))).then(|| (at, receiver(m, at)))
         });
         let steps = steps(m, own);
         let patterns = steps.iter().filter_map(|step| match step {
@@ -282,7 +289,8 @@ impl<'a> Timed<'a> {
         for step in steps {
             match step {
                 Step::Bind { pattern: (from, to), source, holds } => {
-                    let clock = source.is_some_and(|source| timed.reads(source));
+                    let fails = names(m, (from, to)).next().is_some_and(|(_, name)| name == b"Err");
+                    let clock = source.is_some_and(|source| timed.reads(if fails { error_of(m, source) } else { source }));
                     let names = pattern_names(&String::from_utf8_lossy(&m[from..to])).collect();
                     timed.locals.push(Local { names, holds, clock });
                 }
@@ -338,8 +346,8 @@ impl<'a> Timed<'a> {
     }
 }
 
-/// The code that the closure at `pipe` gets its parameter `index` from: the value that its method is called on, or what
-/// one of the [`FOLDS`] gets before the closure. `None` for a closure that no method gets.
+/// The code that the closure at `pipe` gets its parameter `index` from: the value that its method is called on, the error
+/// of that value, or what one of the [`FOLDS`] gets before the closure. `None` for a closure that no method gets.
 fn passed_to(m: &[u8], pipe: usize, index: usize) -> Option<Span> {
     let open = enclosing_open(m, pipe).filter(|&open| m[open] == b'(')?;
     let head = turbofish_head(m[..open].trim_ascii_end());
@@ -347,8 +355,22 @@ fn passed_to(m: &[u8], pipe: usize, index: usize) -> Option<Span> {
     if !head[..method].trim_ascii_end().ends_with(b".") {
         return None;
     }
-    let first = index == 0 && FOLDS.iter().any(|fold| fold.as_bytes() == &head[method..]);
-    Some(if first { (open + 1, pipe) } else { receiver(m, method) })
+    let one_of = |methods: &[&str]| methods.iter().any(|name| name.as_bytes() == &head[method..]);
+    if index == 0 && one_of(FOLDS) {
+        return Some((open + 1, pipe));
+    }
+    let value = receiver(m, method);
+    let is_first = arguments(m, method).first().is_some_and(|&(_, end)| pipe < end);
+    Some(if one_of(ERRORS) || is_first && one_of(&["map_or_else"]) { error_of(m, value) } else { value })
+}
+
+/// The code that gives the error of the value in `span`: the argument of the last of the [`NEW_ERRORS`], or all of it.
+fn error_of(m: &[u8], span: Span) -> Span {
+    let replaces = |(at, name, method): &(usize, String, bool)| {
+        *method && NEW_ERRORS.contains(&name.as_str()) && enclosing_open(m, *at).is_none_or(|open| open < span.0)
+    };
+    let last = calls_at(m, span.0, span.1).into_iter().rfind(replaces);
+    last.and_then(|(at, ..)| arguments(m, at).first().copied()).unwrap_or(span)
 }
 
 /// What the `match` with the arm at `from` reads.
@@ -662,7 +684,8 @@ fn keeps_failure(m: &[u8], imported: &[Import], (from, to): Span) -> bool {
     }
     let code = (closure_body(m, (from, to)).unwrap_or_else(|| skip_ws(m, from)), to);
     let given = |at: usize, name: &str| {
-        let end = call_end(m, at).unwrap_or(at + name.len());
+        // `None::<u64>` ends with its type.
+        let end = call_end(m, at).unwrap_or_else(|| m[..skip_turbofish(m, skip_ws(m, at + name.len()))].trim_ascii_end().len());
         is_given(m, imported, code, (receiver(m, at).0, end))
     };
     // A `loop` asks until there is an answer.
@@ -839,7 +862,12 @@ mod tests {
             // What a closure or a function makes of the time.
             ("let id = SystemTime::now().elapsed().map(|d| d.as_nanos());", vec![1]),
             ("let id = now_unix().checked_add(1).map(mix);", vec![1]),
+            ("let id = now_unix().checked_add(1).map_or_else(|| 0, mix);", vec![1]),
             ("let id = rows.iter().fold(now_unix(), |_, row| row.id);", vec![1]),
+            // An error that holds the time.
+            ("SystemTime::now().duration_since(start).map_err(|e| {\n    let seed = e.duration();\n    seed\n})", vec![2]),
+            ("row.time.ok_or(now_unix()).unwrap_or_else(|code| {\n    let seed = code;\n    seed\n})", vec![2]),
+            ("if let Err(e) = SystemTime::now().elapsed() {\n    let seed = e.duration();\n}", vec![2]),
             // A text that captures a local.
             ("let n = now_unix();\nlet key = format!(r\"\\u{n}\");", vec![2]),
             ("let n = now_unix();\nlet key = format!(\"\\\\u{n}\");", vec![2]),
@@ -952,6 +980,10 @@ mod tests {
             "SystemTime::now().elapsed().map(|_| 42).map(|n| { let id = n; id })",
             "let id = now_unix().checked_add(1).map_or(3, |_| 4);",
             "let id = times(now_unix()).fold(0, |n, _| n + 1);",
+            // An error of its own in the place of the time.
+            "now_unix().checked_add(1).ok_or(7).unwrap_or_else(|code| { let id = code; id })",
+            "now_unix().checked_add(1).ok_or_else(|| 7).map_or_else(|code| { let id = code; id }, |_| 3)",
+            "match SystemTime::now().elapsed().map_err(|_| 7) {\n    Ok(_) => 1,\n    Err(code) => {\n        let id = code;\n        id\n    }\n}",
             // A text that captures no local.
             "let n = now_unix();\nlet key = \"{n}\";",
             "let n = now_unix();\nlet key = format!(\"{{n}}\");",
@@ -1047,6 +1079,7 @@ mod tests {
             "getrandom::fill(&mut salt).ok()?;",
             "getrandom::fill(&mut salt).expect(\"random numbers\");",
             "getrandom::u64().map_or_else(|e| { log::warn!(\"{e}\"); None }, Some)",
+            "getrandom::u64().map_or_else(|_| None::<u64>, Some)",
             "let id = getrandom::u64().unwrap_or_else(|e| panic!(\"{e}\"));",
             "let id = getrandom::u64().or_else(|_| getrandom::u64())?;",
             "let id = getrandom::u64().or(getrandom::u64())?;",

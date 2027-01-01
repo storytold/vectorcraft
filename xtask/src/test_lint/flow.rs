@@ -660,9 +660,12 @@ pub(super) fn block_expression(m: &[u8], open: usize) -> Option<Span> {
 }
 
 /// The expression that the method at `at` is called on: `app.panels[0].rows()` in `app.panels[0].rows().len()`, and
-/// the whole of `if a { b } else { c }` in `if a { b } else { c }.len()`.
+/// the whole of `if a { b } else { c }` in `if a { b } else { c }.len()`. The start of a range is no part of it:
+/// `rows` in `0..rows.len()`.
 pub(super) fn receiver(m: &[u8], at: usize) -> Span {
-    let end = m[..at].trim_ascii_end().strip_suffix(b".").map_or(at, |before| before.trim_ascii_end().len());
+    let dotted = |code: &[u8]| code.ends_with(b".") && !code.ends_with(b"..");
+    let head = m[..at].trim_ascii_end();
+    let end = if dotted(head) { head[..head.len() - 1].trim_ascii_end().len() } else { at };
     let mut from = end;
     while let Some(&c) = m[..from].last() {
         let before = m[..from].trim_ascii_end();
@@ -678,12 +681,12 @@ pub(super) fn receiver(m: &[u8], at: usize) -> Span {
                 Some(open) => braced_start(m, open),
                 None => break,
             },
-            b'.' | b'?' => from - 1,
+            b'.' | b'?' if !m[..from].ends_with(b"..") => from - 1,
             b':' if m[..from].ends_with(b"::") => from - 2,
             // A name can have letters outside ASCII or be raw (`r#type`).
             _ if is_ident(c) || c >= 0x80 || m[..from].ends_with(b"r#") => from - 1,
             // A chain over several lines.
-            _ if c.is_ascii_whitespace() && (before.ends_with(b".") || m[from..end].starts_with(b".")) => before.len(),
+            _ if c.is_ascii_whitespace() && (dotted(before) || m[from..end].starts_with(b".")) => before.len(),
             _ => break,
         };
     }
@@ -1122,6 +1125,10 @@ mod tests {
             ("!vec![a].contains()", "vec![a]"),
             ("!(a).contains()", "(a)"),
             ("= r#type.größe.contains()", "r#type.größe"),
+            // The start of a range.
+            ("for i in 0..a.rows().contains()", "a.rows()"),
+            ("= a .. b\n    .contains()", "b"),
+            ("= a..contains()", ""),
         ] {
             let (start, end) = receiver(text.as_bytes(), text.find("contains").unwrap());
             assert_eq!(&text[start..end], from, "{text}");
