@@ -202,6 +202,14 @@ pub trait RecoveryStore: Send + Sync {
         }
         self.remove(name).map(|()| true)
     }
+    /// Delete the receipt that entry `name` left, which is gone itself (default: the store has no receipts).
+    fn remove_receipt(&self, _name: &str) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    /// A receipt that is left in `area`, whether its entry is there or gone (default: the store has none).
+    fn receipt_in(&self, _area: &str) -> std::result::Result<Option<String>, String> {
+        Ok(None)
+    }
     /// Is an unlisted image slot also clear of links and leftover receipts?
     fn free_entry(&self, _name: &str) -> bool {
         true
@@ -745,6 +753,14 @@ impl RecoveryStore for FolderStore {
     fn remove_damaged(&self, name: &str, damaged: &dyn Fn(&[u8]) -> bool) -> std::result::Result<bool, String> {
         let f = self.file(name)?;
         ownership::Entry::new(&f).ok_or_else(|| format!("{}: not an app-owned recovery entry", f.display()))?.remove_damaged(damaged)
+    }
+    fn remove_receipt(&self, name: &str) -> std::result::Result<(), String> {
+        let f = self.file(name)?;
+        ownership::Entry::new(&f).map_or(Ok(()), |entry| entry.remove_receipt())
+    }
+    fn receipt_in(&self, area: &str) -> std::result::Result<Option<String>, String> {
+        let dir = self.area(area)?;
+        ownership::receipt_in(&dir).map_err(|e| Self::folder_error(&dir, &e, false))
     }
     fn free_entry(&self, name: &str) -> bool {
         self.file(name).is_ok_and(|f| ownership::Entry::new(&f).is_some_and(|entry| entry.available()))
@@ -2086,11 +2102,15 @@ fn discard_copy(store: &dyn RecoveryStore, area: &str, file: &str, named: bool, 
         return Ok(());
     }
     // An image that is the store's own goes with the last copy of the area ([`tidy`]). One that changed since it was
-    // written stays then.
+    // written stays then. Of one that is gone, the receipt goes now: only the details name it.
     match store.list_area(area) {
         Ok(entries) => {
-            for image in images.values().map(|r| format!("{area}/{}", r.blob)).filter(|n| entries.contains(n) && !store.recorded(n)) {
-                cleanup(stays(&image), warnings);
+            for image in images.values().map(|r| format!("{area}/{}", r.blob)) {
+                if !entries.contains(&image) {
+                    cleanup(store.remove_receipt(&image), warnings);
+                } else if !store.recorded(&image) {
+                    cleanup(stays(&image), warnings);
+                }
             }
         }
         Err(e) => cleanup::<()>(Err(e), warnings),
@@ -2313,7 +2333,7 @@ fn holder(s: &Session, store: &dyn RecoveryStore, area: &str) -> Owner {
 /// Tidy away a gone app's area `area` once no copies are left in it, then let it go (`hold`). The
 /// area is removed while it is still held, so an app taking a new area of that name meanwhile
 /// finds it held or gone and takes the next name. Returns an entry that stays although the store
-/// wrote it, since its bytes are other ones now.
+/// wrote it, since its bytes are other ones now, or a receipt that stays.
 fn tidy(store: &dyn RecoveryStore, area: &str, hold: Vec<Hold>) -> std::result::Result<Option<String>, String> {
     tidy_in(|| Ok(WRITES.lock().unwrap_or_else(PoisonError::into_inner)), store, area, hold)
 }
@@ -2341,7 +2361,10 @@ fn tidy_in(
     for n in &owned {
         store.remove(n)?;
     }
-    let stays = others.into_iter().find(|n| store.wrote(n));
+    let stays = match others.into_iter().find(|n| store.wrote(n)) {
+        Some(name) => Some(name),
+        None => store.receipt_in(area)?,
+    };
     let after_unlock = store.retire(area, held)?;
     drop(hold);
     if let Some(finish) = after_unlock {

@@ -3396,6 +3396,27 @@ fn a_copy_with_a_damaged_image_is_discarded_by_name() {
     }
 }
 
+/// An image whose file is gone leaves its receipt. A discard by name deletes that as well when the details name the image,
+/// and the folder with it. Otherwise the receipt stays, and the discard warns about it.
+#[test]
+fn a_discard_by_name_removes_or_reports_the_receipt_of_a_missing_image() {
+    for details_too in [false, true] {
+        let scratch = crate::tests_links::Folder::new("recovery-missing-image");
+        let root = &scratch.0;
+        let (file, dir, image) = saved_with_an_image(root);
+        std::fs::remove_file(image).unwrap();
+        if details_too {
+            cut_short(&dir.join(DETAILS));
+        }
+        let discarded = other_app(root).execute("file.recovery.discard", &json!({"file": file})).unwrap();
+        let warnings = if details_too { json!([CLEANUP_WARNING]) } else { json!([]) };
+        assert_eq!(discarded, json!({"discarded": [file], "warnings": warnings}), "{details_too}");
+        let receipts = std::fs::read_dir(&dir)
+            .map_or(0, |entries| entries.filter(|e| e.as_ref().is_ok_and(|e| e.file_name().to_string_lossy().starts_with(".vc-"))).count());
+        assert_eq!((dir.exists(), receipts), (details_too, usize::from(details_too)), "{details_too}");
+    }
+}
+
 /// An image whose bytes were replaced with its size and time kept stays as well. Only its bytes tell, so the copy is
 /// discarded with the others, and the discard warns about the image.
 #[test]
