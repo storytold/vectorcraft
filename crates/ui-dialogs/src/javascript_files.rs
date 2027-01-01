@@ -37,12 +37,13 @@ const KEY: &str = "javascriptFiles";
 
 /// Names the file selected in an open JavaScript Files dialog, in `ui.inspect`'s list of open `dialogs`, as
 /// `svgInteractivity.info` names the active document's linked files: outside the read roots, by its file name alone.
+/// The dialog can stay open after the last document closed, and its file is named the same way then.
 pub fn show_selected(app: &VectorcraftApp, dialogs: &mut Value) {
-    let (Some(st), Some(open)) = (app.session().active(), dialogs.as_array_mut()) else { return };
+    let Some(open) = dialogs.as_array_mut() else { return };
     let id = dialog_id(KEY).value().to_string();
     for dialog in open.iter_mut().filter(|d| d["id"] == id.as_str()) {
         if let Some(Value::String(selected)) = dialog.pointer_mut("/fields/selected") {
-            *selected = shown_script(st, selected).into_owned();
+            *selected = shown_script(app.session().active(), selected).into_owned();
         }
     }
 }
@@ -194,7 +195,9 @@ pub fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
 /// The active document's linked files, each as it is linked and as the list shows it
 /// ([`shown_script`]).
 fn listed(app: &VectorcraftApp) -> Vec<(String, String)> {
-    app.session().active().map_or_else(Vec::new, |st| st.doc.svg_scripts.iter().map(|f| (f.clone(), shown_script(st, f).into_owned())).collect())
+    app.session()
+        .active()
+        .map_or_else(Vec::new, |st| st.doc.svg_scripts.iter().map(|f| (f.clone(), shown_script(Some(st), f).into_owned())).collect())
 }
 
 /// The row of `files` ([`listed`]) that `selected` names: the one row linked or shown as it. A

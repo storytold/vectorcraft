@@ -120,7 +120,9 @@ fn needs_own_reshaping(n: &Node) -> bool {
         || has_instance_row_raster(n)
 }
 
-fn geometry(n: &Node) -> Option<(PathData, FillRule)> {
+/// The outline of `n` and its fill rule: that of a path, or those of the paths of a compound path together. `None` for
+/// a guide and for other kinds of objects.
+pub(crate) fn geometry(n: &Node) -> Option<(PathData, FillRule)> {
     match &n.kind {
         NodeKind::Path { path, rule, guide: false, .. } => Some((path.clone(), *rule)),
         NodeKind::Compound { children, rule } => {
