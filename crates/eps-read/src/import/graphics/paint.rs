@@ -140,7 +140,7 @@ impl Interp<'_> {
                     }
                     _ => return ps_err("typecheck", "Indexed"),
                 };
-                Space::Indexed { base: Rc::new(base), table: Rc::new(table) }
+                Space::Indexed { base: Rc::new(base), table: Rc::new(table), hival }
             }
             _ => return ps_err("undefined", &family),
         })
@@ -212,10 +212,9 @@ impl Interp<'_> {
                     _ => Paint::solid(self.tint_color(alt, tint, comps)?),
                 }
             }
-            Space::Indexed { base, table } => {
-                let n = base.n();
-                let i = comps.first().copied().unwrap_or(0.0).round().max(0.0) as usize;
-                let c = table.color(i, n).ok_or(PsError::Ps("rangecheck", "setcolor".into()))?;
+            Space::Indexed { base, table, hival } => {
+                let mut c = vec![0.0; base.n()];
+                table.read(comps.first().copied().unwrap_or(0.0), *hival, &mut c).ok_or(PsError::Ps("rangecheck", "setcolor".into()))?;
                 // The base may be inks (PLRM 3rd ed., §4.8.4), whose color comes from their tint transform.
                 self.paint_of(base, &c)?
             }
@@ -963,7 +962,7 @@ fn ends_of(sh: &DictRef) -> DictRef {
 }
 
 /// What tells the ends of axial or radial shading `sh`.
-pub(super) fn ends_key(sh: &DictRef) -> EndsKey {
+pub(crate) fn ends_key(sh: &DictRef) -> EndsKey {
     let d = sh.borrow();
     let item = |k: &str, i: usize| d.get(&Key::name(k)).and_then(|o| o.items().and_then(|v| v.get(i)));
     (

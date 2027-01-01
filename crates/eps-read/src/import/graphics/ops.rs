@@ -101,8 +101,9 @@ impl Interp<'_> {
             }
             GrestoreAll => self.grestore_all()?,
             InitGraphics => {
-                let font = self.g.font.take();
-                self.g = GState { font, null: self.g.null, ..GState::default() };
+                // It leaves the transfer functions as they are (PLRM 3rd ed., `initgraphics`).
+                let (font, transfer) = (self.g.font.take(), self.g.transfer.take());
+                self.g = GState { font, transfer, null: self.g.null, ..GState::default() };
             }
             NullDevice => {
                 self.g.null = true;
@@ -269,20 +270,21 @@ impl Interp<'_> {
             }
             SetOverprint => self.g.overprint = self.pop_bool()?,
             CurrentOverprint => self.push(Obj::Bool(self.g.overprint))?,
-            SetFlat | SetHalftone | SetTransfer | SetBlackGeneration | SetUnderColorRemoval | SetColorRendering | SetSmoothness | SetStrokeAdjust
-            | SetPageDevice | SetUserParams | SetSystemParams => {
+            SetFlat | SetHalftone | SetBlackGeneration | SetUnderColorRemoval | SetColorRendering | SetSmoothness | SetStrokeAdjust
+            | SetUserParams | SetSystemParams => {
                 self.pop()?;
+            }
+            SetPageDevice => {
+                self.pop_dict()?;
+                // It puts the device's own functions back (PLRM 3rd ed., `setpagedevice`).
+                self.g.transfer = None;
             }
             SetScreen => {
                 for _ in 0..3 {
                     self.pop()?;
                 }
             }
-            SetColorTransfer => {
-                for _ in 0..4 {
-                    self.pop()?;
-                }
-            }
+            SetTransfer | SetColorTransfer => self.set_transfer(op)?,
             SetColorScreen => {
                 for _ in 0..12 {
                     self.pop()?;
@@ -302,12 +304,8 @@ impl Interp<'_> {
                 self.push(Obj::Real(45.0))?;
                 self.push(Obj::proc(vec![]))?;
             }
-            CurrentTransfer | CurrentBlackGeneration | CurrentUnderColorRemoval => self.push(Obj::proc(vec![]))?,
-            CurrentColorTransfer => {
-                for _ in 0..4 {
-                    self.push(Obj::proc(vec![]))?;
-                }
-            }
+            CurrentTransfer | CurrentColorTransfer => self.push_transfer(op)?,
+            CurrentBlackGeneration | CurrentUnderColorRemoval => self.push(Obj::proc(vec![]))?,
             CurrentHalftone => {
                 let mut d = crate::import::obj::Dict::new();
                 d.insert(Key::name("HalftoneType"), Obj::Int(1));
@@ -340,7 +338,9 @@ impl Interp<'_> {
                 self.push(Obj::dict(d))?;
             }
             ShowPage => return Err(PsError::Quit),
-            CopyPage | ErasePage => {}
+            CopyPage => {}
+            // It paints the page white through the transfer functions (PLRM 3rd ed., `erasepage`).
+            ErasePage => self.note_art(self.out.frame)?,
             Matrix => self.push(matrix_obj(Affine::IDENTITY))?,
             IdentMatrix | DefaultMatrix => {
                 let items = self.pop_array()?;
@@ -569,6 +569,7 @@ impl Interp<'_> {
                 Some(p) => (p.path.clone(), p.rule),
                 None => (area.to_path(0.1), FillRule::NonZero),
             };
+            self.note_art(painted.as_ref().map_or(area, |p| area.intersect(p.path.bounding_box())))?;
             let paint = Paint::Gradient(Box::new(g));
             let bytes = super::paint_bytes(&paint);
             self.keep(bytes)?;

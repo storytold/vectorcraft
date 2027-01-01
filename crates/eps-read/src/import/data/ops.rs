@@ -1,11 +1,11 @@
 use super::filters::{Cost, Filter, Predictor, Stream, decode, decode_into, encoded_len, fax_settings, io};
-use super::pixels::{Pixels, Plates, Spec, by_rows, by_samples, ink_amount, masked, source};
+use super::pixels::{ImageColors, Pixels, Plates, Spec, by_rows, by_samples, ink_amount, masked, source};
 use super::{
-    Affine, Color, DictRef, HashMap, ImageBlob, ImageObject, Inks, Interp, Key, Lexer, Node, NodeId, NodeKind, Obj, Op, OpacityMask, Paint, PsError,
-    Rc, RefCell, Res, Shared, Space, find, matrix_of, paint_bytes, process, ps_err,
+    Affine, Color, ColorCounts, DictRef, ImageBlob, ImageObject, Inks, Interp, Key, Lexer, Node, NodeId, NodeKind, Obj, Op, OpacityMask, Paint,
+    PsError, Rc, RefCell, Res, Shared, Space, find, matrix_of, paint_bytes, process, ps_err,
 };
 use crate::import::graphics::spot_bytes;
-use kurbo::Shape;
+use kurbo::{Rect, Shape};
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_doc::cmyk::reserved;
@@ -140,6 +140,8 @@ pub(crate) const REDUCED: &str = "images of more than 67 million pixels were rea
 
 /// Why an image in several inks has none of its spot inks.
 pub(crate) const LOST_INKS: &str = "images that mix spot inks came in as RGB where their inks couldn't be kept as plates";
+/// Why a CMYK image has none of its ink amounts.
+pub(crate) const LOST_CMYK: &str = "CMYK images came in as RGB where their ink amounts couldn't be kept";
 
 /// Most distinct colours an image converts through a tint transform.
 const MAX_TINTS: usize = 1 << 16;
@@ -1057,7 +1059,7 @@ impl Interp<'_> {
         let interleave = get("InterleaveType").and_then(|o| o.as_num()).unwrap_or(1.0);
         let mut image = self.image_dict(&data, false)?;
         let mut stencil = self.image_dict(&mask, false)?;
-        stencil.space = Space::Gray;
+        (stencil.space, stencil.tones) = (Space::Gray, None);
         let n = image.space.n();
         // Interleaved data is read into this decoder's own buffers, split into the two images'
         // samples: each one's stop counting once it is decoded (its pixels still count).
@@ -1206,7 +1208,8 @@ impl Interp<'_> {
         // An image mask paints its 0 bits with Decode [0 1], its 1 bits with [1 0].
         let stencil = mask.then(|| decode.first().is_some_and(|v| *v > 0.5));
         let interpolate = get("Interpolate").and_then(|o| if let Obj::Bool(on) = o { Some(on) } else { None });
-        Ok(Spec { w, h, bpc, space, decode, matrix, sources, mask_color, stencil, interpolate })
+        let tones = if mask { None } else { self.image_tones() };
+        Ok(Spec { w, h, bpc, space, decode, matrix, sources, mask_color, stencil, interpolate, tones })
     }
 
     /// The operand forms: `w h bpc matrix src image`, `w h polarity matrix src imagemask`, and
@@ -1236,7 +1239,8 @@ impl Interp<'_> {
         let size = |v: i64| usize::try_from(v).ok().filter(|v| (1..=65_535).contains(v)).ok_or(PsError::Ps("rangecheck", "image".into()));
         let h = size(self.pop_int()?)?;
         let w = size(self.pop_int()?)?;
-        Ok(Spec { w, h, bpc, space, decode: vec![], matrix, sources, mask_color: None, stencil, interpolate: None })
+        let tones = if stencil.is_some() { None } else { self.image_tones() };
+        Ok(Spec { w, h, bpc, space, decode: vec![], matrix, sources, mask_color: None, stencil, interpolate: None, tones })
     }
 
     /// Decode the filters image source `f` waits to run. `false` when that goes past a limit (the
@@ -1276,7 +1280,7 @@ impl Interp<'_> {
 
     /// [`Self::decode_image`], with the bytes counted for buffers that are dropped when it returns,
     /// also when it fails, in `held`.
-    fn decode_holding(&mut self, s: Spec, held: &mut usize) -> Res<Option<Pixels>> {
+    fn decode_holding(&mut self, mut s: Spec, held: &mut usize) -> Res<Option<Pixels>> {
         if !DEPTHS.contains(&s.bpc) {
             return ps_err("rangecheck", "BitsPerComponent");
         }
@@ -1305,7 +1309,6 @@ impl Interp<'_> {
                 return self.leave_out(&s);
             }
         }
-        // A decoded JPEG gives 8-bit gray, RGB or CMYK samples whatever the color space says.
         let jpeg = s.sources.iter().find_map(|src| match src {
             Source::File(f) => match &*f.borrow() {
                 Stream::Buf { rgb, .. } => *rgb,
@@ -1313,11 +1316,15 @@ impl Interp<'_> {
             },
             _ => None,
         });
+        // A decoded JPEG has 8-bit samples. They are in the image's color space when that has as many
+        // components as the JPEG has channels, and else in gray, RGB or CMYK, by the channels.
+        let as_declared = jpeg.is_none_or(|channels| usize::from(channels) == n && !matches!(s.space, Space::Pattern(_)));
         let (n, bpc, space) = match jpeg {
+            None => (n, bpc, s.space.clone()),
+            Some(_) if as_declared => (n, 8, s.space.clone()),
             Some(3) => (3, 8, Space::Rgb),
             Some(4) => (4, 8, Space::Cmyk),
             Some(_) => (1, 8, Space::Gray),
-            None => (n, bpc, s.space.clone()),
         };
         let multi = s.sources.len() > 1;
         let row_bits = if multi { s.w * bpc } else { s.w * n * bpc };
@@ -1368,7 +1375,6 @@ impl Interp<'_> {
         if step > 1 {
             self.out.warn(REDUCED);
         }
-        let max = ((1u32 << bpc.min(16)) - 1) as f64;
         let sample = |plane: &[u8], y: usize, i: usize| -> u32 {
             let bit = y * row * 8 + i * bpc;
             let byte = bit / 8;
@@ -1382,29 +1388,13 @@ impl Interp<'_> {
                 _ => (u32::from(plane.get(byte).copied().unwrap_or(0)) >> (8 - bpc - bit % 8)) & ((1 << bpc) - 1),
             }
         };
-        let default_decode: Vec<f64> = match &space {
-            Space::Indexed { .. } => vec![0.0, max],
-            _ => (0..n).flat_map(|_| [0.0, 1.0]).collect(),
-        };
-        // The Decode array applies to a CMYK JPEG's samples as stored; gray and RGB JPEGs are read
-        // with the default Decode array.
-        let decode = if s.decode.len() >= 2 * n && jpeg.is_none_or(|c| c == 4) { s.decode.clone() } else { default_decode };
+        // The Decode array is for the components of the image's color space.
+        let mut colors = ImageColors::new(space, bpc, as_declared.then_some(s.decode.as_slice()), s.tones.take());
+        if s.stencil.is_none() {
+            self.keep_inks(&mut colors, (ow, oh), held)?;
+        }
         let mut rgba = Vec::with_capacity(ow * oh * px_bytes);
-        // CMYK samples keep their ink amounts, as the Decode array reads them.
-        let mut inks = if matches!(space, Space::Cmyk) && s.stencil.is_none() {
-            self.alloc(ow * oh * 4)?;
-            *held += ow * oh * 4;
-            Some(Vec::with_capacity(ow * oh * 4))
-        } else {
-            None
-        };
-        // Samples in a DeviceN space over CMYK keep theirs, while its tint transform shows them mixed.
-        // (An image mask's space is gray.)
-        let mut plates = self.plates_of(&space, ow as u32, oh as u32)?;
-        *held += plates.as_ref().map_or(0, Plates::bytes);
-        let mut cache: HashMap<Vec<u32>, [u8; 3]> = HashMap::new();
         let mut raw = vec![0u32; n];
-        let mut comps = vec![0f64; n];
         for y in (0..oh).map(|y| if rows_kept { y } else { picked(y, step, s.h) }) {
             for x in (0..ow).map(|x| picked(x, step, s.w)) {
                 for (c, slot) in raw.iter_mut().enumerate() {
@@ -1419,33 +1409,13 @@ impl Interp<'_> {
                     continue;
                 }
                 let masked = s.mask_color.as_ref().is_some_and(|m| masked(m, &raw));
-                for (c, slot) in comps.iter_mut().enumerate() {
-                    let (d0, d1) = (decode.get(2 * c).copied().unwrap_or(0.0), decode.get(2 * c + 1).copied().unwrap_or(1.0));
-                    *slot = d0 + f64::from(*raw.get(c).unwrap_or(&0)) * (d1 - d0) / max;
-                }
-                if let Some(inks) = inks.as_mut().or(plates.as_mut().map(|p| &mut p.amounts)) {
-                    inks.extend(comps.iter().copied().map(ink_amount));
-                }
-                let rgb = match (&space, raw.as_slice()) {
-                    (Space::Gray, [v]) if bpc == 8 && decode == [0.0, 1.0] => [*v as u8; 3],
-                    (Space::Rgb, [r, g, b]) if bpc == 8 && decode == [0.0, 1.0, 0.0, 1.0, 0.0, 1.0] => [*r as u8, *g as u8, *b as u8],
-                    _ => match cache.get(&raw) {
-                        Some(c) => *c,
-                        None => {
-                            let color = self.sample_color(&space, &comps)?;
-                            *held -= self.drop_unmixed(&mut plates, color, &comps);
-                            let c = shown_sample(&space, color);
-                            if cache.len() < MAX_TINTS {
-                                cache.insert(raw.clone(), c);
-                            }
-                            c
-                        }
-                    },
-                };
-                rgba.extend([rgb[0], rgb[1], rgb[2], if masked { 0 } else { 255 }]);
+                let [r, g, b] = self.shown_pixel(&mut colors, &raw, held)?;
+                rgba.extend([r, g, b, if masked { 0 } else { 255 }]);
             }
         }
-        self.warn_of_lost_inks(&space, &plates);
+        self.warn_of_lost_inks(&colors.space, &colors.plates);
+        let ink = if colors.one_ink { Some(self.paint_of(&colors.space, &[1.0])?) } else { None };
+        let ImageColors { space, inks, plates, .. } = colors;
         // The pixels are the image's from here: they still count.
         *held = plane_bytes;
         // The reduced samples cover the image's area: image space scaled to them.
@@ -1457,6 +1427,8 @@ impl Interp<'_> {
             rgba,
             inks,
             plates,
+            ink,
+            mode: space.mode(),
             paint,
             matrix,
             reduced,
@@ -1465,6 +1437,57 @@ impl Interp<'_> {
             interpolate,
             mask_interpolate: interpolate,
         }))
+    }
+
+    /// Make room in `colors` for the ink amounts of an image of `w` × `h` pixels in CMYK or in a DeviceN
+    /// space over it ([`Self::plates_of`]), counted in `held`.
+    fn keep_inks(&mut self, colors: &mut ImageColors, (w, h): (usize, usize), held: &mut usize) -> Res {
+        if matches!(*colors.space, Space::Cmyk) {
+            let bytes = w * h * 4;
+            if self.alloc(bytes).is_ok() {
+                *held += bytes;
+                colors.inks = Some(Vec::with_capacity(bytes));
+            } else {
+                self.out.warn(LOST_CMYK);
+            }
+        }
+        colors.plates = self.plates_of(&colors.space, w as u32, h as u32)?;
+        *held += colors.plates.as_ref().map_or(0, Plates::bytes);
+        Ok(())
+    }
+
+    /// What a pixel whose samples are `raw` shows, in RGB. Its ink amounts join those `colors` keeps.
+    /// Plates that the colors don't agree with are dropped, and no longer counted in `held`.
+    fn shown_pixel(&mut self, colors: &mut ImageColors, raw: &[u32], held: &mut usize) -> Res<[u8; 3]> {
+        if colors.as_stored {
+            return Ok(match *raw {
+                [r, g, b] => [r as u8, g as u8, b as u8],
+                _ => [raw.first().copied().unwrap_or(0) as u8; 3],
+            });
+        }
+        let known = colors.shown.get(raw).copied();
+        if let Some(shown) = known.filter(|_| !colors.keeps_amounts()) {
+            return Ok(shown);
+        }
+        colors.read(raw)?;
+        if let Some(tones) = &mut colors.tones {
+            self.tone(tones, &colors.space, &mut colors.comps);
+        }
+        colors.add_amounts();
+        if let Some(shown) = known {
+            return Ok(shown);
+        }
+        let shown = if colors.one_ink {
+            [255 - ink_amount(colors.comps.first().copied().unwrap_or(0.0)); 3]
+        } else {
+            let color = self.sample_color(&colors.space, &colors.comps)?;
+            *held -= self.drop_unmixed(&mut colors.plates, color, &colors.comps);
+            shown_sample(color, colors.inks.is_some())
+        };
+        if colors.shown.len() < MAX_TINTS {
+            colors.shown.insert(raw.to_vec(), shown);
+        }
+        Ok(shown)
     }
 
     /// One pixel's color in `space`.
@@ -1660,15 +1683,35 @@ impl Interp<'_> {
         blob
     }
 
+    /// The `w` × `h` CMYK image of the ink amounts `inks`. When it can't be made, the amounts no longer count
+    /// and a warning says that the image loses its inks.
+    fn cmyk_image(&mut self, inks: Vec<u8>, w: u32, h: u32) -> Option<ImageBlob> {
+        let bytes = inks.len();
+        let blob = Inks::new(w, h, inks).and_then(|i| i.into_cmyk_tiff(None, None));
+        if blob.is_none() {
+            self.unalloc(bytes);
+            self.out.warn(LOST_CMYK);
+        }
+        blob
+    }
+
     /// Place decoded pixels in user space (its unit square through the image matrix).
     fn place_image(&mut self, mut img: Pixels) -> Res {
         let m = img.matrix;
-        let xf = (!self.g.null && m.determinant().abs() >= 1e-12).then(|| self.xf() * m.inverse());
+        // The ink None paints nothing (PLRM 3rd ed., §4.8.4).
+        let paints = !self.g.null && !matches!(img.ink, Some(Paint::None));
+        let xf = (paints && m.determinant().abs() >= 1e-12).then(|| self.xf() * m.inverse());
         let Some(xf) = xf.filter(|xf| xf.as_coeffs().iter().all(|v| v.is_finite()) && xf.determinant().abs() >= 1e-12) else {
             let mask_bytes = img.fine_mask.as_ref().map_or(0, |(alpha, _, _)| alpha.len());
             self.unalloc(img.bytes() + mask_bytes);
             return Ok(());
         };
+        let (shows, colors) = (img.shows(), img.colors());
+        let square = Rect::new(0.0, 0.0, f64::from(img.w), f64::from(img.h));
+        // An image mask is noted where it paints, below.
+        if shows && img.paint.is_none() {
+            self.note_image(xf.transform_rect_bbox(square))?;
+        }
         // A coarse image is drawn with hard pixels, and so is its mask, each by its own samples
         // and `Interpolate`. A file VectorCraft wrote says `Interpolate false` for its pixelated
         // images, whatever their size, and nothing for the others.
@@ -1683,10 +1726,10 @@ impl Interp<'_> {
             }
         };
         let (pixelated, mask_pixelated) = (hard(img.interpolate, img.reduced), hard(img.mask_interpolate, img.mask_reduced));
-        // An image keeps its transparent pixels in itself, unless it has no room for them (CMYK and
-        // plates) or they are drawn otherwise than its colors: then they are its opacity mask, as a
-        // mask finer than the image is.
-        let apart = img.inks.is_some() || img.plates.is_some() || pixelated != mask_pixelated;
+        // An image keeps its transparent pixels in itself, unless it has no room for them (CMYK, plates
+        // and the gray of one ink) or they are drawn otherwise than its colors: then they are its opacity
+        // mask, as a mask finer than the image is.
+        let apart = img.inks.is_some() || img.plates.is_some() || img.ink.is_some() || pixelated != mask_pixelated;
         let alpha = img.fine_mask.take().or_else(|| apart.then(|| (alpha_of(&img.rgba), img.w, img.h)));
         let mask = alpha.and_then(|(alpha, w, h)| {
             let grid = Affine::scale_non_uniform(f64::from(img.w) / f64::from(w), f64::from(img.h) / f64::from(h));
@@ -1694,13 +1737,25 @@ impl Interp<'_> {
         });
         // CMYK samples keep their ink amounts as a CMYK TIFF, as the PDF importer keeps an 8- or
         // 16-bit CMYK image's samples.
-        if let Some(blob) = img.inks.and_then(|i| Inks::new(img.w, img.h, i)).and_then(|i| i.into_cmyk_tiff(None, None)) {
-            return self.add_image(blob, img.w, img.h, xf, mask, pixelated);
+        if let Some(blob) = img.inks.and_then(|inks| self.cmyk_image(inks, img.w, img.h)) {
+            let image = self.image_node(blob, img.w, img.h, xf, pixelated);
+            return self.add_image(image, mask, colors);
         }
         // Samples in a DeviceN space keep a plate per ink, as in PDF import, and its spot inks are
         // swatches.
         if let Some(blob) = img.plates.and_then(|plates| self.plate_image(plates, img.w, img.h)) {
-            return self.add_image(blob, img.w, img.h, xf, mask, pixelated);
+            let image = self.image_node(blob, img.w, img.h, xf, pixelated);
+            return self.add_image(image, mask, colors);
+        }
+        // Tints of one ink are a grayscale image colorized by the ink, as in PDF import: the color and
+        // the swatch of a spot ink stay, and the pixels without ink are paper.
+        if let Some(ink) = img.ink {
+            let Some(png) = gray_png(img.w, img.h, img.rgba.iter().step_by(4).copied().collect()) else {
+                self.out.warn(IMAGE_UNREAD);
+                return Ok(());
+            };
+            let image = self.image_node(ImageBlob::new("image/png", png), img.w, img.h, xf, pixelated);
+            return self.add_colorized_image(image.with_mask(mask.map(Box::new)), ink, true, colors);
         }
         if let Some(paint) = img.paint {
             // What it paints with a gradient or a pattern is its area, seen through the mask: all of
@@ -1709,11 +1764,11 @@ impl Interp<'_> {
             if paint.is_none() && self.g.mesh.is_none() {
                 return Ok(());
             }
-            let area = xf * kurbo::Rect::new(0.0, 0.0, f64::from(img.w), f64::from(img.h)).to_path(0.1);
+            let area = xf * square.to_path(0.1);
             if !solid && img.rgba.iter().all(|v| *v == 0) {
                 return self.fill_area(paint, area, None);
             }
-            if !solid && img.rgba.iter().all(|v| *v == 255) {
+            if !solid && !shows {
                 return Ok(());
             }
             let Some(png) = gray_png(img.w, img.h, img.rgba) else {
@@ -1730,10 +1785,11 @@ impl Interp<'_> {
                 art.extras_mut().colorize = Some(Box::new(Paint::solid(Color::WHITE)));
                 return self.fill_area(paint, area, Some(OpacityMask::new(art, true)));
             }
-            // Not counted toward the document's color mode, as the PDF reader doesn't count
-            // images: an image mask alone leaves it as the program's other art makes it.
-            let overprint = self.g.overprint;
-            return self.add_colorized_image(ImageBlob::new("image/png", png), (img.w, img.h), xf, paint, overprint, pixelated);
+            if shows {
+                self.note_art(xf.transform_rect_bbox(square))?;
+            }
+            let image = self.image_node(ImageBlob::new("image/png", png), img.w, img.h, xf, pixelated);
+            return self.add_colorized_image(image, paint, false, colors);
         }
         if mask.is_some() {
             for a in img.rgba.iter_mut().skip(3).step_by(4) {
@@ -1749,28 +1805,27 @@ impl Interp<'_> {
             self.out.warn(IMAGE_UNREAD);
             return Ok(());
         };
-        self.add_image(ImageBlob::new("image/png", png), img.w, img.h, xf, mask, pixelated)
+        let image = self.image_node(ImageBlob::new("image/png", png), img.w, img.h, xf, pixelated);
+        self.add_image(image, mask, colors)
     }
 
-    /// Add image `blob` (`w` × `h` pixels, mapped into user space by `xf`) with `mask` as its
-    /// opacity mask, drawn with hard pixels when `pixelated`.
-    fn add_image(&mut self, blob: ImageBlob, w: u32, h: u32, xf: Affine, mask: Option<OpacityMask>, pixelated: bool) -> Res {
-        let node = self.image_node(blob, w, h, xf, pixelated).with_mask(mask.map(Box::new));
+    /// Add the image `image`, in the colors `colors`, with `mask` as its opacity mask.
+    fn add_image(&mut self, image: Node, mask: Option<OpacityMask>, colors: ColorCounts) -> Res {
         let clips = self.g.clips.clone();
-        self.out.push(node, &clips);
+        self.out.push_colored(image.with_mask(mask.map(Box::new)), &clips, colors);
         Ok(())
     }
 
-    /// Add grayscale image `blob` (`w` × `h` pixels, mapped into user space by `xf`) colorized by
-    /// `paint`, which overprints when `overprint` is on, drawn with hard pixels when `pixelated`.
-    fn add_colorized_image(&mut self, blob: ImageBlob, (w, h): (u32, u32), xf: Affine, paint: Paint, overprint: bool, pixelated: bool) -> Res {
+    /// Add the grayscale image `image`, in the colors `colors`, colorized by `paint`, which overprints when
+    /// the graphics state says so. Its white pixels are paper when it is `opaque`, else clear.
+    fn add_colorized_image(&mut self, mut image: Node, paint: Paint, opaque: bool, colors: ColorCounts) -> Res {
         let bytes = paint_bytes(&paint);
         self.keep(bytes)?;
-        let mut node = self.image_node(blob, w, h, xf, pixelated);
-        node.extras_mut().colorize = Some(Box::new(paint));
-        node.extras_mut().colorize_overprint = overprint;
+        image.extras_mut().colorize = Some(Box::new(paint));
+        image.extras_mut().colorize_opaque = opaque;
+        image.extras_mut().colorize_overprint = self.g.overprint;
         let clips = self.g.clips.clone();
-        if self.out.push(node, &clips).is_none() {
+        if self.out.push_colored(image, &clips, colors).is_none() {
             self.unalloc(bytes);
         }
         Ok(())
@@ -1817,16 +1872,14 @@ pub(crate) fn coarse(xf: Affine) -> bool {
     wide(a.hypot(b)) && wide(c.hypot(d))
 }
 
-/// The display RGB of an image's `color` in `space`: what a fill in the color shows. The inks of an
-/// ink's or a palette's color are noted ([`cmyk_source`]), as the pixels keep only the RGB.
-fn shown_sample(space: &Space, color: Color) -> [u8; 3] {
-    match (space, color) {
-        (Space::Gray | Space::Rgb | Space::Cmyk, _) => {}
-        (_, Color::Cmyk { c, m, y, k }) => {
-            let shown = cmyk_source(None).cmyk_to_srgb([c, m, y, k], false);
-            return shown.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        }
-        _ => {}
+/// The display RGB of an image's `color`: what a fill in the color shows. The inks of a CMYK color are
+/// noted ([`cmyk_source`]) unless the image `keeps` them in CMYK, as the pixels have only the RGB.
+fn shown_sample(color: Color, keeps: bool) -> [u8; 3] {
+    if let Color::Cmyk { c, m, y, k } = color
+        && !keeps
+    {
+        let shown = cmyk_source(None).cmyk_to_srgb([c, m, y, k], false);
+        return shown.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
     }
     let [r, g, b, _] = color.to_rgba8(1.0);
     [r, g, b]
