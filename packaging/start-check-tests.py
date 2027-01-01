@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -83,7 +85,7 @@ class StartCheck(unittest.TestCase):
         # The stand-in opens no window.
         for owner, name, value in (
             (start_check, "display", lambda folder, env: contextlib.nullcontext()),
-            (start_check.time, "sleep", lambda seconds: None),
+            (start_check, "time", SimpleNamespace(sleep=lambda seconds: None, monotonic=time.monotonic)),
         ):
             patcher = patch.object(owner, name, value)
             patcher.start()
