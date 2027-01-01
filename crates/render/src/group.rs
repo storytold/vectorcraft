@@ -556,7 +556,8 @@ impl Renderer {
     }
 
     /// Close the layer that [`Self::push_clipped_layer`] or [`Self::push_blur_layer`] opened and push the clip paths it
-    /// took again. `ctx` keeps its transform and its fill rule.
+    /// took again. `ctx` keeps its transform and its fill rule. A context drops the strips of a clip path when the path
+    /// is taken off, so each path is prepared again from its whole outline, as for a fill.
     pub(crate) fn pop_clipped_layer(&mut self, ctx: &mut RenderContext, mut taken: TakenClips) {
         ctx.pop_layer();
         if taken.0.is_empty() {
