@@ -2093,6 +2093,223 @@ fn an_object_made_of_the_clipping_path_and_clipped_art_releases_the_clip() {
     }
 }
 
+/// When a Live Paint clipping path takes in outside art, the clip is released and the added art and
+/// the other art of the clip show. Merge and moves into the group or its sources release the clip.
+/// A path drawn in the group or moved within it keeps the clip.
+#[test]
+fn a_live_paint_clipping_path_that_takes_in_other_art_releases_the_clip() {
+    use vectorcraft_tools::builder::sources;
+
+    for (in_layer, from_outside) in [(false, false), (false, true), (true, false)] {
+        let what = format!("clipping layer: {in_layer}, art from outside the clip: {from_outside}");
+        let mut s = session();
+        let rect = |s: &mut Session, x: i32, y: i32, width: i32, height: i32| {
+            id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap())
+        };
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let (added, art, mask) = (rect(&mut s, 60, 0, 40, 20), rect(&mut s, 0, 0, 40, 100), rect(&mut s, 20, 40, 40, 40));
+        let clip = if in_layer {
+            s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
+            layer
+        } else {
+            let clipped = [added, art, mask];
+            select(&mut s, &clipped[usize::from(from_outside)..]);
+            id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap())
+        };
+        select(&mut s, &[mask]);
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        let paint = id_of(&s.execute("livePaint.make", &json!({})).unwrap());
+        assert!(!opaque(&render(&s), 10, 10), "{what}: the art is clipped at first");
+
+        s.execute("object.isolate", &json!({"id": paint.0})).unwrap();
+        rect(&mut s, 30, 50, 10, 10);
+        s.execute("object.exitIsolation", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, clip), Some(paint), "{what}: the drawn path joins the clipping path");
+
+        let src = sources(s.doc().unwrap().doc.node(paint).unwrap()).unwrap().id;
+        for (command, params) in [
+            ("livePaint.merge", json!({"ids": [added.0, paint.0]})),
+            ("layer.move", json!({"ids": [added.0], "target": paint.0})),
+            ("layer.move", json!({"ids": [added.0], "target": paint.0, "copy": true})),
+            ("node.move", json!({"id": added.0, "parent": paint.0})),
+            ("layer.move", json!({"ids": [added.0], "target": src.0})),
+            ("node.move", json!({"id": added.0, "parent": src.0})),
+        ] {
+            let what = format!("{what}, {command} {params}");
+            s.execute(command, &params).unwrap();
+            let d = &s.doc().unwrap().doc;
+            assert!(!d.node(clip).unwrap().clips(), "{what}");
+            assert!(!d.node(paint).unwrap().is_clipping_path(), "{what}");
+            let shown = render(&s);
+            // The added art, the other art of the clip, and the group's own face.
+            for (x, y) in [(80, 10), (10, 10), (50, 60)] {
+                assert!(opaque(&shown, x, y), "{what}: ({x}, {y})");
+            }
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(clips_by(&s, clip), Some(paint), "{what}: undo");
+        }
+
+        s.execute("object.isolate", &json!({"id": paint.0})).unwrap();
+        let drawn = rect(&mut s, 45, 50, 10, 10);
+        assert_eq!(s.doc().unwrap().doc.parent_of(drawn), Some(paint), "{what}");
+        s.execute("node.move", &json!({"id": drawn.0, "parent": src.0})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let src = sources(d.node(paint).unwrap()).unwrap().id;
+        assert_eq!(d.parent_of(drawn), Some(src), "{what}: the drawn path moved into the sources");
+        assert_eq!(clips_by(&s, clip), Some(paint), "{what}: the move within the group keeps the clip");
+    }
+}
+
+/// A Live Paint clipping path holds another Live Paint group among its paths. Art from outside that goes into the paths
+/// of the inner group releases the clip, and it shows. A path of the outer group that goes there keeps the clip.
+#[test]
+fn moving_art_into_nested_live_paint_releases_the_outer_clip_only_from_outside() {
+    use vectorcraft_tools::builder::sources;
+
+    let mut s = session();
+    let rect = |s: &mut Session, x: i32, y: i32, width: i32, height: i32| {
+        id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap())
+    };
+    let live = |s: &mut Session, path: NodeId| {
+        select(s, &[path]);
+        id_of(&s.execute("livePaint.make", &json!({})).unwrap())
+    };
+    let source_group = |s: &Session, group: NodeId| sources(s.doc().unwrap().doc.node(group).unwrap()).unwrap().id;
+    let art = rect(&mut s, 0, 0, 60, 100);
+    let outside = rect(&mut s, 75, 5, 20, 20);
+    let within = rect(&mut s, 20, 40, 20, 40);
+    let outer = live(&mut s, within);
+    let inner_path = rect(&mut s, 40, 40, 20, 40);
+    let inner = live(&mut s, inner_path);
+    s.execute("layer.move", &json!({"ids": [inner.0], "target": within.0, "place": "above"})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(inner), Some(source_group(&s, outer)));
+
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let clip = s
+        .edit("Set Up Clip", |d, _| {
+            let art = d.remove(art)?;
+            let mut mask = d.remove(outer)?;
+            Arc::make_mut(&mut mask).set_clipping_path(true);
+            let mut group = Node::group(d.alloc_id(), vec![art, mask]);
+            group.set_clips(true);
+            Ok(d.insert(Some(layer), 0, group)?)
+        })
+        .unwrap();
+    assert_eq!(clips_by(&s, clip), Some(outer));
+    assert!(!opaque(&render(&s), 10, 10));
+
+    let move_into_inner = |s: &mut Session, path: NodeId| {
+        let target = source_group(s, inner);
+        s.execute("node.move", &json!({"id": path.0, "parent": target.0})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.parent_of(path), Some(source_group(s, inner)));
+    };
+    move_into_inner(&mut s, within);
+    assert_eq!(clips_by(&s, clip), Some(outer));
+    assert!(!opaque(&render(&s), 10, 10));
+
+    move_into_inner(&mut s, outside);
+    assert_eq!(clips_by(&s, clip), None);
+    let shown = render(&s);
+    assert!(opaque(&shown, 10, 10), "the clip's art shows");
+    assert!(opaque(&shown, 85, 15), "the added art shows");
+}
+
+/// Two Live Paint groups, the inner one in a clip group among the paths of the outer one, are both clipping paths. Art
+/// that goes into the paths of the inner group releases both clips, and the outer group gets faces of the whole path
+/// that the inner clip cut.
+#[test]
+fn moving_art_into_nested_live_paint_releases_both_clips_before_rebuilding() {
+    use craft_geom::Point;
+    use vectorcraft_tools::builder::{face_at, sources};
+
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let rect = |s: &mut Session, x: i32, y: i32, width: i32, height: i32| {
+        id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap())
+    };
+    let live = |s: &mut Session, root: NodeId| {
+        select(s, &[root]);
+        id_of(&s.execute("livePaint.make", &json!({})).unwrap())
+    };
+    let clip = |s: &mut Session, art: NodeId, mask: NodeId| {
+        s.edit("Set Up Clip", |d, _| {
+            let art = d.remove(art)?;
+            let mut mask = d.remove(mask)?;
+            Arc::make_mut(&mut mask).set_clipping_path(true);
+            let mut group = Node::group(d.alloc_id(), vec![art, mask]);
+            group.set_clips(true);
+            Ok(d.insert(Some(layer), 0, group)?)
+        })
+        .unwrap()
+    };
+    let clipped = rect(&mut s, 0, 0, 55, 60);
+    let inner_path = rect(&mut s, 20, 20, 20, 20);
+    let inner = live(&mut s, inner_path);
+    let inner_clip = clip(&mut s, clipped, inner);
+    let outer = live(&mut s, inner_clip);
+    let other = rect(&mut s, 70, 50, 20, 30);
+    let outer_clip = clip(&mut s, other, outer);
+    let incoming = rect(&mut s, 70, 5, 20, 20);
+
+    assert_eq!((clips_by(&s, inner_clip), clips_by(&s, outer_clip)), (Some(inner), Some(outer)));
+    let probes = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let outer = d.node(outer).unwrap();
+        [Point::new(10.0, 10.0), Point::new(30.0, 30.0)].map(|p| face_at(outer, p).is_some())
+    };
+    assert_eq!(probes(&s), [false, true]);
+    assert!(!opaque(&render(&s), 80, 65));
+    let source = sources(s.doc().unwrap().doc.node(inner).unwrap()).unwrap().id;
+    s.execute("node.move", &json!({"id": incoming.0, "parent": source.0})).unwrap();
+    assert_eq!((clips_by(&s, inner_clip), clips_by(&s, outer_clip)), (None, None));
+    assert_eq!(probes(&s), [true, true]);
+    assert!(opaque(&render(&s), 80, 65), "the outer clip's other art shows");
+}
+
+/// Live Paint takes the outline of a clipping path that is a path. A group made of that path alone clips in its place. A
+/// group made of it and other art, and one that it goes into, get its face, and the clip is released.
+#[test]
+fn live_paint_takes_the_outline_of_a_path_that_clips() {
+    use vectorcraft_tools::builder::{faces, is_live_paint, sources};
+
+    let mut s = session();
+    let rect = |s: &mut Session, x: i32, y: i32, width: i32, height: i32| {
+        id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap())
+    };
+    let (outside, art, mask) = (rect(&mut s, 80, 0, 10, 10), rect(&mut s, 0, 0, 40, 100), rect(&mut s, 20, 40, 40, 40));
+    let inner = id_of(&s.execute("object.group", &json!({"ids": [outside.0]})).unwrap());
+    let live = id_of(&s.execute("livePaint.make", &json!({"ids": [inner.0]})).unwrap());
+    let src = sources(s.doc().unwrap().doc.node(live).unwrap()).unwrap().id;
+    select(&mut s, &[art, mask]);
+    let clip = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [mask.0], "color": "#000000"})).unwrap();
+    for (command, params, made, clips) in [
+        ("livePaint.make", json!({"ids": [mask.0]}), 1, true),
+        ("livePaint.fill", json!({"ids": [mask.0], "point": [50, 60], "color": "#ff0000"}), 1, true),
+        // The art beside the mask, the mask beside the art, and where they overlap.
+        ("livePaint.make", json!({"ids": [art.0, mask.0]}), 3, false),
+        ("livePaint.merge", json!({"ids": [live.0, mask.0]}), 2, false),
+        ("layer.move", json!({"ids": [mask.0], "target": live.0}), 2, false),
+        ("node.move", json!({"id": mask.0, "parent": live.0}), 2, false),
+        ("node.move", json!({"id": mask.0, "parent": src.0}), 2, false),
+        ("node.move", json!({"id": mask.0, "parent": inner.0}), 2, false),
+    ] {
+        let what = format!("{command} {params}");
+        s.execute(command, &params).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let around = d.ancestry(mask).unwrap();
+        let group = around.iter().filter_map(|id| d.node(*id)).find(|n| is_live_paint(n)).expect("the mask is among a group's paths");
+        assert_eq!(faces(group).len(), made, "{what}");
+        assert_eq!(clips_by(&s, clip), clips.then_some(group.id), "{what}");
+        let shown = render(&s);
+        assert_eq!(opaque(&shown, 10, 10), !clips, "{what}: the art outside the mask");
+        // Only the mask's own face is there, which a released clip shows.
+        assert!(clips || opaque(&shown, 50, 60), "{what}: the mask's face");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, clip), Some(mask), "{what}: undo");
+    }
+}
+
 #[test]
 fn pathfinder_unite_preserves_the_replaced_mask() {
     check_mask_conversion("object.pathfinder.unite", json!({}));

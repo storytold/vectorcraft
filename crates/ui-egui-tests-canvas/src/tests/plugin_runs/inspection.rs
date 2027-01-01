@@ -41,6 +41,7 @@ fn two_runs_are_inspected_separately(app: &mut VectorcraftApp, fake: &Fake, id: 
         assert_eq!(run["hidden"], false);
         assert_eq!(run["cancelRequested"], false);
         assert_eq!(run["holdsDocuments"], false);
+        assert_eq!(run["waitsForFonts"], false);
     }
     fake.worker(0).inbox.borrow_mut().push(&FromWorker::Progress { done: 1, total: 4 }.encode());
     plugin_runs::poll(app);
