@@ -161,19 +161,31 @@ fn printed_patterns<'a>(n: &'a Node, runs: &[&'a TextRun]) -> Vec<&'a str> {
     out
 }
 
-/// Whether `n` is a path, compound path, image or mesh without type in it or in anything it draws with:
-/// an opacity mask, a brush, a pattern, or a symbol on a 3D effect.
-fn draws_shapes_alone(n: &Node) -> bool {
+/// Whether `n` and everything in it are paths, images and meshes, without type in them or in anything they
+/// draw with: an opacity mask, a brush, a pattern, or a symbol on a 3D effect. `in_blend`: a fill or stroke
+/// that does not draw counts too, because a step of a blend can show it. `combined`: also without a clipping
+/// path, compound shape or Pathfinder effect that can be too complex to combine.
+fn draws_shapes_alone(n: &Node, combined: bool, in_blend: bool) -> bool {
     let children = match &n.kind {
-        NodeKind::Path { .. } | NodeKind::Image(_) | NodeKind::Mesh(_) => &[],
-        NodeKind::Compound { children, .. } => children.as_slice(),
-        _ => return false,
+        NodeKind::Path { .. } | NodeKind::Image(_) | NodeKind::Mesh(_) | NodeKind::RulerGuide { .. } => &[],
+        NodeKind::Layer { children, .. }
+        | NodeKind::Group { children, .. }
+        | NodeKind::Compound { children, .. }
+        | NodeKind::Blend { children, .. }
+        | NodeKind::Envelope { content: children, .. }
+        | NodeKind::Intertwine { children } => children.as_slice(),
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::Repeat(_) | NodeKind::PlacedDocument(_) => return false,
     };
+    let clips_by_art = || n.clips() && n.clipping_path().is_some_and(|c| c.holds_clip_overlap() || vectorcraft_doc::live::subtree_has_live(c));
+    let in_blend = in_blend || matches!(n.kind, NodeKind::Blend { .. });
+    let names_art = |i: &AppearanceItem| pattern_name(i.paint()).is_some() || matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
     n.extras().mask.is_none()
         && !vectorcraft_brush::has_brush(n)
         && printed_patterns(n, &[]).is_empty()
+        && !(in_blend && n.appearance.items.iter().any(names_art))
         && vectorcraft_render::effects::graphic_symbols(n).is_empty()
-        && children.iter().all(|c| draws_shapes_alone(c))
+        && !(combined && (cuts_members(n) || clips_by_art()))
+        && children.iter().all(|c| draws_shapes_alone(c, combined, in_blend))
 }
 
 /// The patterns that paint the frame or path of type `n` when it prints.
@@ -1554,13 +1566,14 @@ impl<'a> Printed<'a> {
     /// A walk of `layers` using the resources of `d`.
     fn for_layers(d: &'a Document, layers: &'a [Arc<Node>]) -> Self {
         let boxes = d.symbol_boxes();
+        let brushes = vectorcraft_brush::BrushLookup::of(&boxes);
         Self {
             d,
             layers,
             boxes,
             measured: std::cell::OnceCell::new(),
             paints_around: false,
-            brushes: Rc::default(),
+            brushes,
             own: true,
             fonts: BTreeSet::new(),
             overflow: BTreeSet::new(),
@@ -1738,7 +1751,16 @@ impl<'a> Printed<'a> {
         if self.omit_non_printing && !in_image && matches!(n.kind, NodeKind::Layer { printable: false, .. }) {
             return;
         }
-        if self.looks_for_type_alone() && draws_shapes_alone(n) {
+        // A container is looked through only where it would be measured next, which reads all of it too.
+        let looked_through = match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_) => true,
+            NodeKind::Layer { clip, .. } | NodeKind::Group { clip, .. } => {
+                let paints = vectorcraft_render::effects::has_container_appearance(n);
+                (*clip || areas.is_some()) && (paints || *clip && !self.unclipped)
+            }
+            _ => areas.is_some(),
+        };
+        if looked_through && self.looks_for_type_alone() && draws_shapes_alone(n, self.uncombined.is_some(), false) {
             return;
         }
         let painting = self.painting;
@@ -2254,10 +2276,11 @@ impl<'a> Printed<'a> {
         if self.unbrushed || self.region_only || !(self.own || self.placed) || !(affected || file.is_some()) {
             return;
         }
-        // A file is read, and art made, only where it shows.
+        // A file is read, and art made, only where it shows. Other objects are measured only with a brush in them.
         let brushed = || vectorcraft_render::can_hold_brush(&self.boxes.unmeasured(), n);
-        let shape = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_));
-        if (shape && !brushed()) || !self.written_bounds(n).is_some_and(|bounds| areas.meets(bounds)) || (!shape && !brushed()) {
+        let mut in_files = false;
+        n.walk(&mut |c| in_files |= matches!(c.kind, NodeKind::PlacedDocument(_)));
+        if (!in_files && !brushed()) || !self.written_bounds(n).is_some_and(|bounds| areas.meets(bounds)) || (in_files && !brushed()) {
             return;
         }
         if let Some(p) = file {
@@ -5397,6 +5420,35 @@ mod tests {
             walk.trace_options = Some(&opts);
             walk.children(std::slice::from_ref(&trace), Some(&sheet));
             assert_eq!(walk.fallbacks.unwrap().images.len(), expected, "{page:?}");
+        }
+    }
+
+    /// The steps of a blend can show a pattern that neither key shows: that of a hidden key's fill at 0%
+    /// opacity, next to a key with a plain fill.
+    #[test]
+    fn printed_fonts_hold_the_type_in_a_pattern_that_only_the_steps_of_a_blend_show() {
+        let mut doc = Document::new(100.0, 80.0);
+        let style = CharStyle { font_family: "Tile Font".into(), ..Default::default() };
+        let text = TextObject::point(craft_geom::Point::new(0.0, 10.0), "x", style);
+        let tile = Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text))));
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Letters", vec![tile]));
+        let mut key = |x: f64, paint: Paint, opacity: f32| {
+            let mut appearance = vectorcraft_doc::Appearance::basic(paint, Paint::None, 0.0);
+            appearance.fill_mut().unwrap().opacity = opacity;
+            Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), appearance)
+        };
+        let mut hidden = key(0.0, Paint::Pattern { pattern: "Letters".into(), xf: Default::default() }, 0.0);
+        hidden.visible = false;
+        let shown = key(60.0, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
+        let keys = vec![Arc::new(hidden), Arc::new(shown)];
+        let blend = Arc::new(Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) }));
+        let pages = [Rect::new(0.0, 0.0, 100.0, 80.0)];
+        for areas in [None, Some(&PrintAreas::Sheet(&pages))] {
+            let mut walk = Printed::new(&doc);
+            walk.children(std::slice::from_ref(&blend), areas);
+            let families: Vec<String> = walk.fonts.into_iter().map(|(family, ..)| family).collect();
+            assert_eq!(families, ["Tile Font"]);
         }
     }
 

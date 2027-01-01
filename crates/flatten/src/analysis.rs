@@ -841,10 +841,24 @@ impl Scratch {
         if inks == InkNotes::default() {
             return;
         }
-        if output.is_none_or(|o| !OutlineOutput { regions: self.note_regions.as_deref(), ..o }.misses_with_masks(&self.doc, n)) {
+        if self.shows_on_note_regions(n, output) {
             note_inks(inks);
         } else {
             self.inks_elsewhere = true;
+        }
+    }
+
+    /// Whether `n` shows on [`Self::note_regions`] through its clipping masks.
+    fn shows_on_note_regions(&self, n: &Node, output: Option<OutlineOutput<'_>>) -> bool {
+        output.is_none_or(|o| !OutlineOutput { regions: self.note_regions.as_deref(), ..o }.misses_with_masks(&self.doc, n))
+    }
+
+    /// Count an effect left incomplete in `art`, the brush art made of the strokes of `n`, when `n` shows in
+    /// the output. Art that is only looked at is drawn by its writer, which counts it, and art that is set
+    /// apart, such as a pattern tile that nothing paints with, cannot show.
+    fn note_brush_effects(&self, n: &Node, output: Option<OutlineOutput<'_>>, art: &Node) {
+        if !self.inspecting && !self.apart && self.ancestor_opacity > 0.0 {
+            crate::outline::note_incomplete_brush_art(&self.doc, art, || self.shows_on_note_regions(n, output));
         }
     }
 
@@ -1326,6 +1340,7 @@ impl Scratch {
                         // A brush can paint a single piece that stands for the path itself: a symbol
                         // instance, type or live object, which needs converting like any other art.
                         Ok((Some(art), _)) if brushed => {
+                            self.note_brush_effects(n, output, &art);
                             let art = self.with_wrap_of(n, art);
                             let knockout = if art.is_container() { Knockout::Off } else { art.knockout };
                             return self.plain_in(&Node { knockout, ..art }, output);
@@ -5629,6 +5644,35 @@ mod tests {
                 assert_eq!(names, want, "in a symbol: {in_symbol}, disabled: {disabled}");
             }
         }
+    }
+
+    /// A brushed stroke whose brush has an effect left incomplete counts for the warning of an export once it
+    /// becomes art that can show: not art that is only looked at, is set apart, as an unpainted pattern tile
+    /// is, or is at 0% opacity.
+    #[test]
+    fn an_incomplete_effect_in_brush_art_counts_in_art_that_can_show() {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+        let mut d = Document::new(100.0, 40.0);
+        let mut art = black_square(&mut d, Rect::new(0.0, 0.0, 5.0, 5.0));
+        let absent = Effect { id: "plugin.test.flatten.absent".into(), params: serde_json::json!({}), visible: true };
+        art.appearance.effects.push(absent);
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let mut n = black_square(&mut d, Rect::new(10.0, 10.0, 60.0, 30.0));
+        let mut look = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Stamps".into());
+        n.appearance = look.into();
+        let counted = |inspecting: bool, apart: bool, ancestor_opacity: f32| {
+            let mut sc = Scratch::new(d.clone(), Default::default());
+            (sc.inspecting, sc.apart, sc.ancestor_opacity) = (inspecting, apart, ancestor_opacity);
+            let before = effects::incomplete_brush_art();
+            sc.plain(&n);
+            effects::incomplete_brush_art() - before
+        };
+        assert_eq!(counted(false, false, 1.0), 1, "art that shows");
+        assert_eq!(counted(true, false, 1.0), 0, "art that is looked at");
+        assert_eq!(counted(false, true, 1.0), 0, "art set apart");
+        assert_eq!(counted(false, false, 0.0), 0, "art at 0% opacity");
     }
 
     /// Opacity masks do not change a clipping region, so in a clipping path they take nothing from the

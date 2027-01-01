@@ -15,6 +15,7 @@ use crate::{Services, VectorcraftApp, dialogs};
 
 pub(crate) mod export;
 mod open;
+pub(crate) mod own_file;
 mod read_only_save;
 pub(crate) mod save;
 
