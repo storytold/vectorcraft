@@ -782,20 +782,37 @@ fn in_the_way(doc: &Document, symbols: &SymbolBoxes, at: [Attachment; 2], ends: 
         });
     }
     let mut others = Vec::new();
-    doc.walk(|node| {
-        if node.children().is_none_or(|children| children.is_empty())
-            && doc.is_visible(node.id)
-            && !inside_an_end.contains(&node.id)
-            // What a Shaper Group does not show is not in the way.
-            && !crate::hit::shaper_hides_object(doc, node.id, None)
-            && let Some(r) = target_bounds(doc, node, symbols)
-            && r.width() > 0.0
-            && r.height() > 0.0
-        {
-            others.push(r);
-        }
-    });
+    for layer in &doc.layers {
+        walk_clipped(layer, None, &mut |node, clip| {
+            if node.children().is_none_or(|children| children.is_empty())
+                && doc.is_visible(node.id)
+                && !inside_an_end.contains(&node.id)
+                // What a Shaper Group does not show is not in the way.
+                && !crate::hit::shaper_hides_object(doc, node.id, None)
+                && let Some(r) = target_bounds(doc, node, symbols)
+                // Nor is what the clipping paths around the object hide.
+                && let r = clip.map_or(r, |clip| r.intersect(clip))
+                && r.width() > 0.0
+                && r.height() > 0.0
+            {
+                others.push(r);
+            }
+        });
+    }
     (own, others)
+}
+
+/// Visit `node` and what it holds, in paint order, each with the bounds the clipping paths around it leave to see:
+/// `clip`, cut to the bounds of the clipping path of each clip group and clipping layer on the way down.
+fn walk_clipped<'a>(node: &'a Node, clip: Option<Rect>, f: &mut impl FnMut(&'a Node, Option<Rect>)) {
+    f(node, clip);
+    let within = match node.clipping_path().and_then(|mask| mask.geometric_bounds()) {
+        Some(mask) => Some(clip.map_or(mask, |clip| clip.intersect(mask))),
+        None => clip,
+    };
+    for child in node.children().into_iter().flatten() {
+        walk_clipped(child, within, f);
+    }
 }
 
 /// The place of a text object that labels a connector: it stays at the same part of the route as the route
@@ -1349,6 +1366,25 @@ mod tests {
         // A hidden shape is not in the way.
         doc.node_mut(blocker).unwrap().visible = false;
         assert!(around(&doc, Route::Elbow).0.is_empty());
+    }
+
+    /// A shape that a clipping mask hides is not in the way; the part of it the mask shows is.
+    #[test]
+    fn an_elbow_goes_around_only_what_a_clipping_mask_shows() {
+        let mut doc = Document::new(1000.0, 1000.0);
+        let (a, b) = (insert_box(&mut doc, 100.0, 400.0), insert_box(&mut doc, 700.0, 400.0));
+        let (mask, blocker) = (insert_box(&mut doc, 400.0, 100.0), insert_box(&mut doc, 400.0, 400.0));
+        let group = doc.wrap(&[mask, blocker], |children| Node::new(NodeId(9000), NodeKind::Group { children, clip: true })).unwrap();
+        assert_eq!(doc.node(group).unwrap().clipping_path().map(|path| path.id), Some(mask));
+        let auto = |object| Some(Binding { object, port: Port::Auto });
+        let around = |doc: &Document| {
+            let symbols = doc.symbol_boxes();
+            let [from, to] = attach(doc, &symbols, [(auto(a), Point::ZERO), (auto(b), Point::ZERO)], true).map(Option::unwrap);
+            waypoints_around(doc, &symbols, Route::Elbow, from, to, [Some(a), Some(b)])
+        };
+        assert!(around(&doc).is_empty(), "the mask is away from the route and hides the shape between the ends");
+        doc.node_mut(group).unwrap().set_clips(false);
+        assert!(!around(&doc).is_empty(), "released, the shape is in the way again");
     }
 
     #[test]

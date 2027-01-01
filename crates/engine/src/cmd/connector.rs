@@ -143,11 +143,19 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(_) => Some(switch_or(p, "arrow", false, CREATE)?),
     };
+    let follows = like.is_some();
     let mut look = match like {
         Some((_, appearance, _)) => super::newart::NewArt::plain(appearance),
         None => {
             let stroke = if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() };
-            super::newart::NewArt::plain_stroke(&s.paint, stroke, s.paint.stroke_width.max(1.0))
+            let mut look = super::newart::NewArt::plain_stroke(&s.paint, stroke, s.paint.stroke_width.max(1.0));
+            // The dashes, caps and the rest of the stroke set with nothing selected are the new connector's too.
+            if let Some(stroke) = look.appearance.stroke_mut() {
+                let mut set = s.new_art_stroke();
+                (set.paint, set.width) = (stroke.paint.clone(), stroke.width);
+                *stroke = set;
+            }
+            look
         }
     };
     // The way around shapes is looked for once, here: after this the connector keeps the waypoints it was given.
@@ -166,7 +174,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         // A copied end arrowhead stays as it is unless `arrow` says otherwise, and `arrow` keeps its shape.
         match arrow {
             Some(false) => stroke.end_arrow = None,
-            // A connector that follows no other has no arrowhead unless `arrow` is true.
+            // A connector that follows no other has no end arrowhead unless `arrow` is true.
+            None if !follows => stroke.end_arrow = None,
             None => {}
             Some(true) if stroke.end_arrow.is_some() => {}
             Some(true) => stroke.end_arrow = Some(Arrowhead::Triangle),
@@ -2211,18 +2220,89 @@ mod tests {
         let name = session.execute("object.pattern.make", &json!({"edit": false})).unwrap()["name"].as_str().unwrap().to_string();
         let doc = &session.active().unwrap().doc;
         assert_eq!(texts(&doc.patterns.iter().find(|pattern| pattern.name == name).unwrap().art), 1, "the tile has the label");
+
+        // Art that replaces a pattern's, and the art a brush is made of, have the label too.
+        let square = session.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 40, "height": 40})).unwrap()["id"].clone();
+        let plain = session.execute("object.pattern.make", &json!({"ids": [square], "edit": false})).unwrap()["name"].as_str().unwrap().to_string();
+        session.execute("select.set", &json!({"ids": [wire.0]})).unwrap();
+        session.execute("object.pattern.replaceArt", &json!({"name": plain})).unwrap();
+        let doc = &session.active().unwrap().doc;
+        assert_eq!(texts(&doc.patterns.iter().find(|pattern| pattern.name == plain).unwrap().art), 1, "the replaced tile has the label");
+        let art = crate::cmd::brushsym::selection_art(&mut session, &json!({}), "brush.new").unwrap().unwrap();
+        assert_eq!(texts(&[Arc::new(art)]), 1, "the art of a brush has the label");
+    }
+
+    /// Export for Screens with a file for each selected object has the label in the file of its connector and
+    /// writes none for the label then. A label selected without its connector still gets its file.
+    #[test]
+    fn a_label_selected_with_its_connector_gets_no_file_of_its_own() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let (wire, label) = labeled_connector(&mut session);
+        let mut files = |ids: &[NodeId]| {
+            session.execute("select.set", &json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+            let written = session.execute("document.exportForScreens", &json!({"selection": "each", "formats": [{"format": "svg"}]})).unwrap();
+            written["files"].as_array().unwrap().len()
+        };
+        let (one, both, alone) = (files(&[wire]), files(&[wire, label]), files(&[label]));
+        assert!(one > 0);
+        assert_eq!(both, one, "the label adds no file to its connector's");
+        assert_eq!(alone, one, "alone, the label has its file");
+    }
+
+    /// Make Clipping Mask and Make Opacity Mask take the label of a connector with it, and the topmost selected
+    /// object is still the mask.
+    #[test]
+    fn a_label_is_clipped_and_masked_with_its_connector() {
+        for command in ["object.clippingMask.make", "transparency.makeOpacityMask"] {
+            let mut session = Session::new();
+            session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+            let (wire, label) = labeled_connector(&mut session);
+            let top = session.execute("shape.ellipse", &json!({"x": 20, "y": 0, "width": 200, "height": 80})).unwrap()["id"].as_u64().unwrap();
+            session.execute("select.set", &json!({"ids": [wire.0, top]})).unwrap();
+            session.execute(command, &json!({})).unwrap();
+            let doc = &session.active().unwrap().doc;
+            let holder = doc.parent_of(wire).and_then(|id| doc.node(id)).unwrap();
+            assert_eq!(doc.parent_of(label), Some(holder.id), "{command}: the label is where its connector is");
+            assert!(doc.node(label).unwrap().extras().connector_label.is_some(), "{command}: and still its label");
+            if command.starts_with("object") {
+                assert_eq!(holder.clipping_path().map(|path| path.id), Some(NodeId(top)), "the ellipse is the clipping path");
+            } else {
+                assert!(holder.extras().mask.is_some() && doc.node(NodeId(top)).is_none(), "the ellipse is the group's mask");
+            }
+        }
+    }
+
+    /// Dashes set in the Stroke panel with nothing selected are the next connector's, and it still has no arrowhead
+    /// unless one is asked for.
+    #[test]
+    fn a_stroke_set_with_nothing_selected_gives_the_next_connector_its_dashes() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let stroke = |session: &mut Session, y: i32| {
+            let id = session.execute("connector.create", &json!({"start": [20, y], "end": [200, y]})).unwrap()["id"].as_u64().unwrap();
+            session.active().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke().unwrap().clone()
+        };
+        let plain = stroke(&mut session, 20);
+        assert!(plain.dash.is_none());
+        session.execute("select.none", &json!({})).unwrap();
+        session.execute("stroke.set", &json!({"dash": [6, 3], "endArrow": serde_json::to_value(Arrowhead::Triangle).unwrap()})).unwrap();
+        let dashed = stroke(&mut session, 60);
+        assert!(dashed.dash.is_some(), "the dashes set after deselecting");
+        assert!(dashed.end_arrow.is_none(), "no arrowhead without `arrow`");
+        assert_eq!((&dashed.paint, dashed.width), (&plain.paint, plain.width), "the paint and weight as before");
     }
 
     /// The label lies directly above its connector after the connector is brought up past other art or sent to
     /// another layer.
     #[test]
     fn a_label_stays_directly_above_its_connector_when_the_connector_is_arranged() {
-        for command in ["object.arrange.bringToFront", "object.arrange.bringForward", "object.arrange.sendToCurrentLayer"] {
+        for command in ["object.arrange.bringToFront", "object.arrange.bringForward", "object.arrange.sendToCurrentLayer", "layer.collectInNew"] {
             let mut session = Session::new();
             session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
             let (wire, label) = labeled_connector(&mut session);
             let above = session.execute("shape.rectangle", &json!({"x": 100, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
-            if command.ends_with("Layer") {
+            if command.ends_with("CurrentLayer") {
                 session.execute("layer.new", &json!({"top": true})).unwrap();
             }
             session.execute("select.set", &json!({"ids": [wire.0]})).unwrap();
@@ -2232,7 +2312,9 @@ mod tests {
             let (mut next, at) = (place(wire), place(label));
             *next.last_mut().unwrap() += 1;
             assert_eq!(at, next, "{command}: the label is the object above its connector");
-            assert!(place(wire) > place(NodeId(above)), "{command}: the connector is above the rectangle");
+            if command.starts_with("object") {
+                assert!(place(wire) > place(NodeId(above)), "{command}: the connector is above the rectangle");
+            }
         }
     }
 

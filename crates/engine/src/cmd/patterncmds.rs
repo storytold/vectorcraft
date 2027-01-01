@@ -687,6 +687,8 @@ fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     super::variablecmds::settle_typing(s)?;
     let roots = readable_roots(s, p, C)?;
     let d = &s.doc()?.doc;
+    // A smart connector's label is in the tile with it.
+    let roots = super::connector::with_labels_read(d, &roots);
     let def = d.pattern(&name).ok_or_else(|| bad(C, format!("no pattern `{name}`")))?;
     let (src, flows_between_layers) = joined_objects(d, &roots);
     let (src, marked) = tile_and_art(src);

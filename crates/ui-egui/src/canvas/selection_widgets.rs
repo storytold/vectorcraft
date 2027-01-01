@@ -719,7 +719,8 @@ impl Drag {
     /// The drag a press at `p` begins on `widget`, none where the module refuses it (modifiers, a bounding-box
     /// handle) or the widget is the Shaper's, which only clicks.
     /// `own_tool`: the Smart Connector tool is chosen, which takes a plain press on an attached end itself.
-    fn hit(widget: Widget, cx: &ToolContext, p: Point, mods: Mods, own_tool: bool) -> Option<Self> {
+    /// `whole_shapes`: a dragged end of a connector attaches to a whole shape it is dropped inside.
+    fn hit(widget: Widget, cx: &ToolContext, p: Point, mods: Mods, own_tool: bool, whole_shapes: bool) -> Option<Self> {
         match widget {
             Widget::Mirror => mirror::MirrorDrag::hit(cx, p, mods).map(Drag::Mirror),
             Widget::Grid => repeat_grid::GridDrag::hit(cx, p, mods).map(Drag::Grid),
@@ -728,7 +729,9 @@ impl Drag {
             Widget::Trace => trace_split::SplitDrag::hit(cx, p, mods).map(Drag::Trace),
             Widget::Nine => vectorcraft_tools::nineslice::GuideDrag::hit(cx, &PointerEvent::new(PointerKind::Down, p.x, p.y)).map(Drag::Nine),
             Widget::Shaper => None,
-            Widget::Connector => connector_edit::ConnectorDrag::hit_with(cx, p, mods, own_tool).map(Drag::Connector),
+            Widget::Connector => {
+                connector_edit::ConnectorDrag::hit_with(cx, p, mods, own_tool).map(|drag| Drag::Connector(drag.whole_shapes(whole_shapes)))
+            }
         }
     }
 
@@ -792,13 +795,21 @@ pub(super) enum Gesture {
     Cancel,
 }
 
+/// Whether an end of a connector that is moved into a shape, away from its outline and ports, attaches to the whole
+/// shape: the Smart Connector tool's Attach to Whole Shapes option while that tool is chosen, and on with any other.
+fn attaches_to_whole_shapes(app: &VectorcraftApp) -> bool {
+    app.session.tool_id() != vectorcraft_tools::connector::ID
+        || app.session.tool_options().get("float").and_then(serde_json::Value::as_bool) != Some(false)
+}
+
 /// The actions `g` gives for the press on `widget` that `held` holds, which this updates.
 pub(super) fn plan(app: &mut VectorcraftApp, held: &mut Option<Held>, widget: Widget, g: Gesture, mods: Mods) -> Vec<Action> {
     let view = app.view_info();
     let own_tool = app.session.tool_id() == vectorcraft_tools::connector::ID;
+    let whole_shapes = attaches_to_whole_shapes(app);
     app.session.with_tool_context(view, |cx| match g {
         Gesture::Press(p) => {
-            *held = Drag::hit(widget, cx, p, mods, own_tool).map(|drag| Held { widget, drag, at: p });
+            *held = Drag::hit(widget, cx, p, mods, own_tool, whole_shapes).map(|drag| Held { widget, drag, at: p });
             vec![]
         }
         Gesture::Move(p) => held
@@ -851,13 +862,14 @@ pub(super) fn end_hidden(app: &mut VectorcraftApp, held: &mut Option<Held>, layo
 pub(super) fn handle_key(app: &mut VectorcraftApp, view: &CanvasView, index: u64, key: HandleKey) {
     use connector_edit::Part;
     let info = app.view_info();
+    let whole_shapes = attaches_to_whole_shapes(app);
     let keyed = app.session.with_tool_context(info, |cx| match key {
         HandleKey::Nudge(direction, shift, cmd) => {
             let by = view.unmap_vec(direction);
             let length = by.hypot();
             // Right and Up as the screen shows them, however the view is turned.
             let larger = direction.x - direction.y > 0.0;
-            (length > 0.0).then(|| connector_edit::nudge(cx, index, by / length, larger, Mods { shift, cmd, ..Mods::default() }))
+            (length > 0.0).then(|| connector_edit::nudge_with(cx, index, by / length, larger, Mods { shift, cmd, ..Mods::default() }, whole_shapes))
         }
         HandleKey::Activate => Some(connector_edit::activate(cx, index)),
         HandleKey::Delete => connector_edit::delete(cx, index),

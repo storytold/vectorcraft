@@ -477,6 +477,8 @@ fn symbol_art_roots(s: &Session, p: &Value, keep_art: bool, cmd: &str) -> Result
 pub(crate) fn selection_art(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Node>> {
     let roots = art_roots(s, p, cmd)?;
     let d = &s.doc()?.doc;
+    // A smart connector's label is in the art with it.
+    let roots = super::connector::with_labels_read(d, &roots);
     check_shared_masks(roots.iter().filter_map(|id| d.node(*id)))?;
     let (art, flows_between_layers) = joined_art(d, roots.iter().filter_map(|id| d.node(*id).cloned()).collect());
     if flows_between_layers {

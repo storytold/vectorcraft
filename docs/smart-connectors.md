@@ -40,6 +40,7 @@ routes and the arrowhead are in its options.
 
 With **Route Around Shapes** on (it starts off), a new elbow or rounded elbow that would cross a shape is drawn
 around the two shapes it joins and the visible shapes in its way, and the preview shows that way while you drag.
+Of a shape inside a clipping mask, only the part within the bounds of the mask is in the way.
 The 32 shapes nearest its ends are looked at, so a route through a crowded drawing can still cross one further off,
 and where no way around is found the plain route is drawn, which can cross a shape.
 The way around is found once, when the connector is drawn. After that its corners are the connector's own: they
@@ -76,11 +77,11 @@ Direct Selection and Smart Connector tools. Each drag is one undo step and Esc c
 
 | Handle | Where | Dragging it |
 |---|---|---|
-| Square | Each end | Attaches the end somewhere else, as when drawing. Alt keeps it a free point; Shift keeps a free end to 45° steps. With the Smart Connector tool, an end that is attached is moved with Cmd (Ctrl) held: a plain press there starts another connector from the same port |
+| Square | Each end | Attaches the end somewhere else, as when drawing: with the Smart Connector tool and Attach to Whole Shapes off, an end dropped inside a shape stays a free point. Alt keeps it a free point; Shift keeps a free end to 45° steps. With the Smart Connector tool, an end that is attached is moved with Cmd (Ctrl) held: a plain press there starts another connector from the same port |
 | Dot on a leg | The middle of each leg of an elbow or rounded elbow | Moves that leg across its length. Legs drawn back into line become one |
 | Ring | Each waypoint of a straight or curved route | Moves the waypoint, with Shift in 45° steps |
 | Dot on a piece | The middle of each piece of a straight or curved route | Adds a waypoint the route then passes through |
-| Ring around a dot | Inside the first corner of a rounded elbow | Sets the radius of all the connector's corners, down to 0 at the corner |
+| Ring around a dot | Inside the first corner of a rounded elbow | Changes the radius of all the connector's corners by as far as you drag, down to 0 |
 
 More ways to edit:
 
@@ -127,13 +128,15 @@ connector has one label; double-clicking a connector that has one selects it.
 - It keeps its place along the route, and its distance from the line, as the route changes. Dragged, it takes the
   place on the route nearest to where you put it. A change of its type size or its lines leaves it centered there.
 - It is deleted with its connector, and Duplicate, Copy and Paste take it along with its connector. So do Group, New
-  Symbol, Redefine Symbol and Duplicate Linked, and Hide hides it with its connector.
+  Symbol, Redefine Symbol and Duplicate Linked, and Hide hides it with its connector. Make Clipping Mask and Make
+  Opacity Mask clip and mask it with its connector.
 - It stays directly above its connector when the connector is arranged (Bring to Front, Bring Forward, Send
-  Backward, Send to Back, Send to Current Layer).
+  Backward, Send to Back, Send to Current Layer), and Collect in New Layer moves it with its connector.
 - A command that puts other art in the place of the connector, such as Outline Stroke or Expand, leaves the label
   as ordinary type. Rasterize has it in the image.
-- An export of the selection, an asset collected for export and a pattern made of the connector have its label too.
-  With a file or an asset for each object, the label is in the one of its connector.
+- An export of the selection, an asset collected for export, and a pattern, a brush and the other art made of the
+  connector have its label too. With a file or an asset for each object, the label is in the one of its connector
+  and has none of its own; selected without its connector, it has its own.
 - Each copy of a connector in an expanded Repeat keeps its label.
 
 ## What a connector keeps

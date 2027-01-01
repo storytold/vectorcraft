@@ -268,9 +268,9 @@ impl Turn {
         self.at + self.inward * radius.min(self.room / 2.0).max(inset.min(self.room / 2.0))
     }
 
-    /// The radius that puts the center of the corner's arc nearest to `p`.
-    fn radius(&self, p: Point) -> f64 {
-        ((p - self.at).dot(self.inward) / self.inward.hypot2().max(1e-9)).clamp(0.0, MAX_RADIUS)
+    /// How far `p` is into the corner, as a radius: negative beyond the corner.
+    fn along(&self, p: Point) -> f64 {
+        (p - self.at).dot(self.inward) / self.inward.hypot2().max(1e-9)
     }
 }
 
@@ -329,6 +329,8 @@ pub struct ConnectorDrag {
     leg_now: Option<usize>,
     /// The corner whose widget the press is on.
     turn: Option<Turn>,
+    /// The radius the connector kept when the drag of a corner widget began.
+    radius: f64,
     /// The waypoints while the drag runs, with the one being dragged at `index`.
     waypoints: Vec<Point>,
     index: usize,
@@ -390,11 +392,19 @@ impl ConnectorDrag {
                 (Part::Corner(i), Some(corners)) => Turn::at(corners, i),
                 _ => None,
             },
+            radius: 0.0,
             waypoints,
             index,
             snap: Snap::default(),
             target: None,
         }
+    }
+
+    /// Whether a dragged end attaches to a whole shape it is dropped inside, away from its outline and ports: the
+    /// Smart Connector tool's Attach to Whole Shapes option, on unless this turns it off.
+    pub fn whole_shapes(mut self, on: bool) -> Self {
+        self.snap.float = on;
+        self
     }
 
     /// The number of the part the press took ([`part_key`]).
@@ -449,10 +459,14 @@ impl ConnectorDrag {
             let mut out = vec![];
             if !self.began {
                 self.began = true;
+                self.radius = connector.radius.unwrap_or(CORNER_RADIUS);
                 out.push(Action::Begin("Corner Radius".into()));
             }
-            // The radius follows the pointer along the line from the corner through its widget.
-            let radius = (turn.radius(p) * 100.0).round() / 100.0;
+            // The radius changes by as much as the pointer has moved along the line from the corner through its
+            // widget. The widget of a tight corner stands further in or out than the radius the connector keeps, so
+            // the radius is not read from where the pointer is.
+            let radius = (self.radius + turn.along(p) - turn.along(self.pressed)).clamp(0.0, MAX_RADIUS);
+            let radius = (radius * 100.0).round() / 100.0;
             out.push(Action::Preview("connector.set".into(), json!({"id": self.id, "radius": radius})));
             return out;
         }
@@ -635,8 +649,15 @@ fn sibling(key: u64, part: Part) -> u64 {
 /// move brings it nearer to a port or an outline within the pointer's reach of it, so a move away from where it is
 /// attached lets go.
 pub fn nudge(cx: &ToolContext, key: u64, direction: Vec2, larger: bool, mods: Mods) -> Keyed {
+    nudge_with(cx, key, direction, larger, mods, true)
+}
+
+/// [`nudge`] with the Smart Connector tool's Attach to Whole Shapes option as `whole_shapes`: off, an end moved into
+/// a shape, away from its outline and ports, stays free.
+pub fn nudge_with(cx: &ToolContext, key: u64, direction: Vec2, larger: bool, mods: Mods, whole_shapes: bool) -> Keyed {
     let step = crate::context::nudge_step(cx.keyboard_increment, mods.shift, mods.cmd);
-    let Some((mut drag, at)) = keyed_press(cx, key, Mods::default()) else { return Keyed::default() };
+    let Some((drag, at)) = keyed_press(cx, key, Mods::default()) else { return Keyed::default() };
+    let mut drag = drag.whole_shapes(whole_shapes);
     if let Part::Corner(_) = drag.part {
         // From the radius the connector keeps, not from where the widget is: in a tight corner it stays a little
         // inside the corner, further in than the radius it shows.
@@ -886,7 +907,7 @@ mod tests {
         let ctx = cx(&doc, &selection, &paint);
         let handles = &Handles::of(&ctx)[0];
         let (i, widget) = handles.corners[0];
-        let shown = Turn::at(handles.legs.as_ref().unwrap(), i).unwrap().radius(widget);
+        let shown = Turn::at(handles.legs.as_ref().unwrap(), i).unwrap().along(widget);
         let key = part_key(0, Part::Corner(i));
         let radius = |keyed: Keyed| {
             keyed.actions.iter().find_map(|action| match action {
@@ -1037,5 +1058,69 @@ mod tests {
         let mut none = ConnectorDrag::hit(&ctx, end, Mods::default()).unwrap();
         none.drag(&ctx, Handles::of(&ctx)[0].ends[0], Mods { alt: true, ..Mods::default() });
         assert!(none.finish().is_empty());
+    }
+
+    /// With Attach to Whole Shapes off, an end dropped inside a shape, away from its outline and ports, stays free,
+    /// by the pointer and by an arrow key.
+    #[test]
+    fn an_end_dropped_inside_a_shape_attaches_to_the_whole_shape_only_while_that_is_on() {
+        let (mut doc, selection, id, boxes) = joined();
+        doc.node_mut(id).unwrap().extras_mut().connector.as_mut().unwrap().end = None;
+        let paint = paint();
+        let ctx = cx(&doc, &selection, &paint);
+        let end = Handles::of(&ctx)[0].ends[1];
+        let inside = Point::new(445.0, 145.0);
+        let dropped = |whole: bool| {
+            let mut drag = ConnectorDrag::hit(&ctx, end, Mods::default()).unwrap().whole_shapes(whole);
+            drag.drag(&ctx, inside, Mods::default());
+            let [Action::Exec(_, params)] = &drag.finish()[..] else { panic!("one change") };
+            params["end"].clone()
+        };
+        assert_eq!(dropped(true)["object"], json!(boxes[1]), "on, the end is attached to the square");
+        assert_eq!(dropped(false), json!([inside.x, inside.y]), "off, it is a free point there");
+
+        // The same by the keyboard: the end starts inside the square and a step toward its middle keeps it inside.
+        let mut doc = doc.clone();
+        let node = doc.node_mut(id).unwrap();
+        node.path_data_mut().unwrap().subpaths[0].anchors.last_mut().unwrap().p = inside;
+        let ctx = cx(&doc, &selection, &paint);
+        let keyed = |whole: bool| {
+            let keyed = nudge_with(&ctx, part_key(0, Part::End(true)), Vec2::new(-1.0, 0.0), false, Mods::default(), whole);
+            keyed.actions.iter().find_map(|action| match action {
+                Action::Exec(_, params) => Some(params["end"].clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(keyed(true).unwrap()["object"], json!(boxes[1]));
+        assert!(keyed(false).unwrap().is_array(), "off, the moved end is a free point");
+    }
+
+    /// The widget of a corner with a short leg stands nearer the corner than the radius the connector keeps, and
+    /// the widget of a sharp corner further in. A drag changes the radius by as far as the pointer moves: it does
+    /// not jump to where the widget stands.
+    #[test]
+    fn a_drag_of_the_corner_widget_changes_the_radius_from_the_one_the_connector_keeps() {
+        for kept in [40.0, 0.0] {
+            let (mut doc, selection, id, _) = joined_by(Route::Rounded);
+            let node = doc.node_mut(id).unwrap();
+            // The first leg is 24 pt long and the others much longer.
+            node.extras_mut().connector_waypoints = [(184.0, 130.0), (184.0, 330.0), (380.0, 330.0), (380.0, 130.0)].map(Point::from).to_vec();
+            node.extras_mut().connector.as_mut().unwrap().radius = Some(kept);
+            let paint = paint();
+            let ctx = cx(&doc, &selection, &paint);
+            let handles = &Handles::of(&ctx)[0];
+            let (legs, (i, widget)) = (handles.legs.as_ref().unwrap(), handles.corners[0]);
+            let turn = Turn::at(legs, i).unwrap();
+            assert!((turn.along(widget) - kept).abs() > 5.0, "the widget is not where the radius {kept} would put it");
+            let mut drag = ConnectorDrag::hit(&ctx, widget, Mods::default()).unwrap();
+            let radius = |actions: Vec<Action>| match actions.last() {
+                Some(Action::Preview(_, params)) => params["radius"].as_f64().unwrap(),
+                other => panic!("{other:?}"),
+            };
+            let step = 4.0;
+            let wider = radius(drag.drag(&ctx, widget + turn.inward * step, Mods::default()));
+            assert!(wider > kept && wider < kept + 2.0 * step, "{kept}: a little larger, {wider}");
+            assert_eq!(radius(drag.drag(&ctx, widget, Mods::default())), kept, "back at the press it is the radius it was");
+        }
     }
 }

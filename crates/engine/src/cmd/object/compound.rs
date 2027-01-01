@@ -592,6 +592,10 @@ fn clipping_selection(s: &Session) -> Result<(Vec<NodeId>, NodeId)> {
     } else {
         check_clipping_path(node)?;
     }
+    // A smart connector's label is clipped with it. The topmost selected object is still the mask.
+    let mut ids = crate::cmd::connector::with_labels_once(doc, &ids);
+    ids.retain(|id| *id != top);
+    ids.push(top);
     Ok((ids, top))
 }
 

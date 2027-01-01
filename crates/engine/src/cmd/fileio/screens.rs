@@ -2751,9 +2751,12 @@ fn items(
         let mut pieces = vec![];
         if each {
             let row_kinds = RowArt::of_rows(rows);
-            for id in selected {
+            // A smart connector's label is in the file of its connector, and has no file of its own then.
+            let sets: Vec<Vec<NodeId>> = selected.iter().map(|id| crate::cmd::connector::with_labels_read(doc, &[*id])).collect();
+            let taken: HashSet<NodeId> = sets.iter().zip(selected).flat_map(|(set, id)| set.iter().copied().filter(move |held| held != id)).collect();
+            for (id, set) in selected.iter().zip(&sets).filter(|(id, _)| !taken.contains(id)) {
                 let name = doc.node(*id).map(|n| n.display_name()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Selection".into());
-                let cuts = cuts_of(&crate::cmd::connector::with_labels_read(doc, &[*id]), &name);
+                let cuts = cuts_of(set, &name);
                 // The rows whose file shows nothing of the object write none of it.
                 let empty = match art {
                     Some(base) => empty_cuts(&cuts, &row_kinds, base),

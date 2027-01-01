@@ -831,6 +831,8 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
         if rows.is_empty() { super::edit::selected_roots(s)? } else { rows }
     };
     let ids = row_roots(&s.doc()?.doc, &ids);
+    // A smart connector's label goes into the new layer with it.
+    let ids = super::connector::with_labels_once(&s.doc()?.doc, &ids);
     let Some(top) = ids.last().copied() else { return Err(bad(C, "select rows or objects to collect")) };
     let live_paint = collect_plan(&s.doc()?.doc, &ids, top)?;
     let (lid, wrap_dropped) = with_dropped(|| {

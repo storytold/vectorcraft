@@ -326,6 +326,9 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         art
     };
+    // A smart connector's label is masked with it.
+    let labeled: Vec<NodeId> = super::connector::with_labels_once(d, art).into_iter().filter(|id| Some(*id) != mask_id).collect();
+    let art = &labeled[..];
     drop(editable);
     let taken: Vec<NodeId> = art.iter().copied().chain(mask_id).collect();
     let (id, layer) = s.edit("Make Opacity Mask", |d, sel| {
