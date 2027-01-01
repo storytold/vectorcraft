@@ -36652,7 +36652,8 @@ left as it is when the last comparison finds it. One written between that compar
 said above.
 When VectorCraft may not read the file or it was larger than 64 MiB when opened, it counts as changed if its size, its
 modification time or, on macOS and Linux, the file itself differs. The same bytes with another modification time then count as
-changed, and an edit in place that keeps the size and the modification time is not noticed. Export for Screens, font
+changed, and an edit in place that keeps the size and the modification time is not noticed. After an answer that allows a
+version of such a file, the change time tells an edit of that kind on macOS and Linux. Export for Screens, font
 exports, `css.export` and `cut.export` do not make this check.
 
 `app.save` with `wait: true` returns the write failure in its reply (`save_file` already asks
