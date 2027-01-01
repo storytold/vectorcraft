@@ -213,6 +213,7 @@ fn holds(_: &str, _: [u8; 32]) -> bool {
 #[cfg_attr(target_arch = "wasm32", expect(clippy::needless_pass_by_ref_mut, reason = "the web writes no files in the background"))]
 pub(super) fn before_export(app: &mut VectorcraftApp, uid: Option<u64>, path: Option<&str>) -> Option<Reached> {
     let (uid, path) = uid.zip(path)?;
+    wait_for_save_to(app, uid, path, false);
     #[cfg(not(target_arch = "wasm32"))]
     if app.automation_asked()
         && app.background.writes_for(uid)
@@ -260,22 +261,34 @@ pub(crate) fn note_approved(app: &mut VectorcraftApp, files: &[String]) {
     }
 }
 
-/// Whether an export of document `uid` to `path` can write the document's own file: the one at `path` or,
-/// when it writes `several` files, one beside it whose name starts as `path` does.
-pub(super) fn export_may_replace(app: &VectorcraftApp, uid: u64, path: &str, several: bool) -> bool {
+/// Whether an export to `path` can write `file`: the one at `path` or, when it writes `several` files, one beside
+/// it whose name starts as `path` does.
+fn export_writes(path: &str, several: bool, file: &str) -> bool {
     let stem = std::path::Path::new(path).with_extension("");
-    app.session
-        .documents()
-        .iter()
-        .filter(|st| st.uid == uid)
-        .filter_map(|st| st.own_file())
-        .any(|own| own.is_at(path) || several && own.path().starts_with(&*stem.to_string_lossy()))
+    file == path || fileio::same_file(file, path) || several && file.starts_with(&*stem.to_string_lossy())
+}
+
+/// Whether an export of document `uid` to `path`, or to `several` files named after it, can write the document's own
+/// file.
+pub(super) fn export_may_replace(app: &VectorcraftApp, uid: u64, path: &str, several: bool) -> bool {
+    app.session.documents().iter().filter(|st| st.uid == uid).filter_map(|st| st.own_file()).any(|own| export_writes(path, several, own.path()))
+}
+
+/// Before an automated export of document `uid` to `path`, or to `several` files named after it, takes the version of
+/// the document's own file: waits for a running save that makes a file the export can write the document's own. Until
+/// that save has ended, the document names the file it had before, and nothing compares the one the save wrote.
+pub(super) fn wait_for_save_to(app: &mut VectorcraftApp, uid: u64, path: &str, several: bool) {
+    let saves = |app: &VectorcraftApp| app.background.own_files().any(|(saved, file)| saved == uid && export_writes(path, several, file));
+    if app.automation_asked() && saves(app) {
+        keeping_front(app, |app| super::background::wait_until(app, |app| !saves(app)));
+    }
 }
 
 /// Before an export of document `uid` to `path`, or to `several` files named after it, that does not go
 /// behind the writes in the background: waits for them as [`before_engine_command`] does when it can
 /// write the document's own file.
 pub(super) fn before_write_at_once(app: &mut VectorcraftApp, uid: u64, path: &str, several: bool) {
+    wait_for_save_to(app, uid, path, several);
     if export_may_replace(app, uid, path, several) {
         finish_own_write(app, uid);
     }

@@ -2017,6 +2017,42 @@ fn an_engine_save_follows_the_background_write_of_its_file() {
     std::fs::remove_dir_all(base).unwrap();
 }
 
+/// An automated export to the file that a running Save As makes the document's own waits for that save and compares the
+/// version it wrote: one that another program put there since stays, and no other file of the export is written.
+#[test]
+fn an_export_to_the_file_of_a_running_save_as_keeps_a_later_version() {
+    const OTHER: &str = "another program's version";
+
+    for (background_export, several) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("in the background: {background_export}, several files: {several}");
+        let shared: SharedWriteFn = std::sync::Arc::new(|p, b| {
+            vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string())?;
+            std::fs::write(p, OTHER).map_err(|e| e.to_string())
+        });
+        let (mut app, _tx, base) = confined_with("own-save-as-running", Some(shared));
+        let [first, next] = two_artboards(&mut app, &base);
+        app.run("file.saveAs", json!({"path": first, "options": {}})).unwrap();
+        later_frames(&mut app);
+        let saved = std::fs::read(&first).unwrap();
+        std::fs::write(&next, "an earlier file").unwrap();
+        app.session.prefs.background_save = true;
+        app.session.prefs.background_export = background_export;
+        let saving = crate::file_asks::as_automated(&mut app, true, |app| app.run("file.saveAs", json!({"path": next, "options": {}}))).unwrap();
+        assert_eq!(saving["background"], true, "{what}: {saving}");
+        let uid = app.session.active().unwrap().uid;
+        assert!(app.background.own_files().any(|(saved, file)| saved == uid && Path::new(file) == next), "{what}");
+
+        let params = if several { json!({"path": base.join("out/doc.svg"), "artboards": [0, 1]}) } else { json!({"path": next}) };
+        let exported = crate::file_asks::as_automated(&mut app, true, |app| app.run("file.exportAs", params));
+        crate::background::wait_all(&mut app);
+        let refused = exported.map_or_else(|refused| refused, |_| app.ui.status.clone());
+        assert!(refused.contains(vectorcraft_engine::CHANGED_ON_DISK), "{what}: {refused}");
+        assert_eq!(std::fs::read_to_string(&next).unwrap(), OTHER, "{what}");
+        assert_eq!(std::fs::read(&first).unwrap(), saved, "{what}");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
+
 /// A file of an automated export of several artboards is a hard link to the document's file. Another program puts its file
 /// in the link's place while the file before it is written: that file stays.
 #[test]
@@ -2049,7 +2085,7 @@ fn an_export_of_several_artboards_keeps_a_file_put_in_the_place_of_a_hard_link()
 
 /// An automated export stops at a file that another program just created, and asks. The answer is about that file: a
 /// version of the document's file that another program wrote before the answer stays, although an earlier answer
-/// allowed the export to replace that file.
+/// allowed the export to replace that file. The refused export does not replace the new file either.
 #[test]
 fn an_answer_about_another_file_does_not_replace_a_later_version() {
     const CREATED: &str = "another program's new file";
@@ -2080,7 +2116,7 @@ fn an_answer_about_another_file_does_not_replace_a_later_version() {
             std::fs::write(&own, LATER).unwrap();
         }
         person_confirms(&mut app, &[]);
-        assert_ne!(std::fs::read_to_string(&first).unwrap(), CREATED, "the answer replaces the new file");
+        assert_eq!(std::fs::read_to_string(&first).unwrap() == CREATED, changed, "{}", app.ui.status);
         let there = std::fs::read(&own).unwrap();
         assert_eq!((there == LATER.as_bytes(), there == saved), (changed, false), "{}", app.ui.status);
         std::fs::remove_dir_all(base).unwrap();

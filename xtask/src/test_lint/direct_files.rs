@@ -554,8 +554,8 @@ mod tests {
             "vectorcraft_format::write_new_with(p, |f| f.write_all(b));",
             "vectorcraft_format::write_new_checked(p, fill, |opened| check_write(opened));",
             "vectorcraft_format :: write_atomic_checked(p, fill, check);",
-            "vectorcraft_format::write_atomic_checked_with(p, fill, check, before);",
-            "vectorcraft_format::write_atomic_with_check(p, fill, before);",
+            "vectorcraft_format::write_atomic_checked_with(p, fill, |opened| check_write(opened), replacing);",
+            "vectorcraft_format::write_atomic_with_check(p, fill, replacing);",
             "fileio::write_atomic(p, b);",
             "use vectorcraft_format::write_atomic_with;\nwrite_atomic_with(p, fill);",
             "services.write = Some(Box::new(vectorcraft_format::write_atomic));",
@@ -580,6 +580,17 @@ mod tests {
             [format!("{PATH}: direct writes in `f` without a check for writing before them: 1, 0 allowed (lines 2): {WRITE_ADVICE}")],
             "a text without `fs` and `File` is read too"
         );
+    }
+
+    /// A call of a writer that is missing from the list would pass without a check.
+    #[test]
+    fn every_writer_that_the_format_crate_exports_is_on_the_list() {
+        let src = std::fs::read_to_string(crate::root().join("crates/format/src/lib.rs")).unwrap();
+        let exports = src.split("pub use atomic::").skip(1).filter_map(|rest| rest.split_once(';'));
+        let names = exports.flat_map(|(names, _)| names.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')));
+        let mut writers: Vec<&str> = names.filter(|name| name.starts_with("write_")).collect();
+        writers.sort_unstable();
+        assert_eq!(writers, FORMAT_WRITES);
     }
 
     #[test]

@@ -10,7 +10,9 @@ use vectorcraft_engine::cmd::links::LinkPaths;
 use vectorcraft_engine::cmd::rasterfx::checking_type_edges;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
-use super::own_file::{OwnTarget, before_export, before_files, before_write_at_once, export_may_replace, for_export, wait_for_own_write};
+use super::own_file::{
+    OwnTarget, before_export, before_files, before_write_at_once, export_may_replace, for_export, wait_for_own_write, wait_for_save_to,
+};
 use super::save::{
     FreeNames, Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, check_source_overwrite, checks_replaced, claim_names,
     digesting_fill, export_path, is_web, loss_allowed, made_file_path, note_picked, notes_of, remember_active_artboard, replacement_window,
@@ -228,6 +230,7 @@ fn names_artboard_files(doc: &vectorcraft_doc::Document, params: &Value) -> bool
 fn own_file_of(app: &mut VectorcraftApp, uid: u64, path: &str, several: bool) -> Result<(OwnTarget, bool), String> {
     // A Background Export is written behind the saves before it.
     if app.session.prefs.background_export && app.ui.recording.is_none() && background::has_worker(app) {
+        wait_for_save_to(app, uid, path, several);
         wait_for_own_write(app, uid);
     } else {
         before_write_at_once(app, uid, path, several);
@@ -2235,6 +2238,10 @@ impl OutputBatch {
         let replaces = fileio::replaced(rules.check(), paths[self.written..].iter().map(String::as_str));
         if !replaces.is_empty() {
             return Ok(json!({"replaces": replaces}));
+        }
+        // Before the first of these files is written, so that a refusal leaves all of them as they are.
+        for (path, own_file) in paths.iter().zip(&self.own_files).skip(self.written) {
+            own_file.check(path).map_err(|e| e.to_string())?;
         }
         while self.written < paths.len() {
             cancel::check().map_err(|e| e.to_string())?;
