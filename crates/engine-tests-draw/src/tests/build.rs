@@ -9993,32 +9993,133 @@ fn image_trace_fits_the_levels_left_under_a_nested_image() {
     }
 }
 
+/// Make keeps the image in its tracing, a level deeper. An image whose own opacity mask is already on
+/// the last level has no room for that: Make is refused, and the document stays as it is. Make and
+/// Expand keeps no image, and traces it.
+#[test]
+fn image_trace_of_an_image_with_a_mask_on_the_last_level() {
+    let mut s = session();
+    let img = add_image(&mut s, &target(2, 2), Affine::IDENTITY);
+    let over = rect(&mut s, 0.0, 0.0, 12.0, 12.0);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [img.0, over.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [img.0]})).unwrap();
+    for _ in 2..vectorcraft_doc::MAX_DEPTH - 1 {
+        s.execute("object.group", &json!({})).unwrap();
+    }
+    assert!(node(&s, img).extras().mask.is_some(), "the image has the rectangle as its mask");
+    let params = json!({"id": img.0, "params": target_params("overlapping", false)});
+    let before = Arc::clone(&s.doc().unwrap().doc);
+    assert!(s.execute("imageTrace.make", &params).unwrap_err().to_string().contains(TOO_DEEP));
+    assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "the document stays as it is");
+    let r = s.execute("imageTrace.makeAndExpand", &params).unwrap();
+    assert_eq!((&r["paths"], &r["warnings"]), (&json!(3), &json!([])), "the two rings and the white around them");
+}
+
+/// Starts to edit the opacity mask of a square that is 18 deep. The mask's art is an image of a
+/// [`target`] of 20 rings. Returns the square, the layer of the mask's art and the image there.
+fn edit_deep_mask(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+    let img = add_image(s, &target(20, 2), Affine::IDENTITY);
+    let masked = rect(s, 0.0, 0.0, 84.0, 84.0);
+    s.execute("object.arrange.bringToFront", &json!({"ids": [img.0]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [masked.0, img.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [masked.0]})).unwrap();
+    // Sixteen groups, the layer and the object itself: the object is 18 deep.
+    for _ in 0..16 {
+        s.execute("object.group", &json!({})).unwrap();
+    }
+    let layer = s.execute("transparency.editOpacityMask", &json!({"id": masked.0})).unwrap()["layer"].as_u64().unwrap();
+    let on_layer = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(on_layer.len(), 1, "the image is the mask's art");
+    (masked, NodeId(layer), on_layer[0])
+}
+
 /// The art of an opacity mask that is being edited is on a layer of its own and in the masked object,
-/// where it is deeper: Auto Grouping fits the levels left there, also when the mask holds several
-/// objects, which are in a group.
+/// where it is deeper: Auto Grouping fits the levels left there. Several objects are in a group in the
+/// mask, and a ruler guide on the layer is not in the mask.
 #[test]
 fn image_trace_auto_grouping_fits_the_mask_being_edited() {
-    for several in [false, true] {
+    let cases = [
+        None,
+        Some(("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}))),
+        Some(("guide.add", json!({"vertical": true, "pos": 10}))),
+    ];
+    for beside in cases {
         let mut s = session();
-        let img = add_image(&mut s, &target(20, 2), Affine::IDENTITY);
-        let masked = rect(&mut s, 0.0, 0.0, 84.0, 84.0);
-        s.execute("object.arrange.bringToFront", &json!({"ids": [img.0]})).unwrap();
-        s.execute("transparency.makeOpacityMask", &json!({"ids": [masked.0, img.0]})).unwrap();
-        s.execute("select.set", &json!({"ids": [masked.0]})).unwrap();
-        // Sixteen groups, the layer and the object itself: the object is 18 deep.
-        for _ in 0..16 {
-            s.execute("object.group", &json!({})).unwrap();
+        let (masked, layer, img) = edit_deep_mask(&mut s);
+        if let Some((command, params)) = &beside {
+            s.execute(command, params).unwrap();
         }
-        s.execute("transparency.editOpacityMask", &json!({"id": masked.0})).unwrap();
-        let on_layer = s.doc().unwrap().selection.objects.clone();
-        assert_eq!(on_layer.len(), 1, "the image is the mask's art");
-        if several {
-            rect(&mut s, 0.0, 0.0, 10.0, 10.0);
-        }
-        let r = s.execute("imageTrace.make", &json!({"id": on_layer[0].0, "params": target_params("abutting", true)})).unwrap();
-        assert_eq!(r["warnings"], json!([vectorcraft_doc::depth::merged_note()]), "several objects: {several}");
+        let on_layer = s.doc().unwrap().doc.children(Some(layer)).unwrap().len();
+        assert_eq!(on_layer, 1 + usize::from(beside.is_some()), "{beside:?}");
+        let r = s.execute("imageTrace.make", &json!({"id": img.0, "params": target_params("abutting", true)})).unwrap();
+        assert_eq!(r["warnings"], json!([vectorcraft_doc::depth::merged_note()]), "{beside:?}");
         let mask = node(&s, masked).extras().mask.clone().unwrap();
-        assert_eq!(18 + levels(&mask.art), vectorcraft_doc::MAX_DEPTH, "several objects: {several}");
+        assert_eq!(18 + levels(&mask.art), vectorcraft_doc::MAX_DEPTH, "{beside:?}");
+    }
+}
+
+/// While the mask of a deep object is edited, the tracing of an image outside the mask has all the
+/// levels that are left where the image is.
+#[test]
+fn image_trace_auto_grouping_outside_the_mask_being_edited() {
+    let mut s = session();
+    let outside = add_image(&mut s, &target(20, 2), Affine::IDENTITY);
+    edit_deep_mask(&mut s);
+    let r = s.execute("imageTrace.make", &json!({"id": outside.0, "params": target_params("abutting", true)})).unwrap();
+    assert_eq!(r["warnings"], json!([]));
+    let tracing = node(&s, NodeId(r["id"].as_u64().unwrap()));
+    assert_eq!(levels(&tracing), 1 + 20, "each ring is a level deeper than the ring around it");
+}
+
+/// Global Edit gives the tracing of an image in a group to the matching groups: Auto Grouping fits the
+/// levels left in the deepest of them. A group whose object at that place is locked gets no tracing, so
+/// its depth does not count.
+#[test]
+fn image_trace_auto_grouping_fits_the_copies_that_global_edit_makes() {
+    for locked in [false, true] {
+        let mut s = session();
+        let image = target(20, 2);
+        let mut square_in = |groups: usize, x: f64| {
+            let id = rect(&mut s, x, 0.0, 84.0, 84.0);
+            for _ in 0..groups {
+                s.execute("object.group", &json!({})).unwrap();
+            }
+            id
+        };
+        // The square in sixteen groups is 18 deep. The other one, in one group, is selected last.
+        let deep = square_in(16, 100.0);
+        let square = square_in(1, 0.0);
+        assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+        s.edit("square to image", |d, _| {
+            d.images.insert("img1".into(), ImageBlob::new("image/png", image.encode_png()));
+            d.node_mut(square).unwrap().kind = NodeKind::Image(Box::new(ImageObject {
+                key: "img1".into(),
+                width: image.width,
+                height: image.height,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            }));
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(node(&s, deep).kind, NodeKind::Image(_)), "the other square becomes the image too");
+        s.edit("lock", |d, _| {
+            d.node_mut(deep).unwrap().locked = locked;
+            Ok(())
+        })
+        .unwrap();
+        let r = s.execute("imageTrace.make", &json!({"id": square.0, "params": target_params("abutting", true)})).unwrap();
+        let tracing = node(&s, NodeId(r["id"].as_u64().unwrap()));
+        if locked {
+            assert_eq!(r["warnings"], json!([]));
+            assert_eq!(levels(&tracing), 1 + 20, "each ring is a level deeper than the ring around it");
+            assert!(matches!(node(&s, deep).kind, NodeKind::Image(_)), "the locked image is not traced");
+        } else {
+            assert_eq!(r["warnings"], json!([vectorcraft_doc::depth::merged_note()]));
+            assert_eq!(17 + levels(&node(&s, deep)), vectorcraft_doc::MAX_DEPTH, "the groups of the copy go as deep as fits");
+        }
     }
 }
 

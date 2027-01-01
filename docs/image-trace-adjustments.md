@@ -220,8 +220,8 @@ make more than 8,000,000 anchor points (2,000,000 on the web) is refused to prot
 raise Noise, lower Paths or Colors, or pick a lower-fidelity preset. A trace keeps
 about 90 bytes an anchor; a 4000 × 3000 photo at Limited 64 colors, Paths 90, Corners 25 and Noise 4
 makes about 1.9 million. Flat Logo traces at most 20,000 outlines of one color, counting the holes it
-cuts and not the areas smaller than Noise. An image with more is refused, and the error names that
-limit and advises a higher Noise or Color mode.
+cuts and not the areas that Noise leaves out, those of fewer pixels than a tenth of Noise. An image with
+more is refused, and the error names that limit and advises a higher Noise or Color mode.
 
 **Tracing in the background.** On the desktop a trace runs on a thread of its own, so the window
 keeps answering while a photo or a large image is traced (#3098). Make, Make and Expand, the task

@@ -189,6 +189,22 @@ fn a_preview_that_leaves_part_out_says_so() {
     assert!(painted_text(&mut app, show).contains("The preview leaves out part of this style"));
 }
 
+/// The warnings of a style are under its preview, in the language of the interface.
+#[test]
+fn the_warnings_of_a_style_are_shown_translated() {
+    let mut app = app();
+    let v = app.run("conceptVector.generate", json!({"provider": offline::ID, "styles": ["outline"]})).unwrap();
+    show_job(&mut app, &v);
+    let warning = offline::scaled_down_warning((80, 60), (40, 30)).unwrap();
+    app.concept_runs.shown.as_mut().unwrap().previews[0].warnings = vec![warning.clone()];
+    let english = painted_text(&mut app, show);
+    crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+    let german = painted_text(&mut app, show);
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert!(english.contains(&warning), "{english}");
+    assert!(german.contains("Das Bild wurde mit 40 × 30 Pixeln nachgezeichnet"), "{german}");
+}
+
 /// At most eight styles: a ninth tick is refused by the command, and none is refused too.
 #[test]
 fn no_style_or_too_many_are_refused() {

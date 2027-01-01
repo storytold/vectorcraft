@@ -730,12 +730,14 @@ fn grouped(d: &mut Document, nodes: Vec<Node>, parents: &[Option<usize>], levels
     (roots.iter().filter_map(|&r| built.get_mut(r)?.take()).chain(ring).collect(), merged)
 }
 
-/// How many levels of objects fit inside the object `target` ([`vectorcraft_doc::MAX_DEPTH`]). The
-/// art on the layer of an opacity mask being edited is also in the masked object, where it is as
-/// much deeper as that object is deeper than the layer.
-fn levels_below(d: &Document, target: NodeId) -> usize {
+/// How many levels of objects fit inside the object `target` ([`vectorcraft_doc::MAX_DEPTH`]),
+/// wherever its tracing goes. The art on the layer of an opacity mask being edited is also in the
+/// masked object, where it is as much deeper as that object is deeper than the layer. Global Edit
+/// gives a tracing in a group to the matching groups too, which can be deeper.
+fn levels_below(st: &crate::DocState, target: NodeId) -> usize {
+    let d = &st.doc;
     let up = d.ancestry(target).unwrap_or_default();
-    let mut depth = up.len();
+    let mut depth = up.len() + crate::cmd::globaledit::copies_deeper_by(st, &up);
     if let Some(edit) = d.mask_edit.filter(|edit| up.first() == Some(&edit.layer)) {
         let masked = d.ancestry(edit.object).map_or(0, |up| up.len());
         let parts = d.children(Some(edit.layer)).map_or(0, |art| art.iter().filter(|n| !n.is_ruler_guide()).count());
@@ -1549,16 +1551,18 @@ fn trace_now(inputs: &TraceInputs, params: &tr::TraceParams, steps: &(dyn Fn(u64
 
 /// Trace with at most `cap` distinct source inks retained for matching ([`trace_now`]).
 fn trace_with_ink_cap(inputs: &TraceInputs, params: &tr::TraceParams, cap: usize, steps: &(dyn Fn(u64, u64) -> bool + Sync)) -> Result<Traced> {
-    trace_with_limits(inputs, params, cap, tr::MAX_SOURCE_PIXELS, tr::MAX_PIXELS, steps)
+    trace_with_limits(inputs, params, cap, tr::MAX_SOURCE_PIXELS, tr::MAX_PIXELS, MAX_TRACE_ANCHORS, steps)
 }
 
-/// Trace with CMYK source and fitted pixel limits, as [`tr::Raster::decode_to_fit`] uses for RGB.
+/// Trace with CMYK source and fitted pixel limits, as [`tr::Raster::decode_to_fit`] uses for RGB,
+/// and with at most `max_anchors` anchors in the paths and their seam fills together.
 fn trace_with_limits(
     inputs: &TraceInputs,
     params: &tr::TraceParams,
     cap: usize,
     max_source: u64,
     max_pixels: u64,
+    max_anchors: usize,
     steps: &(dyn Fn(u64, u64) -> bool + Sync),
 ) -> Result<Traced> {
     #[cfg(test)]
@@ -1646,7 +1650,7 @@ fn trace_with_limits(
     if !steps(0, 0) {
         return Err(EngineError::Cancelled);
     }
-    let res = tr::trace_watched(&raster, &params, MAX_TRACE_ANCHORS, steps).map_err(|e| match e {
+    let res = tr::trace_watched(&raster, &params, max_anchors, steps).map_err(|e| match e {
         tr::TraceError::Cancelled => EngineError::Cancelled,
         e => EngineError::Other(e.to_string()),
     })?;
@@ -1655,7 +1659,7 @@ fn trace_with_limits(
     }
     let size = (raster.width, raster.height);
     let outlined = seam_unit(inputs.image.xf, raster_xf(&inputs.image, size)).is_none();
-    let (seams, left_out) = seams_within(&res, &params, size, MAX_TRACE_ANCHORS, outlined, steps)?;
+    let (seams, left_out) = seams_within(&res, &params, size, max_anchors, outlined, steps)?;
     warnings.extend(left_out.map(String::from));
     let inks = match &shown {
         Some(shown) if !counts.is_empty() => nearest_inks(counts, shown, traced_colors(&res, seams.as_ref()), steps)?,
@@ -1971,11 +1975,11 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     if stop.as_ref().is_some_and(|i| i.is_set()) {
         return Err(EngineError::Cancelled);
     }
-    let (id, left_out) = s.edit(label, |d, sel| {
+    let levels = levels_below(s.doc()?, target);
+    let (id, notes) = s.edit(label, |d, sel| {
         // What the tracing has no room for.
-        let mut left_out: Vec<String> = vec![];
+        let mut notes: Vec<String> = vec![];
         let mut src = d.node(target).cloned().ok_or(EngineError::NoNode(target))?;
-        let levels = levels_below(d, target);
         let mut image = if is_trace_group(&src) {
             src.children()
                 .and_then(|c| c.first())
@@ -2001,7 +2005,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         };
         // The members of a group are a level deeper than the paths beside it.
         if seam_fills.is_some() && levels < 2 {
-            left_out.push(SEAMS_TOO_DEEP.into());
+            notes.push(SEAMS_TOO_DEEP.into());
         }
         let seam_fills = seam_fills.as_ref().filter(|_| levels > 1);
         // Abutting: the seam fills, in a clip group of their own under every path, clipped to the
@@ -2087,7 +2091,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         let (traced, merged) = grouped(d, traced, &res.parents, levels);
         children.extend(traced);
         if merged {
-            left_out.push(vectorcraft_doc::depth::merged_note());
+            notes.push(vectorcraft_doc::depth::merged_note());
         }
         if group_by_color {
             children = color_groups(c, d, children)?;
@@ -2102,7 +2106,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         let had_wrap = expand || src.extras().wrap.is_some();
         let wrap_left = g.take_text_wrap(wrapped);
         if wrap_left && had_wrap {
-            left_out.push(WRAPS_DROPPED.into());
+            notes.push(WRAPS_DROPPED.into());
         }
         if !expand
             && g.extras().wrap.is_none()
@@ -2150,9 +2154,9 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         }
         put_tracing(d, target, g)?;
         sel.set([gid]);
-        Ok((gid, left_out))
+        Ok((gid, notes))
     })?;
-    warnings.extend(left_out);
+    warnings.extend(notes);
     if exceeded_ink_cap && !converted.borrow().is_empty() {
         let mut limit = ink_cap.to_string();
         for at in (1..limit.len()).rev().skip(2).step_by(3) {
@@ -2401,7 +2405,7 @@ mod auto_group_tests {
         let chain = [None, Some(0), Some(1), Some(2), Some(3)];
         // Two outer paths, 2 and 5. Paths 0 and 1 are inside 2 and 6 inside 0; 3 is inside 5 and 4 inside 3.
         let branches = [Some(2), Some(2), None, Some(5), Some(3), None, Some(0)];
-        let cases: [(&[Option<usize>], usize, &str, bool); 11] = [
+        let cases: [(&[Option<usize>], usize, &str, bool); _] = [
             (&chain, 6, "(0(1(2(34))))", false),
             (&chain, 5, "(0(1(2(34))))", false),
             (&chain, 4, "(0(1(234)))", true),
@@ -2815,6 +2819,27 @@ mod cmyk_tests {
         }
     }
 
+    /// A trace whose anchors leave no room for seam fills says so, and Make passes that on.
+    #[test]
+    fn make_warns_when_the_anchor_limit_leaves_the_seam_fills_out() {
+        let mut s = session(false);
+        place(&mut s, ImageBlob::png(png(&halves().with_icc(None))), 40, 20);
+        let params = json!({"params": {"mode": "color", "palette": "limited", "colors": 2, "method": "abutting", "shapes": false}});
+        let prepared = prepare(&s, "imageTrace.make", &params).unwrap();
+        let trace = |max_anchors: usize| {
+            trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, tr::MAX_SOURCE_PIXELS, tr::MAX_PIXELS, max_anchors, &|_, _| true)
+                .unwrap()
+        };
+        let all = trace(MAX_TRACE_ANCHORS);
+        assert!(all.seams.is_some(), "{:?}", all.res);
+        assert_eq!(all.warnings, Vec::<String>::new());
+        let traced = trace(2 * all.res.anchor_count() + SEAM_CLIP_ANCHORS - 1);
+        assert_eq!((&traced.res.paths, &traced.seams), (&all.res.paths, &None));
+        traced.hand_in(&mut s);
+        let reply = s.execute("imageTrace.make", &params).unwrap();
+        assert_eq!(reply["warnings"], json!([SEAMS_OVER_LIMIT]));
+    }
+
     /// Numbers in the document's own RGB color space are traced as they are in an RGB document,
     /// and a CMYK document separates the colors they show. Without a profile nothing is converted.
     #[test]
@@ -2964,7 +2989,10 @@ mod cmyk_tests {
             .unwrap();
             for limit in [tr::MAX_PIXELS, 128] {
                 let traced =
-                    trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, tr::MAX_SOURCE_PIXELS, limit, &|_, _| true).unwrap();
+                    trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, tr::MAX_SOURCE_PIXELS, limit, MAX_TRACE_ANCHORS, &|_, _| {
+                        true
+                    })
+                    .unwrap();
                 assert!(!traced.res.paths.is_empty(), "opaque black survives");
                 assert!(!traced.inks.is_empty(), "opaque source inks are retained");
                 assert!(traced.inks.values().all(|ink| *ink == [0, 0, 0, 255]), "clear cyan supplies neither paths nor matching inks");
@@ -3213,7 +3241,7 @@ mod cmyk_tests {
         place(&mut s, blob, 65536, 1);
         let prepared = prepare(&s, "imageTrace.make", &json!({})).unwrap();
         assert!(
-            trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 65535, 1024, &|_, _| true).is_err(),
+            trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 65535, 1024, MAX_TRACE_ANCHORS, &|_, _| true).is_err(),
             "source limit still applies before fallback"
         );
     }
@@ -3667,10 +3695,10 @@ mod cmyk_tests {
             "method": "overlapping", "shapes": false, "gradients": false, "autoGrouping": false
         }});
         let prepared = prepare(&s, "imageTrace.make", &params).unwrap();
-        let full = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 800, 800, &|_, _| true).unwrap();
+        let full = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 800, 800, MAX_TRACE_ANCHORS, &|_, _| true).unwrap();
         assert_eq!(full.raster, (40, 20), "an image at the fit limit keeps its dimensions");
         let before = SHOWN_PIXELS.with(std::cell::Cell::get);
-        let traced = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 800, 200, &|_, _| true).unwrap();
+        let traced = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 800, 200, MAX_TRACE_ANCHORS, &|_, _| true).unwrap();
         assert!(u64::from(traced.raster.0) * u64::from(traced.raster.1) <= 200);
         assert!(traced.raster.0 < 40 && traced.raster.1 < 20);
         assert_eq!(SHOWN_PIXELS.with(std::cell::Cell::get) - before, 800, "all source pixels supply the ink counts");
@@ -3756,7 +3784,7 @@ mod cmyk_tests {
         let before = SHOWN_PIXELS.with(std::cell::Cell::get);
         let tables = SHOWN_TABLE_BUILDS.with(std::cell::Cell::get);
         let decodes = CMYK_DECODES.with(std::cell::Cell::get);
-        let result = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 799, 200, &|_, _| true);
+        let result = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 799, 200, MAX_TRACE_ANCHORS, &|_, _| true);
         let Err(EngineError::Other(message)) = result else { panic!("a CMYK source over the limit must return the decoder's too-large error") };
         assert_eq!(message, tr::TraceError::TooLarge { width: 40, height: 20, max: 799 >> 20 }.to_string());
         assert_eq!(SHOWN_PIXELS.with(std::cell::Cell::get), before, "no shown pixels are allocated or converted");
@@ -3775,7 +3803,7 @@ mod cmyk_tests {
         let fits = CMYK_FITS.with(std::cell::Cell::get);
         // Allow the two checks around decoding and the four conversion checks, one per 256 pixels.
         let allowed = 2 + 800_usize.div_ceil(256);
-        let result = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 800, 200, &|_, _| {
+        let result = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 800, 200, MAX_TRACE_ANCHORS, &|_, _| {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < allowed
         });
         assert!(matches!(result, Err(EngineError::Cancelled)));
