@@ -2176,9 +2176,9 @@ fn restore_defaults(overrides: &mut Overrides, emptied: &[String], p: craft::key
 /// their application shortcuts. Scoped bindings always count as custom shortcuts.
 /// The custom shortcuts of a Type tool copy take the place of its app command's defaults, and an
 /// entry of the app command takes precedence. A framework edit copy had a row of its own, and the
-/// shortcuts of both rows ran the command. So its custom shortcuts, holds among them, join those
-/// of the app command: its entry, or else the defaults no other command has. A copy without a
-/// custom shortcut leaves the app command as it is. Clicks and bindings the keymap drops
+/// shortcuts of both rows ran the command. So its shortcuts, holds among them, join those of the
+/// app command: its entry, or else the defaults no other command has. A copy that adds none to
+/// them leaves the app command as it is. Clicks and bindings the keymap drops
 /// ([`usable_bindings`]) are skipped, as are holds on Type tool copies. Every spelling of a copy
 /// is removed. Returns whether any copy has an entry the keymap reads.
 pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Platform) -> bool {
@@ -2199,6 +2199,14 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
         b.scope.is_none() && defaults.get(id).is_some_and(|own| own.iter().any(|d| d.trigger.effective(p) == b.trigger.effective(p)))
     };
     let given: HashSet<String> = read_entries(overrides).map(|(command, _)| command.key()).collect();
+    // A command keeps its defaults without an entry, and with one whose shortcuts the keymap drops.
+    let replaced: HashSet<String> = read_entries(overrides)
+        .filter(|(_, texts)| texts.is_empty() || usable_bindings(texts, p).next().is_some())
+        .map(|(command, _)| command.key())
+        .collect();
+    let edits: HashSet<&str> = copies.iter().filter(|(_, framework_edit, _)| *framework_edit).map(|(id, _, _)| *id).collect();
+    // Whether the app command has `b` only from a copy: a default that its entry left out counts for a framework edit.
+    let adds = |id: &str, b: &Binding| !is_default(id, b) || (edits.contains(id) && replaced.contains(id));
     let mut moved: BTreeMap<&str, Vec<Binding>> = BTreeMap::new();
     let mut seen: HashSet<(Option<Scope>, Trigger)> = HashSet::new();
     for (id, framework_edit, texts) in &copies {
@@ -2214,9 +2222,9 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
         bindings
             .retain(|b| (*framework_edit || !b.trigger.is_hold()) && !b.trigger.is_click() && seen.insert((b.scope.clone(), b.trigger.effective(p))));
         if *framework_edit {
-            bindings.retain(|b| !is_default(id, b));
+            bindings.retain(|b| adds(id, b));
         }
-        if bindings.iter().any(|b| !is_default(id, b)) {
+        if bindings.iter().any(|b| adds(id, b)) {
             moved.insert(*id, bindings);
         }
     }
@@ -2224,11 +2232,6 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
     let app_wide = |b: &Binding| b.scope.as_ref().is_none_or(|scope| scope.is_app());
     let others = read_entries(overrides).filter(|(command, _)| competes(command, &defs)).flat_map(|(_, texts)| usable_bindings(texts, p));
     let mut taken: HashSet<Trigger> = others.filter(app_wide).map(|b| b.trigger.effective(p)).collect();
-    // A command keeps its defaults without an entry, and with one whose shortcuts the keymap drops.
-    let replaced: HashSet<String> = read_entries(overrides)
-        .filter(|(_, texts)| texts.is_empty() || usable_bindings(texts, p).next().is_some())
-        .map(|(command, _)| command.key())
-        .collect();
     taken.extend(
         defaults
             .iter()
@@ -2238,7 +2241,7 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
     // A command left with none of its copy's shortcuts keeps its defaults, which can take one from another copy.
     while let Some(id) = moved.iter_mut().find_map(|(id, bindings)| {
         bindings.retain(|b| b.scope.is_some() || !taken.contains(&b.trigger.effective(p)));
-        bindings.iter().all(|b| is_default(id, b)).then_some(*id)
+        bindings.iter().all(|b| !adds(id, b)).then_some(*id)
     }) {
         moved.remove(id);
         if !replaced.contains(id) {
@@ -3028,8 +3031,8 @@ mod tests {
     }
 
     /// A set saved by an earlier version can hold shortcuts for the framework's copy of Select All or Clear, which had a
-    /// row beside the command's own. They join the command's: its entry in the set, or else its defaults. A copy saved
-    /// with none or with only some of the defaults leaves the command as it is, since the command's own row ran it too.
+    /// row beside the command's own. They join the command's: its entry in the set, or else its defaults. A copy that adds
+    /// none to them leaves the command as it is, since the command's own row ran it too.
     #[test]
     fn a_saved_shortcut_of_a_framework_copy_goes_to_its_app_command() {
         let (f10, f11) = ("Cmd+Alt+Shift+F10", "Cmd+Alt+Shift+F11");
@@ -3039,9 +3042,12 @@ mod tests {
         let set = moved(&[("edit.delete", &["Backspace"])]);
         assert!(set.iter().next().is_none(), "one of the defaults");
         let set = moved(&[("edit.delete", &["Backspace", f10]), ("edit.clear", &[f11, f10])]);
-        assert_eq!(set.iter().collect::<Vec<_>>(), [("edit.clear", &[spelled(f11), spelled(f10)][..])]);
-        let set = moved(&[("edit.delete", &[f10]), ("edit.clear", &[])]);
-        assert_eq!(set.iter().collect::<Vec<_>>(), [("edit.clear", &[spelled(f10)][..])], "the command's own row had none");
+        let kept = [f11, f10, "Backspace"].map(spelled);
+        assert_eq!(set.iter().collect::<Vec<_>>(), [("edit.clear", &kept[..])], "the command's own row had no Backspace");
+        for copied in ["Backspace", f10] {
+            let set = moved(&[("edit.delete", &[copied]), ("edit.clear", &[])]);
+            assert_eq!(set.iter().collect::<Vec<_>>(), [("edit.clear", &[spelled(copied)][..])], "the command's own row had none");
+        }
         let mut set = Overrides::new();
         assert!(set.insert("edit.delete", vec![spelled(f10)]) && set.insert("edit.clear", vec!["no shortcut".to_string()]));
         assert!(move_type_copies(&mut set, crate::keymap::platform()));

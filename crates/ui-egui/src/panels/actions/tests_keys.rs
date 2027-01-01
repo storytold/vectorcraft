@@ -179,9 +179,12 @@ fn select_all_keeps_the_key_that_plays_no_action() {
     app.run("select.none", json!({})).unwrap();
     key_frame(&mut app, &ctx, tap(egui::Key::F15, egui::Modifiers::NONE));
     assert_eq!(selected(&app), 2, "F15 selects all");
+    let one = app.session.active().unwrap().selection.objects[0];
+    app.run("select.set", json!({"ids": [one.0]})).unwrap();
     key_frame(&mut app, &ctx, tap(egui::Key::F14, egui::Modifiers::NONE));
-    let last = app.session.active().unwrap().history.undo.last().map(|step| step.label.clone());
-    assert_eq!(last, Some("Nudge".into()), "F14 plays the action");
+    let st = app.session.active().unwrap();
+    assert_eq!(st.history.undo.last().map(|step| step.label.as_str()), Some("Nudge"), "F14 plays the action");
+    assert_eq!(st.selection.objects, [one], "F14 selects nothing");
 
     app.run("edit.keyboardShortcuts", json!({})).unwrap();
     key_frame(&mut app, &ctx, vec![]);
