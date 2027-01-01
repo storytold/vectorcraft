@@ -559,9 +559,13 @@ pub(in super::super) fn release_clip(d: &mut Document, id: NodeId) {
     {
         parent.extras_mut().clip_paint_bounds = None;
     }
-    let Some(n) = d.node_mut(id).filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })) else {
-        return;
-    };
+    if let Some(n) = d.node_mut(id).filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })) {
+        release_clip_of(n);
+    }
+}
+
+/// [`release_clip`] for clip group or layer `n` itself.
+pub(in super::super) fn release_clip_of(n: &mut Node) {
     let clip_at = n.clipping_path_index();
     n.set_clips(false);
     // A clip group Clip to Bounding Box made is the user's once released (and clipping again).

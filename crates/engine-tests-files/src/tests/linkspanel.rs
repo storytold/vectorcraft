@@ -1606,3 +1606,102 @@ fn a_dcs_files_clip_follows_its_image_when_placement_options_move_it() {
     apply(&mut s, id, json!({"preserve": "fileDimensions"}));
     assert!(halves(&s).0, "at the file's size: {:?}", halves(&s));
 }
+
+/// An embedded image keeps Clip to Bounding Box's clip group when Clip is turned off, and a relink lets it out,
+/// also when the new file brings a clipping path of its own.
+#[test]
+fn a_relink_lets_an_embedded_image_out_of_a_clip_turned_off() {
+    for dcs in [false, true] {
+        let (mut s, id, d) = squeezed("embedded-clip-off");
+        write(&d.file("pic.eps"), &dcs_file());
+        write(&d.file("wide.png"), &png(900, 300, BLUE));
+        apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+        run(&mut s, "links.embed", json!({"ids": [id.0]}));
+        apply(&mut s, id, json!({"clip": false}));
+        assert_eq!((clips_around(&s, id).1, clips_around(&s, id).2), (true, 1), "embedded: it waits for a relink");
+        run(&mut s, "links.relink", json!({"ids": [id.0], "path": d.file(if dcs { "pic.eps" } else { "wide.png" })}));
+        let doc = &s.doc().unwrap().doc;
+        if dcs {
+            assert_eq!((clips_around(&s, id).1, clips_around(&s, id).2), (false, 1), "only the file's clip group");
+        } else {
+            assert!(matches!(doc.node(doc.parent_of(id).unwrap()).unwrap().kind, NodeKind::Layer { .. }), "unclipped");
+        }
+    }
+}
+
+/// The linked object in the art of the first symbol of `s`.
+fn linked_in_symbol(s: &Session) -> NodeId {
+    let mut inner = None;
+    s.doc().unwrap().doc.symbols[0].art.walk(&mut |n: &vectorcraft_doc::Node| {
+        if matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) {
+            inner = Some(n.id);
+        }
+    });
+    inner.expect("a linked object in the symbol")
+}
+
+/// A relink lets an image in a symbol out of Clip to Bounding Box's clip group once Clip is off, as in the layers:
+/// a file's own clipping path, a group's opacity and a mask the user drew stay.
+#[test]
+fn a_relink_lets_an_image_in_a_symbol_out_of_a_clip_turned_off() {
+    for (dcs, faded, masked) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+        let case = format!("dcs {dcs}, faded {faded}, masked {masked}");
+        let (mut s, id, d) = squeezed("nested-clip-off");
+        write(&d.file("pic.eps"), &dcs_file());
+        write(&d.file("wide.png"), &png(900, 300, BLUE));
+        apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+        let mut group = clip_group_of(&s, id);
+        if faded {
+            s.edit("t", |d, _| {
+                d.node_mut(group).unwrap().opacity = 0.5;
+                Ok(())
+            })
+            .unwrap();
+        }
+        if masked {
+            let mask = run(&mut s, "shape.ellipse", json!({"x": 100, "y": 50, "width": 200, "height": 200}))["id"].clone();
+            run(&mut s, "object.clippingMask.make", json!({"ids": [mask, group.0]}));
+            group = s.doc().unwrap().doc.parent_of(group).unwrap();
+        }
+        run(&mut s, "symbol.new", json!({"name": "Clipped", "ids": [group.0]}));
+        let inner = linked_in_symbol(&s);
+        let before = symbol_clips(&s, "Clipped", inner).len();
+        run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "clip": false}));
+        assert_eq!(symbol_clips(&s, "Clipped", inner).len(), before, "{case}: art in a symbol waits for a relink");
+        run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file(if dcs { "pic.eps" } else { "wide.png" })}));
+        let clips = symbol_clips(&s, "Clipped", inner);
+        assert!(clips.iter().all(|(_, ours)| !ours), "{case}: {clips:?}");
+        assert_eq!(clips.len(), usize::from(dcs) + usize::from(masked), "{case}: {clips:?}");
+        let mut fades = false;
+        s.doc().unwrap().doc.symbols[0].art.walk(&mut |n: &vectorcraft_doc::Node| fades |= n.opacity == 0.5);
+        assert_eq!(fades, faded, "{case}: the group's opacity stays");
+    }
+}
+
+/// So does a placed document in a symbol.
+#[test]
+fn a_relink_lets_a_placed_document_in_a_symbol_out_of_a_clip_turned_off() {
+    let dir = Folder::new("nested-document-clip-off");
+    let path = dir.file("card.vectorcraft");
+    let mut d = vectorcraft_doc::Document::new(200.0, 100.0);
+    let layer = d.layers[0].id;
+    let rect = vectorcraft_doc::Node::path(
+        d.alloc_id(),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0)),
+        vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0),
+    );
+    d.insert(Some(layer), 0, rect).unwrap();
+    write(&path, &vectorcraft_format::save_file(&d));
+    let mut s = session();
+    let id = place(&mut s, &path);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.scale", json!({"sx": 50, "sy": 100}));
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let group = clip_group_of(&s, id);
+    run(&mut s, "symbol.new", json!({"name": "Clipped", "ids": [group.0]}));
+    let inner = linked_in_symbol(&s);
+    run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "clip": false}));
+    assert_eq!(symbol_clips(&s, "Clipped", inner).len(), 1);
+    run(&mut s, "links.relink", json!({"ids": [inner.0], "path": path}));
+    assert_eq!(symbol_clips(&s, "Clipped", inner).len(), 0);
+}

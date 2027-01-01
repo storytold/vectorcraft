@@ -25104,10 +25104,10 @@ downloads each image instead and links none).
 clip?}` decides how a relinked or updated file takes an image's place (default `bounds`: stretched into
 the old bounds; `clip` puts it in a clip group of its own, clipped to the old bounds, when it is larger), and applies it
 at once to each linked image and placed document from the file it already shows, reading nothing: `fit` and `fill` put a
-stretched or sheared image back in proportion, `fileDimensions` at its file's 100% size, unrotated, `bounds` and
+stretched or sheared image back in proportion, `fileDimensions` puts it at its file's 100% size, unrotated, `bounds` and
 `transforms` move nothing. Embedded images, images changed by Perspective Distort or Free Distort, and objects outside
-the layers (in symbols, patterns or opacity masks) keep their place. Art the clip group already holds is placed in its
-rectangle (`transforms` keeps it where it is), and without `clip` it leaves the group; a clip group the user made is
+the layers (in symbols, patterns or opacity masks) keep their place and clip until they are relinked or updated. Art
+the clip group already holds is placed in its rectangle (`transforms` keeps it where it is), and with `clip: false` it leaves the group; a clip group the user made is
 never reshaped. Options set as they were, with nothing to move, change nothing (no undo step). It returns
 `{ids, placement, applied, embedded?, previewing?}`: `applied` holds the ids that moved, changed size, or were clipped or
 let out of their clip, and `previewing` the linked images `fileDimensions` left in place because only their preview is

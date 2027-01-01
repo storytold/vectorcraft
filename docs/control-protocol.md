@@ -1262,7 +1262,7 @@ Placement Options: the Links panel's flyout (or `ui.placementOptionsDialog {ids?
 `fileDimensions`/`fit`/`fill`, `align`: an index from 0 to 8, row by row from the top left, so 0 is the top left, 4 the
 center and 8 the bottom right, and `clip`; `align` and `clip` take input only while `preserve` is not `bounds`).
 `ui.dialog.confirm` runs `links.placementOptions` with them as
-one undo step, which also applies them at once to the linked images and placed documents, on the images the dialog
+one undo step (none when nothing changes), which also applies them at once to the linked images and placed documents, on the images the dialog
 opened on even when the selection has changed since. After that document is
 reverted, or after an Undo or Redo in it, the confirm is refused and the dialog stays open; reopen it to continue.
 `ui.dialog.confirm` refuses an `align` outside the integer range 0 to 8 and leaves the dialog open unless `preserve` is
