@@ -3874,14 +3874,12 @@ fn write_claimed(
         Some(path) => OwnTarget::of(app, uid, path, compared.is_some())?,
         None => OwnTarget::default(),
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    let began = own_file.began();
     let over_own = plan.path.as_deref().is_some_and(|path| own_file.is_at(path));
     // The written file's stamp, taken on the thread that wrote it, with the digest of the bytes
-    // written to it.
+    // written to it and a moment before that.
     #[cfg(not(target_arch = "wasm32"))]
     let (stamp, stamped) = {
-        let stamp = Arc::new(Mutex::new(None::<Wrote>));
+        let stamp = Arc::new(Mutex::new(None::<(Wrote, FileMoment)>));
         (Arc::clone(&stamp), stamp)
     };
     // A copy over the document's own file is read back after it is written: a save that compares the file meanwhile goes on
@@ -4045,11 +4043,11 @@ fn write_claimed(
             done_files.push((p.to_string(), version_of(p)));
             Ok(())
         };
-        // The digest of the bytes written to the document's file, taken as they are written.
-        let mut digest = None::<[u8; 32]>;
+        // The digest of the bytes written to the document's file, taken as they are written, and a moment before that.
+        let (mut digest, mut began) = (None::<[u8; 32]>, own_file.began());
         let mut note = |p: &str, success, d: Option<[u8; 32]>| {
             if own_path.as_deref() == Some(p) {
-                digest = d;
+                (digest, began) = (d, own_file.began());
             }
             own_file.written_after(p, success, || d);
         };
@@ -4110,10 +4108,10 @@ fn write_claimed(
             let path = Path::new(path);
             // The stamp is taken before the file is read: a write after that gives the file another stamp.
             let stamp = FileStamp::at(path).filter(|_| !read_back || digest.is_none_or(|written| holds(path, written)));
-            *stamped.lock().unwrap_or_else(PoisonError::into_inner) = stamp.map(|s| (s, digest));
+            *stamped.lock().unwrap_or_else(PoisonError::into_inner) = stamp.map(|s| ((s, digest), began));
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = digest;
+        let _ = (digest, began);
         match r {
             // Nothing written: the file is as it was.
             Err(EngineError::Cancelled) => Ok(json!({ "cancelled": true })),
@@ -4231,8 +4229,8 @@ fn write_claimed(
         // The desktop's flow ends with the write, unless the read-only fallback's picker took the save over.
         #[cfg(not(target_arch = "wasm32"))]
         if !handed.get() {
-            let stamp = stamp.lock().unwrap_or_else(PoisonError::into_inner).take();
-            finish(app, uid, retargets, finish_scope.clone(), &out, (write_id, stamp), began);
+            let (stamp, began) = stamp.lock().unwrap_or_else(PoisonError::into_inner).take().unzip();
+            finish(app, uid, retargets, finish_scope.clone(), &out, (write_id, stamp), began.unwrap_or_default());
         }
         out
     };

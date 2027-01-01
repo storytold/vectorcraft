@@ -2263,6 +2263,7 @@ impl OutputBatch {
             let bytes = self.files.read(self.written)?;
             let written = if rules.creates(path) {
                 let create = create.ok_or("the export writer cannot create files without replacing them")?;
+                own_file.starts();
                 match create(path, &bytes) {
                     Ok(false) => return Ok(json!({"replaces": [path]})),
                     written => written.map(|_| ()),

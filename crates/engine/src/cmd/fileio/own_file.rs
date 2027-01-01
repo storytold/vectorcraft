@@ -273,12 +273,16 @@ impl Known {
     fn is_later_than(&self, other: &Self) -> bool {
         self.began > other.ended || self.overlaps(other) && self.is_there()
     }
+}
 
-    /// Whether both versions are known to have the same contents.
-    fn has_contents_of(&self, other: &Self) -> bool {
-        let digest = |known: &Self| known.file.as_ref().and_then(|file| file.digest);
-        digest(self).is_some_and(|contents| digest(other) == Some(contents))
-    }
+/// The version that the app wrote last to a document's own file.
+#[derive(Clone, Debug, Default)]
+struct Written {
+    /// A moment before that write. The writes of the file run one after another, so it is the place of this one
+    /// among them.
+    write: FileMoment,
+    /// The moments in it place the version among the reads ([`OwnFileCell::settle`]).
+    known: Known,
 }
 
 /// The version of a document's own file: the one the document was read from, or the one written since.
@@ -288,40 +292,30 @@ impl Known {
 #[derive(Clone, Debug, Default)]
 pub struct OwnFileCell {
     read: Known,
-    /// The version written last.
-    written: Arc<Mutex<Known>>,
+    written: Arc<Mutex<Written>>,
 }
 
 impl OwnFileCell {
-    fn written(&self) -> MutexGuard<'_, Known> {
+    fn written(&self) -> MutexGuard<'_, Written> {
         self.written.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The version it holds: the one read or the one written, whichever came later.
     pub fn get(&self) -> Option<OwnFile> {
         // The comparison can read the whole file, so it does not hold the lock.
-        let written = self.written().clone();
+        let written = self.written().known.clone();
         if self.read.is_later_than(&written) { self.read.file.clone() } else { written.file }
     }
 
     /// Records the version that a write left, for the document and for each copy and write that shares it.
-    /// `began` is a moment before the write. When a later write has recorded its version already, that one
-    /// stays.
+    /// `began` is a moment right before the write, after the writes before it. A write records its version more
+    /// than once, the first time as soon as the file is in place: that first record stays, and so does the one of
+    /// a later write. Another program can have put this write's version back since then.
     pub fn set(&self, file: OwnFile, began: FileMoment) {
         let new = Known::new(Some(file), began);
-        loop {
-            let known = self.written().clone();
-            // A write records its version more than once, the first time as soon as the file is in place. The app can
-            // have read the file since then.
-            let stays = if known.has_contents_of(&new) { known.began >= new.began } else { known.is_later_than(&new) };
-            let mut written = self.written();
-            // Another write can have recorded its version during the comparison.
-            if written.ended == known.ended {
-                if !stays {
-                    *written = new;
-                }
-                return;
-            }
+        let mut written = self.written();
+        if written.write < began {
+            *written = Written { write: began, known: new };
         }
     }
 
@@ -333,18 +327,21 @@ impl OwnFileCell {
 
     /// Ends the overlap of the version read and the one written. The one written counts as written now when it is
     /// there, and else the one that the art was read from as read now. When the other one is there later, another
-    /// program put it there.
+    /// program put it there. The write keeps its place among the writes.
     fn settle(&mut self) {
         let now = FileMoment::now();
-        let written = self.written().clone();
-        if !self.read.overlaps(&written) {
+        let known = self.written().known.clone();
+        if !self.read.overlaps(&known) {
             return;
         }
         // Also where automation may not write, which would count either version as there.
         let is_there = |known: &Known| crate::file_access::unconfined(|| known.is_there());
-        let wrote_later = !is_there(&self.read) && is_there(&written);
-        if let Some(file) = written.file.filter(|_| wrote_later) {
-            self.set(file, now);
+        if !is_there(&self.read) && is_there(&known) {
+            let mut written = self.written();
+            // A later write can have recorded its version during the comparison.
+            if written.known.ended == known.ended {
+                written.known = Known::new(known.file, now);
+            }
         } else if self.read.file.is_some() {
             self.note_read(self.read.file.clone(), now);
         }

@@ -2157,18 +2157,21 @@ fn save_unless(
     stop: impl FnOnce(&[&str], Range<usize>, &[usize]) -> Option<Value>,
     before_write: &mut dyn FnMut(&str),
 ) -> Result<Value> {
-    super::over_own_file_at(s, p, |s| save_files(s, mode, p, stop, before_write))
+    // Before the moment of `over_own_file_at`, which records the version of the last file that leads to the
+    // document's own: that one counts.
+    let began = super::FileMoment::now();
+    super::over_own_file_at(s, p, |s| save_files(s, mode, p, began, stop, before_write))
 }
 
-/// [`save_unless`] while the document's own file is compared before it is replaced.
+/// [`save_unless`] while the document's own file is compared before it is replaced. The save `began` before that.
 fn save_files(
     s: &mut Session,
     mode: SaveMode,
     p: &Value,
+    began: super::FileMoment,
     stop: impl FnOnce(&[&str], Range<usize>, &[usize]) -> Option<Value>,
     before_write: &mut dyn FnMut(&str),
 ) -> Result<Value> {
-    let began = super::FileMoment::now();
     let plan = save_plan(s, mode, p)?;
     check_not_open_elsewhere(s, &plan)?;
     // A template's path can get its extension there.
