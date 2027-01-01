@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::history::RepeatBaseline;
 use crate::interaction::{BatchUndoStep, HistoryMove, JoinedScope, MovedState, NewTypeStart, RememberedPaints};
-use crate::{BatchStepGroups, History, HistoryEntry, swatch_state::Delivery};
+use crate::{BatchStepGroups, History, HistoryEntry, HistorySteps, swatch_state::Delivery};
 
 use super::{Arc, BatchSteps, Document, Selection, Session, UndoGroup, UndoScope, Value, cmd, deselect_hidden};
 
@@ -44,6 +44,16 @@ fn play_back_selections(mut selection: Selection, moves: &[MovedState], history:
     selection
 }
 
+/// Gives the steps of `undo` the selections they had when `selections` was taken. The newest steps line
+/// up, as the history may have let go of its oldest ones. A step that has its selection is left alone.
+fn put_back_selections(undo: &mut HistorySteps, selections: Vec<Arc<Selection>>) {
+    for (i, selection) in (0..undo.len()).rev().zip(selections.into_iter().rev()) {
+        if !Arc::ptr_eq(&undo[i].selection, &selection) {
+            undo[i].selection = selection;
+        }
+    }
+}
+
 impl Session {
     // ---------- undo groups (scrubbed numeric fields) ----------
 
@@ -70,8 +80,8 @@ impl Session {
             st.undo_group = Some(UndoGroup {
                 id: Arc::new(()),
                 first: None,
-                redo: vec![],
-                earlier_redo: vec![],
+                redo: Default::default(),
+                earlier_redo: Default::default(),
                 symbol_edit_return: st.history.symbol_edit_return.clone(),
                 undone_target: None,
                 reselect_changed: false,
@@ -109,8 +119,8 @@ impl Session {
                 st.undo_group = Some(UndoGroup {
                     id: Arc::new(()),
                     first: None,
-                    redo: vec![],
-                    earlier_redo: vec![],
+                    redo: Default::default(),
+                    earlier_redo: Default::default(),
                     symbol_edit_return: st.history.symbol_edit_return.clone(),
                     undone_target: None,
                     reselect_changed: false,
@@ -216,8 +226,8 @@ impl Session {
         st.undo_group = Some(UndoGroup {
             id: Arc::new(()),
             first: Some(newest.doc.clone()),
-            redo: vec![],
-            earlier_redo: vec![],
+            redo: Default::default(),
+            earlier_redo: Default::default(),
             symbol_edit_return: st.history.symbol_edit_return.clone(),
             undone_target: None,
             reselect_changed: false,
@@ -298,7 +308,8 @@ impl Session {
                     steps.extend(g.steps);
                 }
                 st.history.redo.retain(|e| !e.group_redo);
-                g.earlier_redo.extend(g.redo.into_iter().filter(|e| !e.group_redo));
+                g.redo.retain(|e| !e.group_redo);
+                g.earlier_redo.append(&mut g.redo);
                 if !g.earlier_redo.is_empty() {
                     let mut seen: HashSet<_> = st.history.redo.iter().map(HistoryEntry::serial).collect();
                     g.earlier_redo.retain(|e| seen.insert(e.serial()));
@@ -306,9 +317,7 @@ impl Session {
                     st.history.redo = g.earlier_redo;
                 }
             } else {
-                for step in &mut st.history.redo {
-                    step.group_redo = false;
-                }
+                st.history.redo.change_where(|e| e.group_redo, |e| e.group_redo = false);
             }
             // Redo of a group that changed document color mode restores the new-art colors the
             // whole group left, not the ones right after the conversion.
@@ -959,10 +968,7 @@ impl Session {
                     e.edited_after_entry = scope.edited_after_entry;
                     e.recost_paints();
                 }
-                // The newest steps line up, as the history may have let go of its oldest ones.
-                for (e, kept) in st.history.undo.iter_mut().rev().zip(scope.step_selections.into_iter().rev()) {
-                    e.selection = kept;
-                }
+                put_back_selections(&mut st.history.undo, scope.step_selections);
                 // The group's step is back on the document it keeps, so every older step undone in the
                 // scope was redone. On playback those entries would move through the group's step instead.
                 dropped_moves = g.history_moves.split_off(g.history_moves.partition_point(|m| m.entry < scope.journal));
@@ -1055,8 +1061,35 @@ fn restore_reselect_target(st: &mut crate::DocState, target: Option<crate::NodeI
     {
         if st.doc.node(target).is_some() {
             last.target = Some(target);
-        } else if st.history.undo.iter().chain(&st.history.redo).any(|entry| entry.doc.node(target).is_some()) {
+        } else if st.history.undo.iter().chain(&st.history.redo).any(|entry| entry.doc.node_uncached(target).is_some()) {
             last.undone_target = Some(target);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::ENTRY_CLONES;
+
+    #[test]
+    fn selections_go_back_to_the_newest_steps_and_only_a_step_with_another_one_is_copied() {
+        let doc = Arc::new(Document::new(10.0, 10.0));
+        let selections: Vec<Arc<Selection>> = (0..4).map(|_| Arc::default()).collect();
+        // The history has let go of the oldest step since the selections were taken.
+        let kept = &selections[1..];
+        for changed in [None, Some(0), Some(1), Some(2)] {
+            let mut undo = HistorySteps::default();
+            for (i, selection) in kept.iter().enumerate() {
+                let selection = if changed == Some(i) { Arc::default() } else { selection.clone() };
+                undo.push(HistoryEntry::kept("Edit".into(), doc.clone(), selection, &doc));
+            }
+            let _other = undo.clone();
+            ENTRY_CLONES.with(|n| n.set(0));
+            put_back_selections(&mut undo, selections.clone());
+            assert_eq!(ENTRY_CLONES.with(std::cell::Cell::get), usize::from(changed.is_some()), "{changed:?}");
+            let back: Vec<_> = undo.iter().map(|e| Arc::as_ptr(&e.selection)).collect();
+            assert_eq!(back, kept.iter().map(Arc::as_ptr).collect::<Vec<_>>(), "{changed:?}");
         }
     }
 }

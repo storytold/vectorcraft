@@ -9,7 +9,7 @@ use crate::panel_drag::{DraggedPattern, SwatchRows, run_with_pattern};
 use craft::color_ui::ui::SwatchKey;
 use craft::keymap::Mods;
 use craft::ui::contract::{DropAt, ReorderMove};
-use vectorcraft_engine::{DocState, History, HistoryEntry};
+use vectorcraft_engine::{DocState, History, HistorySteps};
 
 /// Swatches take paints other than None and another document's pattern swatch, and take swatch rows or canvas art from
 /// the current document's current contents.
@@ -196,14 +196,15 @@ fn checked(held: HeldRows, st: &DocState, index: &Arc<SwatchIndex>) -> HeldRows 
     }
     let (undo, redo) = (&st.history.undo, &st.history.redo);
     // Where the steps made after the step with `serial` start in `list`: 0 for none.
-    let after = |list: &[HistoryEntry], serial: u64| {
+    let after = |list: &HistorySteps, serial: u64| {
         if serial == 0 { Some(0) } else { list.iter().rposition(|e| e.serial() == serial).map(|i| i + 1) }
     };
     let [newest, below, next, further] = held.steps;
     // The redo steps made since: above the next redo step of then, or above the one under it once a
     // redo took that step.
-    let left = redo.get(after(redo, next).or_else(|| after(redo, further)).unwrap_or(0)..).unwrap_or_default();
-    // The states in between, and whether they start with the state an undo of the newest step gave back.
+    let left = redo.iter().skip(after(redo, next).or_else(|| after(redo, further)).unwrap_or(0));
+    // Where the undo steps that keep the states in between start, and whether the first of those states is the one
+    // an undo of the newest step gave back.
     let (between, undone) = match after(undo, newest) {
         // With no step before it, the first step keeps the last checked state, unless steps were
         // dropped past the history's limits, which leave at least that many steps.
@@ -211,17 +212,17 @@ fn checked(held: HeldRows, st: &DocState, index: &Arc<SwatchIndex>) -> HeldRows 
             let kept = same
                 || undo.len() < st.history.limit.min(History::MIN_STEPS)
                 || undo.first().is_none_or(|e| std::ptr::eq(held.doc.as_ptr(), Arc::as_ptr(&e.doc)));
-            (kept.then_some(undo.as_slice()), false)
+            (kept.then_some(0), false)
         }
-        Some(i) => (undo.get(i..), false),
-        None => (after(undo, below).and_then(|i| undo.get(i..)), true),
+        Some(i) => (Some(i), false),
+        None => (after(undo, below), true),
     };
     // Each state is looked at once for every row still held, and states with the same swatch lists share an index.
     let mut kept: Vec<bool> = held.rows.iter().zip(&held.back).map(|((_, row), back)| row.is_some() && (*back || !undone)).collect();
     let indexes = IndexCache::default();
     match between {
-        Some(b) => {
-            for e in b.iter().chain(left) {
+        Some(start) => {
+            for e in undo.iter().skip(start).chain(left) {
                 let count = kept.iter().filter(|&&keep| keep).count();
                 if count == 0 {
                     break;

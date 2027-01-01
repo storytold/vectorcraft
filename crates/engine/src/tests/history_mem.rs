@@ -1,5 +1,6 @@
 //! The undo history's memory (#1244): steps keep no lookup tables, unchanged selections are
-//! shared between steps, and past a memory budget the oldest steps go (never the last few).
+//! shared between steps, and past a memory budget the oldest steps go (never the last few). What a
+//! command keeps to put the history back shares its steps.
 
 use craft_geom::shapes;
 use serde_json::json;
@@ -180,6 +181,156 @@ fn each_document_keeps_its_last_steps_however_small_the_budget() {
     s.docs[0].history.held = false;
     s.trim_histories();
     assert_eq!(undo_lens(&s), [History::MIN_STEPS, History::MIN_STEPS, History::MIN_STEPS, 0]);
+}
+
+/// A session with two documents. Each has two selected rectangles, `n` steps to undo and `n` steps to
+/// redo: a step that adds the rectangles, and moves.
+fn session_with_steps(n: usize) -> Session {
+    let mut s = Session::new();
+    for _ in 0..2 {
+        open_with_rects(&mut s, 2);
+        moves(&mut s, 2 * n - 1);
+        for _ in 0..n {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+    let lens: Vec<_> = s.docs.iter().map(|d| (d.history.undo.len(), d.history.redo.len())).collect();
+    assert_eq!(lens, [(n, n); 2]);
+    s
+}
+
+/// How many undo and redo steps `f` copies.
+fn copied_steps(f: impl FnOnce()) -> usize {
+    crate::history::ENTRY_CLONES.with(|n| n.set(0));
+    f();
+    crate::history::ENTRY_CLONES.with(std::cell::Cell::get)
+}
+
+/// The number, the label and the document of each undo step and each redo step of the active document.
+fn steps_of(s: &Session) -> [Vec<(u64, String, *const vectorcraft_doc::Document)>; 2] {
+    let h = &s.doc().unwrap().history;
+    [&h.undo, &h.redo].map(|steps| steps.iter().map(|e| (e.serial(), e.label.clone(), std::sync::Arc::as_ptr(&e.doc))).collect())
+}
+
+/// A top-level command keeps the history of every open document, to put it back after a panic.
+#[test]
+fn a_command_copies_at_most_one_step_however_many_there_are() {
+    let plain = |id: &'static str| (id, json!({}));
+    let moved = ("object.move", json!({"dx": 1, "dy": 0}));
+    let step = json!({"command": "object.move", "params": {"dx": 1, "dy": 0}});
+    for commands in [
+        vec![plain("select.none")],
+        vec![moved.clone(), moved.clone()],
+        vec![plain("edit.undo"), plain("edit.undo"), plain("edit.redo")],
+        vec![("command.batch", json!({"commands": [step, step]}))],
+        // Leaving isolation mode looks in every step for text edited in it.
+        vec![plain("object.isolate"), plain("object.exitIsolation")],
+        vec![plain("edit.undoGroup.begin"), plain("edit.undo"), plain("edit.undoGroup.end")],
+        vec![plain("edit.undoGroup.begin"), moved.clone(), moved, ("edit.undoGroup.end", json!({"cancel": true}))],
+        vec![plain("edit.clearHistory")],
+    ] {
+        let mut s = session_with_steps(20);
+        for (id, params) in &commands {
+            let copied = copied_steps(|| {
+                s.execute(id, params).unwrap();
+            });
+            assert!(copied <= 1, "{id} in {commands:?} copies {copied} steps");
+        }
+    }
+}
+
+/// Leaving isolation mode looks in every step for text edited in it, and a step keeps no lookup table.
+#[test]
+fn leaving_isolation_mode_drops_the_lookup_table_of_every_step_without_copying_any() {
+    let mut s = session_with_steps(3);
+    let id = s.doc().unwrap().selection.objects[0];
+    let tables = |s: &Session| {
+        let h = &s.doc().unwrap().history;
+        [&h.undo, &h.redo].map(|steps| steps.iter().map(|e| e.doc.has_lookup_cache()).collect::<Vec<_>>())
+    };
+    let h = &s.doc().unwrap().history;
+    let with_object = h.undo.iter().chain(&h.redo).filter(|e| e.doc.node(id).is_some()).count();
+    assert_eq!(with_object, 5, "every step but the oldest holds the object");
+    assert_eq!(tables(&s), [[true; 3]; 2], "the search made a table for each step");
+    assert_eq!(copied_steps(|| crate::cmd::distortcmds::finish_edit_text(s.doc_mut().unwrap(), id)), 0);
+    assert_eq!(tables(&s), [[false; 3]; 2]);
+}
+
+#[test]
+fn a_step_past_the_limit_lets_the_oldest_one_go_without_copying_any() {
+    let mut s = session_with_steps(20);
+    s.doc_mut().unwrap().history.limit = 20;
+    let fourth = s.doc().unwrap().history.undo[3].serial();
+    assert_eq!(copied_steps(|| moves(&mut s, 3)), 0);
+    assert_eq!(undo_lens(&s), [20, 20]);
+    assert_eq!(s.doc().unwrap().history.undo[0].serial(), fourth);
+}
+
+/// A command can cancel an undo scope that joined an open undo group.
+#[test]
+fn canceling_a_scope_in_an_undo_group_copies_only_the_groups_step() {
+    let mut s = session_with_steps(20);
+    s.begin_undo_group();
+    moves(&mut s, 1);
+    let x = first_x(&s);
+    let copied = copied_steps(|| {
+        s.run_guarded("test.cancel", |s| {
+            let scope = s.begin_undo_scope().unwrap();
+            moves(s, 1);
+            s.end_undo_scope(scope, true);
+            Ok(json!({}))
+        })
+        .unwrap();
+    });
+    assert!(copied <= 1, "{copied} steps copied");
+    assert_eq!(first_x(&s), x);
+}
+
+#[test]
+fn a_panic_gives_back_the_steps_a_command_added_changed_or_took_out() {
+    let changes: &[(&str, fn(&mut Session))] = &[
+        ("adds one", |s| moves(s, 1)),
+        ("undoes one", |s| {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }),
+        ("redoes one", |s| {
+            s.execute("edit.redo", &json!({})).unwrap();
+        }),
+        ("renames the newest one", |s| s.doc_mut().unwrap().history.undo.last_mut().unwrap().label = "Renamed".into()),
+        ("renames every one", |s| {
+            for e in s.doc_mut().unwrap().history.undo.iter_mut() {
+                e.label = "Renamed".into();
+            }
+        }),
+        ("lets the oldest ones go", |s| {
+            let st = s.doc_mut().unwrap();
+            st.history.limit = 2;
+            st.trim_history();
+        }),
+        ("clears them", |s| {
+            s.execute("edit.clearHistory", &json!({})).unwrap();
+        }),
+    ];
+    for &(what, change) in changes {
+        let mut s = session_with_steps(4);
+        let before = steps_of(&s);
+        let mut during = before.clone();
+        let r = s.run_guarded("test.panic", |s| {
+            change(s);
+            during = steps_of(s);
+            panic!("boom")
+        });
+        assert!(matches!(&r, Err(EngineError::Internal { msg, .. }) if msg == "boom"), "a command that {what}: {r:?}");
+        assert_ne!(during, before, "a command that {what}");
+        assert_eq!(steps_of(&s), before, "a command that {what}");
+        // The steps still lead to each move, and back to the rectangles as they were added.
+        for (id, times, x) in [("edit.redo", 4, 7.0), ("edit.undo", 7, 0.0)] {
+            for _ in 0..times {
+                s.execute(id, &json!({})).unwrap();
+            }
+            assert_eq!(first_x(&s), x, "{id} after a command that {what}");
+        }
+    }
 }
 
 #[test]

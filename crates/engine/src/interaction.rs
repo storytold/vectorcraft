@@ -593,9 +593,9 @@ pub struct UndoGroup {
     /// The document snapshot in the group's current undo step, while that step is on Undo.
     pub(crate) first: Option<Arc<Document>>,
     /// The redo steps cleared by the group's latest undo step, which a joined scope can restore.
-    pub(crate) redo: Vec<crate::HistoryEntry>,
+    pub(crate) redo: crate::HistorySteps,
     /// The earlier cleared redo steps that remain valid if the group is canceled.
-    pub(crate) earlier_redo: Vec<crate::HistoryEntry>,
+    pub(crate) earlier_redo: crate::HistorySteps,
     /// The symbol editing return when the group began, which a canceled group puts back.
     pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
     /// The saved Reselect layer target cleared by an edit in this group.

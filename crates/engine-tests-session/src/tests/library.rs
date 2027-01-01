@@ -1069,7 +1069,7 @@ fn a_library_that_cannot_be_saved_leaves_the_text_being_typed() {
         other => panic!("{other:?}"),
     };
     assert_eq!(text(&s), "AB");
-    let steps: Vec<&str> = s.doc().unwrap().history.undo[undo..].iter().map(|u| u.label.as_str()).collect();
+    let steps: Vec<&str> = s.doc().unwrap().history.undo.iter().skip(undo).map(|u| u.label.as_str()).collect();
     assert_eq!(steps, ["Typing"]);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(text(&s), "A");

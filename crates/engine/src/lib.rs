@@ -860,7 +860,7 @@ pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRow
 #[cfg(test)]
 use history::history_budget_for;
 pub use history::{
-    BOOKMARK_THUMBNAIL_BYTES, BOOKMARK_THUMBNAIL_SIDE, Bookmark, History, HistoryEntry, NamedStep, SUBJECT_NAME_CHARS, StepSubject,
+    BOOKMARK_THUMBNAIL_BYTES, BOOKMARK_THUMBNAIL_SIDE, Bookmark, History, HistoryEntry, HistorySteps, NamedStep, SUBJECT_NAME_CHARS, StepSubject,
     default_history_budget,
 };
 pub use interaction::{ArtboardsAgain, Interaction, LastTransform, UndoGroup, UndoScope};

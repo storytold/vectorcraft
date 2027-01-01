@@ -151,7 +151,7 @@ fn swatch_history_squash_keeps_ordered_identity_edits() {
             s.execute("swatch.delete", &json!({"name": "Final"})).unwrap();
             s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc2200", "spot": true})).unwrap();
         }
-        let expected: Vec<_> = s.doc().unwrap().history.undo[from..].iter().flat_map(|e| e.swatch_edits.clone()).collect();
+        let expected: Vec<_> = s.doc().unwrap().history.undo.iter().skip(from).flat_map(|e| e.swatch_edits.clone()).collect();
         crate::cmd::menucmds::squash(&mut s, from, "Palette");
         s.take_swatch_notifications();
         for undo in [true, false] {
