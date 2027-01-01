@@ -1986,12 +1986,12 @@ fn discard_copy(store: &dyn RecoveryStore, area: &str, file: &str, named: bool, 
     let gone = || store.list_area(area).is_ok_and(|entries| !entries.contains(&document));
     if let Err(error) = store.remove(&document) {
         if gone() {
-            cleanup(Err(error), warnings);
+            cleanup::<()>(Err(error), warnings);
         } else if named {
             match store.remove_damaged(&document, &|bytes| remains_of_document(vectorcraft_format::damage(bytes))) {
                 Ok(true) => {}
                 Ok(false) => return Err(error),
-                Err(e) if gone() => cleanup(Err(e), warnings),
+                Err(e) if gone() => cleanup::<()>(Err(e), warnings),
                 Err(e) => return Err(e),
             }
         } else {
@@ -2011,7 +2011,7 @@ fn discard_copy(store: &dyn RecoveryStore, area: &str, file: &str, named: bool, 
                 cleanup(stays(&image), warnings);
             }
         }
-        Err(e) => cleanup(Err(e), warnings),
+        Err(e) => cleanup::<()>(Err(e), warnings),
     }
     Ok(())
 }
