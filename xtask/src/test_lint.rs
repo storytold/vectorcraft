@@ -1821,8 +1821,14 @@ fn was_reported(hit: &Hit, origin: Option<&Origin>, base: &HashMap<String, Optio
     let lines = *first..=*last;
     // The note names the parameter or the field, of which one line can give several, the command, of which one
     // use of a macro can declare several, or the bytes that are copied: a local can start to borrow another field.
-    let named = matches!(hit.rule, Rule::UnlistedParam | Rule::MissingParam | Rule::UnreadParams | Rule::CopiedFile | Rule::OwnDefault);
-    let same = |h: &Hit| h.rule == hit.rule && (*moved || h.column == hit.column) && (!named || h.note == hit.note);
+    // A note of `own-default` also has the two values, which can change. Its first name in backticks is the field,
+    // and the last one is the struct.
+    let same_note = |h: &Hit| match hit.rule {
+        Rule::OwnDefault => h.note.split('`').nth(1) == hit.note.split('`').nth(1) && h.note.rsplit('`').nth(1) == hit.note.rsplit('`').nth(1),
+        Rule::UnlistedParam | Rule::MissingParam | Rule::UnreadParams | Rule::CopiedFile => h.note == hit.note,
+        _ => true,
+    };
+    let same = |h: &Hit| h.rule == hit.rule && (*moved || h.column == hit.column) && same_note(h);
     // `plugin-time` gives one hit for all the places of a file, which its gates cover.
     let is_there = |h: &Hit| lines.contains(&h.line) || (h.rule == Rule::PluginTime && h.gates.iter().any(|l| lines.contains(l)));
     hits.iter().any(|h| same(h) && is_there(h) && (h.fails() || hit.report_only))

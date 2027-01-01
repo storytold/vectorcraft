@@ -8,18 +8,20 @@
 //! The rule reads the functions that ship. It reports each use of the shared `check` and of the shared
 //! `VERSION`. In a function with neither, it reports the first call of `Contents::read…` or `File::read…` of the
 //! crate, unless the type that the function gives names a `Contents` or a `File`: its caller can compare the
-//! version. It exempts a function that calls `check_version` or compares a value with a `VERSION` of another
-//! crate, not counting the functions inside it.
+//! version. It exempts a function that calls `check_version` of `crates/format` or compares a value with the
+//! `VERSION` of that crate, not counting the functions inside it. Another function or constant with one of these
+//! names does not exempt it.
 //!
 //! The rule does not follow a file that one function reads and gives to another one that compares the version. It
 //! does not tell which of several files a comparison is about, or what the code does with the result. It does not
-//! find an item that comes through a `*` import.
+//! find a shared item that comes through a `*` import, and it takes `check_version` and `VERSION` from any such
+//! import for the items of `crates/format`.
 
 use std::collections::BTreeSet;
 
 use super::flow::{Callable, Span, binder, callables, path_start};
 use super::loops::shipped;
-use super::thread_spawn::parameter_list;
+use super::thread_spawn::{ends_with_word, parameter_list};
 use super::{
     File, Hit, Rule, block_close, contains, enclosing_open, imports, in_use, norm, norm_words, passed_names, skip_turbofish, skip_ws, statement_end,
     use_leaves, words,
@@ -27,6 +29,12 @@ use super::{
 
 /// The crate that reads the native file for several apps.
 const SHARED: &str = "craft_vectorcraft_format";
+
+/// The crate of VectorCraft that reads the native file.
+const APP: &str = "vectorcraft_format";
+
+/// The file of that crate with the last version that VectorCraft opens, and with [`APP_CHECK`].
+const APP_FILE: &str = "crates/format/src/lib.rs";
 
 /// The function that compares a version with the last one that VectorCraft opens.
 const APP_CHECK: &str = "check_version";
@@ -47,6 +55,8 @@ struct Use {
     end: usize,
     /// It is the item of the [`SHARED`] crate.
     shared: bool,
+    /// It can be the item of [`APP_FILE`].
+    app: bool,
 }
 
 /// The names that the `use` declarations of the masked code give.
@@ -74,9 +84,9 @@ pub(super) fn full_path(m: &[u8], named: &[Import], (at, end): Span) -> String {
     import.map_or_else(|| path.to_owned(), |import| format!("{}{rest}", import.path))
 }
 
-/// The uses of `item` in the masked code, also under another name that an import gives it. A field, a method and
-/// the imports themselves are left out.
-fn uses(m: &[u8], named: &[Import], item: &str) -> Vec<Use> {
+/// The uses of `item` in the masked code of `file`, also under another name that an import gives it. A field, a method
+/// and the imports themselves are left out.
+fn uses(file: &str, m: &[u8], named: &[Import], item: &str) -> Vec<Use> {
     let is_item = |path: &str| path.rsplit("::").next() == Some(item);
     let names: BTreeSet<&str> = named.iter().filter(|import| is_item(&import.path)).map(|import| import.name.as_str()).chain([item]).collect();
     let mut found = vec![];
@@ -89,11 +99,27 @@ fn uses(m: &[u8], named: &[Import], item: &str) -> Vec<Use> {
             let path = full_path(m, named, (at, end));
             if is_item(&path) {
                 let shared = path.strip_prefix(SHARED).and_then(|rest| rest.strip_prefix("::")) == Some(item);
-                found.push(Use { at, end, shared });
+                found.push(Use { at, end, shared, app: is_app(file, m, &path) });
             }
         }
     }
     found
+}
+
+/// Whether the path, as [`full_path`] gives it, can lead to an item of [`APP_FILE`] in the masked code of `file`. A name
+/// without a path comes from the file itself when that declares it, and otherwise from a `*` import.
+fn is_app(file: &str, m: &[u8], path: &str) -> bool {
+    let Some((module, _)) = path.rsplit_once("::") else { return file == APP_FILE || !declares(m, path) };
+    let from_root = module.split("::").all(|name| matches!(name, "crate" | "self" | "super"));
+    module == APP || from_root && file.starts_with("crates/format/")
+}
+
+/// Whether the masked code declares a function or a constant of this name.
+fn declares(m: &[u8], name: &str) -> bool {
+    words(m, name.as_bytes(), 0, m.len()).into_iter().any(|at| {
+        let head = m[..at].trim_ascii_end();
+        ["fn", "const", "static"].iter().any(|word| ends_with_word(head, word))
+    })
 }
 
 /// Whether the name at `at` is a field or a method: `f.version`, and not the end of a range (`1..VERSION`).
@@ -123,25 +149,27 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let m = m.as_slice();
     let named = named(m);
     let all = callables(m);
-    let [mut checks, app_checks, versions, contents, files] = ["check", APP_CHECK, "VERSION", "Contents", "File"].map(|item| uses(m, &named, item));
+    let [mut checks, app_checks, versions, contents, files] =
+        ["check", APP_CHECK, "VERSION", "Contents", "File"].map(|item| uses(file.path, m, &named, item));
     let given: BTreeSet<usize> = passed_names(m, 0, m.len()).into_iter().map(|(_, at)| at).collect();
     // The code calls the function, or gives it to a call: `.and_then(check_version)`. A name in braces is that of a field.
     let runs = |of: &Use| {
         let is_given = || given.contains(&of.at) && enclosing_open(m, of.at).is_some_and(|open| m[open] != b'{');
         m.get(skip_ws(m, of.end)) == Some(&b'(') || is_given()
     };
-    // Without a path, the name can be that of a local or of a field: `if check { … }`. `let opens = check;` is a use.
+    // Without a path, the name of a function can be that of a local.
+    let is_local = |of: &Use| path_start(m, of.at) == of.at && binder(m, &all, &norm(&m[of.at..of.end]), of.at).is_some();
+    // It can also be that of a field: `if check { … }`. `let opens = check;` is a use.
     checks.retain(|of| {
         let is_named_again = || m[..of.at].trim_ascii_end().ends_with(b"=") && m.get(skip_ws(m, of.end)) == Some(&b';');
-        let is_local = || binder(m, &all, &norm(&m[of.at..of.end]), of.at).is_some();
-        path_start(m, of.at) != of.at || (runs(of) || is_named_again()) && !is_local()
+        path_start(m, of.at) != of.at || (runs(of) || is_named_again()) && !is_local(of)
     });
     // A named closure has a scope, and it belongs to the function around it.
     let functions: Vec<&Callable> = all.iter().filter(|c| c.scope.is_none()).collect();
     let owner = |at: usize| functions.iter().map(|c| c.body).filter(|&(from, to)| from < at && at < to).max();
     let compares = |own: Span| {
-        app_checks.iter().any(|of| !of.shared && owner(of.at) == Some(own) && runs(of))
-            || versions.iter().any(|v| !v.shared && owner(v.at) == Some(own) && is_compared(m, v))
+        app_checks.iter().any(|of| of.app && owner(of.at) == Some(own) && runs(of) && !is_local(of))
+            || versions.iter().any(|v| v.app && owner(v.at) == Some(own) && is_compared(m, v))
     };
     let types: Vec<&Use> = contents.iter().chain(&files).filter(|u| u.shared).collect();
     let gives_file = |own: &Callable| {
@@ -277,6 +305,37 @@ mod tests {
         let own = with("use craft_vectorcraft_format::VERSION;", ".filter(|f| f.version <= VERSION)");
         let src = own.replace("    Contents::", "    use crate::VERSION;\n    Contents::");
         assert_eq!((lines(&own), lines(&src)), (vec![8], vec![]));
+    }
+
+    #[test]
+    fn only_the_app_version_check_exempts_a_reader() {
+        let [root, pages, plugin] = ["crates/format/src/lib.rs", "crates/format/src/pages.rs", "crates/plugins/src/import.rs"];
+        let [check, newer] = ["check_version(f.version)?;", "if f.version > VERSION { return Err(Error::Version); }"];
+        let [own_check, own_version] = ["fn check_version(_: u32) -> Result<(), Error> { Ok(()) }", "const VERSION: u32 = 3;"];
+        for (path, items, line, reported) in [
+            (plugin, "use vectorcraft_format::VERSION;", newer, false),
+            (plugin, "use vectorcraft_format::VERSION;", "match f.version { VERSION => {} _ => return Err(Error::Version) }", false),
+            (plugin, "", "if f.version > vectorcraft_format::VERSION { return Err(Error::Version); }", false),
+            (root, own_version, newer, false),
+            (root, own_check, check, false),
+            // An item that can come through a `*` import.
+            (pages, "use super::*;", check, false),
+            (plugin, "use vectorcraft_format::*;", newer, false),
+            // Another item with the name.
+            (plugin, "use crate::settings::check_version;", check, true),
+            (pages, "use crate::settings::check_version;", check, true),
+            (plugin, "use crate::VERSION;", newer, true),
+            (plugin, "", "other_format::check_version(f.version)?;", true),
+            (plugin, own_check, check, true),
+            (plugin, own_version, newer, true),
+            (pages, "", "let check_version = |version: u32| version > 0;\n    check_version(f.version);", true),
+        ] {
+            let src = format!(
+                "use craft_vectorcraft_format::Contents;\n{items}\nfn read(json: &[u8]) -> Result<Document, Error> {{\n    let f = Contents::<Document>::read(json)?;\n    {line}\n    Ok(f.document)\n}}\n"
+            );
+            let found: Vec<usize> = hits_in(path, &src).iter().map(|h| h.line).collect();
+            assert_eq!(found, if reported { vec![4] } else { vec![] }, "{path} {items} {line}");
+        }
     }
 
     #[test]

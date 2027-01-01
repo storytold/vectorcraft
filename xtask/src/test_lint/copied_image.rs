@@ -9,9 +9,10 @@
 //! type, which can be read before the call. It finds an image that comes from a decoder of the `image` crate, from a
 //! function of the workspace or from a parameter, and follows it through names, tuples, branches, `?` and the methods
 //! of an `Option` or a `Result`. When the path of a call can lead to several functions of the workspace, each of them
-//! has to give an image.
+//! has to give an image. It also finds the new image that a method such as `resize` makes of another image, which can be
+//! behind a reference. `crop_imm` and the other methods that only a `DynamicImage` has need no known image.
 //!
-//! It does not report an image behind a reference or an `Arc`, one that is made of pixels in a known layout
+//! It does not report an image behind a reference, an `Arc` or an `Rc`, one that is made of pixels in a known layout
 //! (`DynamicImage::ImageRgba8(pixels).to_rgb8()`), or one that a loop or a closure can need again. In the guard of a
 //! match arm or of a `matches!`, it reports only an image that the guard makes: the names of the pattern are references
 //! there. It does not find an image in a field or a collection, or one that a method of the workspace gives. It does not
@@ -24,7 +25,7 @@ use std::iter::successors;
 use super::clip_by_place::{match_value, value_end};
 use super::empty_clip_box::method_before;
 use super::empty_maximum::plain;
-use super::flow::{Callable, Source, Span, binder, callables, closure_around, is_method, path_start, receiver, whole_call};
+use super::flow::{Callable, Source, Span, binder, callables, closure_around, is_method, path_start, receiver, unborrowed, whole_call};
 use super::hand_caption::trimmed;
 use super::loops::{is_word, loops, shipped};
 use super::name_scopes::binders;
@@ -33,8 +34,8 @@ use super::shared_version::{Import, follows_dot, full_path, named};
 use super::thread_spawn::parameter_list;
 use super::{
     File, Hit, Rule, annotation_start, arm_end, block_tail, clock_conditional_body, closure_body_start, closure_params_end, conditional_let,
-    contains, crate_of, enclosing_open, in_opposite_if_branch, in_sibling_arm, is_ident, is_test_file, let_body, let_pattern_end, macro_calls, mask,
-    matching, name_at, norm, parallel, skip_ws, split_args, statement_end, tuple_elements, words,
+    contains, crate_of, enclosing_open, ident_char, in_opposite_if_branch, in_sibling_arm, is_ident, is_test_file, let_body, let_pattern_end,
+    macro_calls, mask, matching, name_at, norm, norm_words, parallel, skip_ws, split_args, statement_end, tuple_elements, words,
 };
 
 /// How many expressions one call is followed through.
@@ -50,9 +51,9 @@ const COPIES: [&str; 10] =
 /// The methods that read the size or the color type.
 const READS: [&str; 4] = ["color", "dimensions", "height", "width"];
 
-/// The methods that make another image of one.
-const MAKES: [&str; 11] =
-    ["crop_imm", "fliph", "flipv", "resize", "resize_exact", "resize_to_fill", "rotate180", "rotate270", "rotate90", "thumbnail", "thumbnail_exact"];
+/// The methods that make another image of one and that no other type has. `resize` and `thumbnail` are names of other
+/// methods too.
+const MAKES: [&str; 9] = ["crop_imm", "fliph", "flipv", "resize_exact", "resize_to_fill", "rotate180", "rotate270", "rotate90", "thumbnail_exact"];
 
 /// The functions of the `image` crate that read a file.
 const DECODERS: [&str; 4] = ["load", "load_from_memory", "load_from_memory_with_format", "open"];
@@ -71,6 +72,8 @@ const RUNS: [&str; 3] = ["and_then", "map", "map_or"];
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Kind {
     Image,
+    /// An image behind a reference, an `Arc` or an `Rc`.
+    Shown,
     /// An `Option` or a `Result`.
     Maybe(Box<Kind>),
     Tuple(Vec<Option<Kind>>),
@@ -85,13 +88,28 @@ impl Kind {
     fn inside(self) -> Option<Self> {
         match self {
             Self::Maybe(kind) => Some(*kind),
-            Self::Image | Self::Tuple(_) => None,
+            Self::Image | Self::Shown | Self::Tuple(_) => None,
         }
     }
 
-    /// The kind of a type that is written without spaces. `aliases` are the `type` items of its file.
+    /// The same value behind a reference, an `Arc` or an `Rc`. A pattern gives references to its parts.
+    fn shown(self) -> Self {
+        match self {
+            Self::Image | Self::Shown => Self::Shown,
+            Self::Maybe(kind) => kind.shown().maybe(),
+            Self::Tuple(kinds) => Self::Tuple(kinds.into_iter().map(|kind| kind.map(Self::shown)).collect()),
+        }
+    }
+
+    /// The kind of a type that is written as [`norm_words`] gives it. `aliases` are the `type` items of its file.
     fn of_type(ty: &str, aliases: &[(String, String)], depth: usize) -> Option<Self> {
         let depth = depth.checked_sub(1)?;
+        if let Some(ty) = ty.strip_prefix('&') {
+            // `&'a mut DynamicImage`.
+            let ty = ty.strip_prefix('\'').map_or(ty, |rest| rest.trim_start_matches(ident_char).trim_start());
+            let ty = ty.strip_prefix("mut").filter(|rest| !rest.starts_with(ident_char)).map_or(ty, str::trim_start);
+            return Self::of_type(ty, aliases, depth).map(Self::shown);
+        }
         let parts = |list: &str| -> Vec<Option<Self>> {
             let spans = param_spans(list.as_bytes(), (0, list.len()));
             spans.into_iter().map(|(from, to)| Self::of_type(&list[from..to], aliases, depth)).collect()
@@ -101,7 +119,6 @@ impl Kind {
             return parts.iter().any(Option::is_some).then_some(Self::Tuple(parts));
         }
         let (path, list) = ty.split_once('<').map_or((ty, None), |(path, rest)| (path, rest.strip_suffix('>')));
-        // A reference is not a path: `&DynamicImage`.
         if !path.bytes().all(|c| is_ident(c) || c == b':') {
             return None;
         }
@@ -109,18 +126,19 @@ impl Kind {
         match list {
             None if name == "DynamicImage" => Some(Self::Image),
             None => aliases.iter().find(|(alias, _)| alias == path).and_then(|(_, ty)| Self::of_type(ty, aliases, depth)),
+            Some(list) if matches!(name, "Arc" | "Rc") => Self::of_type(list, aliases, depth).map(Self::shown),
             Some(list) if name == "Option" || name.ends_with("Result") => parts(list).into_iter().next()?.map(Self::maybe),
             Some(_) => None,
         }
     }
 }
 
-/// The names of the `type` items in the masked code, each with its type without spaces.
+/// The names of the `type` items in the masked code, each with its type as [`norm_words`] gives it.
 fn aliases(m: &[u8]) -> Vec<(String, String)> {
     let item = |at: usize| {
         let (from, to) = name_at(m, at + "type".len());
         let equals = skip_ws(m, to);
-        (from < to && m.get(equals) == Some(&b'=')).then(|| (norm(&m[from..to]), norm(&m[equals + 1..statement_end(m, equals)])))
+        (from < to && m.get(equals) == Some(&b'=')).then(|| (norm(&m[from..to]), norm_words(&m[equals + 1..statement_end(m, equals)])))
     };
     words(m, b"type", 0, m.len()).into_iter().filter_map(item).collect()
 }
@@ -130,7 +148,7 @@ fn functions(m: &[u8], all: &[Callable], aliases: &[(String, String)]) -> Vec<(S
     let given = |own: &Callable| {
         let (_, close) = parameter_list(m, own)?;
         let end = words(m, b"where", close, own.body.0).first().copied().unwrap_or(own.body.0);
-        Kind::of_type(norm(&m[close + 1..end]).strip_prefix("->")?, aliases, DEPTH)
+        Kind::of_type(norm_words(&m[close + 1..end]).strip_prefix("->")?, aliases, DEPTH)
     };
     all.iter().filter(|own| own.scope.is_none() && !is_method(own)).map(|own| (own.name.clone(), given(own))).collect()
 }
@@ -241,7 +259,8 @@ impl Body<'_> {
         let m = self.m;
         let (from, to) = block_tail(m, from, to);
         match &m[from..to] {
-            [] | [b'&', ..] => None,
+            [] => None,
+            [b'&', ..] => self.kind(unborrowed(m, (from, to))).map(Kind::shown),
             [.., b'?'] => self.kind((from, to - 1))?.inside(),
             [.., b'}'] => self.branches((from, to)).into_iter().find_map(|branch| self.kind(branch)),
             [.., b')'] => self.call((from, to)),
@@ -284,6 +303,7 @@ impl Body<'_> {
     fn method(&self, name: &str, of: Span, arguments: &[Span]) -> Option<Kind> {
         match name {
             _ if MAKES.contains(&name) => Some(Kind::Image),
+            "resize" | "thumbnail" => matches!(self.kind(of)?, Kind::Image | Kind::Shown).then_some(Kind::Image),
             _ if KEEPS.contains(&name) => self.kind(of).filter(|kind| matches!(kind, Kind::Maybe(_))),
             _ if OPENS.contains(&name) => self.kind(of)?.inside(),
             "and_then" => self.given(arguments),
@@ -341,7 +361,7 @@ impl Body<'_> {
     /// The kind of the type after the pattern of a parameter or a `let`.
     fn annotated(&self, (from, to): Span) -> Option<Kind> {
         let colon = annotation_start(self.m, from, to);
-        Kind::of_type(&norm(self.m.get(colon + 1..to)?), &self.paths.aliases, DEPTH)
+        Kind::of_type(&norm_words(self.m.get(colon + 1..to)?), &self.paths.aliases, DEPTH)
     }
 
     /// What a name is that the pattern at `at` binds: the `let`, the arm of a `match`, or the closure of a method.
@@ -457,7 +477,7 @@ fn part(m: &[u8], name: &str, span: Span, of: &Kind) -> Option<Kind> {
         return Some(of.clone());
     }
     match of {
-        Kind::Image => None,
+        Kind::Image | Kind::Shown => None,
         Kind::Tuple(kinds) => {
             let elements = tuple_elements(m, from, to);
             let count = elements.len();
@@ -554,7 +574,18 @@ mod tests {
             ("    let img = DynamicImage::from_decoder(decoder).unwrap_or_default();\n    keep(img.to_rgba32f())", vec![2]),
             // A parameter, and another image that is made of one.
             ("    keep(mine.to_rgba8())", vec![1]),
-            ("    keep(shown.crop_imm(0, y, w, h).to_luma_alpha8())", vec![1]),
+            ("    keep(shown.thumbnail(w, h).to_luma_alpha8())", vec![1]),
+            ("    keep(shared.resize(w, h, filter).to_rgba8())", vec![1]),
+            ("    let view = &mine;\n    keep(view.resize(w, h, filter).to_rgba8(), view)", vec![2]),
+            ("    match shown {\n        _ if small => None,\n        other => keep(other.thumbnail(w, h).to_rgba8()),\n    }", vec![3]),
+            ("    match &image::open(path) {\n        Ok(img) => keep(img.thumbnail(w, h).to_rgba8()),\n        _ => None,\n    }", vec![2]),
+            (
+                "    let pair: &'a mut (DynamicImage, Name) = page.pair();\n    let (img, _) = pair;\n    keep(img.thumbnail(w, h).to_rgba8())",
+                vec![3],
+            ),
+            // A method that only an image has.
+            ("    let img = page.decoded(blob)?;\n    keep(img.crop_imm(0, y, w, h).to_rgba8())", vec![2]),
+            ("    keep(page.image.rotate90().to_rgba8())", vec![1]),
             // A name with a type, and one that gets another value.
             ("    let img: DynamicImage = page.into();\n    keep(img.to_rgba8())", vec![2]),
             ("    let mut img = image::open(path).ok()?;\n    if turned {\n        img = img.rotate90();\n    }\n    keep(img.to_rgba8())", vec![5]),
@@ -649,10 +680,14 @@ mod tests {
             "    keep(shared.to_rgba8())",
             "    let img = &mine;\n    keep(img.to_rgba8())",
             "    let Some(img) = &page.image else { return None };\n    keep(img.to_rgba8())",
+            "    match &image::open(path) {\n        Ok(img) => keep(img.to_rgba8()),\n        _ => None,\n    }",
+            "    let pair: &(DynamicImage, Name) = page.pair();\n    let (img, _) = pair;\n    keep(img.to_rgba8())",
             "    let img = image::open(path);\n    img.as_ref().ok().map(|img| img.to_rgba8())",
             "    image::open(path).ok().inspect(|img| keep(img.to_rgba8()))",
             // A field, and a value of another type.
             "    keep(page.image.to_rgba8())",
+            "    keep(page.thumbnail(8, 8).to_rgba8())",
+            "    keep(page.image.resize(8, 8, filter).to_rgba8())",
             "    keep(Color::from_hex(name)?.to_rgba8(255))",
             "    keep(craft_image_codecs::open(bytes).ok()?.to_rgba8())",
             // The layout is known.
@@ -682,6 +717,7 @@ mod tests {
             // Two functions of a name: one gives the image, and the other one a reference to it or another type.
             (FILE, "use super::page;", "page::shown(&page)", 1),
             (FILE, "use super::cache;", "cache::shown(&page)", 0),
+            (FILE, "use super::cache;", "cache::shown(&page).thumbnail(8, 8)", 1),
             (FILE, "use super::*;", "shown(&page)", 0),
             (FILE, "use super::*;", "read(file).unwrap()", 0),
             // The type of the file, and its function.

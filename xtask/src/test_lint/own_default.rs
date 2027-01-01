@@ -15,9 +15,9 @@
 //! file of the struct. It follows a constant or a function of that file that gives a default, and reports nothing for
 //! a value that it cannot tell, for a field with a `cfg` or a `cfg_attr`, or for a struct that shares its name with
 //! another one. In a test, it follows locals, constants, and functions and closures of the file whose body is one
-//! expression. It reads a key of `json!` that comes from code in the same way, and also one that a `for` takes from
-//! the rows of a list. It reports nothing when it cannot tell a key. It does not follow a `mut` local, or other values
-//! of such a list.
+//! expression. It takes the keys of the outer object from JSON in a text, in bytes or in a `json!`. It follows a key of
+//! `json!` that comes from code in the same way as other values, and also one that a `for` takes from the rows of a
+//! list. It reports nothing when it cannot tell a key. It does not follow a `mut` local, or other values of such a list.
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -336,7 +336,7 @@ fn plain_key(name: &str) -> String {
     name.replace(['_', '-'], "").to_lowercase()
 }
 
-/// The names in code or in JSON, as [`plain_key`] gives them.
+/// The names in the test, as [`plain_key`] gives them.
 fn names(text: &[u8]) -> BTreeSet<String> {
     String::from_utf8_lossy(text).split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').map(plain_key).collect()
 }
@@ -413,18 +413,24 @@ impl Test<'_> {
         default(base).map(|_| ((from, to), last_name(&m[from..open])))
     }
 
-    /// The JSON object that the value of the expression is read from, and the keys of a `json!`. `None` when the rule
-    /// cannot tell one of the keys.
-    fn json(&self, span: Span) -> Option<(Span, Vec<String>)> {
+    /// The keys of the JSON object that the expression is read from. `None` when the object or a key cannot be read.
+    fn json(&self, span: Span) -> Option<Vec<String>> {
         let m = &self.file.m;
         let (read, call) = self.origin((span, None));
         let (at, _) = whole_call(m, read).filter(|(_, name)| READERS.contains(&name.as_str()))?;
-        let (json, call) = self.origin((arguments(m, at).first().copied()?, call));
-        if !is_object(self.file, json) {
+        let ((from, to), call) = self.origin((arguments(m, at).first().copied()?, call));
+        let Some(bang) = m[from..to].iter().position(|&c| c == b'!').map(|at| from + at) else {
+            // `literal` reads the text of `b"{}"` after the `b`.
+            let start = from + usize::from(m[from..to].starts_with(b"b"));
+            let text = literal(self.file.src, m, (start, to))?;
+            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            return Some(value.as_object()?.keys().cloned().collect());
+        };
+        let macro_open = skip_ws(m, bang + 1);
+        let open = skip_ws(m, macro_open + 1);
+        if last_name(&m[from..bang]) != "json" || matching(m, macro_open) != Some(to - 1) || m.get(open) != Some(&b'{') {
             return None;
         }
-        // The braces of a text are masked.
-        let Some(open) = (json.0..json.1).find(|&at| m[at] == b'{') else { return Some((json, vec![])) };
         let mut keys = vec![];
         for (from, to) in split_args(m, open + 1, matching(m, open)?) {
             // Not the `::` of a path.
@@ -432,7 +438,7 @@ impl Test<'_> {
             let end = (from..to).find(|&at| is_colon(at) && enclosing_open(m, at) == Some(open))?;
             keys.extend(self.texts(((from, end), call.clone()))?);
         }
-        Some((json, keys))
+        Some(keys)
     }
 
     /// The texts that the expression can have: one, or one for each row of the list that a `for` goes through.
@@ -494,17 +500,6 @@ fn inner(m: &[u8], (from, to): Span) -> Option<Span> {
     (KEEPS.contains(&name) && from < dot).then_some((from, dot))
 }
 
-/// Whether the expression is a JSON object: `json!({…})`, or a text or bytes that start with `{`.
-fn is_object(file: &File, (from, to): Span) -> bool {
-    let m = &file.m;
-    if let Some(bang) = m[from..to].iter().position(|&c| c == b'!').map(|at| from + at) {
-        let open = skip_ws(m, bang + 1);
-        return last_name(&m[from..bang]) == "json" && matching(m, open) == Some(to - 1) && m.get(skip_ws(m, open + 1)) == Some(&b'{');
-    }
-    let text = literal(file.src, m, (from + usize::from(m[from..to].starts_with(b"b")), to));
-    text.is_some_and(|text| text.trim_start().starts_with('{'))
-}
-
 /// The fields of the structs that ship whose two defaults differ and that have no comment.
 fn of_structs(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     if !declares(file.src) {
@@ -537,10 +532,10 @@ fn of_tests(file: &File, defaults: &Defaults) -> Vec<Hit> {
         for (wanted, read) in equal.flat_map(|(_, left, right)| [(left, right), (right, left)]) {
             let Some((value, of)) = test.expected(wanted) else { continue };
             let Some(fields) = defaults.0.get(&of) else { continue };
-            let Some((json, keys)) = test.json(read) else { continue };
+            let Some(keys) = test.json(read) else { continue };
             let around = test.all.iter().map(|c| c.span).filter(|&(from, to)| from <= call.at && call.at <= to).min();
             let mut named: BTreeSet<String> = keys.iter().map(|key| plain_key(key)).collect();
-            named.extend(around.into_iter().chain([json, value]).flat_map(|(from, to)| names(&code[from..to])));
+            named.extend(around.into_iter().chain([value]).flat_map(|(from, to)| names(&code[from..to])));
             for Field { name, read, given, .. } in fields.iter().filter(|field| !field.names.iter().any(|name| named.contains(name))) {
                 found.insert((value.0, format!("JSON without `{name}` gives {read}, and this value takes {given} from the `Default` of `{of}`")));
             }
@@ -694,6 +689,18 @@ mod tests {
     }
 
     #[test]
+    fn literal_json_uses_decoded_top_level_keys() {
+        let nested = "\nconst NESTED: &str = r#\"{\"other\": {\"defaultsVersion\": 3}}\"#;\n";
+        for (json, found) in
+            [(r##"r#"{"defaults\u0056ersion": 3}"#"##, 0), (r##"r#"{"lock\u0047uides": false}"#"##, 1), ("NESTED", 1), (r#""{invalid""#, 0)]
+        {
+            let body = format!("    assert_eq!(serde_json::from_str::<Prefs>({json}).ok(), Some(Prefs::default()));");
+            let src = test(&body) + nested;
+            assert_eq!(hits_in(&[(PREFS, STRUCT), (TESTS, &src)]).len(), found, "{json}");
+        }
+    }
+
+    #[test]
     fn the_two_defaults_of_a_field_are_compared() {
         let own = "#[serde(default)]";
         let mode = "\n#[derive(Default)]\nenum Mode {\n    /// The default.\n    #[default]\n    Slow,\n    Fast,\n}\n";
@@ -784,6 +791,7 @@ mod tests {
         };
         assert_eq!(counted(&STRUCT.replace("version: NEWEST", "version: 0")), [(TESTS.to_owned(), 3)], "the two were equal");
         assert_eq!(counted(STRUCT), [], "they differed before");
+        assert_eq!(counted(&STRUCT.replace("NEWEST: u32 = 3", "NEWEST: u32 = 4")), [], "both values differed from the JSON default");
     }
 
     #[test]
