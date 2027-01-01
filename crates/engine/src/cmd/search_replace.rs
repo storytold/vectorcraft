@@ -1805,19 +1805,15 @@ fn apply_replace_to_node(
 fn fit_transform(from: craft_geom::Rect, to: craft_geom::Rect) -> Option<craft_geom::Affine> {
     let (sw, sh) = (from.width(), from.height());
     let (tw, th) = (to.width(), to.height());
-    if !sw.is_finite() || !sh.is_finite() || !tw.is_finite() || !th.is_finite() || (sw <= NUM_EPS && sh <= NUM_EPS) {
+    if !sw.is_finite() || !sh.is_finite() || !tw.is_finite() || !th.is_finite() {
         return None;
     }
-    let sx = if sw > NUM_EPS { tw / sw } else { 1.0 };
-    let sy = if sh > NUM_EPS { th / sh } else { 1.0 };
-    // A line-like template (one zero dimension) scales by its nonzero dimension alone: the
-    // fallback 1.0 for the zero dimension must not win over the real ratio.
-    let s = if sw > NUM_EPS && sh > NUM_EPS {
-        sx.min(sy)
-    } else if sw > NUM_EPS {
-        sx
-    } else {
-        sy
+    // A line has one zero dimension. Whether it is the template or the target, the copy scales by
+    // the other dimension alone, and without a nonzero dimension in both there is no scale.
+    let ratio = |from: f64, to: f64| (from > NUM_EPS && to > NUM_EPS).then_some(to / from);
+    let s = match (ratio(sw, tw), ratio(sh, th)) {
+        (Some(x), Some(y)) => x.min(y),
+        (x, y) => x.or(y)?,
     };
     if !s.is_finite() || s <= NUM_EPS {
         return None;
@@ -3688,9 +3684,9 @@ mod tests {
     fn reused_ids_keep_the_matches_of_a_blend_inside_a_group() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-        for x in [10, 100] {
-            s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 30, "height": 30})).unwrap();
-        }
+        // A blend of two live rectangles stores no matches: its steps are live rectangles.
+        s.execute("shape.polygon", &json!({"cx": 30, "cy": 30, "radius": 20, "sides": 6})).unwrap();
+        s.execute("shape.ellipse", &json!({"x": 100, "y": 10, "width": 30, "height": 30})).unwrap();
         s.execute("select.all", &json!({})).unwrap();
         s.execute("object.blend.make", &json!({})).unwrap();
         s.execute("select.all", &json!({})).unwrap();
@@ -4018,5 +4014,21 @@ mod tests {
         let xf = fit_transform(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0), craft_geom::Rect::new(0.0, 0.0, 10.0, 40.0)).unwrap();
         let end = xf * craft_geom::Point::new(20.0, 20.0);
         assert!((end.x - 10.0).abs() < 1e-9 && (end.y - 25.0).abs() < 1e-9, "fitted end is {end:?}");
+    }
+
+    #[test]
+    fn fit_transform_fits_a_line_target_by_its_nonzero_dimension() {
+        let template = craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0);
+        // A 60 x 0 target: the copy is 60 wide, 30 high and centered on the line.
+        let xf = fit_transform(template, craft_geom::Rect::new(20.0, 20.0, 80.0, 20.0)).unwrap();
+        let end = xf * craft_geom::Point::new(20.0, 10.0);
+        assert!((end.x - 80.0).abs() < 1e-9 && (end.y - 35.0).abs() < 1e-9, "fitted end is {end:?}");
+        // A 0 x 40 target: the copy is 80 wide and 40 high.
+        let xf = fit_transform(template, craft_geom::Rect::new(20.0, 20.0, 20.0, 60.0)).unwrap();
+        let end = xf * craft_geom::Point::new(20.0, 10.0);
+        assert!((end.x - 60.0).abs() < 1e-9 && (end.y - 60.0).abs() < 1e-9, "fitted end is {end:?}");
+        // A point, and a line across a line template, give no scale.
+        assert_eq!(fit_transform(template, craft_geom::Rect::new(20.0, 20.0, 20.0, 20.0)), None);
+        assert_eq!(fit_transform(craft_geom::Rect::new(0.0, 0.0, 20.0, 0.0), craft_geom::Rect::new(20.0, 20.0, 20.0, 60.0)), None);
     }
 }
