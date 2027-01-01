@@ -1393,8 +1393,8 @@ fn tint_color(base: egui::Color32, tint: egui::Color32, amount: f32) -> egui::Co
 }
 
 /// A compact `and` / `or` dropdown with a tinted pill behind it. `and` uses the good status colour,
-/// `or` the warning colour; the focused control keeps its tone border and gains a separate focus
-/// ring, so the `or` pill still matches the divider segments drawn in the warning solid.
+/// `or` the warning colour. The border always stays the tone colour so the `or` pill matches the
+/// divider segments drawn in the warning solid; keyboard focus is shown by the `Mark` face itself.
 fn show_logic_pill(ui: &mut Ui, idx: usize, op: &mut LogicOp) -> egui::Rect {
     let entries = [Entry::new(LogicOp::And, tl!("and")), Entry::new(LogicOp::Or, tl!("or"))];
     let background = ui.painter().add(egui::Shape::Noop);
@@ -1413,10 +1413,6 @@ fn show_logic_pill(ui: &mut Ui, idx: usize, op: &mut LogicOp) -> egui::Rect {
     let panel = token_color(tokens.color.surface.panel);
     ui.painter().set(background, egui::Shape::rect_filled(rect, radius, tint_color(panel, tint, amount)));
     ui.painter().rect_stroke(rect, radius, Stroke::new(tokens.stroke.medium, border), egui::StrokeKind::Inside);
-    if out.response.has_focus() {
-        let ring = token_color(tokens.color.line.focus);
-        ui.painter().rect_stroke(rect.expand(2.0), radius, Stroke::new(tokens.stroke.thin, ring), egui::StrokeKind::Inside);
-    }
     rect
 }
 
@@ -1446,15 +1442,16 @@ fn show_or_divider(ui: &mut Ui, idx: usize, op: &mut LogicOp) {
 }
 
 /// Paints the bracket that joins the rows of an `and` group: a green rail through the centre of the
-/// `and` pills, with arms at the first and last rows pointing toward their conditions.
-fn paint_and_bracket(ui: &Ui, slot: egui::layers::ShapeIdx, row_rects: &[egui::Rect], rows_x: f32, rail_x: f32) {
+/// `and` pills, with arms at the first and last rows pointing toward their conditions. `arm_end` is
+/// the rows' edge the arms attach to: their left edge in a left-to-right interface, their right
+/// edge when the gutter stands on the right.
+fn paint_and_bracket(ui: &Ui, slot: egui::layers::ShapeIdx, row_rects: &[egui::Rect], arm_end: f32, rail_x: f32) {
     if ui.is_sizing_pass() || row_rects.len() < 2 {
         return;
     }
     let stroke = Stroke::new(1.5, and_green());
     let top = row_rects[0].center().y;
     let bottom = row_rects[row_rects.len() - 1].center().y;
-    let arm_end = rows_x - 2.0;
     let mut shapes = Vec::with_capacity(row_rects.len() + 1);
     shapes.push(egui::Shape::LineSegment { points: [pos2(rail_x, top), pos2(rail_x, bottom)], stroke });
     shapes.push(egui::Shape::LineSegment { points: [pos2(rail_x, top), pos2(arm_end, top)], stroke });
@@ -1884,7 +1881,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         let mut row_rects: Vec<egui::Rect> = Vec::new();
                         let join_range = group.start..group.end.saturating_sub(1);
                         let conditions = &mut panel.conditions;
-                        let group_left = ui.available_rect_before_wrap().min.x;
+                        // In a right-to-left interface the grid puts the gutter column at the right
+                        // edge, so the rail and pills stand there instead of over the rows.
+                        let rtl = Env::of(ui).direction.is_rtl();
+                        let group_rect = ui.available_rect_before_wrap();
+                        let rail_x = if rtl { group_rect.max.x - GUTTER_W * 0.5 } else { group_rect.min.x + GUTTER_W * 0.5 };
                         let bracket = grouped_and.then(|| ui.painter().add(egui::Shape::Noop));
 
                         // Both cells MUST be craft::ui containers so Grid advances column 0 -> column 1.
@@ -1909,10 +1910,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         });
 
                         if grouped_and {
-                            let rows_x = row_rects.iter().map(|r| r.min.x).fold(f32::INFINITY, f32::min);
-                            let rail_x = group_left + GUTTER_W * 0.5;
+                            let arm_end = if rtl {
+                                row_rects.iter().map(|r| r.max.x).fold(f32::NEG_INFINITY, f32::max) + 2.0
+                            } else {
+                                row_rects.iter().map(|r| r.min.x).fold(f32::INFINITY, f32::min) - 2.0
+                            };
                             if let Some(slot) = bracket {
-                                paint_and_bracket(ui, slot, &row_rects, rows_x, rail_x);
+                                paint_and_bracket(ui, slot, &row_rects, arm_end, rail_x);
                             }
                             let pill_height = match Env::of(ui).size {
                                 ControlSize::Sm => Env::of(ui).tokens.size.control.sm,
@@ -2182,6 +2186,67 @@ mod tests {
         );
         assert_eq!(divider_arms.len(), 2, "the divider runs on both sides of the or pill");
         assert!(divider_arms.iter().all(|color| *color == or_border), "the divider has the or pill's border color");
+    }
+
+    /// In a right-to-left interface the gutter stands at the right edge, so every `and` pill
+    /// stands to the right of its rows with the green bracket rail running through its centre.
+    #[test]
+    fn and_pills_stand_right_of_their_rows_in_a_right_to_left_interface() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let mut app = VectorcraftApp::new(s, Default::default());
+        app.session.prefs.ui_direction = "rtl".to_owned();
+        {
+            let state = &mut app.ui.search_replace_panel;
+            state.add_condition();
+            state.add_condition();
+            state.joiners = vec![LogicOp::And];
+        }
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(700.0, 900.0));
+        panel.frame();
+        panel.frame();
+
+        let mut logic = panel.rects("Logic");
+        let mut operators = panel.rects("Operator");
+        logic.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
+        operators.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
+        assert_eq!(logic.len(), 1, "one joiner: {logic:?}");
+        let and = logic[0];
+        // Extra "Operator" controls outside the rows (the Replace section's) sort below them,
+        // as in the left-to-right placement test: the rows are the first two by height.
+        operators.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
+        assert!(operators.len() >= 2, "two condition rows: {operators:?}");
+        let rows = [operators[0], operators[1]];
+        assert!(and.center().x > rows[0].right(), "the and pill is in the right gutter: {and:?}");
+        assert!(and.center().x > rows[1].right(), "the and pill is in the right gutter: {and:?}");
+        let row_center = (rows[0].center().y + rows[1].center().y) / 2.0;
+        assert!((and.center().y - row_center).abs() < 3.0, "the and pill is between its rows: {and:?}");
+
+        let (shapes, _) = panel.paint_at(1.0);
+        let mut bracket_rail = false;
+        let mut bracket_arms = Vec::new();
+        for shape in &shapes {
+            if let egui::Shape::LineSegment { points, stroke } = shape
+                && stroke.color == and_green()
+            {
+                let vertical = (points[0].x - points[1].x).abs() < 1.0 && (points[0].y - points[1].y).abs() > 10.0;
+                if vertical && (points[0].x - and.center().x).abs() < 2.0 {
+                    bracket_rail = true;
+                } else if !vertical {
+                    bracket_arms.push((points[0].x, points[1].x));
+                }
+            }
+        }
+        assert!(bracket_rail, "the green bracket runs through the and pill's centre");
+        assert_eq!(bracket_arms.len(), 2, "the bracket has its top and bottom arms");
+        let rows_right = rows.iter().map(|r| r.right()).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            bracket_arms.iter().all(|(x0, x1)| x0.min(*x1) >= rows_right - 4.0),
+            "the arms attach at the rows' right edge, not across them: {bracket_arms:?}"
+        );
     }
 
     /// The icons of the custom toolbars' buttons are registered only when a toolbar holds one, so a scope button cannot
