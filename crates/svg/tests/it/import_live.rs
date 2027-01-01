@@ -69,6 +69,25 @@ fn metadata_ids_preserve_attribute_selector_colors_and_metadata() {
     }
 }
 
+/// The attribute selectors of a style sheet match the lengths that the file has in a symbol with a `viewBox`,
+/// and not those that import writes there.
+#[test]
+fn symbol_sizes_preserve_attribute_selector_matches() {
+    for (rule, content, expected) in [
+        ("svg[width] > rect", r##"<svg><rect width="20" height="20" fill="#00f"/></svg>"##, [0, 0, 255, 255]),
+        (r#"rect[width="50%"]"#, r##"<rect width="50%" height="20" fill="#00f"/>"##, [255, 0, 0, 255]),
+    ] {
+        let body = format!(
+            r##"<style>{rule} {{ fill:#f00 }}</style><symbol id="s" viewBox="0 0 100 100">{content}</symbol>
+            <use id="instance" href="#s" width="100" height="100"/>"##
+        );
+        let (doc, _) = open(&body);
+        let actual = render_artboard(&doc);
+        let at = 4 * (10 * actual.width + 10) as usize;
+        assert_eq!(&actual.rgba[at..at + 4], &expected, "{rule}");
+    }
+}
+
 #[test]
 fn metadata_id_styles_keep_the_original_cascade_and_structure() {
     for body in [
