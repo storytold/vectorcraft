@@ -1,7 +1,7 @@
 //! The art of a brush on an overprinting stroke in Separations Preview and Overprint Preview: each paint of
 //! it overprints by itself, as on the printed plates.
 
-use craft_geom::{Affine, Point, Rect, shapes};
+use craft_geom::{Affine, FillRule, PathData, Point, Rect, SubPath, shapes};
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Calligraphic, Colorization, PatternBrush, Scatter};
 use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
 use vectorcraft_doc::overprint::{DiscardWhite, clear_appearance_overprints, darken_overprints};
@@ -151,6 +151,28 @@ fn the_marks_of_a_brush_on_a_white_stroke_decide_what_knocks_out() {
     }
 }
 
+/// Which tiles a Pattern brush draws depends on the path, and that of a compound path is in its members. Under a white
+/// stroke its tiles decide there as they do along a plain path.
+#[test]
+fn the_tiles_along_a_compound_path_decide_what_a_white_stroke_knocks_out() {
+    let (white, yellow) = (cmyk(0.0, 0.0, 0.0, 0.0), cmyk(0.0, 0.0, 1.0, 0.0));
+    let beside = [100.0, 0.0, 50.0, 0.0];
+    for (name, top, want) in [
+        ("a yellow mark", yellow, [beside, [100.0, 100.0, 50.0, 0.0], [0.0, 100.0, 50.0, 100.0]]),
+        ("a white mark", white.clone(), [beside, [0.0; 4], [0.0; 4]]),
+    ] {
+        let mut d = under_brush(KINDS[2], top);
+        d.setup.discard_white_overprint = true;
+        stroke(&mut d).paint = white.clone();
+        assert_eq!(inks(&mut Renderer::new(), &d), want, "{name} along a path");
+        let id = d.alloc_id();
+        let line = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[2]);
+        let member = Node::new(id, line.kind.clone());
+        line.kind = NodeKind::Compound { children: vec![Arc::new(member)], rule: FillRule::NonZero };
+        assert_eq!(inks(&mut Renderer::new(), &d), want, "{name} along a compound path");
+    }
+}
+
 /// A renderer that has drawn a white stroke follows a change of its brush, which decides whether the stroke knocks out.
 #[test]
 fn a_changed_brush_decides_again_what_a_white_stroke_knocks_out() {
@@ -163,6 +185,31 @@ fn a_changed_brush_decides_again_what_a_white_stroke_knocks_out() {
     };
     let yellow = art(filled(904, PAGE, cmyk(0.0, 0.0, 1.0, 0.0)));
     assert_eq!([magenta(pen()), magenta(yellow), magenta(pen())], [0.0, 100.0, 0.0]);
+}
+
+/// Don't Fill Open Paths hides the fills of the open paths in a brush too. With an open yellow mark beside white ones, the
+/// setting changes whether the brush has ink, so a renderer that has drawn the white stroke decides again.
+#[test]
+fn dont_fill_open_paths_decides_again_what_a_white_stroke_knocks_out() {
+    let white = cmyk(0.0, 0.0, 0.0, 0.0);
+    let corners = [(20.0, 0.0), (80.0, 0.0), (80.0, 100.0), (20.0, 100.0)].map(|(x, y)| Point::new(x, y));
+    let look = Appearance::basic(cmyk(0.0, 0.0, 1.0, 0.0), Paint::None, 0.0);
+    let open = Node::path(NodeId(905), PathData::single(SubPath::polyline(&corners, false)), look);
+    let [left, right] = [(906, 0.0), (907, 80.0)].map(|(id, x)| filled(id, Rect::new(x, 0.0, x + 20.0, 100.0), white.clone()));
+    let marks = Node::group(NodeId(908), [left, open, right].map(Arc::new).to_vec());
+    let mut d = under_brush(|_| art(marks.clone()), Paint::None);
+    d.setup.discard_white_overprint = true;
+    stroke(&mut d).paint = white;
+    let mut r = Renderer::new();
+    for hidden in [true, false, true] {
+        d.setup.dont_fill_open_paths = hidden;
+        let yellow = if hidden { 0.0 } else { 100.0 };
+        let want = [[0.0; 4], [100.0, yellow, 0.0, 0.0], [0.0, yellow, 0.0, 100.0]];
+        assert_eq!(inks(&mut Renderer::new(), &d), want, "a new renderer, open fills hidden: {hidden}");
+        // What is kept for the next frame is for one plate.
+        let magenta = proof::sample_plate(&mut r, &d, &proof::ProofSetup::default(), "Magenta", Point::new(35.0, 50.0)).unwrap().round();
+        assert_eq!(magenta, 100.0, "the same renderer, open fills hidden: {hidden}");
+    }
 }
 
 /// Editing the symbol a brush draws changes whether its marks overprint under a white stroke.

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft::pdf::syntax::Pdf;
 use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, store};
+use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter, store};
 use vectorcraft_color::cms::{self, Cms, ColorSettings, DEVICE_CMYK, GENERIC_CMYK, Intent};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, ColorMode, Document, Node};
@@ -353,17 +353,33 @@ fn flattening_gets_the_answer_of_a_job_with_brush_art_in_the_color_of_its_stroke
     }
 }
 
-/// The marks that a brush has in colors of its own overprint with its stroke, also when the stroke is white. A brush that
-/// draws in the paint of a white stroke, or in tints of it, knocks out with the stroke.
+/// The marks that a brush has in colors of its own overprint with its stroke, also when the stroke is white, and so do
+/// those that only the steps of a blend show. A brush that draws in the paint of a white stroke, or in tints of it, knocks
+/// out with the stroke.
 #[test]
 fn flattening_gets_the_answer_of_a_job_with_brush_art_on_an_overprinting_white_stroke() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId, NodeKind};
+
     let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
     let marks = |colorization| BrushKind::Art(ArtBrush { art: brush_tile(false, BlendMode::Normal), colorization, ..Default::default() });
     let yellow = || Some(brush_tile(false, BlendMode::Normal));
+    let white_tile = || {
+        let mut tile = brush_tile(false, BlendMode::Normal);
+        tile.appearance.fill_mut().unwrap().paint = white.clone();
+        tile
+    };
     let on_white_sides = |outer_corner, end| {
-        let mut side = brush_tile(false, BlendMode::Normal);
-        side.appearance.fill_mut().unwrap().paint = white.clone();
+        let side = white_tile();
         BrushKind::Pattern(PatternBrush { side, outer_corner, end, colorization: Colorization::None, ..Default::default() })
+    };
+    // From a yellow mark that is hidden in its key to a white one.
+    let blend = || {
+        let mut hidden = brush_tile(false, BlendMode::Normal);
+        hidden.visible = false;
+        let keys = [hidden, white_tile()].map(|mark| Arc::new(Node::group(NodeId(0), vec![Arc::new(mark), Arc::new(white_tile())])));
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() };
+        let art = Node::new(NodeId(0), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
+        BrushKind::Scatter(Scatter { art, ..Default::default() })
     };
     for (what, kind, overprint, want) in [
         ("its own colors", marks(Colorization::None), true, true),
@@ -372,6 +388,7 @@ fn flattening_gets_the_answer_of_a_job_with_brush_art_on_an_overprinting_white_s
         ("the paint of the stroke", BrushKind::Calligraphic(Default::default()), true, false),
         ("an end tile in its own color", on_white_sides(None, yellow()), true, true),
         ("a corner tile that a straight path leaves out", on_white_sides(yellow(), None), true, false),
+        ("a mark that only the steps of a blend show", blend(), true, true),
     ] {
         let line = shapes::line((10.0, 30.0).into(), (90.0, 30.0).into());
         let mut d = brushed_print_doc(&[Brush { name: "Over".into(), kind }], &white, vec![line]);

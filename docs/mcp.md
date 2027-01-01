@@ -13345,9 +13345,11 @@ overprinting stroke with a brush, each fill and stroke of the brush's art overpr
 too, and a paper white in it knocks out while `discardWhiteOverprint` is on. The art decides so on a stroke that is
 itself paper white too, in both previews, in PDF files and in composite print with Overprints set to Simulate. Art that
 paints only solid paper white there, such as tints of the stroke's paint, knocks out with such a stroke, and so does a
-calligraphic or bristle brush, which draws in the paint of the stroke. The art of a
-see-through stroke with a paper white in it covers the ink below it as a whole
-where many blending groups are nested around it. An object in the art with a blend mode of its own keeps it, and the art of a stroke with
+calligraphic or bristle brush, which draws in the paint of the stroke. The steps of a blend in the art count as they are
+drawn. Simulate darkens the art of a stroke with a visible effect of its own as one picture, and so do both previews
+where the effect makes pixels of it, such as Gaussian Blur: a white in that art can leave the ink below it.
+Where many blending groups are nested around a see-through stroke, its art covers the ink below it as a whole when it
+has a paper white that knocks out. An object in the art with a blend mode of its own keeps it, and the art of a stroke with
 one blends as a whole. Both previews darken any other symbol, image or mesh in that art as one picture, and without such
 a white in it also any other type with its inline graphics, and object with a 3D effect or an effect
 that makes pixels, such as Gaussian Blur or Rasterize. An isolated or knockout group darkens as one picture in a brush
@@ -19308,7 +19310,7 @@ colors stay tagged. Where CMYK colors are DeviceCMYK, a gray is written as black
 tagged, and a gray image without a profile of its own is DeviceGray, so both print on the black plate only.
 A white in the art of a brush on an overprinting stroke is an exception with `discardWhiteOverprint` on, in every
 PDF but PDF/A: it is written as 0% of the `/All` colorant, which clears every plate, spot inks included, where the file
-blends in CMYK, where its own color is written in CMYK, and where the document has a spot color. A file opened without
+blends in CMYK, where its own color is written in CMYK, or where the document has a spot color. A file opened without
 its editing data gives it as 0% of Registration.
 Images of RGB colors stay RGB, also where every pixel is gray, unless a CMYK `destination` converts them to CMYK.
 Grays and gray images in an opacity mask are written as before, and so are images there with only gray pixels. A gradient

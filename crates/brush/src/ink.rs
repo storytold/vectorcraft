@@ -5,6 +5,8 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use vectorcraft_color::Paint;
+use vectorcraft_doc::blend::any_blend_step_from_undrawn;
+use vectorcraft_doc::cancel::{CancelToken, scope};
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, TextObject};
 use vectorcraft_text::{FontDb, decorations, laid_out};
 
@@ -18,28 +20,115 @@ const MAX_OBJECTS: usize = 10_000;
 /// it is laid out. Gradients, color glyphs, images, placed files, copies in sampled colors and visible effects count as
 /// ink, and a mesh does with a point in another color. A root of `art` is drawn when it is hidden.
 ///
+/// The steps of a blend count as they are drawn: between a hidden or clear key and a white one, they can show ink that
+/// neither key does.
+///
 /// Art counts as ink too when more than 10,000 objects would have to be looked at or copied. A symbol that an instance
-/// changes is copied whole, with its hidden objects, and the objects of the copy that show are looked at after that.
+/// changes is copied whole, with its hidden objects, and the objects of the copy that show are looked at after that. So
+/// is each step that is looked at, and its blend counts once more, hidden objects included, since all of it goes into
+/// making steps.
 pub fn has_ink<'a>(doc: &Document, art: impl IntoIterator<Item = &'a Node>, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
-    let (mut seen, mut left) = (HashSet::new(), MAX_OBJECTS);
-    art.into_iter().any(|root| {
+    let mut search = Search { doc, discards_white, seen: HashSet::new(), left: MAX_OBJECTS, blends: Vec::new() };
+    art.into_iter().any(|root| search.finds_ink(Arc::new(root.clone()))) || search.finds_ink_in_steps()
+}
+
+/// What [`has_ink`] goes by, and how far it is.
+struct Search<'a> {
+    doc: &'a Document,
+    /// Whether a paint is a white that knocks out.
+    discards_white: &'a mut dyn FnMut(&Paint) -> bool,
+    /// The names of the symbols (`false`) and the patterns (`true`) looked at.
+    seen: HashSet<(bool, String)>,
+    /// How many more objects can be looked at or copied.
+    left: usize,
+    /// The blends that draw, whose steps are looked at after everything else.
+    blends: Vec<Arc<Node>>,
+}
+
+impl Search<'_> {
+    /// Whether `root`, which is drawn when it is hidden, or anything in it paints ink. The steps of its blends are left
+    /// for [`Self::finds_ink_in_steps`].
+    fn finds_ink(&mut self, root: Arc<Node>) -> bool {
         // What is left to look at, and whether it is drawn when it is hidden.
-        let mut stack = vec![(Arc::new(root.clone()), true)];
+        let mut stack = vec![(root, true)];
         while let Some((n, forced)) = stack.pop() {
             if !(forced || n.visible) || n.opacity <= 0.0 {
                 continue;
             }
-            if left == 0 {
+            if self.left == 0 {
                 return true;
             }
-            left -= 1;
-            let drawn = Drawn::of(doc, &n);
-            if paints_ink(&n, &drawn, discards_white) || push_art(doc, &n, &drawn, &mut seen, &mut stack, &mut left).is_break() {
+            self.left -= 1;
+            let drawn = Drawn::of(self.doc, &n);
+            if paints_ink(&n, &drawn, self.discards_white) || self.push_art(&n, &drawn, &mut stack).is_break() {
                 return true;
             }
         }
         false
-    })
+    }
+
+    /// Whether a step of the blends found so far paints ink, or one of the blends in these steps. Canceled work makes no
+    /// steps, but the answer can be kept for later work, so the steps are made in a scope of their own.
+    fn finds_ink_in_steps(&mut self) -> bool {
+        while let Some(blend) = self.blends.pop() {
+            let NodeKind::Blend { children: keys, spec } = &blend.kind else { continue };
+            let found = self.take(&blend).is_break()
+                || scope(&CancelToken::new(), None, || {
+                    let shows = |step: Node| self.take(&step).is_break() || self.finds_ink(Arc::new(step));
+                    any_blend_step_from_undrawn(keys, spec, |_| true, |_| false, shows)
+                });
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Adds the members of `n`, which draws `drawn`, and the art it draws by name to `stack`. A symbol or pattern looked
+    /// at before is left out, since one look at it is enough, but for a symbol that `n` changes, which is copied. Breaks
+    /// when that copy has more objects than are left.
+    fn push_art(&mut self, n: &Arc<Node>, drawn: &Drawn<'_>, stack: &mut Vec<(Arc<Node>, bool)>) -> ControlFlow<()> {
+        // A compound path paints its members with its own fills and strokes.
+        if !matches!(n.kind, NodeKind::Compound { .. }) {
+            stack.extend(n.children().into_iter().flatten().map(|c| (c.clone(), false)));
+        }
+        if matches!(n.kind, NodeKind::Blend { .. }) {
+            self.blends.push(n.clone());
+        }
+        let doc = self.doc;
+        let instance = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => Some((false, symbol.as_str())),
+            _ => None,
+        };
+        let changes = instance.is_some() && (!n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some() || stain(n).is_some());
+        let graphics = drawn.graphics.iter().map(|&name| (false, name));
+        let patterns = drawn.paints.iter().filter_map(|&(paint, _)| match paint {
+            Paint::Pattern { pattern, .. } => Some((true, pattern.as_str())),
+            _ => None,
+        });
+        for (pattern, name) in instance.into_iter().chain(patterns).chain(graphics) {
+            let symbol = if pattern { None } else { doc.symbol(name) };
+            if let Some(symbol) = symbol.filter(|_| changes) {
+                // The copy has the hidden objects too, which are not looked at.
+                self.take(&symbol.art)?;
+                stack.push((Arc::new(instance_art(&symbol.art, n)), true));
+            } else if self.seen.insert((pattern, name.to_owned())) {
+                let tile = if pattern { doc.pattern(name) } else { None };
+                stack.extend(tile.into_iter().flat_map(|p| &p.art).map(|c| (c.clone(), false)));
+                stack.extend(symbol.map(|symbol| (symbol.art.clone(), true)));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Takes the objects of `art`, the hidden ones too, off those that are left. Breaks when it has more.
+    fn take(&mut self, art: &Node) -> ControlFlow<()> {
+        art.try_walk(&mut |_| {
+            let Some(left) = self.left.checked_sub(1) else { return ControlFlow::Break(()) };
+            self.left = left;
+            ControlFlow::Continue(())
+        })
+    }
 }
 
 /// What a node draws itself, apart from its members, and the symbols that its type shows.
@@ -108,58 +197,13 @@ fn paints_ink(n: &Node, drawn: &Drawn<'_>, discards_white: &mut dyn FnMut(&Paint
 }
 
 /// Whether `p` is a solid paint that `discards_white` does not accept, or a gradient: only a solid white knocks out. The
-/// art of a pattern is looked at on its own ([`push_art`]).
+/// art of a pattern is looked at on its own ([`Search::push_art`]).
 fn is_ink(p: &Paint, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
     match p {
         Paint::None | Paint::Pattern { .. } => false,
         Paint::Solid { .. } => !discards_white(p),
         Paint::Gradient(_) => true,
     }
-}
-
-/// Adds the members of `n`, which draws `drawn`, and the art it draws by name to `stack`. A symbol or pattern in `seen`
-/// is left out, since one look at it is enough, but for a symbol that `n` changes: the objects of its copy are taken off
-/// `left`. Breaks when more of them than that are to be copied.
-fn push_art(
-    doc: &Document,
-    n: &Node,
-    drawn: &Drawn<'_>,
-    seen: &mut HashSet<(bool, String)>,
-    stack: &mut Vec<(Arc<Node>, bool)>,
-    left: &mut usize,
-) -> ControlFlow<()> {
-    // A compound path paints its members with its own fills and strokes. The steps of a blend can show a hidden object.
-    if !matches!(n.kind, NodeKind::Compound { .. }) {
-        let steps = matches!(n.kind, NodeKind::Blend { .. });
-        stack.extend(n.children().into_iter().flatten().map(|c| (c.clone(), steps)));
-    }
-    let instance = match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => Some((false, symbol.as_str())),
-        _ => None,
-    };
-    let changes = instance.is_some() && (!n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some() || stain(n).is_some());
-    let graphics = drawn.graphics.iter().map(|&name| (false, name));
-    let patterns = drawn.paints.iter().filter_map(|&(paint, _)| match paint {
-        Paint::Pattern { pattern, .. } => Some((true, pattern.as_str())),
-        _ => None,
-    });
-    for (pattern, name) in instance.into_iter().chain(patterns).chain(graphics) {
-        let symbol = if pattern { None } else { doc.symbol(name) };
-        if let Some(symbol) = symbol.filter(|_| changes) {
-            // The copy has the hidden objects too, which are not looked at.
-            symbol.art.try_walk(&mut |_| {
-                let Some(remaining) = left.checked_sub(1) else { return ControlFlow::Break(()) };
-                *left = remaining;
-                ControlFlow::Continue(())
-            })?;
-            stack.push((Arc::new(instance_art(&symbol.art, n)), true));
-        } else if seen.insert((pattern, name.to_owned())) {
-            let tile = if pattern { doc.pattern(name) } else { None };
-            stack.extend(tile.into_iter().flat_map(|p| &p.art).map(|c| (c.clone(), false)));
-            stack.extend(symbol.map(|symbol| (symbol.art.clone(), true)));
-        }
-    }
-    ControlFlow::Continue(())
 }
 
 #[cfg(test)]
@@ -170,7 +214,8 @@ mod tests {
     use vectorcraft_doc::repeater::BackdropMode;
     use vectorcraft_doc::text::{Bullet, ParaList};
     use vectorcraft_doc::{
-        Appearance, CharStyle, GradientMesh, InlineArt, MeshPoint, NodeId, PatternDef, RepeatKind, RepeatSpec, StrokeLayer, Symbol, TextRun,
+        Appearance, BlendSpacing, BlendSpec, CharStyle, GradientMesh, InlineArt, MeshPoint, NodeId, PatternDef, RepeatKind, RepeatSpec, StrokeLayer,
+        Symbol, TextRun,
     };
     use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_alpha_font};
 
@@ -203,6 +248,12 @@ mod tests {
         let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
         text.runs = vec![run];
         Node::new(NodeId(0), NodeKind::Text(Box::new(text)))
+    }
+
+    /// A blend between `keys`.
+    fn blend(keys: Vec<Node>, spacing: BlendSpacing) -> Node {
+        let children = keys.into_iter().map(Arc::new).collect();
+        Node::new(NodeId(0), NodeKind::Blend { children, spec: Box::new(BlendSpec { spacing, ..Default::default() }) })
     }
 
     /// A document with the symbols and patterns Black and White, each a mark in that color.
@@ -324,6 +375,79 @@ mod tests {
         for (letter, ink) in [('W', false), (COLOUR_CHAR, true)] {
             let art = type_of(TextRun::new(letter.to_string(), style.clone()));
             assert_eq!(has_ink(&doc, [&art], &mut |p| *p == white()), ink, "{letter}");
+        }
+    }
+
+    /// The steps between a key that shows no ink and a white one can show some. What no step draws is not ink.
+    #[test]
+    fn the_steps_of_a_blend_have_ink_where_they_are_drawn() {
+        let doc = document();
+        let black_mark = |change: &dyn Fn(&mut Node)| {
+            let mut n = mark(black());
+            change(&mut n);
+            n
+        };
+        let clear = || black_mark(&|n| n.opacity = 0.0);
+        let hidden = || black_mark(&|n| n.visible = false);
+        let clear_fill = black_mark(&|n| n.appearance.fill_mut().unwrap().opacity = 0.0);
+        let hidden_fill = black_mark(&|n| n.appearance.fill_mut().unwrap().visible = false);
+        let stroked = |stroke: Paint, width: f64| {
+            let look = Appearance::basic(white(), stroke, width);
+            Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), look)
+        };
+        for (name, keys, ink) in [
+            ("a clear black key", vec![clear(), mark(white())], true),
+            ("a hidden black key", vec![hidden(), mark(white())], true),
+            ("a clear black fill", vec![clear_fill, mark(white())], true),
+            ("a hidden black fill", vec![hidden_fill, mark(white())], true),
+            ("a hidden black mark in a key", vec![both(hidden(), mark(white())), both(mark(white()), mark(white()))], true),
+            ("a black stroke without width", vec![stroked(black(), 0.0), stroked(white(), 4.0)], true),
+            ("white keys", vec![mark(white()), mark(white())], false),
+            ("two clear black keys", vec![clear(), clear()], false),
+            ("one hidden black key", vec![hidden()], false),
+        ] {
+            for spacing in [BlendSpacing::Steps(1), BlendSpacing::Steps(10), BlendSpacing::SmoothColor] {
+                let art = blend(keys.clone(), spacing);
+                assert_eq!(has_ink(&doc, [&art], &mut |p| *p == white()), ink, "{name}, {spacing:?}");
+            }
+        }
+        let without_steps = blend(vec![hidden(), mark(white())], BlendSpacing::Distance(1_000.0));
+        assert!(!has_ink(&doc, [&without_steps], &mut |p| *p == white()), "the keys are closer than the distance");
+    }
+
+    /// White blends count as ink once their steps are more objects than are looked at. A step is copied whole and then
+    /// looked at, and the keys count with their hidden objects.
+    #[test]
+    fn the_steps_of_a_white_blend_are_looked_at_up_to_a_limit() {
+        let doc = document();
+        let whites = |count: usize| Node::group(NodeId(0), (0..count).map(|_| Arc::new(mark(white()))).collect());
+        // The blend takes 2,403 objects to look at and as many to make steps from, and each step takes 2,402.
+        for (steps, ink) in [(2, false), (3, true)] {
+            let art = blend(vec![whites(1_200), whites(1_200)], BlendSpacing::Steps(steps));
+            assert_eq!(has_ink(&doc, [&art], &mut |p| *p == white()), ink, "{steps} steps");
+        }
+        let hidden = |count: usize| {
+            let mut key = whites(count);
+            key.visible = false;
+            key
+        };
+        for (count, ink) in [(10, false), (10_000, true)] {
+            let art = blend(vec![hidden(count), mark(white())], BlendSpacing::Steps(1));
+            assert_eq!(has_ink(&doc, [&art], &mut |p| *p == white()), ink, "{count} hidden objects");
+        }
+    }
+
+    /// What the steps of a blend show does not depend on whether the work that asks is canceled.
+    #[test]
+    fn the_steps_of_a_blend_are_looked_at_in_canceled_work() {
+        let doc = document();
+        let mut hidden = mark(black());
+        hidden.visible = false;
+        let token = CancelToken::new();
+        token.cancel();
+        for (name, key, ink) in [("a hidden black key", hidden, true), ("a white key", mark(white()), false)] {
+            let art = blend(vec![key, mark(white())], BlendSpacing::Steps(1));
+            assert_eq!(scope(&token, None, || has_ink(&doc, [&art], &mut |p| *p == white())), ink, "{name}");
         }
     }
 
