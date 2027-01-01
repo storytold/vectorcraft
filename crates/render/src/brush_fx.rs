@@ -23,6 +23,7 @@ use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, Shared, StrokeLayer, SymbolBoxes, brush_room::Reshaping};
 use vello_cpu::RenderContext;
 
+use crate::effects::BrushArtBaker;
 use crate::frame::InlineSizes;
 use crate::lru::{self, FrameCache};
 use crate::node_checks::HeldThreeD;
@@ -180,7 +181,7 @@ pub(crate) struct BrushCache {
     /// the placed files read ([`Renderer::with_placed_resources`]) by turns.
     definitions: [Arc<Definitions>; 2],
     /// Applies the effects in the art drawn on a print plate, with one limit for the frame of this stamp.
-    plate_effects: (u64, crate::effects::BrushArtBaker),
+    plate_effects: (u64, BrushArtBaker),
     /// Brush art per stroke and path.
     pub(crate) entries: FrameCache<BrushKey, Entry>,
     /// The areas of the brush art of strokes with effects of their own, kept apart from the art so
@@ -403,7 +404,8 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
 /// the brushed strokes in the art of symbol instance `n` ([`vectorcraft_brush::instance_reach`])
 /// and in the pieces live-effect plug-ins paint for that art
 /// ([`crate::fx::instance_painted_brush`]), at the corners those strokes turn at, and 0 when none has
-/// one. The exports leave the room for `n`'s own strokes and for its symbol's art too. 0 while
+/// one. What live effects in the art of the brushes add counts, in the inline graphics of type `n` too
+/// ([`live_art_reach`]). The exports leave the room for `n`'s own strokes and for its symbol's art too. 0 while
 /// [`without_brush_art`] measures.
 pub(crate) fn pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
     pad_inside(symbols, n, Reshaping::Keeps)
@@ -427,20 +429,51 @@ pub(crate) fn pad_inside(symbols: &SymbolBoxes, n: &Node, around: Reshaping) -> 
     if BRUSH_ART_LEFT_OUT.get() || POINTS_LEFT_OUT.get() {
         return edge_pad(symbols, n);
     }
-    let own = vectorcraft_brush::reach_inside(symbols, n, around);
-    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return own };
-    let pieces = crate::fx::instance_painted_brush(symbols, n).map_or(0.0, |(width, room)| {
+    let (room, effects) = room_inside(symbols, n, around);
+    if effects { room + live_art_reach(symbols, n) } else { room }
+}
+
+/// [`pad_inside`] without the live effects in the art of the brushes, and whether that art can have them.
+fn room_inside(symbols: &SymbolBoxes, n: &Node, around: Reshaping) -> (f64, bool) {
+    let (own, own_effects) = vectorcraft_brush::reach_and_effects(symbols, n, around);
+    let can_have = |c: &Node| vectorcraft_brush::room(symbols, c).can_have_effects();
+    let effects = own_effects || crate::fx::shown_symbol_art_holds(symbols, n, "live effects in brushes", &can_have);
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return (own, effects) };
+    let xf = *xf;
+    let (pieces, painted_effects) = crate::fx::instance_painted_brush(symbols, n).map_or((0.0, false), |(width, room)| {
         // A plug-in can give its pieces any corner, as the tip of the art's own brushed strokes says.
         let tip = crate::fx::painted_brush_tip(symbols, symbol).max(symbols.instance_brush_tip(n, symbol));
-        let tip = symbols.placed_brush_tip(n, symbol, tip, *xf);
-        room.inside(around).reach(width, around.tip(tip))
+        let tip = symbols.placed_brush_tip(n, symbol, tip, xf);
+        (room.inside(around).reach(width, around.tip(tip)), room.can_have_effects())
     });
-    own.max(vectorcraft_brush::instance_reach(symbols, n, symbol, *xf, around)).max(pieces)
+    let art = vectorcraft_brush::instance_reach(symbols, n, symbol, xf, around);
+    (own.max(art).max(pieces), effects || painted_effects)
+}
+
+/// How far the brush art of `n`, or of the symbols it shows, paints past the paths it follows, when that art
+/// has live effects ([`BrushArtBaker::reach_past_paths`]). Of an object with a Vector Halftone this is
+/// the reach of the art that the halftone samples. The brushes are looked up once for `symbols`.
+fn live_art_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    use crate::effects::addons::halftone::{has_halftone, split};
+
+    let (brushes, baker) = (vectorcraft_brush::BrushLookup::of(symbols), symbols.kept("effects in brushes", "", BrushArtBaker::default));
+    let sampled = has_halftone(n).then(|| split(n).0);
+    baker.reach_past_paths(symbols, &brushes, sampled.as_ref().unwrap_or(n))
+}
+
+/// Does `n` or the art of the symbol that it is an instance of draw a brushed stroke? One in the inline
+/// graphics of type counts when its brush art can have live effects, which [`pad`] then leaves room for.
+pub(crate) fn draws_brushed(symbols: &SymbolBoxes, n: &Node) -> bool {
+    if BRUSH_ART_LEFT_OUT.get() {
+        return false;
+    }
+    let (room, effects) = room_inside(symbols, n, Reshaping::Keeps);
+    room > 0.0 || effects
 }
 
 /// Does `n`, an object in it or the art of a symbol they show draw a brushed stroke?
 pub(crate) fn holds_brushed(symbols: &SymbolBoxes, n: &Node) -> bool {
-    n.try_walk(&mut |c| if pad(symbols, c) > 0.0 { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break()
+    n.try_walk(&mut |c| if draws_brushed(symbols, c) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break()
 }
 
 thread_local! {
@@ -512,8 +545,8 @@ pub(crate) fn art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 }
 
 /// Do the cull bounds of `n` depend on brush definitions: does it, or an object in it, have a
-/// brushed stroke, show a symbol whose art draws one, or have a live-effect plug-in that paints
-/// pieces, which can have one?
+/// brushed stroke, show a symbol whose art draws one, as an instance or an inline graphic, or have a
+/// live-effect plug-in that paints pieces, which can have one?
 pub(crate) fn measures_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
     let mut measures = crate::node_checks::holds_brush(n);
     if !measures {
@@ -521,6 +554,7 @@ pub(crate) fn measures_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
             measures = measures
                 || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. }
                     if symbols.instance_brush_width(c, symbol).is_some() || crate::fx::instance_painted_brush(symbols, c).is_some())
+                || crate::fx::shown_symbol_art_holds(symbols, c, "own brushes", &crate::node_checks::has_own_brush)
         });
     }
     measures
