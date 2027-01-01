@@ -5,8 +5,9 @@
   `a_command_shows_its_floating_panel_over_an_open_flyout`, `the_flyout_closes_for_a_docked_panel_under_it` and
   `a_command_opens_the_minimized_group_of_its_panel` in `crates/ui-egui/src/panel_docking/tests/reveal.rs`.
 - While Tab or Shift+Tab hides the panels, a double-click on a tool whose options are in a panel, and a link of the
-  Control bar that opens a panel, show the panels again with that panel in view, and the first of the tool's options
-  takes the keyboard. Focus Selection Properties (`window.focusSelectionProperties`) gives the Rotate field the keyboard
+  Control bar that opens a panel, show the panels again with that panel in view. When a document is open, a double-click
+  on an add-on tool such as the Corner tool also gives the keyboard to the first of the tool's options. The Gradient and
+  Magic Wand tools leave the keyboard where it is. Focus Selection Properties (`window.focusSelectionProperties`) gives the Rotate field the keyboard
   in the same way. Tests: `double_clicking_the_corner_tool_opens_its_panel_at_the_radius` and
   `double_clicking_the_corner_tool_opens_the_flyout_that_shift_tab_closes` in
   `crates/ui-egui/src/panel_docking/tests/tool_options.rs`, and
