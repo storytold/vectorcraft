@@ -1259,11 +1259,13 @@ pub fn output_reads() -> Option<u64> {
 }
 
 /// The output tries of this thread ([`OutputReads`]), for [`crate::depth::with_deep_stack`].
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn output_tries() -> Option<OutputTries> {
     OUTPUT.with_borrow(|output| output.clone())
 }
 
 /// Sets the output tries of this thread ([`output_tries`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn set_output_tries(tries: Option<OutputTries>) {
     OUTPUT.set(tries);
 }
@@ -2061,6 +2063,7 @@ thread_local! {
 
 /// The scopes of the reads of a thread, which [`crate::depth::with_deep_stack`] carries to the thread that
 /// does the work: read with [`read_scopes`] before it starts, set with [`set_read_scopes`] there and back here.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(crate) struct ReadScopes {
     known_files: bool,
@@ -2074,6 +2077,7 @@ pub(crate) struct ReadScopes {
 }
 
 /// The read scopes of this thread ([`ReadScopes`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_scopes() -> ReadScopes {
     ReadScopes {
         known_files: KNOWN_FILES.get(),
@@ -2088,6 +2092,7 @@ pub(crate) fn read_scopes() -> ReadScopes {
 }
 
 /// Puts the read scopes `scopes` on this thread ([`read_scopes`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn set_read_scopes(scopes: &ReadScopes) {
     KNOWN_FILES.set(scopes.known_files);
     PREVIEWS_ONLY.with(|p| p.set(scopes.previews_only));
