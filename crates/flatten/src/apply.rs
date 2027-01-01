@@ -4431,10 +4431,12 @@ impl<'a> Inked<'a> {
         let overprints = o.composited_overprints(doc);
         let mut printing = |d: &Document, art: &Node, spots: &mut spots::Spots, most: usize| {
             spots.overprints = overprints.clone();
-            // The image is clipped a pixel further out. One without plates only has to know whether an ink
-            // prints in it.
+            if o.process_images {
+                // An image without plates only notes whether an ink prints in it, as [`prints_spots`] tells.
+                return printed_inks(d, art, spots, (region, clip), (scale.min(2.0), true), 1).ok();
+            }
+            // The image is clipped a pixel further out.
             let clip = clip.map(|c| grown_clip(c.clone(), 1.0 / scale, po::Join::Miter));
-            let most = if o.process_images { 1 } else { most };
             printed_inks(d, art, spots, (region, clip.as_ref()), (scale, false), most).ok()
         };
         let art = Node::group(NodeId(0), art.iter().cloned().map(Arc::new).collect());
@@ -12586,6 +12588,28 @@ mod tests {
             let expected: BTreeSet<String> = if keeps { (0..strips).map(|i| format!("Ink {i}")).collect() } else { BTreeSet::new() };
             let case = format!("{strips} strips of {all}, covered: {covered}, clipped: {clipped}");
             assert_eq!((plate_names(&raster), raster.mixed_spots), (expected, !keeps), "{case}");
+        }
+    }
+
+    /// An image without spot plates notes an ink that shows inside its clipping path, also when the first
+    /// of more inks than an image holds lies only in the pixel around that path.
+    #[test]
+    fn an_image_without_plates_notes_the_inks_inside_its_clip() {
+        let mut d = Document::new(240.0, 20.0);
+        d.color_mode = ColorMode::Cmyk;
+        let strips = (0..30_u32).map(|i| {
+            let x = 8.0 * f64::from(i);
+            in_new_ink(&mut d, &format!("Ink {i}"), 1.0, Rect::new(x, 0.0, x + 8.0, 20.0))
+        });
+        let strips = strips.collect();
+        let art = [Node::group(d.alloc_id(), strips)];
+        let o = FlattenOptions { ink_images: true, process_images: true, ..Default::default() };
+        // The first strip ends at 8, and the last one at 240.
+        for (from, to, notes) in [(8.5, 14.0, true), (242.0, 250.0, false)] {
+            let area = Rect::new(from, 0.0, to, 20.0);
+            let around = Around { clip: Some(shapes::rectangle(area)), ..Default::default() };
+            let raster = render_raster(&d, &art, area, 72.0, Some(around), &o).unwrap();
+            assert_eq!((plate_names(&raster), raster.mixed_spots), (BTreeSet::new(), notes), "from {from} to {to}");
         }
     }
 
