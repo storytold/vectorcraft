@@ -12,7 +12,7 @@ use vectorcraft_doc::overprint::DiscardWhite;
 use crate::spots::stops_need_color_mix;
 
 use super::analysis::{container_carry, draws_image, has_effects, has_outward_contour, masked, reach};
-use super::reach::{CLOSE, ClipReach, meet, spend};
+use super::reach::{CLOSE, ClipReach, Growth, MITER, meet, spend};
 use super::replaced::{ClipArea, ReplacedArt};
 use super::{
     Arc, BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, blends_inks, cmyk_planes, composite, effects, node_path,
@@ -1717,17 +1717,46 @@ fn clockwise(mut path: PathData) -> PathData {
     path
 }
 
-/// The clip grown by `by` with `join` at its corners, offsetting contours separately when the whole
-/// path cannot be offset. Keeps contours whose offsets fail, drops holes that close, and returns the
-/// clip if nothing remains. A canceled operation leaves contours out.
+#[cfg(test)]
+thread_local! {
+    /// How many contours each of the offsets had that [`grown_clip`] made on this thread, `None` while
+    /// nothing counts them ([`offset_contours`]).
+    static OFFSETS: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What `find` returns, and how many contours each of the offsets has that it makes of a clip.
+#[cfg(test)]
+fn offset_contours<T>(find: impl FnOnce() -> T) -> (T, Vec<usize>) {
+    OFFSETS.replace(Some(vec![]));
+    let found = find();
+    (found, OFFSETS.take().unwrap())
+}
+
+/// `path` offset by `by` with `join` at its corners.
+fn offset_path(path: &PathData, by: f64, join: po::Join) -> Result<PathData, po::PathOpsError> {
+    #[cfg(test)]
+    OFFSETS.with_borrow_mut(|offsets| {
+        if let Some(offsets) = offsets {
+            offsets.push(path.subpaths.len());
+        }
+    });
+    po::try_offset_path(path, by, join, MITER)
+}
+
+/// The clip grown by `by` with `join` at its corners. Contours that stay clear of all others grow on
+/// their own ([`Growth`]), and the rest in one offset, or each in its own when that fails. Keeps
+/// contours whose offsets fail, drops holes that close, and returns the clip if nothing remains. A
+/// canceled operation leaves contours out.
 pub(super) fn grown_clip(clip: PathData, by: f64, join: po::Join) -> PathData {
-    if let Ok(grown) = po::try_offset_path(&clip, by, join, 4.0)
-        && !grown.is_empty()
-    {
-        return grown;
+    let clip = clockwise(clip);
+    let Growth { moved: mut out, mut alone, together } = Growth::new(&clip, by, join);
+    if !together.is_empty() && !vectorcraft_doc::cancel::is_cancelled() {
+        match offset_path(&together, by, join) {
+            Ok(grown) if !grown.is_empty() => out.subpaths.extend(clockwise(grown).subpaths),
+            _ => alone.subpaths.extend(together.subpaths),
+        }
     }
-    let mut out = PathData::default();
-    for sp in clockwise(clip.clone()).subpaths {
+    for sp in alone.subpaths {
         if vectorcraft_doc::cancel::is_cancelled() {
             break;
         }
@@ -1736,7 +1765,7 @@ pub(super) fn grown_clip(clip: PathData, by: f64, join: po::Join) -> PathData {
         if hole {
             one.reverse();
         }
-        let mut grown = match po::try_offset_path(&one, if hole { -by } else { by }, join, 4.0) {
+        let mut grown = match offset_path(&one, if hole { -by } else { by }, join) {
             Ok(p) if hole || !p.is_empty() => clockwise(p),
             _ => one,
         };
@@ -3897,6 +3926,72 @@ mod tests {
         assert_eq!(grown.winding(Point::new(1.75, 1.75)), 0);
         assert_ne!(grown.winding(Point::new(3405.25, 10.0)), 0);
         assert_eq!(grown.winding(Point::new(3410.0, 10.0)), 0);
+    }
+
+    /// The 1,600 places where 40 bars across meet 40 bars down stay clear of each other, so each side only
+    /// moves outward and no offset is made.
+    #[test]
+    fn a_clip_of_many_contours_with_straight_sides_grows_without_an_offset() {
+        let places = (0..40 * 40).map(|i| (7.5 * f64::from(i % 40), 7.5 * f64::from(i / 40)));
+        let places: Vec<_> = places.map(|(x, y)| Rect::new(x, y, x + 4.0, y + 4.0)).collect();
+        let clip = PathData::new(places.iter().flat_map(|place| shapes::rectangle(*place).subpaths).collect());
+        let (grown, offsets) = offset_contours(|| grown_clip(clip, 0.06, po::Join::Miter));
+        assert!(offsets.is_empty(), "{offsets:?}");
+        assert_eq!(grown.subpaths.len(), places.len());
+        for (grown, place) in grown.subpaths.into_iter().zip(places) {
+            let (grown, expected) = (PathData::single(grown).bounds().unwrap(), place.inflate(0.06, 0.06));
+            assert!(grown.union(expected).area() - grown.intersect(expected).area() < 1e-9, "{grown:?}, not {expected:?}");
+        }
+    }
+
+    /// The parts of a clip that grow on their own and those that grow together give the outline that one
+    /// offset of all of it has. Only contours that come near each other are in one offset.
+    #[test]
+    fn a_clip_that_grows_in_parts_has_the_outline_of_one_offset() {
+        use craft_geom::{Point, Shape, rotate_deg};
+
+        let rectangle = |x: f64, y: f64, width: f64, height: f64| shapes::rectangle(Rect::new(x, y, x + width, y + height));
+        let circle = |radius: f64| shapes::ellipse(Rect::new(100.0 - radius, 20.0 - radius, 100.0 + radius, 20.0 + radius));
+        let polygon = |corners: &[(f64, f64)]| {
+            let corners: Vec<_> = corners.iter().copied().map(Point::from).collect();
+            PathData::single(SubPath::polyline(&corners, true))
+        };
+        let hole = |mut path: PathData| {
+            path.reverse();
+            path
+        };
+        let parts = [
+            // A plate with a hole and a slit, which closes when it grows by 0.5.
+            rectangle(0.0, 0.0, 30.0, 16.0),
+            hole(rectangle(6.0, 6.0, 4.0, 4.0)),
+            hole(rectangle(20.0, 6.0, 0.8, 4.0)),
+            // An angle and a slanted bar.
+            polygon(&[(0.0, 30.0), (12.0, 30.0), (12.0, 34.0), (4.0, 34.0), (4.0, 42.0), (0.0, 42.0)]),
+            polygon(&[(20.0, 30.0), (23.0, 30.0), (33.0, 42.0), (30.0, 42.0)]),
+            // Two bars side by side.
+            rectangle(45.0, 30.0, 4.0, 12.0),
+            rectangle(49.5, 30.0, 4.0, 12.0),
+            // A frame around a square.
+            rectangle(60.0, 0.0, 16.0, 16.0),
+            hole(rectangle(62.0, 2.0, 12.0, 12.0)),
+            rectangle(64.0, 4.0, 8.0, 8.0),
+            // A ring.
+            circle(14.0),
+            hole(circle(5.0)),
+        ];
+        let clip = PathData::new(parts.into_iter().flat_map(|part| part.subpaths).collect());
+        for (by, expected, contours) in [(0.06, vec![1, 1], 12), (0.5, vec![2, 1, 1, 1], 10), (1.0, vec![5, 1, 1, 1], 8)] {
+            for angle in [0.0, 30.0] {
+                let clip = clip.transformed(rotate_deg(angle));
+                let whole = po::try_offset_path(&clip, by, po::Join::Miter, MITER).unwrap();
+                let (grown, offsets) = offset_contours(|| grown_clip(clip, by, po::Join::Miter));
+                assert_eq!(offsets, expected, "by {by} at {angle} degrees");
+                assert_eq!([grown.subpaths.len(), whole.subpaths.len()], [contours; 2], "by {by} at {angle} degrees");
+                let apart = po::try_boolean(&grown, FillRule::NonZero, &whole, FillRule::NonZero, po::BoolOp::Xor, po::DEFAULT_PRECISION).unwrap();
+                let apart = apart.to_bezpath().area().abs();
+                assert!(apart < 0.01, "by {by} at {angle} degrees: {apart} square points apart");
+            }
+        }
     }
 
     /// One contour that runs 2,100 times across and 2,100 times down crosses itself too often to
