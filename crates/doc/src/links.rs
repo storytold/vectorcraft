@@ -21,10 +21,12 @@ pub const PROXY_MIME: &str = "image/png";
 /// document saves only a preview of it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LinkInfo {
-    /// The file's absolute path.
+    /// The file's absolute path, or the path an imported file gives for a file that was never read.
+    /// An imported path can be relative to the file it came from or be a path from another system.
     pub path: String,
-    /// The path relative to the document's folder (`/` separators), written on save: how the file
-    /// is found after the document and its links move together.
+    /// The path relative to the document's folder or the folder of the file it was read from
+    /// (`/` separators). A save or an importer can write this path. It is how the file is found
+    /// after the document and its links move together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relative: Option<String>,
     /// The file's modification time when last read (milliseconds since the Unix epoch).
@@ -181,6 +183,25 @@ pub fn path_separators(path: &str) -> &'static [char] {
 /// Whether `path` is a full path on a Windows drive, such as `C:\art\logo.tif`.
 pub fn on_windows_drive(path: &str) -> bool {
     matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
+}
+
+/// `path`, as a file names another one, when it starts at that file's folder: with `/` between its
+/// folders, as in [`LinkInfo::relative`]. `None` for an empty path, and for one that starts at the root
+/// of a disk or a network share, at a drive (`C:art/photo.png`), with a URL's `https://` or on a classic
+/// Mac OS disk (`Disk:Folder:photo.png`). The name of its first folder can hold a colon
+/// (`2024:05/photo.png`). Whether the path can be followed on this system is not checked.
+pub fn relative_stored_path(path: &str) -> Option<String> {
+    let first = path.split(['/', '\\']).next().unwrap_or_default();
+    let on_drive = matches!(first.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    let has_root = first.is_empty() || first.ends_with(':') || on_drive || path_separators(path) == [':'];
+    (!has_root).then(|| path.replace('\\', "/"))
+}
+
+/// The key of an imported link whose file has never been read: `preview`, the hash of the bytes it
+/// shows, and that of `path`, the link's own. Links to files at different paths have keys of their own
+/// while they show the same placeholder. An image gets another key when its file is read.
+pub fn unread_key(preview: &str, path: &str) -> String {
+    format!("{preview}-{}", hash_bytes(path.as_bytes()))
 }
 
 /// Stands before the hash of the stored path in the keys of [`dropped_path_key`].
@@ -812,6 +833,29 @@ mod tests {
         assert_eq!(parts("photo.png"), ("photo.png".into(), String::new()));
         assert_eq!(parts("C:photo.png"), ("photo.png".into(), "C".into()), "a drive-relative path has the same shape");
         assert_eq!(LinkInfo::new("Macintosh HD:Images:photo.tif").path, "Macintosh HD:Images:photo.tif", "the stored path is kept");
+    }
+
+    /// A path is relative when it starts at no root, drive, disk or scheme, and gets `/` between its folders.
+    #[test]
+    fn a_stored_path_is_relative_to_the_file_it_is_in_or_names_a_place_of_its_own() {
+        for (path, relative) in [
+            ("photo.png", Some("photo.png")),
+            (r"img\2026/photo.png", Some("img/2026/photo.png")),
+            (r"..\img\photo.png", Some("../img/photo.png")),
+            ("./img/x:y.png", Some("./img/x:y.png")),
+            ("2024:05/photo.png", Some("2024:05/photo.png")),
+            (r"art:v2\photo.png", Some("art:v2/photo.png")),
+            ("", None),
+            ("/img/photo.png", None),
+            (r"\img\photo.png", None),
+            (r"\\server\img\photo.png", None),
+            (r"C:\img\photo.png", None),
+            (r"C:img\photo.png", None),
+            ("Disk:img:photo.png", None),
+            ("https://example.com/photo.png", None),
+        ] {
+            assert_eq!(relative_stored_path(path).as_deref(), relative, "{path}");
+        }
     }
 
     #[test]

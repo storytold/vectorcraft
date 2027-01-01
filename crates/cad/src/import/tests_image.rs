@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect};
+use vectorcraft_doc::links::{hash_bytes, missing_placeholder, unread_key};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind, Unit};
 
 use super::*;
@@ -93,6 +94,28 @@ fn an_image_comes_in_linked_to_its_file_with_its_top_left_pixel_at_the_top_left(
     assert!(near(at(im, 30.0, 10.0), Point::new(70.0, h - 20.0)), "{:?}", at(im, 30.0, 10.0));
     // Until its file is read it shows the placeholder.
     assert!(doc.images.get(&im.key).is_some_and(ImageBlob::is_proxy));
+}
+
+/// A link keeps the path that the drawing stores, and with it the one from the drawing's folder when the path
+/// is relative. The image data has the key of a file that was never read.
+#[test]
+fn an_image_keeps_its_file_s_relative_path_and_the_key_of_an_unread_file() {
+    let placeholder = hash_bytes(&missing_placeholder().unwrap());
+    for (path, relative) in [
+        ("scan.png", Some("scan.png")),
+        (r".\photos\scan.png", Some("./photos/scan.png")),
+        (r"..\photos/scan.png", Some("../photos/scan.png")),
+        ("/photos/scan.png", None),
+        (r"C:\photos\scan.png", None),
+        (r"\\server\photos\scan.png", None),
+    ] {
+        let doc = import(&drawing(&image("1F", Some(("30", "10")), &[]), &def("1F", path)), &points()).unwrap().document;
+        let ims = images(&doc);
+        let links: Vec<_> = ims.iter().filter_map(|im| im.link.as_ref()).map(|l| (l.path.as_str(), l.relative.as_deref())).collect();
+        assert_eq!(links, [(path, relative)]);
+        assert_eq!(ims[0].key, unread_key(&placeholder, path), "{path}");
+        assert_eq!(hash_bytes(&doc.images[&ims[0].key].bytes), placeholder, "{path}");
+    }
 }
 
 #[test]

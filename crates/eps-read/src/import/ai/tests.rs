@@ -7360,6 +7360,38 @@ fn a_placed_file_keeps_its_folder_relative_to_the_document() {
     assert_eq!(relative_of(&cut), None);
 }
 
+/// A linked image or a placed file without a folder of its own, but named by a relative path, keeps that path
+/// from the document's folder.
+#[test]
+fn a_linked_file_named_by_a_relative_path_keeps_it() {
+    let link_of = |data: &[u8]| {
+        let r = read(data).unwrap();
+        let a = art(&r.doc);
+        let NodeKind::Image(im) = &a[0].kind else { panic!("{:?}", a[0].kind) };
+        im.link.clone().unwrap()
+    };
+    let preview = [&b"2 1 12 32 17 "[..], &[255, 255, 0, 0, 128, 0, 64, 0, 9, 9, 9, 9]].concat();
+    for (written, path, relative) in [
+        ("photo.tif", "photo.tif", Some("photo.tif")),
+        (r"..\\art\\photo.tif", r"..\art\photo.tif", Some("../art/photo.tif")),
+        ("/art/photo.tif", "/art/photo.tif", None),
+        (r"C:\\art\\photo.tif", r"C:\art\photo.tif", None),
+        ("Macintosh HD:Images:photo.tif", "Macintosh HD:Images:photo.tif", None),
+    ] {
+        let linked = raster7(&format!("({written}) 0 XG\n"), "[ 1 0 0 1 0 100 ]", (2, 2), "XF", "");
+        // A folder that is not a string says nothing.
+        for data in [stream7(&layer7("L", &linked)).into_bytes(), placed_in("12", written, &preview)] {
+            let link = link_of(&data);
+            assert_eq!((link.path.as_str(), link.relative.as_deref()), (path, relative), "{written}");
+        }
+    }
+    // An EPS file whose bytes the data includes.
+    let included = splice(&placed_eps_file(&red_eps(80, 50, "\n")), b"\r(src/)\r", b"\r12\r");
+    let included = String::from_utf8(included).unwrap().replace("/old/place/src/shape.eps", "art/shape.eps");
+    let (_, placed, _, _) = one_placed(included.as_bytes());
+    assert_eq!((placed.link.path.as_str(), placed.link.relative.as_deref()), ("art/shape.eps", Some("art/shape.eps")));
+}
+
 /// An EPS file of `w` × `h` points filled red, its lines ended by `eol`.
 fn red_eps(w: u32, h: u32, eol: &str) -> Vec<u8> {
     format!("%!PS-Adobe-3.0 EPSF-3.0{eol}%%BoundingBox: 0 0 {w} {h}{eol}%%EndComments{eol}1 0 0 setrgbcolor{eol}0 0 {w} {h} rectfill{eol}%%EOF{eol}")

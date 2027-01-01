@@ -13,7 +13,9 @@ use kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, FillLayer, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData, shapes};
-use vectorcraft_doc::links::{MISSING_SIDE, PROXY_MIME, dropped_path_key, hash_bytes, on_windows_drive, see_through_placeholder};
+use vectorcraft_doc::links::{
+    MISSING_SIDE, PROXY_MIME, dropped_path_key, hash_bytes, on_windows_drive, relative_stored_path, see_through_placeholder, unread_key,
+};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, add_pattern};
 use vectorcraft_doc::source::{Chunks, Source, SourceError, free_memory, need_memory};
@@ -449,10 +451,9 @@ impl Builder {
             Some(path) if !kept(path) => (file.name.as_str(), dropped_path_key(&hash, path)),
             // Placing the drawing replaces such a path on another system.
             Some(path) if on_windows_drive(path) && !cfg!(windows) => (path, dropped_path_key(&hash, path)),
-            // The same key as `links::unread_preview_key`.
             path => {
                 let path = path.unwrap_or(&file.name);
-                (path, format!("{hash}-{}", hash_bytes(path.as_bytes())))
+                (path, unread_key(&hash, path))
             }
         };
         if !self.doc.images.contains_key(&key) {
@@ -460,8 +461,9 @@ impl Builder {
             self.doc.images.insert(key.clone(), blob);
         }
         let xf = place * Affine::scale(1.0 / f64::from(MISSING_SIDE));
-        // The file is looked for beside the drawing too.
-        let link = Some(LinkInfo { relative: Some(file.name.clone()), ..LinkInfo::new(path) });
+        // The file is looked for in the drawing's folder too: at a path from there, or else by its name.
+        let relative = relative_stored_path(path).or_else(|| Some(file.name.clone()));
+        let link = Some(LinkInfo { relative, ..LinkInfo::new(path) });
         let object = ImageObject { key, width: MISSING_SIDE, height: MISSING_SIDE, xf, link, placement: Default::default(), pixels: None };
         let mut node = Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(object)));
         // The placeholder does not show the color. `cmd::links` takes it off when the file turns out
@@ -1366,6 +1368,17 @@ mod tests {
             let link = image.link.as_ref().unwrap();
             assert_eq!((link.path.as_str(), link.relative.as_deref()), (kept, Some("logo.tif")), "{path:?}");
             assert!(builder.warnings.is_empty(), "{:?}", builder.warnings);
+        }
+    }
+
+    #[test]
+    fn a_linked_image_in_a_folder_beside_the_drawing_keeps_that_folder() {
+        for path in ["images/logo.tif", r"images\logo.tif"] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let node = builder.image(&linked("logo.tif", Some(path))).unwrap();
+            let NodeKind::Image(image) = &node.kind else { panic!("{:?}", node.kind) };
+            let link = image.link.as_ref().unwrap();
+            assert_eq!((link.path.as_str(), link.relative.as_deref()), (path, Some("images/logo.tif")));
         }
     }
 

@@ -1995,6 +1995,34 @@ fn a_placed_document_brings_its_links_with_the_files_pixels() {
     assert!(!doc.images[&im.key].is_proxy(), "the file's pixels, not the preview");
 }
 
+/// A `.ai` file without its PDF part, a document saved from it in another folder and a PostScript `.ai`
+/// file are placed without Link while the image they link to is missing. It stays linked to the folder of
+/// the `.ai` file.
+#[test]
+fn a_placed_file_keeps_its_missing_image_linked_to_its_own_folder() {
+    use vectorcraft_testkit::ai;
+    let dir = Folder::new("place-missing");
+    let place = "%AI5_BeginPlace\n[0.1 0 0 -0.1 20 80] 0 0 600 300 4 4 0\n(art/photo.png)`\n%AI26_BeginPlacedObjectPreview\n\
+                 2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", place));
+    let (drawing, saved) = (dir.file("drawings/poster.ai"), dir.file("jobs/poster.vectorcraft"));
+    write(&drawing, &ai::ai(data.as_bytes(), "BT /F1 12 Tf 10 50 Td (Saved without its PDF part) Tj ET"));
+    let mut s = session();
+    open(&mut s, &drawing);
+    std::fs::create_dir_all(dir.file("jobs")).unwrap();
+    save(&mut s, &saved);
+    let postscript = pattern_with_linked_placeholder(&dir, "drawings/tiles.ai", "art/photo.png", "");
+    for file in [&drawing, &saved, &postscript] {
+        let mut s = session();
+        s.execute("file.place", &json!({"path": file, "link": false})).unwrap();
+        let mut links = vec![];
+        s.doc().unwrap().doc.visit_images(|_, im| links.extend(im.link.clone()));
+        let [link] = &links[..] else { panic!("one image: {links:?}") };
+        assert_eq!(Path::new(&link.path), Path::new(&dir.file("drawings/art/photo.png")), "{file}");
+        assert_eq!(link.relative, None, "{file}: the other document would take it from its own folder");
+    }
+}
+
 /// The placed (linked) files of a `.ai` file come in with the preview the file keeps of them: one
 /// not found shows it, one found is read at once into the same bounds, which isn't a change. A copy
 /// saved without PDF compatibility, placed without Link, reads the found file too.

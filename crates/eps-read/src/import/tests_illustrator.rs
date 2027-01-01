@@ -558,6 +558,10 @@ fn a_legacy_file_that_only_names_its_linked_files_comes_in_through_its_layers() 
     // The same program opened as an EPS.
     let (photo, eps) = images(&import(file.as_bytes()).unwrap());
     assert_eq!([photo.link.unwrap().path, eps.link.path], ["/pictures/photo.png", "/pictures/art.eps"]);
+    // Paths from the file's own folder are kept as the relative ones too.
+    let (photo, eps) = images(&open_ai(file.replace("/pictures/", "pictures/").as_bytes()));
+    let links = [photo.link.unwrap(), eps.link].map(|link| (link.path, link.relative));
+    assert_eq!(links, ["pictures/photo.png", "pictures/art.eps"].map(|path| (path.to_string(), Some(path.to_string()))));
     // A record that its `~` doesn't end isn't read.
     let r = open_ai(file.replace("\n~\n%AI5_EndPlace\n", "\n%AI5_EndPlace\n").as_bytes());
     assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD)), "{:?}", r.warnings);

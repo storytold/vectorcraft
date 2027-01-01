@@ -1059,14 +1059,15 @@ fn read_vector(of: &VectorFile<'_>, dxf: vectorcraft_cad::ImportOptions, anchore
     // One spelling for the paths that name the same file from the drawing's folder.
     let full = |image: String| fileio::document_path(&image, path).unwrap_or(image);
     let images = anchored.then(|| super::links::image_paths(&l.doc).into_iter().map(|(id, image)| (id, full(image))).collect());
-    // Linked images show their files, found from its folder.
-    let links = super::links::resolve(&mut l.doc, super::links::LinkBase::file(path), false, false);
+    // Linked images show their files, found from its folder, and those of missing files stay linked to it.
+    let base = super::links::LinkBase::file(path);
+    let links = super::links::resolve(&mut l.doc, base, false, false);
     vectorcraft_doc::cancel::check()?;
     l.clear_resolved_link_warnings();
+    links.anchor_missing(&mut l.doc, base);
     l.warnings.extend(links.warnings);
     if matches!(format.id, "dxf" | "dwg" | "freehand") {
         l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
-        super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(path));
     }
     Ok(VectorRead { doc: l.doc, warnings: l.warnings, format: l.format, images, inks: links.inks, left: links.left })
 }
@@ -1494,15 +1495,16 @@ fn pdf_art(
     } else {
         false
     };
-    // Linked images show their files, found from its folder. Its placed documents can place this
-    // file again: one already being read further up, or past the most nested reads, keeps its links
-    // as stored, as a VectorCraft document's do.
+    // Linked images show their files, found from its folder, and those of missing files stay linked to
+    // that folder. Its placed documents can place this file again: one already being read further up, or
+    // past the most nested reads, keeps its links as stored, as a VectorCraft document's do.
     if alone
         && let Some(base) = base
         && let Some(_reading) = document::Reading::enter(bytes)
     {
         let links = super::links::resolve(&mut doc, base, false, false);
         fileio::clear_resolved_preview_notices(&doc, &mut warnings);
+        links.anchor_missing(&mut doc, base);
         warnings.extend(links.warnings);
     }
     // A nested read Cancel cut short leaves a link unresolved; such art isn't returned to be cached.

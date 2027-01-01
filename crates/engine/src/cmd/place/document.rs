@@ -19,6 +19,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -294,8 +295,9 @@ fn loaded_art(
     bounding: bool,
     cmd: &str,
 ) -> Result<DocumentArt> {
-    // Its linked images show their files; its placed documents stay as they are, unless their
-    // stored bytes are lost, when resolving reads their files, which can place this one again.
+    // Its linked images show their files, and those of missing files stay linked to its folder. Its
+    // placed documents stay as they are, unless their stored bytes are lost, when resolving reads their
+    // files, which can place this one again.
     // A document already being read further up, or past [`MAX_NESTED_READS`] of them, has its links
     // left as stored.
     let keeps_layers = base.is_none();
@@ -304,6 +306,7 @@ fn loaded_art(
     {
         let links = super::super::links::resolve(&mut l.doc, base, false, false);
         l.clear_resolved_link_warnings();
+        links.anchor_missing(&mut l.doc, base);
         l.warnings.extend(links.warnings);
     }
     vectorcraft_doc::cancel::check()?;
@@ -1876,6 +1879,18 @@ fn equal_places<'a>(d: &'a Document, keys: &BTreeSet<String>) -> EqualPlaces<'a>
     places
 }
 
+/// Returns the keys whose placements record different relative paths.
+fn differing_relative_keys<'a>(places: &EqualPlaces<'a>) -> HashSet<&'a str> {
+    places
+        .values()
+        .flat_map(BTreeMap::iter)
+        .filter_map(|(&key, placed)| {
+            let first = placed.first()?;
+            placed.iter().any(|p| p.link.relative != first.link.relative).then_some(key)
+        })
+        .collect()
+}
+
 /// The placed documents in `places` that show files equal to that of `key`, those of `key` itself first.
 fn equal_files<'a>(places: &EqualPlaces<'a>, key: &str) -> impl Iterator<Item = &'a PlacedDocument> {
     let file = places.get(super::super::links::without_copy_numbers(key));
@@ -1904,7 +1919,8 @@ fn load_equal_file<'a>(
     let allowance = Some(remaining.unwrap_or(&budget));
     let mut exhausted = false;
     let mut others = equal_files(places, key).filter(|p| p.key != key);
-    let found = others.by_ref().take(MAX_PLACED_READS).find_map(|p| load_placed_file(p, preview, at, allowance, art, &mut exhausted));
+    let found =
+        others.by_ref().take(MAX_PLACED_READS).find_map(|p| load_placed_file(p, preview, (at.0, at.1, false), allowance, art, &mut exhausted));
     exhausted |= found.is_none() && others.next().is_some();
     let file = found.map(|file| match file {
         LoadedPlacedFile::Document(mut file) => {
@@ -1956,6 +1972,7 @@ fn recover_placed(
     );
     let sources_with_brushes = with_brush_art(sources);
     let places = equal_places(&sources_with_brushes, &recoverable);
+    let differing_relatives = differing_relative_keys(&places);
     let mut recovered = BTreeMap::new();
     let search = match &pass {
         PlacementPass::All => OutputSearch::All,
@@ -2006,7 +2023,8 @@ fn recover_placed(
                         return;
                     }
                     let mut exhausted = false;
-                    if let Some(file) = load_placed_file(p, blob, (base, search), remaining, in_files, &mut exhausted) {
+                    let one_place = !differing_relatives.contains(p.key.as_str());
+                    if let Some(file) = load_placed_file(p, blob, (base, search, one_place), remaining, in_files, &mut exhausted) {
                         recoverable.remove(&p.key);
                         if remaining.is_some() {
                             staged.loaded.push(((**p).clone(), file));
@@ -2142,7 +2160,7 @@ impl LoadedPlacedDocument {
 fn load_placed_file(
     p: &PlacedDocument,
     preview: &ImageBlob,
-    (base, search): (LinkBase<'_>, OutputSearch),
+    at: (LinkBase<'_>, OutputSearch, bool),
     remaining: Option<&Cell<usize>>,
     art: super::super::links::OutputArt<'_>,
     exhausted: &mut bool,
@@ -2153,14 +2171,28 @@ fn load_placed_file(
     };
     let budget = Cell::new(vectorcraft_doc::placed_document::MAX_PLACED_READS);
     let remaining = remaining.unwrap_or(&budget);
-    let (link, bytes) = if preview.is_proxy() {
-        let (path, bytes) = verified_placed_file(p, preview, base, search, remaining, exhausted)?;
-        let verified = super::super::links::link_info(&path, &bytes);
-        let link = LinkInfo { path, hash: verified.hash, size: verified.size, modified: verified.modified, ..p.link.clone() };
-        (link, Arc::new(bytes))
+    if preview.is_proxy() {
+        verified_placed_file(p, preview, at, remaining, exhausted, |path, bytes| {
+            let verified = super::super::links::link_info(&path, &bytes);
+            let link = LinkInfo { path, hash: verified.hash, size: verified.size, modified: verified.modified, ..p.link.clone() };
+            decode_placed_file(p, preview, link, Arc::new(bytes), remaining, art)
+        })
     } else {
-        (p.link.clone(), preview.bytes.clone())
-    };
+        decode_placed_file(p, preview, p.link.clone(), preview.bytes.clone(), remaining, art)
+    }
+}
+
+/// What `p` shows of its file, read from `bytes`, which are those at the path of `link`: the plates of a
+/// DCS file that was never read, or else the art. `None` when the bytes cannot be read, and for saved
+/// bytes that need no other file.
+fn decode_placed_file(
+    p: &PlacedDocument,
+    preview: &ImageBlob,
+    link: LinkInfo,
+    bytes: Arc<Vec<u8>>,
+    remaining: &Cell<usize>,
+    art: super::super::links::OutputArt<'_>,
+) -> Option<LoadedPlacedFile> {
     if preview.is_proxy() && p.link.hash.is_none() && p.link.size.is_none() && super::dcs::is_dcs(&bytes) {
         let read = super::super::links::read_placed_plates(&bytes, link).ok()?;
         return Some(LoadedPlacedFile::Plates(Box::new(read)));
@@ -2324,19 +2356,26 @@ fn verified_copy_paths<'a, 'c: 'a>(
         .flatten()
 }
 
+/// Loads with `load` the first file at the places of `p` that is the one it shows. A file that was never
+/// read is taken at the place of its path. The file at its relative path is taken when its path is not
+/// absolute on this system, all placed documents of its key have the same relative path (`one_place`),
+/// and the search includes their own paths. Otherwise that file is treated as an alternate.
+/// When `load` gives nothing for a file that was never read, the search goes on.
 fn verified_placed_file(
     p: &PlacedDocument,
     preview: &ImageBlob,
-    base: LinkBase<'_>,
-    search: OutputSearch,
+    (base, search, one_place): (LinkBase<'_>, OutputSearch, bool),
     remaining: &Cell<usize>,
     exhausted: &mut bool,
-) -> Option<(String, Vec<u8>)> {
-    use super::super::links::{follow_from, matches_image_key, unread_preview_key, watch_output_hash};
+    mut load: impl FnMut(String, Vec<u8>) -> Option<LoadedPlacedFile>,
+) -> Option<LoadedPlacedFile> {
+    use super::super::links::{follow_from, matches_image_key, stored_places, unread_preview_key, watch_output_hash};
 
     let original = follow_from(&p.link.path, base.doc, base.doc, fileio::document_path);
     let unread =
         unread_preview_key(&p.link, &preview.bytes).is_some_and(|key| matches_image_key(&p.key, &key_for(&key, p.page(), p.bounding, p.page_box)));
+    let trust_relative = one_place && search != OutputSearch::Copies && Path::new(&p.link.path).is_relative();
+    let named = |path: &str| original.as_deref() == Some(path) || (trust_relative && stored_places(&p.link, base).any(|place| place == path));
     let mut seen = HashSet::new();
     for path in search.places(&p.link, base).filter(|path| seen.insert(path.clone())) {
         let Some(next) = remaining.get().checked_sub(1) else {
@@ -2354,10 +2393,13 @@ fn verified_placed_file(
         watch_output_hash(&path, bytes.len() as u64, || hash.clone());
         vectorcraft_doc::placed_document::note_path_hash_for_output(&path, bytes.len() as u64, || hash.clone());
         if p.link.hash.as_ref().is_none_or(|h| h == &hash)
-            && ((unread && original.as_deref() == Some(path.as_str()))
+            && ((unread && named(&path))
                 || matches_image_key(&p.key, &document_key(&fileio::file_name(&path), &bytes, hash, p.page(), p.bounding, p.page_box)))
         {
-            return Some((path, bytes));
+            let loaded = load(path, bytes);
+            if loaded.is_some() || !unread {
+                return loaded;
+            }
         }
     }
     *exhausted = search != OutputSearch::Primary && base.alternate.is_some_and(|alternate| alternate.limited.get());
@@ -2700,6 +2742,118 @@ mod tests {
             xf: Affine::IDENTITY,
             placement: PlacementOptions::default(),
         }
+    }
+
+    const RED_RECTANGLE_EPS: &[u8] =
+        b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 20\n%%EndComments\n1 0 0 setrgbcolor 0 0 40 20 rectfill\nshowpage\n%%EOF\n";
+
+    fn unread_eps(path: &str, relative: &str) -> (PlacedDocument, ImageBlob) {
+        use super::super::super::links::unread_preview_key;
+
+        let mut placed = placement("unread-eps");
+        placed.link = LinkInfo { page: Some(1), relative: Some(relative.into()), ..LinkInfo::new(path) };
+        let bytes = Arc::new(vectorcraft_doc::links::see_through_placeholder().unwrap());
+        placed.key = super::key_for(&unread_preview_key(&placed.link, &bytes).unwrap(), placed.page(), placed.bounding, placed.page_box);
+        (placed, ImageBlob { bytes: bytes.clone(), proxy: Some(bytes), ..ImageBlob::png(vec![]) })
+    }
+
+    fn document_with_eps(placements: impl IntoIterator<Item = PlacedDocument>, blob: &ImageBlob) -> Document {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.default_layer();
+        for placed in placements {
+            d.images.insert(placed.key.clone(), blob.clone());
+            let id = d.alloc_id();
+            d.insert(layer, 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn output_recovers_an_unread_eps_at_its_shared_saved_relative_path() {
+        use super::super::super::links::with_relative_paths;
+        use crate::tests_links::write;
+
+        let folder = Folder::new("placed-eps-relative");
+        let from = folder.file("source/plan.ai");
+        let dest = folder.file("copies/plan.vectorcraft");
+        let file = folder.file("source/img/art.eps");
+        let (placed, blob) = unread_eps("old/art.eps", "img/art.eps");
+        let saved = |same_relative| {
+            let mut other = placed.clone();
+            if !same_relative {
+                other.link.relative = Some("other/art.eps".into());
+            }
+            let d = document_with_eps([placed.clone(), other], &blob);
+            let copy = with_relative_paths(&d, LinkBase::file(Some(&from)), &dest).unwrap();
+            vectorcraft_format::load_file(&vectorcraft_format::save_file(&copy)).unwrap().doc
+        };
+        let copies = [saved(true), saved(false)];
+        write(&file, RED_RECTANGLE_EPS);
+
+        for (copy, shared) in copies.iter().zip([true, false]) {
+            let (out, warnings) = super::full_documents(copy, LinkBase::file(Some(&dest)));
+            assert_eq!(out.images[&placed.key].is_proxy(), !shared, "{warnings:?}");
+            if shared {
+                assert_eq!(out.images[&placed.key].bytes.as_slice(), RED_RECTANGLE_EPS);
+            }
+        }
+    }
+
+    #[test]
+    fn output_does_not_borrow_an_unread_eps_from_a_numbered_copy() {
+        use crate::tests_links::write;
+
+        let folder = Folder::new("placed-eps-copy-relative");
+        let dest = folder.file("plan.vectorcraft");
+        write(&folder.file("copy/art.eps"), RED_RECTANGLE_EPS);
+        let (first, blob) = unread_eps("old/art.eps", "img/art.eps");
+        let mut second = first.clone();
+        second.key.push_str(" 2");
+        second.link.relative = Some("copy/art.eps".into());
+        let [key, copy] = [first.key.clone(), second.key.clone()];
+        let d = document_with_eps([first, second], &blob);
+
+        let (out, warnings) = super::full_documents(&d, LinkBase::file(Some(&dest)));
+
+        assert!(out.images[&key].is_proxy(), "{warnings:?}");
+        assert!(!out.images[&copy].is_proxy(), "{warnings:?}");
+        assert_eq!(out.images[&copy].bytes.as_slice(), RED_RECTANGLE_EPS);
+    }
+
+    #[test]
+    fn output_keeps_the_preview_of_an_unread_eps_with_a_missing_absolute_path() {
+        use crate::tests_links::write;
+
+        let folder = Folder::new("placed-eps-absolute");
+        let dest = folder.file("plan.vectorcraft");
+        write(&folder.file("img/art.eps"), RED_RECTANGLE_EPS);
+        let (placed, blob) = unread_eps(&folder.file("old/art.eps"), "img/art.eps");
+        let key = placed.key.clone();
+        let d = document_with_eps([placed], &blob);
+
+        let (out, warnings) = super::full_documents(&d, LinkBase::file(Some(&dest)));
+
+        assert!(out.images[&key].is_proxy(), "{warnings:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn output_recovers_an_unread_eps_after_a_candidate_fails_to_decode() {
+        use crate::tests_links::write;
+
+        let folder = Folder::new("placed-eps-corrupt-candidate");
+        let from = folder.file("source/plan.ai");
+        let dest = folder.file("copies/plan.vectorcraft");
+        write(&folder.file("source/img/art.eps"), b"invalid EPS");
+        write(&folder.file("copies/img/art.eps"), RED_RECTANGLE_EPS);
+        let (placed, blob) = unread_eps("old/art.eps", "img/art.eps");
+        let key = placed.key.clone();
+        let d = document_with_eps([placed], &blob);
+
+        let (out, warnings) = super::full_documents(&d, LinkBase::of_files(Some(&dest), Some(&from)));
+
+        assert!(!out.images[&key].is_proxy(), "{warnings:?}");
+        assert_eq!(out.images[&key].bytes.as_slice(), RED_RECTANGLE_EPS);
     }
 
     /// The name and the bytes of a placed file, which are no document.

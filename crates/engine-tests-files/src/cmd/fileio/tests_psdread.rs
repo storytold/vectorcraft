@@ -1104,10 +1104,9 @@ fn a_plain_image_relinked_to_a_clipped_psd_is_clipped_by_its_path() {
     assert!(clip_group(d, inner).1, "the file's clip group is even-odd");
 }
 
-/// A drawing placed into a rectangle after the artboard changed fills it by the clipping path of the PSD
-/// file it links to, also when that file is gone by then.
-#[test]
-fn a_drawing_laid_out_again_is_measured_with_the_clipping_path_of_a_psd_that_is_gone() {
+/// A [`red_psd`] that names a clipping path around its left half, and a DXF drawing that shows it as
+/// `cut.psd`, a unit a pixel.
+fn drawing_of_a_cut_psd() -> (Vec<u8>, String) {
     let left_half = saved_path(false, &[(true, &[[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]])]);
     let cut = red_psd(&[resource(2000, b"Half", &left_half), clipping_name(b"Half")].concat());
     let pairs = [
@@ -1135,7 +1134,73 @@ fn a_drawing_laid_out_again_is_measured_with_the_clipping_path_of_a_psd_that_is_
         (0, "ENDSEC"),
         (0, "EOF"),
     ];
-    let drawing: String = pairs.iter().map(|(code, value)| format!("{code:>3}\n{value}\n")).collect();
+    (cut, pairs.iter().map(|(code, value)| format!("{code:>3}\n{value}\n")).collect())
+}
+
+/// An export clips a PSD file by its clipping path when the file turned up in the drawing's folder after the
+/// drawing was opened, also once the document is saved in another folder and opened again there.
+#[test]
+fn an_export_clips_a_psd_that_turned_up_later_beside_its_drawing() {
+    let (cut, drawing) = drawing_of_a_cut_psd();
+    for (saved, reopened) in [(false, false), (true, false), (true, true)] {
+        let dir = vectorcraft_testkit::TempDir::new("psd-drawing-later");
+        let path = write_file(&dir, "plan.dxf", drawing.as_bytes());
+        let mut s = Session::new();
+        let mut r = s.execute("document.open", &json!({"path": path, "dxf": {"unit": "pt", "scale": 1}})).unwrap();
+        if saved {
+            std::fs::create_dir(dir.join("jobs")).unwrap();
+            let elsewhere = json!({"path": dir.join("jobs").join("plan.vectorcraft").to_string_lossy()});
+            s.execute("document.save", &elsewhere).unwrap();
+            if reopened {
+                s = Session::new();
+                r = s.execute("document.open", &elsewhere).unwrap();
+            }
+        }
+        assert_eq!(r["missingLinks"][0]["name"], "cut.psd", "{r}");
+        write_file(&dir, "cut.psd", &cut);
+        assert_export_clips_drawing_psd(&mut s, &format!("saved elsewhere: {saved}, opened again: {reopened}"));
+    }
+}
+
+#[test]
+fn a_document_from_history_clips_a_psd_that_turned_up_beside_its_drawing() {
+    let (cut, drawing) = drawing_of_a_cut_psd();
+    let dir = vectorcraft_testkit::TempDir::new("psd-drawing-history");
+    let path = write_file(&dir, "plan.dxf", drawing.as_bytes());
+    let mut s = Session::new();
+    let opened = s.execute("document.open", &json!({"path": path, "dxf": {"unit": "pt", "scale": 1}})).unwrap();
+    assert_eq!(opened["missingLinks"][0]["name"], "cut.psd", "{opened}");
+    write_file(&dir, "cut.psd", &cut);
+
+    s.execute("edit.newDocumentFromState", &json!({"created": null})).unwrap();
+
+    assert_export_clips_drawing_psd(&mut s, "history copy");
+}
+
+fn assert_export_clips_drawing_psd(s: &mut Session, context: &str) {
+    let page = image::load_from_memory(&exported(s, json!({"format": "png"}))).unwrap().to_rgba8();
+    let d = &s.doc().unwrap().doc;
+    let mut shown = None;
+    d.walk(|n| {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            shown = n.geometric_bounds();
+        }
+    });
+    let (board, shown) = (d.artboards[0].rect, shown.unwrap());
+    assert_eq!((shown.width().round(), shown.height().round()), (100.0, 50.0));
+    let scale = f64::from(page.width()) / board.width();
+    let at = |x: f64| {
+        let y = shown.center().y - board.y0;
+        page.get_pixel(((shown.x0 + x - board.x0) * scale) as u32, (y * scale) as u32).0
+    };
+    assert_eq!((at(25.0), at(75.0)[3]), ([255, 0, 0, 255], 0), "{context}");
+}
+
+/// A drawing placed into a rectangle after the artboard changed fills it by the clipping path of the PSD
+/// file it links to, also when that file is gone by then.
+#[test]
+fn a_drawing_laid_out_again_is_measured_with_the_clipping_path_of_a_psd_that_is_gone() {
+    let (cut, drawing) = drawing_of_a_cut_psd();
     let place = |gone: bool| {
         let dir = vectorcraft_testkit::TempDir::new("psd-drawing-again");
         let file = write_file(&dir, "cut.psd", &cut);
