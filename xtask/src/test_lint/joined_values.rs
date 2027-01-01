@@ -25,7 +25,7 @@
 use std::path::Path;
 
 use super::catalog_rows::{I18N_TESTS, Pick, Source, matchable, texts};
-use super::flow::{Span, path_start, unborrowed};
+use super::flow::{Span, callables, closure_around, path_start, unborrowed};
 use super::loops::shipped;
 use super::{
     File, Hit, Rule, arm_end, block_tail, calls_at, closure_body_start, closure_params_end, contains, enclosing_open, is_ident, literals_in,
@@ -147,7 +147,9 @@ fn gives_error(m: &[u8], at: usize) -> bool {
         let pipe = open + m[open..close].iter().position(|&c| c == b'|')?;
         Some((closure_body_start(m, closure_params_end(m, pipe, close)?, close), close))
     };
-    last_name(m[..at].trim_ascii_end()) == b"return" || body().is_some_and(|body| gives(m, body, at))
+    // A `return` in a closure or a function inside this one gives the value of the inner one.
+    let returns = || closure_around(m, &callables(m), at).is_some_and(|((from, _), _)| from == skip_ws(m, open + 1));
+    (last_name(m[..at].trim_ascii_end()) == b"return" && returns()) || body().is_some_and(|body| gives(m, body, at))
 }
 
 /// Whether the expression can have the value that starts at `at`: the whole expression, or the last one of its block,
@@ -476,6 +478,8 @@ Err(bad(cmd, format!(\"{why}{others}\")))";
             (ENGINE, "read(path).map_err(|e| { names.push(format!(\"{a}{b}\")); e })?;"),
             (ENGINE, "read(path).map_err(|e| if key == format!(\"{a}{b}\") { gone() } else { text(e) })?;"),
             (ENGINE, "read(path).map_err(|e| Failure { key: format!(\"{a}{b}\"), e })?;"),
+            (ENGINE, "read(path).map_err(|e| { let key = || { return format!(\"{a}{b}\"); }; note(key()); text(e) })?;"),
+            (ENGINE, "read(path).map_err(|e| { fn key() -> String { return format!(\"{A}{B}\"); } note(key()); text(e) })?;"),
             (ENGINE, "read(path).map(|a| { format!(\"{a}{b}\") })?;"),
             // Keys, names and paths.
             (ENGINE, "let key = format!(\"{group}{name}\");"),
