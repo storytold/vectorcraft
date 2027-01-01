@@ -16866,26 +16866,41 @@ fn a_placed_pdfs_objects_count_toward_the_objects_read() {
     assert_eq!(more, fewer + 1, "in a symbol");
 }
 
-/// The web link that a placed PDF has on its square is not art: the square comes in without a URL.
+/// The web link that a placed PDF has on its square is not art: the square comes in without a URL, on a layer and in a
+/// symbol. A link whose address is too long for an import of the PDF is no loss there either, and the symbol is kept.
 #[test]
 fn a_placed_pdf_comes_in_without_its_web_links() {
     use vectorcraft_testkit::pdf::{PdfPage, pdf};
-    let entries = "/Annots [<< /Subtype /Link /Rect [1 2 5 8] /A << /S /URI /URI (https://example.com/page) >> >>]".to_string();
-    let linked = pdf(&[PdfPage { entries, ..PdfPage::new(10.0, 10.0, "1 0 0 rg 1 2 4 6 re f") }], None);
-    // The URL of each path, if it has one.
-    let urls = |doc: &Document| {
+    // The URL of each path in `roots`, if it has one.
+    let urls = |roots: &[Arc<Node>]| {
         let mut found = vec![];
-        doc.walk(|n| {
-            if matches!(n.kind, NodeKind::Path { .. }) {
-                found.push(n.url().map(String::from));
-            }
-        });
+        for root in roots {
+            root.walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Path { .. }) {
+                    found.push(n.url().map(String::from));
+                }
+            });
+        }
         found
     };
-    assert_eq!(urls(&vectorcraft_pdf::import(&linked).unwrap()), [Some("https://example.com/page".to_string())], "the PDF alone");
-    let placed = read_ok(&layer(&placed_pdf(&linked, 0.0, 50.0)));
-    assert!(placed.warnings.is_empty(), "{:?}", placed.warnings);
-    assert_eq!(urls(&placed.doc), [None], "on a layer");
+    let (kept, too_long) = ("https://example.com/page".to_string(), format!("https://example.com/{}", "x".repeat(40_000)));
+    for (what, address, alone, losses) in [("a link", &kept, Some(kept.clone()), 0), ("a link that is left out", &too_long, None, 1)] {
+        let entries = format!("/Annots [<< /Subtype /Link /Rect [1 2 5 8] /A << /S /URI /URI ({address}) >> >>]");
+        let linked = pdf(&[PdfPage { entries, ..PdfPage::new(10.0, 10.0, "1 0 0 rg 1 2 4 6 re f") }], None);
+        let report = vectorcraft_pdf::import_with_report(&linked, &vectorcraft_pdf::ImportOptions::default()).unwrap();
+        assert_eq!(urls(&report.document.layers), [alone], "{what}, in the PDF alone");
+        assert_eq!(report.warnings.iter().filter(|w| vectorcraft_pdf::is_loss(w)).count(), losses, "{what}: {:?}", report.warnings);
+
+        let placed = read_ok(&layer(&placed_pdf(&linked, 0.0, 50.0)));
+        assert!(placed.warnings.is_empty(), "{what}: {:?}", placed.warnings);
+        assert_eq!(urls(&placed.doc.layers), [None], "{what}, on a layer");
+
+        let shown = instance("Placed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]);
+        let placed = read_ok(&with_placed_symbol(&placed_pdf(&linked, -8104.0, 8257.0), &shown));
+        assert!(placed.warnings.is_empty() && placed.unread.is_empty(), "{what}: {:?} {:?}", placed.warnings, placed.unread);
+        let [symbol] = placed.doc.symbols.as_slice() else { panic!("{what}: {} symbols", placed.doc.symbols.len()) };
+        assert_eq!(urls(std::slice::from_ref(&symbol.art)), [None], "{what}, in a symbol");
+    }
 }
 
 /// The content of a placed PDF in a symbol's art stays in the symbol, under ids of the document and

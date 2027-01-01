@@ -330,6 +330,25 @@ fn links_over_other_links_stay_on_top() {
     check_moved_links(d, 100.0);
 }
 
+/// A link that repeats one under it stays where a link to another address lies between the two and overlaps it, also
+/// when both of them fit the same object. It is left out where the link between them only meets it.
+#[test]
+fn a_repeated_link_stays_over_a_link_to_another_address() {
+    let (corner, in_red, beside) = ([50.0, 70.0, 90.0, 90.0], [21.0, 51.0, 59.0, 79.0], [60.0, 50.0, 90.0, 80.0]);
+    let (blank, part, inner) = ([10.0, 10.0, 90.0, 40.0], [20.0, 15.0, 50.0, 35.0], [30.0, 20.0, 60.0, 30.0]);
+    for (what, areas, expected) in [
+        ("over a corner of the square", [OVER_RED, corner, in_red], &[(false, "page"), (true, "other"), (true, "page")][..]),
+        ("at the edge of the square", [OVER_RED, beside, OVER_RED], &[(false, "page"), (true, "other")][..]),
+        ("on a blank area", [blank, part, inner], &[(true, "page"), (true, "other"), (true, "page")][..]),
+    ] {
+        let [first, between, again] = areas;
+        let d = open(squares(&[link(first, "page", ""), link(between, "other", ""), link(again, "page", "")].concat()));
+        let expected: Vec<(bool, String)> = expected.iter().map(|&(rectangle, name)| (rectangle, address(name))).collect();
+        assert_eq!(kinds(&d), expected, "{what}");
+        check_moved_links(d, 100.0);
+    }
+}
+
 /// Where two links meet, the one that opened there opens there in an export too, however little they share. A link
 /// over an object that lies under the other link, or under its object, gets a rectangle for that.
 #[test]
@@ -495,11 +514,12 @@ fn rectangles_of_links_count_toward_the_objects_of_an_import() {
             let result = crate::import::read(&pdf, &ImportOptions { links, ..Default::default() });
             crate::import::TEST_MAX_OBJECTS.set(old);
             let mut report = result.unwrap();
-            assert_eq!(report.warnings, [LINKS_LEFT_OUT]);
             if !links {
                 assert!(kinds(&report.document).is_empty());
-                report.links.add_to(&mut report.document);
+                assert!(report.warnings.is_empty(), "no link is in the document yet: {:?}", report.warnings);
+                report.links.add_to(&mut report.document, &mut report.warnings);
             }
+            assert_eq!(report.warnings, [LINKS_LEFT_OUT]);
             assert_eq!(kinds(&report.document), expected[..rectangles]);
             let art = report.document.layers[0].children().unwrap();
             assert_eq!(art.len(), 2 + rectangles);
@@ -552,18 +572,28 @@ fn rectangles_of_links_have_a_layer_in_a_file_with_layers() {
     }
 }
 
-/// With [`ImportOptions::links`] off, the links are only in the report. On the document of the import, they go to its
-/// objects as they do with the option on.
+/// With [`ImportOptions::links`] off, the links are only in the report, and so is the warning for one that was left
+/// out. On the document of the import, they go to its objects as they do with the option on, and the warning comes with
+/// them, once.
 #[test]
 fn links_left_in_the_report_go_to_the_objects_of_its_document() {
-    let pdf = pdf_with(&[squares(&[link(OVER_RED, "red", ""), link([10.0, 10.0, 60.0, 30.0], "area", "")].concat())], &[], None);
+    let too_long = link(OVER_BLUE, &"x".repeat(40_000), "");
+    let annotations = [link(OVER_RED, "red", ""), link([10.0, 10.0, 60.0, 30.0], "area", ""), too_long].concat();
+    let pdf = pdf_with(&[squares(&annotations)], &[], None);
     let mut report = import_with_report(&pdf, &ImportOptions { links: false, ..Default::default() }).unwrap();
     assert!(with_urls(&report.document).is_empty(), "no object has the URL of a link yet");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 
-    report.links.add_to(&mut report.document);
-    for d in [report.document, import(&pdf).unwrap()] {
+    let mut already_warned = vec![LINKS_LEFT_OUT.to_string()];
+    report.links.clone().add_to(&mut report.document.clone(), &mut already_warned);
+    assert_eq!(already_warned, [LINKS_LEFT_OUT]);
+
+    report.links.add_to(&mut report.document, &mut report.warnings);
+    let with_links = import_with_report(&pdf, &ImportOptions::default()).unwrap();
+    for (d, warnings) in [(report.document, report.warnings), (with_links.document, with_links.warnings)] {
         assert_eq!(kinds(&d), [(false, address("red")), (true, address("area"))]);
         assert_boxes(&d, &[Rect::new(20.0, 20.0, 60.0, 50.0), Rect::new(10.0, 70.0, 60.0, 90.0)], "the red square and the area");
+        assert_eq!(warnings, [LINKS_LEFT_OUT]);
     }
 }
 
@@ -580,7 +610,9 @@ fn link_areas_follow_the_artboards_of_the_document_they_go_on() {
     other.layers = vec![Arc::new(art)];
     other.artboards[0].rect = Rect::new(0.0, 500.0, 200.0, 600.0);
     other.artboards[1].rect = Rect::new(900.0, 0.0, 1100.0, 100.0);
-    report.links.add_to(&mut other);
+    let mut warnings = report.warnings;
+    report.links.add_to(&mut other, &mut warnings);
+    assert!(warnings.is_empty(), "no link was left out: {warnings:?}");
     assert_eq!(kinds(&other), ["red", "red", "first", "second"].map(|name| (true, address(name))));
     let (red, areas) = (
         [Rect::new(20.0, 520.0, 60.0, 550.0), Rect::new(920.0, 20.0, 960.0, 50.0)],
@@ -604,7 +636,7 @@ fn links_stay_above_one_whose_object_is_not_there() {
     let mut d = report.document;
     // The panel of the first page.
     Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().remove(0);
-    report.links.add_to(&mut d);
+    report.links.add_to(&mut d, &mut vec![]);
     let both = |rectangles: bool| ["panel", "icon"].map(|name| (rectangles, address(name)));
     assert_eq!(kinds(&d), [both(true), both(false)].concat());
     let (panel, icon) = (Rect::new(20.0, 20.0, 140.0, 80.0), Rect::new(60.0, 40.0, 100.0, 60.0));

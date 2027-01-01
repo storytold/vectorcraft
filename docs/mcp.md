@@ -17650,16 +17650,23 @@ must also share at least three quarters of the box around both. For type, 0.3 ti
 half of that box are enough. Any other link, such as one on a part of a line of type or one that reaches far past the
 object it covers, becomes a rectangle without a fill or stroke that has the address as its URL and the name
 `<Hyperlink>`. The rectangle is on top of the page's layer, or on a top layer named Hyperlinks in a file with layers, and
-it does not move with the object below it. Where two links overlap, the upper one becomes a rectangle too when its
-object lies below the lower link. It also becomes one when the object of either link would cover more than a quarter of
-the other link's area in addition to what its own link covers of that area. A link inside a lower link with the same
-address is left out when both fit the same object, or when that address still opens on at least three quarters of it
-without the link. A file that opens from its editing data has only the URLs of that data, also on type and art that it
-takes from its pages. The import leaves out links to pages and files, relative addresses, scripts and the other kinds of
-annotations. It also leaves out, with a warning, an address that takes more than 32,767 bytes in a link of a PDF or one
-that is not valid in the encoding that its byte order mark names.
+it does not move with the object below it. Where two links with different addresses overlap, the upper one becomes a
+rectangle too when its object lies below the lower link. Where two such links do not overlap, the box of one's object
+can still reach into the area of the other link. Whether they overlap or not, the upper link becomes a rectangle when
+the object in front would cover more than a quarter of the other link's area in addition to what its own link covers of
+that area. A link inside a lower link with the same address is left out when both fit the same object, or when that
+address still opens on at least three quarters of it without the link. It is kept, also when both fit the same object,
+when a link with another address lies between the two and overlaps it. The area of a link that is left out this way
+still counts where the object of a later link would cover it.
+A file that opens from its editing data has only the URLs of that data, also on type and art that it takes from its
+pages. The import leaves out links to pages and files, relative addresses, scripts and the other kinds of annotations.
+It also leaves out, with a warning, an address that is not valid in the encoding that its byte order mark names, and one
+that takes more than 32,767 bytes after percent encoding. That encoding writes each byte of a space, a control character
+or a character past ASCII as three, so an address that is shorter in the file can be too long.
 The same warning covers the links past the first 200,000 annotations, 50,000 link areas or 16 MB of addresses of a
-file, and the rectangles past the number of objects that an import can make.
+file, and the rectangles past the number of objects that an import can make. A file that opens from its editing data
+does not give this warning, and neither does a PDF that is placed in that data, as the links of their pages are not
+used.
 Expand, Outline Stroke, Create Outlines and Break Link to Symbol give an object's URL and SVG id to the art that
 replaces it, once.
 The image map of a JPEG export (`imageMap`) leaves out, with a warning, an object whose URL is a `javascript:`,

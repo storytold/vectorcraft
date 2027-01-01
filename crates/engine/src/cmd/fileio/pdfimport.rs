@@ -333,8 +333,8 @@ fn choice<T: Choice + Default>(cmd: &str, key: &str, id: Option<&str>) -> Result
 
 /// Import the pages `o` pick of `opened`, the PDF `bytes` already read
 /// ([`vectorcraft_pdf::open_pdf`]) → the document, import notes and what else the import tells. The
-/// links of the pages are only in [`vectorcraft_pdf::ImportReport::links`]. `editor_document`: a
-/// `.ai` file.
+/// links of the pages, and the warning for those left out, are only in
+/// [`vectorcraft_pdf::ImportReport::links`]. `editor_document`: a `.ai` file.
 pub(super) fn import(
     bytes: &[u8],
     opened: &vectorcraft_pdf::Opened,

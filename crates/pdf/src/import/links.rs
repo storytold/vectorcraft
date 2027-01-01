@@ -18,7 +18,8 @@ use crate::import_mask::contains;
 use crate::import_scan::Ocgs;
 use crate::{ArtPages, CropTo, ImportOptions};
 
-/// The warning for web links past the import limits or with unreadable addresses.
+/// The warning for web links past the import limits or with unreadable addresses. [`LinkAreas::add_to`] gives it: an
+/// import whose links go into no document has lost nothing.
 pub(crate) const LINKS_LEFT_OUT: &str =
     "some web links were left out: the file has more than an import takes, or their addresses are too long or can't be read";
 
@@ -155,6 +156,8 @@ pub struct LinkAreas {
     /// The links that cover no object of their own.
     links: Vec<Link>,
     places: Vec<Place>,
+    /// More links of the pages were left out ([`LINKS_LEFT_OUT`]).
+    left_out: bool,
 }
 
 impl Links {
@@ -239,19 +242,17 @@ impl Links {
     }
 
     /// Finds the object of its page (`pages`) that each link covers in `doc`, which `b` made of the pages read. The
-    /// links go into `doc`, or back when `into_doc` is off.
+    /// links go into `doc`, with the warning for those left out into `b`, or back when `into_doc` is off.
     pub(super) fn add_to(self, doc: &mut Document, b: &mut Builder<'_>, pages: &ArtPages, into_doc: bool) -> LinkAreas {
         let mut left = MAX_COMPARISONS;
         let fitted = covered(&self.found, &doc.layers, pages, &mut left);
         let (objects, mut links) = give(self.found, fitted, left);
         let room = b.take_objects(links.len());
-        if self.left_out || room < links.len() {
-            b.warn(LINKS_LEFT_OUT);
-        }
+        let left_out = self.left_out || room < links.len();
         links.truncate(room);
-        let mut links = LinkAreas { objects, links, places: self.places };
+        let mut links = LinkAreas { objects, links, places: self.places, left_out };
         if into_doc {
-            std::mem::take(&mut links).add_to(doc);
+            std::mem::take(&mut links).add_to(doc, &mut b.warnings);
         }
         links
     }
@@ -291,8 +292,11 @@ impl LinkAreas {
     /// one above them all. It does not reach over the artboards of other pages. A link whose object `doc` does not
     /// have gets one too, and so do the later links of its page, to stay above it. `doc` is the document of the
     /// import, or one made of it with an artboard for each page in the same order, where the rectangles move with
-    /// the artboards.
-    pub fn add_to(self, doc: &mut Document) {
+    /// the artboards. Its `warnings` get one when the pages have links that were left out.
+    pub fn add_to(self, doc: &mut Document, warnings: &mut Vec<String>) {
+        if self.left_out && !warnings.iter().any(|w| w == LINKS_LEFT_OUT) {
+            warnings.push(LINKS_LEFT_OUT.into());
+        }
         let ways = doc.index_paths(self.objects.iter().map(|(id, _)| *id));
         let mut links: Vec<Link> = vec![];
         for (id, link) in self.objects {

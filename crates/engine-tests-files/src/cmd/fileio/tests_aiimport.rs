@@ -2229,6 +2229,11 @@ fn link(rect: &str, name: &str) -> String {
     format!("<< /Subtype /Link /Rect [{rect}] /A << /S /URI /URI (https://example.com/{name}) >> >> ")
 }
 
+/// A link annotation over `rect` whose address is too long for an import.
+fn link_left_out(rect: &str) -> String {
+    link(rect, &"x".repeat(40_000))
+}
+
 /// The name of each layer, with the URLs of the objects in it.
 fn urls_by_layer(doc: &Document) -> Vec<(String, Vec<String>)> {
     doc.layers
@@ -2242,10 +2247,12 @@ fn urls_by_layer(doc: &Document) -> Vec<(String, Vec<String>)> {
 }
 
 /// The web links of the PDF part of a `.ai` come in with its art: on the object that one covers, and on a
-/// layer above those of the editing data where one covers no object.
+/// layer above those of the editing data where one covers no object. The warning for one that is left out is
+/// given once, also when the PDF part is read again for its type as outlines.
 #[test]
 fn the_layers_keep_the_web_links_of_the_pdf_part() {
-    let file = dots_and_label(&format!("/Annots [{}{}]", link("100 10 190 60", "box"), link("20 70 80 90", "area")));
+    let links = [link("100 10 190 60", "box"), link("20 70 80 90", "area"), link_left_out("20 30 60 50")].concat();
+    let file = dots_and_label(&format!("/Annots [{links}]"));
     for params in type_and_outlines() {
         let mut s = Session::new();
         let r = open(&mut s, "label.ai", &file, params.clone()).unwrap();
@@ -2255,6 +2262,9 @@ fn the_layers_keep_the_web_links_of_the_pdf_part() {
         assert_eq!((dots.as_str(), label.as_str(), no_links.len()), ("Dots", "Label", 0), "{params}");
         assert_eq!(on_label, &["https://example.com/box"], "{params}");
         assert_eq!(above, &["https://example.com/area"], "{params}");
+        let losses = |r: &Value| r["warnings"].as_array().unwrap().iter().filter(|w| vectorcraft_pdf::is_loss(w.as_str().unwrap())).count();
+        let without_links = open(&mut Session::new(), "label.ai", &dots_and_label(""), params.clone()).unwrap();
+        assert_eq!(losses(&r), losses(&without_links) + 1, "{params}: {r}");
     }
 }
 
@@ -2273,7 +2283,8 @@ fn a_file_that_opens_from_its_editing_data_has_the_urls_of_that_data() {
 }
 
 /// What the editing data of a `.ai` takes from the page, the type of a text object and the art of an object that can't
-/// be read, comes in without the web link that the page has on it. The object has the URL of that data, or none.
+/// be read, comes in without the web link that the page has on it. The object has the URL of that data, or none. A link
+/// of the page that an import leaves out is a loss only when the page opens alone.
 #[test]
 fn art_from_the_page_has_no_web_link_of_the_page_in_the_editing_data() {
     let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n".to_string();
@@ -2300,6 +2311,14 @@ fn art_from_the_page_has_no_web_link_of_the_page_in_the_editing_data() {
             let loaded = load(tag, &entries, true);
             assert!(loaded.editing_data, "{what}: {:?}", loaded.warnings);
             assert_eq!(urls_by_layer(&loaded.doc), [("Art".to_string(), expected)], "{what}");
+        }
+
+        let left_out = format!("/Annots [{}]", link_left_out("10 10 50 50"));
+        let losses = |warnings: &[String]| warnings.iter().filter(|w| vectorcraft_pdf::is_loss(w)).count();
+        for (editing_data, more) in [(false, 1), (true, 0)] {
+            let (without_link, loaded) = (load("", "", editing_data), load("", &left_out, editing_data));
+            assert_eq!(loaded.editing_data, editing_data, "{what}: {:?}", loaded.warnings);
+            assert_eq!(losses(&loaded.warnings), losses(&without_link.warnings) + more, "{what}, {editing_data}: {:?}", loaded.warnings);
         }
     }
 }
@@ -2880,20 +2899,21 @@ fn an_ai_file_whose_pdf_part_draws_nothing_opens_from_its_editing_data() {
 }
 
 /// Editing data with an operator the reader doesn't know in one group opens with the rest of its art,
-/// and a note that names the operator, where the PDF part is a notice or an empty page. A PDF part of
-/// text is the art instead.
+/// and a note that names the operator, where the PDF part is a notice or an empty page. A web link on
+/// that page is no art, also one that an import leaves out. A PDF part of text is the art instead.
 #[test]
 fn editing_data_with_art_that_cant_be_read_opens_without_it_where_no_page_has_it() {
     let mut data = ai::sample_data();
     let group = b"0 Ae\nu\n";
     let at = data.windows(group.len()).position(|w| w == group).unwrap() + group.len();
     data.splice(at..at, *b"ZZ\n");
-    for page in [PLACEHOLDER, ""] {
+    let linked = format!("/Annots [{}{}]", link("20 20 60 60", "page"), link_left_out("100 20 140 60"));
+    for (page, entries) in [(PLACEHOLDER, ""), ("", ""), ("", linked.as_str())] {
         let mut s = Session::new();
-        let r = open(&mut s, "art.ai", &ai::ai(&compressed(&data), page), json!({})).unwrap();
+        let r = open(&mut s, "art.ai", &ai::ai_with(&compressed(&data), page, entries), json!({})).unwrap();
         check_sample(&s);
         let told = r["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("(`ZZ`)")).count();
-        assert_eq!(told, 1, "{page:?}: {r}");
+        assert_eq!(told, 1, "{page:?}, {} bytes of links: {r}", entries.len());
     }
     let mut s = Session::new();
     open(&mut s, "text.ai", &ai::ai_with(&compressed(&data), TEXT_ART, "/ArtBox [0 0 200 100]"), json!({})).unwrap();
