@@ -919,9 +919,19 @@ pub(crate) fn marks_unfinished(mark: io::Result<File>, tmp: &Path) -> bool {
 }
 
 /// Opens what has the name of a mark, to read it. A link is no mark, and neither is a FIFO, whose opening
-/// waits for a writer.
+/// would wait for a writer.
 pub(crate) fn open_mark(mark: &Path) -> io::Result<File> {
-    if std::fs::symlink_metadata(mark)?.is_file() { File::open(mark) } else { Err(io::ErrorKind::InvalidData.into()) }
+    #[cfg(unix)]
+    let (file, is_file) = {
+        // `O_NONBLOCK` and `O_NOFOLLOW`, since another program can put a FIFO or a link there at any time.
+        let read = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC;
+        let file = File::from(rustix::fs::open(mark, read, rustix::fs::Mode::empty())?);
+        let is_file = file.metadata()?.is_file();
+        (file, is_file)
+    };
+    #[cfg(not(unix))]
+    let (file, is_file) = (File::open(mark)?, std::fs::symlink_metadata(mark)?.is_file());
+    if is_file { Ok(file) } else { Err(io::ErrorKind::InvalidData.into()) }
 }
 
 /// `filled`, which says whether `tmp` has its whole content, once what [`mark_unfinished`] made is taken
@@ -2360,6 +2370,26 @@ mod tests {
         names.sort();
         assert_eq!(names, ["checked.txt", "doc.txt"]);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A link at the name of a mark marks nothing, whatever it leads to. Neither does a FIFO: it is opened
+    /// without waiting for a writer (without `O_NONBLOCK` this test does not return).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_or_a_fifo_at_the_name_of_a_mark_marks_nothing() {
+        use rustix::fs::Mode;
+        let dir = vectorcraft_testkit::TempDir::new("unfinished-mark-special");
+        let (tmp, moved) = (dir.join("a.tmp"), dir.join("moved"));
+        let mark = tmp.with_extension(UNFINISHED_MARK);
+        drop(mark_unfinished(&tmp, create_private).unwrap());
+        let file = marks_unfinished(open_mark(&mark), &tmp);
+        std::fs::rename(&mark, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &mark).unwrap();
+        let link = marks_unfinished(open_mark(&mark), &tmp);
+        std::fs::remove_file(&mark).unwrap();
+        rustix::fs::mknodat(rustix::fs::CWD, &mark, rustix::fs::FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        let fifo = marks_unfinished(open_mark(&mark), &tmp);
+        assert_eq!([file, link, fifo], [true, false, false]);
     }
 
     /// A mark that can't be removed is emptied through its open file, also when its name leads to another

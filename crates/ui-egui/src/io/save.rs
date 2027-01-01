@@ -4287,7 +4287,8 @@ mod tests {
     use crate::{Services, VectorcraftApp};
 
     /// A save that ends in the background after Revert read a newer version of the file leaves that one as the
-    /// document's version. When it wrote after the Revert, its own version is the document's.
+    /// document's version, also when the save's own version is there again by then. When it wrote after the Revert,
+    /// its own version is the document's.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_save_that_ends_after_a_revert_keeps_the_version_that_was_read() {
@@ -4302,13 +4303,16 @@ mod tests {
         let before = super::FileMoment::now();
         app.run("document.save", json!({"path": path})).unwrap();
         let uid = app.session.active().unwrap().uid;
-        let wrote = (super::FileStamp::at(&own).unwrap(), Some(super::content_digest(&std::fs::read(&own).unwrap())));
-        std::fs::write(&own, newer).unwrap();
+        let saved = std::fs::read(&own).unwrap();
+        let wrote = (super::FileStamp::at(&own).unwrap(), Some(super::content_digest(&saved)));
+        std::fs::write(&own, &newer).unwrap();
         app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
         app.run("file.revert", json!({"confirmed": true})).unwrap();
-        for (began, changed) in [(before, false), (super::FileMoment::now(), true)] {
+        for (began, there, changed) in [(before, &newer, false), (before, &saved, true), (super::FileMoment::now(), &newer, true)] {
+            std::fs::write(&own, there).unwrap();
             super::note_own_version(&mut app, uid, &Ok(json!({"path": path})), Some(wrote), began);
-            assert_eq!(app.session.active().unwrap().own_file().unwrap().changed(), changed, "began before the Revert: {}", began == before);
+            let found = app.session.active().unwrap().own_file().unwrap().changed();
+            assert_eq!(found, changed, "began before the Revert: {}, the save's version is there: {}", began == before, *there == saved);
         }
     }
 

@@ -311,8 +311,9 @@ impl OwnFileCell {
         let new = Known::new(Some(file), began);
         loop {
             let known = self.written().clone();
-            // A write records its version more than once.
-            let stays = !known.has_contents_of(&new) && known.is_later_than(&new);
+            // A write records its version more than once, the first time as soon as the file is in place. The app can
+            // have read the file since then.
+            let stays = if known.has_contents_of(&new) { known.began >= new.began } else { known.is_later_than(&new) };
             let mut written = self.written();
             // Another write can have recorded its version during the comparison.
             if written.ended == known.ended {
