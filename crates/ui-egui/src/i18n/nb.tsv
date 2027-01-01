@@ -180,8 +180,8 @@
 	Advanced Options	Avanserte valg
 	After First:	Etter første:
 	Align	Juster
-	Align Bottom	Juster bunn
-	Align Center	Juster sentrum
+	Align Text to Bottom	Juster bunn
+	Center Text Vertically	Juster sentrum
 	Align Objects:	Juster objekter:
 	Align On:	Juster på:
 	Align Stroke to Center	Juster strek til sentrum
@@ -189,7 +189,7 @@
 	Align Stroke to Outside	Juster strek til utsiden
 	Align Stroke:	Juster strek:
 	Align To:	Juster til:
-	Align Top	Juster topp
+	Align Text to Top	Juster topp
 	Align center	Juster senter
 	Align left	Juster venstre
 	Align right	Juster høyre
@@ -705,7 +705,7 @@
 	Close Path:	Lukk bane:
 	Close Path…	Lukk bane…
 	Close or Join	Lukk eller føy sammen
-	Close paths when ends are within:	Lukk baner når endene er innenfor:
+	Close paths when ends are within	Lukk baner når endene er innenfor
 	Close the circular ends of open profiles. Partial sweeps keep their cut sides open.	Lukk de sirkulære endene på åpne profiler. Delvise sveip beholder de kappede sidene åpne.
 	Closed	Lukket
 	Closing bracket with no opening one	Avsluttende klamme uten åpningsklamme
@@ -1370,7 +1370,9 @@ page-box	Trim	Ferdig format
 	Edit or Apply Color Group	Rediger eller bruk fargegruppe
 	Edit or Apply Color Group…	Rediger eller bruk fargegruppe…
 	Edit or Apply Colors	Rediger eller bruk farger
-	Edit selected paths within:	Rediger valgte baner innenfor:
+	Edit selected paths	Rediger valgte baner
+	Edit selected paths within	Rediger valgte baner innenfor
+	Within:	Innenfor:
 	Edit the applied effect, or add another one?	Redigere den brukte effekten, eller legge til en ny?
 	Edit the point	Rediger punktet
 	Edit the stop	Rediger stoppet
@@ -2331,7 +2333,7 @@ page-box	Trim	Ferdig format
 	Justification	Blokkjustering
 	Justification…	Blokkjustering…
 	Justify	Blokkjuster
-	Justify Vertically	Blokkjuster vertikalt
+	Justify Text Vertically	Blokkjuster vertikalt
 	Justify all lines	Blokkjuster alle linjer
 	Justify with last line aligned center	Blokkjuster med siste linje sentrert
 	Justify with last line aligned left	Blokkjuster med siste linje venstrejustert

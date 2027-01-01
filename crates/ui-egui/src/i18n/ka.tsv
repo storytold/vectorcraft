@@ -4483,10 +4483,10 @@ lighting	Light	სინათლე
 	Home	საწყისი ეკრანი
 	Import Keyboard Shortcuts…	კლავიატურის მალსახმობების იმპორტირება…
 	Justify all lines	ყველა სტრიქონის ორმხრივი სწორება
-	Align Top	ზემოთ სწორება
-	Align Center	შუაში სწორება
-	Align Bottom	ქვემოთ სწორება
-	Justify Vertically	ვერტიკალური ორმხრივი სწორება
+	Align Text to Top	ზემოთ სწორება
+	Center Text Vertically	შუაში სწორება
+	Align Text to Bottom	ქვემოთ სწორება
+	Justify Text Vertically	ვერტიკალური ორმხრივი სწორება
 	Justify with last line aligned left	ორმხრივი სწორება, ბოლო სტრიქონი მარცხნივ
 	Keyboard Shortcut Conflicts	კლავიატურის მალსახმობების კონფლიქტები
 	Keyboard Shortcut Set	კლავიატურის მალსახმობების ნაკრები
@@ -5982,8 +5982,10 @@ digits	Malayalam	მალაიალამური
 	Bevel	წაკვეთილი
 	A lower value follows the stroke closely; a higher one gives fewer points and smoother curves.	დაბალი მნიშვნელობა ზუსტად მიჰყვება შემოხაზვას; მაღალი იძლევა ნაკლებ წერტილს და გლუვ მრუდებს.
 	Accurate	ზუსტი
-	Close paths when ends are within:	ტრაექტორიების შეკვრა, როცა ბოლოები ახლოსაა:
-	Edit selected paths within:	მონიშნული ტრაექტორიების რედაქტირება მანძილზე:
+	Close paths when ends are within	ტრაექტორიების შეკვრა, როცა ბოლოები ახლოსაა
+	Edit selected paths	მონიშნული ტრაექტორიების რედაქტირება
+	Edit selected paths within	მონიშნული ტრაექტორიების რედაქტირება მანძილზე
+	Within:	მანძილზე:
 	Fidelity:	სიზუსტე:
 	Fill new strokes	ახალი შემოხაზვების შევსება
 	The document has no colour swatches.	დოკუმენტს ფერის ნიმუშები არ აქვს.

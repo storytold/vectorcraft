@@ -3363,8 +3363,9 @@ pub(crate) fn plate_names(blob: &vectorcraft_doc::ImageBlob, warnings: &mut Vec<
     }
 }
 
-/// `l` rendered as a PNG at most `px` (≤ [`MAX_THUMBNAIL`]) pixels on its longer side, base64; an
-/// image that can't be decoded is missing from it, with the note added to `warnings`.
+/// `l` rendered as a PNG at most `px` (≤ [`MAX_THUMBNAIL`]) pixels on its longer side, base64, with
+/// pure CMYK black as the canvas shows it; an image that can't be decoded is missing from it, with the
+/// note added to `warnings`.
 fn thumbnail_png(mut l: Loaded, px: f64, warnings: &mut Vec<String>) -> Result<String> {
     let natural = l.natural;
     let mut d = Document::new(natural.width().max(1.0), natural.height().max(1.0));
@@ -3374,7 +3375,8 @@ fn thumbnail_png(mut l: Loaded, px: f64, warnings: &mut Vec<String>) -> Result<S
     d.insert(layer, 0, node)?;
     let k = px.clamp(1.0, MAX_THUMBNAIL) / natural.width().max(natural.height()).max(1e-9);
     let failed = vectorcraft_render::decode_failures();
-    let png = vectorcraft_render::Renderer::for_pictures().render_region(&d, natural, k, false).to_png().map_err(EngineError::Other)?;
+    let opts = vectorcraft_render::RenderOptions::for_region_preview(false);
+    let png = vectorcraft_render::Renderer::for_pictures().render_region_with(&d, natural, k, &opts).to_png().map_err(EngineError::Other)?;
     vectorcraft_flatten::placed::note_random_blend_refused(warnings, random_blend_refused || definition_blend_refused);
     warnings.extend(super::rasterfx::undecoded_warning(failed).map(String::from));
     Ok(vectorcraft_format::base64_encode(&png))
