@@ -857,8 +857,7 @@ impl Brush {
     /// follows a mounted path, or the object or stroke has effects.
     pub fn drawn_art(&self, n: &Node, stroke: &StrokeLayer, path: impl FnOnce() -> Option<BezPath>) -> Vec<(usize, &Node)> {
         let BrushKind::Pattern(p) = &self.kind else { return self.numbered_art() };
-        let follows_path = n.appearance.effects.is_empty() && stroke.effects.is_empty() && n.extras().mounted_stroke_path.is_none();
-        let path = if follows_path { path() } else { None };
+        let path = if follows_own_path(n, stroke) { path() } else { None };
         let drawn = path.map_or([true; 5], |path| warp::drawn_pattern_tiles(p, &path_in_file(stroke, &path)));
         self.numbered_art().into_iter().filter(|(i, _)| drawn[*i]).collect()
     }
@@ -871,32 +870,36 @@ impl Brush {
 
     /// Whether the marks of this brush decide how an overprinting `stroke` of `n` prints whose paint is a white that
     /// Discard White Overprint knocks out (`discards_white`): whether the art that the stroke can draw
-    /// ([`Self::drawn_art`], [`drawn_tile`]) has ink in the colors the stroke gives it ([`has_ink`]). Each paint of the
-    /// art then overprints or knocks out by itself. A brush that draws in the paint of the stroke, or only such whites,
-    /// knocks out with the stroke.
-    ///
-    /// A blend with Specified Distance can have steps in a larger or turned copy that it does not have in its tile. With
-    /// one in the art, the copies along the path of `n` are looked at too, and count as ink once they are more than
-    /// 10,000 objects, anchors and bytes of type.
+    /// ([`Self::drawn_art`], [`drawn_tile`], or its copies as [`Self::copies_have_ink`] tells) has ink in the colors the
+    /// stroke gives it ([`has_ink`]). Each paint of the art then overprints or knocks out by itself. A brush that draws in
+    /// the paint of the stroke, or only such whites, knocks out with the stroke.
     pub fn marks_overprint(&self, doc: &Document, n: &Node, stroke: &StrokeLayer, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
+        if let Some(inked) = self.copies_have_ink(doc, n, stroke, discards_white) {
+            return inked;
+        }
         let colors = TileColors::of(self, stroke);
-        let mut spaced = false;
-        for (_, tile) in self.drawn_art(n, stroke, || n.stroke_path()) {
-            let Some(mut tile) = drawn_tile(doc, tile) else { continue };
+        self.drawn_art(n, stroke, || n.stroke_path()).into_iter().filter_map(|(_, tile)| drawn_tile(doc, tile)).any(|mut tile| {
             if let Some(colors) = &colors {
                 colors.apply(&mut tile);
             }
-            if has_ink(doc, [&tile], discards_white) {
-                return true;
-            }
-            spaced |= ink::has_spaced_blend(&tile);
+            has_ink(doc, [&tile], discards_white)
+        })
+    }
+
+    /// Whether the copies of its art that this brush draws for `stroke` along the path of `n` have ink ([`has_ink`]), for
+    /// art where the size and the angle of a copy can change that: a blend with Specified Distance can have more or fewer
+    /// steps in a copy than in its tile. Copies of more than 10,000 objects, anchors and bytes of type count as ink.
+    /// `None` when the tiles have to tell: for other art, and where these copies have no ink but effects or a mounted path
+    /// can give the stroke others.
+    pub fn copies_have_ink(&self, doc: &Document, n: &Node, stroke: &StrokeLayer, discards_white: &mut dyn FnMut(&Paint) -> bool) -> Option<bool> {
+        if !self.art().into_iter().any(ink::has_spaced_blend) {
+            return None;
         }
-        spaced
-            && n.stroke_path().is_some_and(|path| {
-                let mut left = ink::MAX_OBJECTS;
-                let copies = without_counting_cuts(|| stroke_pieces_within(doc, self, &path, stroke, &mut left));
-                left == 0 || has_ink(doc, &copies, discards_white)
-            })
+        let path = n.stroke_path()?;
+        let mut left = ink::MAX_OBJECTS;
+        let copies = without_counting_cuts(|| stroke_pieces_within(doc, self, &path, stroke, &mut left));
+        let inked = left == 0 || has_ink(doc, &copies, discards_white);
+        (inked || follows_own_path(n, stroke)).then_some(inked)
     }
 
     /// What the brush draws of its own art for `stroke`: its pieces along `path`, taken off `left`
@@ -2516,6 +2519,12 @@ fn random_reach_measured(
         BrushKind::Scatter(s) => warp::random_reach(s, bp, w, stroke, doc, left, art_box),
         BrushKind::Art(_) | BrushKind::Pattern(_) => None,
     }
+}
+
+/// Whether `stroke` of `n` is drawn along the path of `n` as it is stored: it follows no mounted path, and neither the
+/// object nor the stroke has effects, which can change the path.
+fn follows_own_path(n: &Node, stroke: &StrokeLayer) -> bool {
+    n.appearance.effects.is_empty() && stroke.effects.is_empty() && n.extras().mounted_stroke_path.is_none()
 }
 
 /// The brush a stroke draws with: the stroke's own brush settings replace the brush's values,

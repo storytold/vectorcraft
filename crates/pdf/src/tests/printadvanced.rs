@@ -372,14 +372,15 @@ fn flattening_gets_the_answer_of_a_job_with_brush_art_on_an_overprinting_white_s
         let side = white_tile();
         BrushKind::Pattern(PatternBrush { side, outer_corner, end, colorization: Colorization::None, ..Default::default() })
     };
-    // From a yellow mark that is hidden in its key to a white one.
-    let blend = || {
+    // From a yellow mark that is hidden in its key to a white one 10 pt beside it, in copies of `size` percent.
+    let blend = |spacing: BlendSpacing, size: f64| {
         let mut hidden = brush_tile(false, BlendMode::Normal);
         hidden.visible = false;
-        let keys = [hidden, white_tile()].map(|mark| Arc::new(Node::group(NodeId(0), vec![Arc::new(mark), Arc::new(white_tile())])));
-        let spec = BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() };
-        let art = Node::new(NodeId(0), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
-        BrushKind::Scatter(Scatter { art, ..Default::default() })
+        let mut keys = [hidden, white_tile()].map(|mark| Node::group(NodeId(0), vec![Arc::new(mark), Arc::new(white_tile())]));
+        keys[1].transform(craft_geom::Affine::translate((10.0, 0.0)), false);
+        let spec = BlendSpec { spacing, ..Default::default() };
+        let art = Node::new(NodeId(0), NodeKind::Blend { children: keys.map(Arc::new).to_vec(), spec: Box::new(spec) });
+        BrushKind::Scatter(Scatter { art, size: (size, size), ..Default::default() })
     };
     for (what, kind, overprint, want) in [
         ("its own colors", marks(Colorization::None), true, true),
@@ -388,7 +389,9 @@ fn flattening_gets_the_answer_of_a_job_with_brush_art_on_an_overprinting_white_s
         ("the paint of the stroke", BrushKind::Calligraphic(Default::default()), true, false),
         ("an end tile in its own color", on_white_sides(None, yellow()), true, true),
         ("a corner tile that a straight path leaves out", on_white_sides(yellow(), None), true, false),
-        ("a mark that only the steps of a blend show", blend(), true, true),
+        ("a mark that only the steps of a blend show", blend(BlendSpacing::Steps(2), 100.0), true, true),
+        ("a blend that has a step in larger copies", blend(BlendSpacing::Distance(10.0), 200.0), true, true),
+        ("a blend that has no step in smaller copies", blend(BlendSpacing::Distance(5.0), 50.0), true, false),
     ] {
         let line = shapes::line((10.0, 30.0).into(), (90.0, 30.0).into());
         let mut d = brushed_print_doc(&[Brush { name: "Over".into(), kind }], &white, vec![line]);

@@ -4949,11 +4949,12 @@ fn the_marks_of_a_brush_decide_where_they_paint_more_than_whites() {
     assert!(marks_overprint(&pattern, &corner, &stroke));
 }
 
-/// A blend with Specified Distance can have steps in a larger copy that it does not have in its tile, so the copies along
-/// the path decide too. Like other art, they count as ink past a limit.
+/// A blend with Specified Distance has more steps in a larger copy and fewer in a smaller one, so the copies along the path
+/// decide and not its tile. Like other art, they count as ink past a limit. Where effects can change the path, the tile
+/// counts too.
 #[test]
-fn the_steps_of_a_blend_in_a_larger_copy_decide_where_they_paint_more_than_whites() {
-    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+fn the_steps_of_a_blend_in_the_copies_decide_where_they_paint_more_than_whites() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
 
     let doc = Document::new(100.0, 100.0);
     let white = Paint::solid(Color::gray(0.0));
@@ -4961,22 +4962,36 @@ fn the_steps_of_a_blend_in_a_larger_copy_decide_where_they_paint_more_than_white
     hidden.visible = false;
     let mut shown = rect_art(4.0, 4.0);
     shown.appearance.fill_mut().unwrap().paint = white.clone();
-    // The blend goes from `first` to a white mark 10 pt beside it, in steps of 10 pt.
-    let marks_overprint = |first: &Node, size: f64, width: f64, length: f64| {
+    // A blend from `first` to a white mark 10 pt beside it, drawn at a `size` in percent.
+    let brush = |first: &Node, distance: f64, size: f64| {
         let mut second = shown.clone();
         second.transform(Affine::translate((10.0, 0.0)), false);
         let children = vec![Arc::new(first.clone()), Arc::new(second)];
-        let spec = BlendSpec { spacing: BlendSpacing::Distance(10.0), ..Default::default() };
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(distance), ..Default::default() };
         let art = Node::new(NodeId(0), NodeKind::Blend { children, spec: Box::new(spec) });
-        let brush = Brush { name: "a".into(), kind: BrushKind::Scatter(Scatter { art, size: (size, size), ..Default::default() }) };
-        let n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&line(0.0, 0.0, length, 0.0)), Appearance::default());
-        brush.marks_overprint(&doc, &n, &StrokeLayer::new(white.clone(), width), &mut |p| *p == white)
+        Brush { name: "a".into(), kind: BrushKind::Scatter(Scatter { art, size: (size, size), ..Default::default() }) }
     };
-    for (size, width, want) in [(100.0, 1.0, false), (200.0, 1.0, true), (100.0, 2.0, true), (50.0, 2.0, false)] {
-        assert_eq!(marks_overprint(&hidden, size, width, 100.0), want, "{size}% at {width} pt");
+    let path = |length: f64| Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&line(0.0, 0.0, length, 0.0)), Appearance::default());
+    let marks_overprint =
+        |brush: &Brush, n: &Node, width: f64| brush.marks_overprint(&doc, n, &StrokeLayer::new(white.clone(), width), &mut |p| *p == white);
+    for (distance, size, width, want) in [
+        (10.0, 100.0, 1.0, false),
+        (10.0, 200.0, 1.0, true),
+        (10.0, 100.0, 2.0, true),
+        (5.0, 100.0, 1.0, true),
+        (5.0, 50.0, 1.0, false),
+        (5.0, 50.0, 2.0, true),
+    ] {
+        let brush = brush(&hidden, distance, size);
+        assert_eq!(marks_overprint(&brush, &path(100.0), width), want, "steps of {distance} pt, {size}% at {width} pt");
     }
     for (length, want) in [(100.0, false), (20_000.0, true)] {
-        assert_eq!(marks_overprint(&shown, 100.0, 1.0, length), want, "white marks along {length} pt");
+        assert_eq!(marks_overprint(&brush(&shown, 10.0, 100.0), &path(length), 1.0), want, "white marks along {length} pt");
+    }
+    let mut offset = path(100.0);
+    offset.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 40}), visible: true });
+    for (distance, size, want) in [(5.0, 50.0, true), (10.0, 50.0, false), (10.0, 200.0, true)] {
+        assert_eq!(marks_overprint(&brush(&hidden, distance, size), &offset, 1.0), want, "an effect, steps of {distance} pt, {size}%");
     }
 }
 

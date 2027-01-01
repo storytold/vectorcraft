@@ -2006,7 +2006,8 @@ pub(super) fn reserve_brush_names(doc: &Document, taken: &mut BTreeSet<String>) 
 /// that strokes can draw too ([`Document::has_marked_overprint`], [`vectorcraft_brush::Brush::drawn_art`]).
 /// With Discard White Overprint, whether a tile overprints depends on the colors that the stroke gives it. A
 /// tile with any ink in them ([`vectorcraft_brush::has_ink`]) overprints with its stroke, also when that stroke
-/// is white.
+/// is white. Where the size of its copies counts, they decide instead
+/// ([`vectorcraft_brush::Brush::copies_have_ink`]).
 pub(super) fn has_marked_overprint(doc: &Document) -> bool {
     use std::borrow::Cow;
 
@@ -2014,7 +2015,7 @@ pub(super) fn has_marked_overprint(doc: &Document) -> bool {
     let marked_art = std::cell::Cell::new(false);
     let white = DiscardWhite::of(doc);
     let brushes = MaskBrushes::new(doc);
-    // The tiles given so far, by their address, the text of the colors of their stroke and whether it overprints.
+    // The tiles given so far, by their address, the text of the colors of their stroke and whether they were asked for ink.
     let given = std::cell::RefCell::new(HashSet::new());
     // The brush renderer omits symbols and pattern paints that draw brushed strokes.
     let drawn_tiles: BTreeMap<_, std::cell::OnceCell<Option<Node>>> =
@@ -2026,17 +2027,23 @@ pub(super) fn has_marked_overprint(doc: &Document) -> bool {
         let colors = if doc.setup.discard_white_overprint { vectorcraft_brush::TileColors::of(brush, stroke) } else { None };
         let colors = colors.map(|colors| (format!("{colors:?}"), colors));
         let overprints = stroke.overprint && stroke.width > 0.0 && stroke.opacity > 0.0 && mode_overprints(stroke.blend);
+        let by_copies = if overprints { brush.copies_have_ink(doc, n, stroke, &mut |p| white.discards(p)) } else { None };
+        if by_copies == Some(true) {
+            marked_art.set(true);
+            return vec![];
+        }
+        let by_tiles = overprints && by_copies.is_none();
         let drawn = |(_, art): (usize, &Node)| {
             let address = std::ptr::from_ref(art);
             let tile = drawn_tiles.get(&address)?.get_or_init(|| vectorcraft_brush::drawn_tile(doc, art)).as_ref()?;
-            if !given.borrow_mut().insert((address, colors.as_ref().map(|(key, _)| key.clone()), overprints)) {
+            if !given.borrow_mut().insert((address, colors.as_ref().map(|(key, _)| key.clone()), by_tiles)) {
                 return None;
             }
             let mut tile = Cow::Borrowed(tile);
             if let Some((_, colors)) = &colors {
                 colors.apply(tile.to_mut());
             }
-            if overprints && vectorcraft_brush::has_ink(doc, [&*tile], &mut |p| white.discards(p)) {
+            if by_tiles && vectorcraft_brush::has_ink(doc, [&*tile], &mut |p| white.discards(p)) {
                 marked_art.set(true);
             }
             Some(tile)
