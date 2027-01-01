@@ -22980,7 +22980,8 @@ blank: white or no ink in a color channel, the lightest palette color in an inde
 transparency channel. In a layer mask, the rest of the row hides the layer as far as the mask's density allows, also
 when the mask is inverted. A warning says that the file is damaged. Image data that ends inside the stored bytes of a
 row can't be read. A merged image with a row that is too short comes in without its spot plates, and a warning says that
-too. If that row is in a color channel, a file with layers opens and places as its layers with `layers: true`. The rows
+too. If that row is in a color channel, a file with layers opens and places as its layers with `layers: true` when they
+can be imported. When they can't, the file comes in as its damaged merged image, with warnings. The rows
 of the channels after the last one that is read, such as a saved selection after the last spot channel, are not checked.
 Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK ICC profile, resolution, and
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
@@ -27352,9 +27353,12 @@ again when it changes).
 
 An opaque 8-bit RGB, CMYK or grayscale PSD or PSB with supported printing spot channels keeps the named plates.
 Each spot plate adds a spot swatch when the file is opened or placed, when `links.update` or `links.relink` reads it, and
-when a document opens that stored the linked file's image without its plates. A swatch that the document already has under
-the plate's name is kept. When the file itself is opened, its spot swatch replaces a default swatch with that name. The
-plates of a separated TIFF file that wasn't made from a PSD or PSB file add no swatches.
+when a document opens that stored the linked file's image without its plates. A document that stored it with the plates
+gets none from an unchanged file when it opens, so a deleted swatch stays deleted. VectorCraft 0.24 and earlier stored
+the image of a CMYK file in RGB. A document from such a version gets the swatches if the color settings still convert
+the inks in the same way. A swatch that the document already has under the plate's name is kept. When the file itself is
+opened, its spot swatch replaces a default swatch with that name. The plates of a separated TIFF file that wasn't made
+from a PSD or PSB file add no swatches.
 The process base of an RGB file converts through its embedded RGB profile when usable. White pixels stay clear.
 For a CMYK file, the plates keep their ink amounts and source profile together. Place and Embed warn when the
 CMYK policy would otherwise discard or convert that profile. Separations with Preserve Numbers off use the

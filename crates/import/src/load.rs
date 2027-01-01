@@ -474,15 +474,20 @@ fn png_takes_icc(img: &image::DynamicImage, icc: &[u8]) -> bool {
 /// `img` stored as a PNG that keeps the file's resolution and carries `icc`, the ICC profile its
 /// colors are in. `img` has samples a PNG holds: 8 or 16 bits of gray or RGB, with or without alpha.
 pub fn as_png(img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
-    use image::ImageEncoder as _;
     let img: image::DynamicImage = img.into();
-    let size = (img.width(), img.height());
     if let Some(samples) = large_samples(&img) {
+        let size = (img.width(), img.height());
         let png = png_by_rows(samples, icc).map_err(err)?;
         // The samples go before the PNG is put together.
         drop(img);
         return stored(png.into_file(ppi).map_err(err)?, "image/png", size, ppi);
     }
+    png_at_once(&img, icc, ppi)
+}
+
+/// [`as_png`] with the pixels written in one piece, whatever the size of `img`.
+fn png_at_once(img: &image::DynamicImage, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+    use image::ImageEncoder as _;
     let mut png = Vec::new();
     let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
     if let Some(icc) = icc {
@@ -493,7 +498,7 @@ pub fn as_png(img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>, ppi: Op
         Some(r) => super::ppi::with_png_resolution(&png, r),
         None => png,
     };
-    stored(png, "image/png", size, ppi)
+    stored(png, "image/png", (img.width(), img.height()), ppi)
 }
 
 /// The samples of `img` when it is large enough to be written a band of rows at a time
@@ -862,6 +867,24 @@ fn psd_merged_within(file: &PsdSource<'_>, most: u64) -> Result<(RasterImage, bo
     let mut img = samples_png(img, icc, ppi)?;
     img.note = if psdread::is_multichannel(file) { Some(psdread::MULTICHANNEL_NOTE.into()) } else { note };
     Ok((png_with_clip(img, psdread::clipping_path(file)), short_rows))
+}
+
+/// The keys that the merged image of a PSD or PSB file has in documents of versions of the app up to 0.27, where
+/// they stored it in another form than [`psd_composite`] gives: as a PNG written in one piece, with 8-bit RGBA
+/// pixels, inks converted by the active color settings, and no ICC profile. The first key is that of the PNG
+/// without the clipping path of the file, which versions up to 0.24 left out. An image that takes more than
+/// [`MAX_RASTER_ALLOC`] bytes to decode is an error: those versions refused it.
+pub fn older_psd_composite_keys<'a>(file: impl Into<PsdSource<'a>>) -> Result<Vec<String>> {
+    let file = file.into();
+    let cms = cms::active();
+    let allowance = file.raster_allowance().min(MAX_RASTER_ALLOC);
+    let (pixels, _) = psdread::decode_rgba(&file, allowance, |inks| cms.cmyk_to_srgb(inks, false)).map_err(err)?;
+    let img = png_at_once(&image::DynamicImage::ImageRgba8(pixels), None, super::ppi::psd_resolution(&file))?;
+    let mut keys = vec![img.key.clone()];
+    if let Some(path) = psdread::clipping_path(&file) {
+        keys.push(png_with_clip(img, Some(path)).key);
+    }
+    Ok(keys)
 }
 
 /// A fallback after damaged spots must be intact when it would replace the file's layers.

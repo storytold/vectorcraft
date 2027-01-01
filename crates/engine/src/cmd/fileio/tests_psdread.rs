@@ -592,6 +592,14 @@ pub(super) fn wide_spot_psd(blue: [u8; 2]) -> Vec<u8> {
     psd(1, 6, (400, 1), 8, 3, &[], &resources, &[], &raw(&planes.each_ref().map(Vec::as_slice)))
 }
 
+/// A spot PSD with the channels of [`spot_psd`], 400 pixels wide, each with one of `samples` throughout. Its
+/// `resources` follow those of the channels.
+fn even_spot_psd(samples: [u8; 6], resources: &[u8]) -> Vec<u8> {
+    let resources = [&spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue")[..], resources].concat();
+    let planes = samples.map(|sample| [sample; 400]);
+    psd(1, 6, (400, 1), 8, 3, &[], &resources, &[], &raw(&planes.each_ref().map(<[u8; 400]>::as_slice)))
+}
+
 /// Whether each spot ink of [`spot_psd`] has a swatch in `d`, and whether that is a spot swatch.
 pub(super) fn spot_inks(d: &Document) -> [Option<bool>; 2] {
     ["TestUnderbase", "TestBlue"].map(|name| d.swatch(name).map(|swatch| swatch.spot))
@@ -600,20 +608,32 @@ pub(super) fn spot_inks(d: &Document) -> [Option<bool>; 2] {
 /// A document with a linked image of the spot PSD `file` at `path`, as a version of the app that read only
 /// the merged image of such a file saved it: with the preview of that image, and without spot swatches.
 pub(super) fn with_an_older_preview(path: &str, file: &[u8], s: &mut Session) -> NodeId {
+    with_an_older_image(path, psd_composite(file).unwrap().blob, s)
+}
+
+/// [`with_an_older_preview`] of a file whose merged image that version stored as `merged`.
+fn with_an_older_image(path: &str, merged: ImageBlob, s: &mut Session) -> NodeId {
     let placed = s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
     let id = NodeId(placed["ids"][0].as_u64().unwrap());
-    let merged = psd_composite(file).unwrap();
-    assert!(!merged.blob.is_separated());
+    assert!(!merged.is_separated());
     s.edit("Earlier version", |d, _| {
-        let preview = merged.blob.with_proxy().proxy.unwrap();
-        d.images.insert(merged.key.clone(), ImageBlob { bytes: preview.clone(), proxy: Some(preview), ..ImageBlob::png(vec![]) });
+        store_an_unmarked_preview(d, id, merged);
         d.swatches.retain(|swatch| !swatch.spot);
-        let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!("a linked image") };
-        im.key = merged.key;
         Ok(())
     })
     .unwrap();
     id
+}
+
+/// Linked image `id` of `d` shows `image` as earlier versions of the app stored it: by its preview, which
+/// doesn't tell whether the image had spot plates.
+fn store_an_unmarked_preview(d: &mut Document, id: NodeId, image: ImageBlob) {
+    let key = image.content_key();
+    let preview = ImageBlob { proxy: None, ..image }.with_proxy().proxy.unwrap();
+    assert!(!preview_had_spot_plates(&preview));
+    d.images.insert(key.clone(), ImageBlob { bytes: preview.clone(), proxy: Some(preview), ..ImageBlob::png(vec![]) });
+    let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!("a linked image") };
+    im.key = key;
 }
 
 /// Canceling a read of the spot planes stops a flattened open.
@@ -1077,8 +1097,9 @@ fn a_document_that_read_a_spot_psd_without_its_plates_gets_their_swatches_once()
 }
 
 /// Another working CMYK space gives the pixels of a linked RGB file other process inks. The swatch of a
-/// plate that the document has had stays deleted then too, also when the linked image has the preview that
-/// an earlier version saved.
+/// plate that the document has had stays deleted then too, in the document and in an export of it. The
+/// document can also come from an earlier version of the app: from one that read only the merged image of
+/// the file, or from one whose preview of the plates doesn't tell of them.
 #[test]
 fn a_deleted_spot_swatch_stays_deleted_in_another_working_cmyk_space() {
     if !crate::tests::in_own_process("cmd::fileio::tests_psdread::a_deleted_spot_swatch_stays_deleted_in_another_working_cmyk_space") {
@@ -1087,38 +1108,93 @@ fn a_deleted_spot_swatch_stays_deleted_in_another_working_cmyk_space() {
     use vectorcraft_color::cms;
 
     let dir = vectorcraft_testkit::TempDir::new("psd-recolored-plates");
-    let pixels = [35, 132, 203, 127, 255, 64].map(|sample: u8| [sample; 400]);
-    let resources = spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue");
-    let bytes = psd(1, 6, (400, 1), 8, 3, &[], &resources, &[], &raw(&pixels.each_ref().map(<[u8; 400]>::as_slice)));
+    let bytes = even_spot_psd([35, 132, 203, 127, 255, 64], &[]);
     let path = write_file(&dir, "spots.psd", &bytes);
-    let saved = dir.join("saved.vectorcraft");
-    let plates = |s: &Session| {
-        let d = &s.doc().unwrap().doc;
-        let mut found = vec![];
-        d.visit_images(|_, im| found.extend(d.image_blob(im).unwrap().separated()));
-        assert_eq!(found.len(), 1);
-        found.remove(0)
+    let (saved, away) = (dir.join("saved.vectorcraft"), dir.join("away.psd"));
+    let shown = |d: &Document, id: NodeId| {
+        let NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("a linked image") };
+        d.image_blob(im).unwrap().clone()
     };
-    for older in [false, true] {
+    let plates = |s: &Session, id: NodeId| shown(&s.doc().unwrap().doc, id).separated().unwrap();
+    let previews = [("of this version", false, false), ("made without the plates", true, false), ("that doesn't tell of its plates", false, true)];
+    for (preview, merged_only, unmarked) in previews {
         let mut s = Session::new();
         s.execute("edit.colorSettings", &json!({"cmyk": cms::GENERIC_CMYK})).unwrap();
         s.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
-        if older {
-            with_an_older_preview(&path, &bytes, &mut s);
+        let id = if merged_only {
+            let id = with_an_older_preview(&path, &bytes, &mut s);
             s.execute("document.save", &json!({"path": saved})).unwrap();
             s.execute("document.open", &json!({"path": saved})).unwrap();
+            id
         } else {
-            s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
-        }
-        assert_eq!(spot_inks(&s.doc().unwrap().doc), [Some(true); 2], "an older preview: {older}");
+            NodeId(s.execute("file.place", &json!({"path": path, "link": true})).unwrap()["ids"][0].as_u64().unwrap())
+        };
+        assert_eq!(spot_inks(&s.doc().unwrap().doc), [Some(true); 2], "a preview {preview}");
         s.execute("swatch.delete", &json!({"name": "TestBlue"})).unwrap();
+        let before = plates(&s, id);
+        if unmarked {
+            s.edit("Earlier version", |d, _| {
+                let image = shown(d, id);
+                store_an_unmarked_preview(d, id, image);
+                Ok(())
+            })
+            .unwrap();
+        }
         s.execute("document.save", &json!({"path": saved})).unwrap();
-        let before = plates(&s);
 
         s.execute("edit.colorSettings", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
         s.execute("document.open", &json!({"path": saved})).unwrap();
-        assert_ne!(plates(&s), before, "the other space gives other process inks");
-        assert_eq!(spot_inks(&s.doc().unwrap().doc), [Some(true), None], "an older preview: {older}");
+        assert_ne!(plates(&s, id), before, "the other space gives other process inks");
+        assert_eq!(spot_inks(&s.doc().unwrap().doc), [Some(true), None], "a preview {preview}");
+
+        // The file was gone when the document opened, and is back for the export.
+        std::fs::rename(&path, &away).unwrap();
+        s.execute("document.open", &json!({"path": saved})).unwrap();
+        assert!(shown(&s.doc().unwrap().doc, id).is_proxy(), "a preview {preview}");
+        std::fs::rename(&away, &path).unwrap();
+        let pdf = exported(&mut s, json!({"format": "pdf", "preserveEditing": false}));
+        assert_eq!(spot_inks(&vectorcraft_pdf::import(&pdf).unwrap()), [Some(true), None], "an export, a preview {preview}");
+    }
+}
+
+/// Versions of the app up to 0.27 stored the merged image of a linked spot PSD without the profile of the
+/// file. A document that has that image gets the swatches of the plates when it opens, also when other
+/// links show the same file with its plates.
+#[test]
+fn a_spot_psd_stored_without_its_profile_gets_its_swatches() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-older-untagged");
+    let bytes = even_spot_psd([200, 40, 90, 127, 255, 64], &icc_resource(&swapped_rgb_profile()));
+    let path = write_file(&dir, "spots.psd", &bytes);
+    let saved = dir.join("older.vectorcraft");
+    let mut untagged = vec![];
+    image::RgbaImage::from_pixel(400, 1, image::Rgba([200, 40, 90, 255]))
+        .write_with_encoder(image::codecs::png::PngEncoder::new(&mut untagged))
+        .unwrap();
+    let untagged = ImageBlob::png(untagged);
+    assert_ne!(untagged.content_key(), psd_composite(&bytes).unwrap().key, "the merged image has the profile now");
+    for beside_others in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
+        // One link below the older image and one above it, so that a link with the plates is read first.
+        if beside_others {
+            s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        }
+        let id = with_an_older_image(&path, untagged.clone(), &mut s);
+        if beside_others {
+            s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        }
+        s.edit("Earlier version", |d, _| {
+            d.swatches.retain(|swatch| !swatch.spot);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("document.save", &json!({"path": saved})).unwrap();
+
+        s.execute("document.open", &json!({"path": saved})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("a linked image") };
+        assert!(d.image_blob(im).unwrap().is_psd_separated(), "beside others: {beside_others}");
+        assert_eq!(spot_inks(d), [Some(true); 2], "beside others: {beside_others}");
     }
 }
 

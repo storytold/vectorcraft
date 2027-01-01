@@ -516,6 +516,46 @@ fn the_kept_png_holds_the_clipping_path_within_bounds() {
     assert_eq!(super::load::png_clip(&with(" ".repeat((16 << 20) + 1))), None, "a chunk past the limit is not read");
 }
 
+/// Versions of the app up to 0.27 stored the merged image of a file as a PNG of 8-bit RGBA pixels without the
+/// profile, written in one piece. Versions up to 0.24 left out the clipping path, and stored opaque CMYK that
+/// way too, with its inks converted by the color settings.
+#[test]
+fn the_older_keys_of_a_merged_image_are_those_of_its_untagged_png() {
+    use super::load::{older_psd_composite_keys, psd_composite};
+    use super::ppi::with_png_resolution;
+    use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, with_active};
+    use vectorcraft_render::encode::png::with_text;
+
+    let untagged = |(w, h): (u32, u32), pixel: [u8; 4]| {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(w, h, image::Rgba(pixel)).write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).unwrap();
+        png
+    };
+    let dpi = [&(300u32 << 16).to_be_bytes()[..], &[0, 1, 0, 1], &(150u32 << 16).to_be_bytes(), &[0, 1, 0, 1]].concat();
+    let resources = [icc_resource(&swapped_rgb_profile()), resource(1005, b"", &dpi), triangle_resources()].concat();
+    let rgb = psd(1, 3, (100, 50), 8, 3, &[], &resources, &[], &raw(&[&[200; 5000], &[40; 5000], &[90; 5000]]));
+    let clip = serde_json::to_string(&super::psdread::clipping_path(&rgb).unwrap()).unwrap();
+    let rgb_png = with_png_resolution(&untagged((100, 50), [200, 40, 90, 255]), (300.0, 150.0));
+    let gray = psd(1, 1, (2, 1), 8, 1, &[], &icc_resource(&gray_profile(&[461])), &[], &raw(&[&[90; 2]]));
+    // Without a profile, only the size of the image makes its PNG another one: a large image is written in parts.
+    let large = psd(1, 1, (4096, 2048), 8, 1, &[], &[], &[], &raw(&[&vec![90; 4096 * 2048]]));
+    // The uncalibrated inks show solid cyan as (0, 255, 255).
+    let cyan = psd(1, 4, (2, 1), 8, 4, &[], &[], &[], &raw(&[&[0; 2], &[255; 2], &[255; 2], &[255; 2]]));
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() };
+    let cms = std::sync::Arc::new(Cms::new(&settings).unwrap());
+    for (what, file, older) in [
+        ("RGB", rgb, vec![rgb_png.clone(), with_text(rgb_png, &[("VectorCraft clip", clip.into())])]),
+        ("grayscale", gray, vec![untagged((2, 1), [90, 90, 90, 255])]),
+        ("large", large, vec![untagged((4096, 2048), [90, 90, 90, 255])]),
+        ("CMYK", cyan, vec![untagged((2, 1), [0, 255, 255, 255])]),
+    ] {
+        let older: Vec<_> = older.into_iter().map(|png| ImageBlob::png(png).content_key()).collect();
+        let (now, keys) = with_active(cms.clone(), || (psd_composite(&file).unwrap().key, older_psd_composite_keys(&file).unwrap()));
+        assert_eq!(keys, older, "{what}");
+        assert!(!older.contains(&now), "{what}: the image is stored in another form now");
+    }
+}
+
 /// The merged image of an RGB file, PSD and PSB, 8 and 16 bits, with and without transparency, and
 /// of an Indexed one keeps the file's color numbers and carries the profile the file embeds.
 #[test]

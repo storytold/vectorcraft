@@ -42,6 +42,17 @@ fn file_with_damaged_spots() -> Vec<u8> {
     f
 }
 
+/// [`file_with_damaged_spots`] with a whole spot channel and a merged image of two gray pixels, whose red row
+/// gives only the first one's sample.
+fn file_with_a_short_merged_row() -> Vec<u8> {
+    let mut f = file_with_damaged_spots();
+    f[18..22].copy_from_slice(&2u32.to_be_bytes());
+    f.truncate(f.len() - 5);
+    // Red's first packet asks for a second sample that isn't there. The spot row is intact.
+    f.extend([0, 1, 0, 2, 0, 2, 0, 2, 0, 2, 1, 128, 255, 128, 255, 128, 255, 255]);
+    f
+}
+
 #[test]
 fn damaged_spot_data_opens_the_merged_psd_even_when_layers_are_requested() {
     let mut f = file_with_damaged_spots();
@@ -70,16 +81,37 @@ fn damaged_spot_data_opens_the_merged_psd_even_when_layers_are_requested() {
     unsupported[50..52].copy_from_slice(&10u16.to_be_bytes());
     check_readable_layers_without_spots(&unsupported, "unsupported display color space");
 
-    let mut broken_row = f.clone();
-    broken_row[18..22].copy_from_slice(&2u32.to_be_bytes());
-    broken_row.truncate(broken_row.len() - 5);
-    // Red's first packet asks for a second sample that isn't there. The spot row is intact.
-    broken_row.extend([0, 1, 0, 2, 0, 2, 0, 2, 0, 2, 1, 128, 255, 128, 255, 128, 255, 255]);
-    check_readable_layers_without_spots(&broken_row, "merged image can't be read");
+    check_readable_layers_without_spots(&file_with_a_short_merged_row(), "merged image can't be read");
 
     // When the merged RGB is also cut short, the intact layer is still readable.
     f.pop();
     check_readable_layers_without_spots(&f, "merged image can't be read");
+}
+
+/// When neither the layers nor a color row of the merged image can be read whole, the file opens and places as
+/// its merged image, with the missing samples blank and a warning about each part.
+#[test]
+fn a_psd_with_damaged_layers_and_a_short_merged_row_comes_in_as_its_merged_image() {
+    let mut f = file_with_a_short_merged_row();
+    // The record gives the layer's transparency, channel -1, one byte less than it takes.
+    let transparency = f.windows(6).position(|w| w == [255, 255, 0, 0, 0, 3]).unwrap();
+    f[transparency + 5] = 2;
+    assert_eq!(super::psd_info(&f).unwrap().layers, 1);
+    assert!(super::psdlayers::import_active(&f, false, None).is_err());
+    for command in ["document.open", "file.place"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
+        let p = json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(&f), "layers": true});
+        let report = s.execute(command, &p).unwrap();
+        let warnings: Vec<_> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for start in [super::psdread::PSD_SPOTS_LEFT_OUT, super::PSD_LAYERS_UNREAD, super::psdread::MERGED_ROWS_SHORT] {
+            assert!(warnings.iter().any(|w| w.starts_with(start)), "{command}: `{start}` in {warnings:?}");
+        }
+        let d = &s.doc().unwrap().doc;
+        let mut rgba = vec![];
+        d.visit_images(|_, im| rgba.extend(d.image_blob(im).unwrap().rgba().unwrap().2));
+        assert_eq!(rgba, [128, 128, 128, 255, 255, 128, 128, 255], "{command}");
+    }
 }
 
 fn check_readable_layers_without_spots(f: &[u8], note: &str) {

@@ -1761,7 +1761,7 @@ pub fn decode<'a>(file: impl Into<PsdSource<'a>>, max_alloc: u64, cmyk: impl Fn(
 /// Multichannel, its [`inks`] print over white to produce an opaque image. CMYK converts through `cmyk`
 /// (ink amounts 0..1 → sRGB). Fails before allocating the image if it would need more than `max_alloc`
 /// bytes.
-fn decode_rgba(file: &PsdSource<'_>, max_alloc: u64, cmyk: impl Fn([f32; 4]) -> [f32; 3]) -> Result<(image::RgbaImage, bool), String> {
+pub(super) fn decode_rgba(file: &PsdSource<'_>, max_alloc: u64, cmyk: impl Fn([f32; 4]) -> [f32; 3]) -> Result<(image::RgbaImage, bool), String> {
     let h = file.header()?;
     let colors = h.mode.colors();
     let alpha = merged_alpha(h);
