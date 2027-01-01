@@ -21,10 +21,10 @@ use vectorcraft_engine::cmd::globaledit;
 use super::document_sections::memoized_with_layout;
 use super::selection_sections::{Live, SectionProps, gesture_layout, previewing};
 use crate::VectorcraftApp;
-use crate::edits::{EditPath, apply_edits};
+use crate::edits::apply_scoped_number;
 use crate::panels::{self, appearance, first_selected, stroke};
 
-/// The Appearance section for the first selected object: its Fill and Stroke, the stroke's width
+/// The Appearance section for the selected objects: their Fill and Stroke, the stroke's width
 /// profile, Opacity and the effect controls.
 ///
 /// It shows in a `MemoView` keyed on [`AppearanceInputs`], so a frame that changes nothing it shows replays it.
@@ -44,7 +44,7 @@ fn appearance_body(p: &mut SectionProps<'_, AppearanceInputs>, ui: &mut Ui) {
     super::section(tl!("Appearance")).show(ui, |ui, _| {
         fill_stroke_rows(app, ui);
         width_profile_row(app, ui);
-        opacity_row(app, ui, &n);
+        opacity_row(app, ui);
         effects_row(app, ui, &n);
     });
 }
@@ -70,7 +70,7 @@ impl AppearanceInputs {
             _ => None,
         };
         let shown = (
-            (n.id, n.opacity, panels::selection_target(app)),
+            (n.id, shared_opacity(app), panels::selection_target(app)),
             (effects, named, effects_editable(app)),
             profile_shows(app).then(|| stroke::profile_select_inputs(app, ctx)),
         );
@@ -87,10 +87,26 @@ fn panel_button<'a>(icon: &'static str, panel: &str, label: &'static str) -> Ico
     IconButton::command(IconId::new(icon), CommandRef::with_params("window.panel.activate", json!({ "panel": panel }))).label(label)
 }
 
-/// The Opacity field, and the icon that shows the Transparency panel.
-fn opacity_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
+/// The opacity of the selected objects in percent, compared and shown in hundredths of a percent as in the Transparency
+/// panel. `None` while they differ. Cached per document revision in `PropertiesUi::shared_opacity`.
+fn shared_opacity(app: &mut VectorcraftApp) -> Option<f64> {
+    let st = app.session.active()?;
+    let key = (st.uid, st.revision);
+    if let Some((k, shared)) = app.ui.properties_panel.shared_opacity
+        && k == key
+    {
+        return shared;
+    }
+    let mut each = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).map(|n| (f64::from(n.opacity) * 10_000.0).round() as i64);
+    let shared = each.next().filter(|first| each.all(|other| other == *first)).map(|first| first as f64 / 100.0);
+    app.ui.properties_panel.shared_opacity = Some((key, shared));
+    shared
+}
+
+/// The Opacity field, blank while the selected objects differ, and the icon that shows the Transparency panel.
+fn opacity_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     Row::new().labels(LabelScheme::Inspector).show(ui, |ui, _| {
-        let shown = Some(n.opacity as f64 * 100.0);
+        let shown = shared_opacity(app);
         let target = panels::selection_target(app);
         let out = Field::new(tl!("Opacity"))
             .sizing(Sizing::Content)
@@ -99,10 +115,8 @@ fn opacity_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
             })
             .inner;
         if let Some(out) = out {
-            apply_edits(app, &out.edit, EditPath::Scope, |app, value, _| {
-                if let Some(opacity) = value {
-                    app.run("object.setProps", json!({ "opacity": opacity })).ok();
-                }
+            apply_scoped_number(app, &out.edit.events, |app, opacity| {
+                app.run("object.setProps", json!({ "opacity": opacity })).ok();
             });
         }
         panel_button("ellipsis", "transparency", tl!("Transparency")).show(ui);

@@ -33,6 +33,8 @@ pub struct PropertiesUi {
     /// The cache of `appearance_section::edited_strokes_profiled`, keyed by (document uid, revision,
     /// active Appearance row).
     pub edited_profiled: Option<(ProfiledKey, bool)>,
+    /// The cache of `appearance_section::shared_opacity`, keyed by (document uid, revision).
+    shared_opacity: Option<((u64, u64), Option<f64>)>,
     /// The Quick Actions last listed, with the [`quick_actions_key`] they were listed at.
     quick_actions: Option<(u64, Arc<[quick_actions::Shown]>)>,
     /// The content, the icon preferences and whether Snap Options is hidden, as the sections were last measured for them.
