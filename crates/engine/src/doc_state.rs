@@ -1351,6 +1351,9 @@ impl DocState {
             let effect = std::mem::replace(&mut self.effect_step, it.effect);
             let baseline = Arc::as_ptr(&it.doc);
             self.push_undo(it.label, it.doc, selection, Some(it.gradient_marks), it.suppress_subject);
+            if let Some(entered) = it.symbol_entered {
+                self.note_edit_after_entry(&entered);
+            }
             if let Some(e) = self.history.undo.last_mut()
                 && Arc::as_ptr(&e.doc) == baseline
                 && e.appearance_item.is_none()
@@ -1455,6 +1458,7 @@ impl DocState {
                     }
                 }
                 self.history.recost_last(&self.doc);
+                self.note_edit_after_entry(&doc);
                 self.trim_history();
                 return;
             }
@@ -1484,6 +1488,35 @@ impl DocState {
         self.history.push_undo(e);
         self.clear_redo();
         self.trim_history();
+    }
+
+    /// Marks the newest undo step ([`HistoryEntry::edited_after_entry`]) when it is the one that entered symbol editing
+    /// and the document has changed since `was` in a way that stays when the mode is left. Called for each edit that
+    /// joins the newest step, with the document from before that edit, and for the step of a batch, a plug-in run or a
+    /// script run, with the state right after entering.
+    pub(crate) fn note_edit_after_entry(&mut self, was: &Arc<Document>) {
+        if self.history.undo.last().is_some_and(|e| !e.edited_after_entry && self.history.symbol_edit_return.entered_by(e))
+            && self.edited_apart_from_modes(was)
+            && let Some(e) = self.history.undo.last_mut()
+        {
+            e.edited_after_entry = true;
+        }
+    }
+
+    /// Whether edits changed the document the history leads to ([`DocState::history_document`]) since it was `was`, apart
+    /// from the editing layers, which go when their mode is left ([`Document::without_edit_modes`]). What changes without
+    /// an undo step does not count: type measured again in other fonts, the dates of a save, and the state
+    /// [`cmd::Unrecorded`] holds. Raised IDs alone do not count, as a script can raise them.
+    fn edited_apart_from_modes(&self, was: &Arc<Document>) -> bool {
+        let now = self.history_document();
+        if self.unsaved_changes.same(was, now) {
+            return false;
+        }
+        let now = now.without_edit_modes();
+        let mut was = Arc::new(was.without_edit_modes().into_owned());
+        cmd::put_unrecorded(cmd::Unrecorded::of(&now), &mut was);
+        Arc::make_mut(&mut was).raise_next_id(now.peek_next_id());
+        self.recalled_selection.ids_differ(&was.saved_selections, &now.saved_selections) || !now.unchanged_since(&was)
     }
 
     /// Whether the edit that made the document from `before` left it as it was. The document is `before` again
