@@ -19,6 +19,9 @@ use vectorcraft_tools::meshedit::EditPoints;
 pub(crate) enum EditValidation<'a> {
     /// Check an outline replacement before Global Edit applies it and snaps the result.
     GlobalEditOutline { peer: &'a Node, replacement: &'a Node },
+    /// The settled edit `doc` is refused with the error [`OUT_OF_RANGE`], as when it reaches past the canvas. It is taken
+    /// back after this.
+    OutOfRange { doc: &'a Document },
     BeforeCommit {
         before: &'a Document,
         doc: &'a Document,
@@ -1196,7 +1199,11 @@ impl Session {
             let settled =
                 settle(&mut st.doc, &mut st.selection, &edit, st.global_edit.as_ref(), st.inline_resolved.as_ref(), &|peer, replacement| {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
-                })?;
+                });
+            if matches!(&settled, Err(EngineError::Other(message)) if message == OUT_OF_RANGE) {
+                validate(EditValidation::OutOfRange { doc: &st.doc })?;
+            }
+            let settled = settled?;
             (spread, snapped) = (settled.spread, settled.snapped);
             // Each object is measured once, however many of its points the edit names, and `settle`
             // has measured the selected ones.
@@ -1209,6 +1216,7 @@ impl Session {
                 }
             }
             if !objects_in_range(&st.doc, &Vec::from_iter(edited)) {
+                validate(EditValidation::OutOfRange { doc: &st.doc })?;
                 return Err(out_of_range());
             }
             validate(EditValidation::BeforeCommit {

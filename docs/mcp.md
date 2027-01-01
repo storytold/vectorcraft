@@ -2246,7 +2246,7 @@ A point is a list of exactly two numbers. The optional `center` of `edit.paste`,
 out. An invalid value, such as `[10, 20, 30]` or null, is refused with `` `center` must be [x, y] ``, naming the
 key. A saved step accepts a longer list if its first two entries are numbers and uses those entries as the point.
 If it cannot read a point, it uses the default. `library.use` reads `center` only when placing a graphic or a
-standalone text object. Pasting into text being edited ignores `center`.
+standalone text object. Pasting into text being edited and pasting copied artboards ignore `center`.
 `file.new` refuses a number given for `artboards`, `artboardLayout.columns` or `artboardLayout.rows` that is not a
 whole number from 1 to 1000, such as `2.4`, `0` or `1001`, and opens no document. A null `artboards` keeps the
 default or the preset's count; a null `columns` or `rows` is an error. A `file.new` step replayed from a journal or
@@ -17444,8 +17444,9 @@ Fit to Artwork Bounds and exports of the art use that box. So do `artboard.rearr
 artboard the art moves with), `artboard.convertToArtboards`, `select.allOnArtboard`, `object.transformEach`,
 `object.lock.above` and `object.hide.above`. `edit.copy` and `edit.cut` record the artboard under the center of that
 box as the one the copy comes from, and `edit.pasteInPlace`, `edit.pasteInFront`, `edit.pasteInBack` and
-`edit.pasteOnAllArtboards` keep the copy's offset to it. `edit.paste {center}`, `library.use {center}` and the
-`clipboard.import*` commands center that box on the point, and `library.add` gives a graphic the size of that box.
+`edit.pasteOnAllArtboards` keep the copy's offset to it. `edit.paste {center}` (except for copied artboards),
+`library.use {center}` and the `clipboard.import*` commands center that box on the point, and `library.add` gives a
+graphic the size of that box.
 `clipboard.exportPng`, `clipboard.exportPdf` and the PNG, PDF and EMF that Copy offers other apps are cropped to what
 the objects draw, which also holds brush art and effects. When that reaches past the largest canvas, more than
 1,000,000,000 pt from the origin, they are cropped to the visual bounds, and art outside those is cut off.
@@ -23105,12 +23106,13 @@ objects count the masks these share: `object.pattern.make`, `object.pattern.repl
 measures the type in a shared mask once, and the objects still share the mask.
 
 Placement: `edit.paste {center}` centres the objects on a point (the app passes the view centre), else offsets them
-by `dx`/`dy` (the Paste Offset preference). `edit.paste {center}`, and `library.use {center}` for text and for a graphic
-placed as a copy, use the bounds the objects have once they are pasted: type copied without its wrap object, or without
-the rest of its thread, flows again first, and a path that joins a compound path has no stroke of its own. Pixel-aligned
-art stays on the pixel grid, up to half a point away. Objects that can't be centered there, for example because the
-canvas ends beside the point, are pasted where they fit, and the reply's `warnings` holds
-`The pasted objects could not be centered on the point.`
+by `dx`/`dy` (the Paste Offset preference). Copied artboards and their art ignore `center`, `dx` and `dy`: they go right
+of the last artboard, or are centered on `artboardsAt`. `edit.paste {center}`, and `library.use {center}` for text and
+for a graphic placed as a copy, use the bounds the objects have once they are pasted: type copied without its wrap
+object, or without the rest of its thread, flows again first, and a path that joins a compound path has no stroke of its
+own. Pixel-aligned art stays on the pixel grid, up to half a point away. Objects that can't be centered there, for
+example because the canvas ends beside the point, are pasted where they fit, and the reply's `warnings` holds
+`The pasted objects could not be centered on the point.` Objects too large for the canvas are refused.
 With nothing selected, `edit.pasteInFront` / `edit.pasteInBack` put them
 on top / at the bottom of the current layer. `edit.pasteOnAllArtboards` keeps their offset to the artboard they were
 copied from. `edit.pasteInPlace`, `edit.pasteInFront` and `edit.pasteInBack` take `artboard` (one artboard) or

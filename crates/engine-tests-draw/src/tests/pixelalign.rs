@@ -2175,6 +2175,29 @@ fn a_centered_paste_keeps_pixel_aligned_art_on_the_grid_beside_the_point() {
     assert_eq!(undo_len(&s), steps + 1);
 }
 
+/// Where pixel-aligned art has no room around the point next to the largest coordinate, Paste puts it on the pixel grid at
+/// the nearest place where it fits, though the grid moves its right side to the right there.
+#[test]
+fn a_centered_paste_past_the_largest_coordinate_keeps_pixel_aligned_art_on_the_grid() {
+    let mut s = new_doc();
+    path(&mut s, "M10 20 L40 20 L40 31 L10 31 Z", 1.0);
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let (steps, limit) = (undo_len(&s), s.doc().unwrap().doc.coord_limit());
+    let reply = s.execute("edit.paste", &json!({"center": [limit - 0.1, 150.2]})).unwrap();
+    assert_eq!(reply["warnings"], json!([crate::PASTE_NOT_CENTERED]));
+    let copy = reply["ids"][0].as_u64().unwrap();
+    assert!(aligned(&s, copy));
+    let found = points(&s, copy);
+    let (left, right) = (limit - 30.5, limit - 0.5);
+    let expected = [(left, 144.5), (right, 144.5), (right, 155.5), (left, 155.5)];
+    assert_eq!(found.len(), expected.len());
+    for (a, b) in found.iter().zip(expected) {
+        assert!((a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6, "{found:?}");
+    }
+    assert_eq!(undo_len(&s), steps + 1);
+}
+
 /// An instance of a pixel-aligned symbol on the editing layer of another symbol is part of that
 /// symbol's art, so turning it on leaves the instance and the other symbol's art where they are.
 #[test]

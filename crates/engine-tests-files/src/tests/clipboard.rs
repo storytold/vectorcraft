@@ -2145,6 +2145,54 @@ fn a_paste_with_no_room_to_center_the_objects_leaves_them_where_they_fit() {
     }
 }
 
+/// At the largest coordinate and past it there is no room for the objects around the point. Paste and Libraries are not
+/// refused there: the objects go to the nearest place where they fit, in one undo step, and the reply has a warning.
+#[test]
+fn objects_centered_past_the_largest_coordinate_go_where_they_fit() {
+    let mut s = session();
+    let r = rect(&mut s, 0.0, 0.0, 40.0, 20.0);
+    copy(&mut s, &[r]);
+    let item = s.execute("library.add", &json!({"kind": "graphic"})).unwrap()["id"].clone();
+    let limit = doc(&s).coord_limit();
+    for (center, fits) in [
+        ([limit, 150.0], [limit - 20.0, 150.0]),
+        ([150.0, 5.0 - limit], [150.0, 10.0 - limit]),
+        ([-limit, limit], [20.0 - limit, limit - 10.0]),
+        // So far out that the size of the objects is less than the rounding of a coordinate.
+        ([1e300, -1e300], [limit - 20.0, 10.0 - limit]),
+    ] {
+        for (command, params) in
+            [("edit.paste", json!({"center": center})), ("library.use", json!({"kind": "graphic", "item": item, "center": center}))]
+        {
+            let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+            let reply = s.execute(command, &params).unwrap();
+            assert_eq!(reply["warnings"], json!([crate::PASTE_NOT_CENTERED]), "{command} {center:?}");
+            let b = doc(&s).bounds_of(&ids_of(&reply), false).unwrap();
+            assert!((b.width() - 40.0).abs() < 1e-6 && (b.height() - 20.0).abs() < 1e-6, "{command} {center:?}: {b:?}");
+            assert!((b.center() - Point::new(fits[0], fits[1])).hypot() < 0.01, "{command} {center:?}: {b:?}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{command} {center:?}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, before, "{command} {center:?}");
+        }
+    }
+}
+
+/// Objects wider than the canvas, copied from an infinite canvas, fit nowhere on it. Their paste is refused, and the
+/// document stays as it was.
+#[test]
+fn a_centered_paste_of_objects_wider_than_the_canvas_is_refused() {
+    let mut s = session();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "canvas": "infinite"})).unwrap();
+    let wide = rect(&mut s, -1.5 * crate::MAX_COORD, 0.0, 3.0 * crate::MAX_COORD, 20.0);
+    copy(&mut s, &[wide]);
+    new_doc(&mut s);
+    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let e = s.execute("edit.paste", &json!({"center": [200, 150]})).unwrap_err().to_string();
+    assert!(e.contains("exceed the canvas"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
 /// Auto Size type copied without the object it wraps around fills its lines once it is pasted, and its frame gets
 /// shorter. Paste and Libraries center the frame that it has then, each in one undo step.
 #[test]
