@@ -12730,6 +12730,67 @@ fn anchors_in_baked_brush_art_use_the_reach_budget() {
     }
 }
 
+/// A line at `y` with the brush `Stamps`.
+fn stamped_line(y: f64) -> Node {
+    let path = shapes::line(Point::new(100.0, y), Point::new(140.0, y));
+    let mut n = Node::path(NodeId(1), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    n.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+    n
+}
+
+/// Stores the Art brush `Stamps` of a square with 50 copies, each 1 pt to the right of the one before.
+fn store_stamps(d: &mut Document) {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+    let art = ArtBrush { art: copied_square(0, 50), ..Default::default() };
+    vectorcraft_brush::store(d, &[Brush { name: "Stamps".into(), kind: BrushKind::Art(art) }]);
+}
+
+/// The strokes whose reach is measured share a limit on what the effects in their brush art make, apart
+/// from that of the strokes written. One that no longer fits can reach anywhere, and one measured again
+/// takes nothing more.
+#[test]
+fn measuring_the_reach_of_many_strokes_makes_no_more_than_the_limit() {
+    let mut d = doc_with(copied_square(900, 1));
+    store_stamps(&mut d);
+    let (boxes, brushes) = (d.symbol_boxes(), vectorcraft_brush::BrushLookup::default());
+    let before = made::LIMIT.replace(80);
+    let baker = BrushArtBaker::default();
+    let lost = art_left_out();
+    let measured = [200.0, 220.0, 200.0].map(|y| baker.reach(&boxes, &brushes, &stamped_line(y)));
+    let baked = baker.bake(&d, vec![copied_square(0, 50)])[0].count();
+    let culling = BrushArtBaker::default();
+    let past_paths = [200.0, 220.0, 200.0].map(|y| culling.reach_past_paths(&boxes, &brushes, &stamped_line(y)));
+    let lost = art_left_out() - lost;
+    made::LIMIT.set(before);
+    assert!((measured[0] - 50.0).abs() < 1.0, "the last copy is 50 pt past the line: {measured:?}");
+    assert_eq!(measured, [measured[0], vectorcraft_doc::MAX_COORD, measured[0]]);
+    assert!((past_paths[0] - 50.0).abs() < 1.5, "the last copy is 50 pt past the path: {past_paths:?}");
+    assert_eq!(past_paths, [past_paths[0], UNMEASURED_REACH, past_paths[0]]);
+    assert!(baked > 50, "measuring takes nothing from what is written: {baked}");
+    assert_eq!(lost, 0, "measuring leaves nothing out");
+}
+
+/// Brush art is looked for in a symbol that shows itself, in its own art or through another symbol, as in
+/// any other: one without a brush adds no reach, and a brush is found from each symbol that shows it.
+#[test]
+fn live_brush_art_is_looked_for_in_symbols_that_show_themselves() {
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let mut d = doc_with(copied_square(900, 1));
+    store_stamps(&mut d);
+    let group = |members: Vec<Node>| Node::group(NodeId(2), members.into_iter().map(Arc::new).collect());
+    let show = |name: &str| instance(3, name, Affine::IDENTITY);
+    add_symbol(&mut d, "Loop", group(vec![copied_square(0, 1), show("Loop")]));
+    add_symbol(&mut d, "There", group(vec![copied_square(0, 1), show("Back")]));
+    add_symbol(&mut d, "Back", group(vec![copied_square(0, 1), show("There")]));
+    add_symbol(&mut d, "Brushed", group(vec![stamped_line(200.0), show("Through")]));
+    add_symbol(&mut d, "Through", group(vec![copied_square(0, 1), show("Brushed")]));
+    let boxes = d.symbol_boxes();
+    let names = ["Loop", "There", "Back", "Through", "Brushed"];
+    let found = names.map(|name| draws_live_brush_art(&boxes, &brushes, &show(name)));
+    assert_eq!(found, [false, false, false, true, true], "{names:?}");
+    assert_eq!(BrushArtBaker::default().reach(&boxes, &brushes, &show("Loop")), 0.0);
+}
+
 /// Measuring brush art leaves the count of the blends whose steps were left out as it was, and baking it
 /// adds to it.
 #[test]
@@ -12743,6 +12804,28 @@ fn measuring_brush_art_counts_no_lost_blend_steps() {
     assert_eq!(blend_steps_left_out(), before);
     with_repeater_allowance(0, || baker.bake(&d, pieces()));
     assert_eq!(blend_steps_left_out(), before + 1);
+}
+
+/// Measuring brush art leaves the allowance for images as it was, also when the art is an image whose colors
+/// are adjusted. Baking the art takes that image from it.
+#[test]
+fn measuring_brush_art_takes_no_image_from_the_allowance() {
+    use crate::render_allowance::{Allowance, with_allowance};
+    use vectorcraft_brush::{Brush, BrushKind, BrushLookup, Scatter};
+
+    let images = adjusted_image_blend();
+    let photo = || images.node(NodeId(830)).unwrap().clone();
+    let mut d = doc_with(copied_square(900, 1));
+    d.images = images.images.clone();
+    let kind = BrushKind::Scatter(Scatter { art: photo(), ..Default::default() });
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Stamps".into(), kind }]);
+    let (baker, symbols, brushes, line) = (BrushArtBaker::default(), d.symbol_boxes(), BrushLookup::default(), stamped_line(200.0));
+    let one = Allowance { images: 1, pixels: 1, refused: false };
+    let left = |work: &dyn Fn()| with_allowance(one, work).1;
+    assert_eq!(left(&|| drop(baker.measure(&d, vec![photo()]))), one, "the art alone");
+    assert_eq!(left(&|| assert!(baker.reach(&symbols, &brushes, &line) < vectorcraft_doc::MAX_COORD)), one, "past the box");
+    assert_eq!(left(&|| assert!(baker.reach_past_paths(&symbols, &brushes, &line) < UNMEASURED_REACH)), one, "past the path");
+    assert_eq!(left(&|| drop(baker.bake(&d, vec![photo()]))), Allowance { images: 0, pixels: 0, refused: false }, "baked");
 }
 
 /// An effect left incomplete in brush art counts once for the warning, in a stamped symbol too, and not when
