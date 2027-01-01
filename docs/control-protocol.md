@@ -399,10 +399,10 @@ together, and an object with another effect there is left out. A dialog opened w
 dialogs included, adds neither the match nor that filter: it sends that index with the `item` and `aligned` its
 caller gave. When `item` is omitted and a row is active, it edits the effect in that row instead, and its match in
 each other object's equal row, else in its row at the same index (`aligned: true` and `itemFallback: true`), whatever
-`aligned` its caller gave. Apply SVG Filter, which `effect: "svg.filter"` opens, is the exception: it reads no
-`aligned` and keeps no row, and its OK runs `svgFilter.apply` on the selection with the filter's name. Opened with
-`index`, it also sends that index and the `item` its caller gave; with no `item`, `svgFilter.apply` reads the active
-row at OK. Opened without `index`, it sends the name alone, so a given `item` is not used.
+`aligned` its caller gave. Apply SVG Filter, which `effect: "svg.filter"` opens, is the exception: it keeps no row,
+and its OK runs `svgFilter.apply` on the selection with the filter's name. Opened with `index`, it also sends that
+index and the `item` and `aligned` its caller gave; with no `item`, `svgFilter.apply` reads the active row at OK.
+Opened without `index`, it sends the name alone, so a given `item` or `aligned` is not used.
 The Transform effect's dialog (`effect.dialog {effect: "distort.transform"}`) has Transform Each's controls: sliders
 for `scaleH`, `scaleV` (%) and `moveH`, `moveV` (pt), an angle dial for `rotate`, then `copies`, `stackOrder`
 (`"below"` or `"above"`, default `"below"`; omitting `stackOrder` behaves like `"below"` except on a brushed stroke,
