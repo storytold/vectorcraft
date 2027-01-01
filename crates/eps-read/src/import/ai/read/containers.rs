@@ -8,8 +8,8 @@ use super::ops::{
 };
 use super::profile::{Foreign, ForeignColors};
 use super::types::{
-    AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_TAGS, PartState, PathsMasks, PendingEnvelope, PluginEnded,
-    SetFor, UNSET_BLACK, WrapPlaces, default_black, settle_black,
+    AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_TAGS, Missing, MissingIn, PLACED_FILES, PartState,
+    PathsMasks, PendingEnvelope, PluginEnded, SetFor, UNSET_BLACK, WrapPlaces, default_black, settle_black,
 };
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, ColorMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl,
@@ -29,6 +29,9 @@ use vectorcraft_doc::{
 
 /// The effects of the paths of a compound path that ends, by path ([`Reader::without_nested_compounds`]).
 type NestedPathEffects = HashMap<NodeId, NestedPathEffect>;
+
+/// [`Reader::skipped`] and [`Reader::left_out`], and [`Reader::missing`], when a container opened.
+type Counts = ((usize, usize), Missing);
 
 #[derive(Clone, Default)]
 struct NestedPathEffect {
@@ -170,6 +173,7 @@ impl<'a> Reader<'a> {
             mask_owner_left_out: false,
             skipped: self.skipped,
             left_out: self.left_out,
+            missing: self.missing,
             notes: Vec::new(),
             state: None,
             drawn_envelope: None,
@@ -287,10 +291,12 @@ impl<'a> Reader<'a> {
             mut unread,
             skipped,
             left_out,
+            missing,
             pending_unread_fill,
             pending_unread_stroke,
             ..
         } = f;
+        let counts = ((skipped, left_out), missing);
         if matches!(kind, Kind::Clip) {
             self.restore_colors(&gs, pending_unread_fill, pending_unread_stroke);
         }
@@ -300,7 +306,7 @@ impl<'a> Reader<'a> {
         if holds_lifted && matches!(kind, Kind::Group | Kind::Clip) {
             self.note_lifted_wraps(&kids, &clips, !gs.hidden);
         }
-        if matches!(kind, Kind::Wrap) && self.end_wraparound(&mut kids, &clips, (&mut unread, (skipped, left_out)), &gs, opened_hidden || hidden)? {
+        if matches!(kind, Kind::Wrap) && self.end_wraparound(&mut kids, &clips, (&mut unread, counts), &gs, opened_hidden || hidden)? {
             return Ok(());
         }
         if self.is_type_part(&kind, &kids, &clips) {
@@ -374,7 +380,7 @@ impl<'a> Reader<'a> {
         if compound_members {
             self.compound_groups.insert(node.id);
         }
-        self.note_partly_read(&node, (skipped, left_out), type_clip);
+        self.note_partly_read(&node, counts, type_clip);
         self.unread_in(&node, unread);
         self.add(node, opened_hidden || hidden)?;
         if let Some(p) = painted {
@@ -416,26 +422,140 @@ impl<'a> Reader<'a> {
     pub(super) fn count_open_image(&mut self) {
         let Some(open) = self.raster.as_mut().filter(|r| r.unread() && !r.counted) else { return };
         open.counted = true;
-        let counts = usize::from(!open.hidden);
+        let (counts, copy) = (usize::from(!open.hidden), open.on_hidden_lines);
         self.skipped += counts;
         self.left_out += counts;
+        if self.reads_copies(copy) {
+            self.missing.objects += counts;
+        }
     }
 
-    /// Note the group `node` that ends in [`Self::partly_read`] when it is one: [`Self::skipped`] and
-    /// [`Self::left_out`] were `counts` when it opened, and the type `type_clip` clips it once its slot
-    /// is filled ([`Self::type_clips`]). What is in a hidden group doesn't count for the groups around it.
-    fn note_partly_read(&mut self, node: &Node, counts: (usize, usize), type_clip: Option<NodeId>) {
+    /// Note the group `node` that ends in [`Self::partly_read`] when it is one, and what it lacks
+    /// ([`Self::note_missing_in`]): [`Self::skipped`] and [`Self::left_out`], and [`Self::missing`], were
+    /// `counts` and `missing` when it opened, and the type `type_clip` clips it once its slot is filled
+    /// ([`Self::type_clips`]). What is in a hidden group doesn't count for the groups around it.
+    fn note_partly_read(&mut self, node: &Node, (counts, missing): Counts, type_clip: Option<NodeId>) {
         if let Some(slot) = type_clip {
             self.type_clips.insert(node.id, slot);
         }
         self.count_open_image();
         // A placed file that nothing ended in the group is noted only later, and is in it too.
-        if self.skipped > counts.0 || self.place.is_some() || type_clip.is_some() {
+        let open = self.place.as_ref().map(|p| p.hidden);
+        if let Some(hidden) = open {
+            self.miss_object(hidden);
+        }
+        if self.skipped > counts.0 || open.is_some() || type_clip.is_some() {
             self.partly_read.insert(node.id);
         }
         if !node.visible && !self.in_compound() {
             (self.skipped, self.left_out) = counts;
         }
+        self.note_missing_in(node.id, node.visible, missing);
+    }
+
+    /// Note in [`Self::missing_in`] what object `id` lacks: what [`Self::missing`] has counted since the object opened,
+    /// when it was `before`. It doesn't count for the objects around one that is hidden (not `visible`).
+    pub(super) fn note_missing_in(&mut self, id: NodeId, visible: bool, before: Missing) {
+        let missing = self.missing.without(before);
+        if missing.is_none() {
+            return;
+        }
+        let counted = visible || self.in_compound();
+        if !counted {
+            self.missing = before;
+        }
+        self.missing_in.insert(id, MissingIn { missing, counted });
+    }
+
+    /// Are the objects here, on `%_` lines (`hidden`) or not, copies of what the file draws elsewhere? Those on such lines
+    /// are, and so is what a dictionary holds, as the contents of an envelope. The art of an opacity mask isn't.
+    pub(super) fn reads_copies(&self, hidden: bool) -> bool {
+        (hidden || self.in_dictionary()) && !self.in_mask()
+    }
+
+    /// Count a copy ([`Self::reads_copies`]) that isn't read and has nothing in its place, in [`Self::missing`].
+    pub(super) fn miss_object(&mut self, hidden: bool) {
+        if self.reads_copies(hidden) {
+            self.missing.objects += self.state_counts();
+        }
+    }
+
+    /// Count something that isn't read, and whose state isn't known, as [`Self::skipped`] and, as a copy
+    /// ([`Self::reads_copies`]), in [`Self::missing`].
+    pub(super) fn skip_whatever_shows(&mut self, hidden: bool) {
+        self.skipped += 1;
+        self.missing.objects += usize::from(self.reads_copies(hidden));
+    }
+
+    /// [`Self::miss_object`], with the style marker that can follow the object its own, not that of the object
+    /// before it ([`Self::ends_unread_copy`]).
+    pub(super) fn leave_out_copy(&mut self, hidden: bool) {
+        self.miss_object(hidden);
+        self.after_unread_object |= self.reads_copies(hidden);
+    }
+
+    /// The object just read, when it is a copy ([`Self::reads_copies`]), has a fill or stroke whose pattern isn't read.
+    pub(super) fn miss_pattern(&mut self, hidden: bool) {
+        self.miss_paints(hidden, true, false);
+    }
+
+    /// The object just read, when it is a copy ([`Self::reads_copies`]), has a fill or stroke whose pattern isn't read
+    /// (`pattern`) or whose gradient the file doesn't define (`gradient`).
+    pub(super) fn miss_paints(&mut self, hidden: bool, pattern: bool, gradient: bool) {
+        if !(pattern || gradient) || !self.reads_copies(hidden) {
+            return;
+        }
+        let Some((id, visible)) = self.last_object().map(|n| (n.id, n.visible)) else { return };
+        let counted = visible || self.in_compound();
+        self.missing.patterns += usize::from(counted && pattern);
+        self.missing.gradients += usize::from(counted && gradient);
+        let of = self.missing_in.entry(id).or_insert(MissingIn { missing: Missing::default(), counted });
+        of.missing.patterns += usize::from(pattern);
+        of.missing.gradients += usize::from(gradient);
+    }
+
+    /// 1 for an object that shows with what it is in, as the state says ([`Self::skip`]), else 0.
+    fn state_counts(&self) -> usize {
+        usize::from(!self.gs.hidden || self.in_compound())
+    }
+
+    /// Is the style marker just read, on `%_` lines too or not (`hidden`), that of an object that isn't read
+    /// ([`Self::leave_out_copy`])? Where it names a style (`styled`) and the object's drawn look is there, that stays,
+    /// and what the two are in doesn't lack the object.
+    pub(super) fn ends_unread_copy(&mut self, styled: bool, hidden: bool) -> bool {
+        if !self.after_unread_object {
+            return false;
+        }
+        let look = self.frames.last().and_then(|f| f.children.last());
+        if styled && look.is_some_and(|look| self.can_be_look(look, hidden)) {
+            self.missing = self.missing.without(Missing { objects: self.state_counts(), ..Missing::default() });
+        }
+        true
+    }
+
+    /// What object `id` lacks no longer counts for what it is in: the object goes, or its style gives that back.
+    pub(super) fn uncount_missing(&mut self, id: NodeId) {
+        if let Some(lacks) = self.missing_in.get_mut(&id).filter(|lacks| lacks.counted) {
+            lacks.counted = false;
+            self.missing = self.missing.without(lacks.missing);
+        }
+    }
+
+    /// Object `id`, on `%_` lines, goes or stays hidden, and its drawn art shows: that has what the object lacks, and the
+    /// page's art doesn't take the object's place.
+    pub(super) fn leave_to_drawn_art(&mut self, id: NodeId) {
+        self.uncount_missing(id);
+        self.hidden_unread.extend(self.unread.take_off(id));
+    }
+
+    /// An image past the limits is on `%_` lines, with the box `boxed` in its place where it shows: the box is the image's
+    /// copy, which goes where its drawn look, or that of an object around it, is there ([`Self::style_marker`]).
+    pub(super) fn note_large_copy(&mut self, boxed: Option<NodeId>) {
+        let Some(id) = boxed else { return self.leave_out_copy(true) };
+        let missing = Missing { objects: 1, ..Missing::default() };
+        self.hidden_ids.insert(id);
+        self.missing.objects += missing.objects;
+        self.missing_in.insert(id, MissingIn { missing, counted: true });
     }
 
     /// Keep the kinds `unread` that weren't read in the container that `node` stands for with it, or as hidden ones where
@@ -1144,7 +1264,7 @@ impl<'a> Reader<'a> {
         &mut self,
         kids: &mut Vec<Node>,
         clips: &[usize],
-        (unread, counts): (&mut Vec<String>, (usize, usize)),
+        (unread, counts): (&mut Vec<String>, Counts),
         gs: &GState,
         hidden: bool,
     ) -> Result<bool, String> {
@@ -4365,11 +4485,11 @@ impl<'a> Reader<'a> {
             return;
         }
         // What it is about isn't known, so it counts whatever the state says shows.
-        self.skipped += 1;
+        self.skip_whatever_shows(hidden);
         let op: String = w.chars().take(24).collect();
         // A pattern definition or an owning mask can be on `%_` lines while still
         // determining visible art. Unknown operators there must remain unread.
-        if (self.gs.hidden && self.pattern.is_none()) || (hidden && self.pattern.is_none() && !self.in_mask()) || !self.shown() {
+        if (self.gs.hidden && self.pattern.is_none()) || (hidden && self.pattern.is_none() && !self.in_mask()) || !self.containers_show() {
             if self.hidden_unread.len() < 16 {
                 self.hidden_unread.insert(format!("`{op}`"));
             }
@@ -4487,12 +4607,18 @@ impl<'a> Reader<'a> {
             mesh_ended,
             skipped,
             left_out,
+            missing,
             state,
             ..
         } = f;
         let Kind::Obj(mut o) = kind else { return Ok(()) };
         obj::close(&mut o, &mut self.stack, base);
         self.obj_hidden = hidden;
+        let lacks = !self.missing.without(missing).is_none();
+        // What its art lacks matters to what is around it only where the art stays there.
+        if o.ty != LEGACY_TEXT {
+            self.missing = missing;
+        }
         // Art made inside a dictionary (type's paths, a mask's art) isn't kept, and doesn't end what
         // follows the object the dictionary is about: a mesh's or a group's state comes after its mask.
         // The art of text that was never updated is an object of its own ([`Self::legacy_text`]).
@@ -4588,7 +4714,8 @@ impl<'a> Reader<'a> {
                         self.warn(crate::import::ai::envelope::drawn_note(typed));
                     } else {
                         let (depth, start) = (self.frames.len(), self.frames.last().map_or(0, |f| f.start));
-                        self.envelopes.push(PendingEnvelope { obj: *o, before, inner: children, depth, siblings, start, typed, slots });
+                        let whole = !lacks && before.as_ref().is_none_or(|n| !self.missing_in.contains_key(&n.id));
+                        self.envelopes.push(PendingEnvelope { obj: *o, before, inner: children, whole, depth, siblings, start, typed, slots });
                     }
                 }
             }
@@ -4601,15 +4728,17 @@ impl<'a> Reader<'a> {
                 let (children, clips) = self.group_linked_type(children, &clips, self.nesting());
                 self.legacy_text(children, clips, wraps.any())?;
                 self.count_open_image();
-                if self.skipped > skipped
-                    && let Some(id) = self.last_object().map(|n| n.id)
-                {
-                    self.partly_read.insert(id);
+                if let Some((id, visible)) = self.last_object().map(|n| (n.id, n.visible)) {
+                    if self.skipped > skipped {
+                        self.partly_read.insert(id);
+                    }
+                    self.note_missing_in(id, visible, missing);
                 }
             }
             // A dictionary of another type that holds art: left out, but not silently.
             ty if children.iter().any(holds_art) => {
                 self.skipped += 1;
+                self.miss_object(hidden);
                 let ty: String = ty.chars().take(24).collect();
                 let what = super::super::UNKNOWN_PART.replace("{type}", &ty);
                 if !self.definition_art_left_out(&what, hidden) && !hidden && !self.gs.hidden && self.containers_show() {
@@ -4622,7 +4751,10 @@ impl<'a> Reader<'a> {
             }
             // One without art may be about any object, so what isn't read in it counts, as an operator
             // the reader doesn't know does ([`Self::note_unknown`]).
-            _ => return Ok(()),
+            _ => {
+                self.missing.objects += usize::from(lacks && self.reads_copies(hidden));
+                return Ok(());
+            }
         }
         // The art in a hidden object's dictionary has a state of its own, and is hidden with the object.
         if of_an_object && self.gs.hidden && !self.in_compound() {
@@ -4686,11 +4818,11 @@ impl<'a> Reader<'a> {
         true
     }
 
-    /// Note something the data has that isn't read: an error on a layer that shows, left out of a
-    /// layer that doesn't.
+    /// Note something the data has that isn't read: an error where it shows, left out of a layer or a
+    /// group that doesn't ([`Self::containers_show`]).
     pub(super) fn unreadable(&mut self, what: &str, hidden: bool) {
         self.skip();
-        if (!hidden || self.in_mask()) && !self.gs.hidden && self.shown() {
+        if (!hidden || self.in_mask()) && !self.gs.hidden && self.containers_show() {
             if !self.defer_to_mask(what) && !self.mark_unread(what.to_string()) {
                 self.unsupported.insert(what.into());
             }
@@ -4699,11 +4831,12 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// [`Self::unreadable`] for a whole object. In a file read without what isn't read
-    /// ([`Reader::leave_out_unread`]), the transparency and name written after it aren't those of the
-    /// object before it.
+    /// [`Self::unreadable`] for a whole object. The page doesn't draw a copy ([`Self::reads_copies`]) where
+    /// that is. In a file read without what isn't read ([`Reader::leave_out_unread`]), the transparency and
+    /// name written after it aren't those of the object before it.
     pub(super) fn unread_object(&mut self, what: &str, hidden: bool) {
-        self.unreadable(what, hidden);
+        self.unreadable(what, hidden || self.reads_copies(hidden));
+        self.leave_out_copy(hidden);
         if self.leave_out_unread {
             self.after_object = false;
             self.after_unread_object = true;
@@ -4735,6 +4868,16 @@ impl<'a> Reader<'a> {
 
     /// Mark the first object container below the innermost layer.
     pub(super) fn mark_unread(&mut self, what: String) -> bool {
+        // No box stands for this placed file, so the container can't do without the page's art.
+        if what == PLACED_FILES {
+            let start = self.top_start();
+            self.unlinked.extend(start);
+        }
+        self.mark_container(what)
+    }
+
+    /// [`Self::mark_unread`] for an object that has a box in its place ([`Self::unread_box`]).
+    fn mark_container(&mut self, what: String) -> bool {
         let Some(top) = self.top_object() else { return false };
         let Some(frame) = self.frames.get_mut(top).filter(|f| matches!(f.kind, Kind::Group | Kind::Wrap | Kind::Compound | Kind::Clip)) else {
             return false;
@@ -4754,8 +4897,10 @@ impl<'a> Reader<'a> {
             return Ok(None);
         }
         self.skip();
-        if (hidden && !self.in_mask()) || self.gs.hidden || !self.shown() {
+        // The page doesn't draw a copy where that is.
+        if self.reads_copies(hidden) || self.gs.hidden || !self.containers_show() {
             self.hidden_unread.insert(what.into());
+            self.leave_out_copy(hidden);
             return Ok(None);
         }
         // A mask's art isn't an object of the layers: its object, or the file, is what isn't read.
@@ -4776,13 +4921,18 @@ impl<'a> Reader<'a> {
         let node = self.new_node(NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false }, &gs);
         let id = node.id;
         if in_container {
-            self.mark_unread(what.into());
+            self.mark_container(what.into());
         }
         self.add(node, hidden)?;
         if !in_container {
             self.unread.push(id, vec![what.into()]);
         }
         Ok(Some(id))
+    }
+
+    /// Is `n` a box that the page's art is to take the place of ([`Self::unread_box`]), and not in a container?
+    pub(super) fn is_unread_box(&self, n: &Node) -> bool {
+        matches!(n.kind, NodeKind::Path { .. }) && n.appearance.items.is_empty() && self.unread.is_marked(n.id)
     }
 
     /// A symbol instance (`/SymbolInstance`): the symbol its `SymbolRef` names, placed by its
@@ -5043,6 +5193,7 @@ impl<'a> Reader<'a> {
             self.warn(crate::import::ai::blend::DRAWN);
         }
         self.hidden_ids.remove(&id);
+        self.leave_to_drawn_art(id);
         self.set_after_object(false);
         self.group_ended = false;
         true
@@ -5060,6 +5211,13 @@ impl<'a> Reader<'a> {
     /// Is the art being read an opacity mask's? It is on `%_` lines and still shapes what shows.
     pub(super) fn in_mask(&self) -> bool {
         self.frames.iter().any(|f| matches!(f.kind, Kind::Mask))
+    }
+
+    /// Is the art being read in a dictionary in its layer, as the contents of an envelope and an opacity mask's art are?
+    /// That of text that was never updated is where the text is, and doesn't count.
+    pub(super) fn in_dictionary(&self) -> bool {
+        let mut in_layer = self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Layer(_)));
+        in_layer.any(|f| matches!(f.kind, Kind::Obj(_)) && !is_legacy_text(f))
     }
 
     /// May the document have type below the object read next that can wrap around it: type read before it
@@ -5111,19 +5269,23 @@ impl<'a> Reader<'a> {
         // Left as its drawn steps, it counts as in [`Self::skip_if`]; live, only in a compound path,
         // which has no live members.
         let left = usize::from(steps.visible || in_compound);
+        let own_art = edit.id;
         if !matches!(steps.kind, NodeKind::Group { clip: false, .. }) {
             // The steps aren't a group of drawn steps: the blend's own art goes all the same, so
             // its keys and spine aren't drawn over what the file draws.
             self.skipped += left;
             remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
+            self.leave_to_drawn_art(own_art);
             self.unread_blend_ended(true);
             self.warn(crate::import::ai::blend::DRAWN);
             return;
         }
         // The live blend, or its steps, is the last object read, as a group is after its end.
         self.plugin_ended = None;
-        // Type that isn't waited for can't be compared: the drawn steps stay, with theirs.
-        let record = record.filter(|_| !self.blend_art.holds_type(edit) && !self.blend_art.holds_type(steps));
+        // Type that isn't waited for can't be compared: the drawn steps stay, with theirs. So they do where
+        // the blend's own art lacks something, which its steps can lack too.
+        let whole = !self.missing_in.contains_key(&own_art);
+        let record = record.filter(|_| whole && !self.blend_art.holds_type(edit) && !self.blend_art.holds_type(steps));
         let wraps = f.wraps.forget(drawn);
         let mut steps = f.children.remove(drawn);
         let mut edit = remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
@@ -5195,6 +5357,7 @@ impl<'a> Reader<'a> {
                 self.warn(crate::import::ai::blend::DRAWN);
             }
         }
+        self.leave_to_drawn_art(own_art);
         // The blend's own state block follows its record, as a group's follows its end.
         self.look_ended = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
         self.set_after_object(true);
@@ -5280,7 +5443,8 @@ impl<'a> Reader<'a> {
             && matches!(steps.kind, NodeKind::Group { clip: false, .. })
             && waiting.saturating_add(slots.len()) <= MAX_KEY_SLOTS
             && !self.unread.any_in(steps)
-            && !self.unread.any_in(edit);
+            && !self.unread.any_in(edit)
+            && !self.missing_in.contains_key(&edit.id);
         let (edit, drawn) = (edit.id, steps.id);
         if waits
             && let Some(record) = record.take()
@@ -5407,7 +5571,7 @@ impl<'a> Reader<'a> {
             n.extras().mask.as_ref().is_some_and(|m| !m.disabled && (holds_text_slot(&m.art, 0) || masks_with_text_slot(&m.art, 0)))
                 || n.children().into_iter().flatten().any(|c| masked_by_type(c))
         }
-        if self.unread.any_in(drawn) || content.iter().any(|c| self.unread.any_in(c) || masked_by_type(c)) {
+        if !p.whole || self.unread.any_in(drawn) || content.iter().any(|c| self.unread.any_in(c) || masked_by_type(c)) {
             self.warn(crate::import::ai::envelope::DRAWN);
             return;
         }
@@ -5585,6 +5749,7 @@ impl Reader<'_> {
         let Some(drawn) = self.frames.last().and_then(|f| f.children.get(at)) else { return };
         // Type in the opacity masks of the contents isn't laid out with theirs.
         if self.typed_envelopes.len() >= crate::import::ai::envelope::MAX_CHECKED
+            || !p.whole
             || std::iter::once(drawn).chain(&p.before).chain(&p.inner).any(|n| self.unread.any_in(n))
             || p.before.iter().chain(&p.inner).any(|n| masks_with_text_slot(n, 0))
         {

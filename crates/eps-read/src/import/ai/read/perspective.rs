@@ -369,6 +369,7 @@ impl Reader<'_> {
         }
         super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
         self.hidden_ids.remove(&id);
+        self.leave_to_drawn_art(id);
     }
 
     /// Give the document its grid, and the groups whose objects share a plane that plane.

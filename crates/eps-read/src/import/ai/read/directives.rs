@@ -10,7 +10,7 @@ use super::profile::Foreign;
 use super::raster::{end_hex, push_hex};
 use super::types::{
     APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK,
-    MAX_SUBREADERS, MAX_SYMBOLS, PatternHead, Place, Raster, SKIPPED, STYLES_PAST_LIMIT, SymbolHead, VERSIONED_UNENDED,
+    MAX_SUBREADERS, MAX_SYMBOLS, PLACED_FILES, PatternHead, Place, Raster, SKIPPED, STYLES_PAST_LIMIT, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
 use crate::import::ai::envelope::show_members;
@@ -251,7 +251,7 @@ impl<'a> Reader<'a> {
             // An `XG` outside a raster object names no image in it.
             self.image_link = None;
             self.count_open_image();
-            let next = Raster { hidden: self.gs.hidden && !self.in_compound(), ..Raster::default() };
+            let next = Raster { hidden: self.gs.hidden && !self.in_compound(), on_hidden_lines: hidden, ..Raster::default() };
             self.images_incomplete |= self.raster.replace(next).is_some();
         } else if line.starts_with("AI5_EndRaster") {
             // A file `XG` named in this raster object is no later one's.
@@ -273,16 +273,16 @@ impl<'a> Reader<'a> {
             }
         } else if line.starts_with("AI5_BeginPlace") {
             // One that is still open (no `~` ended it) isn't read.
-            let unseen = hidden || self.gs.hidden || !self.shown();
+            let unseen = hidden || self.gs.hidden || !self.containers_show();
             if let Some(open) = self.place.replace(Place { hidden: unseen, ..Place::default() }) {
                 // The state is the next file's by now, so this one counts whether or not it was hidden.
-                self.skipped += 1;
-                self.unreadable("placed files", open.hidden);
+                self.skip_whatever_shows(open.hidden);
+                self.unreadable(PLACED_FILES, open.hidden);
             }
         } else if line.starts_with("AI5_EndPlace") {
-            // One that `~` didn't end isn't read.
+            // No `~` ended it: its preview, or a box in its place, stands for it.
             if let Some(p) = self.place.as_mut() {
-                p.named = false;
+                p.unterminated = true;
                 self.end_place(hidden)?;
             }
         } else if m == "BeginPlacedRelativePath" {
