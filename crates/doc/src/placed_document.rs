@@ -1201,7 +1201,8 @@ fn file_try(p: &PlacedDocument) -> FileTry {
 }
 
 /// The output being made on this thread ([`OutputReads`]).
-struct OutputTries {
+#[derive(Clone)]
+pub(crate) struct OutputTries {
     /// [`output_reads`].
     number: u64,
     /// The files that could not be read again for it, up to [`MAX_UNREADABLE`].
@@ -1254,6 +1255,16 @@ impl Drop for OutputReads {
 /// [`OutputReads`].
 pub fn output_reads() -> Option<u64> {
     OUTPUT.with_borrow(|output| output.as_ref().map(|output| output.number))
+}
+
+/// The output tries of this thread ([`OutputReads`]), for [`crate::depth::with_deep_stack`].
+pub(crate) fn output_tries() -> Option<OutputTries> {
+    OUTPUT.with_borrow(|output| output.clone())
+}
+
+/// Sets the output tries of this thread ([`output_tries`]).
+pub(crate) fn set_output_tries(tries: Option<OutputTries>) {
+    OUTPUT.set(tries);
 }
 
 thread_local! {

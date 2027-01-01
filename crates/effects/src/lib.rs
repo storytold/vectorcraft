@@ -39,6 +39,7 @@ pub mod addons;
 mod adjust;
 mod bake;
 mod brush_box;
+pub mod carry;
 mod choices;
 mod clip;
 pub mod contour;

@@ -283,10 +283,38 @@ thread_local! {
 const MAX_LOST_BLENDS: usize = 1 << 16;
 
 /// How many blends were baked key by key, and the ids of the last [`MAX_LOST_BLENDS`] of them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct LostBlends {
     count: u64,
     latest: VecDeque<NodeId>,
+}
+
+/// What the bakes on this thread have left out so far, as [`group_effects_left_out`], [`art_left_out`]
+/// and [`blends_left_out_since`] count it, for [`crate::carry`].
+#[derive(Clone)]
+pub(crate) struct LeftOutCounts {
+    group_effects: u64,
+    group_effects_kept: u64,
+    art: u64,
+    blends: LostBlends,
+}
+
+/// This thread's [`LeftOutCounts`].
+pub(crate) fn left_out_counts() -> LeftOutCounts {
+    LeftOutCounts {
+        group_effects: GROUP_EFFECTS_LOST.get(),
+        group_effects_kept: GROUP_EFFECTS_KEPT.get(),
+        art: ART_LOST.get(),
+        blends: BLEND_STEPS_LOST.with_borrow(|lost| lost.clone()),
+    }
+}
+
+/// Puts `counts` on this thread.
+pub(crate) fn set_left_out_counts(counts: &LeftOutCounts) {
+    GROUP_EFFECTS_LOST.set(counts.group_effects);
+    GROUP_EFFECTS_KEPT.set(counts.group_effects_kept);
+    ART_LOST.set(counts.art);
+    BLEND_STEPS_LOST.replace(counts.blends.clone());
 }
 
 /// Keeps losses from a blend attempt separate so discarded steps cannot evict earlier reports.

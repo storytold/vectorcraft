@@ -3809,6 +3809,11 @@ pub fn flatten_raster_effects_for_print(doc: &Document, set: &vectorcraft_pdf::P
 pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vectorcraft_pdf::PrintSettings>) -> (Option<Document>, LostImages) {
     #[cfg(test)]
     FLATTENED.with(|n| n.set(n.get() + 1));
+    on_deep_stack(|| flatten_raster_effects_here(doc, print))
+}
+
+/// [`flatten_raster_effects_noting`] on this thread ([`on_deep_stack`]).
+fn flatten_raster_effects_here(doc: &Document, print: Option<&vectorcraft_pdf::PrintSettings>) -> (Option<Document>, LostImages) {
     let mut report = FlattenReport::new(Which::All, doc);
     if let Some(set) = print.filter(|set| set.output.mode.separates()) {
         report.spot_plates = vectorcraft_pdf::print_inks(doc, set).0.into_iter().filter(|ink| ink.spot).map(|ink| ink.name).collect();
@@ -3849,10 +3854,59 @@ pub(super) fn flatten_raster_effects_in_rgb_unclipped(doc: &Document) -> (Option
 }
 
 fn flatten_in_rgb(doc: &Document, clips: bool) -> (Option<Document>, LostImages) {
-    let mut report = FlattenReport::new(Which::All, doc);
-    (report.stored.inks, report.live_raster.inks) = (false, false);
-    (report.clips, report.live_raster.clips) = (clips, clips);
-    flatten_noting(doc, &mut report)
+    on_deep_stack(|| {
+        let mut report = FlattenReport::new(Which::All, doc);
+        (report.stored.inks, report.live_raster.inks) = (false, false);
+        (report.clips, report.live_raster.clips) = (clips, clips);
+        flatten_noting(doc, &mut report)
+    })
+}
+
+/// What the engine and the crates below it count on a thread for the warnings and output of an export,
+/// carried to the thread that [`on_deep_stack`] runs the export on, and read back when it ends.
+#[derive(Clone)]
+struct Carried {
+    effects: vectorcraft_render::effects::carry::Carried,
+    render: vectorcraft_render::carry::Carried,
+    brush: vectorcraft_brush::Carried,
+    held: super::fileio::HiddenArtwork,
+    output_files: Option<super::links::OutputFiles>,
+}
+
+impl Carried {
+    /// The counts of this thread.
+    fn here() -> Self {
+        Self {
+            effects: vectorcraft_render::effects::carry::carried(),
+            render: vectorcraft_render::carry::carried(),
+            brush: vectorcraft_brush::carried(),
+            held: hidden::held_artwork(),
+            output_files: super::links::captured_output_files(),
+        }
+    }
+
+    /// Puts these counts on this thread.
+    fn set(&self) {
+        self.effects.set();
+        self.render.set();
+        self.brush.set();
+        hidden::set_held_artwork(self.held);
+        super::links::set_captured_output_files(self.output_files.clone());
+    }
+}
+
+/// [`vectorcraft_doc::depth::with_deep_stack`] for the work of an export, whose recursion needs the room of
+/// that thread. The counts and scopes of this thread that the work reads or notes (the engine's and those of
+/// the crates below it, and the document's own, which `with_deep_stack` carries) are put on that thread, and
+/// what the work leaves on it is put back here when it ends, so the warnings the export gives are the same.
+fn on_deep_stack<T: Send>(work: impl Fn() -> T + Sync) -> T {
+    let inherited = Carried::here();
+    let (done, ended) = vectorcraft_doc::depth::with_deep_stack(|| {
+        inherited.set();
+        (work(), Carried::here())
+    });
+    ended.set();
+    done
 }
 
 /// [`flatten`], with the images that failed to decode in the effects it drew and those that lose a
@@ -3884,9 +3938,11 @@ pub(in crate::cmd) type BlendLosses = std::collections::BTreeMap<String, Arc<Vec
 /// them an SVG filter (Effect › SVG Filters) also makes its object an image. Reports the images that
 /// failed to decode in the effects, and those that lose a blend mode.
 pub(in crate::cmd) fn flatten_pixel_effects_for(doc: &Document, filters: bool) -> (Option<Document>, LostImages, BlendLosses) {
-    let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
-    let (flat, lost) = flatten_noting(doc, &mut report);
-    (flat, lost, report.blends_lost)
+    on_deep_stack(|| {
+        let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
+        let (flat, lost) = flatten_noting(doc, &mut report);
+        (flat, lost, report.blends_lost)
+    })
 }
 
 /// What [`flatten_svg_link_effects`] makes of a document: what [`flatten_pixel_effects_for`] does, with
@@ -3896,10 +3952,12 @@ pub(super) type FlattenedLinks = (Option<Document>, Option<report::SvgPreviews>,
 /// [`flatten_pixel_effects_for`] for SVG Images: Link, which still uses saved pixels when effects
 /// turn artwork into generated images: with those previews.
 pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> FlattenedLinks {
-    let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
-    report.track_svg_previews(doc);
-    let (flat, lost) = flatten_noting(doc, &mut report);
-    (flat, report.svg_previews, lost, report.blends_lost)
+    on_deep_stack(|| {
+        let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
+        report.track_svg_previews(doc);
+        let (flat, lost) = flatten_noting(doc, &mut report);
+        (flat, report.svg_previews, lost, report.blends_lost)
+    })
 }
 
 /// Whether the symbols or pattern tiles of `doc` hold raster effects that `which` turns into images
@@ -4049,10 +4107,12 @@ pub fn export_pdf_with_report(
 ) -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
     use super::fileio::HiddenArtwork;
 
-    let (mut r, lost) = export_pdf_noting(doc, opts)?;
-    let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
-    lost.note_unturned(doc, Some(&vectorcraft_pdf::page_art_areas(doc, opts)?), hidden, false, &mut r.warnings);
-    Ok(r)
+    on_deep_stack(|| -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
+        let (mut r, lost) = export_pdf_noting_here(doc, opts)?;
+        let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
+        lost.note_unturned(doc, Some(&vectorcraft_pdf::page_art_areas(doc, opts)?), hidden, false, &mut r.warnings);
+        Ok(r)
+    })
 }
 
 /// The hidden objects that a PDF of `doc` with `opts` holds.
@@ -4144,6 +4204,14 @@ pub(super) fn export_pdf_noting(
     doc: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
+    on_deep_stack(|| export_pdf_noting_here(doc, opts))
+}
+
+/// [`export_pdf_noting`] on this thread ([`on_deep_stack`]).
+fn export_pdf_noting_here(
+    doc: &Document,
+    opts: &vectorcraft_pdf::PdfOptions,
+) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
     let _layouts = vectorcraft_text::OutputLayouts::begin();
     // Flattening and the writer both mount the placed files.
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
@@ -4182,6 +4250,20 @@ pub(super) fn export_pdf_noting(
 
 #[cfg(test)]
 mod tests {
+    /// The brush counts an export makes on the thread it runs on are counted on the thread that started it,
+    /// and the work starts with the counts that thread had.
+    #[test]
+    fn an_export_on_a_deep_stack_counts_its_cuts_on_the_thread_that_started_it() {
+        use vectorcraft_brush::{restore_strokes_cut, strokes_cut};
+
+        restore_strokes_cut(3);
+        super::on_deep_stack(|| {
+            assert_eq!(strokes_cut(), 3, "the work starts with the count of the thread that asked for it");
+            restore_strokes_cut(4);
+        });
+        assert_eq!(strokes_cut(), 4);
+    }
+
     #[test]
     fn finishing_clipping_parts_keeps_nested_masks_shared() {
         use std::sync::Arc;

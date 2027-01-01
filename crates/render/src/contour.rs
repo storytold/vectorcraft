@@ -345,6 +345,16 @@ pub fn contour_reductions() -> usize {
     COUNTED.get().reduced
 }
 
+/// The contour counts of this thread, for [`crate::carry`].
+pub(crate) fn counted_contours() -> ContourCounts {
+    COUNTED.get()
+}
+
+/// Sets the contour counts of this thread ([`counted_contours`]).
+pub(crate) fn set_counted_contours(counts: ContourCounts) {
+    COUNTED.set(counts);
+}
+
 impl FrameStats {
     /// The contour gradients counted so far.
     pub(crate) fn contours(&self) -> ContourCounts {
