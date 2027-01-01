@@ -2,7 +2,7 @@
 //! ([`crate::rich_black_on_screen`]).
 
 use vectorcraft_doc::process_setting::Setter;
-use vectorcraft_doc::{ColorMode, PatternDef};
+use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, PatternDef, cmyk::Inks};
 
 use super::*;
 
@@ -53,6 +53,41 @@ fn previews_show_pure_black_as_the_canvas_does() {
                 assert_eq!(preview.pixel(20, 20), canvas, "{what}, {mode:?}, rich {rich}");
             }
         }
+    }
+}
+
+/// A CMYK pattern swatch shows rich black for vector art and the ink color for a CMYK image.
+#[test]
+fn a_cmyk_pattern_swatch_shows_rich_black_only_for_vector_art() {
+    if !in_own_process("tests::black_on_screen::a_cmyk_pattern_swatch_shows_rich_black_only_for_vector_art") {
+        return;
+    }
+    let mut d = Document::new_with_mode(40.0, 20.0, ColorMode::Cmyk);
+    let vector = rect_node(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let inks = Inks::new(20, 20, [0, 0, 0, 255].repeat(400)).unwrap();
+    d.images.insert("Black".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+    let image = Node::new(
+        d.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "Black".into(),
+            width: 20,
+            height: 20,
+            xf: Affine::translate((20.0, 0.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    let mut def = PatternDef::new("Black", vec![Arc::new(vector), Arc::new(image)]);
+    def.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+    d.patterns.push(def);
+    let [r, g, b] = crate::ink::display_inks([0.0, 0.0, 0.0, 1.0]).map(|v| (v * 255.0).round() as u8);
+    let ink = [r, g, b, 255];
+    let setter = Setter::unique();
+    for (rich, vector) in [(false, ink), (true, [0, 0, 0, 255])] {
+        set_rich_black_on_screen_by(rich, setter);
+        let swatch = render_pattern_swatch(&d, "Black", 40).unwrap();
+        assert_eq!([swatch.pixel(10, 20), swatch.pixel(30, 20)], [vector, ink], "rich {rich}");
     }
 }
 

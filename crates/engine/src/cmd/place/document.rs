@@ -1270,8 +1270,9 @@ fn with_preview(blob: &ImageBlob, preview: Arc<Vec<u8>>) -> ImageBlob {
 /// there already (`shown`, [`own_key`]), it takes the place of what is stored under the key. A file
 /// stored without a preview, for want of memory ([`NO_PREVIEW_INKS`]), takes the one `s` has. So does a
 /// file whose preview shows other color settings than the active ones or another pure black than that of
-/// `s` ([`preview_black`]), and one that links to files, when the preview of `s` shows the active settings
-/// and every linked file, and every object showing the key links to the same folder as `s`.
+/// `s` ([`preview_black`]), and one that links to files, when the preview of `s` shows the active settings,
+/// the black of the screen now and every linked file, and every object showing the key links to the same
+/// folder as `s`.
 pub(crate) fn store(d: &mut Document, s: &Source, (key, shown): (&str, bool)) {
     let active = cms::active();
     if key != s.key
@@ -1292,7 +1293,7 @@ pub(crate) fn store(d: &mut Document, s: &Source, (key, shown): (&str, bool)) {
     let Some(new) = s.blob.proxy.as_ref().filter(|_| s.whole_preview) else { return };
     let shows_other = || preview_black(old) != preview_black(new) || preview_shows(key, old, &active) == Some(false);
     let outdated = if s.links { old != new } else { shows_other() };
-    if !outdated || preview_shows(key, new, &active) != Some(true) {
+    if !outdated || preview_shows(key, new, &active) != Some(true) || preview_black(new) != Some(vectorcraft_render::rich_black_on_screen()) {
         return;
     }
     let mut other_folder = false;

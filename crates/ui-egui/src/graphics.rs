@@ -138,6 +138,8 @@ pub(crate) fn scaled_doc_image(
     Some(art_region(&doc, craft_geom::Rect::new(0.0, 0.0, w, h), scale.max(0.1)))
 }
 
+/// Draws `region` of `doc` at `scale` on a transparent background for the marks of a printed sheet.
+/// Pure CMYK black uses the color of its ink regardless of Appearance of Black › On Screen.
 pub(crate) fn transparent_region(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, scale: f64) -> egui::ColorImage {
     render_region(doc, region, scale, &vectorcraft_render::RenderOptions { background: None, ..Default::default() })
 }

@@ -800,8 +800,9 @@ fn stored_preview(s: &Session, key: &str) -> std::sync::Arc<Vec<u8>> {
 }
 
 /// The preview of a placed file shows pure CMYK black as the canvas does. After Appearance of Black › On Screen
-/// changes, a save stores a new one, also of an opened document, and so does placing the file again. A save under
-/// rich black also replaces a preview without a record of its black when the placed file has been read.
+/// changes, a save stores a new one, also of an opened document, and so does placing the file again, unless the
+/// file was read under the previous choice. A save under rich black also replaces a preview without a record of
+/// its black while a read of the file is kept. It keeps the preview of a file that is missing.
 #[test]
 fn the_preview_of_a_placed_file_follows_the_black_on_screen() {
     if !crate::tests::in_own_process("tests::placed_document::the_preview_of_a_placed_file_follows_the_black_on_screen") {
@@ -833,6 +834,13 @@ fn the_preview_of_a_placed_file_follows_the_black_on_screen() {
     let rich = own(&s);
     assert!(shows(&rich, [0; 3]), "RGB black by default");
     assert!(stored_preview(&s, &key) == rich);
+    choose(&mut s, "accurate");
+    let params = json!({"path": card, "at": [200, 150]});
+    let read = s.prepare_place(&params).unwrap().read().unwrap();
+    choose(&mut s, "rich");
+    s.place_read(read).unwrap();
+    assert!(own(&s) == rich, "the background read keeps the preview that matches the screen");
+
     choose(&mut s, "accurate");
     let accurate = stored_preview(&s, &key);
     assert!(shows(&accurate, gray), "a save stores the ink's color");
@@ -866,6 +874,18 @@ fn the_preview_of_a_placed_file_follows_the_black_on_screen() {
     let doc = std::sync::Arc::make_mut(&mut unread.doc_mut().unwrap().doc);
     place_from(doc, std::slice::from_ref(&unread_key), &blob, &["unread"]);
     assert!(stored_preview(&unread, &unread_key) == unrecorded, "rich black keeps the preview when only the bytes are at hand");
+
+    let missing_key = "missing-placed-black".to_owned();
+    let tagged = vectorcraft_render::placed_document::with_black(unrecorded.to_vec(), false);
+    let mut blob = vectorcraft_doc::ImageBlob::new("image/png", tagged);
+    blob.proxy = Some(blob.bytes.clone());
+    let doc = std::sync::Arc::make_mut(&mut unread.doc_mut().unwrap().doc);
+    place_from(doc, std::slice::from_ref(&missing_key), &blob, &["missing"]);
+    let missing = dir.file("missing.vectorcraft");
+    save(&mut unread, &missing);
+    let saved = vectorcraft_format::load(&std::fs::read(&missing).unwrap()).unwrap();
+    let preview = vectorcraft_doc::placed_document::saved_preview(&saved.images[&missing_key]).unwrap();
+    assert!(*preview == blob.bytes, "saving keeps the missing file's preview with its black record");
 
     place(&mut older, &card);
     assert!(own(&older) == rich, "placing the file replaces it");
