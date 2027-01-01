@@ -34,7 +34,7 @@ fn layer_clipping_toggle_refuses_to_mask_a_compound_shape_and_can_release_it() {
     assert_eq!(node(&s, front).appearance.items, paint);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 
-    let d = &mut s.doc_mut().unwrap().doc;
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     d.node_mut(front).unwrap().set_clipping_path(true);
     d.node_mut(id).unwrap().set_clips(true);
     assert_eq!(node(&s, id).clipping_path().map(|path| path.id), Some(front));

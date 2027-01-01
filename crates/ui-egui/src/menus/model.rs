@@ -3,8 +3,8 @@
 //! when what the rows depend on changes ([`state_key`]), and the tree is built again only when what it lists
 //! changes ([`TreeInputs`]) or a row comes or goes ([`Build::restate`]).
 
-use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
