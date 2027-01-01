@@ -2,6 +2,10 @@
 //! automation wants leaves a version that another program wrote as it is ([`OwnFile::check`]).
 
 use std::cell::Cell;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::fileio::{FileMoment, OwnFile, OwnFileCell, SaveMode, one_file};
 use super::{VectorcraftApp, fileio};
@@ -22,23 +26,38 @@ pub(super) struct OwnTarget {
     /// The version there at the OK of the question about replacing the file ([`note_approved`]). That one
     /// may be replaced, a later one not.
     approved: Option<OwnFile>,
-    /// What a save panel's answer allows the write to replace.
+    /// What the answers of a save panel and of questions allow the write to replace.
     picked: PickedOwn,
 }
 
 /// A path that led to a document's own file, and the version the document knows of that file.
 pub(super) type Reached = (String, OwnFile);
 
-/// The path that a person agreed to replace in a save panel, or in the question about its answer, when it led to the own
-/// file of an open document, with the version there then ([`approving`]). The write that goes on with the answer may
-/// replace that version at that path, a later one not. It keeps this while it asks something else.
+/// The paths that a person agreed to replace in a save panel ([`Self::at`]) or in a question ([`AskedFiles::now`]), each
+/// with the version that was there at the answer: of the own file of an open document when the path led to it. The write
+/// that goes on with the answer may replace that version at that path, a later one not. It keeps this while it asks
+/// something else.
 #[derive(Clone, Default)]
-pub(crate) struct PickedOwn(Vec<Reached>);
+pub(crate) struct PickedOwn(Arc<Vec<Reached>>);
 
 impl PickedOwn {
     /// What the write that starts now may replace so.
     pub(crate) fn of(app: &VectorcraftApp) -> Self {
         app.saves.picked_own.clone()
+    }
+
+    /// What a save panel allows that just answered `path`: the version there now of the own file of each open document
+    /// to which `path` leads. `automated`: automation opened the panel.
+    pub(crate) fn at(app: &VectorcraftApp, path: &str, automated: bool) -> Self {
+        let own = app.session.documents().iter().filter_map(|st| st.own_file_at(path));
+        Self(Arc::new(own.filter_map(|own| Some((path.to_string(), version_now(own.path(), automated)?))).collect()))
+    }
+
+    /// This and what the answer of a `later` question allows, which counts for a path in both.
+    pub(crate) fn and(&self, later: &Self) -> Self {
+        let asked: HashSet<&str> = later.0.iter().map(|(path, _)| path.as_str()).collect();
+        let earlier = self.0.iter().filter(|(path, _)| !asked.contains(path.as_str()));
+        Self(Arc::new(earlier.chain(later.0.iter()).cloned().collect()))
     }
 
     /// Runs `write`, which goes on with the answer.
@@ -48,6 +67,51 @@ impl PickedOwn {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(app)));
         app.saves.picked_own = before;
         r.unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+}
+
+/// The version at `path` now. Its contents are read only for a write that automation asked for (`automated`): a person's
+/// is compared only once a control request answers one of its questions.
+fn version_now(path: &str, automated: bool) -> Option<OwnFile> {
+    if automated { OwnFile::now_with_contents(path) } else { OwnFile::now(path) }
+}
+
+/// The files that a question asks whether to replace. What goes on with its answer can start later, when another program
+/// has written them again, so the question takes their versions as it is answered ([`Self::now`]).
+pub(crate) struct AskedFiles {
+    files: Vec<String>,
+    /// The own files of the documents that were open when the question was asked.
+    own: Vec<OwnFile>,
+    /// The automation roots in force when asked: the files are read under them.
+    scope: ScopeHandle,
+    /// Automation asked ([`VectorcraftApp::automation_asked`]).
+    automated: bool,
+}
+
+impl AskedFiles {
+    /// `files`, for a question that is asked now.
+    pub(crate) fn of(app: &VectorcraftApp, files: &[String]) -> Self {
+        let own = app.session.documents().iter().filter_map(|st| st.own_file()).collect();
+        Self { files: files.to_vec(), own, scope: ScopeHandle::capture(), automated: app.automation_asked() }
+    }
+
+    /// What the answer allows that agrees now: the version there of the own file to which a path leads, and of the file
+    /// itself when it leads to none. `by_request`: a control request gives the answer, so the write is automation's.
+    pub(crate) fn now(&self, by_request: bool) -> PickedOwn {
+        self.scope.clone().within_current().run(|| {
+            let mut reached: Vec<Reached> = Vec::new();
+            for own in &self.own {
+                let led: Vec<&String> = self.files.iter().filter(|file| own.is_at(file)).collect();
+                if !led.is_empty()
+                    && let Some(version) = version_now(own.path(), self.automated || by_request)
+                {
+                    reached.extend(led.into_iter().map(|file| (file.clone(), version.clone())));
+                }
+            }
+            let led: HashSet<&String> = reached.iter().map(|(file, _)| file).collect();
+            let others = self.files.iter().filter(|file| !led.contains(file)).filter_map(|file| Some((file.clone(), OwnFile::now(file)?)));
+            PickedOwn(Arc::new(reached.iter().cloned().chain(others).collect()))
+        })
     }
 }
 
@@ -206,24 +270,25 @@ impl OwnTarget {
         out
     }
 
-    /// Notes that a person just agreed to replace the file at `path`: the version there now may be replaced, a
-    /// later one not. When `path` leads to the document's file, that version is the only one read: another file
-    /// put at `path` meanwhile is not agreed to.
-    pub(super) fn approve(&mut self, path: &str) {
+    /// Notes that a person agreed to replace the file at `path`: the version in `agreed`, which was there at the answer,
+    /// may be replaced, a later one not. When `path` leads to the document's file, only a version of that file counts:
+    /// another file put at `path` meanwhile is not agreed to.
+    pub(super) fn approve(&mut self, path: &str, agreed: &PickedOwn) {
         let own = self.file_at(path);
         let reached = self.reached_at(path);
         if own.is_none() && reached.is_none() {
             return;
         }
-        let now = OwnFile::now_with_contents(own.as_ref().map_or(path, OwnFile::path));
-        // When no file is there any more, one that comes later is still compared with the version from before.
+        let of_own = |version: &OwnFile| own.as_ref().is_none_or(|own| own.path() == version.path());
+        let version = agreed.0.iter().find(|(asked, version)| asked == path && of_own(version)).map(|(_, version)| version.clone());
+        // When no file was there at the answer, one that comes later is still compared with the version from before.
         if let Some(at) = reached
-            && let Some(now) = &now
+            && let Some(version) = &version
         {
-            self.reached[at] = (path.to_string(), now.clone());
+            self.reached[at] = (path.to_string(), version.clone());
         }
         if own.is_some() {
-            self.approved = now;
+            self.approved = version;
         }
     }
 
@@ -299,27 +364,15 @@ pub(super) fn for_export(app: &mut VectorcraftApp, uid: Option<u64>, path: &str,
     Ok(target)
 }
 
-/// Notes the versions at `files`, which the person just agreed to replace, of those that are the own file of an
-/// open document. A file agreed to before keeps the version it had then.
-pub(crate) fn note_approved(app: &mut VectorcraftApp, files: &[String]) {
-    let own = |st: &vectorcraft_engine::DocState| st.own_file().filter(|own| files.iter().any(|file| own.is_at(file)));
-    for own in app.session.documents().iter().filter_map(own).collect::<Vec<_>>() {
-        app.saves.approved_own.retain(|approved| approved.path() != own.path());
-        app.saves.approved_own.extend(OwnFile::now_with_contents(own.path()));
-    }
-}
-
-/// Runs `write`, which goes on once a person agreed to replace the file at `path`: the save panel asked about it, or a
-/// question did. When `path` leads to the own file of an open document, automation's write to it may replace the version
-/// there now, also one that another program wrote, and no later one ([`PickedOwn`]).
-pub(crate) fn approving<R>(app: &mut VectorcraftApp, path: &str, write: impl FnOnce(&mut VectorcraftApp) -> R) -> R {
-    let mut picked = PickedOwn::default();
-    // A write that a person asked for compares nothing.
-    if app.automation_asked() {
-        let own = app.session.documents().iter().filter_map(|st| st.own_file_at(path));
-        picked.0.extend(own.filter_map(|own| Some((path.to_string(), OwnFile::now_with_contents(own.path())?))));
-    }
-    picked.run(app, write)
+/// Notes the versions in `agreed`, which a person agreed to replace in the question about `files`, of those that are the
+/// own file of an open document. A file agreed to before keeps the version it had then.
+pub(crate) fn note_approved(app: &mut VectorcraftApp, files: &[String], agreed: &PickedOwn) {
+    let own: HashSet<String> = app.session.documents().iter().filter_map(|st| st.own_file()).map(|own| own.path().to_string()).collect();
+    let versions: Vec<&OwnFile> = agreed.0.iter().map(|(_, version)| version).filter(|version| own.contains(version.path())).collect();
+    // Nothing may be replaced any more where no file was at the answer.
+    let asked: HashSet<&str> = files.iter().map(String::as_str).chain(versions.iter().map(|version| version.path())).collect();
+    app.saves.approved_own.retain(|approved| !asked.contains(approved.path()));
+    app.saves.approved_own.extend(versions.into_iter().cloned());
 }
 
 /// Whether an export to `path` can write `file`: the one at `path` or, when it writes `several` files, one beside
@@ -432,7 +485,7 @@ mod tests {
             let target = crate::file_asks::as_automated(&mut app, automated, |app| {
                 if agreed {
                     queue_for(app, uid, Waits::Document, Kind::Export, String::new(), |_| Ok(json!({})));
-                    let target = approving(app, &path, |app| {
+                    let target = PickedOwn::at(app, &path, app.automation_asked()).run(app, |app| {
                         replace();
                         let reached = before_export(app, Some(uid), Some(&path));
                         for_export(app, Some(uid), &path, reached.as_ref()).map(drop)
@@ -549,8 +602,14 @@ mod tests {
         });
     }
 
-    /// The OK for a hard link to the document's file counts for the version there then, not for a file that another
-    /// program puts in the link's place later.
+    /// What the OK of a question about the file at `path` allows now, for automation's write.
+    fn agreed_now(app: &mut VectorcraftApp, path: &str) -> PickedOwn {
+        crate::file_asks::as_automated(app, true, |app| AskedFiles::of(app, &[path.to_string()]).now(false))
+    }
+
+    /// The OK for a hard link to the document's file counts for the version there then, not for one written before the
+    /// export goes on, and not for a file that another program puts in the link's place later. An OK for that file
+    /// counts for it alone.
     #[test]
     fn an_approval_through_a_hard_link_counts_for_the_version_there() {
         let folder = vectorcraft_testkit::TempDir::new("own-target-approved-link");
@@ -565,11 +624,21 @@ mod tests {
         std::fs::write(&own, "another program's version").unwrap();
         let refused = |target: &OwnTarget| matches!(target.check(&path), Err(vectorcraft_engine::EngineError::ChangedOnDisk));
         assert!(refused(&target), "nobody agreed");
-        target.approve(&path);
+        let agreed = agreed_now(&mut app, &path);
+        target.approve(&path, &agreed);
         assert!(!refused(&target), "the approved version");
+        std::fs::write(&own, "a later version").unwrap();
+        target.approve(&path, &agreed);
+        assert!(refused(&target), "a version written between the answer and the export");
         std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, "another program's new file").unwrap();
         assert!(refused(&target), "another file in the link's place");
+        let agreed = agreed_now(&mut app, &path);
+        target.approve(&path, &agreed);
+        assert!(!refused(&target), "the new file, which the person agreed to replace");
+        std::fs::write(&link, "a later file").unwrap();
+        target.approve(&path, &agreed);
+        assert!(refused(&target), "a later file in the link's place");
     }
 
     /// The hard link is gone when the person agrees to replace its file: the export may write there, but not over a
@@ -586,10 +655,15 @@ mod tests {
         let uid = app.session.active().unwrap().uid;
         let mut target = crate::file_asks::as_automated(&mut app, true, |app| OwnTarget::of(app, uid, &path, false)).unwrap();
         std::fs::remove_file(&link).unwrap();
-        target.approve(&path);
+        let agreed = agreed_now(&mut app, &path);
+        target.approve(&path, &agreed);
         target.check(&path).expect("no file is there");
         std::fs::write(&link, "another program's new file").unwrap();
-        assert!(matches!(target.check(&path), Err(vectorcraft_engine::EngineError::ChangedOnDisk)));
+        // The file can come before the export goes on with the answer, or after.
+        for _ in 0..2 {
+            assert!(matches!(target.check(&path), Err(vectorcraft_engine::EngineError::ChangedOnDisk)));
+            target.approve(&path, &agreed);
+        }
     }
 
     /// Another program removes the file as soon as an export has written it, and puts its own there later: the next
@@ -870,7 +944,7 @@ mod tests {
     }
 
     /// The OK of the question about replacing files counts for the version that was there then, also when a later
-    /// question about another file is answered before the export writes.
+    /// question about another file is answered before the export writes. An OK while no file is there allows none.
     #[test]
     fn an_approval_counts_for_the_version_that_was_there() {
         let folder = vectorcraft_testkit::TempDir::new("own-file-approved");
@@ -881,10 +955,14 @@ mod tests {
         app.session.execute("document.save", &json!({"path": own})).unwrap();
         let uid = app.session.active().unwrap().uid;
         let refused = |app: &mut VectorcraftApp| crate::file_asks::as_automated(app, true, |app| OwnTarget::of(app, uid, &own, false).is_err());
+        let agree = |app: &mut VectorcraftApp, file: &str| {
+            let agreed = agreed_now(app, file);
+            note_approved(app, &[file.to_string()], &agreed);
+        };
         assert!(!refused(&mut app), "the app's own version");
         std::fs::write(&own, "another program's version").unwrap();
         assert!(refused(&mut app), "nobody agreed");
-        note_approved(&mut app, std::slice::from_ref(&own));
+        agree(&mut app, &own);
         assert!(refused(&mut app), "the answer was for another export");
         app.saves.replace_files_ok.push(own.clone());
         assert!(!refused(&mut app), "the approved version");
@@ -893,8 +971,27 @@ mod tests {
         std::fs::File::options().write(true).open(&own).unwrap().set_modified(approved).unwrap();
         assert!(refused(&mut app), "a later version with the size and time of the approved one");
         std::fs::write(&own, "a later version").unwrap();
-        note_approved(&mut app, &[other]);
+        agree(&mut app, &other);
         assert!(refused(&mut app), "a version after the answer");
+        agree(&mut app, &own);
+        assert!(!refused(&mut app), "the later version is approved now");
+        std::fs::remove_file(&own).unwrap();
+        agree(&mut app, &own);
+        std::fs::write(&own, "a later version").unwrap();
+        assert!(refused(&mut app), "the version is put back after an answer that found no file");
+    }
+
+    /// The answer of a later question counts for a path that an earlier answer allowed too. For another path the
+    /// earlier answer still counts.
+    #[test]
+    fn a_later_answer_counts_for_a_path_in_both() {
+        let answer = |from: &str, paths: [&str; 2]| {
+            let version = |path: &str| (path.to_string(), OwnFile::written(from, 1, None, None));
+            PickedOwn(Arc::new(paths.map(version).into()))
+        };
+        let both = answer("the panel's", ["a.svg", "b.svg"]).and(&answer("the question's", ["b.svg", "c.svg"]));
+        let allowed: Vec<_> = both.0.iter().map(|(path, version)| (path.as_str(), version.path())).collect();
+        assert_eq!(allowed, [("a.svg", "the panel's"), ("b.svg", "the question's"), ("c.svg", "the question's")]);
     }
 
     /// What another program writes to the document's file, and what it writes there later.
@@ -948,14 +1045,18 @@ mod tests {
         crate::background::wait_all(app);
     }
 
-    /// Automation runs `id`, which opens a save panel, and a person answers the panel with `path`. Automation also
-    /// presses OK in Export As, which comes before the panel.
-    fn answer_panel(app: &mut VectorcraftApp, picker: &crate::testing::picks::Picker, id: &str, params: &Value, path: &std::path::Path) -> Made<()> {
+    /// Automation runs `id`, which opens a save panel. It also presses OK in Export As, which comes before the panel.
+    fn open_panel(app: &mut VectorcraftApp, picker: &crate::testing::picks::Picker, id: &str, params: &Value) {
         let reply = crate::file_asks::as_automated(app, true, |app| app.run(id, params.clone()));
         if id == "file.exportAs" {
             press_ok(app, true, id);
         }
         assert_eq!(picker.requests().len(), 1, "{id} {params} opens a save panel: {reply:?}, {}", app.ui.status);
+    }
+
+    /// Automation runs `id`, which opens a save panel ([`open_panel`]), and a person answers the panel with `path`.
+    fn answer_panel(app: &mut VectorcraftApp, picker: &crate::testing::picks::Picker, id: &str, params: &Value, path: &std::path::Path) -> Made<()> {
+        open_panel(app, picker, id, params);
         picker.answer_saved(&path.to_string_lossy(), None);
         let ctx = app.ui_ctx.clone().ok_or("the app has no window")?;
         crate::testing::picks::poll(app, &ctx);
@@ -993,6 +1094,105 @@ mod tests {
                 let found = (there == LATER.as_bytes(), there == THEIRS.as_bytes());
                 assert_eq!(found, (later, false), "{id} {params}, a later version: {later}: {}", app.ui.status);
             }
+        }
+    }
+
+    /// A save panel's answer allows the version that is there as the app takes it, in the frame in which the panel
+    /// answers. An export goes on with it in the next frame: a version that another program writes by then stays. A copy
+    /// goes on at once, so such a version comes after the copy.
+    #[test]
+    fn a_save_panels_answer_is_for_the_version_there_when_it_is_taken() {
+        let writes = [
+            ("file.export.svg", json!({"decimals": 2}), "own.svg"),
+            ("file.saveForWeb", json!({"format": "gif", "acknowledgeLoss": true}), "link.gif"),
+            ("file.saveCopy", json!({"options": {}, "acknowledgeLoss": true}), "link.svg"),
+        ];
+        for (id, params, name) in writes {
+            for later in [false, true] {
+                let folder = vectorcraft_testkit::TempDir::new("own-target-taken");
+                let (own, file) = (folder.join("own.svg"), folder.join(name));
+                let (mut app, picker) = picking(&own, None).unwrap();
+                if file != own {
+                    std::fs::hard_link(&own, &file).unwrap();
+                    read_with_losses(&mut app, &own).unwrap();
+                }
+                std::fs::write(&own, THEIRS).unwrap();
+                open_panel(&mut app, &picker, id, &params);
+                picker.answer_saved(&file.to_string_lossy(), None);
+                let ctx = app.ui_ctx.clone().unwrap();
+                app.take_file_answers(&ctx);
+                crate::background::wait_all(&mut app);
+                if later {
+                    std::fs::write(&file, LATER).unwrap();
+                }
+                crate::testing::picks::poll(&mut app, &ctx);
+                crate::background::wait_all(&mut app);
+                let there = std::fs::read(&file).unwrap();
+                let found = (there == LATER.as_bytes(), there == THEIRS.as_bytes());
+                assert_eq!(found, (later, false), "{id} {params}, a later version: {later}: {}", app.ui.status);
+            }
+        }
+    }
+
+    /// The answer of a question about replacing the document's file allows the version that is there as a person presses
+    /// Replace or a control request gives the OK. The app goes on with it later: a version that another program writes by
+    /// then stays. The export asks about the name with the extension added, or about a list of files.
+    #[test]
+    fn a_questions_answer_is_for_the_version_there_when_it_is_given() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use craft::ui::testing::{Fixture, Room};
+
+        let rows = [(false, false, false), (false, false, true), (false, true, true), (true, false, false), (true, false, true), (true, true, true)];
+        for (list, by_request, later) in rows {
+            let what = format!("a list: {list}, a request answers: {by_request}, a later version: {later}");
+            let folder = vectorcraft_testkit::TempDir::new("own-target-given");
+            let own = folder.join("own.svg");
+            let (app, picker) = picking(&own, None).unwrap();
+            let app = Rc::new(RefCell::new(app));
+            let shown = Rc::clone(&app);
+            // Shows the questions alone. The app goes on with their answers in the pump below.
+            let mut fixture = Fixture::new(move |ui| {
+                let dialogs = shown.borrow().dialogs().unwrap();
+                dialogs.with(|host| host.run(ui));
+            });
+            fixture.in_room(Room::Window);
+            let ctx = fixture.ctx().clone();
+            std::fs::write(&own, THEIRS).unwrap();
+            {
+                let mut app = app.borrow_mut();
+                app.ui_ctx = Some(ctx.clone());
+                craft::host::Host::clone(&app.host).install(&ctx);
+                if list {
+                    let (uid, file) = (app.session.active().unwrap().uid, own.to_string_lossy().into_owned());
+                    let params = json!({"path": file, "decimals": 2});
+                    crate::file_asks::as_automated(&mut app, true, |app| {
+                        crate::dialogs::confirm::ask_replace_files(app, uid, &[file], &[], "", "file.export.svg", params);
+                    });
+                } else {
+                    answer_panel(&mut app, &picker, "file.export.svg", &json!({"decimals": 2}), &folder.join("own")).unwrap();
+                }
+            }
+            fixture.settle();
+            let open = crate::testing::picks::open_dialogs(&app.borrow());
+            assert_eq!(open.len(), 1, "{what}: one question is open, {}", app.borrow().ui.status);
+            if by_request {
+                let dialogs = app.borrow().dialogs().unwrap();
+                assert!(dialogs.with(|host| host.confirm_by_id(&ctx, open[0].id)), "{what}: the question takes the answer");
+            } else {
+                let replace = fixture.by_label("Replace").expect("the question's button");
+                fixture.click(&replace);
+            }
+            if later {
+                std::fs::write(&own, LATER).unwrap();
+            }
+            let mut app = app.borrow_mut();
+            crate::dialogs::host::pump(&mut app, &ctx);
+            crate::background::wait_all(&mut app);
+            let there = std::fs::read(&own).unwrap();
+            let found = (there == LATER.as_bytes(), there == THEIRS.as_bytes());
+            assert_eq!(found, (later, false), "{what}: {}", app.ui.status);
         }
     }
 
@@ -1099,7 +1299,7 @@ mod tests {
         std::fs::write(&own, THEIRS).unwrap();
         crate::file_asks::as_automated(&mut app, true, |app| {
             assert_eq!(allowed(app), [no, no], "nobody agreed");
-            approving(app, &link, |app| {
+            PickedOwn::at(app, &link, true).run(app, |app| {
                 assert_eq!(allowed(app), [no, yes], "the answer was the link");
                 let allowance = crate::io::save::take_allowance(app);
                 assert_eq!(allowed(app), [no, no], "other work that starts meanwhile");
@@ -1108,7 +1308,7 @@ mod tests {
                 std::fs::write(&own, LATER).unwrap();
                 assert_eq!(allowed(app), [no, no], "a version written after the answer");
             });
-            let failed = std::panic::AssertUnwindSafe(|| approving(app, &link, |_| -> bool { panic!("the write failed") }));
+            let failed = std::panic::AssertUnwindSafe(|| PickedOwn::at(app, &link, true).run(app, |_| -> bool { panic!("the write failed") }));
             assert!(std::panic::catch_unwind(failed).is_err(), "the write panicked");
             assert_eq!(allowed(app), [no, no], "after the write");
         });

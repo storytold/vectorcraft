@@ -605,7 +605,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         let note = committed_note(batch.written());
         let agreed = replaces.clone();
         let resume = move |app: &mut VectorcraftApp| {
-            batch.approve(&agreed);
+            batch.approve(&agreed, &PickedOwn::of(app));
             let asking = ReplaceAsk::new(app, "");
             batch.write_numbered(app, asking, export_as_scope, then).inspect_err(|e| report_write_error(app, true, &failed, e))
         };
@@ -2224,12 +2224,13 @@ impl OutputBatch {
         Ok(())
     }
 
-    /// Notes that a person just agreed to replace the files at `agreed` ([`OwnTarget::approve`]).
-    fn approve(&mut self, agreed: &[String]) {
+    /// Notes that a person agreed to replace the files at `agreed`, in the `versions` that were there at the answer
+    /// ([`OwnTarget::approve`]).
+    fn approve(&mut self, agreed: &[String], versions: &PickedOwn) {
         let agreed: std::collections::HashSet<&String> = agreed.iter().collect();
         for ((path, _, _), own_file) in self.files.entries.iter().zip(&mut self.own_files) {
             if agreed.contains(path) {
-                own_file.approve(path);
+                own_file.approve(path, versions);
             }
         }
     }
@@ -2315,7 +2316,7 @@ impl OutputBatch {
             &replaces,
             committed_note(self.written),
             Box::new(move |app| {
-                self.approve(&agreed);
+                self.approve(&agreed, &PickedOwn::of(app));
                 let asking = ReplaceAsk::new(app, "");
                 self.write_numbered(app, asking, scope, then)
             }),

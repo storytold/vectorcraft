@@ -24,7 +24,7 @@ use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::export::{file_url, open_in_app_for_person};
 use super::open::{HOST_FILE_NAME_LIMIT, cleaned_host_file_name, host_file_name, host_name_taken, note_recent, other_host_names};
-use super::own_file::{OwnTarget, PickedOwn, approving};
+use super::own_file::{OwnTarget, PickedOwn};
 use super::{
     EngineError, Format, Progress, SAVE_FORMATS, SaveMode, SavePlan, SavedView, Services, TEMPLATE_FORMATS, Value, VectorcraftApp, Writer,
     background, dialogs, fileio, json, progress, svg_options,
@@ -1545,6 +1545,16 @@ fn proceed(app: &mut VectorcraftApp, step: SaveStep<SaveKey>) -> Result<Value, S
     }
 }
 
+/// What the save panel's answer `path` allows the save to replace: the version that is there now. When the answer named the
+/// document's own file, the save compared that file since or asked about it (`compared`), and a version written after that
+/// is not allowed.
+#[cfg(not(target_arch = "wasm32"))]
+fn allowed_by_panel(app: &VectorcraftApp, path: &str, compared: Option<&ComparedFile>) -> PickedOwn {
+    let there = PickedOwn::at(app, path, app.automation_asked());
+    // Looked at after the version was taken, so that no write between the two goes unnoticed.
+    if compared.is_some_and(|file| changed_since_compared(file.stamp, &file.path)) { PickedOwn::default() } else { there }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// The flow's `Write` step for document `uid`: its own file written as it is, or a picked path
 /// made into the file the picked type names, asking before it replaces a file the panel did not
@@ -1590,6 +1600,7 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
         }
         return r;
     }
+    let allowed = allowed_by_panel(app, path, compared.as_ref());
     let first = plan_acknowledged(app, mode, &params)?;
     let answered = path.to_string();
     let path = with_picked_type(&answered, &suggested, picked_ext.as_deref(), first.format, mode);
@@ -1620,7 +1631,8 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
         }
         Ok(r)
     };
-    file_asks::as_picked(app, unasked, |app| replaces_unasked(app, &answered, &path, write))
+    let answer = file_asks::PanelAnswer { unasked, own: allowed };
+    file_asks::as_picked(app, answer, |app| replaces_unasked(app, &answered, &path, write))
 }
 
 /// Makes document `uid` the active one; an error when it is closed.
@@ -2177,8 +2189,9 @@ fn with_written_extension(path: &str, ext: &str, keeps: impl Fn(&Format) -> bool
 /// `then` on `path`, the file the save panel's answer `picked` was made into. When a file is there
 /// that the panel did not ask about, a question asks before replacing it and `then` runs on its OK
 /// (the reply is `{pending: "replaceFile"}`): the answer's name was changed (an extension added or
-/// replaced), or the file was created after the panel closed ([`file_asks::as_picked`]). When no file
-/// is there, `path` is written only while that is so ([`fileio::expect_new`]).
+/// replaced), or the file was created after the panel closed ([`file_asks::as_picked`]). A file that the
+/// panel asked about is replaced in the version that was there at the answer ([`file_asks::PanelAnswer`]).
+/// When no file is there, `path` is written only while that is so ([`fileio::expect_new`]).
 pub(crate) fn replaces_unasked(
     app: &mut VectorcraftApp,
     picked: &str,
@@ -2209,7 +2222,7 @@ pub(crate) fn replaces_found(
         return then(app, path.to_string());
     }
     if path == picked && (portal || !app.file_asks.unasked()) {
-        return approving(app, path, |app| then(app, path.to_string()));
+        return app.file_asks.allowed().run(app, |app| then(app, path.to_string()));
     }
     let path = path.to_string();
     Ok(file_asks::ask_replace(app, &path.clone(), picked, move |app| then(app, path)))
@@ -4311,6 +4324,32 @@ mod tests {
             super::note_own_version(&mut app, uid, &Ok(json!({"path": path})), Some(wrote), began);
             let found = app.session.active().unwrap().own_file().unwrap().changed();
             assert_eq!(found, changed, "began before the Revert: {}, the save's version is there: {}", began == before, *there == saved);
+        }
+    }
+
+    /// A save panel's answer allows the version that is there. When it named the document's own file, that is no version
+    /// written since the save compared the file or asked about it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_panels_answer_allows_no_version_written_after_the_comparison() {
+        let folder = vectorcraft_testkit::TempDir::new("save-allowed-by-panel");
+        let own = folder.join("own.svg");
+        let path = own.to_string_lossy().into_owned();
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        app.run("document.save", json!({"path": path})).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        for (compares, later, may_replace) in [(true, false, true), (true, true, false), (false, true, true)] {
+            std::fs::write(&own, "another program's version").unwrap();
+            let compared = compares.then(|| super::ComparedFile { path: own.clone(), stamp: super::FileStamp::at(&own) });
+            if later {
+                std::fs::write(&own, "a later version").unwrap();
+            }
+            let replaces = crate::file_asks::as_automated(&mut app, true, |app| {
+                let allowed = super::allowed_by_panel(app, &path, compared.as_ref());
+                allowed.run(app, |app| super::OwnTarget::of(app, uid, &path, false).is_ok())
+            });
+            assert_eq!(replaces, may_replace, "the save compares the file: {compares}, a later version: {later}");
         }
     }
 

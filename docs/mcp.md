@@ -36374,7 +36374,8 @@ and modified state. Write to another file to keep both versions.
 A save or an export that writes several files compares them before it writes the first one.
 When a person agrees to replace the document's file, in a save panel that the command opened or in a question, the command
 replaces the version that is there at the answer, also one of another program. A version of it written after the answer is
-left as it is.
+left as it is when the last comparison finds it. One written between that comparison and the replacement is written over, as
+said above.
 When VectorCraft may not read the file or it was larger than 64 MiB when opened, it counts as changed if its size, its
 modification time or, on macOS and Linux, the file itself differs. The same bytes with another modification time then count as
 changed, and an edit in place that keeps the size and the modification time is not noticed. Export for Screens, font

@@ -112,7 +112,7 @@ enum Request {
     /// Show the metadata templates folder.
     Folder,
     /// Save the fields as a template at the path the save pick answered. `unasked`: no file was there when it answered
-    /// ([`file_asks::as_picked`]).
+    /// ([`file_asks::PanelAnswer`]).
     SaveTo { path: PathBuf, unasked: bool },
     /// A browser picker returned a template larger than the import limit.
     TemplateTooLarge,
@@ -674,7 +674,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             }
             Request::Folder => show_folder(app),
             Request::SaveTo { path, unasked } => match dialogs.with(|host| host.get_by_id::<FileInfoDialog>(id).map(FileInfoDialog::filed_fields)) {
-                Some(fields) => file_asks::as_picked(app, unasked, |app| save_template(app, path, fields)),
+                Some(fields) => {
+                    // A template is no document's own file, so no version of one counts.
+                    let answer = file_asks::PanelAnswer { unasked, ..Default::default() };
+                    file_asks::as_picked(app, answer, |app| save_template(app, path, fields))
+                }
                 None => Ok(()),
             },
             Request::TemplateTooLarge => Err(tl!("The metadata template is larger than 8 MB.").to_owned()),
