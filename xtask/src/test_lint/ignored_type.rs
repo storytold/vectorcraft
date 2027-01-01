@@ -32,7 +32,7 @@
 
 use std::collections::BTreeSet;
 
-use super::flow::{Callable, Span, arguments, binding, callables, can_run, plain_let, receiver, unborrowed};
+use super::flow::{Callable, Span, arguments, binding, callables, called, can_run, plain_let, receiver, unborrowed};
 use super::loops::shipped;
 use super::short_limit::arms;
 use super::{
@@ -145,10 +145,12 @@ fn read(file: &File, m: &[u8], at: usize, name: &str, method: bool) -> Option<Re
 /// `let text = |key: &str| p.get(key).and_then(Value::as_str);`.
 fn closure_reads(file: &File, m: &[u8], all: &[Callable]) -> Vec<Read> {
     let mut reads = vec![];
-    for closure in all {
+    for (own, closure) in all.iter().enumerate() {
         let Some((from, to)) = closure.scope else { continue };
         let Some((object, given)) = closure_read(file, m, closure) else { continue };
-        for (at, ..) in calls_at(m, from, to).into_iter().filter(|(_, name, method)| !method && *name == closure.name) {
+        // Another local of the name can hide the closure in a part of its scope.
+        let runs_it = |at: usize| called(file, all, &closure.name, at) == [own];
+        for (at, ..) in calls_at(m, from, to).into_iter().filter(|(at, name, method)| !method && *name == closure.name && runs_it(*at)) {
             let key = arguments(m, at).first().and_then(|&key| literal(m, key));
             let (Some(key), Some(close)) = (key, matching(m, skip_ws(m, at + closure.name.len()))) else { continue };
             let param = Param { object: object.clone(), key };
@@ -893,6 +895,10 @@ mod tests {
             "    let s = |k: &str| p.get(k).and_then(Value::as_str);\n    export(app, s(\"format\"), p)",
             "    let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);\n    let name = s(\"name\").unwrap_or_default();",
             "    let flag = |k: &str, kept: bool| p.get(k).and_then(Value::as_bool).unwrap_or(kept);\n    let cmd = flag(\"cmd\", true);",
+            // Another closure of the name hides it in a block, from a line on, or for every call.
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or(\"A\");\n    {\n        let s = |k: &str| opt_text(p, k);\n        s(\"name\")?;\n    }\n    export(app, s(\"format\"), p)",
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or(\"A\");\n    let format = s(\"format\");\n    let s = |k: &str| opt_text(p, k);\n    export(app, format, s(\"name\")?)",
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or(\"A\");\n    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or(\"B\");\n    export(app, s(\"format\"), p)",
             // The table has another command, or one of two, or the pair stands in a comment and in a call.
             "    const TEXTS: [(&str, &str); 1] = [(\"ui.other\", \"name\")];\n    match id {\n        \"ui.open\" => open(app, p.get(\"name\").and_then(Value::as_str)),\n        _ => Err(TEXTS.join()),\n    }",
             "    const TEXTS: [(&str, &str); 1] = [(\"ui.show\", \"name\")];\n    match id {\n        \"ui.open\" | \"ui.show\" => open(app, p.get(\"name\").and_then(Value::as_str)),\n        _ => Err(TEXTS.join()),\n    }",
@@ -920,6 +926,10 @@ mod tests {
             "    let text = |k: &str| p.get(k).and_then(Value::as_str).ok_or_else(|| format!(\"`{k}` must be text\"));\n    let name = text(\"name\")?;",
             "    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());\n    let several = given(\"index\");",
             "    let s = |k: &str| p.get(k).and_then(Value::as_str);\n    each(KEYS.iter().filter_map(|k| s(k)));",
+            // Another closure or a parameter hides the closure that gives a default.
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or(\"A\");\n    {\n        let s = |k: &str| opt_text(p, k);\n        s(\"name\")?;\n    }",
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or(\"A\");\n    let s = |k: &str| opt_text(p, k);\n    let name = s(\"name\")?;",
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or(\"A\");\n    with_texts(p, |s| s(\"name\"))",
             // The keys whose types the interface checks for every command.
             "    let path = p.get(\"path\").and_then(Value::as_str).map(str::to_string);",
             "    let s = |k: &str| p.get(k).and_then(Value::as_str);\n    write(app, s(\"folder\"), s(\"dataBase64\"))",

@@ -344,14 +344,22 @@ impl Source {
             let value = *words(m, b"match", function.body.0, open).last()?;
             // `step.id` is another id.
             let of_id = words(m, ID, value, open).iter().any(|&at| !m[..at].ends_with(b"."));
-            let only_fails = returns_err(m[body.0..body.1].trim_ascii());
             let around = vec![(function.body.0, open), (matching(m, open)?, function.body.1)];
-            return (of_id && !only_fails).then_some(Code { file, span: (pattern.0, body.1), params, around });
+            return (of_id && !only_fails(&m[body.0..body.1])).then_some(Code { file, span: (pattern.0, body.1), params, around });
         }
         let compared = is_id_compared(m[..path_start(m, at)].trim_ascii_end(), &m[skip_ws(m, at + len)..]);
         let runs = compared || asked.is_some_and(|rest| rest.trim_ascii_start().starts_with(b","));
         runs.then_some(Code { file, span: function.body, params, around: vec![] })
     }
+}
+
+/// Whether the body of a `match` arm is only an error, also in a block: `Err(…)`, `{ Err(…) }` or `{ return Err(…); }`.
+fn only_fails(body: &[u8]) -> bool {
+    let mut body = body.trim_ascii();
+    while body.starts_with(b"{") && matching(body, 0) == Some(body.len() - 1) {
+        body = body[1..body.len() - 1].trim_ascii();
+    }
+    returns_err(body)
 }
 
 /// Whether the function gets the id of a command.
@@ -709,6 +717,20 @@ mod tests {
         ] {
             let run = runs(import, call);
             assert_eq!(saved(&[(RUN, &run), (FILES, SAVE), (EDITS, SAVE), ("crates/ui-egui/src/app.rs", method)]), (0, vec![]), "{import} {call}");
+        }
+        // A block that is only an error, and one that reads the params or can do something else before its error.
+        for (body, found) in [
+            ("{\n            Some(Err(\"unsupported\".into()))\n        }", (0, vec![])),
+            ("{\n            // Not here.\n            return Some(Err(\"unsupported\".into()));\n        }", (0, vec![])),
+            ("{ { Some(Err(\"unsupported\".into())) } }", (0, vec![])),
+            ("{\n            app.note(p.get(\"path\"));\n            Some(Err(\"unsupported\".into()))\n        }", reported()),
+            (
+                "{\n            if app.is_busy() {\n                return Some(Err(\"busy\".into()));\n            }\n            Some(app.keep(p.get(\"path\")))\n        }",
+                reported(),
+            ),
+        ] {
+            let run = handler(&format!("    match id {{\n        \"ui.set.save\" => {body}\n        _ => None,\n    }}"));
+            assert_eq!(saved(&[(RUN, &run)]), found, "{body}");
         }
         // A list, a call and a test name the id, and no code runs it.
         let named = "const IDS: [&str; 1] = [\"ui.set.save\"];\nfn open(app: &mut App, p: &Value) {\n    app.run(\"ui.set.save\", p);\n}\n";
