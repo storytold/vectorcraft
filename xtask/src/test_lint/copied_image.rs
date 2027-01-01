@@ -30,9 +30,9 @@ use super::reach::param_spans;
 use super::shared_version::{Import, follows_dot, full_path, named};
 use super::thread_spawn::parameter_list;
 use super::{
-    File, Hit, Rule, annotation_start, block_tail, clock_conditional_body, closure_body_start, closure_params_end, conditional_let, contains,
-    crate_of, enclosing_open, in_opposite_if_branch, in_sibling_arm, is_ident, is_test_file, let_body, let_pattern_end, mask, matching, name_at,
-    norm, parallel, skip_ws, split_args, statement_end, statement_start, tuple_elements, words,
+    File, Hit, Rule, annotation_start, arm_end, block_tail, clock_conditional_body, closure_body_start, closure_params_end, conditional_let,
+    contains, crate_of, enclosing_open, in_opposite_if_branch, in_sibling_arm, is_ident, is_test_file, let_body, let_pattern_end, mask, matching,
+    name_at, norm, parallel, skip_ws, split_args, statement_end, tuple_elements, words,
 };
 
 /// How many expressions one call is followed through.
@@ -246,7 +246,7 @@ impl Body<'_> {
             let parts: Vec<Option<Kind>> = elements.into_iter().map(|element| self.kind(element)).collect();
             return parts.iter().any(Option::is_some).then_some(Kind::Tuple(parts));
         }
-        let open = enclosing_open(m, to - 1)?;
+        let open = enclosing_open(m, to - 1).filter(|&open| from <= open)?;
         let arguments = split_args(m, open + 1, to - 1);
         if let Some((at, name)) = method_before(m, open) {
             let of = receiver(m, at);
@@ -256,7 +256,17 @@ impl Body<'_> {
             return self.kind(*value).map(Kind::maybe);
         }
         let (at, name) = whole_call(m, (from, to))?;
-        self.paths.given_by((self.start + at, self.start + at + name.len()))
+        self.given_by((at, at + name.len()))
+    }
+
+    /// What the function gives whose path ends with the name at the span. `None` for a local of that name.
+    fn given_by(&self, (at, end): Span) -> Option<Kind> {
+        let m = self.m;
+        let name = std::str::from_utf8(&m[at..end]).ok()?;
+        if path_start(m, at) == at && binder(m, &self.all, name, at).is_some() {
+            return None;
+        }
+        self.paths.given_by((self.start + at, self.start + end))
     }
 
     /// What a method gives that is called on the value at the span `of`.
@@ -288,7 +298,7 @@ impl Body<'_> {
         if path_start(m, at) != from {
             return None;
         }
-        self.paths.given_by((self.start + at, self.start + to))
+        self.given_by((at, to))
     }
 
     /// Whether the value is an `ImageReader` of the `image` crate.
@@ -394,16 +404,17 @@ impl Body<'_> {
         if loops(m).iter().any(|of| of.start > made && of.repeats(at)) || closures.any(|((start, _), _)| start > made) {
             return None;
         }
-        // Nothing runs after a `return`.
-        let ends = !words(m, b"return", statement_start(m, 0, at), at).is_empty();
+        // Nothing runs after the value of a `return`.
+        let end = words(m, b"return", 0, at).into_iter().map(|from| arm_end(m, from)).filter(|&end| at < end).min().unwrap_or(m.len());
+        let binders = binders(m);
         let is_later = |&later: &usize| {
-            !ends
-                && !follows_dot(m, later)
+            !follows_dot(m, later)
+                && !binders.let_declares(name.as_bytes(), later)
                 && binder(m, &self.all, name, later).is_some_and(|(own, _)| own == made)
                 && !in_sibling_arm(m, made, at, later, false)
                 && !in_opposite_if_branch(m, made, at, later, false)
         };
-        let later: Vec<usize> = words(m, name.as_bytes(), at, m.len()).into_iter().filter(is_later).collect();
+        let later: Vec<usize> = words(m, name.as_bytes(), at, end).into_iter().filter(is_later).collect();
         let only_reads = later.iter().all(|&later| {
             let method = m[later + name.len()..].trim_ascii_start().strip_prefix(b".");
             method.is_some_and(|method| READS.iter().any(|read| is_word(method.trim_ascii_start(), 0, read.as_bytes())))
@@ -423,7 +434,13 @@ fn part(m: &[u8], name: &str, span: Span, of: &Kind) -> Option<Kind> {
         Kind::Image => None,
         Kind::Tuple(kinds) => {
             let elements = tuple_elements(m, from, to);
-            elements.into_iter().zip(kinds).find_map(|(element, kind)| part(m, name, element, kind.as_ref()?))
+            let count = elements.len();
+            let rest = elements.iter().position(|&(from, to)| m[from..to].trim_ascii() == b"..").unwrap_or(count);
+            elements.into_iter().enumerate().find_map(|(i, element)| {
+                // What stands after a `..` counts from the end.
+                let of = if i < rest { i } else { (kinds.len() + i).checked_sub(count)? };
+                part(m, name, element, kinds.get(of)?.as_ref()?)
+            })
         }
         Kind::Maybe(kind) => {
             let open = ["Some", "Ok"].into_iter().find(|word| is_word(m, from, word.as_bytes())).map(|word| skip_ws(m, from + word.len()))?;
@@ -514,10 +531,15 @@ mod tests {
             ("    let mut img = image::open(path).ok()?;\n    if turned {\n        img = img.rotate90();\n    }\n    keep(img.to_rgba8())", vec![5]),
             // Another image has the name afterward.
             ("    let pixels = mine.to_rgb16();\n    let mine = image::open(path).ok()?;\n    keep(pixels, &mine)", vec![1]),
+            ("    let pixels = mine.to_rgb16();\n    if let Ok(mine) = image::open(path) {\n        show(&mine);\n    }\n    keep(pixels)", vec![1]),
             // Each branch has its own use.
             ("    if gray {\n        Some(mine.to_luma8().into_raw())\n    } else {\n        Some(mine.to_rgb8().into_raw())\n    }", vec![2, 4]),
             ("    match space {\n        Space::Gray => keep(mine.to_luma8()),\n        _ => keep(mine.to_rgb8()),\n    }", vec![2, 3]),
             ("    if small {\n        return keep(mine.to_rgba8());\n    }\n    show(&mine)", vec![2]),
+            (
+                "    if small {\n        return match space {\n            Space::Gray => keep(mine.to_luma8()),\n            _ => keep(mine.to_rgb8()),\n        };\n    }\n    show(&mine)",
+                vec![3, 4],
+            ),
         ] {
             assert_eq!(lines(body), found, "{body}");
         }
@@ -548,6 +570,7 @@ mod tests {
                 5,
             ),
             ("    let (img, name) = (image::open(path).ok()?, name(path));\n    keep(img.to_rgba8(), name)".into(), 2),
+            ("    let (.., img) = (path, name(path), image::open(path).ok()?);\n    keep(img.to_rgba8())".into(), 2),
             ("    image::open(path).ok().map(|img| img.to_rgba8())".into(), 1),
             ("    let decode = |img: DynamicImage| img.to_rgba8();\n    decode(mine)".into(), 1),
         ] {
@@ -580,6 +603,9 @@ mod tests {
             "    while let Some(row) = rows.next() {\n        keep(row, mine.to_rgba8());\n    }",
             "    rows.iter().map(|row| keep(row, mine.to_rgba8())).collect()",
             "    let pixels = || mine.to_rgba8();\n    keep(pixels(), pixels())",
+            // The rest of a `return`, and the code after a `match` of which another arm returns.
+            "    return keep(mine.to_rgba8(), &mine);",
+            "    let pixels = match space {\n        Space::Gray => return None,\n        _ => mine.to_rgba8(),\n    };\n    keep(pixels, &mine)",
             // Only a reference.
             "    keep(shown.to_rgba8())",
             "    keep(shared.to_rgba8())",
@@ -617,6 +643,9 @@ mod tests {
             // The type of the file, and its function.
             (FILE, "type Shown = Option<DynamicImage>;\nfn shown(page: Page) -> Shown {\n    page.image\n}", "shown(page).unwrap()", 1),
             (FILE, "fn fitted(img: Image, w: u32, h: u32) -> Color {\n    img.average()\n}", "fitted(page.image, 8, 8)", 0),
+            // A closure of the name.
+            (FILE, "use super::scale::fitted;", "let fitted = |img: &Image| img.average();\n    fitted(&page.image)", 0),
+            (FILE, "use super::scale::fitted;", "let fitted = |img: &Image| img.average();\n    Some(&page.image).map(fitted).unwrap()", 0),
         ] {
             let src = call(imports, value);
             assert_eq!(hits_in(path, &src).len(), found, "{path} {src}");

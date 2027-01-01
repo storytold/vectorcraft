@@ -15,7 +15,7 @@
 
 use std::collections::BTreeSet;
 
-use super::flow::{Span, callables, path_start};
+use super::flow::{Span, binder, callables, path_start};
 use super::loops::shipped;
 use super::{
     File, Hit, Rule, block_close, contains, enclosing_open, imports, in_use, is_assignment, norm, norm_words, skip_turbofish, skip_ws, statement_end,
@@ -116,9 +116,15 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let m = m.as_slice();
     let named = named(m);
-    let [checks, versions, contents, files] = ["check", "VERSION", "Contents", "File"].map(|item| uses(m, &named, item));
+    let all = callables(m);
+    let [mut checks, versions, contents, files] = ["check", "VERSION", "Contents", "File"].map(|item| uses(m, &named, item));
+    // Without a path, the name can be that of a local or of a field: `if check { … }`.
+    checks.retain(|of| {
+        let local = || binder(m, &all, &norm(&m[of.at..of.end]), of.at).is_some();
+        path_start(m, of.at) != of.at || m.get(skip_ws(m, of.end)) == Some(&b'(') && !local()
+    });
     // A named closure has a scope, and it belongs to the function around it.
-    let functions: Vec<Span> = callables(m).into_iter().filter(|c| c.scope.is_none()).map(|c| c.body).collect();
+    let functions: Vec<Span> = all.iter().filter(|c| c.scope.is_none()).map(|c| c.body).collect();
     let owner = |at: usize| functions.iter().copied().filter(|&(from, to)| from < at && at < to).max();
     let compares = |own: Span| {
         words(m, b"check_version", own.0, own.1).into_iter().any(|at| !in_use(m, at) && owner(at) == Some(own))
@@ -182,6 +188,7 @@ mod tests {
         assert_eq!(lines(SHARED_CHECK), [8]);
         for (imports, check) in [
             ("use craft_vectorcraft_format::check;", ".filter(|f| check(&f.format, f.version).is_ok())"),
+            ("use craft_vectorcraft_format::check;", ".filter(|f| { let check = check(&f.format, f.version); check.is_ok() })"),
             ("use craft_vectorcraft_format::check as is_native;", ".filter(|f| is_native(&f.format, f.version).is_ok())"),
             ("use craft_vectorcraft_format::{self as shared};", ".filter(|f| shared::check(&f.format, f.version).is_ok())"),
             ("use craft_vectorcraft_format as shared;", ".filter(|f| shared::check(&f.format, f.version).is_ok())"),
@@ -244,6 +251,17 @@ mod tests {
         let own = with("use craft_vectorcraft_format::VERSION;", ".filter(|f| f.version <= VERSION)");
         let src = own.replace("    Contents::", "    use crate::VERSION;\n    Contents::");
         assert_eq!((lines(&own), lines(&src)), (vec![8], vec![]));
+    }
+
+    #[test]
+    fn a_local_or_a_field_with_the_name_of_the_check_is_not_reported() {
+        for check in [
+            ".filter(|f| { let check = f.strict; check })",
+            ".filter(|f| { let check = |format: &str| format == NATIVE; check(&f.format) })",
+            ".map(|f| Options { check: true, ..f.options })",
+        ] {
+            assert_eq!(lines(&with("use craft_vectorcraft_format::check;", check)), [0; 0], "{check}");
+        }
     }
 
     #[test]
