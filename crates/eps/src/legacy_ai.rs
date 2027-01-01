@@ -640,16 +640,25 @@ fn symbols_shown<'a>(doc: &'a Document, roots: Vec<&'a Arc<Node>>, omit: Option<
     for symbol in &doc.symbols {
         by_name.entry(symbol.name.as_str()).or_default().push(&symbol.art);
     }
-    symbols_shown_with(roots, omit, |name| by_name.get(name).into_iter().flatten().copied())
+    symbols_shown_with(roots, omit, true, |name| by_name.get(name).into_iter().flatten().copied())
 }
 
 /// Find the symbol names that `roots` show, using `lookup` for the art of each name.
-fn symbols_shown_with<'a, 's: 'a, I>(roots: Vec<&'a Arc<Node>>, omit: Option<bool>, lookup: impl Fn(&str) -> I) -> HashSet<String>
+/// Skip template subtrees when `include_templates` is false.
+fn symbols_shown_with<'a, 's: 'a, I>(
+    roots: Vec<&'a Arc<Node>>,
+    omit: Option<bool>,
+    include_templates: bool,
+    lookup: impl Fn(&str) -> I,
+) -> HashSet<String>
 where
     I: IntoIterator<Item = &'s Arc<Node>>,
 {
     /// Collect instance names, treating a symbol's root as visible.
-    fn instances<'a>(n: &'a Node, omit: Option<bool>, (root_shown, in_blend): (bool, bool), found: &mut Vec<&'a str>) {
+    fn instances<'a>(n: &'a Node, omit: Option<bool>, include_templates: bool, (root_shown, in_blend): (bool, bool), found: &mut Vec<&'a str>) {
+        if !include_templates && n.is_template() {
+            return;
+        }
         if !in_blend && omit.is_some_and(|omit| n.opacity <= 0.0 || (omit && !root_shown && !n.visible)) {
             return;
         }
@@ -666,13 +675,13 @@ where
         };
         let drawn = n.children().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != source && unused != Some(c.id));
         let in_blend = in_blend || matches!(n.kind, NodeKind::Blend { .. });
-        drawn.for_each(|(_, c)| instances(c, omit, (false, in_blend), found));
+        drawn.for_each(|(_, c)| instances(c, omit, include_templates, (false, in_blend), found));
     }
     let mut shown = HashSet::new();
     let mut left: Vec<(&'a Arc<Node>, bool)> = roots.into_iter().map(|art| (art, false)).collect();
     while let Some((art, root_shown)) = left.pop() {
         let mut found = vec![];
-        instances(art, omit, (root_shown, false), &mut found);
+        instances(art, omit, include_templates, (root_shown, false), &mut found);
         for name in found {
             if !shown.contains(name) {
                 shown.insert(name.to_owned());
@@ -1711,8 +1720,8 @@ fn loses_hidden_symbol_art(applied: Applied<'_>, boxes: &SymbolBoxes<'_>, source
         expanding_instances(root, omit, applied, (false, false), &mut cut, &mut reshaped);
     }
     let art_of = |name: &str| boxes.symbol(name).map(|s| &s.art);
-    let mut cut = symbols_shown_with(cut, Some(true), art_of);
-    let reshaped = if applied.expands { symbols_shown_with(reshaped, Some(omit), art_of) } else { HashSet::new() };
+    let mut cut = symbols_shown_with(cut, Some(true), false, art_of);
+    let reshaped = if applied.expands { symbols_shown_with(reshaped, Some(omit), false, art_of) } else { HashSet::new() };
     if cut.is_empty() && reshaped.is_empty() {
         return false;
     }
@@ -1723,7 +1732,7 @@ fn loses_hidden_symbol_art(applied: Applied<'_>, boxes: &SymbolBoxes<'_>, source
         for art in &arts {
             expanding_instances(art, omit, inside, (false, true), &mut cut_inside, &mut vec![]);
         }
-        cut.extend(symbols_shown_with(cut_inside, Some(true), art_of));
+        cut.extend(symbols_shown_with(cut_inside, Some(true), false, art_of));
     }
     let loses = |boxes: &SymbolBoxes<'_>| {
         cut.iter().chain(reshaped.difference(&cut)).any(|name| {
@@ -1905,10 +1914,10 @@ impl Shows<'_, '_> {
         vectorcraft_effects::art_draws(self.doc, c, false, self.left, &mut |_, _, _| None)
     }
 
-    /// Do `rows`, fills and strokes of layer or group `n`, draw on a shown member?
+    /// Do `rows`, fills and strokes of layer or group `n`, draw on the shape of a member ([`gives_shape`])?
     fn paints(&mut self, n: &Node, rows: &[AppearanceItem]) -> bool {
         !rows.is_empty()
-            && art_children(n).any(|c| has_shown_member(c))
+            && art_children(n).any(|c| gives_shape(c))
             && rows.iter().any(|row| vectorcraft_effects::item_draws(self.doc, n, row, self.left, &mut |_, _, _| None))
     }
 }
@@ -2056,9 +2065,17 @@ fn has_hidden_art(n: &Node) -> bool {
     !n.is_template() && (is_hidden_art(n) || (is_written(n, true) && inside()))
 }
 
-/// Is `n` shown art or a shown layer or group with shown art in it?
-fn has_shown_member(n: &Node) -> bool {
-    is_written(n, true) && (!matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || art_children(n).any(|c| has_shown_member(c)))
+/// Does `n` give the fills and strokes of its container a shape to paint ([`vectorcraft_effects::member_shapes`])?
+/// An object at 0% opacity gives its shape too. Hidden objects, template layers, images and symbol instances give
+/// none. A live object counts without a look at its art.
+fn gives_shape(n: &Node) -> bool {
+    if !n.visible || n.is_template() {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Layer { .. } | NodeKind::Group { .. } if !n.clips() && !n.is_compound_shape() => art_children(n).any(|c| gives_shape(c)),
+        _ => vectorcraft_doc::live::is_live(n) || vectorcraft_effects::holds_shapes(n),
+    }
 }
 
 /// Collect the hidden objects in layer or group `n` in `below` until an object that the art in place of them

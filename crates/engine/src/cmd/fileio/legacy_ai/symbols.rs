@@ -569,6 +569,48 @@ mod tests {
     use vectorcraft_doc::LinkInfo;
     use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 
+    /// A refused symbol expansion discards its report of hidden objects lost from a repeat.
+    #[test]
+    fn refused_symbol_expansion_discards_hidden_object_reports() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut square = |x| {
+            Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            )
+        };
+        let shown = [Arc::new(square(0.0)), Arc::new(square(5.0))];
+        let mut off = square(20.0);
+        off.visible = false;
+        let mut copies = square(0.0);
+        copies.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 5, "copies": 20}),
+            visible: true,
+        });
+        let mut source = Node::group(d.alloc_id(), shown.into_iter().chain([Arc::new(off)]).collect());
+        source.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(source)], 5.0, 5.0)));
+        let art = Node::group(d.alloc_id(), vec![Arc::new(repeat), Arc::new(copies)]);
+        let limited = Limits { placed: art.count_with_masks(), ..Limits::FILE };
+        d.symbols.push(Symbol { name: "Panel".into(), art: Arc::new(art), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::IDENTITY });
+        let id = d.insert(d.default_layer(), 0, instance).unwrap();
+        let symbols = d.symbols.clone();
+
+        for (hidden, lost, omitted) in [(HiddenObjects::Layer, true, false), (HiddenObjects::Omit, false, true)] {
+            let mut expanded = d.clone();
+            let result = place(&mut expanded, &symbols, hidden, &[], &mut RasterBudget::new(), Limits::FILE, None);
+            assert_eq!(result, Placed { any: true, hidden_lost: lost, hidden_omitted: omitted, ..Placed::default() }, "{hidden:?}");
+
+            let mut refused = d.clone();
+            let result = place(&mut refused, &symbols, hidden, &[], &mut RasterBudget::new(), limited, None);
+            assert_eq!(result, Placed { left: true, ..Placed::default() }, "{hidden:?}");
+            assert!(matches!(refused.node(id).unwrap().kind, NodeKind::SymbolInstance { .. }), "{hidden:?}");
+        }
+    }
+
     fn placed(key: &str) -> PlacedDocument {
         PlacedDocument {
             key: key.into(),

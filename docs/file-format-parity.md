@@ -660,8 +660,9 @@ private editing data. VectorCraft:
   all type as outlines. The format can hide only layers: hidden objects go to a hidden layer of their own above
   their layer, are omitted, or are made visible (Hidden Objects, `hiddenObjects: "layer"|"omit"|"visible"`).
   The hidden objects in a group or layer whose effect draws other art in place of its members (Pathfinder, 3D, Vector
-  Halftone, or a raster effect that makes it an image) are written so too, without that effect; those in a live object, in
-  a symbol instance that an effect expands or replaces, and beside a template sublayer are left out, with a warning.
+  Halftone, or a raster effect that makes it an image) are written so too, without that effect; those that such an effect
+  removes in a live object, in a symbol instance that an effect expands or replaces, and beside a template sublayer
+  are left out, with a warning.
   Sublayers become groups; appearances, effects and brushes are expanded; object names are left out, and so are the
   notes, URLs, tags, fold angles, Show Center settings and other data of objects, those in the symbols, pattern
   tiles, placed files and brushes they draw with included, with a warning (ruler guides, which the file does not hold,

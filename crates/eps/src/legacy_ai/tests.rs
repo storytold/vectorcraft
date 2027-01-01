@@ -6507,6 +6507,29 @@ fn hidden_objects_in_the_symbols_and_repeats_of_a_template_sublayer_are_not_repo
     }
 }
 
+/// A blur on a symbol instance leaves out the instances in template sublayers of its art.
+#[test]
+fn hidden_objects_in_nested_symbols_on_template_sublayers_are_not_reported() {
+    for is_template in [true, false] {
+        let mut doc = Document::new(200.0, 100.0);
+        let inner = Arc::new(with_hidden_square(&mut doc, "distort.zigZag"));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Inner".into(), art: inner });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(0));
+        if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+            (*template, *children) = (is_template, vec![Arc::new(instance)]);
+        }
+        let square = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red(), Paint::None);
+        let outer = Node::group(doc.alloc_id(), vec![Arc::new(square), Arc::new(sketch)]);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+        instance.appearance.effects.push(effect("blur.gaussian", serde_json::json!({})));
+        doc.insert(doc.default_layer(), 0, instance).unwrap();
+
+        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (!is_template, false), "a template: {is_template}");
+    }
+}
+
 /// An effect in a template sublayer of a blurred layer is applied by itself, so the hidden object that it leaves
 /// out is reported where the file leaves out hidden objects.
 #[test]
@@ -6529,14 +6552,25 @@ fn hidden_objects_omitted_by_a_blur_in_a_template_sublayer_are_reported() {
     }
 }
 
-/// The fill of a group in a blurred one paints the shapes in it that have no paint. A hidden object over that
-/// fill stays over the image, and one that the fill covers stays under it.
+/// The fill of a group in a blurred one paints the shapes in it that have no paint or 0% opacity. A hidden object
+/// over that fill stays over the image, and one that the fill covers stays under it.
 #[test]
 fn hidden_objects_keep_their_side_of_the_fill_of_a_group() {
-    for (fill_below, in_filled, over) in [(true, true, true), (false, true, false), (false, false, true)] {
+    let places = [(true, true, true), (false, true, false), (false, false, true)];
+    let cases = ["unpainted path", "clear path", "clear mesh"].into_iter().flat_map(|member| places.map(|place| (member, place)));
+    for (member, (fill_below, in_filled, over)) in cases {
         let mut doc = Document::new(100.0, 100.0);
         let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
-        let bare = shape(&mut doc, square.clone(), Paint::None, Paint::None);
+        let mut bare = match member {
+            "clear mesh" => {
+                let at = |u, v| Point::new(20.0 + 60.0 * u, 20.0 + 60.0 * v);
+                let mesh = vectorcraft_doc::live::GradientMesh::from_surface(1, 1, &at, &|_, _| Color::BLACK);
+                Node::new(doc.alloc_id(), NodeKind::Mesh(mesh))
+            }
+            "clear path" => shape(&mut doc, square.clone(), red(), Paint::None),
+            _ => shape(&mut doc, square.clone(), Paint::None, Paint::None),
+        };
+        bare.opacity = if member == "unpainted path" { 1.0 } else { 0.0 };
         let mut off = shape(&mut doc, square, red(), Paint::None);
         off.visible = false;
         let (mut inside, mut beside) = (vec![Arc::new(bare)], vec![]);
@@ -6552,23 +6586,29 @@ fn hidden_objects_keep_their_side_of_the_fill_of_a_group() {
         keep_hidden_members(&mut doc, HiddenObjects::Layer);
         let holder = &doc.layers[0].children().unwrap()[0];
         let image = holder.children().unwrap().iter().position(|c| c.id == id);
-        assert_eq!(image, Some(usize::from(!over)), "fill below the contents: {fill_below}, hidden in that group: {in_filled}");
+        assert_eq!(image, Some(usize::from(!over)), "{member}, fill below the contents: {fill_below}, hidden in that group: {in_filled}");
     }
 }
 
 /// The hidden object after a group with a fill that paints nothing goes under the image.
 #[test]
 fn hidden_objects_after_a_group_fill_that_paints_nothing_stay_below_the_image() {
-    for empty in [false, true] {
+    for case in ["transparent fill", "empty group", "unpainted symbol"] {
         let mut doc = Document::new(100.0, 100.0);
         let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
-        let (member, fill) = if empty {
-            (Node::group(doc.alloc_id(), vec![]), red())
-        } else {
-            let bare = shape(&mut doc, square.clone(), Paint::None, Paint::None);
-            let stops = [0.0, 1.0].map(|offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) });
-            let gradient = Gradient::new(GradientKind::Linear, stops.to_vec());
-            (bare, Paint::Gradient(Box::new(GradientPaint::new(gradient))))
+        let (member, fill) = match case {
+            "empty group" => (Node::group(doc.alloc_id(), vec![]), red()),
+            "unpainted symbol" => {
+                let art = Arc::new(shape(&mut doc, square.clone(), Paint::None, Paint::None));
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art });
+                (Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY }), red())
+            }
+            _ => {
+                let bare = shape(&mut doc, square.clone(), Paint::None, Paint::None);
+                let stops = [0.0, 1.0].map(|offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) });
+                let gradient = Gradient::new(GradientKind::Linear, stops.to_vec());
+                (bare, Paint::Gradient(Box::new(GradientPaint::new(gradient))))
+            }
         };
         let mut off = shape(&mut doc, square.clone(), red(), Paint::None);
         off.visible = false;
@@ -6581,10 +6621,10 @@ fn hidden_objects_after_a_group_fill_that_paints_nothing_stay_below_the_image() 
         group.appearance.effects.push(effect("blur.gaussian", serde_json::json!({})));
         let id = doc.insert(doc.default_layer(), 0, group).unwrap();
 
-        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (false, false), "empty group: {empty}");
+        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (false, false), "{case}");
         let holder = &doc.layers[0].children().unwrap()[0];
         let [hidden, blurred] = holder.children().unwrap().as_slice() else { panic!("a group of two: {holder:?}") };
-        assert_eq!((hidden.id, hidden.visible, blurred.id), (hidden_id, false, id), "empty group: {empty}");
+        assert_eq!((hidden.id, hidden.visible, blurred.id), (hidden_id, false, id), "{case}");
     }
 }
 
