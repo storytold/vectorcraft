@@ -10,7 +10,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, BrushPlate, ColorMode, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, OpacityMask, StrokeLayer,
     Symbol,
 };
-use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_PPEM, colour_bitmap_font_as, colr_family, colr_font, solid_png};
 
 use crate::{Arc, RenderOptions, Renderer, proof};
 
@@ -134,10 +134,10 @@ fn the_marks_of_a_brush_on_a_white_stroke_decide_what_knocks_out() {
         change(&mut d);
         inks(&mut r, &d)
     };
-    let in_stroke_paint: [(&str, fn(&mut Document)); _] = [
-        ("pen", |d| vectorcraft_brush::store(d, &[Brush { name: "Bar".into(), kind: pen() }])),
-        ("missing brush", |d| (stroke(d).brush, stroke(d).width) = (Some("Gone".into()), 20.0)),
-    ];
+    let with_pen = |d: &mut Document| vectorcraft_brush::store(d, &[Brush { name: "Bar".into(), kind: pen() }]);
+    let without_brush = |d: &mut Document| {
+        (stroke(d).brush, stroke(d).width) = (Some("Gone".into()), 20.0);
+    };
     let (beside, on_spot) = ([100.0, 0.0, 50.0, 0.0], [0.0, 0.0, 50.0, 100.0]);
     for on in [true, false] {
         let yellow = [beside, [100.0, 100.0, 50.0, 0.0], [0.0, 100.0, 50.0, 100.0]];
@@ -145,9 +145,9 @@ fn the_marks_of_a_brush_on_a_white_stroke_decide_what_knocks_out() {
         let want = if on { [beside, [0.0; 4], [0.0; 4]] } else { [beside, beside, on_spot] };
         assert_eq!(shown(white(), on, &|_| {}), want, "a white mark, discard {on}");
         let below = [[100.0, 0.0, 0.0, 0.0], [100.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 100.0]];
-        for (name, change) in &in_stroke_paint {
-            assert_eq!(shown(white(), on, change), if on { [[0.0; 4]; 3] } else { below }, "{name}, discard {on}");
-        }
+        let knocked_out = if on { [[0.0; 4]; 3] } else { below };
+        assert_eq!(shown(white(), on, &with_pen), knocked_out, "pen, discard {on}");
+        assert_eq!(shown(white(), on, &without_brush), knocked_out, "missing brush, discard {on}");
     }
 }
 
@@ -186,6 +186,42 @@ fn a_changed_symbol_decides_again_what_a_white_stroke_knocks_out() {
     assert_eq!([magenta(&d), magenta(&d)], [100.0, 100.0]);
     d.symbols[0].art = Arc::new(filled(905, bounds, white));
     assert_eq!(magenta(&d), 0.0);
+}
+
+/// A font that is added later can draw a white letter of a brush as a color glyph, which overprints under a white stroke.
+#[test]
+fn an_added_font_decides_again_what_a_white_stroke_knocks_out() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    let family = "Brush Overprint Font Change";
+    let white = cmyk(0.0, 0.0, 0.0, 0.0);
+    let style = CharStyle { font_family: family.into(), size: 55.0, fill: white.clone(), ..Default::default() };
+    let text = TextObject::point(Point::new(5.0, 70.0), &COLOUR_CHAR.to_string(), style);
+    let letters = Node::new(NodeId(905), NodeKind::Text(Box::new(text)));
+    let marks = Node::group(NodeId(906), vec![Arc::new(filled(907, PAGE, Paint::None)), Arc::new(letters)]);
+    let mut d = under_brush(|_| KINDS[1](marks.clone()), Paint::None);
+    d.setup.discard_white_overprint = true;
+    stroke(&mut d).paint = white;
+    let draw = |renderer: &mut Renderer, plate: &str| {
+        let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+        let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
+        renderer.render(&d, 100, 100, Affine::IDENTITY, &opts)
+    };
+    let mut renderer = Renderer::new();
+    let fallback = draw(&mut renderer, "Magenta");
+    let png = solid_png(COLOUR_PPEM.into(), [0, 255, 255, 255]);
+    assert!(vectorcraft_text::FontDb::global().add_font(colour_bitmap_font_as(family, true, &png).unwrap()) > 0);
+    let magenta = draw(&mut renderer, "Magenta");
+    let mut fresh = Renderer::new();
+    assert!(magenta.pixels == draw(&mut fresh, "Magenta").pixels, "the next frame draws as a new renderer does");
+    let cyan = draw(&mut fresh, "Cyan");
+    let under_glyph: Vec<_> = (0..100)
+        .flat_map(|y| (0..48).map(move |x| (x, y)))
+        .filter(|&(x, y)| cyan.pixel(x, y)[0] < 200)
+        .map(|(x, y)| (fallback.pixel(x, y)[0], magenta.pixel(x, y)[0]))
+        .collect();
+    assert!(!under_glyph.is_empty(), "the glyph prints Cyan");
+    assert!(under_glyph.iter().any(|&(before, _)| before > 250), "the fallback letter knocks out Magenta");
+    assert!(under_glyph.iter().all(|&(_, after)| after < 5), "the color glyph leaves Magenta");
 }
 
 /// `d` with its overprints simulated, as a composite print has them: darkened, with no marks left on the rows.

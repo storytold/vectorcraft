@@ -216,6 +216,10 @@ impl Exporter<'_> {
             // Colour bitmap glyphs (emoji) real text doesn't write: all of them, or those it leaves.
             let mut images: Option<Vec<usize>> = None;
             let mut as_outlines = false;
+            // Color glyphs that darken are below the letters of their run, as on the canvas.
+            if run.style.outlines_darken {
+                self.color_glyphs(s, run, glyphs.of(i).map(|(_, g)| g), &text_space, text_page, shown);
+            }
             let overprint = PaintOverprint::character(run.style.overprint_fill, opacity);
             overprint.draw_non_contour(self, s, fill, BlendMode::Normal, |ex, s| {
                 s.push_transform(&text_space);
@@ -263,23 +267,10 @@ impl Exporter<'_> {
             if plain.is_none() || (fill.is_none() && stroked) {
                 self.warn_of_unused_colors_in(&layout, glyphs.of(i), &typed);
             }
-            // They paint themselves, whatever the fill.
-            let images = images.unwrap_or_else(|| glyphs.of(i).map(|(gi, _)| gi).collect());
-            s.push_transform(&text_space);
-            for g in images.iter().filter_map(|&gi| layout.glyphs.get(gi)) {
-                self.glyph_image(s, g, run.style.outlines_darken, shown);
-                // COLR and SVG glyphs: their layers, as art.
-                if let Some(text_page) = text_page
-                    && let Some(mut art) = g.placed_colour(Affine::IDENTITY)
-                {
-                    darken_picture(run, &mut art);
-                    let art_page = self.glyph_page(s, &art, text_page);
-                    let tagging = std::mem::take(&mut self.tagging);
-                    self.node(s, &art, art_page, true);
-                    self.tagging = tagging;
-                }
+            if !run.style.outlines_darken {
+                let images = images.unwrap_or_else(|| glyphs.of(i).map(|(gi, _)| gi).collect());
+                self.color_glyphs(s, run, images.iter().filter_map(|&gi| layout.glyphs.get(gi)), &text_space, text_page, shown);
             }
-            s.pop();
             // Characters with neither fill nor stroke (a scanned page's recognized text), or whose
             // fill is drawn as art ([`Self::fills_outlines`]: a dithered gradient's image, a pattern),
             // are still text: written invisible (rendering mode 3), so they can still be selected
@@ -364,13 +355,43 @@ impl Exporter<'_> {
         }
     }
 
+    /// Draws the color glyphs among `glyphs` of `run`, which paint themselves, whatever the fill. `text_space`
+    /// places the type on the page, which is `text_page` in the type's space: none when that is flattened. What
+    /// the page shows of the type is `shown`.
+    fn color_glyphs<'g>(
+        &mut self,
+        s: &mut Surface,
+        run: &vectorcraft_doc::TextRun,
+        glyphs: impl Iterator<Item = &'g PositionedGlyph>,
+        text_space: &krilla::geom::Transform,
+        text_page: Option<Rect>,
+        shown: Option<Rect>,
+    ) {
+        s.push_transform(text_space);
+        for g in glyphs {
+            self.glyph_image(s, g, run.style.outlines_darken, shown);
+            // COLR and SVG glyphs: their layers, as art.
+            if let Some(text_page) = text_page
+                && let Some(mut art) = g.placed_colour(Affine::IDENTITY)
+            {
+                darken_picture(run, &mut art);
+                let art_page = self.glyph_page(s, &art, text_page);
+                let tagging = std::mem::take(&mut self.tagging);
+                self.node(s, &art, art_page, true);
+                self.tagging = tagging;
+            }
+        }
+        s.pop();
+    }
+
     /// Whether the fill of run `run` in `style` fills the outlines of its characters (`glyphs`: the glyphs by
     /// run), over which they are written as invisible text: an area paint ([`Self::area_paint`]), a see-through
     /// fill on characters with bars, with color glyphs or that meet across text objects ([`fill_spans_overlap`]),
     /// or in a run with color glyphs a gradient without ink drawn through a soft mask ([`Self::without_ink`]) and
     /// any fill where those glyphs darken as pictures ([`CharStyle::outlines_darken`]).
-    /// Color glyphs paint themselves, whatever the fill, so they are drawn after the outlines and not as text
-    /// with that opacity, in that mask or without that blend mode.
+    /// Color glyphs paint themselves, whatever the fill, so they are drawn on their own and not as text with that
+    /// opacity, in that mask or without that blend mode: before the outlines where they darken, and after them
+    /// elsewhere.
     /// [`Self::may_fill_outlines`] is the part of this that does not depend on the art around the type.
     fn fills_outlines(
         &mut self,

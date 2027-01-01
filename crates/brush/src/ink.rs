@@ -6,18 +6,20 @@ use std::sync::Arc;
 
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, TextObject};
-use vectorcraft_text::{FontDb, layout};
+use vectorcraft_text::{FontDb, decorations, laid_out};
 
 use crate::{frame_paint_items, instance_art, stain};
 
-/// How many objects [`has_ink`] looks at, with those of the symbols it copies. Art of more objects counts as art with
-/// ink.
+/// How many objects [`has_ink`] looks at and copies in all.
 const MAX_OBJECTS: usize = 10_000;
 
 /// Whether `art`, tiles or pieces of a brush that a stroke of `doc` draws with, paints anything but the whites that
-/// `discards_white` accepts. The art of its symbols, inline graphics and patterns is looked at too. Gradients, color
-/// glyphs, images, placed files, copies in sampled colors and visible effects count as ink, and a mesh does with a
-/// point in another color. So does art of more than 10,000 objects. A root of `art` is drawn when it is hidden.
+/// `discards_white` accepts. The art of its symbols, inline graphics and patterns is looked at too, and type counts as
+/// it is laid out. Gradients, color glyphs, images, placed files, copies in sampled colors and visible effects count as
+/// ink, and a mesh does with a point in another color. A root of `art` is drawn when it is hidden.
+///
+/// Art counts as ink too when more than 10,000 objects would have to be looked at or copied. A symbol that an instance
+/// changes is copied whole, with its hidden objects, and the objects of the copy that show are looked at after that.
 pub fn has_ink<'a>(doc: &Document, art: impl IntoIterator<Item = &'a Node>, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
     let (mut seen, mut left) = (HashSet::new(), MAX_OBJECTS);
     art.into_iter().any(|root| {
@@ -27,11 +29,12 @@ pub fn has_ink<'a>(doc: &Document, art: impl IntoIterator<Item = &'a Node>, disc
             if !(forced || n.visible) || n.opacity <= 0.0 {
                 continue;
             }
-            if left == 0 || paints_ink(&n, discards_white) {
+            if left == 0 {
                 return true;
             }
             left -= 1;
-            if push_art(doc, &n, &mut seen, &mut stack, &mut left).is_break() {
+            let drawn = Drawn::of(doc, &n);
+            if paints_ink(&n, &drawn, discards_white) || push_art(doc, &n, &drawn, &mut seen, &mut stack, &mut left).is_break() {
                 return true;
             }
         }
@@ -39,47 +42,69 @@ pub fn has_ink<'a>(doc: &Document, art: impl IntoIterator<Item = &'a Node>, disc
     })
 }
 
-/// The paints that `n` draws itself, apart from its members and the art it draws by name, each with the effects of its
-/// fill or stroke: those of its own fills and strokes, of the frame of its type and of its characters.
-fn drawn_paints(n: &Node) -> impl Iterator<Item = (&Paint, &[Effect])> {
-    let drawn = |item: &&AppearanceItem| {
-        item.visible() && item.opacity() > 0.0 && !item.paint().is_none() && !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0)
-    };
-    // The fill of a symbol instance only changes its art.
-    let items = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { &[][..] } else { &n.appearance.items[..] };
-    let rows = items.iter().chain(frame_paint_items(n)).filter(drawn).map(|item| (item.paint(), item.effects().as_slice()));
-    let runs = match &n.kind {
-        NodeKind::Text(t) => t.runs.as_slice(),
-        _ => &[],
-    };
-    let characters = runs.iter().filter(|r| r.inline.is_none()).flat_map(|r| {
-        let c = &r.style;
-        let fill = (c.fill_opacity > 0.0 && !c.fill.is_none()).then_some(&c.fill);
-        let stroke = (c.has_stroke() && c.stroke_opacity > 0.0).then_some(&c.stroke);
-        fill.into_iter().chain(stroke).map(|paint| (paint, &[][..]))
-    });
-    rows.chain(characters)
+/// What a node draws itself, apart from its members, and the symbols that its type shows.
+struct Drawn<'a> {
+    /// The paints that show of its fills and strokes, of the frame of its type and of its characters, each with the
+    /// effects of its fill or stroke.
+    paints: Vec<(&'a Paint, &'a [Effect])>,
+    /// The symbols of its inline graphics.
+    graphics: Vec<&'a str>,
+    /// Whether its type has color glyphs, which have colors of their own.
+    color_glyphs: bool,
 }
 
-/// Whether `n` paints such ink itself, apart from its members and the art it draws by name.
-fn paints_ink(n: &Node, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
+impl<'a> Drawn<'a> {
+    /// What `n` in the art of `doc` draws.
+    fn of(doc: &Document, n: &'a Node) -> Self {
+        let visible = |item: &&AppearanceItem| {
+            item.visible() && item.opacity() > 0.0 && !item.paint().is_none() && !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0)
+        };
+        // The fill of a symbol instance only changes its art.
+        let items = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { &[][..] } else { &n.appearance.items[..] };
+        let paints = items.iter().chain(frame_paint_items(n)).filter(visible).map(|item| (item.paint(), item.effects().as_slice())).collect();
+        let mut drawn = Self { paints, graphics: Vec::new(), color_glyphs: false };
+        if let NodeKind::Text(t) = &n.kind {
+            drawn.add_type(doc, t);
+        }
+        drawn
+    }
+
+    /// Adds what type `t` draws as it is laid out. A run paints the outlines of its characters, the bars of its
+    /// decorations and the list marker of a paragraph that it starts, which one with an inline graphic can do too.
+    fn add_type(&mut self, doc: &Document, t: &'a TextObject) {
+        let resolved = doc.inline_resolved(t);
+        let layout = laid_out(&resolved);
+        let glyphs = layout.glyphs.iter().filter(|g| !g.off_path);
+        self.color_glyphs = glyphs.clone().any(|g| g.image.is_some() || g.colour.is_some());
+        let outlines = glyphs.chain(&layout.ruby).filter(|g| !g.outline.elements().is_empty()).map(|g| g.run);
+        let bars = decorations(&layout, FontDb::global(), &resolved);
+        let painted: HashSet<_> = outlines.chain(bars.into_iter().map(|(run, _)| run)).collect();
+        for (_, run) in t.runs.iter().enumerate().filter(|(i, _)| painted.contains(i)) {
+            let c = &run.style;
+            if c.fill_opacity > 0.0 && !c.fill.is_none() {
+                self.paints.push((&c.fill, &[]));
+            }
+            if c.has_stroke() && c.stroke_opacity > 0.0 {
+                self.paints.push((&c.stroke, &[]));
+            }
+        }
+        self.graphics = layout.inlines.iter().filter_map(|g| t.runs.get(g.run)?.inline.as_ref().map(|graphic| graphic.symbol.as_str())).collect();
+    }
+}
+
+/// Whether `n`, which draws `drawn`, paints such ink itself, apart from its members and the art it draws by name.
+fn paints_ink(n: &Node, drawn: &Drawn<'_>, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
     let shown = |effects: &[Effect]| effects.iter().any(|e| e.visible);
-    if shown(&n.appearance.effects) || drawn_paints(n).any(|(paint, effects)| shown(effects) || is_ink(paint, discards_white)) {
+    if shown(&n.appearance.effects) || drawn.paints.iter().any(|&(paint, effects)| shown(effects) || is_ink(paint, discards_white)) {
         return true;
     }
     match &n.kind {
-        NodeKind::Text(t) => has_color_glyphs(t),
+        NodeKind::Text(_) => drawn.color_glyphs,
         NodeKind::Mesh(mesh) => mesh.points.iter().any(|p| is_ink(&p.paint(), discards_white)),
         NodeKind::Repeat(spec) => spec.samples_colors(),
         NodeKind::Path { .. } | NodeKind::SymbolInstance { .. } => false,
         _ => n.children().is_none(),
     }
-}
-
-/// Whether any characters of `t` are color glyphs, which have colors of their own.
-fn has_color_glyphs(t: &TextObject) -> bool {
-    t.runs.iter().any(|r| r.inline.is_none() && !r.text.is_empty())
-        && layout(FontDb::global(), t).glyphs.iter().any(|g| g.image.is_some() || g.colour.is_some())
 }
 
 /// Whether `p` is a solid paint that `discards_white` does not accept, or a gradient: only a solid white knocks out. The
@@ -92,10 +117,17 @@ fn is_ink(p: &Paint, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
     }
 }
 
-/// Adds the members of `n` and the art it draws by name to `stack`. A symbol or pattern in `seen` is left out, since
-/// one look at it is enough, but for a symbol that `n` changes: the objects of its copy are taken off `left`. Breaks
-/// when more of them than that are to be copied.
-fn push_art(doc: &Document, n: &Node, seen: &mut HashSet<(bool, String)>, stack: &mut Vec<(Arc<Node>, bool)>, left: &mut usize) -> ControlFlow<()> {
+/// Adds the members of `n`, which draws `drawn`, and the art it draws by name to `stack`. A symbol or pattern in `seen`
+/// is left out, since one look at it is enough, but for a symbol that `n` changes: the objects of its copy are taken off
+/// `left`. Breaks when more of them than that are to be copied.
+fn push_art(
+    doc: &Document,
+    n: &Node,
+    drawn: &Drawn<'_>,
+    seen: &mut HashSet<(bool, String)>,
+    stack: &mut Vec<(Arc<Node>, bool)>,
+    left: &mut usize,
+) -> ControlFlow<()> {
     // A compound path paints its members with its own fills and strokes. The steps of a blend can show a hidden object.
     if !matches!(n.kind, NodeKind::Compound { .. }) {
         let steps = matches!(n.kind, NodeKind::Blend { .. });
@@ -106,9 +138,8 @@ fn push_art(doc: &Document, n: &Node, seen: &mut HashSet<(bool, String)>, stack:
         _ => None,
     };
     let changes = instance.is_some() && (!n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some() || stain(n).is_some());
-    let runs = if let NodeKind::Text(t) = &n.kind { &t.runs[..] } else { &[][..] };
-    let graphics = runs.iter().filter_map(|r| r.inline.as_ref()).map(|graphic| (false, graphic.symbol.as_str()));
-    let patterns = drawn_paints(n).filter_map(|(paint, _)| match paint {
+    let graphics = drawn.graphics.iter().map(|&name| (false, name));
+    let patterns = drawn.paints.iter().filter_map(|&(paint, _)| match paint {
         Paint::Pattern { pattern, .. } => Some((true, pattern.as_str())),
         _ => None,
     });
@@ -133,10 +164,14 @@ fn push_art(doc: &Document, n: &Node, seen: &mut HashSet<(bool, String)>, stack:
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::{Affine, Point, Rect, shapes};
+    use craft_geom::{Affine, Point, Rect, Vec2, shapes};
     use serde_json::json;
     use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop};
-    use vectorcraft_doc::{Appearance, CharStyle, InlineArt, NodeId, PatternDef, StrokeLayer, Symbol, TextRun};
+    use vectorcraft_doc::repeater::BackdropMode;
+    use vectorcraft_doc::text::{Bullet, ParaList};
+    use vectorcraft_doc::{
+        Appearance, CharStyle, GradientMesh, InlineArt, MeshPoint, NodeId, PatternDef, RepeatKind, RepeatSpec, StrokeLayer, Symbol, TextRun,
+    };
     use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_alpha_font};
 
     use super::*;
@@ -209,7 +244,34 @@ mod tests {
         hidden_pattern.appearance.items.push(AppearanceItem::Fill(hidden_fill));
         let clear_letter = type_of(TextRun::new("i", CharStyle { fill: pattern("Black"), fill_opacity: 0.0, ..Default::default() }));
         let letter = |fill: Paint| type_of(TextRun::new("i", CharStyle { fill, ..Default::default() }));
-        let graphic = |name: &str| type_of(TextRun::inline(InlineArt::new(name), CharStyle::default()));
+        let graphic = |name: &str, listed: bool, empty_run: bool| {
+            let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+            let style = CharStyle { fill: black(), ..Default::default() };
+            text.runs = vec![TextRun::inline(InlineArt::new(name), style.clone())];
+            text.para.list = listed.then(|| ParaList::bulleted(Bullet::Dot));
+            if empty_run {
+                text.runs.push(TextRun::new("", style));
+            }
+            Node::new(NodeId(0), NodeKind::Text(Box::new(text)))
+        };
+        let spaces = |underline| type_of(TextRun::new("   ", CharStyle { fill: black(), underline, ..Default::default() }));
+        let mesh = |corner| {
+            let points = [(0.0, 0.0), (4.0, 0.0), (0.0, 4.0), (4.0, 4.0)]
+                .into_iter()
+                .zip([corner, Color::gray(0.0), Color::gray(0.0), Color::gray(0.0)])
+                .map(|(p, color)| MeshPoint::new(p.into(), color, 1.0, [Vec2::ZERO; 4]))
+                .collect();
+            Node::new(NodeId(0), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points }))
+        };
+        let repeater = |samples| {
+            let boundary =
+                Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(mark(white()))], Arc::new(boundary));
+            if samples && let RepeatKind::Repeater(grid) = &mut spec.kind {
+                grid.backdrop.colorizer = BackdropMode::BackdropContent;
+            }
+            Node::new(NodeId(0), NodeKind::Repeat(spec))
+        };
         for (name, art, ink) in [
             ("black", mark(black()), true),
             ("white", mark(white()), false),
@@ -231,8 +293,16 @@ mod tests {
             ("a clear black pattern on a letter", clear_letter, false),
             ("a white letter", letter(white()), false),
             ("a black letter", letter(black()), true),
-            ("a white inline graphic", graphic("White"), false),
-            ("a black inline graphic", graphic("Black"), true),
+            ("a white inline graphic with a black fill", graphic("White", false, false), false),
+            ("a white inline graphic with a black bullet", graphic("White", true, false), true),
+            ("a white inline graphic before an empty black run", graphic("White", false, true), false),
+            ("a black inline graphic", graphic("Black", false, false), true),
+            ("black spaces", spaces(false), false),
+            ("underlined black spaces", spaces(true), true),
+            ("a white mesh", mesh(Color::gray(0.0)), false),
+            ("a mesh with one black point", mesh(Color::gray(1.0)), true),
+            ("a repeater of a white mark", repeater(false), false),
+            ("a repeater of a white mark with sampled colors", repeater(true), true),
             ("a white symbol", instance("White", Paint::None), false),
             ("a black symbol", instance("Black", Paint::None), true),
             ("a black symbol made white", instance("Black", white()), false),

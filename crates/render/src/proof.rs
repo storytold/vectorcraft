@@ -1120,9 +1120,9 @@ pub(crate) struct Prepared {
     spots: Option<SpotSwatches>,
     /// What was read so far of `inputs.brushes`.
     brushes: BrushLookup,
-    /// Whether the marks of a brush decided for a stroke of the art ([`How::darken`]), which the art of the
-    /// document's symbols and patterns can change.
-    asked_brush_marks: bool,
+    /// The layout inputs of type with which the marks of a brush decided for a stroke of the art ([`How::darken`]).
+    /// The art of the document's symbols and patterns can change that too. `None` when no marks decided.
+    brush_marks: Option<u64>,
     layers: (Vec<Arc<Node>>, Vec<Arc<Node>>),
     /// The names of the symbols that `art` is the art of, and of the patterns that `patterns` is
     /// the art of.
@@ -1950,7 +1950,8 @@ fn blends_brushed_stroke(n: &Node) -> bool {
 /// the art of an earlier frame ([`Prepared`]): when that frame's inputs were the same, each layer,
 /// symbol art and member that is still the node its kept art was made from is drawn from that art,
 /// with its `Arc`. If brush marks were consulted, reuse also requires the same symbol and pattern
-/// art. `kept` then holds this frame's art, or nothing when neither preview is on.
+/// art and the same layout inputs of type. `kept` then holds this frame's art, or nothing when
+/// neither preview is on.
 pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Option<Prepared>) -> Cow<'a, Document> {
     if !overprints(opts) {
         *kept = None;
@@ -1991,13 +1992,15 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         placements,
     };
     let same_shapes = |k: &Prepared| (!shapes_hold_symbols || k.holds_art_of(doc)) && k.holds_shapes_of(doc);
-    let mut earlier =
-        kept.take().filter(|k| !k.refused_shape && k.inputs == inputs && same_shapes(k) && (!k.asked_brush_marks || k.holds_art_of(doc)));
+    let layout_inputs = vectorcraft_text::layout_inputs();
+    let mut earlier = kept.take().filter(|k| {
+        !k.refused_shape && k.inputs == inputs && same_shapes(k) && k.brush_marks.is_none_or(|was| was == layout_inputs && k.holds_art_of(doc))
+    });
     let how = How {
         doc,
         discard_white: &inputs.discard_white,
         brushes: earlier.as_mut().map(|k| std::mem::take(&mut k.brushes)).unwrap_or_default(),
-        asked_brush_marks: Cell::new(earlier.as_ref().is_some_and(|k| k.asked_brush_marks)),
+        asked_brush_marks: Cell::new(earlier.as_ref().is_some_and(|k| k.brush_marks.is_some())),
         plates: seps.map(|(proof, visible)| (&*c, proof, visible.as_slice())),
         three_d: OnceCell::from(Cow::Owned(three_d)),
         in_brushed_blend: Cell::new(false),
@@ -2057,12 +2060,12 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     let shape_costs = how.shape_costs.into_inner();
     let shape_symbols = how.shape_symbols.into_inner();
     let brushes = how.brushes;
-    let asked_brush_marks = how.asked_brush_marks.get();
+    let brush_marks = how.asked_brush_marks.get().then_some(layout_inputs);
     *kept = Some(Prepared {
         inputs,
         spots,
         brushes,
-        asked_brush_marks,
+        brush_marks,
         layers,
         names,
         art: (symbol_art, made_art),

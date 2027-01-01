@@ -3442,7 +3442,9 @@ mod mask_tests {
                 assert_eq!(pixels.over_white(70, 30)[0] > 192, discard_white, "{name}, {paint:?}: the white");
             }
             doc.node_mut(line_id).unwrap().appearance.stroke_mut().unwrap().opacity = 0.5;
-            for (name, printed) in [("prepared", super::super::printed_document(&doc, &settings)), ("file", printed_plate(&doc, settings.clone()))] {
+            for (name, printed) in
+                [("prepared", super::super::printed_document(&doc, &settings).into_owned()), ("file", printed_plate(&doc, settings.clone()))]
+            {
                 let pixels = render_artboard(&printed);
                 assert!(pixels.over_white(30, 30)[0] < 64, "{name}, half opaque, {paint:?}: the yellow leaves the black");
                 assert_eq!(pixels.over_white(70, 30)[0] > 96, discard_white, "{name}, half opaque, {paint:?}: the white");
@@ -3475,10 +3477,14 @@ mod mask_tests {
             "placement": {"origin": "topLeft"}, "autoRotate": false, "advanced": {"overprints": "simulate"}
         }))
         .unwrap();
-        for (picture, family, inline) in [("inline graphic", "Source Sans 3", true), ("COLR glyph", colr, false), ("bitmap glyph", bitmap, false)] {
+        for (picture, family, characters, inline) in [
+            ("inline graphic", "Source Sans 3", "H".to_string(), true),
+            ("COLR glyph", colr, format!("{COLOUR_CHAR}  H"), false),
+            ("bitmap glyph", bitmap, format!("{COLOUR_CHAR}  H"), false),
+            ("bitmap glyph under a letter", bitmap, format!("{COLOUR_CHAR}H"), false),
+        ] {
             let style = CharStyle { font_family: family.into(), size: 8.0, fill: Paint::solid(white), ..Default::default() };
-            // The bitmap is wider than its character, so spaces keep it clear of the letter.
-            let characters = if inline { "H".to_string() } else { format!("{COLOUR_CHAR}  H") };
+            // Spaces keep the bitmap clear of the letter. Without them the bitmap extends under the left stem.
             let mut text = TextObject::point(Point::new(0.0, 8.0), &characters, style.clone());
             if inline {
                 text.runs.insert(0, TextRun::inline(InlineArt::new("Dot"), style));
@@ -3502,7 +3508,7 @@ mod mask_tests {
             doc.insert(doc.default_layer(), 1, line).unwrap();
             for overprint in [true, false] {
                 doc.node_mut(line_id).unwrap().appearance.stroke_mut().unwrap().overprint = overprint;
-                let prepared = super::super::printed_document(&doc, &settings);
+                let prepared = super::super::printed_document(&doc, &settings).into_owned();
                 for (name, printed) in [("prepared", prepared), ("file", printed_plate(&doc, settings.clone()))] {
                     let pixels = render_artboard(&printed);
                     let colors = || (20..80).flat_map(|y| (20..80).map(move |x| (x, y))).map(|(x, y)| pixels.over_white(x, y));
