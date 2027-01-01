@@ -11333,6 +11333,8 @@ pub(crate) mod tests {
             show_below(&mut masked, 901, &mask);
             show_below(&mut masked, 902, &single);
             let again = if limited { masked.with_placed_art() } else { masked.with_bitmap_placed_art().0 };
+            let [page, private] = [&source, &mask].map(|p| again.mounted_placement(p).unwrap());
+            assert!(Arc::ptr_eq(page, private), "{count} files, limited: {limited}");
             let [page, private] = [&source, &mask].map(|p| nested_shown(&again, p));
             assert_eq!(page.len(), shown, "{count} files, limited: {limited}");
             assert_eq!(page, private, "{count} files, limited: {limited}");
@@ -11367,6 +11369,7 @@ pub(crate) mod tests {
             assert!(doc.placed_left_out(&left_out.key));
             let cached = read(&left_out, &doc.images.get(&left_out.key).unwrap().bytes).unwrap();
             let again = masked.with_placed_art();
+            assert!(Arc::ptr_eq(again.mounted_placement(&mask).unwrap(), doc.mounted_placement(&source).unwrap()));
             assert_eq!(nested_shown(&again, &other).len(), MAX_PLACED_READS);
             assert_eq!(nested_shown(&again, &mask), if on_page { vec![] } else { shown });
             assert_eq!(read_cached(&left_out).is_some_and(|kept| Arc::ptr_eq(&kept, &cached)), !on_page);
