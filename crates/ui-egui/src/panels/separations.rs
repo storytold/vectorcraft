@@ -567,7 +567,7 @@ fn settings_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Asks for an ICC profile file, off the UI thread; the answer loads it.
 fn load_profile(app: &mut VectorcraftApp) {
-    let request = PickRequest::open("profile").filter("ICC Profiles", &["icc", "icm"]);
+    let request = PickRequest::open("profile").filter(crate::file_asks::filter_name(crate::i18n::current(), "ICC Profiles"), &["icc", "icm"]);
     // The answer comes later; what `ask` returns now is only the pending marker.
     let _ = ask(app, request, Owner::Free, |app, picked| match picked {
         Picked::Paths(paths) => match paths.first() {

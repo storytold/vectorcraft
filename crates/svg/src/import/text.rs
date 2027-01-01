@@ -26,6 +26,9 @@
 //! from their line's first take the difference as baseline shift.
 //! `<textPath>` becomes type on a path; vertical `writing-mode` becomes type on a vertical path.
 //!
+//! Positions, `textLength` and stroke lengths in percent are of the viewport around the text where it
+//! shows: that of the root, a nested `<svg>`, or a `<symbol>` sized by its `<use>` ([`Ctx::viewport`]).
+//!
 //! Type takes the size it draws at: the scale of the transforms and `viewBox` above a `<text>`
 //! moves into its sizes ([`size_scale`], [`fold_scale`]), and the rest (a stretch, skew,
 //! rotation or reflection) stays its transform.
@@ -49,7 +52,7 @@ use vectorcraft_text::{
     FontDb, FontMatch, LayoutOptions, OtFeatures, PositionedGlyph, TextLayout, css_style_name, ligatures_suppressed_by, spacing_scale,
 };
 
-pub(super) use copies::needs_inline_styles;
+pub(super) use copies::{needs_inline_styles, uses_of_texts};
 
 use super::budget::first_ids;
 use super::convert::made_up;
@@ -1137,7 +1140,8 @@ fn instance_slot(
 fn use_placement(cx: &Ctx, u: XNode, style_u: XNode) -> String {
     let em = cx.font_size(style_u);
     let length = |a: &str, pct: f64| u.attribute(a).and_then(|v| cx.length(v, em, pct)).unwrap_or(0.0);
-    let (x, y) = (length("x", cx.viewport.0), length("y", cx.viewport.1));
+    let (width, height) = cx.viewport(style_u);
+    let (x, y) = (length("x", width), length("y", height));
     format!("{} translate({x} {y})", own_transform(&cx.css, style_u))
 }
 
@@ -1332,14 +1336,18 @@ struct Ctx {
     css: Rc<Styles>,
     /// Pixels per inch absolute lengths convert at ([`super::RootUnits::dpi`]).
     dpi: f64,
-    /// Viewport size in user units (the base of `x`/`y` percentages).
-    viewport: (f64, f64),
+    /// The size in user units of the viewport that the root element makes.
+    root_viewport: (f64, f64),
+    /// The size of the viewport of what is in each element read so far ([`Self::viewport_in`]).
+    viewports: RefCell<HashMap<roxmltree::NodeId, (f64, f64)>>,
+    /// Does a length in percent of a viewport place or stroke a text ([`measures_viewports`])?
+    measures_viewports: bool,
     /// For the styles of one `<use>` instance: the element the `<use>` shows and the `<use>`, and
     /// the same for each `<use>` whose copy holds that one. The shown element inherits from the
     /// `<use>` rather than from its parent (SVG 2 §5.6,
     /// https://www.w3.org/TR/SVG2/struct.html#UseElement).
-    hosts: Vec<(roxmltree::NodeId, roxmltree::NodeId)>,
-    /// What each element read so far passes on ([`Self::environment`]).
+    hosts: Hosts,
+    /// What each element read so far passes on ([`Self::styles_passed_on`]).
     environments: RefCell<HashMap<roxmltree::NodeId, usize>>,
     /// The numbers of [`Self::environment`]. The styles of a `<use>` instance share them.
     numbers: Rc<RefCell<Numbers>>,
@@ -1369,6 +1377,9 @@ struct Ctx {
     optical_axes: Rc<RefCell<OpticalAxes>>,
 }
 
+/// The elements that `<use>`s show, each with its `<use>` ([`Ctx::hosts`]).
+type Hosts = Vec<(roxmltree::NodeId, roxmltree::NodeId)>;
+
 /// The numbers [`Ctx::environment`] gives.
 #[derive(Default)]
 struct Numbers {
@@ -1377,6 +1388,8 @@ struct Numbers {
     sets: HashMap<Vec<(String, String)>, usize>,
     /// The number of each environment, by that of the element around and what the element sets.
     environments: HashMap<(Option<usize>, Option<usize>), usize>,
+    /// The number of each environment in a viewport, by its own and the bits of the viewport's sides.
+    in_viewports: HashMap<(usize, [u64; 2]), usize>,
 }
 
 impl Numbers {
@@ -1399,6 +1412,49 @@ impl Numbers {
         let next = self.environments.len();
         *self.environments.entry((around, own)).or_insert(next)
     }
+
+    /// The number for the environment `styles` in a viewport of the size `(width, height)`.
+    fn in_viewport(&mut self, styles: usize, (width, height): (f64, f64)) -> usize {
+        let next = self.in_viewports.len();
+        *self.in_viewports.entry((styles, [width.to_bits(), height.to_bits()])).or_insert(next)
+    }
+}
+
+/// Does `xml` have a text, or a `<use>`, with a length in percent of the viewport around it: one that places it,
+/// or that its stroke takes? Without one, a text is the same in each viewport.
+fn measures_viewports(xml: &roxmltree::Document) -> bool {
+    // The name of a property can have capitals in a style.
+    let sets_stroke = |css: &str| css.contains('%') && css.to_ascii_lowercase().contains("stroke");
+    xml.descendants().any(|n| {
+        if n.is_text() {
+            return n.parent().is_some_and(|p| p.has_tag_name("style")) && n.text().is_some_and(sets_stroke);
+        }
+        let in_region = n.parent_element().is_some_and(|p| p.tag_name().name() == "flowRegion");
+        let is_placed = in_region || matches!(n.tag_name().name(), "text" | "tspan" | "textPath" | "a" | "use");
+        n.attributes().filter(|a| a.value().contains('%')).any(|a| match a.name() {
+            "x" | "y" | "dx" | "dy" | "textLength" => is_placed,
+            "width" | "height" => in_region,
+            "style" => sets_stroke(a.value()),
+            name => matches!(name, "stroke-width" | "stroke-dasharray" | "stroke-dashoffset"),
+        })
+    })
+}
+
+/// The size of the `viewBox` of element `n`, if it has one with sides above zero.
+pub(super) fn view_box_size(n: XNode) -> Option<(f64, f64)> {
+    let view_box = svgtypes::ViewBox::from_str(budget::value(n, "viewBox")?).ok()?;
+    sized(view_box.w, view_box.h)
+}
+
+/// `width` and `height`, if both are finite and above zero.
+fn sized(width: f64, height: f64) -> Option<(f64, f64)> {
+    [width, height].iter().all(|side| side.is_finite() && *side > 0.0).then_some((width, height))
+}
+
+/// What a length in percent of a viewport with the sides `width` and `height` is of, when it is one of neither
+/// side, such as a radius or the width of a stroke (SVG 2 §8.9, https://www.w3.org/TR/SVG2/coords.html#Units).
+fn diagonal((width, height): (f64, f64)) -> f64 {
+    ((width * width + height * height) / 2.0).sqrt()
 }
 
 /// The attributes and properties element `n` sets, sorted, without those known to change nothing in
@@ -1460,7 +1516,9 @@ impl Ctx {
         let mut cx = Self {
             css: Rc::new(Styles::new(xml)),
             dpi,
-            viewport: (100.0, 100.0),
+            root_viewport: (100.0, 100.0),
+            viewports: RefCell::default(),
+            measures_viewports: measures_viewports(xml),
             hosts: vec![],
             environments: RefCell::default(),
             numbers: Rc::default(),
@@ -1476,10 +1534,7 @@ impl Ctx {
         };
         let root = xml.root_element();
         let dim = |a: &str| root.attribute(a).and_then(|v| cx.length(v, DEFAULT_FONT_SIZE, 0.0)).filter(|v| *v > 0.0);
-        cx.viewport = match root.attribute("viewBox").and_then(|v| svgtypes::ViewBox::from_str(v).ok()) {
-            Some(vb) if vb.w > 0.0 && vb.h > 0.0 => (vb.w, vb.h),
-            _ => (dim("width").unwrap_or(100.0), dim("height").unwrap_or(100.0)),
-        };
+        cx.root_viewport = view_box_size(root).unwrap_or_else(|| (dim("width").unwrap_or(100.0), dim("height").unwrap_or(100.0)));
         cx
     }
 
@@ -1487,10 +1542,22 @@ impl Ctx {
     fn instance(&self, shown: XNode, u: XNode) -> Self {
         let mut hosts = self.hosts.clone();
         hosts.push((shown.id(), u.id()));
+        let cx = self.with_hosts(hosts);
+        // The `<use>` stands in the same place in both, so the elements around it are not read again.
+        cx.environments.borrow_mut().insert(u.id(), self.styles_passed_on(u));
+        cx.viewports.borrow_mut().insert(u.id(), self.viewport_in(u));
+        cx
+    }
+
+    /// The styles of the document's elements, with each element in `hosts` shown by its `<use>` there. With no
+    /// `hosts`, each element has the styles of its own place in the document.
+    fn with_hosts(&self, hosts: Hosts) -> Self {
         Self {
             css: self.css.clone(),
             dpi: self.dpi,
-            viewport: self.viewport,
+            root_viewport: self.root_viewport,
+            viewports: RefCell::default(),
+            measures_viewports: self.measures_viewports,
             hosts,
             environments: RefCell::default(),
             numbers: self.numbers.clone(),
@@ -1562,15 +1629,67 @@ impl Ctx {
     }
 
     /// A number for what element `n` passes on to what is in it, or to what it shows if it is a
-    /// `<use>`: elements with the same number give a text the same styles.
+    /// `<use>`: elements with the same number give a text the same styles and, in a document where that
+    /// matters to one, the same viewport.
     fn environment(&self, n: XNode) -> usize {
+        let styles = self.styles_passed_on(n);
+        if !self.measures_viewports {
+            return styles;
+        }
+        let viewport = self.viewport_in(n);
+        self.numbers.borrow_mut().in_viewport(styles, viewport)
+    }
+
+    /// [`Self::environment`] without the viewport.
+    fn styles_passed_on(&self, n: XNode) -> usize {
         if let Some(e) = self.environments.borrow().get(&n.id()) {
             return *e;
         }
-        let around = self.parent(n).map(|p| self.environment(p));
+        let around = self.parent(n).map(|p| self.styles_passed_on(p));
         let e = self.numbers.borrow_mut().of(around, n, &self.css);
         self.environments.borrow_mut().insert(n.id(), e);
         e
+    }
+
+    /// The size in user units of the viewport around element `n`, or around the `<use>` that shows it: what the
+    /// lengths of `n` in percent are of (SVG 2 §8.9, https://www.w3.org/TR/SVG2/coords.html#Units).
+    fn viewport(&self, n: XNode) -> (f64, f64) {
+        self.parent(n).map_or(self.root_viewport, |p| self.viewport_in(p))
+    }
+
+    /// The size of the viewport around the elements in `n`, or around the element that `n` shows if it is a `<use>`:
+    /// that around `n`, unless `n` makes one itself ([`Self::made_viewport`]). An `<svg>` or `<symbol>` that a
+    /// `<use>` shows makes its own, so what is in it has that one.
+    fn viewport_in(&self, n: XNode) -> (f64, f64) {
+        if let Some(size) = self.viewports.borrow().get(&n.id()) {
+            return *size;
+        }
+        let around = self.viewport(n);
+        let size = if n.parent_element().is_some() { self.made_viewport(n, around).unwrap_or(around) } else { around };
+        self.viewports.borrow_mut().insert(n.id(), size);
+        size
+    }
+
+    /// The size of the viewport that element `n` makes inside one of the size `around`
+    /// (https://www.w3.org/TR/SVG2/coords.html#EstablishingANewSVGViewport): that of the `viewBox` of a nested
+    /// `<svg>` or a `<symbol>`, else the one the `<use>` that shows it gives it, and the size of the `<svg>` itself
+    /// for a side the `<use>` leaves out. A missing or unreadable side takes the whole side of `around`.
+    /// `None` for another element or a size that isn't above zero. As usvg, this leaves out a `<symbol>`'s own size.
+    fn made_viewport(&self, n: XNode, around: (f64, f64)) -> Option<(f64, f64)> {
+        let name = budget::svg_name(n).filter(|name| matches!(*name, "svg" | "symbol"))?;
+        if let Some(size) = view_box_size(n) {
+            return Some(size);
+        }
+        let host = self.parent(n).filter(|p| budget::svg_name(*p) == Some("use"));
+        let sizes: Vec<XNode> = host.into_iter().chain((name == "svg").then_some(n)).collect();
+        let side = |attribute: &str, whole: f64| {
+            sizes
+                .iter()
+                .find_map(|&e| Some((e, budget::value(e, attribute)?)))
+                .and_then(|(e, value)| self.length(value, self.font_size(e), whole))
+                .unwrap_or(whole)
+        };
+        sized(side("width", around.0), side("height", around.1))
     }
 
     /// Element `n` and the elements it inherits from, nearest first.
@@ -1711,9 +1830,12 @@ impl Ctx {
         st.fill_opacity = fill_opacity;
         let (stroke, mut stroke_url, stroke_opacity) = self.paint(n, "stroke", "stroke-opacity");
         if !stroke.is_none() || stroke_url.is_some() {
+            // The lengths of a stroke in percent are of the viewport (SVG 2 §13.5.2,
+            // https://www.w3.org/TR/SVG2/painting.html#StrokeWidth).
+            let across = diagonal(self.viewport(n));
             st.stroke = stroke;
             st.stroke_opacity = stroke_opacity;
-            st.stroke_width = self.prop(n, "stroke-width").and_then(|w| self.length(&w, size, size)).unwrap_or(1.0);
+            st.stroke_width = self.prop(n, "stroke-width").and_then(|w| self.length(&w, size, across)).unwrap_or(1.0);
             st.stroke_cap = match self.prop(n, "stroke-linecap").as_deref() {
                 Some("round") => LineCap::Round,
                 Some("square") => LineCap::Square,
@@ -1727,8 +1849,8 @@ impl Ctx {
             st.stroke_miter_limit =
                 self.prop(n, "stroke-miterlimit").and_then(|m| m.trim().parse::<f64>().ok()).filter(|m| m.is_finite()).map_or(4.0, |m| m.max(1.0));
             let pattern: Vec<f64> =
-                self.prop(n, "stroke-dasharray").map_or(vec![], |d| list(&d).filter_map(|v| self.length(v, size, size)).collect());
-            let offset = self.prop(n, "stroke-dashoffset").and_then(|o| self.length(&o, size, size)).unwrap_or(0.0);
+                self.prop(n, "stroke-dasharray").map_or(vec![], |d| list(&d).filter_map(|v| self.length(v, size, across)).collect());
+            let offset = self.prop(n, "stroke-dashoffset").and_then(|o| self.length(&o, size, across)).unwrap_or(0.0);
             st.stroke_dash = Some(Dash { pattern, offset, align_corners: false }).filter(Dash::is_dashed);
         }
         if let Some(v) = self.prop(n, "letter-spacing").and_then(|v| self.length(&v, size, size))
@@ -1993,10 +2115,8 @@ impl Ctx {
     fn fit_lengths(&self, spans: &[(XNode, Range<usize>)], cells: &mut [Cell], vertical: bool, label: &str, warnings: &mut Vec<String>) {
         let n = cells.len();
         for (el, r) in spans.iter().rev() {
-            let Some(want) = el.attribute("textLength").and_then(|v| self.length(v, self.font_size(*el), self.viewport.0)).filter(|w| *w >= 0.0)
-            else {
-                continue;
-            };
+            let given = el.attribute("textLength").and_then(|v| self.length(v, self.font_size(*el), self.viewport(*el).0));
+            let Some(want) = given.filter(|w| *w >= 0.0) else { continue };
             // Past the largest coordinate, the characters would only be out of reach.
             let want = want.min(vectorcraft_doc::MAX_COORD);
             let Some(part) = cells.get_mut(r.start.min(n)..r.end.min(n)) else { continue };
@@ -2107,10 +2227,12 @@ impl Ctx {
     /// The equivalent path of a basic shape (SVG 2 › Basic Shapes), as path data: what a
     /// `<textPath>` that points at it follows. Circles and ellipses start at 3 o'clock and rounded
     /// rects at the end of the top-left corner, all running clockwise; lines and polylines follow
-    /// their points. `None` for other elements and for shapes that render nothing.
+    /// their points. `None` for other elements and for shapes that render nothing. The shape has the
+    /// font size and the viewport of its own place in the document, whatever `<use>` shows the text.
     fn shape_path(&self, el: XNode) -> Option<String> {
-        let (vw, vh) = self.viewport;
-        let len = |a: &str, pct: f64| el.attribute(a).and_then(|v| self.length(v, DEFAULT_FONT_SIZE, pct));
+        let in_place = self.with_hosts(vec![]);
+        let ((vw, vh), em) = (in_place.viewport(el), in_place.font_size(el));
+        let len = |a: &str, pct: f64| el.attribute(a).and_then(|v| self.length(v, em, pct));
         let x = |a: &str| len(a, vw).unwrap_or(0.0);
         let y = |a: &str| len(a, vh).unwrap_or(0.0);
         let points = || -> Vec<f64> { el.attribute("points").map(|v| list(v).map_while(|t| t.parse().ok()).collect()).unwrap_or_default() };
@@ -2129,7 +2251,7 @@ impl Ctx {
         };
         match el.tag_name().name() {
             "circle" => {
-                let r = len("r", ((vw * vw + vh * vh) / 2.0).sqrt())?;
+                let r = len("r", diagonal((vw, vh)))?;
                 ellipse(x("cx"), y("cy"), r, r)
             }
             "ellipse" => {
@@ -2184,10 +2306,10 @@ impl Ctx {
     /// Inkscape writes) as area type: its frame the first `<rect>` of its `<flowRegion>`, a
     /// paragraph per `<flowPara>`, styled as `<text>` is. Other regions are left out with a warning.
     fn build_flow(&self, t: XNode, label: &str, warnings: &mut Vec<String>) -> Option<(PendingText, Vec<String>)> {
-        let (vw, vh) = self.viewport;
+        let (vw, vh) = self.viewport(t);
         let region = t.children().find(|c| c.is_element() && c.tag_name().name() == "flowRegion");
         let rect = region.and_then(|r| r.children().find(|c| c.is_element() && c.tag_name().name() == "rect"));
-        let size = |n: XNode, a: &str, pct: f64| n.attribute(a).and_then(|v| self.length(v, DEFAULT_FONT_SIZE, pct));
+        let size = |n: XNode, a: &str, pct: f64| n.attribute(a).and_then(|v| self.length(v, self.font_size(n), pct));
         let frame = rect.and_then(|r| {
             let (w, h) = (size(r, "width", vw)?, size(r, "height", vh)?);
             (w > 0.0 && h > 0.0).then(|| (r, Rect::new(0.0, 0.0, w, h)))
@@ -2267,7 +2389,7 @@ impl Ctx {
         }
 
         // Positioning lists, applied in tree order so descendants override their ancestors.
-        let (vw, vh) = self.viewport;
+        let (vw, vh) = self.viewport(t);
         let (mut x, mut y, mut dx, mut dy, mut rot) = (vec![None; n], vec![None; n], vec![0.0; n], vec![0.0; n], vec![None; n]);
         for (el, r) in &cs.spans {
             let r = r.start.min(n)..r.end.min(n);

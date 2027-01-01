@@ -313,9 +313,15 @@ mod tests {
         }
     }
 
+    /// A background in any form that the export reads, such as a color object with its inks in percent, opens the picker at
+    /// the color that the export writes. An edit of another option and OK in the picker without an edit keep the form.
     #[test]
     fn png_background_in_other_color_forms_opens_the_picker_at_that_color() {
-        for background in [json!([1, 0, 0]), json!("#f00")] {
+        use vectorcraft_color::Color;
+
+        let (red, cyan) = (Color::rgb(1.0, 0.0, 0.0), Color::cmyk(0.5, 0.0, 0.0, 0.0));
+        let inks = json!({"model": "cmyk", "c": 50, "m": 0, "y": 0, "k": 0});
+        for (background, written) in [(json!([1, 0, 0]), red), (json!("#f00"), red), (inks, cyan)] {
             let mut panel = export_panel();
             set(&panel, "settings", json!({"png": {"background": background}}));
             show_settings(&mut panel, "png", &[]);
@@ -326,11 +332,44 @@ mod tests {
             assert_eq!((&png["interlaced"], &png["background"]), (&json!(true), &background), "another option's edit keeps the color's form");
 
             let picker = press_swatch(&mut panel, "Background Color:");
-            assert_eq!(picker.fields.unwrap()["color"], "#ff0000");
+            assert_eq!(picker.fields.unwrap()["color"], written.to_hex());
             assert_eq!(fields_of_screens(&panel)["settings"]["png"]["background"], background);
             answer_picker(&mut panel, picker.id, None, true);
-            assert_eq!(fields_of_screens(&panel)["settings"]["png"]["background"], "#ff0000");
+            assert_eq!(fields_of_screens(&panel)["settings"]["png"]["background"], background, "OK without an edit");
+            let picker = press_swatch(&mut panel, "Background Color:").id;
+            answer_picker(&mut panel, picker, Some("#204060"), true);
+            assert_eq!(fields_of_screens(&panel)["settings"]["png"]["background"], "#204060");
         }
+    }
+
+    /// Over a drawing whose working space is wider than sRGB, a color row of Format Settings shows the color that the
+    /// export writes, and a picked color is stored in the numbers that show as it. The color of the other row stays.
+    #[test]
+    fn format_settings_show_and_store_colors_through_the_working_space() {
+        use crate::tests::panel_harness::previews_of;
+        use vectorcraft_color::{Color, cms, value::color_value};
+
+        let name = "dialogs::screen_formats::tests::format_settings_show_and_store_colors_through_the_working_space";
+        if !crate::testing::in_own_process(name) {
+            return;
+        }
+        let mut panel = export_panel();
+        panel.app().run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        let stored = Color::from_hex("#2a7b9d").unwrap();
+        assert_ne!(stored.to_hex(), "#2a7b9d", "the stored numbers are not the numbers of the color on screen");
+        show_settings(&mut panel, "gif", &[("background", "#2a7b9d"), ("matte", "#00ff00")]);
+        assert_eq!(previews_of(&mut panel, stored), 1);
+
+        let picker = press_swatch(&mut panel, "Matte:").id;
+        answer_picker(&mut panel, picker, None, true);
+        assert_eq!(fields(&panel)["settings"]["gif"]["matte"], "#00ff00", "a green outside sRGB that the picker shows and does not change");
+
+        let picker = press_swatch(&mut panel, "Background Color:");
+        assert_eq!(picker.fields.unwrap()["color"], stored.to_hex());
+        answer_picker(&mut panel, picker.id, Some("#336699"), true);
+        let gif = fields(&panel)["settings"]["gif"].clone();
+        assert_eq!(color_value(&gif["background"]).expect("a color").to_rgba8(1.0), [0x33, 0x66, 0x99, 0xff]);
+        assert_eq!(gif["matte"], "#00ff00");
     }
 
     /// The fields of Export for Screens, under a color picker too.
