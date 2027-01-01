@@ -4,12 +4,12 @@ use crate::canvas::INKS_RETRY_SECS;
 use craft::platform::clock::monotonic_ms;
 use craft::ui::primitives::textures::{Revision, ThumbRender, ThumbRequest, ThumbSource};
 use craft::ui::runtime::frame;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use vectorcraft_render::{DecodeFailures, decode_failures};
 
-/// The most pictures remembered. Past it all are forgotten, and those shown are made again.
+/// Once this many pictures are remembered, another one makes the app forget them all, and those shown are made again.
 const MAX_REMEMBERED: usize = 1024;
 
 /// Each slow draw adds this multiple of its draw time to the viewport's rest before slow retries.
@@ -101,12 +101,24 @@ impl Lacking {
 struct Pictures {
     /// By [`picture_id`].
     known: HashMap<u64, Picture>,
+    /// The pictures that showed without an image when all were forgotten the last time. [`Self::find`] puts one that
+    /// is used again back into `known`.
+    forgotten: HashSet<u64>,
     /// The [`Picture::tries`] of a picture that isn't in `known`. It rises past those forgotten, so
     /// that a store holding one of them doesn't take it for current.
     first: u64,
 }
 
 impl Pictures {
+    /// The picture `id`, when it is known. One that was forgotten while it showed without an image is known again as a
+    /// picture that is being made again.
+    fn find(&mut self, id: u64) -> Option<&mut Picture> {
+        if self.forgotten.remove(&id) {
+            self.known.insert(id, Picture { tries: self.first, incomplete: true, lacking: None });
+        }
+        self.known.get_mut(&id)
+    }
+
     /// Note that picture `id` was made in no time, at time `now` when that is known, without an image
     /// when it `lacks` one.
     #[cfg(any(test, feature = "testing"))]
@@ -119,15 +131,15 @@ impl Pictures {
     /// another place may still show it without the image.
     fn note_made(&mut self, id: u64, lacking: Option<Lacking>) {
         if lacking.is_none() {
-            if let Some(picture) = self.known.get_mut(&id) {
+            if let Some(picture) = self.find(id) {
                 picture.incomplete = false;
                 picture.tries += u64::from(picture.lacking.take().is_some());
             }
             return;
         }
-        if self.known.len() >= MAX_REMEMBERED && !self.known.contains_key(&id) {
+        if self.find(id).is_none() && self.known.len() >= MAX_REMEMBERED {
             self.first = self.known.values().map(|picture| picture.tries).fold(self.first, u64::max) + 1;
-            self.known.clear();
+            self.forgotten = self.known.drain().filter(|(_, picture)| picture.incomplete).map(|(known, _)| known).collect();
         }
         let first = self.first;
         let picture = self.known.entry(id).or_insert(Picture { tries: first, incomplete: true, lacking: None });
@@ -137,7 +149,7 @@ impl Pictures {
     /// Note that picture `id` could not be made, in the making `lacking` tells of. Whether it still shows
     /// without an image, and so is made again.
     fn note_failed(&mut self, id: u64, lacking: Lacking) -> bool {
-        let Some(picture) = self.known.get_mut(&id).filter(|picture| picture.incomplete) else { return false };
+        let Some(picture) = self.find(id).filter(|picture| picture.incomplete) else { return false };
         picture.lacking = Some(lacking);
         true
     }
@@ -150,7 +162,8 @@ impl Pictures {
 
     /// Returns the retry generation and the time until the picture's wait and any viewport rest end.
     fn tries(&mut self, id: u64, now: f64, rests_until: f64) -> (u64, Option<f64>) {
-        let Some(picture) = self.known.get_mut(&id) else { return (self.first, None) };
+        let first = self.first;
+        let Some(picture) = self.find(id) else { return (first, None) };
         let Some(lacking) = &mut picture.lacking else { return (picture.tries, None) };
         let left = lacking.left(now, rests_until);
         if left > 0.0 {
