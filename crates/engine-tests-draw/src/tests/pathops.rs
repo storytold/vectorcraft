@@ -3863,6 +3863,21 @@ fn a_soft_mix_rate_set_to_its_value_records_no_step() {
     assert_eq!((first_effect_params(&s), steps(&s)), (stored, before + 1), "the stored values stay");
 }
 
+/// Every Pathfinder effect takes `afterPaint` when it is applied and when it is edited, also those that draw
+/// the same with it.
+#[test]
+fn every_pathfinder_effect_takes_after_paint() {
+    for (id, ..) in vectorcraft_render::effects::PATHFINDER_EFFECTS {
+        let mut s = session();
+        let (a, b) = (rect(&mut s, 0.0, 0.0, 100.0, 100.0), rect(&mut s, 50.0, 50.0, 100.0, 100.0));
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": id, "params": {"afterPaint": true}})).unwrap();
+        assert_eq!(first_effect_params(&s)["afterPaint"], json!(true), "{id}");
+        s.execute("effect.setParams", &json!({"index": 0, "params": {"afterPaint": false}})).unwrap();
+        assert_eq!(first_effect_params(&s)["afterPaint"], json!(false), "{id}");
+    }
+}
+
 /// A single group containing multiple overlapping paths is accepted by Crop.
 #[test]
 fn crop_operates_on_a_single_selected_group_of_paths() {

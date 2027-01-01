@@ -155,7 +155,7 @@ pub const PATHFINDER_PARAMS_DOC: &str = concat!(
 pub const SOFT_MIX_PARAMS_DOC: &str = concat!(
     "{mixingRate?: 1..100 % (50), ",
     options_doc!(),
-    "} mix the fills of overlapping members: the front one counts in full, and each one behind it mixingRate times as much as the one in front of it, so 100 % gives their average; RGB fills mix as RGB, grays as gray, and others as CMYK",
+    ", afterPaint?: bool (false; kept as given, as for the other Pathfinder effects, but Soft Mix ignores it)} mix the fills of overlapping members: the front one counts in full, and each one behind it mixingRate times as much as the one in front of it, so 100 % gives their average; RGB fills mix as RGB, grays as gray, and others as CMYK",
     members_doc!()
 );
 
