@@ -1996,9 +1996,9 @@ impl GradientTargets {
         let mut changed: Vec<_> = ramps.iter().map(|ramp| (ramp.id, ramp.byte)).collect();
         changed.sort_unstable();
         changed.dedup();
-        let mut among = DefaultHasher::new();
-        (changed, self.stroke, !self.type_paths.is_empty()).hash(&mut among);
-        Ok((Some(StopMatcher::new(counted, among.finish())), place))
+        let mut places = DefaultHasher::new();
+        (changed, self.stroke, !self.type_paths.is_empty()).hash(&mut places);
+        Ok((Some(StopMatcher::new(counted, ramps.iter().map(|ramp| ramp.stops), places.finish())), place))
     }
 
     /// The places and stops of the edited gradients, in edit order. Freeform gradients and the default for new art have no entry.

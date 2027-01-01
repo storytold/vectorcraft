@@ -318,6 +318,25 @@ fn a_reordered_fill_goes_with_the_fill_in_the_same_place() {
     assert_eq!(two.stops_of("#aa0000"), [[1], [1]]);
 }
 
+/// Both fills of two objects are edited, and then the fills of the second object change places. An edit of the bottom fills
+/// now changes the fill of the second object that was on top. With that fill on top again, the stops of the top fills go
+/// together as before.
+#[test]
+fn fills_that_change_places_and_back_keep_their_stops_together() {
+    let mut two = Two::new(Place::Fills, [grays(), colors()]);
+    run(&mut two.s, "appearance.addFill", json!({}));
+    for row in [2, 0] {
+        two.edit(json!({"item": row, "stop": {"index": 1, "offset": 0.7, "matching": true}}));
+    }
+    let second = json!([two.ids[1].0]);
+    run(&mut two.s, "appearance.moveItem", json!({"ids": second, "from": 2, "to": 0}));
+    two.edit(json!({"item": 0, "stop": {"index": 0, "offset": 0.05, "matching": true}}));
+    run(&mut two.s, "appearance.moveItem", json!({"ids": second, "from": 0, "to": 2}));
+    assert_eq!(two.ramps()[1][0], ("#ff0000".to_owned(), 5.0), "the edit of the bottom fills changed the fill that is on top again");
+    two.edit(json!({"item": 2, "stop": {"index": 2, "color": "#aa0000", "matching": true}}));
+    assert_eq!(two.stops_of("#aa0000"), [[2], [1]]);
+}
+
 /// Without `matching` an index counts in each gradient. With it, an index counts in the gradient of the first object in
 /// `ids`, else in the one that the proxy shows.
 #[test]

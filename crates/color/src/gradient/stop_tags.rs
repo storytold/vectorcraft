@@ -22,16 +22,44 @@ pub struct StopTag {
 struct Mark {
     /// The same number on the stops that go together.
     id: u64,
-    /// The number for the set of gradients the edit targets ([`StopMatcher::new`]).
-    among: u64,
+    /// The gradients that the edit changed.
+    among: Among,
 }
 
 impl Mark {
     /// A mark that no stop has.
-    fn new(among: u64) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), among }
+    fn new(among: Among) -> Self {
+        Self { id: new_number(), among }
     }
+}
+
+/// A set of gradients that one edit changed together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Among {
+    /// A later set has a higher number.
+    number: u64,
+    /// The number for the places of the gradients ([`StopMatcher::new`]). Several sets can have the same one, such as the top
+    /// fills and the bottom fills of the same objects.
+    places: u64,
+}
+
+impl Among {
+    /// A set that no stop has a mark for.
+    fn new(places: u64) -> Self {
+        Self { number: new_number(), places }
+    }
+
+    /// The sets of gradients at `places` that `stops` have marks for.
+    fn of(stops: &[GradientStop], places: u64) -> HashSet<Self> {
+        let sets = stops.iter().flat_map(|stop| stop.selection_tag.marks()).map(|mark| mark.among);
+        sets.filter(|among| among.places == places).collect()
+    }
+}
+
+/// A number that no mark and no set of gradients has.
+fn new_number() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl PartialEq for StopTag {
@@ -46,7 +74,7 @@ impl StopTag {
     }
 
     /// The mark that edits of the gradients `among` gave.
-    fn mark_among(&self, among: u64) -> Option<Mark> {
+    fn mark_among(&self, among: Among) -> Option<Mark> {
         self.marks().iter().find(|mark| mark.among == among).copied()
     }
 
@@ -73,13 +101,24 @@ pub struct StopMatcher {
     given: Vec<Mark>,
     /// The mark of the stop that the edit adds to each gradient.
     added: Mark,
-    among: u64,
+    /// The gradients that the edit changes.
+    among: Among,
 }
 
 impl StopMatcher {
-    /// For an edit whose stop indices count in `stops`. `among` identifies the places of the targeted gradients with
-    /// editable stops. Adding art without editable stops keeps the same number.
-    pub fn new(stops: &[GradientStop], among: u64) -> Self {
+    /// For an edit of the gradients with the stops `edited`. Its stop indices count in `stops`. `places` is a number for the
+    /// places of these gradients. Art without editable stops has none of them, so adding such art keeps the same number.
+    pub fn new<'a>(stops: &[GradientStop], edited: impl IntoIterator<Item = &'a [GradientStop]>, places: u64) -> Self {
+        // The sets that all of the gradients are in. There are none when a place has another gradient than before.
+        let mut sets = Among::of(stops, places);
+        for other in edited {
+            if sets.is_empty() {
+                break;
+            }
+            let others = Among::of(other, places);
+            sets.retain(|among| others.contains(among));
+        }
+        let among = sets.into_iter().max().unwrap_or_else(|| Among::new(places));
         let found: Vec<StopTag> = stops.iter().map(|stop| stop.selection_tag.clone()).collect();
         // A stop cloned from another one of its gradient has the same mark.
         let mut ids = HashSet::new();
@@ -93,28 +132,28 @@ impl StopMatcher {
     }
 
     /// For each stop that the edit's indices count, the index in `stops` of the one that goes with it: one that shares a
-    /// mark with it. The marks for the same gradients count first, and then those for others. The stops left over go
-    /// together in order, so without marks each goes with the one at its own index. When the two lists share a mark for
-    /// the same gradients, a stop with such a mark and without a partner has none here either. The fills of two rows of
-    /// the same objects can have such marks and share none.
+    /// mark with it. When edits in the same places marked both lists, the marks of the latest such set of gradients count
+    /// first, and a stop with one of them and without a partner has none here either. The marks of all other sets count
+    /// next. The stops left over go together in order, so without marks each goes with the one at its own index.
     pub fn matches(&self, stops: &[GradientStop]) -> Vec<Option<usize>> {
         let mut out = vec![None; self.found.len()];
         let mut taken = vec![false; stops.len()];
-        let id_here = |tag: &StopTag| tag.mark_among(self.among).map(|mark| mark.id);
-        let known: HashSet<u64> = self.found.iter().filter_map(id_here).collect();
-        // Whether one edit marked both lists.
-        let together = stops.iter().filter_map(|stop| id_here(&stop.selection_tag)).any(|id| known.contains(&id));
-        // The marks for the same gradients alone tell the partner of such a stop.
-        let decided = |tag: &StopTag| together && id_here(tag).is_some();
-        let ids = |tag: &StopTag, here: bool| -> Vec<u64> {
-            if decided(tag) != here {
+        let marks_here = self.found.iter().flat_map(StopTag::marks).filter(|mark| mark.among.places == self.among.places);
+        let known: HashSet<u64> = marks_here.map(|mark| mark.id).collect();
+        // The latest set in the same places for which one edit marked both lists.
+        let shared = stops.iter().flat_map(|stop| stop.selection_tag.marks()).filter(|mark| known.contains(&mark.id));
+        let together = shared.map(|mark| mark.among).max();
+        // The marks of that set alone tell the partner of such a stop.
+        let decided = |tag: &StopTag| together.is_some_and(|among| tag.mark_among(among).is_some());
+        let ids = |tag: &StopTag, of_set: bool| -> Vec<u64> {
+            if decided(tag) != of_set {
                 return vec![];
             }
-            tag.marks().iter().rev().filter(|mark| (mark.among == self.among) == here).map(|mark| mark.id).collect()
+            tag.marks().iter().rev().filter(|mark| (Some(mark.among) == together) == of_set).map(|mark| mark.id).collect()
         };
-        for here in [true, false] {
-            let found: Vec<Vec<u64>> = self.found.iter().map(|tag| ids(tag, here)).collect();
-            let others: Vec<Vec<u64>> = stops.iter().map(|stop| ids(&stop.selection_tag, here)).collect();
+        for of_set in [true, false] {
+            let found: Vec<Vec<u64>> = self.found.iter().map(|tag| ids(tag, of_set)).collect();
+            let others: Vec<Vec<u64>> = stops.iter().map(|stop| ids(&stop.selection_tag, of_set)).collect();
             pair(&found, &others, &mut out, &mut taken);
         }
         let mut rest = (0..stops.len()).filter(|i| !taken[*i] && !decided(&stops[*i].selection_tag));
@@ -179,9 +218,9 @@ mod tests {
     }
 
     /// Run `edit` on each gradient, as an edit of all of them that counts in the first one does: with the stop of each
-    /// that goes with stop `index` of the first.
-    fn edit_each(all: &mut [&mut Vec<GradientStop>], among: u64, index: usize, edit: impl Fn(&[GradientStop], usize) -> Vec<GradientStop>) {
-        let matcher = StopMatcher::new(all[0], among);
+    /// that goes with stop `index` of the first. `places` is the number for the places of the gradients.
+    fn edit_each(all: &mut [&mut Vec<GradientStop>], places: u64, index: usize, edit: impl Fn(&[GradientStop], usize) -> Vec<GradientStop>) {
+        let matcher = StopMatcher::new(all[0], all.iter().map(|stops| stops.as_slice()), places);
         for stops in all.iter_mut() {
             let matches = matcher.matches(stops);
             matcher.tag(stops, &matches);
@@ -191,8 +230,9 @@ mod tests {
         }
     }
 
-    fn partners(from: &[GradientStop], to: &[GradientStop], among: u64) -> Vec<Option<usize>> {
-        StopMatcher::new(from, among).matches(to)
+    /// The stops of `to` that go with those of `from` in an edit of these two gradients.
+    fn partners(from: &[GradientStop], to: &[GradientStop], places: u64) -> Vec<Option<usize>> {
+        StopMatcher::new(from, [from, to], places).matches(to)
     }
 
     #[test]
@@ -246,11 +286,28 @@ mod tests {
     fn a_pair_outlasts_edits_with_many_other_gradients() {
         let (mut a, mut b) = (stops(&[0.0, 0.5, 0.6, 1.0]), stops(&[0.0, 0.5, 0.9, 1.0]));
         edit_each(&mut [&mut a, &mut b], 1, 1, |stops, i| move_stop(stops, i, 0.7).0);
-        for among in 2..102 {
+        for places in 2..102 {
             let mut other = stops(&[0.0, 0.2, 0.4, 1.0]);
-            edit_each(&mut [&mut a, &mut other], among, 3, |stops, i| move_stop(stops, i, 0.95).0);
+            edit_each(&mut [&mut a, &mut other], places, 3, |stops, i| move_stop(stops, i, 0.95).0);
         }
         assert_eq!(partners(&a, &b, 1), [Some(0), Some(2), Some(1), Some(3)]);
+    }
+
+    /// Two gradients are edited together. Then another gradient is in the place of the first one, as after the fills of an
+    /// object change places, and is edited together with the second one. The stops of both pairs still go together as before,
+    /// also after another edit of the first pair.
+    #[test]
+    fn a_pair_outlasts_an_edit_of_another_gradient_in_the_same_place() {
+        let (mut a, mut b) = (stops(&[0.0, 0.5, 0.6, 1.0]), stops(&[0.0, 0.5, 0.9, 1.0]));
+        edit_each(&mut [&mut a, &mut b], 1, 1, |stops, i| move_stop(stops, i, 0.7).0);
+        let mut other = stops(&[0.0, 0.2, 0.4, 1.0]);
+        edit_each(&mut [&mut other, &mut b], 1, 3, |stops, i| move_stop(stops, i, 0.95).0);
+        assert_eq!(partners(&other, &b, 1), [Some(0), Some(1), Some(2), Some(3)]);
+        assert_eq!(partners(&a, &b, 1), [Some(0), Some(2), Some(1), Some(3)]);
+        // The stop that passed its neighbor in the first gradient now passes it in the second one too.
+        edit_each(&mut [&mut a, &mut b], 1, 2, |stops, i| move_stop(stops, i, 0.93).0);
+        assert_eq!(partners(&a, &b, 1), [Some(0), Some(1), Some(2), Some(3)]);
+        assert_eq!(partners(&other, &b, 1), [Some(0), Some(2), Some(1), Some(3)]);
     }
 
     /// A stop that was edited with many sets of gradients keeps only its latest marks, and they still give its partner.
@@ -258,8 +315,8 @@ mod tests {
     fn a_stop_keeps_the_marks_of_its_latest_edits() {
         let (mut a, mut b) = (stops(&[0.0, 0.5, 0.6, 1.0]), stops(&[0.0, 0.5, 0.9, 1.0]));
         edit_each(&mut [&mut a, &mut b], 1, 1, |stops, i| move_stop(stops, i, 0.7).0);
-        for among in 2..=MAX_MARKS as u64 + 10 {
-            edit_each(&mut [&mut a, &mut b], among, 1, |stops, _| stops.to_vec());
+        for places in 2..=MAX_MARKS as u64 + 10 {
+            edit_each(&mut [&mut a, &mut b], places, 1, |stops, _| stops.to_vec());
         }
         let marks: Vec<usize> = a.iter().chain(&b).map(|stop| stop.selection_tag.marks().len()).collect();
         assert_eq!(marks, [MAX_MARKS; 8]);
@@ -301,7 +358,7 @@ mod tests {
     #[test]
     fn added_stops_go_together_at_different_indices() {
         let (mut a, mut b) = (stops(&[0.0, 1.0]), stops(&[0.0, 0.2, 0.3, 1.0]));
-        let matcher = StopMatcher::new(&a, 1);
+        let matcher = StopMatcher::new(&a, [a.as_slice(), b.as_slice()], 1);
         for stops in [&mut a, &mut b] {
             let matches = matcher.matches(stops);
             matcher.tag(stops, &matches);
