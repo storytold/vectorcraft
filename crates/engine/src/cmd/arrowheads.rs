@@ -3,7 +3,8 @@
 //! is one arrowhead, listed by the symbol's name after the built-in heads in the Stroke panel's
 //! arrowhead menus. A head points right (+x): the symbol's registration point is its tip, and the
 //! art's height (its extent across the line) is drawn as wide as the built-in heads, four times
-//! the head's weight. A head covers what its art paints: the visible fills, and the visible
+//! the head's weight. The head has the proportions of the art at the symbol's natural size
+//! ([`Document::symbol_natural_xf`]). A head covers what its art paints: the visible fills, and the visible
 //! strokes outlined, of the paths, compound paths and groups in it, and its gradient meshes, with
 //! their geometry effects applied and clip groups clipped. A head is one solid shape in the stroke's paint: art at 0 %
 //! opacity is left out, and other opacities, blend modes and opacity masks do not change the
@@ -48,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Arrowheads",
             [],
             None,
-            "{} open the arrowheads file (a native document next to the preferences; created first with one example head when it is missing). Each symbol in it is one custom arrowhead named after the symbol: it points right, its registration point is the tip, and its height is drawn as wide as the built-in heads; its visible fills and outlined strokes make the head. Saving the file reloads the heads. Under automation read roots, a file outside them is an error, and nothing is made or opened → {path, created: whether the file was made now}",
+            "{} open the arrowheads file (a native document next to the preferences; created first with one example head when it is missing). Each symbol in it is one custom arrowhead named after the symbol: it points right, its registration point is the tip, and its height is drawn as wide as the built-in heads, with its length in proportion; its visible fills and outlined strokes make the head. Saving the file reloads the heads. Under automation read roots, a file outside them is an error, and nothing is made or opened → {path, created: whether the file was made now}",
             has_file,
             edit
         ),
@@ -133,7 +134,7 @@ fn head(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sym: &Symbol) ->
     if art_anchors(&sym.art) > MAX_ART_ANCHORS {
         return Err(TOO_DETAILED);
     }
-    let art = baked_art(d, sym);
+    let art = baked_art(d, sym).ok_or(TOO_DETAILED)?;
     let mut shapes = Shapes::default();
     painted(d, brushes, &art, &mut shapes);
     if shapes.too_detailed {
@@ -166,17 +167,21 @@ fn art_anchors(n: &Node) -> usize {
 }
 
 /// The art of symbol `sym` of `d` with every geometry effect in it applied (its objects', fills',
-/// strokes' and groups'), as an instance draws it on the canvas: the art with a visible root
-/// ([`root_shown`]), baked as for export on a copy of `d`.
-fn baked_art(d: &Document, sym: &Symbol) -> Node {
-    let art = root_shown(&sym.art);
+/// strokes' and groups'), as an instance at the symbol's natural size draws it on the canvas: the
+/// art with a visible root ([`root_shown`]), placed at that size with its strokes and effects at
+/// their own ([`Document::place_symbol_art`]), then baked as for export on a copy of `d`. `None`
+/// when the art cannot be placed.
+fn baked_art(d: &Document, sym: &Symbol) -> Option<Node> {
+    let art = Arc::new(d.place_symbol_art(&sym.name, &root_shown(&sym.art), d.symbol_natural_xf(&sym.name))?);
     // A plain new layer, so the file's own layers' effects stay out of the art.
     let mut tmp = d.clone();
     tmp.layers = Document::new(1.0, 1.0).layers;
-    let Some(children) = tmp.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) else { return Arc::unwrap_or_clone(art) };
-    *children = vec![art.clone()];
+    if let Some(children) = tmp.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
+        *children = vec![art.clone()];
+    }
     let baked = vectorcraft_render::effects::bake_document(&tmp);
-    baked.as_ref().and_then(|b| b.layers.first()?.children()?.first().map(|c| (**c).clone())).unwrap_or_else(|| Arc::unwrap_or_clone(art))
+    let baked = baked.as_ref().and_then(|b| b.layers.first()?.children()?.first().map(|c| (**c).clone()));
+    Some(baked.unwrap_or_else(|| Arc::unwrap_or_clone(art)))
 }
 
 /// The shapes a symbol's art paints, up to [`MAX_ART_ANCHORS`] anchors in all.
