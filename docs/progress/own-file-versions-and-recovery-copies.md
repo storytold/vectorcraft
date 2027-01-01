@@ -11,11 +11,17 @@
   the file with the version that came into it last: the one that was read, or the one that the save put
   there after that. The other one counts as another program's version when it is there again. The writes of
   the app count in the order in which they started, so a save that ends after a later copy or export over
-  the file leaves the version of that one.
+  the file leaves the version of that one. The end of a save decides nothing about the version of a copy or
+  an export over the file that has started by then.
+- When the answer of a save panel lets a save or an export go on, the window draws again without waiting for
+  other input, so the message about a write that failed shows at once.
 - The copies that a save cut short left of a file whose name is longer than 180 bytes start with the first
-  part of that name and have letters that tell it from other names, so an open that fails names them too.
-  The ones that earlier versions left for such a file do not say which file they are of, so they are not
-  named. A short name that ends in such letters itself gets more of them, and an open that fails still names
-  the copies that earlier versions left under that name alone.
+  part of that name in lower case and have letters that tell it from other names, so an open that fails names
+  them too. The bytes are counted with each accent as a character of its own. Where the file system takes a
+  name with its accents stored in their letters and one with the accents as characters of their own for one
+  file, an open of either names the copies of both.
+- The copies that earlier versions left of a file whose name has more than 180 bytes as it is stored do not
+  say which file they are of, so they are not named. A short name that ends in such letters itself gets more
+  of them, and an open that fails still names the copies that earlier versions left under that name alone.
 - A `.tmp` file counts as unfinished only when the `.unfinished` file beside it names the same save.
   Another file that got the name of a moved `.unfinished` file marks nothing.

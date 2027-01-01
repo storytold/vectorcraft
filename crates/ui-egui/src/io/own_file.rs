@@ -711,7 +711,7 @@ mod tests {
             let wrote = OwnFile::just_written(&path, craft::platform::watch::content_digest(saved.as_bytes())).unwrap();
             std::fs::write(&own, at_the_end).unwrap();
             app.session.note_own_file(uid, &path, wrote, began);
-            app.session.settle_own_file(uid);
+            app.session.settle_own_file(uid, FileMoment::now());
             let changed = [OTHER, saved].map(|later| {
                 std::fs::write(&own, later).unwrap();
                 app.session.active().unwrap().own_file().unwrap().changed()
@@ -818,7 +818,7 @@ mod tests {
         let wrote = files.clone();
         let write = move |path: &str, bytes: &[u8]| {
             fileio::write_atomic(std::path::Path::new(path), bytes).map_err(|e| e.to_string())?;
-            wrote.lock().unwrap().push((path.to_string(), bytes.to_vec()));
+            wrote.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((path.to_string(), bytes.to_vec()));
             Ok(())
         };
         let services = crate::Services { write_shared: Some(std::sync::Arc::new(write)), ..crate::Services::default() };
@@ -883,7 +883,7 @@ mod tests {
     }
 
     /// The end of a save decides that its version is later than the one a Revert read meanwhile. The version of a
-    /// write that started before that end and is recorded after it is later still.
+    /// write that has started when the app takes that end, and is recorded after it, is later still.
     #[test]
     fn a_write_that_started_before_the_end_of_a_save_is_the_later_one() {
         let folder = vectorcraft_testkit::TempDir::new("own-target-started-before");
@@ -894,21 +894,96 @@ mod tests {
         app.run("document.save", json!({"path": path})).unwrap();
         let uid = app.session.active().unwrap().uid;
         app.run("shape.rectangle", json!({"x": 5, "y": 5, "width": 20, "height": 20})).unwrap();
-        let save = FileMoment::now();
-        app.run("file.revert", json!({"confirmed": true})).unwrap();
-        let copy = FileMoment::now();
-        let (saved, copied) = ("the save's version", "the copy's version");
-        for (version, began) in [(saved, save), (copied, copy)] {
+        let record = |app: &mut VectorcraftApp, version: &str, began: FileMoment| {
             std::fs::write(&own, version).unwrap();
             let wrote = OwnFile::just_written(&path, craft::platform::watch::content_digest(version.as_bytes())).unwrap();
             app.session.note_own_file(uid, &path, wrote, began);
-            app.session.settle_own_file(uid);
-        }
+        };
+        let save = FileMoment::now();
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        let (saved, copied) = ("the save's version", "the copy's version");
+        record(&mut app, saved, save);
+        let ended = FileMoment::now();
+        let copy = FileMoment::now();
+        app.session.settle_own_file(uid, ended);
+        record(&mut app, copied, copy);
+        app.session.settle_own_file(uid, FileMoment::now());
         let changed = [copied, saved].map(|there| {
             std::fs::write(&own, there).unwrap();
             app.session.active().unwrap().own_file().unwrap().changed()
         });
         assert_eq!(changed, [false, true]);
+    }
+
+    /// A save and a copy over its file are written in the background, and a Revert reads the file while one of the two
+    /// waits for its turn. Another program puts that version back, and the app takes the result of the save only once
+    /// the copy has started. The copy's version is the document's from its own end on, so the next save replaces it and
+    /// not the other one.
+    #[test]
+    fn the_end_of_a_save_decides_nothing_about_a_copy_that_has_started() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::testing::background::Gate;
+
+        for during_copy in [true, false] {
+            let about = format!("the Revert reads the file while the copy waits: {during_copy}");
+            let folder = vectorcraft_testkit::TempDir::new("own-target-started-copy");
+            let own = folder.join("own.svg");
+            let path = own.to_string_lossy().into_owned();
+            let (save, copy) = (Gate::default(), Gate::default());
+            let (started, written) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let (gates, starts, writes) = ([save.clone(), copy.clone()], started.clone(), written.clone());
+            let write = move |path: &str, bytes: &[u8]| {
+                if let Some(gate) = gates.get(starts.fetch_add(1, Ordering::SeqCst)) {
+                    gate.wait();
+                }
+                fileio::write_atomic(std::path::Path::new(path), bytes).map_err(|e| e.to_string())?;
+                writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            };
+            let services = crate::Services { write_shared: Some(Arc::new(write)), ..crate::Services::default() };
+            let mut app = VectorcraftApp::new(Session::new(), services);
+            crate::testing::background::threaded(&mut app);
+            app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+            app.run("document.save", json!({"path": path})).unwrap();
+            // With options no dialog asks for them.
+            let params = json!({"path": path, "options": {}});
+            for (x, id) in [(5, "file.saveAs"), (20, "file.saveCopy")] {
+                app.run("shape.rectangle", json!({"x": x, "y": 5, "width": 20, "height": 20})).unwrap();
+                assert_eq!(app.run(id, params.clone()).unwrap()["background"], true, "{about}: {id}");
+            }
+            let waits = |turn: usize| vectorcraft_testkit::wait_until("the writer", || started.load(Ordering::SeqCst) == turn);
+            if during_copy {
+                save.open();
+                waits(2);
+            } else {
+                waits(1);
+            }
+            let read = std::fs::read(&own).unwrap();
+            app.run("file.revert", json!({"confirmed": true})).unwrap();
+            save.open();
+            waits(2);
+            // Writes the copy, whose result stays with the worker: what is in the file once the version is recorded.
+            let finish_copy = |app: &VectorcraftApp| {
+                copy.open();
+                let recorded = || app.session.active().and_then(|st| st.own_file()).is_some_and(|file| !file.changed());
+                vectorcraft_testkit::wait_until("the version of the copy", || written.load(Ordering::SeqCst) == 2 && recorded());
+                std::fs::read(&own).unwrap()
+            };
+            let early = during_copy.then(|| finish_copy(&app));
+            std::fs::write(&own, &read).unwrap();
+            crate::background::wait_until(&mut app, |app| app.background.jobs.len() == 1);
+            let copied = early.unwrap_or_else(|| finish_copy(&app));
+            std::fs::write(&own, if during_copy { &copied } else { &read }).unwrap();
+            crate::background::wait_all(&mut app);
+
+            let changed = [&read, &copied].map(|there| {
+                std::fs::write(&own, there).unwrap();
+                app.session.active().unwrap().own_file().unwrap().changed()
+            });
+            assert_eq!(changed, [true, false], "{about}");
+            app.run("document.save", json!({})).unwrap_or_else(|e| panic!("{about}: {e}"));
+        }
     }
 
     /// An automated copy with a file for each artboard, the last of them the document's file, which another program

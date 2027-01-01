@@ -1205,9 +1205,11 @@ pub(crate) fn forget_closed(app: &mut VectorcraftApp, uid: u64) -> bool {
 /// Takes what the flows and their questions have answered since the last pass: the comparison of
 /// a document's file, the pick, the changed-on-disk question's answer. A save whose document
 /// closed is cancelled and forgotten. [`forget_closed`] drops what the other closed documents' saves recorded.
+/// Returns whether a save went on or ended.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
+pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) -> bool {
     let busy: Vec<u64> = app.saves.flows.iter().filter(|(_, f)| f.is_busy()).map(|(uid, _)| *uid).collect();
+    let mut went_on = false;
     for uid in busy {
         if !app.session.documents().iter().any(|d| d.uid == uid) {
             terminate(app, uid, Err(file_asks::closed().into()));
@@ -1216,25 +1218,28 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 flow.cancel(app.host.files());
             }
             app.saves.forget(uid);
+            went_on = true;
             continue;
         }
-        advance(app, uid, true);
+        went_on |= advance(app, uid, true);
     }
     // A document closed while its save waited in the queue has no flow in progress above.
     let documents = app.session.documents();
     app.saves.follows.retain(|uid, _| documents.iter().any(|d| d.uid == *uid));
+    went_on
 }
 
 /// Goes on with document `uid`'s save once its flow has a step: the comparison's answer (an
 /// unchanged file is written over, and a changed one is asked about), the pick or the question's
 /// answer. With `hold`, a save whose comparison would write while [`held`] waits for a later pass.
+/// Returns whether there was a step.
 #[cfg(not(target_arch = "wasm32"))]
-fn advance(app: &mut VectorcraftApp, uid: u64, hold: bool) {
+fn advance(app: &mut VectorcraftApp, uid: u64, hold: bool) -> bool {
     // Writing activates the save's document: while a dialog or file picker of another document is
     // open, a drag goes on in it, or a script runs, the comparison's answer stays for a later pass.
     if hold && app.saves.checks.contains_key(&uid) && held(app, uid) {
         app.saves.held = true;
-        return;
+        return false;
     }
     // An answer to the changed-on-disk question holds the rest of the save to the access of the caller that gives it.
     let question = app.saves.done.get(&uid).and_then(|d| d.question).filter(|_| !app.saves.ready.contains_key(&uid));
@@ -1268,11 +1273,13 @@ fn advance(app: &mut VectorcraftApp, uid: u64, hold: bool) {
         None => step(app),
     };
     let r = scope.run(|| app.after_reply(answered || after_reply, |app| file_asks::as_automated(app, automated && !after_reply, go_on)));
+    let went_on = r.is_some();
     if let Some(Err(e)) = r
         && e != "cancelled"
     {
         app.status(e);
     }
+    went_on
 }
 
 /// Waits for every save's file comparison and goes on with those saves.
@@ -1354,7 +1361,9 @@ pub(crate) fn use_inline_watch(app: &mut VectorcraftApp) {
 
 /// The web has no save flows: nothing answers between passes.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn pump(_: &mut VectorcraftApp, _: &egui::Context) {}
+pub(crate) fn pump(_: &mut VectorcraftApp, _: &egui::Context) -> bool {
+    false
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 /// The step the document's flow has reached since the last pass: its question's answer, else its

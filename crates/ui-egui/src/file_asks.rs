@@ -485,15 +485,15 @@ fn report(app: &mut VectorcraftApp, result: Result<Value, String>) {
 }
 
 /// Takes the answers that file dialogs have given since the last call, a save panel's with the versions that are there
-/// now: [`poll`] goes on with an answer in a later pass, when another program can have written the file again.
-pub(crate) fn take_answers(app: &mut VectorcraftApp) {
-    if let Some(host) = app.ui_ctx.as_ref().and_then(Host::try_of_ctx) {
-        take_from(app, host.files());
-    }
+/// now: [`poll`] goes on with an answer in a later pass, when another program can have written the file again. Returns
+/// whether there was one.
+pub(crate) fn take_answers(app: &mut VectorcraftApp) -> bool {
+    let Some(host) = app.ui_ctx.as_ref().and_then(Host::try_of_ctx) else { return false };
+    take_from(app, host.files())
 }
 
 /// [`take_answers`] from the file service `files`.
-fn take_from(app: &mut VectorcraftApp, files: &dyn Files) {
+fn take_from(app: &mut VectorcraftApp, files: &dyn Files) -> bool {
     let asked: &VectorcraftApp = app;
     let take = |w: &Waiting| {
         let (picked, unasked) = files.take_answer_unasked(w.ticket)?;
@@ -504,11 +504,13 @@ fn take_from(app: &mut VectorcraftApp, files: &dyn Files) {
         Some((picked, PanelAnswer { unasked, own }))
     };
     let taken: Vec<_> = asked.file_asks.waiting.iter().map(take).collect();
+    let answered = taken.iter().any(Option::is_some);
     for (w, answer) in app.file_asks.waiting.iter_mut().zip(taken) {
         if answer.is_some() {
             w.answer = answer;
         }
     }
+    answered
 }
 
 /// Once per frame, before the save flow's pump: run the continuations of the answered picks.

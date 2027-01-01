@@ -26,6 +26,8 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use unicode_normalization::UnicodeNormalization as _;
+
 #[cfg(unix)]
 use crate::folder_flush::flush_folder;
 use crate::unfinished::host_hash;
@@ -1656,25 +1658,37 @@ pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
     Ok(target.with_file_name(format!(".{stem}.{}-{n}w{}.tmp", std::process::id(), host_hash())))
 }
 
-/// The most bytes of a file's name that [`temp_stem`] takes. What follows them fits in the 255 bytes that
-/// file systems give a name.
+/// The most bytes of a file's name that [`temp_stem`] takes, as the name is and [`fold`]ed. What follows them
+/// fits in the 255 bytes that file systems give a name.
 const MAX_STEM_NAME: usize = 180;
 
 /// The stem that earlier versions gave every file with a long name. Nothing says which file it is for.
 pub(crate) const GENERIC_STEM: &str = "vectorcraft";
 
+/// An e with a dot below, as two characters and as one.
+const DOTTED: [&str; 2] = ["e\u{323}", "\u{1eb9}"];
+
 /// The part of [`temp_path`]'s name that says which file it is for: the file's name, or the start of one
 /// that is too long with [`name_letters`]. `None` for a path without a file name.
+///
+/// Two names that differ only in case, or in whether an accent is a part of its letter or a character after it,
+/// have stems that differ only in that too. So a file system that takes the names for one file takes the stems for
+/// one name. The start of a name that is too long is in lower case with each accent in its letter.
 ///
 /// No file has the [`GENERIC_STEM`]: one with that name, in any case, has letters too. So has one whose name
 /// ends as a stem with letters does, which would be the stem of another file.
 pub(crate) fn temp_stem(target: &Path) -> Option<String> {
     let exact = target.file_name()?;
     let name = exact.to_string_lossy();
-    if name.len() <= MAX_STEM_NAME && !name.eq_ignore_ascii_case(GENERIC_STEM) && !ends_in_letters(&name) {
+    let folded = fold(&name);
+    let composed: String = folded.nfc().collect();
+    if name.len().max(folded.len()) <= MAX_STEM_NAME && composed != GENERIC_STEM && !ends_in_letters(&composed) {
         return Some(name.into_owned());
     }
-    Some(format!("{}~{}", &name[..name.floor_char_boundary(MAX_STEM_NAME)], name_letters(exact)))
+    let letters = name_letters(exact, &folded);
+    // More than sixteen letters leave less room for the start.
+    let start = composed.floor_char_boundary(MAX_STEM_NAME + 16 - letters.len());
+    Some(format!("{}~{letters}", &composed[..start]))
 }
 
 /// The stems that the files of a save of `target` can have: the one of [`temp_stem`], and the name alone when it
@@ -1685,32 +1699,59 @@ pub(crate) fn stems_of(target: &Path) -> Vec<String> {
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     let of_another = || {
         let other = name.rsplit_once('~').and_then(|(start, _)| temp_stem(Path::new(start)));
-        other.is_some_and(|other| other.eq_ignore_ascii_case(&name))
+        other.is_some_and(|other| fold(&other) == fold(&name))
     };
     let earlier = (stem != name && name.len() <= MAX_STEM_NAME && !of_another()).then(|| name.to_string());
     [stem].into_iter().chain(earlier).collect()
 }
 
-/// Whether `name` ends in a `~` and sixteen letters, as [`name_letters`] gives them.
-fn ends_in_letters(name: &str) -> bool {
-    name.rsplit_once('~').is_some_and(|(_, letters)| letters.len() == 16 && letters.bytes().all(|byte| byte.is_ascii_alphabetic()))
-}
-
-/// Sixteen letters that tell apart the files whose names start the same. Each has four bits of a hash of the
-/// name in lower case, and is a capital by one bit of a hash of the name as it is. So the letters of two names
-/// that differ only in case differ only in case too, and the file system decides whether those are one file.
-fn name_letters(name: &std::ffi::OsStr) -> String {
-    // FNV-1a.
-    let hash = |bytes: &[u8]| bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+/// `name` in lower case, with each accent as a character after its letter.
+fn fold(name: &str) -> String {
     // Each character on its own, as a file system compares names: in a text, a Σ at the end of a word becomes ς
     // and not σ.
-    let lower: String = name.to_string_lossy().chars().flat_map(char::to_lowercase).collect();
-    let (letters, capitals) = (hash(lower.as_bytes()), hash(name.as_encoded_bytes()));
+    name.nfd().flat_map(char::to_lowercase).collect()
+}
+
+/// Whether `composed`, a name in lower case with each accent in its letter, ends in a `~` and letters as
+/// [`name_letters`] gives them.
+fn ends_in_letters(composed: &str) -> bool {
+    let letters = composed.rsplit_once('~').map(|(_, letters)| letters.trim_start_matches(DOTTED[1]));
+    letters.is_some_and(|letters| letters.len() == 16 && letters.bytes().all(|byte| byte.is_ascii_alphabetic()))
+}
+
+/// Letters that tell apart the files whose names start the same, from the name as it is (`exact`) and [`fold`]ed.
+///
+/// The last sixteen have four bits each of a hash of the folded name, and each is a capital by one bit of a hash of
+/// the exact one. So the letters of two names that differ only in case differ only in case too, and the file system
+/// decides whether those are one file.
+///
+/// A name with characters beyond ASCII has sixteen [`DOTTED`] letters before them. One bit of a hash of the
+/// characters that the name is stored as says for each whether it is one character or two. The capitals of such a
+/// name do not depend on that. So the letters of two names that differ only in how accents are stored differ only in
+/// that too.
+fn name_letters(exact: &std::ffi::OsStr, folded: &str) -> String {
+    // FNV-1a.
+    let hash = |bytes: &[u8]| bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    let beyond_ascii = !folded.is_ascii();
+    let capitals = match exact.to_str() {
+        Some(name) if beyond_ascii => hash(name.nfc().collect::<String>().as_bytes()),
+        _ => hash(exact.as_encoded_bytes()),
+    };
+    let bits = hash(folded.as_bytes());
     let letter = |at: u32| {
-        let letter = char::from(b'a' + ((letters >> (4 * at)) & 15) as u8);
+        let letter = char::from(b'a' + ((bits >> (4 * at)) & 15) as u8);
         if (capitals >> at) & 1 == 1 { letter.to_ascii_uppercase() } else { letter }
     };
-    (0..16).map(letter).collect()
+    let mut letters = String::new();
+    if beyond_ascii {
+        // In capitals, so that case makes no difference. The slash after each character tells one such as ΐ, whose
+        // capital is three characters, from a letter with two accents after it.
+        let stored: String = exact.to_string_lossy().chars().flat_map(|c| c.to_uppercase().chain(['/'])).collect();
+        let stored = hash(stored.as_bytes());
+        letters.extend((0..16).map(|at: u32| DOTTED[usize::from((stored >> at) & 1 == 1)]));
+    }
+    letters.extend((0..16).map(letter));
+    letters
 }
 
 /// The file that a save of `path` writes, including the name a dangling link gives it.
@@ -1829,11 +1870,16 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), b"checked");
         }
         // The stem is this name's own, and every version finds the copies of a save by it. With the largest
-        // numbers and the longest extension after it, the name still fits.
+        // numbers and the longest extension after it, the name still fits. So does the one of a name with accents.
         let stem = temp_stem(&path).unwrap();
         assert_eq!(stem, format!("{}~LKkPaDiEaAjFJDGF", "a".repeat(180)));
-        let longest = format!(".{stem}.{}-{}w{}.{UNFINISHED_MARK}", u32::MAX, u64::MAX, host_hash());
-        assert_eq!(longest.len(), 250);
+        let accents = temp_stem(Path::new(&"\u{e9}".repeat(127))).unwrap();
+        let dotted = "0001000110111110".replace('0', DOTTED[0]).replace('1', DOTTED[1]);
+        assert_eq!(accents, format!("{}~{dotted}PlkGPbgbKpNJGaGP", "\u{e9}".repeat(66)));
+        for stem in [stem, accents] {
+            let longest = format!(".{stem}.{}-{}w{}.{UNFINISHED_MARK}", u32::MAX, u64::MAX, host_hash());
+            assert_eq!(longest.len(), 250, "{stem}");
+        }
     }
 
     #[test]

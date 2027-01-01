@@ -325,25 +325,29 @@ impl OwnFileCell {
         self.read = Known::new(file, began);
     }
 
-    /// Ends the overlap of the version read and the one written. The one written counts as written now when it is
-    /// there, and else the one that the art was read from as read now. When the other one is there later, another
-    /// program put it there. The write keeps its place among the writes.
-    fn settle(&mut self) {
+    /// Ends the overlap of the version read and the one written by a job in the background whose work was done at `ended`.
+    /// The one written counts as written now when it is there, and the other one as read before `ended`. Else the one
+    /// that the art was read from counts as read at `ended`. When the other one is there later, another program put it
+    /// there. The write keeps its place among the writes. A write that started after `ended` is left to its own end.
+    fn settle(&mut self, ended: FileMoment) {
         let now = FileMoment::now();
-        let known = self.written().known.clone();
-        if !self.read.overlaps(&known) {
+        let Written { write, known } = self.written().clone();
+        if write > ended || !self.read.overlaps(&known) {
             return;
         }
         // Also where automation may not write, which would count either version as there.
         let is_there = |known: &Known| crate::file_access::unconfined(|| known.is_there());
         if !is_there(&self.read) && is_there(&known) {
+            self.read.ended = self.read.ended.min(ended);
             let mut written = self.written();
             // A later write can have recorded its version during the comparison.
             if written.known.ended == known.ended {
                 written.known = Known::new(known.file, now);
             }
         } else if self.read.file.is_some() {
-            self.note_read(self.read.file.clone(), now);
+            // Before a write that has started since `ended`. The version written can be recorded only after that.
+            self.read.began = if known.ended < ended { ended } else { now };
+            self.read.ended = self.read.ended.max(self.read.began);
         }
     }
 }
@@ -378,11 +382,12 @@ impl Session {
         st.own_file.set(OwnFile { path: own, ..written }, began);
     }
 
-    /// Ends a write of document `uid` in the background. When the app read the document's file meanwhile, this
-    /// decides for good which of the two versions came later ([`OwnFileCell::get`]).
-    pub fn settle_own_file(&mut self, uid: u64) {
+    /// Ends a write of document `uid` in the background, whose work was done at `ended`. When the app read the document's
+    /// file meanwhile, this decides for good which of the two versions came later ([`OwnFileCell::get`]). It decides
+    /// nothing about a write that started after `ended`, also when that one has recorded its version.
+    pub fn settle_own_file(&mut self, uid: u64, ended: FileMoment) {
         if let Some(st) = self.document_mut(uid) {
-            st.own_file.settle();
+            st.own_file.settle(ended);
         }
     }
 }
@@ -782,6 +787,53 @@ mod tests {
             std::fs::write(&path, "another program's version").unwrap();
             None
         }));
+    }
+
+    /// A save and a copy over the same file run one after the other in the background, and a Revert reads the file
+    /// meanwhile. The end of the save decides nothing about the copy, which has started by then and can have recorded
+    /// its version. After its own end the copy's version is the document's, and the two others are another program's
+    /// when they are there.
+    #[test]
+    fn the_end_of_a_write_decides_nothing_about_a_later_one() {
+        let folder = vectorcraft_testkit::TempDir::new("own-file-two-writes");
+        let path = folder.join("own.svg").to_string_lossy().into_owned();
+        let write = |version: &str| {
+            std::fs::write(&path, version).unwrap();
+            OwnFile::just_written(&path, file_sha256(&path).unwrap()).unwrap()
+        };
+        let (read, saved, copied) = ("the version read", "the save's version", "the copy's version");
+        for (starts_in_save, ends_in_copy) in [(true, false), (true, true), (false, true)] {
+            let about = format!("the Revert starts during the save: {starts_in_save}, and ends during the copy: {ends_in_copy}");
+            let (mut own, save) = (OwnFileCell::default(), FileMoment::now());
+            let during_save = FileMoment::now();
+            if !ends_in_copy {
+                own.note_read(Some(write(read)), during_save);
+            }
+            own.set(write(saved), save);
+            let ended = FileMoment::now();
+            let copy = FileMoment::now();
+            if ends_in_copy {
+                let began = if starts_in_save { during_save } else { FileMoment::now() };
+                own.note_read(Some(write(read)), began);
+            }
+            // The copy records its version before the app takes the end of the save, or after that.
+            let recorded = !starts_in_save;
+            if recorded {
+                own.set(write(copied), copy);
+            }
+            write(if starts_in_save && ends_in_copy { saved } else { read });
+            own.settle(ended);
+            if !recorded {
+                own.set(write(copied), copy);
+            }
+            write(if recorded { copied } else { read });
+            own.settle(FileMoment::now());
+            let changed = [read, saved, copied].map(|there| {
+                write(there);
+                own.get().is_some_and(|file| file.changed())
+            });
+            assert_eq!(changed, [true, true, false], "{about}");
+        }
     }
 
     /// Another program writes the file while the export is encoded: its version stays.
