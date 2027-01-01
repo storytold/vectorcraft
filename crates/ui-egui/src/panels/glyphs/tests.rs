@@ -282,10 +282,15 @@ fn show_category(app: &mut VectorcraftApp, category: &str) {
 
 /// The glyph ids of the text `id`, in the order of its characters.
 fn glyph_ids(app: &VectorcraftApp, id: &Value) -> Vec<u32> {
+    drawn_glyphs(app, id).into_iter().map(|(_, gid)| gid).collect()
+}
+
+/// The face and glyph ids of the glyphs of text `id`, in the order of its characters.
+fn drawn_glyphs(app: &VectorcraftApp, id: &Value) -> Vec<(u32, u32)> {
     let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
     let mut glyphs = vectorcraft_text::layout(FontDb::global(), text).glyphs;
     glyphs.sort_by_key(|g| g.byte);
-    glyphs.iter().map(|g| g.gid).collect()
+    glyphs.iter().map(|g| (g.font_id, g.gid)).collect()
 }
 
 /// The Type tool editing `text` set in the alternates test font.
@@ -1830,6 +1835,45 @@ fn a_recent_glyph_is_drawn_and_inserted_in_the_font_it_was_picked_from() {
     }
 }
 
+/// In Alternates for Selection a recent glyph is drawn in the face it is inserted in, also where the listing's face has the same
+/// family and style. Text in a style its font lacks is listed at its own axes under the closest style, and the recent glyphs of
+/// that style have its default instance. Text that names the font by its PostScript name has one instance for both. A recent glyph
+/// that was saved without a font has the one the panel shows, and keeps it once it is used.
+#[test]
+fn a_recent_glyph_over_a_listing_of_its_font_is_drawn_in_the_face_it_is_inserted_in() {
+    use vectorcraft_text::test_fonts::{VARIABLE_FAMILY as FAMILY, variable_font};
+    let db = FontDb::global();
+    db.add_font(variable_font().expect("the test font builds"));
+    let base = db.face(FAMILY, "Regular").expect("the test face");
+    let (l, n) = (base.glyph_for('l'), base.glyph_for('n'));
+    let picture = |face: &FontFace| outline_image(face, n, 64, Color32::WHITE);
+    for (family, style, same_instance) in [(FAMILY, "Unavailable Style", false), ("VaritestSans-Regular", "Regular", true)] {
+        for recent in [recent_of("n", FAMILY), RecentGlyph::from("n")] {
+            let case = format!("{family} {style}, {recent:?}");
+            let (mut app, id) = editing("l");
+            app.run("text.setRangeStyle", json!({"id": id, "font": family, "style": style, "fontAxes": {"wght": 700}})).unwrap();
+            select(&mut app, 1, 1);
+            show_category(&mut app, "Alternates for Selection");
+            app.ui.glyphs_panel.recent = vec![recent];
+            let instance = db.style_face(selected_target(&app).expect("the character").style).expect("the variable instance");
+            assert_ne!(picture(&instance), picture(&base), "{case}: the axes widen the n");
+            let used = if same_instance { &instance } else { &base };
+
+            let shown = source(&mut app);
+            assert_eq!(shown.font(), (FAMILY, "Regular"), "{case}: the names of the listing's face");
+            assert_eq!(shown.glyph(FAMILY, "Regular", GlyphCell::Glyph(n), 64), Some(picture(&instance)), "{case}: a cell of the listing");
+            assert_eq!(shown.glyph(FAMILY, "Regular", GlyphCell::Char('n'), 64), Some(picture(used)), "{case}: the recent glyph");
+
+            let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
+            panel.double_click("n, U+006E");
+            let mut app = panel.app();
+            crate::panels::character::end_typing(&mut app);
+            assert_eq!(drawn_glyphs(&app, &id), [(instance.id(), l), (used.id(), n)], "{case}: {}", app.ui.status);
+            assert_eq!(app.ui.glyphs_panel.recent, [recent_of("n", FAMILY)], "{case}: the font it was used in");
+        }
+    }
+}
+
 /// A recent glyph of a font that is not installed goes in under that font's name with the usual warning, also where the font
 /// that stands in for it has no glyph for the character: with a double-click and with Insert Glyph in the menu of its cell.
 #[test]
@@ -1888,6 +1932,35 @@ fn the_pop_up_of_a_recent_glyph_offers_the_alternates_of_its_font() {
     let app = panel.app();
     assert_eq!(glyph_ids(&app, &id), [plain[0], u2, plain[2]], "status: {}", app.ui.status);
     assert_eq!(undo_len(&app), undo + 1, "one undo step");
+}
+
+/// A pick in the pop-up of a cell of Alternates for Selection is drawn in the face of the listing, also where the text asks for a
+/// style its font lacks and the panel names the closest one: on the selected character, and in the text's own font at a caret
+/// after a character that is drawn with the glyph already. Each pick is one undo step.
+#[test]
+fn a_pick_from_a_listed_alternate_is_drawn_in_the_face_of_the_listing() {
+    use vectorcraft_text::test_fonts::{VARIABLE_FAMILY as FAMILY, variable_font};
+    let db = FontDb::global();
+    db.add_font(variable_font().expect("the test font builds"));
+    let base = db.face(FAMILY, "Regular").expect("the test face");
+    let (plain, alternate) = (base.glyph_for('l'), gid_named(&base, "l.a"));
+    let (mut app, id) = editing("l");
+    app.run("text.setRangeStyle", json!({"id": id, "font": FAMILY, "style": "Unavailable Style", "fontAxes": {"wght": 700}})).unwrap();
+    select(&mut app, 0, 1);
+    show_category(&mut app, "Alternates for Selection");
+    let instance = db.style_face(selected_target(&app).expect("the selected character").style).expect("the variable instance").id();
+    assert_ne!(instance, base.id(), "the text has an instance of its own");
+    assert_eq!(source(&mut app).font(), (FAMILY, "Regular"), "the panel names the closest style");
+    // The panel reports the font it names with a pick.
+    let named = GlyphFont::new(FAMILY, "Regular");
+    let undo = undo_len(&app);
+    pick_alternate(&mut app, GlyphCell::Glyph(plain), GlyphCell::Glyph(alternate), Some(&named));
+    assert_eq!(drawn_glyphs(&app, &id), [(instance, alternate)], "{}", app.ui.status);
+    assert_eq!(undo_len(&app), undo + 1, "one undo step");
+    select(&mut app, 1, 1);
+    pick_alternate(&mut app, GlyphCell::Glyph(plain), GlyphCell::Glyph(alternate), Some(&named));
+    assert_eq!(drawn_glyphs(&app, &id), [(instance, alternate); 2], "{}", app.ui.status);
+    assert_eq!(undo_len(&app), undo + 2, "one more undo step");
 }
 
 #[test]

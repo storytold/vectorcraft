@@ -4,7 +4,7 @@
 //! inserts the character, in the font the panel shows, at the Type tool's caret (or appends it to
 //! the selected text objects).
 //! A recently used glyph is drawn and inserted in the font it was picked from, whatever font the
-//! panel shows.
+//! panel shows, or in the panel's font when it was saved without one.
 //! The character selected with the Type tool is marked in the grid.
 //! The grid, the font pickers, the category list and the zoom are the framework's
 //! [`GlyphsPanel`]; this module is its source ([`VcGlyphs`]) and what its outputs do.
@@ -114,11 +114,12 @@ fn same_font(a: (&str, &str), b: (&str, &str)) -> bool {
 
 /// The face of `family` and `style`. The same family and style can have a different face id at the
 /// selection's version or axes; that instance is used when `selected`, the Type tool's selected
-/// character, is set in the font.
+/// character, is set in the font, by these names or by other names of it
+/// ([`vectorcraft_text::edit::names_font_of`]).
 fn face_of(selected: Option<&Target<'_>>, family: &str, style: &str) -> Option<Arc<FontFace>> {
     let db = FontDb::global();
     selected
-        .filter(|t| same_font((&t.style.font_family, &t.style.font_style), (family, style)))
+        .filter(|t| vectorcraft_text::edit::names_font_of(t.style, family, style))
         .and_then(|t| db.style_face(t.style))
         .or_else(|| db.face(family, style))
 }
@@ -381,14 +382,16 @@ fn revision_of(parts: impl Hash) -> u64 {
 }
 
 /// Where the Glyphs panel gets its cells: the faces of the app's text engine. It holds the face the
-/// panel shows, the faces of the recent glyphs of other fonts, what a glyph can do to the selected
-/// character and the alternates of that character, all read when it is made, so it borrows nothing
-/// from the app. Every method answers for the font it is given ([`Self::face_in`]).
+/// panel shows, the faces of the recent glyphs, what a glyph can do to the selected character and the
+/// alternates of that character, all read when it is made, so it borrows nothing from the app. Every
+/// method answers for the font it is given ([`Self::face_in`], [`Self::cell_face`]).
 pub(crate) struct VcGlyphs {
     family: String,
     style: String,
     face: Option<Arc<FontFace>>,
-    /// The fonts of the recent glyphs that were not picked from the font the panel shows, each once.
+    /// The fonts of the recent glyphs, each once, with the faces they are inserted in. The font the
+    /// panel shows is among them only in Alternates for Selection, where [`Self::face`] is the
+    /// listing's.
     recent: Vec<(GlyphFont, Arc<FontFace>)>,
     revision: u64,
     /// What a glyph no character maps can do to the selected character; none for a face without one
@@ -436,13 +439,18 @@ impl VcGlyphs {
         Self::showing(face.family.clone(), face.style.clone(), Some(face))
     }
 
-    /// The source with the fonts of the panel's recent glyphs. Its revision changes when one of them
-    /// gets another face.
+    /// The source with the fonts of the panel's recent glyphs; one saved without a font is shown in the
+    /// panel's. Its revision changes when one of them gets another face.
     fn with_recent_fonts(mut self, app: &VectorcraftApp) -> Self {
         let selected = selected_target(app);
+        let shown = GlyphFont::new(self.family.as_str(), self.style.as_str());
         let mut seen: HashSet<&GlyphFont> = HashSet::new();
-        for font in app.ui.glyphs_panel.recent.iter().filter_map(|recent| recent.font.as_ref()) {
-            if !same_font((&font.family, &font.style), self.font())
+        for recent in &app.ui.glyphs_panel.recent {
+            let font = recent.font.as_ref().unwrap_or(&shown);
+            // The panel's font has its face already, but the face of a listing can be another one
+            // than a recent glyph of its family and style is inserted in.
+            let held = self.listing.is_none() && same_font((&font.family, &font.style), self.font());
+            if !held
                 && seen.insert(font)
                 && let Some(face) = face_of(selected.as_ref(), &font.family, &font.style)
             {
@@ -457,14 +465,28 @@ impl VcGlyphs {
         self
     }
 
-    /// The face that draws a cell shown in `family` and `style`. The font the panel shows and the
+    /// The face that the panel lists for `family` and `style`. The font the panel shows and the
     /// fonts of the recent glyphs have the faces the source holds, which can be instances of variable
     /// axes that no name reaches.
     fn face_in(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
-        let asked = |font: (&str, &str)| same_font(font, (family, style));
-        let shown = self.face.as_ref().filter(|_| asked(self.font()));
-        let recent = || self.recent.iter().find(|(font, _)| asked((&font.family, &font.style))).map(|(_, face)| face);
-        shown.or_else(recent).cloned().or_else(|| FontDb::global().face(family, style))
+        let shown = self.face.as_ref().filter(|_| same_font(self.font(), (family, style)));
+        shown.cloned().or_else(|| self.recent_face(family, style))
+    }
+
+    /// The face that draws `cell`, shown in `family` and `style`. Alternates for Selection lists its
+    /// glyphs by id, so a character there is a recent glyph, drawn in the face it is inserted in and
+    /// not in the listing's, which can have the same family and style.
+    fn cell_face(&self, family: &str, style: &str, cell: GlyphCell) -> Option<Arc<FontFace>> {
+        match cell {
+            GlyphCell::Char(_) if self.listing.is_some() => self.recent_face(family, style),
+            _ => self.face_in(family, style),
+        }
+    }
+
+    /// The face that draws the recent glyphs of `family` and `style`.
+    fn recent_face(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
+        let held = self.recent.iter().find(|(font, _)| same_font((&font.family, &font.style), (family, style)));
+        held.map(|(_, face)| face.clone()).or_else(|| FontDb::global().face(family, style))
     }
 
     /// The source with the text color of `ui`, which color glyphs can paint with.
@@ -526,7 +548,7 @@ impl GlyphSource for VcGlyphs {
     }
 
     fn glyph(&self, family: &str, style: &str, cell: GlyphCell, px: u32) -> Option<ColorImage> {
-        let face = self.face_in(family, style)?;
+        let face = self.cell_face(family, style, cell)?;
         let gid = gid_of_cell(&face, cell)?;
         if face.is_colour_glyph(gid) {
             return Some(colors::image(&face, gid, px, self.ink));
@@ -536,7 +558,7 @@ impl GlyphSource for VcGlyphs {
     }
 
     fn own_colors(&self, family: &str, style: &str, cell: GlyphCell) -> bool {
-        self.face_in(family, style)
+        self.cell_face(family, style, cell)
             .is_some_and(|face| face.has_colour_glyphs() && gid_of_cell(&face, cell).is_some_and(|gid| face.is_colour_glyph(gid)))
     }
 
@@ -552,7 +574,7 @@ impl GlyphSource for VcGlyphs {
 
     fn describe(&self, family: &str, style: &str, cell: GlyphCell) -> CellInfo {
         let mut info = CellInfo::default();
-        let Some(face) = self.face_in(family, style) else { return info };
+        let Some(face) = self.cell_face(family, style, cell) else { return info };
         let Some(gid) = gid_of_cell(&face, cell) else { return info };
         info.gid = Some(gid);
         info.has_alternates = face.has_alternates(gid);
@@ -578,7 +600,7 @@ impl GlyphSource for VcGlyphs {
     }
 
     fn alternates(&self, family: &str, style: &str, cell: GlyphCell) -> Vec<GlyphCell> {
-        let Some(face) = self.face_in(family, style) else { return vec![] };
+        let Some(face) = self.cell_face(family, style, cell) else { return vec![] };
         let Some(gid) = gid_of_cell(&face, cell) else { return vec![] };
         let mut list = vec![gid];
         match cell {
@@ -657,7 +679,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Offer the action for the clicked cell using the cell's face and the text context for this pass.
 fn cell_menu(ui: &mut Ui, source: &VcGlyphs, can_insert: bool, menu: &GlyphCellMenu) -> bool {
-    let Some(face) = source.face_in(&menu.font.family, &menu.font.style) else { return false };
+    let Some(face) = source.cell_face(&menu.font.family, &menu.font.style, menu.cell) else { return false };
     let (label, enabled) = match menu.cell {
         GlyphCell::Char(_) => (tl!("Insert Glyph"), true),
         GlyphCell::Glyph(gid) => {
@@ -695,8 +717,14 @@ pub(crate) fn activate(app: &mut VectorcraftApp, cell: GlyphCell, font: Option<&
     }
 }
 
-/// A pick in the alternates pop-up of a cell shown in `font` ([`cell_font`]).
+/// A pick in the alternates pop-up of a cell shown in `font` ([`cell_font`]). The cells that
+/// Alternates for Selection lists have the face of the listing ([`shown_listing`]).
 pub(crate) fn pick_alternate(app: &mut VectorcraftApp, cell: GlyphCell, glyph: GlyphCell, font: Option<&GlyphFont>) {
+    if let (GlyphCell::Glyph(_), GlyphCell::Glyph(picked)) = (cell, glyph)
+        && let Some(listing) = shown_listing(app, font)
+    {
+        return put_on_selection(app, &listing.face, picked, Some(&listing.font));
+    }
     let (_, _, Some(face)) = cell_font(app, font) else { return };
     let (Some(gid), Some(picked)) = (gid_of_cell(&face, cell), gid_of_cell(&face, glyph)) else { return };
     match cell {
@@ -842,6 +870,9 @@ struct Listing {
     /// The face that supplied the character's glyph (a fallback face for a character the text's
     /// font lacks).
     face: Arc<FontFace>,
+    /// The font that a glyph of `face` is inserted in: the one the text asks for, which keeps the
+    /// text's version and axes, or the fallback face's own.
+    font: GlyphFont,
     variants: Vec<Variant>,
     /// The glyph the character is drawn with.
     drawn: u32,
@@ -878,16 +909,35 @@ fn alternates_listing(app: &mut VectorcraftApp) -> Result<Listing, String> {
     let found = alternates_found(app, id, byte, face.id())
         .filter(|f| has_choice || f.reset.is_some() || !f.alternates.is_empty())
         .ok_or_else(|| tl!("No alternates for the selected character.").to_string())?;
+    let text_face = face.id();
     let face = db.face_by_id(found.font_id).unwrap_or(face);
+    let font = if face.id() == text_face {
+        GlyphFont::new(style.font_family, style.font_style)
+    } else {
+        GlyphFont::new(face.family.as_str(), face.style.as_str())
+    };
     Ok(Listing {
         id,
         bytes: (byte, byte + ch.len_utf8()),
         features: style.features,
         has_choice,
         face,
+        font,
         variants: variant_list(&found, None),
         drawn: found.current,
     })
+}
+
+/// The listing that Alternates for Selection shows, when its cells are shown in `font`: the panel
+/// shows them in the family and style of the listing's face. `None` in the other categories, without
+/// a listing, and when the selected character is in another font by now.
+fn shown_listing(app: &mut VectorcraftApp, font: Option<&GlyphFont>) -> Option<Listing> {
+    if app.ui.glyphs_panel.category != ALTERNATES {
+        return None;
+    }
+    let listing = alternates_listing(app).ok()?;
+    let named = font.is_none_or(|font| same_font((&font.family, &font.style), (&listing.face.family, &listing.face.style)));
+    named.then_some(listing)
 }
 
 /// Draw the character at `bytes` of text `id` with `pick`, as one undo step ([`apply_alternate`]);

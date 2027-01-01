@@ -29,8 +29,8 @@ struct PreviewedFonts {
     before_steps: Option<Vec<String>>,
 }
 
-/// A run of steps through the families on the same type, with no other edit between them. It adds one recent font, the
-/// one the last step set.
+/// A run of steps through the families on the same type, with no other edit and no change of the selection between
+/// them. It adds one recent font, the one the last step set.
 struct FontSteps {
     /// The recent fonts before the run.
     before: Vec<String>,
