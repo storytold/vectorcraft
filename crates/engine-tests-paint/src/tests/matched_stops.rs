@@ -2,7 +2,7 @@
 //! stops that an edit adds, copies, removes and recolors in each.
 
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{Document, Node, NodeKind, TextObject};
 
 use crate::*;
@@ -189,22 +189,28 @@ impl Two {
         two
     }
 
+    /// The paints of the object `id`. Type has one for each of its runs.
+    fn paints(&self, id: NodeId) -> Vec<Paint> {
+        let node = self.s.doc().unwrap().doc.node(id).unwrap();
+        match self.place {
+            Place::Fills => vec![node.appearance.fill_paint()],
+            Place::Strokes => vec![node.appearance.stroke_paint()],
+            Place::Characters | Place::WholeType | Place::Story => text(node).runs.iter().map(|run| run.style.fill.clone()).collect(),
+            Place::TypePaths => vec![text(node).type_path_appearance().unwrap().fill_paint()],
+        }
+    }
+
+    /// The freeform gradients in order, or the ones with editable stops.
+    fn gradients(&self, freeform: bool) -> Vec<Paint> {
+        let is_one = |paint: &Paint| matches!(paint, Paint::Gradient(g) if (g.gradient.kind == GradientKind::Freeform) == freeform);
+        // The characters of a frame have one gradient.
+        let most = if self.place == Place::Story { 1 } else { usize::MAX };
+        self.ids.iter().flat_map(|id| self.paints(*id).into_iter().filter(is_one).take(most)).collect()
+    }
+
     /// The gradients with editable stops, in order.
     fn ramps(&self) -> Vec<Ramp> {
-        let doc = &self.s.doc().unwrap().doc;
-        let has_stops = |paint: &Paint| matches!(paint, Paint::Gradient(g) if g.gradient.kind != vectorcraft_color::GradientKind::Freeform);
-        let paints = |id: &NodeId| -> Vec<Paint> {
-            let node = doc.node(*id).unwrap();
-            match self.place {
-                Place::Fills => vec![node.appearance.fill_paint()],
-                Place::Strokes => vec![node.appearance.stroke_paint()],
-                Place::Characters | Place::WholeType => text(node).runs.iter().map(|run| run.style.fill.clone()).collect(),
-                // The characters of a frame have one gradient.
-                Place::Story => text(node).runs.iter().map(|run| run.style.fill.clone()).find(has_stops).into_iter().collect(),
-                Place::TypePaths => vec![text(node).type_path_appearance().unwrap().fill_paint()],
-            }
-        };
-        self.ids.iter().flat_map(paints).filter(has_stops).map(|paint| ramp_of(&paint)).collect()
+        self.gradients(false).iter().map(ramp_of).collect()
     }
 
     /// The indices of the stops of the color `hex` in each gradient.
@@ -577,6 +583,52 @@ fn an_action_leaves_out_freeform_art_only_with_skip_freeform() {
         let after = &two.s.doc().unwrap().doc;
         assert_ne!(fill(after, 0), fill(&before, 0), "{stop}: the linear gradient");
         assert_eq!(fill(after, 1), fill(&before, 1), "{stop}: the freeform gradient");
+    }
+}
+
+/// A recolor of a freeform point changes that point in each selected freeform gradient and leaves a solid color that is
+/// selected with them as it is. The first gradient that it changes becomes the last one used. An edit of the opacity is
+/// refused because of the solid color.
+#[test]
+fn a_freeform_point_recolor_leaves_solid_colors_as_they_are() {
+    for place in PLACES {
+        let edit_point = |two: &mut Two, mut params: Value| {
+            params["index"] = json!(0);
+            params["stroke"] = json!(place == Place::Strokes);
+            two.s.execute("paint.freeform.setPoint", &params).map_err(|e| e.to_string())
+        };
+        let mut two = Two::new(place, [grays(), colors()]);
+        two.edit(json!({"kind": "freeform"}));
+        for (i, color) in ["#808080", "#a0c0e0"].into_iter().enumerate() {
+            two.select(Some(i));
+            edit_point(&mut two, json!({"color": color})).unwrap();
+        }
+        two.put_a_solid_color_first();
+        let (solid, last_solid) = (two.paints(two.ids[0])[0].clone(), Color::rgb8(1, 2, 3));
+        two.s.last_solid = last_solid;
+
+        let (doc, steps) = (two.s.doc().unwrap().doc.clone(), two.steps());
+        let error = edit_point(&mut two, json!({"opacity": 0.5})).unwrap_err();
+        assert!(error.contains("not a freeform gradient"), "{place:?}: {error}");
+        assert_eq!(two.s.doc().unwrap().doc, doc, "{place:?}: after the refused edit");
+        assert_eq!(two.steps(), steps, "{place:?}: after the refused edit");
+
+        // A gray is its own complement, so only the second gradient changes at first.
+        for (recolor, want, changed) in [("complement", ["#808080", "#e0c0a0"], 1), ("invert", ["#7f7f7f", "#1f3f5f"], 0)] {
+            let what = format!("{place:?}, {recolor}");
+            let undo = two.steps().0;
+            edit_point(&mut two, json!({"recolor": recolor})).unwrap();
+            let gradients = two.gradients(true);
+            let color = |paint: &Paint| match paint {
+                Paint::Gradient(g) => g.freeform.as_ref().unwrap().points[0].color.to_hex(),
+                other => panic!("not a gradient: {other:?}"),
+            };
+            assert_eq!(gradients.iter().map(color).collect::<Vec<_>>(), want, "{what}");
+            assert_eq!(two.paints(two.ids[0])[0], solid, "{what}");
+            assert_eq!(Paint::Gradient(Box::new(two.s.last_gradient.clone())), gradients[changed], "{what}: the last gradient used");
+            assert_eq!(two.s.last_solid, last_solid, "{what}: the last color used");
+            assert_eq!(two.steps().0, undo + 1, "{what}: one step");
+        }
     }
 }
 

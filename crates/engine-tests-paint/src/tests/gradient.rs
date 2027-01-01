@@ -727,11 +727,12 @@ fn two_freeform_fills() -> (Session, [NodeId; 2]) {
 /// Invert and Complement use each point's own color. One undo restores both fills.
 #[test]
 fn freeform_point_recolor_uses_each_points_own_color() {
+    type Change = fn(&Color) -> Color;
     let (mut s, ids) = two_freeform_fills();
     let original = s.doc().unwrap().doc.clone();
     let before = ids.map(|id| fill_gradient(&s, id));
     let undo = s.doc().unwrap().history.undo.len();
-    let cases: [(&str, fn(&Color) -> Color); 2] = [("invert", Color::invert_keep_model), ("complement", Color::complement_keep_model)];
+    let cases: [(&str, Change); 2] = [("invert", Color::invert_keep_model), ("complement", Color::complement_keep_model)];
     for (recolor, change) in cases {
         s.execute("paint.freeform.setPoint", &json!({"index": 1, "recolor": recolor})).unwrap();
         for (id, mut expected) in ids.into_iter().zip(before.clone()) {

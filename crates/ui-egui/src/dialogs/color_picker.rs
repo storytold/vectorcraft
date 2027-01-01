@@ -162,7 +162,7 @@ impl Target {
     /// for one opened on the default for new art when art comes behind the proxy, or when a text
     /// range supplies a solid color or None while the object and row stay the same, or for one opened on
     /// selected characters when others are selected. A stop's picker writes to each selected gradient,
-    /// so it goes for one when any other object is selected or no longer is. It also goes for a stop or
+    /// so the same goes for one when the set of selected objects changes. It also goes for a stop or
     /// freeform point when another one took its index ([`stop_replaced`], [`point_replaced`]).
     /// An artboard's picker has nothing to color once its artboard is gone.
     fn paint_row_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {

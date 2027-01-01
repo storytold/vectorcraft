@@ -8,7 +8,7 @@ With several gradients selected, an edit of a stop or a midpoint changes the mat
 
 Before, adding, copying or deleting a stop gave every selected gradient the stops of the one shown. A color from the Color panel turned gradients that differ into that solid color. After a move past a neighbor in only some of the gradients, the next edit changed another stop in the others.
 
-A stop added with a click gets the color that each gradient shows at that place. A gradient with two stops keeps both when the others lose one. A stop that an edit moves past a neighbor in some of the gradients keeps its matching stops, for the session and through Undo and Redo. Stop edits leave freeform gradients as they are. Invert and Complement change the selected freeform point of each selected gradient, each from its own color. Undo takes back each edit in one step.
+A stop added with a click gets the color that each gradient shows at that place. A gradient with two stops keeps both when the others lose one. A stop that an edit moves past a neighbor in some of the gradients keeps its matching stops, for the session and through Undo and Redo. Stop edits leave freeform gradients as they are. Invert and Complement change the selected freeform point of each selected gradient, each from its own color, and leave selected art without a freeform gradient as it is. Undo takes back each edit in one step.
 
 `paint.editGradient {stop}` has `action` (`edit`, `add`, `copy`, `remove` or `swapColors`), `recolor` (`invert` or `complement`) and `matching`. Without `matching`, `index` still counts the stops of each gradient separately.
 

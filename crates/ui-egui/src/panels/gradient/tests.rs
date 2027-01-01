@@ -3014,7 +3014,7 @@ fn a_control_edits_the_stops_that_were_moved_together() {
     fn run(rig: &Rig, command: ColorPanelCommand) {
         rig.app().run(&CommandRef::from(command).id, json!({})).unwrap();
     }
-    let cases: [(&str, Edit, Change); 9] = [
+    let cases: [(&str, Edit, Change); _] = [
         (
             "a color picked in the Color panel",
             |rig| {

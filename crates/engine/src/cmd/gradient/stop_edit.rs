@@ -87,8 +87,11 @@ pub(super) fn builds_on_itself(stop: &Value) -> bool {
     !stop["offset"].is_null() || !stop["recolor"].is_null() || stop["action"].as_str().is_some_and(|name| name != StopAction::Edit.name())
 }
 
-/// The function that gives a stop or a point a new value from its own color.
-pub(in crate::cmd) fn recolor_of(params: &Value, name: &str) -> Parsed<Option<fn(&Color) -> Color>> {
+/// Gives a stop or a point a new color from its own.
+pub(in crate::cmd) type Recolor = fn(&Color) -> Color;
+
+/// The function that `recolor` in `params` names. Errors call the param `name`.
+pub(in crate::cmd) fn recolor_of(params: &Value, name: &str) -> Parsed<Option<Recolor>> {
     match params.get("recolor").map(Value::as_str) {
         None => Ok(None),
         Some(Some("invert")) => Ok(Some(Color::invert_keep_model)),
@@ -112,7 +115,7 @@ pub(super) struct StopEdit<'a> {
     /// A percentage.
     tint: Option<f64>,
     mode: Option<&'a str>,
-    recolor: Option<fn(&Color) -> Color>,
+    recolor: Option<Recolor>,
     opacity: Option<f32>,
     offset: Option<f32>,
     midpoint: Option<f32>,

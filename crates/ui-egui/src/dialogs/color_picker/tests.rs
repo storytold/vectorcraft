@@ -1600,9 +1600,10 @@ fn a_frame_picker_recolors_the_partner_in_the_active_row() {
     let target = app.color_dialogs.pickers.last().unwrap().target.clone();
     assert!(matches!(target, Target::GradientStop { owner: Some((id, Some(0))), index: 2, .. } if id.0 == first), "{target:?}");
     app.run("appearance.setActiveItem", json!({"index": null})).unwrap();
-    assert!(target.paint_row_problem(&app).is_some());
+    let changed = "The gradient changed while the Color Picker was open. Reopen this dialog to continue.";
+    assert_eq!(target.paint_row_problem(&app), Some(changed), "no active row");
     app.run("appearance.setActiveItem", json!({"index": 0})).unwrap();
-    assert!(target.paint_row_problem(&app).is_none());
+    assert_eq!(target.paint_row_problem(&app), None);
     let steps = undo_len(&app);
     set_hex(&mut app, &ctx, "#008000");
     ok(&mut app, &ctx);

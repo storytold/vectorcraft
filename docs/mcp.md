@@ -17220,7 +17220,8 @@ with, as it does from the drawing, and canceling the interaction restores that d
 `paint.freeform.setPoint` also accepts `colorMode` with the same four values. It converts each targeted
 point's own color and preserves the other point fields. `colorMode` cannot accompany `color`.
 `recolor` (`invert`, `complement`) replaces each point's own color with its inverse or its complement.
-`recolor` cannot accompany `color` or `colorMode`.
+With `recolor`, targeted art without a freeform gradient stays as it is. With the other fields, such art is
+an error. `recolor` cannot accompany `color` or `colorMode`.
 
 The mode-row commands `colorPanel.grayscaleSlider`, `colorPanel.rgbSliders`, `colorPanel.hsbSliders`,
 `colorPanel.cmykSliders` and `colorPanel.webColorSliders` accept `{"target": "gradientStop"}` to show

@@ -2640,7 +2640,8 @@ mod tests {
     fn invert_and_complement_recolor_only_the_selected_freeform_points() {
         use craft::color_ui::ui::{ColorPanelCommand, RampRecolor};
 
-        let cases: [(ColorPanelCommand, fn(&Color) -> Color); 2] =
+        type Change = fn(&Color) -> Color;
+        let cases: [(ColorPanelCommand, Change); 2] =
             [(ColorPanelCommand::Invert, Color::invert_keep_model), (ColorPanelCommand::Complement, Color::complement_keep_model)];
         for popover in [true, false] {
             let mut app = app();
