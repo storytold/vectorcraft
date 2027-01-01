@@ -27,7 +27,8 @@ use serde_json::Value;
 use super::catalog_rows::{CATALOGS, Rows, code, rows_of};
 use super::removed_message::kept_to_tests_in;
 use super::{
-    File, command_params, command_specs, find_base, is_scanned, is_test_file, loops, parallel, read_all, read_small, skip_ws, texts_at, unescape,
+    File, command_params, command_specs, find_base, in_regions, is_scanned, is_test_file, loops, parallel, read_all, read_small, skip_ws,
+    test_regions, tests_in, texts_at, unescape,
 };
 use crate::pdf_deps::REPO;
 use crate::ui_commands::MIRROR;
@@ -350,6 +351,8 @@ fn strings(sources: &[(String, String)]) -> Vec<(String, Vec<Literal>)> {
 
 /// The strings in the code of `src` that ships when its module does.
 fn strings_of(path: &str, src: &str) -> Vec<Literal> {
+    // The compiler reads a line break of Windows as `\n`, also inside a string.
+    let src = &src.replace("\r\n", "\n");
     let file = File::new(path, src);
     let Some(m) = loops::shipped(&file, &[]) else { return vec![] };
     let quotes: Vec<usize> = (0..m.len()).filter(|&at| m[at] == b'"').collect();
@@ -366,10 +369,14 @@ fn strings_of(path: &str, src: &str) -> Vec<Literal> {
 /// The labels of parameters, without the colon. The strings of [`HUMANIZE`] are the labels of some names, and
 /// [`label_of`] makes the labels of the others. The names are in the params texts of the commands, which are in
 /// [`COMMANDS`] for the engine and in [`MIRROR`] for the app, and they are the keys of the JSON objects in
-/// [`EFFECTS`]. `files` has the strings of the files of `sources` that ship.
+/// [`EFFECTS`]. `files` has the strings of the files of `sources` that ship. A command in another file or in a
+/// test gives no label.
 fn parameter_labels(sources: &[(String, String)], files: &[(String, Vec<Literal>)]) -> HashSet<String> {
-    let (_, specs) = command_specs::specs(sources);
-    let keys = specs.iter().filter_map(|spec| command_params::listed_keys(&spec.text)).flatten();
+    let (codes, specs) = command_specs::specs(sources);
+    let shipped: HashSet<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+    let tests: Vec<_> = codes.iter().map(|code| test_regions(&code.path, &code.m, &tests_in(&code.m))).collect();
+    let ships = |spec: &&command_specs::Spec| shipped.contains(codes[spec.code].path.as_str()) && !in_regions(&tests[spec.code], spec.at);
+    let keys = specs.iter().filter(ships).filter_map(|spec| command_params::listed_keys(&spec.text)).flatten();
     let mut labels: HashSet<String> = keys.map(|name| label_of(&name)).collect();
     for (path, strings) in files {
         match path.as_str() {
@@ -511,6 +518,15 @@ mod tests {
         assert_eq!(texts(&found), ["Third\nFourth"]);
     }
 
+    /// An escape in a string stays as the code writes it.
+    #[test]
+    fn a_string_over_two_lines_has_one_line_break_in_a_file_from_windows() {
+        let code = "fn labels() {\r\n    show(&[\"Left\r\nRight\", r\"Top\r\nBottom\", \"One \\\r\n        line\", \"Tab\\r\\nKey\"]);\r\n}\r\n";
+        let rows = rows(&[r"Left\nRight", r"Top\nBottom", "One line", r"Tab\nKey"]);
+        let found = found(code, &[("de", &rows)], &[], "", None);
+        assert_eq!(texts(&found), ["Tab\nKey"]);
+    }
+
     /// Each plural form is a string of its own. The rows of ids and messages are not compared.
     #[test]
     fn the_context_says_what_a_row_needs() {
@@ -585,6 +601,22 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
                 ("menu", "Stroke Width")
             ]
         );
+    }
+
+    #[test]
+    fn a_command_that_only_test_builds_have_gives_no_label() {
+        let command = |params: &str| {
+            format!("fn specs() -> Vec<CommandSpec> {{\n    vec![cmd!(\"text.area\", \"Area Options…\", [], None, \"{params}\", ok, run)]\n}}\n")
+        };
+        let fixture = command("{fileName?}");
+        let text = format!("{}#[cfg(test)]\nmod checks {{\n{}}}\n", command("{rowGap?}"), command("{oldName?}"));
+        let sources = [
+            ("crates/engine/src/lib.rs", "mod text;\n#[cfg(test)]\nmod fixture;\n"),
+            ("crates/engine/src/fixture.rs", fixture.as_str()),
+            ("crates/engine/src/text.rs", text.as_str()),
+        ];
+        let found = found_in(&sources, &[("de", &rows(&["File Name", "Old Name", "Row Gap"]))], &[], "", None);
+        assert_eq!(texts(&found), ["File Name", "Old Name"]);
     }
 
     #[test]

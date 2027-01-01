@@ -11,7 +11,7 @@
 //! write, such as a field of a struct or the result of a function in another file.
 //!
 //! When a change of a `Cargo.toml` brings `serde_json` into the tests of a crate, the files of the crate that the change does
-//! not touch are read too.
+//! not touch are read too, for the comparisons that are ambiguous only with `serde_json`.
 //!
 //! <https://docs.rs/serde_json/latest/serde_json/enum.Value.html> lists the types that a `Value` compares with.
 
@@ -70,8 +70,8 @@ pub(super) fn hits(file: &File, manifests: &Manifests) -> Vec<Hit> {
     lists.into_iter().filter_map(hit).collect()
 }
 
-/// The hits in the crates whose tests are compiled with `serde_json` and were not at `base`. `files` are the scanned files of
-/// the work tree.
+/// The hits that `serde_json` brings in: the ones of the crates whose tests are compiled with it and were not at `base`, less
+/// the ones that these crates have without it. `files` are the scanned files of the work tree.
 pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit>, String> {
     let changed = git(root, &["diff", "--name-only", "-z", "--no-renames", base, "--", ":(glob)**/Cargo.toml"])?;
     let changed: BTreeSet<&str> = changed.split('\0').filter(|path| !path.is_empty()).collect();
@@ -90,8 +90,9 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
     let found = parallel::map(&read_all(root, &own)?, |(path, src)| {
         let file = File::new(path, src);
         let allowed = allows(src, &file.m);
+        let old = hits(&file, &before);
         let mut found = hits(&file, &now);
-        found.retain(|hit| !is_allowed(&allowed, hit.rule, hit.first, hit.line));
+        found.retain(|hit| !old.contains(hit) && !is_allowed(&allowed, hit.rule, hit.first, hit.line));
         found
     });
     Ok(found.concat())
@@ -535,7 +536,9 @@ where
         let manifest = |name: &str, dependencies: &str| {
             write(&format!("crates/{name}/Cargo.toml"), &format!("[package]\nname = \"{name}\"\n{dependencies}"));
         };
-        let src = "fn lines() -> Vec<usize> {\n    make()\n}\n#[test]\nfn t() {\n    assert_eq!(lines(), []);\n}\n";
+        // The texts compare with several types in every build.
+        let src = "fn lines() -> Vec<usize> {\n    make()\n}\n#[test]\nfn t() {\n    assert_eq!(lines(), []);\n    assert_eq!(names(), []);\n}\n\
+                   fn names() -> Vec<String> {\n    make()\n}\n";
         let allowed = src.replace("    assert_eq!", "    // test-lint: allow untyped-empty the macro of this crate gives the type\n    assert_eq!");
         for name in ["first", "second", "third"] {
             write(&format!("crates/{name}/src/lib.rs"), src);

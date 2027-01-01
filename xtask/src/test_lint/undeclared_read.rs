@@ -71,7 +71,7 @@ impl Manifests {
     }
 
     /// Whether the crate around `path` or its tests are compiled with the package `name`: the manifest names it for them, or a
-    /// member that they depend on brings it with it.
+    /// member that they depend on brings it with it. A dependency for one target counts for every target.
     pub(super) fn has_package(&self, path: &str, name: &str) -> bool {
         self.0.get(&crate_of(path)).is_some_and(|own| self.depends(&own.in_tests, name, |manifest| &manifest.passed_on))
     }

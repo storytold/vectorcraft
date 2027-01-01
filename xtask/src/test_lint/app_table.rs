@@ -29,8 +29,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-use super::flow::{Callable, Source, Span, binding, callables, closure_body, is_method, source, type_name, unborrowed};
+use super::flow::{Callable, Source, Span, binding, callables, closure_body, destructured, is_method, source, type_name, unborrowed};
 use super::moved_code::{Hunks, Moves};
+use super::name_scopes::binders;
 use super::reach::param_spans;
 use super::removed_message::{kept_to_tests_in, loaded_by_path};
 use super::shared_process::{type_head, use_tree};
@@ -390,7 +391,10 @@ impl<'a> Index<'a> {
         let is_lowercase = name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
         if end == to {
             let value = if is_lowercase { source(m, callables, &path, from) } else { None };
-            return matches!(value, Some(Source::Let(value)) if self.keeps(file, value, false, steps));
+            let Some(Source::Let(value)) = value else { return false };
+            // A name in the pattern of a `let` or of an assignment gets its value there.
+            let is_set = || binders(m).let_declares(path.as_bytes(), from) || destructured(m, (from, to)).is_some();
+            return self.keeps(file, value, false, steps) && !is_set();
         }
         let open = skip_ws(m, end);
         if matching(m, open) != Some(to - 1) {
@@ -604,6 +608,7 @@ impl Panel {
 
     #[test]
     fn a_table_that_keeps_no_app_in_its_rows_is_not_reported() {
+        let assigned = "    let mut left = app();\n    let mut right = app();\n    let mut last = app();\n    [left, right, last] = more();\n";
         let one = "    let one = app();\n    let shown = &app();\n";
         let numbers = "    let app = |n: u8| n;\n    let n = 5;\n";
         for (case, before, list) in [
@@ -618,6 +623,8 @@ impl Panel {
             ("what a function makes of an app", "", "[title(app()), title(app()), title(app())]"),
             ("a closure with the name of the function", numbers, "[app(1), app(n), app(3)]"),
             ("other values", numbers, "[(n, \"app()\"), (4, \"b\"), (-1, \"c\")]"),
+            ("the pattern of a `let`", "    let app = app();\n    let [app, second, third] = ids;\n", "[second, third]"),
+            ("the pattern of an assignment", assigned, "[left, right]"),
         ] {
             assert_eq!(notes(&table(before, list)), [""; 0], "{case}");
         }
