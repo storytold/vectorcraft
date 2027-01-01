@@ -6,7 +6,7 @@ use super::{File, in_regions, macro_calls, matching, skip_ws, top_level_at};
 /// The macros that take a condition and an optional message.
 const PLAIN: [&str; 3] = ["assert", "debug_assert", "prop_assert"];
 
-/// An `assert!` in test code.
+/// An `assert!` with its condition read.
 pub(super) struct Asserted {
     pub(super) at: usize,
     /// The parts of its condition that all have to hold: the operands of its outer `&&`s.
@@ -19,10 +19,15 @@ pub(super) struct Asserted {
 
 /// Every `assert!`, `debug_assert!` and `prop_assert!` in the test code of `file`.
 pub(super) fn asserted(file: &File) -> Vec<Asserted> {
-    let m = &file.m;
-    let calls = macro_calls(m, 0, m.len()).into_iter();
+    let all = asserted_in(&file.m, (0, file.m.len()));
+    all.into_iter().filter(|a| in_regions(&file.regions, a.at)).collect()
+}
+
+/// Every `assert!`, `debug_assert!` and `prop_assert!` in the part `from..to` of the masked source `m`.
+pub(super) fn asserted_in(m: &[u8], (from, to): Span) -> Vec<Asserted> {
+    let calls = macro_calls(m, from, to).into_iter();
     calls
-        .filter(|call| PLAIN.contains(&call.name.as_str()) && in_regions(&file.regions, call.at))
+        .filter(|call| PLAIN.contains(&call.name.as_str()))
         .filter_map(|call| {
             let (&condition, message) = call.args.split_first()?;
             let end = call.args.last()?.1;
@@ -32,7 +37,7 @@ pub(super) fn asserted(file: &File) -> Vec<Asserted> {
 }
 
 /// The operands of the `&&`s of a condition, without the parentheses around them. A condition with an outer `||` is one part.
-fn parts(m: &[u8], span: Span) -> Vec<Span> {
+pub(super) fn parts(m: &[u8], span: Span) -> Vec<Span> {
     let span = bare(m, span);
     if !operands(m, span, "||").is_empty() {
         return vec![span];

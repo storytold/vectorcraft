@@ -16,7 +16,8 @@
 //! few words it has, and a constant is a placeholder like any other. The lists of those tests ([`Places`]) name
 //! the crates, the code before a message (`Err(`, `.status(`) and the helpers that take one
 //! (`bad(cmd, …)`). The argument of an error's variant (`PsError::Limit(…)`) is such a place too, and so is each value
-//! that a closure given to `.map_err` returns. The text of a message that a local holds first is not read this way.
+//! that a closure given to `.map_err` returns: a text in a condition is none, and neither is one that other code makes
+//! another value from (`.len()`). The text of a message that a local holds first is not read this way.
 //!
 //! The rule does not find a value beside the text of another `format!`, or placeholders that stand side by
 //! side in a string that is not the text of a `format!`. Raw strings (`r"…"`) hold markup, paths and JSON in
@@ -24,12 +25,14 @@
 
 use std::path::Path;
 
+use super::cache_key::without_conversions;
 use super::catalog_rows::{I18N_TESTS, Pick, Source, matchable, texts};
 use super::flow::{Span, callables, closure_around, path_start, unborrowed};
-use super::loops::shipped;
+use super::loops::{self, shipped};
+use super::name_scopes::binders;
 use super::{
-    File, Hit, Rule, arm_end, block_tail, calls_at, closure_body_start, closure_params_end, contains, enclosing_open, is_ident, literals_in,
-    matching, norm, read_all, skip_ws, split_args, unescape,
+    File, Hit, Rule, arm_end, block_tail, calls_at, closure_body_end, closure_body_start, closure_params_end, conditional_body, contains,
+    enclosing_open, is_ident, literals_in, matching, norm, read_all, skip_ws, split_args, unescape,
 };
 
 /// The fewest words that a message has besides its values.
@@ -121,7 +124,7 @@ impl Places {
         }
         let Some(outer) = enclosing_open(m, from) else { return false };
         if m[outer] != b'(' || before.ends_with(b"|") {
-            return gives_error(m, from);
+            return matching(m, open).is_some_and(|close| gives_error(m, (from, close + 1)));
         }
         let call = &m[..=outer];
         let arguments = matching(m, outer).map_or_else(Vec::new, |close| split_args(m, outer + 1, close));
@@ -141,39 +144,61 @@ impl Places {
     }
 }
 
-/// Whether the value that starts at `at` is one that a closure given to `.map_err` returns.
-fn gives_error(m: &[u8], at: usize) -> bool {
-    let around = std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).find(|&open| m[open] != b'{');
+/// Whether the call `text` makes a value that a closure given to `.map_err` returns.
+fn gives_error(m: &[u8], text: Span) -> bool {
+    let around = std::iter::successors(enclosing_open(m, text.0), |&open| enclosing_open(m, open)).find(|&open| m[open] != b'{');
     let Some(open) = around.filter(|&open| m[..=open].ends_with(b".map_err(")) else { return false };
     let body = || {
         let close = matching(m, open)?;
         let pipe = open + m[open..close].iter().position(|&c| c == b'|')?;
-        Some((closure_body_start(m, closure_params_end(m, pipe, close)?, close), close))
+        Some((closure_body_start(m, closure_params_end(m, pipe, close)?, close), closure_body_end(m, pipe, close)? + 1))
     };
     // A `return` in a closure or a function inside this one gives the value of the inner one.
-    let returns = || closure_around(m, &callables(m), at).is_some_and(|((from, _), _)| from == skip_ws(m, open + 1));
-    (last_name(m[..at].trim_ascii_end()) == b"return" && returns()) || body().is_some_and(|body| gives(m, body, at))
+    let returns = || closure_around(m, &callables(m), text.0).is_some_and(|((from, _), _)| from == skip_ws(m, open + 1));
+    let is_returned = last_name(m[..text.0].trim_ascii_end()) == b"return" && gives(m, (text.0, arm_end(m, text.0)), text) && returns();
+    is_returned || body().is_some_and(|body| gives(m, body, text))
 }
 
-/// Whether the expression can have the value that starts at `at`: the whole expression, or the last one of its block,
-/// of a branch of its `if` or of an arm of its `match`.
-fn gives(m: &[u8], (from, to): Span, at: usize) -> bool {
-    let (from, to) = unborrowed(m, block_tail(m, from, to));
-    if from == at {
-        return true;
+/// Whether the expression can have the value of the call `text`: the call is the whole expression, or the last one of its
+/// block, of a branch of its `if` or of an arm of its `match`. Calls that keep the text can follow each of them.
+fn gives(m: &[u8], (from, to): Span, text: Span) -> bool {
+    let inner = without_conversions(m, unborrowed(m, block_tail(m, from, to)));
+    if inner != (from, to) {
+        return gives(m, inner, text);
     }
-    let around = std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).take_while(|&open| open >= from);
-    let Some(open) = around.last().filter(|&open| m[open] == b'{') else { return false };
-    let block = |open: usize| matching(m, open).map(|close| (open, close + 1));
-    let part = match m[from..to].split(|&c| !is_ident(c)).next() {
-        Some(b"if") => block(open),
-        Some(b"match") => (open..at).rev().find(|&i| m[i..].starts_with(b"=>") && enclosing_open(m, i) == Some(open)).and_then(|arrow| {
-            let value = skip_ws(m, arrow + "=>".len());
-            if m[value] == b'{' { block(value) } else { Some((value, arm_end(m, value))) }
-        }),
-        _ => None,
+    let values = match m[from..to].split(|&c| !is_ident(c)).next() {
+        Some(b"if") => branches(m, inner),
+        Some(b"match") => arms(m, inner),
+        _ => return inner == text,
     };
-    part.is_some_and(|part| gives(m, part, at))
+    values.into_iter().flatten().any(|value| value.0 <= text.0 && text.1 <= value.1 && gives(m, value, text))
+}
+
+/// The blocks of the `if` that is the whole expression, without those in its conditions.
+fn branches(m: &[u8], (from, to): Span) -> Option<Vec<Span>> {
+    let mut blocks = vec![];
+    let mut at = from;
+    loop {
+        let open = if loops::is_word(m, at, b"if") { conditional_body(m, at + "if".len())? } else { at };
+        let end = matching(m, open)? + 1;
+        blocks.push((open, end));
+        if end >= to {
+            return Some(blocks);
+        }
+        let after = skip_ws(m, end);
+        if !loops::is_word(m, after, b"else") {
+            return None;
+        }
+        at = skip_ws(m, after + "else".len());
+    }
+}
+
+/// The values of the arms of the `match` that is the whole expression.
+fn arms(m: &[u8], (from, to): Span) -> Option<Vec<Span>> {
+    let open = conditional_body(m, from + "match".len())?;
+    let binders = binders(m);
+    let own = binders.arms().iter().filter(|arm| arm.owner == Some((open, to - 1)));
+    Some(own.map(|arm| (arm.arrow + "=>".len(), arm.end)).collect())
 }
 
 /// The rows of the constant `name`, as `read` takes them from their values.
@@ -460,6 +485,21 @@ Err(bad(cmd, format!(\"{why}{others}\")))";
             // The comma in the type that the closure gives does not end it.
             (ENGINE, "read(path).map_err(|e| -> Cow<'static, str> { if e.gone() { return format!(\"{e}\").into(); } text(e) })?;", alone("{e}")),
             (ENGINE, "let text = read(path).map_err(|e| { self.clear(); format!(\"{e}\") })?;", alone("{e}")),
+            // A branch and an arm after a condition with a block or a pattern of its own.
+            (ENGINE, "read(path).map_err(|e| { if { note(&e); e.gone() } { format!(\"{e}\") } else { text(e) } })?;", alone("{e}")),
+            (
+                ENGINE,
+                "read(path).map_err(|e| if full { text(e) } else if let Row { name } = row { format!(\"{name}\") } else { text(e) })?;",
+                alone("{name}"),
+            ),
+            (
+                ENGINE,
+                "read(path).map_err(|e| match { note(&e); e } { A(e) => text(e), B(e) if { e.long() } => format!(\"{e}\"), _ => text(e) })?;",
+                alone("{e}"),
+            ),
+            // Calls that keep the text, a type with a comma, and a comma after the closure.
+            (ENGINE, "read(path).map_err(|e| if full { text(e) } else { &format!(\"{e}\").clone() }.to_string())?;", alone("{e}")),
+            (ENGINE, "read(path).map_err(|e| -> Cow<'static, str> { format!(\"{e}\").into() },)?;", alone("{e}")),
             (ENGINE, "fonts.first().ok_or_else(|| format!(\"{family:?}\"))?;", alone("{family:?}")),
         ] {
             assert_eq!(with_lists(LISTS, path, body), [(2, note)], "{body}");
@@ -488,6 +528,25 @@ Err(bad(cmd, format!(\"{why}{others}\")))";
             (ENGINE, "read(path).map_err(|e| { let key = || { return format!(\"{a}{b}\"); }; note(key()); text(e) })?;"),
             (ENGINE, "read(path).map_err(|e| { fn key() -> String { return format!(\"{A}{B}\"); } note(key()); text(e) })?;"),
             (ENGINE, "read(path).map(|a| { format!(\"{a}{b}\") })?;"),
+            // The block of a condition, of what a `match` reads and of a guard.
+            (
+                ENGINE,
+                "read(path).map_err(|e| { if { note(&e); format!(\"{a}{b}\") }.is_empty() { \"missing key\".to_owned() } else { e.to_string() } })?;",
+            ),
+            (ENGINE, "read(path).map_err(|e| if full { text(e) } else if { format!(\"{a}{b}\") }.is_empty() { gone() } else { text(e) })?;"),
+            (ENGINE, "read(path).map_err(|e| match { note(&e); format!(\"{a}{b}\") }.as_str() { \"\" => gone(), _ => text(e) })?;"),
+            (
+                ENGINE,
+                "read(path).map_err(|e| match e { A(e) => if full { gone() } else { e }, B(e) if { format!(\"{a}{b}\") }.is_empty() => e, _ => gone() })?;",
+            ),
+            // The closure returns what other code makes from the text.
+            (ENGINE, "read(path).map_err(|e| format!(\"{a}{b}\").len())?;"),
+            (ENGINE, "read(path).map_err(|e| format!(\"{a}{b}\") == key)?;"),
+            (ENGINE, "read(path).map_err(|e| format!(\"{a}{b}\") + \" could not be read\")?;"),
+            (ENGINE, "read(path).map_err(|e| if full { format!(\"{a}{b}\") } else { text(e) }.len())?;"),
+            (ENGINE, "read(path).map_err(|e| match e { A(e) => { format!(\"{a}{b}\") }.len(), _ => 0 })?;"),
+            (ENGINE, "read(path).map_err(|e| match e { A(e) => format!(\"{a}{b}\"), _ => text(e) }.len())?;"),
+            (ENGINE, "read(path).map_err(|e| { if e.gone() { return format!(\"{a}{b}\").len(); } 0 })?;"),
             // Keys, names and paths.
             (ENGINE, "let key = format!(\"{group}{name}\");"),
             (ENGINE, "names.push(format!(\"{family}\"));"),

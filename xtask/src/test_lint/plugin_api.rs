@@ -9,23 +9,27 @@
 //! takes their levels from the constants of `crates/plugins` ([`Levels`]).
 //!
 //! It does not report a key that asks for nothing, such as an empty list, or one that the app ignores below its
-//! level (`menu`, `iconSvg`). It also leaves out a manifest
+//! level (`menu`, `iconSvg`). A value, or an item of a list, counts when it is written out, and not when other code
+//! makes it (`scope.unwrap_or("document")`). The rule also leaves out a manifest
 //!
 //! - whose level the text does not tell: `"api": TOOL_API`, or no `api` in a text with a `{more}` among its keys;
 //! - in a `let mut`, which the test can change;
-//! - that the app is expected to refuse: its statement names an error (`unwrap_err`, `is_err`, `Err(…)`), or a
-//!   later statement that gets its value through a local, a constant, a closure or a function of the file.
+//! - that the app is expected to refuse: the code that gets its value names an error (`unwrap_err`, `is_err`,
+//!   `Err(…)`), also through a local, a constant, a closure or a function of the file ([`expected_error`]).
 //!
 //! The rule does not read the parameters of a plug-in, or a manifest that is put together from several strings.
+//!
+//! [`expected_error`]: super::expected_error
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 
-use super::flow::{Span, callables, holder};
-use super::loops::{loops, test_only};
+use super::expected_error::{expects_error, statement_around};
+use super::flow::{Span, unborrowed};
+use super::loops::test_only;
 use super::{
-    File, Hit, Rule, contains, enclosing_open, file_consts, find, in_regions, int_literal, is_ident, let_pattern_end, literals_in, mask, matching,
-    norm, norm_words, pattern_names, read_all, skip_ws, split_args, statement_end, statement_start, unescape, words,
+    File, Hit, Rule, contains, file_consts, find, in_regions, int_literal, literals_in, mask, matching, norm, read_all, skip_ws, split_args,
+    unescape, words,
 };
 
 /// The crate of the plug-ins, and its files with the constants that hold the levels.
@@ -57,9 +61,6 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("settings", "PROGRESS_API"),
     ("ui.hover", "HOVER_API"),
 ];
-
-/// What a test names where it expects an error.
-const REFUSALS: &[&[u8]] = &[b"unwrap_err", b"expect_err", b"is_err", b"is_err_and", b"err", b"Err"];
 
 /// The plug-in API levels that brought what a manifest can name.
 #[derive(Clone, Debug, Default)]
@@ -106,8 +107,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String], levels: &Levels) -> Vec<
     for ((at, end), text) in objects(file, &in_tests) {
         let Some(note) = Manifest::of(text).and_then(|manifest| manifest.fault(levels)) else { continue };
         // The test can change a manifest in a `let mut` before it installs the plug-in.
-        let first = skip_ws(&file.m, statement(&file.m, at).0);
-        if file.m[first..].starts_with(b"let mut ") || is_refused(file, at) {
+        let first = skip_ws(&file.m, statement_around(&file.m, at).0);
+        if file.m[first..].starts_with(b"let mut ") || expects_error(file, (at, end + 1)) {
             continue;
         }
         let mut hit = file.hit(at, Rule::PluginApi, file.test_at(at), note);
@@ -195,9 +196,31 @@ impl Manifest {
         norm(&self.m[from..to])
     }
 
-    /// The strings in a value.
-    fn strings(&self, (from, to): Span) -> Vec<String> {
-        literals_in(self.text.as_bytes(), &self.m, from, to).iter().map(|text| String::from_utf8_lossy(text).into_owned()).collect()
+    /// Whether the code of the value is `wanted` ([`Manifest::code`]), also with the `?` of a `{more}` after it, which adds
+    /// other entries or items.
+    fn is(&self, value: Span, wanted: &str) -> bool {
+        let code = self.code(value);
+        code.strip_suffix('?').unwrap_or(&code) == wanted
+    }
+
+    /// The string that the value is. `None` for a value that other code makes, such as `scope.unwrap_or("document")`.
+    fn string(&self, value: Span) -> Option<String> {
+        let found = literals_in(self.text.as_bytes(), &self.m, value.0, value.1).pop().filter(|_| self.is(value, "\"\""))?;
+        Some(String::from_utf8_lossy(&found).into_owned())
+    }
+
+    /// The items of the list (`[`) or the object (`{`) that the value is, and none for a value that other code makes.
+    fn items(&self, value: Span, open: u8) -> Vec<Span> {
+        let (from, _) = unborrowed(&self.m, value);
+        let close = matching(&self.m, from).filter(|_| self.m[from] == open);
+        close.map_or_else(Vec::new, |close| split_args(&self.m, from + 1, close))
+    }
+
+    /// Whether the value asks for something: it is `true` or a list with an item. A `{value}` of a `format!` that is alone
+    /// in its list can give no item.
+    fn asks(&self, value: Span) -> bool {
+        let items = self.items(value, b'[');
+        self.is(value, "true") || items.len() > 1 || items.first().is_some_and(|&item| self.code(item) != "?")
     }
 
     /// What the manifest names that is newer than its `api`. `None` when it names nothing newer, or does not
@@ -212,17 +235,15 @@ impl Manifest {
             None => (1, "a manifest without `api` has 1".to_owned()),
         };
         let mut named: Vec<(usize, String)> = vec![];
-        if self.strings(self.value("kind")?) == ["tool"] {
+        if self.string(self.value("kind")?).as_deref() == Some("tool") {
             named.push((levels.tool, "the kind `tool`".to_owned()));
         }
         for (key, value) in &self.entries {
-            let code = self.code(*value);
-            // An empty list asks for nothing.
-            let asks = code == "true" || (code.starts_with('[') && code != "[]");
-            named.extend(levels.keys.get(key.as_str()).filter(|_| asks).map(|&level| (level, format!("`{key}`"))));
+            named.extend(levels.keys.get(key.as_str()).filter(|_| self.asks(*value)).map(|&level| (level, format!("`{key}`"))));
         }
         named.extend(levels.keys.get("inputScope").filter(|_| self.reads_more()).map(|&level| (level, "`inputScope`".to_owned())));
-        for name in self.value("permissions").map(|list| self.strings(list)).unwrap_or_default() {
+        let permissions = self.value("permissions").map(|list| self.items(list, b'[')).unwrap_or_default();
+        for name in permissions.into_iter().filter_map(|item| self.string(item)) {
             named.extend(levels.permissions.get(name.as_str()).map(|&level| (level, format!("the permission `{name}`"))));
         }
         let (level, what) = named.into_iter().max()?;
@@ -231,13 +252,10 @@ impl Manifest {
 
     /// Whether the manifest or one of its commands has an `inputScope` other than `selection`.
     fn reads_more(&self) -> bool {
-        let (text, m) = (&self.text, &self.m);
-        // The items of a list or an object.
-        let items = |at: usize| matching(m, at).map_or_else(Vec::new, |close| split_args(m, at + 1, close));
-        let commands = self.value("commands").map_or_else(Vec::new, |(from, _)| items(from));
-        let commands = commands.into_iter().flat_map(|(from, _)| entries(text, m, &items(skip_ws(m, from))));
-        let scopes = self.entries.iter().cloned().chain(commands).filter(|(key, _)| key == "inputScope");
-        scopes.map(|(_, value)| self.strings(value)).any(|scope| matches!(&scope[..], [scope] if scope != "selection" && !scope.contains('?')))
+        let commands = self.value("commands").map(|list| self.items(list, b'[')).unwrap_or_default();
+        let commands = commands.into_iter().flat_map(|command| entries(&self.text, &self.m, &self.items(command, b'{')));
+        let mut scopes = self.entries.iter().cloned().chain(commands).filter(|(key, _)| key == "inputScope");
+        scopes.any(|(_, value)| self.string(value).is_some_and(|scope| scope != "selection" && !scope.contains('?')))
     }
 }
 
@@ -251,62 +269,6 @@ fn entries(text: &str, m: &[u8], parts: &[Span]) -> Entries {
         (m[colon] == b':').then(|| (text[from + 1..end].to_owned(), (value, value + m[value..to].trim_ascii_end().len())))
     };
     parts.iter().filter_map(entry).collect()
-}
-
-/// Whether the code that gets the value of the manifest at `at` expects an error.
-fn is_refused(file: &File, at: usize) -> bool {
-    let m = &file.m;
-    let all = callables(m);
-    let expects = |(from, to): Span| REFUSALS.iter().any(|word| !words(m, word, from, to).is_empty());
-    // `let refused = |text: &str| parse(text).unwrap_err();`
-    let checks: Vec<&[u8]> = all.iter().filter(|c| expects(c.body)).map(|c| c.name.as_bytes()).collect();
-    let (mut places, mut seen) = (vec![at], HashSet::new());
-    while let Some(at) = places.pop() {
-        let (from, to) = statement(m, at);
-        if expects((from, to)) || checks.iter().any(|name| !words(m, name, from, to).is_empty()) {
-            return true;
-        }
-        if !seen.insert(from) {
-            continue;
-        }
-        let around = holder(&all, at).map(|index| &all[index]);
-        let end = around.map_or(m.len(), |c| c.body.1);
-        places.extend(given_names(m, from, at).iter().flat_map(|name| words(m, name.as_bytes(), to, end)));
-        // What a closure or a helper gives goes where the file calls it.
-        if let Some(c) = around.filter(|c| file.tests.iter().all(|test| test.open != c.body.0)) {
-            let (from, to) = c.scope.unwrap_or((0, m.len()));
-            places.extend(words(m, c.name.as_bytes(), from, to).into_iter().filter(|call| !(c.span.0..c.span.1).contains(call)));
-        }
-    }
-    false
-}
-
-/// The statement around `at`: a loop when `at` is in its head, or else the code from the statement before it up
-/// to its `;` or the end of its block.
-fn statement(m: &[u8], mut at: usize) -> Span {
-    if let Some(around) = loops(m).iter().rev().find(|l| (l.start..l.open).contains(&at)) {
-        return (around.start, around.close);
-    }
-    let mut block = enclosing_open(m, at);
-    // The brackets of a call or a list, and the braces of a `json!`, are in the statement.
-    let is_part = |open: usize| m[open] != b'{' || matches!(m[..open].trim_ascii_end().last(), Some(b'(' | b'[' | b'{' | b',' | b':'));
-    while let Some(open) = block.filter(|&open| is_part(open)) {
-        at = open;
-        block = enclosing_open(m, open);
-    }
-    let to = block.and_then(|open| matching(m, open)).unwrap_or(m.len());
-    (statement_start(m, block.map_or(0, |open| open + 1), at), statement_end(&m[..to], at))
-}
-
-/// The names that the `let`, the `const` or the `static` in `from..at` gives its value.
-fn given_names(m: &[u8], from: usize, at: usize) -> Vec<String> {
-    let keyword = [&b"let"[..], b"const", b"static"].iter().find_map(|word| Some(words(m, word, from, at).first()? + word.len()));
-    let Some(start) = keyword else { return vec![] };
-    let pattern = norm_words(&m[start..let_pattern_end(m, start)]);
-    let pattern = pattern.strip_prefix("mut ").unwrap_or(&pattern);
-    let (name, rest) = pattern.split_at(pattern.bytes().take_while(|&c| is_ident(c)).count());
-    let is_name = !name.is_empty() && (rest.is_empty() || rest.starts_with(':'));
-    if is_name { vec![name.to_owned()] } else { pattern_names(pattern).collect() }
 }
 
 #[cfg(test)]
@@ -360,6 +322,24 @@ mod tests {
                 r##"format!(r#"{{"id":"a","kind":"filter","api":1,"inputs":["type"],"deleteInputs":["type"]{more}}}"#)"##,
                 "`deleteInputs` needs `api` 9, and the manifest has 1",
             ),
+            (
+                r##"format!(r#"{{"id":"a","kind":"filter","api":6,"inputScope":"document"{more}}}"#)"##,
+                "`inputScope` needs `api` 7, and the manifest has 6",
+            ),
+            (
+                r##"format!(r#"{{"id":"a","kind":"importer","api":9,"readsParts":true{more}}}"#)"##,
+                "`readsParts` needs `api` 10, and the manifest has 9",
+            ),
+            // The list has an item, whatever the values are.
+            (
+                r##"format!(r#"{{"id":"a","kind":"exporter","api":1,"inputs":[{first},{second}]}}"#)"##,
+                "`inputs` needs `api` 2, and the manifest has 1",
+            ),
+            // One item comes from other code, and the next ones are written out.
+            (
+                r#"json!({"id": id, "kind": "filter", "api": 6, "permissions": &[granted, "doc.read", "files.read"]})"#,
+                "the permission `files.read` needs `api` 8, and the manifest has 6",
+            ),
         ] {
             let found: Vec<String> = hits(&in_test(&format!("install({manifest});"))).into_iter().map(|hit| hit.note).collect();
             assert_eq!(found, [note], "{manifest}");
@@ -381,6 +361,14 @@ mod tests {
             r##"format!(r#"{{"id":"a","kind":"tool"{more}}}"#)"##,
             r##"format!(r#"{{"id":"a","kind":"tool",{more}}}"#)"##,
             r##"format!(r#"{{"id":"a","kind":"filter","inputScope":"{scope}","inputs":{inputs}}}"#)"##,
+            r##"format!(r#"{{"id":"a","kind":"filter","api":1,"inputs":[{inputs}],"deleteInputs":[]{more}}}"#)"##,
+            // Other code makes the value, and the one that is written out may not be it.
+            r#"json!({"id": "a", "kind": "filter", "api": 6, "inputScope": scope.unwrap_or("document")})"#,
+            r#"json!({"id": "a", "kind": "filter", "api": 6, "inputScope": if all { "document" } else { scope }})"#,
+            r#"json!({"id": "a", "kind": "filter", "api": 6, "commands": [{"id": "c", "inputScope": scope.unwrap_or("document")}]})"#,
+            r#"json!({"id": "a", "kind": kind.unwrap_or("tool"), "api": 7})"#,
+            r#"json!({"id": "a", "kind": "filter", "api": 7, "permissions": granted.unwrap_or(vec!["files.read"])})"#,
+            r#"json!({"id": "a", "kind": "filter", "api": 7, "permissions": [if files { "files.read" } else { "doc.read" }]})"#,
             // Another object, and a part of a manifest.
             r#"json!({"id": "a", "permissions": ["settings"], "of": "kind"})"#,
             r##"concat!(r#"{"id":"a","kind":"tool","#, r#""api":8}"#)"##,
@@ -403,6 +391,8 @@ mod tests {
             in_test(&format!("let installed = || install({OLD});\n    assert!(installed().is_err());")),
             format!("{helper}{}", in_test("assert!(install(old()).is_err());")),
             format!("{constant}{}", in_test("assert!(install(MANIFEST).is_err());")),
+            format!("{}{constant}", in_test("assert!(install(MANIFEST).is_err());")),
+            format!("#[test]\n#[should_panic]\nfn t() {{\n    install({OLD}).unwrap();\n}}\n"),
         ] {
             assert!(hits(&refused).is_empty(), "{refused}");
         }
@@ -416,6 +406,96 @@ mod tests {
         ] {
             let found: Vec<usize> = hits(&src).iter().map(|hit| hit.line).collect();
             assert_eq!(found, [line], "{src}");
+        }
+    }
+
+    /// How many hits a test with the code `body` has after the code `before` it, where `OLD` stands for a manifest that the
+    /// app refuses.
+    fn hits_of_old(before: &str, body: &str) -> usize {
+        let src = format!("{before}\n{}", in_test(body));
+        hits(&src.replace("OLD", r##"r#"{"id":"a","kind":"tool","api":7}"#"##)).len()
+    }
+
+    #[test]
+    fn an_expected_error_is_found_where_the_manifest_goes() {
+        for (before, body) in [
+            // A helper gets it as an argument, as its `self`, from a list and in a closure.
+            ("fn refused(old: &str) { assert!(install(old).is_err()); }", "refused(OLD);"),
+            ("impl Kit { fn refuses(&self, old: &str) { self.install(old).unwrap_err(); } }", "kit.refuses(OLD);"),
+            ("impl Manifest { fn is_refused(&self) -> bool { install(self.0).is_err() } }", "assert!(Manifest(OLD).is_refused());"),
+            ("fn refused(old: &&str) { install(old).unwrap_err(); }", "[OLD].iter().for_each(refused);"),
+            ("fn refused(run: impl Fn() -> Installed) { assert!(run().is_err()); }", "refused(|| install(OLD));"),
+            ("fn refused(run: impl Fn() -> Installed) { assert!(run().is_err()); }", "refused(|| { prepare(); install(OLD) });"),
+            // A field and a pattern have it, and a name in a format string.
+            ("pub(super) const CASE: Case = Case { old: OLD };", "assert!(install(CASE.old).is_err());"),
+            ("", "for Case { old, says } in [Case { old: OLD, says }] { assert_eq!(install(old).unwrap_err(), says); }"),
+            ("", "if let Some(old) = Some(OLD) { assert!(install(old).is_err()); }"),
+            ("", "match Some(OLD) { Some(old) => assert!(install(old).is_err()), None => {} }"),
+            ("", "let old = OLD; assert!(install(&format!(\"{old}\")).is_err());"),
+            // It is the value of a block.
+            ("", "let old = if long { OLD } else { SHORT }; assert!(install(old).is_err());"),
+            ("", "let old = match count { 1 => OLD, _ => SHORT }; assert!(install(old).is_err());"),
+            ("", "let old = { prepare(); OLD }; assert!(install(old).is_err());"),
+            ("fn old() -> Text { let text = OLD; text }", "assert!(install(old()).is_err());"),
+            // The error is beside it, or comes after other calls.
+            ("", "match install(OLD) { Ok(_) => panic!(\"no error\"), Err(e) => assert_eq!(e, \"level 8\") }"),
+            ("", "assert!(matches!(install(OLD), Err(_)));"),
+            ("", "assert_eq! { install(OLD), Err(\"level 8\") }"),
+            ("", "[OLD].into_iter().map(install).collect::<Result<Vec<_>, _>>().unwrap_err();"),
+            ("", "let caught = catch_unwind(|| { install(OLD).unwrap(); }); assert!(caught.is_err());"),
+        ] {
+            assert_eq!(hits_of_old(before, body), 0, "{before}\n{body}");
+        }
+    }
+
+    #[test]
+    fn an_error_of_other_code_does_not_hide_a_manifest() {
+        for (before, body) in [
+            ("fn installs(old: &str) { install(old).unwrap(); assert!(unrelated().is_err()); }", "installs(OLD);"),
+            ("", "let installs = |old: &str| { install(old).unwrap(); assert!(unrelated().is_err()); }; installs(OLD);"),
+            ("", "for old in [OLD] { install(old).unwrap(); assert!(unrelated().is_err()); }"),
+            ("", "for old in [OLD] { install(old).unwrap(); let e = unrelated(); assert!(e.is_err()); }"),
+            ("", "[OLD].iter().for_each(|old| { install(old).unwrap(); assert!(unrelated().is_err()); });"),
+            // In the same statement, and in the blocks after it.
+            ("", "assert!(install(OLD).is_ok() && unrelated().is_err());"),
+            ("", "assert_eq!((install(OLD).is_ok(), unrelated().is_err()), (true, true));"),
+            ("", "if install(OLD).is_ok() { assert!(unrelated().is_err()); }"),
+            ("", "match read(OLD) { Some(old) => install(old).unwrap(), None => assert!(matches!(unrelated(), Err(_))) }"),
+            ("", "match kind { Some(_) => install(OLD).unwrap(), None => assert!(unrelated().is_err()) }"),
+            // Another manifest is refused: the other argument, a later local of the name and another call of the helper.
+            ("fn both(old: &str, bad: &str) { install(old).unwrap(); assert!(install(bad).is_err()); }", "both(OLD, BAD);"),
+            ("", "let plugin = install(OLD); plugin.unwrap(); let plugin = install(BAD); assert!(plugin.is_err());"),
+            (
+                "fn try_install(old: &str) -> Installed { install(old) }\n#[test]\nfn other() { assert!(try_install(BAD).is_err()); }",
+                "try_install(OLD).unwrap();",
+            ),
+            ("", "let s = session(); s.install(OLD).unwrap(); s.run(\"x\").unwrap_err();"),
+            // The next function is no part of the one that gives the manifest.
+            ("const TEXT: Text = OLD;\nfn old() -> Text { TEXT }\n#[test]\nfn other() { assert!(unrelated().is_err()); }", "install(old());"),
+            // Names that are no calls.
+            ("", "install(OLD).unwrap_or_else(|err| panic!(\"{err}\"));"),
+            ("", "let r = install(OLD); r.unwrap(); assert!(parse(r#\"{}\"#).is_err());"),
+        ] {
+            assert_eq!(hits_of_old(before, body), 1, "{before}\n{body}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_that_may_be_refused_is_not_reported() {
+        for (before, body) in [
+            // Another local can hold it.
+            ("", "let store = Store::new(); store.add(OLD); assert!(store.load().is_err());"),
+            ("", "let mut list = vec![]; list.push(OLD); for old in &list { assert!(install(old).is_err()); }"),
+            // The code does not tell whether the manifest or something else gives the error.
+            ("fn refused(old: &str) { install(old); assert!(last().is_err()); }", "refused(OLD);"),
+            ("fn refusal(says: &str) -> Installed { Err(says.to_owned()) }", "assert_eq!(install(OLD), refusal(\"level 8\"));"),
+            ("", "with_plugin(OLD, || assert!(load().is_err())).unwrap();"),
+            // Other code reads it from a file.
+            ("", "let path = dir.join(\"a\"); std::fs::write(&path, OLD).unwrap(); assert!(load(&dir).is_err());"),
+            ("", "let mut file = create(); writeln!(file, \"{}\", OLD).unwrap(); assert!(load().is_err());"),
+            ("fn put(old: &str) { std::fs::write(\"a\", old).unwrap(); }", "put(OLD); assert!(load().is_err());"),
+        ] {
+            assert_eq!(hits_of_old(before, body), 0, "{before}\n{body}");
         }
     }
 

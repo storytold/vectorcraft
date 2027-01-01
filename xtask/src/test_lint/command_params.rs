@@ -930,7 +930,7 @@ fn is_value(m: &[u8], all: &[Callable], own: usize, mut from: usize, mut next: u
 
 /// Where the `if`, the `match` or the plain block with the `{` at `open` starts, the first `if` for an
 /// `else`. `None` for a block that gives its last value to nothing around it, such as a loop.
-fn block_start(m: &[u8], mut open: usize) -> Option<usize> {
+pub(super) fn block_start(m: &[u8], mut open: usize) -> Option<usize> {
     loop {
         let mut from = open;
         while from > 0 && !matches!(m[from - 1], b';' | b'{' | b'}' | b',' | b'(' | b'[') && !m[..from].ends_with(b"=>") {
