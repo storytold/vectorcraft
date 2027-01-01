@@ -299,16 +299,14 @@ fn an_older_copy_of_the_library_leaves_the_links_alone() {
     run(&mut stale, "document.save", json!({}));
     assert_eq!(std::fs::read(&files(&dir)[0]).unwrap(), art);
 
-    // The graphic is in Client by now: the file is that one's.
-    for delete in [json!(["library.removeItem", {"library": "Brand", "kind": "graphic", "item": g}]), json!(["library.delete", {"library": "Brand"}])]
-    {
-        let mut stale = session(&dir);
-        if delete[0] == "library.removeItem" {
-            run(&mut fresh, "library.moveItems", json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
-        }
-        run(&mut stale, delete[0].as_str().unwrap(), delete[1].clone());
-        assert_eq!(files(&dir).len(), 1, "{delete}");
-    }
+    // The graphic is in Client by now: the file is that one's, also once the window that showed it in Brand deletes that.
+    let mut stale = session(&dir);
+    run(&mut fresh, "library.moveItems", json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
+    let e = stale.execute("library.removeItem", &json!({"library": "Brand", "kind": "graphic", "item": g})).unwrap_err().to_string();
+    assert!(e.contains("`Logo` was changed or deleted"), "{e}");
+    assert_eq!(files(&dir).len(), 1);
+    run(&mut stale, "library.delete", json!({"library": "Brand"}));
+    assert_eq!(files(&dir).len(), 1);
     let mut fresh = session(&dir);
     widen(&mut fresh, "Client", "Logo");
     assert_ne!(std::fs::read(&files(&dir)[0]).unwrap(), art);
