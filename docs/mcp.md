@@ -22981,7 +22981,8 @@ transparency channel. In a layer mask, the rest of the row hides the layer as fa
 when the mask is inverted. A warning says that the file is damaged. Image data that ends inside the stored bytes of a
 row can't be read. A merged image with a row that is too short comes in without its spot plates, and a warning says that
 too. If that row is in a color channel, a file with layers opens and places as its layers with `layers: true` when they
-can be imported. When they can't, the file comes in as its damaged merged image, with warnings. The rows
+can be imported. When they can't, the file comes in as its damaged merged image, with warnings, or is refused when a
+`layerComp` is given. The rows
 of the channels after the last one that is read, such as a saved selection after the last spot channel, are not checked.
 Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK ICC profile, resolution, and
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
