@@ -1,4 +1,4 @@
-//! The `app-table` rule: a table that holds more than two whole apps.
+//! The `app-table` rule: a table in which more than two rows have room for a whole app.
 //!
 //! `for (case, app) in [("a line", line()), ("a path", path()), ("a group", group())]` makes every app before the
 //! first round of the loop. In a debug build the stack has a place for the app of each row, and the array and its
@@ -10,25 +10,29 @@
 //! local. The declarations of the functions and of the types decide this, in every file of these crates. When several
 //! files declare a name, the ones in the nearest folder count, and each of them has to give an app.
 //!
-//! These are not reported: a row with a function or a closure that makes the app, an app behind a pointer
-//! (`Box::new(app())`, or a struct that keeps it in an `Rc`), a row that takes its app from a method, a field, an `if`,
-//! a `match` or a pattern, and a table that `map` or `from_fn` makes.
+//! All rows of a table have one type. When one of them holds an app, every other row has room for one too: a `None`
+//! beside a `Some(app())`, and a row that the rule cannot read. An app that a row makes behind a `&`, as in `&app()`,
+//! counts for that row alone.
 //!
-//! A table counts in a change when the base has no such table on that line. A table that the change does not touch
-//! counts too when one of its functions starts to give an app.
+//! These are not reported: a row with a function or a closure that makes the app, an app behind a pointer
+//! (`Box::new(app())`, or a struct that keeps it in an `Rc`), a table that takes its apps only from methods, fields, an
+//! `if`, a `match` or a pattern, and a table that `map` or `from_fn` makes.
+//!
+//! A table counts in a change when the base has no such table on that line, or on the line that its code had before it
+//! moved. A table that the change does not touch counts too when one of its functions starts to give an app.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use super::flow::{Callable, Source, Span, binding, callables, closure_body, is_method, source, type_name, unborrowed};
-use super::moved_code::Hunks;
+use super::moved_code::{Hunks, Moves};
 use super::reach::param_spans;
 use super::shared_process::type_head;
 use super::thread_spawn::parameter_list;
 use super::types::{declared, fields};
 use super::{
-    File, Hit, Rule, allows, block_tail, changed_files, in_regions, is_allowed, is_ident, line_diff, mask, matching, name_at, norm, parallel,
-    read_all, skip_ws, split_args, statement_end, texts_at, words,
+    File, Hit, Rule, allows, block_tail, changed_files, changed_in, in_regions, is_allowed, is_ident, line_diff, mask, matching, name_at, norm,
+    parallel, read_all, read_small, skip_ws, split_args, statement_end, texts_at, untracked, words,
 };
 
 /// The crates that make whole apps: the ones of the interface, and the apps.
@@ -40,7 +44,7 @@ const APP: &str = "VectorcraftApp";
 /// Types that have their value in their own memory.
 const IN_PLACE: [&str; 6] = ["Cell", "Harness", "Mutex", "Option", "RefCell", "Result"];
 
-/// The most apps that a table can hold.
+/// The most rows with room for an app that a table can have.
 const MOST: usize = 2;
 
 /// How many expressions, calls and types a row is followed through.
@@ -57,8 +61,8 @@ pub(super) fn all(sources: &[(String, String)]) -> Vec<Hit> {
 
 /// The tables that the change since `base` brings in. `files` are the scanned files of the work tree.
 pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit>, String> {
-    let changed: BTreeSet<String> = changed_files(root, base)?.into_iter().filter(|path| can_make_apps(path)).collect();
-    if changed.is_empty() {
+    let paths: BTreeSet<String> = changed_files(root, base)?.into_iter().filter(|path| can_make_apps(path)).collect();
+    if paths.is_empty() {
         return Ok(vec![]);
     }
     let own: Vec<String> = files.iter().filter(|path| can_make_apps(path)).cloned().collect();
@@ -67,15 +71,23 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
     if hits.is_empty() {
         return Ok(hits);
     }
-    sources.retain(|(path, _)| !changed.contains(path));
-    sources.extend(texts_at(root, base, &changed.into_iter().collect::<Vec<_>>())?);
+    sources.retain(|(path, _)| !paths.contains(path));
+    let texts = texts_at(root, base, &paths.into_iter().collect::<Vec<_>>())?;
+    let read_base = |path: &str| texts.get(path).cloned();
+    let diff = line_diff(root, base)?;
+    let hunks = Hunks::by_file(&diff);
+    let mut changed = changed_in(root, &diff, &read_base, &|_, _| false);
+    changed.extend(untracked(root)?.into_iter().map(|path| (path, None)));
+    changed.retain(|path, _| can_make_apps(path));
+    let moves = Moves::find(&changed, &hunks, &read_base, &|path| read_small(root, path));
+    sources.extend(texts);
     let before = all(&sources);
-    let hunks = Hunks::by_file(&line_diff(root, base)?);
-    let is_new = |hit: &Hit| {
+    let was_there = |hit: &Hit| {
         let line = hunks.get(&hit.path).map_or(Some(hit.line), |hunks| hunks.base_line(hit.line));
-        !before.iter().any(|old| old.path == hit.path && Some(old.line) == line)
+        let origin = moves.origin(&hit.path, hit.line).or_else(|| line.map(|line| (hit.path.as_str(), (line, line))));
+        origin.is_some_and(|(path, (first, last))| before.iter().any(|old| old.path == path && (first..=last).contains(&old.line)))
     };
-    Ok(hits.into_iter().filter(is_new).collect())
+    Ok(hits.into_iter().filter(|hit| !was_there(hit)).collect())
 }
 
 fn can_make_apps(path: &str) -> bool {
@@ -175,25 +187,31 @@ impl<'a> Index<'a> {
         let Code { path, src, .. } = &self.files[file];
         let file = File::new(path, src);
         let allowed = allows(src, &file.m);
-        let note = |apps: usize| format!("{apps} rows hold a whole `{APP}` each");
+        let note = |rows: usize| format!("{rows} rows take the stack space of a whole `{APP}` each");
         let tables = tables.into_iter().filter(|&(at, _)| in_regions(&file.regions, at));
-        let hits = tables.map(|(at, apps)| file.hit(at, Rule::AppTable, file.test_at(at), note(apps)));
+        let hits = tables.map(|(at, rows)| file.hit(at, Rule::AppTable, file.test_at(at), note(rows)));
         hits.filter(|hit| !is_allowed(&allowed, hit.rule, hit.first, hit.line)).collect()
     }
 
-    /// Where each list with more than [`MOST`] apps starts, and how many of its rows hold one.
+    /// Where each list starts that has room for an app in more than [`MOST`] rows, and the number of these rows.
     fn tables(&self, file: usize) -> Vec<(usize, usize)> {
         let m = self.files[file].m.as_slice();
         let lists = (0..m.len()).filter(|&at| m[at] == b'[').filter_map(|open| Some((open, split_args(m, open + 1, matching(m, open)?))));
-        lists
-            .filter(|(_, rows)| rows.len() > MOST)
-            .map(|(open, rows)| (open, rows.into_iter().filter(|&row| self.keeps(file, row, STEPS)).count()))
-            .filter(|&(_, apps)| apps > MOST)
-            .collect()
+        lists.filter(|(_, rows)| rows.len() > MOST).map(|(open, rows)| (open, self.with_room(file, &rows))).filter(|&(_, rows)| rows > MOST).collect()
     }
 
-    /// Whether the value of the expression at `span` has an app in its own memory.
-    fn keeps(&self, file: usize, span: Span, steps: usize) -> bool {
+    /// How many of `rows`, the values of one list, have room for an app. They have one type, so all of them have it when one
+    /// holds an app.
+    fn with_room(&self, file: usize, rows: &[Span]) -> usize {
+        if rows.iter().any(|&row| self.keeps(file, row, false, STEPS)) {
+            return rows.len();
+        }
+        rows.iter().filter(|&&row| self.keeps(file, row, true, STEPS)).count()
+    }
+
+    /// Whether the value of the expression at `span` has an app in its own memory. With `behind`, an app that the expression
+    /// makes behind a `&` counts too: it stays in a place of its own there.
+    fn keeps(&self, file: usize, span: Span, behind: bool, steps: usize) -> bool {
         let Code { m, callables, .. } = &self.files[file];
         let (from, to) = block_tail(m, span.0, span.1);
         if from == to || steps == 0 {
@@ -201,9 +219,9 @@ impl<'a> Index<'a> {
         }
         let steps = steps - 1;
         if m[from] == b'&' {
-            // A value without a name stays in a place of its own behind the `&`.
+            // A name there is a local, whose app is outside the list.
             let value = unborrowed(m, (from, to));
-            return !m[value.0..value.1].iter().all(|&c| is_ident(c)) && self.keeps(file, value, steps);
+            return behind && !m[value.0..value.1].iter().all(|&c| is_ident(c)) && self.keeps(file, value, true, steps);
         }
         let end = from + m[from..to].iter().take_while(|&&c| is_ident(c) || c == b':').count();
         let path = String::from_utf8_lossy(&m[from..end]);
@@ -211,7 +229,7 @@ impl<'a> Index<'a> {
         let is_lowercase = name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
         if end == to {
             let value = if is_lowercase { source(m, callables, &path, from) } else { None };
-            return matches!(value, Some(Source::Let(value)) if self.keeps(file, value, steps));
+            return matches!(value, Some(Source::Let(value)) if self.keeps(file, value, false, steps));
         }
         let open = skip_ws(m, end);
         if matching(m, open) != Some(to - 1) {
@@ -221,7 +239,7 @@ impl<'a> Index<'a> {
             return m[open] == b'(' && self.gives(file, &path, from, steps);
         }
         // A tuple, an array, or a struct or a variant with its fields.
-        split_args(m, open + 1, to - 1).into_iter().any(|(at, end)| self.keeps(file, (value_start(m, (at, end)), end), steps))
+        split_args(m, open + 1, to - 1).into_iter().any(|(at, end)| self.keeps(file, (value_start(m, (at, end)), end), behind, steps))
     }
 
     /// Whether the call of `path` at `at` gives a value with an app in its own memory.
@@ -229,7 +247,7 @@ impl<'a> Index<'a> {
         let Code { m, callables, .. } = &self.files[file];
         let Some((before, name)) = path.rsplit_once("::") else {
             return match binding(m, callables, path, at) {
-                Some((_, Some(Source::Let(value)))) => closure_body(m, value).is_some_and(|from| self.keeps(file, (from, value.1), steps)),
+                Some((_, Some(Source::Let(value)))) => closure_body(m, value).is_some_and(|from| self.keeps(file, (from, value.1), false, steps)),
                 Some(_) => false,
                 None => self.names_app(file, path, steps),
             };
@@ -335,7 +353,7 @@ impl Panel {
     }
 
     #[test]
-    fn a_table_with_more_than_two_whole_apps_is_reported() {
+    fn a_table_with_an_app_in_more_than_two_rows_is_reported() {
         let hits = found(&[(TESTS, &table("", "[(\"a\", app()), (\"b\", app()), (\"c\", app())]"))]);
         assert_eq!(places(&hits), [(TESTS, 32)]);
         assert_eq!(hits[0].test, "every_case");
@@ -355,23 +373,36 @@ impl Panel {
             ("a block and parentheses", "", "[{ let mut app = app(); app.open(); app }, (app()), app()]"),
             ("a value behind a reference", "", "[&app(), &mut app(), &app()]"),
             ("lists in a list", "", "[[app(), app()], [app(), app()], [app(), app()]]"),
-            ("rows without an app", "", "[(1, None), (2, Some(app())), (3, Some(app())), (4, None), (5, Some(app()))]"),
         ] {
-            assert_eq!(notes(&table(before, list)), ["3 rows hold a whole `VectorcraftApp` each"], "{case}");
+            assert_eq!(notes(&table(before, list)), ["3 rows take the stack space of a whole `VectorcraftApp` each"], "{case}");
+        }
+    }
+
+    #[test]
+    fn a_row_has_room_for_an_app_when_another_row_holds_one() {
+        let one = "    let one = app();\n";
+        for (case, list, rows) in [
+            ("rows without an app", "[(1, None), (2, Some(app())), (3, None), (4, None)]", 4),
+            ("rows that take an app from elsewhere", "[app(), rig.app, rig.take(), if two { left } else { right }, rigs[0].app]", 5),
+            ("apps behind references", "[(1, &app()), (2, &one), (3, &app()), (4, &app()), (5, &one)]", 3),
+            ("an app beside references", "[(&one, app()), (&one, rig.take()), (&app(), rig.take())]", 3),
+        ] {
+            assert_eq!(notes(&table(one, list)), [format!("{rows} rows take the stack space of a whole `VectorcraftApp` each")], "{case}");
         }
     }
 
     #[test]
     fn a_table_that_keeps_no_app_in_its_rows_is_not_reported() {
-        let one = "    let one = app();\n";
+        let one = "    let one = app();\n    let shown = &app();\n";
         let numbers = "    let app = |n: u8| n;\n    let n = 5;\n";
         for (case, before, list) in [
             ("two rows", "", "[(\"a\", app()), (\"b\", app())]"),
-            ("two rows of four", "", "[(1, Some(app())), (2, None), (3, Some(app())), (4, None)]"),
+            ("two rows of four behind a reference", one, "[&app(), &one, &app(), &one]"),
             ("functions", "", "[(\"a\", app as Make), (\"b\", app), (\"c\", || app())]"),
             ("a box", "", "[Box::new(app()), Box::new(app()), Box::new(app())]"),
             ("a struct that keeps its app in an Rc", "", "[Panel::of(app()), Panel::of(app()), Panel::of(app())]"),
             ("references to a local", one, "[&one, &one, &one]"),
+            ("a local that is a reference", one, "[shown, shown, shown]"),
             ("what a method of an app gives", "", "[app().title(), app().title(), app().title()]"),
             ("what a function makes of an app", "", "[title(app()), title(app()), title(app())]"),
             ("a closure with the name of the function", numbers, "[app(1), app(n), app(3)]"),
@@ -491,6 +522,10 @@ impl Panel {
         write(level, &gives("u8"));
         let added = "crates/ui-egui/src/new/tests.rs";
         write(added, &old);
-        assert_eq!(places(&found()), [(added, 32)], "a new file");
+        assert_eq!(places(&found()), [(added, 32)], "a copy in a new file");
+        std::fs::remove_file(root.join(TESTS)).unwrap();
+        assert_eq!(places(&found()), [], "the table moved to the new file");
+        write(added, &old.replace("every_case() {\n", "every_case() {\n    check([app(), app(), app()]);\n"));
+        assert_eq!(places(&found()), [(added, 32)], "a table beside the one that moved");
     }
 }

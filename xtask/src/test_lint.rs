@@ -154,8 +154,8 @@
 //!   100 ns steps, which Windows rounds down ([`clock_step`]).
 //! - `deep-stack`: a test that nests its input 200 levels deep or more on the stack its thread
 //!   happens to have ([`deep_stack`]).
-//! - `app-table`: a table with a whole app in more than two of its rows, which takes a large part of
-//!   the stack of the test's thread ([`app_table`]).
+//! - `app-table`: a table in which more than two rows have room for a whole app, which takes a large
+//!   part of the stack of the test's thread ([`app_table`]).
 //! - `link-time`: a comparison of two whole documents that each link a file the test has just
 //!   written: a link read within 2 s of the write keeps no file time ([`link_time`]).
 //! - `path-word`: an assertion that looks for a word in a status or an error, when the path of the
@@ -1230,7 +1230,7 @@ impl Rule {
                 "run the walk on a thread with an explicit `stack_size`: the runner sets a test thread's stack, and frames are larger on Windows"
             }
             Rule::AppTable => {
-                "put a function in each row (`type Make = fn() -> VectorcraftApp;`) and call it in the loop: a debug build keeps the apps of all the rows on the stack of the test's thread"
+                "put a function in each row (`type Make = fn() -> VectorcraftApp;`) and call it in the loop: a debug build keeps room for the app of every row on the stack of the test's thread"
             }
             Rule::LinkTime => {
                 "give each file an old modification time (`set_modified`) before the test links it: a link read within 2 s of the write keeps no time"

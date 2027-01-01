@@ -34,8 +34,11 @@ struct Manifest {
     reads: Vec<String>,
     /// The packages, not the names that the crate gives them.
     dependencies: BTreeSet<String>,
-    /// Those of [`Manifest::dependencies`] that a crate which depends on this one gets too. The dependencies of its tests and of
-    /// its build script are left out.
+    /// Those of [`Manifest::dependencies`] that the code and the tests of the crate are compiled with. The dependencies of its
+    /// build script are left out.
+    in_tests: BTreeSet<String>,
+    /// Those of [`Manifest::in_tests`] that a crate which depends on this one gets too. The dependencies of its tests are left
+    /// out.
     passed_on: BTreeSet<String>,
 }
 
@@ -62,22 +65,22 @@ impl Manifests {
             return None;
         }
         if let Some((folder, other)) = self.0.iter().find(|(folder, _)| around(folder, path)) {
-            return (!self.depends(manifest, &other.name, |manifest| &manifest.dependencies)).then(|| folder.clone());
+            return (!self.depends(&manifest.dependencies, &other.name, |manifest| &manifest.dependencies)).then(|| folder.clone());
         }
         self.0.keys().any(|folder| around(path, folder)).then(|| path.to_owned())
     }
 
-    /// Whether the package `name` is compiled for the crate around `path` or for its tests: its manifest names the package, or a
-    /// member that it depends on brings the package with it.
+    /// Whether the crate around `path` or its tests are compiled with the package `name`: the manifest names it for them, or a
+    /// member that they depend on brings it with it.
     pub(super) fn has_package(&self, path: &str, name: &str) -> bool {
-        self.0.get(&crate_of(path)).is_some_and(|own| self.depends(own, name, |manifest| &manifest.passed_on))
+        self.0.get(&crate_of(path)).is_some_and(|own| self.depends(&own.in_tests, name, |manifest| &manifest.passed_on))
     }
 
-    /// Whether the member depends on the package `name`, directly or through other members. `further` gives the dependencies of
-    /// such a member that count.
-    fn depends(&self, manifest: &Manifest, name: &str, further: fn(&Manifest) -> &BTreeSet<String>) -> bool {
+    /// Whether `own`, the dependencies of a member, lead to the package `name`, directly or through other members. `further` gives
+    /// the dependencies of such a member that count.
+    fn depends(&self, own: &BTreeSet<String>, name: &str, further: fn(&Manifest) -> &BTreeSet<String>) -> bool {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
-        let mut next: Vec<&BTreeSet<String>> = vec![&manifest.dependencies];
+        let mut next: Vec<&BTreeSet<String>> = vec![own];
         while let Some(dependencies) = next.pop() {
             for dependency in dependencies {
                 if dependency == name {
@@ -110,8 +113,11 @@ fn parse(text: &str) -> Manifest {
             }
         }
     }
-    let is_passed_on = |table: &str| !table.ends_with("dev-") && !table.ends_with("build-");
-    manifest.passed_on = packages.iter().filter(|((table, _), _)| is_passed_on(table)).map(|(_, package)| package.clone()).collect();
+    let without = |kinds: &[&str]| -> BTreeSet<String> {
+        let counts = |table: &str| !kinds.iter().any(|&kind| table.ends_with(kind));
+        packages.iter().filter(|((table, _), _)| counts(table)).map(|(_, package)| package.clone()).collect()
+    };
+    (manifest.in_tests, manifest.passed_on) = (without(&["build-"]), without(&["build-", "dev-"]));
     manifest.dependencies = packages.into_values().collect();
     manifest
 }
@@ -359,6 +365,9 @@ mod tests {
             ("[dev-dependencies]\nserde_json = \"1\"", true),
             ("[target.'cfg(unix)'.dependencies]\nserde_json = \"1\"", true),
             ("[dependencies]\njson = { package = \"serde_json\", version = \"1\" }", true),
+            ("[build-dependencies]\nserde_json = \"1\"\n[dev-dependencies]\nserde_json = \"1\"", true),
+            ("[build-dependencies]\nserde_json = \"1\"", false),
+            ("[target.'cfg(unix)'.build-dependencies]\nserde_json = \"1\"", false),
             ("[dependencies]\nserde_json = { package = \"other\", version = \"1\" }", false),
             ("[dependencies]\nserde = \"1\"", false),
             ("", false),
@@ -379,7 +388,9 @@ mod tests {
             for own in ["[dependencies]\nkit = { workspace = true }", "[dev-dependencies]\nkit = { workspace = true }"] {
                 assert_eq!(has(own, kit), expected, "{own}\n{kit}");
             }
-            assert!(!has("", kit), "a crate that does not depend on the member: {kit}");
+            for own in ["", "[build-dependencies]\nkit = { workspace = true }"] {
+                assert!(!has(own, kit), "a crate that is compiled without the member: {own}\n{kit}");
+            }
         }
         assert!(!Manifests::default().has_package("crates/own/src/lib.rs", "serde_json"), "a crate without a manifest");
     }
