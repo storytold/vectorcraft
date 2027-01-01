@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use serde_json::{Value, json};
 use vectorcraft_doc::text::{TypeChanges, TypeStyles};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, PolytonicEnds, TextKind, TextObject, TextRun, TypeFragment};
+pub(super) use vectorcraft_text::thread::holds_frame_state;
 
 use super::edit::selected_roots;
 use super::typecmd::refresh_bounds;
@@ -486,19 +487,6 @@ pub(super) fn fitted_frame(
     next.polytonic_ends = part.polytonic_ends;
     refresh_bounds(&mut next);
     Some(next)
-}
-
-/// Whether type `t` holds what only a frame of a thread has: a first paragraph that goes on from the frame
-/// before ([`TextObject::first_para_continues`]) or the character a repeat mark there would stand for
-/// ([`TextObject::first_para_lead`]), numbered list paragraphs counted before it, or a first or last
-/// paragraph marked as polytonic Greek ([`TextObject::polytonic_ends`]). A copy in no thread has none of
-/// them.
-pub(super) fn holds_frame_state(t: &TextObject) -> bool {
-    t.first_para_continues
-        || t.first_para_lead.is_some()
-        || t.list_count != 0
-        || !t.list_level_counts.is_empty()
-        || t.polytonic_ends != PolytonicEnds::default()
 }
 
 /// Type that is not a frame of a thread is a story of its own: its first paragraph starts in it, its
@@ -1004,6 +992,53 @@ pub(crate) fn with_threads(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
         }
     }
     out
+}
+
+/// Fit the threads of `d`, a copy of a document for a file that holds some of its art, to the frames on its
+/// layers. When a thread loses frames, each run of two or more remaining neighbors stays threaded if they
+/// agree on the styles of shared paragraphs. Otherwise each frame stands alone. Every frame keeps the text
+/// it holds and what it shows ([`vectorcraft_text::thread::apart`] and [`vectorcraft_text::thread::alone`]).
+pub(crate) fn keep_held_frames(d: &mut Document) {
+    if d.text_threads.is_empty() {
+        return;
+    }
+    let paths = d.index_paths(d.text_threads.iter().flatten().copied());
+    let held = |id: &NodeId| match &d.node_at(paths.get(id)?)?.kind {
+        NodeKind::Text(t) if !matches!(t.kind, TextKind::Point) => Some(t.as_ref()),
+        _ => None,
+    };
+    let (mut threads, mut changed) = (vec![], vec![]);
+    for thread in &d.text_threads {
+        if thread.iter().all(|id| held(id).is_some()) {
+            threads.push(thread.clone());
+            continue;
+        }
+        let db = vectorcraft_text::FontDb::global();
+        for run in thread.split(|id| held(id).is_none()) {
+            let frames: Vec<&TextObject> = run.iter().filter_map(held).collect();
+            let own = vectorcraft_text::thread::apart(db, &frames);
+            if has_conflicting_paragraph_styles(&frames, &own) {
+                changed.extend(run.iter().zip(frames).filter_map(|(id, frame)| Some((*id, vectorcraft_text::thread::alone(db, frame)?))));
+            } else {
+                changed.extend(run.iter().zip(own).filter_map(|(id, own)| Some((*id, own?))));
+                if run.len() >= 2 {
+                    threads.push(run.to_vec());
+                }
+            }
+        }
+    }
+    d.text_threads = threads;
+    for (id, own) in changed {
+        if let Some(NodeKind::Text(t)) = paths.get(&id).and_then(|path| d.node_mut_at(path)).map(|n| &mut n.kind) {
+            **t = own;
+        }
+    }
+}
+
+/// Whether a paragraph shared by two neighbors has different styles after taking the run out of its story.
+fn has_conflicting_paragraph_styles(frames: &[&TextObject], own: &[Option<TextObject>]) -> bool {
+    let shown = frames.iter().copied().zip(own).map(|(frame, own)| own.as_ref().unwrap_or(frame));
+    shown.clone().zip(shown.skip(1)).any(|(a, b)| b.first_para_continues && a.paras.last().unwrap_or(&a.para) != b.para_at(0))
 }
 
 /// Every frame of `d`'s threads with its type, for [`leave_threads`] after an edit that may turn
