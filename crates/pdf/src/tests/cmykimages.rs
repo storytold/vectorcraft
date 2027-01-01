@@ -2152,6 +2152,9 @@ fn a_print_job_names_the_cmyk_output_profile_of_an_image_without_a_colorimetric_
     let mut hidden = cmyk(&both);
     Arc::make_mut(&mut hidden.layers[0]).visible = false;
     let two = with_second_image(cmyk(&both), &both);
+    // The PDF of a print job takes image profiles up to version 4.2, and the others here have a later version.
+    let mut taggable = both.clone();
+    (taggable[8], taggable[9]) = (4, 0x20);
     let no_inks = without_tables(&full, &[b"B2A1"]);
     let saturation_only = without_tables(&full, &[b"B2A0", b"B2A1"]);
     let tables = Some("A2B1 or B2A1");
@@ -2170,7 +2173,8 @@ fn a_print_job_names_the_cmyk_output_profile_of_an_image_without_a_colorimetric_
         ("native PSD spot plates in composite PostScript level 3", &spot_psd_doc(Some(&both), true), &level_three, true, None),
         ("a PSD with a spot ink in composite PostScript level 2", &spot_psd_doc(Some(&both), true), &level_two, true, tables),
         ("a PSD in process inks in composite PostScript", &spot_psd_doc(Some(&both), false), &level_three, true, tables),
-        ("a composite PDF", &cmyk(&both), &composite, false, tables),
+        ("a composite PDF", &cmyk(&taggable), &composite, false, tables),
+        ("a composite PDF that can't name the profile as the image's own", &cmyk(&both), &composite, false, None),
         ("composite PostScript", &cmyk(&both), &composite, true, tables),
         ("composite PostScript of an RGB document", &own, &composite, true, tables),
         ("the same with the document's profile", &documents, &composite, true, None),

@@ -6946,8 +6946,14 @@ fn a_cmyk_tiff_read_before_the_policy_changes_stops_showing_through_its_profile(
             assert_eq!(nodes.len(), 1, "{name}, {new}");
             assert_eq!(nodes[0].extras().embedded_profile, preserved && usable, "{name}, {new}: shown through its own profile");
             let warnings = r["warnings"].as_array().unwrap();
-            assert_eq!(warnings.len(), usize::from(!(preserved && usable)), "{name}, {new}: {warnings:?}");
-            for warning in warnings {
+            // The black that a conversion starts from is measured with the inks that black converts to, and no color
+            // converts to the inks of `one-way.tif`.
+            let unmeasured = usize::from(name == "one-way.tif" && new["cmykPolicy"] == "convert");
+            let (black, others): (Vec<_>, Vec<_>) =
+                warnings.iter().partition(|warning| warning.as_str().unwrap().contains("without black-point compensation"));
+            assert_eq!(black.len(), unmeasured, "{name}, {new}: {warnings:?}");
+            assert_eq!(others.len(), usize::from(!(preserved && usable)), "{name}, {new}: {warnings:?}");
+            for warning in others {
                 assert_eq!(warning.as_str().unwrap().contains(SHOWN), preserved, "{name}, {new}: {warning}");
             }
         }
