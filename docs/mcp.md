@@ -24638,8 +24638,9 @@ a stroke that would lose a lobe also rules out this format. A later preference c
 the pending copy. The stored `copyAicb` and `aicbMode` choices remain unused.
 On Windows, Copy and Cut put SVG, PDF, eligible legacy paths, EMF and PNG on the clipboard in that order and the text last, after
 VectorCraft's own copy and the Craft apps' objects. A program that pastes the first format it knows finds the EMF
-before the bitmap. The EMF writes partly transparent solid fills and strokes opaque and leaves out blending modes and
-opacity masks, which the PNG keeps; fills and strokes at 0% opacity are left out of both. When the EMF can't show the
+before the bitmap. The EMF writes partly transparent solid fills and strokes opaque and leaves out opacity masks and
+blending modes (except for white art that inverts the art below it, see [EMF and WMF](#emf-and-wmf)), which the PNG
+keeps; fills and strokes at 0% opacity are left out of both. When the EMF can't show the
 copied art as it looks for one of these reasons or another the status bar notes, such as inline graphics left out of
 type, the PNG goes before it. Type written as outlines and patterns written as their tiles are noted too, but look the
 same, so the EMF stays first. Art wider or taller than 409,600 pt, VectorCraft's own limit, gets no PNG, and the status
@@ -26039,6 +26040,18 @@ mode, clipping, shadows or blurs. The art of a brush draws under such a gradient
 a paint is left out in the same way, with its brush art. An SVG filter or a Rasterize with a white background, which
 paint without art, still give a warning.
 
+Blending modes are left out with a warning, except for opaque white paths and type in Difference or Exclusion, such as
+an inverted shape of an opened PICT. Both formats write such art as an inversion of the colors below it (the mix mode
+`R2_NOT`), without a warning, when each path of the art lies wholly over one opaque fill in its transparency group. That
+fill is one of the group's 64 largest filled polygons with at most 32 corners and no dents, or it has the same outline
+as a filled path over it, with at most 4,000 points once its curves are flattened to within a quarter of a device unit. A
+fill with a gradient or a pattern, partial opacity, an opacity mask or a raster effect does not count, and neither does an
+image or art in a knockout group. Each repeat of a pattern's tile counts as a transparency group of its own, in which only
+art of a single filled path is inverted. All other white art is written white, as it shows over nothing, with the warning.
+An inverted stroke is at least 1.4 device units wide. A CMYK document inverts each ink, which gives other colors than the
+picture's inversion, so a warning comes with it. WMF leaves out an inversion of more than 65,535 points in one outline or
+2,000,000 in all, with a warning. `document.open` reads the inverted shapes of an EMF or WMF as white ones.
+
 The symbol instances of one picture, those inside symbols included, are written with at most 16,000,000 objects in all. An
 instance whose art could pass the limit is left out, with a warning, and later instances that fit are still written. Instances
 whose art is expanded first for the live effects in it are counted apart, with a limit of their own. The same limits and
@@ -26186,8 +26199,13 @@ the frame within 16-bit coordinates. The writer follows the opcodes and data lay
   Each figure counts two points more than its outline holds. A fill of several figures that still counts more than
   8,189 points after that is written as several polygons; a figure of more than 8,187 points keeps that many points,
   evenly spaced, so a fill of one such figure stays one polygon. Each of these adds a warning.
-- Strokes are their filled outlines, with their caps, joins, miter limit and dashes; a stroke thinner than a device unit
-  is written one unit wide.
+- White art that EMF and WMF write as an inversion is an inverted polygon (`InvertPoly`), which opens again as a white
+  shape in Difference. Its curves are not flattened more coarsely. Several figures that count more than 8,189 points are
+  written as several polygons, without a warning: an area in two of them is inverted twice, which leaves it as it was, so
+  holes stay open. A figure of more than 8,187 points keeps that many points, and a non-zero fill too complex to resolve
+  is filled even-odd, each with its warning.
+- Strokes are their filled outlines, with their caps, joins, miter limit and dashes. A painted stroke thinner than a
+  device unit is written one unit wide. An inverted stroke is written at least 1.4 device units wide.
 - Images are `DirectBitsRect` pixel maps of 24-bit color in tiles of at most 1,024 pixels on a side, each row packed
   with PackBits. Mirrored images and images turned by quarter turns keep their placement; other turns and skews are
   written upright, filling their bounds, with a warning. PICT has no transparency: images are written over white, with

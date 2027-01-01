@@ -73,8 +73,14 @@ fn square(x0: f64, y0: f64, x1: f64, y1: f64, clockwise: bool) -> BezPath {
     bp
 }
 
-/// Walk the writer's version 2 opcodes and collect their PaintPoly data.
+/// The data of the PaintPoly opcodes of a picture.
 fn paint_polys(bytes: &[u8]) -> Vec<&[u8]> {
+    polys(bytes).into_iter().filter(|(opcode, _)| *opcode == 0x0071).map(|(_, data)| data).collect()
+}
+
+/// Walk the writer's version 2 opcodes and collect the polygons: PaintPoly (0x0071) and InvertPoly (0x0073),
+/// each with its data.
+pub(super) fn polys(bytes: &[u8]) -> Vec<(u16, &[u8])> {
     let word = |at: usize| u16::from_be_bytes(bytes[at..at + 2].try_into().unwrap());
     let mut at = 522; // Application data, picSize, and frame.
     let mut polys = vec![];
@@ -92,9 +98,9 @@ fn paint_polys(bytes: &[u8]) -> Vec<&[u8]> {
             0x0008 => 2,
             0x0009 => 8,
             0x001A => 6,
-            0x0071 => {
+            0x0071 | 0x0073 => {
                 let len = usize::from(word(at));
-                polys.push(&bytes[at..at + len]);
+                polys.push((opcode, &bytes[at..at + len]));
                 len
             }
             0x009A => {
