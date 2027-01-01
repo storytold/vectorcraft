@@ -65,6 +65,8 @@ commands:
   icons           check the icons of the command buttons a toolbar can hold, the panels, the effects and the option
                   buttons: fail on a button without one, on an icon that is missing, unused or shared, and on a
                   drawing in assets/icons that is too small or larger than its box (xtask/src/test_lint/icons.rs)
+  script-tests    the tests of the Python scripts in .github/scripts; needs Python 3.10 or newer, and ci leaves the
+                  step out on a computer without it
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift
@@ -74,7 +76,7 @@ commands:
   wasm            cargo clippy --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
                   a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
-  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, ui-commands --check, layers, wasm (stops at first failure)
+  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, script-tests, ui-commands --check, layers, wasm (stops at first failure)
   ci group <group> [build | tests | clean]
                   build and run the tests and the doctests of one group of xtask/src/gate_groups.rs,
                   as ci.yml's job for it does, with the features `cargo test --workspace` gives them;
@@ -134,11 +136,13 @@ commands:
                   many pass, as JSON (default target/script-corpus/report-<time>-<pid>.json, a new
                   file); script failures never fail it, and without the corpus it skips
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
-  test262         fetch the pinned ECMAScript conformance suite into corpus/test262 (sha256
+  test262 [--update]
+                  fetch the pinned ECMAScript conformance suite into corpus/test262 (sha256
                   verified), parse its ES5 subset with vectorcraft-js and run the ES5 language
                   and built-in tests its interpreter supports and the String, Number, RegExp
-                  and Date built-ins tests, printing the counts; then fetch json2.js into
-                  corpus/json2 (sha256 verified) and run it
+                  and Date built-ins tests, printing the counts, and fail when other numbers of
+                  runs fail than xtask/test262-failures.txt has (--update writes that file); then
+                  fetch json2.js into corpus/json2 (sha256 verified) and run it
   web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site, each
                   at fonts/<sha16>/<file> with its license (the Trunk post_build hook; a no-op
                   without CRAFT_FONTS_DIR)
@@ -190,6 +194,7 @@ fn main() -> ExitCode {
         Some("command-params") => test_lint::command_reads::run(&root()),
         Some("catalog-rows") => test_lint::catalog_rows::run(&root()),
         Some("icons") => test_lint::icons::run(&root()),
+        Some("script-tests") => cmd_script_tests(),
         Some("i18n-report") => cmd_i18n_report(),
         Some("ui-commands") => ui_commands::run(&root(), rest.contains(&"--check")),
         Some("layers") => cmd_layers(),
@@ -207,7 +212,7 @@ fn main() -> ExitCode {
         Some("version") => version::run(&root(), &rest),
         Some("whats-new") => whats_new::run(&root(), &rest),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
-        Some("test262") => test262::run_suite(),
+        Some("test262") => test262::run_suite(&rest),
         Some("web-fonts") => web_fonts::run(&root()),
         Some("-h" | "--help" | "help") | None => {
             print!("{USAGE}");
@@ -1058,11 +1063,17 @@ fn checks_steps() -> Vec<Step> {
     ci_steps().into_iter().filter(|(name, _)| !TEST_STEPS.contains(name) && !FONT_TEST_STEPS.contains(name)).collect()
 }
 
-/// Runs `steps` in turn, stopping at the first that fails; the summary names the steps that passed
-/// and, after a failure, the one that failed and those skipped.
+/// Runs `steps` in turn, stopping at the first that fails; the summary names the steps that passed,
+/// those that this computer can't run ([`skip_reason`]) and, after a failure, the one that failed and
+/// those after it.
 fn run_steps(steps: &[Step]) -> Result<(), String> {
-    let mut done = Vec::new();
-    for (name, f) in steps {
+    let (mut done, mut skipped) = (Vec::new(), Vec::new());
+    for (at, (name, f)) in steps.iter().enumerate() {
+        if let Some(why) = skip_reason(name) {
+            eprintln!("\n=== ci: {name} skipped: {why} ===");
+            skipped.push(*name);
+            continue;
+        }
         eprintln!("\n=== ci: {name} ===");
         if let Err(e) = f() {
             println!("\nCI summary:");
@@ -1070,15 +1081,27 @@ fn run_steps(steps: &[Step]) -> Result<(), String> {
                 println!("  ok    {d}");
             }
             println!("  FAIL  {name}: {e}");
-            for (n, _) in steps.iter().skip(done.len() + 1) {
+            for n in skipped.iter().chain(steps.iter().skip(at + 1).map(|(n, _)| n)) {
                 println!("  skip  {n}");
             }
             return Err(format!("ci failed at `{name}`"));
         }
         done.push(*name);
     }
-    println!("\nCI summary: all {} steps passed ({})", done.len(), done.join(", "));
+    let (count, passed) = (done.len(), done.join(", "));
+    if skipped.is_empty() {
+        println!("\nCI summary: all {count} steps passed ({passed})");
+    } else {
+        println!("\nCI summary: {count} steps passed ({passed}), not run: {}", skipped.join(", "));
+    }
     Ok(())
+}
+
+/// Why `ci` leaves out the step `name` on this computer: the script tests need Python. A GitHub runner has it,
+/// so the step runs there, and fails without it.
+fn skip_reason(name: &str) -> Option<String> {
+    let needs_python = name == "script-tests" && std::env::var_os("GITHUB_ACTIONS").is_none();
+    (needs_python && scripts_python().is_none()).then(|| NO_PYTHON.to_owned())
 }
 
 /// The crates and test targets of `font-folder-tests`. Only vectorcraft-cli has a test target
@@ -1183,11 +1206,31 @@ fn ci_steps() -> Vec<Step> {
         ("command-params", Box::new(|| test_lint::command_reads::run(&root()))),
         ("catalog-rows", Box::new(|| test_lint::catalog_rows::run(&root()))),
         ("icons", Box::new(|| test_lint::icons::run(&root()))),
+        ("script-tests", Box::new(cmd_script_tests)),
         ("i18n-report", Box::new(cmd_ci_i18n_report)),
         ("ui-commands", Box::new(|| ui_commands::run(&root(), true))),
         ("layers", Box::new(cmd_layers)),
         ("wasm", Box::new(cmd_wasm)),
     ]
+}
+
+const NO_PYTHON: &str = "the scripts in .github/scripts need Python 3.10 or newer as `python3` or `python`";
+
+/// The Python that can run the scripts in .github/scripts.
+fn scripts_python() -> Option<&'static str> {
+    let is_new_enough = |program: &str| {
+        let version = Command::new(program).args(["-c", "import sys; sys.exit(sys.version_info < (3, 10))"]).output();
+        version.is_ok_and(|o| o.status.success())
+    };
+    ["python3", "python"].into_iter().find(|program| is_new_enough(program))
+}
+
+/// `cargo xtask script-tests`: the tests of the Python scripts in .github/scripts, which the workflows run.
+fn cmd_script_tests() -> Result<(), String> {
+    let python = scripts_python().ok_or(NO_PYTHON)?;
+    let mut c = Command::new(python);
+    c.arg(".github/scripts/tests/all.py").current_dir(root());
+    run(c, &format!("{python} .github/scripts/tests/all.py"))
 }
 
 /// `cargo xtask corpus` with at most one of its flags.

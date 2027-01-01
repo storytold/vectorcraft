@@ -1165,9 +1165,16 @@ impl Writer<'_> {
             crate::ai_ops::subpath(&mut self.body, self.to_art, sp);
         }
         self.line("n\n%_/ArtDictionary :\n%_1 /Bool (AIPattern_Editor_Backing_Tile_Rect) ,\n%_;\n%_");
-        self.nest += 1;
-        // The definition serves every use, so it is written as one on the page.
-        let pattern_depth = std::mem::replace(&mut self.pattern_depth, 1);
+        // The definition serves every use, so it is written as for one on the page: not as deep as the art
+        // that first uses it, nor as part of the art drawn for an object, of a tile's opacity mask, of a
+        // masked layer or of a symbol's instance.
+        let place = (
+            std::mem::replace(&mut self.nest, 1),
+            std::mem::replace(&mut self.pattern_depth, 1),
+            std::mem::take(&mut self.drawn),
+            std::mem::take(&mut self.pattern_mask_art),
+            (self.sublayers_grouped.take(), self.instance_nest.take()),
+        );
         self.hidden += 1;
         // The tile's effects are its own, not those of a drawn look that first uses it, and it isn't a
         // copy, whatever copy of art first uses it. One period that repeats the art holds copies of it.
@@ -1187,8 +1194,7 @@ impl Writer<'_> {
         (self.in_look, self.copied) = used_in;
         self.on_path.rebound = rebound;
         self.hidden -= 1;
-        self.pattern_depth = pattern_depth;
-        self.nest -= 1;
+        (self.nest, self.pattern_depth, self.drawn, self.pattern_mask_art, (self.sublayers_grouped, self.instance_nest)) = place;
         let art;
         (
             art,
@@ -1730,7 +1736,7 @@ mod tests {
     use std::sync::Arc;
 
     use craft_geom::{PathData, SubPath, shapes};
-    use vectorcraft_doc::{Appearance, NodeId, Symbol};
+    use vectorcraft_doc::{Appearance, NodeId, OpacityMask, RepeatSpec, Symbol};
 
     use super::*;
 
@@ -2162,6 +2168,29 @@ mod tests {
             w.definitions_rollback(mark);
             assert_eq!(w.tile_work.left(), room);
         }
+    }
+
+    /// A definition that art nested as deep as art can be uses first holds what one first used on the page
+    /// does: the opacity masks and live objects of its art, and no warning that they are too deep.
+    #[test]
+    fn a_definition_first_used_by_deep_art_holds_its_masks_and_live_objects() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut masked = dot();
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(dot(), true)));
+        let repeat = Node::new(NodeId(0), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(dot())], 1.0, 1.0)));
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        doc.patterns.push(PatternDef { tile, ..PatternDef::new("Shaded", vec![Arc::new(masked), Arc::new(repeat)]) });
+        let written = |nest: u32| {
+            let mut w = Writer::new(&doc, Affine::FLIP_Y, (0.0, 0.0));
+            // In the art drawn for an object.
+            (w.nest, w.drawn) = (nest, nest);
+            assert_eq!(w.define_pattern("Shaded"), Ok(()));
+            assert_eq!((w.nest, w.drawn), (nest, nest));
+            (w.patterns.list[0].text.clone(), w.warnings.clone())
+        };
+        let on_page = written(0);
+        assert!(on_page.0.contains("(AI9_Mask)"), "{}", on_page.0);
+        assert_eq!(written(MAX_NEST - 1), on_page);
     }
 
     /// A stroke whose brush's art is left out whole takes none of the limits, even after another stroke

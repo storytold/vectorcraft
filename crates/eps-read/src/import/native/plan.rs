@@ -152,6 +152,11 @@ impl<'a> StoryReads<'a> {
     pub(super) fn own_scale(&self, story: u32, frame: usize) -> Option<f64> {
         self.read.get(&story)?.as_ref()?.own_scale(frame)
     }
+
+    /// How much of its text the file shows in `t`, made from story `story` ([`Story::shown_text`]).
+    pub(super) fn shown_text(&self, story: u32, t: &vectorcraft_doc::TextObject) -> Option<vectorcraft_doc::ShownText> {
+        self.read.get(&story)?.as_ref()?.shown_text(t)
+    }
 }
 
 /// Match page objects to the nearest slot that `open` (the slots whose type wasn't made) has and
@@ -322,8 +327,8 @@ pub(super) fn make_slots(
         .collect()
 }
 
-/// The empty text object a slot of a blank story in an area frame or on a path comes in as, placed
-/// as [`make_slots`] places made type: its frame or path, the object's own where it has one
+/// The empty text object that a slot of a story that draws nothing in an area frame or on a path comes in
+/// as, placed as [`make_slots`] places made type: its frame or path, the object's own where it has one
 /// ([`Story::blank_frame_node`]). `None` for any other slot. The settings left out of its paragraphs
 /// are added to `notes`, as made type's are.
 pub(super) fn blank_frame(info: &SlotInfo, story: &Story, template: (f64, f64), to_doc: Affine, notes: &mut TypeNotes) -> Option<Made> {
@@ -354,8 +359,8 @@ pub(super) fn readable_all(infos: &[SlotInfo], made: &[Option<Made>]) -> bool {
     infos.iter().any(counted) && infos.iter().zip(made).all(|(i, m)| !counted(i) || m.is_some())
 }
 
-/// Is slot `k` one of a blank story (nothing but spaces and line ends)? Such a story has no type of
-/// its own.
+/// Is slot `k` one of a blank story (nothing but spaces and line ends)? The page has no type for such a
+/// story.
 fn blank_slot(stories: &[Option<Arc<Story>>], k: usize) -> bool {
     stories.get(k).and_then(Option::as_ref).is_some_and(|s| s.is_blank())
 }
@@ -3946,8 +3951,8 @@ pub(super) fn plan(
 }
 
 /// The slots `open` that don't show and are to take the page's hidden type left over, by painting
-/// order: those of blank stories ([`blank_slot`]) only when no other slot is open, as such a story
-/// has no type of its own; the blank ones left out come in empty or not at all (see
+/// order: those of blank stories ([`blank_slot`]) only when no other slot is open, as the page has no
+/// type for such a story; the blank ones left out come in empty or not at all (see
 /// `settle_blank_stories`).
 fn readable_first(stories: &[Option<Arc<Story>>], open: Vec<usize>) -> Vec<usize> {
     let blank = |k: &usize| blank_slot(stories, *k);

@@ -23,19 +23,26 @@
 //!
 //! The document's grid has one opacity, which is the left wall's. The unit (`Unit`) isn't read: the
 //! file's lengths are in points whatever it is.
+//!
+//! A file whose layers aren't used has the grid too, and its objects are on no plane ([`perspective_grid`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use memchr::memmem;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, PerspectiveAttachment};
 
-use super::{Affine, NodeId, NodeKind, Obj, Point, Reader, V, slot_of};
+use super::document::own_data;
+use super::ops::Dictionaries;
+use super::{Affine, Lexer, NameEncoding, NodeId, NodeKind, Obj, Point, Reader, Rect, Tok, V, obj, slot_of};
 
 /// The key of `Document.unknown` that holds the document's perspective grid.
 const GRID_KEY: &str = "perspectiveGrid";
 /// What the grid's entries start with.
 const PREFIX: &str = "PerspectiveGrid_";
+/// `PerspectiveGrid` in hexadecimal digits, none of which is a letter: what such a key starts with as `<…>`.
+const PREFIX_DIGITS: &[u8] = b"506572737065637469766547726964";
 /// The plug-in object that draws type and symbols on a plane.
 pub(super) const PLUGIN: &str = "Adobe Perspective Plugin Group"; // brand-ok: the plug-in's name in the files
 /// An entry of the dictionary of that plug-in object's art.
@@ -43,6 +50,8 @@ const PLUGIN_ART: &str = "PerspectivePluginGroup_EditingOriginalArt";
 /// The largest coordinate or length a grid takes, and the farthest a plane is moved.
 const MAX_LEN: f64 = 4.0e6;
 const MAX_DEPTH: f64 = 1.0e6;
+/// How many dictionaries deep in a `/Document` its grid is looked for.
+const MAX_NESTING: usize = 8;
 /// The coordinates and lengths of the document's grid, and how far its planes were moved.
 const LENGTHS: [&str; 10] = ["origin", "horizon", "vpLeft", "vpRight", "vpVertical", "distance", "cell", "extent", "extentRight", "height"];
 const OFFSETS: [&str; 4] = ["leftOffset", "rightOffset", "groundOffset", "inferred"];
@@ -278,7 +287,7 @@ fn point(entries: &HashMap<String, Vec<f64>>, key: &str) -> Option<Point> {
 
 /// The dictionary with the grid's entries: `o` or one it holds.
 fn holder(o: &Obj, depth: usize) -> Option<&Obj> {
-    if depth > 8 {
+    if depth > MAX_NESTING {
         return None;
     }
     if o.get(&format!("{PREFIX}Type")).is_some() {
@@ -301,13 +310,20 @@ impl Reader<'_> {
         }
     }
 
-    /// The canvas's space → the document, and how long a point of the file is there. `None` in a file
-    /// without a template box, which doesn't say where its art is on the canvas.
-    fn canvas_to_doc(&mut self) -> Option<(Affine, f64)> {
+    /// The canvas's space → art space. `None` in a file without a template box, which doesn't say where its
+    /// art is on the canvas.
+    fn canvas_to_art(&self) -> Option<Affine> {
         let origin = self.canvas_origin()?;
+        Some(Affine::new([1.0, 0.0, 0.0, -1.0, -origin.x, origin.y]))
+    }
+
+    /// The canvas's space → the document, and how long a point of the file is there, when the file says
+    /// ([`Self::canvas_to_art`]).
+    fn canvas_to_doc(&mut self) -> Option<(Affine, f64)> {
+        let to_art = self.canvas_to_art()?;
         let to_doc = self.ensure_space();
         let scale = to_doc.determinant().abs().sqrt();
-        Some((to_doc * Affine::new([1.0, 0.0, 0.0, -1.0, -origin.x, origin.y]), scale))
+        Some((to_doc * to_art, scale))
     }
 
     /// The file's grid in the document, once the art started.
@@ -369,6 +385,7 @@ impl Reader<'_> {
         }
         super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
         self.hidden_ids.remove(&id);
+        self.leave_to_drawn_art(id);
     }
 
     /// Give the document its grid, and the groups whose objects share a plane that plane.
@@ -386,6 +403,117 @@ impl Reader<'_> {
         let stored = grid.stored(&self.perspective.entries, |p| to_doc * p);
         self.doc.unknown.insert(GRID_KEY.into(), stored);
     }
+}
+
+/// The perspective grid of editing data whose layers aren't used ([`perspective_grid`]).
+#[derive(Debug)]
+pub(crate) struct GridRead {
+    /// Its entries, without [`PREFIX`].
+    entries: HashMap<String, Vec<f64>>,
+    /// The canvas's space → art space.
+    to_art: Affine,
+    /// The artboard that its header gives, in art space: that of a file without a list of artboards.
+    pub(crate) board: Option<Rect>,
+}
+
+/// The perspective grid in the editing data `data`, for a file whose layers aren't used: its entries
+/// ([`entries_alone`]), wherever in the data a [`Reader`] stops, and where the header has the canvas. `None`
+/// without a grid, and in a file that doesn't say where its art is on the canvas.
+pub(crate) fn perspective_grid(data: &[u8]) -> Option<GridRead> {
+    let entries = entries_alone(data)?;
+    let header = Reader::header_of(data, NameEncoding::default());
+    Some(GridRead { entries, to_art: header.canvas_to_art()?, board: header.first_board() })
+}
+
+impl GridRead {
+    /// Give `doc` the grid. `to_doc` takes art space to `doc`. A grid that can't be drawn is left out, as
+    /// one of a document read from the layers is, and so is one that would be turned or mirrored.
+    pub(crate) fn give(&self, doc: &mut Document, to_doc: Affine) {
+        let place = to_doc * self.to_art;
+        let [a, b, c, d, ..] = place.as_coeffs();
+        let upright = a > 0.0 && [a - d, b, c].iter().all(|off| off.abs() <= 1e-6 * a);
+        if upright && let Some(grid) = Grid::read(&self.entries, |p| place * p, a) {
+            doc.unknown.insert(GRID_KEY.into(), grid.stored(&self.entries, |p| place * p));
+        }
+    }
+}
+
+/// The entries, without [`PREFIX`], of the first grid in a `/Document` of the editing data `data`
+/// ([`own_data`]). As [`holder`] finds it, that is the object with a `Type` of a grid that opens first in the
+/// `/Document`, as deep in it as [`MAX_NESTING`]. In data that ends before the `/Document` does, it is the one
+/// that opens first of those that close. `None` without a grid.
+fn entries_alone(data: &[u8]) -> Option<HashMap<String, Vec<f64>>> {
+    memmem::find(data, b"PerspectiveGrid_Type").or_else(|| memmem::find(data, PREFIX_DIGITS))?;
+    let data = own_data(data);
+    let mut lex = Lexer::new(&data);
+    let mut dictionaries = Dictionaries::default();
+    // The objects open in the `/Document`, itself included, each with where it opens and its grid entries (`None`
+    // for an array, whose values have no keys), and how many are open with those that are too deep.
+    let mut open = Vec::<(usize, Option<HashMap<String, Vec<f64>>>)>::new();
+    let mut depth = 0usize;
+    // The closed object with a grid that opened first.
+    let mut first = None;
+    // The token before, comments aside, the numbers of the entry being read and how many there were at each
+    // `[` open in it: those of an array in brackets are not its own.
+    let (mut previous, mut values, mut brackets) = (None, Vec::new(), Vec::new());
+    while let Some(t) = lex.next_token() {
+        dictionaries.pass(&t.tok, &mut lex, None);
+        match t.tok {
+            Tok::Comment(_) => continue,
+            Tok::Word(b":") => {
+                values.clear();
+                brackets.clear();
+                if depth > 0 || matches!(previous, Some(Tok::Name(b"Document"))) {
+                    if depth <= MAX_NESTING {
+                        let array = matches!(previous, Some(Tok::Name(b"Array")));
+                        open.push((lex.offset(), (!array).then(HashMap::new)));
+                    }
+                    depth += 1;
+                }
+            }
+            Tok::Word(end @ (b"," | b";")) => {
+                let closes = end == b";";
+                // The last entry of an object needs no `,` when its key is a name, as in [`obj::close`].
+                if (!closes || matches!(previous, Some(Tok::Name(_))))
+                    && let Some((_, Some(entries))) = depth.checked_sub(1).and_then(|at| open.get_mut(at))
+                    && let Some(key) = grid_key(previous.as_ref())
+                {
+                    entries.entry(key).or_insert_with(|| std::mem::take(&mut values));
+                }
+                values.clear();
+                brackets.clear();
+                if closes {
+                    if depth == open.len()
+                        && let Some((start, Some(entries))) = open.pop()
+                        && entries.contains_key("Type")
+                        && first.as_ref().is_none_or(|(earlier, _)| start < *earlier)
+                    {
+                        first = Some((start, entries));
+                    }
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && first.is_some() {
+                        break;
+                    }
+                }
+            }
+            Tok::Num(n) if depth > 0 && depth == open.len() => values.push(n),
+            Tok::Word(b"[") if depth > 0 && depth == open.len() => brackets.push(values.len()),
+            Tok::Word(b"]") => values.truncate(brackets.pop().unwrap_or(values.len())),
+            _ => {}
+        }
+        previous = Some(t.tok);
+    }
+    first.map(|(_, entries)| entries)
+}
+
+/// The key of a grid's entry, without [`PREFIX`], in `token`, the last one of the entry.
+fn grid_key(token: Option<&Tok<'_>>) -> Option<String> {
+    let key = match token? {
+        Tok::Str(key) | Tok::Hex(key) => key.as_slice(),
+        Tok::Name(key) => *key,
+        _ => return None,
+    };
+    key.strip_prefix(PREFIX.as_bytes()).map(obj::text)
 }
 
 /// The plane `n` lies on: its own, or, for a group or compound path, the one all its objects lie on
@@ -553,6 +681,98 @@ mod tests {
             let (plane, depth) = only(&doc).1.expect("on a plane");
             assert_eq!(plane, "left");
             assert!((depth - 50.0).abs() < 1e-6, "{depth}");
+        }
+    }
+
+    /// The grid of a file whose layers aren't used has the entries of the first dictionary of a `/Document`
+    /// with a grid, and the first of each key there, whatever lines they are on. There is none in a file that
+    /// has no such dictionary, or that doesn't say where its art is on the canvas.
+    #[test]
+    fn a_grid_read_without_the_layers_has_the_entries_of_one_dictionary() {
+        let data = ai::perspective_file(&ai::two_point_grid(), &square());
+        let entries = |data: &str| super::perspective_grid(data.as_bytes()).map(|grid| grid.entries);
+        let found = entries(&data).unwrap();
+        assert_eq!(found.len(), ai::two_point_grid().len());
+        assert_eq!(found["Type"], [2.0]);
+        assert_eq!(found["StationPoint"], [8191.5, 8221.5]);
+        // `data` with `old` once as `new`.
+        let with = |old: &str, new: &str| {
+            assert_eq!(data.matches(old).count(), 1, "{old}");
+            data.replacen(old, new, 1)
+        };
+        let other = "%_3 /Int (PerspectiveGrid_Type) ,\n%_9 /Real (PerspectiveGrid_Opacity) ,\n";
+        let (start, end) = ("%_/Document :\n%_/Dictionary :\n", "%_; /Recorded ,\n%_;\n");
+        // The grid in a dictionary `n` deep in the document's.
+        let nested = |n: usize| {
+            let (open, close) = ("%_/Dictionary :\n".repeat(n), "%_; (Grid) ,\n".repeat(n));
+            with(start, &format!("{start}{open}")).replacen(end, &format!("{close}{end}"), 1)
+        };
+        // A placed file whose document has the other grid.
+        let placed = format!("%%BeginDocument: a\n{start}{other}{end}%%EndDocument\n");
+        let (mut names, mut digits) = (data.clone(), data.clone());
+        for (key, _) in ai::two_point_grid() {
+            let (name, text) = (format!("PerspectiveGrid_{key}"), format!("(PerspectiveGrid_{key})"));
+            let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+            names = names.replace(&text, &format!("/{name}"));
+            digits = digits.replace(&text, &format!("<{hex}>"));
+        }
+        // The grid with its type as `entry`, after all its other entries.
+        let type_last = |entry: &str| with("%_2 /Int\n%_ (PerspectiveGrid_Type) ,\n", "").replacen(end, &format!("{entry}{end}"), 1);
+        let same = [
+            ("keys as names", names),
+            ("keys in hexadecimal digits", digits),
+            ("a last entry without its comma, whose key is a name", type_last("%_2 /Int /PerspectiveGrid_Type\n")),
+            ("a line break before the document colon", with(start, "%_/Document\n%_:\n%_/Dictionary :\n")),
+            ("two spaces before the document colon", with(start, "%_/Document  :\n%_/Dictionary :\n")),
+            ("another grid inside a string before the document", with(start, &format!("%_({start}{other}{end})\n{start}"))),
+            ("keys on the lines of their values", data.replace("\n%_ (PerspectiveGrid_", " (PerspectiveGrid_")),
+            (
+                "a point split across lines",
+                with(
+                    "%_8191.5 8221.5 /RealPoint\n%_ (PerspectiveGrid_StationPoint) ,",
+                    "%_8191.5\n%_8221.5\n%_/RealPoint\n%_ (PerspectiveGrid_StationPoint) ,",
+                ),
+            ),
+            (
+                "multiple entries on one line",
+                with(
+                    "%_2 /Int\n%_ (PerspectiveGrid_Type) ,\n%_50 /Real\n%_ (PerspectiveGrid_HorizonHeight) ,",
+                    "%_2 /Int (PerspectiveGrid_Type) , 50 /Real /PerspectiveGrid_HorizonHeight ,",
+                ),
+            ),
+            (
+                "an array in brackets before a type",
+                with("%_2 /Int\n%_ (PerspectiveGrid_Type) ,", "%_2 [ 99 [ 3 ] 4 ] /Int\n%_ (PerspectiveGrid_Type) ,"),
+            ),
+            ("carriage returns", data.replace('\n', "\r")),
+            ("a placed file before", with(start, &format!("{placed}{start}"))),
+            ("a dictionary of no document before", with(start, &format!("%_/Dictionary :\n{other}%_;\n{start}"))),
+            ("a document without a grid before", with(start, &format!("{start}%_1 /Int (Other) ,\n{end}{start}"))),
+            (
+                "a dictionary in the document's",
+                with(start, &format!("{start}%_/Dictionary :\n%_9 /Real (PerspectiveGrid_Opacity) ,\n%_; (Other) ,\n")),
+            ),
+            ("a nested grid before the outer grid's entries", with(start, &format!("{start}%_/Dictionary :\n{other}%_; (Other) ,\n"))),
+            ("two sibling grids", with(end, &format!("%_; (FirstGrid) ,\n%_/Dictionary :\n{other}{end}"))),
+            ("a closed grid in an unclosed document", format!("{}%_; /Recorded ,\n", data.split_once(end).unwrap().0)),
+            ("a grid that is deep in the document", nested(super::MAX_NESTING - 1)),
+            ("the type again", with(end, &format!("%_3 /Int (PerspectiveGrid_Type) ,\n{end}"))),
+            ("a second document", with(end, &format!("{end}{start}{other}{end}"))),
+        ];
+        for (what, data) in same {
+            assert_eq!(entries(&data).as_ref(), Some(&found), "{what}");
+        }
+        for (what, data) in [
+            ("no document", with(start, "%_/Dictionary :\n%_/Dictionary :\n")),
+            ("a dictionary of no document after one", with(start, "%_/Document :\n%_;\n%_/Dictionary :\n")),
+            ("a grid that is deeper than one is looked for", nested(super::MAX_NESTING)),
+            ("no template box", with("%AI3_TemplateBox: 100 50 100 50\n", "")),
+            ("no type", with("(PerspectiveGrid_Type)", "(PerspectiveGrid_Kind)")),
+            ("a text without a comma for its type", type_last("%_2 /Int (PerspectiveGrid_Type)\n")),
+            ("its type in an array", type_last("%_/Array :\n%_2 /Int /PerspectiveGrid_Type ,\n%_; (List) ,\n")),
+            ("no type but a placed file's", with("(PerspectiveGrid_Type)", "(PerspectiveGrid_Kind)") + &placed),
+        ] {
+            assert_eq!(entries(&data), None, "{what}");
         }
     }
 
