@@ -137,6 +137,8 @@ pub(crate) struct Exporter<'a> {
     art_clips: Vec<clip::ArtClip>,
     /// Brush definitions resolved as they are used.
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in brush art.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     /// Separates brush colors after evaluating the stroke, outside opacity masks.
     brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
     /// Converts the colors of brush art on a composite page printed for In-RIP Separations, outside

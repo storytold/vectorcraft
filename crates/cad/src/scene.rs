@@ -656,6 +656,8 @@ pub(crate) struct Scene<'a> {
     /// What was left out because an option asked for it ([`DxfOutput::setting_notes`]).
     setting_notes: Vec<String>,
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in brush art.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     extents: Option<[f64; 4]>,
     /// How many points the entities written so far have placed: art that adds none wrote no entity.
     points: u64,
@@ -709,6 +711,7 @@ impl<'a> Scene<'a> {
             warnings: vec![],
             setting_notes: vec![],
             brushes: Default::default(),
+            brush_effects: vectorcraft_effects::BrushArtBaker::with_unclipped_slices(),
             extents: None,
             points: 0,
             cropped: 0,
@@ -1005,14 +1008,17 @@ impl<'a> Scene<'a> {
     }
 
     /// Can the brush art along the strokes in `n` reach the region
-    /// ([`vectorcraft_brush::reach_within`], and `brushed_symbols` for symbol art)? Along glyphs
+    /// ([`vectorcraft_brush::reach_within`], `brushed_symbols` for symbol art, and
+    /// [`vectorcraft_effects::BrushArtBaker::reach`] for live effects)? Along glyphs
     /// outside a type area it reaches that much past the type's own reach. Its pieces are tested
     /// again one by one. Only [`Preserve::Appearance`] writes brush art.
     fn brush_art_reaches_region(&self, n: &Node) -> bool {
         if self.o.preserve != Preserve::Appearance {
             return false;
         }
-        let reach = vectorcraft_brush::reach_within(&self.brushed_symbols, n) + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n);
+        let reach = vectorcraft_brush::reach_within(&self.brushed_symbols, n)
+            + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n)
+            + self.brush_effects.reach(&self.brushed_symbols, &self.brushes, n);
         n.visual_bounds_with(&self.brushed_symbols).is_some_and(|b| overlaps(b.inflate(reach, reach), self.o.region))
     }
 
@@ -1393,7 +1399,7 @@ impl<'a> Scene<'a> {
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
         let doc = self.doc;
         let b = self.brushes.stroke(doc, st)?;
-        Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
+        Some(self.brush_effects.bake(doc, vectorcraft_brush::stroke_pieces(doc, &b, bp, st)))
     }
 
     /// Warn when the brush art of stroke `st` along `bp`, left out past [`MAX_NEST`], would write a

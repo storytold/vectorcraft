@@ -285,6 +285,47 @@ fn the_symbols_in_brush_art_count_as_their_own_art() {
     }
 }
 
+/// A 10 pt square that Offset Path makes 30 pt high, as the art of the scatter brush "Stamps" in `doc`.
+fn with_grown_stamps(doc: &mut Document) {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let mut art = shape(doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+    let params = serde_json::json!({"offset": 10.0});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+    vectorcraft_brush::store(doc, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+}
+
+/// The live effects in a brush's art are written as they draw: the stamps along an outline 40 pt high reach
+/// 15 pt past it on both sides, not 5 pt.
+#[test]
+fn the_effects_in_brush_art_are_written_as_they_draw() {
+    let mut doc = Document::new(300.0, 100.0);
+    with_grown_stamps(&mut doc);
+    let node = brushed(&mut doc, "Stamps", 20.0);
+    put(&mut doc, node);
+    let (height, outlined) = drawn(&doc);
+    assert!((height - 70.0).abs() < 0.5 && !outlined, "{height} high, outlined: {outlined}");
+}
+
+/// What the effects in a brush's art make counts toward the room for brush art: a stroke whose stamps are
+/// copied to more than there is room for is an outline, with a warning.
+#[test]
+fn what_effects_make_in_brush_art_counts_toward_its_room() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    for (copies, outlined) in [(1, false), (200, true)] {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut art = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+        let params = serde_json::json!({"moveH": 1.0, "copies": copies});
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        vectorcraft_brush::store(&mut doc, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let node = brushed(&mut doc, "Stamps", 20.0);
+        put(&mut doc, node);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        w.brush_room = 2_000;
+        assert!(doc.layers.iter().any(|l| w.layer(l)));
+        assert_eq!(w.warnings.iter().any(|w| w == STROKES), outlined, "{copies} copies: {:?}", w.warnings);
+    }
+}
+
 /// Instance of the symbol `name` where its art is.
 fn instance(name: &str) -> Node {
     Node::new(vectorcraft_doc::NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })

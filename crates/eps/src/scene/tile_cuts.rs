@@ -469,6 +469,7 @@ impl Scene<'_> {
         if left == 0 {
             return None;
         }
+        let art = self.brush_effects.measure(self.doc, art);
         let members: Vec<&Node> = art.iter().collect();
         // On a plate the art without its ink is left out as it is drawn ([`Scene::brush_art`]), so colors of
         // the brush that cover each other need cuts.

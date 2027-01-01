@@ -3298,7 +3298,10 @@ impl<'a> Printed<'a> {
         if self.hidden != HiddenArtwork::Omitted && self.with_written_art_visible(n).is_some() {
             return false;
         }
-        // These boxes hold all the brush art of the symbols that `n` shows.
+        if vectorcraft_render::effects::draws_live_brush_art(&symbols, &Default::default(), n) {
+            return false;
+        }
+        // These boxes hold all the brush art of the symbols that `n` shows, which has no live effects.
         let brushed = self.boxes.unmeasured().with_brush_art(vectorcraft_brush::instance_reach);
         let visual = n.visual_bounds_with(&brushed);
         if visual.is_some_and(|b| areas.meets(b)) {

@@ -92,26 +92,27 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, Stroke
 
 pub use adjust::{
     ADJUSTMENTS, CHANNELS, CURVE_POINT_LIMIT, ColorMap, ImageHook, RecoloredImage, adjust, adjust_evaluated_art, adjust_in_document,
-    adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, holds_adjustment, is_adjustment, is_channel,
-    normalized_curve_points, with_recolored_images,
+    adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, hide_adjustments, holds_adjustment, is_adjustment,
+    is_channel, normalized_curve_points, with_recolored_images,
 };
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
 pub use bake::{
-    ART_LEFT_OUT, ArtAllowance, BLEND_STEPS_LEFT_OUT, BakedCopies, ClipLimit, GROUP_EFFECTS_LEFT_OUT, IncompleteResources, REPEATER_UNDISTORTED,
-    RasterStagingWork, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, art_left_out, bake_appearance, bake_art, bake_art_within,
-    bake_container_appearance, bake_copies_again, bake_document, bake_document_leaving_files, bake_document_leaving_files_within,
+    ART_LEFT_OUT, ArtAllowance, BLEND_STEPS_LEFT_OUT, BakedCopies, BrushArtBaker, ClipLimit, GROUP_EFFECTS_LEFT_OUT, IncompleteResources,
+    REPEATER_UNDISTORTED, RasterStagingWork, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, art_left_out, bake_appearance, bake_art,
+    bake_art_within, bake_container_appearance, bake_copies_again, bake_document, bake_document_leaving_files, bake_document_leaving_files_within,
     bake_document_placing_symbols, bake_document_placing_symbols_by_layer, bake_document_without_masks, bake_isolated_document, bake_type_appearance,
     blend_steps_left_out, blends_left_out_since, builds_faces, copied_size, count_effects_left_incomplete, drawn_container_before_raster,
-    drawn_definitions, drawn_files, drawn_patterns, draws_members, draws_without_knockout, evaluating_before_raster, expand_art,
-    expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_leaf_rows, expand_leaf_solids, expand_with_undistorted_copies,
-    finding_gradient_meshes, fresh_ids, fresh_ids_with, group_effects_kept, group_effects_left_out, hoists_blend, holds_copying_effects,
-    holds_distorted_repeater, in_faces, incomplete_in_isolated_document, inline_placement_key, inline_symbols, is_undistorted_group,
-    keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, keeps_spot_blends, layers_left_incomplete, leaves_effect_incomplete,
-    list_face_readers, needs_bake, needs_reshaping, paints_twice, paints_type_in_more_than_one_look, paints_with_a_brush, preserving_shared_mask_ids,
-    raster_staging_losses, raster_staging_work, replay_raster_staging_losses, reserved_symbol_names, resources_left_incomplete, separate_type_path,
-    settle_document_pieces, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance,
-    try_bake_appearance_noting_meshes, with_copied_anchor_limit, with_own_inline_symbols, without_slice_clips, written_anchors,
+    drawn_definitions, drawn_files, drawn_patterns, draws_live_brush_art, draws_members, draws_without_knockout, evaluating_before_raster,
+    expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_leaf_rows, expand_leaf_solids,
+    expand_with_undistorted_copies, finding_gradient_meshes, fresh_ids, fresh_ids_with, group_effects_kept, group_effects_left_out, hoists_blend,
+    holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document, inline_placement_key, inline_symbols,
+    is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, keeps_spot_blends, layers_left_incomplete,
+    leaves_effect_incomplete, list_face_readers, needs_bake, needs_reshaping, paints_twice, paints_type_in_more_than_one_look, paints_with_a_brush,
+    preserving_shared_mask_ids, raster_staging_losses, raster_staging_work, replay_raster_staging_losses, reserved_symbol_names,
+    resources_left_incomplete, separate_type_path, settle_document_pieces, settle_object_pieces, settle_object_pieces_in, take_group_effects,
+    take_live_effects, try_bake_appearance, try_bake_appearance_noting_meshes, with_copied_anchor_limit, with_own_inline_symbols,
+    without_slice_clips, written_anchors,
 };
 pub use bake::{
     ClipRoom, HiddenClips, MeasuredClips, OpenedClip, bake_art_for_export_within, clip_copies, clip_copies_pass_limit, clip_region,
@@ -279,10 +280,10 @@ pub use distort::{transform_from_result, transform_places, transform_translation
 pub(crate) use geometry::{Budget, HiddenArt, apply_counted, painted_run_needs_document, spend_painted_run, trial_effects};
 pub use geometry::{
     Carry, GeomContext, INCOMPLETE_EFFECTS, IncompleteEffect, STROKE_BOUNDS, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying,
-    apply_geometry_bez_showing, apply_geometry_carrying, apply_geometry_with, counting_incomplete_bakes, incomplete_bakes, is_id_seeded, keep_parts,
-    live_outlines_failed, measuring_effects, note_incomplete_effect, noting_incomplete_effects, noting_incomplete_effects_as_drawn,
-    requires_complete_outlines, requires_whole_effects, takes_stroke_bounds, try_live_outline_region, try_live_outlines, try_whole_effects,
-    whole_effects_failed, with_outlines_placed,
+    apply_geometry_bez_showing, apply_geometry_carrying, apply_geometry_with, counting_incomplete_bakes, incomplete_bakes, incomplete_brush_art,
+    is_id_seeded, keep_parts, live_outlines_failed, measuring_effects, note_incomplete_effect, noting_incomplete_effects,
+    noting_incomplete_effects_as_drawn, requires_complete_outlines, requires_whole_effects, takes_stroke_bounds, try_live_outline_region,
+    try_live_outlines, try_whole_effects, whole_effects_failed, with_outlines_placed,
 };
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};

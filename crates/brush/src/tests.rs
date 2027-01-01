@@ -5579,6 +5579,30 @@ fn the_art_of_a_placed_files_brush_is_made_in_the_file_and_then_placed() {
     }
 }
 
+#[test]
+fn the_effects_of_a_placed_files_brush_apply_where_it_is_placed() {
+    let doc = Document::new(100.0, 100.0);
+    let brush = art_brush(rect_art(10.0, 4.0), ArtScale::Stretch);
+    let path = line(0.0, 20.0, 80.0, 20.0);
+    let moved = StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(Affine::scale(2.0))), ..stroke(2.0) };
+    let original = stroke_pieces(&doc, &brush, &path, &moved);
+    let offset = Vec2::new(0.0, 10.0);
+    let effects = |mut pieces: Vec<Node>| {
+        assert_eq!(bounds(&pieces), bounds(&original));
+        for piece in &mut pieces {
+            piece.transform(Affine::translate(offset), false);
+        }
+        pieces
+    };
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    budget.effects = Some(&effects);
+    let (baked, _) = drawing_pieces_with_budget(&doc, &brush, &path, &moved, None, (Vec2::ZERO, None), &mut budget);
+    let (got, want) = (bounds(&baked), bounds(&original) + offset);
+    assert!(got.center().distance(want.center()) < 1e-6, "{got:?}, expected {want:?}");
+    assert!(near(got.width(), want.width(), 1e-6) && near(got.height(), want.height(), 1e-6), "{got:?}, expected {want:?}");
+}
+
 /// Whether a Scatter brush places a copy, and how far random values reach, are those of the path in its
 /// placed file: a stretch along the path does not make room for a copy, and it takes the art farther.
 #[test]

@@ -19,11 +19,13 @@
 //! object of its own, a stroke a path stroked by it alone (brushed strokes their brush art, made by
 //! the caller).
 
+mod brush_art;
 mod copies;
 pub(crate) mod gradient_meshes;
 mod graphics;
 mod left_clips;
 mod made;
+pub use brush_art::{BrushArtBaker, draws_live_brush_art};
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 pub(crate) use copies::{Mark as CopiesMark, Spent};
 pub use gradient_meshes::finding_gradient_meshes;
@@ -6331,6 +6333,7 @@ fn discarding_losses<T>(bake: impl FnOnce() -> T) -> T {
     let (group_effects, art, refusals) = raster_staging_losses();
     let kept = GROUP_EFFECTS_KEPT.get();
     let files = crate::live::files_shown_unbaked();
+    let incomplete = crate::geometry::incomplete_bake_counts();
     let _blends = BlendLosses::start();
     let out = bake();
     GROUP_EFFECTS_LOST.set(group_effects);
@@ -6338,6 +6341,7 @@ fn discarding_losses<T>(bake: impl FnOnce() -> T) -> T {
     ART_LOST.set(art);
     LEFT_OUT.set(refusals);
     crate::live::set_files_shown_unbaked(files);
+    crate::geometry::restore_incomplete_bake_counts(incomplete);
     out
 }
 
