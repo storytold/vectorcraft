@@ -17,7 +17,7 @@ use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, recolor_node, replace_links};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind};
 
 use crate::addons::duotone::{Duotone, SwatchKinds};
 use crate::member_images::Spread;
@@ -616,6 +616,39 @@ fn holds_adjusted_rows(n: &Node) -> bool {
 /// Does `n` or an object in it have a visible color adjustment?
 pub fn holds_adjustment(n: &Node) -> bool {
     has_adjustment(n) || n.children().into_iter().flatten().any(|c| holds_adjustment(c))
+}
+
+/// Hide the color adjustments of `n` and of the objects in it, those of fills, strokes and the frames or
+/// paths of type included: for art in the ink of a print plate, whose adjustments belong to its source
+/// colors. The art of opacity masks keeps its colors on a plate, and its adjustments.
+pub fn hide_adjustments(n: &mut Node) {
+    fn holds(n: &Node) -> bool {
+        has_adjustment(n) || frame(n).is_some_and(adjusts) || n.children().into_iter().flatten().any(|c| holds(c))
+    }
+    fn frame(n: &Node) -> Option<&Appearance> {
+        if let NodeKind::Text(text) = &n.kind { text.type_path_paint.as_deref() } else { None }
+    }
+    fn adjusts(a: &Appearance) -> bool {
+        a.effects.iter().chain(a.items.iter().flat_map(AppearanceItem::effects)).any(visible_adjustment)
+    }
+    fn hide(a: &mut Appearance) {
+        take_off(&mut a.effects, true);
+        a.items.iter_mut().for_each(|item| take_off(item.effects_mut(), true));
+    }
+    if has_adjustment(n) {
+        hide(&mut n.appearance);
+    }
+    if frame(n).is_some_and(adjusts)
+        && let NodeKind::Text(text) = &mut n.kind
+        && let Some(paint) = text.type_path_paint.as_deref_mut()
+    {
+        hide(paint);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if holds(c) {
+            hide_adjustments(Arc::make_mut(c));
+        }
+    }
 }
 
 /// Apply row adjustments to the drawn paints and the paints kept for generated art. The adjustments are

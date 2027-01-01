@@ -2151,11 +2151,15 @@ pub struct BrushSymbolBudget<'a> {
     pub limit: u64,
     pub depth_limit: usize,
     pub left_out: bool,
+    /// Applies live effects where the pieces are placed, in their own colors before plate conversion.
+    /// Without it the pieces keep their effects live.
+    pub effects: Option<&'a dyn Fn(Vec<Node>) -> Vec<Node>>,
 }
 
 impl<'a> BrushSymbolBudget<'a> {
+    /// Track expanded symbol art against `limit`, starting with the nodes already `used`.
     pub fn new(used: &'a mut u64, limit: u64) -> Self {
-        Self { used, limit, depth_limit: vectorcraft_doc::depth::MAX_DRAWN_DEPTH, left_out: false }
+        Self { used, limit, depth_limit: vectorcraft_doc::depth::MAX_DRAWN_DEPTH, left_out: false, effects: None }
     }
 }
 
@@ -2495,6 +2499,8 @@ fn stroke_pieces_at(
     (origin, source_path, values): (craft_geom::Vec2, Option<&BezPath>, Option<&mut ContourValues>),
     work: (&mut BrushSymbolBudget<'_>, &mut warp::Room<'_>),
 ) -> (Vec<Node>, BlendMode) {
+    use vectorcraft_doc::placed_document::place_file_art;
+
     let Some((stroke, placed)) = file_stroke(stroke) else {
         return pieces_along(doc, brush, bp, stroke, plate, (origin, source_path, values), work);
     };
@@ -2503,9 +2509,35 @@ fn stroke_pieces_at(
     let source = source_path.map_or_else(|| own.clone(), |source| back * Affine::translate(-origin) * source);
     let source = settled(&source);
     let geometry = (craft_geom::Vec2::ZERO, Some(&source), values);
-    let (mut pieces, blend) = pieces_along(doc, brush, &own, &stroke, plate, geometry, work);
+    let (budget, room) = work;
+    // Effects use the placed size. Ink conversion still happens in file coordinates.
+    let effects = budget.effects.map(|effects| {
+        move |pieces: Vec<Node>| {
+            let mut shown = pieces.clone();
+            for piece in &mut shown {
+                place_file_art(piece, placed);
+            }
+            let mut baked = effects(shown.clone());
+            if baked == shown {
+                return pieces;
+            }
+            for piece in &mut baked {
+                place_file_art(piece, back);
+            }
+            baked
+        }
+    });
+    let mut file_budget = BrushSymbolBudget {
+        used: budget.used,
+        limit: budget.limit,
+        depth_limit: budget.depth_limit,
+        left_out: budget.left_out,
+        effects: effects.as_ref().map(|effects| effects as &dyn Fn(Vec<Node>) -> Vec<Node>),
+    };
+    let (mut pieces, blend) = pieces_along(doc, brush, &own, &stroke, plate, geometry, (&mut file_budget, room));
+    budget.left_out = file_budget.left_out;
     for piece in &mut pieces {
-        vectorcraft_doc::placed_document::place_file_art(piece, placed);
+        place_file_art(piece, placed);
     }
     (pieces, blend)
 }
@@ -2613,6 +2645,9 @@ fn pieces_along(
         for piece in &mut out {
             vectorcraft_doc::placed_document::rebase_materialized_art(piece, origin);
         }
+    }
+    if let Some(effects) = budget.effects {
+        out = effects(out);
     }
     let mut blend = stroke.blend;
     if let Some(plate) = plate {

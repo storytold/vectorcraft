@@ -33,6 +33,7 @@ mod effect_inks;
 mod envelope_edit;
 pub(super) mod expand;
 mod expand_incomplete_effects;
+mod exportwork;
 mod eyedropper;
 mod file;
 mod fileinfo;

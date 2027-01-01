@@ -1067,6 +1067,7 @@ pub(crate) fn encode_with_base(cmd: &str, doc: &Document, p: &Value, base: LinkB
 /// writing.
 pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>, modified: Option<i64>) -> Result<(Vec<u8>, Vec<Note>)> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     // Keep the editable object tree independent of preview fallbacks used by the drawn pages.
     let (full, placed) = crate::cmd::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
@@ -1143,6 +1144,11 @@ pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
             let bounds = if hidden && !container {
                 node.geometric_bounds_with(&symbols)
             } else if !hidden && measure_drawn && !plain_layer {
+                if type_lies_in(&symbols, node, &artboards) {
+                    continue;
+                }
+                #[cfg(test)]
+                DRAWN_BOXES.with(|count| count.set(count.get() + 1));
                 // Making the brush art applies the effects again. Past the limit, the bounds leave room for it.
                 vectorcraft_render::measured_within_limit(&symbols, node, measure)
                     .unwrap_or_else(|| vectorcraft_render::bounds_within_limit(&symbols, node, vectorcraft_render::drawn_bounds_with))
@@ -1156,6 +1162,60 @@ pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
         }
         false
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The objects whose drawn art [`has_pasteboard_art`] measured on this thread.
+    pub(super) static DRAWN_BOXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `n` holds type and lies in one of `artboards` by the boxes of its type's layouts, which hold
+/// the outlines of the glyphs. False for art whose boxes can leave out something that it draws: art with
+/// effects or brushes, live objects, symbols and placed documents.
+fn type_lies_in(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node, artboards: &[craft_geom::Rect]) -> bool {
+    let lies = |b: craft_geom::Rect| artboards.iter().any(|artboard| artboard.contains_rect(b));
+    let mut type_found = false;
+    plain_art(n, &mut type_found)
+        && type_found
+        && current_type_fits_cached_bounds(n)
+        && vectorcraft_render::painted_bounds_within_limit(symbols, n).is_some_and(lies)
+        && n.geometric_bounds_with(symbols).is_none_or(lies)
+}
+
+/// Whether `n` is type, a path, or a group or layer of such art, without effects, brushes, inline graphics
+/// or an opacity mask. The boxes that [`has_pasteboard_art`] measures leave out the points of brush art.
+/// Sets `type_found` when it holds type.
+fn plain_art(n: &Node, type_found: &mut bool) -> bool {
+    let children = match &n.kind {
+        NodeKind::Text(t) => {
+            *type_found = true;
+            if t.type_path_paint.is_some() || t.runs.iter().any(|r| r.inline.is_some()) {
+                return false;
+            }
+            &[]
+        }
+        NodeKind::Path { .. } => &[],
+        NodeKind::Compound { children, .. } | NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.as_slice(),
+        _ => return false,
+    };
+    n.appearance.effects.is_empty()
+        && n.appearance.items.iter().all(|i| i.effects().is_empty())
+        && !vectorcraft_brush::has_brush(n)
+        && n.extras().mask.is_none()
+        && n.projection().is_none()
+        && children.iter().all(|c| plain_art(c, type_found))
+}
+
+/// Whether each text layout fits its cached bounds and has no color or bitmap glyph art.
+fn current_type_fits_cached_bounds(n: &Node) -> bool {
+    if let NodeKind::Text(t) = &n.kind {
+        return t.cached_bounds.is_some_and(|cached| {
+            let layout = vectorcraft_text::laid_out(t);
+            cached.contains_rect(layout.bounds) && !layout.glyphs.iter().chain(&layout.ruby).any(|g| g.colour.is_some() || g.image.is_some())
+        });
+    }
+    n.children().is_none_or(|children| children.iter().all(|child| current_type_fits_cached_bounds(child)))
 }
 
 /// The text warnings for a PDF of `doc` with the options in `p`: on the pages chosen, as far as
@@ -1600,6 +1660,7 @@ pub(super) fn without_left_out(nodes: &[Arc<Node>], non_printing: bool) -> Optio
 
 fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     super::export::own_format(C, p, "pdf", &[])?;
     if let Some(path) = str_param(p, "path") {
         super::check_not_lossy_overwrite(s.doc()?, path, p, C)?;

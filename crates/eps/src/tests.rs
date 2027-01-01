@@ -926,6 +926,82 @@ fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
     assert_eq!(run(true, 239), (1, true));
 }
 
+/// What the effects in brush art make in a pattern's tile counts toward the room for its tiles.
+#[test]
+fn the_effects_in_brush_art_count_toward_the_tiles_limit() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let blue = || Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let warned = |copies: usize| {
+        let d = doc_with(|d| {
+            let mut art = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 3.0, 3.0)), blue(), Paint::None, 0.0);
+            let params = serde_json::json!({"moveH": 0.1, "copies": copies});
+            art.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+            vectorcraft_brush::store(d, &[Brush { name: "Copies".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let mut line = path(d, shapes::line(Point::new(2.0, 5.0), Point::new(7.0, 5.0)), Paint::None, blue(), 1.0);
+            line.appearance.stroke_mut().unwrap().brush = Some("Copies".into());
+            let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+            d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(line)]) });
+            let tiled = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+            vec![path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), tiled, Paint::None, 0.0)]
+        });
+        // Forty tiles, with room in each for a few squares of one object and four points, not for fifty.
+        let out = crate::scene::Scene::new(&d, &opts(&d)).with_tile_work(40 * 60).run();
+        out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+    };
+    assert_eq!([0, 50].map(warned), [false, true]);
+}
+
+/// On a PostScript plate the effects in a brush's art apply in its own colors, before the pieces take the
+/// plate's ink: they print as the same pieces do as objects.
+#[test]
+fn effects_in_brush_art_apply_before_a_postscript_plate() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    // The gray of the cyan plate.
+    let cyan_plate = |n: &mut Node| {
+        fn separate(n: &mut Node) {
+            if let Some(ink) = n.appearance.fill().and_then(|f| f.paint.color()).map(|c| c.to_cmyk()[0]) {
+                n.appearance.set_fill(Paint::solid(Color::gray(1.0 - ink)));
+            }
+            n.children_mut().into_iter().flatten().for_each(|c| separate(Arc::make_mut(c)));
+        }
+        separate(n);
+    };
+    let line = || shapes::line(Point::new(20.0, 50.0), Point::new(80.0, 50.0));
+    let plate = |hue: f64, objects: bool| {
+        let mut d = doc_with(|d| {
+            let mut n = path(d, line(), Paint::None, Paint::solid(Color::BLACK), 1.0);
+            n.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+            vec![n]
+        });
+        let mut art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let params = serde_json::json!({"hue": hue});
+        art.appearance.effects = vec![vectorcraft_doc::Effect { id: "adjust.hueSaturation".into(), params, visible: true }];
+        let brush =
+            Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) };
+        if objects {
+            let stroke = d.layers[0].children().unwrap()[0].appearance.stroke().unwrap().clone();
+            let pieces = vectorcraft_brush::stroke_pieces(&d, &brush, &line().to_bezpath(), &stroke);
+            let mut scratch = d.clone();
+            let drawn = |mut n: Node| {
+                n = vectorcraft_effects::bake_art(&mut scratch, &n).unwrap_or(n);
+                cyan_plate(&mut n);
+                Arc::new(n)
+            };
+            let pieces = pieces.into_iter().map(drawn).collect();
+            *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = pieces;
+        }
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let white = vectorcraft_doc::overprint::DiscardWhite::of(&d);
+        d.brush_plate = Some(vectorcraft_doc::BrushPlate::postscript(cyan_plate, white, Default::default()));
+        let body = crate::scene::Scene::new(&d, &opts(&d)).on_plate(true).run().body;
+        body.lines().filter(|l| l.ends_with(" g") || l.ends_with(" rg") || l.ends_with(" k")).map(str::to_owned).collect::<Vec<_>>()
+    };
+    let green = plate(120.0, false);
+    assert!(!green.is_empty());
+    assert_eq!(green, plate(120.0, true));
+    assert_ne!(green, plate(0.0, false), "the red stamp has another ink");
+}
+
 /// A gradient in a pattern's tile counts as the bands it is written in, where gradients are written as
 /// stepped fills.
 #[test]
@@ -5785,6 +5861,32 @@ fn live_art_in_tiles_is_written_as_it_draws() {
         let mut plain = live.clone();
         plain.patterns[0].art = vec![Arc::new(drawn)];
         assert_eq!(page_of(&live, &opts(&live)), page_of(&plain, &opts(&plain)), "{what}");
+    }
+}
+
+/// The live effects in a brush's art are written as what they draw in each copy the brush makes: as in
+/// the document that holds those copies as objects.
+#[test]
+fn live_art_in_brushes_is_written_as_it_draws() {
+    use vectorcraft_testkit::fixtures::{brushed, live_brush_art, path_lines};
+    for (what, art) in live_brush_art() {
+        for (kind, live, pieces) in brushed(&art) {
+            let (page, want) = (page_of(&live, &opts(&live)), page_of(&pieces, &opts(&pieces)));
+            assert!(!path_lines(&want).is_empty(), "{what} in a {kind} brush: {want}");
+            assert_eq!(path_lines(&page), path_lines(&want), "{what} in a {kind} brush");
+        }
+    }
+}
+
+/// Brush art that reaches the page only by its live effects is written, though its path and the art
+/// without them lie off the page.
+#[test]
+fn live_effects_bring_brush_art_onto_the_page() {
+    use vectorcraft_testkit::fixtures::{brushed_from_off_the_page, path_lines};
+    for (kind, live, pieces) in brushed_from_off_the_page() {
+        let (page, want) = (page_of(&live, &opts(&live)), page_of(&pieces, &opts(&pieces)));
+        assert!(!path_lines(&want).is_empty(), "{kind}: {want}");
+        assert_eq!(path_lines(&page), path_lines(&want), "{kind}");
     }
 }
 

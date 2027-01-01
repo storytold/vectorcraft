@@ -194,6 +194,7 @@ vectorcraft-doc = { workspace = true, features = ["generated-limit", "image-room
 # `default` is the feature Cargo turns on for a crate that is itself selected.
 vectorcraft-engine = { workspace = true, features = ["default"] }
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
+vectorcraft-effects = { workspace = true, features = ["work-count"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
 vectorcraft-flatten = { workspace = true, features = ["test-access"] }
 vectorcraft-font = { workspace = true, features = ["test-access"] }

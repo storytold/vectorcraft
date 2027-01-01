@@ -369,7 +369,7 @@ fn run_draws_art(r: &vectorcraft_doc::TextRun, sought: Sought) -> bool {
 /// The laid-out outlines shared by appearance rows, character paints and brush expansion.
 struct TextArt<'a> {
     text: Cow<'a, TextObject>,
-    layout: TextLayout,
+    layout: Arc<TextLayout>,
     bars: Vec<(usize, BezPath)>,
 }
 
@@ -844,6 +844,8 @@ impl<'s, 'a> Search<'s, 'a> {
             let Some(brush) = ex.brushes.stroke(ex.doc, st) else { return false };
             let mut used = 0;
             let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, ex.symbol_limit);
+            let effects = |pieces| ex.brush_effects.measure(ex.doc, pieces);
+            budget.effects = Some(&effects);
             let geometry = (self.mounted_origin, None);
             let (pieces, _) = vectorcraft_brush::drawing_pieces_with_budget(ex.doc, &brush, &bp, st, ex.brush_plate, geometry, &mut budget);
             budget.left_out || pieces.iter().any(|piece| meets(ex.painted_box(piece)))
@@ -901,6 +903,10 @@ impl<'s, 'a> Search<'s, 'a> {
             ![bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().all(|v| v.is_finite()) || super::exporter::rects_overlap(bounds, page)
         };
         if !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty()) || n.extras().perspective.is_some() {
+            return true;
+        }
+        // The room for brush art past the glyphs doesn't count what live effects in it add.
+        if vectorcraft_effects::draws_live_brush_art(&self.ex.symbols, &self.ex.brushes, n) {
             return true;
         }
         if let Some(shape) = n.type_path_shape()
@@ -1356,6 +1362,8 @@ impl<'s, 'a> Search<'s, 'a> {
         });
         let mut used = 0;
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, self.ex.symbol_limit);
+        let effects = |pieces| self.ex.brush_effects.measure(self.ex.doc, pieces);
+        budget.effects = Some(&effects);
         let (pieces, _) = vectorcraft_brush::drawing_pieces_with_budget(
             self.ex.doc,
             &brush,
@@ -2108,7 +2116,7 @@ mod tests {
             let mut t = TextObject::point(craft_geom::Point::ZERO, "A", vectorcraft_doc::CharStyle::default());
             t.xf = Affine::translate((50.0, 50.0)) * type_scale;
             let mut text = TextArt::new(&d, &t);
-            let glyph = &mut text.layout.glyphs[0];
+            let glyph = &mut Arc::make_mut(&mut text.layout).glyphs[0];
             (glyph.colour, glyph.xf) = (Some(line.clone()), glyph_xf);
             for (x, shows) in pages {
                 let mut search = Search::new(&ex, Sought::Transparency, vectorcraft_doc::MAX_SYMBOL_NODES);

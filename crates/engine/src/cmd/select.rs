@@ -752,9 +752,27 @@ fn selection_ids(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> {
     Ok(ids)
 }
 
+/// The new art on locked artboards that a step putting the selection back names in `p` ([`RESTORED_NEW_ART`]), which
+/// stays editable while it is selected. Saved steps give what they recorded. A step of any other batch can only name
+/// art that was new when the batch started, so that no command makes other art on a locked artboard editable. Other
+/// art is no [`bad`] parameter, which would only skip the step: the batch fails, and the journal has nothing of it.
+fn restored_new_art(s: &Session, p: &Value, command: &str) -> Result<Option<Vec<NodeId>>> {
+    if s.replaying() {
+        return super::ids_param(p, RESTORED_NEW_ART, command);
+    }
+    let Some(stash) = &s.batch_stash else { return Ok(None) };
+    let Some(ids) = super::ids_param(p, RESTORED_NEW_ART, command)? else { return Ok(None) };
+    let st = s.doc()?;
+    let started_with = stash.new_art.get(&(st.uid, st.reverts));
+    match ids.iter().find(|id| started_with.is_none_or(|art| !art.contains(id))) {
+        Some(id) => Err(crate::EngineError::Other(format!("object {} was not new art when the batch started", id.0))),
+        None => Ok(Some(ids)),
+    }
+}
+
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = selection_ids(s, p, "select.set")?;
-    let new_art = if s.replaying() || s.batch_stash.is_some() { super::ids_param(p, RESTORED_NEW_ART, "select.set")? } else { None };
+    let new_art = restored_new_art(s, p, "select.set")?;
     if new_art.is_some() || s.restoring_selection {
         s.select_recorded_objects(ids, new_art.unwrap_or_default().into_iter().collect(), false, p[CLEAR_MISSING_SELECTION] == true)?;
     } else {
@@ -800,11 +818,7 @@ fn type_path(s: &mut Session, p: &Value) -> Result<Value> {
         Some("toggle") => "toggle",
         Some(m) => return Err(bad(C, format!("unknown mode {m:?}"))),
     };
-    let new_art = if mode == "set" && (s.replaying() || s.batch_stash.is_some()) {
-        super::ids_param(p, RESTORED_NEW_ART, C)?.map(|ids| ids.into_iter().collect::<HashSet<_>>())
-    } else {
-        None
-    };
+    let new_art = if mode == "set" { restored_new_art(s, p, C)?.map(|ids| ids.into_iter().collect::<HashSet<_>>()) } else { None };
     let st = s.doc()?;
     let d = &st.doc;
     let locks = d.locked_artboards();

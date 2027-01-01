@@ -2014,19 +2014,24 @@ impl Exporter<'_> {
     /// art can paint past the brushed strokes of `n` and of the objects in it
     /// ([`vectorcraft_brush::reach_within`]), and by how far the type in it can paint past it
     /// ([`vectorcraft_effects::type_reach_within`]), as the renderer culls it. Brush art along glyphs
-    /// starts where they end, so the box grows by both together. The box of a piece of a mesh-warped
+    /// starts where they end, so the box grows by both together, and by what live effects in brush art
+    /// add ([`vectorcraft_effects::BrushArtBaker::reach`]). The box of a piece of a mesh-warped
     /// image also holds the outline it can knock out ([`vectorcraft_effects::knockout_outline_box`]).
     fn measure(&self, n: &Node) -> Measured {
+        let effects = || self.brush_effects.reach(&self.symbols, &self.brushes, n);
         if !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
             #[cfg(test)]
             MEASURES.with(|m| m.set(m.get() + 1));
-            let reach = vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
+            let reach = vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n) + effects();
             let painted = grown(n.visual_bounds_with(&self.symbols), reach);
             let bounds = craft_geom::union_opt(painted, vectorcraft_effects::knockout_outline_box(n));
             return Measured { bounds, members: vec![], layers: vec![] };
         }
         let members: Vec<_> = n.editing_children().iter().map(|c| self.measure(c)).collect();
-        let bounds = grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(&self.symbols, n));
+        // The members' boxes have the room for their own brush art.
+        let own = vectorcraft_brush::reach(&self.symbols, n);
+        let reach = if own > 0.0 { own + effects() } else { own };
+        let bounds = grown(n.visual_of_members(members.iter().map(|m| m.bounds)), reach);
         Measured { bounds, members, layers: vec![] }
     }
 
@@ -3567,10 +3572,12 @@ impl Exporter<'_> {
             ..TileWriter::default()
         }
         .drawn_under(self.tile_placement * at);
-        let brushes = &self.brushes;
+        let (brushes, effects) = (&self.brushes, &self.brush_effects);
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);
-            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+            let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left);
+            // Pieces that already hold too much are measured as they are.
+            Some(if *left == 0 { pieces } else { effects.measure(doc, pieces) })
         };
         let placed = self.tile_placement * at;
         let mut work = std::mem::take(&mut self.tile_work);
@@ -4447,7 +4454,12 @@ impl Exporter<'_> {
     ) -> bool {
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
+        let unseen = self.unseen_art || st.opacity <= 0.0;
+        let effects = |pieces| {
+            if unseen { self.brush_effects.measure(doc, pieces) } else { self.brush_effects.bake(doc, pieces) }
+        };
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut self.symbol_nodes, self.symbol_limit);
+        budget.effects = Some(&effects);
         // Brush colors converted here convert once, from the paint the stroke was given.
         let given = self.brush_colors.and(st.plate_source.as_deref()).map(|p| StrokeLayer { paint: p.clone(), ..st.clone() });
         let drawn = given.as_ref().unwrap_or(st);
@@ -5649,6 +5661,39 @@ mod tests {
         assert!(exporter.warnings.iter().any(|warning| warning.contains("brush artwork was left out")));
     }
 
+    #[test]
+    fn a_clear_brush_stroke_counts_no_incomplete_effects() {
+        use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, store};
+        use vectorcraft_color::Color;
+
+        let mut doc = Document::new(100.0, 100.0);
+        let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 4.0)), Appearance::default_art());
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "plugin.test.effects.absent".into(),
+            params: serde_json::json!({}),
+            visible: true,
+        });
+        let brush = Brush { name: "Stamp".into(), kind: BrushKind::Art(ArtBrush { art, scale: ArtScale::Stretch, ..Default::default() }) };
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some(brush.name.clone());
+        store(&mut doc, &[brush]);
+        let path = shapes::line((10.0, 50.0).into(), (90.0, 50.0).into()).to_bezpath();
+        let bounds = doc.artboards[0].rect;
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&doc, &settings);
+        let mut pdf = krilla::Document::new();
+        let mut page = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+        let mut surface = Surface::page(page.surface(), 100.0);
+        let before = vectorcraft_effects::incomplete_brush_art();
+        for (opacity, count) in [(0.0, before), (1.0, before + 1)] {
+            stroke.opacity = opacity;
+            assert!(exporter.brush_art(&mut surface, (&path, None), &stroke, bounds, PaintOverprint::Object(false), None));
+            assert_eq!(vectorcraft_effects::incomplete_brush_art(), count, "opacity: {opacity}");
+        }
+        surface.finish();
+        page.finish();
+    }
+
     /// A pattern whose tile is too large for a tiling pattern is written as its tiles while the file
     /// has room for what they hold, and as its art's color, with a warning, once it has not.
     #[test]
@@ -5722,6 +5767,41 @@ mod tests {
             // Between the stripes, only the one color paints.
             vectorcraft_testkit::raster::assert_rgb(&pixels, 40, 47, if flat { [255, 0, 0] } else { [255; 3] }, 4);
         }
+    }
+
+    /// What the effects in brush art make in a pattern's tile counts toward the room for its tiles.
+    #[test]
+    fn the_effects_in_brush_art_count_toward_the_tiles_limit() {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let warned = |copies: usize| {
+            let mut art = square(Rect::new(0.0, 0.0, 10.0, 10.0), red.clone());
+            let params = serde_json::json!({"moveH": 0.1, "copies": copies});
+            art.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+            let mut doc = Document::new(100.0, 100.0);
+            vectorcraft_brush::store(&mut doc, &[Brush { name: "Copies".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let mut line =
+                Node::path(NodeId(0), shapes::line((30.0, 40.0).into(), (45.0, 40.0).into()), Appearance::basic(Paint::None, red.clone(), 1.0));
+            line.appearance.stroke_mut().unwrap().brush = Some("Copies".into());
+            let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Large", vec![Arc::new(line)]) });
+            let filled = square(Rect::new(20.0, 20.0, 60.0, 60.0), Paint::Pattern { pattern: "Large".into(), xf: Affine::IDENTITY });
+            let settings = crate::PdfSettings::default();
+            let mut exporter = Exporter::new(&doc, &settings);
+            // Room for a few squares of one object and four points, not for fifty.
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(60);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            exporter.node(&mut surface, &filled, page, false);
+            surface.finish();
+            written.finish();
+            exporter.warnings.iter().any(|w| w == TILES_TOO_DETAILED)
+        };
+        assert_eq!([0, 50].map(warned), [false, true]);
     }
 
     /// A document with a stripe that crosses 50 tiles of "Wide" and a square that crosses too many of

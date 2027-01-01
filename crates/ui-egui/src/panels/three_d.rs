@@ -811,7 +811,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The panel's rows for the applied effect `t` and the values they show: the effect's settings over the panel's view
 /// state, the settings another selected effect has with another value marked mixed.
 fn rows(app: &VectorcraftApp, t: &Target) -> (Vec<Param>, DialogFields) {
-    let merged = vectorcraft_effects::merged_params(&t.effect, &t.params).as_object().cloned().unwrap_or_default();
+    let merged = vectorcraft_effects::drawn_params(&t.effect, &t.params).as_object().cloned().unwrap_or_default();
     let data = host::data(app, Some(&t.effect), &merged);
     let mut json = merged;
     // The light rows read the settings a light leaves out from the effect's defaults.
@@ -1163,7 +1163,7 @@ pub(crate) fn expand_as_wireframes(app: &mut VectorcraftApp) -> Result<(), Strin
 /// [`revolve::LIGHT_PICKS`].
 pub(crate) fn mark_mixed(app: &VectorcraftApp, fields: &mut DialogFields) {
     let targets: Vec<Target> = subjects(app).filter_map(find).collect();
-    let effects: Vec<_> = targets.iter().map(|t| vectorcraft_effects::merged_params(&t.effect, &t.params)).collect();
+    let effects: Vec<_> = targets.iter().map(|t| vectorcraft_effects::drawn_params(&t.effect, &t.params)).collect();
     for (field, key, default) in materials::MATERIAL_KEYS {
         let mut values =
             effects.iter().filter_map(|p| p.get(vectorcraft_effects::MATERIAL)).map(|m| m.get(key).and_then(Value::as_f64).unwrap_or(default));

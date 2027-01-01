@@ -849,6 +849,16 @@ fn a_change_to_a_plane_drops_the_back_caps_graphics() {
     assert_eq!(three_d_params_as(ROTATE, &plane, EXTRUDE)["graphics"], plane["graphics"]);
 }
 
+/// A Revolve's rotation past 180° is wrapped for the other 3D effects, also when a file stores it as text.
+#[test]
+fn a_change_from_revolve_wraps_a_rotation_stored_as_text() {
+    let turned = [json!(200.0), json!("200"), json!("200 deg")].map(|angle| {
+        let plane = three_d_params_as(crate::REVOLVE, &json!({ "rotationX": angle }), ROTATE);
+        plane["rotationX"].as_f64()
+    });
+    assert_eq!(turned, [Some(-160.0); 3]);
+}
+
 #[test]
 fn a_stroked_solid_carries_its_graphic_too() {
     let d = document();
