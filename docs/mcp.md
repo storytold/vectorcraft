@@ -2349,6 +2349,8 @@ In the app's Color panel, RGB, HSB and Web Safe RGB values describe the active d
 profile when it has one, otherwise the working RGB space of Edit › Color Settings. The Color Picker's RGB values
 also use that space. Both hex fields show and take display sRGB. RGB edits preserve the other native channels;
 HSB in the Color panel uses those same RGB components. Colors outside display sRGB retain their native numeric values.
+The Color Picker's CMYK and Lab values show a picked CMYK or Lab swatch in the swatch's own numbers, and an edit of one
+value keeps the others.
 Swatch Options and New Swatch show and edit RGB and Web Safe RGB values as components of their opening document's
 RGB space (0 to 255), retaining that color-management context while open. If that context changes, reopen the dialog
 before previewing or saving its draft.
@@ -2569,6 +2571,11 @@ For `ui.dialog.*`, until the next pass closes a dialog whose OK the app accepted
 its range is not moved to the nearer end. The error names the value, and in many dialogs also the range, for example
 "`rows` can't take 501: it takes a whole number from 1 to 500" in Split Into Grid. A color in Swatch Options, New Swatch,
 the gradient stop options, Layer Options and the tones of Duotone cannot be a hex color with an alpha part.
+
+The color fields in the dialogs of commands, effects and plug-ins show and take `[r, g, b]` from 0 to 1 in display sRGB.
+The dialog gives the command or the effect the same color in the numbers that it takes, which for an RGB color are those
+of the document's RGB space. `background` and `matte` in the raster export options hold the export command's own value,
+such as `"#336699"` in the document's RGB space, and their swatches show the color that the file gets.
 
 In Preferences, for preferences with one value, `ui.dialog.set` takes the values that `prefs.set` takes and refuses
 the others. A menu preference takes the ID of a choice or its label in any case, and `ui.dialog.fields` shows the ID.

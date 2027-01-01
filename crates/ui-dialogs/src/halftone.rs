@@ -230,7 +230,7 @@ fn open_with(app: &mut VectorcraftApp, action_studio_entry: Option<u64>, seed: O
     }
     let rows = screen_params(false, &DialogFields::new());
     let initial = fields_of(&rows, &defaults);
-    let recorded = seed.clone().map(|seed| RecordedColors::new(&rows, seed, command_params(&initial))).unwrap_or_default();
+    let recorded = seed.clone().map(|seed| RecordedColors::new(&rows, seed, &initial)).unwrap_or_default();
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let keep_last = action_studio_entry.is_none();
     let dialog = HostedParamDialog::command(&ctx, CMD, initial, move |fields| {
@@ -367,7 +367,7 @@ impl Open {
     /// the dialog selects a named style different from the one it opened with, ignoring case.
     fn merged(&self, mut entry: serde_json::Map<String, Value>, fields: &DialogFields) -> serde_json::Map<String, Value> {
         let mut params = command_params(fields);
-        self.recorded.restore(&mut params);
+        self.recorded.restore(&mut params, fields);
         let style = |params: &serde_json::Map<String, Value>| params.get("style").and_then(Value::as_str).map(str::to_ascii_lowercase);
         if named_style(fields) && self.entry_params.as_ref().and_then(style) != style(&params) {
             entry.remove("shape");

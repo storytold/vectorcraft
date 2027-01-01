@@ -29,6 +29,7 @@ use craft::ui::text::NumberField;
 use craft::ui::value_drag::SliderScale;
 use egui::{Color32, Response, Sense, Ui, vec2};
 use serde_json::{Value, json};
+use vectorcraft_color::Color;
 use vectorcraft_doc::Unit;
 use vectorcraft_effects::{
     CLASSIC_EXTRUDE, CLASSIC_ROTATE, GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, MAP_ART, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MAX_MAPS,
@@ -39,6 +40,7 @@ use super::revolve::{
     BLEND_STEPS_RANGE, CLASSIC_BEVEL_HEIGHT_RANGE, CLASSIC_OFFSET_RANGE, DEPTH_RANGE, PERCENT_RANGE, Place, SWEEP_RANGE, bevel_row, c3, cap_row,
     light_editor, parse_rgb_hex,
 };
+use super::row_color;
 use super::set_rules::{outside, set_flag};
 use super::three_d::{Data, with_fields};
 use super::track_cube::{SHADE_DARK, SHADE_LIGHT};
@@ -188,28 +190,36 @@ pub(crate) fn surface_params(data: &Data, fields: &DialogFields, place: Place, e
     rows
 }
 
-/// The custom shading color of `fields` as its swatch draws it.
-fn shading_color(fields: &DialogFields) -> Srgba {
-    parse_shading_color(fields.text(SHADING_CUSTOM))
+/// The stored custom shading color, whose text holds numbers of the working RGB space; black when it is missing or
+/// malformed.
+pub fn parse_shading_color(stored: Option<&str>) -> Color {
+    stored.and_then(parse_rgb_hex).map_or(Color::BLACK, |c| Color::rgb(c.r, c.g, c.b))
 }
 
-/// Reads the stored custom shading color, defaulting to black when missing or malformed.
-pub fn parse_shading_color(stored: Option<&str>) -> Srgba {
-    stored.and_then(parse_rgb_hex).unwrap_or(Srgba::rgb(0.0, 0.0, 0.0))
+/// The display color of the stored custom shading color ([`parse_shading_color`]).
+pub fn shown_shading_color(stored: Option<&str>) -> Srgba {
+    Srgba::from_rgb_array(row_color::shown(&parse_shading_color(stored)))
+}
+
+/// Whether the stored custom shading color shows as the display color `rgb`. A malformed one does not, although it shades
+/// with black.
+pub fn shading_shows_as(stored: &str, rgb: [f32; 3]) -> bool {
+    parse_rgb_hex(stored).is_some() && row_color::same_color(shown_shading_color(Some(stored)).to_rgb_array(), rgb)
 }
 
 /// The custom shading color: a swatch button over the host's color picker. The swatch draws the rows' drawn color.
 fn shading_custom() -> Param {
     Param::custom(SHADING_CUSTOM, tl!("Color"), |ui, fields, cx: &mut CustomContext| {
-        // The picker answers with a colour; the effect keeps text.
-        if let Some(rgb) = fields.color(SHADING_CUSTOM) {
-            fields.set(SHADING_CUSTOM, Srgba::from_rgb_array(rgb).to_hex());
+        // The picker answers with a display color, and automation can set one under the row's own key.
+        let picked = row_color::take_picked(fields, SHADING_CUSTOM).or_else(|| fields.color(SHADING_CUSTOM));
+        if let Some(rgb) = picked.filter(|rgb| fields.text(SHADING_CUSTOM).is_none_or(|stored| !shading_shows_as(stored, *rgb))) {
+            fields.set(SHADING_CUSTOM, row_color::stored_text(rgb));
         }
-        let color = shading_color(fields);
+        let color = shown_shading_color(fields.text(SHADING_CUSTOM));
         let fill = if fields.is_mixed(SHADING_CUSTOM) { Mixed::Mixed } else { Mixed::Same(color) };
         let swatch = Swatch::new(tl!("Color"), fill).drawn(cx.drawn_color(color)).show(ui);
         if swatch.clicked {
-            cx.pick_color(SHADING_CUSTOM, color);
+            cx.pick_color(&row_color::ask_key(SHADING_CUSTOM), color);
         }
         swatch.response
     })
