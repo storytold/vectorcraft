@@ -264,9 +264,14 @@ impl Known {
         Known { commands: keys_of(&specs), needed, ids: Ids::of(declaring), effects: effect_params::listed(declaring), brought }
     }
 
-    /// Whether the ids of the app's commands were read.
-    pub(super) fn has_app_ids(&self) -> bool {
-        self.ids.has_app()
+    /// The first file of the app's command tables that gave no ids.
+    pub(super) fn missing_app_table(&self) -> Option<&'static str> {
+        self.ids.missing_app_table()
+    }
+
+    /// Whether `id` has the form of a command of the app and no params text describes it.
+    pub(super) fn undescribed(&self, id: &str) -> bool {
+        self.ids.undescribed(id)
     }
 
     /// How many effects have keys that the rule checks.

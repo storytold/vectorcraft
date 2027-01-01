@@ -620,7 +620,10 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
             Some(Ok(Value::Null))
         }
         "ui.docInfo.category" => {
-            let category = params.get("category").and_then(Value::as_str).unwrap_or_default();
+            let category = match crate::menus::opt_text(params, "category") {
+                Ok(category) => category.unwrap_or_default(),
+                Err(e) => return Some(Err(e)),
+            };
             if !category.is_empty() && !CATEGORIES.iter().any(|(id, _)| *id == category) {
                 let ids: Vec<&str> = CATEGORIES.iter().map(|(id, _)| *id).collect();
                 return Some(Err(format!("unknown category `{category}`; one of {}", ids.join(", "))));

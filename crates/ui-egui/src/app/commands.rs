@@ -836,6 +836,7 @@ impl VectorcraftApp {
         panels::swatches::remember_selection(self);
         let artboards = self.artboard_tool_state();
         if let Some(r) = menus::run_ui_command(self, id, &params) {
+            menus::assert_described(id, &r);
             self.ui.recording_base = None;
             self.follow_artboard_tool(artboards);
             return r;

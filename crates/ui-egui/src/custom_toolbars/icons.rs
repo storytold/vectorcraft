@@ -1176,7 +1176,7 @@ pub(crate) const SLOT_ICONS: &[(&str, usize, &str)] = &[
 pub(crate) fn slot(id: &str) -> Option<(&'static str, &str)> {
     SLOT_ICONS.iter().find_map(|(prefix, last, icon)| {
         let slot = id.strip_prefix(prefix)?;
-        let n: usize = slot.parse().ok().filter(|_| slot.bytes().all(|b| b.is_ascii_digit()) && !slot.starts_with('0'))?;
+        let n = crate::menus::slot_number(slot)?;
         (1..=*last).contains(&n).then_some((*icon, slot))
     })
 }

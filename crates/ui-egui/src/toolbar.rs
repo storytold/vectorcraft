@@ -904,7 +904,8 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     rect.height()
 }
 
-/// The reason a tool's options give while the Home screen covers the document ([`not_under_home`]).
+/// The reason a tool's options ([`not_under_home`]) and the Links panel's Go To Link give while the Home screen covers the
+/// document.
 pub(crate) const UNDER_HOME: &str = "the Home screen covers the document";
 
 /// An error when the Home screen covers the document and holds command `id` back ([`crate::menus::hidden_by_home`]),

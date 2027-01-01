@@ -1,4 +1,5 @@
-//! Panel menus: every command row shows a name of its own, never its command id.
+//! Panel menus: every command row shows a name of its own, never its command id, and sends the app's own commands only
+//! parameters that their descriptions have.
 
 use craft::ui::menu::PanelMenu;
 use craft::ui::runtime::commands;
@@ -27,9 +28,21 @@ fn command_rows(rows: &[PanelRow], level: usize, next: &mut usize, out: &mut Vec
     }
 }
 
+/// What the ids of commands start with that only the app has, so each of them needs a description of its params there.
+const OWN: [&str; 5] = ["ui.", "window.", "actionsPanel.", "colorGuide.", "colorPanel."];
+
+/// What is wrong with the params of the row that runs `command`: the description in the app's tables does not take them, or a
+/// command of the app's own ([`OWN`]) has no description.
+fn params_error(app: &VectorcraftApp, command: &CommandRef) -> Option<String> {
+    if crate::menus::ui_params(&command.id).is_some() {
+        return crate::menus::check_params(&app.session, &command.id, &command.params).err().map(|error| format!("{}: {error}", command.id));
+    }
+    OWN.iter().any(|head| command.id.starts_with(head)).then(|| format!("{} has no params text", command.id))
+}
+
 /// What is wrong with the rows of every panel menu in a frame of the whole app: a row whose label is empty or is its
-/// command id, and two rows of one menu that show the same label.
-fn unnamed_rows(app: &mut VectorcraftApp) -> Vec<String> {
+/// command id, two rows of one menu that show the same label, and a row with wrong params ([`params_error`]).
+fn wrong_rows(app: &mut VectorcraftApp) -> Vec<String> {
     let ctx = app.ui_ctx.clone().expect("the app has a window");
     let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0)));
     for k in 0..2 {
@@ -41,6 +54,9 @@ fn unnamed_rows(app: &mut VectorcraftApp) -> Vec<String> {
         command_rows(&(menu.rows)(app), 0, &mut 0, &mut rows);
         let mut seen: Vec<(usize, String, String)> = Vec::new();
         for (level, command) in rows {
+            if let Some(error) = params_error(app, &command) {
+                wrong.push(format!("{}: {error}", menu.id));
+            }
             let label = commands::resolve(&ctx, command.clone()).label.to_string();
             if label.trim().is_empty() || label == command.id {
                 wrong.push(format!("{}: {} shows its id", menu.id, command.key()));
@@ -54,9 +70,22 @@ fn unnamed_rows(app: &mut VectorcraftApp) -> Vec<String> {
 }
 
 #[test]
+fn panel_menu_checks_descriptions_for_window_and_other_app_commands() {
+    let app = app_with_rect();
+    let missing = CommandRef::new("window.example");
+    assert_eq!(params_error(&app, &missing).as_deref(), Some("window.example has no params text"));
+
+    let window = CommandRef::with_params("window.swatchLibrary.other", json!([]));
+    assert_eq!(params_error(&app, &window).as_deref(), Some("window.swatchLibrary.other: the params must be an object, not an array"));
+
+    let view = CommandRef::with_params("view.preciseCursors", json!([]));
+    assert_eq!(params_error(&app, &view).as_deref(), Some("view.preciseCursors: the params must be an object, not an array"));
+}
+
+#[test]
 fn panel_menu_rows_show_names_not_command_ids() {
     let mut app = app_with_rect();
-    let wrong = unnamed_rows(&mut app);
+    let wrong = wrong_rows(&mut app);
     assert!(wrong.is_empty(), "{} rows:\n{}", wrong.len(), wrong.join("\n"));
 }
 
@@ -66,7 +95,7 @@ fn panel_menu_rows_with_the_east_asian_options_show_names() {
     let mut app = app_with_rect();
     app.session.prefs.show_east_asian_options = true;
     app.session.prefs.show_indic_options = true;
-    let wrong = unnamed_rows(&mut app);
+    let wrong = wrong_rows(&mut app);
     assert!(wrong.is_empty(), "{} rows:\n{}", wrong.len(), wrong.join("\n"));
 }
 
@@ -75,7 +104,7 @@ fn panel_menu_rows_with_the_east_asian_options_show_names() {
 fn panel_menu_rows_on_my_themes_show_names() {
     let mut app = app_with_rect();
     app.ui.color_themes_panel.tab = color_themes::MY_THEMES;
-    let wrong = unnamed_rows(&mut app);
+    let wrong = wrong_rows(&mut app);
     assert!(wrong.is_empty(), "{} rows:\n{}", wrong.len(), wrong.join("\n"));
 }
 

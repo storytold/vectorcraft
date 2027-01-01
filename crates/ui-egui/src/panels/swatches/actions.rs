@@ -195,10 +195,10 @@ pub(super) fn new_swatch(app: &mut VectorcraftApp, sel: &[String], m: Mods) {
 }
 
 /// The id prefix of the panel menu's rows.
-const ROW: &str = "ui.swatches";
+const ROW: &str = "ui.swatches.";
 
 fn id(row: &str) -> String {
-    format!("{ROW}.{row}")
+    format!("{ROW}{row}")
 }
 
 fn cmd(row: &str) -> PanelRow {
@@ -330,7 +330,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
 /// Runs panel menu row `id` (`ui.swatches.<row>`), for the pop-up with the param `popup` true; `None` for another
 /// panel's id.
 pub(crate) fn run(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option<Result<Value, String>> {
-    let row = row.strip_prefix(ROW)?.strip_prefix('.')?;
+    let row = row.strip_prefix(ROW)?;
     popup_view::run(app, params, |app| run_row(app, row, params)).unwrap_or_else(|e| Some(Err(e)))
 }
 

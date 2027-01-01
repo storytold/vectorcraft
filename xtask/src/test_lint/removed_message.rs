@@ -188,7 +188,7 @@ fn uses(path: &str, src: &str, removed: &Removed, of_tests: bool) -> (Vec<(Strin
 }
 
 /// The string literals of `src`, with the offsets of their quotes and with their escapes decoded.
-fn literals(src: &str, m: &[u8]) -> Vec<(usize, usize, String)> {
+pub(super) fn literals(src: &str, m: &[u8]) -> Vec<(usize, usize, String)> {
     let quotes: Vec<usize> = (0..m.len()).filter(|&at| m[at] == b'"').collect();
     quotes.as_chunks::<2>().0.iter().map(|&[open, close]| (open, close, unescape(&src[open + 1..close]))).collect()
 }

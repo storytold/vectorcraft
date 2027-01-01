@@ -14,6 +14,8 @@ use crate::test_lint::command_params::unread;
 
 pub const SOURCE: &str = "crates/ui-egui/src/menus/ui_commands.rs";
 pub const MIRROR: &str = "crates/mcp/src/ui_catalog.rs";
+/// The params texts of the commands that `UI_COMMANDS` and the mirror leave out.
+pub const PANELS: &str = "crates/ui-egui/src/menus/panel_commands.rs";
 const UI_EGUI_SRC: &str = "crates/ui-egui/src";
 /// The crate whose modules `crates/ui-egui` re-exports, and its name in a path.
 const UI_DIALOGS: (&str, &str) = ("vectorcraft_ui_dialogs", "crates/ui-dialogs/src");
