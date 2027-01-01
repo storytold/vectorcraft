@@ -133,7 +133,7 @@ fn home_holds_back_edit_original_for_a_selected_link() {
     // selection alone.
     app.ui.home = None;
     app.run("select.none", json!({})).unwrap();
-    assert_eq!(app.run("ui.links.goTo", json!({})), Ok(serde_json::Value::Null));
+    assert_eq!(app.run("ui.links.goTo", json!({})), Err(crate::panels::links::NO_IMAGE.to_string()));
     app.run("app.home", json!({})).unwrap();
     let refused = Err(crate::toolbar::UNDER_HOME.to_string());
     assert_eq!(crate::panels::links::go_to(&mut app, id), refused);

@@ -628,7 +628,7 @@ fn replaced_status(n: usize) -> String {
 pub(super) const NONE_MISSING: &str = "No linked file is missing";
 
 /// Why Go To Link has no link to go to.
-pub(super) const NO_IMAGE: &str = "select an image, or pass id";
+pub(crate) const NO_IMAGE: &str = "select an image, or pass id";
 
 /// Why a command for linked files has none: no image is selected.
 pub(super) const NO_LINK: &str = "select a linked image";

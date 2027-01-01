@@ -564,8 +564,16 @@ fn a_file_is_read_off_the_ui_thread_to_update_a_link() {
     type Update = fn(&mut VectorcraftApp, u64);
     let ways: [Update; _] = [
         |app, id| crate::panels::links::update(app, vec![id]),
-        // The placed image is the selection.
-        |app, _| assert_eq!(app.run("ui.links.update", json!({})).unwrap()["background"], true),
+        // The placed image is the selection. The reply is that of the update, or says that the file is being read.
+        |app, id| {
+            let in_background = super::available(app);
+            let reply = app.run("ui.links.update", json!({})).unwrap();
+            if in_background {
+                assert_eq!(reply, json!({"background": true, "status": "Updating photo.png…"}));
+            } else {
+                assert_eq!((&reply["updated"], &reply["missing"], reply.get("background")), (&json!([id]), &json!([]), None), "{reply}");
+            }
+        },
         |app, id| crate::menus::invoke(app, "links.update", json!({ "ids": [id] })),
         ok_update_question,
     ];
