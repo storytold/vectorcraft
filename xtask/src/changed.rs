@@ -178,8 +178,9 @@ struct Change {
     files: Vec<String>,
     /// The tests that it adds or edits.
     tests: Vec<ChangedTests>,
-    /// The files that differ from the commit that the restored cache entry was built from: none without an
-    /// entry, and `None` when Git cannot tell and Cargo builds everything again.
+    /// The files that differ from the commit that the restored cache entry was built from: none outside
+    /// light-tests.yml, and `None` when there is no entry or Git cannot tell, and Cargo builds everything
+    /// again.
     since_cache: Option<Vec<String>>,
 }
 
@@ -383,7 +384,9 @@ fn plan(change: &Change, meta: &Value) -> Result<Plan, String> {
     let cached = change.cached(|f| f == LOCKFILE || !only_tests(f) && owner(f).is_some_and(|m| below.contains(m.name.as_str())));
     let candidate = |place: &Place| {
         let member = &place.member;
-        let own = change.tests.iter().filter(|t| owner(&t.file).is_some_and(|m| m.id == member.id));
+        // A file that the crate reads can be a module of its tests.
+        let uses = |file: &str| owner(file).is_some_and(|m| m.id == member.id) || place.reads.iter().any(|r| within(file, r));
+        let own = change.tests.iter().filter(|t| uses(&t.file));
         // Two files of a crate can have tests of one name, and the filter finds both by it.
         let names: BTreeSet<&String> = own.flat_map(|t| &t.names).collect();
         let libraries = libraries(&member.name, meta).minutes(cached);
@@ -404,8 +407,9 @@ fn plan(change: &Change, meta: &Value) -> Result<Plan, String> {
         choice.add(krate, true);
     }
     if choice.0.is_empty() {
-        let all = Choice(changed.iter().map(|krate| (krate, true)).collect()).minutes();
-        return Ok(if has(MANIFEST) { for_full_ci(MANIFEST) } else { Plan::FullCi(all.over(&counted(changed.len(), "changed crate"))) });
+        let (crates, noun) = if changed.is_empty() { (&readers, "crate") } else { (&changed, "changed crate") };
+        let all = Choice(crates.iter().map(|krate| (krate, true)).collect()).minutes();
+        return Ok(if has(MANIFEST) { for_full_ci(MANIFEST) } else { Plan::FullCi(all.over(&counted(crates.len(), noun))) });
     }
     let mut chosen = Chosen { minutes: choice.minutes(), ..Chosen::default() };
     for krate in changed.iter().chain(&readers) {
@@ -463,18 +467,20 @@ fn changed_files(root: &Path, base: &str) -> Result<Vec<String>, String> {
 /// entry was built from.
 const CACHE_COMMIT: &str = ".ci-cache-meta/commit";
 
-/// The [`Change::since_cache`] of the repository `root`.
-fn since_cache(root: &Path) -> Option<Vec<String>> {
+/// The [`Change::since_cache`] of the repository `root`. `in_job` is for a run of light-tests.yml, which
+/// without this file builds everything again.
+fn since_cache(root: &Path, in_job: bool) -> Option<Vec<String>> {
     let file = root.join(CACHE_COMMIT);
-    let Ok(about) = std::fs::metadata(&file) else { return Some(Vec::new()) };
+    let Ok(about) = std::fs::metadata(&file) else { return (!in_job).then(Vec::new) };
     let commit = (about.len() <= 100).then(|| std::fs::read_to_string(&file).ok()).flatten()?;
     differing(root, &[], &[commit.trim(), "HEAD"]).map_err(|e| eprintln!("ci changed: {e}")).ok()
 }
 
 impl Change {
-    /// What the repository `root` changes since it left `base`, as for [`changed_files`].
-    fn since(root: &Path, base: &str) -> Result<Self, String> {
-        Ok(Self { files: changed_files(root, base)?, tests: changed_tests::since(root, base)?, since_cache: since_cache(root) })
+    /// What the repository `root` changes since it left `base`, as for [`changed_files`]. `in_job` is as for
+    /// [`since_cache`].
+    fn since(root: &Path, base: &str, in_job: bool) -> Result<Self, String> {
+        Ok(Self { files: changed_files(root, base)?, tests: changed_tests::since(root, base)?, since_cache: since_cache(root, in_job) })
     }
 }
 
@@ -559,7 +565,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     };
     let limit = Limit::from_env()?;
     let meta = crate::metadata()?;
-    let change = Change::since(&crate::root(), base)?;
+    let change = Change::since(&crate::root(), base, limit.is_some())?;
     let chosen = match plan(&change, &meta)? {
         Plan::Nothing => return tell(&format!("No tests to run: none of the {} is in a crate", counted(change.files.len(), "changed file"))),
         Plan::FullCi(why) => return tell(&format!("Not run here, the full CI tests it: {why}")),
@@ -801,6 +807,11 @@ mod tests {
         // The folder of a crate, or of a read, is no prefix of another name.
         assert_eq!(chosen(&["crates/shape-tests/a.rs", "crates/shape/src/support.rs"], &ws), ["shape", "shape-tests"]);
         assert_eq!(planned(&["crates/shapes/a.rs", "docs/guide.md.txt"], &ws), Plan::Nothing);
+        // The tests in a file that two crates use run first in both.
+        let support = "crates/shape/src/support/mod.rs";
+        let both = tested(&change(&[support, "crates/shape/inner/src/lib.rs"], &[(support, 1)]), &ws);
+        let changed: Vec<(&str, usize)> = both.crates.iter().map(|c| (c.member.name.as_str(), c.changed.len())).collect();
+        assert_eq!(changed, [("shape", 1), ("inner", 0), ("shape-tests", 1)]);
     }
 
     #[test]
@@ -874,6 +885,10 @@ mod tests {
         let unknown = Change { since_cache: None, ..change(&["crates/vectorcraft-ui-egui/src/lib.rs"], &[]) };
         let why = "the build of 1 changed crate takes about 57 minutes, over the limit of 39";
         assert_eq!(plan(&unknown, &layers()).unwrap(), Plan::FullCi(why.into()));
+        let mut ws = layers();
+        ws["packages"][5]["metadata"]["craft"]["reads"] = json!(["assets/logo.png"]);
+        let reads = Change { since_cache: None, ..change(&["assets/logo.png"], &[]) };
+        assert_eq!(plan(&reads, &ws).unwrap(), Plan::FullCi(why.replace("changed ", "")));
         let long = Minutes { build: 30, tests: 21 }.over("2 changed crates");
         assert_eq!(long, "the build and the tests of 2 changed crates take about 51 minutes, over the limit of 48");
     }
@@ -1088,14 +1103,14 @@ mod tests {
         assert!(changed_files(root, "--output=x").unwrap_err().starts_with("git diff --merge-base --output=x: "));
         assert!(!root.join("x").exists());
         // The cache entry is from an older commit, so what the base changed is different in it too.
-        assert_eq!(since_cache(root), Some(vec![]));
+        assert_eq!([false, true].map(|in_job| since_cache(root, in_job)), [Some(vec![]), None]);
         std::fs::create_dir(root.join(".ci-cache-meta")).unwrap();
         let first = Command::new("git").current_dir(root).args(["rev-list", "--max-parents=0", "HEAD"]).output().unwrap();
         std::fs::write(root.join(CACHE_COMMIT), &first.stdout).unwrap();
-        assert_eq!(since_cache(root).unwrap(), ["edited", "moved", "new name", "theirs"]);
+        assert_eq!(since_cache(root, true).unwrap(), ["edited", "moved", "new name", "theirs"]);
         for unknown in ["0123456789012345678901234567890123456789\n".to_owned(), "--output=x".into(), "HEAD".repeat(99)] {
             write(CACHE_COMMIT, &unknown);
-            assert_eq!(since_cache(root), None, "{unknown}");
+            assert_eq!(since_cache(root, false), None, "{unknown}");
         }
         assert!(!root.join("x").exists());
     }

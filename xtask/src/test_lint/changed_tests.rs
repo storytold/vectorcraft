@@ -5,7 +5,8 @@
 //! brace. Where the change only takes lines out, it touches the line before them and the line after them.
 //! A test also counts when the change touches a helper that it uses: a function, a type, a constant, a
 //! macro or an `impl` in the test code of the same file that the test names, or that another such helper
-//! names. A new import, a comment and the code under test make no other test count.
+//! names. All tests of a module count when the change touches the module's own line, or a `cfg` around the
+//! tests other than `cfg(test)`. A new import, a comment and the code under test make no other test count.
 //!
 //! A test that an `#[ignore]` or a `cfg` in its own file keeps from running on this computer does not
 //! count. A test whose name a macro of the file writes is not found.
@@ -56,7 +57,10 @@ fn in_file(path: &str, src: &str, lines: Option<&BTreeSet<usize>>) -> Vec<String
         let range = file.lines.of(from)..=file.lines.of(to);
         lines.is_none_or(|lines| lines.range(range).any(|&line| has_code(line)))
     };
-    let helpers = helpers(&file);
+    let mut found = vec![];
+    declarations(&file.m, 0, file.m.len(), &mut found);
+    let (modules, others): (Vec<Helper>, Vec<Helper>) = found.into_iter().partition(|d| d.kind == "mod");
+    let helpers = helpers(&file, others);
     let mut names: HashSet<&[u8]> = helpers.iter().filter(|h| is_changed(h.from, h.to)).flat_map(Helper::names).collect();
     let uses = |names: &HashSet<&[u8]>, from: usize, to: usize| identifiers(&file.m[from..=to]).any(|word| names.contains(word));
     loop {
@@ -67,7 +71,13 @@ fn in_file(path: &str, src: &str, lines: Option<&BTreeSet<usize>>) -> Vec<String
         }
         names.extend(more);
     }
-    let counts = |t: &&TestFn| runs_here(&file, t) && (is_changed(t.attr, t.close) || uses(&names, t.attr, t.close));
+    // What decides whether the test is built, outside its function.
+    let around = |t: &TestFn| {
+        let modules = modules.iter().filter(|d| d.from <= t.fn_at && t.fn_at <= d.to).map(|d| d.header);
+        let cfgs = cfgs_at(&file.cfgs, t.fn_at).into_iter().filter(|(pred, ..)| pred.trim() != "test").map(|(_, from, to)| (from, to));
+        modules.chain(cfgs).any(|(from, to)| is_changed(from, to))
+    };
+    let counts = |t: &&TestFn| runs_here(&file, t) && (is_changed(t.attr, t.close) || uses(&names, t.attr, t.close) || around(t));
     file.tests.iter().filter(counts).map(|t| t.name.clone()).collect()
 }
 
@@ -77,7 +87,7 @@ fn runs_here(file: &File, t: &TestFn) -> bool {
     !ignored && cfgs_at(&file.cfgs, t.fn_at).iter().all(|(pred, ..)| cfg_value(pred, &HERE) != Some(false))
 }
 
-/// A declaration that tests can use.
+/// A declaration that tests can use, or a module.
 struct Helper<'a> {
     kind: &'static str,
     /// Its name, or the names in the header of an `impl`.
@@ -85,6 +95,8 @@ struct Helper<'a> {
     /// The offsets of its first and its last byte.
     from: usize,
     to: usize,
+    /// The offsets where its part between the attributes and the body starts and ends.
+    header: (usize, usize),
 }
 
 impl<'a> Helper<'a> {
@@ -93,11 +105,9 @@ impl<'a> Helper<'a> {
     }
 }
 
-/// The declarations in the test code of `file` without the tests. An `impl` has the names of the types and
-/// the traits in its header that this code declares.
-fn helpers<'a>(file: &'a File) -> Vec<Helper<'a>> {
-    let mut found = vec![];
-    declarations(&file.m, 0, file.m.len(), &mut found);
+/// Those of the declarations `found` in `file` that are in its test code, without the tests. An `impl` has
+/// the names of the types and the traits in its header that this code declares.
+fn helpers<'a>(file: &File, mut found: Vec<Helper<'a>>) -> Vec<Helper<'a>> {
     found.retain(|h| in_regions(&file.regions, h.from) && !file.tests.iter().any(|t| h.from <= t.fn_at && t.fn_at <= h.to));
     let declared: HashSet<&[u8]> = found.iter().filter(|h| h.kind != "impl").flat_map(Helper::names).collect();
     for helper in &mut found {
@@ -128,13 +138,14 @@ fn declarations<'a>(m: &'a [u8], from: usize, to: usize, out: &mut Vec<Helper<'a
         if let Some((open, close)) = body {
             declarations(m, open + 1, close, out);
         }
-        let header = &m[head..body.map_or(found.end, |(open, _)| open)];
+        let header_end = body.map_or(found.end, |(open, _)| open);
+        let header = &m[head..header_end];
         let names = match found.kind {
             "use" | "mod" | "macro" => vec![],
             "impl" => identifiers(header).collect(),
             _ => identifiers(header).find(|word| *word == found.name.as_bytes()).into_iter().collect(),
         };
-        out.push(Helper { kind: found.kind, names, from: at, to: found.end });
+        out.push(Helper { kind: found.kind, names, from: at, to: found.end, header: (head, header_end) });
         at = skip_ws(m, found.end + 1);
     }
 }
@@ -247,6 +258,29 @@ mod tests {
             assert_eq!(all(never), ["has_sides", "adds", "stays"], "{never}");
         }
         assert_eq!(all("all()"), ["has_sides", "adds", "stays", "is_for_another_system"]);
+    }
+
+    /// A change that takes out the code before a module touches the line of its `cfg(test)`, and that counts
+    /// for no test.
+    #[test]
+    fn a_change_of_a_module_or_its_cfg_counts_for_the_tests_in_it() {
+        let src = "\
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn outside() {}
+
+    #[cfg(all())]
+    mod inner {
+        #[test]
+        fn inside() {}
+    }
+}
+";
+        let of = |line: usize| in_file("crates/a/src/lib.rs", src, Some(&BTreeSet::from([line])));
+        assert_eq!([1, 2].map(of), [vec![], vec!["outside", "inside"]]);
+        assert_eq!([6, 7, 9].map(of), [["inside"]; 3]);
+        assert_eq!(of(4), ["outside"]);
     }
 
     /// The base changes a test after the branch left it, which is not the branch's change.
