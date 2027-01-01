@@ -789,7 +789,7 @@ maps in the package. The standalone glTF material contains the common metallic-r
 map where necessary. Import and export report unsupported source constructs and representation changes.
 
 An object that Rendered mode draws with its shaded faces, such as one with a mapped graphic, shows the material in
-those faces without its textures. These rules are VectorCraft's own:
+those faces without the detail of its textures. These rules are VectorCraft's own:
 
 - A face has the base color, or the solid color of its paint when the material has none, times the average color of the
   base color texture, plus the emissive color times the average color of the emission texture. The averages are taken

@@ -1287,7 +1287,7 @@ pub(super) fn encode_carrying(
 
 /// The editing copy for compatible editors in the form of `version`, with any losses reported by
 /// its writer and why its 3D effects draw their shaded faces ([`super::export::note_all_shaded_faces`]).
-/// `embed_profiles`: whether it carries the document's assigned profile. Colors are
+/// `embed_profiles`: whether it has the document's assigned profile in it. Colors are
 /// worked out in the document's own spaces, whichever document is in front.
 pub(super) fn editor_data(
     cmd: &str,
@@ -1304,7 +1304,7 @@ pub(super) fn editor_data(
     };
     let spaces = crate::cmd::colormgmt::doc_cms(doc);
     let (data, mut lost) = cms::with_active(spaces, || vectorcraft_eps::ai_private_data(doc, &options)).map_err(|e| bad(cmd, e))?;
-    super::export::note_all_shaded_faces(doc, &mut lost);
+    super::export::note_all_shaded_faces(doc, super::HeldArt::editing_copy(), &mut lost);
     Ok((data, lost))
 }
 

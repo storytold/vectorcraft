@@ -22,6 +22,7 @@ use super::super::{Result, Session, bad, check_switches, edit, is_reading_saved_
 use super::crop::{crop_of, unclipped_crop_of};
 use super::encode::{encode_native_to, with_single_artboard, writes_native};
 use super::export_names::{check_encoded_reply, check_reply};
+use super::unseen_faces::without_unseen_faces;
 use super::{
     ARTBOARD_PARAMS, Encoded, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings_and_base, merge, with_black_output,
     writable, write_encoded, write_kept_or_return,
@@ -399,14 +400,30 @@ pub(crate) enum HiddenArtwork {
     Included,
 }
 
+impl HiddenArtwork {
+    /// Does the file hold `n`, a hidden object?
+    pub(crate) fn holds(self, n: &Node) -> bool {
+        match self {
+            Self::Omitted => false,
+            Self::PdfLayers | Self::Layers => matches!(n.kind, NodeKind::Layer { .. }),
+            Self::Included => true,
+        }
+    }
+
+    /// The hidden objects that the file holds in the art of symbols, patterns and placed files. A PDF makes
+    /// layers of those of the document alone, and leaves out hidden layers elsewhere.
+    pub(crate) fn in_resources(self) -> Self {
+        if self == Self::PdfLayers { Self::Omitted } else { self }
+    }
+}
+
 /// Only the ordinary groups and layers whose artwork can appear in the file supply resource
 /// references. Other containers keep their construction inputs, including a clip or trace source.
 fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
-    let layer = matches!(node.kind, NodeKind::Layer { .. });
-    if !node.visible && hidden != HiddenArtwork::Included && !(layer && matches!(hidden, HiddenArtwork::PdfLayers | HiddenArtwork::Layers)) {
+    if !node.visible && !hidden.holds(node) {
         return None;
     }
-    if hidden == HiddenArtwork::Included || !(layer || matches!(node.kind, NodeKind::Group { .. })) {
+    if hidden == HiddenArtwork::Included || !matches!(node.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
         return Some(node.clone());
     }
     let children = node.children()?;
@@ -871,12 +888,7 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
         hidden: HiddenArtwork,
         shown: bool,
     ) -> bool {
-        let written = match hidden {
-            HiddenArtwork::Omitted => false,
-            HiddenArtwork::PdfLayers | HiddenArtwork::Layers => matches!(n.kind, NodeKind::Layer { .. }),
-            HiddenArtwork::Included => true,
-        };
-        if !(n.visible || shown || written) {
+        if !(n.visible || shown || hidden.holds(n)) {
             return false;
         }
         // Placed documents and type frames can bring in a halftone that is not looked for here. An
@@ -1038,6 +1050,11 @@ pub(crate) struct HeldArt {
     pub(crate) tiles: bool,
     /// Layers that do not print.
     pub(crate) non_printing: bool,
+    /// Objects at 0% opacity.
+    pub(crate) clear: bool,
+    /// The hidden members of compound shapes, and of groups and layers whose Pathfinder effect gives the members
+    /// other shapes. They count only where `hidden` includes them.
+    pub(crate) replaced: bool,
 }
 
 impl Default for HeldArt {
@@ -1047,9 +1064,16 @@ impl Default for HeldArt {
 }
 
 impl HeldArt {
-    /// Opacity masks, pattern tiles, non-printing layers and the objects that `hidden` says.
+    /// Opacity masks, pattern tiles, non-printing layers and the objects that `hidden` says. A file with every
+    /// hidden object holds those at 0% opacity too.
     pub(crate) fn with_hidden(hidden: HiddenArtwork) -> Self {
-        Self { hidden, masks: true, tiles: true, non_printing: true }
+        let clear = hidden == HiddenArtwork::Included;
+        Self { hidden, masks: true, tiles: true, non_printing: true, clear, replaced: false }
+    }
+
+    /// What the editing copy for other apps holds.
+    pub(super) fn editing_copy() -> Self {
+        Self { replaced: true, ..Self::with_hidden(HiddenArtwork::Included) }
     }
 
     /// The art to bake for a file that holds this.
@@ -1121,9 +1145,8 @@ fn is_plain_container(n: &Node) -> bool {
 /// reason once. `None` checks the whole document, and an empty list no art ([`Encoded::areas`]). The art of a
 /// symbol counts as each instance draws it ([`with_art_of_instances`]), and all of it for an instance that is
 /// only partly over an area. Template layers, also those in symbols and pattern tiles, give no reason, and neither
-/// do symbols and patterns that the art does not draw ([`with_drawn_definitions`]), the fills that Don't Fill Open
-/// Paths leaves out and the art of placed files. Objects at 0% opacity give one only for a file that holds every
-/// hidden object.
+/// do 3D effects that the file does not show ([`without_unseen_faces`]), symbols and patterns that the art does not
+/// draw ([`with_drawn_definitions`]), the fills that Don't Fill Open Paths leaves out and the art of placed files.
 pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt) -> Vec<String> {
     let regions = areas.unwrap_or_default();
     // Finding the art over the regions measures every object, so a document without such an effect skips it.
@@ -1164,8 +1187,7 @@ fn empty_non_printing_layers(doc: &mut Document) {
 }
 
 /// `doc` with only the symbols and patterns that its layers draw ([`drawn_definitions`]) in a file that holds
-/// `held`. What objects at 0% opacity use counts only when the file holds every hidden object, and what placed
-/// files use does not count.
+/// `held`. What objects at 0% opacity and placed files use does not count.
 fn with_drawn_definitions(mut doc: Document, held: HeldArt) -> Document {
     if doc.symbols.is_empty() && doc.patterns.is_empty() {
         return doc;
@@ -1178,14 +1200,10 @@ fn with_drawn_definitions(mut doc: Document, held: HeldArt) -> Document {
     if !held.tiles {
         art.patterns.iter_mut().for_each(|p| p.art.clear());
     }
-    if held.hidden == HiddenArtwork::Included {
-        art.edit_nodes_where(|n| n.opacity <= 0.0, |n| n.opacity = 1.0);
-    } else {
-        // `drawn_definitions` counts what the art of a symbol or a mask uses also when that art is at 0% opacity,
-        // where it draws nothing.
-        art.symbols.iter_mut().filter(|s| s.art.opacity <= 0.0).for_each(|s| s.art = Arc::new(Node::group(NodeId(0), vec![])));
-        art.edit_nodes_where(|n| n.extras().mask.as_ref().is_some_and(|m| m.art.opacity <= 0.0), |n| n.extras_mut().mask = None);
-    }
+    // `drawn_definitions` counts what the art of a symbol or a mask uses also when that art is at 0% opacity, where it
+    // draws nothing.
+    art.symbols.iter_mut().filter(|s| s.art.opacity <= 0.0).for_each(|s| s.art = Arc::new(Node::group(NodeId(0), vec![])));
+    art.edit_nodes_where(|n| n.extras().mask.as_ref().is_some_and(|m| m.art.opacity <= 0.0), |n| n.extras_mut().mask = None);
     let (mut used, _) = drawn_definitions(&art);
     // The first of a name is the one drawn.
     doc.symbols.retain(|s| used.remove(&(false, s.name.clone())));
@@ -1195,50 +1213,54 @@ fn with_drawn_definitions(mut doc: Document, held: HeldArt) -> Document {
 
 /// [`shaded_faces_warnings`] of all the art of `shown`, template layers included.
 fn shaded_faces_warnings_in(shown: &Document, held: HeldArt) -> Vec<String> {
-    use vectorcraft_doc::live::shows_hidden_members;
     use vectorcraft_render::effects::three_d_document;
 
-    let shown = with_drawn_definitions(with_art_of_instances(&shown.with_open_fills_hidden(), renders), held);
-    let counts = |n: &Node| held.hidden == HiddenArtwork::Included || n.opacity > 0.0;
-    let symbols = shown.symbols.iter().map(|s| std::slice::from_ref(&s.art));
-    let tiles = shown.patterns.iter().filter(|_| held.tiles).map(|p| p.art.as_slice());
-    let mut trees: Vec<_> = symbols.chain(tiles).collect();
-    trees.push(&shown.layers);
+    let drawn = with_art_of_instances(&shown.with_open_fills_hidden(), renders);
+    let shown = with_drawn_definitions(without_unseen_faces(&drawn, held), held);
+    // Each tree of art with whether it is the layers.
+    let mut trees: Vec<(Vec<Arc<Node>>, bool)> = shown.symbols.iter().map(|s| (vec![s.art.clone()], false)).collect();
+    trees.extend(shown.patterns.iter().filter(|_| held.tiles).map(|p| (p.art.clone(), false)));
+    trees.push((shown.layers.clone(), true));
     let (mut warnings, mut masks) = (vec![], HashSet::new());
     let mut tree = shown.clone();
-    while let Some(art) = trees.pop() {
+    while let Some((art, layers)) = trees.pop() {
         let (mut found, mut placed) = (vec![], vec![]);
-        let roots: Vec<&Node> = art.iter().map(|n| &**n).filter(|n| counts(n)).collect();
-        let mut left: Vec<(&Node, bool)> = roots.iter().map(|n| (*n, false)).collect();
-        while let Some((n, in_blend)) = left.pop() {
+        let mut left: Vec<&Node> = art.iter().map(|n| &**n).collect();
+        while let Some(n) = left.pop() {
+            if n.opacity <= 0.0 {
+                continue;
+            }
+            if !n.visible {
+                // The effects of the groups and layers around a hidden object leave it as it is.
+                let mut apart = n.clone();
+                apart.visible = true;
+                trees.push((vec![Arc::new(apart)], false));
+                continue;
+            }
             if renders(n) {
                 found.push(n);
             }
             if matches!(n.kind, NodeKind::SymbolInstance { .. }) || held.masks && n.extras().mask.is_some() {
                 placed.push(n);
             }
-            // The steps of a blend can show a member at 0% opacity.
-            let members = shows_hidden_members(n, in_blend);
-            left.extend(n.children().into_iter().flatten().map(|c| &**c).filter(|c| members || counts(c)).map(|c| (c, members)));
+            left.extend(n.children().into_iter().flatten().map(|c| &**c));
             // Objects can share a mask.
             if held.masks
                 && let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
                 && masks.insert(Arc::as_ptr(&mask.art))
             {
-                trees.push(std::slice::from_ref(&mask.art));
+                trees.push((vec![mask.art.clone()], false));
             }
         }
-        if !std::ptr::eq(art, shown.layers.as_slice())
-            && found.is_empty()
-            && !placed.into_iter().any(|n| places_rendered_members(&shown, n, held.masks))
-        {
+        if !layers && found.is_empty() && !placed.into_iter().any(|n| places_rendered_members(&shown, n, held.masks)) {
             continue;
         }
         // Ids are local to the tree. Start its lookups with an index of its own.
-        tree.layers = art.to_vec();
+        tree.layers = art.clone();
         tree.drop_lookup_cache();
         let within = three_d_document(&tree, found.iter().copied());
-        let members = roots.into_iter().filter_map(|root| members_rendered_warning_in(&within, root, held.masks));
+        let roots = art.iter().filter(|n| n.opacity > 0.0);
+        let members = roots.filter_map(|root| members_rendered_warning_in(&within, root, held.masks));
         add_each(&mut warnings, found.iter().flat_map(|n| rendered_warnings(&within, n)).chain(members));
     }
     warnings
@@ -1258,10 +1280,9 @@ pub(crate) fn note_shaded_faces(doc: &Document, areas: Option<&[craft_geom::Rect
     add_each(warnings, shaded_faces_warnings(doc, areas, held));
 }
 
-/// [`note_shaded_faces`] for a file that holds all of the art of `doc`, also its hidden objects and
-/// template layers, as an editing copy for other apps does.
-pub(super) fn note_all_shaded_faces(doc: &Document, warnings: &mut Vec<String>) {
-    let held = HeldArt::with_hidden(HiddenArtwork::Included);
+/// [`note_shaded_faces`] for a file that holds `held` of all the art of `doc`, also of its template layers, as an
+/// editing copy for other apps does ([`HeldArt::editing_copy`]).
+pub(super) fn note_all_shaded_faces(doc: &Document, held: HeldArt, warnings: &mut Vec<String>) {
     if doc.any_node(renders) {
         add_each(warnings, shaded_faces_warnings_in(&shown_art(doc, &[], held.hidden), held));
     }

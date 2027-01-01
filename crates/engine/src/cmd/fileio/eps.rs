@@ -637,7 +637,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
                     enc.warnings.push(w);
                 }
             }
-            super::export::note_all_shaded_faces(&held, &mut enc.warnings);
+            super::export::note_all_shaded_faces(&held, super::HeldArt::editing_copy(), &mut enc.warnings);
             carries_editing = true;
             Some(editing)
         } else {

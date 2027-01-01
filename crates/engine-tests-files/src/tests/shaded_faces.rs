@@ -5,8 +5,9 @@ use std::sync::Arc;
 use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
+use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
-use vectorcraft_doc::{Appearance, Effect, LayerColor, Node, NodeKind, OpacityMask, PatternDef, Symbol};
+use vectorcraft_doc::{Appearance, Document, Effect, LayerColor, Node, NodeKind, OpacityMask, PatternDef, RepeatSpec, Symbol};
 use vectorcraft_engine::cmd::print::{PreviewArtCache, preview_with_art};
 use vectorcraft_engine::cmd::rasterfx::with_png_export_warnings;
 use vectorcraft_render::effects;
@@ -283,26 +284,51 @@ fn an_export_tells_the_reasons_of_a_fill_of_a_stroke_and_of_the_group_around_the
 }
 
 /// A texture of a library material that can't be read is told in place of the reason for the faces, which leave it out.
+/// A guide and an object without a fill or stroke have no faces, so they give no reason. Neither does such an object as a
+/// clipping path.
 #[test]
 fn an_export_tells_of_a_texture_that_its_shaded_faces_leave_out() {
-    let (mut s, [first, ..]) = squares();
-    s.edit("Set Up", |d, _| {
-        let mut look = with_graphic();
-        look[0].params["material"] = json!({"maps": {"baseColor": {"key": "Missing", "linear": true}}});
-        d.node_mut(first).unwrap().appearance.effects = look;
-        Ok(())
-    })
-    .unwrap();
-    let doc = &s.doc().unwrap().doc;
-    let reason = effects::rendered_warning(doc, doc.node(first).unwrap()).unwrap();
-    for (command, params) in [
-        ("document.export", json!({"format": "svg"})),
-        ("document.export", json!({"format": "png", "artboard": 0})),
-        ("document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false})),
-        ("file.print", json!({"format": "pdf"})),
+    for (case, paints, is_guide, clip, want) in [
+        ("a square", true, false, false, 1),
+        ("a square without a fill or stroke", false, false, false, 0),
+        ("a clipping path without a fill or stroke", false, false, true, 0),
+        ("a guide", true, true, false, 0),
     ] {
-        let reply = s.execute(command, &params).unwrap();
-        assert_eq!((told(&reply, &reason), reasons(&reply)), (1, [0, 0]), "{command} {params}");
+        let (mut s, [first, second, _]) = squares();
+        s.edit("Set Up", |d, _| {
+            let mut look = with_graphic();
+            look[0].params["material"] = json!({"maps": {"baseColor": {"key": "Missing", "linear": true}}});
+            d.node_mut(first).unwrap().appearance.effects = look;
+            // The clipping path shows the other square, which is moved to the same place.
+            d.node_mut(second).unwrap().transform(Affine::translate((-90.0, 0.0)), false);
+            Ok(())
+        })
+        .unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let reason = effects::rendered_warning(doc, doc.node(first).unwrap()).unwrap();
+        s.edit("Set Up", |d, _| {
+            let n = d.node_mut(first).unwrap();
+            if !paints {
+                n.appearance.items.clear();
+            }
+            if let NodeKind::Path { guide, .. } = &mut n.kind {
+                *guide = is_guide;
+            }
+            n.set_clipping_path(clip);
+            let group = d.alloc_id();
+            d.wrap(&[first, second], |children| Node::new(group, NodeKind::Group { children, clip })).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        for (command, params) in [
+            ("document.export", json!({"format": "svg"})),
+            ("document.export", json!({"format": "png", "artboard": 0})),
+            ("document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false})),
+            ("file.print", json!({"format": "pdf"})),
+        ] {
+            let reply = s.execute(command, &params).unwrap();
+            assert_eq!((told(&reply, &reason), reasons(&reply)), (want, [0, 0]), "{case}, {command} {params}");
+        }
     }
 }
 
@@ -515,7 +541,7 @@ fn an_export_tells_when_a_group_inside_resource_art_reshapes_faces() {
     }
 }
 
-/// An Offset Path on a group or layer reaches the 3D faces in the art of a plain symbol instance.
+/// An Offset Path on a group or layer reshapes the 3D faces in the art of a plain symbol instance.
 #[test]
 fn an_export_tells_when_an_offset_around_a_symbol_instance_reshapes_faces() {
     for container in ["group", "layer"] {
@@ -656,6 +682,48 @@ fn an_export_tells_of_the_shaded_faces_of_the_hidden_objects_it_keeps() {
     }
 }
 
+/// The Offset Path of a group reshapes the faces of an object in it, also in a hidden group or layer that a file keeps. A
+/// hidden object that the file keeps in a group that is shown has its image there, because the effects of the group do not
+/// apply to it. A PDF with layers and a DXF keep hidden layers only.
+#[test]
+fn an_export_tells_when_a_hidden_group_or_layer_that_it_keeps_reshapes_faces() {
+    let (mut s, [object, ..]) = squares();
+    let [group, layer] = s
+        .edit("Set Up", |d, _| {
+            let (layer, group) = (d.layers[0].id, d.alloc_id());
+            d.node_mut(object).unwrap().appearance.effects = image();
+            d.wrap(&[object], |art| Node::group(group, art)).unwrap();
+            d.node_mut(group).unwrap().appearance.effects = vec![offset()];
+            Ok([group, layer])
+        })
+        .unwrap();
+    s.execute("layer.new", &json!({})).unwrap();
+    super::rect(&mut s, 50.0, 20.0, 20.0, 20.0);
+    // Each row has the counts with nothing, the object, the group and the layer hidden.
+    let exports = [
+        ("document.export", json!({"format": "svg"}), [1, 0, 0, 0]),
+        ("document.export", json!({"format": "svg", "hiddenLayers": true}), [1, 0, 1, 1]),
+        ("document.export", json!({"format": "ai"}), [1, 0, 1, 1]),
+        ("document.export", json!({"format": "ai", "aiVersion": "7", "hiddenObjects": "layer"}), [1, 0, 1, 1]),
+        ("document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false, "createLayers": true}), [1, 0, 0, 1]),
+        ("document.export", json!({"format": "dxf"}), [1, 0, 0, 1]),
+    ];
+    let parts = [("nothing", None), ("the object", Some(object)), ("the group", Some(group)), ("the layer", Some(layer))];
+    for (i, (part, hidden)) in parts.into_iter().enumerate() {
+        s.edit("Set Up", |d, _| {
+            for id in [object, group, layer] {
+                d.node_mut(id).unwrap().visible = hidden != Some(id);
+            }
+            Ok(())
+        })
+        .unwrap();
+        for (command, params, want) in &exports {
+            let got = reasons(&s.execute(command, params).unwrap());
+            assert_eq!(got, [0, want[i]], "{command} {params}, hidden: {part}");
+        }
+    }
+}
+
 /// A PSD with layers can hold the pixels of a hidden layer. Then it tells of the objects that the layer has on the
 /// artboard.
 #[test]
@@ -680,42 +748,56 @@ fn a_psd_tells_of_the_shaded_faces_on_the_hidden_layers_it_keeps() {
 }
 
 /// An object at 0% opacity, or in a group or a layer at 0%, draws nothing and gives no reason. A file that holds every
-/// hidden object gives one for it too, and so does a PSD with layers for a layer at 0%, which has its pixels there.
+/// hidden object gives one for it too, and so does a PSD with layers for a layer at 0%, which has its pixels there. A file
+/// of version 7 has no objects at 0%. All of this goes for a mapped graphic and for the Offset Path of the group around an
+/// object or around a symbol instance that shows it.
 #[test]
 fn an_export_tells_of_the_shaded_faces_at_0_opacity_only_where_it_holds_them() {
-    let (mut s, [object, ..]) = squares();
-    let [group, layer] = s
-        .edit("Set Up", |d, _| {
-            let layer = d.layers[0].id;
-            let mut art = d.remove(object).unwrap();
-            Arc::make_mut(&mut art).appearance.effects = with_graphic();
-            let group = d.alloc_id();
-            d.insert(Some(layer), 0, Node::group(group, vec![art])).unwrap();
-            Ok([group, layer])
-        })
-        .unwrap();
-    // Each row has the counts with nothing, the object, the group and the layer at 0%.
+    // Each row has the counts with nothing, the object or its instance, the group and the layer at 0%.
     let exports = [
         (json!({"format": "svg"}), [1, 0, 0, 0]),
         (json!({"format": "png", "artboard": 0}), [1, 0, 0, 0]),
         (json!({"format": "ai", "editingData": false}), [1, 0, 0, 0]),
+        (json!({"format": "ai", "aiVersion": "7"}), [1, 0, 0, 0]),
         (json!({"format": "psd", "layers": false}), [1, 0, 0, 0]),
         (json!({"format": "psd"}), [1, 0, 0, 1]),
         (json!({"format": "svg", "hiddenLayers": true}), [1, 1, 1, 1]),
         (json!({"format": "ai"}), [1, 1, 1, 1]),
     ];
-    let parts = [("nothing", None), ("the object", Some(object)), ("the group", Some(group)), ("the layer", Some(layer))];
-    for (i, (part, clear)) in parts.into_iter().enumerate() {
-        s.edit("Set Up", |d, _| {
-            for id in [object, group, layer] {
-                d.node_mut(id).unwrap().opacity = if clear == Some(id) { 0.0 } else { 1.0 };
+    for (case, reshapes, in_symbol) in
+        [("a mapped graphic", false, false), ("an Offset Path around the object", true, false), ("an Offset Path around the instance", true, true)]
+    {
+        let (mut s, [first, ..]) = squares();
+        let [object, group, layer] = s
+            .edit("Set Up", |d, _| {
+                let (layer, group) = (d.layers[0].id, d.alloc_id());
+                let mut art = d.remove(first).unwrap();
+                Arc::make_mut(&mut art).appearance.effects = if reshapes { image() } else { with_graphic() };
+                if in_symbol {
+                    d.symbols.push(Symbol { name: "Raised Square".into(), art, dynamic: false });
+                    art = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Raised Square".into(), xf: Affine::IDENTITY }));
+                }
+                let object = art.id;
+                let mut around = Node::group(group, vec![art]);
+                around.appearance.effects = reshapes.then(offset).into_iter().collect();
+                d.insert(Some(layer), 0, around).unwrap();
+                Ok([object, group, layer])
+            })
+            .unwrap();
+        let parts = [("nothing", None), ("the object", Some(object)), ("the group", Some(group)), ("the layer", Some(layer))];
+        for (i, (part, clear)) in parts.into_iter().enumerate() {
+            s.edit("Set Up", |d, _| {
+                for id in [object, group, layer] {
+                    d.node_mut(id).unwrap().opacity = if clear == Some(id) { 0.0 } else { 1.0 };
+                }
+                Ok(())
+            })
+            .unwrap();
+            for (params, want) in &exports {
+                let want = if reshapes { [0, want[i]] } else { [want[i], 0] };
+                let got = reasons(&s.execute("document.export", params).unwrap());
+                assert_eq!(got, want, "{case}, {params}, at 0%: {part}");
             }
-            Ok(())
-        })
-        .unwrap();
-        for (params, want) in &exports {
-            let got = reasons(&s.execute("document.export", params).unwrap());
-            assert_eq!(got, [want[i], 0], "{params}, at 0%: {part}");
         }
     }
 }
@@ -768,7 +850,8 @@ fn an_export_tells_of_the_shaded_faces_in_symbols_as_their_opacities_show_them()
 }
 
 /// An object in an opacity mask gives no reason when it or the art of the mask is at 0% opacity, also when a symbol has
-/// the object. An editing copy holds the object in each case.
+/// the object. An editing copy holds the object in each case. A file of version 7 has no opacity masks, so it gives no
+/// reason in any case.
 #[test]
 fn an_export_does_not_tell_of_the_shaded_faces_at_0_opacity_in_a_mask() {
     for (case, root, member, want) in [("nothing", 1.0, 1.0, 1), ("the art of the mask", 0.0, 1.0, 0), ("the object in it", 1.0, 0.0, 0)] {
@@ -791,7 +874,7 @@ fn an_export_does_not_tell_of_the_shaded_faces_at_0_opacity_in_a_mask() {
                 Ok(())
             })
             .unwrap();
-            for (params, want) in [(json!({"format": "svg"}), want), (json!({"format": "ai"}), 1)] {
+            for (params, want) in [(json!({"format": "svg"}), want), (json!({"format": "ai"}), 1), (json!({"format": "ai", "aiVersion": "7"}), 0)] {
                 let got = reasons(&s.execute("document.export", &params).unwrap());
                 assert_eq!(got, [want, 0], "{params}, at 0%: {case}, in a symbol: {in_symbol}");
             }
@@ -799,17 +882,17 @@ fn an_export_does_not_tell_of_the_shaded_faces_at_0_opacity_in_a_mask() {
     }
 }
 
-/// The steps of a blend can show a key that is at 0% opacity, so the key gives its reason. The same object in a group
-/// gives none.
+/// The steps of a blend can show a key that is hidden or at 0% opacity, so the key gives its reason. The same object in a
+/// group gives none.
 #[test]
-fn an_export_tells_of_the_shaded_faces_of_the_key_of_a_blend_at_0_opacity() {
-    for (blends, want) in [(true, 1), (false, 0)] {
+fn an_export_tells_of_the_shaded_faces_of_the_key_of_a_blend_that_is_hidden_or_at_0_opacity() {
+    for (blends, hidden, want) in [(true, false, 1), (true, true, 1), (false, false, 0), (false, true, 0)] {
         let (mut s, [first, second, _]) = squares();
         s.edit("Set Up", |d, _| {
             let mut keys = [first, second].map(|id| d.remove(id).unwrap());
             let key = Arc::make_mut(&mut keys[0]);
             key.appearance.effects = with_graphic();
-            key.opacity = 0.0;
+            (key.visible, key.opacity) = if hidden { (false, 1.0) } else { (true, 0.0) };
             let (id, children) = (d.alloc_id(), Vec::from(keys));
             let both = if blends { Node::new(id, NodeKind::Blend { children, spec: Box::default() }) } else { Node::group(id, children) };
             d.insert(Some(d.layers[0].id), 0, both).unwrap();
@@ -817,7 +900,102 @@ fn an_export_tells_of_the_shaded_faces_of_the_key_of_a_blend_at_0_opacity() {
         })
         .unwrap();
         for params in [json!({"format": "svg"}), json!({"format": "png", "artboard": 0})] {
-            assert_eq!(reasons(&s.execute("document.export", &params).unwrap()), [want, 0], "{params}, in a blend: {blends}");
+            let got = reasons(&s.execute("document.export", &params).unwrap());
+            assert_eq!(got, [want, 0], "{params}, in a blend: {blends}, hidden: {hidden}");
+        }
+    }
+}
+
+/// `n` with a 3D effect whose mapped graphic keeps it from being drawn as an image. `part` says where the effect is: on the
+/// object itself, on its fill, in the tile of its pattern or in the symbol of the instance that takes its place.
+fn raised(d: &mut Document, mut n: Node, part: &str) -> Node {
+    n.appearance = Appearance::default_art().into();
+    match part {
+        "itself" => n.appearance.effects = with_graphic(),
+        "its fill" => *n.appearance.items[0].effects_mut() = with_graphic(),
+        _ => {
+            let mut art = n.clone();
+            art.id = d.alloc_id();
+            art.appearance.effects = with_graphic();
+            if part == "its tile" {
+                d.patterns.push(PatternDef::new("Tile", vec![Arc::new(art)]));
+                n.appearance.set_fill(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+            } else {
+                d.symbols.push(Symbol { name: "Raised Square".into(), art: Arc::new(art), dynamic: false });
+                n = Node::new(n.id, NodeKind::SymbolInstance { symbol: "Raised Square".into(), xf: Affine::IDENTITY });
+            }
+        }
+    }
+    n
+}
+
+/// The object `around` that holds `children`.
+fn container(id: NodeId, around: &str, children: Vec<Arc<Node>>) -> Node {
+    let mut n = match around {
+        "repeat" => Node::new(id, NodeKind::Repeat(RepeatSpec::grid(children, 10.0, 10.0))),
+        "envelope" => {
+            let arc = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+            let (kind, options) = (Box::new(arc), EnvelopeOptions::NEW);
+            Node::new(id, NodeKind::Envelope { content: children, kind, fidelity: 50.0, editing: false, options, frame: Box::default() })
+        }
+        "compound path" => Node::new(id, NodeKind::Compound { children, rule: Default::default() }),
+        _ => Node::group(id, children),
+    };
+    match around {
+        "3D group" => n.appearance.effects = image(),
+        "Pathfinder group" => n.appearance.effects = vec![Effect { id: "pathfinder.add".into(), params: json!({}), visible: true }],
+        "compound path" | "compound shape" | "filled group" => n.appearance = Appearance::default_art().into(),
+        _ => {}
+    }
+    n.extras_mut().compound_shape = around == "compound shape";
+    n
+}
+
+/// An object gives no reason where the object around it does not draw its faces. A compound path and a compound shape draw
+/// one area, a 3D effect on a group makes faces of its own from the members, and a Pathfinder effect keeps only the 3D
+/// effects of their fills and strokes. A repeat and an envelope do not draw a hidden member. An editing copy and a file of
+/// version 7 hold the hidden members of compound shapes and of groups with a Pathfinder effect.
+#[test]
+fn an_export_does_not_tell_of_shaded_faces_that_the_object_around_them_does_not_draw() {
+    let exports = [
+        json!({"format": "svg"}),
+        json!({"format": "png", "artboard": 0}),
+        json!({"format": "svg", "hiddenLayers": true}),
+        json!({"format": "ai"}),
+        json!({"format": "ai", "aiVersion": "7", "hiddenObjects": "layer"}),
+    ];
+    // Each row has the object around the member, whether the member is hidden, its part with the 3D effect and the counts.
+    for (around, hidden, part, want) in [
+        ("repeat", false, "itself", [1, 1, 1, 1, 1]),
+        ("repeat", true, "itself", [0, 0, 0, 0, 0]),
+        ("repeat", true, "its tile", [0, 0, 0, 0, 0]),
+        ("envelope", true, "itself", [0, 0, 0, 0, 0]),
+        ("compound path", false, "itself", [0, 0, 0, 0, 0]),
+        ("compound path", false, "its tile", [0, 0, 0, 0, 0]),
+        ("compound shape", false, "itself", [0, 0, 0, 0, 0]),
+        ("compound shape", true, "itself", [0, 0, 0, 1, 1]),
+        ("3D group", false, "itself", [0, 0, 0, 0, 0]),
+        ("3D group", false, "its symbol", [0, 0, 0, 0, 0]),
+        ("3D group", true, "itself", [0, 0, 0, 0, 0]),
+        ("Pathfinder group", false, "itself", [0, 0, 0, 0, 0]),
+        ("Pathfinder group", true, "itself", [0, 0, 0, 1, 1]),
+        ("Pathfinder group", false, "its fill", [1, 1, 1, 1, 1]),
+        ("filled group", false, "itself", [1, 1, 1, 1, 1]),
+    ] {
+        let (mut s, [first, second, _]) = squares();
+        s.edit("Set Up", |d, _| {
+            let plain = d.remove(first).unwrap();
+            let member = Arc::unwrap_or_clone(d.remove(second).unwrap());
+            let mut member = raised(d, member, part);
+            member.visible = !hidden;
+            let both = container(d.alloc_id(), around, vec![plain, Arc::new(member)]);
+            d.insert(Some(d.layers[0].id), 0, both).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        for (params, want) in exports.iter().zip(want) {
+            let got = reasons(&s.execute("document.export", params).unwrap());
+            assert_eq!(got, [want, 0], "{around}, hidden: {hidden}, {part}, {params}");
         }
     }
 }

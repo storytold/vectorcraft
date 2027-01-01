@@ -356,7 +356,9 @@ fn note_written_faces(source: &Document, hidden: HiddenObjects, omitted: &[NodeI
     for id in omitted {
         let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
     }
-    super::export::note_all_shaded_faces(&in_one_document(written_art(d, hidden, false)), warnings);
+    // The writer leaves out opacity masks and the objects at 0% opacity.
+    let held = super::HeldArt { masks: false, clear: false, ..super::HeldArt::editing_copy() };
+    super::export::note_all_shaded_faces(&in_one_document(written_art(d, hidden, false)), held, warnings);
 }
 
 /// Whether an effect that expanding the appearances of `d` left incomplete is in the art that its file

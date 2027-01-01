@@ -13621,25 +13621,35 @@ image and checks each member's surface fill or stroke; a visible member's surfac
 included, or in a blending mode other than Normal draws the shaded faces. Revolve on a fill or stroke draws that
 fill's or stroke's surface as an image under the effects after it. The status bar and
 the command result's `warning` field report when the shaded faces are drawn instead. When a texture of a library
-material can't be read, the warning tells of the texture. Each reason is also one warning of an export or a `file.print`
-job that holds such faces, those in symbols, pattern tiles and opacity masks included, and of `print.preview`,
-`document.exportForWeb.preview`, `document.exportForWeb.saveColorTable` and `webExport.optimizeToFileSize`. An object in a
-symbol counts with
-the paints, the opacity and the size that an instance gives it, and a symbol or a pattern that no object shows gives no
-reason. The editing copy of a `.ai` or
-`.eps` file holds those of hidden objects, of objects on template layers and of objects off the artboards too. An object
-that is at 0% opacity, or is in a group, a layer or a symbol instance at 0%, draws nothing and gives no reason, except in
-a file that holds every hidden object, such as that editing copy or an SVG with `hiddenLayers`. The objects of a blend
-count at 0% too, since its steps can show them. A PSD file
-with `hiddenLayers` holds those of the hidden layers and objects that it has as layers. A PSD with layers also has the
-pixels of a layer at 0% opacity, so the objects on that layer count. A PDF without `includeNonPrinting`
-and `createLayers`, and an HP-GL plot, do not count the objects on layers that do not print. Those in symbols and pattern
-tiles do count when an object in the file has a raster effect, whose image can show them. A print job that does not print as
-a bitmap counts the objects within 1 pt of the area that a page prints. A native
-file, which keeps the effect, and a text file, which holds no art, give none. A `render` that is not an
-object, another key, another value, and `render` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic)
-are refused before the document changes. In wireframe mode the graphics' art is not checked against the graphics
-limits, so art too complex for the shaded surface does not refuse the wireframe. See
+material can't be read, the warning tells of the texture.
+
+Each reason is also one warning of an export or a `file.print` job that holds such faces, those in symbols, pattern
+tiles and opacity masks included, and of `print.preview`, `document.exportForWeb.preview`,
+`document.exportForWeb.saveColorTable` and `webExport.optimizeToFileSize`. An object in a symbol counts with the paints,
+the opacity and the size that an instance gives it, and a symbol or a pattern that no object shows gives no reason. An
+object gives no reason where the object around it does not draw its faces: in a compound path or a compound shape, in a
+group, a layer or a symbol instance with a 3D effect of its own, and in a group or a layer whose Pathfinder effect gives
+the members other shapes. Under such a Pathfinder effect, the 3D effects on the fills and strokes of the members still
+count. A guide and an object without a fill or a stroke have no faces, so they give no warning of a texture either.
+
+The editing copy of a `.ai` or `.eps` file holds the faces of hidden objects, of objects on template layers and of
+objects off the artboards too. The effects of the groups and layers around a hidden object do not apply to it, so they
+give no reason for it. The hidden members of a compound shape, and of a group or a layer whose Pathfinder effect gives
+the members other shapes, are only in that editing copy and in a `.ai` file of version 7. Those of a repeat, of an
+envelope, of an Intertwine group and of a group or a layer with a 3D effect are in no file. An object that is at 0%
+opacity, or is in a group, a layer or a symbol instance at 0%, draws nothing and gives no reason, except in a file that
+holds every hidden object, such as that editing copy or an SVG with `hiddenLayers`. A `.ai` file of version 7 has no
+objects at 0% opacity and no opacity masks, so those give no reason there. The objects of a blend count when they are
+hidden or at 0% too, since its steps can show them. A PSD file with `hiddenLayers` holds the faces of the hidden layers
+and objects that it has as layers. A PSD with layers also has the pixels of a layer at 0% opacity, so the objects on that
+layer count. A PDF without `includeNonPrinting` and `createLayers`, and an HP-GL plot, do not count the objects on layers
+that do not print. Those in symbols and pattern tiles do count when an object in the file has a raster effect, whose
+image can show them. A print job that does not print as a bitmap counts the objects within 1 pt of the area that a page
+prints. A native file, which keeps the effect, and a text file, which holds no art, give no reason.
+
+A `render` that is not an object, another key, another value, and `render` on Extrude & Bevel (Classic), Revolve
+(Classic) or Rotate (Classic) are refused before the document changes. In wireframe mode the graphics' art is not checked
+against the graphics limits, so art too complex for the shaded surface does not refuse the wireframe. See
 [three-d.md](three-d.md#3d-and-materials-panel).
 
 ```json

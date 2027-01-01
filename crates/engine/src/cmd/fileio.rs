@@ -86,6 +86,7 @@ mod screens_last;
 mod svg;
 mod text;
 mod tiffread;
+mod unseen_faces;
 pub use vectorcraft_zip as zip;
 
 use serde_json::{Value, json};

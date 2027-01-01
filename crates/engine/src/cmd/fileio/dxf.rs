@@ -321,7 +321,7 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, dwg
     // Hidden layers are written, switched off, also those in symbols.
     let mut enc = Encoded {
         areas,
-        held: super::HeldArt { hidden: super::HiddenArtwork::Layers, masks: false, tiles: false, non_printing: true },
+        held: super::HeldArt { masks: false, tiles: false, ..super::HeldArt::with_hidden(super::HiddenArtwork::Layers) },
         ..Encoded::default()
     };
     let mut left_out = vectorcraft_cad::dwg::Unwritten::new();
