@@ -16866,6 +16866,28 @@ fn a_placed_pdfs_objects_count_toward_the_objects_read() {
     assert_eq!(more, fewer + 1, "in a symbol");
 }
 
+/// The web link that a placed PDF has on its square is not art: the square comes in without a URL.
+#[test]
+fn a_placed_pdf_comes_in_without_its_web_links() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let entries = "/Annots [<< /Subtype /Link /Rect [1 2 5 8] /A << /S /URI /URI (https://example.com/page) >> >>]".to_string();
+    let linked = pdf(&[PdfPage { entries, ..PdfPage::new(10.0, 10.0, "1 0 0 rg 1 2 4 6 re f") }], None);
+    // The URL of each path, if it has one.
+    let urls = |doc: &Document| {
+        let mut found = vec![];
+        doc.walk(|n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                found.push(n.url().map(String::from));
+            }
+        });
+        found
+    };
+    assert_eq!(urls(&vectorcraft_pdf::import(&linked).unwrap()), [Some("https://example.com/page".to_string())], "the PDF alone");
+    let placed = read_ok(&layer(&placed_pdf(&linked, 0.0, 50.0)));
+    assert!(placed.warnings.is_empty(), "{:?}", placed.warnings);
+    assert_eq!(urls(&placed.doc), [None], "on a layer");
+}
+
 /// The content of a placed PDF in a symbol's art stays in the symbol, under ids of the document and
 /// with its images, and the symbol's instances stay live. Its box is in the canvas's space turned y
 /// up about art space's origin, which the template box puts at canvas (8091, 8242): 11..15 moved by

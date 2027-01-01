@@ -167,12 +167,14 @@ fn a_link_on_a_line_of_type_is_kept_and_so_is_one_on_a_part_of_it() {
     let word = Rect::new(whole.x0, whole.y0, whole.x0 + whole.width() / 3.0, whole.y1);
 
     let (site, page) = (address("site"), address("page"));
-    // A link can be taller than the type measures here.
+    // A link can be taller than the type measures here, and the same link can be there twice.
     for area in [*whole, whole.inflate(0.0, 0.2 * whole.height())] {
-        let on_line = import(&line(&[(site.as_str(), area)])).unwrap();
-        assert_eq!(kinds(&on_line), [(false, site.clone())]);
-        assert!(matches!(with_urls(&on_line)[0].kind, NodeKind::Text(_)));
-        check_moved_links(on_line, 200.0);
+        for count in [1, 2] {
+            let on_line = import(&line(&vec![(site.as_str(), area); count])).unwrap();
+            assert_eq!(kinds(&on_line), [(false, site.clone())], "{count} over {area:?}");
+            assert!(matches!(with_urls(&on_line)[0].kind, NodeKind::Text(_)));
+            check_moved_links(on_line, 200.0);
+        }
     }
 
     let on_word = import(&line(&[(page.as_str(), word)])).unwrap();
@@ -311,8 +313,8 @@ fn a_link_covers_its_quadrilaterals() {
     }
 }
 
-/// Of links over one another the top one opens, so its rectangle stays over the others. A link that repeats the
-/// one under it is left out.
+/// Of links over one another the top one opens, so its rectangle stays over the others. Links that repeat one under
+/// them are left out, also where they overlap each other.
 #[test]
 fn links_over_other_links_stay_on_top() {
     let annotations = [
@@ -320,6 +322,7 @@ fn links_over_other_links_stay_on_top() {
         link(OVER_RED, "top", ""),
         link([10.0, 10.0, 90.0, 40.0], "wide", ""),
         link([20.0, 15.0, 50.0, 35.0], "wide", ""),
+        link([40.0, 15.0, 70.0, 35.0], "wide", ""),
         link([60.0, 15.0, 80.0, 35.0], "small", ""),
     ];
     let d = open(squares(&annotations.concat()));
@@ -382,6 +385,58 @@ fn links_keep_their_areas_when_an_object_would_cover_too_much() {
             assert_boxes(&d, &areas, "linked objects and rectangles");
         }
     }
+}
+
+/// A link that repeats one under it is left out where its address still opens on most of its area without it. The
+/// objects of other links can cover more than those links, and the object of the lower link can be smaller than it.
+#[test]
+fn a_repeated_link_stays_where_objects_would_change_what_opens() {
+    // Two squares lie over a red panel, a blue one at its right edge and a green one above that. The links of the
+    // squares leave out the 3.5 pt at the left of the blue one and at the bottom of the green one.
+    let content = "1 0 0 rg 20 20 120 60 re f 0 0 1 rg 136.5 40 16 16 re f 0 1 0 rg 122.5 52.5 16 16 re f";
+    let panel = link([20.0, 20.0, 140.0, 80.0], "panel", "");
+    let (edge, upper) = (link([140.0, 40.0, 152.5, 56.0], "edge", ""), link([122.5, 56.0, 138.5, 68.5], "upper", ""));
+    let red = ("panel", Rect::new(20.0, 20.0, 140.0, 80.0));
+    let (at_edge, above) = (("edge", Rect::new(136.5, 44.0, 152.5, 60.0)), ("upper", Rect::new(122.5, 31.5, 138.5, 47.5)));
+    // The blue square covers more than half of the narrow link. Each of the two covers a fifth of the wide one.
+    let (narrow, wide) = (link([134.0, 40.0, 140.0, 56.0], "panel", ""), link([122.5, 40.0, 140.0, 56.0], "panel", ""));
+    let narrow_area = ("panel", Rect::new(134.0, 44.0, 140.0, 60.0));
+    for (what, annotations, objects, rectangle) in [
+        ("narrow, last", vec![&panel, &edge, &narrow], vec![red, at_edge], Some(narrow_area)),
+        ("narrow, over the panel", vec![&edge, &panel, &narrow], vec![red, at_edge], Some(narrow_area)),
+        ("narrow, under the edge", vec![&panel, &narrow, &edge], vec![red], Some(("edge", Rect::new(140.0, 44.0, 152.5, 60.0)))),
+        ("wide, last", vec![&panel, &edge, &wide], vec![red, at_edge], None),
+        ("wide, under the edge", vec![&panel, &wide, &edge], vec![red, at_edge], None),
+        ("wide, over the edge twice", vec![&panel, &edge, &edge, &wide], vec![red, at_edge], None),
+        (
+            "wide, over both squares",
+            vec![&panel, &edge, &upper, &wide],
+            vec![red, at_edge, above],
+            Some(("panel", Rect::new(122.5, 44.0, 140.0, 60.0))),
+        ),
+    ] {
+        let entries = format!("/Annots [{}]", annotations.into_iter().map(String::as_str).collect::<String>());
+        let d = open(PdfPage { entries, ..PdfPage::new(200.0, 100.0, content) });
+        let objects = objects.into_iter().map(|(name, area)| ((false, address(name)), area));
+        let (expected, areas): (Vec<_>, Vec<_>) = objects.chain(rectangle.map(|(name, area)| ((true, address(name)), area))).unzip();
+        assert_eq!(kinds(&d), expected, "{what}");
+        assert_boxes(&d, &areas, what);
+    }
+
+    // The link of the red square reaches 3.5 pt past it, where most of the other link is.
+    let d = open(squares(&[link([20.0, 50.0, 63.5, 80.0], "red", ""), link([59.0, 50.0, 63.5, 80.0], "red", "")].concat()));
+    assert_eq!(kinds(&d), [(false, address("red")), (true, address("red"))]);
+    assert_boxes(&d, &[Rect::new(20.0, 20.0, 60.0, 50.0), Rect::new(59.0, 20.0, 63.5, 50.0)], "past the red square");
+}
+
+/// A link that repeats another one can stick out of it by less than two edges in the same place are apart. Links that
+/// each stick out of the one before do not add up: the last one of these is too far from the first.
+#[test]
+fn links_that_each_stick_out_a_little_do_not_add_up() {
+    let areas = [[10.0, 10.0, 60.0, 30.0], [10.09, 10.0, 60.09, 30.0], [10.18, 10.0, 60.18, 30.0]];
+    let d = open(squares(&areas.map(|area| link(area, "area", "")).concat()));
+    assert_eq!(kinds(&d), [(true, address("area")), (true, address("area"))]);
+    assert_boxes(&d, &[Rect::new(10.0, 70.0, 60.0, 90.0), Rect::new(10.18, 70.0, 60.18, 90.0)], "the first link and the last");
 }
 
 /// `bytes` as a PDF string in hexadecimal.
@@ -497,14 +552,28 @@ fn rectangles_of_links_have_a_layer_in_a_file_with_layers() {
     }
 }
 
-/// With [`ImportOptions::links`] off, the areas that cover no object are only in the report. They go on a
-/// document made of the import where its artboards are, above the layers it has.
+/// With [`ImportOptions::links`] off, the links are only in the report. On the document of the import, they go to its
+/// objects as they do with the option on.
+#[test]
+fn links_left_in_the_report_go_to_the_objects_of_its_document() {
+    let pdf = pdf_with(&[squares(&[link(OVER_RED, "red", ""), link([10.0, 10.0, 60.0, 30.0], "area", "")].concat())], &[], None);
+    let mut report = import_with_report(&pdf, &ImportOptions { links: false, ..Default::default() }).unwrap();
+    assert!(with_urls(&report.document).is_empty(), "no object has the URL of a link yet");
+
+    report.links.add_to(&mut report.document);
+    for d in [report.document, import(&pdf).unwrap()] {
+        assert_eq!(kinds(&d), [(false, address("red")), (true, address("area"))]);
+        assert_boxes(&d, &[Rect::new(20.0, 20.0, 60.0, 50.0), Rect::new(10.0, 70.0, 60.0, 90.0)], "the red square and the area");
+    }
+}
+
+/// On a document made of the import, a link whose object is not there gets a rectangle too. The rectangles are where
+/// the artboards are, above the layers of the document.
 #[test]
 fn link_areas_follow_the_artboards_of_the_document_they_go_on() {
     let page = |name: &str| squares(&[link(OVER_RED, "red", ""), link([10.0, 10.0, 60.0, 30.0], name, "")].concat());
     let pdf = pdf_with(&[page("first"), page("second")], &[], None);
     let report = import_with_report(&pdf, &ImportOptions { links: false, ..Default::default() }).unwrap();
-    assert_eq!(kinds(&report.document), vec![(false, address("red")); 2]);
 
     let mut other = report.document;
     let art = other.reid(&Node::layer(NodeId(0), "Art", LayerColor::Preset(0)));
@@ -512,8 +581,33 @@ fn link_areas_follow_the_artboards_of_the_document_they_go_on() {
     other.artboards[0].rect = Rect::new(0.0, 500.0, 200.0, 600.0);
     other.artboards[1].rect = Rect::new(900.0, 0.0, 1100.0, 100.0);
     report.links.add_to(&mut other);
-    assert_eq!(kinds(&other), [(true, address("first")), (true, address("second"))]);
-    assert_boxes(&other, &[Rect::new(10.0, 570.0, 60.0, 590.0), Rect::new(910.0, 70.0, 960.0, 90.0)], "on the artboards");
+    assert_eq!(kinds(&other), ["red", "red", "first", "second"].map(|name| (true, address(name))));
+    let (red, areas) = (
+        [Rect::new(20.0, 520.0, 60.0, 550.0), Rect::new(920.0, 20.0, 960.0, 50.0)],
+        [Rect::new(10.0, 570.0, 60.0, 590.0), Rect::new(910.0, 70.0, 960.0, 90.0)],
+    );
+    assert_boxes(&other, &[red, areas].concat(), "on the artboards");
     let names: Vec<&str> = other.layers.iter().filter_map(|l| l.name.as_deref()).collect();
     assert_eq!(names, ["Art", LINKS_LAYER]);
+}
+
+/// Where the document does not have the object of a link, the links above it on the page get rectangles too, as its
+/// own rectangle would cover their objects. The links of another page go to their objects.
+#[test]
+fn links_stay_above_one_whose_object_is_not_there() {
+    let annotations = [link([20.0, 20.0, 140.0, 80.0], "panel", ""), link([60.0, 40.0, 100.0, 60.0], "icon", "")].concat();
+    let content = "1 0 0 rg 20 20 120 60 re f 0 0 1 rg 60 40 40 20 re f";
+    let page = || PdfPage { entries: format!("/Annots [{annotations}]"), ..PdfPage::new(200.0, 100.0, content) };
+    let pdf = pdf_with(&[page(), page()], &[], None);
+    let report = import_with_report(&pdf, &ImportOptions { links: false, ..Default::default() }).unwrap();
+
+    let mut d = report.document;
+    // The panel of the first page.
+    Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().remove(0);
+    report.links.add_to(&mut d);
+    let both = |rectangles: bool| ["panel", "icon"].map(|name| (rectangles, address(name)));
+    assert_eq!(kinds(&d), [both(true), both(false)].concat());
+    let (panel, icon) = (Rect::new(20.0, 20.0, 140.0, 80.0), Rect::new(60.0, 40.0, 100.0, 60.0));
+    let second = d.artboards[1].rect.origin() - d.artboards[0].rect.origin();
+    assert_boxes(&d, &[panel, icon, panel + second, icon + second], "on both pages");
 }

@@ -4570,8 +4570,10 @@ image whose plates it cannot retain, it reports a warning and uses the alternate
 A bounded scan checks named image spaces in visible tiling cell content, luminosity masks, and Type 3 glyph procedures.
 The scan follows the encoded Type 3 procedure in the resources in scope when the glyph is shown. It checks a luminosity
 mask in the resources captured when the mask was set, once paint uses that mask. It follows a tiling cell that paints a
-path, type or an image mask. For an image that the scan did not reach within its limits, the importer reports an
-unresolved color space, or, for an inline image, the inks that it mixes.
+path, type or an image mask. For an image that names its color space and that the scan did not reach within its limits,
+the importer reports an unresolved color space. It does not for an inline image of at most 4,194,304 pixels that it can
+decode: there it reports a mixed DeviceN image when the color space mixes a spot ink with other inks, and gives neither
+warning when it does not.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
 DeviceGray and DeviceRGB JPEGs retain embedded profiles with or without a mask. By default, export keeps valid profiles
 supported by the PDF compatibility setting. Don't Include Profiles removes the profile and its JPEG segments; PDF/X-1a omits the profile
@@ -17641,15 +17643,21 @@ paths and compound paths, and `path.reverse {reversed?}` makes subpaths run coun
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
 A PDF 1.3 file whose transparency is flattened has a link over each object with a web or mail URL, as other PDF files do.
 PDF/X files have no such links.
-PDF import reads each link annotation that shows and opens an `http:`, `https:` or `mailto:` address. A link over one
-object becomes the URL of that object. Any other link, such as one on a part of a line of type, becomes a rectangle
-without a fill or stroke that has the address as its URL and the name `<Hyperlink>`. The rectangle is on top of the
-page's layer, or on a top layer named Hyperlinks in a file with layers. Where two links overlap, the upper one becomes a
-rectangle too when its object lies below the lower link. It also becomes one when the object of either link would
-cover more than a quarter of the other link's area in addition to what its own link covers of that area. A file that
-opens from its editing data has only the URLs of that data. The import leaves out links to pages and files, relative
-addresses, scripts and the other kinds of annotations. It also leaves out, with a warning, an address that takes more
-than 32,767 bytes in a link of a PDF or one that is not valid in the encoding that its byte order mark names.
+PDF import reads each link annotation that shows and opens an `http:`, `https:` or `mailto:` address. A link whose area
+closely fits one object becomes the URL of that object. Each edge of the area must be within a quarter of the object's
+shorter side of the same edge of the object's box, where 1 pt is always near enough and more than 4 pt never is. The two
+must also share at least three quarters of the box around both. For type, 0.3 times the shorter side (at least 1 pt) and
+half of that box are enough. Any other link, such as one on a part of a line of type or one that reaches far past the
+object it covers, becomes a rectangle without a fill or stroke that has the address as its URL and the name
+`<Hyperlink>`. The rectangle is on top of the page's layer, or on a top layer named Hyperlinks in a file with layers, and
+it does not move with the object below it. Where two links overlap, the upper one becomes a rectangle too when its
+object lies below the lower link. It also becomes one when the object of either link would cover more than a quarter of
+the other link's area in addition to what its own link covers of that area. A link inside a lower link with the same
+address is left out when both fit the same object, or when that address still opens on at least three quarters of it
+without the link. A file that opens from its editing data has only the URLs of that data, also on type and art that it
+takes from its pages. The import leaves out links to pages and files, relative addresses, scripts and the other kinds of
+annotations. It also leaves out, with a warning, an address that takes more than 32,767 bytes in a link of a PDF or one
+that is not valid in the encoding that its byte order mark names.
 The same warning covers the links past the first 200,000 annotations, 50,000 link areas or 16 MB of addresses of a
 file, and the rectangles past the number of objects that an import can make.
 Expand, Outline Stroke, Create Outlines and Break Link to Symbol give an object's URL and SVG id to the art that

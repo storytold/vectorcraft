@@ -215,8 +215,9 @@ pub struct ImportOptions {
     /// name (default); off, it has only the file's swatches, so its inks keep the names they have in
     /// the file, for a caller that names them among the swatches of a document of its own.
     pub default_swatches: bool,
-    /// A web or mail link that covers no object of its own becomes a rectangle without paint (default); off, its
-    /// area is in [`ImportReport::links`], for a caller that may not keep the art of the pages.
+    /// The web and mail links of the pages come into the document (default): one that closely fits an object as the
+    /// URL of that object, any other one as the URL of a rectangle without paint. Off, they are only in
+    /// [`ImportReport::links`], for a caller that may not keep the art of the pages.
     pub links: bool,
 }
 
@@ -298,7 +299,7 @@ pub struct ImportReport {
     pub apart: Option<Box<vectorcraft_doc::Document>>,
     /// The page that drew each object of `document`.
     pub art_pages: ArtPages,
-    /// The areas of links that `document` has no rectangles for: none unless [`ImportOptions::links`] is off.
+    /// The links of the pages that `document` does not have: none unless [`ImportOptions::links`] is off.
     pub links: LinkAreas,
 }
 

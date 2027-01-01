@@ -2404,7 +2404,8 @@ fn loaded(
                         };
                         visual_mismatch = mismatch;
                         editing_data = read;
-                        // The objects of the editor's copy have their links as URLs.
+                        // The objects of the editor's copy have their own links as URLs, also those that
+                        // take type or art from the pages.
                         if !read {
                             r.links.add_to(&mut doc);
                         }

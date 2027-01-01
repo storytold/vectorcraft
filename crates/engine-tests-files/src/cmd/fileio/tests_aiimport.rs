@@ -2272,6 +2272,38 @@ fn a_file_that_opens_from_its_editing_data_has_the_urls_of_that_data() {
     assert_eq!(urls_by_layer(&loaded.doc), [("Editing Art".to_string(), vec!["https://example.com/data".to_string()])]);
 }
 
+/// What the editing data of a `.ai` takes from the page, the type of a text object and the art of an object that can't
+/// be read, comes in without the web link that the page has on it. The object has the URL of that data, or none.
+#[test]
+fn art_from_the_page_has_no_web_link_of_the_page_in_the_editing_data() {
+    let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n".to_string();
+    let unread = format!("u\n0 0 1 0 k\n{}f\nZZ\nU\n", ai::rect(150.0, 40.0, 166.0, 56.0));
+    for (what, object, drawn) in
+        [("type", text, "0 g BT /F1 12 Tf 100 50 Td (Hi) Tj ET"), ("an object that can't be read", unread, "0 0 1 0 k 150 40 16 16 re f")]
+    {
+        let load = |tag: &str, entries: &str, editing_data: bool| {
+            let art = format!("0 g\n{}f\n{object}{tag}", ai::rect(10.0, 10.0, 50.0, 50.0));
+            let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &art));
+            let file = ai::ai_with(&compressed(data.as_bytes()), &format!("0 g 10 10 40 40 re f {drawn}"), entries);
+            load_with("linked.ai", &file, &LoadOptions { editing_data, ..LoadOptions::default() }).unwrap()
+        };
+        // The link is over the second object that the page draws, which has its address when the page opens alone.
+        let page = load("", "", false).doc;
+        let on_page = page.layers[0].children().unwrap().last().unwrap().visual_bounds().unwrap();
+        let over = link(&format!("{} {} {} {}", on_page.x0, 100.0 - on_page.y1, on_page.x1, 100.0 - on_page.y0), "page");
+        let entries = format!("/Annots [{over}]");
+        let page = load("", &entries, false).doc;
+        let urls: Vec<Option<&str>> = page.layers[0].children().unwrap().iter().map(|n| n.url()).collect();
+        assert_eq!(urls, [None, Some("https://example.com/page")], "{what}: the page alone");
+
+        for (tag, expected) in [("", vec![]), ("/AdobeURL (https://example.com/data) XT\n", vec!["https://example.com/data".to_string()])] {
+            let loaded = load(tag, &entries, true);
+            assert!(loaded.editing_data, "{what}: {:?}", loaded.warnings);
+            assert_eq!(urls_by_layer(&loaded.doc), [("Art".to_string(), expected)], "{what}");
+        }
+    }
+}
+
 /// A `.ai` whose PDF part's art goes on the layers of its editing data keeps those layers when its type
 /// comes in as the outlines that the default for a `.ai` asks for.
 #[test]
