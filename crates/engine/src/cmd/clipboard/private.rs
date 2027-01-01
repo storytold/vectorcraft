@@ -571,6 +571,36 @@ mod tests {
         assert_eq!(made.stored_set_densities, BTreeMap::from([(made.symbols[0].art.id, Value::from(2.0))]));
     }
 
+    /// The opacity mask of a second object that shares it has new ids in the document of a copy. In the document that
+    /// other apps get drawn, its random effect has the value it takes in the clipboard. It stays random where the
+    /// objects are copied again, and in a copy that another process reads.
+    #[test]
+    fn a_shared_mask_is_drawn_alike_for_other_apps_and_stays_random_in_a_paste() {
+        let given = serde_json::json!({"random": true, "moveH": 100});
+        let mut random = Node::clone(&symbol_set(100, 20).children().unwrap()[0]);
+        random.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: given.clone(), visible: true });
+        let mask = vectorcraft_doc::OpacityMask::new(random, true);
+        let masked = |id: u64| Node::clone(&symbol_set(100, id).children().unwrap()[0]).with_mask(Some(Box::new(mask.clone())));
+        let clip = Clipboard { nodes: vec![masked(10), masked(11)], ..Clipboard::default() };
+        let masks = |d: &Document| -> Vec<(NodeId, Value, Value)> {
+            let art = d.layers[0].children().unwrap().iter().map(|n| &n.extras().mask.as_ref().unwrap().art);
+            art.map(|art| (art.id, art.appearance.effects[0].params["random"].clone(), art.appearance.effects[0].params["moveH"].clone())).collect()
+        };
+        let read = Clipboard::from_private(&clip.to_private()).unwrap();
+        for (how, d) in [("copied again", clip.to_document()), ("another process", read.to_document())] {
+            let masks = masks(&d);
+            let [(first, ..), (second, random, value)] = &masks[..] else { panic!("{how}: two masks") };
+            assert_eq!(*first, NodeId(20), "{how}");
+            assert_ne!(second, first, "{how}");
+            assert_eq!((random, value), (&given["random"], &given["moveH"]), "{how}");
+        }
+        let drawn = serde_json::json!(100.0 * vectorcraft_doc::random_transform::share(20, 2));
+        let shown = masks(&clip.shown_document());
+        assert_eq!(shown[0], (NodeId(20), given["random"].clone(), given["moveH"].clone()));
+        assert_ne!(shown[1].0, NodeId(20));
+        assert_eq!((&shown[1].1, &shown[1].2), (&Value::from(false), &drawn));
+    }
+
     /// A copy whose document has no densities, as earlier versions write it, gives those of its side record.
     #[test]
     fn a_copy_with_densities_in_its_side_record_only_keeps_them() {

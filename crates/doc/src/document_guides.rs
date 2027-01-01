@@ -1872,7 +1872,7 @@ fn push_held<'a>(n: &'a Node, masks: &mut HashSet<*const Node>, left: &mut Vec<&
 
 /// Is `n` the symbol set `set`: a group of its id and name with the same objects in it, as far apart
 /// ([`spaced_alike`])? They can be painted otherwise.
-fn same_set(n: &Node, set: &Node) -> bool {
+pub(crate) fn same_set(n: &Node, set: &Node) -> bool {
     fn ids(n: &Node) -> impl Iterator<Item = NodeId> {
         n.children().into_iter().flatten().map(|c| c.id)
     }

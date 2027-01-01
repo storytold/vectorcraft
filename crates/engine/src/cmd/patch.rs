@@ -362,7 +362,7 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     // A replaced object keeps the ids of its opacity-mask art, which may be taken: those get new
     // ones, as a file's do. Inserts, symbols and patterns get new ids anyway.
     if ops.replaces.iter().any(|(node, _)| holds_mask_art(node)) {
-        doc.fix_next_id();
+        doc.fix_next_id_keeping_random();
     }
     if let Some(files) = files {
         super::links::note_given(doc, files, |_, _| false);

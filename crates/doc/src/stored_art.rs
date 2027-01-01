@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::art_trees::replace_mask_art;
+use super::document_guides::same_set;
 use super::limits::MAX_NEXT_ID;
 use super::placed_document::RESOURCE_PREFIX;
 use super::random_transform::{settle_own, takes_own_shares};
@@ -78,7 +79,7 @@ fn visit_where<'a>(
 
 /// [`visit`], also telling `f` whether each node is art of a placed document
 /// ([`shows_placed_art`]), as all of `n` is when `placed` is set.
-fn visit_with_placed(n: &Node, place: StoredPlace, placed: bool, f: &mut dyn FnMut(&Node, StoredPlace, bool)) {
+fn visit_with_placed<'a>(n: &'a Node, place: StoredPlace, placed: bool, f: &mut dyn FnMut(&'a Node, StoredPlace, bool)) {
     f(n, place, placed);
     if let Some(m) = &n.extras().mask {
         visit_with_placed(&m.art, StoredPlace { mask_of: Some(n.id), ..place }, placed, f);
@@ -703,27 +704,50 @@ enum Rank {
 }
 
 /// A stored object to renumber or not: the index of its root and its place there in [`visit`] order.
-struct Ranked {
+struct Ranked<'a> {
     rank: Rank,
     root: usize,
     at: usize,
     id: NodeId,
-    /// Whether it is a symbol set of the document's own, whose density the document records by id.
-    own_set: bool,
-    /// Where the object is in memory: objects that share the art of an opacity mask have one in it at one place.
-    node: *const Node,
+    /// Whether it is the document's own. The art of placed documents and mounted art are not.
+    own: bool,
+    /// Whether it is in the art of an opacity mask.
+    in_mask: bool,
+    node: &'a Node,
 }
 
-/// Whether `n`, an object under `root`, is a symbol set of the document's own and not of a placed document
-/// (`placed`, or mounted art).
-fn is_own_set(n: &Node, root: StoredRoot, placed: bool) -> bool {
-    !placed && !matches!(root, StoredRoot::Mounted(_)) && is_symbol_set(n)
+impl Ranked<'_> {
+    /// Whether it is at one of the places `fresh` has for each root.
+    fn is_in(&self, fresh: &[HashSet<usize>]) -> bool {
+        fresh.get(self.root).is_some_and(|places| places.contains(&self.at))
+    }
 }
 
 /// Symbol Set Densities by the root of the set and its place there in [`visit`] order.
 type PlacedDensities = HashMap<(usize, usize), serde_json::Value>;
 
-/// The objects of a tree that [`Document::renumber_borrowed`] gives new ids.
+/// The places in [`visit`] order, by the index of their root, of the document's own objects in opacity masks that
+/// take random shares by their ids ([`takes_own_shares`]) and are at one of the places `fresh` has for each root.
+fn random_in_masks(stored: &[Ranked<'_>], fresh: &[HashSet<usize>]) -> HashMap<usize, HashSet<usize>> {
+    let mut random: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for s in stored.iter().filter(|s| s.own && s.in_mask && s.id.0 != 0 && s.is_in(fresh) && takes_own_shares(s.node)) {
+        random.entry(s.root).or_default().insert(s.at);
+    }
+    random
+}
+
+/// [`settle_own`] for the objects from `root` down at `places` in [`visit`] order. What a repeat copies stays as it
+/// is, since the copies take their shares by the id 0. So do the keys of a blend with random effects, since the
+/// steps made from them do too.
+fn settle_all_but_sources(root: &mut Arc<Node>, places: &HashSet<usize>) {
+    let mut picked = Picked::default();
+    picked.add(root, &|at, _| places.contains(&at), Seed::Own);
+    if !picked.random.is_empty() {
+        settle_places(root, &picked.random, &mut 0);
+    }
+}
+
+/// The objects of a tree that are to get new ids.
 #[derive(Default)]
 struct Picked {
     /// Their places in [`visit`] order.
@@ -748,10 +772,10 @@ enum Seed {
 }
 
 impl Picked {
-    /// Pick borrowed objects in `n` whose ids can change without changing how they draw.
-    /// Objects with [`Seed::Both`] keep their ids.
-    fn add(&mut self, n: &Node, borrowed: &impl Fn(NodeId) -> bool, seed: Seed) {
-        if seed != Seed::Both && borrowed(n.id) {
+    /// Pick borrowed objects in `n` whose ids can change without changing how they draw. `borrowed` gets the
+    /// place and the id of each object. Objects with [`Seed::Both`] keep their ids.
+    fn add(&mut self, n: &Node, borrowed: &impl Fn(usize, NodeId) -> bool, seed: Seed) {
+        if seed != Seed::Both && borrowed(self.seen, n.id) {
             self.places.insert(self.seen);
             self.ids.push(n.id);
             if seed == Seed::Own && takes_own_shares(n) {
@@ -1116,7 +1140,10 @@ impl Document {
     /// document's own objects. Before that, connectors and dimensions in the art of
     /// placed documents let go of objects outside it ([`unlink_placed_art`]). Returns how many
     /// objects got a new id; the id counter then stands above them.
-    pub(crate) fn renumber_stored_duplicates(&mut self) -> usize {
+    ///
+    /// With `keep_random`, the document's own objects in opacity masks keep the values that their random Transform
+    /// effects take by their old ids ([`random_in_masks`]).
+    pub(crate) fn renumber_stored_duplicates(&mut self, keep_random: bool) -> usize {
         let linked: Vec<StoredRoot> = self.stored_roots().filter(|(n, _)| holds_placed_link(n)).map(|(_, r)| r).collect();
         let mut masks = UnlinkedMasks::new();
         for r in linked {
@@ -1129,7 +1156,7 @@ impl Document {
             StoredRoot::Pattern { pattern, .. } => d.patterns.get(pattern).is_some_and(|p| p.name.starts_with(RESOURCE_PREFIX)),
             StoredRoot::Layer(_) | StoredRoot::GraphDesign(_) | StoredRoot::Mounted(_) => false,
         };
-        self.renumber_duplicates_in(placed, |_, _| true)
+        self.renumber_duplicates_in(placed, |_, _| true, keep_random)
     }
 
     /// Give borrowed objects in `art`, including opacity masks, new IDs without changing the tree's shape.
@@ -1141,7 +1168,7 @@ impl Document {
     /// of renamed objects in [`crate::swatches::walk_with_masks`] order.
     pub fn renumber_borrowed(&mut self, art: &mut Node, borrowed: impl Fn(NodeId) -> bool) -> Vec<(NodeId, NodeId)> {
         let mut picked = Picked::default();
-        picked.add(art, &borrowed, Seed::Own);
+        picked.add(art, &|_, id| borrowed(id), Seed::Own);
         let Picked { places, ids, random, .. } = picked;
         let mut next = self.peek_next_id();
         if places.is_empty() || next.saturating_add(places.len() as u64) > MAX_NEXT_ID {
@@ -1187,7 +1214,7 @@ impl Document {
             StoredRoot::GraphDesign(i) => i >= own_designs,
             StoredRoot::Layer(_) | StoredRoot::Mounted(_) => false,
         };
-        self.renumber_duplicates_in(placed, |_, placed| placed)
+        self.renumber_duplicates_in(placed, |_, placed| placed, false)
     }
 
     /// Raises the id counter above the ids of [`Document::mounted_art`]'s objects, then gives those
@@ -1204,13 +1231,18 @@ impl Document {
             });
         }
         self.raise_next_id(max.saturating_add(1));
-        self.renumber_duplicates_in(|_, _| false, |r, _| matches!(r, StoredRoot::Mounted(_)))
+        self.renumber_duplicates_in(|_, _| false, |r, _| matches!(r, StoredRoot::Mounted(_)), false)
     }
 
     /// [`Self::renumber_stored_duplicates`] for the objects `pick` holds for only, given their root
     /// and whether they are art of a placed document; the others still count as taken. All the art
     /// of a root that `placed_root` holds for came with a placed document.
-    fn renumber_duplicates_in(&mut self, placed_root: impl Fn(&Self, StoredRoot) -> bool, pick: impl Fn(StoredRoot, bool) -> bool) -> usize {
+    fn renumber_duplicates_in(
+        &mut self,
+        placed_root: impl Fn(&Self, StoredRoot) -> bool,
+        pick: impl Fn(StoredRoot, bool) -> bool,
+        keep_random: bool,
+    ) -> usize {
         #[cfg(test)]
         tests::REPAIR_LAYER_VISITS.with(|n| n.set(0));
         let mut stored = vec![];
@@ -1230,7 +1262,8 @@ impl Document {
                     (true, true, true) => Rank::PlacedInLayers,
                     (true, true, false) => Rank::PlacedOutsideLayers,
                 };
-                stored.push(Ranked { rank, root: index, at, id: n.id, own_set: is_own_set(n, r, placed), node: n });
+                let own = !placed && !matches!(r, StoredRoot::Mounted(_));
+                stored.push(Ranked { rank, root: index, at, id: n.id, own, in_mask: place.mask_of.is_some(), node: n });
                 at += 1;
             });
         }
@@ -1261,11 +1294,15 @@ impl Document {
             return 0;
         }
         let densities = self.densities_to_move(&stored, &fresh);
+        let random = if keep_random { random_in_masks(&stored, &fresh) } else { HashMap::new() };
         let mut next = self.peek_next_id();
         let mut new_id = || take_id(&mut next);
         let layers = self.layers.clone();
-        for (r, f) in roots.into_iter().zip(fresh).filter(|(_, f)| !f.is_empty()) {
+        for (index, (r, f)) in roots.into_iter().zip(fresh).enumerate().filter(|(_, (_, f))| !f.is_empty()) {
             let Some(root) = self.stored_root_mut(r) else { continue };
+            if let Some(places) = random.get(&index) {
+                settle_all_but_sources(root, places);
+            }
             match r {
                 StoredRoot::Layer(_) => renumber_from(root, &|i| f.contains(&i), &mut 0, &mut new_id),
                 _ => renumber(root, &|i| f.contains(&i), &mut new_id),
@@ -1279,19 +1316,20 @@ impl Document {
     }
 
     /// The Symbol Set Densities of the document's own symbol sets that take new ids: those at the places `fresh`
-    /// has for each root. A density stays with the id when a symbol set keeps that id. A set that takes a new id
-    /// because another object shares the mask art it is in is that same set, and has the density too.
-    fn densities_to_move(&self, stored: &[Ranked], fresh: &[HashSet<usize>]) -> PlacedDensities {
+    /// has for each root. A density stays with the id when a symbol set keeps that id. Objects can share the art of
+    /// an opacity mask, which a file has once for each of them, so a set in a mask has the density too when the set
+    /// that keeps the id is the same one in another mask ([`same_set`]).
+    fn densities_to_move(&self, stored: &[Ranked<'_>], fresh: &[HashSet<usize>]) -> PlacedDensities {
         let Some(serde_json::Value::Object(record)) = self.unknown.get(Self::SYMBOL_SET_DENSITY_KEY) else { return HashMap::new() };
-        let moves = |s: &Ranked| fresh.get(s.root).is_some_and(|places| places.contains(&s.at));
-        let mut kept: HashMap<NodeId, HashSet<*const Node>> = HashMap::new();
-        for s in stored.iter().filter(|s| s.own_set && !moves(s)) {
-            kept.entry(s.id).or_default().insert(s.node);
-        }
-        stored
-            .iter()
-            .filter(|s| s.own_set && moves(s) && kept.get(&s.id).is_none_or(|nodes| nodes.contains(&s.node)))
-            .filter_map(|s| Some(((s.root, s.at), record.get(&s.id.0.to_string())?.clone())))
+        let own_sets = || stored.iter().filter(|s| s.own && is_symbol_set(s.node));
+        let kept: HashMap<NodeId, &Ranked<'_>> = own_sets().filter(|s| !s.is_in(fresh)).map(|s| (s.id, s)).collect();
+        let is_shared = |a: &Ranked<'_>, b: &Ranked<'_>| a.in_mask && b.in_mask && (std::ptr::eq(a.node, b.node) || same_set(a.node, b.node));
+        own_sets()
+            .filter(|s| s.is_in(fresh))
+            .filter_map(|s| {
+                let density = record.get(&s.id.0.to_string())?;
+                kept.get(&s.id).is_none_or(|k| is_shared(s, k)).then(|| ((s.root, s.at), density.clone()))
+            })
             .collect()
     }
 
@@ -1698,6 +1736,36 @@ mod tests {
         }
     }
 
+    /// A file has the art of a shared opacity mask once for each object that has it. The sets with one id in those
+    /// masks all have its density, also after one was moved. A set with the same id and other objects, or with the
+    /// same objects at other distances, has none.
+    #[test]
+    fn fix_next_id_keeps_the_density_of_a_set_in_each_mask_of_a_file() {
+        let shift = |x: f64| craft_geom::Affine::translate((x, 0.0));
+        let set = |members: [u64; 2], step: f64| {
+            let instances = members.iter().zip([0.0, step]).map(|(id, x)| {
+                let kind = NodeKind::SymbolInstance { symbol: "S".into(), xf: shift(x) };
+                Arc::new(Node::new(NodeId(*id), kind))
+            });
+            let mut set = Node::group(NodeId(20), instances.collect());
+            set.name = Some(crate::SYMBOL_SET.into());
+            set
+        };
+        let mut moved = set([21, 22], 5.0);
+        moved.transform(shift(40.0), false);
+        let sets = [set([21, 22], 5.0), moved, set([21, 22], 9.0), set([21, 23], 5.0)];
+        let mut d = doc([12, 13, 14]);
+        d.patterns[0].art = (30..).zip(sets).map(|(id, set)| Arc::new(masked(id, set))).collect();
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"20": 2.0}));
+        d.fix_next_id();
+        own_ids(&d);
+        let density = |n: &Arc<Node>| {
+            let set = &n.extras().mask.as_ref().unwrap().art;
+            d.set_densities_in([&**set]).get(&set.id).and_then(serde_json::Value::as_f64)
+        };
+        assert_eq!(d.patterns[0].art.iter().map(density).collect::<Vec<_>>(), [Some(2.0), Some(2.0), None, None]);
+    }
+
     /// So do two objects beside a placed document whose dimension lets go of an object outside it, also when
     /// the mask art they share holds such a placed document itself.
     #[test]
@@ -2044,7 +2112,7 @@ mod tests {
         assert!(ids.iter().all(|id| *id < d.peek_next_id()), "{ids:?} {}", d.peek_next_id());
         // Ids already unique are kept, and a second pass changes nothing.
         let again = d.clone();
-        assert_eq!(d.renumber_stored_duplicates(), 0);
+        assert_eq!(d.renumber_stored_duplicates(false), 0);
         assert_eq!(d, again);
     }
 
@@ -2301,6 +2369,57 @@ mod tests {
         let renamed = d.renumber_borrowed(&mut art, borrowed);
         assert_eq!(renamed.iter().map(|(old, _)| old.0).collect::<Vec<_>>(), [14, 12, 11, 13]);
         assert_eq!(kids(&art), [renamed[1].1, renamed[3].1]);
+    }
+
+    /// The objects in the opacity mask of a second object take new ids when two objects share the mask, in memory or
+    /// as a file has it. [`Document::fix_next_id_keeping_random`] gives their random effects the values drawn under
+    /// the old ids. After [`Document::fix_next_id`] they stay random, and so does an object outside masks after both.
+    #[test]
+    fn objects_in_a_shared_mask_can_keep_their_random_values_under_new_ids() {
+        let mask = OpacityMask::new(random_rect(20), true);
+        let in_memory = [30, 31].map(|id| Arc::new(rect(id).with_mask(Some(Box::new(mask.clone())))));
+        let in_a_file = [30, 31].map(|id| Arc::new(masked(id, random_rect(20))));
+        let random = random_rect(20).appearance;
+        for (how, art) in [("in memory", in_memory), ("in a file", in_a_file)] {
+            for keep in [true, false] {
+                let mut d = doc([12, 13, 14]);
+                d.symbols[0].art = Arc::new(random_rect(10));
+                d.patterns[0].art = art.to_vec();
+                if keep {
+                    d.fix_next_id_keeping_random();
+                } else {
+                    d.fix_next_id();
+                }
+                own_ids(&d);
+                assert_eq!(d.symbols[0].art.appearance, random, "{how} {keep}: the symbol");
+                let [first, second] = [0, 1].map(|i| d.patterns[0].art[i].extras().mask.as_ref().unwrap().art.clone());
+                assert_eq!((first.id, &first.appearance), (NodeId(20), &random), "{how} {keep}");
+                let params = &second.appearance.effects[0].params;
+                let drawn = if keep { serde_json::json!(100.0 * crate::random_transform::share(20, 2)) } else { serde_json::json!(100) };
+                assert_eq!((&params["random"], &params["moveH"]), (&serde_json::json!(!keep), &drawn), "{how} {keep}");
+            }
+        }
+    }
+
+    /// In the opacity mask of the second object, what a repeat copies and the keys of a blend stay random, since the
+    /// copies and the steps draw under the id 0.
+    #[test]
+    fn repeat_sources_and_blend_keys_in_a_shared_mask_stay_random() {
+        let repeat = Node::new(NodeId(21), NodeKind::Repeat(crate::pattern::RepeatSpec::grid(vec![Arc::new(random_rect(22))], 0.0, 0.0)));
+        let keys = vec![Arc::new(random_rect(24)), Arc::new(rect(25))];
+        let blend = Node::new(NodeId(23), NodeKind::Blend { children: keys, spec: Box::default() });
+        let mask = OpacityMask::new(Node::group(NodeId(20), vec![Arc::new(repeat), Arc::new(blend), Arc::new(random_rect(26))]), true);
+        let mut d = doc([12, 13, 14]);
+        d.patterns[0].art = [30, 31].map(|id| Arc::new(rect(id).with_mask(Some(Box::new(mask.clone()))))).into();
+        d.fix_next_id_keeping_random();
+        own_ids(&d);
+        let random = |n: &Node| {
+            let mut effects = vec![];
+            n.extras().mask.as_ref().unwrap().art.walk(&mut |n| effects.extend(n.appearance.effects.iter().map(|e| e.params["random"] == true)));
+            effects
+        };
+        let [first, second] = [0, 1].map(|i| random(&d.patterns[0].art[i]));
+        assert_eq!((first, second), (vec![true, true, true], vec![true, true, false]), "the repeat's source, the blend's key and a path");
     }
 
     /// Too few ids left below the largest one: no object gets one that another can have.

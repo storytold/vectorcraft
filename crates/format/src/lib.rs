@@ -1059,7 +1059,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
     doc.restore_style_mojikumi();
     // A document before version 3: Color Halftone's Max Radius in points becomes pixels (#3260).
     doc.migrate_halftone_radii();
-    doc.fix_next_id();
+    doc.fix_next_id_keeping_random();
     // Untrusted: the bleed and type proportions, within the ranges Document Setup takes.
     doc.setup.keep_in_range();
     // Untrusted: capped, named and pointing at objects the file has.

@@ -1981,7 +1981,8 @@ undo step:
 - `threads` links type frames, `patterns` and `symbols` add or replace definitions the objects use, and `images` adds
   image data. To give an image object other data, also `replace` it with the new content key as its `key`.
 - What a patch sends is kept within the ranges a file's is: type values out of range are put back in it, and tags
-  and opacity-mask art whose ids are missing or taken get ids of their own. Ruler guides in the art of a symbol or
+  and opacity-mask art whose ids are missing or taken get ids of their own. A random Transform effect in such mask art
+  keeps the values that it had, with Random off. Ruler guides in the art of a symbol or
   pattern are left out, as they are when a file is opened. A Mockup whose settings can't be used is an error,
   and so is a distortion of an image that can't be used or a matched point of a blend that can't be read.
 - The artwork of a Mockup is laid on its surface when a patch inserts the Mockup, sends another surface or puts another
@@ -23280,14 +23281,19 @@ Objects can share an opacity mask, as paths copied out of a compound path and th
 share one copy of the mask: those of a paste on one artboard, and those that `edit.duplicate`, `layer.duplicate`,
 `artboard.duplicate`, `addon.contour.set`, `addon.pathtools.shape.duplicateReverseSlice`, and `object.transform`,
 `layer.move` and `artboard.move` with `copy: true` make in one command. Random effects in the mask then look the same for
-all of them. A paste that converts the colors gives each object a mask of its own.
+all of them. Each object gets a mask of its own when the paste converts the colors, when another VectorCraft window made
+the copy, and when the copy holds type and the fonts changed after it.
 
 A file holds the mask once for each object, and so do a library, a brush and the clipboard formats for other apps. When
-the masks of the pasted objects after the first would hold more than 250,000 objects in all in a file, on every artboard
-the command pastes on, the paste is an error: the document and the clipboard stay as they were. `clipboard.conflicts` and
-`clipboard.profileMismatch` give the same error when one copy of the objects is over the limit. Cut also fails when one
-paste would exceed the limit, and `edit.dropSelection` has the same limit. A mask that only one of the objects has does
-not count.
+the file is opened, each object has a mask of its own, whose objects have ids of their own. In the masks after the first
+one, random Transform effects keep the values that they had, with Random off, and symbol sets keep their density. The
+keys of a blend keep Random on there, so they can look different.
+
+When the masks of the pasted objects after the first would hold more than 250,000 objects in all in a file, on every
+artboard the command pastes on, the paste is an error: the document and the clipboard stay as they were.
+`clipboard.conflicts` and `clipboard.profileMismatch` give the same error when one copy of the objects is over the limit.
+Cut also fails when one paste would exceed the limit, and `edit.dropSelection` has the same limit. A mask that only one
+of the objects has does not count.
 Copy keeps objects over the limit on VectorCraft's own clipboard, but offers other apps only the text of type, and the
 status bar says so: `clipboard.flavours` lists no other format, and `clipboard.exportSvg`, `clipboard.exportPng` and
 `clipboard.exportPdf` are errors. `library.add` and the `document.save` of a graphic that `library.editGraphic` opened

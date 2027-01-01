@@ -1151,6 +1151,38 @@ fn sent_objects_are_kept_in_range_as_a_file_is() {
     assert_eq!(saved(&reopened), saved(doc), "it saves and reopens as it is");
 }
 
+/// A patch that replaces an object with an opacity mask gives repeated ids in masks new ones, as opening a file does.
+/// A mask that two other objects share gets them for the second one, and its random effect keeps the value it had.
+#[test]
+fn a_patch_keeps_the_random_look_of_an_opacity_mask_that_other_objects_share() {
+    use vectorcraft_doc::{Effect, OpacityMask, random_transform::share};
+    let (mut s, _, [a, b, c]) = three_rectangles();
+    s.edit("Masks", |d, _| {
+        let mut plain = d.node(NodeId(c)).unwrap().clone();
+        plain.id = d.alloc_id();
+        let mut random = plain.clone();
+        random.id = d.alloc_id();
+        random.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"random": true, "moveH": 100}), visible: true });
+        let shared = OpacityMask::new(random, true);
+        for (id, mask) in [(a, shared.clone()), (b, shared), (c, OpacityMask::new(plain, true))] {
+            d.node_mut(NodeId(id)).unwrap().extras_mut().mask = Some(Box::new(mask));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mask_of = |s: &Session, id: u64| s.active().unwrap().doc.node(NodeId(id)).unwrap().extras().mask.as_ref().unwrap().art.clone();
+    let before = mask_of(&s, a);
+    let mut sent = node(&mut s, c);
+    sent["opacity"] = json!(0.5);
+    patch(&mut s, &json!({"replace": [sent]})).unwrap();
+    assert_eq!(s.active().unwrap().doc.node(NodeId(c)).unwrap().opacity, 0.5);
+    let [first, second] = [a, b].map(|id| mask_of(&s, id));
+    assert_eq!(first, before, "the first object has the mask as it was");
+    assert_ne!(second.id, before.id);
+    let params = &second.appearance.effects[0].params;
+    assert_eq!((&params["random"], &params["moveH"]), (&json!(false), &json!(100.0 * share(before.id.0, 2))));
+}
+
 /// A Repeater's last object is its boundary: an order can't put a group there, but may reorder the
 /// rest.
 #[test]

@@ -1012,14 +1012,16 @@ impl Clipboard {
 
     /// A standalone document holding the objects and their resources (SVG export).
     pub fn to_document(&self) -> Document {
-        self.with_template_names().linked_document()
+        self.with_template_names().linked_document(false)
     }
 
     /// [`Self::to_document`] with the objects as the clipboard holds them: the sources of their
     /// Template Repeaters may need the links of [`Self::symbol_variants`]. Each object, in the art of the
     /// symbols, patterns and graph designs too, gets a copy of its own of an opacity mask that objects
-    /// share, so callers whose objects can share one call [`Self::check_document_masks`] first.
-    fn linked_document(&self) -> Document {
+    /// share, so callers whose objects can share one call [`Self::check_document_masks`] first. With
+    /// `keep_random`, the objects in those copies look as they do in the mask
+    /// ([`Document::fix_next_id_keeping_random`]), for a document that is drawn and not copied from again.
+    fn linked_document(&self, keep_random: bool) -> Document {
         #[cfg(test)]
         DOCUMENTS_MADE.with(|c| c.set(c.get() + 1));
         let mut d = Document::new(100.0, 100.0);
@@ -1067,7 +1069,11 @@ impl Clipboard {
         d.text_threads = self.text_threads.clone();
         d.add_set_densities(self.set_densities.clone());
         d.add_set_densities(self.stored_set_densities.clone());
-        d.fix_next_id();
+        if keep_random {
+            d.fix_next_id_keeping_random();
+        } else {
+            d.fix_next_id();
+        }
         // Symbol instances and inline graphics are placed with their symbols' natural sizes and
         // 9-slice guides.
         for (name, options) in &self.symbol_options {
@@ -1085,7 +1091,7 @@ impl Clipboard {
     /// came from, so a copy in another format draws them as that document's export does. The CMYK
     /// images of a CMYK document don't show through the profiles they embed in it either.
     pub(super) fn shown_document(&self) -> Document {
-        let mut d = self.to_document();
+        let mut d = self.with_template_names().linked_document(true);
         if self.source_settings.color_mode == ColorMode::Cmyk {
             d.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
         }
@@ -1111,7 +1117,7 @@ impl Clipboard {
     /// the clipboard holds them, with the variants among its symbols linked. The base symbol of one,
     /// when the clipboard leaves it out, is there without art, after the clipboard's symbols.
     pub(crate) fn measuring_document(&self) -> Document {
-        let mut d = self.linked_document();
+        let mut d = self.linked_document(false);
         for (name, v) in &self.symbol_variants {
             if !d.symbols.iter().any(|s| s.name == v.of) {
                 let art = Arc::new(Node::group(d.alloc_id(), vec![]));
@@ -1147,7 +1153,7 @@ impl Clipboard {
     /// A standalone document holding the objects and only the resources the clipboard carries:
     /// not the swatches, graphic styles and brushes every new document starts with.
     fn own_document(&self) -> Document {
-        let mut d = self.linked_document();
+        let mut d = self.linked_document(false);
         d.swatches = self.swatches.clone().into();
         d.swatch_groups = Default::default();
         d.graphic_styles = self.graphic_styles.clone().into();

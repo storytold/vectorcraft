@@ -102,6 +102,32 @@ fn saved_mask_editing_drops_only_a_top_level_layer() {
     }
 }
 
+/// A file has an opacity mask that two objects share once for each of them, with the same ids. The mask of the second
+/// object gets new ids when the file is opened, and its random effect keeps the value that it had.
+#[test]
+fn a_shared_opacity_mask_looks_the_same_on_both_objects_of_a_file() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Effect, random_transform::share};
+    let mut d = Document::new(612.0, 792.0);
+    let layer = d.layers[0].id;
+    let [mut random, first, second] = [(); 3].map(|()| {
+        let id = d.alloc_id();
+        Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art())
+    });
+    random.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"random": true, "moveH": 100}), visible: true });
+    let mask = OpacityMask::new(random, true);
+    for (i, object) in [first, second].into_iter().enumerate() {
+        d.insert(Some(layer), i, object.with_mask(Some(Box::new(mask.clone())))).unwrap();
+    }
+
+    let back = load(&save(&d, false)).unwrap();
+    let [first, second] = [0, 1].map(|i| back.node(layer).unwrap().children().unwrap()[i].extras().mask.as_ref().unwrap().art.clone());
+    assert_eq!((first.id, &first.appearance), (mask.art.id, &mask.art.appearance), "the first object has the mask as it was");
+    assert_ne!(second.id, first.id);
+    let params = &second.appearance.effects[0].params;
+    assert_eq!((&params["random"], &params["moveH"]), (&json!(false), &json!(100.0 * share(first.id.0, 2))));
+}
+
 /// Every composer reads back as it was saved (the Standard and Balanced ones as their own values), and the
 /// ME&SA names are the ones files have always used: `everyLine` stays the unwritten default and
 /// `singleLine` keeps its spelling, so a document that never picks a Standard composer is unchanged.
