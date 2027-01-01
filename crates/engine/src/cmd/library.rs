@@ -48,6 +48,7 @@ use vectorcraft_doc::{Appearance, CanvasKind, ColorMode, Document, Node, NodeId,
 
 use super::clipboard::resources::Imported;
 use super::fileio::{Left, WriteFailed};
+use super::place::adopt::NamesInArt;
 use super::recovery::{FileVersion, UnflushedFile};
 use super::textstyles::StyleAttrs;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, optional_point, str_param};
@@ -2687,7 +2688,9 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
     // or spot color the pattern's art links to keeps the library's color, as Add to Swatches brings
     // a library pattern's colors.
     let current = s.doc()?.doc.clone();
-    let mut found = super::patternlib::probe_import(&current, &doc, &name, &clip, &Default::default())?;
+    // The names that art gives for resources the document does not have, looked up once for all of them.
+    let in_art = NamesInArt::default();
+    let mut found = super::patternlib::probe_import(&current, &doc, &name, &clip, &Default::default(), &in_art)?;
     // A pattern the document does not hold under its stored name is used under the name the document
     // has it by, such as one the item had before, else it comes in under the item's name. One with
     // the item's colors goes before one linked to the document's own, which is the item's only
@@ -2701,7 +2704,7 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
         let mut linked = stored.then(|| name.clone());
         let mut own = None;
         for p in &current.patterns {
-            let Some(reused) = super::patternlib::reuse_as(&current, &doc, &name, &p.name) else { continue };
+            let Some(reused) = super::patternlib::reuse_as(&current, &doc, &name, &p.name, &in_art) else { continue };
             if reused.merged == 0 {
                 own = Some(p.name.clone());
                 break;
@@ -2717,7 +2720,7 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
             super::patternlib::rename_pattern(&mut doc, &name, &new);
             name = new;
             clip = painted(&doc, &name);
-            found = super::patternlib::probe_import(&current, &doc, &name, &clip, &Default::default())?;
+            found = super::patternlib::probe_import(&current, &doc, &name, &clip, &Default::default(), &in_art)?;
         }
     }
     let (choices, probe, imported) = found;

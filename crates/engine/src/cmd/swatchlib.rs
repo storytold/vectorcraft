@@ -29,6 +29,7 @@ use super::fileio::{self, DataFiles, create_dir, extension, read_file, write_new
 use super::menucmds::squash;
 use super::package::free_name;
 use super::patternlib;
+use super::place::adopt::NamesInArt;
 use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, map_swatch_paints, relink_ramp, relink_ramps, swatch_json};
 use super::textwrap::AddedWrap;
 use super::{Color, CommandSpec, Result, Session, always, bad, cmd, has_doc, switch_or, text_param};
@@ -1764,10 +1765,13 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // The picked patterns the document already has, each probed once: library pattern name → its
     // name in the document and the colors of the document its art takes under other names.
     let mut present: HashMap<&str, Option<(String, patternlib::SwatchNames)>> = HashMap::new();
+    // The names that art gives for resources the document does not have, looked up once for all the
+    // patterns this call imports.
+    let mut in_art = NamesInArt::default();
     if let Some(src) = &patterns {
         for (_, w) in &picked {
             let Paint::Pattern { pattern, .. } = &w.paint else { continue };
-            present.entry(pattern.as_str()).or_insert_with(|| patternlib::present_pattern(d, src, pattern, &lib_names));
+            present.entry(pattern.as_str()).or_insert_with(|| patternlib::present_pattern(d, src, pattern, &lib_names, &in_art));
         }
     }
     // Whether the document's swatch `x` of the name of library swatch `w` is `w` with its colors
@@ -1987,7 +1991,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                     let mut learned = vec![];
                     if pending.iter().any(|(_, w)| linked_names(&w.paint).iter().any(waited)) {
                         let mut probe = d.clone();
-                        let (_, colors, took) = patternlib::try_import(&mut probe, src, pattern, &lib_names)?;
+                        let (_, colors, took) = patternlib::try_import(&mut probe, src, pattern, &lib_names, &in_art)?;
                         for (from, to) in colors_of(&probe, &colors, &took) {
                             if let std::collections::hash_map::Entry::Vacant(e) = links.entry(from.clone()) {
                                 e.insert(to);
@@ -1997,7 +2001,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     let settled = settle(d, &mut pending, &links);
                     let had = d.swatches.len();
-                    let (target, colors, took) = patternlib::import(d, src, pattern, &lib_names, &mut wrap, &mut warnings)?;
+                    let (target, colors, took) = patternlib::import(d, src, pattern, &lib_names, &mut in_art, &mut wrap, &mut warnings)?;
                     // Those colors are the ones the library's tints of them link to, unless the
                     // document already has one for them. A name the copy gave that the import
                     // into the document did not give is replaced, and the tints linked to it are

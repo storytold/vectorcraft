@@ -123,6 +123,8 @@ pub(super) struct Brushes {
     ours: Vec<Brush>,
     /// How many of `ours` the document had.
     had: usize,
+    /// The library's name of each brush that came along, in the order of `ours`.
+    came_as: Vec<String>,
     /// The names of the document's stored brushes, those that can't be read included
     /// ([`brush::stored_names`]).
     stored: HashSet<String>,
@@ -147,7 +149,7 @@ impl Brushes {
         let stored = brush::stored_names(d).map(str::to_string).collect();
         let lib_used = used(lib).into_iter().map(str::to_string).collect();
         let doc_used = if theirs.is_empty() { HashSet::new() } else { referenced_brush_names(d, &ours).collect() };
-        Self { theirs, ours, had, stored, plain, names: HashMap::new(), lib_used, doc_used }
+        Self { theirs, ours, had, came_as: vec![], stored, plain, names: HashMap::new(), lib_used, doc_used }
     }
 
     /// Whether the document has a brush called `name`, one that can't be read or that came along included.
@@ -230,7 +232,7 @@ impl Brushes {
             if !self.has(name)
                 && let Some(def) = self.theirs.iter().find(|b| b.name == name)
             {
-                self.add(def.clone());
+                self.add(def.clone(), name);
             }
         }
     }
@@ -244,9 +246,11 @@ impl Brushes {
         self.ours.len()
     }
 
-    fn add(&mut self, new: Brush) {
+    /// Brings along `new`, which the library calls `theirs`.
+    fn add(&mut self, new: Brush, theirs: &str) {
         self.plain.push(Some(new.clone()));
         self.ours.push(new);
+        self.came_as.push(theirs.to_string());
     }
 
     /// Bring along the brushes of library style `g`, naming them as the document does: its own
@@ -301,14 +305,19 @@ impl Brushes {
         // strokes from picking up this brush by accident. The checks above find a reused style's
         // missing brush after [`Self::restore`] brings it in.
         let placed = unique_name(name, |n| self.has(n) || self.doc_used.contains(n) || (n != name && self.lib_used.contains(n)));
-        self.add(Brush { name: placed.clone(), kind: def.kind.clone() });
+        self.add(Brush { name: placed.clone(), kind: def.kind.clone() }, name);
         placed
     }
 
     /// Add the brushes that came along to those `d` stores. Entries of its list that can't be read
-    /// as brushes stay.
+    /// as brushes stay. The random variation of each starts from its name in the library, whatever
+    /// its name is here.
     pub(super) fn store(&self, d: &mut Document) {
-        brush::append(d, &self.ours[self.had..]);
+        let added = &self.ours[self.had..];
+        brush::append(d, added);
+        for (b, theirs) in added.iter().zip(&self.came_as) {
+            brush::set_seed_name(d, &b.name, theirs);
+        }
     }
 }
 

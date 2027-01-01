@@ -235,6 +235,9 @@ pub struct Clipboard {
     pub normal_type: NormalType,
     /// Brushes the objects' strokes use.
     pub brushes: Vec<Brush>,
+    /// The names that the random variation of [`Self::brushes`] starts from, by brush name, for the brushes
+    /// where that is not their own name ([`vectorcraft_brush::seed_name`]).
+    pub brush_seeds: BTreeMap<String, String>,
     /// Graph designs the copied graphs draw their columns, bars or markers with. Pasting adds the
     /// ones the document lacks; a design the document has under the same name stays as it is.
     pub graph_designs: Vec<GraphDesign>,
@@ -1048,6 +1051,9 @@ impl Clipboard {
                 }
             }
             vectorcraft_brush::store(&mut d, &lib);
+            for (name, seed) in &self.brush_seeds {
+                vectorcraft_brush::set_seed_name(&mut d, name, seed);
+            }
         }
         // The layer's id is above every copied object's, so the document saves and reopens as
         // a native file, and above those of the stored symbol sets, which keep theirs then.
@@ -1167,6 +1173,7 @@ impl Clipboard {
             char_styles: d.char_styles.to_vec(),
             para_styles: d.para_styles.to_vec(),
             normal_type: self.normal_type.clone(),
+            brush_seeds: resources::brush_seeds(d, &brushes),
             brushes,
             graph_designs: d.graph_designs.clone(),
             rewrapped_designs: self.rewrapped_designs.clone(),
