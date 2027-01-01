@@ -1,9 +1,10 @@
 use super::paint::{Ends, Part, ends_key, shading_area};
 use super::state::{GState, ccw_turn, turn};
+use super::transfer::Shown;
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, LineJoin, MAX_GSAVE, MAX_NEST,
-    MAX_PATH, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Unsure, Vec2, deep_clips,
-    ps_err,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, ColorCounts, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, LineJoin, MAX_GSAVE,
+    MAX_NEST, MAX_PATH, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Unsure, Vec2,
+    deep_clips, ps_err,
 };
 use vectorcraft_doc::miter_limit_in_range;
 use vectorcraft_doc::stroke_geometry::stretched::{FileLine, MEAN_WEIGHTS};
@@ -250,8 +251,8 @@ impl Interp<'_> {
     // ---------- painting ----------
 
     pub(in super::super) fn fill_path(&mut self, bp: BezPath, rule: FillRule) -> Res {
-        // Points alone enclose nothing, such as the `moveto` before a `charpath` of codes that draw no glyph.
-        if self.g.null || bp.elements().iter().all(|e| matches!(e, PathEl::MoveTo(_))) {
+        let bp = without_last_point(bp);
+        if self.g.null || bp.elements().is_empty() {
             return Ok(());
         }
         // A mesh pattern paints its shading inside the path.
@@ -265,7 +266,10 @@ impl Interp<'_> {
         if self.g.paint.is_none() {
             return Ok(());
         }
-        let Some(clips) = self.painted_clips(bp.bounding_box())? else { return Ok(()) };
+        // A fill without an area, such as that of a straight line, shows nothing.
+        let empty = self.awaits_first_art() && !self.covers_area(&bp, rule)?;
+        let shown = if empty { Shown::Within(Rect::ZERO) } else { Shown::Fill(&bp, rule) };
+        let Some(clips) = self.painted_clips_through(bp.bounding_box(), shown)? else { return Ok(()) };
         // Each object drawn has a copy of its paint: a gradient's stops can take far more than its path.
         let bytes = super::paint_bytes(&self.g.paint);
         self.spend_bytes(bytes)?;
@@ -282,11 +286,16 @@ impl Interp<'_> {
     /// is a gradient that stops at an end inside `area`, one more around what it paints. `None` when
     /// it paints none of `area`. Art painted with it in a row shares the clip.
     pub(in super::super) fn painted_clips(&mut self, area: Rect) -> Res<Option<Vec<Arc<Clip>>>> {
+        self.painted_clips_through(area, Shown::Within(area))
+    }
+
+    /// [`Self::painted_clips`] for art that paints only where it is `shown`.
+    fn painted_clips_through(&mut self, area: Rect, shown: Shown<'_>) -> Res<Option<Vec<Arc<Clip>>>> {
         let mut clips = self.g.clips.clone();
-        let Some((sh, m)) = self.g.shading.clone() else { return Ok(Some(clips)) };
-        if !area.is_finite() {
+        let Some((sh, m)) = self.g.shading.clone().filter(|_| area.is_finite()) else {
+            self.note_art(shown)?;
             return Ok(Some(clips));
-        }
+        };
         let key = ends_key(&sh);
         let mut ends = match self.out.ends.take() {
             Some(e) if e.key == key && e.m == m && e.within.contains_rect(area) => e,
@@ -317,30 +326,37 @@ impl Interp<'_> {
                 clips.push(clip.clone());
             }
         }
+        let paints = part != Part::Nothing;
+        if paints {
+            self.note_gradient(shown, ends.paints.as_ref())?;
+        }
         self.out.ends = Some(ends);
-        Ok((part != Part::Nothing).then_some(clips))
+        Ok(paints.then_some(clips))
     }
 
     /// Fill `area` with `paint`, a pattern paint (the mesh of a mesh pattern in its place), seen
-    /// through `mask`: an image mask painted with a pattern.
-    pub(in super::super) fn fill_area(&mut self, paint: Paint, area: BezPath, mask: Option<OpacityMask>) -> Res {
+    /// through `mask`: an image mask painted with a pattern, and the part of `area` that holds what shows through it.
+    pub(in super::super) fn fill_area(&mut self, paint: Paint, area: BezPath, mask: Option<(OpacityMask, BezPath)>) -> Res {
+        let (mask, seen) = mask.unzip();
+        let shown = Shown::Fill(seen.as_ref().unwrap_or(&area), FillRule::NonZero);
         if let Some((sh, m)) = self.g.mesh.clone() {
-            let Some(node) = self.mesh_art(&sh, m)? else { return Ok(()) };
+            let Some((node, mode)) = self.mesh_art(&sh, m, Some(shown))? else { return Ok(()) };
             let clips = self.g.clips.clone();
             // The opacity mask hides what lies past the image.
             if mask.is_none() {
                 self.clip_with(area, FillRule::NonZero);
             }
             let inside = std::mem::replace(&mut self.g.clips, clips);
-            self.out.push(node.with_mask(mask.map(Box::new)), &inside);
+            self.out.push_colored(node.with_mask(mask.map(Box::new)), &inside, ColorCounts::of_mesh(mode));
             return Ok(());
         }
-        let Some(inside) = self.painted_clips(area.bounding_box())? else { return Ok(()) };
+        let Some(inside) = self.painted_clips_through(area.bounding_box(), shown)? else { return Ok(()) };
         let bytes = super::paint_bytes(&paint);
         self.keep(bytes)?;
+        let colors = ColorCounts::of_paint(&paint);
         let item = AppearanceItem::Fill(FillLayer { overprint: self.g.overprint, ..FillLayer::new(paint) });
         let node = Node::path(NodeId(0), PathData::from_bezpath(&area), Appearance { items: vec![item], ..Appearance::default() });
-        if self.out.push(node.with_mask(mask.map(Box::new)), &inside).is_none() {
+        if self.out.push_colored(node.with_mask(mask.map(Box::new)), &inside, colors).is_none() {
             self.unalloc(bytes);
         }
         Ok(())
@@ -351,6 +367,7 @@ impl Interp<'_> {
     /// that stretches makes a line wider in one direction than in another: it is drawn as its
     /// outline, filled, unless a stroke of one weight draws the same.
     pub(super) fn stroke_path(&mut self, bp: BezPath) -> Res {
+        let bp = without_last_point(bp);
         if bp.elements().is_empty() || self.g.paint.is_none() || self.g.null {
             return Ok(());
         }
@@ -364,7 +381,8 @@ impl Interp<'_> {
                         // The line paints nothing: it lies in a gap of its dashes, or has no length.
                         return Ok(());
                     }
-                    let Some(clips) = self.painted_clips(outline.bounding_box())? else { return Ok(()) };
+                    let shown = Shown::Fill(&outline, FillRule::NonZero);
+                    let Some(clips) = self.painted_clips_through(outline.bounding_box(), shown)? else { return Ok(()) };
                     let mut mean = self.stroke_layer(self.scale(), self.scale())?;
                     mean.keep_in_range();
                     // The outline and the stroke kept with it each have a copy of the paint.
@@ -383,7 +401,11 @@ impl Interp<'_> {
         st.keep_in_range();
         // As far as a miter join or the corner of a square cap reaches.
         let reach = st.width / 2.0 * if st.join == LineJoin::Miter { st.miter_limit.max(2.0) } else { 2.0 };
-        let Some(clips) = self.painted_clips(bp.bounding_box().inflate(reach, reach))? else { return Ok(()) };
+        let area = bp.bounding_box().inflate(reach, reach);
+        // A line can lie in a gap of its dashes, and butt caps leave nothing of one without length.
+        let painted = if self.awaits_first_art() { self.painted_line(&bp)? } else { None };
+        let shown = painted.as_ref().map_or(Shown::Within(area), |outline| Shown::Fill(outline, FillRule::NonZero));
+        let Some(clips) = self.painted_clips_through(area, shown)? else { return Ok(()) };
         let bytes = super::paint_bytes(&st.paint);
         self.keep(bytes)?;
         if !self.out.stroke(bp, st, &clips) {
@@ -403,6 +425,16 @@ impl Interp<'_> {
     /// without them.
     pub(super) fn stroke_outline(&mut self, bp: &BezPath) -> Res<BezPath> {
         Ok(self.outline_of_line(bp, false)?.unwrap_or_default())
+    }
+
+    /// What the graphics state's line along `bp` (document space) paints, to be filled by the non-zero rule. `None`
+    /// for a line with too many dashes or points to measure.
+    fn painted_line(&mut self, bp: &BezPath) -> Res<Option<BezPath>> {
+        // Only the outlines that are drawn depend on the size they are shown at.
+        let sized = self.out.sized;
+        let outline = self.outline_of_line(bp, true);
+        self.out.sized = sized;
+        outline
     }
 
     /// Makes an outline for a stretched stroke, or warns why the stroke needs the mean weight.
@@ -707,4 +739,13 @@ impl Interp<'_> {
     pub(super) fn clip_unsure(&self) -> Unsure {
         self.g.clips.iter().rev().find(|c| c.region.is_some()).map_or(Unsure::default(), |c| self.out.unsure_of(c))
     }
+}
+
+/// `path` without the point of a last `moveto`, which paints nothing (PLRM 3rd ed., `stroke`), such as
+/// the one before a `charpath` of codes that draw no glyph.
+fn without_last_point(mut path: BezPath) -> BezPath {
+    while let Some(PathEl::MoveTo(_)) = path.elements().last() {
+        path.pop();
+    }
+    path
 }

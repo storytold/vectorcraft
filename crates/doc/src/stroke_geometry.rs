@@ -114,6 +114,7 @@ type RasterLobeFallbacks = HashMap<usize, Weak<Vec<u8>>>;
 
 /// The outlining state of this thread that [`crate::depth::with_deep_stack`] carries to the thread that
 /// runs the work, and reads back when it ends: what the operation set or noted here.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(crate) struct OutlineState {
     scoped_trim: Option<bool>,
@@ -125,6 +126,7 @@ pub(crate) struct OutlineState {
 }
 
 /// This thread's [`OutlineState`].
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn outline_state() -> OutlineState {
     OutlineState {
         scoped_trim: SCOPED_TRIM.get(),
@@ -137,6 +139,7 @@ pub(crate) fn outline_state() -> OutlineState {
 }
 
 /// Puts `state` on this thread.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn set_outline_state(state: &OutlineState) {
     SCOPED_TRIM.set(state.scoped_trim);
     LOBE_CUTOFF.set(state.lobe_cutoff);

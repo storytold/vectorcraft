@@ -1,16 +1,18 @@
 //! What the dialogs and panels of this crate use of the app's `dialogs::png_options`.
 
+use super::effect_adjust::json_value;
+use super::row_color::{ColorForm, ask_key, take_picked};
 use super::set_rules::{SetRule, set_flag, set_number_in};
 use super::{psd_options, tiff_bmp_tga};
 use crate::VectorcraftApp;
-use craft::theme::{Rgba, Srgba};
+use craft::theme::Srgba;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _};
 use craft::ui::dialog::FieldRefusal;
 use craft::ui::display::Text;
 use craft::ui::form::SliderField;
 use craft::ui::layout_components::Row;
-use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamKind};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::text::NumberField;
@@ -61,6 +63,9 @@ pub const WEBP_QUALITY: u8 = 90;
 /// The colour a colour choice's `Other` starts from.
 const OTHER_COLOR: &str = "#808080";
 
+/// The display colour that the swatch of `Other` shows for a value that names no colour.
+const MID_GRAY: [f32; 3] = [128.0 / 255.0; 3];
+
 /// The rows of raster format `id`'s options: resolution, the size it gives, background,
 /// anti-aliasing and the format's own. `screens` (Export for Screens' Format Settings) leaves out
 /// what its rows choose (the resolution with the size it gives, and JPEG quality) and what writes
@@ -82,8 +87,9 @@ pub fn raster_rows(id: &str, screens: bool, size: Option<[f64; 2]>, fields: &Dia
     // White, which is what transparent becomes.
     let format = id.to_string();
     let first = move |f: &DialogFields| usize::from(!tiff_bmp_tga::keeps_alpha(&format, f));
-    rows.push(color_choice("background", tl!("Background Color:"), &BACKGROUNDS, &BACKGROUND_LABELS, first, |f, key, value| {
-        set_color_choice(f, key, &value, &BACKGROUNDS)
+    let colors = ColorForm::Command;
+    rows.push(color_choice("background", tl!("Background Color:"), &BACKGROUNDS, &BACKGROUND_LABELS, first, colors, |f, key, value| {
+        set_color_choice(f, key, &value, &BACKGROUNDS, ColorForm::Command)
     }));
     rows.push(choice("antiAlias", tl!("Anti-aliasing:"), &AntiAlias::ALL.map(AntiAlias::id), &AntiAlias::ALL.map(AntiAlias::label)));
     match id {
@@ -154,22 +160,29 @@ fn size_row(w: f64, h: f64) -> Param {
 }
 
 /// A colour row: one of `ids` shown by its label, or Other (the last label) with a swatch that
-/// asks the host's colour picker. The value is an id or `"#rrggbb"`. `first` is where the list
-/// starts for the current values, and `rule` sets the row from outside, with [`set_color_choice`] over `ids`.
+/// asks the host's colour picker. The value is an id or a colour in the form `colors`, and the swatch
+/// shows its display colour. `first` is where the list starts for the current values, and `rule` sets
+/// the row from outside, with [`set_color_choice`] over `ids` and `colors`.
 pub fn color_choice(
     key: &'static str,
     label: &'static str,
     ids: &'static [&'static str],
     labels: &'static [&'static str],
     first: impl Fn(&DialogFields) -> usize + Send + Sync + 'static,
+    colors: ColorForm,
     rule: SetRule,
 ) -> Param {
     Param::custom(key, tl!(label), move |ui, fields, cx| {
-        let current = fields.text(key).unwrap_or_default().to_string();
-        let at = ids.iter().position(|v| current.eq_ignore_ascii_case(v)).unwrap_or(ids.len());
+        if let Some(picked) = take_picked(fields, key) {
+            let held = json_value(fields, key).unwrap_or_default();
+            set_json(fields, key, colors.picked(&held, picked));
+        }
+        let current = json_value(fields, key).unwrap_or_default();
+        let at = ids.iter().position(|v| current.as_str().is_some_and(|text| text.eq_ignore_ascii_case(v))).unwrap_or(ids.len());
         let start = first(fields);
         let entries: Vec<Entry<usize>> = labels.iter().enumerate().skip(start).map(|(i, l)| Entry::new(i, tl!(*l))).collect();
-        let color = (at == ids.len()).then(|| Srgba::from(Rgba::from_hex(&current).unwrap_or(Rgba::rgb(128, 128, 128))));
+        let held = colors.shown(&current);
+        let color = (at == ids.len()).then(|| Srgba::from_rgb_array(held.unwrap_or(MID_GRAY)));
         let (mut picked, mut pick_color) = (None, false);
         let shown = Row::new().show(ui, |ui, _| {
             picked = Select::new(tl!(label), Bind::given(at.max(start)), &entries).show(ui).events.committed().copied();
@@ -181,17 +194,26 @@ pub fn color_choice(
             fields.set(key, ids.get(i).copied().unwrap_or(OTHER_COLOR));
         }
         if let Some(color) = color.filter(|_| pick_color) {
-            cx.pick_color(key, color);
+            cx.pick_color(&ask_key(key, held), color);
         }
         shown.output
     })
     .on_set(rule)
 }
 
+/// Puts the parameter `value` into the row `key`.
+fn set_json(fields: &mut DialogFields, key: &str, value: Value) {
+    match value {
+        Value::String(text) => fields.set(key, text),
+        other => fields.set(key, FieldValue::Json(other)),
+    }
+}
+
 /// Sets the color row `key` of [`color_choice`] from outside it: one of `ids`, in any case, the other word for no color
 /// (`none`, `transparent` or `null`) where `ids` has one, or a color as the export commands read it
-/// ([`color_value`](vectorcraft_color::value::color_value)), which the row keeps as `"#rrggbb"`.
-pub fn set_color_choice(fields: &mut DialogFields, key: &str, value: &Value, ids: &'static [&'static str]) -> Result<(), String> {
+/// ([`color_value`](vectorcraft_color::value::color_value)), which the row keeps in the form `colors`. An RGB color
+/// keeps its numbers, and a color of another model becomes the RGB color that shows as it.
+pub fn set_color_choice(fields: &mut DialogFields, key: &str, value: &Value, ids: &'static [&'static str], colors: ColorForm) -> Result<(), String> {
     const NO_COLOR: [&str; 2] = ["none", "transparent"];
     let text = if value.is_null() { "none" } else { value.as_str().unwrap_or_default() };
     let is_no_color = NO_COLOR.iter().any(|word| text.eq_ignore_ascii_case(word));
@@ -202,8 +224,7 @@ pub fn set_color_choice(fields: &mut DialogFields, key: &str, value: &Value, ids
     let Some(color) = vectorcraft_color::value::color_value(value) else {
         return Err(format!("{}: it takes {} or a color as #rrggbb", FieldRefusal::Rejects(value).message(key), ids.join(", ")));
     };
-    let [r, g, b, _] = color.to_rgba8(1.0);
-    fields.set(key, format!("#{r:02x}{g:02x}{b:02x}"));
+    set_json(fields, key, colors.of_color(&color));
     Ok(())
 }
 
@@ -267,7 +288,15 @@ fn palette_rows() -> Vec<Param> {
         Param::new("colors", tl!("Colors:"), ParamKind::int(Some(2), Some(256), 256)),
         choice("dither", tl!("Dither:"), &Dither::ALL.map(Dither::id), &Dither::ALL.map(Dither::label)),
         Param::new("ditherAmount", tl!("Dither Amount:"), ParamKind::int(Some(0), Some(100), 100)).enabled_when_in("dither", dithering),
-        color_choice("matte", tl!("Matte:"), &MATTES, &MATTE_LABELS, |_| 0, |f, key, value| set_color_choice(f, key, &value, &MATTES)),
+        color_choice(
+            "matte",
+            tl!("Matte:"),
+            &MATTES,
+            &MATTE_LABELS,
+            |_| 0,
+            ColorForm::Command,
+            |f, key, value| set_color_choice(f, key, &value, &MATTES, ColorForm::Command),
+        ),
         check("transparency", tl!("Transparency"), true),
         choice("transparencyDither", tl!("Transparency Dither:"), &Dither::ALL.map(Dither::id), &TRANSPARENCY_DITHER_LABELS)
             .enabled_when("transparency", true),

@@ -282,8 +282,7 @@ fn stretched_strokes_of_type_stay_with_it() {
     let (show, path) = ("2 50 moveto (H) show", "2 50 moveto (H) false charpath");
     let letter = super::tests::read(&format!("8 1 scale /Helvetica findfont 8 scalefont setfont {path} fill")).document;
     let letter = super::tests::objects(&letter);
-    // The outline, without the point that `moveto` leaves before it.
-    let outline = letter[0].path_data().unwrap().subpaths.iter().filter(|s| s.anchors.len() > 1).flat_map(|s| &s.anchors);
+    let outline = letter[0].path_data().unwrap().subpaths.iter().flat_map(|s| &s.anchors);
     let (left, right) = outline.fold((f64::MAX, f64::MIN), |(l, r), a| (l.min(a.p.x), r.max(a.p.x)));
     let letter = right - left;
     for (body, want) in [
@@ -2073,20 +2072,38 @@ fn pictures(d: &Document) -> Vec<(Option<String>, u32, craft_geom::Rect)> {
     found
 }
 
+/// The paths and widths of [`pictures`], without the soft masks of [`page_with_pictures`], which the page's art keeps.
+fn links_and_widths(d: &Document) -> Vec<(Option<String>, u32)> {
+    pictures(d).into_iter().filter(|(_, width, _)| *width != 10).map(|(link, width, _)| (link, width)).collect()
+}
+
+/// The data of a picture linked to `path` that keeps no preview of it: 40 points a side, its lower left corner at (`x`, `y`),
+/// y up.
+fn placed_without_preview(path: &str, x: f64, y: f64) -> String {
+    let (right, up) = (x - 8000.0, y + 8040.0);
+    format!("%AI5_BeginPlace\n%%FileType: 1\n[1 0 0 -1 {right} {up}] 8000 8000 8040 8040 4 4 0\n({path})`\n~\n%AI5_EndPlace\n")
+}
+
+/// Editing data whose layer `Photo` holds `art`.
+fn photo_layer(art: &str) -> String {
+    native(&layer("Photo", true, art))
+}
+
 /// A linked picture whose file isn't there shows the picture its page has at its place, and stays
-/// linked: it came in as its low-resolution preview, or, when that differed enough from the page,
-/// as the page's art without its link.
+/// linked: it came in as its low-resolution preview, or, when that differed enough from the page or the
+/// data has none, as the page's art without its link.
 #[test]
 fn a_missing_linked_picture_shows_the_pages_copy_and_stays_linked() {
     let place = craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0);
     // With the template box, the picture is at its box's corner, the other place its data gives.
-    let at_origin = linked_picture("");
-    let at_corner = at_origin.replace("%AI5_NumLayers", "%AI3_TemplateBox: 100 50 100 50\n%AI5_NumLayers");
-    for data in [&at_origin, &at_corner] {
+    let at_corner = |data: &str| data.replace("%AI5_NumLayers", "%AI3_TemplateBox: 100 50 100 50\n%AI5_NumLayers");
+    let (previewed, without) = (linked_picture(""), photo_layer(&placed_without_preview("/files/photo.png", 30.0, 30.0)));
+    for data in [&previewed, &at_corner(&previewed), &without, &at_corner(&without)] {
         for mask in [false, true] {
             let page = page_with_pictures([255, 0, 0], &[(30.0, 30.0)], mask);
             let (d, warnings, read) = crate::layered_ai(&private(data), page, vec![], false, false, 1.0).unwrap();
             assert!(read, "{warnings:?}");
+            assert_eq!((names(&d), kinds(&d.layers[0])), (vec!["Photo".to_string()], vec!["other"]), "{warnings:?}");
             let found = pictures(&d);
             let [(Some(path), 20, bounds)] = &found[..] else { panic!("the page's pixels, linked: {found:?} {warnings:?}") };
             assert_eq!(path, "/files/photo.png");
@@ -2103,15 +2120,19 @@ fn a_missing_linked_picture_shows_the_pages_copy_and_stays_linked() {
     }
 }
 
+/// An embedded blue raster on the square (30, 30) to (70, 70).
+const EMBEDDED_BLUE_RASTER: &str = "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceRGB XN\n[ 20 0 0 40 30 70 ] 2 1 0 Xh\n\
+     [ 20 0 0 40 30 70 ] 0 0 2 1 2 1 8 3 0 0 0 0 4 4 0 0\n%%BeginData: 12\nXI\n8080ff8080ff\n%%EndData\nXH\n%AI5_EndRaster\nN\n";
+
 /// A linked picture keeps its preview when it isn't clear which picture of the page is its own:
 /// none is at its place, several are, or the layers have another image there.
 #[test]
 fn a_missing_linked_picture_keeps_its_preview_without_one_picture_of_its_own_on_the_page() {
-    let raster = "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceRGB XN\n[ 20 0 0 40 30 70 ] 2 1 0 Xh\n\
-         [ 20 0 0 40 30 70 ] 0 0 2 1 2 1 8 3 0 0 0 0 4 4 0 0\n%%BeginData: 12\nXI\n8080ff8080ff\n%%EndData\nXH\n%AI5_EndRaster\nN\n";
-    for (data, at) in
-        [(linked_picture(""), &[(30.5, 30.0)][..]), (linked_picture(""), &[(30.0, 30.0), (30.0, 30.0)]), (linked_picture(raster), &[(30.0, 30.0)])]
-    {
+    for (data, at) in [
+        (linked_picture(""), &[(30.5, 30.0)][..]),
+        (linked_picture(""), &[(30.0, 30.0), (30.0, 30.0)]),
+        (linked_picture(EMBEDDED_BLUE_RASTER), &[(30.0, 30.0)]),
+    ] {
         let (d, warnings, read) = crate::layered_ai(&private(&data), page_with_pictures(LIGHT_BLUE, at, false), vec![], false, false, 1.0).unwrap();
         assert!(read, "{warnings:?}");
         let found = pictures(&d);
@@ -2317,6 +2338,326 @@ fn page_pictures_are_made_once_and_stop_at_a_limit() {
         }
         assert_eq!(warnings.iter().any(|w| w == crate::LINKED_PREVIEWS), taken == 0, "{warnings:?}");
     }
+}
+
+/// A linked picture without a preview keeps the transparency and the opacity mask that its data gives it.
+#[test]
+fn a_linked_picture_without_a_preview_keeps_its_transparency_and_mask() {
+    let masked = masked_by("1 g\n30 30 m\n30 70 L\n70 70 L\n70 30 L\nf");
+    let mask = masked.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    let data = photo_layer(&format!("0 0.5 0 0 0 Xy\n{}{mask}", placed_without_preview("/files/photo.png", 30.0, 30.0)));
+    let mut page = page_with_pictures([255, 0, 0], &[(30.0, 30.0)], false);
+    let shown = page.layers[0].children().unwrap()[0].id;
+    page.node_mut(shown).unwrap().opacity = 0.5;
+    let (d, warnings, read) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0).unwrap();
+    assert!(read, "{warnings:?}");
+    let [n] = d.layers[0].children().unwrap().as_slice() else { panic!("one object: {warnings:?}") };
+    let NodeKind::Image(im) = &n.kind else { panic!("a linked image: {:?}", n.kind) };
+    assert_eq!((im.link.as_ref().map(|l| l.path.as_str()), im.width), (Some("/files/photo.png"), 20));
+    assert_eq!((n.opacity, n.extras().mask.is_some()), (0.5, true));
+}
+
+/// A linked picture without a preview comes in as the page's art where it isn't clear which picture of the page is its own, where that one
+/// can't be taken as it is, when its file isn't a picture, and when the data includes the file.
+#[test]
+fn a_linked_picture_without_a_preview_or_a_page_picture_of_its_own_is_the_pages_art() {
+    let one = placed_without_preview("/files/photo.png", 30.0, 30.0);
+    let other = one.replace("photo.png", "other.png");
+    let included = placed_without_preview("/files/photo.ppm", 30.0, 30.0)
+        .replace("`\n~", "`\n%%BeginDocument: /files/photo.ppm\nP3\n1 1\n255\n128 128 255\n%%EndDocument\n~");
+    let in_group = os1_group(&format!("{other}{}", placed_without_preview("/files/page.pdf", 0.0, 0.0)));
+    let masked = masked_by("1 g\n30 30 m\n30 70 L\n70 70 L\n70 30 L\nf");
+    let mask = masked.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    for (data, at, soft_mask) in [
+        (photo_layer(&one), &[(30.5, 30.0)][..], false),
+        (photo_layer(&one), &[(30.0, 30.0), (30.0, 30.0)], false),
+        // The layers have another picture at its place: without a preview too, in a group that can't be linked, or with one.
+        (photo_layer(&format!("{one}{other}")), &[(30.0, 30.0)], false),
+        (photo_layer(&format!("{in_group}{one}")), &[(30.0, 30.0), (0.0, 60.0)], false),
+        (linked_picture(&other), &[(30.0, 30.0)], false),
+        (photo_layer(&one.replace("photo.png", "photo.pdf")), &[(30.0, 30.0)], false),
+        (photo_layer(&included), &[(30.0, 30.0)], false),
+        // The page's soft mask may be the layers' mask.
+        (photo_layer(&format!("{one}{mask}")), &[(30.0, 30.0)], true),
+    ] {
+        let mut page = page_with_pictures(LIGHT_BLUE, at, soft_mask);
+        show_all(&mut page, 10);
+        let (d, warnings, _) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0).unwrap();
+        let found = pictures(&d);
+        assert!(!found.is_empty(), "{found:?} {warnings:?}");
+        assert!(found.iter().any(|(link, ..)| link.is_none()), "the page's picture: {found:?} {warnings:?}");
+        // One with a preview of 2 pixels keeps that.
+        assert!(found.iter().all(|(link, w, _)| link.is_none() || *w == 2), "{found:?} {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == crate::LINKED_PAGE_PICTURES), "{warnings:?}");
+    }
+}
+
+/// A picture without a preview stays linked when the other image of the layers at its place is fully transparent, or in a fully transparent
+/// group. So does that other one, without a preview too, where the page has a fully transparent picture for it.
+#[test]
+fn a_picture_without_a_preview_stays_linked_beside_transparent_art() {
+    let (path, other) = ("/files/photo.png", "/files/other.png");
+    let link = placed_without_preview(path, 30.0, 30.0);
+    let placed = placed_without_preview(other, 30.0, 30.0);
+    for grouped in [false, true] {
+        let clear = |art: &str| {
+            if grouped { format!("0 Ae\nu\n{art}U\n0 0 0 0 0 Xy\n0 0 Xd\n6 () XW\n") } else { format!("0 0 0 0 0 Xy\n{art}") }
+        };
+        let data = private(&photo_layer(&format!("{link}{}", clear(EMBEDDED_BLUE_RASTER))));
+        let page = page_with_pictures(LIGHT_BLUE, &[(30.0, 30.0)], false);
+        let (d, notes, read) = crate::layered_ai(&data, page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{notes:?}");
+        assert_eq!(links_and_widths(&d), [(Some(path.to_string()), 20), (None, 2)], "{grouped}: {notes:?}");
+
+        let mut page = page_with_pictures(LIGHT_BLUE, &[(30.0, 30.0), (30.0, 30.0)], false);
+        let second = page.layers[0].children().unwrap()[1].id;
+        page.node_mut(second).unwrap().opacity = 0.0;
+        let data = private(&photo_layer(&format!("{link}{}", clear(&placed))));
+        let (d, notes, read) = crate::layered_ai(&data, page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{notes:?}");
+        assert_eq!(links_and_widths(&d), [(Some(path.to_string()), 20), (Some(other.to_string()), 20)], "{grouped}: {notes:?}");
+        // The opacity stays where the file has it.
+        let opacities: Vec<f32> = d.layers[0].children().unwrap().iter().map(|n| n.opacity).collect();
+        assert_eq!(opacities, [1.0, 0.0], "{grouped}: {notes:?}");
+        let mut images = vec![];
+        d.visit_images(|n, _| images.push(n.opacity));
+        assert_eq!(images, [1.0, if grouped { 1.0 } else { 0.0 }], "{grouped}: {notes:?}");
+    }
+}
+
+/// A group keeps its pictures without previews linked when the page has a picture of each. When one of them can't be linked, the page's art
+/// takes the whole group's place, and the pictures of other objects stay linked.
+#[test]
+fn a_group_of_linked_pictures_without_previews_stays_linked_whole() {
+    let (a, b) = (placed_without_preview("/files/a.png", 5.0, 55.0), placed_without_preview("/files/b.png", 55.0, 5.0));
+    let document = b.replace("b.png", "b.pdf");
+    let clip = "0 0 m\n0 100 L\n100 100 L\n100 0 L\nh\nW\nn\n";
+    // The links of the pictures, and what the first object is, with the page's second picture at `second`.
+    let paths = |art: &str, second: (f64, f64)| {
+        let page = page_with_pictures(LIGHT_BLUE, &[(5.0, 5.0), second], false);
+        let (d, warnings, read) = crate::layered_ai(&private(&photo_layer(art)), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{warnings:?}");
+        let paths: Vec<String> = pictures(&d).into_iter().map(|(link, ..)| link.unwrap_or_default()).collect();
+        (paths.join(" "), kinds(&d.layers[0])[0])
+    };
+    let (group, its_own, apart) = (os1_group(&format!("{a}{b}")), (55.0, 55.0), (54.5, 55.0));
+    let both = "/files/a.png /files/b.png".to_string();
+    assert_eq!(paths(&group, its_own), (both.clone(), "group[2]"));
+    assert_eq!(paths(&format!("q\n{clip}{a}{b}Q\n"), its_own), (both, "clip[3]"));
+    assert_eq!(paths(&group, apart), (" ".to_string(), "group[2]"));
+    assert_eq!(paths(&os1_group(&format!("{a}{document}")), its_own), (" ".to_string(), "group[2]"));
+    assert_eq!(paths(&format!("{a}{}", os1_group(&document)), its_own), ("/files/a.png ".to_string(), "other"));
+}
+
+/// A picture with a preview and one without show the page's pictures as two with previews do: they share one when their files are looked
+/// for in the same places, and each has its own otherwise. One note tells of both.
+#[test]
+fn linked_pictures_with_and_without_a_preview_share_the_pages_copy() {
+    let in_folder = "%AI17_Begin_Content_if_version_gt:24 12\n%AI28_BeginPlacedRelativePath\n(src/)\n%AI28_EndPlacedRelativePath\n\
+                     %AI17_Alternate_Content\n%AI17_End_Versioned_Content\n%AI26_BeginPlacedObjectPreview";
+    let beside = "%AI26_BeginPlacedObjectPreview";
+    for (path, preview, shared) in [("/files/photo.png", beside, true), ("/files/photo.png", in_folder, false), ("/files/other.png", beside, false)] {
+        let data = linked_picture(&placed_without_preview(path, 55.0, 5.0)).replacen("-7970 8070", "-7995 8095", 1).replacen(beside, preview, 1);
+        let page = page_with_pictures(LIGHT_BLUE, &[(5.0, 5.0), (55.0, 55.0)], false);
+        let (d, warnings, read) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{warnings:?}");
+        let mut found = vec![];
+        d.visit_images(|_, im| found.push((im.link.as_ref().map(|l| l.path.as_str()), im.width, im.key.as_str())));
+        let [(Some("/files/photo.png"), 20, first), (Some(second_path), 20, second)] = found[..] else { panic!("{found:?} {warnings:?}") };
+        assert_eq!((second_path, first == second), (path, shared), "{preview}");
+        assert_eq!([first, second].map(|key| d.images[key].is_proxy()), [true; 2], "{found:?}");
+        assert_eq!(warnings.iter().filter(|w| *w == crate::LINKED_PAGE_PICTURES).count(), 1, "{warnings:?}");
+    }
+}
+
+/// A picture with a preview and one without share the pixels that can be decoded for a page: past them, the one with a preview keeps that.
+/// So it does past the most pairs of pictures compared, where the one without is the page's art.
+#[test]
+fn linked_pictures_with_and_without_a_preview_share_the_limits_of_page_pictures() {
+    use super::native::{PICTURE_PAIRS, PICTURE_PIXELS};
+    let (photo, other) = ("/files/photo.png", "/files/other.png");
+    let data = private(&linked_picture(&placed_without_preview(other, 55.0, 5.0)).replacen("-7970 8070", "-7995 8095", 1));
+    let mut page = page_with_pictures(LIGHT_BLUE, &[(5.0, 5.0), (55.0, 55.0)], true);
+    show_all(&mut page, 10);
+    // The second picture is one of its own. Each has 20 × 20 pixels of 4 bytes, and a mask of 10 × 10.
+    let second = page.layers[0].children().unwrap()[1].clone();
+    let NodeKind::Image(shown) = &second.kind else { panic!("a picture: {:?}", second.kind) };
+    let copy = page.images[&shown.key].clone();
+    page.images.insert("second".into(), copy);
+    let NodeKind::Image(shown) = &mut page.node_mut(second.id).unwrap().kind else { panic!("a picture") };
+    shown.key = "second".into();
+    for (pixels, pairs, expected) in [
+        (4000, 4, [(photo, 20), (other, 20)]),
+        (3999, 4, [(photo, 2), (other, 20)]),
+        (1999, 4, [(photo, 2), ("", 20)]),
+        (4000, 3, [(photo, 2), ("", 20)]),
+    ] {
+        PICTURE_PIXELS.set(pixels);
+        PICTURE_PAIRS.set(pairs);
+        let (d, warnings, read) = crate::layered_ai(&data, page.clone(), vec![], false, false, 1.0).unwrap();
+        assert!(read, "{warnings:?}");
+        let found: Vec<(String, u32)> = links_and_widths(&d).into_iter().map(|(link, width)| (link.unwrap_or_default(), width)).collect();
+        assert_eq!(found, expected.map(|(path, width)| (path.to_string(), width)), "{pixels} {pairs}: {warnings:?}");
+    }
+}
+
+/// A group with a picture that the page doesn't have at its place, or colorizes, uses none of the pixels that can be decoded: another file
+/// stays linked.
+#[test]
+fn a_group_without_all_its_page_pictures_leaves_the_decode_budget_for_other_links() {
+    use super::native::PICTURE_PIXELS;
+    let (a, b, c) = ("/files/a.png", "/files/b.png", "/files/c.png");
+    let group = os1_group(&format!("{}{}", placed_without_preview(a, 5.0, 55.0), placed_without_preview(b, 55.0, 55.0)));
+    let data = private(&photo_layer(&format!("{group}{}", placed_without_preview(c, 55.0, 5.0))));
+    for (second_x, colorized) in [(54.5, false), (55.0, true)] {
+        let mut page = page_with_pictures(LIGHT_BLUE, &[(5.0, 5.0), (second_x, 5.0), (55.0, 55.0)], true);
+        show_all(&mut page, 10);
+        if colorized {
+            let second = page.layers[0].children().unwrap()[1].id;
+            let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+            page.node_mut(second).unwrap().extras_mut().colorize = Some(Box::new(paint));
+        }
+        // The last picture's key differs, so it can't share the first one's decode.
+        let third = page.layers[0].children().unwrap()[2].id;
+        let NodeKind::Image(im) = &page.node(third).unwrap().kind else { panic!("a picture") };
+        let blob = page.images[&im.key].clone();
+        page.images.insert("third".into(), blob);
+        let NodeKind::Image(im) = &mut page.node_mut(third).unwrap().kind else { panic!("a picture") };
+        im.key = "third".into();
+        // Enough for one picture and its soft mask.
+        let limit = PICTURE_PIXELS.replace(20 * 20 * 4 + 10 * 10 * 4);
+        let result = crate::layered_ai(&data, page, vec![], false, false, 1.0);
+        PICTURE_PIXELS.set(limit);
+        let (d, notes, read) = result.unwrap();
+        assert!(read, "{notes:?}");
+        assert_eq!(links_and_widths(&d), [(None, 20), (None, 20), (Some(c.to_string()), 20)], "{colorized}: {notes:?}");
+    }
+}
+
+/// A group under an opacity mask isn't linked when the page's picture of its second file has transparent pixels of its own. The pixels
+/// decoded to find that out are used up: another file stays linked only within those that are left.
+#[test]
+fn a_group_rejected_after_decoding_spends_the_budget_for_pictures_it_checked() {
+    use super::native::PICTURE_PIXELS;
+    let (a, b, c) = ("/files/a.png", "/files/b.png", "/files/c.png");
+    let group = os1_group(&format!("{}{}", placed_without_preview(a, 5.0, 55.0), placed_without_preview(b, 55.0, 55.0)));
+    let masked = masked_by("1 g\n0 50 m\n0 100 L\n100 100 L\n100 50 L\nf");
+    let mask = masked.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    let data = private(&photo_layer(&format!("{group}{mask}{}", placed_without_preview(c, 55.0, 5.0))));
+
+    let mut page = page_with_pictures(LIGHT_BLUE, &[(5.0, 5.0), (55.0, 5.0), (55.0, 55.0)], true);
+    show_all(&mut page, 10);
+    let [first, second, _] = page.layers[0].children().unwrap().as_slice() else { panic!("three pictures") };
+    let (first, second) = (first.id, second.id);
+    page.node_mut(first).unwrap().extras_mut().mask = None;
+    let second = page.node_mut(second).unwrap();
+    second.extras_mut().mask = None;
+    let NodeKind::Image(im) = &mut second.kind else { panic!("a picture") };
+    im.key = "second".into();
+    let [r, g, b] = LIGHT_BLUE;
+    let mut png = vec![];
+    image::RgbaImage::from_pixel(20, 20, image::Rgba([r, g, b, 250])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    page.images.insert("second".into(), vectorcraft_doc::ImageBlob::new("image/png", png));
+
+    // The three pictures, and the soft mask of the last one.
+    let enough = 3 * 20 * 20 * 4 + 10 * 10 * 4;
+    for (budget, third) in [(enough, Some(c.to_string())), (enough - 1, None)] {
+        let limit = PICTURE_PIXELS.replace(budget);
+        let result = crate::layered_ai(&data, page.clone(), vec![], false, false, 1.0);
+        PICTURE_PIXELS.set(limit);
+        let (d, notes, read) = result.unwrap();
+        assert!(read, "{budget}: {notes:?}");
+        assert_eq!(links_and_widths(&d), [(None, 20), (None, 20), (third, 20)], "{budget}: {notes:?}");
+    }
+}
+
+/// A mask on a group prevents a member from taking a page picture that already has a soft mask.
+#[test]
+fn a_picture_without_a_preview_under_a_group_mask_takes_no_page_picture_with_alpha() {
+    let photo = "/files/photo.png";
+    let group = os1_group(&placed_without_preview(photo, 30.0, 30.0));
+    let masked = masked_by("1 g\n30 30 m\n30 70 L\n70 70 L\n70 30 L\nf");
+    let mask = masked.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    let data = private(&photo_layer(&format!("{group}{mask}")));
+    for alpha in [false, true] {
+        let mut page = page_with_pictures(LIGHT_BLUE, &[(30.0, 30.0)], alpha);
+        show_all(&mut page, 10);
+        let (d, notes, _) = crate::layered_ai(&data, page, vec![], false, false, 1.0).unwrap();
+        assert_eq!(links_and_widths(&d), [((!alpha).then(|| photo.to_string()), 20)], "{alpha}: {notes:?}");
+        assert_eq!(notes.iter().any(|n| n == crate::LINKED_PAGE_PICTURES), !alpha, "{notes:?}");
+        if !alpha {
+            let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("one group: {notes:?}") };
+            assert_eq!(group.extras().mask.as_deref().map(|m| (m.clip, m.disabled)), Some((true, false)), "{notes:?}");
+        }
+    }
+}
+
+/// A previewless placed file without its tilde uses the page's art where it shows, and is left out where it doesn't.
+#[test]
+fn a_placed_picture_without_its_tilde_stays_unread() {
+    let photo = placed_without_preview("/files/photo.png", 30.0, 30.0).replace("~\n%AI5_EndPlace", "%%IncludeFile:/files/photo.png\n%AI5_EndPlace");
+    let hidden = native(&(layer("Live", true, &square(10, 10)) + &layer("Photo", false, &photo)));
+    for (data, page, expected) in
+        [(photo_layer(&photo), page_with_pictures(LIGHT_BLUE, &[(30.0, 30.0)], false), vec![(None, 20)]), (hidden, pdf_part(10.0, 86.0), vec![])]
+    {
+        let (d, notes, read) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{notes:?}");
+        assert_eq!(links_and_widths(&d), expected, "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("placed files")), "{notes:?}");
+    }
+}
+
+/// A linked picture without a preview has a placeholder when the page doesn't draw its container or the file has no page.
+/// A placed document without one is left out.
+#[test]
+fn a_linked_picture_that_no_page_shows_has_a_placeholder() {
+    let beside_page = |data: &str| {
+        let (d, notes, read) = crate::layered_ai(&private(data), pdf_part(10.0, 86.0), vec![], false, false, 1.0).unwrap();
+        assert!(read, "{notes:?}");
+        (d, notes)
+    };
+    let hidden_group = |path: &str| format!("1 Xw\nu\n0 Xw\n{}U\n0 Xw\n", placed_without_preview(path, 30.0, 30.0));
+    for (path, linked) in [("/files/photo.png", true), ("/files/photo.pdf", false)] {
+        let data = |visible: bool, art: &str| native(&(layer("Live", true, &square(10, 10)) + &layer("Photo", visible, art)));
+        let photo = placed_without_preview(path, 30.0, 30.0);
+        let alone = alone_leaving_out(&data(true, &photo)).unwrap();
+        for (doc, notes) in [beside_page(&data(false, &photo)), beside_page(&data(true, &hidden_group(path))), alone] {
+            let paths: Vec<Option<String>> = pictures(&doc).into_iter().map(|(link, ..)| link).collect();
+            assert_eq!(paths, if linked { vec![Some(path.to_string())] } else { vec![] }, "{notes:?}");
+            assert_eq!(notes.iter().any(|n| n == crate::LINKED_PLACEHOLDERS), linked, "{notes:?}");
+            assert_eq!(notes.iter().any(|n| n.contains("placed files")), !linked, "{notes:?}");
+        }
+    }
+    let photo = "/files/photo.png";
+    let body = layer("Photo", true, &placed_without_preview(photo, 30.0, 30.0));
+    let opts = "1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb";
+    for (options, flags) in [("1 1 1 0 0 0 1 0 79 128 255 0 50 0 Lb", (false, false)), ("1 1 1 1 0 0 1 0 79 128 255 1 50 0 Lb", (true, true))] {
+        let undrawn = body.replace(opts, options);
+        let data = native(&(layer("Live", true, &square(10, 10)) + &undrawn));
+        let (d, notes) = beside_page(&data);
+        let found = pictures(&d);
+        let [(Some(path), _, bounds)] = found.as_slice() else { panic!("one placeholder: {found:?} {notes:?}") };
+        assert_eq!(path, photo);
+        assert_eq!((bounds.width(), bounds.height()), (40.0, 40.0));
+        let NodeKind::Layer { printable, template, .. } = d.layers[1].kind else { panic!("a layer: {notes:?}") };
+        assert_eq!((printable, template), flags);
+        assert!(notes.iter().any(|n| n == crate::LINKED_PLACEHOLDERS), "{notes:?}");
+
+        // A placeholder on this layer doesn't compete with a link at the same place.
+        let live = "/files/live.png";
+        let data = native(&(layer("Live", true, &placed_without_preview(live, 30.0, 30.0)) + &undrawn));
+        let page = page_with_pictures(LIGHT_BLUE, &[(30.0, 30.0)], false);
+        let (d, notes, read) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{notes:?}");
+        let found: Vec<_> = pictures(&d).into_iter().map(|(link, ..)| link.unwrap_or_default()).collect();
+        assert_eq!(found, [live, photo], "{notes:?}");
+        assert!(notes.iter().any(|n| n == crate::LINKED_PAGE_PICTURES), "{notes:?}");
+    }
+    // The group around the hidden one keeps its own objects.
+    let (d, notes) = beside_page(&native(&layer("Live", true, &os1_group(&format!("{}\n{}", square(10, 10), hidden_group("/files/photo.png"))))));
+    assert!(notes.iter().any(|n| n == crate::LINKED_PLACEHOLDERS), "{notes:?}");
+    let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("one group: {notes:?}") };
+    assert_eq!(kinds(group), ["path", "group[1]"], "{notes:?}");
 }
 
 /// Layers whose only previews are those of placed pages open without the PDF part: it has nothing
@@ -12749,6 +13090,64 @@ fn a_painted_text_frame_too_short_for_its_type_keeps_its_size() {
         _ => painted.extend(n.type_path_shape()),
     });
     assert!(matches!(painted.as_slice(), [one] if is_at(one, at)), "{painted:?}");
+}
+
+/// The ids of the area type of `d` whose text goes past its frame, and of the type that hides text its
+/// file shows.
+fn hidden_text(d: &Document) -> (Vec<vectorcraft_doc::NodeId>, Vec<vectorcraft_doc::NodeId>) {
+    let db = vectorcraft_text::FontDb::global();
+    let mut over = vec![];
+    d.walk(|n| match &n.kind {
+        NodeKind::Text(t) if vectorcraft_text::layout(db, t).overflow => over.push(n.id),
+        _ => {}
+    });
+    (over, vectorcraft_text::thread::hiding_shown_text(db, d, d.layers.iter().map(|l| &**l)))
+}
+
+#[test]
+fn type_that_no_longer_fits_its_frame_is_found_by_its_id() {
+    // GUARDS: type that the file shows in full in one line wraps here, and only its first words show:
+    // the file opened without a word about it (#6332).
+    let at = [30.0, 50.0, 80.0, 62.0];
+    let text = "These words take several lines in the font that shows them here";
+    let document = area_document(text, at);
+    let import = |layers: &str, document: &str| hidden_text(&crate::ai_alone(&private(&native_with_text(layers, document))).unwrap().0);
+    let object = framed_object(0, 0, at, RED_FILL, "f");
+    let shown = layer("Art", true, &object);
+    let (over, hiding) = import(&shown, &document);
+    assert_eq!((over.len(), &hiding), (1, &over));
+    // The file itself shows only the first words in the frame: the rest was overset there too.
+    let all = format!("/15 << /0 {} >>", text.len() + 1);
+    assert_eq!(document.matches(&all).count(), 1);
+    let (over, hiding) = import(&shown, &document.replace(&all, "/15 << /0 5 >>"));
+    assert_eq!((over.len(), hiding), (1, vec![]));
+    // Type on a hidden layer isn't counted, and neither is type that fits.
+    let (over, hiding) = import(&layer("Art", false, &object), &document);
+    assert_eq!((over.len(), hiding), (1, vec![]));
+    assert_eq!(import(&shown, &area_document("Short", at)), (vec![], vec![]));
+}
+
+#[test]
+fn a_blank_line_that_no_longer_fits_hides_no_text() {
+    // GUARDS: in a layout without character counts, a blank last line of vertical type that no longer
+    // fits counted as hidden text, although every letter shows (#6332).
+    let hidden = |last: &str| {
+        let text = format!("SS\r{last}\r");
+        let doc = vertical_text_document(&text_document(&[(&text, 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]), 0.0);
+        // A frame 20 points wide: one column of 14-point type.
+        let corners = [(8180, 8180), (8200, 8180), (8200, 8215), (8180, 8215), (8180, 8180)];
+        let segments: Vec<String> = corners.windows(2).map(|w| format!("{0} {1} {0} {1} {2} {3} {2} {3}", w[0].0, w[0].1, w[1].0, w[1].1)).collect();
+        let doc = doc
+            .replace("/0 << /0 [ 0 0 ] /2 << /1 2", &format!("/0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 /1 2", segments.join(" ")))
+            .replace(&format!(" /15 << /0 {} >>", text.len()), "");
+        assert!(doc.contains(&segments[0]) && !doc.contains("/15 <<"), "{doc}");
+        let (d, notes) = crate::ai_alone(&private(&native_with_text(&layer("Art", true, &text_object(0)), &doc))).unwrap();
+        let (over, hiding) = hidden_text(&d);
+        assert_eq!(over.len(), 1, "the second column doesn't fit: {notes:?}");
+        hiding == over
+    };
+    assert!(!hidden("   "));
+    assert!(hidden("SS"));
 }
 
 /// The notes on the type made from the text document are given once for the file, each with the count
