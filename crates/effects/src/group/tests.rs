@@ -145,6 +145,42 @@ fn the_listed_pathfinder_operations_are_those_that_replace_members() {
     assert!(!cuts_members(&group_with(crate::TRAP)) && !PATHFINDER_OPERATIONS.contains(&crate::TRAP), "Trap keeps the members");
 }
 
+/// A Pathfinder operation, a 3D effect and a Vector Halftone draw other art in place of a group's members.
+/// Once the appearance is expanded, so does a raster effect that makes an image of them, on the group or on
+/// a fill that it paints. A shadow goes below the members, and a hidden effect does nothing. Neither does a 3D
+/// effect of a group with an object that it can't take, such as an instance of a missing symbol.
+#[test]
+fn effects_that_remake_a_groups_members() {
+    const BLUR: &str = "blur.gaussian";
+    const SHADOW: &str = "stylize.dropShadow";
+    for (effects, remakes, expanded) in [
+        (&["pathfinder.add"][..], true, true),
+        (&["threeD.extrude"], true, true),
+        (&[crate::addons::halftone::HALFTONE], true, true),
+        (&[BLUR], false, true),
+        (&[SHADOW, BLUR], false, true),
+        (&[SHADOW], false, false),
+        (&[crate::TRAP], false, false),
+        (&["distort.zigZag"], false, false),
+    ] {
+        let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)]);
+        g.appearance.effects = effects.iter().map(|id| Effect { id: (*id).into(), params: serde_json::json!({}), visible: true }).collect();
+        assert_eq!((remakes_members(None, &g), remakes_members_expanded(None, &g)), (remakes, expanded), "{effects:?}");
+        g.appearance.effects.iter_mut().for_each(|e| e.visible = false);
+        assert!(!remakes_members_expanded(None, &g), "{effects:?}, hidden");
+    }
+    for (paint, expanded) in [(Paint::solid(Color::BLACK), true), (Paint::None, false)] {
+        let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK)]);
+        g.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+        g.appearance.items[0].effects_mut().push(Effect { id: BLUR.into(), params: serde_json::json!({}), visible: true });
+        assert_eq!((remakes_members(None, &g), remakes_members_expanded(None, &g)), (false, expanded), "a blur on a fill");
+    }
+    let missing = NodeKind::SymbolInstance { symbol: "Missing".into(), xf: craft_geom::Affine::IDENTITY };
+    let mut flat = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), Arc::new(Node::new(NodeId(2), missing))]);
+    flat.appearance.effects.push(Effect { id: "threeD.extrude".into(), params: serde_json::json!({}), visible: true });
+    assert!(!remakes_members(Some(&Document::new(100.0, 100.0)), &flat));
+}
+
 /// The area of path or compound path `n`.
 fn area(n: &Node) -> f64 {
     po::area(&geometry(n).unwrap().0, FillRule::NonZero).abs()
@@ -1414,6 +1450,38 @@ fn outline_edges_keep_the_fill_layers_opacity_blend_and_overprint() {
             }
         }
     }
+}
+
+/// The edges of a member that only an overprinting brushed stroke paints darken what is below them as the art of
+/// the brush does, but for those in a white that Discard White Overprint knocks out. A plate without the inks of
+/// the stroke shows it in white, which is no such white.
+#[test]
+fn outline_edges_in_the_white_of_a_brushed_stroke_cover_with_discard_white_overprint() {
+    use vectorcraft_doc::StrokeLayer;
+    let [white, black] = [0.0, 1.0].map(|k| Paint::solid(Color::cmyk(0.0, 0.0, 0.0, k)));
+    let edges = |paint: &Paint, source: Option<&Paint>, discard_white: bool| {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.setup.discard_white_overprint = discard_white;
+        let mut stroke = StrokeLayer::new(paint.clone(), 2.0);
+        stroke.plate_source = source.cloned().map(Box::new);
+        (stroke.brush, stroke.overprint) = (Some("Marks".into()), true);
+        (stroke.blend, stroke.darkened) = (BlendMode::Darken, true);
+        let look = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+        let member = Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look));
+        let mut g = Node::group(NodeId(10), vec![member, sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0))]);
+        g.appearance.effects.push(Effect { id: "pathfinder.outline".into(), params: serde_json::json!({}), visible: true });
+        let edges = pathfinder_children(Some(&doc), &g, None).unwrap();
+        let strokes = edges.iter().filter(|n| n.id == NodeId(1)).filter_map(|n| n.appearance.stroke());
+        let mut looks: Vec<_> = strokes.map(|s| (s.blend, s.darkened)).collect();
+        looks.dedup();
+        looks
+    };
+    let (covers, darkens) = ([(BlendMode::Normal, false)], [(BlendMode::Darken, true)]);
+    assert_eq!(edges(&white, None, true), covers);
+    assert_eq!(edges(&white, None, false), darkens);
+    assert_eq!(edges(&black, None, true), darkens);
+    assert_eq!(edges(&white, Some(&black), true), darkens, "a plate without the black");
+    assert_eq!(edges(&white, Some(&white), true), covers, "a plate of a white stroke");
 }
 
 #[test]

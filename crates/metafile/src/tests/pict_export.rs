@@ -6,6 +6,7 @@ use craft_geom::{BezPath, FillRule, Shape};
 use craft_metafile::{Item, Seg};
 
 use super::*;
+use crate::encode::UNCUT_FILLS;
 
 fn pict(d: &Document) -> Output {
     export(d, d.artboards[0].rect, Kind::Pict).unwrap()
@@ -73,8 +74,14 @@ fn square(x0: f64, y0: f64, x1: f64, y1: f64, clockwise: bool) -> BezPath {
     bp
 }
 
-/// Walk the writer's version 2 opcodes and collect their PaintPoly data.
+/// The data of the PaintPoly opcodes of a picture.
 fn paint_polys(bytes: &[u8]) -> Vec<&[u8]> {
+    polys(bytes).into_iter().filter(|(opcode, _)| *opcode == 0x0071).map(|(_, data)| data).collect()
+}
+
+/// Walk the writer's version 2 opcodes and collect the polygons: PaintPoly (0x0071) and InvertPoly (0x0073),
+/// each with its data.
+pub(super) fn polys(bytes: &[u8]) -> Vec<(u16, &[u8])> {
     let word = |at: usize| u16::from_be_bytes(bytes[at..at + 2].try_into().unwrap());
     let mut at = 522; // Application data, picSize, and frame.
     let mut polys = vec![];
@@ -92,9 +99,9 @@ fn paint_polys(bytes: &[u8]) -> Vec<&[u8]> {
             0x0008 => 2,
             0x0009 => 8,
             0x001A => 6,
-            0x0071 => {
+            0x0071 | 0x0073 => {
                 let len = usize::from(word(at));
-                polys.push(&bytes[at..at + len]);
+                polys.push((opcode, &bytes[at..at + len]));
                 len
             }
             0x009A => {
@@ -186,6 +193,31 @@ fn art_off_the_frame_is_cut_to_it() {
     let b = f[0].0.bounding_box();
     assert!(b.x0 >= -1.0 && b.x1 <= 101.0 && near(Rect::new(0.0, b.y0, 100.0, b.y1), Rect::new(0.0, 10.0, 100.0, 20.0), 1.0 / 16.0), "{b:?}");
     assert!(painted(&pic, (1.0, 15.0)) && painted(&pic, (99.0, 15.0)));
+}
+
+/// A frame 4,681 points wide has 32,767 units, as many as 16 bits reach. The triangle's slanted side leaves it at
+/// y = 50.
+#[test]
+fn a_slanted_side_keeps_its_slant_to_the_edge_of_the_widest_drawing() {
+    let mut triangle = BezPath::new();
+    triangle.move_to((4641.0, 10.0));
+    triangle.line_to((4721.0, 90.0));
+    triangle.line_to((4641.0, 90.0));
+    triangle.close_path();
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let pic = read(&pict(&doc_with(4681.0, 100.0, vec![compound(std::slice::from_ref(&triangle), rule)])));
+        assert_eq!([49.0, 50.0].map(|y| painted(&pic, (4680.5, y))), [false, true], "{rule:?}");
+    }
+}
+
+/// The squares are too many to cut to such a frame. Their right sides are at 32,767.07 and 32,767.7 units.
+#[test]
+fn a_fill_that_cannot_be_cut_is_reported_where_its_points_round_past_16_bits() {
+    for (right, warnings) in [(4681.01, vec![]), (4681.1, vec![UNCUT_FILLS])] {
+        let squares = vec![square(10.0, 10.0, right, 90.0, true); 1001];
+        let out = pict(&doc_with(4681.0, 100.0, vec![compound(&squares, FillRule::EvenOdd)]));
+        assert_eq!(out.warnings, warnings, "{right}");
+    }
 }
 
 #[test]

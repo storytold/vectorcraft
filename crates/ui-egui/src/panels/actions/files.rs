@@ -751,7 +751,7 @@ fn read_file(
         return then(app, read);
     }
     let exts = [&[ACTIONS_EXT], vectorcraft_engine::cmd::actionset::EXTS].concat();
-    let request = PickRequest::open("actions").filter("Action sets", &exts);
+    let request = PickRequest::open("actions").filter(file_asks::filter_name(crate::i18n::current(), "Action sets"), &exts);
     Ok(file_asks::ask(app, request, Owner::Free, move |app, picked| {
         let read = match picked {
             Picked::Contents(files) => {

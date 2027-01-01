@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::cms::{self, Intent, ProfileKind};
 use vectorcraft_doc::links::{hash_bytes, hash_reader};
+use vectorcraft_doc::placed_document::nested_reads::{Drawing, Resolving};
 use vectorcraft_doc::placed_document::{
     MAX_DEPTH, MAX_PLACED_READS, PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, caller_number, full_bytes, full_bytes_cached, key_for, link_folder,
     read, read_cached_same_file, reads_revision, saved_preview, unread_links,
@@ -296,11 +297,11 @@ fn loaded_art(
 ) -> Result<DocumentArt> {
     // Its linked images show their files; its placed documents stay as they are, unless their
     // stored bytes are lost, when resolving reads their files, which can place this one again.
-    // A document already being read further up, or past [`MAX_NESTED_READS`] of them, has its links
-    // left as stored.
+    // A document already being read further up, or inside the most nested reads, has its links left as
+    // stored ([`Resolving`]).
     let keeps_layers = base.is_none();
     if let Some((base, hash)) = base
-        && let Some(_reading) = Reading::enter_hashed(hash)
+        && let Some(_resolving) = Resolving::enter(hash)
     {
         let links = super::super::links::resolve(&mut l.doc, base, false, false);
         l.clear_resolved_link_warnings();
@@ -340,6 +341,8 @@ fn loaded_art(
         l.warnings.push(super::OPENED_CLIP_BOUNDS.into());
     }
     let (nodes, flows_between_layers) = join_layers(&l.doc, &layers, nodes);
+    // The ids are those in the file, not in the document that it is placed in.
+    l.warnings.extend(crate::cmd::typecmd::hidden_text_warning(&l.doc, &nodes, false));
     let frame = if bounding { bounds } else { Some(board) };
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{file}` has no art to place")))?;
     let source_layers = if keeps_layers { layers } else { vec![] };
@@ -357,56 +360,9 @@ fn loaded_art(
     })
 }
 
-/// The most placed documents read inside one another while their links are resolved.
-const MAX_NESTED_READS: usize = 8;
-
-std::thread_local! {
-    /// The hashes of the documents whose links are being resolved on this thread, outermost first.
-    static READING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// A document's links being resolved ([`READING`]): the entry goes when this does.
-pub(super) struct Reading;
-
-impl Reading {
-    /// `None` when the document of `bytes` is already being read, or [`MAX_NESTED_READS`] are.
-    pub(super) fn enter(bytes: &[u8]) -> Option<Self> {
-        Self::enter_hashed(hash_bytes(bytes))
-    }
-
-    /// [`Self::enter`] for the document whose bytes have the hash `hash` ([`hash_bytes`]).
-    fn enter_hashed(hash: String) -> Option<Self> {
-        READING.with_borrow_mut(|r| (r.len() < MAX_NESTED_READS && !r.contains(&hash)).then(|| r.push(hash))).map(|()| Reading)
-    }
-}
-
-impl Drop for Reading {
-    fn drop(&mut self) {
-        READING.with_borrow_mut(|r| {
-            r.pop();
-        });
-    }
-}
-
-std::thread_local! {
-    /// How many placed documents [`read_document`] is reading inside one another on this thread.
-    static DRAWING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// A placed document being read for drawing ([`DRAWING`]): the count goes down when this goes.
-struct Drawing;
-
-impl Drawing {
-    /// `None` when [`MAX_NESTED_READS`] are being read.
-    fn enter() -> Option<Self> {
-        DRAWING.with(|d| (d.get() < MAX_NESTED_READS).then(|| d.set(d.get() + 1))).map(|()| Drawing)
-    }
-}
-
-impl Drop for Drawing {
-    fn drop(&mut self) {
-        DRAWING.with(|d| d.set(d.get().saturating_sub(1)));
-    }
+/// The links of the document of `bytes` being resolved ([`Resolving::enter`]).
+pub(super) fn resolving(bytes: &[u8]) -> Option<Resolving> {
+    Resolving::enter(hash_bytes(bytes))
 }
 
 /// The document of a placed file, `doc`, and the art it shows, `art`, as drawing reads them: the
@@ -438,7 +394,7 @@ fn for_drawing(mut doc: Document, art: Node) -> (Document, Node) {
 
 /// `p`'s file (`bytes`) read as the art it shows: how the document model reads placed documents
 /// ([`vectorcraft_doc::placed_document::set_loader`]).
-/// `None` past [`MAX_NESTED_READS`] placed documents read inside one another: opening a file can
+/// `None` past the most placed documents read inside one another ([`Drawing`]): opening a file can
 /// draw the placed documents in it, whose files can place others.
 pub(crate) fn read_document(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<(Document, Node, Rect)> {
     let _drawing = Drawing::enter()?;
@@ -1121,7 +1077,7 @@ struct LinkChecks {
 
 impl LinkChecks {
     fn new() -> Self {
-        Self { remaining: if READING.with_borrow(Vec::is_empty) { MAX_PLACED_READS } else { 0 } }
+        Self { remaining: if Resolving::is_under_way() { 0 } else { MAX_PLACED_READS } }
     }
 
     /// Whether the file of `p`, stored as `blob`, is read and links to no file. A file that can't be read,
@@ -1655,7 +1611,7 @@ pub(in crate::cmd) fn warn_links_not_included(saved: &Document, warnings: &mut V
 /// Whether the art of `p`, whose file is stored as `blob`, or of a file placed in it links to a file of
 /// which only the preview is stored. `Some(false)` when only the preview of `p` is stored. `None` when
 /// none of the files looked through does, and others were not looked through: those past the number `left`,
-/// those [`MAX_NESTED_READS`] files deep and those that cannot be opened.
+/// those inside the most nested reads ([`Drawing`]) and those that cannot be opened.
 fn lacks_linked_files(p: &PlacedDocument, blob: &ImageBlob, left: &mut usize) -> Option<bool> {
     if blob.is_proxy() {
         return Some(false);

@@ -172,7 +172,7 @@ pub use native::{BEYOND_CANVAS, with_compression_pref};
 #[cfg(not(target_arch = "wasm32"))]
 pub use own_file::write_atomic;
 pub use own_file::{OwnFile, OwnFileCell, comparing_own_file, one_file};
-pub(crate) use own_file::{check_own_file_among, over_own_file_at, will_write_beside};
+pub(crate) use own_file::{check_replaceable, over_own_file_at, will_write_beside};
 pub(crate) use pdfimport::opened_page_document;
 pub use pdfimport::{LoadOptions, any_page_holds_art, carries_copy, page_document, pages_can_link, pages_hold_art, shared_page_document};
 pub(crate) use psdcomps::chosen as psd_chosen_comp;
@@ -251,12 +251,15 @@ pub(crate) use access::list_dir;
 pub(crate) use access::write_export_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub use access::write_new_file_with;
-pub(crate) use access::{READ_TOO_LARGE, check_document_data, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};
+pub(crate) use access::{
+    READ_TOO_LARGE, check_document_data, check_images_in, check_scripts_of, read_limit, set_read_limit, with_read_limit,
+    with_readable_settings_folder,
+};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
 pub use access::{
     check_document_prefix, check_linked_images, check_linked_scripts, document_prefix_limit, importer_probe, importer_reach, naming_copies_left,
-    past_importer_limit, read_document_stream, read_document_stream_for, write_file_with, write_save_file, write_save_file_with,
+    past_importer_limit, read_document_stream, read_document_stream_for, refuse_read_only, write_file_with, write_save_file, write_save_file_with,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
