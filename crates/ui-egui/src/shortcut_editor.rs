@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use craft::host::{PickRequest, Picked};
 use craft::i18n::WordSet as _;
 use craft::keymap::{
-    AssignError, Binding, CommandDef, CommandKind, CommandRef, ConflictKind, ForeignSet, ImportOptions, Keymap, Overrides, Policy, Profiles, Scope,
-    Trigger,
+    AssignError, Binding, CommandDef, CommandKind, CommandRef, ConflictKind, Dispatch, ForeignSet, ImportOptions, Keymap, Overrides, Policy,
+    Profiles, Scope, Trigger,
 };
 use craft::menu::shortcuts::{Area, DialogState, Format, HoldSetting, JSON_FORMAT, Options, Outcome, ShortcutWords, ShortcutsDialog};
 use craft::menu::{Item, Platforms, Target};
@@ -29,7 +29,7 @@ use crate::i18n::LangExt as _;
 use crate::keymap::{command_of, entry_key, read_entries, stored, stored_key, usable_bindings};
 use crate::menus::{Node, opt_text};
 use crate::shortcut_sheet::PageSize;
-use crate::shortcuts::switches;
+use crate::shortcuts::{framework_edit, switches};
 use crate::type_editing::{TypeEditorCommand, copied_command};
 use crate::workspaces::options::CancelPoint;
 use crate::{VectorcraftApp, menus};
@@ -1524,7 +1524,7 @@ fn shown_bindings(keymap: &Keymap, key: &str) -> String {
 /// The rows of the dialog's Menu Commands tab without an entry in `snapshot` that Export Text has under `keymap`: the
 /// Type tool's own commands, and the others whose shortcuts the set changes. The others are commands of shared
 /// components, some of which VectorCraft does not show.
-fn commands_without_entry<'a>(keymap: &'a Keymap, snapshot: &Snapshot) -> impl Iterator<Item = &'a CommandDef> {
+fn commands_without_entry<'a>(keymap: &'a Keymap, snapshot: &Snapshot) -> impl Iterator<Item = Cow<'a, CommandDef>> {
     let entries: HashSet<String> = snapshot.entries.iter().map(|e| stored_key(&e.key)).collect();
     let changed: HashSet<String> = read_entries(keymap.overrides()).map(|(command, _)| command.key()).collect();
     editable_commands(keymap).filter(move |def| {
@@ -1778,7 +1778,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     // keeping its edits.
     if let Some(window) = commands::keymap(ui.ctx()).filter(|w| current.window.as_ref().is_none_or(|was| !Arc::ptr_eq(was, w))) {
         let fresh = match current.keymap.take() {
-            Some(edited) if edited.catalog().iter().eq(editable_commands(&window)) => edited,
+            Some(edited) if edited.catalog().iter().map(Cow::Borrowed).eq(editable_commands(&window)) => edited,
             edited => editable_keymap(&window, edited.map_or_else(|| window.overrides().clone(), |edited| edited.overrides().clone())),
         };
         current.keymap = Some(fresh);
@@ -1999,16 +1999,20 @@ pub(crate) fn dialog_closed(app: &VectorcraftApp) -> Result<(), String> {
 }
 
 /// The commands of `window`, the window's keymap, that Keyboard Shortcuts lists: all but the Type
-/// tool's and the framework's copies of app commands ([`copied_command`]), whose app command has the row.
-fn editable_commands(window: &Keymap) -> impl Iterator<Item = &CommandDef> {
-    window.catalog().iter().filter(|def| copied_command(&def.command).is_none())
+/// tool's and the framework's copies of app commands ([`copied_command`]), whose app command has the row. An app command
+/// whose shortcuts a copy of the framework's runs in the window has them itself here, so the same shortcut on another
+/// command is a conflict.
+fn editable_commands(window: &Keymap) -> impl Iterator<Item = Cow<'_, CommandDef>> {
+    window.catalog().iter().filter(|def| copied_command(&def.command).is_none()).map(|def| {
+        if framework_edit(&def.command.id).is_some() { Cow::Owned(def.clone().with_dispatch(Dispatch::Keymap)) } else { Cow::Borrowed(def) }
+    })
 }
 
 /// The window's keymap `window` with [`editable_commands`] alone and `overrides`, for the dialog and
 /// the shortcut commands to read or change.
 fn editable_keymap(window: &Keymap, overrides: Overrides) -> Keymap {
     let platform = window.platform();
-    let mut keymap = Keymap::new(editable_commands(window).cloned().collect(), window.scopes().clone(), platform)
+    let mut keymap = Keymap::new(editable_commands(window).map(Cow::into_owned).collect(), window.scopes().clone(), platform)
         .with_reserved(craft::keymap::reserved::system(platform))
         .with_typing_rule(window.typing_rule())
         .with_delete_keys(window.delete_keys());
@@ -2974,6 +2978,31 @@ mod tests {
             assert_eq!(window.bindings(&copied), keys, "{copy}");
             assert!(dialog.bindable(&copied).is_none(), "{copy}");
             assert_eq!(dialog.bindings(&command), keys, "{id}");
+        }
+    }
+
+    /// The shortcut of Select All or Clear is taken for every other command: `shortcuts.set` refuses it, and with `force`
+    /// takes it away from the command. `shortcuts.conflicts` lists the shortcut when a set gives it to both.
+    #[test]
+    fn a_shortcut_of_select_all_or_clear_is_a_conflict_for_another_command() {
+        let (key, other) = ("Cmd+Alt+Shift+F10", "type.underline");
+        for (_, id) in crate::shortcuts::FRAMEWORK_EDITS {
+            let (mut app, _) = app();
+            app.run("shortcuts.set", json!({"id": id, "shortcut": key})).unwrap();
+            assert!(app.run("shortcuts.set", json!({"id": other, "shortcut": key})).is_err(), "{id} has the shortcut");
+            let given = app.run("shortcuts.set", json!({"id": other, "shortcut": key, "force": true})).unwrap();
+            assert_eq!(given["removedFrom"], json!([id]));
+
+            let mut both = Overrides::new();
+            for id in [id, other] {
+                assert!(both.insert(stored_key(id), vec![spelled(key)]));
+            }
+            let name = app.ui.shortcut_sets.save_as("Both", both, &BUILTINS).unwrap();
+            app.ui.shortcut_sets.select(&name, &BUILTINS).unwrap();
+            use_active_set(&mut app);
+            let conflicts = app.run("shortcuts.conflicts", json!({})).unwrap();
+            let clash = |row: &Value| row["ids"].as_array().is_some_and(|ids| ids.contains(&json!(id)) && ids.contains(&json!(other)));
+            assert!(conflicts.as_array().unwrap().iter().any(clash), "{id}: {conflicts}");
         }
     }
 

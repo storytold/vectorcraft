@@ -8,7 +8,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use craft::keymap::{Binding, CommandDef, CommandKind, CommandRef, Keymap, ModalRule, Mods, Scope, Trigger, TypingRule};
+use craft::keymap::{Binding, CommandDef, CommandKind, CommandRef, Dispatch, Keymap, ModalRule, Mods, Scope, Trigger, TypingRule};
 use craft::menu::{Item, LayoutOptions, Menu, MenuBar, MenuRole, Node, Target, layout};
 use craft::tracked::Tracked;
 use craft::ui::list::ThumbAspect;
@@ -330,7 +330,7 @@ fn refresh_or_hold_back(app: &mut VectorcraftApp, ctx: &egui::Context, can_wait:
     }
 }
 
-/// The window's keymap, which some rows read their shortcuts from ([`reads_keymap`]): the framework
+/// The window's keymap, which the panel rows read their shortcuts from ([`reads_keymap`]): the framework
 /// builds it after the first frame's menus, and builds a new one when the bindings or the catalog change.
 fn window_keymap(app: &VectorcraftApp) -> Option<Arc<Keymap>> {
     app.ui_ctx.as_ref().and_then(craft::ui::runtime::commands::keymap)
@@ -341,13 +341,9 @@ fn same_keymap(a: &Option<Arc<Keymap>>, b: &Option<Arc<Keymap>>) -> bool {
     a.as_ref().map(Arc::as_ptr) == b.as_ref().map(Arc::as_ptr)
 }
 
-/// Whether the row running `id` with `params` shows a shortcut read from the window's keymap ([`Build::decorate`]): the
-/// framework finds none for the row's own command.
-pub(super) fn reads_keymap(id: &str, params: &Value) -> bool {
-    match id {
-        "window.panel" | "edit.preferences" => !params.is_null(),
-        _ => params.is_null() && crate::shortcuts::framework_edit(id).is_some(),
-    }
+/// Whether the row running `id` with `params` shows a shortcut read from the window's keymap ([`Build::decorate`]).
+fn reads_keymap(id: &str, params: &Value) -> bool {
+    matches!(id, "window.panel" | "edit.preferences") && !params.is_null()
 }
 
 /// Sets the shortcuts of the rows that read the window's keymap ([`reads_keymap`]) again and lays the bar out again.
@@ -759,14 +755,14 @@ fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], copy_ke
     h.finish()
 }
 
-/// The catalog's generation: `base` ([`generation`]) with each row's key, label, kind, menu paths and the parts of them
-/// that are the user's own names, so it moves when a row comes, goes, is renamed or moves to another menu, and not when
-/// a menu shows or hides an item the rows already had.
+/// The catalog's generation: `base` ([`generation`]) with each row's key, label, kind, menu paths, the parts of them
+/// that are the user's own names and who runs its shortcuts, so it moves when a row comes, goes, is renamed or moves to
+/// another menu, and not when a menu shows or hides an item the rows already had.
 fn rows_generation(base: u64, defs: &[CommandDef]) -> u64 {
     let mut h = DefaultHasher::new();
     base.hash(&mut h);
     for def in defs {
-        (def.command.key(), &def.label, &def.kind, &def.paths, &def.own_names).hash(&mut h);
+        (def.command.key(), &def.label, &def.kind, &def.paths, &def.own_names, &def.dispatch).hash(&mut h);
     }
     h.finish()
 }
@@ -1054,13 +1050,21 @@ fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft:
     let platform = crate::keymap::platform();
     let action_keys: HashSet<_> = plays.iter().map(|(_, chord)| Trigger::single(*chord).effective(platform)).collect();
     let mut copy_keys = crate::type_editing::app_keys(&defs, &app.shortcut_overrides);
+    let mut defs = defs;
     // The framework's Select All and Delete come before the actions in the keymap, so they get no key that plays an action.
+    // A copy with all of its app command's keys runs each of them: the keymap then shows the keys for the app command
+    // without matching them to it. While an action plays one of them, the keymap leaves out the keys that another command
+    // takes first.
     for (id, keys) in &mut copy_keys {
-        if crate::shortcuts::engine_id(id).is_some() {
-            keys.retain(|key| key.scope.is_some() || !action_keys.contains(&key.trigger.effective(platform)));
+        let Some(command) = crate::shortcuts::engine_id(id) else { continue };
+        let given = keys.len();
+        keys.retain(|key| key.scope.is_some() || !action_keys.contains(&key.trigger.effective(platform)));
+        if keys.len() == given
+            && let Some(def) = defs.iter_mut().find(|def| def.command.id == command)
+        {
+            def.dispatch = Dispatch::App;
         }
     }
-    let mut defs = defs;
     // Zoom In and Zoom Out fire while a dialog holds the canvas open, as the canvas's own commands did. Whether a
     // dialog covers the canvas or keeps it open is the framework's call: the zoom keys follow the canvas's own view
     // commands (`shortcuts::run_fired`).
@@ -1452,7 +1456,6 @@ impl Build<'_> {
             // A panel row shows the chord of the panel's shortcut (`panel:<id>`), which binds `window.panel {panel}`;
             // a Window row runs it with `toggle: true`, so the framework finds no chord for the row's own command.
             // Settings' first page shows Preferences' shortcut, which binds `edit.preferences` with no page.
-            // The keymap gives the shortcuts of Clear and Select All to the framework's copies of them.
             _ if reads_keymap(id, params) => {
                 let mut item = item;
                 item.shortcut = super::labels::item_shortcut(self.app, id, params);

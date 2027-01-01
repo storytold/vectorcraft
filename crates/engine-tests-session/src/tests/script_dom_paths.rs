@@ -3452,6 +3452,43 @@ fn paths_in_blends_and_live_traces_refuse_clipping() {
     }
 }
 
+/// A group that takes no new art, and a group inside one, refuses a clipping path, set through the path or through the
+/// group: both errors say what the group is, and the document stays as it was.
+#[test]
+fn groups_that_take_no_new_art_refuse_a_clipping_path() {
+    for (command, nested, what) in [
+        ("object.compoundShape.make", false, "is a compound shape"),
+        ("object.compoundShape.make", true, "is inside a compound shape"),
+        ("livePaint.make", false, "is a Live Paint group"),
+    ] {
+        let (mut s, a, b) = doc();
+        let member = if nested { s.execute("object.group", &json!({"ids": [a.0]})).unwrap()["id"].clone() } else { json!(a.0) };
+        s.execute("select.set", &json!({"ids": [member, b.0]})).unwrap();
+        let object = s.execute(command, &json!({})).unwrap()["id"].clone();
+        let (group, inner) = if nested { (member, ".groupItems[0]") } else { (object, "") };
+
+        let before = s.active().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        let result = run(
+            &mut s,
+            &format!(
+                "var g = app.activeDocument.pageItems[0]{inner}, p = g.pathItems[0];\
+                 try {{ p.clipping = true; }} catch (e) {{ vc.log(e.message); }}\
+                 try {{ g.clipped = true; }} catch (e) {{ vc.log(e.message); }} vc.log([g.typename, p.clipping, g.clipped]);"
+            ),
+        )
+        .unwrap();
+        let [by_path, by_group, after] = &result["log"].as_array().unwrap()[..] else { panic!("two errors: {result}") };
+        for message in [by_path, by_group] {
+            assert!(message.as_str().unwrap().contains(&format!("{group} {what}")), "{command}: {message}");
+        }
+        assert_eq!(*after, json!(["GroupItem", false, false]));
+        assert_eq!(result["slowestCommands"], json!([]));
+        assert!(std::sync::Arc::ptr_eq(&before, &s.active().unwrap().doc));
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
 /// Paths set to clip before they are in a group add one call each, for the assignment: the paths made after them cost the
 /// run no more calls.
 #[test]

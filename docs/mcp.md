@@ -7139,7 +7139,9 @@ through `$`:
   and `groupItems.createFromFile(imageFile)` runs `file.place` with `link` false and `parent`, and returns the new group.
   `clipped` runs `layer.clippingMask.toggle`: `true` clips the group by its topmost object, or by a path in it whose
   `clipping` the script set to true before the path was in a group, which goes to the top of the group first, and
-  `false` releases the clipping mask. `artboards` (https://ai-scripting.docsforadobe.dev/jsobjref/Artboards/)
+  `false` releases the clipping mask. `true` throws an error on a group that takes no new art, such as a Live Paint
+  group, a compound shape or a flare, and on a group inside such an object or a graph.
+  `artboards` (https://ai-scripting.docsforadobe.dev/jsobjref/Artboards/)
   has `length`, `[i]`, `index(key)`, `getByName(name)`, `add(artboardRect)` (runs `artboard.new` and returns
   the new artboard), `insert(artboardRect, index)` (runs `artboard.new`, then `artboard.reorder` when `index` is not
   the index the new artboard got, so an index that appends runs no `artboard.reorder`; returns nothing; read
@@ -7846,8 +7848,9 @@ through `$`:
   layer, `true` changes no art. The script keeps the value until the path clips a group or a layer. Once the path is in
   a group, `clipped = true` on the group clips by it. Assigning `false` to the path that clips a group or a layer
   releases that clipping mask, and the value the path already has runs no command. `true` throws an error on a guide,
-  on a path inside a compound path (where changing clipping is not available yet), or on a path directly inside any
-  other object that a path cannot clip, such as a graph or a live trace. A path that is hidden, locked or on a
+  on a path inside a compound path (where changing clipping is not available yet), on a path directly inside any
+  other object that a path cannot clip, such as a graph or a live trace, or on a path in a group that refuses
+  `clipped = true`. A path that is hidden, locked or on a
   locked artboard throws `Cannot edit`. The page documents the property alone. VectorCraft defines how each value
   affects the group.
   `PathPoint.selected` reads `PathPointSelection.ANCHORPOINT` for a selected anchor point and

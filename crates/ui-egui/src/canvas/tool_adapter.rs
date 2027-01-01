@@ -1423,17 +1423,20 @@ fn follow_color_field(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
     }
 }
 
-/// Tells the tool that the pointer left the canvas. No code of a plug-in runs while a button is held. A tool that a press
-/// from `ui.pointer` holds is not told: its drag goes on wherever the window's own pointer is.
-fn end_tool_hover(app: &mut VectorcraftApp, view: ViewInfo, button_down: bool) {
+/// Tells the tool that the pointer left the canvas, and asks for the next pass. No code of a plug-in runs while a button is
+/// held. The drag of a tool that a press from `ui.pointer` holds goes on wherever the window's own pointer is, so that tool
+/// is told once the press is over ([`ToolHover::Ending`]).
+fn end_tool_hover(app: &mut VectorcraftApp, ctx: &egui::Context, view: ViewInfo) {
     if app.session.tool_holds_press() {
+        app.canvas.tool_hover = ToolHover::Ending;
         return;
     }
-    if button_down && plugin_tool(app) {
+    if plugin_tool(app) && ctx.input(|i| i.pointer.any_down()) {
         app.session.tool_press_elsewhere();
     } else {
         app.session.tool_hover_ended(view);
     }
+    ctx.request_repaint();
 }
 
 /// Takes the pointer and keys through the host, updates the view and finds the document point under the pointer.
@@ -1612,10 +1615,10 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     }
     let free = app.canvas.grab.is_none() && !ToolHost::in_gesture(ui.ctx(), pass.id);
     if app.hover_doc.is_none() || !pointer.zip(view).is_some_and(|(at, view)| view.rect.contains(at)) {
+        let left = app.hover_doc.is_none() && free && (was_over || app.canvas.tool_hover == ToolHover::Ending);
         app.canvas.tool_hover = ToolHover::None;
-        if was_over && app.hover_doc.is_none() && free {
-            end_tool_hover(app, view_info, ui.input(|i| i.pointer.any_down()));
-            ui.ctx().request_repaint();
+        if left {
+            end_tool_hover(app, ui.ctx(), view_info);
         }
     } else if let Some(view) = view {
         let settled = app.view_info();
@@ -1925,6 +1928,10 @@ pub(crate) fn view_tool_held(app: &VectorcraftApp) -> bool {
 
 /// Send a pointer event to the active tool and act on UI requests (dialogs, tool switches).
 pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
+    // A move that `ui.pointer` sends after the release is a hover of its own, which the tool keeps.
+    if ev.kind == PointerKind::Move && app.canvas.tool_hover == ToolHover::Ending && !app.session.tool_holds_press() {
+        app.canvas.tool_hover = ToolHover::None;
+    }
     if ev.kind == PointerKind::Down && crate::panels::image_trace::discard_stale_ignore_click(app) {
         return;
     }

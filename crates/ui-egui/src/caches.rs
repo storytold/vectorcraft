@@ -18,6 +18,8 @@ pub(crate) enum ToolHover {
     /// The canvas does not have the pointer.
     #[default]
     None,
+    /// The pointer left the canvas while a press from `ui.pointer` held the tool, which hears of it once the press is over.
+    Ending,
     /// The canvas got the pointer back or the hover's view settings changed. The tool gets a new
     /// hover once the view is still.
     Pending,

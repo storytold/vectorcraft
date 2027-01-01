@@ -1427,7 +1427,8 @@ fn path_clipping(h: &super::Host, a: &[Data]) -> Answer {
 /// ([`super::layers::clip_group_by`]). In a layer, setting `true` marks the path for
 /// `clipped = true` to use when it joins a group. Setting `false` clears the mark and releases
 /// any mask the path provides for its group or layer. Setting `true` throws an error for a guide
-/// or a path whose parent is neither a plain group nor a layer.
+/// or a path whose parent is neither a plain group nor a layer. A group that takes no new art
+/// ([`refuses_art`]) is not a plain one.
 fn path_set_clipping(h: &super::Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "clipping")?;
     let item = this_path(h, a)?;
@@ -1454,7 +1455,12 @@ fn path_set_clipping(h: &super::Host, a: &[Data]) -> Answer {
         }
         Some("CompoundPathItem") => return Err(HostError::Error(COMPOUND_MEMBER_CLIPPING.into())),
         _ if guide => return Err(HostError::Error(format!("Cannot clip with PathItem {}: it is a guide", item.id.0))),
-        Some("GroupItem") => super::layers::clip_group_by(h, parent, item.id)?,
+        Some("GroupItem") => {
+            if let Some(why) = with_doc(h, item.doc, |_, st| refuses_art(&st.doc, parent.id, false)) {
+                return Err(HostError::Error(format!("Cannot clip with PathItem {}: {why}", item.id.0)));
+            }
+            super::layers::clip_group_by(h, parent, item.id)?;
+        }
         None => {
             h.dom.clip_marks.borrow_mut().insert(mark);
         }

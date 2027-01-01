@@ -1344,7 +1344,7 @@ fn group_clipped(h: &Host, a: &[Data]) -> Answer {
 /// `clipped = true`: the group's topmost object becomes its clipping path, or, with members whose
 /// `clipping` the run set before they were in a group, the topmost of those; `false` releases the
 /// clipping mask. The group keeps its id either way. A hidden or locked object is refused before it
-/// loses its paint.
+/// loses its paint, and so is a group that takes no new art ([`crate::cmd::create::refuses_art`]).
 fn group_set_clipped(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "clipped")?;
     let item = this_item_of(h, a, "GroupItem")?;
@@ -1363,6 +1363,9 @@ fn group_set_clipped(h: &Host, a: &[Data]) -> Answer {
             h.dom.clip_marks.borrow_mut().remove(&mark);
         }
         return Ok(Data::Undefined);
+    }
+    if let Some(why) = with_doc(h, item.doc, |_, st| crate::cmd::create::refuses_art(&st.doc, item.id, false)) {
+        return Err(HostError::Error(format!("Cannot clip GroupItem {}: {why}", item.id.0)));
     }
     // The topmost member the run set to clip and the topmost object, each with whether it can be edited.
     let (marked, top) = with_doc(h, item.doc, |_, st| {

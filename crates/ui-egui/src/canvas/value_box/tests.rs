@@ -1151,6 +1151,35 @@ fn a_screen_reader_hears_typed_values_and_not_the_pointer() {
     assert_eq!(app.canvas.value_said, Some(("Diameter", Some("8".into()), false, true)));
 }
 
+/// Cmd+A selects the typed value as it selects the text of a field, also while Select All has another shortcut, which
+/// selects the value too. Neither selects art. Once another command has Cmd+A, the value stays as it is.
+#[test]
+fn cmd_a_selects_the_typed_value_whatever_shortcut_select_all_has() {
+    let (mut app, ctx) = typed_with_art_selected(&[(Key::Num8, "8")]);
+    let art = selected(&app);
+    let set = |app: &mut VectorcraftApp, id: &str, shortcut: &str| {
+        app.run("shortcuts.set", json!({"id": id, "shortcut": shortcut})).unwrap();
+        // The window's keymap takes the set from the next frame on.
+        for _ in 0..2 {
+            step(app, &ctx, vec![]);
+        }
+    };
+    set(&mut app, "select.all", "Cmd+Alt+Shift+F10");
+    let all = Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT;
+    let changed = [true, false].map(|pressed| Event::Key { key: Key::F10, physical_key: None, pressed, repeat: false, modifiers: all });
+    for (press, digit, text) in [(chord(Key::A), Key::Num5, "5"), (changed.to_vec(), Key::Num7, "7")] {
+        step(&mut app, &ctx, press);
+        step(&mut app, &ctx, vec![]);
+        assert!(shown(&mut app).unwrap()[0].selected, "before {text}");
+        assert_eq!(selected(&app), art, "before {text}");
+        step(&mut app, &ctx, key(digit, text));
+        assert_eq!(shown(&mut app).unwrap()[0].text, text, "the digit replaces the selected value");
+    }
+    set(&mut app, "view.grid", "Cmd+A");
+    step(&mut app, &ctx, chord(Key::A));
+    assert!(!shown(&mut app).unwrap()[0].selected, "Cmd+A runs Show Grid");
+}
+
 /// With the box open and nothing selected, Select › All, Edit › Copy and Edit › Cut are on and act on the value; once the
 /// box closes, Copy and Cut are off again.
 #[test]

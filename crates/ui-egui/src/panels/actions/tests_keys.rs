@@ -102,7 +102,7 @@ fn function_keys_play_their_action_and_preserve_other_assignments() {
 }
 
 /// A function key that an action shares with Clear or Select All plays the action, and runs the command once the action has
-/// no key.
+/// no key. The command shows the key only then.
 #[test]
 fn action_keys_take_priority_over_clear_and_select_all() {
     let mut app = app_with_sets();
@@ -130,6 +130,7 @@ fn action_keys_take_priority_over_clear_and_select_all() {
         assert_eq!(st.history.undo.len(), steps + 1);
         assert_eq!(st.history.undo.last().unwrap().label, action);
         assert_eq!(st.selection.objects, [vectorcraft_doc::NodeId(id)]);
+        assert_eq!(commands::chord(&ctx, &CommandRef::new(command)), None, "{command}: its key plays an action");
     }
 
     for action in 0..2 {
@@ -143,6 +144,10 @@ fn action_keys_take_priority_over_clear_and_select_all() {
     let st = app.session.active().unwrap();
     assert!(st.selection.is_empty());
     assert!(st.doc.node(vectorcraft_doc::NodeId(id)).is_none());
+    for (command, shortcut) in [("edit.clear", "Shift+F14"), ("select.all", "F15")] {
+        let shown = commands::chord(&ctx, &CommandRef::new(command)).map(|chord| chord.to_string());
+        assert_eq!(shown.as_deref(), Some(shortcut), "{command}");
+    }
 }
 
 /// Off macOS, an action's Cmd function key and a command's Ctrl shortcut share the chord.

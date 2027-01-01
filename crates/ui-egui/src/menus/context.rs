@@ -1,4 +1,3 @@
-use super::model::reads_keymap;
 use super::state::enabled;
 use super::tree::{arrange_items, transform_items};
 use super::{Sep, Value, VectorcraftApp, c, cp, heading, json, sub};
@@ -325,8 +324,7 @@ fn prune(app: &VectorcraftApp, mut items: Vec<Node>) -> Vec<Node> {
 
 /// Gives each item of `items` (and of its submenus, at every depth) the label the menus draw for it
 /// ([`super::shown_label`]): Undo and Redo name the step, as the Edit menu does. The English label stays for the
-/// item's letter. An item whose own command has no shortcut in the window's keymap gets the one the menu bar shows
-/// ([`reads_keymap`]).
+/// item's letter.
 pub(crate) fn shown_labels(app: &VectorcraftApp, items: &mut [Node]) {
     for n in items {
         match n {
@@ -335,9 +333,6 @@ pub(crate) fn shown_labels(app: &VectorcraftApp, items: &mut [Node]) {
                 if shown != i.label {
                     i.english.get_or_insert_with(|| i.label.clone());
                     i.label = shown;
-                }
-                if reads_keymap(&i.command.id, &i.command.params) {
-                    i.shortcut = super::item_shortcut(app, &i.command.id, &i.command.params);
                 }
             }
             Node::Submenu { children, .. } => shown_labels(app, children),

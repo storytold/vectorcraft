@@ -2707,6 +2707,34 @@ mod tests {
         assert!(!row("select.all").is_disabled());
     }
 
+    /// The rows of Select All and Clear show the shortcut that `shortcuts.list` gives their command: the default, then each
+    /// one that `shortcuts.set` gives the command, and none while it has none.
+    #[test]
+    fn select_all_and_clear_show_their_shortcuts_in_the_list() {
+        let mut window = Window::new();
+        let names = names(Lang::EN);
+        for id in ["select.all", "edit.clear"] {
+            let name = names.iter().find(|(at, _)| at == id).and_then(|(_, name)| name.rsplit(" › ").next()).unwrap();
+            window.app.ui.recent_commands = vec![CommandRef::new(id)];
+            window.app.ui.palette_open = true;
+            for given in [None, Some(json!("Cmd+Alt+Shift+F10")), Some(json!("")), Some(json!(null))] {
+                if let Some(shortcut) = &given {
+                    window.app.run("shortcuts.set", json!({"id": id, "shortcut": shortcut})).unwrap();
+                }
+                let listed = window.app.run("shortcuts.list", json!({"query": id})).unwrap();
+                let listed = listed.as_array().unwrap().iter().find(|row| row["id"] == id).expect("a row in the list");
+                let key = listed["shortcut"].as_str().map(|text| craft::keymap::Chord::parse(text).unwrap().spoken(crate::keymap::platform()));
+                assert_eq!(key.is_none(), given == Some(json!("")), "{id} after {given:?}");
+                // The window's keymap takes the set from the next frame on.
+                window.frame(vec![]);
+                let nodes = window.frame(vec![]);
+                let row = nodes.iter().find(|n| n.role() == egui::accesskit::Role::ListBoxOption && n.label().is_some_and(|l| l.starts_with(name)));
+                let shown = row.expect("the command's row").keyboard_shortcut().and_then(|keys| keys.split(", ").next());
+                assert_eq!(shown, key.as_deref(), "{id} after {given:?}");
+            }
+        }
+    }
+
     /// Paste is dimmed while the clipboard is empty and nothing can be pasted from the system
     /// clipboard, and not while the system clipboard can be pasted.
     #[test]

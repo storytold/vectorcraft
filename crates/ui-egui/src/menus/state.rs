@@ -3,8 +3,7 @@ use super::slots::{perspective_grid, recent_font_slot, recent_slot, saved_select
 use super::{Brightness, Value, VectorcraftApp};
 use crate::i18n::LangExt as _;
 use crate::panels::action_studio;
-use crate::shortcuts::{FRAMEWORK_EDITS, framework_edit};
-use craft::keymap::{Chord, CommandRef, Policy};
+use craft::keymap::{Chord, CommandRef};
 use craft::ui::runtime::commands;
 use std::sync::Arc;
 
@@ -299,8 +298,7 @@ pub(crate) fn command_shortcuts(app: &VectorcraftApp) -> impl Fn(&CommandRef) ->
     move |command| chords(command).first().copied()
 }
 
-/// Every shortcut of each command, as [`all_shortcuts_of`] lists them; the keymap is read once. Those of Select All and
-/// Clear are read from the framework's copies of them, which hold them in the keymap ([`FRAMEWORK_EDITS`]).
+/// Every shortcut of each command, as [`all_shortcuts_of`] lists them; the keymap is read once.
 pub(crate) fn command_chords(app: &VectorcraftApp) -> impl Fn(&CommandRef) -> Arc<[Chord]> + '_ {
     let ctx = app.ui_ctx.as_ref();
     let window = ctx.and_then(commands::keymap);
@@ -312,19 +310,10 @@ pub(crate) fn command_chords(app: &VectorcraftApp) -> impl Fn(&CommandRef) -> Ar
         }
         let mut keymap = (**window).clone();
         keymap.set_overrides(now.clone());
-        // The copies have the app command's new shortcuts from the next frame's catalog.
-        for (copy, id) in FRAMEWORK_EDITS {
-            let (copy, keys) = (CommandRef::new(copy), keymap.bindings(&CommandRef::new(id)));
-            if keymap.bindings(&copy) != keys {
-                let _ = keymap.set_bindings(&copy, keys, Policy::Keep);
-            }
-        }
         Some(keymap)
     });
     move |command| {
         let Some(ctx) = ctx.filter(|_| window.is_some()) else { return Arc::default() };
-        let copy = framework_edit(&command.id).map(|copy| CommandRef::with_params(copy, command.params.clone()));
-        let command = copy.as_ref().unwrap_or(command);
         match &pending {
             None => commands::chords(ctx, command),
             Some(keymap) => keymap.shown_chords(command),
