@@ -10,7 +10,9 @@ use std::ops::Range;
 
 use craft_geom::{Affine, Vec2};
 use vectorcraft_doc::text::{ListCounts, ParaList, text_hash};
-use vectorcraft_doc::{CharStyle, ParaStyle, PolytonicEnds, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::{
+    CharStyle, Document, Node, NodeId, NodeKind, ParaStyle, PolytonicEnds, RubySpan, ShownText, TextKind, TextObject, TextRun, TypeFragment,
+};
 
 use crate::edit::{floor_char, normalize, replace_text, runs_len, style_range};
 use crate::hyphen::{Language, has_polytonic_letter};
@@ -258,6 +260,50 @@ fn slice_paras(paras: &[ParaStyle], first: usize, runs: &[TextRun]) -> Vec<ParaS
 /// across the boundary: characters already rendered must not be recovered as overflow.
 pub fn shown_bytes(db: &FontDb, frame: &TextObject) -> usize {
     fit(db, frame).0
+}
+
+/// Does `t` leave out text that the file it was read from shows in its frame (`shown`)? Text that the
+/// file itself leaves out doesn't count, nor does white space.
+fn leaves_out_shown(db: &FontDb, t: &TextObject, shown: ShownText) -> bool {
+    let text = t.plain_text();
+    let end = match shown {
+        ShownText::Characters(chars) => text.char_indices().nth(chars).map_or(text.len(), |(at, _)| at),
+        ShownText::Lines(lines) if layout(db, t).lines.len() < lines => text.len(),
+        ShownText::Lines(_) => return false,
+    };
+    text.get(shown_bytes(db, t)..end).is_some_and(|left_out| left_out.chars().any(|c| !c.is_whitespace()))
+}
+
+/// The text objects in `nodes`, art of `d`, that hide text which the file `d` was read from shows
+/// ([`vectorcraft_doc::Document::text_shown`]), such as type in a fallback font with wider letters
+/// (#6332). Hidden objects are left out.
+pub fn hiding_shown_text<'a>(db: &FontDb, d: &Document, nodes: impl IntoIterator<Item = &'a Node>) -> Vec<NodeId> {
+    fn find(db: &FontDb, d: &Document, n: &Node, ids: &mut Vec<NodeId>) {
+        if !n.visible {
+            return;
+        }
+        if let (NodeKind::Text(t), Some(shown)) = (&n.kind, d.text_shown.get(&n.id))
+            && leaves_out_shown(db, t, *shown)
+        {
+            ids.push(n.id);
+        }
+        n.children().into_iter().flatten().for_each(|c| find(db, d, c, ids));
+    }
+    let mut ids = vec![];
+    if !d.text_shown.is_empty() {
+        nodes.into_iter().for_each(|n| find(db, d, n, &mut ids));
+    }
+    ids
+}
+
+/// The warning that `count` text objects hide text that their file shows ([`hiding_shown_text`]),
+/// without their ids; `None` for none.
+pub fn hidden_text_note(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 text object no longer fits its frame: text that the file shows at the end of the frame is hidden".into()),
+        n => Some(format!("{n} text objects no longer fit their frames: text that the file shows at the end of each frame is hidden")),
+    }
 }
 
 /// How many bytes of `probe`'s runs fit in it (whole lines; a following break space or paragraph

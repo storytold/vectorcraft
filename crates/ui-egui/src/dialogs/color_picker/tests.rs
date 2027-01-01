@@ -723,7 +723,7 @@ fn a_changed_ink_gives_a_screen_color_through_the_document_s_cmyk_profile() {
             let inks = ["Cyan", "Magenta", "Yellow", "Black"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).unwrap_or_default());
             assert_eq!(inks, ["10", "85", "20", "5"], "{case}");
             let held = dialogs.with(|h| h.get_by_id::<ColorPickerDialog>(picker).and_then(ColorPickerDialog::current)).unwrap().color;
-            let off = |rgb: [f32; 3]| held.to_rgb_array().iter().zip(rgb).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            let off = |rgb: [f32; 3]| held.to_rgb_array().iter().zip(rgb).map(|(a, b)| (a - b).abs()).reduce(f32::max).unwrap();
             assert!(off(shown) < 0.01, "{case}: {held:?} is not {shown:?}");
             let coated = CmykConverter::coated().to_srgb([0.1, 0.85, 0.2, 0.05]);
             assert!(off(coated) > 0.03, "{case}: another profile shows the inks differently, {coated:?}");

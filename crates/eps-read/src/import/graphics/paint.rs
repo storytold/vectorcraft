@@ -7,6 +7,7 @@ use super::{
     Shape, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2, clamp_between, ps_err,
 };
 use vectorcraft_doc::coarse_images::NEAREST_SIZE;
+use vectorcraft_doc::hit::close_open_subpaths;
 use vectorcraft_doc::stroke_geometry::stretched::shown_scale;
 
 /// Most placements a pattern is drawn for so that its images have hard pixels where they are coarse.
@@ -141,7 +142,7 @@ impl Interp<'_> {
                     }
                     _ => return ps_err("typecheck", "Indexed"),
                 };
-                Space::Indexed { base: Rc::new(base), table: Rc::new(table) }
+                Space::Indexed { base: Rc::new(base), table: Rc::new(table), hival }
             }
             _ => return ps_err("undefined", &family),
         })
@@ -213,10 +214,9 @@ impl Interp<'_> {
                     _ => Paint::solid(self.tint_color(alt, tint, comps)?),
                 }
             }
-            Space::Indexed { base, table } => {
-                let n = base.n();
-                let i = comps.first().copied().unwrap_or(0.0).round().max(0.0) as usize;
-                let c = table.color(i, n).ok_or(PsError::Ps("rangecheck", "setcolor".into()))?;
+            Space::Indexed { base, table, hival } => {
+                let mut c = vec![0.0; base.n()];
+                table.read(comps.first().copied().unwrap_or(0.0), *hival, &mut c).ok_or(PsError::Ps("rangecheck", "setcolor".into()))?;
                 // The base may be inks (PLRM 3rd ed., §4.8.4), whose color comes from their tint transform.
                 self.paint_of(base, &c)?
             }
@@ -975,7 +975,7 @@ fn ends_of(sh: &DictRef) -> DictRef {
 }
 
 /// What tells the ends of axial or radial shading `sh`.
-pub(super) fn ends_key(sh: &DictRef) -> EndsKey {
+pub(crate) fn ends_key(sh: &DictRef) -> EndsKey {
     let d = sh.borrow();
     let item = |k: &str, i: usize| d.get(&Key::name(k)).and_then(|o| o.items().and_then(|v| v.get(i)));
     (
@@ -1022,23 +1022,9 @@ pub(crate) struct Painted {
 }
 
 impl Painted {
+    /// What `path`, whose subpaths are closed, paints by `rule`, for art in `area`.
     fn new(path: kurbo::BezPath, rule: FillRule, area: Rect) -> Self {
-        // A few thousand lines at most, however large the area is.
-        let tolerance = (area.width().max(area.height()) * 3e-7).max(END_TOLERANCE);
-        let mut edges = vec![];
-        let mut pieces: Vec<_> = path.segments().map(|s| s.to_cubic()).collect();
-        while let Some(c) = pieces.pop() {
-            let line = Line::new(c.p0, c.p3);
-            let bends = [c.p1, c.p2].iter().any(|p| line.nearest(*p, 1e-9).distance_sq > tolerance * tolerance);
-            if Rect::from_points(c.p0, c.p1).union(Rect::from_points(c.p2, c.p3)).overlaps(area) {
-                if bends {
-                    let (a, b) = c.subdivide();
-                    pieces.extend([a, b]);
-                } else {
-                    edges.push(line);
-                }
-            }
-        }
+        let edges = pieces(&path, area).flatten().collect();
         Self { path, rule, edges }
     }
 
@@ -1050,24 +1036,68 @@ impl Painted {
 
     /// How much of `area`, in the area it was found for, it covers.
     pub fn part_of(&self, area: Rect) -> Part {
-        // Up to an end is not past it, and a path of no width or height has an area to paint too.
-        let within = |tolerance: f64| {
-            let by = |size: f64| if size > 0.0 { -tolerance.min(size / 4.0) } else { tolerance };
-            area.inflate(by(area.width()), by(area.height()))
-        };
-        let r = within(END_TOLERANCE);
+        let r = inner(area, END_TOLERANCE);
         if self.edges.iter().any(|l| crosses(*l, r)) {
             return Part::Some;
         }
-        let turns = self.path.winding(r.center());
-        let inside = if self.rule == FillRule::EvenOdd { turns % 2 != 0 } else { turns != 0 };
-        if inside {
+        if fills(&self.path, self.rule, r.center()) {
             return Part::Whole;
         }
         // It can still paint a strip along a side, thinner than the tolerance.
-        let r = within(TOUCH_TOLERANCE);
+        let r = inner(area, TOUCH_TOLERANCE);
         if self.edges.iter().any(|l| crosses(*l, r)) { Part::Some } else { Part::Nothing }
     }
+}
+
+/// Does the fill of `path` by `rule`, which closes its open subpaths, paint any of `area`? One whose outline goes
+/// through `area` counts as one that does. `count` is called for each piece of the outline that is looked at, up to the
+/// first one that goes through `area`, and an error of it ends the search. No piece is kept.
+pub(super) fn fill_reaches(path: &kurbo::BezPath, rule: FillRule, area: Rect, mut count: impl FnMut() -> Res) -> Res<bool> {
+    let path = close_open_subpaths(path);
+    let r = inner(area, TOUCH_TOLERANCE);
+    for line in pieces(&path, area) {
+        count()?;
+        if line.is_some_and(|line| crosses(line, r)) {
+            return Ok(true);
+        }
+    }
+    // Without an edge in it, the fill paints all of it or none.
+    Ok(fills(&path, rule, r.center()))
+}
+
+/// The pieces that the outline of `path` is cut to for art in `area`, one at a time: the straight line that stands for
+/// a piece, or `None` for one that lies beside `area` and for one that bends too much, whose halves come next.
+fn pieces(path: &kurbo::BezPath, area: Rect) -> impl Iterator<Item = Option<Line>> {
+    // A few thousand lines at most for each curve, however large the area is.
+    let tolerance = (area.width().max(area.height()) * 3e-7).max(END_TOLERANCE);
+    let mut segments = path.segments();
+    let mut halves: Vec<kurbo::CubicBez> = vec![];
+    std::iter::from_fn(move || {
+        let c = halves.pop().or_else(|| segments.next().map(|s| s.to_cubic()))?;
+        if !Rect::from_points(c.p0, c.p1).union(Rect::from_points(c.p2, c.p3)).overlaps(area) {
+            return Some(None);
+        }
+        let line = Line::new(c.p0, c.p3);
+        let bends = [c.p1, c.p2].iter().any(|p| line.nearest(*p, 1e-9).distance_sq > tolerance * tolerance);
+        if bends {
+            let (a, b) = c.subdivide();
+            halves.extend([a, b]);
+        }
+        Some((!bends).then_some(line))
+    })
+}
+
+/// `area` without what lies within `tolerance` of its sides.
+fn inner(area: Rect, tolerance: f64) -> Rect {
+    // Up to an end is not past it, and a path of no width or height has an area to paint too.
+    let by = |size: f64| if size > 0.0 { -tolerance.min(size / 4.0) } else { tolerance };
+    area.inflate(by(area.width()), by(area.height()))
+}
+
+/// Is `p` in the fill of `path`, whose subpaths are closed, by `rule`?
+fn fills(path: &kurbo::BezPath, rule: FillRule, p: Point) -> bool {
+    let turns = path.winding(p);
+    if rule == FillRule::EvenOdd { turns % 2 != 0 } else { turns != 0 }
 }
 
 /// Does `l` go through `r`?

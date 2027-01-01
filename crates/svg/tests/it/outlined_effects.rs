@@ -11,7 +11,7 @@ use vectorcraft_doc::{
     StrokeLayer, Symbol, TextKind, TextObject, TextRun, WidthProfile,
 };
 use vectorcraft_effects::{PixelFx, RasterFx};
-use vectorcraft_svg::{ExportOptions, ObjectIds, Styling, base64_encode, export, export_full, import_with_report};
+use vectorcraft_svg::{ExportOptions, ObjectIds, Styling, base64_encode, editing, export, export_full, import_with_report};
 use vectorcraft_testkit::raster::{Image, assert_rgb, assert_similar, render_artboard, render_region};
 
 /// Pixels to a point in the pictures that are compared.
@@ -379,6 +379,15 @@ fn a_screen_glow_around_shadowed_art_reopens_with_every_styling() {
     }
 }
 
+/// The hash of the editing data covers the marks of outlined effects as they are in the finished file.
+#[test]
+fn an_outlined_effect_leaves_the_editing_data_intact() {
+    let opts = ExportOptions { metadata: true, preserve_editing: true, ..Default::default() };
+    let svg = export_full(&doc(square(StrokeAlign::Center, vec![feather(12.0)])), &opts, Some(b"native")).svg;
+    assert!(svg.contains(OUTLINED) && !svg.contains(KEPT), "{svg}");
+    assert!(editing(&svg).is_some_and(|e| e.intact), "{svg}");
+}
+
 /// Only the written outline flag keeps a live filter around a member with a shadow.
 #[test]
 fn a_filter_stays_around_shadowed_art_only_with_a_true_outline_flag() {
@@ -622,7 +631,16 @@ fn a_changed_outlined_group_is_not_reopened() {
     let mask_width = mask_tag.split_once(" width=\"").unwrap().1.split_once('"').unwrap().0;
     let moved = format!("{}<path transform=\"translate(9)\" {}", &group[..silhouette], &group[silhouette + "<path ".len()..]);
     let blended = format!("{}<path style=\"mix-blend-mode:screen\" {}", &group[..silhouette], &group[silhouette + "<path ".len()..]);
+    // The art, and the layer it is on.
+    let art = r##"<rect x="60" y="20" width="80" height="80" fill="#009900" stroke="#0000ff" stroke-width="12" stroke-miterlimit="10"/>"##;
+    let layer = "<g id=\"Layer_1\"";
     for (what, svg, changed) in [
+        ("wider art in a glow", &glowing, glowing.replace(art, &art.replace("width=\"80\"", "width=\"100\""))),
+        ("moved art under a feather", &feathered, feathered.replace(art, &art.replace("x=\"60\"", "x=\"70\""))),
+        ("art that a style sheet changes", &glowing, glowing.replace("</defs>", "</defs><style>rect { stroke-width: 24 }</style>")),
+        ("round corners from around the group", &feathered, feathered.replace(layer, &format!("{layer} stroke-linejoin=\"round\""))),
+        ("half opacity from around the mask", &feathered, feathered.replace("<defs>", "<defs fill-opacity=\"0.5\">")),
+        ("art that links to itself", &glowing, glowing.replace(art, &format!(r##"<g id="loop">{art}<use href="#loop"/></g>"##))),
         ("a moved glow", &glowing, glowing.replace(group, &moved)),
         ("a different glow blend", &glowing, glowing.replace(group, &blended)),
         ("a CSS transform", &glowing, glowing.replace(&format!("<g {OUTLINED}="), &format!("<g style=\"transform : scale(1, 0.5)\" {OUTLINED}="))),
@@ -652,6 +670,28 @@ fn a_changed_outlined_group_is_not_reopened() {
             if what != "a missing mask" {
                 assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(&file), 40.0, 0.02);
             }
+        }
+    }
+}
+
+/// The effect of a symbol instance reopens live while the symbol has the art it was written with.
+#[test]
+fn a_changed_symbol_keeps_the_outlined_effect_of_its_instance() {
+    for effect in [feather(12.0), glow(12.0, "edge", "normal")] {
+        let mut n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        n.appearance.effects.push(effect.clone());
+        let mut d = doc(n);
+        d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(square(StrokeAlign::Center, vec![])) });
+        let svg = export(&d, &ExportOptions::default());
+        assert!(svg.contains(OUTLINED) && !svg.contains(KEPT), "{svg}");
+        let (_, symbol) = svg.split_once("<symbol ").unwrap();
+        let (symbol, _) = symbol.split_once("</symbol>").unwrap();
+        assert_eq!(symbol.matches("width=\"80\"").count(), 1, "{svg}");
+        let changed = svg.replace(symbol, &symbol.replace("width=\"80\"", "width=\"60\""));
+        for (file, reopens) in [(&svg, true), (&changed, false)] {
+            let (back, _) = import_with_report(file).unwrap();
+            assert_eq!(has_live_effect(&back), reopens, "{}: {file}", effect.id);
+            assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(file), 40.0, 0.02);
         }
     }
 }

@@ -1578,6 +1578,17 @@ thread_local! {
     static OUTPUT_FILES: std::cell::RefCell<Option<OutputFiles>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The files that [`OutputFiles::capture`] is capturing on this thread, for the work an export hands to
+/// another thread.
+pub(in crate::cmd) fn captured_output_files() -> Option<OutputFiles> {
+    OUTPUT_FILES.with_borrow(|files| files.clone())
+}
+
+/// Sets the files that [`OutputFiles::capture`] is capturing on this thread ([`captured_output_files`]).
+pub(in crate::cmd) fn set_captured_output_files(files: Option<OutputFiles>) {
+    OUTPUT_FILES.replace(files);
+}
+
 impl OutputFiles {
     pub(super) fn capture<T>(prepare: impl FnOnce() -> T) -> (T, Self) {
         struct Restore(Option<OutputFiles>);

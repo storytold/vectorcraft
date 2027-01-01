@@ -150,7 +150,7 @@ fn with_room<T>(most: usize, items: impl Iterator<Item = T>) -> Vec<T> {
 }
 
 /// Takes `n` of `work`. When there is less, all of it is used up.
-fn spend(work: &mut usize, n: usize) -> bool {
+pub(super) fn spend(work: &mut usize, n: usize) -> bool {
     let left = work.checked_sub(n);
     *work = left.unwrap_or(0);
     left.is_some()
