@@ -1896,7 +1896,7 @@ impl Reader<'_> {
         // In a pattern tile or an opacity mask, the art is incomplete as it is for a path.
         if self.pattern.is_some() {
             self.unsupported.insert("pattern fills".into());
-        } else if (on_hidden_line && !self.in_mask()) || hidden_object || !self.shown() {
+        } else if (on_hidden_line && !self.in_mask()) || hidden_object || !self.containers_show() {
             self.hidden_unread.insert("pattern fills".into());
         } else if !self.defer_to_mask("pattern fills") {
             // A symbol's art without a pattern it has in the file is not a complete definition.
@@ -2099,11 +2099,13 @@ impl Reader<'_> {
             self.add(node, t.hidden || hidden)?;
             if unread {
                 self.skip_if(!t.gs.hidden);
+                self.miss_pattern(t.hidden || hidden);
                 self.unread_type_paint(t.hidden || hidden, t.gs.hidden, TYPE_PATH_PATTERN_LEFT_OUT);
             }
         }
         if t.unread_paint {
             self.skip_if(!t.gs.hidden);
+            self.miss_pattern(t.hidden || hidden);
             self.unread_type_paint(t.hidden || hidden, t.gs.hidden, TYPE_PATTERN_BLACK);
         }
         if frames.len() > 1 {

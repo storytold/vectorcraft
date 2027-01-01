@@ -118,7 +118,7 @@ pub(super) fn read_folder(path: &str) -> Result<ReadSource, String> {
         Ok(Some(bytes))
     };
     let font = craft_font_source::read_package(read, Limits::default()).map_err(|error| unreadable(&error))?;
-    Ok(ReadSource { font, sha256: format!("{:x}", hash.finalize()), size })
+    Ok(ReadSource { font, sha256: vectorcraft_engine_base::to_hex(&hash.finalize()), size })
 }
 
 #[cfg(target_arch = "wasm32")]

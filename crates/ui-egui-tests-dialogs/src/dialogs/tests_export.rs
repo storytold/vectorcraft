@@ -91,6 +91,84 @@ fn a_highlighted_raster_option_applies_only_once_it_is_chosen() {
     }
 }
 
+/// In a drawing whose working space is wider than sRGB, the background swatch of PNG Options shows the color that the PNG
+/// gets: the one that the dialog opened with, and one picked in its place.
+#[test]
+fn a_png_gets_the_background_that_its_options_show() {
+    use craft::ui::contract::Role;
+    use vectorcraft_color::{Color, cms};
+    use vectorcraft_engine::cmd::fileio::FORMATS;
+
+    use crate::tests::panel_harness::{Panel, previews_of};
+
+    if !crate::testing::in_own_process("dialogs::tests_export::a_png_gets_the_background_that_its_options_show") {
+        return;
+    }
+    let (mut app, written) = app(1);
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    let format = FORMATS.iter().find(|f| f.id == "png").unwrap();
+    let stored = Color::from_hex("#2a7b9d").unwrap();
+    assert_ne!(stored.to_rgba8(1.0), [0x2a, 0x7b, 0x9d, 0xff], "the stored numbers are not the numbers of the color on screen");
+    for (picked, expected) in [(None, stored), (Some("#336699"), Color::from_display_rgb([0.2, 0.4, 0.6]))] {
+        super::png_options::open(&mut panel.app(), format, json!({"format": "png", "path": "/out/a.png", "background": "#2a7b9d"}));
+        panel.frame();
+        panel.frame();
+        if let Some(hex) = picked {
+            panel.click_role("Background Color:", Role::COLOR_WELL);
+            panel.frame();
+            let answered = on_top(&panel.app(), |host, ctx, picker| {
+                host.set_json_field(ctx, picker, "color", json!(hex)).unwrap();
+                host.confirm_by_id(ctx, picker)
+            });
+            assert_eq!(answered, Some(true), "the color picker takes OK");
+            panel.frame();
+            panel.frame();
+        }
+        assert_eq!(previews_of(&mut panel, expected), 1, "the swatch for the picked color {picked:?}");
+        // A held OK files its answer here (`false`): the first frame writes the file, the second closes the dialog.
+        on_top(&panel.app(), |host, ctx, id| host.confirm_by_id(ctx, id)).expect("the options dialog is open");
+        panel.frame();
+        panel.frame();
+        let (_, png) = written.borrow_mut().pop().expect("OK writes the PNG");
+        assert_eq!(rgba(&png).get_pixel(0, 0).0, expected.to_rgba8(1.0), "the PNG for the picked color {picked:?}");
+    }
+}
+
+/// OK in the color picker keeps the ink values of a background in PNG Options while it shows the same color, and replaces
+/// them with another picked color.
+#[test]
+fn a_background_keeps_its_inks_until_another_color_is_picked() {
+    use craft::ui::contract::Role;
+    use vectorcraft_engine::cmd::fileio::FORMATS;
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, _) = app(1);
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    let format = FORMATS.iter().find(|f| f.id == "png").unwrap();
+    let inks = json!({"c": 10, "m": 85, "y": 35, "k": 5});
+    super::png_options::open(&mut panel.app(), format, json!({"format": "png", "path": "/out/a.png", "background": inks}));
+    panel.frame();
+    panel.frame();
+    for (picked, expected) in [(None, inks), (Some("#336699"), json!("#336699"))] {
+        panel.click_role("Background Color:", Role::COLOR_WELL);
+        panel.frame();
+        let answered = on_top(&panel.app(), |host, ctx, picker| {
+            if let Some(hex) = picked {
+                host.set_json_field(ctx, picker, "color", json!(hex)).unwrap();
+            }
+            host.confirm_by_id(ctx, picker)
+        });
+        assert_eq!(answered, Some(true), "the color picker takes OK");
+        panel.frame();
+        panel.frame();
+        assert_eq!(fields(&panel.app())["background"], expected, "the picked color {picked:?}");
+    }
+}
+
 /// Leaving PNG Options' Other resolution on text that is not a number cancels the typing, and the field goes back to
 /// the resolution it had before it.
 #[test]
