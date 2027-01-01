@@ -171,8 +171,8 @@ impl Two {
         self.select(None);
     }
 
-    /// [`Self::with_a_passed_stop`] with a contour gradient ahead of the two, all selected. The Fill proxy shows that one,
-    /// and the Gradient tool's bar shows the next.
+    /// [`Self::with_a_passed_stop`] with a contour gradient ahead of the two, all selected. The Selection tool's Fill proxy
+    /// shows that one, and the Gradient tool's proxy and bar show the next.
     fn with_contour_first(place: Place) -> Self {
         let mut two = Self::with_a_passed_stop(place);
         let (command, params) = if place == Place::TypePaths {
@@ -356,23 +356,52 @@ fn an_index_counts_in_the_first_gradient_after_a_solid_color() {
     }
 }
 
-/// The bar of the Gradient tool shows the first selected gradient that is neither a freeform nor a contour gradient. The
-/// index counts in that one, and not in the gradients selected before it.
+/// The Gradient tool shows a bar on the first linear gradient when a contour gradient comes before it. When a freeform
+/// gradient comes first, the tool shows the points of that one, and the index counts in the first gradient with stops.
 #[test]
-fn an_index_counts_on_the_bar_of_the_gradient_tool() {
-    let mut two = Two::with_a_passed_stop(Place::Fills);
-    let mut ids = vec![];
-    for kind in ["freeform", "contour"] {
-        let id = run(&mut two.s, "shape.rectangle", json!({"x": 620, "y": 20, "width": 100, "height": 50}))["id"].as_u64().unwrap();
-        let stops = json!([{"color": "#112233", "offset": 0}, {"color": "#445566", "offset": 1}]);
-        run(&mut two.s, "paint.setFill", json!({"ids": [id], "gradient": {"kind": kind, "stops": stops}}));
-        ids.push(id);
+fn an_index_counts_in_the_first_linear_gradient_with_the_gradient_tool() {
+    for kinds in [["contour", "freeform"], ["freeform", "contour"]] {
+        let mut two = Two::with_a_passed_stop(Place::Fills);
+        let mut ids: Vec<u64> = two.ids.iter().map(|id| id.0).collect();
+        for (at, kind) in [0, 3].into_iter().zip(kinds) {
+            let id = run(&mut two.s, "shape.rectangle", json!({"x": 620, "y": 20, "width": 100, "height": 50}))["id"].as_u64().unwrap();
+            let stops = json!([{"color": "#112233", "offset": 0}, {"color": "#445566", "offset": 1}]);
+            run(&mut two.s, "paint.setFill", json!({"ids": [id], "gradient": {"kind": kind, "stops": stops}}));
+            ids.insert(at, id);
+        }
+        run(&mut two.s, "select.set", json!({"ids": ids}));
+        two.s.select_tool("gradient", ViewInfo::default()).unwrap();
+        two.edit_stop(json!({"index": 2, "color": "#aa0000", "matching": true, "skipFreeform": true}));
+        assert_eq!(two.stops_of("#aa0000"), [[2], [1]], "{kinds:?} around the two");
     }
-    ids.extend(two.ids.iter().map(|id| id.0));
-    run(&mut two.s, "select.set", json!({"ids": ids}));
-    two.s.select_tool("gradient", ViewInfo::default()).unwrap();
-    two.edit_stop(json!({"index": 2, "color": "#aa0000", "matching": true, "skipFreeform": true}));
-    assert_eq!(two.stops_of("#aa0000"), [[2], [1]]);
+}
+
+/// A contour gradient comes before a linear one with the same stops. The index counts in the one that the tool shows, and a
+/// saved step keeps its place: the step of the Gradient tool still finds its stop when the contour gradient has fewer stops.
+#[test]
+fn an_index_counts_in_the_shown_one_of_two_equal_gradients() {
+    for (command, params) in matched_color_commands() {
+        for (tool, count_in) in [("selection", 0), ("gradient", 1)] {
+            let case = format!("{command} with the {tool} tool");
+            let mut two = Two::new(Place::Fills, [grays(), grays()]);
+            let contour = two.ids[0].0;
+            run(&mut two.s, "paint.editGradient", json!({"ids": [contour], "stroke": false, "kind": "contour"}));
+            two.s.select_tool(tool, ViewInfo::default()).unwrap();
+            let start = two.s.journal.len();
+            run(&mut two.s, command, params.clone());
+            assert_eq!(two.stops_of("#aa0000"), [[2], [2]], "{case}");
+            let action = two.s.journal_for_action(start);
+            let [(id, saved)] = action.as_slice() else { panic!("{case}: {action:?}") };
+            assert_eq!(saved["countIn"], count_in, "{case}");
+            if tool == "gradient" {
+                run(&mut two.s, "edit.undo", json!({}));
+                let fewer = json!([{"color": "#ffffff", "offset": 0}, {"color": "#000000", "offset": 1}]);
+                run(&mut two.s, "paint.editGradient", json!({"ids": [contour], "stroke": false, "stops": fewer}));
+                two.s.replay(id, saved).unwrap();
+                assert_eq!(two.stops_of("#aa0000"), [vec![], vec![2]], "{case}: replay");
+            }
+        }
+    }
 }
 
 /// Each action edits the stop of each gradient that goes with the given one, in one undo step for both. The stops that one
@@ -963,8 +992,7 @@ fn a_stop_added_between_two_spot_inks_has_the_color_shown_there() {
     let Paint::Gradient(g) = s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint() else { panic!("the fill must be a gradient") };
     let [_, added, _] = g.gradient.stops.as_slice() else { panic!("the gradient must have three stops: {:?}", g.gradient.stops) };
     let Color::Cmyk { c, m, y, k } = added.color else { panic!("the stop must have inks: {:?}", added.color) };
-    let got = [c, m, y, k, added.opacity];
-    let want: [f32; 5] = [1.0 - 0.3 * 0.7, 0.2 * 0.7, 0.5 * 0.3, 0.0, 0.2 + 0.6 * 0.3];
-    assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() < 0.005), "{got:?} against {want:?}");
+    let percent = [c, m, y, k, added.opacity].map(|v| (v * 100.0).round());
+    assert_eq!(percent, [79.0, 14.0, 15.0, 0.0, 38.0], "70% of the first ink under 30% of the second, and the opacity between");
     assert_eq!(added.swatch, None);
 }

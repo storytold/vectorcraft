@@ -136,7 +136,10 @@ mod tests {
 
     #[test]
     fn a_change_of_one_stop_is_an_edit_of_that_stop() {
-        let at = |stop: ColorStop, location: f32| ColorStop { location, ..stop };
+        let at = |mut stop: ColorStop, location: f32| {
+            stop.location = location;
+            stop
+        };
         let removed = edits(&[0.0, 0.5, 1.0], |stops| {
             stops.remove(1);
         });

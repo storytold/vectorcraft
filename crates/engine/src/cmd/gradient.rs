@@ -16,7 +16,6 @@ use vectorcraft_doc::{Appearance, Document, GraphicStyle, Node, NodeKind, Stroke
 pub(crate) use vectorcraft_engine_art::{fitted_to_labels, unplaced, unplaced_in_shape};
 use vectorcraft_tools::SwatchPlace;
 use vectorcraft_tools::params::color_json;
-use vectorcraft_tools::xform::vector_gradient_source;
 
 use super::appearance::{ItemTarget, edit_items, edits_stroke, item_target};
 use super::edit::{outermost, selected_roots};
@@ -1992,7 +1991,7 @@ impl GradientTargets {
             return Ok((None, None));
         }
         let ramps = self.ramps(s, p, cmd)?;
-        let (counted, place) = self.counted(s, p, count_in, &ramps, cmd)?;
+        let (counted, place) = self.counted(s, p, count_in, &ramps)?;
         let Some(counted) = counted else { return Ok((None, None)) };
         let mut changed: Vec<_> = ramps.iter().map(|ramp| (ramp.id, ramp.byte)).collect();
         changed.sort_unstable();
@@ -2056,7 +2055,6 @@ impl GradientTargets {
         p: &Value,
         count_in: Option<usize>,
         ramps: &[EditedRamp<'a>],
-        cmd: &str,
     ) -> Result<(Option<&'a [GradientStop]>, Option<usize>)> {
         if self.ids.is_empty() {
             if self.has_art(s, p)? {
@@ -2070,36 +2068,21 @@ impl GradientTargets {
             return Ok((stops, None));
         }
         let reads_shown = count_in.is_none() && !s.replaying() && !names_target(p) && !super::appearance::targets_contents(p)?;
-        let shown = if reads_shown { self.shown_at(s, p, ramps, cmd) } else { None };
+        let shown = if reads_shown { self.shown_at(s, ramps) } else { None };
         let stops = count_in.or(shown).and_then(|i| ramps.get(i)).or_else(|| ramps.first()).map(|ramp| ramp.stops);
         Ok((stops, shown.filter(|_| ramps.len() > 1)))
     }
 
-    /// The place in `ramps` of the gradient on the Gradient tool's bar, else of the one that the Fill or Stroke proxy shows.
-    /// With a freeform gradient selected first, the proxy shows that one, and the bar shows the next gradient that is not
-    /// freeform.
-    fn shown_at(&self, s: &Session, p: &Value, ramps: &[EditedRamp<'_>], cmd: &str) -> Option<usize> {
-        let at = |paint: &Paint| {
-            let stops = ramp_stops(paint)?;
-            ramps.iter().position(|ramp| ramp.stops == stops && same_tags(ramp.stops, stops))
-        };
-        let bar = || {
-            if s.tool_id() != "gradient" {
-                return None;
-            }
-            let st = s.active()?;
-            let row = if self.type_paths.is_empty() {
-                s.appearance_item()
-            } else {
-                super::typepath::item(s, p, &self.type_paths, !self.stroke, cmd).ok()?
-            };
-            let (n, row) = vector_gradient_source(&st.doc, &st.selection, self.stroke, row)?;
-            at(n.proxy_paint_only(self.stroke, row)?)
-        };
-        bar().or_else(|| {
-            let (fill, stroke) = s.proxy_paints();
-            at(if self.stroke { &stroke } else { &fill })
-        })
+    /// The place in `ramps` of the gradient that the Fill or Stroke proxy shows, which is the one on the bar while the Gradient
+    /// tool shows a bar. Of several gradients with the same stops, it is the one of the object that the proxy shows. Selected
+    /// characters show the paint of their first run.
+    fn shown_at(&self, s: &Session, ramps: &[EditedRamp<'_>]) -> Option<usize> {
+        let (fill, stroke) = s.proxy_paints();
+        let stops = ramp_stops(if self.stroke { &stroke } else { &fill })?;
+        let same = |ramp: &EditedRamp<'_>| ramp.stops == stops && same_tags(ramp.stops, stops);
+        let source = if self.on_characters { None } else { s.proxy_source_id(self.stroke) };
+        let of_source = source.and_then(|(id, _)| ramps.iter().position(|ramp| ramp.id == id && same(ramp)));
+        of_source.or_else(|| ramps.iter().position(same))
     }
 }
 
@@ -2138,7 +2121,7 @@ pub(super) fn counted_stop_count(s: &Session, p: &Value) -> Result<Option<usize>
     let targets = GradientTargets::resolve(s, p, &setup, C)?;
     let count_in = count_in_param(p, C)?;
     let ramps = targets.ramps(s, p, C)?;
-    let (stops, _) = targets.counted(s, p, count_in, &ramps, C)?;
+    let (stops, _) = targets.counted(s, p, count_in, &ramps)?;
     Ok(stops.map(<[GradientStop]>::len))
 }
 

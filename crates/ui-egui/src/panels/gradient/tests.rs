@@ -2947,7 +2947,8 @@ fn a_slider_edit_goes_to_the_stops_that_were_moved_together() {
         (
             "a copy",
             |stops| {
-                let copy = ColorStop { location: 0.8, ..stops[1] };
+                let mut copy = stops[1];
+                copy.location = 0.8;
                 stops.insert(3, copy);
             },
             |ramp, moved| {
