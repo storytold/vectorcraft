@@ -8,6 +8,7 @@ pub use crate::{bad, str_param};
 
 thread_local! {
     /// Whether the command running on this thread plays a saved step (the engine's `Session::replaying`).
+    // Not carried: a command reads its params before its export starts.
     static SAVED_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
