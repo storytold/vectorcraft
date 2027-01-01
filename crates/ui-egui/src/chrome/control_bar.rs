@@ -1212,7 +1212,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
             ),
             inputs::selection(app, ctx),
             (inputs::stroke_profiles(app, ctx), session.fill_active),
-            (crate::panels::color_key(), vectorcraft_text::layout_inputs(), vectorcraft_plugins::registry::revision()),
+            (crate::panels::picture_key(), vectorcraft_text::layout_inputs()),
             (vectorcraft_render::effects::stroke::trim_key(), app.ui.paint_popover, live),
         ),
     ))
