@@ -36,7 +36,7 @@ use crate::{VectorcraftApp, io};
 pub(super) const KIND: &str = "hpglOptions";
 
 /// Fields that are not remembered between exports (they belong to one export).
-const PER_EXPORT: [&str; 7] = ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly"];
+const PER_EXPORT: [&str; 8] = ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly", "acknowledgeLoss"];
 
 /// The pen table set aside while One Pen per Color is chosen, so Pen Table shows it again.
 const SET_ASIDE: &str = "__pens";

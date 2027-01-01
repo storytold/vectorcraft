@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::history::RepeatBaseline;
-use crate::interaction::{BatchUndoStep, HistoryMove, JoinedScope, MovedState, NewTypeStart, RememberedPaints};
+use crate::interaction::{BatchUndoStep, ExplicitUndoGroup, HistoryMove, JoinedScope, MovedState, NewTypeStart, RememberedPaints};
 use crate::{BatchStepGroups, History, HistoryEntry, swatch_state::Delivery};
 
 use super::{Arc, BatchSteps, Document, Selection, Session, UndoGroup, UndoScope, Value, cmd, deselect_hidden};
@@ -57,6 +57,19 @@ impl Session {
 
     /// [`Session::begin_undo_group`] with the undo step named `label` (else after its first edit).
     pub fn begin_named_undo_group(&mut self, label: Option<String>) {
+        self.open_undo_group(label, false);
+    }
+
+    /// Open an undo group in the active document for the group that `edit.undoGroup.begin` began, when one is begun.
+    pub(crate) fn open_explicit_undo_group(&mut self) {
+        if let Some(ExplicitUndoGroup { label, .. }) = self.explicit_undo_group.clone() {
+            self.open_undo_group(label, true);
+        }
+    }
+
+    /// Open an undo group in the active document, unless one is open there. Its undo step is named `label`, and
+    /// `explicit` is its [`UndoGroup::explicit`].
+    fn open_undo_group(&mut self, label: Option<String>, explicit: bool) {
         let paint = self.paint.clone();
         let gradient_marks = self.gradient_marks();
         let new_type = self.active().map(|st| NewTypeStart::of(st, self.held_interaction.as_deref()));
@@ -69,6 +82,7 @@ impl Session {
             let transform_again = RepeatBaseline::capture(st);
             st.undo_group = Some(UndoGroup {
                 id: Arc::new(()),
+                explicit,
                 first: None,
                 redo: vec![],
                 earlier_redo: vec![],
@@ -97,7 +111,7 @@ impl Session {
     /// command's own edits there stay its undo step, and a canceled group keeps them, as the journal
     /// entry that made the document stays. Paints and gradient marks are captured when each group opens.
     pub(super) fn open_undo_groups_in_new_documents(&mut self, open: &[u64]) {
-        let Some(label) = &self.explicit_undo_group else { return };
+        let Some(ExplicitUndoGroup { label, .. }) = &self.explicit_undo_group else { return };
         let paint = self.paint.clone();
         let gradient_marks = self.gradient_marks();
         for st in &mut self.docs {
@@ -108,6 +122,7 @@ impl Session {
                 let new_type = NewTypeStart::of(st, self.held_interaction.as_deref());
                 st.undo_group = Some(UndoGroup {
                     id: Arc::new(()),
+                    explicit: true,
                     first: None,
                     redo: vec![],
                     earlier_redo: vec![],
@@ -129,6 +144,12 @@ impl Session {
                 });
             }
         }
+    }
+
+    /// The owner of the open undo group that `edit.undoGroup.begin` began; `None` when none is open or its begin named no
+    /// owner.
+    pub fn undo_group_owner(&self) -> Option<&str> {
+        self.explicit_undo_group.as_ref()?.owner.as_deref()
     }
 
     /// The documents with an undo group open ([`DocState::uid`]), each with the document it holds.
@@ -215,6 +236,7 @@ impl Session {
         let paint = newest.color_mode_paints.as_ref().map_or(paint, |(before, _)| before.clone());
         st.undo_group = Some(UndoGroup {
             id: Arc::new(()),
+            explicit: false,
             first: Some(newest.doc.clone()),
             redo: vec![],
             earlier_redo: vec![],
@@ -241,7 +263,7 @@ impl Session {
     /// and one begun with `edit.undoGroup.begin` open.
     pub fn end_extended_undo_step(&mut self) {
         if let Some(uid) = self.active().map(|st| st.uid) {
-            self.close_undo_groups(false, Some(uid), None);
+            self.close_undo_groups(false, &[uid], None);
         }
     }
 
@@ -250,18 +272,28 @@ impl Session {
     /// documents opened after this open no undo group.
     pub fn end_undo_group(&mut self, cancel: bool) {
         self.explicit_undo_group = None;
-        self.close_undo_groups(cancel, None, None);
+        let documents: Vec<u64> = self.docs.iter().map(|st| st.uid).collect();
+        self.close_undo_groups(cancel, &documents, None);
+    }
+
+    /// End the group begun with `edit.undoGroup.begin` as [`Session::end_undo_group`] does. The groups that something
+    /// else opened, such as a number that the user drags, stay open.
+    pub(crate) fn end_explicit_undo_group(&mut self, cancel: bool) {
+        self.explicit_undo_group = None;
+        let explicit = self.docs.iter().filter(|st| st.undo_group.as_ref().is_some_and(|group| group.explicit));
+        let documents: Vec<u64> = explicit.map(|st| st.uid).collect();
+        self.close_undo_groups(cancel, &documents, None);
     }
 
     /// [`Session::end_undo_group`] without ending a group begun with `edit.undoGroup.begin`, for the
-    /// document with [`DocState::uid`] `only` alone when given. The groups that stay open follow the
+    /// `documents` ([`DocState::uid`]) alone. The groups that stay open follow the
     /// journal entries and batch steps of theirs that a cancel renumbers. A cancel restores gradient marks with their
     /// document and keeps other documents' default-paint marks only when their fill or stroke stays unchanged.
     /// It puts back the character settings for new type also when the group has no undo step.
-    fn close_undo_groups(&mut self, cancel: bool, only: Option<u64>, scope_item: Option<Option<crate::cmd::appearance::ActiveItem>>) {
+    fn close_undo_groups(&mut self, cancel: bool, documents: &[u64], scope_item: Option<Option<crate::cmd::appearance::ActiveItem>>) {
         if cancel {
             cmd::repeater::last::refresh(self);
-            let canceled = self.docs.iter().filter(|st| only.is_none_or(|uid| uid == st.uid));
+            let canceled = self.docs.iter().filter(|st| documents.contains(&st.uid));
             let settings: Vec<_> = canceled.filter_map(|st| Some((st.uid, st.undo_group.as_ref()?.new_type.clone()))).collect();
             for (uid, start) in settings {
                 self.restore_new_type_attrs(uid, 0, &start);
@@ -282,7 +314,7 @@ impl Session {
         let held = self.held_interaction.as_ref().map(|h| h.uid);
         let mut held_first = None;
         for st in &mut self.docs {
-            if only.is_some_and(|uid| uid != st.uid) {
+            if !documents.contains(&st.uid) {
                 continue;
             }
             let Some(mut g) = st.undo_group.take() else { continue };
@@ -822,7 +854,7 @@ impl Session {
         let Some(group) = self.document_mut(uid).and_then(|st| st.undo_group.as_ref()) else { return };
         let Some(joined) = scope.joined.take() else {
             if Arc::ptr_eq(&group.id, &id) {
-                self.close_undo_groups(cancel, Some(uid), Some(scope.appearance_item));
+                self.close_undo_groups(cancel, &[uid], Some(scope.appearance_item));
             }
             return;
         };

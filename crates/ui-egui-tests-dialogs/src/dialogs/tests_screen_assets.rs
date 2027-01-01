@@ -385,7 +385,7 @@ fn export_selection_as_multiple_assets_makes_one_per_object() {
 fn export_selection_as_multiple_assets_needs_a_selection_and_takes_no_params() {
     let (mut app, _, [first, _]) = app(true);
     let error = app.run("file.exportSelectionMultiple", json!({"multiple": false})).unwrap_err();
-    assert_eq!(error, "file.exportSelectionMultiple takes no parameters");
+    assert_eq!(error, "unknown parameter `multiple`; the command takes no parameters");
     app.run("select.none", json!({})).unwrap();
     assert!(!crate::menus::enabled(&app, "file.exportSelectionMultiple"));
     let error = app.run("file.exportSelectionMultiple", json!({})).unwrap_err();

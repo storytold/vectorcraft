@@ -1,4 +1,5 @@
 use craft::automation::ControlChannel;
+use craft::automation::control::REPLY_DEADLINE;
 use craft::automation::screenshot::{DocumentId, Finished, settle_ms};
 use craft::ui::dialog::{DialogId, HeldOk};
 use craft::ui::runtime::windows::WindowHost;
@@ -257,6 +258,8 @@ impl VectorcraftApp {
     /// input are answered by [`Self::poll_input`].
     pub(crate) fn run_control(&mut self, ctx: &egui::Context) {
         if self.channel.is_none() {
+            self.answer_pointer_waits(ctx);
+            self.end_idle_undo_group(ctx, false);
             return;
         }
         let host = WindowHost::of(ctx);
@@ -267,6 +270,7 @@ impl VectorcraftApp {
             channel.captures.drain(now, document)
         });
         self.finish_captures(finished);
+        self.end_idle_undo_group(ctx, false);
         let settle = settle_ms(ctx.global_style().animation_time);
         let mut handled = 0usize;
         let mut waiting_for_first_draw = false;
@@ -377,6 +381,56 @@ impl VectorcraftApp {
             ctx.request_repaint();
         }
         self.answer_pointer_waits(ctx);
+        self.end_idle_undo_group(ctx, handled > 0);
+    }
+
+    /// Ends the undo group that a control client began with an owner ([`Session::undo_group_owner`]) once no control
+    /// request has run or waited for [`REPLY_DEADLINE`]: a client that went away in between can't end it. `ran` says
+    /// whether a request ran in this pass. Called before the requests of a pass too, so that one that comes after that
+    /// time does not run in the group.
+    fn end_idle_undo_group(&mut self, ctx: &egui::Context, ran: bool) {
+        if self.session.undo_group_owner().is_none() {
+            self.undo_group_heard = None;
+            return;
+        }
+        let busy = ran
+            || self.deferred_control.is_some()
+            || !self.held_confirms.is_empty()
+            || !self.pointer_waits.is_empty()
+            || self.channel.as_ref().is_some_and(|channel| channel.captures.any_pending())
+            || self.session.script_running()
+            || crate::plugin_runs::holds_documents(self);
+        let now = self.instant();
+        let heard = self.undo_group_heard.filter(|_| !busy).unwrap_or(now);
+        let left = REPLY_DEADLINE.saturating_sub(now.saturating_duration_since(heard));
+        // A group that could not be ended now waits as long again.
+        self.undo_group_heard = (!left.is_zero()).then_some(heard);
+        if left.is_zero() {
+            self.end_owned_undo_group();
+        }
+        ctx.request_repaint_after(if left.is_zero() { REPLY_DEADLINE } else { left });
+    }
+
+    /// Runs the command `id` with `params` for a control request. When an `edit.undoGroup.begin` names an owner, the group
+    /// that another owner left open ends first. The owner's own group stays open.
+    pub(crate) fn run_for_client(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        if id != "edit.undoGroup.begin" {
+            return self.run(id, params);
+        }
+        let begun = self.run(id, params.clone())?;
+        let open = self.session.undo_group_owner();
+        if begun["began"] != false || open.is_none() || open == params["owner"].as_str() {
+            return Ok(begun);
+        }
+        self.end_owned_undo_group();
+        self.run(id, params)
+    }
+
+    /// Ends the undo group that a control client began with an owner, if one is open; its edits stay one undo step.
+    fn end_owned_undo_group(&mut self) {
+        if let Some(owner) = self.session.undo_group_owner().map(str::to_owned) {
+            self.run("edit.undoGroup.end", json!({"owner": owner})).ok();
+        }
     }
 
     /// The control request to run next: the one that waited, else the next in the queue, taken out of
@@ -757,7 +811,8 @@ impl VectorcraftApp {
 
     /// Hands the reply to `req` to the control channel ([`ControlChannel::settle_at`]). The app holds the reply of a
     /// confirm that waits for its answer to a dialog's held OK ([`craft::automation::Reply::AfterHeldOk`],
-    /// [`control::HeldConfirm`]), and [`Self::poll_held`] sends it.
+    /// [`control::HeldConfirm`]), and [`Self::poll_held`] sends it. A request that ran past its deadline ends the undo
+    /// group of a control client: the client got an error in place of the reply, and can have stopped there.
     pub(crate) fn settle_control(
         &mut self,
         mut req: craft::automation::ControlRequest,
@@ -766,6 +821,9 @@ impl VectorcraftApp {
         settle: f64,
         now: craft::ui::runtime::motion::Instant,
     ) {
+        if req.deadline.is_some_and(|deadline| now >= deadline) {
+            self.end_owned_undo_group();
+        }
         let held_set = self.held_set.take();
         let before = std::mem::take(&mut self.held_before);
         let Some(channel) = self.channel.as_mut() else { return };

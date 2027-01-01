@@ -55,4 +55,16 @@ fn raster_options_preserve_supplied_values_through_the_png_command() {
     assert_eq!(fields(&app).number("ppi"), Some(0.0));
     assert!(try_confirm(&mut app).unwrap_err().contains("ppi must be a positive number"));
     assert_eq!(written.borrow().len(), 2);
+
+    for (params, ppi, dimensions) in [(json!({"scale": 2}), 144.0, (120, 80)), (json!({"scale": 2, "ppi": 72}), 72.0, (60, 40))] {
+        let previous = written.borrow().len();
+        app.run("file.export.png", params).unwrap();
+        answer_saves(&mut app);
+        assert_eq!(fields(&app).number("ppi"), Some(ppi));
+        frame(&mut app);
+        confirm(&mut app);
+        let output = written.borrow();
+        assert_eq!(output.len(), previous + 1);
+        assert_eq!(craft_image_codecs::decode(&output[previous].1).unwrap().dimensions(), dimensions);
+    }
 }

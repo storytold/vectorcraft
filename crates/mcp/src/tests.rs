@@ -6,6 +6,7 @@ use crate::{Backend, Headless, PROTOCOL_VERSION, Remote, Server, tool_definition
 
 mod agents;
 mod batchdraw;
+mod batchgroup;
 mod concurrency;
 mod conventions;
 mod distortkeys;
@@ -2176,6 +2177,23 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
     assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(300), Some(200)));
     h.call("ui.pointer", drag(Value::Null)).unwrap();
     assert_ne!(h.call("document.json", json!({})).unwrap(), before, "null mods keep the packet's");
+}
+
+/// A headless render takes a scale from 0.01 to 16 pixels per point. The `screenshot` tool returns an error for any other
+/// scale.
+#[test]
+fn headless_renders_take_a_scale_from_a_hundredth_to_sixteen() {
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 100, "height": 100}})).unwrap();
+    for (scale, side) in [(0.01, 1), (16.0, 1600)] {
+        let r = h.call("ui.render", json!({"scale": scale})).unwrap();
+        assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(side), Some(side)), "{scale}");
+    }
+    for scale in [json!(0), json!(0.009), json!(16.5), json!(-1)] {
+        let r = crate::call_tool(&mut h, "screenshot", &json!({ "scale": scale }));
+        let text = r.content[0]["text"].as_str().unwrap();
+        assert!(r.is_error && text.contains(&format!("`scale` must be a number from 0.01 to 16, not {scale}")), "{scale}: {text}");
+    }
 }
 
 /// Place a red PNG and cut its pixel data short after the first `IDAT` chunk's type, as a document

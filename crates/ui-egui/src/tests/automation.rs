@@ -2733,3 +2733,88 @@ fn automation_neither_chooses_a_plugins_files_nor_runs_it_with_them() {
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
     let _ = std::fs::remove_file(&file);
 }
+
+/// Runs `command` with `params` as a control request.
+fn execute(app: &mut VectorcraftApp, tx: &std::sync::mpsc::Sender<ControlRequest>, command: &str, params: Value) -> Value {
+    request(app, tx, "engine.execute", json!({"command": command, "params": params}))
+}
+
+/// A square whose left edge is at `x`, as `shape.rectangle` takes it.
+fn square(x: u32) -> Value {
+    json!({"x": x, "y": 10, "width": 20, "height": 20})
+}
+
+/// How many steps Undo can take back in the active document.
+fn undo_steps(app: &VectorcraftApp) -> usize {
+    app.session.doc().unwrap().history.undo.len()
+}
+
+/// The undo group that a control client began with an owner ends a minute after the last request, and its edits stay one
+/// undo step. A group that was begun without an owner stays open.
+#[test]
+fn an_undo_group_with_an_owner_ends_a_minute_after_the_last_request() {
+    for (begin, queued, steps) in
+        [(json!({"owner": "client"}), false, 2), (json!({"owner": "client"}), true, 2), (json!({"label": "Mine"}), false, 1)]
+    {
+        let (mut app, tx) = controlled();
+        let ctx = app.ui_ctx().clone().expect("the app's window");
+        let before = undo_steps(&app);
+        app.now_override = Some(0.0);
+        execute(&mut app, &tx, "edit.undoGroup.begin", begin.clone());
+        // Each request starts the minute again.
+        app.now_override = Some(50.0);
+        execute(&mut app, &tx, "shape.rectangle", square(10));
+        app.now_override = Some(109.0);
+        app.run_control(&ctx);
+        assert_eq!(app.session.undo_group_owner(), begin["owner"].as_str(), "{begin}: 59 seconds after the last request");
+        app.now_override = Some(110.0);
+        if queued {
+            let r = execute(&mut app, &tx, "shape.rectangle", square(40));
+            assert_eq!(r["ok"], true, "{r}");
+        } else {
+            app.run_control(&ctx);
+            app.run("shape.rectangle", square(40)).unwrap();
+        }
+        assert_eq!(app.session.undo_group_owner(), None, "{begin}");
+        app.run("edit.undoGroup.end", json!({})).unwrap();
+        assert_eq!(undo_steps(&app) - before, steps, "{begin}");
+    }
+}
+
+/// A control request that begins an undo group for another owner ends the group that an earlier owner left open. A begin
+/// that is refused, and one for the owner of the open group, leave it open.
+#[test]
+fn a_begin_for_another_owner_ends_the_undo_group_before_it() {
+    let (mut app, tx) = controlled();
+    let before = undo_steps(&app);
+    for (owner, x) in [("a", 10), ("b", 40)] {
+        let r = execute(&mut app, &tx, "edit.undoGroup.begin", json!({"owner": owner}));
+        assert_eq!(r["result"], json!({"began": true}), "{owner}: {r}");
+        execute(&mut app, &tx, "shape.rectangle", square(x));
+    }
+    let r = execute(&mut app, &tx, "edit.undoGroup.begin", json!({"owner": "c", "label": ""}));
+    assert_eq!((&r["ok"], app.session.undo_group_owner()), (&json!(false), Some("b")), "{r}");
+    let r = execute(&mut app, &tx, "edit.undoGroup.begin", json!({"owner": "b"}));
+    assert_eq!(r["result"], json!({"began": false}), "{r}");
+    execute(&mut app, &tx, "shape.rectangle", square(70));
+    let r = execute(&mut app, &tx, "edit.undoGroup.end", json!({"owner": "b"}));
+    assert_eq!(r["result"], json!({"ended": true}), "{r}");
+    assert_eq!(undo_steps(&app), before + 2, "the squares of each owner are an undo step");
+}
+
+/// A request that runs past its deadline ends the undo group with an owner, because its client got an error in place of the
+/// reply. A request that ends in time leaves the group open.
+#[test]
+fn a_request_that_runs_past_its_deadline_ends_the_undo_group_with_an_owner() {
+    let (mut app, _tx) = controlled();
+    app.run("edit.undoGroup.begin", json!({"owner": "client"})).unwrap();
+    let second = std::time::Duration::from_secs(1);
+    for (late, owner) in [(false, Some("client")), (true, None)] {
+        let (req, _reply) = ControlRequest::new("engine.execute", json!({}));
+        let req = req.with_deadline();
+        let deadline = req.deadline.expect("the request has a deadline");
+        let now = if late { deadline + second } else { deadline - second };
+        app.settle_control(req, Reply::Done(json!({"ok": true})), None, 0.0, now);
+        assert_eq!(app.session.undo_group_owner(), owner, "late: {late}");
+    }
+}

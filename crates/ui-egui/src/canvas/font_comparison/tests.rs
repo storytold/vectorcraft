@@ -498,9 +498,13 @@ fn home_screen_refuses_to_start_and_ends_a_comparison() {
 #[test]
 fn refused_fonts_leave_the_comparison_on() {
     let (mut app, _) = app("Compare");
-    for params in [json!([]), json!("Inter")] {
-        let error = app.run("type.compareFonts", params).unwrap_err();
-        assert!(error.contains("`fonts` must be a list"), "{error}");
+    for (params, why) in [
+        (json!([]), "the params must be an object, not an array"),
+        (json!("Inter"), "the params must be an object, not a string"),
+        (json!({"fonts": "Inter"}), "`fonts` must be a list"),
+    ] {
+        let error = app.run("type.compareFonts", params.clone()).unwrap_err();
+        assert!(error.contains(why), "{params}: {error}");
     }
     let seven: Vec<Value> = (0..7).map(|_| json!({"font": "Inter"})).collect();
     for fonts in [json!([{"font": "Inter"}]), json!(seven), json!([{"font": "Inter"}, {"font": "No Such Font 21433"}])] {

@@ -515,7 +515,7 @@ mod cleared_cache;
 mod clip_by_place;
 mod clock_step;
 mod color_presence;
-mod command_params;
+pub mod command_params;
 pub mod command_reads;
 mod command_specs;
 mod complex_type;

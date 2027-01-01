@@ -297,6 +297,7 @@ impl VectorcraftApp {
             dialog_work: Default::default(),
             control_rotate_press: None,
             pointer_waits: Vec::new(),
+            undo_group_heard: None,
             context: 0,
             ui_ctx: None,
             #[cfg(not(target_arch = "wasm32"))]

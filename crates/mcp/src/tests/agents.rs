@@ -432,6 +432,36 @@ fn a_canceled_atomic_batch_still_closes_its_undo_group() {
     assert!(listener.accept().is_err_and(|e| e.kind() == ErrorKind::WouldBlock), "a canceled call connected");
 }
 
+// The cancel comes while the app opens the undo group of an atomic batch, so the client can't tell whether the group is
+// open. The batch signs in again, ends the group by its owner and runs no step.
+#[test]
+fn an_atomic_batch_canceled_while_its_undo_group_opens_ends_that_group() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut window = Window::new(port, TOKEN.into());
+    let (waiting, asked) = mpsc::channel();
+    let app = std::thread::spawn(move || {
+        let mut end = AppEnd::accept(&listener);
+        let begin = end.request();
+        waiting.send(()).unwrap();
+        // Until the canceled begin closed the connection.
+        let after_begin = end.rest();
+        (begin, after_begin, AppEnd::accept(&listener).request())
+    });
+    window.connect().unwrap();
+    window.set_sign_in_timeout(Duration::ZERO);
+    let steps = json!({"atomic": true, "steps": [{"id": "shape.rectangle", "params": {"width": 1}}]});
+    let r = cancel::scope(&canceled_after(asked), None, || crate::tools::call_tool(&mut window, "command_batch", &steps));
+    assert!(r.is_error, "{:?}", r.content);
+    // A batch that did not sign in again leaves the app waiting for a client.
+    drop(TcpStream::connect(("127.0.0.1", port)));
+    let (begin, after_begin, close) = app.join().unwrap();
+    assert_eq!((&begin["params"]["command"], after_begin.as_str()), (&json!("edit.undoGroup.begin"), ""));
+    let owner = &begin["params"]["params"]["owner"];
+    assert!(owner.is_string(), "{begin}");
+    assert_eq!(close["params"], json!({"command": "edit.undoGroup.end", "params": {"owner": owner}}));
+}
+
 // The same through plain `mcp`, which connects to a window to find it, and signs in to one it has not
 // used yet.
 #[test]

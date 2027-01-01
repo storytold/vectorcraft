@@ -169,6 +169,25 @@ fn export_selection_to_hpgl_uses_the_selection_and_is_not_remembered() {
     assert_eq!(names(&written).last().map(String::as_str), Some("/out/c.plt"), "the whole document, with nothing selected");
 }
 
+/// HP-GL Options open with the artboards to plot and keep them for OK, which writes the plot that an
+/// export with that choice writes.
+#[test]
+fn hpgl_options_take_the_artboards_to_plot() {
+    let (mut app, written) = app(2);
+    for choice in [json!({"artboard": 0}), json!({"artboards": [0]})] {
+        let mut params = choice.clone();
+        params["path"] = json!("/out/a.plt");
+        app.run("ui.hpglOptionsDialog", params).unwrap();
+        frame(&mut app);
+        confirm(&mut app);
+        assert!(kind(&app).is_none(), "{choice}");
+        let plot = fileio::encode(&app.session.active().unwrap().doc, "hpgl", &choice).unwrap();
+        assert_eq!(written.borrow().last().map(|(_, bytes)| bytes), Some(&plot), "{choice}");
+        let remembered = ["artboard", "artboards"].map(|key| app.ui.hpgl_options.get(key));
+        assert_eq!(remembered, [None, None], "{choice}: the next export starts without it");
+    }
+}
+
 /// The pens Pen Table starts from are those of what this export plots: the art's bounds without
 /// Use Artboards (art outside the artboard included), the selection with Export Selected Art Only,
 /// and only the art on the artboard with Use Artboards.

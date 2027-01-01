@@ -166,7 +166,6 @@ pub(crate) fn run_command(app: &mut VectorcraftApp, id: &str, params: &Value) ->
 
 /// Turns the preference `key` on or off, saves it and returns whether it is on now.
 fn toggle(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
-    menus::run::only_params(params, &["key"])?;
     let key = params.get("key").and_then(Value::as_str).ok_or("`key` must be the key of an on/off preference")?;
     if crate::prefs_dialog::TITLE_BAR_CHOICE
         && let Some(&(_, choice, _)) = TITLE_BAR_SHORTCUTS.iter().find(|&&(stored, ..)| stored == key)

@@ -127,8 +127,7 @@ pub(super) fn rows(group: Group) -> impl Iterator<Item = Node> {
 }
 
 /// Flips the preference of `option` and returns its new value. Smart Guides itself stays as it is.
-pub(super) fn run(app: &mut VectorcraftApp, option: &GuideOption, params: &Value) -> Result<Value, String> {
-    takes_no_parameters(option.id, params)?;
+pub(super) fn run(app: &mut VectorcraftApp, option: &GuideOption) -> Result<Value, String> {
     let on = !option.is_on(&app.session.prefs);
     app.run("prefs.set", json!({"key": option.key, "value": on}))?;
     crate::prefs_dialog::snapshot(app);
@@ -200,12 +199,6 @@ pub(crate) fn dialog(prefs: &Prefs, id: &str) -> Option<Value> {
 }
 
 /// Opens Preferences at Smart Guides.
-pub(super) fn open_preferences(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
-    takes_no_parameters(PREFERENCES, params)?;
+pub(super) fn open_preferences(app: &mut VectorcraftApp) -> Result<Value, String> {
     app.run("edit.preferences", json!({"category": "Smart Guides"}))
-}
-
-/// Refuses parameters for command `id`, which takes none.
-fn takes_no_parameters(id: &str, params: &Value) -> Result<(), String> {
-    if params.is_null() || params.as_object().is_some_and(|p| p.is_empty()) { Ok(()) } else { Err(format!("{id} takes no parameters")) }
 }

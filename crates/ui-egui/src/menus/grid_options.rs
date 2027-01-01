@@ -106,10 +106,7 @@ pub(super) fn option(id: &str) -> Option<&'static GridOption> {
 }
 
 /// Flips the preference of `option` and returns whether the choice is on now. The command takes no parameters.
-pub(super) fn run(app: &mut VectorcraftApp, option: &GridOption, params: &Value) -> Result<Value, String> {
-    if !params.is_null() && params.as_object().is_none_or(|p| !p.is_empty()) {
-        return Err(format!("{} takes no parameters", option.id));
-    }
+pub(super) fn run(app: &mut VectorcraftApp, option: &GridOption) -> Result<Value, String> {
     let on = !option.is_on(&app.session.prefs);
     app.run("prefs.set", json!({"key": option.key, "value": (option.value)(on)}))?;
     crate::prefs_dialog::snapshot(app);

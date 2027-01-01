@@ -181,8 +181,8 @@ fn replace_actions_refuses_bad_params_bad_files_and_a_running_action() {
     let many = json!({"format": "vcactions", "version": 1, "name": "Many", "actions": vec![json!({"name": "A", "steps": []}); 1001]});
     let eof = "not an action set file (EOF while parsing a value at line 1 column 0)";
     for (p, error) in [
-        (json!(1), "the params must be an object, not 1"),
-        (json!([]), "the params must be an object, not []"),
+        (json!(1), "the params must be an object, not a number"),
+        (json!([]), "the params must be an object, not an array"),
         (json!({"set": 0}), "unknown parameter `set`; the command takes: path, data"),
         (json!({"path": 5}), "`path` must be a string"),
         (json!({"path": null}), "`path` must be a string"),

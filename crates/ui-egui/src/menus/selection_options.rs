@@ -144,8 +144,7 @@ pub(crate) fn option(id: &str) -> Option<&'static SelectionOption> {
 
 /// Runs the command of `option`: chooses its rule for the selection box, or turns its switch the other way. Returns the
 /// rule or whether the switch is on. Choosing the saved rule again writes nothing.
-pub(super) fn run(app: &mut VectorcraftApp, option: &SelectionOption, params: &Value) -> Result<Value, String> {
-    takes_no_parameters(option.id, params)?;
+pub(super) fn run(app: &mut VectorcraftApp, option: &SelectionOption) -> Result<Value, String> {
     let prefs = &app.session.prefs;
     let (key, value) = match option.setting {
         Setting::Rule { value, .. } => (BOX_RULE, json!(value)),
@@ -156,14 +155,6 @@ pub(super) fn run(app: &mut VectorcraftApp, option: &SelectionOption, params: &V
         return Ok(value);
     }
     save_preference(app, key, value)
-}
-
-/// An error when command `id`, which takes no parameters, is given some.
-pub(super) fn takes_no_parameters(id: &str, params: &Value) -> Result<(), String> {
-    if !params.is_null() && params.as_object().is_none_or(|p| !p.is_empty()) {
-        return Err(format!("{id} takes no parameters"));
-    }
-    Ok(())
 }
 
 /// Sets the preference `key` to `value`, keeps it with the saved preferences, and returns it. The open Preferences window

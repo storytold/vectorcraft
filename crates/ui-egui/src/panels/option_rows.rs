@@ -107,10 +107,8 @@ pub(crate) fn set_setting(app: &mut VectorcraftApp, key: &str, on: bool) -> Resu
 }
 
 /// Shows or hides the controls of `row`. A change is reported in the status bar, a live region, since the controls are
-/// away from the menu, the key or the palette that ran the command. A call that changes nothing reports nothing, and any
-/// parameter but `on` is an error that changes nothing.
+/// away from the menu, the key or the palette that ran the command. A call that changes nothing reports nothing.
 fn set(app: &mut VectorcraftApp, row: &OptionRow, params: &Value) -> Result<Value, String> {
-    crate::menus::only_params(params, &["on"])?;
     let shown = (row.shown)(&app.session.prefs);
     let on = crate::menus::opt_bool(params, "on")?.unwrap_or(!shown);
     if on != shown {

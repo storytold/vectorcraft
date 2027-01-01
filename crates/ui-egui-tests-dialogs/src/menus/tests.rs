@@ -1659,9 +1659,11 @@ fn the_print_size_and_reset_constrain_angle_commands_refuse_parameters() {
     for angle in [30.0, 0.0] {
         app.run("prefs.set", json!({"key": "constrainAngle", "value": angle})).unwrap();
         for id in ["view.printSize", "view.resetConstrainAngle"] {
-            for params in [json!({"on": true}), json!(5)] {
-                let refused = app.run(id, params.clone()).unwrap_err().to_string();
-                assert!(refused.contains("takes no parameters"), "{id} {params}: {refused}");
+            for (params, error) in [
+                (json!({"on": true}), "unknown parameter `on`; the command takes no parameters"),
+                (json!(5), "the params must be an object, not a number"),
+            ] {
+                assert_eq!(app.run(id, params.clone()), Err(error.into()), "{id} {params}");
             }
         }
         assert_eq!((app.session.prefs.display_print_size, app.session.prefs.constrain_angle), (print_size, angle));

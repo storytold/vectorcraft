@@ -4,7 +4,7 @@
 
 use vectorcraft_engine::Prefs;
 
-use super::selection_options::{save_preference, takes_no_parameters};
+use super::selection_options::save_preference;
 use super::{Value, VectorcraftApp, json};
 
 /// A switch of the menu.
@@ -62,8 +62,7 @@ pub(crate) fn option(id: &str) -> Option<&'static NewTypeOption> {
 
 /// Runs the command of `option`: turns its preference the other way and returns whether it is on now. It takes no
 /// parameters.
-pub(super) fn run(app: &mut VectorcraftApp, option: &NewTypeOption, params: &Value) -> Result<Value, String> {
-    takes_no_parameters(option.id, params)?;
+pub(super) fn run(app: &mut VectorcraftApp, option: &NewTypeOption) -> Result<Value, String> {
     let on = !option.is_on(&app.session.prefs);
     save_preference(app, option.key, json!(on))
 }

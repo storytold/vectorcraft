@@ -104,6 +104,11 @@ impl VectorcraftApp {
     pub fn set_trace_off_the_ui_thread(&mut self, on: bool) {
         self.trace_runs.off_the_ui_thread = on;
     }
+
+    /// Drops the control channel, as the app does when its control server stops.
+    pub fn drop_control_channel(&mut self) {
+        self.channel = None;
+    }
 }
 
 impl UiState {

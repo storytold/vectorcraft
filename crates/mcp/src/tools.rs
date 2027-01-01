@@ -6,6 +6,7 @@ use vectorcraft_engine::cmd::fileio::{ARTBOARD_PARAMS, SAVE_FORMATS, format, ope
 
 use crate::backend::Backend;
 
+mod batch_group;
 mod definitions;
 mod dispatch;
 mod handlers;

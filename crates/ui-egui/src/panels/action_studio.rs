@@ -1705,14 +1705,6 @@ fn open_panel(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// Runs the panel menu's own rows and the rows of the Edit menu; `None` for an id that is not one of them.
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
-    let keys: Option<&[&str]> = match id {
-        REPLAY | TOGGLE_RECORDING | LIMIT | OPEN_PANEL => Some(&[]),
-        PLAY_ENTRY => Some(&["id"]),
-        _ => None,
-    };
-    if let Some(Err(why)) = keys.map(|keys| crate::menus::only_params(params, keys)) {
-        return Some(Err(why));
-    }
     match id {
         REPLAY => {
             if let Some(why) = replay_off_reason(app) {

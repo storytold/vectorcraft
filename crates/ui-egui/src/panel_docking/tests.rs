@@ -2053,8 +2053,13 @@ fn a_command_does_not_open_a_panel_without_content() {
                 assert_eq!(h.layout(), before, "{command} {action:?} changed nothing");
             }
         }
-        for command in ["window.panel.activate", "window.panel.float", "window.panel.dock", "window.panel.move"] {
-            let refused = h.app.run(command, json!({"panel": panel, "anchor": "layers"})).unwrap_err();
+        for (command, params) in [
+            ("window.panel.activate", json!({"panel": panel})),
+            ("window.panel.float", json!({"panel": panel})),
+            ("window.panel.dock", json!({"panel": panel, "anchor": "layers"})),
+            ("window.panel.move", json!({"panel": panel, "anchor": "layers"})),
+        ] {
+            let refused = h.app.run(command, params).unwrap_err();
             let error = if panel == "nope" { "panel must name a registered panel" } else { error };
             assert_eq!(refused, error, "{command} {panel}");
             assert_eq!(h.layout(), before, "{command} {panel} changed nothing");
@@ -2187,7 +2192,7 @@ fn activating_a_new_float_with_a_height_does_not_stop_its_growth() {
         if opened {
             h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
         }
-        h.app.run("window.panel.activate", json!({"panel": "imageTrace", "y": 100, "height": start})).unwrap();
+        super::shared_command(&mut h.app, "window.panel.activate", &json!({"panel": "imageTrace", "y": 100, "height": start})).unwrap();
         assert!(h.app.dock_rt.float_growth.as_ref().is_some_and(|growth| !growth.keeps_top), "opened {opened}");
         h.frames(4);
         let height = float_rect(&h, "imageTrace").height();

@@ -43,7 +43,8 @@ pub fn open(app: &mut VectorcraftApp, f: &Format, params: Value) {
     open_with(app, f, params, false);
 }
 
-/// [`open`] for Export Selection when `selection`: the size shown is the selection's crop.
+/// [`open`] for Export Selection when `selection`: the size shown is the selection's crop. The Resolution field holds `ppi`,
+/// else 72 times a `scale` above 0, else 72.
 pub(crate) fn open_with(app: &mut VectorcraftApp, f: &Format, mut params: Value, selection: bool) {
     let size = app.session.active().and_then(|st| match selection {
         true => vectorcraft_engine::cmd::fileio::selection_doc(st, "document.exportSelection", f.id).ok().map(|(_, r)| (r.width(), r.height())),
@@ -51,7 +52,8 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, f: &Format, mut params: Value,
     });
     if let Some(o) = params.as_object_mut() {
         let mut initial = defaults(app, f);
-        initial.insert("ppi".into(), json!(72));
+        let scale = o.remove("scale").as_ref().and_then(Value::as_f64).filter(|scale| *scale > 0.0);
+        initial.insert("ppi".into(), scale.map_or_else(|| json!(72), |scale| json!(72.0 * scale)));
         for (key, value) in initial {
             if o.get(&key).is_none_or(Value::is_null) {
                 o.insert(key, value);

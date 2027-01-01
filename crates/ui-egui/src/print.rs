@@ -19,6 +19,7 @@ use vectorcraft_engine::script::printing::{PreparedPrint, Printers};
 use vectorcraft_pdf::Media;
 use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
 
+use crate::menus::{opt_bool, opt_text};
 use crate::{VectorcraftApp, io};
 
 /// What [`PrintService::setup`] answers: the size of the paper chosen, in micrometers, and the orientation chosen;
@@ -1103,20 +1104,36 @@ fn check_dialog_printer(app: &VectorcraftApp, p: &Value, to_file: bool) -> Resul
     Ok(())
 }
 
+/// Where the job of the params `p` goes: whether `toFile` saves it as a file, whether `directPdf` sends the PDF without the
+/// printer's driver, and the name in `printer` (none when it is empty). A value of another type is an error, except in a saved
+/// step that plays, where it counts as left out. So is one of `spoolerCopies`, whose value the app sets itself.
+fn destination(app: &VectorcraftApp, p: &Value) -> Result<(bool, bool, Option<String>), String> {
+    let saved = app.session.replaying();
+    let flag = |key: &str| match opt_bool(p, key) {
+        Err(_) if saved => Ok(false),
+        on => on.map(|on| on == Some(true)),
+    };
+    flag("spoolerCopies")?;
+    let printer = match opt_text(p, "printer") {
+        Err(_) if saved => None,
+        name => name?.filter(|name| !name.is_empty()),
+    };
+    Ok((flag("toFile")?, flag("directPdf")?, printer.map(str::to_owned)))
+}
+
 pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value, String> {
-    let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
+    let (save, direct_pdf, mut printer) = destination(app, p)?;
     let path = p.get("path").and_then(Value::as_str);
     let postscript = to_postscript("file.print", p.get("format"), path).map_err(|err| err.to_string())?;
-    let to_file = p.get("toFile").and_then(Value::as_bool).unwrap_or(false) || path.is_some() || postscript;
+    let to_file = save || path.is_some() || postscript;
     let paper = paper_param(p)?;
-    let direct_pdf = p.get("directPdf").and_then(Value::as_bool).unwrap_or(false);
     if paper.is_some() && (to_file || direct_pdf || !app.services.print.as_ref().is_some_and(|s| s.applies_paper())) {
         return Err("The print service cannot apply a paper keyword for this job.".into());
     }
     check_dialog_printer(app, p, to_file)?;
     io::export::check_loss_answer(app, p, "file.print", false)?;
     let mut q = json!({});
-    for k in ["preset", "settings", "format", "level", "dataFormat", "flattenerPreset", "documentColors", "maxPages"] {
+    for k in ["preset", "settings", "includeArtboardFill", "format", "level", "dataFormat", "flattenerPreset", "documentColors", "maxPages"] {
         // An explicit null `maxPages` goes on, so the engine rejects it instead of printing every page.
         if let Some(v) = p.get(k).filter(|v| !v.is_null() || k == "maxPages") {
             q[k] = v.clone();
@@ -1183,7 +1200,6 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
         && app.ui.recording.is_none()
         && crate::background::has_worker(app)
         && app.services.print.as_ref().is_some_and(|s| s.shared_print().is_some());
-    let mut printer = s("printer").filter(|n| !n.is_empty());
     let format_given = p.get("format").is_some_and(|v| !v.is_null());
     let (mut capability, mut decide_on_worker) = postscript_choice(app, &mut printer, p, direct_pdf, format_given);
     // A job composed before the worker (maxPages, a recording, no worker) asks here instead.

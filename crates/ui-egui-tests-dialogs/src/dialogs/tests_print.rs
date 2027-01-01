@@ -2950,6 +2950,46 @@ fn a_note_starts_at_the_controls_of_its_section() {
     assert!((note.left() - menu.left()).abs() <= 1.0, "the note {note:?} starts at the menu's text {menu:?}");
 }
 
+/// `file.print` takes `includeArtboardFill`. A value that is not true or false is an error, and nothing is printed.
+#[test]
+fn print_takes_include_artboard_fill() {
+    let (mut app, jobs) = app();
+    let error = app.run("file.print", json!({"settings": {"copies": 1}, "includeArtboardFill": "no"})).unwrap_err();
+    assert!(error.contains("`includeArtboardFill` must be true or false"), "{error}");
+    assert!(jobs.borrow().is_empty(), "nothing is sent");
+    app.run("file.print", json!({"settings": {"copies": 1}, "includeArtboardFill": false})).unwrap();
+    assert_eq!(jobs.borrow().len(), 1);
+}
+
+/// `file.print` refuses invalid print flags and printer names before it writes a file or sends a job.
+/// A saved step that plays treats such a value as omitted.
+#[test]
+fn print_refuses_a_destination_of_another_type() {
+    let (mut app, jobs) = app();
+    let written = Written::default();
+    let log = written.clone();
+    app.services.write = Some(Box::new(move |path, bytes| {
+        log.borrow_mut().push((path.to_string(), bytes.to_vec()));
+        Ok(())
+    }));
+    for (params, error) in [
+        (json!({"toFile": "true"}), "`toFile` must be true or false"),
+        (json!({"directPdf": 1}), "`directPdf` must be true or false"),
+        (json!({"printer": 5}), "`printer` must be a string"),
+        (json!({"toFile": true, "path": "/out/print.pdf", "spoolerCopies": "yes"}), "`spoolerCopies` must be true or false"),
+    ] {
+        assert_eq!(app.run("file.print", params), Err(error.into()));
+    }
+    assert!(jobs.borrow().is_empty(), "nothing is sent");
+    assert!(written.borrow().is_empty(), "nothing is saved");
+    for (played, (key, value)) in
+        [("toFile", json!("true")), ("directPdf", json!(1)), ("printer", json!(5)), ("spoolerCopies", json!("yes"))].into_iter().enumerate()
+    {
+        app.replay("file.print", json!({"settings": {"copies": 1}, key: value})).unwrap();
+        assert_eq!(jobs.borrow().len(), played + 1, "a step with a bad `{key}` prints");
+    }
+}
+
 #[test]
 fn print_past_max_pages_neither_prints_nor_saves() {
     // Three artboards × 2 copies is 6 pages: a limit of 5 sends no job.

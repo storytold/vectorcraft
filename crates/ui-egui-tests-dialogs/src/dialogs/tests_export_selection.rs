@@ -178,6 +178,19 @@ fn export_as_with_export_selection_writes_the_selection() {
     assert_eq!(names(&written).len(), 1);
 }
 
+/// PNG export crops to the selection when the destination comes from the save panel.
+#[test]
+fn export_png_with_a_picked_destination_writes_the_selection() {
+    let (mut app, written) = app_saving(1, |_| "/out/sel.png".into());
+    app.run("shape.rectangle", json!({"x": 40, "y": 30, "width": 10, "height": 5})).unwrap();
+    app.run("file.export.png", json!({"exportSelection": true})).unwrap();
+    answer_saves(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("pngOptions"));
+    confirm(&mut app);
+    assert_eq!(names(&written), ["/out/sel.png"]);
+    assert_eq!(png_size(&written.borrow()[0].1), (10, 5));
+}
+
 /// Appearance of Black › Printing / Exporting set to rich black draws a CMYK black as RGB black in
 /// a PNG from Export As and from Export Selection, as `document.export` draws it.
 #[test]

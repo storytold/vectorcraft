@@ -155,10 +155,9 @@ fn ai_integrations_without_settings_opens_its_preferences_page() {
     crate::menus::invoke(&mut app, "prefs.agents", json!({"allowAgentControl": false}));
     assert_eq!(saved.lock().unwrap().len(), 1, "{}", app.ui.status);
     assert_eq!(crate::prefs_dialog::page(&app), None);
-    for params in [json!([]), json!(false), json!(7), json!("settings")] {
-        let error = super::command(&mut app, &params).unwrap_err();
+    for (params, got) in [(json!([]), "an array"), (json!(false), "true or false"), (json!(7), "a number"), (json!("settings"), "a string")] {
         crate::menus::invoke(&mut app, "prefs.agents", params);
-        assert_eq!(app.ui.status, error);
+        assert_eq!(app.ui.status, format!("the params must be an object, not {got}"));
         assert_eq!(crate::prefs_dialog::page(&app), None);
     }
     crate::menus::invoke(&mut app, "prefs.agents", json!({}));

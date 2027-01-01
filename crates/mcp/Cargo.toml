@@ -27,6 +27,8 @@ vectorcraft-doc = { workspace = true }
 craft = { workspace = true, features = ["automation", "automation-agents", "control-agents", "platform"] }
 serde_json = { workspace = true }
 log = { workspace = true }
+# The name of each atomic `command_batch`'s undo group.
+getrandom = "0.4"
 
 image = { workspace = true }
 craft-image-codecs = { workspace = true }

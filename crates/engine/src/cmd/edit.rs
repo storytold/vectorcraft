@@ -1,5 +1,6 @@
 //! File (document-level) and Edit commands, plus document queries.
 
+use crate::interaction::ExplicitUndoGroup;
 use crate::swatch_state::Delivery;
 pub(super) use vectorcraft_flatten::placed::pasted_frame_ids;
 
@@ -183,7 +184,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Begin Undo Group",
             [],
             None,
-            "{label?: string} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163); a preview, or a step of a command.batch that runs as a preview, cannot begin one",
+            "{label?: string, owner?: string (a name the caller makes up for this group)} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163). With `owner`, an edit.undoGroup.end that names another owner leaves the group open, and the begin opens none while a group is open or while a step is being made in the active document (such as a number that the user drags), so that the edits belong to that group or step → {began} with `owner`. A begin without an owner joins an open group, which keeps its owner. The desktop and web apps end a group with an owner when a control request begins one for another owner, and 60 seconds after they answered the last request; the desktop app also ends it when a request kept it busy until more than 60 seconds after it arrived. A preview, or a step of a command.batch that runs as a preview, cannot begin one",
             always,
             undo_group_begin
         ),
@@ -192,7 +193,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "End Undo Group",
             [],
             None,
-            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return; a preview, or a step of a command.batch that runs as a preview, cannot close one",
+            "{cancel?: bool, owner?: string} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return; with `owner`, only the group that edit.undoGroup.begin began with that owner, and with no such group open nothing changes → {ended} with `owner`; a preview, or a step of a command.batch that runs as a preview, cannot close one",
             always,
             undo_group_end
         ),
@@ -748,18 +749,43 @@ fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(l)) if !l.trim().is_empty() && l.chars().count() <= 200 => Some(l.trim().to_string()),
         Some(_) => return Err(bad(C, "`label` must be a non-empty name of at most 200 characters")),
     };
-    s.explicit_undo_group = Some(label.clone());
-    s.begin_named_undo_group(label);
-    ok()
+    let owner = undo_group_owner(p, C)?;
+    if owner.is_some() && (s.explicit_undo_group.is_some() || s.active().is_some_and(|st| st.undo_group.is_some())) {
+        return Ok(json!({ "began": false }));
+    }
+    let reply = if owner.is_some() { json!({ "began": true }) } else { Value::Null };
+    // A begin that names no owner joins the group that is open, which stays its owner's to end.
+    let owner = owner.or_else(|| s.undo_group_owner().map(str::to_owned));
+    s.explicit_undo_group = Some(ExplicitUndoGroup { label, owner });
+    s.open_explicit_undo_group();
+    Ok(reply)
 }
 
 fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
-    let cancel = switch_or(p, "cancel", false, "edit.undoGroup.end")?;
+    const C: &str = "edit.undoGroup.end";
+    let cancel = switch_or(p, "cancel", false, C)?;
+    let owner = undo_group_owner(p, C)?;
     if s.previewing {
-        return Err(bad("edit.undoGroup.end", "an undo group does not end in a preview"));
+        return Err(bad(C, "an undo group does not end in a preview"));
     }
-    s.end_undo_group(cancel);
-    ok()
+    if owner.is_none() {
+        s.end_undo_group(cancel);
+        return Ok(Value::Null);
+    }
+    let ended = s.undo_group_owner() == owner.as_deref();
+    if ended {
+        s.end_explicit_undo_group(cancel);
+    }
+    Ok(json!({ "ended": ended }))
+}
+
+/// The `owner` of an undo group in the params `p` of `command`; `None` when they name none.
+fn undo_group_owner(p: &Value, command: &str) -> Result<Option<String>> {
+    match p.get("owner") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(owner)) if !owner.trim().is_empty() && owner.chars().count() <= 200 => Ok(Some(owner.clone())),
+        Some(_) => Err(bad(command, "`owner` must be a non-empty name of at most 200 characters")),
+    }
 }
 
 /// What is still in progress (typing, a drag) is a step of its own: keep it before the history

@@ -67,7 +67,7 @@ fn a_press_on_the_canvas_brushes_at_the_liquify_intensity_being_typed() {
         app.session.execute("select.set", &json!({"ids": []})).expect("nothing selected");
         app.select_tool("bloat");
         app.run("tool.setOption", json!({"key": "intensity", "value": stored})).expect("the intensity is set");
-        app.run("window.panel", json!({"panel": "properties", "open": true})).expect("the Properties panel opens");
+        app.run("window.panel", json!({"panel": "properties"})).expect("the Properties panel opens");
         let app = Rc::new(RefCell::new(app));
         let shared = app.clone();
         let mut fixture = Fixture::new(move |ui| window(&mut shared.borrow_mut(), ui));
@@ -90,9 +90,7 @@ fn a_press_on_the_canvas_brushes_at_the_liquify_intensity_being_typed() {
                 fixture.key(Key::Escape, Modifiers::NONE).idle(1);
             }
             EndEdit::CloseProperties => {
-                app.borrow_mut()
-                    .run("window.panel", json!({"panel": "properties", "open": false, "toggle": true}))
-                    .expect("the Properties panel closes");
+                app.borrow_mut().run("window.panel", json!({"panel": "properties", "toggle": true})).expect("the Properties panel closes");
                 // Press in the next pass, before an idle pass can discard the draft.
             }
             EndEdit::HidePanels { command, press_at } => {

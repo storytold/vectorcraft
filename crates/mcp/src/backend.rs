@@ -151,6 +151,12 @@ pub(crate) fn closes_undo_group(method: &str, params: &Value) -> bool {
     method == "engine.execute" && params.get("command").and_then(Value::as_str) == Some("edit.undoGroup.end")
 }
 
+/// Whether the error of a call says that the app did not run it: it was not sent, the app or its control channel refused
+/// it first, or the command refused its parameters. Any other error can come after the app ran the call.
+pub(crate) fn never_ran(error: &str) -> bool {
+    ["nothing was sent", "nothing was run", "timeout: not run", "invalid parameters for"].iter().any(|text| error.contains(text))
+}
+
 /// Runs `sign_in` for a call of `method`; the cancel of the MCP call doesn't reach it when the call
 /// [closes an undo group](closes_undo_group).
 pub(crate) fn for_call<T>(method: &str, params: &Value, sign_in: impl FnOnce() -> T) -> T {

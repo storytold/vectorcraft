@@ -1019,12 +1019,15 @@ fn run_steps(
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
         }
-        if !ending_groups.is_empty() {
+        // The documents whose undo group the step closed.
+        let closed = |uid: u64| s.docs.iter().any(|st| st.uid == uid && st.undo_group.is_none());
+        let closed_groups: Vec<_> = ending_groups.into_iter().filter(|&(uid, _)| closed(uid)).collect();
+        if !closed_groups.is_empty() {
             // Closing a group can undo its selection before the batch has journaled it. A
             // selection that survived the close must also lose its old undo-group ownership.
             resolved.retain_mut(|(_, step, _)| {
                 let BatchStepGroups::Selection(group @ Some(_)) = step else { return true };
-                let Some(&(uid, restores)) = ending_groups.iter().find(|&&(uid, _)| Some(uid) == *group) else { return true };
+                let Some(&(uid, restores)) = closed_groups.iter().find(|&&(uid, _)| Some(uid) == *group) else { return true };
                 *group = None;
                 s.docs.iter().any(|st| st.uid == uid && st.history_restores == restores)
             });
@@ -1037,7 +1040,7 @@ fn run_steps(
             }
             resolved.push((step, groups, None));
         }
-        if crate::command_sets::svg_source_unchanged(&id, &v) {
+        if crate::command_sets::undo_group_unchanged(&id, &v) || crate::command_sets::svg_source_unchanged(&id, &v) {
             results.push(v);
             continue;
         }

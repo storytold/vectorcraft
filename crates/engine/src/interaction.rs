@@ -578,11 +578,24 @@ pub(crate) struct PreviewCopies {
     pub(crate) ids: Vec<NodeId>,
 }
 
+/// What `edit.undoGroup.begin` began ([`Session::explicit_undo_group`]), which opens an [`UndoGroup`] in each document it
+/// holds.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExplicitUndoGroup {
+    /// The name of the undo step (`None`: after its first edit).
+    pub(crate) label: Option<String>,
+    /// Who began it. An `edit.undoGroup.end` that names an owner ends only the group of that owner. `None`: the begin named
+    /// none.
+    pub(crate) owner: Option<String>,
+}
+
 /// An open undo group ([`Session::begin_undo_group`]): the edits made in it are one undo step.
 #[derive(Clone, Debug)]
 pub struct UndoGroup {
     /// What tells the group from a later one in the same document.
     pub(crate) id: Arc<()>,
+    /// Whether it was opened for the group that `edit.undoGroup.begin` began ([`ExplicitUndoGroup`]).
+    pub(crate) explicit: bool,
     /// The new-art paints from before the group's first command.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The selected gradient stop, midpoint and freeform point when the group began.

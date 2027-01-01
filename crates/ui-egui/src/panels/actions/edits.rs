@@ -787,21 +787,31 @@ pub(crate) fn rename_set(app: &mut VectorcraftApp, set: &str, name: &str) -> Res
     Ok(())
 }
 
-/// `ui.actionSet.delete {names?: [name]}`: deletes the action sets with these names, with their
-/// actions (default: the current set). A name that is gone is an error ("the action sets changed;
-/// nothing was deleted") and nothing is deleted. A recording into a deleted set stops, and its steps
-/// are dropped; a recording into another set goes on. An open Set Options, Batch or step dialog for
-/// a deleted set closes. When the current set is deleted, no set is current afterwards. → {deleted: n}
+/// `ui.actionSet.delete {sets?: [index], names?: [name]}`: deletes the action sets at the indexes
+/// `sets` (into the panel's sets), or with `names` the sets with these names, with their actions
+/// (default: the current set). The panel's question passes `names`, which survive a change of the
+/// list while it is open; `sets` is then not read. An index past the last set is an error, and so is
+/// a name that is gone ("the action sets changed; nothing was deleted"); then nothing is deleted. A
+/// recording into a deleted set stops, and its steps are dropped; a recording into another set goes
+/// on. An open Set Options, Batch or step dialog for a deleted set closes. When the current set is
+/// deleted, no set is current afterwards. → {deleted: n}
 pub fn delete_sets(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let sets: Vec<String> = app.ui.actions.sets().into_iter().map(str::to_string).collect();
-    let names: Vec<String> = match p.get("names") {
-        None | Some(Value::Null) => app.ui.action_set.clone().filter(|current| sets.contains(current)).into_iter().collect(),
-        Some(v) => v
+    let given = |key: &str| p.get(key).filter(|v| !v.is_null());
+    let names: Vec<String> = match (given("names"), given("sets")) {
+        (Some(names), _) => names
             .as_array()
             .ok_or("the action set names are not a list")?
             .iter()
             .map(|n| n.as_str().map(str::to_string).filter(|n| sets.contains(n)).ok_or("the action sets changed; nothing was deleted"))
             .collect::<Result<_, _>>()?,
+        (None, Some(indexes)) => indexes
+            .as_array()
+            .ok_or("`sets` must be a list of set indexes")?
+            .iter()
+            .map(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()).and_then(|i| sets.get(i)).cloned().ok_or("no such action set"))
+            .collect::<Result<_, _>>()?,
+        (None, None) => app.ui.action_set.clone().filter(|current| sets.contains(current)).into_iter().collect(),
     };
     let mut at: Vec<usize> = names.iter().filter_map(|n| sets.iter().position(|s| s == n)).collect();
     at.sort_unstable();
@@ -973,18 +983,6 @@ fn require_idle(app: &VectorcraftApp) -> Result<(), String> {
     Ok(())
 }
 
-/// The params of a whole-list command as an object with at most the key `only`, or null for none.
-fn object_params<'a>(p: &'a Value, only: &str) -> Result<Option<&'a serde_json::Map<String, Value>>, String> {
-    match p {
-        Value::Null => Ok(None),
-        Value::Object(m) => match m.keys().find(|k| *k != only) {
-            Some(key) => Err(format!("unknown parameter `{key}`; the command takes: {only}")),
-            None => Ok(Some(m)),
-        },
-        got => Err(format!("the params must be an object, not {got}")),
-    }
-}
-
 /// `ui.actionSet.reset {mode?: "replace" | "append"}`: Reset Actions. `replace` (the default)
 /// replaces every set in the panel with a new copy of the built-in sets ([`model::default_sets`]),
 /// makes the first one current and selected, clears the panel's selected action and step and its
@@ -992,11 +990,11 @@ fn object_params<'a>(p: &'a Value, only: &str) -> Result<Option<&'a serde_json::
 /// panel already shows the built-in sets that way, nothing changes. `append` adds a new copy of the
 /// built-in sets after the sets there are, a name already in use getting the next free number
 /// (`Default Actions 2`), and keeps the current set and the selection. Omitted params (`null`) count as
-/// `{}`. Params of another type, another key, or another `mode` is an error, and so is a reset while
+/// `{}`. Another `mode` is an error, and so is a reset while
 /// an action records or plays (also while it waits at a stop); then nothing changes. No undo step is
 /// recorded. → {changed, mode, set: the index of the first built-in set}
 pub fn reset(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    let append = match object_params(p, "mode")?.and_then(|m| m.get("mode")) {
+    let append = match p.get("mode") {
         None => false,
         Some(v) => match v.as_str() {
             Some("replace") => false,
@@ -1037,12 +1035,12 @@ pub fn reset(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 /// panel's selected action and step and its expanded actions are cleared, and an open Set Options,
 /// Batch or step dialog that names a set closes. `names` holds the panel's set names in panel order,
 /// which the menu's question passes: when the sets are no longer exactly those, nothing is deleted.
-/// With no sets, nothing changes. Omitted params (`null`) count as `{}`. Params of another type,
-/// another key, `names` that is not a list of names, or a clear while an action records or plays
+/// With no sets, nothing changes. Omitted params (`null`) count as `{}`. `names` that is not a list
+/// of names, or a clear while an action records or plays
 /// (also while it waits at a stop) is an error, and then nothing changes. No undo step is recorded.
 /// → {cleared: the number of sets deleted}
 pub fn clear(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    let names = match object_params(p, "names")?.and_then(|m| m.get("names")) {
+    let names = match p.get("names") {
         None => None,
         Some(v) => Some(
             v.as_array()
