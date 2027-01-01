@@ -184,9 +184,10 @@ fn part_with_art(data: &[u8], (w, h): (usize, usize), space: &effects::PixelSpac
     if part == whole {
         return None;
     }
-    let shown = |p: &[u8]| p[3] > 0;
+    let shown = |p: &[u8; 4]| p[3] > 0;
     for (y, row) in data.chunks_exact(4 * w).enumerate() {
-        if let (Some(first), Some(last)) = (row.chunks_exact(4).position(shown), row.chunks_exact(4).rposition(shown)) {
+        let pixels = row.as_chunks::<4>().0;
+        if let (Some(first), Some(last)) = (pixels.iter().position(shown), pixels.iter().rposition(shown)) {
             let [x0, y0, x1, y1] = part;
             part = [x0.min(first), y0.min(y), x1.max(last + 1), y1.max(y + 1)];
         }
