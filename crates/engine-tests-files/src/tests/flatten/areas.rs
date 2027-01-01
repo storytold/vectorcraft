@@ -50,11 +50,12 @@ fn lies_in(images: &[Rect], area: Rect) -> bool {
     images.iter().filter(|image| area.inflate(2.5, 2.5).contains_rect(**image)).count() == 1
 }
 
-/// The middles of the pixels that [`changed`] counts.
-fn changed_pixels(a: &Rendered, b: &Rendered) -> Vec<Point> {
+/// The middles of the pixels that [`changed`] counts, each with the most that one of its channels changed.
+fn changed_pixels(a: &Rendered, b: &Rendered) -> Vec<(Point, u8)> {
     let places = (0..a.height).flat_map(|y| (0..a.width).map(move |x| (x, y)));
-    let moved = |&(x, y): &(u32, u32)| a.pixel(x, y).iter().zip(b.pixel(x, y)).any(|(p, q)| p.abs_diff(q) > 8);
-    places.filter(moved).map(|(x, y)| Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5)).collect()
+    let most = |x: u32, y: u32| a.pixel(x, y).iter().zip(b.pixel(x, y)).map(|(p, q)| p.abs_diff(q)).max().unwrap_or(0);
+    let middle = |x: u32, y: u32| Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+    places.map(|(x, y)| (middle(x, y), most(x, y))).filter(|(_, most)| *most > 8).collect()
 }
 
 /// The mean color of the nine pixels up to the middle of `square`.
@@ -263,6 +264,7 @@ fn mixed_art(d: &mut Document, over: Rect) -> Vec<Arc<Node>> {
 fn flattened_groups_of_mixed_art_keep_their_look() {
     let _settings = settings_lock();
     let over = Rect::new(50.0, 50.0, 80.0, 100.0);
+    let mut moved: Vec<(String, Point, u8)> = vec![];
     for kind in ["plain", "clipping", "isolated", "knockout", "see-through"] {
         let divided = matches!(kind, "plain" | "clipping" | "isolated");
         for (mut options, low) in [
@@ -294,16 +296,17 @@ fn flattened_groups_of_mixed_art_keep_their_look() {
             let (ids, _, rasterized) = flatten(&mut s, options);
             assert_eq!((ids.len(), rasterized), (1, if divided && low { 2 } else { 1 }), "{what}");
             // The canvas clips each object on its own, so along the clipping path the ones under the top object show
-            // through its soft edge. A region there has one color.
+            // through its soft edge. A region there has one color, which differs by up to 71.
             let on_path = |p: Point| kind == "clipping" && (p.distance(Point::new(100.0, 100.0)) - 98.0).abs() < 1.0;
-            let moved: Vec<Point> = changed_pixels(&before, &picture(&s)).into_iter().filter(|p| !on_path(*p)).collect();
-            assert!(moved.is_empty(), "{what}: these pixels changed: {moved:?}");
+            let over_limit = changed_pixels(&before, &picture(&s)).into_iter().filter(|(p, by)| *by > if on_path(*p) { 80 } else { 8 });
+            moved.extend(over_limit.map(|(p, by)| (what.clone(), p, by)));
             assert!(!divided || outlines(&s, ids[0]).contains(&over), "{what}: the rectangle did not stay whole");
             if kind == "plain" {
                 assert_eq!(region_gradients(&s, ids[0]).len(), 1, "{what}: the gradient did not stay whole");
             }
         }
     }
+    assert!(moved.is_empty(), "these pixels changed by so much: {moved:?}");
 }
 
 /// PDF 1.3 and EPS files of a group with two small faded squares, and its print with a flattener preset,

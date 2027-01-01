@@ -1,4 +1,6 @@
 In a group that Flatten Transparency makes flat, opaque paths that no transparent object above them touches can stay whole paths.
+An image under such a path leaves the path out, also in the art of a symbol instance, blend, envelope or repeat. In the art of a
+placed document the image shows the path too.
 Paths that touch each other where one clipping path cuts them are divided into regions, also where no transparency touches them.
 The Raster/Vector Balance counts the regions of each area of transparent objects whose bounds meet, and rasterizes only the areas
 with more regions than it allows. Areas that lie apart become images of their own, unless those images would overlap or the group would have more than 256 of them,
