@@ -662,6 +662,9 @@ fn saved_view(view: PresetView, zoom: f64) -> View {
     }
 }
 
+/// The icon of a folder's row.
+const FOLDER: IconId = IconId::new("dc-folder");
+
 /// The browser rows of library `id`'s `rows`, flat: a folder is a row of its own before its items, which a click
 /// selects as it selects an item (production's folder tiles neither opened nor closed).
 fn browser_rows<K: LibraryKind>(panel: &str, id: &str, rows: &[Row<K::Item>]) -> Vec<PresetRow<LibraryKey>> {
@@ -676,7 +679,7 @@ fn browser_rows<K: LibraryKind>(panel: &str, id: &str, rows: &[Row<K::Item>]) ->
                     row.key = key;
                     row
                 }
-                None => PresetRow::item(key, label.into_owned(), 0).icon(IconId::new("dc-folder")),
+                None => PresetRow::item(key, label.into_owned(), 0).icon(FOLDER),
             }
         })
         .collect()
@@ -788,7 +791,10 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     let Built { build, rows, items, context_items } = built_rows::<K>(&app.ui, &panel, id, &lib);
     // A library is read-only here: its items keep their names.
     let fns = PresetFns::new(|shown: &Shown<'_, K>, _| shown.rows.to_vec()).can_rename(|_, _| false).thumb(|shown, cx, rect, info| {
-        if let Some(item) = shown.items.get(info.key.name.as_str()).and_then(|&index| K::item_at(shown.lib, index)) {
+        // The browser leaves the picture of every row to this painter, also of one with an icon.
+        if info.key.folder {
+            cx.icon(rect, &IconSpec::svg(FOLDER));
+        } else if let Some(item) = shown.items.get(info.key.name.as_str()).and_then(|&index| K::item_at(shown.lib, index)) {
             K::thumb(&shown.thumbs, cx, rect, item);
         }
     });

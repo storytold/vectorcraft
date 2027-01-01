@@ -1298,7 +1298,8 @@ fn a_cmyk_jpeg_past_the_allowance_stays_undecodable_with_ample_memory() {
     let mut file = Vec::new();
     jpeg_encoder::Encoder::new(&mut file, 90).encode(&[30, 60, 90, 120].repeat(80 * 60), 80, 60, jpeg_encoder::ColorType::Cmyk).unwrap();
     with_free(Some(1 << 40), None, || {
-        assert!(with_allowance(20_000, || paint::decode_pixmap_fit(&file, 40, 30)).is_some());
+        let fitted = with_allowance(20_000, || paint::decode_pixmap_fit(&file, 40, 30)).map(|pm| (pm.width(), pm.height()));
+        assert_eq!(fitted, Ok((40, 30)));
         with_allowance(16_000, || {
             assert_eq!(paint::reduced_size(&file), None);
             assert_eq!(paint::decode_pixmap_or_why(&file).err(), Some(paint::Undecoded::Unreadable));

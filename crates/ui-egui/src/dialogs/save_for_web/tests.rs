@@ -151,6 +151,142 @@ fn the_panes_and_the_file_follow_the_remembered_artboard_fill() {
     }
 }
 
+/// The panes show the rendering the dialog opened with, and an image of another size is rendered for itself.
+#[test]
+fn the_panes_show_the_rendering_the_dialog_opened_with() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-one-rendering");
+    let (mut app, _) = app(&dir, false);
+    // No other rendering has this key.
+    let rendering = |app: &VectorcraftApp| app.web_export.render.as_ref().expect("the dialog has a rendering").0.clone();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    let opened = rendering(&app);
+    set(&mut app, "view", json!("twoUp"));
+    settle(&mut app);
+    assert!(!app.web_export.variants.is_empty(), "the panes asked for their pictures");
+    assert_eq!(rendering(&app), opened);
+    set(&mut app, "percent", json!(50));
+    settle(&mut app);
+    assert_ne!(rendering(&app), opened);
+}
+
+/// A rendering that lacks a CMYK image, for want of memory for its inks, is made again while the dialog shows it. The panes
+/// get another picture only once it looks different.
+#[test]
+fn a_rendering_without_an_image_is_made_again() {
+    use vectorcraft_doc::cmyk::with_image_room;
+
+    let dir = vectorcraft_testkit::temp_dir("sfw-rendered-again");
+    let (mut app, _) = app(&dir, false);
+    crate::testing::add_cmyk_photo(&mut app, [0, 191, 53, 67]);
+    // The rendering the dialog has at this hour, with the key its panes go by, and how often it was made.
+    let shown = |app: &mut VectorcraftApp, hour: u32| {
+        let ctx = app.ui_ctx.clone().unwrap();
+        let raw = egui::RawInput { time: Some(f64::from(hour) * 3600.0), ..Default::default() };
+        crate::testing::part_frame(app, &ctx, raw, |_, _| {});
+        settle(app);
+        let Some((key, Ok(render))) = &app.web_export.render else { panic!("the dialog has a rendering") };
+        (key.clone(), render.clone(), app.web_export.rendered.as_ref().unwrap().tries)
+    };
+    let without = with_image_room(1, || {
+        app.run("file.saveForWeb", json!({})).unwrap();
+        let first = shown(&mut app, 0);
+        let again = shown(&mut app, 1);
+        assert_eq!((again.0, again.2), (first.0.clone(), first.2 + 1), "it is made again and looks the same");
+        first
+    });
+    // It can't be made for an artboard that the document doesn't have.
+    let settings = app.web_export.rendered.as_ref().unwrap().settings.clone();
+    app.web_export.rendered.as_mut().unwrap().settings.artboard = Some(99);
+    let failed = shown(&mut app, 2);
+    assert_eq!((failed.0, failed.2), (without.0.clone(), without.2 + 2), "one that can't be made leaves the one shown");
+    assert!(failed.1.rgba == without.1.rgba);
+    app.web_export.rendered.as_mut().unwrap().settings = settings;
+    let with = shown(&mut app, 3);
+    assert!(with.1.rgba != without.1.rgba, "it is made again with the image");
+    assert_ne!(with.0, without.0, "which the panes take");
+    assert!(app.web_export.original.is_some(), "and the Original pane");
+    let kept = shown(&mut app, 4);
+    assert_eq!((kept.0, kept.2), (with.0, with.2), "it stays");
+}
+
+/// A rendering that gains its image keeps a size result measured with the image and drops one measured without it.
+#[test]
+fn a_recovered_rendering_keeps_a_size_result_measured_with_the_image() {
+    use vectorcraft_doc::cmyk::with_image_room;
+
+    let dir = vectorcraft_testkit::temp_dir("sfw-size-result-after-retry");
+    let shown = |app: &VectorcraftApp| {
+        let Some((_, Ok(render))) = &app.web_export.render else { panic!("the dialog has a rendering") };
+        render.clone()
+    };
+    for (has_image, ink) in [(true, [0, 163, 29, 61]), (false, [0, 173, 47, 79])] {
+        let (mut app, _) = app(&dir, false);
+        crate::testing::add_cmyk_photo(&mut app, ink);
+        let without = with_image_room(1, || {
+            app.run("file.saveForWeb", json!({})).unwrap();
+            settle(&mut app);
+            shown(&app)
+        });
+        let search = |app: &mut VectorcraftApp| {
+            set(app, "optimizeOpen", json!(true));
+            settle(app);
+            set(app, "optimizeStart", json!("current"));
+            set(app, "optimizeK", json!(64));
+            set(app, "optimizeGo", json!(true));
+            settle(app);
+        };
+        if has_image {
+            search(&mut app);
+        } else {
+            with_image_room(1, || search(&mut app));
+        }
+        assert_eq!(shown(&app).rgba, without.rgba, "the panes still lack the image");
+        let result = app.web_export.optimized.clone().expect("the search measured a size");
+
+        let ctx = app.ui_ctx.clone().unwrap();
+        let raw = egui::RawInput { time: Some(3600.0), ..Default::default() };
+        crate::testing::part_frame(&mut app, &ctx, raw, |_, _| {});
+        settle(&mut app);
+        assert_ne!(shown(&app).rgba, without.rgba, "the panes gain the image");
+        assert_eq!(app.web_export.optimized, has_image.then_some(result));
+    }
+}
+
+/// A dialog that is closed while its rendering lacks a CMYK image, for want of memory for its inks, and opened again once
+/// there is memory shows the image at once: the panes and the Original pane take no picture of the rendering before.
+#[test]
+fn a_dialog_opened_again_shows_the_image_it_lacked() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-opened-again");
+    let (mut app, _) = app(&dir, false);
+    crate::testing::add_cmyk_photo(&mut app, [0, 179, 41, 73]);
+    // The rendering of a dialog opened now, with the key its pictures go by.
+    let opened = |app: &mut VectorcraftApp| {
+        app.run("file.saveForWeb", json!({})).unwrap();
+        settle(app);
+        let Some((key, Ok(render))) = &app.web_export.render else { panic!("the dialog has a rendering") };
+        (key.clone(), render.clone())
+    };
+    let close = |app: &mut VectorcraftApp| {
+        let (ctx, id) = (app.ui_ctx().clone().unwrap(), id(app));
+        host(app).with(|h| h.cancel_by_id(&ctx, id));
+        settle(app);
+        assert!(!is_open(app) && app.web_export.render.is_none());
+    };
+    let without = vectorcraft_doc::cmyk::with_image_room(1, || opened(&mut app));
+    close(&mut app);
+    let with = opened(&mut app);
+    assert!(with.1.rgba != without.1.rgba, "it has the image");
+    assert_ne!(with.0, without.0, "so its pictures are others");
+
+    close(&mut app);
+    let doc = &app.session.active().unwrap().doc;
+    let files: Vec<_> = doc.images.values().map(|blob| blob.bytes.clone()).collect();
+    vectorcraft_render::forget_closed_images(&files);
+    let without_again = vectorcraft_doc::cmyk::with_image_room(1, || opened(&mut app));
+    assert_eq!(without_again.1.rgba, without.1.rgba, "the image is missing again");
+    assert_ne!(without_again.0, with.0, "the previous pictures had the image");
+}
+
 /// The Original view asks for no encodes, and its picture still follows Include Artboard Fill.
 #[test]
 fn the_original_view_follows_the_artboard_fill() {

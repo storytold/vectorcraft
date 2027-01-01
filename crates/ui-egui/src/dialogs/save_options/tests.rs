@@ -118,6 +118,51 @@ fn legacy_ai_saves_the_artboards_checked_in_its_picker() {
     assert_eq!(boards_in(&dialog(&mut app)), Some(vec![true, false, true, false]));
 }
 
+/// An artboard's picture in the picker that lacks a CMYK image, for want of memory for its inks, is made again while the
+/// dialog shows it, and stays once it has the image.
+#[test]
+fn a_picture_in_the_legacy_ai_picker_without_an_image_is_made_again() {
+    use vectorcraft_doc::cmyk::with_image_room;
+
+    let (mut app, _, _) = desktop("art.ai");
+    // The canvas draws on this thread, whose memory the test holds.
+    app.canvas.worker_started = true;
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "Side"})).unwrap();
+    crate::testing::add_cmyk_photo(&mut app, [0, 167, 31, 71]);
+    // The pictures of artboards that the frames of this hour upload. One that took long to make is made again after a
+    // longer wait.
+    let pictures = |app: &mut VectorcraftApp, hour: u32| {
+        let thumbs = app.canvas.artboard_thumbs.as_ref().and_then(|(_, thumbs)| thumbs.first().cloned().flatten());
+        let size = thumbs.expect("the picker has its pictures").1.size();
+        let ctx = app.ui_ctx().clone().unwrap();
+        let mut pictures = vec![];
+        for _ in 0..4 {
+            let raw = egui::RawInput { time: Some(f64::from(hour) * 3600.0), ..Default::default() };
+            let mut out = crate::testing::part_frame_uploads(app, &ctx, raw, |app, ui| app.ui(ui));
+            pictures.extend(out.textures_delta.set.values().flatten().map(|delta| {
+                let egui::ImageData::Color(image) = &delta.image;
+                image.clone()
+            }));
+            out.textures_delta.clear();
+        }
+        pictures.retain(|picture| picture.size == size);
+        pictures
+    };
+    let without = with_image_room(1, || {
+        save_as(&mut app, "file.saveAs");
+        set(&mut app, "aiVersion", json!("7"));
+        frame(&mut app);
+        let again = pictures(&mut app, 1);
+        assert_eq!(again.len(), 1, "the one that lacks the image is made again");
+        assert_eq!(pictures(&mut app, 1).len(), 0, "and is kept");
+        again
+    });
+    let with = pictures(&mut app, 2);
+    assert_eq!(with.len(), 1, "it is made again");
+    assert_ne!(with, without, "with the image");
+    assert_eq!(pictures(&mut app, 3).len(), 0, "which stays");
+}
+
 #[test]
 fn save_as_template_writes_ait_when_it_is_picked() {
     let (mut app, written, _) = desktop("flyer.ait");

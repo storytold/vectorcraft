@@ -67,6 +67,7 @@ use vectorcraft_pdf::{Choice, CropTo, PdfError, TextAs};
 use super::import_opens::Held;
 use crate::VectorcraftApp;
 use crate::background::{JobReply, WORKER_STOPPED};
+use crate::ink_retry::KeptPicture;
 use crate::io;
 use crate::placing::ReadOrigin;
 
@@ -77,6 +78,8 @@ const BESIDE: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 
 /// The longest side of the rendered page preview, in points; the picture shows it at its token size.
 const PREVIEW_PX: f64 = 200.0;
+/// Names the page previews among the pictures the app keeps.
+const PREVIEWS: &str = "pdf-preview";
 
 /// The file the dialog asks about.
 #[derive(Debug, Default)]
@@ -577,9 +580,16 @@ type PagePreview = Result<Arc<egui::ColorImage>, String>;
 pub(super) struct ImportPdfDialog {
     id: DialogId,
     s: State,
-    /// The preview shown for a (page, crop, text, password) revision. A page that could not be read is not asked for
-    /// again.
+    /// Stores the preview for a page, crop, text and password revision. A page that could not be
+    /// read on the first attempt is not requested again. A preview that lacks an image is retried,
+    /// including after a failed retry.
     preview: Option<(Revision, PagePreview)>,
+    /// Which generation of the page preview was last attempted ([`KeptPicture::tries`]).
+    made: u64,
+    /// Which generation produced the stored preview.
+    shown: u64,
+    /// Which making the preview asked for last is.
+    asked: u64,
     /// One preview at a time. Page changes coalesce while the worker finishes.
     pending_preview: Option<(Revision, mpsc::Receiver<PagePreview>)>,
     /// The preview whose reason the dialog shows and has announced.
@@ -603,6 +613,9 @@ impl ImportPdfDialog {
             id: dialog_id(KIND),
             s,
             preview: None,
+            made: 0,
+            shown: 0,
+            asked: 0,
             pending_preview: None,
             announced: None,
             password_input,
@@ -623,9 +636,36 @@ impl ImportPdfDialog {
         (self.preview.as_ref().map(|(shown, _)| *shown) != Some(revision)).then_some(revision)
     }
 
-    /// Stores the preview of `revision`.
+    /// The preview to make now: the one to render next ([`Self::wanted_preview`]), or the one shown when it is to be made
+    /// again because it lacks a CMYK image ([`crate::ink_retry`]).
+    fn next_preview(&mut self, ctx: &egui::Context) -> Option<Revision> {
+        if self.s.locked {
+            return None;
+        }
+        let revision = self.s.preview_revision();
+        let tries = kept_preview(ctx, &self.s, revision).tries();
+        if self.made == tries && self.wanted_preview().is_none() {
+            return None;
+        }
+        self.asked = tries;
+        Some(revision)
+    }
+
+    /// Stores the preview of `revision`, which was asked for last. A page whose picture is shown keeps it when making it
+    /// again fails.
     fn set_preview(&mut self, revision: Revision, preview: PagePreview) {
-        self.preview = Some((revision, preview));
+        self.made = self.asked;
+        let shown = self.preview.as_ref().is_some_and(|(shown, picture)| *shown == revision && picture.is_ok());
+        if !shown || preview.is_ok() {
+            self.preview = Some((revision, preview));
+            self.shown = self.asked;
+        }
+    }
+
+    /// The stored image and the revision used to display it.
+    fn shown_picture(&self) -> Option<(Revision, Arc<egui::ColorImage>)> {
+        let (revision, preview) = self.preview.as_ref()?;
+        Some((Revision::of(&(*revision, self.shown)), preview.as_ref().ok()?.clone()))
     }
 
     /// The result of the preview job once it ended, when the dialog still shows what the job rendered. A job
@@ -639,7 +679,7 @@ impl ImportPdfDialog {
         };
         let revision = *revision;
         self.pending_preview = None;
-        (self.wanted_preview() == Some(revision)).then_some((revision, preview))
+        (!self.s.locked && self.s.preview_revision() == revision).then_some((revision, preview))
     }
 
     /// Whether the preview is that of the page, crop and text shown.
@@ -757,7 +797,7 @@ impl ImportPdfDialog {
             let why = || failed.as_ref().filter(|(revision, _)| *revision == s.preview_revision()).map(|(_, why)| why.clone());
             refusal.clone().or_else(why)
         };
-        let preview = self.preview.as_ref().and_then(|(revision, preview)| Some((*revision, preview.clone().ok()?)));
+        let preview = self.shown_picture();
         let token = self.s.file.token;
         let waiting = self.held.is_waiting();
         let before = waiting.then(|| self.s.clone());
@@ -1551,10 +1591,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     let wanted = dialogs.with(|host| {
         let dialog = host.get_mut::<ImportPdfDialog>().filter(|dialog| dialog.pending_preview.is_none())?;
-        Some((dialog.wanted_preview()?, dialog.s.clone()))
+        Some((dialog.next_preview(ctx)?, dialog.s.clone()))
     });
     let Some((revision, state)) = wanted else { return };
     let scope = state.shown_scope(app);
+    let kept = kept_preview(ctx, &state, revision);
     let draw = preview_job(state, scope, ctx.pixels_per_point());
     if crate::opening::available() {
         let (sender, pending) = mpsc::channel();
@@ -1563,10 +1604,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 dialog.pending_preview = Some((revision, pending));
             }
         });
-        let reply = JobReply::new(sender, Some(ctx.clone()));
-        app.jobs().spawn("vectorcraft-pdf-preview", Box::new(move || reply.send(draw())));
+        let (job, reply) = (kept.job(), JobReply::new(sender, Some(ctx.clone())));
+        app.jobs().spawn("vectorcraft-pdf-preview", Box::new(move || reply.send(job.try_make(draw))));
     } else {
-        show_preview(app, ctx, revision, draw());
+        show_preview(app, ctx, revision, kept.try_draw_slow(draw));
     }
 }
 
@@ -1578,6 +1619,12 @@ fn preview_job(state: State, scope: ScopeHandle, pixels_per_point: f32) -> impl 
         let preview = |renderer: &mut vectorcraft_render::Renderer| preview_image(renderer, pixels_per_point, &look, &state);
         scope.run(|| vectorcraft_color::cms::with_active(cms, || guarded_preview(&state, preview)))
     }
+}
+
+/// The picture of the page `s` shows, at the dialog's `revision` of it. Without a CMYK image, for want of memory for its
+/// inks, it is made again while the dialog shows it.
+fn kept_preview<'a>(ctx: &'a egui::Context, s: &State, revision: Revision) -> KeptPicture<'a> {
+    KeptPicture::new(ctx, PREVIEWS, (s.file.token, revision))
 }
 
 /// The preview `render` makes for `s` with a renderer of its own. A panic gives the reason Open or Place
@@ -1618,6 +1665,8 @@ pub(super) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     use super::super::text_import::test_support as host;
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::sync::atomic::AtomicBool;
     use vectorcraft_engine::Session;
 
     #[test]
@@ -1662,6 +1711,122 @@ pub(super) mod tests {
         dialog.pending_preview = Some((second, pending));
         drop(sender);
         assert_eq!(dialog.take_arrived_preview(), Some((second, Err(WORKER_STOPPED.to_string()))));
+    }
+
+    /// A successful retry replaces the page's picture and its revision. A failed retry keeps both.
+    #[test]
+    fn a_picture_made_again_replaces_the_one_shown() {
+        let mut dialog = ImportPdfDialog::new(State { page_count: 1, ..Default::default() }, false);
+        let page = dialog.wanted_preview().unwrap();
+        let picture = |color| Arc::new(egui::ColorImage::filled([2, 2], color));
+        dialog.set_preview(page, Ok(picture(egui::Color32::WHITE)));
+        let (first, _) = dialog.shown_picture().unwrap();
+        let again = picture(egui::Color32::RED);
+        let mut retry = |tries, made| {
+            dialog.asked = tries;
+            let (sender, pending) = mpsc::channel();
+            dialog.pending_preview = Some((page, pending));
+            sender.send(made).unwrap();
+            let (revision, preview) = dialog.take_arrived_preview().expect("the page is still shown");
+            dialog.set_preview(revision, preview);
+            assert_eq!(dialog.preview, Some((page, Ok(again.clone()))));
+            assert_eq!(dialog.made, tries);
+            dialog.shown_picture().unwrap()
+        };
+        let (retried, image) = retry(1, Ok(again.clone()));
+        assert_ne!(retried, first);
+        assert_eq!(image, again);
+        assert_eq!(retry(2, Err("the page is damaged".to_string())), (retried, again.clone()));
+        assert_eq!(dialog.preview_error(), None);
+    }
+
+    /// A PDF of two pages, the first with a CMYK photo of one `ink` that the import keeps as its JPEG.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn photo_pdf(ink: [u8; 4]) -> Vec<u8> {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, encode};
+        use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+        let image = Image::from_u8(16, 16, ChannelLayout::Cmyk, ink.repeat(16 * 16)).unwrap();
+        let options = EncodeOptions { jpeg_quality: 100, embed_icc: false, embed_metadata: false, ..Default::default() };
+        let jpeg = encode(&image, Format::Jpeg, &options).unwrap();
+        // Objects are given as text, so the photo's stream is filled in afterward.
+        let (length, filler) = (jpeg.len(), "~".repeat(jpeg.len()));
+        let space = "/ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0]";
+        let photo = format!("<< /Type /XObject /Subtype /Image /Width 16 /Height 16 {space} /Length {length} >>\nstream\n{filler}\nendstream");
+        let page = PdfPage {
+            resources: format!("/XObject << /Im {} 0 R >>", first_extra(2)),
+            ..PdfPage::new(100.0, 100.0, "q 50 0 0 50 10 40 cm /Im Do Q")
+        };
+        let mut file = pdf_with(&[page, PdfPage::new(100.0, 100.0, "")], &[&photo], None);
+        let at = file.windows(length).position(|bytes| bytes == filler.as_bytes()).expect("the photo's stream");
+        file[at..at + length].copy_from_slice(&jpeg);
+        file
+    }
+
+    /// Runs each job at once, or drops it while the flag is set, as when no thread starts for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Stoppable(Arc<AtomicBool>);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl craft::host::Jobs for Stoppable {
+        /// Runs the job immediately when the stop flag is clear.
+        fn spawn(&self, _name: &str, job: Box<dyn FnOnce() + Send>) {
+            if !self.0.load(Ordering::Relaxed) {
+                job();
+            }
+        }
+    }
+
+    /// A page's picture that lacks a CMYK image, for want of memory for its inks, is made again while the dialog shows it,
+    /// by a job and without one, also after a job that never ran. It stays once it has the image.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_page_without_an_image_is_made_again() {
+        use vectorcraft_doc::cmyk::with_image_room;
+
+        // The picture the dialog has at this hour.
+        let shown = |app: &mut VectorcraftApp, jobs: bool, hour: u32| {
+            let ctx = app.ui_ctx.clone().unwrap();
+            let raw = egui::RawInput { time: Some(f64::from(hour) * 3600.0), ..Default::default() };
+            crate::testing::part_frame(app, &ctx, raw, |_, _| {});
+            // The second pump takes in what a job made in the first.
+            for _ in 0..2 {
+                if jobs {
+                    crate::opening::tests::with_threads(|| pump(app, &ctx));
+                } else {
+                    pump(app, &ctx);
+                }
+            }
+            app.dialogs().unwrap().with(|dialogs| {
+                let dialog = dialogs.get_mut::<ImportPdfDialog>().unwrap();
+                let Some((_, Ok(picture))) = &dialog.preview else { panic!("the page has a picture") };
+                picture.clone()
+            })
+        };
+        for (jobs, ink) in [(false, [0, 171, 43, 67]), (true, [0, 169, 37, 61])] {
+            let mut app = host::app();
+            let stopped = Arc::new(AtomicBool::new(false));
+            if jobs {
+                crate::testing::background::with_jobs(&mut app, Arc::new(Stoppable(stopped.clone())));
+            }
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            let p = json!({"name": "photo.pdf", "dataBase64": vectorcraft_format::base64_encode(&photo_pdf(ink)), "link": false});
+            crate::place::run_for_user(&mut app, &p).unwrap();
+            let without = with_image_room(1, || {
+                let first = shown(&mut app, jobs, 1);
+                assert!(Arc::ptr_eq(&shown(&mut app, jobs, 1), &first), "the picture is kept for a while, jobs: {jobs}");
+                let again = shown(&mut app, jobs, 2);
+                assert!(!Arc::ptr_eq(&again, &first) && again == first, "it is made again without the image, jobs: {jobs}");
+                again
+            });
+            if jobs {
+                stopped.store(true, Ordering::Relaxed);
+                assert!(Arc::ptr_eq(&shown(&mut app, jobs, 3), &without), "it stays when its job never runs");
+                stopped.store(false, Ordering::Relaxed);
+            }
+            let with = shown(&mut app, jobs, 4);
+            assert!(with != without, "it is made again with the image, jobs: {jobs}");
+            assert!(Arc::ptr_eq(&shown(&mut app, jobs, 5), &with), "which stays, jobs: {jobs}");
+        }
     }
 
     /// The preview of a page shows pure CMYK black as the canvas does, and its colors as in the color settings in force

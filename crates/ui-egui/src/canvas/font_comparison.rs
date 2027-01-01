@@ -49,7 +49,10 @@ use vectorcraft_tools::{Mods, ToolKey};
 
 use crate::VectorcraftApp;
 use crate::display_profile::{Backdrop, DisplayProfile, color32, convert_over};
+use crate::ink_retry::InkRetry;
 
+/// The name of the store of the copies' pictures.
+const PICTURES: &str = "vc-font-comparison";
 /// The longest side of a copy's picture, in pixels: a copy larger than this on the screen is scaled up.
 const MAX_PICTURE: u32 = 2048;
 /// The most missing characters a copy's label lists.
@@ -320,7 +323,7 @@ fn pictures(ctx: &egui::Context) -> Thumbnails<PictureKey> {
     let options = ThumbnailOptions::new().max_side(MAX_PICTURE);
     // Without lanes the pictures are drawn between frames, so a test's frames do not race worker threads.
     let options = if crate::under_test() { options.lanes(0) } else { options };
-    Thumbnails::in_context(ctx, "vc-font-comparison", options)
+    Thumbnails::in_context(ctx, PICTURES, options)
 }
 
 /// Draws the pictures of a comparison's copies as the view turns and scales them.
@@ -738,6 +741,7 @@ fn copies(
     let original = original_box(comparison, space);
     let store = pictures(&ctx);
     let source = Pictures::new(comparison, space.view.affine()).shown_through(&app.display_profile, app.session.prefs.monitor_profile_display);
+    let retried = InkRetry::new(&ctx, PICTURES, &source);
     let failure = tl!("The text could not be drawn in this font");
     let shown: Vec<(String, Option<String>, TextureState)> = comparison
         .comparison
@@ -749,7 +753,7 @@ fn copies(
             let size = source.size(i);
             let request = ThumbRequest::exact(size.x.max(size.y), ctx.pixels_per_point());
             let key = PictureKey { serial: comparison.serial, copy: i };
-            let picture = store.state(&ctx, &source, &key, &request, Priority::VISIBLE);
+            let picture = store.state(&ctx, &retried, &key, &request, Priority::VISIBLE);
             let failed = matches!(picture, TextureState::Failed { .. });
             let note = if failed { Some(failure.to_owned()) } else { missing_note(&copy.missing) };
             (font.name(), note, picture)
