@@ -298,7 +298,7 @@ fn letter_spacing(gaps: &[Gap], drawn: bool, text: &str) -> f64 {
 }
 
 /// What a glyph adds to its line.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum TextContent<'a> {
     /// The characters the glyph itself stands for.
     Mapped(&'a str),
@@ -374,8 +374,9 @@ pub(crate) struct TextLine {
     /// Original ToUnicode text of a retained horizontal ligature, keyed by its glyph index.
     file_glyph_text: HashMap<usize, String>,
     /// The forms its glyphs draw their characters in ([`note_form`](Self::note_form)), in order: each with
-    /// how many characters the line had before the first one of them.
-    forms: Vec<(usize, Arc<DrawnForm>)>,
+    /// how many characters the line had before the first one of them. `None` where the line has no place for
+    /// them ([`note_span_form`](Self::note_span_form)).
+    forms: Vec<(Option<usize>, Arc<DrawnForm>)>,
     /// Where the last ActualText replacement added to the line starts in [`slots`](Self::slots)
     /// ([`place_actual`](Self::place_actual)).
     actual_slot: Option<usize>,
@@ -680,9 +681,8 @@ impl Piece {
         let first = of.actual_starts.partition_point(|(index, _)| *index < self.from);
         let starts = of.actual_starts.iter().skip(first).take_while(|(index, _)| *index < to);
         self.line.actual_starts = starts.filter_map(|&(index, at)| Some((index.saturating_sub(self.from), glyph(at)?))).collect();
-        let first = of.forms.partition_point(|(before, _)| *before < self.from);
-        let forms = of.forms.iter().skip(first).take_while(|(before, _)| *before < to);
-        self.line.forms = forms.map(|(before, form)| (before.saturating_sub(self.from), form.clone())).collect();
+        let forms = of.forms.iter().filter_map(|(before, form)| Some(((*before)?, form))).filter(|(before, _)| (self.from..to).contains(before));
+        self.line.forms = forms.map(|(before, form)| (Some(before.saturating_sub(self.from)), form.clone())).collect();
         (self.line.file_font, self.line.has_type3) = (of.file_font, of.has_type3);
         self.line.over_from = Some(self.from);
         self.line.drawn_to = self.line.drawn_end();
@@ -1370,10 +1370,14 @@ impl TextLine {
         }
     }
 
-    /// Set the runs in the font of `look` in the face it names ([`Look::take_face`]).
-    pub fn take_face(&mut self, look: &Look) {
+    /// Set the runs in the font of `look` in the face it names ([`Look::take_face`]), and make each form the one
+    /// of that face with `take_form`.
+    pub fn take_face(&mut self, look: &Look, take_form: impl Fn(&mut Arc<DrawnForm>)) {
         for (run, ..) in &mut self.runs {
             run.take_face(look);
+        }
+        for (_, form) in &mut self.forms {
+            take_form(form);
         }
     }
 
@@ -1462,16 +1466,18 @@ impl TextLine {
         replaced.last = first.filter(|_| replaced.alike);
     }
 
-    /// Note that the glyph just added draws its characters in `form`. Those of a glyph of an ActualText
-    /// span are the ones of the replacement text it draws ([`note_span_glyph`](Self::note_span_glyph)).
+    /// Note that the glyph just added draws its characters in `form`.
     pub fn note_form(&mut self, form: Option<Arc<DrawnForm>>) {
-        let Some(form) = form else { return };
-        let before = if self.authored.last() == Some(&true) {
-            self.replaced.last().and_then(|replaced| Some(replaced.start.saturating_add(replaced.last?)))
-        } else {
-            self.authored.len().checked_sub(form.characters())
-        };
-        self.forms.extend(before.map(|before| (before, form)));
+        self.forms.extend(form.map(|form| (self.authored.len().checked_sub(form.characters()), form)));
+    }
+
+    /// [`note_form`](Self::note_form) for the glyph of an ActualText span that
+    /// [`note_span_glyph`](Self::note_span_glyph) was told of. The line has a place for its characters where the
+    /// replacement text has them.
+    pub fn note_span_form(&mut self, form: Option<Arc<DrawnForm>>) {
+        let replaced = self.replaced.last().filter(|_| self.authored.last() == Some(&true));
+        let before = replaced.and_then(|replaced| Some(replaced.start.saturating_add(replaced.last?)));
+        self.forms.extend(form.map(|form| (before, form)));
     }
 
     /// The paint the last glyph is filled with.
@@ -1735,7 +1741,9 @@ impl TextLine {
         (on_line || on_curve).then_some(LevelStep { gap, shift, on_line })
     }
 
-    /// Records a leading vertical form as horizontal when the next glyph continues a level line after it.
+    /// Records a leading vertical form as horizontal when the next glyph continues a level line after it. A next
+    /// glyph that is lower by 0.15 of the size or more, and half the size or more from the end of the first one,
+    /// starts a line of its own.
     fn level_first_glyph(&mut self, at: Placement, opacity: f32, pen: bool) {
         let Some(advance) = self.upright.and_then(|upright| upright.advance) else { return };
         if self.column || self.baseline.len() != 1 || !self.has_text() || (self.textless && !pen) {
@@ -3017,9 +3025,10 @@ impl TextLine {
             t.xf = Affine::IDENTITY;
         }
         place_paints(&mut t);
-        let forms = placed_forms(self.forms, &facts.read_spaces, order.as_deref());
+        let (forms, apart) = placed_forms(self.forms, &facts.read_spaces, order.as_deref());
         facts.lost_forms = !set_forms(&mut t, &forms);
-        facts.unchecked_forms = unchecked_forms(&t, forms);
+        // A form without a place may still be one that the line draws. Each form then needs a glyph of its own.
+        facts.unchecked_forms = if apart.is_empty() { unchecked_forms(&t, forms) } else { forms.into_values().chain(apart).collect() };
         // The spaces read from gaps or drawn between glyphs keep their own place only in a line
         // left in the file's order (not along a path).
         let total: usize = t.runs.iter().map(|r| r.text.len()).sum();
@@ -3059,22 +3068,32 @@ impl TextLine {
 
 /// The `forms` of a line ([`TextLine::forms`]), each by the index its first character has in the type made of
 /// the line: with the spaces read from its gaps ([`LineFacts::read_spaces`]), and in logical `order`
-/// ([`to_logical`]).
-fn placed_forms(forms: Vec<(usize, Arc<DrawnForm>)>, read_spaces: &[usize], order: Option<&[usize]>) -> BTreeMap<usize, Arc<DrawnForm>> {
+/// ([`to_logical`]). The second list has those without a place of their own there.
+fn placed_forms(
+    forms: Vec<(Option<usize>, Arc<DrawnForm>)>,
+    read_spaces: &[usize],
+    order: Option<&[usize]>,
+) -> (BTreeMap<usize, Arc<DrawnForm>>, Vec<Arc<DrawnForm>>) {
+    let (mut placed, mut apart) = (BTreeMap::new(), vec![]);
     if forms.is_empty() {
-        return BTreeMap::new();
+        return (placed, apart);
     }
     let read: Option<HashMap<usize, usize>> = order.map(|order| order.iter().enumerate().map(|(read, drawn)| (*drawn, read)).collect());
-    let place = |(before, form): (usize, Arc<DrawnForm>)| {
+    let place = |before: usize, form: &DrawnForm| {
         let drawn = before.saturating_add(read_spaces.partition_point(|space| *space <= before));
-        let first = match &read {
+        match &read {
             // A ligature's characters are turned around too, so the first one may be drawn last.
-            Some(read) => (drawn..drawn.saturating_add(form.characters())).filter_map(|i| read.get(&i)).min().copied()?,
-            None => drawn,
-        };
-        Some((first, form))
+            Some(read) => (drawn..drawn.saturating_add(form.characters())).filter_map(|i| read.get(&i)).min().copied(),
+            None => Some(drawn),
+        }
     };
-    forms.into_iter().filter_map(place).collect()
+    for (before, form) in forms {
+        match before.and_then(|before| place(before, &form)) {
+            Some(first) => apart.extend(placed.insert(first, form)),
+            None => apart.push(form),
+        }
+    }
+    (placed, apart)
 }
 
 /// Gives the characters of `t`, painted as on the page, the same paint in the type's own space,
@@ -3127,6 +3146,12 @@ pub(crate) fn in_kept_fonts(
     set_in_file_fonts(&mut t, read.as_ref().unwrap_or(s), fonts, images).then_some(t)
 }
 
+/// Are `a` and `b` one look, apart from the features and the glyph choice that give each character its form?
+fn alike_but_for_forms(a: &CharStyle, b: &CharStyle) -> bool {
+    let usual = |style: &CharStyle| CharStyle { features: vec![], glyph_alternate: None, ..style.clone() };
+    usual(a) == usual(b)
+}
+
 /// `s` with the characters of each syllable in reading order, for [`in_reading_order`].
 fn reordered(mut s: Spacing) -> Option<Spacing> {
     let (chars, runs): (Vec<char>, Vec<usize>) =
@@ -3142,7 +3167,9 @@ fn reordered(mut s: Spacing) -> Option<Spacing> {
         drawn_in.iter_mut().skip(first).take(n).for_each(|of| *of = Some(first));
     }
     for moved in read.moved {
-        if !runs.get(moved.clone())?.windows(2).all(|w| w[0] == w[1]) {
+        let one_look =
+            |w: &[usize]| w[0] == w[1] || s.runs.get(w[0]).zip(s.runs.get(w[1])).is_some_and(|(a, b)| alike_but_for_forms(&a.style, &b.style));
+        if !runs.get(moved.clone())?.windows(2).all(one_look) {
             return None;
         }
         // The syllable stands where its leftmost glyph does.
@@ -3153,9 +3180,9 @@ fn reordered(mut s: Spacing) -> Option<Spacing> {
             *first = leftmost;
         }
     }
-    for run in &mut s.runs {
-        run.text.clear();
-    }
+    // The runs in reading order, and the run that the last one is from.
+    let mut read_runs: Vec<TextRun> = Vec::with_capacity(s.runs.len());
+    let mut from = None;
     let mut slots = Vec::with_capacity(s.slots.len());
     let mut read_in = Vec::with_capacity(s.slots.len());
     // The bytes read so far, and how many fewer the text takes than it did as drawn.
@@ -3167,9 +3194,9 @@ fn reordered(mut s: Spacing) -> Option<Spacing> {
         }
         let c = *chars.get(i)?;
         bytes += c.len_utf8();
-        let text = &mut s.runs.get_mut(*runs.get(i)?)?.text;
         // The two parts of a vowel sign are written as the one character for it.
         if slot.is_none()
+            && let Some(TextRun { text, .. }) = read_runs.last_mut()
             && let Some(left) = text.chars().next_back()
             && let Some(whole) = import_syllables::whole_vowel(left, c)
         {
@@ -3178,13 +3205,22 @@ fn reordered(mut s: Spacing) -> Option<Spacing> {
             fewer += left.len_utf8() + c.len_utf8() - whole.len_utf8();
             continue;
         }
-        text.push(c);
+        let run = *runs.get(i)?;
+        match read_runs.last_mut() {
+            Some(last) if from == Some(run) => last.text.push(c),
+            _ => {
+                let TextRun { style, inline, .. } = s.runs.get(run)?;
+                read_runs.push(TextRun { text: c.to_string(), style: style.clone(), inline: inline.clone() });
+            }
+        }
+        from = Some(run);
         slots.push(*slot);
         read_in.push(*drawn_in.get(i)?);
     }
     for at in gaps {
         *at = at.saturating_sub(fewer);
     }
+    s.runs = read_runs;
     s.slots = slots;
     s.syllables = Some(
         read_in
@@ -4301,7 +4337,7 @@ fn reorder_file_glyphs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::import_forms::FormSearch;
+    use crate::import_forms::{FormSearch, draws_forms};
 
     #[test]
     fn replacement_text_moves_whole_among_the_letters_of_its_line() {
@@ -4555,6 +4591,34 @@ mod tests {
         assert_eq!(in_reading_order(&t, drawn(&t)), None);
     }
 
+    /// A syllable in one look is put in reading order also where its characters have different features or a
+    /// glyph of their own. Each character keeps its form, and the sign for a vowel drawn in two parts has that of
+    /// the left part.
+    #[test]
+    fn the_characters_of_a_syllable_keep_their_forms_in_reading_order() {
+        let chosen = || {
+            let db = vectorcraft_text::FontDb::global();
+            let face = db.face("Source Sans 3", "Regular").expect("a bundled face");
+            CharStyle { glyph_alternate: Some(face.choice('\u{0915}', 5)), ..CharStyle::default() }
+        };
+        let plain = CharStyle::default;
+        let set = || CharStyle { features: vec!["ss01".into()], ..CharStyle::default() };
+        for (drawn_runs, read_runs) in [
+            (vec![("\u{093F}", plain()), ("\u{0915}", set())], vec![("\u{0915}", set()), ("\u{093F}", plain())]),
+            (vec![("\u{093F}", set()), ("\u{0915}\u{0915}", plain())], vec![("\u{0915}", plain()), ("\u{093F}", set()), ("\u{0915}", plain())]),
+            (vec![("\u{093F}", plain()), ("\u{0915}", chosen())], vec![("\u{0915}", chosen()), ("\u{093F}", plain())]),
+            (vec![("\u{09C7}", plain()), ("\u{0995}", set()), ("\u{09BE}", plain())], vec![("\u{0995}", set()), ("\u{09CB}", plain())]),
+        ] {
+            let mut t = TextObject::point(Point::ORIGIN, "", CharStyle::default());
+            t.runs = drawn_runs.iter().map(|(text, style)| TextRun::new(*text, style.clone())).collect();
+            let read = in_reading_order(&t, drawn(&t)).expect("the signs belong to the first consonant");
+            let forms = |style: &CharStyle| (style.features.clone(), style.glyph_alternate.clone());
+            let found: Vec<_> = read.runs.iter().map(|run| (run.text.as_str(), forms(&run.style))).collect();
+            let wanted: Vec<_> = read_runs.iter().map(|(text, style)| (*text, forms(style))).collect();
+            assert_eq!(found, wanted);
+        }
+    }
+
     /// Of the whitespace a line ends with, what no glyph draws isn't measured, nor in horizontal type
     /// what is drawn past its length. Glyphs outside an ActualText span count like those in one.
     #[test]
@@ -4672,7 +4736,11 @@ mod tests {
 
     /// The text that `line` makes, and the stretches of it set in old style figures.
     fn with_old_style(line: TextLine) -> (String, Vec<String>) {
-        let (text, ..) = line.finish().expect("a line of type");
+        in_old_style(&line.finish().expect("a line of type").0)
+    }
+
+    /// The characters of `text`, and the stretches of them set in old style figures.
+    fn in_old_style(text: &TextObject) -> (String, Vec<String>) {
         let mut stretches: Vec<String> = vec![];
         let mut open = false;
         for run in &text.runs {
@@ -4706,7 +4774,7 @@ mod tests {
                 };
                 assert!(taken, "{draws}, in a column: {column}");
                 line.note_span_glyph(content.text(), draws);
-                line.note_form(old_style(draws));
+                line.note_span_form(old_style(draws));
             }
             let taken = if column {
                 line.push_upright(&look, at(0.0, 80.0), 1.0, Upright { top: Point::new(0.0, 62.0), advance: None }, "8")
@@ -4723,13 +4791,51 @@ mod tests {
             let place = at(20.0 * i as f64, 0.0);
             assert!(line.push_content(&look, place, 1.0, 20.0, Actual(draws)), "{draws}");
             line.note_span_glyph(draws, draws);
-            line.note_form(old_style(draws));
+            line.note_span_form(old_style(draws));
             line.add_ink(&Rect::new(place.origin.x, -14.0, place.origin.x + 18.0, 0.0).to_path(0.1));
         }
         assert!(line.stroke_actual(1, at(20.0, 0.0), 0.5, stroke, false));
         let strokes = line.split_strokes().lines;
         let told: Vec<(String, Vec<String>)> = strokes.into_iter().map(|(_, line)| with_old_style(line)).collect();
         assert_eq!(told, [("9".to_string(), vec!["9".to_string()])]);
+    }
+
+    /// A glyph of an ActualText span whose character the line does not have at its place sets no other character
+    /// in its form. That form is lost unless the line draws it with a glyph that no other form needs.
+    #[test]
+    fn a_form_without_its_character_in_the_replacement_text_is_lost() {
+        use TextContent::{Actual, Mapped, Pen};
+        let (look, _) = filled_and_stroke();
+        let at = |x: f64| Placement { origin: Point::new(x, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        type Row = (&'static [TextContent<'static>], &'static str, &'static [&'static str], bool);
+        // Each glyph is an old style 1.
+        let rows: [Row; _] = [
+            (&[Actual("1")], "1", &["1"], false),
+            (&[Actual("A")], "A", &[], true),
+            (&[Actual("A1")], "A1", &[], true),
+            (&[Mapped("1"), Actual("1")], "11", &["11"], false),
+            (&[Mapped("1"), Actual("A")], "1A", &["1"], true),
+            // The replacement text of the last glyph is on another line.
+            (&[Mapped("1"), Pen], "1", &["1"], true),
+        ];
+        for (glyphs, plain, old_style_figures, lost) in rows {
+            let mut line = TextLine::new(at(0.0), 1.0);
+            for (i, &content) in glyphs.iter().enumerate() {
+                let at = at(20.0 * i as f64);
+                if let Mapped(text) = content {
+                    assert!(line.push(&look, at, 1.0, 20.0, text), "{glyphs:?}");
+                    line.note_form(old_style("1"));
+                } else {
+                    assert!(line.push_content(&look, at, 1.0, 20.0, content), "{glyphs:?}");
+                    line.note_span_glyph(content.text(), "1");
+                    line.note_span_form(old_style("1"));
+                }
+            }
+            let (text, _, facts) = line.finish().expect("a line of type");
+            let stretches: Vec<String> = old_style_figures.iter().map(|stretch| stretch.to_string()).collect();
+            assert_eq!(in_old_style(&text), (plain.to_string(), stretches), "{glyphs:?}");
+            assert_eq!(facts.lost_forms || !draws_forms(&text, &facts.unchecked_forms), lost, "{glyphs:?}");
+        }
     }
 
     /// The forms stay on their characters when a line is put in the order it is read, with spaces read from

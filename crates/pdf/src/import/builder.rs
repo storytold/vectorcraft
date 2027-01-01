@@ -4534,15 +4534,45 @@ impl<'p> Builder<'p> {
     }
 
     /// `look` has the face that a glyph of its font just told: the glyphs before it in the open and parked
-    /// lines and in the open span, which took the face of the font's name, take it too.
+    /// lines and in the open span, which took the face of the font's name, take it too, each in the form that
+    /// this face gives it.
     fn settle_face(&mut self, look: &Look) {
-        if !self.matched.contains_key(&look.font) || self.undecided.remove(&look.font).is_none() {
+        let Some(face) = self.matched.get(&look.font).cloned() else { return };
+        if self.undecided.remove(&look.font).is_none() {
             return;
         }
+        let take_form = |form: &mut Arc<DrawnForm>| {
+            if let Some(face) = face.as_ref().filter(|_| form.font() == look.font) {
+                self.forms.take_face(form, face);
+            }
+        };
         for line in self.parked.iter_mut().map(|(line, _)| line).chain(&mut self.text) {
-            line.take_face(look);
+            line.take_face(look, take_form);
         }
-        self.actual.take_face(look);
+        self.actual.take_face(look, take_form);
+    }
+
+    /// The installed face that the glyph `o` of font `key` tells, which can't be compared with the one of a
+    /// character: a ligature, or a form of vertical type. `text` has its characters, and `face` is the face of
+    /// the font's name. That one draws the glyph until another glyph tells more. But where a feature of another
+    /// version of it gives the glyph and none of its own does, the font is that version.
+    fn face_of_form(
+        &mut self,
+        key: u128,
+        o: &craft::pdf::interpret::font::OutlineGlyph,
+        text: &str,
+        face: &Arc<vectorcraft_text::FontFace>,
+    ) -> Arc<vectorcraft_text::FontFace> {
+        match self.glyph_form(key, o, text) {
+            Some(form) if form.face().id() != face.id() => {
+                self.matched.insert(key, Some(form.face().clone()));
+                form.face().clone()
+            }
+            _ => {
+                self.undecided.entry(key).or_default();
+                face.clone()
+            }
+        }
     }
 
     /// The family and style of font `key` (drawing glyph `o`): the installed face of its PostScript
@@ -4816,15 +4846,15 @@ impl<'p> Builder<'p> {
         {
             let decided = match self.matched.get(&key) {
                 Some(m) => m.clone(),
-                // A glyph that can't be compared (several characters, a vertical form) or that
-                // shows nothing (invisible text) decides nothing: it takes the face of its name
-                // until one that can be compared does.
-                None => match comparable(&text, upright).filter(|_| paint.is_some()) {
+                // A glyph that shows nothing (invisible text) decides nothing: it takes the face of its
+                // name until one that shows does.
+                None if paint.is_none() => {
+                    self.undecided.entry(key).or_default();
+                    Some(face.clone())
+                }
+                None => match comparable(&text, upright) {
                     Some(c) => self.match_face((key, glyph), face, c, &o.outline()),
-                    None => {
-                        self.undecided.entry(key).or_default();
-                        Some(face.clone())
-                    }
+                    None => Some(self.face_of_form(key, o, &text, face)),
                 },
             };
             // Invisible text shows no glyphs that could differ: it keeps the face of its name.

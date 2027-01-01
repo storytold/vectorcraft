@@ -753,25 +753,18 @@ fn a_ligature_keeps_its_own_tracking() {
     assert_same_glyphs(&d, &back, "tracking after a discretionary ligature");
 }
 
-/// A discretionary ligature opens with its feature in the version of its font that draws it, where the family
-/// and style alone give a version without the ligature.
-#[test]
-fn a_ligature_of_another_version_of_the_font_comes_back() {
+/// Type `text` with `feature`, in `version` of `family`, comes back from a PDF with that feature in that version of
+/// the font, where the family and style alone give version `named`.
+fn assert_version_comes_back(family: &str, [version, named]: [&str; 2], text: &str, feature: &str) {
     use crate::import_forms::LOST_FORMS_NOTE;
-    use vectorcraft_text::test_fonts::{named_copy, typed_ligatures_font};
-    const FAMILY: &str = "Ligature Versiontest Sans";
-    let db = FontDb::global();
-    // The family and style give the version that is added first.
-    db.add_font(named_copy(true, (FAMILY, "Regular", "Version 2.000", "LigatureVersiontestSans-Regular")).unwrap());
-    db.add_font(typed_ligatures_font(FAMILY).unwrap());
-    assert_eq!(db.face(FAMILY, "Regular").unwrap().version, "Version 2.000", "the version of the family and style");
-    let version = Some("Version 1.000".to_string());
-    let st = CharStyle { font_family: FAMILY.into(), font_version: version.clone(), features: vec!["dlig".into()], ..style(24.0) };
-    let d = doc(vec![TextObject::point(Point::new(20.0, 80.0), "qxa", st)]);
-    assert_eq!(drawn_glyphs(&d).len(), 2, "the ligature and a letter");
+    assert_eq!(FontDb::global().face(family, "Regular").unwrap().version, named, "the version of the family and style");
+    let version = Some(version.to_string());
+    let st = CharStyle { font_family: family.into(), font_version: version.clone(), features: vec![feature.into()], ..style(24.0) };
+    let d = doc(vec![TextObject::point(Point::new(20.0, 80.0), text, st)]);
+    assert_eq!(drawn_glyphs(&d).len(), text.len() - 1, "{text}: one ligature of two letters");
     let report = import_with_report(&pdf(&d, false).bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
     let back = report.document;
-    assert_eq!(featured(&back), [("qxa".to_string(), "dlig".to_string())]);
+    assert_eq!(featured(&back), [(text.to_string(), feature.to_string())]);
     let mut versions = vec![];
     back.walk(|n| {
         if let NodeKind::Text(t) = &n.kind {
@@ -779,9 +772,40 @@ fn a_ligature_of_another_version_of_the_font_comes_back() {
         }
     });
     versions.dedup();
-    assert_eq!(versions, [version]);
-    assert_same_glyphs(&d, &back, "a ligature of another version");
-    assert!(!report.warnings.iter().any(|note| note == LOST_FORMS_NOTE), "{:?}", report.warnings);
+    assert_eq!(versions, [version], "{text}");
+    assert_same_glyphs(&d, &back, text);
+    assert!(!report.warnings.iter().any(|note| note == LOST_FORMS_NOTE), "{text}: {:?}", report.warnings);
+}
+
+/// A discretionary ligature opens with its feature in the version of its font that draws it, where the family
+/// and style alone give a version without the ligature. It tells the version also on a line without other glyphs.
+#[test]
+fn a_ligature_of_another_version_of_the_font_comes_back() {
+    use vectorcraft_text::test_fonts::{named_copy, typed_ligatures_font};
+    const FAMILY: &str = "Ligature Versiontest Sans";
+    let db = FontDb::global();
+    // The family and style give the version that is added first.
+    db.add_font(named_copy(true, (FAMILY, "Regular", "Version 2.000", "LigatureVersiontestSans-Regular")).unwrap());
+    db.add_font(typed_ligatures_font(FAMILY).unwrap());
+    for text in ["qxa", "qx"] {
+        assert_version_comes_back(FAMILY, ["Version 1.000", "Version 2.000"], text, "dlig");
+    }
+}
+
+/// A ligature that two versions of a font give with different features opens with that of the version which a
+/// later glyph tells.
+#[test]
+fn a_ligature_takes_the_feature_of_the_version_that_a_later_glyph_tells() {
+    use vectorcraft_text::test_fonts::{SOURCE_SANS, Substitution, typed_ligatures_font, with_features};
+    const FAMILY: &str = "Ligature Featuretest Sans";
+    let names = (FAMILY, "Regular", "Version 2.000", "LigatureFeaturetestSans-Regular");
+    // Only this version draws an `a` as an `o`.
+    let lookups = [Substitution::Ligature("qx", 'Q'), Substitution::Single(&[('a', 'o')])];
+    let newer = with_features(SOURCE_SANS, names, &[(b"calt", &[1]), (b"ss01", &[0])], &lookups);
+    let db = FontDb::global();
+    db.add_font(typed_ligatures_font(FAMILY).unwrap());
+    db.add_font(newer.unwrap());
+    assert_version_comes_back(FAMILY, ["Version 2.000", "Version 1.000"], "qxa", "ss01");
 }
 
 /// A form that no OpenType feature of a character style gives, such as the small capital of a capital,

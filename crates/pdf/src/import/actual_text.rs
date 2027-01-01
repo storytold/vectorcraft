@@ -583,11 +583,15 @@ impl ActualText {
         self.waiting.glyphs.len()
     }
 
-    /// Set the waiting glyphs in the font of `look` in the face it names ([`Look::take_face`]).
-    pub(super) fn take_face(&mut self, look: &Look) {
+    /// Set the waiting glyphs in the font of `look` in the face it names ([`Look::take_face`]), and make the form
+    /// of each the one of that face with `take_form`.
+    pub(super) fn take_face(&mut self, look: &Look, take_form: impl Fn(&mut Arc<DrawnForm>)) {
         // The last look that the glyphs shared, and what it became.
         let mut taken: Option<(Arc<Look>, Arc<Look>)> = None;
         for g in self.waiting.glyphs.iter_mut().filter(|g| g.look.font == look.font) {
+            if let Some(form) = &mut g.form {
+                take_form(form);
+            }
             let shared = taken.take().filter(|(old, _)| Arc::ptr_eq(old, &g.look));
             let (old, new) = shared.unwrap_or_else(|| {
                 let mut new = Look::clone(&g.look);
@@ -2245,7 +2249,7 @@ impl Builder<'_> {
                 line.note_filled_glyph(SpanGlyphId(g.glyph), spaces.is_some());
             }
             line.note_span_glyph(&text, g.draws(spaces.is_some()));
-            line.note_form(g.form.clone());
+            line.note_span_form(g.form.clone());
             if let Some(part) = &part {
                 line.runs_on = part.end < self.actual.replacement.len();
             }
