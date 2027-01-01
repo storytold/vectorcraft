@@ -526,15 +526,14 @@ pub(crate) fn drawn_pattern_tiles(pb: &PatternBrush, bp: &BezPath) -> [bool; 5] 
     if !pattern_side_placeable(pb) {
         return drawn;
     }
-    let placeable = [true, false].map(|outer| pattern_corner_placeable(pb, outer));
+    let placeable = [1, 2].map(|number| pattern_tile_placeable(pb, number));
     let sources = [pb.outer_source, pb.inner_source];
-    let end_placeable = |tile: &Option<Node>, frame| tile.as_ref().is_some_and(|n| oriented_tile(n, frame, pb.flip_along, pb.flip_across).is_some());
     // Measured once, and not when every subpath is closed.
     let mut ends = None;
     for track in tracks(bp, TRACK_TOL).into_iter().filter(|track| track.len() > 1e-9) {
         drawn[0] = true;
         if !track.closed {
-            (drawn[3], drawn[4]) = *ends.get_or_insert_with(|| (end_placeable(&pb.start, pb.start_frame), end_placeable(&pb.end, pb.end_frame)));
+            (drawn[3], drawn[4]) = *ends.get_or_insert_with(|| (pattern_tile_placeable(pb, 3), pattern_tile_placeable(pb, 4)));
         }
         for (index, _) in track.corner_positions() {
             let (incoming, outgoing) = track.in_out(index);
@@ -739,6 +738,20 @@ pub fn pattern_side_placeable(pb: &PatternBrush) -> bool {
 /// Returns whether the renderer can orient the requested pattern brush corner tile.
 pub fn pattern_corner_placeable(pb: &PatternBrush, outer: bool) -> bool {
     oriented_pattern_corner(pb, outer).is_some()
+}
+
+/// Returns whether the renderer can orient tile `number` ([`crate::Brush::numbered_art`]) of the pattern brush:
+/// its art has a width along the stroke, and its repeat frame, when it has one, has an area. `false` for a tile
+/// that the brush does not have.
+pub(crate) fn pattern_tile_placeable(pb: &PatternBrush, number: usize) -> bool {
+    let end = |art: &Option<Node>, frame| art.as_ref().is_some_and(|n| oriented_tile(n, frame, pb.flip_along, pb.flip_across).is_some());
+    match number {
+        0 => pattern_side_placeable(pb),
+        1 | 2 => pattern_corner_placeable(pb, number == 1),
+        3 => end(&pb.start, pb.start_frame),
+        4 => end(&pb.end, pb.end_frame),
+        _ => false,
+    }
 }
 
 /// Piecewise-linear map from art x (offset from the art's left edge) to arc length.

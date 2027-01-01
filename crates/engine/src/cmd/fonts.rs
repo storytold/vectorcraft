@@ -4728,9 +4728,14 @@ fn select_font(s: &mut Session, p: &Value) -> Result<Value> {
     if !found.is_empty() || !masked.is_empty() {
         let texts: HashSet<NodeId> = hits.iter().copied().collect();
         let members = super::docinfo::compound_members(d.layers.iter().map(|l| &**l));
+        let no_art = Resources::default();
         d.walk(&mut |n: &Node| {
-            let painted = !members.contains(&std::ptr::from_ref(n)) && found.shown_by(n, &brushes);
-            let in_mask = || n.extras().mask.as_deref().is_some_and(|m| reaches(&m.art, &uses, &found, &brushes));
+            let member = members.contains(&std::ptr::from_ref(n));
+            let painted = !member && found.shown_by(n, &brushes);
+            // The mask of a member counts only with the text objects in it, as in `text.fonts` and
+            // `text.replaceFont` for a selection ([`selected_art`]).
+            let in_art = if member { &no_art } else { &found };
+            let in_mask = || n.extras().mask.as_deref().is_some_and(|m| reaches(&m.art, &uses, in_art, &brushes));
             let shows = painted || (masked.contains(&n.id) && in_mask());
             if shows && !n.is_layer() && !texts.contains(&n.id) && editable(n.id) {
                 hits.push(n.id);
@@ -7167,6 +7172,55 @@ mod tests {
             ("Corners", "Source Sans 3"),
         ];
         assert_eq!(brush_families(&s), families.map(|(name, family)| (name.to_string(), family.to_string())));
+    }
+
+    /// A brush in the opacity mask of a compound path's member is not drawn, and Find Font doesn't count it for
+    /// the member. It counts in the mask of the compound path itself. A text object in either mask counts.
+    #[test]
+    fn find_font_leaves_out_brushes_in_the_mask_of_a_compound_member() {
+        use vectorcraft_brush::Scatter;
+
+        for on_member in [true, false] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+            let id = |r: &Value| NodeId(r["id"].as_u64().unwrap());
+            let texts = ["Source Serif 4", "JetBrains Mono"]
+                .map(|font| id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": font})).unwrap()));
+            let bars = [10, 14].map(|x| id(&s.execute("shape.rectangle", &json!({"x": x, "y": 80, "width": 20, "height": 10})).unwrap()));
+            s.execute("select.set", &json!({"ids": bars.map(|bar| bar.0)})).unwrap();
+            let compound = id(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+            let line = id(&s.execute("shape.rectangle", &json!({"x": 10, "y": 80, "width": 20, "height": 10})).unwrap());
+            let mut masked = compound;
+            s.edit("Add a mask", |d, _| {
+                let [in_brush, in_mask] = texts.map(|text| Node::clone(d.node(text).unwrap()));
+                let kind = BrushKind::Scatter(Scatter { art: in_brush, ..Default::default() });
+                vectorcraft_brush::append(d, &[Brush { name: "Copies".into(), kind }]);
+                let mut brushed = Node::clone(d.node(line).unwrap());
+                let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+                look.stroke_mut().unwrap().brush = Some("Copies".into());
+                brushed.appearance = look.into();
+                let art = Node::group(d.alloc_id(), vec![Arc::new(brushed), Arc::new(in_mask)]);
+                if on_member {
+                    masked = d.node(compound).unwrap().children().unwrap()[0].id;
+                }
+                d.node_mut(masked).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                Ok(())
+            })
+            .unwrap();
+            s.execute("edit.clear", &json!({"ids": [texts[0].0, texts[1].0, line.0]})).unwrap();
+
+            for (family, found) in [("Source Serif 4", !on_member), ("JetBrains Mono", true)] {
+                let count = s.execute("select.font", &json!({"family": family})).unwrap()["count"].clone();
+                assert_eq!(count, usize::from(found), "{family}, on a member: {on_member}");
+                if found {
+                    assert_eq!(s.doc().unwrap().selection.objects, [masked], "{family}");
+                }
+                // The selection's own list agrees with what Find selects.
+                s.execute("select.set", &json!({"ids": [compound.0]})).unwrap();
+                let listed = font_rows(&mut s, json!({"selectionOnly": true})).iter().any(|(name, ..)| name == family);
+                assert_eq!(listed, found, "{family}, on a member: {on_member}");
+            }
+        }
     }
 
     /// Find Font and selection-scoped font changes follow a symbol instance to the brush its art uses.

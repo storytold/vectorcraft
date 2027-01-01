@@ -8191,10 +8191,13 @@ through `$`:
   `justification` (a `Justification` value, set with `text.setStyle`; the Auto alignment new type has reads as `LEFT`,
   or `RIGHT` in a right-to-left paragraph, and setting a value replaces it), `firstLineIndent`, `leftIndent`, `rightIndent`,
   `spaceBefore` and `spaceAfter` (-1296 to 1296 pt, set with `text.setFormat`). `app.textFonts`
-  (https://ai-scripting.docsforadobe.dev/jsobjref/TextFonts/) lists every style of every family in the font menu, with
-  `length`, `[i]`, `index(key)` and `getByName(name)`. Fonts that the script reads from type are added to the list.
+  (https://ai-scripting.docsforadobe.dev/jsobjref/TextFonts/) lists the composite fonts of the active document, each
+  with the style `Regular`, and every style of every other family in the font menu, with
+  `length`, `[i]`, `index(key)` and `getByName(name)`. The list is made once in a run, when the script first uses it.
+  Fonts that the script reads from type are added to the list.
   `getByName` looks up `name` as a PostScript name, comparing letters and digits alone. It searches bundled and
   installed fonts and fonts used from an open document's own files. If no PostScript name matches, it searches the
+  composite fonts of the document that is active at the call and the
   list for a family and style that match `name` when joined by a space. When several fonts have that family
   and style, the composite font of the active document comes first and a composite font of another document last.
   A `TextFont` represents a family and a style. When several versions share those two names, `getByName` returns

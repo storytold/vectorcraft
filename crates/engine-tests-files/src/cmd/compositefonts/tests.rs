@@ -681,6 +681,55 @@ fn a_script_is_refused_a_font_that_a_composite_font_hides() {
     assert_eq!(style.font_style, "Regular");
 }
 
+/// Type whose run names no font of the file, but is drawn in one that the file carries, is not in the composite font
+/// of the same name either: a script is refused its font for other type.
+#[test]
+fn a_script_is_refused_the_carried_font_that_draws_type() {
+    use craft_geom::{Rect, Shape};
+    use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob};
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    // A composite font whose base font is installed draws the type itself, and the font from the file does not.
+    for (name, base, by_file) in [("CF Carried Script", "No Such Base Font", true), ("CF Uncarried Script", "Source Sans 3", false)] {
+        let mut s = session();
+        let mut own = font(name);
+        own["parts"]["kanji"]["font"] = json!(base);
+        s.execute("type.compositeFonts.set", &json!({"fonts": [own]})).unwrap();
+        let mut create = |y, family: &str| {
+            let params = json!({"x": 10, "y": y, "text": "x", "size": 20, "font": family});
+            s.execute("text.create", &params).unwrap()["id"].as_u64().unwrap()
+        };
+        let carried = create(50, name);
+        create(90, "Inter");
+        let info = FileFontInfo { family: name.into(), style: "Regular".into(), ..Default::default() };
+        let glyph = FileGlyph { ch: 'x', outline: Rect::new(0.0, 0.0, 600.0, 700.0).to_path(0.1), advance: 700.0 };
+        let blob = ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &[glyph]).unwrap());
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let fonts = doc.composite_fonts.clone();
+        let Some(NodeKind::Text(t)) = doc.node_mut(NodeId(carried)).map(|n| &mut n.kind) else { panic!("expected text") };
+        let style = t.runs[0].style.font_style.clone();
+        t.file_fonts = Some(Box::new(FileFonts::new(vec![FileFont { family: name.into(), style, key: "carried".into() }], "x")));
+        let db = vectorcraft_text::FontDb::global();
+        assert!(db.bind_file_fonts(t, |_| Some(&blob)));
+        let drawn_by_file = {
+            let _fonts = db.lend_document_composite_fonts(&fonts);
+            db.file_faces(t).first().is_some_and(Option::is_some)
+        };
+        assert_eq!(drawn_by_file, by_file, "{name}");
+        assert_eq!(t.runs[0].style.file_font_id, None);
+
+        // The document in front has no composite font, and the type is that of the document behind.
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let source = "var t = app.documents[1].textFrames, from = t[1].textRange.characterAttributes, f = from.textFont;\
+                      var to = t[0].textRange.characterAttributes; from.textFont = f; vc.log('kept');\
+                      try { to.textFont = f; vc.log('set'); } catch (e) { vc.log(e.message); } vc.log(to.textFont.family);";
+        let log = s.execute("script.run", &json!({"name": "t.js", "source": source})).unwrap()["log"].clone();
+        let refused = format!("textFont: {}", super::hidden_family_text(name));
+        let expected = if by_file { json!(["kept", refused, "Inter"]) } else { json!(["kept", "set", name]) };
+        assert_eq!(log, expected, "{name}");
+    }
+}
+
 /// Type in a font that its file carries is not in the composite font of the same name. A script can set its font on
 /// itself, which changes nothing, and is refused it for other type.
 #[test]
@@ -777,13 +826,59 @@ fn a_script_finds_a_font_by_its_postscript_name_before_its_family_and_style() {
         let copy = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "1.0", postscript)).unwrap();
         vectorcraft_text::FontDb::global().add_font(copy);
         let installed = by_name(postscript);
-        for before in [vec![READ], vec![READ, installed.as_str()], vec![installed.as_str(), READ]] {
+        for before in [vec![READ], vec![installed.as_str()], vec![READ, installed.as_str()], vec![installed.as_str(), READ]] {
             let source = format!("vc.log([{}, {}]);", before.join(", "), by_name(&format!("{family} Regular")));
             let names: Vec<&str> = before.iter().map(|font| if *font == READ { COMPOSITE } else { postscript }).chain([expected]).collect();
             let log = s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap()["log"].clone();
             assert_eq!(log, json!([names]), "{source}");
         }
     }
+}
+
+/// A family and style give a script the composite font of the document that is active at the call, and the installed
+/// font of the same name while a document without the composite font is active. It makes no difference which
+/// document was active when the script first read the list of fonts. The composite font in that list can be assigned.
+#[test]
+fn a_script_finds_the_font_of_the_document_that_is_active() {
+    const NAME: &str = "CF Scripted Active";
+    const POSTSCRIPT: &str = "CFScriptedActive";
+    const COMPOSITE: &str = "SourceSans3-Regular";
+    let mut s = session();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(NAME)]})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": "Inter"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let source = |first: &str, second: &str| {
+        format!(
+            "var front = app.documents[0], behind = app.documents[1], fonts = app.textFonts;\
+             app.activeDocument = {first}; var length = fonts.length, a = fonts.getByName('{NAME} Regular').name;\
+             app.activeDocument = {second}; vc.log([a, fonts.getByName('{NAME} Regular').name]);\
+             app.activeDocument = front;"
+        )
+    };
+    let run = |s: &mut Session, source: &str| s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap()["log"].clone();
+    // While no installed font has the name, it gives the composite font also from the other document, once the
+    // script has met it. A document that becomes active later adds its own to those that the name can give.
+    assert_eq!(run(&mut s, &source("behind", "front")), json!([[COMPOSITE, COMPOSITE]]));
+    let later = format!(
+        "var fonts = app.textFonts, length = fonts.length;\
+         try {{ fonts.getByName('{NAME} Regular'); }} catch (e) {{ vc.log(e.message); }}\
+         var front = app.activeDocument; app.activeDocument = app.documents[1];\
+         vc.log(fonts.getByName('{NAME} Regular').name); app.activeDocument = front;"
+    );
+    assert_eq!(run(&mut s, &later), json!(["Not found", COMPOSITE]));
+    let copy = vectorcraft_text::test_fonts::named_copy(true, (NAME, "Regular", "1.0", POSTSCRIPT)).unwrap();
+    vectorcraft_text::FontDb::global().add_font(copy);
+    assert_eq!(run(&mut s, &source("front", "behind")), json!([[POSTSCRIPT, COMPOSITE]]));
+    assert_eq!(run(&mut s, &source("behind", "front")), json!([[COMPOSITE, POSTSCRIPT]]));
+
+    let listed = format!(
+        "app.activeDocument = app.documents[1]; var fonts = app.textFonts, found = [];\
+         for (var i = 0; i < fonts.length; i++) {{ if (fonts[i].family === '{NAME}') found.push(fonts[i]); }}\
+         vc.log([found.length, found[0].name]);\
+         app.activeDocument.textFrames[0].textRange.characterAttributes.textFont = found[0];"
+    );
+    assert_eq!(run(&mut s, &listed), json!([[1, COMPOSITE]]));
+    assert_eq!(text(&s, id).runs[0].style.font_family, NAME);
 }
 
 /// When a part's font is missing, though the Kanji part's is installed, text.missingFonts names

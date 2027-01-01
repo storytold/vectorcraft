@@ -4972,6 +4972,25 @@ fn the_shown_art_of_a_brush_has_what_its_strokes_draw() {
             assert!(brush.shown_art(&doc, tile, &mut Known::new()).is_none(), "{}", brush.name);
         }
     }
+    // A tile without a width, or with a repeat frame without an area, is left out by itself.
+    let line = Node::path(NodeId(0), shapes::line((0.0, 0.0).into(), (0.0, 10.0).into()), Appearance::default());
+    let flat = Rect::new(0.0, 0.0, 4.0, 0.0);
+    let narrow = Rect::new(0.0, 0.0, 0.0, 4.0);
+    let tile = || Some(rect_art(4.0, 4.0));
+    let all = PatternBrush { side: rect_art(4.0, 4.0), outer_corner: tile(), inner_corner: tile(), start: tile(), end: tile(), ..Default::default() };
+    for (case, pattern, left) in [
+        ("every tile", all.clone(), vec![0, 1, 2, 3, 4]),
+        ("side frame", PatternBrush { side_frame: Some(narrow), ..all.clone() }, vec![]),
+        ("outer corner frame", PatternBrush { outer_corner_frame: Some(narrow), ..all.clone() }, vec![0, 2, 3, 4]),
+        ("inner corner frame", PatternBrush { inner_corner_frame: Some(flat), ..all.clone() }, vec![0, 1, 3, 4]),
+        ("outer corner art", PatternBrush { outer_corner: Some(line.clone()), ..all.clone() }, vec![0, 2, 3, 4]),
+        ("start frame", PatternBrush { start_frame: Some(flat), ..all.clone() }, vec![0, 1, 2, 4]),
+        ("end art", PatternBrush { end: Some(line), ..all }, vec![0, 1, 2, 3]),
+    ] {
+        let brush = Brush { name: case.into(), kind: BrushKind::Pattern(pattern) };
+        let shown = brush.numbered_art().into_iter().filter(|tile| brush.shown_art(&doc, *tile, &mut Known::new()).is_some());
+        assert_eq!(shown.map(|(number, _)| number).collect::<Vec<_>>(), left, "{case}");
+    }
     let mut clear = art.clone();
     clear.opacity = 0.0;
     assert!(art_brush(clear.clone(), ArtScale::Stretch).shown_art(&doc, (0, &clear), &mut Known::new()).is_none(), "art at no opacity");

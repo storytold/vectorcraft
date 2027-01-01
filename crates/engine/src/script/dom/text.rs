@@ -1141,8 +1141,24 @@ fn same(a: &Data, b: &Data) -> bool {
     }
 }
 
+/// The family and style of each run of `t` that a font from its file draws ([`vectorcraft_text::FontDb::file_faces`]),
+/// each once. `t` is type of the document `doc`, whose composite fonts can take the place of a font from the file.
+/// Empty for an `attr` other than the font, and when `doc` has no composite font with the family name of a run.
+fn carried_fonts<'t>(attr: Attr, t: &'t TextObject, doc: &Document) -> HashSet<(&'t str, &'t str)> {
+    if !matches!(attr, Attr::TextFont) || t.file_fonts.is_none() || !t.runs.iter().any(|r| hides_family(doc, &r.style.font_family)) {
+        return HashSet::new();
+    }
+    let db = vectorcraft_text::FontDb::global();
+    let _fonts = db.lend_document_composite_fonts(&doc.composite_fonts);
+    let faces = db.file_faces(t);
+    let carried = t.runs.iter().zip(&faces).filter(|(_, face)| face.is_some());
+    carried.map(|(r, _)| (r.style.font_family.as_str(), r.style.font_style.as_str())).collect()
+}
+
 /// What `attr` reads as in the document `st` for characters of `t` in style `s`, in its paragraph `para`.
-fn attr_value(h: &Host, attr: Attr, t: &TextObject, (s, para): (&CharStyle, usize), st: &DocState) -> Data {
+/// `carried` is [`carried_fonts`] of `t`.
+fn attr_value(h: &Host, attr: Attr, t: &TextObject, (s, para): (&CharStyle, usize), st: &DocState, carried: &HashSet<(&str, &str)>) -> Data {
+    let in_file_font = || s.file_font_id.is_some() || carried.contains(&(s.font_family.as_str(), s.font_style.as_str()));
     match attr {
         Attr::Size => num(s.size),
         Attr::Leading => num(s.leading.unwrap_or_else(|| t.para_at(para).justification.auto_leading_for(s.size))),
@@ -1154,7 +1170,7 @@ fn attr_value(h: &Host, attr: Attr, t: &TextObject, (s, para): (&CharStyle, usiz
         Attr::Rotation => num(s.rotation),
         Attr::Underline => Data::Bool(s.underline),
         Attr::StrikeThrough => Data::Bool(s.strikethrough),
-        Attr::TextFont if s.file_font_id.is_some() => font_ref(h, &s.font_family, &s.font_style, None),
+        Attr::TextFont if in_file_font() => font_ref(h, &s.font_family, &s.font_style, None),
         Attr::TextFont => font_in(h, st, &s.font_family, &s.font_style),
         Attr::FillColor => colors::of_paint(&s.fill),
         Attr::StrokeColor => colors::of_paint(&s.stroke),
@@ -1318,7 +1334,8 @@ fn read_attr(h: &Host, a: &[Data], attr: Attr) -> Answer {
     }
     with_doc(h, r.item.doc, |_, st| {
         let t = text_of(st, r.item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
-        Ok(styles_in(t, ba, bb, true)?.first().map_or(Data::Undefined, |(style, p)| attr_value(h, attr, t, (style, *p), st)))
+        let carried = carried_fonts(attr, t, &st.doc);
+        Ok(styles_in(t, ba, bb, true)?.first().map_or(Data::Undefined, |(style, p)| attr_value(h, attr, t, (style, *p), st, &carried)))
     })
 }
 
@@ -1336,9 +1353,10 @@ fn write_attr(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
         let styles = styles_in(t, ba, bb, false)?;
         let first = styles.first().map(|(s, p)| (s.clone(), *p)).unwrap_or_else(|| (CharStyle::default(), 0));
         let (param, wants) = attr_param(h, attr, name, arg(a, 1), (t, &first.0, first.1), st)?;
+        let carried = carried_fonts(attr, t, &st.doc);
         // A leading set on characters with auto leading fixes it even where auto gives that value.
         let has = |style: &CharStyle, p: usize| {
-            (!matches!(attr, Attr::Leading) || style.leading.is_some()) && same(&attr_value(h, attr, t, (style, p), st), &wants)
+            (!matches!(attr, Attr::Leading) || style.leading.is_some()) && same(&attr_value(h, attr, t, (style, p), st, &carried), &wants)
         };
         // An empty range changes nothing, also one inside a character that `ba..bb` widens to it.
         let unchanged = s == e || ba == bb || styles.iter().all(|(style, p)| has(style, *p));
@@ -1806,29 +1824,48 @@ fn refuse_other_font(doc: &Document, font: &ListedFont, name: &str) -> std::resu
     Err(HostError::Error(format!("{name}: {other}")))
 }
 
-/// The font of `list` whose family and style, joined by a space, are `name` in any case. Of several, the composite
-/// font of the active document comes first, and a composite font of another document last. For a composite font that
-/// its document has no more, it is the font that the name gives without it.
+/// The font of `list` whose family and style, joined by a space, are `name` in any case. It is the composite font
+/// of the active document when that has one of the family's name, also when `list` has only an installed font of
+/// the name or none. Without one, a composite font of another document counts only when no other font has the name.
+/// For a composite font that its document has no more, it is the font that the name gives without it.
 fn listed_by_name(h: &Host, list: &[ListedFont], name: &str) -> Option<ListedFont> {
     let s = h.session.borrow();
     let active = s.active().map(|st| st.uid);
+    let db = vectorcraft_text::FontDb::global();
+    let _fonts = lend_active(&s, db);
+    let own = s.active().map(composites_of).unwrap_or_default();
     list.iter()
+        .chain(&own)
         .filter(|f| format!("{} {}", f.family, f.style).eq_ignore_ascii_case(name))
         .map(|f| {
-            let composite = f.composite.filter(|uid| s.documents().iter().any(|st| st.uid == *uid && hides_family(&st.doc, &f.family)));
+            let composite = if s.active().is_some_and(|st| hides_family(&st.doc, &f.family)) {
+                active
+            } else {
+                let has = |uid: u64| s.documents().iter().any(|st| st.uid == uid && hides_family(&st.doc, &f.family));
+                f.composite.filter(|uid| has(*uid) && !db.has_family(&f.family))
+            };
             (f, composite)
         })
         .min_by_key(|&(_, composite)| (composite.is_none() || composite != active, composite.is_some()))
         .map(|(f, composite)| ListedFont { composite, ..f.clone() })
 }
 
-/// The run's font list, read once.
+/// The composite fonts of the document `st`, each in the one style that type set in it names.
+fn composites_of(st: &DocState) -> Vec<ListedFont> {
+    let listed = |f: &vectorcraft_doc::CompositeFont| ListedFont { family: f.name.clone(), style: "Regular".into(), composite: Some(st.uid) };
+    st.doc.composite_fonts.iter().map(listed).collect()
+}
+
+/// The run's font list, read once. It starts with the composite fonts of the document that is active then, which
+/// take the place of the installed fonts that they hide.
 fn with_fonts<T>(h: &Host, f: impl FnOnce(&mut Vec<ListedFont>) -> T) -> T {
     let mut fonts = h.dom.text.fonts.borrow_mut();
     let list = fonts.get_or_insert_with(|| {
         let db = vectorcraft_text::FontDb::global();
-        let _fonts = lend_active(&h.session.borrow(), db);
-        let mut v = Vec::new();
+        let s = h.session.borrow();
+        let _fonts = lend_active(&s, db);
+        let mut v = s.active().map(composites_of).unwrap_or_default();
+        // A composite font has no styles here, so the loop adds only the other families.
         for family in db.menu_family_list().iter() {
             for style in db.styles(family) {
                 v.push(ListedFont { family: family.clone(), style, composite: None });
