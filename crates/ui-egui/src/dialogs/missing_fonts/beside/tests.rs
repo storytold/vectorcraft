@@ -88,7 +88,7 @@ fn a_refused_batch_keeps_the_requests_as_they_were() {
     confine(Some(&roots), || ask(&app, json!(true))).unwrap();
     refused("discard", json!(true));
     let scope = host(&app, |h| h.get::<super::super::MissingFontsDialog>().unwrap().state.beside.asked.clone()).unwrap();
-    assert!(scope.run(|| vectorcraft_engine::file_access::check_read(&root.join("Fonts").to_string_lossy())).is_err());
+    assert!(scope.run(|| vectorcraft_engine::file_access::check_read(&root.join("Fonts"))).is_err());
 }
 
 /// A font that isn't there is asked about again, without the button: the folder was looked in.

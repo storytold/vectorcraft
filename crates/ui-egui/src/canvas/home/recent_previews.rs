@@ -382,7 +382,7 @@ fn limited_request() -> Option<ScopeHandle> {
 /// Whether the request a probe runs for may read `path`. Under read roots this looks the path up, which can wait on an
 /// unresponsive drive, so only probes call it.
 fn may_read(path: &Path) -> bool {
-    check_read(&path.to_string_lossy()).is_ok()
+    check_read(path).is_ok()
 }
 
 impl ThumbSource<ThumbKey> for RecentPreviews {

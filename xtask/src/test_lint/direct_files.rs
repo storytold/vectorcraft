@@ -150,7 +150,7 @@ const DIRECT: &[Direct<'_>] = &[
         "compares files so that a batch replaces none of its sources",
     ),
     ("crates/engine/src/cmd/fileio/dxfimport.rs", &[("existing_file_identity", 2)], "compares the files of external references"),
-    ("crates/engine/src/cmd/fileio/export_names.rs", &[("dangling_target", 3)], "compares destinations; each write checks its path"),
+    ("crates/engine/src/cmd/fileio/export_names.rs", &[("dangling_target", 2)], "compares destinations; each write checks its path"),
     (
         "crates/engine/src/cmd/fileio/load.rs",
         &[("identity", 3), ("links_in", 1), ("real_file", 3)],

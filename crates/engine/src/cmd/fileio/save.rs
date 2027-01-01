@@ -1616,6 +1616,8 @@ impl SaveJob {
     /// files is named with them, also where the whole document's file does too.
     pub fn encode(&self) -> Result<Encoded> {
         let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+        // The pages are measured before they are drawn, with the same files read.
+        let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
         let _layouts = vectorcraft_text::OutputLayouts::begin();
         let (encoded, fallback) = with_lobe_fallback(|| -> Result<Encoded> {
             let mut enc = self.encode_one(&self.doc)?;

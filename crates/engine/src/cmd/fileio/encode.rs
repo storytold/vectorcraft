@@ -2149,6 +2149,8 @@ pub fn encode_all(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
 /// [`encode_all`] of a document whose links are looked for from `base`.
 pub fn encode_all_with_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    // The page is measured before it is drawn, with the same files read.
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let _layouts = vectorcraft_text::OutputLayouts::begin();
     let format = super::writable(C, Some(format), None)?.id;
     // Formats with editing data prepare their drawn output separately from their original

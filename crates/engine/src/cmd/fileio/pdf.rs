@@ -1672,6 +1672,8 @@ fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
 /// [`export_pdf`] while the document's own file is compared before it is replaced.
 fn write_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    // A page of the art's bounds is measured before it is drawn, with the same files read.
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let _layouts = vectorcraft_text::OutputLayouts::begin();
     super::export::own_format(C, p, "pdf", &[])?;
     if let Some(path) = str_param(p, "path") {
@@ -1768,6 +1770,7 @@ impl DocumentCheck {
     /// of the art's bounds with `useArtboards: false`), or the settings' own warnings when no document is open.
     pub fn warnings(&self) -> Result<Vec<String>> {
         let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+        let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
         cms::with_active(self.cms.clone(), || {
             let Some(doc) = &self.doc else {
                 return Ok(self.set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect());

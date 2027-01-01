@@ -195,10 +195,9 @@ pub fn fonts_next_to_document(st: &DocState, rules: Option<&findfiles::Rules>) -
     // absolute against the working folder when the path is relative. It is
     // offered when a search may start there, as far as the rules tell without listing a folder.
     let beside = st.path.as_deref().or(st.links_from.as_deref());
-    let dir = Path::new(beside?).parent()?.join("Fonts");
-    let dir = super::fileio::absolute_path(&dir.to_string_lossy());
+    let dir = super::fileio::absolute_path_of(&Path::new(beside?).parent()?.join("Fonts"));
     // A confined caller is offered only a folder it may read.
-    if crate::file_access::check_read(&dir).is_err() || !Path::new(&dir).is_dir() {
+    if crate::file_access::check_read(&dir).is_err() || !dir.is_dir() {
         return None;
     }
     let system;
@@ -209,7 +208,9 @@ pub fn fonts_next_to_document(st: &DocState, rules: Option<&findfiles::Rules>) -
             &system
         }
     };
-    std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none()).then_some(dir)
+    let offered = std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none());
+    // The offer is text, which can't name a folder whose path is not valid Unicode.
+    if offered { dir.into_os_string().into_string().ok() } else { None }
 }
 
 fn missing(s: &mut Session, _: &Value) -> Result<Value> {
@@ -421,7 +422,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("`{}` is not a font file the last text.findFontFiles search found", f.display())));
     }
     for f in &files {
-        crate::file_access::check_read(&f.to_string_lossy()).map_err(EngineError::Other)?;
+        crate::file_access::check_read(f).map_err(EngineError::Other)?;
     }
     // VectorCraft's own Fonts folder: no automation root applies to it.
     crate::file_access::unconfined(|| super::fileio::create_dir(&dir.to_string_lossy()))?;
@@ -550,7 +551,7 @@ fn copy_one(from: &Path, dir: &Path, total: &mut u64) -> std::result::Result<sup
 /// the script gate and the write guard do.
 #[cfg(not(target_arch = "wasm32"))]
 fn create_copy(from: &std::fs::File, to: &Path, fork: Option<&[u8]>) -> std::io::Result<()> {
-    crate::file_access::unconfined(|| crate::file_access::check_write_unrecorded(&to.to_string_lossy()))
+    crate::file_access::unconfined(|| crate::file_access::check_write_unrecorded(to))
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
     let Some(fork) = fork else { return vectorcraft_format::write_new_with(to, |f| copy_capped(from, f)) };
     vectorcraft_format::write_new_with(to, |_| Ok(()))?;

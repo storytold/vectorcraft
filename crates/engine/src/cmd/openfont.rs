@@ -17,7 +17,7 @@ pub(crate) const OUTSIDE: &str = "it is outside the allowed read scope";
 /// `path`, and again about the real path of the open file; a link at `path` itself isn't followed.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn open(path: &Path) -> Result<OpenedFont, &'static str> {
-    crate::file_access::check_read(&path.to_string_lossy()).map_err(|_| OUTSIDE)?;
+    crate::file_access::check_read(path).map_err(|_| OUTSIDE)?;
     #[cfg(test)]
     tests::run_before_open();
     let (file, real) = open_checked(path)?;
@@ -124,7 +124,7 @@ pub(crate) fn may_give(path: &Path, real: Option<&Path>) -> bool {
         }
     }
     let _ = real;
-    !path.as_os_str().is_empty() && crate::file_access::check_read(&path.to_string_lossy()).is_ok()
+    !path.as_os_str().is_empty() && crate::file_access::check_read(path).is_ok()
 }
 
 #[cfg(test)]

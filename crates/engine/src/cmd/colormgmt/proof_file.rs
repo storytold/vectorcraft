@@ -257,7 +257,7 @@ pub fn listed(dir: &std::path::Path) -> Result<Option<Value>> {
     const C: &str = "view.proofSetup.list";
     let folder = dir.to_string_lossy().into_owned();
     // A request that may not read the folder learns nothing of it, nor where it is.
-    if crate::file_access::check_read(&folder).is_err() {
+    if crate::file_access::check_read(dir).is_err() {
         return Ok(None);
     }
     // The listed paths are text: a folder whose path is not valid Unicode can't be named in them.

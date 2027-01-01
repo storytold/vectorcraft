@@ -1266,14 +1266,14 @@ impl Session {
         // force still do.
         let denied = |_| PROFILE_DENIED.to_string();
         let read = crate::file_access::app_folder_read(|| {
-            crate::file_access::check_read(&file).map_err(denied)?;
+            crate::file_access::check_read(&path).map_err(denied)?;
             match std::fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 // A link is refused: the script's gate does not check where it leads.
                 Ok(m) if !crate::store::is_plain(&m) => return Err(crate::store::NOT_PLAIN.to_string()),
                 _ => {}
             }
-            crate::file_access::check_read(&file).map_err(denied)?;
+            crate::file_access::check_read(&path).map_err(denied)?;
             // Read without following a link, so a link put in the file's place since the check
             // above is refused too.
             crate::store::read_capped_plain(&path, MAX_PROFILE_BYTES).map(Some)
@@ -1313,8 +1313,7 @@ fn shipped_profile(s: &Session, name: &str) -> Document {
 
 /// `path` when the request being served may read it.
 fn shown(path: &std::path::Path) -> Option<String> {
-    let path = path.to_string_lossy().to_string();
-    crate::file_access::check_read(&path).is_ok().then_some(path)
+    crate::file_access::check_read(path).is_ok().then(|| path.to_string_lossy().into_owned())
 }
 
 fn list_profiles(s: &mut Session, _: &Value) -> Result<Value> {
@@ -1350,8 +1349,7 @@ fn profile_error(msg: String, path: &str) -> super::EngineError {
 /// The file of profile `name` for `cmd` to change, checked against the request's write access.
 fn writable_profile(s: &Session, name: &str, cmd: &str) -> Result<std::path::PathBuf> {
     let path = s.profile_path(name).ok_or_else(|| bad(cmd, "New Document profiles need the preferences folder, which this run doesn't have"))?;
-    let file = path.to_string_lossy();
-    crate::file_access::check_write(&file).map_err(|e| profile_error(e, &file))?;
+    crate::file_access::check_write(&path).map_err(|e| profile_error(e, &path.to_string_lossy()))?;
     Ok(path)
 }
 
@@ -1361,7 +1359,7 @@ fn edit_profile(s: &mut Session, p: &Value) -> Result<Value> {
     let file = writable_profile(s, name, C)?;
     let path = file.to_string_lossy().to_string();
     // document.open reads it next: a profile it can't open is not written either.
-    crate::file_access::check_read(&path).map_err(|e| profile_error(e, &path))?;
+    crate::file_access::check_read(&file).map_err(|e| profile_error(e, &path))?;
     match profile_file(&file) {
         ProfileFile::Plain => {}
         // file.new does not read a link or a folder, so it is not opened as the profile either.

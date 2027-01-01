@@ -6386,9 +6386,8 @@ fn copy_into_folder(from: &str, bytes: &[u8], dir: &Path) -> Result<(String, boo
     // Each name it takes is checked against the automation roots in force. The folder is the
     // document's, so a refusal names it and the file as the request may see them.
     let create = |to: &Path| {
-        let to_text = to.to_string_lossy();
-        crate::file_access::check_write(&to_text).map_err(|e| {
-            let e = fileio::naming_in_error(EngineError::Other(e), &to_text);
+        crate::file_access::check_write(to).map_err(|e| {
+            let e = fileio::naming_in_error(EngineError::Other(e), &to.to_string_lossy());
             std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
         })?;
         fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
@@ -6400,10 +6399,7 @@ fn copy_into_folder(from: &str, bytes: &[u8], dir: &Path) -> Result<(String, boo
     // A name is looked up when it or the folder may be written or read. Reading is enough: the same file
     // there is used, which writes nothing.
     let may_look = |to: &Path| {
-        [dir, to]
-            .into_iter()
-            .map(Path::to_string_lossy)
-            .any(|path| crate::file_access::check_write_unguarded(&path).is_ok() || crate::file_access::check_read(&path).is_ok())
+        [dir, to].into_iter().any(|path| crate::file_access::check_write_unguarded(path).is_ok() || crate::file_access::check_read(path).is_ok())
     };
     match fileio::copy_new(source, dir, may_look, create, same) {
         Ok(Some(fileio::Placed::Copied(to))) => Ok((to.to_string_lossy().into_owned(), true)),
@@ -7822,7 +7818,7 @@ fn writable_folder(path: &str) -> Result<()> {
 fn write_numbered(dir: &str, name: &str, bytes: &[u8]) -> Result<String> {
     use std::io::Write as _;
     let create = |to: &Path| {
-        crate::file_access::check_write(&to.to_string_lossy()).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        crate::file_access::check_write(to).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
     };
     match fileio::copy_new(Path::new(name), Path::new(dir), |_| true, create, |_, _| false) {

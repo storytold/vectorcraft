@@ -10,9 +10,9 @@ use vectorcraft_plugins::import::{self, Mode};
 
 /// `path` checked for reading against the automation roots in force.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn may_read(path: &str) -> Result<()> {
+pub(crate) fn may_read(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Result<()> {
     #[cfg(test)]
-    touch(path);
+    touch(path.as_ref());
     crate::file_access::check_read(path).map_err(EngineError::Other)
 }
 
@@ -24,9 +24,9 @@ static TOUCHED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new()
 static RECORDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
-fn touch(path: &str) {
+fn touch(path: &std::path::Path) {
     if RECORDING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-        TOUCHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path.to_string());
+        TOUCHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path.to_string_lossy().into_owned());
     }
 }
 
@@ -346,7 +346,7 @@ pub(super) fn for_native_file(doc: &vectorcraft_doc::Document, include_linked: b
 
 /// `path` checked for writing against the automation roots in force.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn may_write(path: &str) -> Result<()> {
+pub(crate) fn may_write(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Other)
 }
 
@@ -1062,7 +1062,7 @@ fn write_checked(
             #[cfg(unix)]
             let checked = crate::file_access::check_write_real(opened);
             #[cfg(not(unix))]
-            let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
+            let checked = crate::file_access::check_write_unrecorded(opened);
             checked.map_err(std::io::Error::other)
         };
         vectorcraft_format::write_atomic_checked_with(path, fill, allowed, before_replace)
@@ -1127,7 +1127,7 @@ fn write_error(path: &str, error: std::io::Error) -> EngineError {
 /// Whether the limits in force allow `path` to be read ([`crate::file_access::check_read`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn readable(path: &std::path::Path) -> bool {
-    path.to_str().is_some_and(|path| crate::file_access::check_read(path).is_ok())
+    crate::file_access::check_read(path).is_ok()
 }
 
 /// `why` the file at `path` could not be opened, with the copies that a save cut short left of a file of
@@ -1259,7 +1259,7 @@ pub(super) fn write_save_file_noted(
         *metadata = copied.take().or(staged).map(|w| metadata_of_written(w, path));
     }
     written.map_err(|e| save_write_error(path, e))?;
-    let writable = |file: &std::path::Path| file.to_str().is_some_and(|file| crate::file_access::check_write_unrecorded(file).is_ok());
+    let writable = |file: &std::path::Path| crate::file_access::check_write_unrecorded(file).is_ok();
     vectorcraft_format::remove_unfinished(std::path::Path::new(path), readable, writable);
     Ok(())
 }
@@ -1351,7 +1351,7 @@ fn create_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::
             #[cfg(unix)]
             let checked = crate::file_access::check_write_real(opened);
             #[cfg(not(unix))]
-            let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
+            let checked = crate::file_access::check_write_unrecorded(opened);
             checked.map_err(std::io::Error::other)
         })
     };
@@ -1504,10 +1504,16 @@ pub(crate) fn file_created(_: &str) -> Option<u64> {
 /// that fails).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn absolute_path(path: &str) -> String {
-    if std::path::Path::new(path).is_absolute() {
-        return path.to_string();
+    absolute_path_of(std::path::Path::new(path)).to_string_lossy().into_owned()
+}
+
+/// [`absolute_path`] of a path that may not be valid text.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn absolute_path_of(path: &std::path::Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
     }
-    std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned())
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The file to open for `stored`, a path or `file:` URL stored in a document (a linked file, an
@@ -1654,6 +1660,11 @@ pub(crate) fn file_stamp(_: &str) -> Option<(u64, Option<u64>)> {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn absolute_path(path: &str) -> String {
     path.to_string()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn absolute_path_of(path: &std::path::Path) -> std::path::PathBuf {
+    path.to_path_buf()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1915,7 +1926,7 @@ mod tests {
         std::fs::remove_dir(out.join("x")).unwrap();
         std::os::unix::fs::symlink(&root, out.join("x")).unwrap();
         let roots = AutomationRoots::new(&[], &[root.as_path()]).unwrap();
-        assert!(confine(roots.as_ref(), || crate::file_access::check_write_unrecorded(&real.to_string_lossy())).is_ok(), "looked up, it passes");
+        assert!(confine(roots.as_ref(), || crate::file_access::check_write_unrecorded(&real)).is_ok(), "looked up, it passes");
         let checked = confine(roots.as_ref(), || crate::file_access::check_write_real(&real));
         assert!(checked.is_err_and(|e| e.contains("outside the write root")));
         let _ = std::fs::remove_dir_all(base);

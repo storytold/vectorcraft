@@ -248,17 +248,23 @@ impl AutomationRoots {
 
     /// May the file or folder at `path` be read (or written)? It must lie inside one of the roots
     /// of that kind. `Err` says why not.
-    pub fn check(&self, path: &str, access: Access) -> Result<(), String> {
+    pub fn check(&self, path: &(impl AsRef<Path> + ?Sized), access: Access) -> Result<(), String> {
         self.check_resolved(path, access).map(drop)
     }
 
     /// [`AutomationRoots::check`] → `path` with its links followed, as it was compared with the
     /// roots. Looked up again, `path` may lead to a place that was not checked.
-    pub fn check_resolved(&self, path: &str, access: Access) -> Result<PathBuf, String> {
+    pub fn check_resolved(&self, path: &(impl AsRef<Path> + ?Sized), access: Access) -> Result<PathBuf, String> {
+        self.resolve_inside(path.as_ref(), access)
+    }
+
+    /// [`AutomationRoots::check_resolved`] for a [`Path`].
+    fn resolve_inside(&self, path: &Path, access: Access) -> Result<PathBuf, String> {
         self.check_on()?;
         if self.any_file {
             // Asking the system about a device opens it.
-            if cfg!(windows) && elsewhere(path) == Some(Elsewhere::Device) {
+            if cfg!(windows) && elsewhere(&path.to_string_lossy()) == Some(Elsewhere::Device) {
+                let path = path.display();
                 return Err(format!("automation path rejected: reserved device names are not allowed: {path}"));
             }
             return resolve(path);
@@ -271,7 +277,7 @@ impl AutomationRoots {
         // Resolving a path on another computer connects to it, and resolving a device opens it: unless
         // a root is on the same network share, such a path is refused by its name before anything is
         // looked up.
-        if !cfg!(windows) || may_look_up(path, set) {
+        if !cfg!(windows) || may_look_up(&path.to_string_lossy(), set) {
             let resolved = resolve(path)?;
             if roots.iter().any(|r| inside(&resolved, &r.resolved)) {
                 return Ok(resolved);
@@ -286,11 +292,7 @@ impl AutomationRoots {
     pub fn check_real(&self, real: &Path, access: Access) -> Result<(), String> {
         self.check_on()?;
         let roots = &self.of(access).folders;
-        if self.any_file || roots.iter().any(|r| inside(real, &r.resolved)) {
-            Ok(())
-        } else {
-            Err(refused(roots, &real.display().to_string(), access))
-        }
+        if self.any_file || roots.iter().any(|r| inside(real, &r.resolved)) { Ok(()) } else { Err(refused(roots, real, access)) }
     }
 
     /// Where `path`, saved by an earlier caller, is with its links followed, when these roots allow
@@ -302,7 +304,7 @@ impl AutomationRoots {
         /// The links followed at most, as many as Linux follows.
         const MAX_LINKS: usize = 40;
         if self.any_file || !self.is_on() {
-            return path.to_str().and_then(|path| self.check_resolved(path, access).ok()).filter(|place| place.exists());
+            return self.check_resolved(path, access).ok().filter(|place| place.exists());
         }
         let mut path = std::path::absolute(path).ok()?;
         for _ in 0..=MAX_LINKS {
@@ -395,7 +397,8 @@ impl AutomationRoots {
 }
 
 /// Why `path` is refused `access` under `roots`, the roots of that kind.
-fn refused(roots: &[Root], path: &str, access: Access) -> String {
+fn refused(roots: &[Root], path: &Path, access: Access) -> String {
+    let path = path.display();
     // The messages are spelled out whole, as the translation catalogs match them.
     if roots.is_empty() {
         return match access {
@@ -724,12 +727,17 @@ impl ScriptGate {
     }
 
     /// May `path` be read (or written) through this gate?
-    pub fn check(&self, path: &str, access: Access) -> Result<(), String> {
+    pub fn check(&self, path: &(impl AsRef<Path> + ?Sized), access: Access) -> Result<(), String> {
+        self.check_path(path.as_ref(), access)
+    }
+
+    /// [`ScriptGate::check`] for a [`Path`].
+    fn check_path(&self, path: &Path, access: Access) -> Result<(), String> {
         if let Some(also) = &self.also {
-            also.check(path, access)?;
+            also.check_path(path, access)?;
         }
-        let real = if ScriptScope::refused_by_name(Path::new(path)) { None } else { resolve(path).ok() };
-        if real.is_some_and(|real| self.allows_real(&real, access)) { Ok(()) } else { Err(format!("Script file access denied: {path}")) }
+        let real = if ScriptScope::refused_by_name(path) { None } else { resolve(path).ok() };
+        if real.is_some_and(|real| self.allows_real(&real, access)) { Ok(()) } else { Err(format!("Script file access denied: {}", path.display())) }
     }
 
     /// [`ScriptGate::check`] for `real`, a path whose links have been followed already: it is
@@ -792,7 +800,7 @@ pub fn with_script_gate<T>(gate: ScriptGate, f: impl FnOnce() -> T) -> T {
 
 /// May `path` be read (or written) by the script command this thread runs? Always outside one,
 /// and for a read inside an [`unconfined`] the command entered.
-fn check_gate(path: &str, access: Access) -> Result<(), String> {
+fn check_gate(path: &Path, access: Access) -> Result<(), String> {
     if matches!(access, Access::Read) && GATE_READS_EXEMPT.with(std::cell::Cell::get) {
         return Ok(());
     }
@@ -814,10 +822,16 @@ pub fn current() -> Option<Arc<AutomationRoots>> {
 }
 
 /// May `path` be read here? Always, without roots in force and outside a script's command
-/// ([`with_script_gate`]).
-pub fn check_read(path: &str) -> Result<(), String> {
-    current().map_or(Ok(()), |r| r.check(path, Access::Read))?;
-    check_gate(path, Access::Read)
+/// ([`with_script_gate`]). Give a path as it is: the text of a name that is not valid Unicode names
+/// another file, and no check takes what [`Path::to_string_lossy`] gives.
+pub fn check_read(path: &(impl AsRef<Path> + ?Sized)) -> Result<(), String> {
+    check_here(path.as_ref(), Access::Read)
+}
+
+/// May `path` be read (or written) with the roots and the script gate in force on this thread?
+fn check_here(path: &Path, access: Access) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check(path, access))?;
+    check_gate(path, access)
 }
 
 /// [`check_read`] for `real`, the real path of a file opened already, as the system names the open
@@ -858,16 +872,21 @@ pub fn written_elsewhere(path: &str) -> bool {
 
 /// May `path` be written here? Always, without roots in force and outside a script's command
 /// ([`with_script_gate`]).
-pub fn check_write(path: &str) -> Result<(), String> {
+pub fn check_write(path: &(impl AsRef<Path> + ?Sized)) -> Result<(), String> {
     check_write_unrecorded(path)?;
+    record_write(path.as_ref());
+    Ok(())
+}
+
+/// Adds `path` to the paths recorded on this thread, when they are ([`start_recording_writes`]).
+fn record_write(path: &Path) {
     WRITES.with(|w| {
         if let Some(paths) = w.borrow_mut().as_mut()
             && !paths.iter().any(|(p, _)| p == path)
         {
-            paths.push((path.to_string(), stamp(path)));
+            paths.push((path.to_path_buf(), stamp(path)));
         }
     });
-    Ok(())
 }
 
 /// A check every write on this thread must pass as well, given the path as written or, at the
@@ -1111,29 +1130,29 @@ pub fn is_writing_again() -> bool {
 
 /// [`check_write`] without adding `path` to the files a script run reports as written, for a
 /// check made before anything is written.
-pub fn check_write_unrecorded(path: &str) -> Result<(), String> {
+pub fn check_write_unrecorded(path: &(impl AsRef<Path> + ?Sized)) -> Result<(), String> {
     check_write_unguarded(path)?;
-    check_write_guard(Path::new(path))
+    check_write_guard(path.as_ref())
 }
 
 /// [`check_write_unrecorded`] without the write guard in force ([`with_write_guard`]), for finding
 /// which names are taken. The write itself is still checked by the guard.
-pub fn check_write_unguarded(path: &str) -> Result<(), String> {
-    current().map_or(Ok(()), |r| r.check(path, Access::Write))?;
-    check_gate(path, Access::Write)?;
+pub fn check_write_unguarded(path: &(impl AsRef<Path> + ?Sized)) -> Result<(), String> {
+    check_here(path.as_ref(), Access::Write)?;
     check_name(path)
 }
 
 /// On Windows, an error when the system would write `path` somewhere else than its name says
 /// ([`changed_by_windows`]). Every write is checked: [`check_write`] calls this, and a writer that does
 /// not call that one calls this itself.
-pub fn check_name(path: &str) -> Result<(), String> {
+pub fn check_name(path: &(impl AsRef<Path> + ?Sized)) -> Result<(), String> {
     if !cfg!(windows) {
         return Ok(());
     }
+    let path = path.as_ref();
     let absolute = std::path::absolute(path).ok();
-    match changed_by_windows(path, absolute.as_deref().and_then(Path::to_str)) {
-        Some(why) => Err(format!("{path}: {why}")),
+    match changed_by_windows(&path.to_string_lossy(), absolute.as_deref().map(Path::to_string_lossy).as_deref()) {
+        Some(why) => Err(format!("{}: {why}", path.display())),
         None => Ok(()),
     }
 }
@@ -1158,14 +1177,14 @@ pub fn writes_checked() -> bool {
 /// A file's modification time and length; `None` when there is no file at `path`.
 type Stamp = Option<(Option<std::time::SystemTime>, u64)>;
 
-fn stamp(path: &str) -> Stamp {
+fn stamp(path: &Path) -> Stamp {
     std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|m| (m.modified().ok(), m.len()))
 }
 
 thread_local! {
     /// The paths [`check_write`] allowed on this thread while they are being recorded, each with
     /// its file's stamp at that moment.
-    static WRITES: std::cell::RefCell<Option<Vec<(String, Stamp)>>> = const { std::cell::RefCell::new(None) };
+    static WRITES: std::cell::RefCell<Option<Vec<(PathBuf, Stamp)>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Starts recording the paths [`check_write`] allows on this thread.
@@ -1175,24 +1194,30 @@ pub fn start_recording_writes() {
 
 /// Ends recording → the recorded paths whose file exists now: after a command that `succeeded`,
 /// all of them; after one that failed, those made or changed since they were allowed.
-pub fn finish_recording_writes(succeeded: bool) -> Vec<String> {
+pub fn finish_recording_writes(succeeded: bool) -> Vec<PathBuf> {
     let recorded = WRITES.with(|w| w.borrow_mut().take()).unwrap_or_default();
     recorded.into_iter().filter(|(path, before)| stamp(path).is_some_and(|now| succeeded || Some(now) != *before)).map(|(path, _)| path).collect()
 }
 
 /// `path` made absolute with its links followed; for a path that doesn't exist (yet), its nearest
 /// existing folder's links followed and the rest appended.
-pub fn resolve(path: &str) -> Result<PathBuf, String> {
-    if path.is_empty() {
+pub fn resolve(path: &(impl AsRef<Path> + ?Sized)) -> Result<PathBuf, String> {
+    resolve_path(path.as_ref())
+}
+
+/// [`resolve`] for a [`Path`].
+fn resolve_path(given: &Path) -> Result<PathBuf, String> {
+    if given.as_os_str().is_empty() {
         return Err("automation path rejected: path is empty".into());
     }
+    let path = given.display();
     // Checked as given: making `…\NUL` absolute gives the device path `\\.\NUL` on Windows.
     if cfg!(windows)
-        && let Some(why) = windows_name_refusal(path)
+        && let Some(why) = windows_name_refusal(&given.to_string_lossy())
     {
         return Err(format!("automation path rejected: {why}: {path}"));
     }
-    let absolute = std::path::absolute(path).map_err(|e| format!("automation path rejected: cannot resolve {path}: {e}"))?;
+    let absolute = std::path::absolute(given).map_err(|e| format!("automation path rejected: cannot resolve {path}: {e}"))?;
     note_lookup(&absolute);
     // The names below the nearest existing folder, last first.
     let mut missing: Vec<OsString> = vec![];
@@ -1556,7 +1581,7 @@ impl ScriptScope {
     /// → its real path and no bytes.
     pub fn read_unless(&self, path: &Path, max: usize, known: impl Fn(&Path) -> bool) -> Result<(PathBuf, Option<Vec<u8>>), ScriptRead> {
         use std::io::Read;
-        if self.is_empty() || Self::refused_by_name(path) || check_read(&path.to_string_lossy()).is_err() {
+        if self.is_empty() || Self::refused_by_name(path) || check_read(path).is_err() {
             return Err(ScriptRead::Refused);
         }
         let real = match std::fs::canonicalize(path) {
@@ -1619,7 +1644,7 @@ impl ScriptScope {
             return Err(ScriptRead::Refused);
         }
         probed();
-        if check_read(&path.to_string_lossy()).is_err() {
+        if check_read(path).is_err() {
             return Err(ScriptRead::Refused);
         }
         let real = match std::fs::canonicalize(path) {
@@ -1648,7 +1673,7 @@ impl ScriptScope {
             return Err(ScriptRead::Refused);
         }
         probed();
-        if check_write(&path.to_string_lossy()).is_err() {
+        if check_write(path).is_err() {
             return Err(ScriptRead::Refused);
         }
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return Err(ScriptRead::Refused) };
@@ -1683,7 +1708,7 @@ impl ScriptScope {
             Err(e) => return Err(ScriptRead::Failed(e.to_string())),
         };
         // The automation write roots take the place written as well as the path named.
-        if !self.allows(&real) || check_write(&crate::paths::plain(real.clone()).to_string_lossy()).is_err() {
+        if !self.allows(&real) || check_write(&crate::paths::plain(real.clone())).is_err() {
             return Err(ScriptRead::Refused);
         }
         Ok(real)
@@ -1742,7 +1767,7 @@ impl ScriptScope {
                 continue;
             }
             let Ok(target) = std::fs::canonicalize(entry.path()) else { continue };
-            if !self.allows(&target) || check_read(&entry.path().to_string_lossy()).is_err() {
+            if !self.allows(&target) || check_read(&entry.path()).is_err() {
                 continue;
             }
             if out.len() >= max {
@@ -2115,6 +2140,125 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// The file name `start`, a part that is not valid Unicode and `.svg`.
+    #[cfg(any(unix, windows))]
+    fn not_text(start: &str) -> OsString {
+        #[cfg(unix)]
+        let part: OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+        #[cfg(windows)]
+        let part: OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+        let mut name = OsString::from(start);
+        name.push(part);
+        name.push(".svg");
+        name
+    }
+
+    /// Makes two links in `dir` whose names are not valid text: one to `dir/a.svg`, which it writes, and
+    /// one to `outside/secret.svg`. `None` where no such links can be made: Windows needs Developer Mode
+    /// or elevation to make links, and macOS has file systems that take no such name.
+    #[cfg(any(unix, windows))]
+    fn links_not_text(base: &Path, dir: &str) -> Option<[PathBuf; 2]> {
+        let dir = base.join(dir);
+        std::fs::write(dir.join("a.svg"), "<svg/>").unwrap();
+        let links = [(dir.join("a.svg"), "inward"), (base.join("outside/secret.svg"), "outward")].map(|(target, start)| {
+            let link = dir.join(not_text(start));
+            #[cfg(unix)]
+            let made = std::os::unix::fs::symlink(target, &link);
+            #[cfg(windows)]
+            let made = std::os::windows::fs::symlink_file(target, &link);
+            match made {
+                Ok(()) => Some(link),
+                Err(_) if cfg!(any(windows, target_os = "macos")) => None,
+                Err(e) => panic!("{}: {e}", link.display()),
+            }
+        });
+        let [Some(inward), Some(outward)] = links else { return None };
+        Some([inward, outward])
+    }
+
+    /// The roots and the gate of a script follow a link whose name is not valid text: it is read and
+    /// written when the file that it leads to may be.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_link_whose_name_is_not_text_is_checked_by_where_it_leads() {
+        let (base, roots) = folders("link-not-text");
+        let (Some([read_in, read_out]), Some([write_in, write_out])) = (links_not_text(&base, "in"), links_not_text(&base, "out")) else {
+            eprintln!("skipped: no links with such names can be made here");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        };
+        let gate = ScriptGate {
+            read: ScriptScope::of_folder(&base.join("in")),
+            write: ScriptScope::of_folder(&base.join("out")),
+            documents: vec![],
+            held: vec![],
+            linked: LinkedFiles::default(),
+            also: None,
+        };
+        let reads = |path: &Path| [confine(Some(&roots), || check_read(path)), gate.check(path, Access::Read)];
+        let writes = |path: &Path| {
+            let [checked, unrecorded, unguarded] =
+                confine(Some(&roots), || [check_write(path), check_write_unrecorded(path), check_write_unguarded(path)]);
+            [checked, unrecorded, unguarded, gate.check(path, Access::Write)]
+        };
+        assert_eq!(reads(&read_in), [Ok(()), Ok(())]);
+        assert_eq!(writes(&write_in), [Ok(()), Ok(()), Ok(()), Ok(())]);
+        assert_eq!(reads(&read_out).map(|checked| checked.is_err()), [true; 2], "read outside the folder");
+        assert_eq!(writes(&write_out).map(|checked| checked.is_err()), [true; 4], "written outside the folder");
+        // The place that a path leads to keeps the names as they are.
+        let (kept, secret) = (base.join("out").join(not_text("new")), base.join("outside/secret.svg"));
+        assert_eq!(resolve(&kept), Ok(std::fs::canonicalize(base.join("out")).unwrap().join(not_text("new"))));
+        assert_eq!(resolve(&read_out), Ok(std::fs::canonicalize(secret).unwrap()));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A script whose own folders hold more than the roots gets nothing outside the roots through a link
+    /// whose name is not valid text, and a list of the folder leaves that link out.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn the_roots_hold_for_a_script_that_follows_a_link_whose_name_is_not_text() {
+        let (base, roots) = folders("scope-not-text");
+        let Some([inward, outward]) = links_not_text(&crate::paths::real_path(&base).unwrap(), "in") else {
+            eprintln!("skipped: no links with such names can be made here");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        };
+        let scope = ScriptScope::of_folder(&base);
+        let place = std::fs::canonicalize(base.join("in/a.svg")).unwrap();
+        let (read, located, listed) = confine(Some(&roots), || {
+            let listed = scope.list(inward.parent().unwrap(), 8, |_| true);
+            ([&inward, &outward].map(|link| scope.read(link, 64)), [&inward, &outward].map(|link| scope.locate(link)), listed)
+        });
+        assert_eq!(read, [Ok((place.clone(), b"<svg/>".to_vec())), Err(ScriptRead::Refused)]);
+        assert_eq!(located, [Ok(place), Err(ScriptRead::Refused)]);
+        let names = ["a.svg", "inward\u{fffd}.svg", "sub"].map(|name| (name.to_string(), name == "sub"));
+        assert_eq!(listed, Ok(names.to_vec()));
+        // Without the roots the script's own folders hold both files.
+        assert_eq!(scope.locate(&outward), Ok(std::fs::canonicalize(base.join("outside/secret.svg")).unwrap()));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A file that was written under a name that is not valid text is reported by its path.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_recorded_write_keeps_a_name_that_is_not_text() {
+        let (base, _) = folders("recorded-not-text");
+        let path = base.join("out").join(not_text("new"));
+        start_recording_writes();
+        let allowed = check_write(&path);
+        let written = std::fs::write(&path, "<svg/>");
+        let recorded = finish_recording_writes(true);
+        assert_eq!(allowed, Ok(()));
+        if cfg!(target_os = "macos") && written.is_err() {
+            eprintln!("skipped: no file with such a name can be made here");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
+        written.unwrap();
+        assert_eq!(recorded, [path]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[test]
     fn a_script_gate_does_not_write_over_a_read_only_file() {
         let (base, _) = folders("gate-read-only");
@@ -2373,7 +2517,7 @@ mod tests {
     #[test]
     fn a_write_to_a_name_that_windows_would_change_is_refused_there() {
         let folder = std::env::temp_dir();
-        let checked = |name: &str| check_write(&folder.join(name).to_string_lossy()).is_ok();
+        let checked = |name: &str| check_write(&folder.join(name)).is_ok();
         assert_eq!(["bad:name.svg", "a.svg.", "a.svg ", "nul", "art./a.svg"].map(checked), [!cfg!(windows); 5]);
         assert!(checked("a.svg"));
     }

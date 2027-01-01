@@ -140,9 +140,9 @@ fn save_numbered(
 /// when the path or its parent folder can be written. If neither can be written, the name counts as
 /// free without looking up the entry.
 fn is_taken(path: &str) -> bool {
-    let may_write = |path: &str| crate::file_access::check_write_unguarded(path).is_ok();
+    let may_write = |path: &std::path::Path| crate::file_access::check_write_unguarded(path).is_ok();
     let at = std::path::Path::new(path);
-    (may_write(path) || at.parent().is_some_and(|folder| may_write(&folder.to_string_lossy()))) && std::fs::symlink_metadata(at).is_ok()
+    (may_write(at) || at.parent().is_some_and(may_write)) && std::fs::symlink_metadata(at).is_ok()
 }
 
 fn save_timestamped_copy(s: &mut Session, p: &Value) -> Result<Value> {

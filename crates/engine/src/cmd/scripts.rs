@@ -648,7 +648,7 @@ fn startup_run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let folder = root.to_string_lossy().into_owned();
     // The folder is the app's: a refusal names it as the request may see it.
-    crate::file_access::check_read(&folder).map_err(|e| super::fileio::naming_in_error(EngineError::Other(e), &folder))?;
+    crate::file_access::check_read(&root).map_err(|e| super::fileio::naming_in_error(EngineError::Other(e), &folder))?;
     let listing = script::startup::list(&root, s.script_listing_clock);
     let name_of = |path: &std::path::Path| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (disabled, scripts): (Vec<_>, Vec<_>) =
@@ -714,7 +714,7 @@ fn list_installed(s: &mut Session, _: &Value) -> Result<Value> {
     };
     let folder = root.to_string_lossy();
     // The Scripts folder is the app's: a refusal names it as the request may see it.
-    crate::file_access::check_read(&folder).map_err(|e| super::fileio::naming_in_error(EngineError::Other(e), &folder))?;
+    crate::file_access::check_read(root).map_err(|e| super::fileio::naming_in_error(EngineError::Other(e), &folder))?;
     let listing = script::folder::list(root, s.script_listing_clock);
     let scripts: Vec<Value> = listing
         .scripts()
@@ -795,7 +795,7 @@ impl Folder {
 impl Loader for Folder {
     fn load(&mut self, path: &str, max: usize) -> Loaded {
         let file = self.dir.join(path);
-        if crate::file_access::check_read(&file.to_string_lossy()).is_err() {
+        if crate::file_access::check_read(&file).is_err() {
             return Loaded::Refused;
         }
         // A link that leads out of the script's folder isn't followed.

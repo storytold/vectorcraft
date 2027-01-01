@@ -3,6 +3,7 @@ pub(crate) use vectorcraft_ui_dialogs::io::export::{PictureExport, file_url};
 
 use craft::platform::watch::content_digest;
 use sha2::Digest as _;
+use vectorcraft_doc::placed_document::{OutputReads, ReadForOutput};
 use vectorcraft_engine::cmd::MeshExport;
 use vectorcraft_engine::cmd::documentfonts::DocumentFonts;
 use vectorcraft_engine::cmd::fileio::ScreenExport;
@@ -124,7 +125,8 @@ fn export_with_crop(
     let trim_inner_lobes = trims_inner_lobes();
     let type_edges = app.session.prefs.warn_type_over_artboard_edge;
     // A tool that waits for its next click keeps the open document from being laid out in the fonts now.
-    let (expanded, doc, crop_lobe_fallback, own_title, uid, links, document_fonts) = app.session.with_layout_now(|session| {
+    let (expanded, doc, crop_lobe_fallback, own_title, uid, links, read, document_fonts) = app.session.with_layout_now(|session| {
+        let _output = OutputReads::begin();
         let st = session.active().ok_or("no document")?;
         if f.id == "eps" {
             fileio::eps::check_editable_scope(&st.doc, &params).map_err(|e| e.to_string())?;
@@ -151,7 +153,8 @@ fn export_with_crop(
             std::borrow::Cow::Borrowed(_) => None,
             std::borrow::Cow::Owned(options) => Some(options),
         };
-        Ok::<_, String>((expanded, doc, crop_lobe_fallback, own_title, st.uid, LinkPaths::of(st), st.document_fonts()))
+        let read = ReadForOutput::so_far();
+        Ok::<_, String>((expanded, doc, crop_lobe_fallback, own_title, st.uid, LinkPaths::of(st), read, st.document_fonts()))
     })?;
     let made_at = retry.unwrap_or_else(|| WriteSnapshot::capture(app));
     let export = Export {
@@ -161,6 +164,7 @@ fn export_with_crop(
         expanded,
         doc,
         links,
+        read,
         trim_inner_lobes,
         type_edges,
         crop_lobe_fallback,
@@ -203,6 +207,8 @@ struct Export {
     doc: Arc<vectorcraft_doc::Document>,
     /// Where the document's links are looked for from.
     links: LinkPaths,
+    /// The linked files as they were read to measure the selection.
+    read: ReadForOutput,
     document_fonts: Option<Arc<vectorcraft_engine::cmd::documentfonts::DocumentFonts>>,
     /// The stroke trimming setting when the export's document was captured.
     trim_inner_lobes: bool,
@@ -249,6 +255,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         expanded,
         doc,
         links,
+        read,
         trim_inner_lobes,
         type_edges,
         crop_lobe_fallback,
@@ -339,6 +346,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     // A native export writes one file: nothing to encode before its step is known to fit.
     let encoded = if selection && made_at.is_recording(app) && !is_web(app) && stream.is_none() {
         own_file = own_file.reaching_beside([path.as_str()]);
+        let _output = OutputReads::go_on(&read);
         Some(progress::scope(&reporting, || encode(&doc, &params)).map_err(|e| e.to_string())?)
     } else {
         None
@@ -347,6 +355,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let export_as_scope = app.export_as_scope;
     let work = move |write: Writer| {
         let _document_fonts = document_fonts;
+        let _output = OutputReads::go_on(&read);
         // The writes before this one have ended. A native file is the only one of its export.
         let own_file = own_file.reaching(&path);
         let own_file = if stream.is_some() { own_file } else { own_file.reaching_beside([path.as_str()]) };
@@ -2652,6 +2661,46 @@ mod tests {
         })
         .unwrap();
         assert_eq!(reply["warnings"], json!([STROKE_OUTLINE_LOBES]));
+    }
+
+    /// A selection is written with the linked files as they were read to measure it, also when a file is
+    /// removed before the writer runs.
+    #[test]
+    fn a_selection_is_written_with_the_linked_files_it_was_measured_with() {
+        let dir = vectorcraft_testkit::TempDir::new("measured-selection");
+        let linked = dir.join("linked.vectorcraft");
+        let mut file = vectorcraft_engine::Session::new();
+        file.execute("file.new", &json!({"width": 60, "height": 60})).unwrap();
+        file.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+        let bytes = vectorcraft_format::save_file(&file.active().unwrap().doc);
+        std::fs::write(&linked, &bytes).unwrap();
+
+        let written = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = written.clone();
+        let write = move |_: &str, bytes: &[u8]| {
+            *log.borrow_mut() = bytes.to_vec();
+            Ok(())
+        };
+        let services = crate::Services { write: Some(Box::new(write)), ..Default::default() };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("file.place", json!({"path": linked.to_string_lossy(), "at": [200, 150]})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        // The document has the preview of the file alone, as one that was opened does.
+        for blob in Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).images.values_mut() {
+            blob.bytes = blob.proxy.clone().unwrap();
+        }
+
+        let params = json!({"exportSelection": true, "includeLinked": true});
+        export_with_crop(&mut app, Some("vectorcraft"), Some("/out/sel.vectorcraft".into()), &params, |st, cmd, format| {
+            let selected = fileio::selection_doc(st, cmd, format);
+            std::fs::remove_file(&linked).unwrap();
+            selected
+        })
+        .unwrap();
+        let saved = vectorcraft_format::load(&written.borrow()).unwrap();
+        let held: Vec<bool> = saved.images.values().map(|blob| *blob.bytes == bytes).collect();
+        assert_eq!(held, [true], "the written file holds the linked one");
     }
 
     #[test]

@@ -946,7 +946,7 @@ pub const MAX_DEPTH: usize = 8;
 
 /// Reads `p`'s file again (`None`: not found, or changed since it was read). The engine registers
 /// one with [`set_file_reader`].
-pub type FileReader = fn(&PlacedDocument) -> Option<Vec<u8>>;
+pub type FileReader = fn(&PlacedDocument) -> Option<Arc<Vec<u8>>>;
 
 static FILE_READER: OnceLock<FileReader> = OnceLock::new();
 
@@ -1159,7 +1159,7 @@ pub fn full_bytes(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> 
     if failed_for_output(p) {
         return None;
     }
-    let Some(b) = FILE_READER.get()?(p).map(Arc::new) else {
+    let Some(b) = FILE_READER.get()?(p) else {
         // A path that this caller may not read tells nothing of the file.
         if may_read(&p.link.path) && !crate::cancel::is_cancelled() {
             note_unreadable(&p.key, &p.link.path);
@@ -1204,21 +1204,72 @@ fn file_try(p: &PlacedDocument) -> FileTry {
 struct OutputTries {
     /// [`output_reads`].
     number: u64,
+    read: ReadForOutput,
+}
+
+/// A linked file as it was read.
+#[derive(Clone)]
+pub struct LinkedFile {
+    pub bytes: Arc<Vec<u8>>,
+    /// The fingerprint of the bytes.
+    pub hash: String,
+    /// The modification time that a link to the file keeps ([`crate::LinkInfo::modified`]).
+    pub modified: Option<u64>,
+}
+
+/// What was read for an output, and what could not be read for it ([`OutputReads`]).
+#[derive(Clone, Default)]
+pub struct ReadForOutput {
     /// The files that could not be read again for it, up to [`MAX_UNREADABLE`].
     failed: HashSet<FileTry>,
     /// [`path_failed_for_output`], up to [`MAX_UNREADABLE`].
     paths: HashMap<String, u64>,
     /// [`path_hash_for_output`], up to [`MAX_UNREADABLE`].
     hashes: HashMap<String, (u64, String)>,
+    /// [`file_read_for_output`], up to [`MAX_UNREADABLE`] files that take [`KEPT_BYTES`] together.
+    files: HashMap<String, LinkedFile>,
+    /// The addresses of the buffers of `files`: one that several paths share counts once.
+    buffers: HashSet<usize>,
+    /// The size of the buffers.
+    bytes: usize,
+}
+
+impl ReadForOutput {
+    /// What was read so far for the output being made on this thread, for the part of it that is made
+    /// later or on another thread ([`OutputReads::go_on`]).
+    pub fn so_far() -> Self {
+        OUTPUT.with_borrow(|output| output.as_ref().map(|output| output.read.clone())).unwrap_or_default()
+    }
+
+    /// Whether the file at `path` is not kept yet and there is a place for it.
+    fn has_place_for(&self, path: &str) -> bool {
+        self.files.len() < MAX_UNREADABLE && !self.files.contains_key(path)
+    }
+
+    /// Keeps `file`, which was read at `path`, when the files then take at most `most` bytes.
+    fn keep(&mut self, most: usize, path: &str, file: LinkedFile) {
+        if !self.has_place_for(path) {
+            return;
+        }
+        let buffer = Arc::as_ptr(&file.bytes) as usize;
+        let added = if self.buffers.contains(&buffer) { 0 } else { file.bytes.len() };
+        let bytes = self.bytes.saturating_add(added);
+        if bytes <= most {
+            self.bytes = bytes;
+            self.buffers.insert(buffer);
+            self.files.insert(path.to_owned(), file);
+        }
+    }
 }
 
 thread_local! {
     static OUTPUT: RefCell<Option<OutputTries>> = const { RefCell::new(None) };
 }
 
-/// While alive, what this thread draws and writes is one output: a placed file that could not be read
-/// again for it is not tried again ([`full_bytes`]). One made while another is alive belongs to the
-/// output of that one.
+/// While alive, what this thread measures, draws and writes is one output: a placed file that could not
+/// be read again for it is not tried again ([`full_bytes`]), and a linked file that was read for it stays
+/// as it was read ([`file_read_for_output`]). One made while another is alive belongs to the output of
+/// that one.
 #[must_use]
 pub struct OutputReads {
     outermost: bool,
@@ -1227,15 +1278,20 @@ pub struct OutputReads {
 
 impl OutputReads {
     pub fn begin() -> Self {
+        Self::with(ReadForOutput::default)
+    }
+
+    /// [`Self::begin`] for the rest of an output whose first part `read` its files before, such as the
+    /// writing of a page that another thread measured.
+    pub fn go_on(read: &ReadForOutput) -> Self {
+        Self::with(|| read.clone())
+    }
+
+    fn with(read: impl FnOnce() -> ReadForOutput) -> Self {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let outermost = OUTPUT.with_borrow_mut(|output| {
             let outermost = output.is_none();
-            output.get_or_insert_with(|| OutputTries {
-                number: LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                failed: HashSet::new(),
-                paths: HashMap::new(),
-                hashes: HashMap::new(),
-            });
+            output.get_or_insert_with(|| OutputTries { number: LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed), read: read() });
             outermost
         });
         Self { outermost, _here: PhantomData }
@@ -1285,16 +1341,19 @@ pub fn skips_known_files() -> bool {
 
 /// Whether `p`'s file could not be read again for the output being made on this thread.
 fn failed_for_output(p: &PlacedDocument) -> bool {
-    OUTPUT.with_borrow(|output| output.as_ref().is_some_and(|output| !output.failed.is_empty() && output.failed.contains(&file_try(p))))
+    OUTPUT.with_borrow(|output| {
+        let read = output.as_ref().map(|output| &output.read);
+        read.is_some_and(|read| !read.failed.is_empty() && read.failed.contains(&file_try(p)))
+    })
 }
 
 /// Note that `p`'s file could not be read again for the output being made on this thread.
 fn note_failed_for_output(p: &PlacedDocument) {
     OUTPUT.with_borrow_mut(|output| {
         if let Some(output) = output
-            && output.failed.len() < MAX_UNREADABLE
+            && output.read.failed.len() < MAX_UNREADABLE
         {
-            output.failed.insert(file_try(p));
+            output.read.failed.insert(file_try(p));
         }
     });
 }
@@ -1302,7 +1361,7 @@ fn note_failed_for_output(p: &PlacedDocument) {
 /// The size limit that [`note_path_failed_for_output`] was given for `path`, when nothing could be read
 /// there for the output being made on this thread ([`OutputReads`]).
 pub fn path_failed_for_output(path: &str) -> Option<u64> {
-    OUTPUT.with_borrow(|output| output.as_ref()?.paths.get(path).copied())
+    OUTPUT.with_borrow(|output| output.as_ref()?.read.paths.get(path).copied())
 }
 
 /// Note that no file of up to `most` bytes could be read at `path` for the output being made on this
@@ -1310,9 +1369,9 @@ pub fn path_failed_for_output(path: &str) -> Option<u64> {
 pub fn note_path_failed_for_output(path: &str, most: u64) {
     OUTPUT.with_borrow_mut(|output| {
         if let Some(output) = output
-            && output.paths.len() < MAX_UNREADABLE
+            && output.read.paths.len() < MAX_UNREADABLE
         {
-            output.paths.insert(path.to_owned(), most);
+            output.read.paths.insert(path.to_owned(), most);
         }
     });
 }
@@ -1320,7 +1379,7 @@ pub fn note_path_failed_for_output(path: &str, most: u64) {
 /// The size and the fingerprint that [`note_path_hash_for_output`] was given for `path`, when the file
 /// there was read for the output being made on this thread ([`OutputReads`]).
 pub fn path_hash_for_output(path: &str) -> Option<(u64, String)> {
-    OUTPUT.with_borrow(|output| output.as_ref()?.hashes.get(path).cloned())
+    OUTPUT.with_borrow(|output| output.as_ref()?.read.hashes.get(path).cloned())
 }
 
 /// Note that the file read at `path` for the output being made on this thread has `size` bytes and the
@@ -1328,9 +1387,32 @@ pub fn path_hash_for_output(path: &str) -> Option<(u64, String)> {
 pub fn note_path_hash_for_output(path: &str, size: u64, hash: impl FnOnce() -> String) {
     OUTPUT.with_borrow_mut(|output| {
         if let Some(output) = output
-            && output.hashes.len() < MAX_UNREADABLE
+            && output.read.hashes.len() < MAX_UNREADABLE
         {
-            output.hashes.insert(path.to_owned(), (size, hash()));
+            output.read.hashes.insert(path.to_owned(), (size, hash()));
+        }
+    });
+}
+
+/// The linked file at `path` as [`keep_file_for_output`] was given it for the output being made on this
+/// thread ([`OutputReads`]), when this thread may read it.
+pub fn file_read_for_output(path: &str) -> Option<LinkedFile> {
+    let file = OUTPUT.with_borrow(|output| output.as_ref()?.read.files.get(path).cloned())?;
+    may_read(path).then_some(file)
+}
+
+/// Keeps the linked file at `path` as `file` gives it for the output being made on this thread: a page that
+/// was measured with the file is drawn with the same bytes, also when the file is changed or removed in
+/// between. `file` runs only for an output that does not keep the file yet. Past [`KEPT_BYTES`], the file is
+/// read again for each use.
+pub fn keep_file_for_output(path: &str, file: impl FnOnce() -> LinkedFile) {
+    if !OUTPUT.with_borrow(|output| output.as_ref().is_some_and(|output| output.read.has_place_for(path))) {
+        return;
+    }
+    let file = file();
+    OUTPUT.with_borrow_mut(|output| {
+        if let Some(output) = output {
+            output.read.keep(KEPT_BYTES, path, file);
         }
     });
 }
@@ -6407,7 +6489,7 @@ pub(crate) mod tests {
 
     /// Reads the files of the tests below again by their key, and no other. Reading `scan-inner` drops
     /// the full bytes of `scan-outer`, as the size limit of the files kept read does.
-    fn read_scan_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+    fn read_scan_files_again(p: &PlacedDocument) -> Option<Arc<Vec<u8>>> {
         SCAN_TRIES.lock().unwrap_or_else(PoisonError::into_inner).push(p.key.clone());
         match p.key.as_str() {
             "scan-inner" => full().retain(|(key, _, _)| key != "scan-outer"),
@@ -6415,7 +6497,7 @@ pub(crate) mod tests {
             "scan-returns" if SCAN_RETURNED.load(std::sync::atomic::Ordering::SeqCst) => {}
             _ => return None,
         }
-        Some(p.key.as_bytes().to_vec())
+        Some(Arc::new(p.key.as_bytes().to_vec()))
     }
 
     /// Whether `scan-returns` can be read ([`read_scan_files_again`]).
@@ -6512,6 +6594,52 @@ pub(crate) mod tests {
         assert_eq!(output_reads(), None);
         assert_eq!([read(), read()], [None, None]);
         assert_eq!(scan_tries(key), 4, "each try outside an output reads the file");
+    }
+
+    /// A linked file stays as it was first read for its output, also where another thread goes on with the
+    /// output, but not for a caller that may not read it. The next output reads it again.
+    #[test]
+    fn a_linked_file_stays_as_it_was_read_for_one_output() {
+        refuse_guarded();
+        let keep = |path: &str, bytes: &str, modified: u64| {
+            keep_file_for_output(path, || LinkedFile { bytes: Arc::new(bytes.into()), hash: format!("hash of {bytes}"), modified: Some(modified) });
+        };
+        let read = |path: &str| file_read_for_output(path).map(|file| (file.bytes.to_vec(), file.hash, file.modified));
+        let first = Some((b"first".to_vec(), "hash of first".to_owned(), Some(1)));
+
+        keep("/kept/a", "before", 0);
+        assert_eq!(read("/kept/a"), None, "no output is being made");
+        let so_far = {
+            let _output = OutputReads::begin();
+            for (bytes, modified) in [("first", 1), ("later", 2)] {
+                keep("/kept/a", bytes, modified);
+                keep("/guarded/b", bytes, modified);
+            }
+            note_path_failed_for_output("/kept/c", 7);
+            assert_eq!([read("/kept/a"), read("/guarded/b"), read("/kept/c")], [first.clone(), None, None]);
+            ReadForOutput::so_far()
+        };
+        assert_eq!(read("/kept/a"), None, "the output has ended");
+        let there = || {
+            let _output = OutputReads::go_on(&so_far);
+            (read("/kept/a"), path_failed_for_output("/kept/c"))
+        };
+        assert_eq!(std::thread::scope(|threads| threads.spawn(there).join()).unwrap(), (first, Some(7)));
+    }
+
+    /// The files kept for an output take at most the bytes given for them. Paths whose files share one
+    /// buffer count it once.
+    #[test]
+    fn the_files_kept_for_an_output_are_limited() {
+        let file = |size: usize| LinkedFile { bytes: Arc::new(vec![0; size]), hash: String::new(), modified: None };
+        let shared = file(4);
+        let mut kept = ReadForOutput::default();
+        for (path, file) in [("a", shared.clone()), ("b", file(7)), ("c", shared), ("d", file(6)), ("e", file(1))] {
+            kept.keep(10, path, file);
+        }
+        let mut paths: Vec<&str> = kept.files.keys().map(String::as_str).collect();
+        paths.sort_unstable();
+        assert_eq!((paths, kept.bytes), (vec!["a", "c", "d"], 10));
     }
 
     /// Run `work` on another thread while this one holds the turn to read file `key`, until `work` waits

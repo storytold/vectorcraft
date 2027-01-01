@@ -1673,8 +1673,7 @@ mod source_identity_tests {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
         app.place.asked = Some((7, roots("cursor")));
         // Whether the cursor's folder and the caller's folder may be read in the scope for `p`.
-        let reads =
-            |p: &Value| asked_scope(&app, p).run(|| ["cursor", "caller"].map(|folder| check_read(&dir.join(folder).to_string_lossy()).is_ok()));
+        let reads = |p: &Value| asked_scope(&app, p).run(|| ["cursor", "caller"].map(|folder| check_read(&dir.join(folder)).is_ok()));
         assert_eq!(reads(&json!({ASKED: 7})), [true, false]);
         assert_eq!(reads(&json!({ASKED: 8})), [true, true]);
         assert_eq!(reads(&json!({})), [true, true]);
