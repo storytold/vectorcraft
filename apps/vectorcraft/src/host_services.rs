@@ -912,6 +912,7 @@ fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     if fileio::expects_new(path) {
         return fileio::write_file_with(path, &mut |f| f.write_all(bytes)).map_err(|e| e.to_string());
     }
+    vectorcraft_engine::file_access::check_name(path)?;
     fileio::write_atomic(std::path::Path::new(path), bytes).map_err(|e| e.to_string())
 }
 

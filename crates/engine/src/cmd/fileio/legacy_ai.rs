@@ -312,7 +312,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         let art = || Cow::Owned(with_plain_templates(expanded.as_ref().unwrap_or(&d).clone()));
         let kept = crate::cmd::fonts::KeptType { written: &out.written_type, art: &art, sources: &sources };
         fonts.extend(written_fonts(source.clone(), hidden, &omitted, (!outline_text).then_some(&kept)));
-        incomplete = incomplete || board_left_out.left_incomplete() && writes_incomplete_effect(&source, hidden, &omitted);
+        // Expanding makes the brushed strokes the art of their brushes, whose effects only `d` has.
+        incomplete =
+            incomplete || board_left_out.left_incomplete() && [&source, &d].into_iter().any(|art| writes_incomplete_effect(art, hidden, &omitted));
         uncut = written_strokes_warning(source, hidden, uncut_before).or(uncut);
     }
     if !incomplete {
