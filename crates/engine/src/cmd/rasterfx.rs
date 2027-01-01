@@ -299,6 +299,12 @@ pub(crate) fn uncut_strokes_warning(before: u64) -> Option<&'static str> {
     (uncut_strokes() != before).then_some(UNCUT_STROKES_WARNING)
 }
 
+/// Reports a brush cut if a piece was refused at the stroke limit since the count
+/// ([`vectorcraft_brush::strokes_cut`]) was `before`.
+pub(crate) fn cut_brush_warning(before: u64) -> Option<&'static str> {
+    (vectorcraft_brush::strokes_cut() != before).then_some(vectorcraft_brush::STROKE_CUT)
+}
+
 /// The note for an eligible Rasterize image drawn at the surrounding drawing's resolution.
 pub(crate) const RASTERIZE_BAND_FALLBACK: &str =
     "a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it";
@@ -451,8 +457,10 @@ pub(crate) fn with_opened_clip_warning<R>(measure: impl FnOnce() -> R) -> (R, Op
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
 /// Rasterize image made at the surrounding drawing's resolution, then contour gradients drawn with
-/// their first stop or at a lower resolution, then white strokes left in halftone dots.
+/// their first stop or at a lower resolution, then white strokes left in halftone dots, then brush
+/// strokes cut at their limit.
 pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
+    let cut_before = vectorcraft_brush::strokes_cut();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = contour_counts();
@@ -462,7 +470,8 @@ pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str
         .into_iter()
         .chain(rasterize_band_warning(band_fallbacks))
         .chain(contour_warnings(contours))
-        .chain(uncut_strokes_warning(uncut_before));
+        .chain(uncut_strokes_warning(uncut_before))
+        .chain(cut_brush_warning(cut_before));
     (drawn, warnings.collect())
 }
 
@@ -4138,13 +4147,23 @@ pub(super) fn export_pdf_noting(
     let _layouts = vectorcraft_text::OutputLayouts::begin();
     // Flattening and the writer both mount the placed files.
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
-    let _written = WrittenHidden::enter(pdf_hidden_artwork(doc, opts)?);
+    let hidden = pdf_hidden_artwork(doc, opts)?;
+    let _written = WrittenHidden::enter(hidden);
     let left_out = LeftOut::so_far();
-    let mut report = FlattenReport::new(Which::All, doc);
-    // The PDF writer decodes these temporary PNGs before compressing the PDF image streams.
-    report.stored.png = PngCompression::Fast;
-    report.shadow_cache = Some(ShadowCache::new());
-    let ((flat, lost), fallback) = effects::stroke::with_lobe_fallback(|| flatten_noting(doc, &mut report));
+    let new_report = |doc: &Document| {
+        let mut report = FlattenReport::new(Which::All, doc);
+        // The PDF writer decodes these temporary PNGs before compressing the PDF image streams.
+        report.stored.png = PngCompression::Fast;
+        report.shadow_cache = Some(ShadowCache::new());
+        report
+    };
+    let mut report = new_report(doc);
+    // The effects of all of the art are prepared. A brush stroke cut in them counts only when it is on the
+    // pages, which write the objects within 1 pt of their area. The writer counts what it cuts itself.
+    let shown: Vec<_> = vectorcraft_pdf::page_art_areas(doc, opts)?.into_iter().map(|area| area.inflate(1.0, 1.0)).collect();
+    let again = |art: &Document| flatten_noting(art, &mut new_report(art));
+    let prepare = || super::fileio::counting_cuts_over(doc, &shown, hidden, || flatten_noting(doc, &mut report), again);
+    let ((flat, lost), fallback) = effects::stroke::with_lobe_fallback(prepare);
     // Flattening stops early when cancelled, leaving a half-flattened copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
     let written = flat.as_ref().unwrap_or(doc);

@@ -419,9 +419,9 @@ fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
     if text.len() > MAX_FILE_BYTES {
         return Err(too_large(C));
     }
-    match str_param(p, "path") {
+    match super::text_or_null(p, "path", C)? {
         Some(path) => {
-            fileio::write_file(path, text.as_bytes())?;
+            fileio::write_data_file(s, path, text.as_bytes(), C)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),

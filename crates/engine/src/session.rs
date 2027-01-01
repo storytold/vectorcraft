@@ -13,6 +13,7 @@ use super::{EngineError, Result};
 pub(crate) mod closed;
 mod documents;
 mod edit;
+pub(crate) mod effect_watch;
 mod execute;
 mod plugin_art;
 mod undo;

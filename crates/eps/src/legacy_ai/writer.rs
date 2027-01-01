@@ -2090,7 +2090,8 @@ impl<'a> Writer<'a> {
 
     /// The art of the symbols that type `n` shows as inline graphics, where the type places it
     /// ([`vectorcraft_effects::inline_graphics_art`]). When a limit leaves some of it out, none of the
-    /// graphics of `n` are written, with a warning.
+    /// graphics of `n` are written, with a warning. The fills and strokes of the groups in them, such as
+    /// the steps of a blend, are written as paths ([`vectorcraft_effects::expand_painted`]).
     fn inline_graphics(&mut self, n: &Node) {
         if vectorcraft_effects::inline_symbols(n).next().is_none() {
             return;
@@ -2100,8 +2101,12 @@ impl<'a> Writer<'a> {
             return;
         };
         let locked = self.locked;
-        for mut art in graphics {
+        for graphic in graphics {
             self.warn(LIVE);
+            let (mut art, painted) = vectorcraft_effects::expand_painted(self.doc, || graphic);
+            if !painted {
+                self.warn(vectorcraft_effects::GROUP_PAINT_LEFT_OUT);
+            }
             if self.brush_overprints {
                 vectorcraft_brush::mark_brush_overprints(&mut art);
             }

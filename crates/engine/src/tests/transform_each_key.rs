@@ -316,6 +316,39 @@ fn a_recorded_turn_plays_about_the_key_object() {
     assert_box(&s, other, (360.0, 110.0), (40.0, 20.0));
 }
 
+/// A recorded turn about a point beside a horizontal line that is the key object plays at the same distance beside
+/// another key line, also with Use Preview Bounds on and with the matrix given where the canvas shows the objects.
+#[test]
+fn a_recorded_turn_beside_a_key_line_plays_at_the_same_distance() {
+    // A quarter turn about (10, 30), 20 pt below the first key line.
+    let turn = [0.0, 1.0, -1.0, 0.0, 40.0, 20.0];
+    for (preview_bounds, drawn) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = session();
+        s.prefs.use_preview_bounds = preview_bounds;
+        let line_pair = |s: &mut Session, x: f64, y: f64| {
+            let line = s.execute("shape.line", &json!({"x1": x, "y1": y + 10.0, "x2": x + 20.0, "y2": y + 10.0})).unwrap();
+            let key = NodeId(line["id"].as_u64().unwrap());
+            let other = rect(s, x + 40.0, y, 40.0, 20.0);
+            s.execute("select.set", &json!({"ids": [key.0, other.0]})).unwrap();
+            s.execute("select.key", &json!({"id": key.0})).unwrap();
+            (key, other)
+        };
+        let (key, other) = line_pair(&mut s, 0.0, 0.0);
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        s.execute("object.transform", &json!({"matrix": turn, "keyObjectEach": true, "drawn": drawn})).unwrap();
+        assert_box(&s, key, (30.0, 30.0), (0.0, 20.0));
+        assert_box(&s, other, (60.0, 10.0), (20.0, 40.0));
+        let live = s.execute("actionStudio.list", &json!({})).unwrap();
+        let nodes = live["actionStudio"]["nodes"].as_array().unwrap();
+        let step = nodes.iter().find(|n| n["command"] == "object.transform").unwrap()["id"].clone();
+        s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+        let (key, other) = line_pair(&mut s, 100.0, 50.0);
+        s.execute("actionStudio.play", &json!({"id": step})).unwrap();
+        assert_box(&s, key, (130.0, 80.0), (0.0, 20.0));
+        assert_box(&s, other, (160.0, 60.0), (20.0, 40.0));
+    }
+}
+
 /// A recorded Rotate drag follows the key object's center when the whole selection moves.
 #[test]
 fn a_recorded_rotate_drag_follows_the_moved_key_object() {

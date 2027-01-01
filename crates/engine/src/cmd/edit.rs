@@ -577,7 +577,7 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     });
     if let (Some(d), Some(pixels)) = (diff_path, diff) {
         let bytes = png::encode(&pixels, iw, ih, &png::PngOptions { ppi: None, interlaced: false }).map_err(EngineError::Other)?;
-        super::fileio::write_file(d, &bytes)?;
+        super::fileio::write_data_file(s, d, &bytes, C)?;
         out["diffPath"] = json!(d);
     }
     if !warnings.is_empty() {
@@ -1211,6 +1211,9 @@ fn new_document_from_state(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The copy's links keep their relative paths, which name places from the same file.
     let links_from = base.relative.map(str::to_string);
+    // A save may have given the source's own file another format since it was opened.
+    let is_own_file = st.path.as_deref().zip(links_from.as_deref()).is_some_and(|(own, from)| super::fileio::same_file(own, from));
+    let links_format = if is_own_file { Some(st.format) } else { st.links_format };
     doc.drop_edit_modes();
     if doc.pattern_edit.is_some() {
         super::patterncmds::finish_edit(&mut doc, &mut vectorcraft_doc::Selection::default())?;
@@ -1230,6 +1233,7 @@ fn new_document_from_state(s: &mut Session, p: &Value) -> Result<Value> {
     st.import_losses = import_losses;
     st.other_losses = other_losses;
     st.links_from = links_from;
+    st.links_format = links_format;
     st.opened_by = st.opened_by.take().or(opened_by);
     st.mark_unsaved();
     Ok(json!({ "index": i, "title": st.title() }))

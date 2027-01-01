@@ -5,6 +5,25 @@ use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, TextObject}
 use super::png::{PngOptions, encode, pixels_per_metre};
 use super::*;
 
+#[test]
+fn slice_measurement_restores_brush_cut_count() {
+    use vectorcraft_brush::{restore_strokes_cut, strokes_cut};
+
+    let doc = Document::new(100.0, 100.0);
+    let original = strokes_cut();
+    let before = original + 1;
+    restore_strokes_cut(before);
+    let rect = doc.artboards[0].rect;
+    let measured = measured_for_slices(&doc, |_| {
+        restore_strokes_cut(strokes_cut() + 1);
+        Some(rect)
+    });
+    let after = strokes_cut();
+    restore_strokes_cut(original);
+    assert_eq!(after, before);
+    assert_eq!(measured, Some(rect));
+}
+
 /// A chunk's data by type (first match).
 fn chunk_data<'a>(file: &'a [u8], ty: &[u8; 4]) -> Option<&'a [u8]> {
     let mut i = 8;

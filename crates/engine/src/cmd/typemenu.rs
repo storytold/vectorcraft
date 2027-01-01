@@ -2484,7 +2484,8 @@ impl Query {
 /// which drops empty runs and joins runs of one style. The paragraph styles and the ruby follow
 /// the edit, as `text.editRange` moves them, and so does the look of the characters that a
 /// paragraph break put in or taken out moves to another paragraph (`styles`: the document's type
-/// styles). The caller refreshes the bounds.
+/// styles). Text in place of an inline graphic is plain text, without the leading that made room for
+/// the art. The caller refreshes the bounds.
 pub(crate) fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &str, styles: &TypeStyles) {
     let mut base = 0;
     let run = t.runs.iter().position(|r| {
@@ -2496,6 +2497,10 @@ pub(crate) fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &
     });
     let (Some(run), Some(a), Some(b)) = (run, start.checked_sub(base), end.checked_sub(base)) else { return };
     if !t.runs.get(run).is_some_and(|r| a <= b && r.text.is_char_boundary(a) && r.text.is_char_boundary(b)) {
+        return;
+    }
+    if t.runs.get(run).is_some_and(|r| r.inline.is_some()) {
+        vectorcraft_text::edit::replace_plain(t, start, end, rep, styles);
         return;
     }
     let breaks = rep.contains('\n') || t.runs.get(run).and_then(|r| r.text.get(a..b)).is_some_and(|m| m.contains('\n'));

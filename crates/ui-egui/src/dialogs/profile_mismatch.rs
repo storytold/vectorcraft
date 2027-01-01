@@ -313,7 +313,8 @@ fn open_pending(app: &mut VectorcraftApp, pending: Box<PendingOpen>, scope: Scop
 /// Open `pending` under `scope` without reporting a failure. A file read off the UI thread with part
 /// of its read left ([`ReadFile::read_left`]), such as color policies that changed since they were
 /// applied, does that part on a job of its own ([`crate::opening::continue_read`]) → `{background:
-/// true, status}`. A template opens untitled and stays off the recent files.
+/// true, status}`. A template opens untitled and stays off the recent files. If the open would keep
+/// its file, it waits for a save to that file and brings the owning tab forward if there is one.
 fn open_now(app: &mut VectorcraftApp, pending: Box<PendingOpen>, scope: ScopeHandle) -> Result<Value, String> {
     let PendingOpen { file, path, read, then, .. } = *pending;
     if let OpenRead::Background { hidden } = read
@@ -323,6 +324,11 @@ fn open_now(app: &mut VectorcraftApp, pending: Box<PendingOpen>, scope: ScopeHan
     }
     scope.run(|| {
         let template = file.is_template();
+        if let Some(p) = path.as_deref().filter(|_| file.keeps_its_file())
+            && let Some(r) = crate::io::activate_saved_meanwhile(app, p)?
+        {
+            return Ok(r);
+        }
         let r = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;
         if template {
             crate::io::report_opened(app, &r);

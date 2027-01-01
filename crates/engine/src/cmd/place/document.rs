@@ -464,6 +464,54 @@ std::thread_local! {
     static DURING_LINKED_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
+/// Supplies a document with a small linked preview for output tests.
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_linked_preview<T>(test: impl FnOnce(&mut crate::Session) -> T) -> T {
+    use crate::tests_links::{Folder, RED, png, write};
+
+    let folder = Folder::new("brush-cut-output");
+    let path = folder.file("source.vectorcraft");
+    let bytes = vectorcraft_format::save_file(&Document::new(20.0, 20.0));
+    write(&path, &bytes);
+    let hash = hash_bytes(&bytes);
+    let key = key_for(&hash, 1, false, PageBox::Crop);
+    let placement = PlacedDocument {
+        link: LinkInfo { page: Some(1), hash: Some(hash), ..LinkInfo::new(path) },
+        key: key.clone(),
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: 20.0,
+        height: 20.0,
+        xf: Affine::translate((10.0, 10.0)),
+        placement: Default::default(),
+    };
+    let mut session = crate::Session::new();
+    session.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
+    let doc = Arc::make_mut(&mut session.doc_mut().unwrap().doc);
+    let mut blob = ImageBlob::png(png(1, 1, RED));
+    blob.proxy = Some(blob.bytes.clone());
+    doc.images.insert(key, blob);
+    let id = doc.alloc_id();
+    doc.insert(Some(doc.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placement)))).unwrap();
+    test(&mut session)
+}
+
+/// Records a brush cut during the encoder's next linked read.
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn count_brush_cut_on_link_read<T>(encode: impl FnOnce() -> T) -> T {
+    use vectorcraft_brush::{restore_strokes_cut, strokes_cut};
+
+    let before = strokes_cut();
+    DURING_LINKED_READ.set(Some(Box::new(|| restore_strokes_cut(strokes_cut() + 1))));
+    let out = encode();
+    let read = DURING_LINKED_READ.take().is_none();
+    restore_strokes_cut(before);
+    assert!(read, "output reads the linked preview's source");
+    out
+}
+
 /// `p`'s file read again, while it is the file it was read from (how the document model gets it
 /// when only the preview is stored, [`vectorcraft_doc::placed_document::set_file_reader`]).
 pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {

@@ -231,6 +231,23 @@ fn a_dialog_puts_the_setting_back() {
     assert_eq!(fields["selectInsideUnfilledShapes"], json!(own));
 }
 
+/// Guide Grid shows hidden guides itself, also when a held key showed them as it opened.
+#[test]
+fn guide_grid_shows_the_guides_after_the_release_and_hides_them_on_cancel() {
+    let (mut app, ctx) = app_with_f(&held_view("view.guides"));
+    app.ui.view.guides = false;
+    press_f(&mut app, &ctx);
+    assert!(app.ui.view.guides);
+    app.run("ui.menuDialog", json!({"command": crate::dialogs::guide_grid::CMD})).unwrap();
+    frame(&mut app, &ctx, vec![], true);
+    release_f(&mut app, &ctx);
+    assert!(app.ui.view.guides, "the release does not hide the preview");
+    let id = app.object_dialogs.guide_grid.as_ref().unwrap().id;
+    crate::testing::picks::cancel_dialog(&mut app, id);
+    frame(&mut app, &ctx, vec![], true);
+    assert!(!app.ui.view.guides);
+}
+
 /// A value set for good while the key is down stays after the release.
 #[test]
 fn a_setting_changed_while_its_key_is_down_keeps_the_change() {

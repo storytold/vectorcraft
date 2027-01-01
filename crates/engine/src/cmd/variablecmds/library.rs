@@ -6,7 +6,7 @@ use vectorcraft_doc::{GraphSpec, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES};
 
 use super::{
     BTreeMap, BTreeSet, DataSet, DataValue, Document, EngineError, MAX_GRAPH_CSV, MAX_NAME, NodeId, NodeKind, Result, Session, Value, Variable,
-    VariableKind, Variables, absolute_path, bad, json, named, read_file_head, str_param, variables_unlocked, write_file,
+    VariableKind, Variables, absolute_path, bad, json, named, read_file_head, str_param, variables_unlocked, write_data_file,
 };
 
 /// The namespace of a variable library's elements, the default namespace of its data sets' values,
@@ -1004,10 +1004,10 @@ pub(super) fn save_library(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(too_large());
     }
     let mut out = json!({"variables": all.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), "datasets": vars.datasets.len()});
-    match str_param(p, "path") {
+    match crate::cmd::text_or_null(p, "path", C)? {
         Some(path) => {
             let path = absolute_path(path);
-            write_file(&path, xml.as_bytes())?;
+            write_data_file(s, &path, xml.as_bytes(), C)?;
             out["path"] = json!(path);
         }
         None => out["xml"] = json!(xml),
