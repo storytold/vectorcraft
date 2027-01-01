@@ -463,8 +463,9 @@ fn ask(app: &VectorcraftApp) -> bool {
         let reason = tl!("This copy is damaged, so it can't be opened.");
         document = document.note(reason).blocked(reason);
     } else if copy["copyOnly"] == true {
-        document = document.note(tl!("Recover opens a copy and leaves the original, which may be offered again. Use Save As to keep your changes. \
-             Discard deletes the original."));
+        document = document.note(tl!(
+            "Recover opens a copy and leaves the original, which may be offered again. Use Save As to keep the copy. Discard deletes the original."
+        ));
     }
     dialogs.with(|h| h.enqueue(StartupStage::Recovery, RecoveryDialog::new(document)));
     true

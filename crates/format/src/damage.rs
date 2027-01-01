@@ -118,8 +118,8 @@ mod tests {
         save_with(&doc, &options).unwrap()
     }
 
-    /// A cut anywhere is damage: the file is unreadable where it no longer opens, and incomplete where it opens without
-    /// its color profile.
+    /// A cut anywhere is damage: a file that doesn't open is unreadable, and one that opens without its color profile is
+    /// incomplete.
     #[test]
     fn a_file_cut_short_anywhere_is_damaged() {
         for (image, compress) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -143,7 +143,8 @@ mod tests {
         }
     }
 
-    /// Zeros, or bytes that are no text, in the middle of a file are damage. JSON that is whole is not, whatever it holds.
+    /// Zeros, or bytes that are no text, in the middle of a file are damage, and so is an image whose data is missing. JSON
+    /// that is whole is not when it is a later version's file or another program's.
     #[test]
     fn an_overwritten_file_is_damaged_and_one_of_another_shape_is_not() {
         let whole = saved(false, false, INLINE_MAX + 1);
