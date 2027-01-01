@@ -8106,6 +8106,38 @@ mod tests {
         }
     }
 
+    /// Positions shared by the art, tile and placed files count once and stay in paint order.
+    #[test]
+    fn positions_three_boxes_reach_count_once_in_the_budget() {
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let art = Rect::new(40.0, 0.0, 50.0, 10.0);
+        let file_art = Rect::new(20.0, 0.0, 30.0, 10.0);
+        let mut def = PatternDef { tile, file_art: Some(file_art), ..PatternDef::new("p", vec![sq(40.0, 0.0, 10.0)]) };
+        // Each range is 497 columns by 500 rows. Together they cover 501 columns, with 493 shared
+        // by all three. Subtracting the shared positions twice when adding the third range would fit.
+        assert!(def.ranges_reaching(Rect::new(0.0, 0.0, 4910.0, 4940.0), def.file_art).is_none());
+        // One fewer column puts the union at 250,000, even though the individual counts add up to more.
+        let (boxes, _) = def.ranges_reaching(Rect::new(0.0, 0.0, 4900.0, 4940.0), def.file_art).unwrap();
+        assert_eq!(boxes, [art, tile, file_art]);
+
+        let region = Rect::new(0.0, 0.0, 30.0, 20.0);
+        for right_in_front in [false, true] {
+            for bottom_in_front in [false, true] {
+                def.overlap = Overlap { right_in_front, bottom_in_front };
+                let mut want = vec![];
+                for j in -8..=8 {
+                    for i in -8..=8 {
+                        let offset = def.offset(if right_in_front { i } else { -i }, if bottom_in_front { j } else { -j });
+                        if boxes.iter().any(|&b| (b + offset).intersect(region).area() > 0.0) {
+                            want.push(offset);
+                        }
+                    }
+                }
+                assert_eq!(def.offsets_covering(region), want, "{:?}", def.overlap);
+            }
+        }
+    }
+
     /// Art far from its tile is placed only where it touches the region: the positions between
     /// the tile and the art don't count.
     #[test]

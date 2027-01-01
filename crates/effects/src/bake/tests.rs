@@ -5969,7 +5969,8 @@ fn placed_documents_in_inline_graphics_are_as_deep_as_the_art_of_the_graphic() {
     let levels = [inline, outlined].map(|n| {
         let mut d = d.clone();
         d.insert(Some(layer), 0, n).unwrap();
-        shown_files(&d.with_placed_art(), None, false, true, true, &Default::default())
+        let d = d.with_placed_art();
+        shown_files(&d, &d.layers, None, false, true, true, &Default::default())
     });
     assert_eq!(levels[0].len(), 1, "{levels:?}");
     assert_eq!(levels[0], levels[1]);
@@ -6019,7 +6020,8 @@ fn files_in_tiles_nested_too_deep_to_draw_are_not_drawn_files() {
         d.patterns.push(vectorcraft_doc::PatternDef::new(&format!("Tile {at}"), art));
     }
     let found = |d: &Document, clear| {
-        let files = shown_files(&d.with_placed_art(), None, clear, true, true, &Default::default());
+        let d = d.with_placed_art();
+        let files = shown_files(&d, &d.layers, None, clear, true, true, &Default::default());
         files.into_iter().map(|(key, _)| key).collect::<HashSet<_>>()
     };
     assert_eq!(found(&d, false), HashSet::from([keys[0].clone()]));
@@ -6611,7 +6613,7 @@ fn placed_art_left_out_for_its_size_gives_the_allowance_back_once() {
         d.insert(Some(layer), 0, n).unwrap();
     }
     let mut d = d.with_placed_art().into_owned();
-    let mut files = PlacedFiles::of(&d, None, FileBake { masks: true, effects: true });
+    let mut files = PlacedFiles::of(&d, &[], FileBake { masks: true, effects: true });
     files.too_many = 1;
     let (mut drawn, before) = (std::mem::take(&mut files.drawn), left());
     let second = drawn.split_off(1);

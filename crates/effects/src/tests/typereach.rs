@@ -13,6 +13,8 @@ use vectorcraft_text::test_fonts::wedge_type;
 
 use crate::*;
 
+/// Point type at `origin` with one wedge glyph that points right. With `mitered`, a black stroke
+/// extends the tip.
 pub(super) fn wedge(origin: Point, mitered: bool) -> Arc<Node> {
     let stroke = if mitered { Paint::solid(Color::BLACK) } else { Paint::None };
     let style = CharStyle { stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };

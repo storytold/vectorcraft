@@ -99,12 +99,18 @@ fn effects_in_a_placed_file_are_baked_wherever_it_shows() {
 fn a_file_in_the_art_of_a_brush_draws_where_a_stroke_paints() {
     const KEY: &str = "effects-in-a-brush";
     let (d, _) = showing(KEY, Affine::IDENTITY, file_of(moved_square(900)), in_a_brush);
-    let (mut hidden, mut clear, mut plain) = (d.clone(), d.clone(), d.clone());
+    let (mut hidden, mut clear, mut zero_width, mut plain) = (d.clone(), d.clone(), d.clone(), d.clone());
     hidden.node_mut(NodeId(705)).unwrap().appearance.stroke_mut().unwrap().visible = false;
     clear.node_mut(NodeId(705)).unwrap().appearance.stroke_mut().unwrap().opacity = 0.0;
+    zero_width.node_mut(NodeId(705)).unwrap().appearance.stroke_mut().unwrap().width = 0.0;
     plain.node_mut(NodeId(705)).unwrap().appearance.stroke_mut().unwrap().brush = None;
-    for (what, d, draws) in [("a stroke", d, true), ("a hidden stroke", hidden, false), ("a clear stroke", clear, false), ("no brush", plain, false)]
-    {
+    for (what, d, draws) in [
+        ("a stroke", d, true),
+        ("a hidden stroke", hidden, false),
+        ("a clear stroke", clear, false),
+        ("a stroke without a width", zero_width, false),
+        ("no brush", plain, false),
+    ] {
         let drawn = drawn_files(&vectorcraft_brush::with_placed_brushes(&d), ALL);
         assert_eq!(drawn, HashSet::from_iter(draws.then(|| KEY.to_owned())), "{what}");
     }
@@ -184,8 +190,7 @@ fn masks_and_pattern_tiles_of_a_placed_file_are_baked_when_they_are_written() {
     }
 }
 
-/// An export that writes something else in each layer gets the files baked as the others do, but for the
-/// opacity masks in them.
+/// An export that leaves opacity masks out still bakes the other art of placed files.
 #[test]
 fn an_export_that_writes_layers_differently_bakes_placed_files() {
     const KEY: &str = "effects-by-layer";
@@ -197,6 +202,44 @@ fn an_export_that_writes_layers_differently_bakes_placed_files() {
     let art = out.placed_art_of(KEY).unwrap();
     let boxes = [find(&art, 910).and_then(Node::geometric_bounds), mask_art(find(&art, 911).unwrap()).1];
     assert_eq!(boxes.map(|b| b.is_some_and(|b| near_rect(b, MOVED))), [true, false]);
+}
+
+/// With room for one distorted Repeater, the one in a placed file takes it only where the export writes the
+/// hidden object or the mask that shows the file in its layer. Elsewhere that of the document does.
+#[test]
+fn a_placed_repeater_is_charged_only_where_its_layer_has_it_written() {
+    for in_mask in [false, true] {
+        for written in [false, true] {
+            let own = distorted_repeater(910);
+            let mut d = doc_with(own.clone());
+            let first = d.layers[0].id;
+            let second = d.add_layer(None);
+            let file = placed_repeater(&mut d, "repeater-by-layer", 701, Affine::IDENTITY);
+            let holder = if in_mask { masked_square(702, file.clone(), false) } else { Node { visible: false, ..file.clone() } };
+            d.insert(Some(if written { first } else { second }), 1, holder).unwrap();
+            let room = repeater_cost(&d, &own);
+            let layers = |l: &Node| WrittenLayers { hidden_objects: !in_mask && l.id == first, masks: in_mask && l.id == first, ..ALL };
+            let out = with_repeater_allowance(room, || bake_document_placing_symbols_by_layer(&d, true, &layers)).unwrap();
+            let own_live = matches!(out.node(own.id).unwrap().kind, NodeKind::Repeat(_));
+            assert_eq!((own_live, found(&out, &file)), (written, !written), "in a mask: {in_mask}, written: {written}");
+        }
+    }
+}
+
+/// The tiles of a file's patterns are baked also where only the art of a brush paints with them: a brush of the
+/// document that shows the file, or one of the file itself.
+#[test]
+fn pattern_tiles_of_a_placed_file_in_brush_art_are_baked() {
+    const KEY: &str = "pattern-in-brush-file";
+    for of_the_file in [false, true] {
+        let mut file = Document::new(100.0, 100.0);
+        file.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(moved_square(902))]));
+        let art = patterned(903, "Tile");
+        let (art, hold): (Node, Hold) = if of_the_file { (in_a_brush(&mut file, art), as_it_is) } else { (art, in_a_brush) };
+        let (d, _) = showing(KEY, Affine::IDENTITY, (file, art), hold);
+        let out = bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(&d), true, ALL).unwrap();
+        assert!(tile_moved(&out, &format!("{}Tile", out.placed_prefix(KEY))), "a brush of the file: {of_the_file}");
+    }
 }
 
 /// A writer that applies the effects in placed files itself gets their art as it is. Only a file with a
@@ -220,7 +263,7 @@ fn a_placed_file_too_large_when_baked_counts_as_art_left_out() {
     for (shown, counted) in [(true, 1), (false, 0)] {
         let (d, _) = showing(KEY, Affine::IDENTITY, file_of(moved_square(900)), as_it_is);
         let mut d = d.with_placed_art().into_owned();
-        let mut files = PlacedFiles::of(&d, None, FileBake { masks: true, effects: true });
+        let mut files = PlacedFiles::of(&d, &[], FileBake { masks: true, effects: true });
         files.too_many = 1;
         let drawn = std::mem::take(&mut files.drawn);
         assert_eq!(drawn.len(), 1, "the file draws");
@@ -240,6 +283,19 @@ fn a_placed_file_with_an_effect_left_incomplete_is_named() {
     assert_eq!(named(&art), HashSet::new());
     art.appearance.effects.insert(0, fx("plugin.test.effects.absent", json!({})));
     assert_eq!(named(&art), HashSet::from([KEY.to_owned()]));
+}
+
+/// An incomplete effect in a placed file counts for the export's warning where the file draws.
+#[test]
+fn only_a_drawn_file_counts_for_the_incomplete_bake_warning() {
+    let mut art = moved_square(900);
+    art.appearance.effects.insert(0, fx("plugin.test.effects.absent", json!({})));
+    for (opacity, counted) in [(0.0, 0), (1.0, 1)] {
+        let (d, _) = showing("effects-incomplete-warning", Affine::IDENTITY, file_of(art.clone()), |_, n| Node { opacity, ..n });
+        let before = crate::incomplete_bakes();
+        assert!(bake_document_placing_symbols(&d, true, ALL).is_some());
+        assert_eq!(crate::incomplete_bakes() - before, counted, "placement opacity: {opacity}");
+    }
 }
 
 /// The patterns that only a placed file paints with are among those that the document draws once its files
@@ -369,8 +425,11 @@ fn an_envelope_bends_masks_with_placed_files_as_it_bends_other_masks() {
 fn a_group_in_place_of_an_envelope_shows_placed_files_as_far_as_they_fit() {
     const KEY: &str = "group-in-room";
     const ALL_ROOM: usize = 1_000_000;
-    for (art, distorted) in [(moved_square(900), 0), (distorted_repeater(900), 1)] {
-        let (d, _) = showing(KEY, Affine::IDENTITY, file_of(art), |_, n| envelope(n, false));
+    for (art, distorted, live_in_document) in [(moved_square(900), 0, false), (distorted_repeater(900), 1, false), (moved_square(900), 0, true)] {
+        let (d, _) = showing(KEY, Affine::IDENTITY, file_of(art), |_, n| {
+            let n = if live_in_document { Node::group(NodeId(703), vec![Arc::new(n), Arc::new(distorted_repeater(910))]) } else { n };
+            envelope(n, false)
+        });
         let mut d = d.with_placed_art().into_owned();
         // More objects than the Repeater has copies.
         d.bake_placed_art(KEY, squares(7.0, 1000));

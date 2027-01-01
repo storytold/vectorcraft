@@ -2172,7 +2172,7 @@ fn repeater_symbols(d: &Document, layers: WrittenLayers) -> RepeaterSymbols {
     symbols
 }
 
-/// The placed files that the layers of `d` show, a file after those placed in it, each with the
+/// The placed files that `layers` of `d` show, a file after those placed in it, each with the
 /// deepest level ([`LEVEL`]) at which its art takes the place of a placed document: also in the art of
 /// symbols, as their instances and the inline graphics in type show it, and in the art of the brushes that
 /// strokes draw with. What an export of `written` does not write is left out, and hidden objects where that is
@@ -2183,8 +2183,9 @@ fn repeater_symbols(d: &Document, layers: WrittenLayers) -> RepeaterSymbols {
 /// ([`vectorcraft_doc::pattern::MAX_TILE_DEPTH`]), and placements with an empty frame. `masks`: also those in
 /// enabled opacity masks, including a clipped Repeater's boundary and the parts a clipping path paints.
 /// `tiles`: also those in the tiles of the patterns that the art paints with. `brushes` reads the brushes.
-fn shown_files(
+fn shown_files<'a>(
     d: &Document,
+    layers: impl IntoIterator<Item = &'a Arc<Node>>,
     written: Option<WrittenLayers>,
     clear: bool,
     masks: bool,
@@ -2335,7 +2336,7 @@ fn shown_files(
         fn add_brushes(&mut self, n: &Node, in_blend: bool, part: usize, level: usize) {
             // The steps of a blend can show hidden strokes.
             let any = self.clear || in_blend || shows_hidden_members(n, in_blend);
-            let draws = |s: &&StrokeLayer| any || s.visible && s.opacity > 0.0 && !s.paint.is_none();
+            let draws = |s: &&StrokeLayer| any || s.visible && s.opacity > 0.0 && s.width > 0.0 && !s.paint.is_none();
             for stroke in vectorcraft_doc::placed_document::brushed_strokes(n).filter(draws) {
                 let Some(name) = &stroke.brush else { continue };
                 let key: ShownBrush = (stroke.brush_placement.clone(), name.clone());
@@ -2471,7 +2472,7 @@ fn shown_files(
         files.symbol_art.entry(&s.name).or_insert(&s.art);
     }
     // The layers are the first part.
-    for l in &d.layers {
+    for l in layers {
         files.add(l, false, 0, 1);
     }
     while let Some((at, art)) = files.left.pop() {
@@ -2566,19 +2567,30 @@ struct PlacedFiles {
 }
 
 impl PlacedFiles {
-    /// `written`: what the export writes, `None` in a bake that places no symbols, which draws pattern tiles
-    /// when it draws opacity masks.
-    fn of(d: &Document, written: Option<WrittenLayers>, FileBake { masks, effects }: FileBake) -> Self {
+    /// `by_layer`: what the export writes in each layer. Empty in a bake that places no symbols, which
+    /// draws pattern tiles when it draws opacity masks.
+    fn of(d: &Document, by_layer: &[WrittenLayers], FileBake { masks, effects }: FileBake) -> Self {
         // The symbols of the files are among those of the document.
         let own: &dyn Fn(&Node) -> bool = if effects { &needs_own_bake } else { &is_distorted_repeater };
         let live = |art: &Node| holds(art, own);
         let (mut drawn, mut others) = (vec![], vec![]);
         if d.mounted_files().any(|read| live(read.shown_art())) || d.symbols.iter().any(|s| live(&s.art)) {
-            let tiles = written.map_or(masks, |written| written.tiles);
             let brushes = vectorcraft_brush::BrushLookup::default();
-            let keys: HashSet<String> = shown_files(d, written, false, masks, tiles, &brushes).into_iter().map(|(key, _)| key).collect();
+            let mut keys = HashSet::new();
+            if by_layer.is_empty() {
+                keys.extend(shown_files(d, &d.layers, None, false, masks, masks, &brushes).into_iter().map(|(key, _)| key));
+            }
+            let mut looked = HashSet::new();
+            for &written in by_layer {
+                if looked.insert(written) {
+                    let alike = d.layers.iter().zip(by_layer).filter(|(_, other)| **other == written).map(|(layer, _)| layer);
+                    let shown = shown_files(d, alike, Some(written), false, masks && written.masks, written.tiles, &brushes);
+                    keys.extend(shown.into_iter().map(|(key, _)| key));
+                }
+            }
             // A file has one baked art for all its places, so the levels are those of all of them.
-            (drawn, others) = shown_files(d, written, true, true, true, &brushes).into_iter().partition(|(key, _)| keys.contains(key));
+            let written = by_layer.iter().copied().reduce(WrittenLayers::and_what);
+            (drawn, others) = shown_files(d, &d.layers, written, true, true, true, &brushes).into_iter().partition(|(key, _)| keys.contains(key));
         }
         Self { effects, drawn, others, nodes: (0, 0), too_many: vectorcraft_doc::live::max_generated(), gave_back: false }
     }
@@ -2605,11 +2617,14 @@ impl PlacedFiles {
     /// Bakes the other files: last, so that they take only what the art that draws leaves of what
     /// distorted Repeaters may generate.
     fn bake_others(&mut self, d: &mut Document) {
-        let files = std::mem::take(&mut self.others);
-        let (_, left) = self.bake(d, files, FilePass::Repeaters, None);
-        if self.effects {
-            self.bake(d, left.into_iter().rev().collect(), FilePass::Effects { shown: false }, None);
-        }
+        // An incomplete effect in art that does not draw does not count for the export's warning.
+        crate::trial_effects(|| {
+            let files = std::mem::take(&mut self.others);
+            let (_, left) = self.bake(d, files, FilePass::Repeaters, None);
+            if self.effects {
+                self.bake(d, left.into_iter().rev().collect(), FilePass::Effects { shown: false }, None);
+            }
+        });
     }
 
     /// Bakes those of `files` that `pass` is for. Returns whether any art changed, and the files that it is
@@ -2780,7 +2795,8 @@ fn shown_symbols(n: &Node) -> impl Iterator<Item = &str> {
 /// anything to bake, nested files included. Empty when no file or symbol has anything to bake.
 pub fn drawn_files(doc: &Document, written: WrittenLayers) -> HashSet<String> {
     let Cow::Owned(mounted) = doc.with_placed_art() else { return HashSet::new() };
-    PlacedFiles::of(&mounted, Some(written), FileBake::of(written)).drawn.into_iter().map(|(key, _)| key).collect()
+    let by_layer = vec![written; mounted.layers.len()];
+    PlacedFiles::of(&mounted, &by_layer, FileBake::of(written)).drawn.into_iter().map(|(key, _)| key).collect()
 }
 
 /// The names of the symbols of `d` whose art `own` tells, and of those whose art draws an instance
@@ -3100,7 +3116,9 @@ fn has_empty_frame(d: &Document, p: &PlacedDocument) -> bool {
 /// counts as used also when its instances replace the paint, and a placed document with a frame that is not
 /// empty uses what its art in `files` does. `masks`: whether the art of enabled opacity masks is written. The
 /// art of brushes is stored outside the document's trees, as `brushes` in [`Document::unknown`], where any text
-/// can be such a name: those count as used [`vectorcraft_doc::depth::MAX_DEPTH`] deep.
+/// can be the name of a symbol or pattern or the key of a placed file: those count as used
+/// [`vectorcraft_doc::depth::MAX_DEPTH`] deep. So do those that the brushes of `files` name, which leave out
+/// what the names start with in `d` ([`Document::placed_prefix`]).
 fn drawn_levels<'a>(d: &'a Document, files: &'a FilesArt, masks: bool) -> HashMap<(bool, &'a str), usize> {
     drawn_levels_in(d, files, d.layers.iter().collect(), masks)
 }
@@ -3166,17 +3184,18 @@ fn drawn_levels_in<'a>(d: &'a Document, files: &'a FilesArt, layers: Vec<&'a Arc
         }
     };
     let brush = At { level: MAX_DEPTH, tiles: 0 };
-    let mut values: Vec<&serde_json::Value> = d.unknown.get("brushes").into_iter().collect();
-    while let Some(v) = values.pop() {
-        match v {
-            serde_json::Value::String(name) => [false, true].into_iter().for_each(|pattern| drawn(&mut stack, pattern, name.as_str(), brush)),
-            serde_json::Value::Array(a) => values.extend(a),
-            serde_json::Value::Object(o) => values.extend(o.values()),
-            _ => {}
-        }
+    let mut placed: HashMap<&'a str, Vec<At>> = HashMap::new();
+    let own = d.unknown.get("brushes").map(|brushes| (String::new(), brushes));
+    let of_files = d.placed_resource_documents().filter(|(key, _)| files.contains_key(*key));
+    let of_files = of_files.filter_map(|(key, file)| Some((d.placed_prefix(key), file.unknown.get("brushes")?)));
+    for (prefix, brushes) in own.into_iter().chain(of_files) {
+        let texts = texts_in(brushes);
+        let named = |name: &str| name.strip_prefix(prefix.as_str()).is_some_and(|name| texts.contains(name));
+        arts.keys().filter(|(_, name)| named(name)).for_each(|&(pattern, name)| drawn(&mut stack, pattern, name, brush));
+        let shown = files.iter().filter(|(key, _)| named(key) && brush.adds_to(&mut placed, key.as_str()));
+        stack.extend(shown.map(|(_, art)| (&**art, brush, Hidden::LeftOut)));
     }
     let mut masked: HashMap<*const Node, Vec<At>> = HashMap::new();
-    let mut placed: HashMap<&'a str, Vec<At>> = HashMap::new();
     while let Some((n, at, hidden)) = stack.pop() {
         if n.is_ruler_guide() || (hidden == Hidden::LeftOut && (unwritten(n) || n.opacity <= 0.0)) {
             continue;
@@ -3221,6 +3240,22 @@ fn drawn_levels_in<'a>(d: &'a Document, files: &'a FilesArt, layers: Vec<&'a Arc
         }
     }
     levels.into_iter().filter_map(|(art, places)| Some((art, places.iter().map(|at| at.level).max()?))).collect()
+}
+
+/// The texts in `value` at any depth, without the names of its members.
+fn texts_in(value: &serde_json::Value) -> HashSet<&str> {
+    let (mut texts, mut left) = (HashSet::new(), vec![value]);
+    while let Some(value) = left.pop() {
+        match value {
+            serde_json::Value::String(text) => {
+                texts.insert(text.as_str());
+            }
+            serde_json::Value::Array(values) => left.extend(values),
+            serde_json::Value::Object(members) => left.extend(members.values()),
+            _ => {}
+        }
+    }
+    texts
 }
 
 /// The paints of `n` that draw, including its symbol overrides.
@@ -6869,10 +6904,10 @@ pub fn bake_document_placing_symbols(doc: &Document, clip_slices: bool, layers: 
 }
 
 /// [`bake_document_placing_symbols`] for an exporter that does not write the same in every layer:
-/// `layers` gives what it writes in each top-level layer. Opacity masks count as left out of all of them.
-/// The art of a placed file is baked with what is written in any of the layers.
+/// `layers` gives what it writes in each top-level layer. A placed file is baked once with what is written
+/// in any layer, and counts as drawing when a layer that shows it has it written.
 pub fn bake_document_placing_symbols_by_layer(doc: &Document, clip_slices: bool, layers: &dyn Fn(&Node) -> WrittenLayers) -> Option<Document> {
-    let files = FileBake { masks: false, effects: true };
+    let files = FileBake { masks: doc.layers.iter().any(|l| layers(l).masks), effects: true };
     crate::counting_incomplete_bakes(|| bake_with(doc, Some((clip_slices, vectorcraft_doc::MAX_SYMBOL_NODES, layers)), Some(files), &[], None, None))
 }
 
@@ -7026,7 +7061,8 @@ fn check_clip_limits(
 /// Keep the file order and depths from the original layers. Bake only the files they draw.
 fn replace_layers(placed: &mut Cow<'_, Document>, (layers, written): (Vec<Arc<Node>>, WrittenLayers)) -> Option<PlacedFiles> {
     let files = if let Cow::Owned(d) = placed {
-        let mut files = PlacedFiles::of(d, Some(written), FileBake::of(written));
+        let by_layer = vec![written; d.layers.len()];
+        let mut files = PlacedFiles::of(d, &by_layer, FileBake::of(written));
         files.others.clear();
         Some(files)
     } else {
@@ -7164,7 +7200,7 @@ fn bake_all(
         replacement_files
     } else {
         match &placed {
-            Cow::Owned(d) => files.map(|files| PlacedFiles::of(d, written_layers(), files)),
+            Cow::Owned(d) => files.map(|files| PlacedFiles::of(d, &by_layer, files)),
             Cow::Borrowed(_) => None,
         }
     };

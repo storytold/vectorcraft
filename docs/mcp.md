@@ -17461,7 +17461,8 @@ brushed strokes, and warns when the page may cut off live effects in brush art t
 artboard also keeps an object whose effects paint onto the artboard, and an object that holds an instance when the effects in the symbol's art, or the instance's own, paint onto it.
 Exports and printing also count the art that an effect in the file of a linked placed document moves past the document's box. For
 such a document, Skip Blank Artboards looks at where the art is and not at the box, and the page of Ignore Artboards holds both.
-An export also draws copies of a pattern tile whose placed files paint into the filled area or the next tile.
+An export also draws copies of a pattern tile whose placed files paint into the filled area or the next tile. It leaves
+out the copies that only such art reaches from when they would take the fill past 250,000 tile positions.
 
 ## Expand
 

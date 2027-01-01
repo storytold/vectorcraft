@@ -460,27 +460,33 @@ pub fn files_shown_unbaked() -> u64 {
     UNBAKED.get().all
 }
 
-/// Counts those of [`files_shown_unbaked`] with a distorted Repeater in their art that its boundary's
-/// effects do not reach ([`crate::REPEATER_UNDISTORTED`]). The others count as art left out
-/// ([`crate::art_left_out`]).
+/// Counts those of [`files_shown_unbaked`] that show a distorted Repeater without its boundary's effects
+/// ([`crate::REPEATER_UNDISTORTED`]) where none would show that way with all the baked art. The others count
+/// as art left out ([`crate::art_left_out`]).
 pub fn files_shown_undistorted() -> u64 {
     UNBAKED.get().undistorted
 }
 
+/// Both counts of this thread ([`files_shown_unbaked`], [`files_shown_undistorted`]).
 pub(crate) fn unbaked_files() -> UnbakedFiles {
     UNBAKED.get()
 }
 
+/// Put both counts back to what [`unbaked_files`] gave. The art left out is counted elsewhere and stays.
 pub(crate) fn set_unbaked_files(files: UnbakedFiles) {
     UNBAKED.set(files);
 }
 
-/// Count art that shows less of what baking made of placed files. `undistorted`: whether it holds a
-/// distorted Repeater that its boundary's effects do not reach.
-fn note_unbaked_files(undistorted: bool) {
+/// Count a kept retry, which shows less of what baking made of placed files. `source`: its limit, which ends
+/// here. `undistorted`: whether a distorted Repeater shows without its boundary's effects.
+fn note_unbaked_files(source: Option<SourceArt>, undistorted: impl Fn() -> bool) {
+    let shows = undistorted();
+    drop(source);
+    // One can show that way without the limit too.
+    let by_retry = shows && !undistorted();
     let UnbakedFiles { all, undistorted: before } = UNBAKED.get();
-    UNBAKED.set(UnbakedFiles { all: all + 1, undistorted: before + u64::from(undistorted) });
-    if !undistorted {
+    UNBAKED.set(UnbakedFiles { all: all + 1, undistorted: before + u64::from(by_retry) });
+    if !by_retry {
         crate::bake::count_left_out_art();
     }
 }
@@ -528,8 +534,8 @@ pub(crate) const MAX_BAKED_LIMITS: usize = 8;
 /// it used no baked art. Otherwise prefer results that fit, then those that leave out fewer objects
 /// ([`live::counting_left_out`]), then the earliest attempt. Expand again with the winning limit.
 /// Only the kept result spends the budget and reports warnings. With nothing left in the budget at
-/// the start, expand only once. `undistorted` ([`shows_undistorted`]) is asked about a kept retry with
-/// its limit in place, for the warning that it gets.
+/// the start, expand only once. `undistorted` ([`shows_undistorted`]) is asked with and without a kept
+/// retry's limit to choose its warning.
 pub(crate) fn files_that_fit<T>(undistorted: impl Fn() -> bool, expand: impl Fn() -> T, fits: impl Fn(&T) -> bool) -> T {
     if live::generation_left() == Some(0) {
         return expand();
@@ -537,7 +543,7 @@ pub(crate) fn files_that_fit<T>(undistorted: impl Fn() -> bool, expand: impl Fn(
     let mut limit = None;
     let mut best = ((true, u64::MAX), None);
     for i in 0..=MAX_BAKED_LIMITS + 1 {
-        let _source = if i > MAX_BAKED_LIMITS { Some(SourceArt::show()) } else { limit.map(SourceArt::past) };
+        let source = if i > MAX_BAKED_LIMITS { Some(SourceArt::show()) } else { limit.map(SourceArt::past) };
         let attempt = undoing(|| {
             let ((art, largest), left_out) = live::counting_left_out(|| largest_baked_use(&expand));
             let score = (!fits(&art), left_out);
@@ -546,7 +552,7 @@ pub(crate) fn files_that_fit<T>(undistorted: impl Fn() -> bool, expand: impl Fn(
         match attempt {
             Ok(art) => {
                 if i != 0 {
-                    note_unbaked_files(undistorted());
+                    note_unbaked_files(source, &undistorted);
                 }
                 return art;
             }
@@ -560,10 +566,10 @@ pub(crate) fn files_that_fit<T>(undistorted: impl Fn() -> bool, expand: impl Fn(
         }
     }
     let (_, best_limit) = best;
-    let _source = best_limit.map(SourceArt::past);
+    let source = best_limit.map(SourceArt::past);
     let art = expand();
     if best_limit.is_some() {
-        note_unbaked_files(undistorted());
+        note_unbaked_files(source, &undistorted);
     }
     art
 }
