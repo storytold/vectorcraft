@@ -11497,12 +11497,13 @@ already walks Image Trace. Short agent entry points:
   app passes; every instance follows each edit and stays linked; ruler guides on that layer and on its sublayers are not
   part of the symbol, and they stay in the document when the mode ends; while another symbol is edited, that edit ends first,
   and a call that fails leaves it open), `symbol.exitEditing`
-  (leaves the mode; with nothing changed since the mode was entered it adds no undo step, unless the step that
+  (leaves the mode; with nothing changed or saved since the mode was entered it adds no undo step, unless the step that
   entered it also holds earlier edits, as a batch's can; it keeps ruler guides and art outside the symbol changed since
   then, also by the undo group, batch, script or plug-in that entered the mode; after an edit made in the mode it is
-  part of that edit's undo step, so one undo takes the edit back and returns to the mode; in an open undo group or a
-  batch, it is part of the one step of that group or batch, and undoing that step takes back everything in it;
-  otherwise, as when only the step that entered the mode changed other art, it is an undo step of its own),
+  part of that edit's undo step, so one undo takes the edit back and returns to the mode, or gives the document from
+  before the mode when that step entered it too; in an open undo group or a batch, it is part of the one step of that
+  group or batch, and undoing that step takes back everything in it; otherwise, as after a save in the mode or when only
+  the step that entered the mode changed other art, it is an undo step of its own),
   `symbol.duplicate`,
   `symbol.selectInstances {name}`, `symbol.delete {name | names, expandInstances?}` (`names` deletes several in one
   undo step). `symbol.new` and `symbol.duplicate {name, newName?}` trim the white space around the

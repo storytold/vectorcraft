@@ -1689,7 +1689,19 @@ impl DocState {
             self.isolation = it.isolation;
             self.isolation_changes = it.isolation_changes;
             self.leave_isolation_if_gone();
+            if let Some(back) = it.symbol_return {
+                self.history.restore_symbol_edit_return(back);
+            }
             self.revision += 1;
+        }
+    }
+    /// Puts back what leaving symbol editing gives back, after the document is at the baseline of the open interaction
+    /// again: the preview before it can have entered or left the mode.
+    pub(crate) fn restore_symbol_return(&mut self) {
+        let Some(it) = &mut self.interaction else { return };
+        it.symbol_entered = None;
+        if let Some(back) = it.symbol_return.take() {
+            self.history.restore_symbol_edit_return(back);
         }
     }
     /// Whether a tool that looks for art under its gesture may change an object: it is editable

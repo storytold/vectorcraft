@@ -66,6 +66,9 @@ pub struct Interaction {
     /// The document after entering symbol editing and the selection before entering. These track edits after entry
     /// and let an unchanged entry be taken back within the interaction.
     pub(crate) symbol_entered: Option<(Arc<Document>, Selection)>,
+    /// What leaving symbol editing gave back at the baseline, kept while a preview has entered or left the mode
+    /// ([`crate::cmd::symboledit::Return`]). The next preview and a cancel put it back.
+    pub(crate) symbol_return: Option<crate::cmd::symboledit::Return>,
     /// How far [`crate::DocState::rollbacks`] advanced while the preview on show was away and came back as it was, set
     /// aside for a command ([`crate::Session::put_back_interaction`]) or put back after one failed
     /// ([`crate::DocState::note_preview_put_back`]): what the preview made kept its IDs.

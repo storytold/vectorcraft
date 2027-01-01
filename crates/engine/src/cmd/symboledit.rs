@@ -160,7 +160,7 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
         oldest.redo = Arc::default();
         oldest.outer = None;
     }
-    let previous = std::mem::replace(&mut st.history.symbol_edit_return, back);
+    let previous = replace_return(st, back);
     let (isolation, active_layer) = (st.isolation, st.active_layer);
     let selection = st.selection.clone();
     let layer = s.edit(ENTER, |d, sel| {
@@ -333,7 +333,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         }
         st.selection = selection;
         st.selection.prune(&st.doc);
-        let back = std::mem::take(&mut st.history.symbol_edit_return);
+        let back = replace_return(st, Return::default());
         st.history.redo = Arc::unwrap_or_clone(back.redo);
         outer = back.outer.map(Arc::unwrap_or_clone).unwrap_or_default();
         st.revision += 1;
@@ -357,7 +357,7 @@ pub(crate) fn edit_out<T>(s: &mut Session, leaving: bool, label: &str, f: impl F
     if !leaving {
         return s.edit(label, f);
     }
-    let back = std::mem::take(&mut s.doc_mut()?.history.symbol_edit_return);
+    let back = replace_return(s.doc_mut()?, Return::default());
     let r = s.edit(label, f);
     if r.is_err() {
         s.doc_mut()?.history.symbol_edit_return = back;
@@ -398,6 +398,16 @@ pub(crate) fn finish(d: &mut Document, sel: &mut Selection) {
         Some(i) => sel.set([i]),
         None => sel.clear(),
     }
+}
+
+/// Makes `back` the return of `st` and gives the one before it. An open interaction keeps that one, for a preview that
+/// is taken back ([`crate::Interaction::symbol_return`]).
+fn replace_return(st: &mut crate::DocState, back: Return) -> Return {
+    let previous = std::mem::replace(&mut st.history.symbol_edit_return, back);
+    if let Some(it) = &mut st.interaction {
+        it.symbol_return.get_or_insert_with(|| previous.clone());
+    }
+    previous
 }
 
 /// The redo steps entering symbol editing mode cleared, which leaving without an edit gives back,

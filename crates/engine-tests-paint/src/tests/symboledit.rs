@@ -410,6 +410,30 @@ fn a_batch_that_changes_other_art_and_leaves_keeps_the_change() {
     }
 }
 
+/// A preview can leave the mode. Once it is canceled, also after another preview, leaving without an edit gives back the
+/// redo steps from before entering.
+#[test]
+fn a_canceled_preview_that_left_the_mode_keeps_the_redo_steps_from_before_entering() {
+    for later_preview in [false, true] {
+        let (mut s, first, square) = instance_and_red_square();
+        run(&mut s, "paint.setFill", json!({"ids": [square.0], "color": "#0000ff"}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "symbol.edit", json!({"id": first.0}));
+        let fill = json!({"command": "paint.setFill", "params": {"ids": [square.0], "color": "#00ff00"}});
+        s.begin_interaction("Preview").unwrap();
+        s.preview("command.batch", &json!({"commands": [fill, {"command": "symbol.exitEditing", "params": {}}]})).unwrap();
+        assert!(s.doc().unwrap().doc.symbol_edit.is_none(), "another preview: {later_preview}");
+        if later_preview {
+            s.preview("command.batch", &json!({"commands": [fill]})).unwrap();
+        }
+        s.cancel_interaction().unwrap();
+        assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "another preview: {later_preview}: Cancel");
+        run(&mut s, "symbol.exitEditing", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(fill_of(&s, square), "#0000ff", "another preview: {later_preview}: Redo");
+    }
+}
+
 /// A batch that leaves after an earlier symbol edit has its own undo step, with or without a drawing step.
 #[test]
 fn a_batch_that_leaves_is_one_undo_step_apart_from_the_edit_before_it() {
