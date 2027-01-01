@@ -19,7 +19,7 @@ use vectorcraft_doc::slices::SliceArea;
 use vectorcraft_doc::{DocMetadata, Document, Node, NodeId, SliceKind};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
-use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback, without_lobe_fallback};
 use vectorcraft_render::encode::quantize::{self, Dither, Indexed, PaletteOptions, Reduction};
 use vectorcraft_render::encode::web::{self, ColorSort};
 use vectorcraft_render::encode::{gif, jpeg, png};
@@ -759,12 +759,18 @@ pub fn render(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result:
     let drawn = doc.without_template_sublayers();
     let (art, region_warning) = super::rasterfx::with_opened_clip_warning(|| art_measured(&drawn, s));
     let (region, scale) = region_of(&doc, s, art)?;
-    let img = draw_area(&drawn, s, rich_black, (region, scale));
+    let img = draw_area(&mut vectorcraft_render::Renderer::new(), &drawn, s, rich_black, (region, scale));
     Ok(WebRender { rgba: img.to_straight(), width: img.width, height: img.height, region, scale, art, region_warning })
 }
 
-/// Draw `doc`, which has no template sublayers, as [`render`] does, over a region at a scale ([`region`]).
-fn draw_area(doc: &Document, s: &WebSettings, rich_black: bool, (region, scale): (Rect, f64)) -> vectorcraft_render::Rendered {
+/// Draw `doc`, which has no template sublayers, with `renderer` as [`render`] does, over a region at a scale ([`region`]).
+fn draw_area(
+    renderer: &mut vectorcraft_render::Renderer,
+    doc: &Document,
+    s: &WebSettings,
+    rich_black: bool,
+    (region, scale): (Rect, f64),
+) -> vectorcraft_render::Rendered {
     let filled = (s.clip_to_artboard && s.include_artboard_fill).then(|| doc.with_artboard_fills([s.artboard.unwrap_or(0)])).flatten();
     let doc = filled.as_ref().unwrap_or(doc);
     let page = (doc.setup.background == vectorcraft_doc::Background::White).then_some([255; 4]);
@@ -778,7 +784,7 @@ fn draw_area(doc: &Document, s: &WebSettings, rich_black: bool, (region, scale):
         rich_black,
         ..Default::default()
     };
-    vectorcraft_render::Renderer::new().render_region_with(doc, region, scale, &opts)
+    renderer.render_region_with(doc, region, scale, &opts)
 }
 
 /// One entry of a palette format's colour table.
@@ -1525,7 +1531,8 @@ fn art_counts() -> ((usize, usize), u64) {
 /// The warnings for contour gradients drawn with their first stop or at a lower resolution and for brush
 /// strokes cut at their limit since the counts ([`art_counts`]) were `before`, in the `written` areas of
 /// `doc` that the images show. The whole image was drawn over the region and at the scale `drawn`:
-/// where the images show only parts of it, the art that reaches them is drawn again to tell. Without an
+/// where the images show only parts of it, the art that reaches them is drawn again to tell, for a cut
+/// stroke over no more than those parts. A symbol or group with a raster effect counts whole. Without an
 /// image there is none.
 fn written_art_warnings(
     doc: &Document,
@@ -1550,15 +1557,25 @@ fn written_art_warnings(
     // A slice ends on a whole pixel.
     let areas: Vec<Rect> = written.iter().map(|r| r.inflate(1.0 / scale, 1.0 / scale)).collect();
     let doc = doc.without_edit_modes();
-    let mut cut = None;
-    let mut warnings =
-        super::fileio::contour_warnings_over(&doc.without_template_sublayers(), &areas, super::fileio::HiddenArtwork::Omitted, |art| {
-            let before = vectorcraft_brush::strokes_cut();
-            draw_area(art, s, rich_black, drawn);
-            cut = cut_brush_warning(before);
+    let doc = &*doc.without_template_sublayers();
+    let mut warnings = vec![];
+    if contour_warnings(contours).next().is_some() {
+        warnings = super::fileio::contour_warnings_over(doc, &areas, super::fileio::HiddenArtwork::Omitted, |art| {
+            draw_area(&mut vectorcraft_render::Renderer::new(), art, s, rich_black, drawn);
             None
         });
-    warnings.extend(cut);
+    }
+    if cut_brush_warning(cut_before).is_some() {
+        // Each slice is drawn on its own, which makes no brush art for the strokes off it, those in the
+        // symbols and groups that reach it among them. Together the slices are no larger than the image.
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let cut_in = |area: &Rect| {
+            let before = vectorcraft_brush::strokes_cut();
+            draw_area(&mut renderer, doc, s, rich_black, (area.intersect(region), scale));
+            cut_brush_warning(before)
+        };
+        warnings.extend(without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| areas.iter().find_map(cut_in))));
+    }
     warnings
 }
 
@@ -1624,6 +1641,36 @@ fn partial_web_slices_report_only_their_cut_brush_strokes() {
     let warnings = |slice| written_art_warnings(&doc, &settings, false, (region, 1.0), &[slice], before);
     assert!(warnings(Rect::new(0.0, 50.0, 100.0, 100.0)).is_empty());
     assert_eq!(warnings(Rect::new(0.0, 0.0, 100.0, 50.0)), [STROKE_CUT]);
+    restore_strokes_cut(before.1);
+}
+
+/// A slice that shows another object of a symbol does not report the cut brush stroke in it.
+#[cfg(test)]
+#[test]
+fn partial_web_slices_report_only_the_cut_brush_strokes_they_show_of_a_symbol() {
+    use craft_geom::shapes;
+    use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut};
+    use vectorcraft_doc::{Appearance, NodeKind, Symbol};
+
+    // The stroke runs along y = 20.
+    let mut doc = scatter_stroke_at_limit();
+    let line = doc.layers[0].children().unwrap()[0].clone();
+    let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 65.0, 40.0, 85.0)), Appearance::default_art());
+    let art = Arc::new(Node::group(doc.alloc_id(), vec![line, Arc::new(square)]));
+    doc.symbols.push(Symbol { name: "Pair".into(), art, dynamic: false });
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: craft_geom::Affine::IDENTITY });
+    *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = vec![Arc::new(instance)];
+
+    let region = doc.artboards[0].rect;
+    let before = art_counts();
+    // Stand in for the cut in the draw of the whole image.
+    restore_strokes_cut(before.1 + 1);
+    let settings = WebSettings::default();
+    // The lower slices are past the room that drawing leaves around the stroke for its brush art.
+    let (upper, left, right) = (Rect::new(0.0, 0.0, 100.0, 50.0), Rect::new(0.0, 60.0, 50.0, 100.0), Rect::new(50.0, 60.0, 100.0, 100.0));
+    let warnings = |slices: &[Rect]| written_art_warnings(&doc, &settings, false, (region, 1.0), slices, before);
+    assert_eq!([warnings(&[left]), warnings(&[left, right])], [[""; 0]; 2]);
+    assert_eq!([warnings(&[upper]), warnings(&[left, upper])], [[STROKE_CUT]; 2]);
     restore_strokes_cut(before.1);
 }
 

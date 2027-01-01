@@ -489,7 +489,7 @@ fn encode_with_drawing_warnings(encode: impl FnOnce() -> Result<Encoded>) -> Res
 /// geometry effects to the path that Rasterize makes its image of.
 fn moved_images(doc: &Document, shown: &[Rect]) -> Result<(Option<MovedImages>, Vec<String>)> {
     let hidden = super::export::HiddenArtwork::Omitted;
-    let make = || MovedImages::of(doc);
+    let make = || super::export::counting_cuts_over(doc, shown, hidden, || MovedImages::of(doc), MovedImages::of);
     let check = |art: &Document| MovedImages::of(art).map(|m| m.doc);
     let (mut moved, notes) = super::export::with_band_warning_over(doc, doc, shown, hidden, make, |_| None, check);
     vectorcraft_doc::cancel::check()?;
@@ -569,12 +569,14 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         || drawn_art_shows_transparency(&written, &set.flatten, &regions);
     // The flattener prepares the raster effects of all the art; the warnings cover the art over the
     // pages.
+    let hidden = super::export::HiddenArtwork::Omitted;
+    let flatten = || flatten_source_noting_in(placed, expanded.as_ref(), &set.flatten, &regions);
     let (flat, prepared) = super::export::with_band_warning_over(
         source,
         source,
         &shown,
-        super::export::HiddenArtwork::Omitted,
-        || flatten_source_noting_in(placed, expanded.as_ref(), &set.flatten, &regions),
+        hidden,
+        || super::export::counting_cuts_over(source, &shown, hidden, flatten, |art| flatten_expanded_noting_in(art, &set.flatten, &regions)),
         |_| transparent.then_some((set.flatten.line_art_ppi.min(set.flatten.gradient_ppi), true)),
         |art| flatten_expanded_noting_in(art, &set.flatten, &regions).ok().and_then(|(flat, _)| flat),
     );
@@ -665,7 +667,6 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     // The dots are made for the whole document. The editing copy holds all of it; the pages only
     // the art over them. The images that Transform effects move hold their dots already.
     if !carries_editing {
-        let hidden = super::export::HiddenArtwork::Omitted;
         let halftones = moved.as_ref().map_or(source, |_| doc);
         enc.warnings.extend(super::export::uncut_strokes_warning_over(halftones, &regions, hidden, uncut_before).map(str::to_owned));
     }

@@ -1442,11 +1442,14 @@ fn write_pages(
     let doc = &*doc.without_template_sublayers();
     // The transparency flattener can extend an opaque image and its clip past the source art.
     // Select the artwork for raster effects after those edges have been generated.
-    let ((moved, flat), fallback) = with_lobe_fallback(|| {
+    let flatten = |doc: &Document| {
         let moved = moved_images(doc, &opts.settings);
         let flat = flatten_for(cmd, moved.as_ref().map_or(doc, |m| &m.doc), &opts.settings, p, regions);
         (moved, flat)
-    });
+    };
+    // The pages write the objects within 1 pt of their area.
+    let shown: Vec<_> = regions.iter().map(|r| r.inflate(1.0, 1.0)).collect();
+    let ((moved, flat), fallback) = with_lobe_fallback(|| super::export::counting_cuts_over(doc, &shown, hidden, || flatten(doc), flatten));
     let (flat, flattened, flat_notes) = flat?;
     vectorcraft_doc::cancel::check()?;
     let unflattened = moved.as_ref().map_or(doc, |m| &m.doc);

@@ -4129,13 +4129,23 @@ pub(super) fn export_pdf_noting(
 ) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
     // Flattening and the writer both mount the placed files.
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
-    let _written = WrittenHidden::enter(pdf_hidden_artwork(doc, opts)?);
+    let hidden = pdf_hidden_artwork(doc, opts)?;
+    let _written = WrittenHidden::enter(hidden);
     let left_out = LeftOut::so_far();
-    let mut report = FlattenReport::new(Which::All, doc);
-    // The PDF writer decodes these temporary PNGs before compressing the PDF image streams.
-    report.stored.png = PngCompression::Fast;
-    report.shadow_cache = Some(ShadowCache::new());
-    let ((flat, lost), fallback) = effects::stroke::with_lobe_fallback(|| flatten_noting(doc, &mut report));
+    let new_report = |doc: &Document| {
+        let mut report = FlattenReport::new(Which::All, doc);
+        // The PDF writer decodes these temporary PNGs before compressing the PDF image streams.
+        report.stored.png = PngCompression::Fast;
+        report.shadow_cache = Some(ShadowCache::new());
+        report
+    };
+    let mut report = new_report(doc);
+    // The effects of all of the art are prepared. A brush stroke cut in them counts only when it is on the
+    // pages, which write the objects within 1 pt of their area. The writer counts what it cuts itself.
+    let shown: Vec<_> = vectorcraft_pdf::page_art_areas(doc, opts)?.into_iter().map(|area| area.inflate(1.0, 1.0)).collect();
+    let again = |art: &Document| flatten_noting(art, &mut new_report(art));
+    let prepare = || super::fileio::counting_cuts_over(doc, &shown, hidden, || flatten_noting(doc, &mut report), again);
+    let ((flat, lost), fallback) = effects::stroke::with_lobe_fallback(prepare);
     // Flattening stops early when cancelled, leaving a half-flattened copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
     let written = flat.as_ref().unwrap_or(doc);
