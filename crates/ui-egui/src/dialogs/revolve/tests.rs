@@ -96,6 +96,19 @@ fn map_art_refuses_duplicate_surfaces_and_non_boolean_map_runs() {
     }
 }
 
+/// Map Art lists the surfaces of the applied effect with its stored settings, also those that an edit does not send.
+#[test]
+fn map_art_lists_the_surfaces_of_an_applied_effects_own_settings() {
+    use vectorcraft_effects::SurfaceKind;
+
+    let mut app = with_symbol("M50 50L150 50L150 150L50 150Z");
+    app.run("effect.apply", json!({"effect": CLASSIC_REVOLVE, "item": null, "params": {"angle": 180}})).unwrap();
+    let mut h = opened(app, json!({"effect": CLASSIC_REVOLVE, "index": 0, "item": null}));
+    h.set("__page", json!("mapArt"));
+    assert!(listed(&h).iter().any(|kind| *kind != SurfaceKind::Wall), "half a turn has flat ends: {:?}", listed(&h));
+    h.cancel();
+}
+
 /// A map of a drawing saved before the parts were numbered lies around the whole side, the one surface listed, until
 /// Split gives each part its own.
 #[test]

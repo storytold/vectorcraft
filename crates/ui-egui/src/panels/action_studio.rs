@@ -2623,6 +2623,46 @@ mod tests {
         assert_eq!(updated["params"]["frequency"].as_f64(), Some(27.0), "entry params updated in place: {updated}");
     }
 
+    /// Effect Settings… of a recorded 3D effect, opened from its row, writes every setting into the entry and not only the
+    /// changed one.
+    #[test]
+    fn effect_settings_of_a_three_d_effect_writes_every_setting() {
+        let effect = vectorcraft_effects::EXTRUDE;
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        let rectangle = json!({ "x": 20, "y": 20, "width": 60, "height": 60 });
+        let [plain, drawn] = [(); 2].map(|()| run(&mut app, "shape.rectangle", rectangle.clone())["id"].clone());
+        run(&mut app, "effect.apply", json!({ "ids": [drawn], "effect": effect, "params": { "depth": 20 } }));
+        let entry = entry_ids(&app, "effect.apply")[0];
+        // The dialog previews the entry as a new effect, which an object with a 3D effect refuses.
+        run(&mut app, "select.set", json!({ "ids": [plain] }));
+        let mut panel = Panel::showing(app, |app, ui| {
+            show(app, ui);
+            crate::testing::picks::dialogs(app, ui);
+        });
+        panel.click("Effect Settings… (Extrude & Bevel)");
+        panel.frame();
+        let ctx = panel.ctx().clone();
+        let (dialog, _) = panel.app().three_d_dialog.as_ref().and_then(|open| open.owner()).expect("the button opens the 3D dialog");
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|host| host.set_json_field(&ctx, dialog, "rotationX", json!(25.0))).unwrap();
+        dialogs.with(|host| host.confirm_by_id(&ctx, dialog));
+        (0..2).for_each(|_| panel.frame());
+        assert!(panel.app().three_d_dialog.is_none(), "OK closes the dialog");
+        let recorded = panel.app().session.active().unwrap().action_studio.find_entry(entry).unwrap().params["params"].clone();
+        let defaults = vectorcraft_effects::default_params(effect).unwrap();
+        for (key, default) in defaults.as_object().unwrap().iter().filter(|(_, default)| !default.is_null()) {
+            let expected = match key.as_str() {
+                "depth" => &json!(20.0),
+                "rotationX" => &json!(25.0),
+                _ => default,
+            };
+            let same = recorded[key] == *expected || expected.as_f64().is_some_and(|number| recorded[key].as_f64() == Some(number));
+            assert!(same, "{key}: {} and not {expected}", recorded[key]);
+        }
+    }
+
     /// Effect Settings… of a recorded Convert to Shape has no Apply to Fills and Strokes box, also with a path selected,
     /// and OK keeps the entry's `onArt`.
     #[test]

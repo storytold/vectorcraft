@@ -13,12 +13,14 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection;
 use vectorcraft_effects::{MAP_ART, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MapSurface, SurfaceKind, is_classic_three_d};
 use vectorcraft_engine::EngineError;
+use vectorcraft_three_d::DEFAULT_LIGHT;
 
 use super::form::{fields_of, json_of};
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
 use super::revolve;
 use super::revolve::Place;
+use super::three_d_classic::SHADING_CUSTOM;
 use crate::VectorcraftApp;
 use crate::caches::MapSurfacesKey;
 use crate::i18n::{Lang, in_language};
@@ -49,6 +51,8 @@ pub(crate) struct Session {
     width_share: Arc<RwLock<f32>>,
     /// When opened from Action Studio's Effect Settings…, `(doc_uid, reverts, entry_id)`.
     action_studio_entry: Option<(u64, u64, u64)>,
+    /// The settings an edit of an applied effect opened with; `None` for a new effect and an Action Studio entry.
+    opened: Option<Map<String, Value>>,
 }
 
 /// The interaction and preview last written by the 3D dialog.
@@ -163,16 +167,80 @@ impl Session {
         super::effect::command_for(&self.effect, self.item.as_ref(), self.index, &self.edit_target, self.aligned, params.clone(), None)
     }
 
-    /// The command, its params and the effect's params for the dialog's values.
-    fn request(&self, fields: &DialogFields) -> (&'static str, Value, Map<String, Value>) {
+    /// The effect's params for the dialog's values.
+    fn settings(&self, fields: &DialogFields) -> Map<String, Value> {
         let rows = revolve::params(&read(&self.data), fields, Place::Dialog);
         let mut params = json_of(&rows, fields);
         for key in super::three_d_classic::MAP_ROWS {
             params.remove(key);
         }
         revolve::drop_untaken_light_keys(&self.effect, &mut params);
-        let (cmd, p) = self.command(&params);
+        params
+    }
+
+    /// The command, its params and the effect's params for the dialog's values. An edit sends only what
+    /// [`edited_settings`] finds, so each object keeps its other settings; the third value always has every setting.
+    fn request(&self, fields: &DialogFields) -> (&'static str, Value, Map<String, Value>) {
+        let params = self.settings(fields);
+        let (cmd, p) = match &self.opened {
+            Some(opened) => self.command(&edited_settings(opened, &params, &revolve::given(fields))),
+            None => self.command(&params),
+        };
         (cmd, p, params)
+    }
+}
+
+/// The settings of `params` that an edit gives to every object: those that differ from `opened`, and the `given` ones,
+/// which a preset or a reset set. A custom bevel goes with its name and points, a custom shading color with the choice of
+/// it, and changed maps with what their surface numbers count. A bevel's name and points, which the dialog has no control
+/// for, are left out while the bevel is not custom, unless a script set them.
+fn edited_settings(opened: &Map<String, Value>, params: &Map<String, Value>, given: &Map<String, Value>) -> Map<String, Value> {
+    let custom = |key: &str| params.get(key).and_then(Value::as_str) == Some("custom");
+    let unused = |key: &str| {
+        [vectorcraft_effects::BEVEL_NAME, vectorcraft_effects::BEVEL_PROFILE].contains(&key)
+            && !custom("bevel")
+            && !given.contains_key(revolve::BEVEL_SET)
+    };
+    let same = |key: &str, value| opened.get(key).is_some_and(|was| same_value(key, &filled(key, was), &filled(key, value)));
+    let kept = params.iter().filter(|(key, value)| !given.contains_key(*key) && (unused(key) || same(key, value)));
+    let kept: Map<String, Value> = kept.map(|(key, value)| (key.clone(), value.clone())).collect();
+    let mut edited = crate::panels::three_d::changed_settings(&Value::Object(kept), &Value::Object(params.clone()));
+    let color = custom("shadingColor");
+    for (changed, along, goes) in [("shadingColor", SHADING_CUSTOM, color), (SHADING_CUSTOM, "shadingColor", color), (MAP_ART, MAP_RUNS, true)] {
+        if let Some(value) = params.get(along).filter(|_| goes && edited.contains_key(changed)) {
+            edited.insert(along.to_owned(), value.clone());
+        }
+    }
+    edited
+}
+
+/// The value of the setting `key` with what its lights or maps leave out filled in, as an edit of the list writes them.
+fn filled(key: &str, value: &Value) -> Value {
+    let defaults = match key {
+        "lights" => {
+            json!({"color": "#ffffff", "intensity": 80, "rotation": DEFAULT_LIGHT.0, "height": DEFAULT_LIGHT.1, "softness": 0, "behind": false})
+        }
+        MAP_ART => json!({"x": 0, "y": 0, "scaleX": 100, "scaleY": 100, "rotation": 0}),
+        _ => return value.clone(),
+    };
+    let mut value = value.clone();
+    for entry in value.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+        for (key, default) in defaults.as_object().into_iter().flatten() {
+            entry.entry(key).or_insert_with(|| default.clone());
+        }
+    }
+    value
+}
+
+/// Whether two values of the setting `key` are the same, numbers compared by value, and colors too: a light list that was
+/// edited and put back has 80.0 where the file has 80. The surface of a map compares as stored, since the effect skips a
+/// map on surface 1.0.
+fn same_value(key: &str, a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(key, a, b)),
+        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(key, a)| b.get(key).is_some_and(|b| same_value(key, a, b))),
+        (Value::String(a), Value::String(b)) if ["color", "lightColor", SHADING_CUSTOM].contains(&key) => a.eq_ignore_ascii_case(b),
+        _ => a == b || (key != "surface" && a.as_f64().is_some_and(|a| b.as_f64() == Some(a))),
     }
 }
 
@@ -199,6 +267,11 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value, effects: Option<super::e
     fields.set("__effect", effect.clone());
     fields.set("__page", revolve::pages(&effect, Place::Dialog).first().map_or("rotation", |p| p.0).to_string());
     fields.set("__light", 0i64);
+    let index = p.get("index").and_then(Value::as_u64).and_then(|k| usize::try_from(k).ok());
+    if index.is_some() {
+        revolve::keep_given(&mut fields);
+    }
+    let opening = fields.clone();
     let build_data = Arc::clone(&shared);
     let title = label.clone();
     let footer_effect = effect.clone();
@@ -246,13 +319,13 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value, effects: Option<super::e
     if let Some(mut old) = app.three_d_dialog.take() {
         old.cancel_preview(app);
     }
-    app.three_d_dialog = Some(Session {
+    let mut session = Session {
         id,
         source,
         effect,
         label,
         item: p.get("item").cloned(),
-        index: p.get("index").and_then(Value::as_u64).and_then(|k| usize::try_from(k).ok()),
+        index,
         edit_target: p.get("editTarget").cloned().unwrap_or(Value::Null),
         aligned: p.get("aligned").and_then(Value::as_bool) == Some(true),
         effects,
@@ -262,7 +335,10 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value, effects: Option<super::e
         data: shared,
         width_share,
         action_studio_entry,
-    });
+        opened: None,
+    };
+    session.opened = index.map(|_| session.settings(&opening));
+    app.three_d_dialog = Some(session);
     Ok(Value::Null)
 }
 
