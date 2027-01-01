@@ -51,6 +51,73 @@ fn turned_bold_and_serif_type_keeps_its_font_and_angle() {
     assert!(near(serif.first_style().size, 18.0, 0.01));
 }
 
+/// Retype sets no type in an installed font that a composite font of the document hides. The shapes that fit no
+/// other font stay outlines and the command names the font, as an error when it makes no type. Find Matching
+/// Fonts leaves the font out. The composite fonts of another open session hide nothing. Another font with the
+/// same shapes is used.
+#[test]
+fn outlines_of_a_font_that_a_composite_font_hides_stay_outlines() {
+    use vectorcraft_doc::{CompositeFont, Document};
+
+    const HIDDEN: &str = "Source Sans 3";
+    if !crate::tests::in_own_process("cmd::retype::tests::outlines_of_a_font_that_a_composite_font_hides_stay_outlines") {
+        return;
+    }
+    let loaded = json!({"installed": false});
+    let lists_hidden = |s: &mut Session, expected: bool| {
+        let named = |fonts: &serde_json::Value| fonts.as_array().unwrap().iter().filter(|f| f["family"] == HIDDEN).count();
+        let fonts = s.execute("type.retypeFonts", &json!({"installed": false, "count": 96})).unwrap();
+        assert_eq!(named(&fonts["fonts"]) > 0, expected, "{fonts}");
+        let scan = s.execute("type.retypeScan", &json!({"installed": false, "count": 96, "area": [25, 45, 180, 130]})).unwrap();
+        let groups = scan["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{scan}");
+        assert_eq!(groups[0]["shapes"], 3, "{scan}");
+        assert_eq!(named(&groups[0]["fonts"]) > 0, expected, "{scan}");
+    };
+    let select = |s: &mut Session, ids: &[u64]| s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let mut s = session();
+    let hidden = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Rag", "size": 36, "font": HIDDEN, "style": "Regular"}));
+    let inter = outlined(&mut s, json!({"x": 40, "y": 200, "text": "Ham", "size": 36, "font": "Inter", "style": "Regular"}));
+    select(&mut s, &[hidden]);
+    lists_hidden(&mut s, true);
+    let plain = Document::clone(&s.doc().unwrap().doc);
+    let mut d = plain.clone();
+    // The composite font sets every character in the font it hides, under another name of that font.
+    d.composite_fonts.push(CompositeFont::new(HIDDEN, "SourceSans3", "Regular"));
+    s.add_document(d, None);
+
+    select(&mut s, &[hidden]);
+    lists_hidden(&mut s, false);
+    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let warning = crate::cmd::compositefonts::hidden_family_text(HIDDEN);
+    let error = s.execute("type.retype", &loaded).unwrap_err();
+    assert_eq!(error.to_string(), format!("Retype: no selected shape matches a glyph of an available font (3 checked); {warning}"));
+    assert!(s.doc().unwrap().doc == before, "nothing changes");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+
+    select(&mut s, &[hidden, inter]);
+    let r = s.execute("type.retype", &loaded).unwrap();
+    assert_eq!((&r["texts"], &r["warning"]), (&json!(["Ham"]), &json!(warning)), "{r}");
+    assert_eq!(r["warningDetails"], json!([warning]), "{r}");
+    assert_eq!(r["unmatched"].as_array().unwrap().len(), 3, "{r}");
+    assert_eq!(text_of(&s, r["ids"][0].as_u64().unwrap()).first_style().font_family, "Inter");
+
+    let mut other = session();
+    other.add_document(plain, None);
+    select(&mut other, &[hidden]);
+    lists_hidden(&mut other, true);
+    let r = other.execute("type.retype", &loaded).unwrap();
+    assert_eq!((&r["texts"], r.get("warning")), (&json!(["Rag"]), None), "{r}");
+    assert_eq!(text_of(&other, r["ids"][0].as_u64().unwrap()).first_style().font_family, HIDDEN);
+
+    let copy = vectorcraft_text::test_fonts::named_copy(false, ("Retype Twin", "Regular", "Version 1.000", "RetypeTwin-Regular"));
+    vectorcraft_text::FontDb::global().add_font(copy.unwrap());
+    select(&mut s, &[hidden]);
+    let r = s.execute("type.retype", &loaded).unwrap();
+    assert_eq!((&r["texts"], r.get("warning")), (&json!(["Rag"]), None), "{r}");
+    assert_eq!(text_of(&s, r["ids"][0].as_u64().unwrap()).first_style().font_family, "Retype Twin");
+}
+
 #[test]
 fn a_drawn_shape_is_reported_and_left_alone() {
     let mut s = session();

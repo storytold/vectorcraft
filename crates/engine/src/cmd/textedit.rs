@@ -1769,8 +1769,8 @@ pub(super) fn shown_stroke_weight(d: &Document, id: NodeId) -> Option<f64> {
 /// and an installed font of the same name are two families.
 pub(super) fn same_family(a: &CharStyle, b: &CharStyle) -> bool {
     let db = FontDb::global();
-    let stored = |st: &CharStyle| Some((db.stored_family(&st.font_family, &st.font_style)?, db.composite_font(&st.font_family).is_some()));
-    a.font_family.eq_ignore_ascii_case(&b.font_family) || stored(a).is_some_and(|family| stored(b) == Some(family))
+    let named = |st: &CharStyle| super::compositefonts::named_family(db, &st.font_family, &st.font_style);
+    a.font_family.eq_ignore_ascii_case(&b.font_family) || named(a).is_some_and(|family| named(b) == Some(family))
 }
 
 /// Whether some characters take the family a font command gives, found over all the type objects it

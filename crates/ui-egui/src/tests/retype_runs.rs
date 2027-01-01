@@ -5,6 +5,7 @@
 
 use serde_json::json;
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::compositefonts::hidden_family_text;
 
 use crate::export_progress::{self, DELAY};
 use crate::{VectorcraftApp, retype_runs};
@@ -154,7 +155,7 @@ fn the_status_bar_shows_a_limit_before_what_retype_left_out() {
     assert!(parts[0].contains("limit") && parts[1].contains("left 1 shape "), "{parts:?}");
 }
 
-/// Each count of the reply has a message of its own, and a complete run has none.
+/// Each warning and count has its own message. A complete run has none.
 #[test]
 fn each_kind_retype_left_out_has_a_message() {
     let reply = |shapes: usize, letters: u64, images: usize, fonts: u64| {
@@ -168,6 +169,14 @@ fn each_kind_retype_left_out_has_a_message() {
         assert!(message.contains(&format!("{count} {kind}")), "{message}");
     }
     assert!(retype_runs::left_out(&reply(0, 1, 0, 0))[0].ends_with("1 image letter"));
+    let mut warned = reply(1, 0, 0, 0);
+    let warnings = ["Sans", "Serif"].map(hidden_family_text);
+    warned["warning"] = json!(warnings.join("; "));
+    warned["warningDetails"] = json!(warnings);
+    let notes = retype_runs::left_out(&warned);
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    assert_eq!(notes[..2], warnings);
+    assert!(notes[2].contains("1 shape"), "{notes:?}");
 }
 
 #[test]

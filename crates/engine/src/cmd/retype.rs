@@ -29,6 +29,7 @@
 //! page has Retype find the fonts of text in a selected image; setting that text as new type above
 //! the image, which stays, one point type object per matched run of a row, is VectorCraft's own.
 
+use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
@@ -40,6 +41,7 @@ use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, T
 use vectorcraft_text::retype::{GlyphMatch, MAX_NEAR_KEYS, NEAR_SHAPE_WORK, NearKey, RetypeIndex, Script, near_key};
 use vectorcraft_text::{FontDb, TextLayout};
 
+use super::compositefonts::hidden_family_text;
 use super::edit::selected_roots;
 use super::textwrap::MAX_WRAP_WORK;
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selected_path};
@@ -57,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Retype",
         ["Type"],
         None,
-        "{fonts?: [family…], tolerance?: 0..0.05 (default 0: exact matches only; 0.03 for the letters traced from an image, 0.02 for outlined letters united into one contour), threshold?: 0..255 (default 128), installed?: bool} turn the selected outlined text, and the text in selected placed images, back into live type: a selected image is traced in black and white (threshold is a whole number: pixels darker than it are ink, or the opaque pixels at least as light as it when most of the image, most of its border and nine tenths of the border's opaque pixels are darker, or when at least a tenth of it is transparent and no opaque pixel is darker, unless the image has darker pixels and that light ink is panels behind dark text (more than half of it in parts with three or more holes that are at least half inked, or all of it, specks of a hundredth of that part's pixels aside, within the box of one part with a hole that is at least three quarters inked) or the image is colorized and its white is clear on the canvas with Overprint Preview off), the letters in the opaque pixels left over are read too (those inside one ink part, or inside none and clear of the image's edge, together, when at least half of them match glyphs and one of those is a letter or a digit), its ink parts are grouped into letters (the dot of an i, an accent, the parts of a colon, a semicolon, an equals sign, a double quotation mark, an exclamation or a question mark), specks of ink far from any letter are dropped, and each letter is matched whole against the glyphs within the tolerance, in loaded fonts, document fonts and families named in fonts (loaded on demand); the letters none of those fonts match are then looked for in the installed fonts not loaded yet, unless installed is false, except the one letter left of an image that holds several: every file within the limits given below is read, each font is compared with up to 8 of those letters that are not plain shapes (8,000,000,000 outline point comparisons at most in all), and of the 32 fonts that match the most of them (at least two in one image, or the only letter of an image; their files hold 256 MiB at most), taken the best first, those with a qualifying hit that no earlier font covers are loaded; the image stays, and its matched letters become point text above it, one object per matched run of a row (an unmatched letter splits the row), filled with the mean color of its ink, with the image's opacity and blend mode, and the image leaves the selection; an image inside a selected group, an image that is not editable or is distorted, an image with its own opacity mask or effects, and an image in a clipped or masked group or layer or in a group or layer with effects are not read; letters that touch are one shape, which, when it is no glyph itself, is cut from top to bottom at the narrow places of its ink and read as letters when every piece is a glyph of one font within the tolerance, at one size, turn and baseline, those of the matched letters beside it in its row, and it does not read about as well with other cuts (at most 64 shapes and 2048 pieces per command, each shape cut at its 8 narrowest places); other shapes of several letters (letters that overlap deeply or lean over each other) stay in the image (VectorCraft's own rules); selected outlined text (glyph paths and compound paths, inside groups too) becomes live type: each shape is matched against the glyphs of the fonts the app has loaded, the document's fonts and the families in fonts, the same up to uniform scale, rotation and translation; with a tolerance above 0, a shape that is no glyph exactly may nearly be one (an outline simplified, a curve split in two, contours in another order, start or direction) when its leftover distance from the glyph, relative to the shape's outline spread (the root mean square distance of its sampled outline points from their center), is at most the tolerance (VectorCraft's own measure; shapes of at most 8 contours); a compound path holding several glyphs (a word outlined as one path, at most 256 contour groups, 512 contours and 65,536 path elements, and 16,384 contours per command) is split into them (a part matching exactly also with its contours the other way round, or with only some of them so, as an o's counter alone in an even-odd compound), and becomes type only when every one of them matches; a stroked shape that matches no glyph exactly is compared with the outside of each glyph of the loaded fonts whose contours overlap, which is what Create Outlines gives for stroked type (at most 131,072 glyphs drawn and 4,096 outsides compared); a shape that matches nothing, as a whole or split, is read as letters united into one contour unless tolerance is 0, level or else at the turn its straight edges share: each piece of its ink is a glyph (nearly, too) or is cut as the letters that touch in an image are, both within those limits, in the loaded fonts, and the shape becomes type only when every piece reads, all in one font, with a letter or digit that is more than a bar and not as one glyph repeated; a piece that a glyph fits whole, turned or within 0.03 too, is never cut, a united shape with a stroke stays an outline, and one with an opacity below 100%, a blend mode other than Normal or a gradient or pattern fill becomes type only as one line (VectorCraft's own rules); shapes none of those fonts match are then compared in the same way (the tolerance and the splitting included) with the installed fonts not loaded yet, unless installed is false (true, omitted or null: compared): their files are read smallest first, one at a time, until each such shape matches the fonts read, leaving out files over 256 MiB and the files and faces past 2 GiB read or 500,000 glyphs drawn in all, and a font whose glyphs match such a shape, or complete the glyphs of a split one with the fonts found before it, is loaded, unless its file now has another size or modification time than when it was read (then it is not found, and the next search reads the file as it is now); the fonts that complete a split one load together, and none of them loads when one of their files changed or another font of the family, style and version of one read before loaded after that read (a loaded font of the completing font's names is matched with the shape again in its place); a plain shape (one contour of up to four straight edges, such as a rectangle) starts no such reading and matches only a font the other shapes found; a cancel stops between files; matched glyphs become point text in that font and size at the same baseline, one object per line unless lines stack into one (below), with the first glyph's fill, stroke, opacity and blend mode, in one undo step; a line of three or more matched glyphs (one with a near match only when untracked type does not draw all of it) takes the spacing most of its gaps share as its tracking (pair kerning left out) when tracked type draws all of it in place, or more of it than untracked type (when untracked type also draws it, untracked type is kept if the tracking is under one unit or the tracked type would drop a gap one space wide (a b c keeps its spaces), and the tracked type otherwise), and negative tracking only when the line is opaque, Normal, with a solid fill or none and no stroke (its glyphs may overlap); lines that follow each other in paint order with the same group, paint, font, size, turn and tracking (an untracked line of one or two glyphs takes the others' tracking), each one the same leading (0.25 to 3 times the size) below the one before, and lined up at their starts, ends or centers become one area type object with that leading (Auto when Auto gives it) and left, right or center alignment, or one multi-line point type object when area type (after Text Wrap) would not draw the outlines' glyphs in their places or when checking the Text Wrap objects on the changed layers would copy more than 2,000,000 anchors, subpaths and shapes; where even that type would move a glyph, the lines before that glyph's line stay one object and the rest are joined again from that line; lines with an opacity below 100%, a blend mode other than Normal, a gradient or pattern fill or a stroke stay one object each; a line splits where its type would not draw the outlines' glyphs in their places (uneven spacing, manual kerning, font substitutions; with a tolerance, within it), and before a near-matched glyph the line's size and turn would draw further from its shape than the tolerance; a glyph must also paint the area the shape paints under its fill rule (a nonzero compound whose inner contour runs the same way as its outer one paints its center, so a ring glyph does not replace it; a counter narrower than three times the outline tolerance across in some direction, an outline too large to check, or parts of a split compound that overlap where its fill rule leaves the overlap unpainted, or that overlap at all when the compound has an opacity below 100%, a blend mode other than Normal, a gradient or pattern fill or a stroke, also keep the shape an outline); shapes that match no font, a combining mark that would start a line (a shape whose first 16 matched glyphs include another character's starts it as that character), glyphs type cannot draw as they are, and shapes with their own opacity mask stay as they are → {ids (the new type), texts (lines joined by \\n), fonts: [{family, style, size, tracking (1/1000 em), leading (pt, null for Auto or one line), area (bool), score (how closely the line's least close glyph fits, 1 for exact, 0 at a leftover distance of 0.05)}], unmatched: [id…] (shapes that stayed as they are when another shape became type), imageLettersUnmatched (letters that entered matching and did not become type, excluding letters omitted by either processing limit), imagesNotRead: [id…] (selected images that were not read), truncated (outlines and image letters share a 2048-piece limit, which can stop within an image row; shapes past that or 16 nested groups, or whole rows of an image past 4,096 ink parts, were left out, a limit left letters that touch or are united unread, or near matching ran out of comparisons with a shape unmatched or while a shape was looked up in the font of the line before it), installed: {read (installed faces compared), skipped (installed faces those limits left out or left partly compared)}}; an error, with no unmatched list, when no shape becomes type (it gives the count of installed faces skipped when there are any), when the only selected images are not read, when tolerance is not a number from 0 to 0.05, when threshold is not a whole number from 0 to 255, or when installed is not true, false or null",
+        "{fonts?: [family…], tolerance?: 0..0.05 (default 0: exact matches only; 0.03 for the letters traced from an image, 0.02 for outlined letters united into one contour), threshold?: 0..255 (default 128), installed?: bool} turn the selected outlined text, and the text in selected placed images, back into live type: a selected image is traced in black and white (threshold is a whole number: pixels darker than it are ink, or the opaque pixels at least as light as it when most of the image, most of its border and nine tenths of the border's opaque pixels are darker, or when at least a tenth of it is transparent and no opaque pixel is darker, unless the image has darker pixels and that light ink is panels behind dark text (more than half of it in parts with three or more holes that are at least half inked, or all of it, specks of a hundredth of that part's pixels aside, within the box of one part with a hole that is at least three quarters inked) or the image is colorized and its white is clear on the canvas with Overprint Preview off), the letters in the opaque pixels left over are read too (those inside one ink part, or inside none and clear of the image's edge, together, when at least half of them match glyphs and one of those is a letter or a digit), its ink parts are grouped into letters (the dot of an i, an accent, the parts of a colon, a semicolon, an equals sign, a double quotation mark, an exclamation or a question mark), specks of ink far from any letter are dropped, and each letter is matched whole against the glyphs within the tolerance, in loaded fonts, document fonts and families named in fonts (loaded on demand); the letters none of those fonts match are then looked for in the installed fonts not loaded yet, unless installed is false, except the one letter left of an image that holds several: every file within the limits given below is read, each font is compared with up to 8 of those letters that are not plain shapes (8,000,000,000 outline point comparisons at most in all), and of the 32 fonts that match the most of them (at least two in one image, or the only letter of an image; their files hold 256 MiB at most), taken the best first, those with a qualifying hit that no earlier font covers are loaded; the image stays, and its matched letters become point text above it, one object per matched run of a row (an unmatched letter splits the row), filled with the mean color of its ink, with the image's opacity and blend mode, and the image leaves the selection; an image inside a selected group, an image that is not editable or is distorted, an image with its own opacity mask or effects, and an image in a clipped or masked group or layer or in a group or layer with effects are not read; letters that touch are one shape, which, when it is no glyph itself, is cut from top to bottom at the narrow places of its ink and read as letters when every piece is a glyph of one font within the tolerance, at one size, turn and baseline, those of the matched letters beside it in its row, and it does not read about as well with other cuts (at most 64 shapes and 2048 pieces per command, each shape cut at its 8 narrowest places); other shapes of several letters (letters that overlap deeply or lean over each other) stay in the image (VectorCraft's own rules); selected outlined text (glyph paths and compound paths, inside groups too) becomes live type: each shape is matched against the glyphs of the fonts the app has loaded, the document's fonts and the families in fonts, the same up to uniform scale, rotation and translation; with a tolerance above 0, a shape that is no glyph exactly may nearly be one (an outline simplified, a curve split in two, contours in another order, start or direction) when its leftover distance from the glyph, relative to the shape's outline spread (the root mean square distance of its sampled outline points from their center), is at most the tolerance (VectorCraft's own measure; shapes of at most 8 contours); a compound path holding several glyphs (a word outlined as one path, at most 256 contour groups, 512 contours and 65,536 path elements, and 16,384 contours per command) is split into them (a part matching exactly also with its contours the other way round, or with only some of them so, as an o's counter alone in an even-odd compound), and becomes type only when every one of them matches; a stroked shape that matches no glyph exactly is compared with the outside of each glyph of the loaded fonts whose contours overlap, which is what Create Outlines gives for stroked type (at most 131,072 glyphs drawn and 4,096 outsides compared); a shape that matches nothing, as a whole or split, is read as letters united into one contour unless tolerance is 0, level or else at the turn its straight edges share: each piece of its ink is a glyph (nearly, too) or is cut as the letters that touch in an image are, both within those limits, in the loaded fonts, and the shape becomes type only when every piece reads, all in one font, with a letter or digit that is more than a bar and not as one glyph repeated; a piece that a glyph fits whole, turned or within 0.03 too, is never cut, a united shape with a stroke stays an outline, and one with an opacity below 100%, a blend mode other than Normal or a gradient or pattern fill becomes type only as one line (VectorCraft's own rules); shapes none of those fonts match are then compared in the same way (the tolerance and the splitting included) with the installed fonts not loaded yet, unless installed is false (true, omitted or null: compared): their files are read smallest first, one at a time, until each such shape matches the fonts read, leaving out files over 256 MiB and the files and faces past 2 GiB read or 500,000 glyphs drawn in all, and a font whose glyphs match such a shape, or complete the glyphs of a split one with the fonts found before it, is loaded, unless its file now has another size or modification time than when it was read (then it is not found, and the next search reads the file as it is now); the fonts that complete a split one load together, and none of them loads when one of their files changed or another font of the family, style and version of one read before loaded after that read (a loaded font of the completing font's names is matched with the shape again in its place); a plain shape (one contour of up to four straight edges, such as a rectangle) starts no such reading and matches only a font the other shapes found; a cancel stops between files; matched glyphs become point text in that font and size at the same baseline, one object per line unless lines stack into one (below), with the first glyph's fill, stroke, opacity and blend mode, in one undo step; a line of three or more matched glyphs (one with a near match only when untracked type does not draw all of it) takes the spacing most of its gaps share as its tracking (pair kerning left out) when tracked type draws all of it in place, or more of it than untracked type (when untracked type also draws it, untracked type is kept if the tracking is under one unit or the tracked type would drop a gap one space wide (a b c keeps its spaces), and the tracked type otherwise), and negative tracking only when the line is opaque, Normal, with a solid fill or none and no stroke (its glyphs may overlap); lines that follow each other in paint order with the same group, paint, font, size, turn and tracking (an untracked line of one or two glyphs takes the others' tracking), each one the same leading (0.25 to 3 times the size) below the one before, and lined up at their starts, ends or centers become one area type object with that leading (Auto when Auto gives it) and left, right or center alignment, or one multi-line point type object when area type (after Text Wrap) would not draw the outlines' glyphs in their places or when checking the Text Wrap objects on the changed layers would copy more than 2,000,000 anchors, subpaths and shapes; where even that type would move a glyph, the lines before that glyph's line stay one object and the rest are joined again from that line; lines with an opacity below 100%, a blend mode other than Normal, a gradient or pattern fill or a stroke stay one object each; a line splits where its type would not draw the outlines' glyphs in their places (uneven spacing, manual kerning, font substitutions; with a tolerance, within it), and before a near-matched glyph the line's size and turn would draw further from its shape than the tolerance; a glyph must also paint the area the shape paints under its fill rule (a nonzero compound whose inner contour runs the same way as its outer one paints its center, so a ring glyph does not replace it; a counter narrower than three times the outline tolerance across in some direction, an outline too large to check, or parts of a split compound that overlap where its fill rule leaves the overlap unpainted, or that overlap at all when the compound has an opacity below 100%, a blend mode other than Normal, a gradient or pattern fill or a stroke, also keep the shape an outline); shapes that match no font, a combining mark that would start a line (a shape whose first 16 matched glyphs include another character's starts it as that character), glyphs type cannot draw as they are, and shapes with their own opacity mask stay as they are. Retype compares no shape with an installed font that a composite font of the document hides → {ids (the new type), texts (lines joined by \\n), fonts: [{family, style, size, tracking (1/1000 em), leading (pt, null for Auto or one line), area (bool), score (how closely the line's least close glyph fits, 1 for exact, 0 at a leftover distance of 0.05)}], unmatched: [id…] (shapes that stayed as they are when another shape became type), imageLettersUnmatched (letters that entered matching and did not become type, excluding letters omitted by either processing limit), imagesNotRead: [id…] (selected images that were not read), truncated (outlines and image letters share a 2048-piece limit, which can stop within an image row; shapes past that or 16 nested groups, or whole rows of an image past 4,096 ink parts, were left out, a limit left letters that touch or are united unread, or near matching ran out of comparisons with a shape unmatched or while a shape was looked up in the font of the line before it), installed: {read (installed faces compared), skipped (installed faces those limits left out or left partly compared)}, warning?: text (names the hidden font families when shapes or image letters stay as they are. With installed false, it names only loaded families), warningDetails?: [text…] (one warning per hidden family)}; an error, with no unmatched list, when no shape becomes type (it gives the count checked, what the limits left out and the hidden font families), when the only selected images are not read, when tolerance is not a number from 0 to 0.05, when threshold is not a whole number from 0 to 255, or when installed is not true, false or null",
         has_retypable,
         retype
     )]
@@ -249,15 +251,16 @@ fn type_can_paint(ap: &Appearance) -> bool {
 }
 
 /// The faces to match against: the families in `fonts`, the document's fonts, the faces earlier
-/// searches of the installed fonts loaded ([`installed::found`]), then every other loaded face. With
-/// `script`, those a search limited to it compares alone, and no family it does not read is loaded.
+/// searches of the installed fonts loaded ([`installed::found`]), then every other loaded face, of all of
+/// them those that type can be set in ([`installed::is_usable`]). With `script`, those a search limited to it
+/// compares alone, and no family it does not read is loaded.
 fn candidate_faces(
     db: &FontDb,
     d: &Document,
     fonts: &[String],
     script: Option<vectorcraft_text::retype::Script>,
 ) -> Vec<Arc<vectorcraft_text::FontFace>> {
-    let compared = |f: &vectorcraft_text::FontFace| script.is_none_or(|s| s.compares(f));
+    let compared = |f: &vectorcraft_text::FontFace| installed::is_usable(db, f) && script.is_none_or(|s| s.compares(f));
     let mut families: Vec<String> = fonts.iter().take(MAX_FONT_PARAMS).cloned().collect();
     d.walk(|n| {
         if let NodeKind::Text(t) = &n.kind {
@@ -299,10 +302,10 @@ fn candidate_faces(
     faces
 }
 
-/// `faces`, then the loaded faces that are not among them.
+/// `faces`, then the loaded faces that type can be set in and that are not among them.
 fn with_other_loaded(db: &FontDb, mut faces: Vec<Arc<vectorcraft_text::FontFace>>) -> Vec<Arc<vectorcraft_text::FontFace>> {
     let listed: std::collections::HashSet<u32> = faces.iter().map(|f| f.id()).collect();
-    faces.extend(db.loaded_faces().into_iter().filter(|f| !listed.contains(&f.id())));
+    faces.extend(installed::usable_faces(db).into_iter().filter(|f| !listed.contains(&f.id())));
     faces
 }
 
@@ -2995,6 +2998,8 @@ struct Matched {
     /// Whether a limit left shapes out or unread.
     truncated: bool,
     installed: installed::Installed,
+    /// The installed families that are not compared, since composite fonts hide them ([`installed::hidden_families`]).
+    hidden: BTreeSet<String>,
 }
 
 /// `index` for the letters traced from images without the faces whose fits `installed` holds at `tolerance`
@@ -3015,7 +3020,8 @@ fn without_letter_fits(
 /// Matches `traced` (what [`retype_pieces`] gives for `asked`) with the fonts `type.retype` compares,
 /// and reads the letters that touch, those united into one contour and those in the images' other ink.
 /// `handed` is what a search of the installed fonts found ([`installed::handed`]); without it they are
-/// searched here when `search_installed` is set. A cancel stops it between the parts it reads.
+/// searched here when `search_installed` is set. Only the composite fonts of `d` hide installed fonts. A
+/// cancel stops it between the parts it reads.
 fn match_shapes(
     db: &FontDb,
     d: &Document,
@@ -3024,6 +3030,7 @@ fn match_shapes(
     handed: Option<installed::Installed>,
     search_installed: bool,
 ) -> Result<Matched> {
+    let _fonts = db.lend_document_composite_fonts(&d.composite_fonts);
     let (tolerance, image_tolerance, united_tolerance) = asked.tolerances();
     // The letters in the images' other ink are matched on their own, after the others.
     let (pieces, others) = inks::split(pieces);
@@ -3192,7 +3199,8 @@ fn match_shapes(
     split_letters.extend(other.split_letters.drain());
     pieces.append(&mut other.pieces);
     found.append(&mut other.found);
-    Ok(Matched { pieces, found, votes, indexes, rescued, split_letters, united, other, not_read, truncated, installed })
+    let hidden = if d.composite_fonts.is_empty() { BTreeSet::new() } else { installed::hidden_families(db, search_installed)? };
+    Ok(Matched { pieces, found, votes, indexes, rescued, split_letters, united, other, not_read, truncated, installed, hidden })
 }
 
 /// The type `type.retype` sets, and what it reports with it.
@@ -3207,6 +3215,19 @@ struct Retyped {
     /// Whether a limit left shapes out or unread, or kept a shape from joining its line.
     truncated: bool,
     installed: installed::Installed,
+    /// The installed families that are not compared, since composite fonts hide them ([`installed::hidden_families`]).
+    hidden: BTreeSet<String>,
+}
+
+impl Retyped {
+    /// What `type.retype` says of the hidden families, each on its own ([`hidden_family_text`]).
+    /// The list is empty when no shape and no letter stays as it is.
+    fn warnings(&self) -> Vec<String> {
+        if self.unmatched.is_empty() && self.letters_unmatched == 0 {
+            return Vec::new();
+        }
+        self.hidden.iter().map(|family| hidden_family_text(family)).collect()
+    }
 }
 
 /// The type for `traced`, the shapes of `d`: what [`match_shapes`] matches them with, set in lines.
@@ -3226,7 +3247,7 @@ fn retyped(
 impl Matched {
     /// Sets the matched glyphs in lines, and stacks lines into one object where they belong together.
     fn set_in_lines(self, asked: &Asked, system_layout: bool) -> Retyped {
-        let Matched { pieces, found, votes, indexes, rescued, split_letters, united, other, not_read, mut truncated, installed } = self;
+        let Matched { pieces, found, votes, indexes, rescued, split_letters, united, other, not_read, mut truncated, installed, hidden } = self;
         let (tolerance, image_tolerance, united_tolerance) = asked.tolerances();
         let united_pieces = || united.iter().filter_map(|i| pieces.get(*i));
         let mut lines: Vec<Line> = vec![];
@@ -3370,8 +3391,18 @@ impl Matched {
             let fills: Vec<_> = line.pieces.iter().map(|id| at.get(id).and_then(|&i| pieces.get(i)?.sampled.as_ref()?.fill())).collect();
             apply_image_ink(&mut line.t, &fills);
         }
-        Retyped { lines, unmatched, letters_unmatched: letters_unmatched.len(), not_read, truncated, installed }
+        Retyped { lines, unmatched, letters_unmatched: letters_unmatched.len(), not_read, truncated, installed, hidden }
     }
+}
+
+/// The error of `type.retype` when no shape becomes type: how many were compared, what the limits left out, and the
+/// hidden families.
+fn nothing_set(retyped: &Retyped) -> EngineError {
+    let limit = limits_reached(retyped.truncated, retyped.installed.skipped);
+    let checked = retyped.unmatched.len() + retyped.letters_unmatched;
+    let message = format!("Retype: no selected shape matches a glyph of an available font ({checked} checked){limit}");
+    let warnings = retyped.warnings();
+    if warnings.is_empty() { EngineError::Other(message) } else { EngineError::Other(format!("{message}; {}", warnings.join("; "))) }
 }
 
 fn retype(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3388,14 +3419,11 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
             retyped(db, d, retype_pieces(d, &roots, Some(asked.threshold))?, &asked, handed, search_installed)?
         }
     };
-    let Retyped { lines, unmatched, letters_unmatched, not_read, truncated, installed } = retyped;
-    if lines.is_empty() {
-        let limit = limits_reached(truncated, installed.skipped);
-        return Err(EngineError::Other(format!(
-            "Retype: no selected shape matches a glyph of an available font ({} checked){limit}",
-            unmatched.len() + letters_unmatched
-        )));
+    if retyped.lines.is_empty() {
+        return Err(nothing_set(&retyped));
     }
+    let warnings = retyped.warnings();
+    let Retyped { lines, unmatched, letters_unmatched, not_read, truncated, installed, .. } = retyped;
     let made = s.edit("Retype", |d, sel| {
         // The layers as they were, for the Text Wrap check below.
         let before = lines.iter().any(|l| l.point.is_some()).then(|| d.clone());
@@ -3523,7 +3551,7 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let area =
         |id: &NodeId| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. }));
-    Ok(json!({
+    let mut reply = json!({
         "ids": made.iter().map(|i| i.0).collect::<Vec<_>>(),
         "texts": lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>(),
         "fonts": lines
@@ -3547,7 +3575,12 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
         "imagesNotRead": not_read.iter().map(|i| i.0).collect::<Vec<_>>(),
         "truncated": truncated,
         "installed": installed.json(),
-    }))
+    });
+    if !warnings.is_empty() {
+        reply["warning"] = json!(warnings.join("; "));
+        reply["warningDetails"] = json!(warnings);
+    }
+    Ok(reply)
 }
 
 /// The shapes of `pieces` that may become type and that `found` holds no part for, each with its
@@ -3578,7 +3611,7 @@ fn starts_line(m: &GlyphMatch) -> bool {
     !vectorcraft_text::retype::is_combining_mark(m.ch)
 }
 
-/// The loaded faces that are not among `compared` (those past the
+/// The loaded faces that type can be set in and that are not among `compared` (those past the
 /// [`vectorcraft_text::retype::MAX_FACES`] a Retype compares first) whose glyphs match a letter of
 /// `pieces` traced from an image that `found` holds no part for, or combining marks alone
 /// ([`traced_candidates`] at `tolerance`), indexed that many faces at a time, those letters that
@@ -3602,7 +3635,7 @@ fn loaded_rest_for_letters<'a>(
     if keys.is_empty() && near.is_empty() {
         return Ok((out, left, spent));
     }
-    let rest: Vec<Arc<vectorcraft_text::FontFace>> = db.loaded_faces().into_iter().filter(|f| !compared.contains(&f.id())).collect();
+    let rest: Vec<Arc<vectorcraft_text::FontFace>> = installed::usable_faces(db).into_iter().filter(|f| !compared.contains(&f.id())).collect();
     for group in rest.chunks(vectorcraft_text::retype::MAX_FACES) {
         if left.is_empty() {
             break;

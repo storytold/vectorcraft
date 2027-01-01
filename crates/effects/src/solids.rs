@@ -3600,18 +3600,33 @@ pub fn draws_mapped_symbols(doc: &Document, n: &Node) -> bool {
         vectorcraft_doc::live::without_second_charge(refusals, || crate::measuring_effects(draws))
     };
     let on_path = matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(|a| in_doc(appearance_graphic_symbols(a))));
-    if !on_path && !in_doc(graphic_symbols(n)) {
-        return false;
+    (on_path || in_doc(graphic_symbols(n))) && any_solid_source(n, on_faces)
+}
+
+/// The symbols of `doc` whose art the visible 3D effects of `n`, of its type path and of their fills and
+/// strokes draw on faces the viewer sees. A symbol moved off a flat face does not count.
+/// On a curved surface or side, it counts wherever its offset puts it.
+pub fn drawn_graphic_symbols(doc: &Document, n: &Node) -> Vec<String> {
+    let mut symbols = vec![];
+    any_solid_source(n, |source| {
+        let drawn = || symbols_on_faces(doc, source, true).into_iter().filter(|name| graphics::draws_art(doc, name)).collect::<Vec<_>>();
+        symbols.extend(crate::measuring_effects(drawn));
+        false
+    });
+    symbols
+}
+
+/// Does `found` hold for one of the objects that the 3D effects of `n` build their solids from? The
+/// effects of type with a painted type path build from that path and the characters together, and the
+/// effects of the path from it alone. The effects of any other object build from the object itself.
+fn any_solid_source(n: &Node, mut found: impl FnMut(&Node) -> bool) -> bool {
+    let Some(pieces) = n.separate_type_path() else { return found(n) };
+    if pieces.children().into_iter().flatten().any(|piece| found(piece)) {
+        return true;
     }
-    // The effects of type with a painted type path build from that path and the characters together,
-    // and the effects of the path from it alone.
-    let Some(pieces) = n.separate_type_path() else { return on_faces(n) };
-    let together = || {
-        let mut art = crate::outline_text_to_paint(n)?;
-        art.take_effects_as_group(n);
-        Some(on_faces(&art))
-    };
-    pieces.children().into_iter().flatten().any(|piece| on_faces(piece)) || together().unwrap_or(false)
+    let Some(mut art) = crate::outline_text_to_paint(n) else { return false };
+    art.take_effects_as_group(n);
+    found(&art)
 }
 
 /// [`shown_graphic_symbols`]. With `drawn`, an effect whose shapes can't be worked out gives none, and

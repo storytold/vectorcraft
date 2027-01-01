@@ -136,11 +136,11 @@ fn run_command(app: &mut VectorcraftApp, command: &str, p: Value) -> Result<Valu
     Ok(r)
 }
 
-/// What the reply `r` of a Retype command counts as left out, a message for each kind: selected shapes,
-/// letters of images, images and installed fonts.
+/// What the reply `r` of a Retype command says of what it left out: its warning, and a message for each kind it
+/// counts, which are selected shapes, letters of images, images and installed fonts.
 pub(crate) fn left_out(r: &Value) -> Vec<String> {
     let ids = |v: &Value| v.as_array().map_or(0, |ids| ids.len() as u64);
-    let mut notes = vec![];
+    let mut notes: Vec<String> = crate::panels::primary_warnings(r).into_iter().map(str::to_string).collect();
     let shapes = ids(&r["unmatched"]);
     if shapes > 0 {
         notes.push(crate::i18n::msg_n(shapes, "Retype left {n} shape as it was", "Retype left {n} shapes as they were", &[]));

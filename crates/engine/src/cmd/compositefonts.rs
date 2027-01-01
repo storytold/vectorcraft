@@ -114,6 +114,27 @@ pub(crate) fn lend_active<'a>(s: &Session, db: &'a FontDb) -> vectorcraft_text::
     db.lend_document_composite_fonts(s.active().map_or(&[][..], |d| &d.doc.composite_fonts[..]))
 }
 
+/// The own name of the family that `font`, any name of a family, gives ([`FontDb::stored_family`]), and
+/// whether `font` names a composite font. `None` when the font isn't available. A composite font can have the
+/// own name of an installed family, so a command that sets type in a family takes its name from
+/// `family_to_set` in `crates/engine/src/cmd/fonts.rs`.
+pub fn named_family(db: &FontDb, font: &str, style: &str) -> Option<(String, bool)> {
+    // test-lint: allow stored-family the name is given with whether it is a composite font's
+    Some((db.stored_family(font, style)?, db.composite_font(font).is_some()))
+}
+
+/// Whether a composite font of `d` has the name of the installed family `family`: type of `d` that names the
+/// family is set in the composite font, which hides the installed one.
+pub fn hides_family(d: &Document, family: &str) -> bool {
+    CompositeFont::named(&d.composite_fonts, family).is_some()
+}
+
+/// What is said of the installed family `family` that a composite font of the document hides
+/// ([`hides_family`]).
+pub fn hidden_family_text(family: &str) -> String {
+    format!("`{family}` is also the name of a composite font of the document, which hides that font")
+}
+
 /// The lowercased names of the composite fonts the open documents define, the font database holds
 /// and the session has registered before: the names type may have been laid out in.
 pub(crate) fn names_in_use(s: &Session) -> std::collections::HashSet<String> {

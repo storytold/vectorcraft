@@ -60,8 +60,8 @@ use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, Membe
 
 use super::{
     ATTRS, Answer, Attr, Doc, Host, Link, Linked, NOT_FOUND, PARA_ATTRS, ParaAttr, Span, arg, attr_param, attr_type, class, colors, command, doc_of,
-    doc_ref, float, font_ref, function, get, handle_of, item_of, method, named, num, on_doc, para_param, para_range, property, range_ref, resolve,
-    span_of, styles_in, text, text_of, this_range, typename_of, usize_of, whole_span, with_doc,
+    doc_ref, float, font_in, font_of, function, get, handle_of, item_of, method, named, num, on_doc, para_param, para_range, property, range_ref,
+    refuse_other_font, resolve, span_of, styles_in, text, text_of, this_range, typename_of, usize_of, whole_span, with_doc,
 };
 use crate::DocState;
 use crate::cmd::newart::stored_color_in;
@@ -485,7 +485,10 @@ fn char_value(h: &Host, doc: Doc, attr: Attr, m: &Map<String, Value>) -> Answer 
         Attr::Underline => b("underline"),
         Attr::StrikeThrough => b("strikethrough"),
         Attr::TextFont => match m.get("font_family").and_then(Value::as_str) {
-            Some(family) => font_ref(h, family, m.get("font_style").and_then(Value::as_str).unwrap_or("Regular")),
+            Some(family) => {
+                let face = m.get("font_style").and_then(Value::as_str).unwrap_or("Regular");
+                with_doc(h, doc, |_, st| font_in(h, st, family, face))
+            }
             None => Data::Undefined,
         },
         Attr::FillColor => color("fill")?,
@@ -521,7 +524,7 @@ fn read_char(h: &Host, a: &[Data], attr: Attr) -> Answer {
     let (style, m) = attrs_of(h, a, false)?;
     if matches!(attr, Attr::TextFont) && m.contains_key("font_family") {
         let (family, face) = font_name(h, &style, &m);
-        return Ok(font_ref(h, &family, &face));
+        return Ok(with_doc(h, style.doc, |_, st| font_in(h, st, &family, &face)));
     }
     char_value(h, style.doc, attr, &m)
 }
@@ -590,7 +593,12 @@ fn write_char(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
         Attr::AutoLeading if style.para => with_doc(h, style.doc, |_, st| paragraph_sample(&st.doc, &style.name)),
         _ => (TextObject::point(Point::default(), "", sample.clone()), sample),
     };
-    let (param, _) = attr_param(h, attr, name, arg(a, 1), (&t, &sample, 0), None)?;
+    let (param, _) = with_doc(h, style.doc, |_, st| {
+        if let Attr::TextFont = attr {
+            refuse_other_font(&st.doc, &font_of(h, arg(a, 1))?, name)?;
+        }
+        attr_param(h, attr, name, arg(a, 1), (&t, &sample, 0), st)
+    })?;
     let mut attrs = old.clone();
     for (k, v) in param.as_object().into_iter().flatten() {
         let Some((_, key)) = CHAR_KEYS.iter().find(|(p, _)| *p == k.as_str()) else { continue };
