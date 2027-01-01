@@ -147,10 +147,16 @@ pub fn long_new_tests<'a>(times: &'a [Time], new: &[NewFunction]) -> Vec<&'a Tim
 /// in common with the path. An integration test can have another name than its folder in `tests`.
 fn tests_of<'a>(times: &'a [Time], function: &NewFunction) -> Vec<&'a Time> {
     let path: Vec<&str> = function.file.trim_end_matches(".rs").split('/').collect();
-    let target = |time: &Time| match time.target().filter(|target| !target.starts_with("bin/")) {
-        Some(target) if path.windows(2).any(|names| names == ["tests", target]) => 2,
-        Some(_) => usize::from(path.contains(&"tests")),
-        None => 2 * usize::from(path.contains(&"src")),
+    let in_path = |names: &[&str]| path.windows(names.len()).any(|part| part == names);
+    let target = |time: &Time| match time.target() {
+        None => 2 * usize::from(in_path(&["src"])),
+        Some(target) => match target.strip_prefix("bin/") {
+            // The program of `src/main.rs` can have any name.
+            Some(program) if in_path(&["src", "bin", program]) || path.ends_with(&["src", "main"]) => 3,
+            Some(_) => 2 * usize::from(in_path(&["src"])),
+            None if in_path(&["tests", target]) => 2,
+            None => usize::from(in_path(&["tests"])),
+        },
     };
     let common = |time: &Time| time.name().split("::").filter(|part| path.contains(part)).count();
     let named = |time: &&Time| {
@@ -265,6 +271,9 @@ diff --git a/crates/b/src/lib.rs b/crates/b/src/lib.rs
             ("shape::bin/tool a::tests::draws", "shape::shape_it a::draws", "tests/it/a.rs"),
             ("shape::old draws", "shape draws", "src/lib.rs"),
             ("shape::old draws", "shape::bin/tool draws", "src/main.rs"),
+            ("shape tests::draws", "shape::bin/tool tests::draws", "src/main.rs"),
+            ("shape tests::draws", "shape::bin/tool tests::draws", "src/bin/tool.rs"),
+            ("shape::bin/other draw::draws", "shape::bin/tool draw::draws", "src/bin/tool/draw.rs"),
         ] {
             let times = [Time::of(old, 9000), Time::of(quick, 10)];
             let new = || NewFunction { name: "draws".into(), file: format!("crates/shape/{file}"), packages: vec!["shape".into()] };
