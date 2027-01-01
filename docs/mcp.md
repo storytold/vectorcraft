@@ -35288,7 +35288,7 @@ drawn or the last of those selected with another tool: the tool's route and arro
 connector's, until one of them is set again, and the new connector takes its stroke (color, weight, dashes and
 arrowheads) and corner radius (`connector.create {like: id}`). It is still followed after it is deselected, while the tool stays chosen
 (another tool or document forgets it, until a connector is selected or drawn again); with no
-such connector left, a new one has the tool's options and the current stroke. With
+such connector left, or when the stroke was set after that connector was last selected, a new one has the tool's options and the current stroke. With
 Route Around Shapes on (off in the tool until it is turned on, as `around` is in `connector.create`; `connector.create {around: true}`), an elbow or rounded elbow that would
 cross a shape is drawn with waypoints that take it around the two shapes it joins and the visible shapes in its way
 (the 32 nearest its ends are looked at, so a route through a crowd can still cross one further off, and where no way around is found the plain route is drawn),
@@ -35311,7 +35311,8 @@ to 45° steps from its neighbour. An elbow whose end is attached somewhere else 
 three nearest that end, more for a route with more corners: from the last corner kept, the route to the new place is
 found as for a connector that is being drawn, around the shapes in its way, and a leg that would overshoot the end
 and run back is cut to where it turns (`connector.set {start | end, reroute: true}`; without `reroute` every
-waypoint stays). A plain press elsewhere on the line is the tool's own, so a connector with free
+waypoint stays). With the Smart Connector tool, a press on an end that is attached is a press on its port and starts
+another connector from it; the end is moved with Cmd (Ctrl) held, or with a selection tool. A plain press elsewhere on the line is the tool's own, so a connector with free
 ends can still be moved by it. Each drag is one undo step and Esc cancels it.
 
 An elbow, sharp or rounded, has a dot at the middle of each leg long enough to hold one. Dragging a dot moves that
@@ -35329,8 +35330,8 @@ it is deleted with its connector, and a copy of it alone is plain type. Duplicat
 with it, and leave the connector's copy selected. A duplicated or pasted connector is a connector: attached to the
 copies of the objects it joined that were copied with it, and free at an end whose object was not.
 
-The legs are kept as the connector's waypoints, one at each
-corner. A stored corner that an end has moved past (after its object moved) is kept but not drawn out to:
+The legs a drag has placed are kept as the connector's waypoints, one at each
+corner of those legs; corners the route makes by itself have none. A stored corner that an end has moved past (after its object moved) is kept but not drawn out to:
 the route turns where it meets its own next leg, so no leg runs out and back. A rounded elbow also has one corner widget, inside its first corner between legs long enough to hold it, a ring
 around a dot as on a shape with live corners: dragging it away from the corner or toward it sets the radius of all
 the connector's corners (`connector.set {radius}`), down to 0 at the corner itself.
@@ -35348,8 +35349,11 @@ named entry in the accessibility tree. A waypoint of an elbow sets where one leg
 also has corners that no waypoint is kept for, so `connector.get` can report `waypoints: []` for a route with corners. Waypoints stay where they are when
 one attached object moves, and go along when both move alike or the connector is moved with them. Reverse Path
 Direction (`path.reverse`) swaps a connector's ends and leaves its line and its label where they are. An end of a
-level elbow moved with `reroute` goes around the shapes in its way, as a new connector does. `connector.set` with the
-values a connector already has records no undo step, and `connector.label` refuses a locked connector.
+level elbow moved with `reroute` goes around the shapes in its way, as a new connector does. `connector.set` records
+no undo step when it leaves the connector as it was (a `reroute` that finds another way is a change), and it changes a route or a radius while the ends meet; only a `start` or `end` that would put the ends on one point is refused.
+`connector.label` gives a locked connector no new label: the label it has is still reported. An elbow that was turned or flipped with both ends free keeps the legs it is drawn with when its radius or its kind of elbow changes.
+A label goes with its connector into a group or a symbol (`object.group`, `symbol.new`, `symbol.redefine`, `symbol.duplicateLinked`) and is hidden with it (`object.hide`), and it stays centered on its place when its type size or its lines change.
+An end on a shape's outline keeps its place when the outline gets other segments (a rounded corner, an added or deleted anchor, `path.reverse`).
 
 A bound end follows its shape when it moves, scales, or rotates. Dragging an end's
 handle onto empty canvas, or with Alt, detaches that end; Direct Selection takes a connector whole, as the Selection

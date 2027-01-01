@@ -1428,7 +1428,8 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The stroke `stroke.set` changes, and whether the other connectors' strokes agree with it.
     let stroke = app.session.shown_stroke();
     let ids: Vec<_> = connectors.iter().map(|&(id, ..)| id).collect();
-    let state = |on: fn(&vectorcraft_doc::StrokeLayer) -> bool| connectors_share(st, stroke.as_ref(), &ids, on);
+    let item = app.session.appearance_item();
+    let state = |on: fn(&vectorcraft_doc::StrokeLayer) -> bool| connectors_share(st, stroke.as_ref(), &ids, item, on);
     let look = [
         ("startArrow", tl!("Start Arrowhead"), state(|s| s.start_arrow.is_some()), json!("Triangle")),
         ("endArrow", tl!("End Arrowhead"), state(|s| s.end_arrow.is_some()), json!("Triangle")),
@@ -1447,6 +1448,9 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let single =
         (connectors.len() == 1).then_some([("start", tl!("Start:"), connector.start, points[0]), ("end", tl!("End:"), connector.end, points[1])]);
     let mut set = None;
+    // The Corner Radius field's edit: one undo step for a scrub or for typing, and Escape puts the radius back.
+    let mut radius_edit = None;
+    let target = crate::panels::stroke::edit_target(app, ui.ctx());
     crate::panels::section(tl!("Smart Connector")).show(ui, |ui, _| {
         let entries = connector_route_icons();
         let picked = Field::new(tl!("Route:"))
@@ -1460,16 +1464,12 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         if connectors.iter().all(|(_, other, _)| other.route == vectorcraft_doc::connector::Route::Rounded) {
             let radius = connector.radius.unwrap_or(vectorcraft_doc::connector::CORNER_RADIUS);
             let same = connectors.iter().all(|(_, other, _)| other.radius.unwrap_or(vectorcraft_doc::connector::CORNER_RADIUS) == radius);
-            let picked = Field::new(tl!("Corner Radius:"))
+            radius_edit = Field::new(tl!("Corner Radius:"))
                 .show(ui, |ui, _| {
-                    let field = NumberField::new(tl!("Corner Radius:"), Bind::given(same.then_some(radius))).range(0.0..=1000.0);
-                    field.show(ui).value().copied().flatten()
+                    let field = NumberField::new(tl!("Corner Radius:"), Bind::given(same.then_some(radius))).range(0.0..=1000.0).edit_target(&target);
+                    field.show(ui).edit
                 })
-                .inner
-                .flatten();
-            if let Some(value) = picked.filter(|value| !same || *value != radius) {
-                set = Some(json!({"radius": value}));
-            }
+                .inner;
         }
         for (key, label, binding, at) in single.into_iter().flatten() {
             let Some((binding, current)) = binding.and_then(|binding| Some((binding, port_key(binding.port)?))) else {
@@ -1511,6 +1511,9 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     {
         app.status(e);
     }
+    if let Some(edit) = radius_edit {
+        apply_corner_radius(app, &edit);
+    }
     if let Some(params) = set
         && let Err(e) = app.run("connector.set", params)
     {
@@ -1518,16 +1521,33 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// Whether `on` holds for the stroke the controls show (`shown`, the first selected object's) and for the top stroke
-/// of each of the other connectors `ids`: mixed when they differ.
+/// Applies the edits of a Corner Radius field to the selected connectors: the art shows each value of a scrub, a wheel
+/// run and typing as it comes, the gesture is one undo step, and Escape leaves the radius as it was.
+fn apply_corner_radius(app: &mut VectorcraftApp, edit: &craft::ui::contract::EditResponse<Option<f64>>) {
+    crate::edits::apply_number(app, edit, |app, radius, phase| {
+        crate::panels::live_run(app, "Corner Radius", "connector.set", json!({"radius": radius}), phase);
+    });
+}
+
+/// The stroke of `node` that `stroke.set` changes: the stroke on the active Appearance row `item` where the object
+/// has one there, else its top stroke.
+fn targeted_stroke(node: &vectorcraft_doc::Node, item: Option<usize>) -> Option<&vectorcraft_doc::StrokeLayer> {
+    let row = item.and_then(|index| node.appearance.item_of_kind(Some(index), false));
+    row.and_then(|row| node.appearance.stroke_at(Some(row))).or_else(|| node.appearance.stroke())
+}
+
+/// Whether `on` holds for the stroke the controls show (`shown`, the first selected object's) and for the stroke
+/// that `stroke.set` changes on each of the other connectors `ids` ([`targeted_stroke`] with the active row `item`):
+/// mixed when they differ.
 fn connectors_share(
     st: &vectorcraft_engine::DocState,
     shown: Option<&vectorcraft_doc::StrokeLayer>,
     ids: &[vectorcraft_doc::NodeId],
+    item: Option<usize>,
     on: fn(&vectorcraft_doc::StrokeLayer) -> bool,
 ) -> Mixed<bool> {
     let first = shown.is_some_and(on);
-    let agree = ids.iter().skip(1).all(|id| st.doc.node(*id).and_then(|node| node.appearance.stroke()).is_some_and(on) == first);
+    let agree = ids.iter().skip(1).all(|id| st.doc.node(*id).and_then(|node| targeted_stroke(node, item)).is_some_and(on) == first);
     if agree { Mixed::Same(first) } else { Mixed::Mixed }
 }
 
@@ -1541,16 +1561,17 @@ pub(crate) fn connector_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(&(_, connector)) = connectors.first() else { return };
     // The stroke `stroke.set` changes, and whether the other connectors' strokes agree with it.
     let stroke = app.session.shown_stroke();
+    let item = app.session.appearance_item();
     let ids: Vec<_> = connectors.iter().map(|&(id, _)| id).collect();
     let same = |on: &dyn Fn(&vectorcraft_doc::StrokeLayer, &vectorcraft_doc::StrokeLayer) -> bool| {
         stroke.as_ref().is_none_or(|shown| {
-            ids.iter().skip(1).all(|id| st.doc.node(*id).and_then(|node| node.appearance.stroke()).is_some_and(|other| on(shown, other)))
+            ids.iter().skip(1).all(|id| st.doc.node(*id).and_then(|node| targeted_stroke(node, item)).is_some_and(|other| on(shown, other)))
         })
     };
     // Blank when the selected connectors differ, as the Stroke panel's weight is.
     let same_weight = same(&|a, b| a.width == b.width);
     let mixed_heads = [!same(&|a, b| a.start_arrow == b.start_arrow), !same(&|a, b| a.end_arrow == b.end_arrow)];
-    let dashed = connectors_share(st, stroke.as_ref(), &ids, |s| s.dash.is_some());
+    let dashed = connectors_share(st, stroke.as_ref(), &ids, item, |s| s.dash.is_some());
     let route_key = |route| serde_json::to_value(route).ok().and_then(|v| CONNECTOR_ROUTES.iter().map(|&(key, _)| key).find(|key| v == *key));
     let route = match route_key(connector.route) {
         Some(key) if connectors.iter().all(|(_, other)| other.route == connector.route) => Mixed::Same(key),
@@ -1571,11 +1592,13 @@ pub(crate) fn connector_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if rounded {
         craft::ui::display::Text::new(tl!("Radius:")).show(ui);
-        let field =
-            NumberField::new(tl!("Corner Radius:"), Bind::given(same_radius.then_some(radius))).range(0.0..=1000.0).id_salt("connectorBarRadius");
-        if let Some(value) = field.show(ui).value().copied().flatten().filter(|value| !same_radius || *value != radius) {
-            set = Some(json!({"radius": value}));
-        }
+        let target = crate::panels::stroke::edit_target(app, ui.ctx());
+        let field = NumberField::new(tl!("Corner Radius:"), Bind::given(same_radius.then_some(radius)))
+            .range(0.0..=1000.0)
+            .id_salt("connectorBarRadius")
+            .edit_target(&target);
+        let edit = field.show(ui).edit;
+        apply_corner_radius(app, &edit);
     }
     crate::panels::stroke::arrow_selects(app, ui, stroke.as_ref(), true, mixed_heads);
     if let Some(stroke) = &stroke {

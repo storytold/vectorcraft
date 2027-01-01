@@ -697,7 +697,9 @@ fn the_connector_switches_are_mixed_when_the_selected_connectors_differ() {
     app.run("stroke.set", json!({"dash": [6, 4]})).unwrap();
     let dashed = |app: &VectorcraftApp, ids: &[u64]| {
         let ids: Vec<_> = ids.iter().map(|id| vectorcraft_doc::NodeId(*id)).collect();
-        super::connectors_share(app.session.active().unwrap(), app.session.shown_stroke().as_ref(), &ids, |stroke| stroke.dash.is_some())
+        super::connectors_share(app.session.active().unwrap(), app.session.shown_stroke().as_ref(), &ids, app.session.appearance_item(), |stroke| {
+            stroke.dash.is_some()
+        })
     };
     app.run("select.set", json!({"ids": [wire, other]})).unwrap();
     assert_eq!(dashed(&app, &[wire, other]), Mixed::Mixed);

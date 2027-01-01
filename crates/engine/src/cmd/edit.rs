@@ -2438,8 +2438,9 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
             super::graph::refresh_graphs(d, &imported.added_designs, &new_ids, &imported.added_symbols, &imported.added_patterns)?;
         }
         // A label pasted with its connector goes where the connector goes: the connector is what is selected.
-        let with_connector =
-            |id: &NodeId| d.node(*id).and_then(|n| n.extras().connector_label).is_some_and(|label| new_ids.contains(&label.connector));
+        // The connector can be inside a pasted group.
+        let pasted = |id: NodeId| new_ids.contains(&id) || d.ancestry(id).is_some_and(|chain| chain.iter().any(|up| new_ids.contains(up)));
+        let with_connector = |id: &NodeId| d.node(*id).and_then(|n| n.extras().connector_label).is_some_and(|label| pasted(label.connector));
         sel.set(new_ids.iter().copied().filter(|id| !with_connector(id)));
         // Copied ruler guides (#3226): on the layer new art goes to, moved as the objects are (a
         // paste of guides alone keeps them where they were, but onto another artboard or every

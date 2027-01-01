@@ -5521,6 +5521,40 @@ fn a_double_click_on_a_connector_gives_it_a_label_to_edit() {
     assert_eq!(double(&d), vec![label]);
 }
 
+/// A selection of only smart connectors shows their handles in place of the bounding box, so a press where a
+/// corner of that box would be scales nothing: it is a press on empty canvas, as it is with nothing selected.
+#[test]
+fn a_press_on_the_hidden_box_of_a_connector_does_not_scale_it() {
+    use vectorcraft_doc::connector::{Connector, Route};
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, rect) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let mut wire = Node::path(d.alloc_id(), craft_geom::shapes::line(Point::new(300.0, 300.0), Point::new(500.0, 400.0)), Appearance::default_art());
+    wire.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end: None, keep_copied_route: false, radius: None });
+    let wire = d.insert(Some(layer), usize::MAX, wire).unwrap();
+    let p = paint();
+    // A corner of the connector's box that is not on its line.
+    let corner = Point::new(500.0, 300.0);
+    let press = |selected: &[vectorcraft_doc::NodeId], at: Point| {
+        let mut selection = Selection::default();
+        selection.set(selected.iter().copied());
+        let c = ToolContext { show_bbox: true, smart_guides: false, snap_to_point: false, snap_to_grid: false, ..cx(&d, &selection, &p) };
+        let mut tool = SelectionTool::default();
+        let down = tool.pointer(&c, &ev(PointerKind::Down, at.x, at.y));
+        let drag = tool.pointer(&c, &ev(PointerKind::Drag, at.x + 40.0, at.y - 40.0));
+        (crate::select::bbox_handle_at(&c, at), down, drag)
+    };
+    let transforms = |actions: &[Action]| actions.iter().any(|a| matches!(a, Action::Preview(command, _) if command == "object.transform"));
+
+    let (on_handle, down, drag) = press(&[rect], Point::new(200.0, 200.0));
+    assert!(on_handle && down == vec![Action::Begin("Scale".into())] && transforms(&drag), "a shape is scaled by its box: {down:?} {drag:?}");
+
+    let (on_handle, down, drag) = press(&[wire], corner);
+    let (_, empty_down, empty_drag) = press(&[], corner);
+    assert!(!on_handle && !transforms(&drag), "{down:?} {drag:?}");
+    assert_eq!((down, drag), (empty_down, empty_drag), "the press is one on empty canvas");
+}
+
 /// A double-click on a symbol instance edits its symbol in symbol editing mode (`symbol.edit`), and
 /// one outside the symbol's art in that mode leaves it, as it leaves isolation mode. An instance
 /// inside the art of the symbol being edited is not entered.

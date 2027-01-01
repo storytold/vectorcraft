@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use craft_geom::kurbo::{ParamCurveArclen, ParamCurveNearest};
 use craft_geom::{ParamCurve, PathSeg, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::connector::{Attachment, Binding, Port, Route, attach, elbow_through, target_bounds, waypoints_around, waypoints_reattached};
+use vectorcraft_doc::connector::{
+    Attachment, Binding, Port, Route, attach_each, elbow_through, target_bounds, waypoints_around, waypoints_reattached,
+};
 use vectorcraft_doc::hit::{HitOptions, shaper_hides, shaper_hides_object};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
@@ -44,9 +46,11 @@ impl End {
     }
 }
 
-/// Where a route from `start` to `end` attaches: each bound end at its port, each free end at its point.
-pub(crate) fn route_ends(cx: &ToolContext, start: End, end: End) -> [Attachment; 2] {
-    let [from, to] = attach(cx.doc, &cx.doc.symbol_boxes(), [(start.binding, start.at), (end.binding, end.at)], false);
+/// Where a route from `start` to `end` attaches: each bound end at its port, each free end at its point. `kept`
+/// marks the ends a connector has already, which keep a link that a new end could not take (envelope source art
+/// outside Edit Contents), as `connector.set` keeps it.
+pub(crate) fn route_ends(cx: &ToolContext, start: End, end: End, kept: [bool; 2]) -> [Attachment; 2] {
+    let [from, to] = attach_each(cx.doc, &cx.doc.symbol_boxes(), [(start.binding, start.at), (end.binding, end.at)], kept);
     [from.unwrap_or(Attachment::free(start.at)), to.unwrap_or(Attachment::free(end.at))]
 }
 
@@ -79,7 +83,7 @@ impl Rewire {
         let stored = &node.extras().connector_waypoints;
         let was = match connector_ends(node) {
             Some([a, b]) if matches!(connector.route, Route::Elbow | Route::Rounded) => {
-                let [from, to] = route_ends(cx, End { at: a, binding: connector.start }, End { at: b, binding: connector.end });
+                let [from, to] = route_ends(cx, End { at: a, binding: connector.start }, End { at: b, binding: connector.end }, [true; 2]);
                 elbow_through(from, to, stored)
             }
             _ => Vec::new(),
@@ -315,6 +319,8 @@ impl Snap {
         let symbols = cx.doc.symbol_boxes();
         self.targets.iter().flat_map(|targets| &targets.objects).filter(|(_, bounds)| bounds.contains(at)).find_map(|&(object, _)| {
             let node = cx.doc.node(object)?;
+            // Only type and symbol instances are drawn through a projection, and they have no path to test here: a
+            // path is drawn where it is stored.
             if node.path_data().is_some_and(|path| !path.to_bezpath().contains(at)) || !masks_around(cx.doc, object, hit).contains_inclusive(at) {
                 return None;
             }
@@ -506,7 +512,8 @@ impl Tool for ConnectorTool {
             PointerKind::Up => {
                 let rewire = self.rewire.take();
                 let Some(start) = self.start.take() else { return vec![] };
-                let [from, to] = route_ends(cx, start, end);
+                // The end of a connector that stays where it is keeps its link.
+                let [from, to] = route_ends(cx, start, end, [rewire.is_some(), false]);
                 let same_object =
                     start.binding.zip(end.binding).is_some_and(|(a, b)| a.object == b.object && (a.port == Port::Auto || b.port == Port::Auto));
                 if same_object || from.at.distance(to.at) < cx.tol(2.0) {
@@ -563,7 +570,8 @@ impl Tool for ConnectorTool {
         let shown = if self.start.is_some() { self.preview(cx, end) } else { None };
         let ends = match shown {
             Some((route, [first, last])) => {
-                let [from, to] = route_ends(cx, first, last);
+                let kept = self.rewire.map_or([false; 2], |rewire| [rewire.end, !rewire.end]);
+                let [from, to] = route_ends(cx, first, last, kept);
                 let ends = [first.binding.map(|b| b.object), last.binding.map(|b| b.object)];
                 // What the release gives: a moved end keeps the connector's waypoints but for the corners beside it,
                 // and a new connector takes the way around shapes and the corner radius of the connector it follows.

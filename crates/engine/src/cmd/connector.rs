@@ -65,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Connector Info",
             [],
             None,
-            "{id} reports a connector's route, endpoints and attached ports → {id, route, radius, start, end, points, waypoints, handles (the middle of each piece of the route between ends and waypoints; a waypoint added for handle i goes at index i)}",
+            "{id} reports a connector's route, endpoints and attached ports → {id, route, radius, start, end, points, waypoints, handles (the middle of each piece of the route between ends and waypoints; a waypoint added for handle i goes at index i), label (the id of the text object that labels it, or null)}",
             has_doc,
             get
         ),
@@ -101,7 +101,8 @@ fn route_ends(doc: &Document, boxes: &SymbolBoxes, ends: [(Option<Binding>, Poin
 
 /// The waypoints that draw the elbow of connector `node` when it runs the other way: its corners now, in their
 /// order now. An elbow's route through its waypoints depends on the end it starts from, so the waypoints it has
-/// would draw another line from the other end. `None` for another route, and for an elbow without waypoints.
+/// would draw another line from the other end. `None` for another route, for an elbow without waypoints, and
+/// for one that runs straight through its waypoints.
 pub(super) fn corners_to_keep(doc: &Document, boxes: &SymbolBoxes, node: &Node) -> Option<Vec<Point>> {
     let connector = node.extras().connector.filter(|connector| matches!(connector.route, Route::Elbow | Route::Rounded))?;
     let waypoints = &node.extras().connector_waypoints;
@@ -112,7 +113,8 @@ pub(super) fn corners_to_keep(doc: &Document, boxes: &SymbolBoxes, node: &Node) 
     let [from, to] = route_ends(doc, boxes, [(connector.start, points[0]), (connector.end, points[1])], true);
     let corners = elbow_through(from, to, waypoints);
     let inner = corners.get(1..corners.len().checked_sub(1)?)?;
-    (inner.len() <= MAX_WAYPOINTS).then(|| inner.to_vec())
+    // A route that runs straight through its waypoints has no corner to keep: the waypoints stay, in the other order.
+    (!inner.is_empty() && inner.len() <= MAX_WAYPOINTS).then(|| inner.to_vec())
 }
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
@@ -260,9 +262,14 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                     let [from, to] = route_ends(doc, &boxes, [(connector.start, points[0]), (connector.end, points[1])], true);
                     elbow_through(from, to, &node.extras().connector_waypoints)
                 };
+                let given = waypoints.is_some() || nudge.is_some();
+                // An elbow that was turned with both ends free keeps the legs it is drawn with when only its corners
+                // change: the route from its ends would lay the legs out again.
+                let turned = (!given && moved == [None, None])
+                    .then(|| node.path_data().and_then(|drawn| connector.turned_corners(drawn, &node.extras().connector_waypoints)))
+                    .flatten();
                 connector.route = route.unwrap_or(connector.route);
                 connector.radius = radius.unwrap_or(connector.radius);
-                let given = waypoints.is_some() || nudge.is_some();
                 let mut waypoints = waypoints.clone().unwrap_or_else(|| node.extras().connector_waypoints.clone());
                 if let Some((index, by)) = nudge {
                     *waypoints.get_mut(index).ok_or_else(|| bad(SET, "The connector has no waypoint at that index"))? += by;
@@ -274,7 +281,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 connector.keep_copied_route = false;
                 let [from, to] = route_ends(doc, &boxes, [(connector.start, points[0]), (connector.end, points[1])], true);
-                if from.at == to.at {
+                // Ends that an edit of the attached shapes brought together are no reason to refuse another change.
+                if moved != [None, None] && from.at == to.at {
                     return Err(bad(SET, "The endpoints must be at different positions"));
                 }
                 if let (true, false, [first, last]) = (reroute, given, moved.map(|end| end.is_some()))
@@ -290,7 +298,10 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                         waypoints_around(doc, &boxes, connector.route, from, to, ends.map(|(_, object)| object))
                     };
                 }
-                let path = connector.route.path_through(from, to, &waypoints, connector.radius);
+                let path = match turned.filter(|_| matches!(connector.route, Route::Elbow | Route::Rounded)) {
+                    Some(corners) => connector.route.along(&corners, connector.radius),
+                    None => connector.route.path_through(from, to, &waypoints, connector.radius),
+                };
                 let extras = node.extras();
                 if extras.connector != Some(connector) || extras.connector_waypoints != waypoints || node.path_data() != Some(&path) {
                     changes.push((id, RouteChange { connector: Some(connector), path: Some(path), waypoints: Some(waypoints) }));
@@ -437,10 +448,10 @@ fn label(s: &mut Session, p: &Value) -> Result<Value> {
             Label::on(id, &route, at.unwrap_or_else(|| Label { connector: id, at: 0.5, offset: Vec2::ZERO, placed: Point::ZERO }.center(&route)));
         // A new label sits on the line itself.
         let place = Label { offset: Vec2::ZERO, ..place };
-        let place = Label { placed: place.center(&route), ..place };
         if let NodeKind::Text(t) = &mut made.kind {
-            t.xf = craft_geom::Affine::translate(place.placed - center) * t.xf;
+            t.xf = craft_geom::Affine::translate(place.center(&route) - center) * t.xf;
         }
+        let place = Label { placed: Label::position(&made).unwrap_or(center), ..place };
         made.extras_mut().connector_label = Some(place);
         // Above its connector, so that its backing covers the line.
         let index = doc.index_path(id).and_then(|path| path.last().map(|i| i + 1)).unwrap_or(usize::MAX);
@@ -464,11 +475,11 @@ pub(crate) fn refresh_labels(doc: &mut Arc<Document>, selection: &mut Selection)
     let mut labels = Vec::new();
     doc.walk(|node| {
         if let Some(label) = node.extras().connector_label {
-            labels.push((node.id, label, node.geometric_bounds().map(|bounds| bounds.center())));
+            labels.push((node.id, label, node.geometric_bounds().map(|bounds| bounds.center()), Label::position(node)));
         }
     });
     let mut changes = Vec::new();
-    for (id, label, center) in labels {
+    for (id, label, center, position) in labels {
         let Some(connector) = doc.node(label.connector) else {
             changes.push((id, Change::Remove));
             continue;
@@ -477,11 +488,14 @@ pub(crate) fn refresh_labels(doc: &mut Arc<Document>, selection: &mut Selection)
             changes.push((id, Change::Unlink));
             continue;
         };
-        let Some(center) = center else { continue };
-        let now = if center.distance(label.placed) > 1e-6 { Label::on(label.connector, route, center) } else { label };
-        let now = Label { placed: now.center(route), ..now };
-        if now != label || now.placed.distance(center) > 1e-9 {
-            changes.push((id, Change::Place(now, now.placed - center)));
+        let (Some(center), Some(position)) = (center, position) else { continue };
+        // A label whose text was moved takes the place its center has now. One that only changed its size or its
+        // lines has its text where it was put, and is centered on its place again.
+        let now = if position.distance(label.placed) > 1e-6 { Label::on(label.connector, route, center) } else { label };
+        let by = now.center(route) - center;
+        let now = Label { placed: position + by, ..now };
+        if now != label || by.hypot() > 1e-9 {
+            changes.push((id, Change::Place(now, by)));
         }
     }
     if changes.is_empty() {
@@ -1747,6 +1761,15 @@ mod tests {
             let met = get(&mut session);
             assert_eq!(met["points"][0], met["points"][1], "{route}: the ends meet");
             assert_eq!((&met["start"], &met["end"]), (&apart["start"], &apart["end"]), "{route}: both ends stay attached");
+            // While they meet, the connector still takes another route and radius: no end is being moved.
+            session.execute("connector.set", &json!({"id": id, "route": "rounded", "radius": 5})).unwrap();
+            let changed = get(&mut session);
+            assert_eq!((&changed["route"], &changed["radius"]), (&json!("rounded"), &json!(5.0)), "{route}");
+            session.execute("connector.set", &json!({"id": id, "route": route, "radius": null})).unwrap();
+            assert!(
+                session.execute("connector.set", &json!({"id": id, "end": met["points"][0]})).is_err(),
+                "{route}: an end is not moved onto the other"
+            );
             session.execute("object.move", &json!({"ids": [right], "dx": 240.0, "dy": 0.0})).unwrap();
             let back = get(&mut session);
             assert_eq!(back["points"], apart["points"], "{route}: drawn between the shapes again");
@@ -1910,6 +1933,88 @@ mod tests {
             let bound = session.execute("connector.get", &json!({"id": wire})).unwrap()["start"]["object"].clone();
             assert_eq!(bound, left, "{name}: the end stays attached");
         }
+    }
+
+    /// A label whose type gets larger, or another line, stays centered on its place on the line: only a label whose
+    /// text was moved takes a new place.
+    #[test]
+    fn a_label_stays_on_the_line_when_its_type_size_or_its_lines_change() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let id = session.execute("connector.create", &json!({"start": [20, 40], "end": [220, 40]})).unwrap()["id"].clone();
+        let label = session.execute("connector.label", &json!({"id": id, "text": "yes"})).unwrap()["id"].clone();
+        let text = NodeId(label.as_u64().unwrap());
+        let placed = |session: &Session| {
+            let node = session.active().unwrap().doc.node(text).unwrap();
+            (node.geometric_bounds().unwrap(), node.extras().connector_label.unwrap())
+        };
+        let (was, place) = placed(&session);
+        assert!((was.center().y - 40.0).abs() < 1e-6, "{was:?}");
+
+        session.execute("text.setStyle", &json!({"ids": [label], "size": 48})).unwrap();
+        let (larger, now) = placed(&session);
+        assert!(larger.height() > was.height(), "the type is larger: {larger:?}");
+        assert!(larger.center().distance(was.center()) < 1e-6, "still centered on the line: {larger:?}");
+        assert_eq!((now.at, now.offset), (place.at, place.offset), "its place on the route is the one it had");
+
+        session.execute("text.setText", &json!({"id": label, "text": "yes\nor no"})).unwrap();
+        let (taller, now) = placed(&session);
+        assert!(taller.height() > larger.height(), "{taller:?}");
+        assert!(taller.center().distance(was.center()) < 1e-6, "still centered on the line: {taller:?}");
+        assert_eq!((now.at, now.offset), (place.at, place.offset));
+    }
+
+    /// An elbow with free ends that was turned a quarter keeps the legs it is drawn with when its radius or its
+    /// kind of elbow changes, also when it keeps a waypoint that is not one of its corners.
+    #[test]
+    fn a_turned_elbow_keeps_its_legs_when_its_radius_changes() {
+        use vectorcraft_doc::connector::drawn_corners;
+        for waypoints in [json!(null), json!([[120, 200]])] {
+            let mut session = Session::new();
+            session.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+            let id = session.execute("connector.create", &json!({"start": [200, 300], "end": [400, 420], "route": "rounded"})).unwrap()["id"].clone();
+            if !waypoints.is_null() {
+                session.execute("connector.set", &json!({"id": id, "waypoints": waypoints})).unwrap();
+            }
+            let wire = NodeId(id.as_u64().unwrap());
+            let corners = |session: &Session| {
+                let doc = &session.active().unwrap().doc;
+                drawn_corners(&doc.node(wire).unwrap().path_data().unwrap().to_bezpath()).unwrap()
+            };
+            let upright = corners(&session);
+            session.execute("object.rotate", &json!({"ids": [id], "angle": 90})).unwrap();
+            let turned = corners(&session);
+            assert_eq!(turned.len(), upright.len());
+            // The first leg was level or upright, and is now the other.
+            let level = |corners: &[Point]| (corners[0].y - corners[1].y).abs() < 1e-6;
+            assert_ne!(level(&turned), level(&upright), "{waypoints}: the elbow is turned: {turned:?}");
+
+            for change in [json!({"radius": 20}), json!({"radius": 3}), json!({"route": "elbow"}), json!({"route": "rounded", "radius": null})] {
+                let mut params = change.clone();
+                params["id"] = id.clone();
+                session.execute("connector.set", &params).unwrap();
+                let now = corners(&session);
+                assert!(
+                    now.len() == turned.len() && now.iter().zip(&turned).all(|(now, was)| now.distance(*was) < 1e-6),
+                    "{waypoints} {change}: {turned:?} became {now:?}"
+                );
+            }
+        }
+    }
+
+    /// An elbow that runs straight through its waypoint has no corner, and keeps the waypoint when it is reversed.
+    #[test]
+    fn a_reversed_elbow_without_corners_keeps_its_waypoints() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let id = session.execute("connector.create", &json!({"start": [100, 100], "end": [300, 100], "route": "elbow"})).unwrap()["id"].clone();
+        session.execute("connector.set", &json!({"id": id, "waypoints": [[180, 100]]})).unwrap();
+        let was = session.execute("connector.get", &json!({"id": id})).unwrap();
+        session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        session.execute("path.reverse", &json!({})).unwrap();
+        let now = session.execute("connector.get", &json!({"id": id})).unwrap();
+        assert_eq!((&now["points"][0], &now["points"][1]), (&was["points"][1], &was["points"][0]), "the ends are swapped");
+        assert_eq!(now["waypoints"], was["waypoints"]);
     }
 
     /// A command that takes a connector takes its label: a symbol made of a connector alone has the label in its

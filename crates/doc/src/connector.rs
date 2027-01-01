@@ -438,34 +438,25 @@ impl Route {
             // Ends that meet still have a path with both of them, or the route would be no connector's path.
             corners = vec![from.at, to.at];
         }
-        let radius = if self == Self::Rounded { radius.filter(|r| r.is_finite()).unwrap_or(sides::CORNER_RADIUS).max(0.0) } else { 0.0 };
-        for (i, &corner) in corners.iter().enumerate().skip(1) {
-            let Some(&next) = corners.get(i + 1) else {
-                path.line_to(corner);
-                break;
-            };
-            let (before, after) = (corner - corners[i - 1], next - corner);
-            let straight = before.cross(after) == 0.0;
-            if straight && before.dot(after) > 0.0 && (radius > 0.0 || !waypoints.is_empty()) {
-                // A point on a straight run is no corner.
-                continue;
-            }
-            if radius == 0.0 || straight {
-                // A sharp corner, or one where the route doubles back, has no arc.
-                path.line_to(corner);
-                continue;
-            }
-            // Each corner takes at most half of the legs it joins, so neighbouring arcs never overlap.
-            let radius = radius.min(before.hypot() / 2.0).min(after.hypot() / 2.0);
-            if radius <= 0.0 || !radius.is_finite() {
-                path.line_to(corner);
-                continue;
-            }
-            let (into, out) = (before / before.hypot() * radius, after / after.hypot() * radius);
-            // The control points of a quarter circle.
-            let reach = 1.0 - 0.552_284_749_830_793_4;
-            path.line_to(corner - into);
-            path.curve_to(corner - into * reach, corner + out * reach, corner + out);
+        let radius = self.corner_radius(radius);
+        through_corners(&mut path, &corners, radius, radius > 0.0 || !waypoints.is_empty());
+        PathData::from_bezpath(&path)
+    }
+
+    /// The radius this route rounds its corners by, given the connector's own `radius`: none unless it is
+    /// [`Route::Rounded`].
+    fn corner_radius(self, radius: Option<f64>) -> f64 {
+        if self == Self::Rounded { radius.filter(|r| r.is_finite()).unwrap_or(sides::CORNER_RADIUS).max(0.0) } else { 0.0 }
+    }
+
+    /// The path of an elbow through `corners`, both ends included, rounded as this route rounds them with the
+    /// connector's own `radius`. This is how a connector that was turned keeps the legs it is drawn with
+    /// ([`Connector::turned_corners`]).
+    pub fn along(self, corners: &[Point], radius: Option<f64>) -> PathData {
+        let mut path = BezPath::new();
+        if let Some(first) = corners.first() {
+            path.move_to(*first);
+            through_corners(&mut path, corners, self.corner_radius(radius), true);
         }
         PathData::from_bezpath(&path)
     }
@@ -622,18 +613,112 @@ impl Attachment {
     }
 }
 
+/// Adds to `path`, which is at the first of `corners`, the line through the rest of them, each corner rounded by
+/// `radius` where its legs have room. With `merge`, a point on a straight run is no corner.
+fn through_corners(path: &mut BezPath, corners: &[Point], radius: f64, merge: bool) {
+    for (i, &corner) in corners.iter().enumerate().skip(1) {
+        let Some(&next) = corners.get(i + 1) else {
+            path.line_to(corner);
+            break;
+        };
+        let (before, after) = (corner - corners[i - 1], next - corner);
+        let straight = before.cross(after) == 0.0;
+        if straight && before.dot(after) > 0.0 && merge {
+            // A point on a straight run is no corner.
+            continue;
+        }
+        if radius == 0.0 || straight {
+            // A sharp corner, or one where the route doubles back, has no arc.
+            path.line_to(corner);
+            continue;
+        }
+        // Each corner takes at most half of the legs it joins, so neighbouring arcs never overlap.
+        let radius = radius.min(before.hypot() / 2.0).min(after.hypot() / 2.0);
+        if radius <= 0.0 || !radius.is_finite() {
+            path.line_to(corner);
+            continue;
+        }
+        let (into, out) = (before / before.hypot() * radius, after / after.hypot() * radius);
+        // The control points of a quarter circle.
+        let reach = 1.0 - 0.552_284_749_830_793_4;
+        path.line_to(corner - into);
+        path.curve_to(corner - into * reach, corner + out * reach, corner + out);
+    }
+}
+
+/// `points` without repeated points and without points on a straight run or at the tip of a leg that runs out and
+/// straight back. The first and last stay.
+pub fn tidy_corners(points: Vec<Point>) -> Vec<Point> {
+    let mut out: Vec<Point> = Vec::with_capacity(points.len());
+    for (i, &p) in points.iter().enumerate() {
+        let last = i + 1 == points.len();
+        if out.last().is_some_and(|before| before.distance(p) <= 1e-6) {
+            if last && out.len() > 1 {
+                out.pop();
+                out.push(p);
+            }
+            continue;
+        }
+        while let [.., before, corner] = out.as_slice() {
+            let (u, v) = (*corner - *before, p - *corner);
+            if u.cross(v).abs() <= 1e-6 * (1.0 + u.hypot() * v.hypot()) {
+                out.pop();
+            } else {
+                break;
+            }
+        }
+        if out.last().is_none_or(|before| before.distance(p) > 1e-6) || last {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The corners of an elbow as `path` draws it, both ends included: where its legs turn, and for a rounded corner
+/// where the two legs it joins would meet. `None` for a path that is not lines and rounded corners.
+pub fn drawn_corners(path: &BezPath) -> Option<Vec<Point>> {
+    use craft_geom::PathEl;
+    let mut corners: Vec<Point> = Vec::new();
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => corners.push(p),
+            PathEl::CurveTo(leaves, arrives, to) => {
+                // A rounded corner leaves one leg along it and arrives along the next: the legs meet where those
+                // two lines cross.
+                let from = *corners.last()?;
+                let (out, into) = (leaves - from, to - arrives);
+                let across = out.cross(into);
+                if across.abs() <= 1e-12 * (1.0 + out.hypot() * into.hypot()) {
+                    return None;
+                }
+                corners.push(from + out * ((to - from).cross(into) / across));
+                corners.push(to);
+            }
+            _ => return None,
+        }
+    }
+    let corners = tidy_corners(corners);
+    (corners.len() >= 2 && corners.iter().all(|corner| corner.is_finite())).then_some(corners)
+}
+
 /// Resolve both ends of a connector together. Each end is its binding, if any, and the point it
 /// is at now. An end with no binding, or whose binding has no usable port, gives `None`. An
 /// automatic port takes the side that gives the shortest route with the fewest corners to the
 /// other end. `existing` follows links to envelope source art outside Edit Contents, as
 /// [`Binding::resolve_existing`] does.
 pub fn attach(doc: &Document, symbols: &SymbolBoxes, ends: [(Option<Binding>, Point); 2], existing: bool) -> [Option<Attachment>; 2] {
-    let choices = |(binding, _): (Option<Binding>, Point)| -> Vec<Attachment> {
+    attach_each(doc, symbols, ends, [existing; 2])
+}
+
+/// [`attach`] with `existing` for each end: a connector whose one end is being moved keeps the link its other end
+/// has, and the moved end takes only what a new link can.
+pub fn attach_each(doc: &Document, symbols: &SymbolBoxes, ends: [(Option<Binding>, Point); 2], existing: [bool; 2]) -> [Option<Attachment>; 2] {
+    let choices = |binding: Option<Binding>, existing: bool| -> Vec<Attachment> {
         let Some(binding) = binding else { return Vec::new() };
         let Some(node) = doc.node(binding.object) else { return Vec::new() };
         PortFrame::new(doc, node, symbols, existing).map_or_else(Vec::new, |frame| frame.choices(node, binding.port))
     };
-    let [first, second] = ends.map(choices);
+    let (first, second) = (choices(ends[0].0, existing[0]), choices(ends[1].0, existing[1]));
     cheapest([&first, &second], [ends[0].1, ends[1].1])
 }
 
@@ -691,6 +776,8 @@ fn in_the_way(doc: &Document, symbols: &SymbolBoxes, at: [Attachment; 2], ends: 
         if node.children().is_none_or(|children| children.is_empty())
             && doc.is_visible(node.id)
             && !inside_an_end.contains(&node.id)
+            // What a Shaper Group does not show is not in the way.
+            && !crate::hit::shaper_hides_object(doc, node.id, None)
             && let Some(r) = target_bounds(doc, node, symbols)
             && r.width() > 0.0
             && r.height() > 0.0
@@ -711,18 +798,29 @@ pub struct Label {
     pub at: f64,
     /// From that point of the route to the center of the label.
     pub offset: Vec2,
-    /// Where the center of the label was put last. A label whose center is elsewhere has been moved by hand, and
-    /// takes that place on the route.
+    /// Where the text object was when the label was put last: the origin its transform gives, which a change of
+    /// its type size or its lines leaves where it is. A label whose text is elsewhere has been moved by hand, and
+    /// takes the place on the route where its center is now.
     pub placed: Point,
 }
 
 impl Label {
-    /// The label of `connector` with its center at `center`: at the part of `route` nearest to it.
+    /// The label of `connector` with its center at `center`: at the part of `route` nearest to it. The caller
+    /// gives it the place of its text ([`Self::placed`], [`Self::position`]).
     pub fn on(connector: NodeId, route: &PathData, center: Point) -> Self {
         let arc = craft_geom::ArcPath::new(route);
         let at = arc.fraction_at(center).unwrap_or(0.5);
         let (on_route, _) = arc.at(at * arc.len());
         Self { connector, at, offset: center - on_route, placed: center }
+    }
+
+    /// The place of the text object `node` that [`Self::placed`] keeps: the origin its transform gives, or the
+    /// center of its bounds for an object that is no type.
+    pub fn position(node: &Node) -> Option<Point> {
+        match &node.kind {
+            NodeKind::Text(text) => Some(text.xf * Point::ZERO),
+            _ => node.geometric_bounds().map(|bounds| bounds.center()),
+        }
     }
 
     /// Where the center of the label belongs on `route`.
@@ -876,6 +974,26 @@ pub struct Connector {
     /// The corner radius of a [`Route::Rounded`] route, in document units, in place of the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius: Option<f64>,
+}
+
+impl Connector {
+    /// The corners of this connector's elbow as `path` draws it ([`drawn_corners`]), when both its ends are free
+    /// and that is not the route its ends and `waypoints` give: the connector was turned or flipped, which moves
+    /// its path and keeps its legs. `None` for another route, and for an elbow that is drawn as it is routed.
+    pub fn turned_corners(&self, path: &PathData, waypoints: &[Point]) -> Option<Vec<Point>> {
+        if !matches!(self.route, Route::Elbow | Route::Rounded) || self.start.is_some() || self.end.is_some() {
+            return None;
+        }
+        let [a, b] = ends(path)?;
+        let routed = self.route.path_through(Attachment::free(a), Attachment::free(b), waypoints, self.radius).to_bezpath();
+        let drawn = path.to_bezpath();
+        let points = |path: &BezPath| path.elements().iter().filter_map(|el| el.end_point()).collect::<Vec<_>>();
+        let (was, now) = (points(&routed), points(&drawn));
+        if was.len() == now.len() && was.iter().zip(&now).all(|(p, q)| p.distance(*q) <= 1e-6) {
+            return None;
+        }
+        drawn_corners(&drawn)
+    }
 }
 
 impl Node {

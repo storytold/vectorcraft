@@ -62,7 +62,10 @@ pub fn transform_selection_box(cx: &ToolContext) -> Option<OrientedBox> {
 
 /// [`transform_selection_box`] while the canvas shows it, as [`super::shown_box`] is for the selection's.
 pub(crate) fn shown_transform_box(cx: &ToolContext) -> Option<OrientedBox> {
-    (cx.show_bbox && cx.selection.anchors.is_empty()).then(|| transform_selection_box(cx)).flatten()
+    // Smart connectors show their own handles in place of the box.
+    (cx.show_bbox && cx.selection.anchors.is_empty() && !crate::connector_edit::only_connectors(cx.doc, cx.selection))
+        .then(|| transform_selection_box(cx))
+        .flatten()
 }
 
 /// A press on the key object's box ([`transform_key`]), which decides for the whole drag: the selection an

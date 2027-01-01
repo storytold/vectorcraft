@@ -62,6 +62,8 @@ selected with another tool before drawing:
   tool or another document forgets it: back in the tool, a connector is followed again once one is selected or
   drawn. When the followed connector has been deleted and no connector is selected, a new connector has the tool's
   options and the current stroke.
+- A stroke you set with nothing selected is the next connector's: the followed connector then gives its route and
+  arrowhead option, not its look, until a connector is selected or drawn again.
 
 ## Editing a connector
 
@@ -74,7 +76,7 @@ Direct Selection and Smart Connector tools. Each drag is one undo step and Esc c
 
 | Handle | Where | Dragging it |
 |---|---|---|
-| Square | Each end | Attaches the end somewhere else, as when drawing. Alt keeps it a free point; Shift keeps a free end to 45° steps |
+| Square | Each end | Attaches the end somewhere else, as when drawing. Alt keeps it a free point; Shift keeps a free end to 45° steps. With the Smart Connector tool, an end that is attached is moved with Cmd (Ctrl) held: a plain press there starts another connector from the same port |
 | Dot on a leg | The middle of each leg of an elbow or rounded elbow | Moves that leg across its length. Legs drawn back into line become one |
 | Ring | Each waypoint of a straight or curved route | Moves the waypoint, with Shift in 45° steps |
 | Dot on a piece | The middle of each piece of a straight or curved route | Adds a waypoint the route then passes through |
@@ -115,8 +117,9 @@ connector has one label; double-clicking a connector that has one selects it.
 - The label is centred point type with a white backing that hides the line under it. Edit and style it like any
   type.
 - It keeps its place along the route, and its distance from the line, as the route changes. Dragged, it takes the
-  place on the route nearest to where you put it.
-- It is deleted with its connector, and Duplicate, Copy and Paste take it along with its connector.
+  place on the route nearest to where you put it. A change of its type size or its lines leaves it centered there.
+- It is deleted with its connector, and Duplicate, Copy and Paste take it along with its connector. So do Group, New
+  Symbol, Redefine Symbol and Duplicate Linked, and Hide hides it with its connector.
 
 ## What a connector keeps
 
