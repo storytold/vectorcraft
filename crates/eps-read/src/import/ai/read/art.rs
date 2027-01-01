@@ -502,13 +502,15 @@ impl<'a> Reader<'a> {
         }
         // The box the art is fitted by is that of its paths, which outlines of its strokes reach past.
         // The strokes are kept in range below, at the size the art is drawn at. The spot inks keep the
-        // names the PDF has for them, which the file's own swatches are looked up by.
+        // names the PDF has for them, which the file's own swatches are looked up by. The rectangles of links
+        // would count for the box.
         let opts = vectorcraft_pdf::ImportOptions {
             layers: false,
             line_outlines: false,
             strokes_in_range: false,
             default_swatches: false,
             placed: true,
+            links: false,
             ..Default::default()
         };
         if in_symbol && !self.symbol_pdfs.start() {

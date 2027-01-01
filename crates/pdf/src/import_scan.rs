@@ -430,6 +430,63 @@ impl Ocgs {
     fn layer_shows_as(&self, group: Option<usize>, seen: Seen) -> bool {
         self.layer_visible(group) == seen.shows && self.layer_prints(group) == seen.prints
     }
+
+    /// Whether an object of the file marked with the group or membership dictionary `d` (`id`) shows
+    /// when the file opens.
+    pub(crate) fn shows(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>) -> bool {
+        let on = |id: &ObjectIdentifier| !self.off.contains(id) && self.index.get(id).is_none_or(|&g| self.is_on(g));
+        self.marked_on(d, id, &on, true)
+    }
+
+    /// Whether content marked with the group or membership dictionary `d` (`id`) is on where `on`
+    /// tells the groups that are. `expressions`: a membership's visibility expression decides first.
+    fn marked_on(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>, on: &dyn Fn(&ObjectIdentifier) -> bool, expressions: bool) -> bool {
+        match id {
+            Some(id) if !is_membership(d, Some(id)) => on(&id),
+            _ => {
+                if expressions && let Some(on) = d.get::<Array<'_>>(b"VE").and_then(|expr| self.visibility_expression(&expr, on, 0)) {
+                    return on;
+                }
+                let ids: Vec<ObjectIdentifier> = match d.get::<Array<'_>>(b"OCGs") {
+                    Some(a) => a.raw_iter().filter_map(|i| i.as_obj_ref()).map(ObjectIdentifier::from).collect(),
+                    None => d.get_ref(b"OCGs").map(ObjectIdentifier::from).into_iter().collect(),
+                };
+                ids.is_empty()
+                    || match d.get::<Name<'_>>(b"P").as_deref() {
+                        Some(b"AllOn") => ids.iter().all(on),
+                        Some(b"AnyOff") => !ids.iter().all(on),
+                        Some(b"AllOff") => !ids.iter().any(on),
+                        _ => ids.iter().any(on),
+                    }
+            }
+        }
+    }
+
+    /// A membership dictionary uses its visibility expression before its policy.
+    /// Return no decision for an invalid expression so the ordinary policy still applies.
+    fn visibility_expression(&self, expr: &Array<'_>, on: &dyn Fn(&ObjectIdentifier) -> bool, depth: usize) -> Option<bool> {
+        const MAX_VISIBILITY_DEPTH: usize = 32;
+        if depth > MAX_VISIBILITY_DEPTH {
+            return None;
+        }
+        let mut entries = expr.raw_iter();
+        let MaybeRef::NotRef(Object::Name(operator)) = entries.next()? else { return None };
+        let mut values = entries.map(|entry| match entry {
+            MaybeRef::Ref(reference) => {
+                let id = reference.into();
+                self.catalog_ids.contains(&id).then(|| on(&id))
+            }
+            MaybeRef::NotRef(Object::Array(nested)) => self.visibility_expression(&nested, on, depth + 1),
+            _ => None,
+        });
+        let first = values.next()??;
+        match operator.as_ref() {
+            b"And" => values.try_fold(first, |all, value| Some(all & value?)),
+            b"Or" => values.try_fold(first, |any, value| Some(any | value?)),
+            b"Not" if values.next().is_none() => Some(!first),
+            _ => None,
+        }
+    }
 }
 
 /// Is `d` a membership dictionary? `id`: its object, `None` for one in place.
@@ -569,11 +626,28 @@ enum NestedImageRead {
     Mask(usize),
 }
 
-/// One image can recur in more than one form under the same outer scope.
-#[derive(Default)]
+/// Art that images are drawn in, each with resources of its own: a tiling cell, a soft mask, or the glyphs of a
+/// Type 3 font.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum NestedArt {
+    Cell(u128),
+    Mask(ObjectIdentifier),
+    Glyphs(u128),
+}
+
+/// The images of a reading of [`NestedArt`], by what they name as their color space. One image can recur in
+/// more than one form in the art.
 struct ScopedImageSpaces {
+    art: NestedArt,
     mixed: HashSet<u128>,
     other: HashSet<u128>,
+}
+
+impl ScopedImageSpaces {
+    /// No images yet of `art`.
+    fn of(art: NestedArt) -> Self {
+        Self { art, mixed: HashSet::new(), other: HashSet::new() }
+    }
 }
 
 #[derive(Clone)]
@@ -708,6 +782,10 @@ pub(crate) struct Scan<'p> {
     type3_image_glyphs: HashMap<u128, (u128, u128)>,
     /// A displayed Type 3 procedure supplied a mixed-ink diagnostic without a usable glyph key.
     pub(crate) unbound_type3_mixed_images: bool,
+    /// The images with a named color space that the walk came to, with the art that it came to them in.
+    nested_images: HashSet<(NestedArt, u128)>,
+    /// The walk left out some art of cells, soft masks or glyphs, or an image in it.
+    nested_images_cut: bool,
     /// An Indexed color space is incomplete, possibly preventing any image callback.
     pub incomplete_indexed_images: bool,
     /// Imported artwork uses a stream whose data is in another file.
@@ -733,6 +811,9 @@ pub(crate) struct Scan<'p> {
 }
 
 impl Scan<'_> {
+    /// The warning for the image `key`, which names its color space, where a cell, a soft mask or a glyph
+    /// (`scope`) draws it. `None`: its space there mixes no inks, or the walk did not come to it
+    /// ([`Self::missed_nested_image`]).
     pub(crate) fn nested_image_warning(&self, scope: Option<ImageScope>, key: u128) -> Option<&'static str> {
         match scope? {
             ImageScope::Pattern(pattern) => self.pattern_mixed_images.get(&pattern)?.images.contains(&key).then_some(MIXED_NESTED_IMAGE),
@@ -742,6 +823,17 @@ impl Scan<'_> {
                 self.type3_image_spaces.get(font)?.procedures.get(procedure)?.warning(key)
             }
         }
+    }
+
+    /// Whether the walk, at one of its limits, left out the image `key` of a cell, a soft mask or a glyph
+    /// (`scope`), so that its color space there is not known.
+    pub(crate) fn missed_nested_image(&self, scope: Option<ImageScope>, key: u128) -> bool {
+        let art = scope.and_then(|scope| match scope {
+            ImageScope::Pattern(pattern) => Some(NestedArt::Cell(pattern)),
+            ImageScope::Mask(mask) => Some(NestedArt::Mask(mask)),
+            ImageScope::Type3(glyph) => self.type3_cache_map.get(&glyph).map(|(font, _)| NestedArt::Glyphs(*font)),
+        });
+        self.nested_images_cut && art.is_none_or(|art| !self.nested_images.contains(&(art, key)))
     }
 }
 
@@ -863,7 +955,11 @@ impl<'p> Device<'p> for GlyphKeys {
     fn pop_transparency_group(&mut self) {}
 }
 
-const MIXED_NESTED_IMAGE: &str = "mixed DeviceN images with unsupported graphics state use their alternate appearance";
+/// Warning: an image that mixes spot inks with other colorants lost them where it is drawn.
+pub(crate) const MIXED_NESTED_IMAGE: &str = "mixed DeviceN images with unsupported graphics state use their alternate appearance";
+
+/// Warning: an image names a color space of the resources that is not known, or that differs between them.
+pub(crate) const UNRESOLVED_IMAGE_SPACE: &str = "an image has an unresolved or conflicting resource color space; its inks could not be preserved";
 
 fn nested_image_note(mixed: bool, other: bool) -> Option<&'static str> {
     match (mixed, other) {
@@ -1741,8 +1837,8 @@ impl<'p> Walker<'_, 'p> {
         let drawn = |id: &ObjectIdentifier| !ocgs.off.contains(id);
         let shown = |id: &ObjectIdentifier| drawn(id) && state(id).is_none_or(|g| g.on);
         let printed = |id: &ObjectIdentifier| shown(id) && state(id).is_none_or(|g| g.print);
-        let shows = self.marked_on(dict, id, &drawn, true) && self.marked_on(dict, id, &shown, true);
-        let prints = shows && self.marked_on(dict, id, &printed, true);
+        let shows = ocgs.marked_on(dict, id, &drawn, true) && ocgs.marked_on(dict, id, &shown, true);
+        let prints = shows && ocgs.marked_on(dict, id, &printed, true);
         let top = self.seen.last_mut()?;
         *top = Seen { shows: top.shows && shows, prints: top.prints && prints };
         Some(*top)
@@ -1865,31 +1961,7 @@ impl<'p> Walker<'_, 'p> {
     }
 
     fn content_visible(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>, all_on: bool) -> bool {
-        self.marked_on(d, id, &|i| all_on || !self.off.contains(i), !all_on)
-    }
-
-    /// Whether content marked with the group or membership dictionary `d` (`id`) is on where `on`
-    /// tells the groups that are. `expressions`: a membership's visibility expression decides first.
-    fn marked_on(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>, on: &dyn Fn(&ObjectIdentifier) -> bool, expressions: bool) -> bool {
-        match id {
-            Some(id) if !is_membership(d, Some(id)) => on(&id),
-            _ => {
-                if expressions && let Some(on) = d.get::<Array<'_>>(b"VE").and_then(|expr| self.visibility_expression(&expr, on, 0)) {
-                    return on;
-                }
-                let ids: Vec<ObjectIdentifier> = match d.get::<Array<'_>>(b"OCGs") {
-                    Some(a) => a.raw_iter().filter_map(|i| i.as_obj_ref()).map(ObjectIdentifier::from).collect(),
-                    None => d.get_ref(b"OCGs").map(ObjectIdentifier::from).into_iter().collect(),
-                };
-                ids.is_empty()
-                    || match d.get::<Name<'_>>(b"P").as_deref() {
-                        Some(b"AllOn") => ids.iter().all(on),
-                        Some(b"AnyOff") => !ids.iter().all(on),
-                        Some(b"AllOff") => !ids.iter().any(on),
-                        _ => ids.iter().any(on),
-                    }
-            }
-        }
+        self.ocgs.marked_on(d, id, &|i| all_on || !self.off.contains(i), !all_on)
     }
 
     /// The group whose layer content marked with `d` (`id`) goes to, where `first` is the one
@@ -1903,7 +1975,7 @@ impl<'p> Walker<'_, 'p> {
             return first;
         }
         let on = |id: &ObjectIdentifier| self.ocgs.noted_on(*id).is_some();
-        if let Some(expr) = d.get::<Array<'_>>(b"VE").filter(|expr| self.visibility_expression(expr, &on, 0).is_some()) {
+        if let Some(expr) = d.get::<Array<'_>>(b"VE").filter(|expr| self.ocgs.visibility_expression(expr, &on, 0).is_some()) {
             return self.group_that_shows(&expr, false);
         }
         if matches!(d.get::<Name<'_>>(b"P").as_deref(), Some(b"AnyOff" | b"AllOff")) {
@@ -1920,9 +1992,9 @@ impl<'p> Walker<'_, 'p> {
     /// The first noted group that is on in the part `expr` of a visibility expression. Groups under an odd
     /// number of `/Not` operators don't count, nor do those in a part that doesn't show the content.
     /// `negated`: an odd number of `/Not` operators is round `expr`. A part deeper than
-    /// [`Self::visibility_expression`] reads has no value.
+    /// [`Ocgs::visibility_expression`] reads has no value.
     fn group_that_shows(&self, expr: &Array<'_>, negated: bool) -> Option<usize> {
-        let on = self.visibility_expression(expr, &|id| self.ocgs.noted_on(*id).is_some(), 0)?;
+        let on = self.ocgs.visibility_expression(expr, &|id| self.ocgs.noted_on(*id).is_some(), 0)?;
         if on == negated {
             return None;
         }
@@ -2217,32 +2289,6 @@ impl<'p> Walker<'_, 'p> {
         visible
     }
 
-    /// A membership dictionary uses its visibility expression before its policy.
-    /// Return no decision for an invalid expression so the ordinary policy still applies.
-    fn visibility_expression(&self, expr: &Array<'_>, on: &dyn Fn(&ObjectIdentifier) -> bool, depth: usize) -> Option<bool> {
-        const MAX_VISIBILITY_DEPTH: usize = 32;
-        if depth > MAX_VISIBILITY_DEPTH {
-            return None;
-        }
-        let mut entries = expr.raw_iter();
-        let MaybeRef::NotRef(Object::Name(operator)) = entries.next()? else { return None };
-        let mut values = entries.map(|entry| match entry {
-            MaybeRef::Ref(reference) => {
-                let id = reference.into();
-                self.ocgs.catalog_ids.contains(&id).then(|| on(&id))
-            }
-            MaybeRef::NotRef(Object::Array(nested)) => self.visibility_expression(&nested, on, depth + 1),
-            _ => None,
-        });
-        let first = values.next()??;
-        match operator.as_ref() {
-            b"And" => values.try_fold(first, |all, value| Some(all & value?)),
-            b"Or" => values.try_fold(first, |any, value| Some(any | value?)),
-            b"Not" if values.next().is_none() => Some(!first),
-            _ => None,
-        }
-    }
-
     fn state(&self) -> State<'p> {
         self.states.last().cloned().unwrap_or_default()
     }
@@ -2452,10 +2498,15 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
+    /// Leaves out some art of cells, soft masks or glyphs: what it hides and what its images are is not known.
+    fn cut_nested(&mut self) {
+        self.reopen_unsafe = true;
+        self.out.nested_images_cut = true;
+    }
+
     fn pattern_images(&mut self, pattern: &Stream<'p>, parent: &Resources<'p>, depth: u32) {
         if depth >= MAX_DEPTH {
-            self.reopen_unsafe = true;
-            return;
+            return self.cut_nested();
         }
         let key = pattern.cache_key();
         if let Some(read) = self.out.pattern_mixed_images.get(&key) {
@@ -2463,14 +2514,14 @@ impl<'p> Walker<'_, 'p> {
                 return;
             }
         } else if self.out.pattern_mixed_images.len() >= MAX_INKS {
-            self.reopen_unsafe = true;
-            return;
+            return self.cut_nested();
         }
         // Enter before descending to break cycles. A shallower visit can read forms that
         // the earlier visit reached at the depth limit.
         let previous = self.out.pattern_mixed_images.insert(key, PatternImages { depth, images: HashSet::new() });
         let resources = Resources::from_scope(Some(pattern.dict().get::<Dict<'_>>(b"Resources").unwrap_or_default()), parent.clone());
-        let mut spaces = ScopedImageSpaces { mixed: previous.map_or_else(HashSet::new, |read| read.images), ..ScopedImageSpaces::default() };
+        let mut spaces = ScopedImageSpaces::of(NestedArt::Cell(key));
+        spaces.mixed = previous.map_or_else(HashSet::new, |read| read.images);
         self.scan_nested_stream(pattern, &resources, depth, &mut spaces, ImageState::default());
         self.out.pattern_mixed_images.insert(key, PatternImages { depth, images: spaces.mixed });
     }
@@ -2485,7 +2536,9 @@ impl<'p> Walker<'_, 'p> {
         state: ImageState<'p>,
     ) -> Option<usize> {
         let decoded = self.nested_stream_images(stream, res, depth, images, state);
-        self.reopen_unsafe |= decoded.is_none();
+        if decoded.is_none() {
+            self.cut_nested();
+        }
         decoded
     }
 
@@ -2559,8 +2612,7 @@ impl<'p> Walker<'_, 'p> {
                     visibility.pop();
                 }
                 TypedInstruction::InlineImage(i) if self.note_xobject_visibility(i.0.dict(), (visible, reopened)) => {
-                    self.paint_image_mask(i.0.dict(), state.mask);
-                    self.nested_image_inks(i.0, res, images);
+                    self.nested_image(i.0, res, images, &state);
                 }
                 TypedInstruction::XObject(x) if visible || reopened => {
                     self.nested_xobject_images(x.0, res, depth, images, &state, (visible, reopened));
@@ -2630,10 +2682,7 @@ impl<'p> Walker<'_, 'p> {
         let Some(st) = self.xobject(name, res, visible.0, true) else { return };
         let dict = st.dict();
         match dict.get::<Name<'_>>(b"Subtype").as_deref() {
-            Some(b"Image") if self.note_xobject_visibility(dict, visible) => {
-                self.paint_image_mask(dict, state.mask);
-                self.nested_image_inks(&st, res, images);
-            }
+            Some(b"Image") if self.note_xobject_visibility(dict, visible) => self.nested_image(&st, res, images, state),
             Some(b"Form") if dict.get::<[f32; 4]>(b"BBox").is_some() && self.note_xobject_visibility(dict, visible) => {
                 let resources = dict.contains_key(b"Resources").then(|| dict.get::<Dict<'_>>(b"Resources").unwrap_or_default());
                 let inner = Resources::from_scope(resources, res.clone());
@@ -2645,15 +2694,29 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
-    fn nested_image_inks(&mut self, st: &Stream<'_>, res: &Resources<'p>, images: &mut ScopedImageSpaces) {
+    /// Follows an image that a cell, a soft mask or a glyph draws: the soft mask and the tiling cell that it is
+    /// painted with, and the color space that it names in `res`.
+    fn nested_image(&mut self, st: &Stream<'_>, res: &Resources<'p>, images: &mut ScopedImageSpaces, state: &ImageState<'p>) {
+        self.paint_image_mask(st.dict(), state.mask);
+        self.paint_stencil_pattern(st.dict(), state, res);
+        let Some(name) = crate::import_image::resource_name(st) else { return };
         if self.nested_image_notes >= MAX_NESTED_IMAGE_NOTES {
+            self.out.nested_images_cut = true;
             return;
         }
-        let Some(name) = crate::import_image::resource_name(st) else { return };
         let space = res.get_color_space(&name);
         let key = image_key(st);
         let added = if crate::import_image::mixed_ink_space(space.as_ref()).is_some() { images.mixed.insert(key) } else { images.other.insert(key) };
         self.nested_image_notes += usize::from(added);
+        self.out.nested_images.insert((images.art, key));
+    }
+
+    /// Follows the tiling cell that an image mask paints with, which is the one of fills. Another image (`dict`)
+    /// paints with none.
+    fn paint_stencil_pattern(&mut self, dict: &Dict<'_>, state: &ImageState<'p>, res: &Resources<'p>) {
+        if crate::import_image::is_image_mask(dict) {
+            self.paint_patterns(state, [true, false], res);
+        }
     }
 
     fn begin_nested_image_read(&mut self, scope: NestedImageRead, resources: u128, depth: u32) -> bool {
@@ -2664,7 +2727,7 @@ impl<'p> Walker<'_, 'p> {
                 read.insert(depth);
             }
             std::collections::hash_map::Entry::Vacant(_) => {
-                self.reopen_unsafe = true;
+                self.cut_nested();
                 return false;
             }
             std::collections::hash_map::Entry::Occupied(_) => return false,
@@ -2739,11 +2802,9 @@ impl<'p> Walker<'_, 'p> {
     }
 
     fn shown_type3(&mut self, key: u128, codes: &[u8], parent: &Resources<'p>, depth: u32) {
-        let Some(selected) = self.selected_fonts.get(&key).cloned() else {
-            self.reopen_unsafe = true;
-            return;
-        };
+        let Some(selected) = self.selected_fonts.get(&key).cloned() else { return self.cut_nested() };
         let Some(procedures) = selected.font.get::<Dict<'_>>(b"CharProcs") else { return };
+        self.note_type3_keys(&selected.font);
         if !self.out.type3_image_spaces.contains_key(&key) {
             let encoding = self.type3_encoding(&selected.font, &procedures, &selected.resources);
             self.out.type3_image_spaces.insert(
@@ -2767,7 +2828,7 @@ impl<'p> Walker<'_, 'p> {
             if !self.begin_nested_image_read(NestedImageRead::Type3Procedure(key, procedure), resource_key(&resources), depth) {
                 continue;
             }
-            let mut spaces = ScopedImageSpaces::default();
+            let mut spaces = ScopedImageSpaces::of(NestedArt::Glyphs(key));
             let decoded = self.scan_nested_stream(&stream, &resources, depth + 1, &mut spaces, ImageState::default());
             if !spaces.mixed.is_empty() {
                 self.note_type3_procedure(key, (code, procedure), spaces, &selected.font, &stream, decoded);
@@ -2807,23 +2868,26 @@ impl<'p> Walker<'_, 'p> {
 
     fn type3_encoding(&mut self, font: &Dict<'p>, procedures: &Dict<'p>, res: &Resources<'p>) -> HashMap<u8, Name<'p>> {
         let Some(differences) = type3_differences(font) else {
-            self.reopen_unsafe = true;
+            self.cut_nested();
             return HashMap::new();
         };
         let mut encoding = if let Some(base) = type3_base_encoding(font) {
             let limit = MAX_INKS.saturating_sub(self.type3_base_names).min(1024);
             let mut keys = procedures.keys();
+            let mut whole = true;
             let names: Vec<_> = keys
                 .by_ref()
                 .take(limit)
                 .filter(|name| {
                     self.type3_base_names += 1;
                     let fits = name.as_ref().len() <= MAX_NAME_BYTES;
-                    self.reopen_unsafe |= !fits;
+                    whole &= fits;
                     fits
                 })
                 .collect();
-            self.reopen_unsafe |= keys.next().is_some();
+            if !whole || keys.next().is_some() {
+                self.cut_nested();
+            }
             base_procedures(&base, &names, self.xref, res)
         } else {
             let mut encoding = HashMap::new();
@@ -2894,10 +2958,7 @@ impl<'p> Walker<'_, 'p> {
                 self.out.external_data = true;
                 return;
             }
-            Some(MaskSelection::Untracked) => {
-                self.reopen_unsafe = true;
-                return;
-            }
+            Some(MaskSelection::Untracked) => return self.cut_nested(),
             None => return,
         };
         // As with the resources, the interpreter starts the mask from where it
@@ -2907,7 +2968,7 @@ impl<'p> Walker<'_, 'p> {
             if !self.note_xobject_visibility(reading.stream.dict(), (true, true)) {
                 return;
             }
-            let mut spaces = ScopedImageSpaces::default();
+            let mut spaces = ScopedImageSpaces::of(NestedArt::Mask(reading.id));
             self.scan_nested_stream(&reading.stream, &reading.resources, depth, &mut spaces, ImageState::default());
             // Still discover nested masks and fonts in alpha artwork. Only a luminosity
             // mask uses the colors of its own images.
@@ -3266,7 +3327,9 @@ impl<'p> Walker<'_, 'p> {
     fn walk_image(&mut self, st: &Stream<'_>, res: &Resources<'p>) {
         let levels = self.begin_xobject(st.dict());
         self.reopen_drawn();
-        self.paint_image_mask(st.dict(), self.state().images.mask);
+        let images = self.state().images;
+        self.paint_image_mask(st.dict(), images.mask);
+        self.paint_stencil_pattern(st.dict(), &images, res);
         self.drawn_image(st, res);
         if let Some(levels) = levels {
             self.end_xobject(levels);

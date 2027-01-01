@@ -1,0 +1,644 @@
+//! The web links of a PDF's pages (ISO 32000-1 §12.5.6.5 Link Annotations, with a URI action,
+//! §12.6.4.7) as the URLs of objects (Window › Attributes), which PDF export writes as links again. A
+//! link over one object gives that object its address. Any other link, such as one on a part of a line of
+//! type, becomes a rectangle without paint over its area ([`LinkAreas`]).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use craft::pdf::syntax::object::{self, Array, Dict, MaybeRef, Name, Object, ObjectIdentifier};
+use craft::pdf::syntax::page::Page;
+use vectorcraft_doc::{Appearance, DocSetup, Document, LayerColor, Node, NodeId, NodeKind};
+
+use super::entry::Slot;
+use super::state::Builder;
+use super::{Affine, Rect};
+use crate::export::{MAX_PDF_STRING_BYTES, opens};
+use crate::import_mask::contains;
+use crate::import_scan::{Ocgs, text_string};
+use crate::{ArtPages, CropTo, ImportOptions};
+
+/// The warning for the links past the limits below.
+pub(crate) const LINKS_LEFT_OUT: &str = "the file has more web links, or longer addresses, than an import takes: the rest were left out";
+
+/// The layer for the rectangles of links in a file with layers.
+pub(crate) const LINKS_LAYER: &str = "Hyperlinks";
+
+/// The name of the rectangle of a link.
+pub(crate) const LINK_NAME: &str = "<Hyperlink>";
+
+/// Most annotations of a file that are looked at.
+const MAX_ANNOTATIONS: usize = 200_000;
+
+/// Most areas that the links of a file cover.
+const MAX_AREAS: usize = 50_000;
+
+/// Most bytes of the addresses of a file's links: of each one that is read, and again for each area of a link
+/// after its first.
+const MAX_ADDRESS_BYTES: usize = 16 << 20;
+
+/// Most bytes of one address that are decoded: an address in UTF-16 that has more is longer than
+/// [`MAX_PDF_STRING_BYTES`].
+const MAX_DECODED_BYTES: usize = 2 * MAX_PDF_STRING_BYTES + 4;
+
+/// Most quadrilaterals of a link. One with more covers its rectangle.
+const MAX_QUADS: usize = 64;
+
+/// Most comparisons of a link's area with that of another link or the box of an object. A link not compared
+/// by then gets a rectangle.
+const MAX_COMPARISONS: usize = 50_000_000;
+
+/// The flags (`/F`) of an annotation that viewers don't show: Hidden and NoView (ISO 32000-1 §12.5.3).
+const NOT_SHOWN: i32 = (1 << 1) | (1 << 5);
+
+/// Edges this near to each other, in points, are in the same place.
+const SAME_PLACE: f64 = 0.1;
+
+/// The most that an object with a link takes of another link's area, apart from what its own link took. Lines of
+/// type that follow each other have boxes that overlap a little.
+const EXTRA_COVERAGE: f64 = 0.25;
+
+/// A web link of a page.
+#[derive(Clone, Debug)]
+struct Link {
+    address: Arc<str>,
+    /// An area it covers, in the document.
+    area: Rect,
+    /// The page, by its place among those read, which is that of its artboard.
+    page: usize,
+}
+
+/// The way to an object: its layer's place among those of the document, then its place, or that of an object
+/// around it, among the members of each ([`object_at`]). An object is painted after those with lesser ways.
+type Trail = Vec<usize>;
+
+/// An object that fits a link and the bounds it would give that link on export.
+#[derive(Clone, Debug, PartialEq)]
+struct FittedObject {
+    trail: Trail,
+    shown: Rect,
+}
+
+/// A lower link and the object holding its address, if it has one.
+struct Below {
+    link: Link,
+    object: Option<FittedObject>,
+}
+
+/// How a link compares with lower annotations and their exported areas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lies {
+    /// The topmost of them covers all of it and opens the same address.
+    Repeated,
+    /// Export would reverse overlapping links or cover too much of a link with another address.
+    OutOfOrder,
+    InOrder,
+}
+
+/// Where a page is in the document.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PageRects {
+    /// What viewers show of it.
+    shown: Rect,
+    artboard: Rect,
+    /// The part that the page alone is on: all that viewers show of a page without others beside it, else its
+    /// artboard and the bleed.
+    own: Rect,
+}
+
+impl PageRects {
+    /// A page that viewers show in `shown`, on `artboard` in a document with `setup`. `alone`: the document has
+    /// no other page.
+    pub(super) fn new(setup: &DocSetup, shown: Rect, artboard: Rect, alone: bool) -> Self {
+        Self { shown, artboard, own: if alone { shown } else { setup.bleed_rect(artboard) } }
+    }
+}
+
+/// Where the links of a page go.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    /// The page, where the areas of its links were read.
+    page: PageRects,
+    /// The layer for their rectangles: the page's own, or `None` in a file with layers.
+    layer: Option<NodeId>,
+}
+
+/// What the links of a file may still take.
+struct Left {
+    annotations: usize,
+    areas: usize,
+    address_bytes: usize,
+}
+
+/// The web links of the pages read.
+pub(super) struct Links {
+    /// The artboards are cut to the art ([`CropTo::Bounding`]), and the links to the artboards.
+    to_art: bool,
+    /// The file's groups are layers.
+    in_layers: bool,
+    found: Vec<Link>,
+    places: Vec<Place>,
+    left: Left,
+    /// Links were left out ([`LINKS_LEFT_OUT`]).
+    left_out: bool,
+}
+
+/// The areas of the web links of a PDF's pages that cover no object of their own
+/// ([`crate::ImportReport::links`]).
+#[derive(Clone, Debug, Default)]
+pub struct LinkAreas {
+    links: Vec<Link>,
+    places: Vec<Place>,
+}
+
+impl Links {
+    /// No links yet of a file imported with `opts`, whose groups are layers when `in_layers` is set.
+    pub(super) fn new(opts: &ImportOptions, in_layers: bool) -> Self {
+        Self {
+            to_art: opts.crop == CropTo::Bounding,
+            in_layers,
+            found: vec![],
+            places: vec![],
+            left: Left { annotations: MAX_ANNOTATIONS, areas: MAX_AREAS, address_bytes: MAX_ADDRESS_BYTES },
+            left_out: false,
+        }
+    }
+
+    /// Reads the links of the next page, `page`, whose user space `to_doc` maps to the document, where it is at
+    /// `place`. `slot` is the last layer its art went to.
+    pub(super) fn read_page(&mut self, page: &Page<'_>, ocgs: &Ocgs, to_doc: Affine, place: PageRects, slot: Option<&Slot>) {
+        let number = self.places.len();
+        let layer = match slot {
+            Some(Slot::Page(layer)) if !self.in_layers => Some(layer.id),
+            _ => None,
+        };
+        self.places.push(Place { page: place, layer });
+        let within = if self.to_art { place.shown.intersect(place.artboard) } else { place.shown };
+        // The part that shows of an area in the page's user space, when some of it is the page's own.
+        let on_page = |area: Rect| {
+            let area = Some(to_doc.transform_rect_bbox(area)).filter(Rect::is_finite)?;
+            shared(area, within).filter(|area| shared(*area, place.own).is_some())
+        };
+        let annotations = page.raw().get::<Array<'_>>(b"Annots");
+        for item in annotations.iter().flat_map(|a| a.raw_iter()) {
+            if self.left.annotations == 0 || self.left.address_bytes == 0 {
+                self.left_out = true;
+                return;
+            }
+            self.left.annotations -= 1;
+            let annotation = match item {
+                MaybeRef::Ref(r) => page.xref().get::<Dict<'_>>(r.into()),
+                MaybeRef::NotRef(Object::Dict(d)) => Some(d),
+                MaybeRef::NotRef(_) => None,
+            };
+            let Some(link) = annotation.filter(|d| is_shown_link(d, ocgs)) else { continue };
+            let Some(uri) = uri(&link) else { continue };
+            // An address takes time to read, also one that gives no link.
+            if !self.spend(uri.len()) {
+                return;
+            }
+            let address = address_text(uri.get(..MAX_DECODED_BYTES).unwrap_or(&uri));
+            let address = address.trim();
+            if !opens(address) {
+                continue;
+            }
+            if address.len() > MAX_PDF_STRING_BYTES {
+                self.left_out = true;
+                continue;
+            }
+            self.take(address, areas(&link).into_iter().filter_map(on_page), number);
+        }
+    }
+
+    /// Counts `bytes` more of addresses. `false`: the import does not take so many.
+    fn spend(&mut self, bytes: usize) -> bool {
+        let rest = self.left.address_bytes.checked_sub(bytes);
+        self.left.address_bytes = rest.unwrap_or_default();
+        self.left_out |= rest.is_none();
+        rest.is_some()
+    }
+
+    /// Adds a link to `address` for each of `areas` of page `page` in the document.
+    fn take(&mut self, address: &str, areas: impl Iterator<Item = Rect>, page: usize) {
+        let address: Arc<str> = address.into();
+        for (i, area) in areas.enumerate() {
+            // The address was counted for the first area when it was read.
+            if self.left.areas == 0 || (i > 0 && !self.spend(address.len())) {
+                self.left_out = true;
+                return;
+            }
+            self.left.areas -= 1;
+            self.found.push(Link { address: Arc::clone(&address), area, page });
+        }
+    }
+
+    /// Gives `doc`, which `b` made of the pages read, their links: each to the object of its page (`pages`) that it
+    /// covers, and the others to rectangles, or back when `rectangles` is off.
+    pub(super) fn add_to(self, doc: &mut Document, b: &mut Builder<'_>, pages: &ArtPages, rectangles: bool) -> LinkAreas {
+        let mut left = MAX_COMPARISONS;
+        let objects = covered(&self.found, &doc.layers, pages, &mut left);
+        let mut links = give(self.found, objects, &mut doc.layers, left);
+        let room = b.take_objects(links.len());
+        if self.left_out || room < links.len() {
+            b.warn(LINKS_LEFT_OUT);
+        }
+        links.truncate(room);
+        let mut others = LinkAreas { links, places: self.places };
+        if rectangles {
+            std::mem::take(&mut others).add_to(doc);
+        }
+        others
+    }
+}
+
+/// Gives links to their fitted objects and returns those that need a rectangle to keep their area or order.
+/// Drops repeated annotations and makes at most `left` comparisons.
+fn give(links: Vec<Link>, objects: Vec<Option<FittedObject>>, layers: &mut [Arc<Node>], mut left: usize) -> Vec<Link> {
+    let mut others = vec![];
+    let mut below: Vec<Below> = vec![];
+    for (link, object) in links.into_iter().zip(objects) {
+        if below.last().is_some_and(|last| last.link.page != link.page) {
+            below.clear();
+        }
+        let lies = link.lies_on(&below, object.as_ref(), &mut left);
+        if lies == Lies::Repeated {
+            continue;
+        }
+        let object = object.filter(|_| lies == Lies::InOrder);
+        let node = object.as_ref().and_then(|o| object_at(layers, &o.trail)).filter(|n| n.url().is_none());
+        let object = match node {
+            Some(n) => {
+                n.edit_attrs(|a| a.url = link.address.to_string());
+                object
+            }
+            None => {
+                others.push(link.clone());
+                None
+            }
+        };
+        below.push(Below { link, object });
+    }
+    others
+}
+
+impl LinkAreas {
+    /// Adds a rectangle without paint to `doc` for each area, with the address of the link as its URL: on top of
+    /// the page's own layer, or in a file with layers on one above them all. It does not reach over the artboards
+    /// of other pages. `doc` is the document of the import, or one made of it with an artboard for each page in
+    /// the same order, where the links move with the artboards.
+    pub fn add_to(self, doc: &mut Document) {
+        let layers: HashMap<NodeId, usize> = doc.layers.iter().enumerate().map(|(i, l)| (l.id, i)).collect();
+        for link in self.links {
+            let Some(place) = self.places.get(link.page) else { continue };
+            let Some(area) = shared(link.area, place.page.own) else { continue };
+            let artboard = place.page.artboard;
+            let moved = doc.artboards.get(link.page).map_or(artboard, |a| a.rect).origin() - artboard.origin();
+            let layer = match place.layer.and_then(|id| layers.get(&id)) {
+                Some(layer) => *layer,
+                None => links_layer(doc),
+            };
+            let mut rectangle = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(area + moved), Appearance::default());
+            rectangle.name = Some(LINK_NAME.into());
+            rectangle.edit_attrs(|a| a.url = link.address.to_string());
+            if let Some(children) = doc.layers.get_mut(layer).and_then(|l| Arc::make_mut(l).children_mut()) {
+                children.push(Arc::new(rectangle));
+            }
+        }
+    }
+}
+
+impl Link {
+    /// How the link lies on `below`, the links under it on its page, when `object` is to have its address (`None`:
+    /// a rectangle has it). It is [`Lies::OutOfOrder`] also where more than the `left` comparisons would tell.
+    fn lies_on(&self, below: &[Below], object: Option<&FittedObject>, left: &mut usize) -> Lies {
+        let mut topmost = true;
+        let mut lies = Lies::InOrder;
+        for lower in below.iter().rev() {
+            let Some(rest) = left.checked_sub(1) else { return Lies::OutOfOrder };
+            *left = rest;
+            let other = &lower.link;
+            let overlaps = shared(self.area, other.area).is_some_and(|both| both.width().min(both.height()) > SAME_PLACE);
+            let same = other.address == self.address;
+            if topmost && overlaps && same && contains(other.area.inflate(SAME_PLACE, SAME_PLACE), self.area) {
+                return Lies::Repeated;
+            }
+            topmost &= !overlaps;
+            if !same && object.is_some_and(|o| self.out_of_order(o, lower, overlaps)) {
+                lies = Lies::OutOfOrder;
+            }
+            if !topmost && (object.is_none() || lies == Lies::OutOfOrder) {
+                break;
+            }
+        }
+        lies
+    }
+
+    /// Would the boxes of two links with different addresses change their precedence on export?
+    fn out_of_order(&self, object: &FittedObject, lower: &Below, overlaps: bool) -> bool {
+        let other = lower.link.area;
+        match &lower.object {
+            None => overlaps,
+            Some(below) if below.trail >= object.trail => overlaps || takes_too_much(below.shown, other, self.area),
+            Some(_) => takes_too_much(object.shown, self.area, other),
+        }
+    }
+}
+
+/// Does the box `shown` of an object take much more of `other`, the area of another link, than `own`, the area of
+/// the object's link, did?
+fn takes_too_much(shown: Rect, own: Rect, other: Rect) -> bool {
+    let covered = |area| shared(area, other).map_or(0.0, |both| both.area());
+    covered(shown) - covered(own) > EXTRA_COVERAGE * other.area()
+}
+
+/// Is annotation `d` a link that viewers show when the file, whose groups are `ocgs`, opens?
+fn is_shown_link(d: &Dict<'_>, ocgs: &Ocgs) -> bool {
+    d.get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Link")
+        && (d.get::<i32>(b"F").unwrap_or_default() & NOT_SHOWN) == 0
+        && d.get::<Dict<'_>>(b"OC").is_none_or(|group| ocgs.shows(&group, d.get_ref(b"OC").map(ObjectIdentifier::from)))
+}
+
+/// The address that the link annotation `link` opens, as the file has it.
+fn uri<'a>(link: &Dict<'a>) -> Option<object::String<'a>> {
+    let action = link.get::<Dict<'_>>(b"A")?;
+    if action.get::<Name<'_>>(b"S").as_deref() != Some(b"URI") {
+        return None;
+    }
+    action.get(b"URI")
+}
+
+/// The text of an address: 7-bit ASCII by the standard, or UTF-8 or UTF-16 as some writers have it. In
+/// another encoding, the bytes past ASCII are percent-encoded (RFC 3986 §2.1).
+fn address_text(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFE, 0xFF]) || bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return text_string(bytes);
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    let mut text = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b.is_ascii() {
+            text.push(char::from(b));
+        } else {
+            text.push_str(&format!("%{b:02X}"));
+        }
+    }
+    text
+}
+
+/// The areas that the link annotation `link` covers, in the page's user space: the boxes of its
+/// quadrilaterals when they are all in its rectangle, else the rectangle.
+fn areas(link: &Dict<'_>) -> Vec<Rect> {
+    let Some(r) = link.get::<object::Rect>(b"Rect") else { return vec![] };
+    let rect = Rect::new(r.x0, r.y0, r.x1, r.y1);
+    let numbers: Vec<f64> =
+        link.get::<Array<'_>>(b"QuadPoints").map(|quads| quads.iter::<f32>().map(f64::from).take(8 * MAX_QUADS + 1).collect()).unwrap_or_default();
+    let (quads, rest) = numbers.as_chunks::<8>();
+    let boxes: Vec<Rect> = quads
+        .iter()
+        .map(|&[x0, y0, x1, y1, x2, y2, x3, y3]| Rect::from_points((x0, y0), (x1, y1)).union(Rect::from_points((x2, y2), (x3, y3))))
+        .filter(|b| b.area() > 0.0)
+        .collect();
+    let around = rect.inflate(1.0, 1.0);
+    if rest.is_empty() && !boxes.is_empty() && boxes.iter().all(|b| contains(around, *b)) { boxes } else { vec![rect] }
+}
+
+/// The area that `a` and `b` both cover.
+fn shared(a: Rect, b: Rect) -> Option<Rect> {
+    let both = a.intersect(b);
+    (both.width() > 0.0 && both.height() > 0.0).then_some(both)
+}
+
+/// Does `n` show and print, apart from what it is in?
+fn draws(n: &Node) -> bool {
+    n.visible && !matches!(n.kind, NodeKind::Layer { template: true, .. } | NodeKind::Layer { printable: false, .. })
+}
+
+/// The index of the layer for the rectangles of links in a file with layers: the top layer, when an import
+/// named it so and the file kept it, else a new one.
+fn links_layer(doc: &mut Document) -> usize {
+    let takes = |l: &Arc<Node>| l.name.as_deref() == Some(LINKS_LAYER) && draws(l) && !l.locked && !l.clips();
+    if !doc.layers.last().is_some_and(takes) {
+        let color = LayerColor::Preset((doc.layers.len() % 27) as u8);
+        let layer = Node::layer(doc.alloc_id(), LINKS_LAYER, color);
+        doc.layers.push(Arc::new(layer));
+    }
+    doc.layers.len().saturating_sub(1)
+}
+
+/// The object of `layers` that `trail` ([`Trail`]) leads to.
+fn object_at<'d>(layers: &'d mut [Arc<Node>], trail: &[usize]) -> Option<&'d mut Node> {
+    let (&layer, places) = trail.split_first()?;
+    let mut n = Arc::make_mut(layers.get_mut(layer)?);
+    for &place in places {
+        n = Arc::make_mut(n.children_mut()?.get_mut(place)?);
+    }
+    Some(n)
+}
+
+/// Finds each link's object and its visible bounds in at most `left` comparisons.
+/// Skips objects that are hidden, non-printing, or known to come from another page.
+fn covered(links: &[Link], layers: &[Arc<Node>], pages: &ArtPages, left: &mut usize) -> Vec<Option<FittedObject>> {
+    let mut areas: Vec<(usize, &Link)> = links.iter().enumerate().collect();
+    areas.sort_by(|(_, a), (_, b)| a.area.x0.total_cmp(&b.area.x0));
+    let mut search = Search { areas, pages, nearest: vec![None; links.len()], trail: vec![], left: *left };
+    if !search.areas.is_empty() {
+        let everywhere = Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX);
+        for (i, layer) in layers.iter().enumerate() {
+            search.look_at(i, layer, everywhere);
+        }
+    }
+    *left = search.left;
+    search.nearest.into_iter().map(|nearest| nearest.map(|n| n.object)).collect()
+}
+
+/// The object found for a link so far.
+#[derive(Clone)]
+struct Nearest {
+    /// The least distance, in points, by which the edges of an object's box missed those of the link's area.
+    apart: f64,
+    object: FittedObject,
+}
+
+/// The search for the objects that links cover.
+struct Search<'l> {
+    /// The links by the left edges of their areas, each with its place among the links.
+    areas: Vec<(usize, &'l Link)>,
+    /// The page that drew each object.
+    pages: &'l ArtPages,
+    /// What was found so far for each link.
+    nearest: Vec<Option<Nearest>>,
+    /// The way to the object looked at.
+    trail: Trail,
+    /// The comparisons left.
+    left: usize,
+}
+
+impl Search<'_> {
+    /// Looks at `n`, member `i` of the object looked at, and at its members → the box of what shows of it
+    /// in the part `within` of the document.
+    fn look_at(&mut self, i: usize, n: &Node, within: Rect) -> Option<Rect> {
+        if !draws(n) {
+            return None;
+        }
+        self.trail.push(i);
+        let shown = self.shown(n, within);
+        if let Some(shown) = shown.filter(|_| !n.is_layer()) {
+            self.compare(n, &Fit::of(n, shown));
+        }
+        self.trail.pop();
+        shown
+    }
+
+    /// The box of what shows of `n` in the part `within` of the document, with the members of a layer or
+    /// group looked at.
+    fn shown(&mut self, n: &Node, within: Rect) -> Option<Rect> {
+        let holds = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+        let own = if n.clips() || !holds { Some(shared(n.visual_bounds()?, within)?) } else { None };
+        if !holds {
+            return own;
+        }
+        let clipping_path = n.clipping_path_index();
+        let mut members = None;
+        for (i, c) in n.children().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clipping_path) {
+            members = craft_geom::union_opt(members, self.look_at(i, c, own.unwrap_or(within)));
+        }
+        own.or(members)
+    }
+
+    /// Compares the object `n` looked at with the links whose areas can have its `fit`. Of objects as near as
+    /// each other, the last one counts: the topmost or outermost one.
+    fn compare(&mut self, n: &Node, fit: &Fit) {
+        let (left, right) = (fit.shown.x0 - fit.reach, fit.shown.x0 + fit.reach);
+        let first = self.areas.partition_point(|(_, link)| link.area.x0 < left);
+        let mut page = None;
+        for &(i, link) in self.areas.iter().skip(first).take_while(|(_, link)| link.area.x0 <= right) {
+            let Some(rest) = self.left.checked_sub(1) else { return };
+            self.left = rest;
+            let Some(apart) = fit.apart(link.area) else { continue };
+            if page.get_or_insert_with(|| self.pages.page_of(n)).is_some_and(|page| page != link.page) {
+                continue;
+            }
+            let Some(nearest) = self.nearest.get_mut(i) else { continue };
+            let least = nearest.as_ref().map_or(apart, |n| n.apart);
+            if apart <= least + SAME_PLACE {
+                let object = FittedObject { trail: self.trail.clone(), shown: fit.shown };
+                *nearest = Some(Nearest { apart: apart.min(least), object });
+            }
+        }
+    }
+}
+
+/// How the area of a link has to fit an object for the link to be on the whole object. Programs measure lines
+/// of type in different ways, so they fit less closely.
+struct Fit {
+    /// The box of what shows of the object.
+    shown: Rect,
+    /// How far the edges of the two can be from each other, in points.
+    reach: f64,
+    /// The least that both cover of the box round the two.
+    share: f64,
+}
+
+impl Fit {
+    /// The fit to `n`, which shows in the box `shown`.
+    fn of(n: &Node, shown: Rect) -> Self {
+        let short = shown.width().min(shown.height());
+        let (reach, share) = if matches!(n.kind, NodeKind::Text(_)) { ((0.3 * short).max(1.0), 0.5) } else { ((0.25 * short).clamp(1.0, 4.0), 0.75) };
+        Self { shown, reach, share }
+    }
+
+    /// The largest distance between the edges of `area` and those of the object. `None`: they do not fit.
+    fn apart(&self, area: Rect) -> Option<f64> {
+        let shown = self.shown;
+        let edges = [area.x0 - shown.x0, area.y0 - shown.y0, area.x1 - shown.x1, area.y1 - shown.y1];
+        let apart = edges.into_iter().map(f64::abs).fold(0.0, f64::max);
+        let both = area.intersect(shown).area();
+        (apart <= self.reach && both >= self.share * area.union(shown).area()).then_some(apart)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft::pdf::syntax::Pdf;
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    use super::*;
+
+    const PAGE: Rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+
+    /// An address of 11 bytes.
+    const ADDRESS: &str = "https://a.b";
+
+    /// A link to [`ADDRESS`] over `rect`.
+    fn link(rect: &str) -> String {
+        format!("<< /Subtype /Link /Rect [{rect}] /A << /S /URI /URI ({ADDRESS}) >> >> ")
+    }
+
+    /// The links read from a page with the link annotations `annotations`, with `left` for them.
+    fn read(annotations: &str, left: Left) -> Links {
+        let page = PdfPage { entries: format!("/Annots [{annotations}]"), ..PdfPage::new(200.0, 100.0, "") };
+        let pdf = Pdf::new(pdf_with(&[page], &[], None)).unwrap();
+        let mut links = Links { left, ..Links::new(&ImportOptions::default(), false) };
+        let place = PageRects { shown: PAGE, artboard: PAGE, own: PAGE };
+        links.read_page(&pdf.pages()[0], &Ocgs::default(), Affine::IDENTITY, place, None);
+        links
+    }
+
+    fn enough() -> Left {
+        Left { annotations: 3, areas: 3, address_bytes: 33 }
+    }
+
+    #[test]
+    fn links_past_a_limit_are_left_out() {
+        let three: String = ["10 10 20 20", "30 10 40 20", "50 10 60 20"].map(link).concat();
+        let lines = "/QuadPoints [10 30 90 30 10 20 90 20 10 20 90 20 10 10 90 10] /Rect [10 10 90 30]";
+        let two_areas = format!("<< /Subtype /Link {lines} /A << /S /URI /URI ({ADDRESS}) >> >> ");
+        for (what, annotations, left, read_of_them, left_out) in [
+            ("enough", &three, enough(), 3, false),
+            ("annotations", &three, Left { annotations: 2, ..enough() }, 2, true),
+            ("areas", &three, Left { areas: 2, ..enough() }, 2, true),
+            ("bytes of addresses", &three, Left { address_bytes: 32, ..enough() }, 2, true),
+            ("bytes for both areas of a link", &two_areas, Left { address_bytes: 22, ..enough() }, 2, false),
+            ("bytes for one area of two", &two_areas, Left { address_bytes: 21, ..enough() }, 1, true),
+        ] {
+            let links = read(annotations, left);
+            assert_eq!((links.found.len(), links.left_out), (read_of_them, left_out), "{what}");
+        }
+    }
+
+    /// An address that gives no link takes time to read too, each time that a link has it.
+    #[test]
+    fn addresses_count_to_the_limit_when_they_give_no_link() {
+        let long = "x".repeat(3 * MAX_PDF_STRING_BYTES);
+        for (address, left_out) in [(format!("{ADDRESS}/{long}"), true), (format!("javascript:{long}"), false)] {
+            let none = format!("<< /Subtype /Link /Rect [10 10 20 20] /A << /S /URI /URI ({address}) >> >> ");
+            let after = |address_bytes: usize| read(&[none.as_str(), &link("30 10 40 20")].concat(), Left { address_bytes, ..enough() });
+            let links = after(address.len() + ADDRESS.len());
+            assert_eq!((links.found.len(), links.left_out), (1, left_out));
+            let links = after(address.len() + ADDRESS.len() - 1);
+            assert_eq!((links.found.len(), links.left_out), (0, true));
+        }
+    }
+
+    /// Without comparisons left, a link is not known to repeat another one, and no object is known to be under it.
+    #[test]
+    fn links_are_compared_as_often_as_the_limit_allows() {
+        let shown = Rect::new(10.0, 10.0, 39.0, 30.0);
+        let square = Node::path(NodeId(2), craft_geom::shapes::rectangle(shown), Appearance::default());
+        let mut layer = Node::layer(NodeId(1), "Art", LayerColor::Preset(0));
+        layer.children_mut().unwrap().push(Arc::new(square));
+        let mut layers = [Arc::new(layer)];
+        let links = read(&[link("10 10 40 30"), link("10 10 40 30")].concat(), enough()).found;
+        let object = Some(FittedObject { trail: vec![0, 0], shown });
+        for (mut comparisons, objects) in [(2, vec![object.clone(); 2]), (1, vec![object.clone(), None]), (0, vec![None; 2])] {
+            assert_eq!(covered(&links, &layers, &ArtPages::default(), &mut comparisons), objects);
+            assert_eq!(comparisons, 0);
+        }
+        for (comparisons, rectangles) in [(1, 1), (0, 2)] {
+            assert_eq!(give(links.clone(), vec![None; 2], &mut layers, comparisons).len(), rectangles, "{comparisons} comparisons");
+        }
+        assert!(give(links, vec![object; 2], &mut layers, 1).is_empty(), "the annotation repeats even when the object's box is smaller");
+    }
+}

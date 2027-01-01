@@ -4569,7 +4569,9 @@ Placing the original TIFF file again uses the plate names from that file. When t
 image whose plates it cannot retain, it reports a warning and uses the alternate appearance if it can decode the image.
 A bounded scan checks named image spaces in visible tiling cell content, luminosity masks, and Type 3 glyph procedures.
 The scan follows the encoded Type 3 procedure in the resources in scope when the glyph is shown. It checks a luminosity
-mask in the resources captured when the mask was set, once paint uses that mask.
+mask in the resources captured when the mask was set, once paint uses that mask. It follows a tiling cell that paints a
+path, type or an image mask. For an image that the scan did not reach within its limits, the importer reports an
+unresolved color space, or, for an inline image, the inks that it mixes.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
 DeviceGray and DeviceRGB JPEGs retain embedded profiles with or without a mask. By default, export keeps valid profiles
 supported by the PDF compatibility setting. Don't Include Profiles removes the profile and its JPEG segments; PDF/X-1a omits the profile
@@ -4584,6 +4586,14 @@ Outside Alpha soft-mask groups,
 decoded DeviceGray images open as grayscale images of their gray levels, with an alpha channel when masked, at any bit depth.
 Transfer functions that tint decoded grays leave the image in RGB. Inside Alpha soft-mask groups,
 import stores white RGBA pixels instead. PDF export writes stored grayscale images in DeviceGray.
+An image opens marked pixelated, with hard pixels, when its samples are 2 pt or more across in both directions on the page
+and its dictionary does not set `Interpolate` to true. Its mask follows the same rule by its own samples and its own
+entry. A mask that has more samples than its image across or down, or fewer but with hard pixels, opens as the image's
+opacity mask at its own resolution, and so does one of which the pixels are hard where the image is smooth or smooth
+where the image's are hard. An image in a pattern's cell counts at the size the pattern draws it, and a pattern drawn
+at two sizes gets a swatch for each when one of its images is pixelated at only one of them. The importer reads the cell
+of a colored pattern at most 32 times. A use at yet another size then takes the swatch of the nearest size, with a
+warning. The images of a PDF/A file that VectorCraft wrote stay smooth.
 `colorMode: "rgb" | "cmyk"` opens any file in that mode instead, its colours converted as `file.documentColorMode` does
 (`grays` too):
 
@@ -4639,8 +4649,10 @@ art, with a warning where that isn't exact. The inks of a mask's art weigh as th
 stop opacity: through the file's CMYK profile when an imported page paints with it, whatever the color management policies
 are, else through the working CMYK space for a file that is opened, or the color settings of the document that takes in
 a file that is placed), transparency groups keep isolation and knockout, tiling patterns become pattern swatches, patch
-and triangle mesh shadings become gradient meshes, and gradients keep their stop opacity; one on a path stops where the
-shading doesn't extend (over the background color of a shading pattern) and at its box.
+and triangle mesh shadings become gradient meshes, and gradients keep their stop opacity; one on a path or in an image
+mask stops where the shading doesn't extend (over the background color of a shading pattern) and at its box. The
+background of an overprinting gradient fills only the part of the shape that the gradient leaves. Web links become the
+URLs of objects (see [Attributes, URLs and image maps](#attributes-urls-and-image-maps)).
 Text becomes point type, one object per run of a line in
 the file's font (by name; fonts that aren't available are listed in `warnings` and show in the fallback font, a style
 that an available family lacks is listed there with its family and shows in the closest style of the family, an
@@ -17619,6 +17631,16 @@ paths and compound paths, and `path.reverse {reversed?}` makes subpaths run coun
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
 A PDF 1.3 file whose transparency is flattened has a link over each object with a web or mail URL, as other PDF files do.
 PDF/X files have no such links.
+PDF import reads each link annotation that shows and opens an `http:`, `https:` or `mailto:` address. A link over one
+object becomes the URL of that object. Any other link, such as one on a part of a line of type, becomes a rectangle
+without a fill or stroke that has the address as its URL and the name `<Hyperlink>`. The rectangle is on top of the
+page's layer, or on a top layer named Hyperlinks in a file with layers. Where two links overlap, the upper one becomes a
+rectangle too when its object lies below the lower link. It also becomes one when the object of either link is so much
+larger than the link that it would take more than a quarter of the other link's area. A file that opens from its editing
+data has only the URLs of that data. The import leaves out links to pages and files, relative addresses, scripts and the
+other kinds of annotations. It also leaves out, with a warning, an address longer than 32,767 bytes, the links past the
+first 200,000 annotations, 50,000 link areas or 16 MB of addresses of a file, and the rectangles past the number of
+objects that an import can make.
 Expand, Outline Stroke, Create Outlines and Break Link to Symbol give an object's URL and SVG id to the art that
 replaces it, once.
 The image map of a JPEG export (`imageMap`) leaves out, with a warning, an object whose URL is a `javascript:`,

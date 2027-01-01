@@ -12,6 +12,7 @@ use std::sync::Arc;
 use fax::{BitWriter, Bits};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::cmyk::Inks;
+use vectorcraft_doc::coarse_images::NEAREST_SIZE;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 use super::import;
@@ -1510,6 +1511,7 @@ fn a_pattern_with_images_of_many_sizes_measures_them_all() {
     // Set at 20 sizes, it is drawn for the first 16 and keeps the swatch of the 16th, the nearest,
     // for the larger ones.
     let r = read(&format!("{patterns} 1 1 20 {{ /k exch def P [k 0 0 k 0 0] makepattern setpattern 0 0 8 8 rectfill }} for"));
+    assert_eq!(r.warnings, [NEAREST_SIZE]);
     let d = &r.document;
     let names: Vec<&String> = objects(d)
         .iter()
@@ -1534,7 +1536,7 @@ fn a_pattern_too_costly_to_draw_again_keeps_the_swatch_it_has() {
                    1 0 0 setrgbcolor 20 0 8 8 rectfill";
     // The loop takes at least one operation a turn, and more than a quarter of the limit.
     let r = super::interp::with_ops_limit(320_000, || read(program));
-    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(r.warnings, [NEAREST_SIZE]);
     assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (1, 3));
 }
 
@@ -1945,7 +1947,7 @@ fn a_pattern_nested_too_deep_keeps_the_swatch_it_has() {
          /PaintProc {{ pop 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image }} >> def {around} \
          P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill Q8 matrix makepattern setpattern 10 0 8 8 rectfill"
     ));
-    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(r.warnings, [NEAREST_SIZE]);
     let d = &r.document;
     assert_eq!(d.patterns.len(), 9, "P and the 8 around it");
     let innermost = d.patterns[1].art.iter().find_map(|n| fill(n));

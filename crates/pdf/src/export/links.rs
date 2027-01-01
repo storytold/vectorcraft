@@ -31,7 +31,7 @@ pub(crate) const TOO_MANY_TAGGED_LINKS: &str =
 
 /// Does a link open `uri`? Web and mail URLs only, the ones the app's Browser button opens: a URL
 /// can come from an imported file, and a `javascript:` or `file:` one has no place in a PDF.
-fn opens(uri: &str) -> bool {
+pub(crate) fn opens(uri: &str) -> bool {
     let scheme = uri.trim().split_once(':').map_or("", |(s, _)| s);
     ["http", "https", "mailto"].iter().any(|k| scheme.eq_ignore_ascii_case(k))
 }
@@ -86,7 +86,7 @@ struct Place {
 }
 
 /// The most encoded bytes of a string the PDF writer accepts in a PDF/A file (ISO 32000-1, Annex C).
-const MAX_PDF_STRING_BYTES: usize = 32_767;
+pub(crate) const MAX_PDF_STRING_BYTES: usize = 32_767;
 
 /// The description of the image an object slice makes of `n` (Slice Options › Alt), when it fits a
 /// PDF string in UTF-16.

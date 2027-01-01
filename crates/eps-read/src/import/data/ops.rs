@@ -9,6 +9,7 @@ use kurbo::Shape;
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_doc::cmyk::reserved;
+use vectorcraft_doc::coarse_images::coarse;
 use vectorcraft_doc::separated::{MAX_NAME, Separated};
 use vectorcraft_doc::source_icc::cmyk_source;
 
@@ -1800,21 +1801,6 @@ impl Interp<'_> {
         art.id = self.out.doc.alloc_id();
         Some(OpacityMask::new(art, true))
     }
-}
-
-/// Points across an image's samples from which they are coarse ([`coarse`]): 36 samples an inch.
-const COARSE_SAMPLE: f64 = 2.0;
-
-/// Are the samples of an image coarse, which `xf` maps into the document: each at least
-/// [`COARSE_SAMPLE`] across both ways? PostScript paints an enlarged image without `Interpolate`
-/// (PLRM 3rd ed. §4.10, false when an image dictionary leaves it out) with hard pixels, which show
-/// in such an image at the document's own size. A finer one (a photo) is smoothed when the view
-/// enlarges it, as placed images are, and keeps its smooth reduced views.
-pub(crate) fn coarse(xf: Affine) -> bool {
-    let [a, b, c, d, ..] = xf.as_coeffs();
-    // `xf` comes from inverted matrices: a size within rounding of the limit counts as at it.
-    let wide = |v: f64| v >= COARSE_SAMPLE - 1e-6;
-    wide(a.hypot(b)) && wide(c.hypot(d))
 }
 
 /// The display RGB of an image's `color` in `space`: what a fill in the color shows. The inks of an

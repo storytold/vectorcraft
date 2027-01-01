@@ -2374,7 +2374,7 @@ fn loaded(
                             .and_then(|read| read.ok())
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts));
                         vectorcraft_doc::cancel::check()?;
-                        let (doc, warnings, read, mismatch) = match alone {
+                        let (mut doc, warnings, read, mismatch) = match alone {
                             Some((mut doc, mut warnings)) => {
                                 PdfCmyk::of(&r.document, &r.warnings).give(&mut doc, &mut warnings);
                                 (doc, warnings, true, false)
@@ -2404,6 +2404,10 @@ fn loaded(
                         };
                         visual_mismatch = mismatch;
                         editing_data = read;
+                        // The objects of the editor's copy have their links as URLs.
+                        if !read {
+                            r.links.add_to(&mut doc);
+                        }
                         Ok((doc, warnings))
                     }
                     // Saved without its PDF part: the editing copy is all the file has (`pages` that
@@ -2458,6 +2462,7 @@ fn loaded(
                 let sized_by = recover_type_sizes(o, &fallback, &mut read.0)?;
                 let copy = || sized_by.filter(|_| reads_editing_copy(&fallback)).or_else(|| editing_copy(o, &fallback)?.ok());
                 vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &imported.art_pages, &mut read.1, imported.user_unit, fallback.legacy_names);
+                imported.links.add_to(&mut read.0);
                 vectorcraft_doc::cancel::check()?;
                 text_as = fallback_text;
             }

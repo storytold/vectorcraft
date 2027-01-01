@@ -94,10 +94,10 @@ pub use excerpt::{excerpt, page_count};
 pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, page_art_areas, writes_hidden_layers};
 pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, read_template};
 pub use import::{
-    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE, PAGE_AGAIN_STEP,
-    PAGE_EDGE_TOLERANCE, PAGE_STEP, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
-    holds_outlines, import, import_opened, import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_layer_order_note, is_loss,
-    is_outlines_note, page_step, pages_read_again,
+    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, LinkAreas, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE,
+    PAGE_AGAIN_STEP, PAGE_EDGE_TOLERANCE, PAGE_STEP, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE,
+    UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened, import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note,
+    is_layer_order_note, is_loss, is_outlines_note, page_step, pages_read_again,
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use import::{form_content_of, function_evaluations_of, imports_of};
@@ -215,6 +215,9 @@ pub struct ImportOptions {
     /// name (default); off, it has only the file's swatches, so its inks keep the names they have in
     /// the file, for a caller that names them among the swatches of a document of its own.
     pub default_swatches: bool,
+    /// A web or mail link that covers no object of its own becomes a rectangle without paint (default); off, its
+    /// area is in [`ImportReport::links`], for a caller that may not keep the art of the pages.
+    pub links: bool,
 }
 
 impl Default for ImportOptions {
@@ -234,6 +237,7 @@ impl Default for ImportOptions {
             line_outlines: true,
             strokes_in_range: true,
             default_swatches: true,
+            links: true,
         }
     }
 }
@@ -294,6 +298,8 @@ pub struct ImportReport {
     pub apart: Option<Box<vectorcraft_doc::Document>>,
     /// The page that drew each object of `document`.
     pub art_pages: ArtPages,
+    /// The areas of links that `document` has no rectangles for: none unless [`ImportOptions::links`] is off.
+    pub links: LinkAreas,
 }
 
 /// Result of an export with non-fatal warnings (features approximated or dropped).

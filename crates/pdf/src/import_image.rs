@@ -510,17 +510,20 @@ pub(crate) fn mixed_ink_space<'a>(space: Option<&Object<'a>>) -> Option<(Array<'
     (names.len() >= 2 && names.iter().any(|n| n != "None" && !PROCESS_PLATES.contains(&n.as_str()))).then_some((a.clone(), names))
 }
 
-/// Inspect a named color space resolved for a nested raster draw.
-pub(crate) fn draws_mixed_inks(r: &RasterImage<'_>) -> bool {
-    if has_mask(r.stream()) || mixed_ink_pixels(r, 2).is_none() {
-        return false;
+/// Whether the inline image `r` mixes a spot ink with other colorants in the color space that it names. The
+/// interpreter looks up the name for an inline image only. `None`: the image has too many pixels to read them
+/// for its space.
+pub(crate) fn inline_mixed_inks(r: &RasterImage<'_>) -> Option<bool> {
+    const MAX_PIXELS: u64 = 1 << 22;
+    if u64::from(r.width()) * u64::from(r.height()) > MAX_PIXELS {
+        return None;
     }
     let mut mixed = false;
     r.with_inks(None, |image| {
         mixed = matches!(&image.space, InkSpace::Inks(inks) if inks.len() > 1
             && inks.iter().any(|ink| ink.name() != "None" && !PROCESS_PLATES.contains(&ink.name())));
     });
-    mixed
+    Some(mixed)
 }
 
 /// Bound dimensions, channels, and the aggregate work buffers before examining the tint stream.
@@ -803,6 +806,12 @@ pub(crate) fn has_matte(st: &Stream<'_>) -> bool {
     st.dict().get::<Stream<'_>>(b"SMask").is_some_and(|m| m.dict().contains_key(b"Matte"))
 }
 
+/// Is the image whose dictionary is `d` an image mask, which the fill color paints? The abbreviated entry of an
+/// inline image comes first, as the interpreter reads it.
+pub(crate) fn is_image_mask(d: &Dict<'_>) -> bool {
+    d.get::<bool>(b"IM").or_else(|| d.get::<bool>(b"ImageMask")).unwrap_or(false)
+}
+
 /// Does the image carry its own transparency (a soft mask, a stencil mask or a colour key)?
 pub(crate) fn has_mask(st: &Stream<'_>) -> bool {
     let d = st.dict();
@@ -821,6 +830,27 @@ pub(crate) fn has_explicit_mask(st: &Stream<'_>) -> bool {
 /// opacity otherwise (11.6.4.3).
 pub(crate) fn mask_is_shape(r: &RasterImage<'_>) -> bool {
     r.alpha_is_shape() || has_explicit_mask(r.stream())
+}
+
+/// Does the image whose dictionary is `d` ask to be smoothed where it is enlarged (`Interpolate`, ISO 32000-1,
+/// 8.9.5.3)? One that says nothing doesn't. The abbreviated entry of an inline image comes first, as the
+/// interpreter reads it.
+pub(crate) fn interpolates(d: &Dict<'_>) -> bool {
+    d.get::<bool>(b"I").or_else(|| d.get::<bool>(b"Interpolate")).unwrap_or(false)
+}
+
+/// Whether the mask of the image `st` asks to be smoothed ([`interpolates`]), and its width and height in samples:
+/// those of its soft mask, or else of its explicit mask. `None`: the image has no mask with samples of its own
+/// (a color key and an opacity in its data have the image's).
+pub(crate) fn mask_sampling(st: &Stream<'_>) -> Option<(bool, (u32, u32))> {
+    let d = st.dict();
+    if matches!(d.get::<u8>(b"SMaskInData"), Some(1 | 2)) {
+        return None;
+    }
+    let mask = d.get::<Stream<'_>>(b"SMask").or_else(|| d.get::<Stream<'_>>(b"Mask"))?;
+    let m = mask.dict();
+    let side = |short: &[u8], long: &[u8]| m.get::<u32>(short).or_else(|| m.get::<u32>(long)).filter(|v| *v > 0);
+    Some((interpolates(m), (side(b"W", b"Width")?, side(b"H", b"Height")?)))
 }
 
 #[cfg(test)]
