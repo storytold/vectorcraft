@@ -50,8 +50,9 @@ def run(*command):
 
 def workspace_version(manifest):
     """The version in [workspace.package] of the root Cargo.toml."""
-    section = re.search(r"^\[workspace\.package\]\s*$(.*?)(?=^\[|\Z)", manifest, re.MULTILINE | re.DOTALL)
-    version = section and re.search(r'^version\s*=\s*"([^"]+)"', section[1], re.MULTILINE)
+    after = re.split(r"^\[workspace\.package\]\s*$", manifest, maxsplit=1, flags=re.MULTILINE)
+    section = re.split(r"^\[", after[-1], maxsplit=1, flags=re.MULTILINE)[0]
+    version = len(after) == 2 and re.search(r'^version\s*=\s*"([^"]+)"', section, re.MULTILINE)
     if not version:
         raise CommandError("Cargo.toml has no version in [workspace.package]")
     return version[1]

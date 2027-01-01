@@ -54,6 +54,7 @@ mod paintbrush_pressure_status;
 mod path_menu_enabled;
 mod pathfinder_clip;
 mod pathfinder_effects;
+mod pathfinder_gradients;
 mod pathfinder_operands;
 mod pathlength;
 mod pathops;

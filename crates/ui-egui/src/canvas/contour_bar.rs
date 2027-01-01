@@ -136,7 +136,7 @@ pub(super) fn contour_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasS
     let mut corner_pick: Option<&'static str> = None;
     let mut distance = None;
     let target = distance_target(app);
-    let _ = Popover::new("Contour", Bind::given(true))
+    let _ = Popover::new(tl!("Contour"), Bind::given(true))
         .content_surface()
         .overlay(|_| {
             Overlay::floating().modeless().bounds(area).place(Place::anchored(Anchor::Rect(hung), Side::Above, Align::Center).flipping_across())
@@ -144,7 +144,7 @@ pub(super) fn contour_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasS
         .dismiss(Dismiss::new().outside(Outside::Keep))
         .escape(false)
         .show(ui, |ui, _| {
-            let _ = Bar::new("Contour", BarKind::Tool).surface(SurfaceKind::Floating).show(ui, |ui, _| {
+            let _ = Bar::new(tl!("Contour"), BarKind::Tool).surface(SurfaceKind::Floating).show(ui, |ui, _| {
                 let _ = Text::new(tl!("Contour")).show(ui);
                 let field = NumberField::new(tl!("Distance"), Bind::given(Some(shown))).unit("pt").range(-1e5..=1e5).step(0.5);
                 keep_events(&mut distance, field.edit_target(&target).show(ui).edit);
