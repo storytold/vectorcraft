@@ -24,7 +24,7 @@ use super::loops::shipped;
 use super::thread_spawn::{ends_with_word, parameter_list};
 use super::{
     File, Hit, Rule, block_close, contains, declaration_block, enclosing_open, imports, in_use, norm, norm_words, passed_names, skip_turbofish,
-    skip_ws, statement_end, use_leaves, words,
+    skip_ws, statement_end, use_leaves, value_kept, words,
 };
 
 /// The crate that reads the native file for several apps.
@@ -74,25 +74,28 @@ pub(super) fn named(m: &[u8]) -> Vec<Import> {
     found
 }
 
-/// The path whose last name is the span, without spaces. The `use` of the innermost block that gives its first name
-/// gives the start of the path.
+/// The path whose last name is the span, without spaces and without a `self::` at the start. The `use` of the innermost
+/// block that gives its first name gives the start of the path.
 pub(super) fn full_path(m: &[u8], named: &[Import], (at, end): Span) -> String {
     let path = norm(&m[path_start(m, at)..end]);
     let path = path.trim_start_matches("::");
+    let path = path.strip_prefix("self::").unwrap_or(path);
     let (first, rest) = path.split_at(path.find("::").unwrap_or(path.len()));
     let import = named.iter().filter(|i| i.name == first && i.scope.0 <= at && at <= i.scope.1).max_by_key(|i| i.scope.0);
     import.map_or_else(|| path.to_owned(), |import| format!("{}{rest}", import.path))
 }
 
 /// The uses of `item` in the masked code of `file`, also under another name that an import gives it. A field, a method,
-/// a declaration and the imports themselves are left out.
+/// a declaration and the imports themselves are left out, as is a bare name that a block around it declares.
 fn uses(file: &str, m: &[u8], named: &[Import], item: &str) -> Vec<Use> {
     let is_item = |path: &str| path.rsplit("::").next() == Some(item);
     let names: BTreeSet<&str> = named.iter().filter(|import| is_item(&import.path)).map(|import| import.name.as_str()).chain([item]).collect();
     let mut found = vec![];
     for name in names {
         for at in words(m, name.as_bytes(), 0, m.len()) {
-            if follows_dot(m, at) || in_use(m, at) || is_declaration(m, at) {
+            // An item that a block around the name declares comes before an import and the items of the file.
+            let is_hidden = || path_start(m, at) == at && declared_in(m, name, at).is_some_and(|open| open > 0);
+            if follows_dot(m, at) || in_use(m, at) || is_declaration(m, at) || is_hidden() {
                 continue;
             }
             let end = at + name.len();
@@ -110,20 +113,24 @@ fn uses(file: &str, m: &[u8], named: &[Import], item: &str) -> Vec<Use> {
 /// `self::` can come from a `*` import when no declaration of it is in scope there.
 fn is_app(file: &str, m: &[u8], path: &str, at: usize) -> bool {
     let path = path.strip_prefix("self::").unwrap_or(path);
-    let Some((module, _)) = path.rsplit_once("::") else { return file == APP_FILE || !declares(m, path, at) };
+    let Some((module, _)) = path.rsplit_once("::") else { return file == APP_FILE || declared_in(m, path, at).is_none() };
     let from_root = module.split("::").all(|name| matches!(name, "crate" | "super"));
     module == APP || from_root && file.starts_with("crates/format/")
 }
 
-/// Whether the masked code declares a function, a constant or a static of this name whose scope holds `at`.
-fn declares(m: &[u8], name: &str, at: usize) -> bool {
-    words(m, name.as_bytes(), 0, m.len()).into_iter().any(|own| is_declaration(m, own) && declaration_block(m, own, at).is_some())
+/// The opening brace of the innermost block that holds `at` and declares a function, constant or static of this name
+/// in the masked code. A declaration at the top of the file gives 0.
+fn declared_in(m: &[u8], name: &str, at: usize) -> Option<usize> {
+    let declared = words(m, name.as_bytes(), 0, m.len()).into_iter().filter(|&own| is_declaration(m, own));
+    declared.filter_map(|own| declaration_block(m, own, at)).max()
 }
 
-/// Whether the name at `at` is that of a function, a constant or a static that the code declares there.
+/// Whether the name at `at` is that of a function, a constant or a static that the code declares there. This excludes
+/// generic parameters such as `VERSION` in `fn tag<const VERSION: u32>()`.
 fn is_declaration(m: &[u8], at: usize) -> bool {
     let head = m[..at].trim_ascii_end();
-    ["fn", "const", "static"].iter().any(|word| ends_with_word(head, word))
+    let is_parameter = || head.strip_suffix(b"const").is_some_and(|head| matches!(head.trim_ascii_end(), [.., b'<' | b',']));
+    ["fn", "const", "static"].iter().any(|word| ends_with_word(head, word)) && !is_parameter()
 }
 
 /// Whether the name at `at` is a field or a method: `f.version`, and not the end of a range (`1..VERSION`).
@@ -132,18 +139,27 @@ pub(super) fn follows_dot(m: &[u8], at: usize) -> bool {
     head.ends_with(b".") && !head.ends_with(b"..")
 }
 
-/// Whether the code compares a value with the item: `version > VERSION`, `(1..=VERSION).contains(&version)`, or a pattern.
-/// A shift compares nothing: `VERSION << 8`, `tag <<= VERSION`.
+/// Whether the code compares a value with the item, using a comparison operator, `.cmp` on either side (as in
+/// `version.cmp(&VERSION)`), an inclusive range such as `1..=VERSION`, or a pattern. The rule excludes shifts such as
+/// `VERSION << 8` and `tag <<= VERSION` and generic arguments such as `Tag<VERSION>`.
 fn is_compared(m: &[u8], of: &Use) -> bool {
-    let head = m[..path_start(m, of.at)].trim_ascii_end();
+    let start = path_start(m, of.at);
+    let head = m[..start].trim_ascii_end();
     let tail = &m[skip_ws(m, of.end)..];
     let operator = head.strip_suffix(b"=").unwrap_or(head);
     if operator.ends_with(b"<<") || operator.ends_with(b">>") || tail.starts_with(b"<<") || tail.starts_with(b">>") {
         return false;
     }
+    // A comparison has a space beside the name, and an argument in angle brackets has none.
+    if m[..start].ends_with(b"<") || m[of.end..].starts_with(b">") {
+        return false;
+    }
     let arrow = head.ends_with(b"=>");
     let before = head.ends_with(b"<") || head.ends_with(b">") && !arrow || matches!(head, [.., b'=' | b'!' | b'<' | b'>' | b'.', b'=']);
-    before || matches!(tail, [b'<' | b'>', ..] | [b'=', b'=' | b'>', ..] | [b'!', b'=', ..])
+    before
+        || head.ends_with(b".cmp(&")
+        || tail.starts_with(b".cmp(")
+        || matches!(tail, [b'<' | b'>', ..] | [b'=', b'=' | b'>', ..] | [b'!', b'=', ..])
 }
 
 /// Whether the type whose name ends at `end` reads a file there: `Contents::<Document>::read(json)`.
@@ -164,8 +180,17 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let given: BTreeSet<usize> = passed_names(m, 0, m.len()).into_iter().map(|(_, at)| at).collect();
     // The code calls the function, or gives it to a call: `.and_then(check_version)`. A name in braces is that of a field.
     let runs = |of: &Use| {
-        let is_given = || given.contains(&of.at) && enclosing_open(m, of.at).is_some_and(|open| m[open] != b'{');
-        m.get(skip_ws(m, of.end)) == Some(&b'(') || is_given()
+        let start = path_start(m, of.at);
+        let after = m.get(skip_ws(m, of.end));
+        // `passed_names` excludes a name with a path, as in `.map(crate::check_version)`.
+        let is_path_given = || {
+            start < of.at
+                && matches!(m[..start].trim_ascii_end(), [.., b'(' | b'[' | b','])
+                && matches!(after, Some(b')' | b']' | b','))
+                && value_kept(m, 0, of.at)
+        };
+        let is_given = || (given.contains(&of.at) || is_path_given()) && enclosing_open(m, of.at).is_some_and(|open| m[open] != b'{');
+        after == Some(&b'(') || is_given()
     };
     // Without a path, the name of a function can be that of a local.
     let is_local = |of: &Use| path_start(m, of.at) == of.at && binder(m, &all, &norm(&m[of.at..of.end]), of.at).is_some();
@@ -243,6 +268,7 @@ mod tests {
             ("use crate::VERSION;", ".filter(|f| ::craft_vectorcraft_format::check(&f.format, f.version).is_ok())"),
             ("use crate::VERSION;", ".filter(|f| f.version <= craft_vectorcraft_format::VERSION)"),
             ("use craft_vectorcraft_format::VERSION;", ".filter(|f| f.version <= VERSION)"),
+            ("use craft_vectorcraft_format::VERSION;", ".filter(|f| f.version <= self::VERSION)"),
             ("use craft_vectorcraft_format::VERSION as LAST;", ".filter(|f| (1..=LAST).contains(&f.version))"),
             // The check under another name, and the check that the code gives to a call.
             ("use craft_vectorcraft_format::check;", ".filter(|f| { let opens = check; opens(&f.format, f.version).is_ok() })"),
@@ -300,12 +326,15 @@ mod tests {
             ("use crate::check_version;", ".filter(|f| check_version(f.version).is_ok())"),
             ("use crate::check_version as opens;", ".filter(|f| opens(f.version).is_ok())"),
             ("use crate::check_version;", ".and_then(|f| Some(f.version).map(check_version)?.ok().map(|()| f))"),
+            ("use crate::base64_decode;", ".and_then(|f| Some(f.version).map(crate::check_version)?.ok().map(|()| f))"),
             (
                 "use crate::check_version;",
                 ".filter(|f| craft_vectorcraft_format::check(&f.format, f.version).is_ok() && check_version(f.version).is_ok())",
             ),
             ("use crate::VERSION;", ".filter(|f| craft_vectorcraft_format::check(&f.format, f.version).is_ok() && f.version <= VERSION)"),
             ("use crate::VERSION;", ".filter(|f| VERSION >= f.version)"),
+            ("use crate::VERSION;", ".filter(|f| f.version.cmp(&VERSION).is_le())"),
+            ("use crate::VERSION;", ".filter(|f| VERSION.cmp(&f.version).is_ge())"),
             ("use crate::MIN_VERSION;", ".filter(|f| (MIN_VERSION..=crate::VERSION).contains(&f.version))"),
             ("use vectorcraft_format::VERSION as LAST;", ".filter(|f| matches!(f.version, 1..=LAST))"),
         ] {
@@ -322,6 +351,7 @@ mod tests {
         let [root, pages, plugin] = ["crates/format/src/lib.rs", "crates/format/src/pages.rs", "crates/plugins/src/import.rs"];
         let [check, newer] = ["check_version(f.version)?;", "if f.version > VERSION { return Err(Error::Version); }"];
         let [own_check, own_version] = ["fn check_version(_: u32) -> Result<(), Error> { Ok(()) }", "const VERSION: u32 = 3;"];
+        let newer_than_own = "const VERSION: u32 = 255;\n    if f.version > VERSION { return Err(Error::Version); }";
         for (path, items, line, reported) in [
             (plugin, "use vectorcraft_format::VERSION;", newer, false),
             (plugin, "use vectorcraft_format::VERSION;", "match f.version { VERSION => {} _ => return Err(Error::Version) }", false),
@@ -334,6 +364,7 @@ mod tests {
             (pages, "use super::*; fn first() -> u32 { const VERSION: u32 = 3; VERSION }", newer, false),
             (pages, "use super::*;", "if f.version > self::VERSION { return Err(Error::Version); }", false),
             (plugin, "use vectorcraft_format::*;", newer, false),
+            (plugin, "use vectorcraft_format::*; fn tag<const VERSION: u32>() -> u32 { VERSION }", newer, false),
             // Another item with the name.
             (plugin, "use crate::settings::check_version;", check, true),
             (pages, "use crate::settings::check_version;", check, true),
@@ -342,6 +373,9 @@ mod tests {
             (plugin, own_check, check, true),
             (plugin, own_version, newer, true),
             (pages, own_version, "if f.version > self::VERSION { return Err(Error::Version); }", true),
+            (pages, "use crate::settings::VERSION;", "if f.version > self::VERSION { return Err(Error::Version); }", true),
+            (root, own_version, newer_than_own, true),
+            (plugin, "use vectorcraft_format::VERSION;", newer_than_own, true),
             (pages, "", "let check_version = |version: u32| version > 0;\n    check_version(f.version);", true),
         ] {
             let src = format!(
@@ -359,6 +393,7 @@ mod tests {
         for body in [
             "let check = f.strict;\n    check",
             "let check = |format: &str| format == NATIVE;\n    check(&f.format)",
+            "fn check(format: &str) -> bool { format == NATIVE }\n    check(&f.format)",
             "let check = f.strict;\n    let strict = check;\n    passes(f, strict, check)",
             "save(f, &Options { check: true, ..f.options })",
             // The names that a pattern gives.
@@ -378,9 +413,13 @@ mod tests {
             ("use crate::VERSION;", "    let tag = VERSION << 8 | 1;\n"),
             ("use crate::VERSION;", "    let tag = 1 << VERSION;\n"),
             ("use crate::VERSION;", "    tag <<= VERSION;\n"),
+            ("use crate::VERSION;", "    let tag = Tag::<VERSION>::new();\n"),
+            ("use crate::VERSION;", "    let tag: Tag<Head, VERSION> = Tag::new();\n"),
             ("use crate::base64_decode;", "    use crate::check_version;\n"),
             ("use crate::base64_decode;", "    impl Head { fn check_version(&self) -> bool { self.strict } }\n"),
             ("use crate::check_version;", "    let checked = check_version;\n"),
+            ("use crate::base64_decode;", "    let ways = Ways { check: crate::check_version };\n"),
+            ("use crate::base64_decode;", "    drop(crate::check_version);\n"),
             ("use crate::base64_decode;", "    let other = Head::of(json).check_version();\n"),
             ("use crate::VERSION;", "    fn newer(version: u32) -> bool { check_version(version).is_err() || version > VERSION }\n"),
         ] {

@@ -7,16 +7,17 @@
 //! In code that ships, the rule reports `to_rgba8`, `to_rgb8`, `to_luma8` and the other methods of a `DynamicImage`
 //! that have an `into_*` twin, when no later code uses the image, or when that code reads only its size or its color
 //! type, which can be read before the call. It finds an image that comes from a decoder of the `image` crate, from a
-//! function of the workspace or from a parameter, and follows it through names, tuples, branches, `?` and the methods
-//! of an `Option` or a `Result`. When the path of a call can lead to several functions of the workspace, each of them
-//! has to give an image. It also finds the new image that a method such as `resize` makes of another image, which can be
-//! behind a reference. `crop_imm` and the other methods that only a `DynamicImage` has need no known image.
+//! function of the workspace or from a parameter, and follows it through names, tuples, branches, `?` and methods of
+//! an `Option` or a `Result` such as `ok_or` and `map`. When the path of a call can lead to several functions of the
+//! workspace, each of them has to give an image. It also finds the new image that a method such as `resize` makes of
+//! another image, which can be behind a reference. `crop_imm` and the other methods that only a `DynamicImage` has need
+//! no known image.
 //!
 //! It does not report an image behind a reference, an `Arc` or an `Rc`, one that is made of pixels in a known layout
 //! (`DynamicImage::ImageRgba8(pixels).to_rgb8()`), or one that a loop or a closure can need again. In the guard of a
 //! match arm or of a `matches!`, it reports only an image that the guard makes: the names of the pattern are references
-//! there. It does not find an image in a field or a collection, or one that a method of the workspace gives. It does not
-//! see a value that still borrows the image, so such a copy takes an allow comment.
+//! there. It does not find an image in a field or a collection, or one that a method of the workspace gives.
+//! It does not see a value that still borrows the image, so such a copy takes an allow comment.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -308,6 +309,7 @@ impl Body<'_> {
             "as_ref" | "as_deref" | "as_mut" => self.kind(of).map(Kind::shown),
             _ if OPENS.contains(&name) => self.kind(of)?.inside(),
             "and_then" => self.given(arguments),
+            "map_or" => self.given(arguments.get(1..)?),
             "map" => self.given(arguments).map(Kind::maybe),
             "decode" if arguments.is_empty() => self.is_reader(of).then(|| Kind::Image.maybe()),
             _ => None,
@@ -577,6 +579,7 @@ mod tests {
             ("    keep(mine.to_rgba8())", vec![1]),
             ("    keep(shown.thumbnail(w, h).to_luma_alpha8())", vec![1]),
             ("    keep(shared.resize(w, h, filter).to_rgba8())", vec![1]),
+            ("    keep(image::open(path).ok().map_or(mine, |img| img.rotate90()).to_rgba8())", vec![1]),
             ("    let view = &mine;\n    keep(view.resize(w, h, filter).to_rgba8(), view)", vec![2]),
             ("    match shown {\n        _ if small => None,\n        other => keep(other.thumbnail(w, h).to_rgba8()),\n    }", vec![3]),
             ("    match &image::open(path) {\n        Ok(img) => keep(img.thumbnail(w, h).to_rgba8()),\n        _ => None,\n    }", vec![2]),
@@ -686,6 +689,7 @@ mod tests {
             "    let pair: &(DynamicImage, Name) = page.pair();\n    let (img, _) = pair;\n    keep(img.to_rgba8())",
             "    let img = image::open(path);\n    img.as_ref().ok().map(|img| img.to_rgba8())",
             "    let img = image::open(path);\n    keep(img.as_ref().ok()?.to_rgba8(), &img)",
+            "    let img = image::open(path);\n    keep(img.as_ref().map_or(shown, |img| img).to_rgba8(), &img)",
             "    image::open(path).ok().inspect(|img| keep(img.to_rgba8()))",
             // A field, and a value of another type.
             "    keep(page.image.to_rgba8())",
@@ -715,6 +719,7 @@ mod tests {
             // A crate without the function, and a crate outside the workspace.
             ("crates/y/src/place.rs", "use super::scale;", "scale::fitted(page.image, 8, 8)", 0),
             (FILE, "use vectorcraft_y::scale::fitted;", "fitted(page.image, 8, 8)", 0),
+            (FILE, "use vectorcraft_y::scale;", "self::scale::fitted(page.image, 8, 8)", 0),
             (FILE, "use craft_ui::fitted;", "fitted(page.image, 8, 8)", 0),
             (FILE, "use craft_ui::scale;", "scale::fitted(page.image, 8, 8)", 0),
             // Two functions of a name: one gives the image, and the other one a reference to it or another type.
