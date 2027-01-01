@@ -101,7 +101,7 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
 
 /// Those of the files `found`, each with texts of it, that code which ships can load: no `cfg` on a `mod`
 /// declaration above them keeps them to test builds.
-fn that_ship(
+pub(super) fn that_ship(
     found: Vec<(String, Vec<String>)>,
     read: &dyn Fn(&str) -> Option<String>,
     overrides: &Overrides,

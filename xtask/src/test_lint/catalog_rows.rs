@@ -19,7 +19,7 @@ use super::flow::{Span, unborrowed};
 use super::{calls_at, in_regions, item_at, literals_in, mask, matching, read_all, skip_ws, split_args, test_regions, tests_in, unescape, words};
 
 /// Where the catalogs are, one `<code>.tsv` for each language.
-const CATALOGS: &str = "crates/ui-egui/src/i18n/";
+pub(super) const CATALOGS: &str = "crates/ui-egui/src/i18n/";
 
 const I18N_TESTS: &str = "crates/ui-egui/src/i18n/tests.rs";
 const PALETTE: &str = "crates/ui-egui/src/palette.rs";
@@ -250,13 +250,13 @@ fn check(lists: &[List], sources: &[(String, String)], catalogs: &[(String, Stri
 
 /// The language of the catalog at `path`, in lowercase as `craft-i18n` names it. `None` for a code that it
 /// keeps for itself and reads no catalog for.
-fn code(path: &str) -> Option<String> {
+pub(super) fn code(path: &str) -> Option<String> {
     let code = path.rsplit('/').next()?.strip_suffix(".tsv")?.to_ascii_lowercase();
     (!["en", "pseudo"].contains(&code.as_str())).then_some(code)
 }
 
 /// The translation of each row, by its context and its English text.
-type Rows = HashMap<(String, String), String>;
+pub(super) type Rows = HashMap<(String, String), String>;
 
 /// The translation in the catalog of `code`, else in the one of the language it is a region of.
 fn translation<'a>(rows: &'a HashMap<String, Rows>, code: &str, context: &str, text: &str) -> Option<&'a str> {
@@ -267,7 +267,7 @@ fn translation<'a>(rows: &'a HashMap<String, Rows>, code: &str, context: &str, t
 }
 
 /// The rows of a catalog that the app keeps, the first of two with the same context and English text.
-fn rows_of(text: &str) -> Rows {
+pub(super) fn rows_of(text: &str) -> Rows {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line));
     let mut rows = Rows::new();

@@ -401,6 +401,15 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
   scan finds too few strings to be working. The glossary terms in `TERMS` are checked word for word;
   any other test that needs a translation compares with the catalog lookup (`tr(lang, "English")`) where it can.
+- When a change rewords a label, put the new English text into its row in every catalog, and keep the translation when
+  the meaning is the same. Remove the rows of a label that the app no longer shows. `cargo xtask catalog-rows` fails on a
+  row whose English text is in no string of the code that ships, here or in the crates of craft-libs that the app uses,
+  and names the closest texts that have no row. A row of plural forms needs a string for each form. The step accepts a row
+  whose text differs from a string only in a `:` or an `…` at the end when the same catalog has a row for that string. It
+  does not compare the `@id`, `@msg` and `@msgplural` rows. Two lists name the rows that have no such string. `BUILT` in
+  `xtask/src/test_lint/catalog_texts.rs` has the texts that the code puts together while it runs, such as "Amber Glow".
+  `xtask/catalog-rows-without-text.txt` has older rows that still need a correction, and a change can only remove lines
+  from it. Remove a line when you correct or remove its row, or when a string has the text again.
 - `cargo xtask catalog-rows`, a step of `cargo xtask ci`, finds the missing rows of the tests above from the text of the
   sources and the catalogs, without building the interface. It also reads the words and menu paths written in
   `palette.rs` that the Command Palette's tests need in every catalog. It lists each string with the catalogs that have

@@ -74,7 +74,7 @@ fn scan(root: &Path, files: &[PathBuf]) -> Result<BTreeMap<(&'static str, String
 }
 
 /// Every `.rs` file under `dir`, without test files and folders.
-fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+pub fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
