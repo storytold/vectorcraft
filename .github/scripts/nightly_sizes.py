@@ -5,7 +5,8 @@ download-sizes.yml runs this after each scheduled run of release.yml, with GH_TO
 RUN_ID (empty for the newest night), LIMIT_PERCENT and GITHUB_STEP_SUMMARY. A scheduled run makes no release, so
 the sizes are those of the run's artifacts, one for each platform. It adds a table to the job summary, and ends
 with exit code 1 when an artifact's growth since the last published release passed a multiple of the limit that it
-had not passed the night before.
+had not passed the night before. When GitHub no longer lists the artifacts of the release's build, it warns, and the
+growth since the night before counts.
 """
 import json
 import math
@@ -14,8 +15,11 @@ import re
 import subprocess
 import sys
 
+from raise_version import FILES
+
 PREFIX = "release-"
 RUNS = "actions/workflows/release.yml/runs"
+NIGHT_BEFORE = "the night before"
 
 
 class CheckError(Exception):
@@ -31,7 +35,7 @@ def read(repository, path):
 
 
 def sizes(repository, run):
-    """The size of each platform's installers in `run`, which GitHub also gives for artifacts that expired."""
+    """The size of each platform's installers in `run`."""
     artifacts = read(repository, f"actions/runs/{run}/artifacts?per_page=100")["artifacts"]
     return {a["name"].removeprefix(PREFIX): a["size_in_bytes"] for a in artifacts if a["name"].startswith(PREFIX)}
 
@@ -48,15 +52,20 @@ def nights(repository, run):
 
 
 def last_release(repository):
-    """The tag of the last published release, and the sizes of the installers that were built for it."""
+    """The tag of the last published release, and the sizes of the installers that were built for it, by a push or by
+    hand. There are none when GitHub no longer lists them."""
+    def builds(commit):
+        return read(repository, f"{RUNS}?branch=release&head_sha={commit['sha']}&per_page=50")["workflow_runs"]
+
     tag = read(repository, "releases/latest")["tag_name"]
-    commit = read(repository, f"commits/{tag}")["sha"]
-    runs = read(repository, f"{RUNS}?branch=release&event=push&head_sha={commit}&per_page=50")["workflow_runs"]
-    # A run that failed can lack some platforms.
-    built = max((sizes(repository, run["id"]) for run in runs), key=len, default={})
-    if not built:
-        raise CheckError(f"no run of release.yml for {tag} has installers to compare with")
-    return tag, built
+    commit = read(repository, f"commits/{tag}")
+    runs = builds(commit)
+    only_version = {file["filename"] for file in commit["files"]} <= set(FILES)
+    if not runs and only_version and len(commit["parents"]) == 1:
+        # release_source.py tags a commit of its own, which sets the version. The build ran for its parent.
+        runs = builds(commit["parents"][0])
+    # A run that failed can lack some platforms. Builds of one commit differ by 0.1 % at most, whatever version they have.
+    return tag, max((sizes(repository, run["id"]) for run in runs), key=len, default={})
 
 
 def growth(size, old):
@@ -73,16 +82,19 @@ def passed(change, limit):
     return math.floor(max(change or 0, 0) / limit)
 
 
-def compare(now, before, tag, released, limit):
-    """The report's lines, and the messages for what passed another multiple of `limit` percent this night."""
-    lines = ["## Download sizes", "", f"| Installers for | Size | Since the night before | Since {tag} |", "|---|---:|---:|---:|"]
+def compare(now, before, since, first, limit):
+    """The report's lines, and the messages for what passed another multiple of `limit` percent this night. The growth
+    counts from `first`, which has the sizes of the build named `since`."""
+    columns = {NIGHT_BEFORE: before, since: first}
+    lines = ["## Download sizes", "", "| Installers for | Size |" + "".join(f" Since {name} |" for name in columns)]
+    lines.append("|---|---:|" + "---:|" * len(columns))
     errors = []
     for name, size in sorted(now.items()):
-        old = released.get(name)
+        old = first.get(name)
         change = growth(size, old)
-        lines.append(f"| {name} | {size / 1e6:.1f} MB | {shown(growth(size, before.get(name)))} | {shown(change)} |")
+        lines.append(f"| {name} | {size / 1e6:.1f} MB |" + "".join(f" {shown(growth(size, olds.get(name)))} |" for olds in columns.values()))
         if passed(change, limit) > passed(growth(before.get(name), old), limit):
-            grew = f"The installers for {name} grew from {old:,} bytes in {tag} to {size:,} bytes ({change:+.1f} %)"
+            grew = f"The installers for {name} grew from {old:,} bytes in {since} to {size:,} bytes ({change:+.1f} %)"
             errors.append(f"{grew}. This is reported at each further {limit:g} %.")
     return lines, errors
 
@@ -96,7 +108,11 @@ def check(repository, run, limit):
         now, before = nights(repository, run)
         if not now:
             raise CheckError("the night has no installers to measure")
-        lines, errors = compare(now, before, *last_release(repository), limit)
+        since, first = last_release(repository)
+        if not first:
+            print(f"::warning title=Download sizes::GitHub no longer lists the installers built for {since}, so the growth counts from {NIGHT_BEFORE}.")
+            since, first = NIGHT_BEFORE, before
+        lines, errors = compare(now, before, since, first, limit)
     except CheckError as error:
         print(f"::error title=Download sizes::{error}")
         return 1
