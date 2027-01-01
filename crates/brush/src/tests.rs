@@ -4954,7 +4954,7 @@ fn the_shown_art_of_a_brush_has_what_its_strokes_draw() {
     let scatter = Brush { name: "s".into(), kind: BrushKind::Scatter(Scatter { art: art.clone(), ..Default::default() }) };
     let is_type = |n: &Node| matches!(n.kind, NodeKind::Text(_));
     for (brush, members) in [(scatter, vec![false, true]), (art_brush(art.clone(), ArtScale::Stretch), vec![false])] {
-        let shown = brush.shown_art(&doc, &art, &mut Known::new()).unwrap();
+        let shown = brush.shown_art(&doc, (0, &art), &mut Known::new()).unwrap();
         let kept = shown.children().unwrap();
         assert_eq!(kept.iter().map(|n| is_type(n)).collect::<Vec<_>>(), members, "{}", brush.name);
         assert_eq!(kept[0].appearance.stroke().unwrap().brush, None, "{}", brush.name);
@@ -4968,13 +4968,13 @@ fn the_shown_art_of_a_brush_has_what_its_strokes_draw() {
     let side = PatternBrush { side: upright.clone(), start: Some(rect_art(4.0, 4.0)), ..Default::default() };
     let thin_side = Brush { name: "side".into(), kind: BrushKind::Pattern(side) };
     for brush in [type_only, instance_only, art_brush(upright, ArtScale::Stretch), thin_side] {
-        for art in brush.art() {
-            assert!(brush.shown_art(&doc, art, &mut Known::new()).is_none(), "{}", brush.name);
+        for tile in brush.numbered_art() {
+            assert!(brush.shown_art(&doc, tile, &mut Known::new()).is_none(), "{}", brush.name);
         }
     }
     let mut clear = art.clone();
     clear.opacity = 0.0;
-    assert!(art_brush(clear.clone(), ArtScale::Stretch).shown_art(&doc, &clear, &mut Known::new()).is_none(), "art at no opacity");
+    assert!(art_brush(clear.clone(), ArtScale::Stretch).shown_art(&doc, (0, &clear), &mut Known::new()).is_none(), "art at no opacity");
 }
 
 /// [`TileColors`] gives brush art the colors its pieces have: those of the stroke's own colorization, and
