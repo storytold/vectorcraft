@@ -1285,11 +1285,17 @@ crate counts as changed when it owns a changed file, or reads one that `[package
 
 - A head that conflicts with the base is tested alone when the tests are started by hand, and the status says so.
 - A change of the documentation, the workflows or the assets runs no test and passes, unless a crate reads the file.
-- A change of the root `Cargo.toml`, the toolchain, `.cargo` or `.config`, or one whose build and tests take longer than
-  the job has time for, also runs no test here. The check passes, and its result says that the full CI tests the change.
-  A crate that only reads a changed file is left out when it does not fit beside the others. `xtask/src/changed.rs` has
-  the limit and the measured minutes: the engine or the interface fits alone, but not beside a changed library that the
-  engine uses.
+- The tests that the pull request adds or edits run before the others. A test also counts as edited when a helper that
+  it uses changes in its file.
+- When the job has no time for all tests of the changed crates, it runs the ones that fit. All tests of the small crates
+  come first, then the added and edited tests of the large crates, and then all tests of the large crates. Crates that
+  only read a changed file come last. The result says how many added and edited tests passed in large crates whose other
+  tests did not run, and how many crates are left to the full CI. `xtask/src/changed.rs` has the limits and the measured
+  minutes. The engine or the interface fits alone with all of its tests, and the two are not built in one run.
+- A change of the toolchain, `.cargo` or `.config` runs no test here. Neither does a change of the root `Cargo.toml` or
+  of `Cargo.lock` without one in a crate. The check passes, and its result starts with "Not run here" and says that the
+  full CI tests the change. When the root `Cargo.toml` changes together with crates, everything is built again, and only
+  the small crates fit.
 - A build or a test run that is not finished after 50 minutes is stopped. The check passes when nothing failed until
   then, and its result says how many of the tests passed. It fails when a test failed, and names it, or when the build
   had an error. A test that hangs fails when it reaches nextest's own limit of 30 minutes before that; otherwise the
@@ -1299,7 +1305,8 @@ crate counts as changed when it owns a changed file, or reads one that `[package
 `cargo xtask ci changed origin/main` runs the same tests on your computer, for the committed and the uncommitted
 changes of tracked files. Run `git fetch origin main` first, so that it compares with the newest base. In a clone of
 your fork, where a remote named `upstream` is this repository, use `git fetch upstream main` and `upstream/main`. With
-`list` after it, the command only prints the crates. It needs [cargo-nextest](https://nexte.st).
+`list` after it, the command only prints the crates and about how many minutes they take in the job. It needs
+[cargo-nextest](https://nexte.st).
 
 ## Tests
 

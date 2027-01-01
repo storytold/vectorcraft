@@ -510,6 +510,7 @@ mod build_folder;
 mod builtin_workspace;
 mod cache_key;
 pub mod catalog_rows;
+pub mod changed_tests;
 mod clamped_param;
 mod cleared_cache;
 mod clip_by_place;

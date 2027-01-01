@@ -1052,9 +1052,10 @@ jobs:
         shell: bash
         run: git diff --exit-code -- Cargo.lock
 
-  # The tests of the crates that the pull request changes, without the crates that depend on them, on
-  # every push to a pull request, from a fork too. A run that starts the full tests skips them, because
-  # the groups contain them. `gate` does not wait for this check, and a skipped one has another name.
+  # The tests of the crates that the pull request changes, as many as the job has time for, without the
+  # crates that depend on them, on every push to a pull request, from a fork too. A run that starts the
+  # full tests skips them, because the groups contain them. `gate` does not wait for this check, and a
+  # skipped one has another name.
   light-tests:
     name: >-
       ${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name))
