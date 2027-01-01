@@ -129,6 +129,9 @@ pub(crate) const MAX_PLACED_ELSEWHERE: usize = 4096;
 /// art to replace it.
 pub(super) const IMAGE_TOO_LARGE: &str = "an image too large to read from the editing data was left out";
 
+/// The note for an image whose operands or samples can't be read.
+pub(super) const IMAGE_UNREAD: &str = "an image VectorCraft can't read was left out";
+
 /// What an image past the hard limits is, as the notes name it: with page art, its box becomes
 /// that art (#1479).
 pub(super) const LARGE_IMAGES: &str = "very large images";

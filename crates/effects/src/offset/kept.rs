@@ -12,6 +12,9 @@ use craft_pathops::{Join, PathOpsError};
 /// room for new ones.
 const BUDGET: usize = 64 << 20;
 
+/// How many times [`BUDGET`] is kept while an [`OffsetRoom`] is held.
+const ROOM: usize = 4;
+
 /// What a path is offset by.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Values {
@@ -48,11 +51,34 @@ struct Kept {
     bytes: usize,
     clock: u64,
     budget: usize,
+    /// How many [`OffsetRoom`]s are held.
+    rooms: usize,
 }
 
 static KEPT: Mutex<Kept> = Mutex::new(Kept::new(BUDGET));
 
-#[cfg(test)]
+/// Keeps more Offset Path results (256 MB instead of 64 MB) while it is held, so that the results made ahead for a
+/// preview of many objects are all there when it draws. The results over the usual size go when the next one is made
+/// after the last of these was dropped.
+#[derive(Debug)]
+pub struct OffsetRoom(());
+
+impl OffsetRoom {
+    /// Room for more results until this is dropped.
+    #[must_use]
+    pub fn take() -> Self {
+        locked(&KEPT).rooms += 1;
+        Self(())
+    }
+}
+
+impl Drop for OffsetRoom {
+    fn drop(&mut self) {
+        locked(&KEPT).rooms -= 1;
+    }
+}
+
+#[cfg(any(test, feature = "work-count"))]
 thread_local! {
     /// The results made on this thread because [`KEPT`] did not have them.
     pub(crate) static OFFSETS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -60,7 +86,12 @@ thread_local! {
 
 impl Kept {
     const fn new(budget: usize) -> Self {
-        Self { entries: BTreeMap::new(), used: BTreeMap::new(), bytes: 0, clock: 0, budget }
+        Self { entries: BTreeMap::new(), used: BTreeMap::new(), bytes: 0, clock: 0, budget, rooms: 0 }
+    }
+
+    /// The most bytes kept now.
+    fn limit(&self) -> usize {
+        if self.rooms > 0 { self.budget * ROOM } else { self.budget }
     }
 
     fn get(&mut self, key: u64, path: &PathData, values: Values) -> Option<Made> {
@@ -74,11 +105,12 @@ impl Kept {
 
     fn insert(&mut self, key: u64, path: &PathData, values: Values, made: &Made) {
         let bytes = size_of::<Entry>() + bytes_of(path) + made.as_ref().map_or(0, |(offset, _)| bytes_of(offset));
-        if bytes > self.budget {
+        let limit = self.limit();
+        if bytes > limit {
             return;
         }
         self.remove(key);
-        while self.bytes + bytes > self.budget
+        while self.bytes + bytes > limit
             && let Some((_, &oldest)) = self.used.first_key_value()
         {
             self.remove(oldest);
@@ -126,7 +158,7 @@ fn key_of(path: &PathData, values: Values) -> u64 {
 fn locked(kept: &Mutex<Kept>) -> MutexGuard<'_, Kept> {
     kept.lock().unwrap_or_else(|poisoned| {
         let mut guard = poisoned.into_inner();
-        *guard = Kept::new(guard.budget);
+        *guard = Kept { rooms: guard.rooms, ..Kept::new(guard.budget) };
         kept.clear_poison();
         guard
     })
@@ -139,7 +171,7 @@ pub(super) fn kept_or(path: &PathData, values: Values, make: impl FnOnce() -> Ma
     if let Some(made) = locked(&KEPT).get(key, path, values) {
         return made;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "work-count"))]
     OFFSETS_MADE.set(OFFSETS_MADE.get() + 1);
     let made = make();
     locked(&KEPT).insert(key, path, values, &made);
@@ -179,6 +211,35 @@ mod tests {
         assert_eq!(kept.get(1, &square(1.0), VALUES), Some(made(1.0)));
         assert_eq!(kept.get(3, &square(3.0), VALUES), Some(made(3.0)));
         assert_eq!((kept.bytes, kept.used.len()), (kept.budget, 2));
+    }
+
+    /// While room is held, more results stay than the usual size takes. They stay when it is let go of, until the next
+    /// one is made.
+    #[test]
+    fn held_room_keeps_more_results_until_the_next_one_is_made() {
+        let mut kept = room_for(2);
+        kept.rooms = 1;
+        for key in 0..=2 * ROOM as u64 {
+            kept.insert(key, &square(key as f64), VALUES, &made(key as f64));
+        }
+        assert_eq!((kept.bytes, kept.used.len()), (kept.budget * ROOM, 2 * ROOM));
+        assert_eq!(kept.get(0, &square(0.0), VALUES), None);
+        kept.rooms = 0;
+        for key in 1..=2 * ROOM as u64 {
+            assert_eq!(kept.get(key, &square(key as f64), VALUES), Some(made(key as f64)));
+        }
+        kept.insert(100, &square(100.0), VALUES, &made(100.0));
+        assert_eq!((kept.bytes, kept.used.len()), (kept.budget, 2));
+    }
+
+    #[test]
+    fn each_held_room_is_counted_until_it_is_dropped() {
+        let rooms = || locked(&KEPT).rooms;
+        let before = rooms();
+        let (first, second) = (OffsetRoom::take(), OffsetRoom::take());
+        assert_eq!(rooms(), before + 2);
+        drop((first, second));
+        assert_eq!(rooms(), before);
     }
 
     #[test]

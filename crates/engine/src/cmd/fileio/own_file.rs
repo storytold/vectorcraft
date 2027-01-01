@@ -525,10 +525,10 @@ mod tests {
     }
 
     /// Writes `bytes` into the file at `path`, which keeps its modification time.
-    fn edit_in_place(path: &str, bytes: &[u8]) {
-        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
-        std::fs::write(path, bytes).unwrap();
-        std::fs::File::options().write(true).open(path).unwrap().set_modified(modified).unwrap();
+    fn edit_in_place(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let modified = std::fs::metadata(path)?.modified()?;
+        std::fs::write(path, bytes)?;
+        std::fs::File::options().write(true).open(path)?.set_modified(modified)
     }
 
     /// Another program edits a file in place while it is decoded, past the first bytes that the open holds, and
@@ -549,7 +549,7 @@ mod tests {
             assert!(!given(before).changed(), "stamped: {stamped}");
             assert!(given(Before::Unread).changed(), "stamped: {stamped}");
             assert_eq!(given(Before::NotTaken).changed(), !stamped, "the stamp tells, when there is one");
-            edit_in_place(&path, &newer);
+            edit_in_place(&path, &newer).unwrap();
             assert!(given(before).changed(), "stamped: {stamped}");
         }
     }
@@ -572,7 +572,7 @@ mod tests {
             let (seen, edits, to) = (edited.clone(), path.clone(), newer.clone());
             let sink: crate::cancel::ProgressSink = std::rc::Rc::new(move |_, _, what| {
                 if what == vectorcraft_doc::source::READ_STEP && !seen.replace(true) {
-                    edit_in_place(&edits, to.as_bytes());
+                    edit_in_place(&edits, to.as_bytes()).unwrap();
                 }
             });
             let from = ReadFrom { path: Some(path.clone()), stamp };

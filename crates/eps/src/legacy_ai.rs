@@ -104,6 +104,7 @@ use vectorcraft_effects::stroke;
 
 use crate::ai_editing::walk_placed;
 use crate::import::{JAPANESE, japanese_code, with_selectors};
+use crate::object_data::{NOT_IN_LEGACY_FILES, keeps_data};
 use crate::{ai_ops, latin, ps};
 
 mod encoding;
@@ -318,10 +319,11 @@ pub fn can_copy_legacy_paths(nodes: &[Node], swatches: &[Swatch]) -> bool {
 }
 
 impl LegacyAiOutput {
-    /// Copy transfers paths, not their object names. A loss other than names disqualifies
+    /// Copy transfers paths, not the names and data of their objects. Any other loss disqualifies
     /// the entire alternate format. Leave the other clipboard formats intact.
     pub fn into_clipboard_paths(self) -> Option<Vec<u8>> {
-        (self.setting_notes.is_empty() && self.warnings.iter().all(|w| w == NAMES) && self.bytes.is_ascii()).then_some(self.bytes)
+        let only_paths = self.warnings.iter().all(|w| w == NAMES || w == NOT_IN_LEGACY_FILES);
+        (self.setting_notes.is_empty() && only_paths && self.bytes.is_ascii()).then_some(self.bytes)
     }
 }
 
@@ -350,6 +352,9 @@ fn export_within(doc: &Document, o: &LegacyAiOptions, max_objects: usize) -> Res
     let mut out = out?;
     if fallback {
         out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
+    }
+    if writes_object_data(doc, o.hidden) {
+        out.warnings.push(NOT_IN_LEGACY_FILES.into());
     }
     Ok(out)
 }
@@ -709,19 +714,22 @@ fn add_placed(n: &Node, omit: bool, (root_shown, in_blend): (bool, bool), graphi
         return;
     }
     graphics.extend(vectorcraft_effects::inline_symbols(n).map(str::to_owned));
+    let shown = brushed_strokes(n).filter(|(item, _)| in_blend || (vectorcraft_effects::paints(item) && item.opacity() > 0.0));
+    brushes.extend(shown.map(|(_, brush)| brush.to_owned()));
+    let in_blend = in_blend || matches!(n.kind, NodeKind::Blend { .. });
+    n.children().into_iter().flatten().for_each(|c| add_placed(c, omit, (false, in_blend), graphics, brushes));
+}
+
+/// The strokes of `n` that draw with a brush, those of a type path included, with the brushes' names.
+fn brushed_strokes(n: &Node) -> impl Iterator<Item = (&AppearanceItem, &str)> {
     let type_path = match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice()),
         _ => &[][..],
     };
-    for item in n.appearance.items.iter().chain(type_path) {
-        if let AppearanceItem::Stroke(StrokeLayer { brush: Some(brush), .. }) = item
-            && (in_blend || (vectorcraft_effects::paints(item) && item.opacity() > 0.0))
-        {
-            brushes.insert(brush.clone());
-        }
-    }
-    let in_blend = in_blend || matches!(n.kind, NodeKind::Blend { .. });
-    n.children().into_iter().flatten().for_each(|c| add_placed(c, omit, (false, in_blend), graphics, brushes));
+    n.appearance.items.iter().chain(type_path).filter_map(|item| match item {
+        AppearanceItem::Stroke(StrokeLayer { brush: Some(brush), .. }) => Some((item, brush.as_str())),
+        _ => None,
+    })
 }
 
 /// The names of the symbols and patterns that written art shows, those in pattern tiles included.
@@ -732,8 +740,8 @@ struct Shown {
 
 impl Shown {
     /// Those that `roots` show in `doc`, in its type as inline graphics too. `omit`: hidden objects are left
-    /// out there. The patterns in the art of the brushes that strokes there draw with count, as their tiles
-    /// are baked. The symbols in that art do not: they are drawn as the document has them.
+    /// out there. The patterns in the art that the brushes on strokes there draw ([`brush_art`]) count, as
+    /// their tiles are baked. The symbols in that art do not: they are drawn as the document has them.
     fn by(doc: &Document, roots: Vec<&Arc<Node>>, omit: bool) -> Self {
         use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
         let (mut symbols, mut patterns) = (HashSet::<String>::new(), HashSet::<String>::new());
@@ -757,7 +765,7 @@ impl Shown {
                 }
                 let library = library.get_or_insert_with(|| vectorcraft_brush::library(doc));
                 let named = library.iter().filter(|b| brushes.contains(&b.name));
-                let art = named.flat_map(vectorcraft_brush::Brush::art).map(|n| Arc::new(n.clone())).collect();
+                let art = named.flat_map(|b| brush_art(doc, b)).map(Arc::new).collect();
                 brushes.clear();
                 add_shown(doc, art, omit, &mut in_brushes, &mut painted, &mut brushes);
             }
@@ -2046,36 +2054,75 @@ fn empty_unwritten_in_tiles(patterns: &mut [vectorcraft_doc::PatternDef], omits:
 /// Does the file hold the art of a symbol instance or live object of `doc` ([`writes_live_object`])?
 fn writes_live_objects(doc: &Document, hidden: HiddenObjects) -> bool {
     [false, true].into_iter().any(|in_hidden| {
-        let tiles = live_tiles(doc, hidden, in_hidden);
-        doc.layers.iter().any(|layer| layer.visible != in_hidden && writes_live_object(layer, hidden, in_hidden, &tiles))
+        let live = LiveArt::of(doc, hidden, in_hidden);
+        doc.layers.iter().any(|layer| layer.visible != in_hidden && writes_live_object(layer, hidden, in_hidden, &live))
     })
 }
 
-/// The names of the patterns of `doc` whose tiles, or those of the patterns in them, hold a symbol instance
-/// or live object that the file holds. The arguments are those of [`writes_live_object`].
-fn live_tiles(doc: &Document, hidden: HiddenObjects, in_hidden: bool) -> HashSet<&str> {
-    let mut live = HashSet::new();
-    // Tiles nested deeper are written as one color.
-    for _ in 0..vectorcraft_doc::pattern::MAX_TILE_DEPTH {
-        let holds = |art: &[Arc<Node>]| art.iter().any(|n| writes_live_object(n, hidden, in_hidden, &live));
-        let found: Vec<&str> = doc.patterns.iter().filter(|p| holds(&p.art)).map(|p| p.name.as_str()).collect();
-        if found.len() == live.len() {
-            break;
+/// The names of the patterns and brushes of a document whose art holds a symbol instance or live object that
+/// the file holds, itself or in the patterns and brushes that paint it.
+#[derive(Default)]
+struct LiveArt<'a> {
+    tiles: HashSet<&'a str>,
+    brushes: HashSet<String>,
+}
+
+impl<'a> LiveArt<'a> {
+    /// Those of `doc`. The other arguments are those of [`writes_live_object`]. Without patterns there are
+    /// none: only tiles are baked, and the writer reports the symbols in the art of a brush itself.
+    fn of(doc: &'a Document, hidden: HiddenObjects, in_hidden: bool) -> Self {
+        let mut live = Self::default();
+        if doc.patterns.is_empty() {
+            return live;
         }
-        live = found.into_iter().collect();
+        let library: Vec<(String, Vec<Node>)> = vectorcraft_brush::library(doc).iter().map(|b| (b.name.clone(), brush_art(doc, b))).collect();
+        live.find_brushes(&library, hidden, in_hidden);
+        // Tiles nested deeper are written as one color.
+        for _ in 0..vectorcraft_doc::pattern::MAX_TILE_DEPTH {
+            let holds = |art: &[Arc<Node>]| art.iter().any(|n| writes_live_object(n, hidden, in_hidden, &live));
+            let found: Vec<&str> = doc.patterns.iter().filter(|p| holds(&p.art)).map(|p| p.name.as_str()).collect();
+            if found.len() == live.tiles.len() {
+                break;
+            }
+            live.tiles = found.into_iter().collect();
+            live.find_brushes(&library, hidden, in_hidden);
+        }
+        live
     }
-    live
+
+    /// Find the brushes of `library`, given by name with the art they draw ([`brush_art`]), whose art holds
+    /// one, with the tiles known so far.
+    fn find_brushes(&mut self, library: &[(String, Vec<Node>)], hidden: HiddenObjects, in_hidden: bool) {
+        let holds = |art: &[Node]| art.iter().any(|n| writes_live_object(n, hidden, in_hidden, self));
+        let found = library.iter().filter(|(_, art)| holds(art)).map(|(name, _)| name.clone()).collect();
+        self.brushes = found;
+    }
+}
+
+/// The art of `brush` as a stroke of `doc` draws it: with plain strokes in place of brushed ones, and without
+/// the symbol instances and pattern paints whose own art has a brushed stroke.
+fn brush_art(doc: &Document, brush: &vectorcraft_brush::Brush) -> Vec<Node> {
+    let drawn = |art: &Node| {
+        let mut art = vectorcraft_brush::drawn_tile(doc, art)?;
+        vectorcraft_brush::colorize(&mut art, vectorcraft_brush::Colorization::None, &Paint::None);
+        Some(art)
+    };
+    brush.art().into_iter().filter_map(drawn).collect()
 }
 
 /// Does the file hold the art of a symbol instance or live object in `n`, outside other such objects?
 /// `in_hidden`: `n` is in a hidden layer, which is written with the hidden objects in it. An object painted
-/// with one of the patterns `live_tiles` ([`live_tiles`]) counts too.
-fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool, live_tiles: &HashSet<&str>) -> bool {
+/// with one of the patterns or drawn with one of the brushes of `live` counts too.
+fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool, live: &LiveArt) -> bool {
     if !is_written(n, hidden == HiddenObjects::Omit && !in_hidden) {
         return false;
     }
-    let live_paint = |p: &Paint| matches!(p, Paint::Pattern { pattern, .. } if live_tiles.contains(pattern.as_str()));
-    if !live_tiles.is_empty() && written_paints(n).any(live_paint) {
+    let live_paint = |p: &Paint| matches!(p, Paint::Pattern { pattern, .. } if live.tiles.contains(pattern.as_str()));
+    if !live.tiles.is_empty() && written_paints(n).any(live_paint) {
+        return true;
+    }
+    let written = |item: &AppearanceItem| vectorcraft_effects::paints(item) && item.opacity() > 0.0;
+    if !live.brushes.is_empty() && brushed_strokes(n).any(|(item, brush)| written(item) && live.brushes.contains(brush)) {
         return true;
     }
     match &n.kind {
@@ -2087,10 +2134,10 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool, live_til
                 clip.filter(|clip| is_written(clip, omit)).is_some_and(|clip| {
                     // The parts of a group of the path's pieces are groups with paints on their members.
                     let vectorcraft_doc::node::ClipPaint { background, fill, stroke } = clip.clip_paint();
-                    [background, fill, stroke].iter().flatten().any(|part| writes_live_object(part, hidden, in_hidden, live_tiles))
+                    [background, fill, stroke].iter().flatten().any(|part| writes_live_object(part, hidden, in_hidden, live))
                 })
             };
-            (unclipping_children(n).any(|c| writes_live_object(c, hidden, in_hidden, live_tiles)) || painted_clip())
+            (unclipping_children(n).any(|c| writes_live_object(c, hidden, in_hidden, live)) || painted_clip())
                 && clip.is_none_or(|clip| vectorcraft_effects::clip_outline(clip).is_some())
         }
         NodeKind::Image(_) => n.is_distorted_image(),
@@ -2105,6 +2152,215 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool, live_til
         NodeKind::Text(_) => vectorcraft_effects::inline_symbols(n).next().is_some(),
         NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::RulerGuide { .. } => false,
     }
+}
+
+/// Does an object that the file holds keep data that the file is written without ([`keeps_data`])? It is on
+/// the layers, or in the art that the objects there show: of a symbol, a pattern's tile, a placed file or a
+/// brush. `hidden`: what the file does with hidden objects.
+fn writes_object_data(doc: &Document, hidden: HiddenObjects) -> bool {
+    // The files are mounted for this search alone, with the brushes of theirs that draw their strokes.
+    let _reads = doc.nest_placed_reads();
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let mounted = scoped.with_placed_art();
+    let omits = hidden == HiddenObjects::Omit;
+    let mut art = WrittenObjects {
+        // Names stand for the first of the symbols that have them.
+        symbols: mounted.symbols.iter().rev().map(|s| (s.name.as_str(), &s.art)).collect(),
+        doc: &mounted,
+        brushes: Default::default(),
+        left: vec![],
+        seen: HashSet::new(),
+        strokes: HashSet::new(),
+    };
+    for layer in &mounted.layers {
+        art.left.push((layer.clone(), Around { with_hidden: !omits || !layer.visible, as_paths: false, redrawn: false }, true));
+    }
+    art.any(keeps_data)
+}
+
+/// What the objects around an object mean for how the file holds it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Around {
+    /// Hidden objects are written, as in a hidden layer.
+    with_hidden: bool,
+    /// Type is written as paths that effects or an envelope reshaped, with the art of its inline graphics
+    /// ([`writes_as_paths`]). Other type is written without that art.
+    as_paths: bool,
+    /// Paths can be written with other ends and corners than the document has them with: reshaped, blended,
+    /// reflected or stretched, in the copies of a Repeat or along the stroke of a brush.
+    redrawn: bool,
+}
+
+/// Art outside the layers that an object shows.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ShownArt {
+    Symbol(String),
+    Pattern(String),
+    /// The file placed under this key.
+    File(String),
+}
+
+/// The objects that a file of `doc` holds, on its layers and in the art that the objects there show.
+/// The placed files are mounted in `doc` ([`Document::with_placed_art`]).
+struct WrittenObjects<'a> {
+    doc: &'a Document,
+    symbols: HashMap<&'a str, &'a Arc<Node>>,
+    brushes: vectorcraft_brush::BrushLookup,
+    /// The objects still to visit. The last value: an object is written also when it is hidden itself, as
+    /// the root of a symbol's art is.
+    left: Vec<(Arc<Node>, Around, bool)>,
+    seen: HashSet<(ShownArt, Around)>,
+    /// The brush tiles added: the key of the placed file that the brush is from, if any, its name and the
+    /// number of the tile ([`vectorcraft_brush::Brush::drawn_art`]).
+    strokes: HashSet<(Option<Arc<str>>, String, usize, Around)>,
+}
+
+impl WrittenObjects<'_> {
+    /// Does `wants` hold for one of the objects?
+    fn any(&mut self, wants: impl Fn(&Node) -> bool) -> bool {
+        while let Some((n, around, root)) = self.left.pop() {
+            // Ruler guides are kept in the document's native copy only.
+            if n.is_ruler_guide() || !is_written(&n, !around.with_hidden && !root) {
+                continue;
+            }
+            if wants(&n) || lends_outline(&n, &wants) {
+                return true;
+            }
+            let as_paths = around.as_paths || writes_as_paths(&n);
+            let redrawn = around.redrawn || as_paths || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_));
+            let around = Around { as_paths, redrawn, ..around };
+            // The members of a compound path give it their outlines and are not painted themselves.
+            if !matches!(n.kind, NodeKind::Compound { .. }) {
+                self.left.extend(n.children().into_iter().flatten().map(|c| (c.clone(), around, false)));
+            }
+            self.add_shown_by(&n, around);
+        }
+        false
+    }
+
+    /// Adds the art that `n` itself shows. A brush with art takes the place of its stroke's paint.
+    fn add_shown_by(&mut self, n: &Node, around: Around) {
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } => {
+                self.add(ShownArt::Symbol(symbol.clone()), Around { redrawn: around.redrawn || !keeps_corners(*xf), ..around });
+            }
+            NodeKind::PlacedDocument(p) => self.add(ShownArt::File(p.key.clone()), around),
+            NodeKind::Text(_) if around.as_paths => {
+                for symbol in vectorcraft_effects::inline_symbols(n) {
+                    self.add(ShownArt::Symbol(symbol.to_owned()), around);
+                }
+            }
+            _ => {}
+        }
+        for row in own_rows(n) {
+            if !self.add_brush(n, row, around) {
+                self.add_pattern(row.paint(), around);
+            }
+        }
+        for paint in other_paints(n) {
+            self.add_pattern(paint, around);
+        }
+    }
+
+    /// Adds the art of the pattern that `paint` is of.
+    fn add_pattern(&mut self, paint: &Paint, around: Around) {
+        if let Paint::Pattern { pattern, .. } = paint {
+            self.add(ShownArt::Pattern(pattern.clone()), around);
+        }
+    }
+
+    /// Adds the art of `shown`, once for each way that the objects around it are written.
+    fn add(&mut self, shown: ShownArt, around: Around) {
+        if !self.seen.insert((shown.clone(), around)) {
+            return;
+        }
+        let art: Vec<Arc<Node>> = match &shown {
+            ShownArt::Symbol(name) => self.symbols.get(name.as_str()).map(|art| (*art).clone()).into_iter().collect(),
+            ShownArt::Pattern(name) => self.doc.pattern(name).map_or_else(Vec::new, |def| def.art.clone()),
+            ShownArt::File(key) => self.doc.placed_file_art(key).map(Arc::new).into_iter().collect(),
+        };
+        let root = !matches!(shown, ShownArt::Pattern(_));
+        self.left.extend(art.into_iter().map(|art| (art, around, root)));
+    }
+
+    /// Adds the art of the brush that `row`, a fill or stroke of `n`, is drawn with: of a Pattern brush the tiles
+    /// that it can draw along the path, and all of them where the path is `redrawn`. A brush draws the root of its
+    /// art also when that is hidden, without the hidden objects in it. `false` when `row` is drawn with its paint:
+    /// a fill, or a stroke without a brush, with one that has no art, or with one that isn't there.
+    fn add_brush(&mut self, n: &Node, row: &AppearanceItem, around: Around) -> bool {
+        let AppearanceItem::Stroke(s) = row else { return false };
+        let Some(name) = &s.brush else { return false };
+        let Some((brush, stroke)) = self.brushes.resolved_stroke(self.doc, s).filter(|(brush, _)| brush.has_art()) else { return false };
+        if s.opacity > 0.0 {
+            let path = || if around.redrawn { None } else { n.stroke_path() };
+            let inside = Around { with_hidden: false, redrawn: true, ..around };
+            for (tile, art) in brush.drawn_art(n, &stroke, path) {
+                if self.strokes.insert((s.brush_placement.clone(), name.clone(), tile, inside)) {
+                    self.left.push((Arc::new(art.clone()), inside, true));
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Does `wants` hold for an object whose outline the file of `n` has whether or not that object shows: a path
+/// of the compound path `n`, or an object that shapes the region that `n` clips to?
+fn lends_outline(n: &Node, wants: &impl Fn(&Node) -> bool) -> bool {
+    (matches!(n.kind, NodeKind::Compound { .. }) && members_shape_region(n, wants))
+        || n.clipping_path().is_some_and(|clip| shapes_region(clip, wants) && vectorcraft_effects::clip_outline(clip).is_some())
+}
+
+/// Does `wants` hold for `n`, a clipping path or an object in one, or for an object in it, that adds to the
+/// region clipped to? Guides and symbol instances add nothing.
+fn shapes_region(n: &Node, wants: &impl Fn(&Node) -> bool) -> bool {
+    let adds = || vectorcraft_effects::clip_outline(n).is_some_and(|(outline, _)| !outline.elements().is_empty());
+    (wants(n) && adds()) || members_shape_region(n, wants)
+}
+
+/// [`shapes_region`] of the members of `n`: all paths of a compound path, the clipping path of a clip group, and
+/// the visible members of another group, a layer or a live object ([`vectorcraft_effects::clip_members`]).
+fn members_shape_region(n: &Node, wants: &impl Fn(&Node) -> bool) -> bool {
+    match &n.kind {
+        NodeKind::Compound { children, .. } => children.iter().any(|c| c.path_data().is_some_and(|p| !p.is_empty()) && wants(c)),
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
+            n.children().into_iter().flatten().any(|c| c.visible && shapes_region(c, wants))
+        }
+        _ => vectorcraft_effects::clip_members(n).any(|(_, c)| shapes_region(c, wants)),
+    }
+}
+
+/// Do paths placed by `xf` keep their corners, each turning the same way: moved, turned or scaled alike in every
+/// direction, and not reflected?
+fn keeps_corners(xf: Affine) -> bool {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let size = a.abs().max(b.abs());
+    size > 0.0 && (a - d).abs().max((b + c).abs()) <= 1e-9 * size
+}
+
+/// Is type that is `n`, or in it, written as paths with the art of its inline graphics: under an effect that
+/// reshapes or recolors art, in perspective, or in an envelope?
+fn writes_as_paths(n: &Node) -> bool {
+    let reshapes = |id: &str| !vectorcraft_effects::is_raster(id) && id != vectorcraft_effects::CROP_MARKS;
+    matches!(n.kind, NodeKind::Envelope { .. })
+        || n.is_compound_shape()
+        || n.projection().is_some()
+        || n.appearance.effects.iter().any(|e| e.visible && reshapes(&e.id))
+}
+
+/// The fills and strokes of `n` itself and of its type path that paint.
+fn own_rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
+    let type_path = if let NodeKind::Text(t) = &n.kind { t.type_path_appearance() } else { None };
+    let rows = std::iter::once(&*n.appearance).chain(type_path).flat_map(|a| &a.items);
+    rows.filter(|item| vectorcraft_effects::paints(item))
+}
+
+/// The paints of the characters of `n`, and those that an instance gives its symbol's art.
+fn other_paints(n: &Node) -> impl Iterator<Item = &Paint> {
+    let runs = if let NodeKind::Text(t) = &n.kind { t.runs.as_slice() } else { &[] };
+    let characters = runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
+    let characters = characters.flat_map(|style| [Some(&style.fill), style.has_stroke().then_some(&style.stroke)]).flatten();
+    characters.chain(vectorcraft_doc::swatches::override_paints(n))
 }
 
 /// `doc` with the type that starts before its path at the path's start, where it is written, for the box

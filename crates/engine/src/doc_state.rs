@@ -266,6 +266,10 @@ pub struct DocState {
     /// value or when a transform updates the live value without a history edit. `None` uses the
     /// live value ([`crate::history::TransformAgain::at`]).
     pub(crate) history_transform_again: Option<TransformAgain>,
+    /// What Transform Again repeats as a later step of the running batch, or of the next batch of the same action:
+    /// the last transform its steps made. `None` until a step transforms something. The next batch that
+    /// starts on its own clears it.
+    pub(crate) batch_transform_again: Option<TransformAgain>,
     /// The last captured live repeat, shared by consecutive history entries.
     cached_transform_again: TransformAgain,
     /// What Select → Reselect repeats, including the selection modes used by the reference.
@@ -396,6 +400,10 @@ pub struct DocState {
     /// writes the saved file's relative paths and leaves the open document's links as they are.
     /// `None`: the document's own file. Not saved ([`crate::cmd::links::LinkBase`]).
     pub links_from: Option<String>,
+    /// The id of the format of the file [`Self::links_from`], also for a template, which has no
+    /// [`Self::source_file`]. `None` when it isn't known, and for a file opened with import options
+    /// ([`cmd::fileio::gives_import_options`]). Not saved.
+    pub links_format: Option<&'static str>,
     /// The file the document was converted from as a whole, which Save does not write back to:
     /// opening that file again brings the document to the front while it has no file of its own
     /// ([`Self::converted_from`]). `None` for a template, for a file opened with import options
@@ -968,6 +976,7 @@ impl DocState {
             effect_step: None,
             last_transform: None,
             history_transform_again: None,
+            batch_transform_again: None,
             cached_transform_again: TransformAgain::default(),
             last_selection_cmd: None,
             recalled_selection: RecalledSelection::default(),
@@ -1013,6 +1022,7 @@ impl DocState {
             import_losses: vec![],
             other_losses: Default::default(),
             links_from: None,
+            links_format: None,
             source_file: None,
             own_file: Default::default(),
             opened_text_as: Default::default(),
@@ -1423,6 +1433,15 @@ impl DocState {
     pub(crate) fn live_transform_again(&mut self) -> TransformAgain {
         self.cached_transform_again = self.cached_transform_again.capture(&self.last_transform, &self.last_perspective);
         self.cached_transform_again.clone()
+    }
+
+    /// The transform and the perspective transform that Transform Again repeats now: with `in_batch`, those the steps of
+    /// the batch made, if any.
+    pub(crate) fn transform_to_repeat(&self, in_batch: bool) -> (Option<&LastTransform>, Option<&Value>) {
+        match &self.batch_transform_again {
+            Some(made) if in_batch => made.parts(),
+            _ => (self.last_transform.as_ref(), self.last_perspective.as_ref()),
+        }
     }
 
     /// Keep `repeat`, which `last_transform` and `last_perspective` now hold, as the snapshot

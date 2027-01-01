@@ -40,6 +40,94 @@ fn objects(s: &Session) -> usize {
     s.doc().unwrap().doc.node_count()
 }
 
+/// Save As and Save to the file of another open document are refused, however the path is spelled and whether or not that
+/// document has unsaved changes: the file and both documents stay as they were. Its own file, a new name and the file of a
+/// document closed since are saved to, and a copy still goes over the other document's file.
+#[test]
+fn a_save_does_not_take_the_file_of_another_open_document() {
+    let d = dir("open-elsewhere");
+    let mut s = session();
+    let (own, other) = (path(&d, "own.vectorcraft"), path(&d, "other.vectorcraft"));
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+    s.execute("document.save", &json!({"path": other})).unwrap();
+    std::fs::create_dir(d.join("sub")).unwrap();
+    let mut spellings = vec![other.clone(), path(&d.join("sub").join(".."), "other.vectorcraft")];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&other, d.join("link.vectorcraft")).unwrap();
+        spellings.push(path(&d, "link.vectorcraft"));
+        std::fs::hard_link(&other, d.join("hard.vectorcraft")).unwrap();
+        spellings.push(path(&d, "hard.vectorcraft"));
+    }
+    let before = std::fs::read(&other).unwrap();
+    for changed in [false, true] {
+        if changed {
+            s.execute("document.activate", &json!({"index": 1})).unwrap();
+            rect(&mut s);
+        }
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        for command in ["file.saveAs", "document.save"] {
+            for spelling in &spellings {
+                let refused = s.execute(command, &json!({"path": spelling})).unwrap_err().to_string();
+                assert!(refused.contains("open in another document"), "{command} {spelling}: {refused}");
+            }
+        }
+        assert_eq!(std::fs::read(&other).unwrap(), before, "nothing is written");
+        let files: Vec<_> = s.documents().iter().map(|st| (st.path.clone(), st.is_dirty())).collect();
+        assert_eq!(files, [(Some(own.clone()), false), (Some(other.clone()), changed)]);
+    }
+    // The other document's file was deleted: it is still that document's, also through a link that leads nowhere now. The
+    // hard link is a file of its own then. A name in another case may be the same file.
+    std::fs::remove_file(&other).unwrap();
+    spellings.push(path(&d, "Other.vectorcraft"));
+    for spelling in spellings.iter().filter(|spelling| !spelling.ends_with("hard.vectorcraft")) {
+        let refused = s.execute("file.saveAs", &json!({"path": spelling})).unwrap_err().to_string();
+        assert!(refused.contains("open in another document"), "{spelling}: {refused}");
+    }
+    assert!(!std::path::Path::new(&other).exists());
+    // What a save could do before, it still does.
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    s.execute("file.saveCopy", &json!({"path": other})).unwrap();
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    s.execute("file.close", &json!({})).unwrap();
+    s.execute("file.saveAs", &json!({"path": other})).unwrap();
+    assert_eq!(s.doc().unwrap().path.as_deref(), Some(other.as_str()));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A deleted file of another open document, and a file that a running save has yet to write, are that document's in
+/// another Unicode spelling of the name too, in either case: a file system can take the spellings for one name.
+#[test]
+fn a_save_does_not_take_another_unicode_spelling_of_the_file_of_another_open_document() {
+    let d = dir("open-elsewhere-unicode");
+    let mut s = session();
+    let composed = path(&d, "caf\u{e9} \u{1f0} \u{3b1}\u{345}\u{301}.vectorcraft");
+    s.execute("document.save", &json!({"path": composed})).unwrap();
+    std::fs::remove_file(&composed).unwrap();
+    let owner = s.active().unwrap().uid;
+    s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+    let refused_spellings = |s: &mut Session| {
+        // The last word's two marks also come in the other order.
+        for name in ["cafe\u{301} j\u{30c}", "CAFE\u{301} J\u{30c}", "CAF\u{c9} J\u{30c}"] {
+            let spelling = path(&d, &format!("{name} \u{3b1}\u{301}\u{345}.vectorcraft"));
+            let refused = s.execute("file.saveAs", &json!({"path": spelling})).unwrap_err().to_string();
+            assert!(refused.contains("open in another document"), "{name:?}: {refused}");
+        }
+    };
+    refused_spellings(&mut s);
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("file.close", &json!({})).unwrap();
+    s.saving_files = vec![(owner, composed)];
+    refused_spellings(&mut s);
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "nothing was written");
+    // Another letter is another name.
+    let plain = path(&d, "cafe j \u{3b1}.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": plain})).unwrap();
+    assert_eq!(s.doc().unwrap().path.as_deref(), Some(plain.as_str()));
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// The exports and libraries of a document without a file take its whole name, less a file extension
 /// the app knows: `project.v2` keeps its last part and `Poster.svg` gives `Poster`.
 #[test]

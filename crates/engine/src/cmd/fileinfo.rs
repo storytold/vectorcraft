@@ -206,11 +206,13 @@ pub(crate) fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let dir = dir.to_string_lossy().into_owned();
             // The app's own folder, under a name checked above: no root applies.
-            crate::file_access::unconfined(|| super::fileio::create_dir(&dir).and_then(|()| super::fileio::write_file(&path, xmp.as_bytes())))?;
+            crate::file_access::unconfined(|| {
+                super::fileio::create_dir(&dir).and_then(|()| super::fileio::write_data_file(s, &path, xmp.as_bytes(), SAVE))
+            })?;
             Ok(json!({ "name": listed, "path": super::fileio::shown_path(&path) }))
         }
         (None, Some(path)) => {
-            super::fileio::write_file(path, xmp.as_bytes())?;
+            super::fileio::write_data_file(s, path, xmp.as_bytes(), SAVE)?;
             Ok(json!({ "path": path }))
         }
         (None, None) => Ok(json!({ "data": xmp })),

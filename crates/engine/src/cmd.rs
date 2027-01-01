@@ -63,6 +63,7 @@ pub mod globaledit;
 pub(crate) mod gradient;
 pub mod gradpresets;
 pub(crate) mod graph;
+pub mod guide_grid;
 mod halftone;
 pub mod help;
 pub mod importmatches;
@@ -126,6 +127,7 @@ pub mod printtiling;
 pub mod rasterfx;
 mod recolor;
 pub mod recovery;
+pub(crate) mod relative_point;
 pub(crate) mod repeater;
 pub mod scripts;
 pub(crate) mod select;
@@ -565,6 +567,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(paired_pdf::specs());
         v.extend(halftone::specs());
         v.extend(perspgrid::specs());
+        v.extend(guide_grid::specs());
         v.extend(shortcutset::specs());
         v.extend(actionset::specs());
         v.extend(importmatches::specs());
@@ -1086,6 +1089,7 @@ pub(crate) fn clock_date(s: &mut Session, key: &str, given: Option<Option<i64>>)
 /// The Transparency panel's state ([`Session::transparency_info`]).
 pub use opacitymask::TransparencyInfo;
 
+pub(crate) use xform::repeats_artboards;
 /// Eyedropper Options (`Prefs::eyedropper`).
 pub use xform::{AppearanceAttrs, EyedropperAttrs, EyedropperOptions, FillAttrs, StrokeAttrs};
 
@@ -1114,6 +1118,9 @@ pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};
 
 /// The Pathfinder Options a new Pathfinder effect takes (`effect.apply`).
 pub use effectcmd::pathfinder_effect_options;
+
+/// The offsets of a preview of the Offset Path effect, made off the UI thread.
+pub use effectcmd::OffsetRun;
 
 /// What the steps of an action editor need for an effect: the defaults of a new step, and the check of
 /// an effect's `params`.

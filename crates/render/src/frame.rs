@@ -418,6 +418,9 @@ pub struct FrameStats {
     pub view_sized: usize,
     bounded_view_sized: usize,
     view_sized_bounds: Option<Rect>,
+    /// The worker threads the frame's rasterizer was made with; 0 when the calling thread rasterized it.
+    /// A web build has none, whatever [`crate::Renderer::threads`] holds.
+    pub threads: u16,
     /// How many threads composed the frame from its two ink planes, in a CMYK document that shows
     /// transparency; 0 for other frames.
     pub ink_threads: usize,
@@ -542,7 +545,9 @@ std::thread_local! {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Frame<'a> {
-    /// Drawing into a multithreaded context: vello filter layers must be rendered offscreen.
+    /// Drawing with a renderer that has worker threads: vello filter layers must be rendered offscreen, as
+    /// a multithreaded context can't draw them. A small frame of [`crate::Renderer::for_pictures`] sets it too,
+    /// though its context has no threads, so that its effects are drawn and charged as in other frames.
     pub(crate) mt: bool,
     /// Drawing offscreen input or output other than an interactive screen view: a raster kept for
     /// pans is filtered again after a pan by part of a pixel. Only frames drawn into the screen

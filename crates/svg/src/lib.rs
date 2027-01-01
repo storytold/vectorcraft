@@ -568,9 +568,20 @@ pub fn export_full_observing_image_sources(
     native: Option<&[u8]>,
     observe: Option<&ImageSourceObserver<'_>>,
 ) -> Output {
+    export_full_with_image_checks(doc, opts, native, observe, None)
+}
+
+/// Export SVG with an observer and a check for links whose source still has its recorded hash.
+pub fn export_full_with_image_checks(
+    doc: &Document,
+    opts: &ExportOptions,
+    native: Option<&[u8]>,
+    observe: Option<&ImageSourceObserver<'_>>,
+    verified: Option<&dyn Fn(&vectorcraft_doc::LinkInfo) -> bool>,
+) -> Output {
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    export::export(doc, opts, native, observe)
+    export::export(doc, opts, native, (observe, verified))
 }
 
 /// The XML namespace of the editing data [`ExportOptions::preserve_editing`] embeds.

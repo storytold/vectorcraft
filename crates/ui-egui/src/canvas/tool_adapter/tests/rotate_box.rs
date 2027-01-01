@@ -297,6 +297,9 @@ fn b_chooses_the_paintbrush_only_outside_the_drag() {
         // A click in between changes nothing about the key.
         rig.send(vec![Event::PointerMoved(start), button(start, true, NONE)]);
         rig.send(vec![button(start, false, NONE)]);
+        // The next click comes too late for a double-click, which opens the Rotate dialog.
+        rig.h.frames(12);
+        assert!(!rig.h.app.any_dialog_open(), "a click after a repeat marked {repeat} opens no dialog");
     }
     rig.send(vec![key(Key::V, true, false, NONE), key(Key::V, false, false, NONE)]);
     assert_eq!(rig.tool(), "selection");

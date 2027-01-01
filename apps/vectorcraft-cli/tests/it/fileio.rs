@@ -119,6 +119,34 @@ fn convert_pdf_to_svg_and_info_on_ai() {
     assert_eq!(info(&second)["artboards"].as_array().unwrap().len(), 1);
 }
 
+/// A file per artboard whose name is a link to the drawing being converted doesn't replace it.
+#[test]
+fn convert_keeps_a_drawing_that_an_artboard_file_leads_to() {
+    let drawing = tmp("linked-boards.vectorcraft");
+    make(&drawing, 120, 80);
+    let out = tmp("linked-boards-out.svg");
+    let args = ["convert", &drawing, &out, "--range", "1-2"];
+    let written: Value = serde_json::from_str(&ok(&args)).unwrap();
+    let files: Vec<&str> = written["files"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let [first, second] = files.as_slice() else { panic!("a file per artboard: {written}") };
+    std::fs::remove_file(first).unwrap();
+    std::fs::remove_file(second).unwrap();
+    // The writer follows a symbolic link.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&drawing, second).unwrap();
+    #[cfg(not(unix))]
+    std::fs::hard_link(&drawing, second).unwrap();
+    let before = std::fs::read(&drawing).unwrap();
+
+    let refused = Command::new(crate::bin()).args(args).output().unwrap();
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(error.contains("would replace the drawing"), "{error}");
+    assert_eq!(std::fs::read(&drawing).unwrap(), before);
+    assert_eq!(std::fs::read(second).unwrap(), before, "the link keeps the drawing");
+    assert!(!std::path::Path::new(first).exists(), "nothing is written before the check");
+}
+
 #[test]
 fn images_open_at_their_pixel_size() {
     let webp = tmp("tiny.webp");
@@ -422,6 +450,11 @@ fn convert_and_run_write_ait_templates() {
     let (converted, exported) = (tmp("converted.ait"), tmp("exported.ait"));
     let r: Value = serde_json::from_str(&ok(&["convert", &pdf, &converted])).unwrap();
     assert_eq!((&r["format"], &r["path"]), (&Value::from("ait"), &Value::from(converted.as_str())), "{r}");
+    // Only an option that was given can come back in a warning.
+    let names_option = |r: &Value| r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap().contains("outlineText")));
+    assert!(!names_option(&r), "{r}");
+    let given: Value = serde_json::from_str(&ok(&["convert", &pdf, &tmp("outlined.ait"), "--outline-text"])).unwrap();
+    assert!(names_option(&given), "{given}");
     let r: Value = serde_json::from_str(ok(&["run", "--in", &pdf, "--export", &exported]).lines().nth(1).unwrap()).unwrap();
     assert_eq!(r["result"]["format"], "ait", "{r}");
     for ait in [&converted, &exported] {
