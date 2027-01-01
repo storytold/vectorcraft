@@ -1082,7 +1082,8 @@ mod tests {
             let brushes = [Brush { name: "Letters".into(), kind }];
             let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
             (stroke.brush, stroke.blend, stroke.darkened) = (Some("Letters".into()), BlendMode::Darken, true);
-            let path = PathData::single(SubPath::polyline(&[Point::new(10.0, 50.0), Point::new(11.0, 50.0)], false));
+            // The first copy lies half the width of the two letters along the path.
+            let path = PathData::single(SubPath::polyline(&[Point::new(10.0, 50.0), Point::new(90.0, 50.0)], false));
             outlined_stroke(&mut Document::new(100.0, 100.0), &brushes, &path, FillRule::NonZero, &stroke).unwrap().unwrap()
         };
         let (mut live, mut fills) = (0, vec![]);
