@@ -238,6 +238,8 @@ pub struct Job {
     /// It runs the write of its document's save flow ([`Background::runs_flow`]).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     flow: bool,
+    /// The document whose own file it writes without being a save to it ([`Background::writes_own_file`]).
+    over_own: Option<u64>,
     then: Then,
 }
 
@@ -398,6 +400,19 @@ impl Background {
             job.own_file = own_file;
             job.flow = flow;
         }
+    }
+
+    /// Notes that the last job started, a copy or an export, writes the own file of document `uid`.
+    pub(crate) fn note_over_own(&mut self, uid: u64) {
+        if let Some(job) = self.jobs.last_mut() {
+            job.over_own = Some(uid);
+        }
+    }
+
+    /// Is a job running that writes the own file of document `uid`: a save to it, or a copy or an export
+    /// over it?
+    pub(crate) fn writes_own_file(&self, uid: u64) -> bool {
+        self.jobs.iter().any(|j| j.over_own == Some(uid) || j.doc == Some(uid) && j.source.is_some())
     }
 
     /// The files that the running saves make their documents' own once they are written, each with its document's uid.
@@ -704,6 +719,7 @@ fn start(
             source: None,
             own_file: None,
             flow: false,
+            over_own: None,
             then: Box::new(then),
         });
         if label.is_empty() {

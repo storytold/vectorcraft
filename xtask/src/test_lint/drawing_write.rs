@@ -53,6 +53,7 @@ const CHECKED: &[Checked<'_>] = &[
     ("crates/engine/src/cmd/fileio/export.rs", "write_native", 1, "`write_native_with` gets the check"),
     ("crates/engine/src/cmd/fileio/export_names.rs", "write_kept_or_return", 1, "the `LossySource` is checked before"),
     ("crates/engine/src/cmd/fileio/export_names.rs", "write_or_return", 1, "a writer itself: its callers are read"),
+    ("crates/engine/src/cmd/fileio/own_file.rs", "write_atomic", 1, "`may_replace` compares the version of the own file right before"),
     ("crates/engine/src/cmd/package.rs", "package", 1, "`PackageDestinations` keeps the files of the package apart from the drawing"),
     ("crates/engine/src/font_export.rs", "write", 1, "`Destination::check` looks at the path right before"),
 ];

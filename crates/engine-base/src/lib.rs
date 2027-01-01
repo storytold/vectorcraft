@@ -15,7 +15,7 @@ pub mod paths;
 pub mod session_files;
 pub mod shell;
 
-pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
+pub use error::{CHANGED_ON_DISK, EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 pub use format::{DOC_EXTS, DOCX_EXTS, Format, FormatOption, RTF_EXTS, TEXT_EXTS, extension, file_name};
 pub use locked_file::LockedFile;
 

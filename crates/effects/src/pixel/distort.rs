@@ -186,19 +186,21 @@ pub(super) fn ocean_ripple(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
         (2.2 * (n.abs() - 0.12).max(0.0)).min(1.0).copysign(n)
     };
     let back = turn.inverse();
+    let sheet = space.on_paint();
+    let middle = sheet.center - space.center;
     bend(px, &place, most * std::f64::consts::SQRT_2, |q| {
         let f = back * q;
         let x = ripple(value_noise(SALT_RIPPLE, f.x / along, f.y / across));
         let y = ripple(value_noise(SALT_RIPPLE + 1, f.x / across, f.y / along));
-        // The object's bounds lie along the page's axes.
-        let way = turn * Point::new(x, y);
-        Vec2::new(inward(way.x, q.x, space.size.x, most), inward(way.y, q.y, space.size.y, most))
+        // The object's painted bounds lie along the page's axes.
+        let (way, at) = (turn * Point::new(x, y), q - middle);
+        Vec2::new(inward(way.x, at.x, sheet.size.x, most), inward(way.y, at.y, sheet.size.y, most))
     });
 }
 
-/// The shift of Ocean Ripple along one side of the object's bounds, `length` long, for a pixel `at`
-/// from their middle: the share `n` (-1..1, and as much for one beyond) of `most`, and less the nearer
-/// the side it runs to, so that it ends within the bounds.
+/// The shift of Ocean Ripple along one side of the object's painted bounds, `length` long, for a pixel
+/// `at` from their middle: the share `n` (-1..1, and as much for one beyond) of `most`, and less the
+/// nearer the side it runs to, so that it ends within the bounds.
 pub(super) fn inward(n: f64, at: f64, length: f64, most: f64) -> f64 {
     let n = n.clamp(-1.0, 1.0);
     // How far across the object the pixel lies.
