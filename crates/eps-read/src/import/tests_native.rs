@@ -282,8 +282,7 @@ fn stretched_strokes_of_type_stay_with_it() {
     let (show, path) = ("2 50 moveto (H) show", "2 50 moveto (H) false charpath");
     let letter = super::tests::read(&format!("8 1 scale /Helvetica findfont 8 scalefont setfont {path} fill")).document;
     let letter = super::tests::objects(&letter);
-    // The outline, without the point that `moveto` leaves before it.
-    let outline = letter[0].path_data().unwrap().subpaths.iter().filter(|s| s.anchors.len() > 1).flat_map(|s| &s.anchors);
+    let outline = letter[0].path_data().unwrap().subpaths.iter().flat_map(|s| &s.anchors);
     let (left, right) = outline.fold((f64::MAX, f64::MIN), |(l, r), a| (l.min(a.p.x), r.max(a.p.x)));
     let letter = right - left;
     for (body, want) in [

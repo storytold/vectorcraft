@@ -3330,6 +3330,27 @@ fn an_opaque_colorized_image_writes_every_pixel_as_a_sample() {
     }
 }
 
+/// An opaque image colorized with a spot ink has the same gray samples and the same ink when it is read back.
+#[test]
+fn an_opaque_image_in_a_spot_ink_reads_back_in_the_ink() {
+    let gray = vec![0, 255, 128];
+    let mut d = colorized_doc(gray.clone(), Some(Paint::Solid { color: Color::rgb8(255, 0, 0), swatch: Some("Ink".into()), tint: 1.0 }));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    for level in [Level::Two, Level::Three] {
+        let back = import(&export(&d, &EpsOptions { level, ..opts(&d) }, None, None).unwrap().bytes).unwrap().document;
+        let mut images = vec![];
+        back.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                images.push((im.key.clone(), n.extras().colorize.clone(), n.colorize_opaque()));
+            }
+        });
+        let [(key, Some(ink), true)] = &images[..] else { panic!("{level:?}: {images:?}") };
+        assert!(matches!(&**ink, Paint::Solid { swatch: Some(s), tint, .. } if s == "Ink" && *tint == 1.0), "{level:?}: {ink:?}");
+        assert_eq!(image::load_from_memory(&back.images[key].bytes).unwrap().to_luma8().into_raw(), gray, "{level:?}");
+    }
+}
+
 #[test]
 fn one_bit_source_uses_the_same_stencil_coverage() {
     let mut d = colorized_doc(vec![0, 255, 255], Some(Paint::solid(Color::rgb8(0, 0, 255))));
@@ -3850,11 +3871,26 @@ fn noise(w: u32, h: u32) -> image::RgbaImage {
     })
 }
 
-/// The pixels of each image an EPS file's page draws, read back from the page.
+/// The pixels of each image an EPS file's page draws, read back from the page. Those of a gray image
+/// colorized by an ink are the tints of the ink that they show, and as clear as its opacity mask makes them.
 fn imported_images(bytes: &[u8]) -> Vec<Vec<u8>> {
     fn walk(n: &Node, d: &Document, out: &mut Vec<Vec<u8>>) {
         if let NodeKind::Image(im) = &n.kind {
-            out.push(image::load_from_memory(&d.images[&im.key].bytes).unwrap().to_rgba8().into_raw());
+            let mut pixels = image::load_from_memory(&d.images[&im.key].bytes).unwrap().to_rgba8();
+            if let Some(ink) = n.extras().colorize.as_deref().and_then(Paint::color) {
+                for p in pixels.pixels_mut() {
+                    let [r, g, b, _] = ink.tinted(f32::from(255 - p[0]) / 255.0).to_rgba8(1.0);
+                    *p = image::Rgba([r, g, b, p[3]]);
+                }
+            }
+            if let Some(NodeKind::Image(mask)) = n.extras().mask.as_ref().map(|mask| &mask.art.kind) {
+                let mask = image::load_from_memory(&d.images[&mask.key].bytes).unwrap().to_luma8();
+                assert_eq!(mask.dimensions(), pixels.dimensions());
+                for (p, m) in pixels.pixels_mut().zip(mask.pixels()) {
+                    p[3] = m[0];
+                }
+            }
+            out.push(pixels.into_raw());
         }
         for c in n.children().into_iter().flatten() {
             walk(c, d, out);
