@@ -7,7 +7,10 @@
 //!
 //! Pasting matches each resource by name: an identical one in the document is used, a missing one
 //! is added, and a different one of the same name is added under a free name, which the pasted
-//! objects follow. Global and spot swatches are the exception: for a name the document gives
+//! objects follow. A name that art gives for an image, symbol, pattern or brush that its document
+//! does not have is not free, so that art does not draw with the one that is added; a resource that
+//! comes back into its own document gets its name there all the same ([`named_in_art`]). Global and
+//! spot swatches are the exception: for a name the document gives
 //! another colour the caller picks Merge (the objects take the document's swatch) or Add (the
 //! pasted swatch comes in renamed), the Swatch Conflict dialog's question. Colours linked to a
 //! swatch then show it as the document does: its colour at their tint, and a Lab spot colour as
@@ -43,6 +46,7 @@ use vectorcraft_render::effects::addons::duotone::DUOTONE;
 
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
 use super::super::inline::symbols_sized;
+use super::super::place::adopt::LackingNames;
 use super::super::place::document::PastedFolders;
 use super::super::repeater::WrappedMasks;
 use super::super::swatchlib::taken_names;
@@ -997,22 +1001,38 @@ fn existing_matching<'a>(
     found.into_iter().find(|n| same(n)).map(|n| Placed::found(name, n))
 }
 
+/// `item` under the name `name`.
+fn renamed<T: Named>(item: &T, name: &str) -> T {
+    let mut c = item.clone();
+    c.set_name(name.to_string());
+    c
+}
+
 /// Find `item` in `list`, whose names are `names` ([`NameList::find`], `same` comparing it under the
-/// entry's name), or add it under a free name.
-fn place<T: Named>(list: &mut Vec<T>, names: &mut NameList, item: &T, same_doc: bool, same: impl Fn(&T, &T) -> bool) -> Placed {
-    let named = |name: &str| {
-        let mut c = item.clone();
-        c.set_name(name.to_string());
-        c
-    };
-    let found = names.find(item.name(), same_doc, |i| list.get(i).is_some_and(|x| same(x, &named(x.name()))));
-    if let Some(x) = found.and_then(|i| list.get(i)) {
-        return Placed::found(item.name(), x.name());
-    }
-    let name = names.free_name(item.name(), |_| false);
+/// entry's name).
+fn find_in<T: Named>(list: &[T], names: &NameList, item: &T, same_doc: bool, same: impl Fn(&T, &T) -> bool) -> Option<Placed> {
+    let found = names.find(item.name(), same_doc, |i| list.get(i).is_some_and(|x| same(x, &renamed(item, x.name()))));
+    found.and_then(|i| list.get(i)).map(|x| Placed::found(item.name(), x.name()))
+}
+
+/// Add `item` to `list`, whose names are `names`, under a free name that `taken` doesn't take
+/// ([`NameList::free_name`]).
+fn add_to<T: Named>(list: &mut Vec<T>, names: &mut NameList, item: &T, taken: impl Fn(&str) -> bool) -> Placed {
+    let name = names.free_name(item.name(), taken);
     names.push(&name);
-    list.push(named(&name));
+    list.push(renamed(item, &name));
     Placed::added(item.name(), name)
+}
+
+/// Find `item` in `list` ([`find_in`]), or add it under a free name ([`add_to`]).
+fn place<T: Named>(list: &mut Vec<T>, names: &mut NameList, item: &T, same_doc: bool, same: impl Fn(&T, &T) -> bool) -> Placed {
+    find_in(list, names, item, same_doc, same).unwrap_or_else(|| add_to(list, names, item, |_| false))
+}
+
+/// Whether a name is in `missing`, which a resource copied as `own` then doesn't get. One that comes
+/// back into its own document (`same_doc`) gets the name it had there.
+fn named_in_art<'a>(missing: &'a BTreeSet<String>, own: &'a str, same_doc: bool) -> impl Fn(&str) -> bool + 'a {
+    move |name| missing.contains(name) && !(same_doc && name == own)
 }
 
 /// The names of a list of a document's resources, kept as a paste adds to the list, so that each
@@ -2631,6 +2651,24 @@ impl Clipboard {
         Ok(())
     }
 
+    /// The names that art gives for images, symbols, patterns and brushes that its document does not have:
+    /// those in `d`, and those among `used` that the clipboard has no definition of. They are looked up once,
+    /// into `found`, which an import fills before it adds the first definition that could have one of them.
+    fn missing_names<'c>(&self, d: &Document, used: &Used, found: &'c OnceCell<LackingNames>) -> &'c LackingNames {
+        found.get_or_init(|| {
+            let mut missing = LackingNames::of(d, &vectorcraft_brush::library(d));
+            let add_undefined = |names: &mut BTreeSet<String>, res: Res, defined: HashSet<&str>| {
+                let named = used.names.get(&res).into_iter().flatten();
+                names.extend(named.filter(|name| !defined.contains(name.as_str())).cloned());
+            };
+            add_undefined(&mut missing.images, Res::Image, self.images.keys().map(String::as_str).collect());
+            add_undefined(&mut missing.symbols, Res::Symbol, self.symbols.iter().map(|s| s.name.as_str()).collect());
+            add_undefined(&mut missing.patterns, Res::Pattern, self.patterns.iter().map(|p| p.name.as_str()).collect());
+            add_undefined(&mut missing.brushes, Res::Brush, self.brushes.iter().map(|b| b.name.as_str()).collect());
+            missing
+        })
+    }
+
     /// [`Self::import_used`], with the image blobs matched as those of the document they came
     /// from when `same_doc_images`.
     fn import_used_with_images(
@@ -2656,7 +2694,9 @@ impl Clipboard {
         // Art that is measured or drawn again below is set in the composite fonts `d` has now.
         let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
         self.import_swatches(d, used, choices, same_doc, &mut out);
-        self.import_images(d, used, same_doc_images, &mut out)?;
+        // The names that art gives for resources that its document does not have.
+        let missing = OnceCell::new();
+        self.import_images(d, used, same_doc_images, &missing, &mut out)?;
         self.import_kinsoku_sets(d, used, same_doc, &mut out);
         let mut defs: Vec<Def<'_>> = vec![];
         for (r, list) in [(Res::CharStyle, &self.char_styles), (Res::ParaStyle, &self.para_styles)] {
@@ -2719,7 +2759,11 @@ impl Clipboard {
                         }
                         fresh = false;
                     }
-                    None => fresh = true,
+                    None => {
+                        fresh = true;
+                        // A text style of the loop can name a pattern that the document gets after it.
+                        self.missing_names(d, used, &missing);
+                    }
                 }
             }
             // A definition of such a loop is the document's under the name found for it.
@@ -2745,7 +2789,10 @@ impl Clipboard {
                 Def::Symbol(def, options) => {
                     let names = names_held.list(d, Res::Symbol);
                     let matched = if fresh { None } else { self.held_symbol(d, names, (def, options), same_doc, &out) };
-                    let p = matched.unwrap_or_else(|| place(&mut d.symbols, names, def, same_doc, |_, _| false));
+                    let p = matched.unwrap_or_else(|| {
+                        let missing = &self.missing_names(d, used, &missing).symbols;
+                        add_to(&mut d.symbols, names, def, named_in_art(missing, &def.name, same_doc))
+                    });
                     if let Some(name) = p.new_name(&def.name) {
                         self.finish_symbol(d, (def, options), &name, same_doc, &out.relink, &mut variants);
                         added_symbols.insert(name);
@@ -2765,6 +2812,7 @@ impl Clipboard {
                     };
                     let found = found.and_then(|i| d.patterns.get(i)).map(|x| Placed::found(&def.name, &x.name));
                     let p = found.unwrap_or_else(|| {
+                        let in_art = named_in_art(&self.missing_names(d, used, &missing).patterns, &def.name, same_doc);
                         let swatch_names = swatch_names.get_or_insert_with(|| taken_names(d));
                         // Its swatch comes along under the same name, which skips the reserved swatch
                         // names too, except its own name when that is reserved for a swatch of it. A
@@ -2772,7 +2820,7 @@ impl Clipboard {
                         let skipped = Cell::new(false);
                         let ours = |w: &Swatch| matches!(&w.paint, Paint::Pattern { pattern, .. } if *pattern == def.name);
                         let name = names.free_name(&def.name, |n| {
-                            let used = swatch_names.contains(n);
+                            let used = swatch_names.contains(n) || in_art(n);
                             let held = !used && choices.reserved.get(n).is_some_and(|w| !first || n != def.name || !ours(w));
                             skipped.set(skipped.get() || held);
                             used || held
@@ -2796,8 +2844,8 @@ impl Clipboard {
                             }
                         }
                         // A pattern that comes in under another name than the one reserved for its
-                        // swatch, because a pattern has that name, keeps that name for its swatch
-                        // when no swatch or color group uses it.
+                        // swatch, because a pattern has that name or art gives it for a missing one,
+                        // keeps that name for its swatch when no swatch or color group uses it.
                         let own = first
                             && name != def.name
                             && !swatch_names.contains(&def.name)
@@ -2818,11 +2866,15 @@ impl Clipboard {
                 Def::Brush(b) => {
                     let (lib, names) = names_held.brush_library(d);
                     let r = &out.relink;
-                    let p = place(lib, names, b, same_doc, |ours, theirs| {
+                    let found = find_in(lib, names, b, same_doc, |ours, theirs| {
                         !fresh && same_brush(r, &brush_as_copied(d, ours), theirs) && self.same_densities(d, ours.art(), theirs.art())
                     });
+                    let p = found.unwrap_or_else(|| {
+                        let missing = &self.missing_names(d, used, &missing).brushes;
+                        add_to(lib, names, b, named_in_art(missing, &b.name, same_doc))
+                    });
                     if let Some(name) = p.new_name(&b.name) {
-                        // `place` put the brush at the end of `lib`.
+                        // `add_to` put the brush at the end of `lib`.
                         if let Some(b) = lib.last_mut() {
                             b.own_symbol_sets(d, &self.stored_set_densities);
                         }
@@ -3160,8 +3212,9 @@ impl Clipboard {
 
     /// Image blobs: a different blob under a key the document uses gets a new key. So does a placed file
     /// under a key that shows an equal file in another folder, or that no placed document shows and that
-    /// stores another preview, when the file links to files ([`PastedFolders`]).
-    fn import_images(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported) -> Result<()> {
+    /// stores another preview, when the file links to files ([`PastedFolders`]), and a blob under a key that
+    /// art gives for a missing image ([`Self::missing_names`], looked up into `missing`).
+    fn import_images(&self, d: &mut Document, used: &Used, same_doc: bool, missing: &OnceCell<LackingNames>, out: &mut Imported) -> Result<()> {
         if self.images.is_empty() {
             return Ok(());
         }
@@ -3211,7 +3264,9 @@ impl Clipboard {
                 equal.into_iter().find(|k| !apart.contains(*k)).map(|k| Placed::found(key, k))
             });
             let p = found.unwrap_or_else(|| {
-                let k = unique_name(key, |n| d.images.contains_key(n));
+                let in_art = named_in_art(&self.missing_names(d, used, missing).images, key, same_doc);
+                // A key made from the bytes of the image names the same image in every document.
+                let k = unique_name(key, |n| d.images.contains_key(n) || in_art(n) && blob.content_key() != n);
                 d.images.insert(k.clone(), blob.clone());
                 Placed::added(key, k)
             });

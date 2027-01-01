@@ -1997,20 +1997,29 @@ fn node_names(n: &Node, f: &mut dyn FnMut(ArtName<'_>)) {
     }
 }
 
+/// The fills and strokes that the character styles of `d` set, and those its paragraph styles give their
+/// characters.
+fn text_style_paints(d: &Document) -> impl Iterator<Item = Paint> {
+    let attrs = d.char_styles.iter().map(|s| &s.attrs).chain(d.para_styles.iter().map(|s| &s.char_attrs));
+    let set = attrs.flat_map(|attrs| ["fill", "stroke"].into_iter().filter_map(move |key| attrs.get(key)));
+    set.filter_map(|paint| serde_json::from_value::<Paint>(paint.clone()).ok())
+}
+
 /// The names that art gives for resources that its document does not have, by kind.
-#[derive(Clone, Default)]
-struct LackingNames {
-    images: BTreeSet<String>,
-    symbols: BTreeSet<String>,
-    patterns: BTreeSet<String>,
-    brushes: BTreeSet<String>,
-    designs: BTreeSet<String>,
+#[derive(Clone, Debug, Default)]
+pub struct LackingNames {
+    pub images: BTreeSet<String>,
+    pub symbols: BTreeSet<String>,
+    pub patterns: BTreeSet<String>,
+    pub brushes: BTreeSet<String>,
+    pub designs: BTreeSet<String>,
 }
 
 impl LackingNames {
-    /// The names that the art, graphic styles and swatches of `d` and the art of its `brushes` give for
-    /// resources that `d` does not have.
-    fn of(d: &Document, brushes: &[Brush]) -> Self {
+    /// The names that the art, graphic styles, text styles and swatches of `d` and the art of its `brushes`
+    /// give for resources that `d` does not have. The tile that Cancel puts back in pattern editing counts as
+    /// art of `d`.
+    pub fn of(d: &Document, brushes: &[Brush]) -> Self {
         let held_symbols: HashSet<&str> = d.symbols.iter().map(|s| s.name.as_str()).collect();
         let held_patterns: HashSet<&str> = d.patterns.iter().map(|p| p.name.as_str()).collect();
         let held_brushes: HashSet<&str> = brushes.iter().map(|b| b.name.as_str()).collect();
@@ -2028,14 +2037,16 @@ impl LackingNames {
                 names.insert(name.to_owned());
             }
         };
-        d.visit_stored(|n, _| node_names(n, &mut note));
         for style in d.graphic_styles.iter() {
             look_names(&style.appearance, &mut note);
             pattern_names(style.appearance.items.iter().map(AppearanceItem::paint), &mut note);
         }
         pattern_names(d.swatches_iter().map(|swatch| &swatch.paint), &mut note);
+        let painted: Vec<Paint> = text_style_paints(d).collect();
+        pattern_names(painted.iter(), &mut note);
         let mut seen = HashSet::new();
-        brushes.iter().flat_map(Brush::art).for_each(|n| walk_with_masks_once(n, &mut seen, &mut |n| node_names(n, &mut note)));
+        let art = d.art_roots().map(|root| &**root).chain(brushes.iter().flat_map(Brush::art));
+        art.for_each(|n| walk_with_masks_once(n, &mut seen, &mut |n| node_names(n, &mut note)));
         lacking
     }
 
@@ -2045,7 +2056,7 @@ impl LackingNames {
     }
 
     /// Take in the names of `other`.
-    fn add(&mut self, mut other: Self) {
+    pub fn add(&mut self, mut other: Self) {
         self.images.append(&mut other.images);
         self.symbols.append(&mut other.symbols);
         self.patterns.append(&mut other.patterns);
@@ -2054,14 +2065,15 @@ impl LackingNames {
     }
 }
 
-/// The names that are not free for the definitions of placed files because art gives them for resources
-/// that the document lacks. One value serves for files whose art goes into the document only once all of
-/// them have joined it ([`adopt_among`]). A copy shares the names until one of the two changes.
+/// The names that are not free for the definitions that come into a document, such as those of placed files,
+/// because art gives them for resources that the document lacks. One value serves for files whose art goes
+/// into the document only once all of them have joined it ([`adopt_among`]), and for the imports of one
+/// command. A copy shares the names until one of the two changes.
 #[derive(Clone, Default)]
 pub struct NamesInArt {
-    /// Those that the art of the files so far gives.
+    /// Those that the art of the files and imports so far gives.
     of_files: Arc<LackingNames>,
-    /// Those and the ones that the document's own art gives, once a file needed them.
+    /// Those and the ones that the document's own art gives, once a definition needed them.
     all: OnceCell<Arc<LackingNames>>,
 }
 
@@ -2069,15 +2081,25 @@ impl NamesInArt {
     /// All the names, those of document `d` with the brushes `library` included. They are looked up in `d`
     /// the first time only.
     fn in_document(&self, d: &Document, library: &[Brush]) -> &LackingNames {
+        self.looked_up(|| LackingNames::of(d, library))
+    }
+
+    /// [`Self::in_document`] with the brushes that `d` stores, which are read only when the names are looked up.
+    pub fn of_document(&self, d: &Document) -> &LackingNames {
+        self.looked_up(|| LackingNames::of(d, &vectorcraft_brush::library(d)))
+    }
+
+    /// All the names, with those that `in_document` finds the first time.
+    fn looked_up(&self, in_document: impl FnOnce() -> LackingNames) -> &LackingNames {
         self.all.get_or_init(|| {
-            let mut all = LackingNames::of(d, library);
+            let mut all = in_document();
             all.add((*self.of_files).clone());
             Arc::new(all)
         })
     }
 
-    /// Take in the names `lacking` that the art of one more file gives.
-    fn add(&mut self, lacking: LackingNames) {
+    /// Take in the names `lacking` that the art of one more file or import gives.
+    pub fn add(&mut self, lacking: LackingNames) {
         if !lacking.is_empty() {
             let names = self.all.get_mut().unwrap_or(&mut self.of_files);
             Arc::make_mut(names).add(lacking);
