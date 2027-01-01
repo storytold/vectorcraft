@@ -283,6 +283,35 @@ fn an_image_mask_overprints_as_its_fill_does() {
     assert!(about_overprint(&r)[0].contains("/OPM 0"));
 }
 
+/// Where an overprinting gradient paints, it replaces the background of its shading (ISO 32000-1, 8.7.4.3
+/// and 11.6.7). Both print over a spot ink below them. So it is in a path, a stroke and an image mask.
+#[test]
+fn an_overprinting_gradient_replaces_the_background_of_its_shading() {
+    use vectorcraft_testkit::raster::{assert_rgb, render_artboard_overprints};
+    // Cyan from x = 100 to 300, and yellow beside it.
+    let resources = format!(
+        "{SPOT} /Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceCMYK /Coords [100 0 300 0] \
+         /Background [0 0 1 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0 0] /C1 [0.5 0 0 0] /N 1 >> >> >> >>"
+    );
+    let stencil = "q 300 0 0 300 50 50 cm BI /W 1 /H 1 /IM true /BPC 1 /F /AHx ID 00> EI Q";
+    for area in ["50 50 300 300 re f", "60 w 50 200 m 350 200 l S", stencil] {
+        let drawn = |below: &str| {
+            ["On", "Off"].map(|state| {
+                let r = open(&format!("{below} /{state} gs /Pattern cs /P0 scn /Pattern CS /P0 SCN {area}"), &resources, &[]);
+                render_artboard_overprints(&r.document)
+            })
+        };
+        let [over, out] = drawn("");
+        for x in [75, 125, 200, 275, 325] {
+            assert_rgb(&over, x, 200, out.over_white(x, 200), 2);
+        }
+        let [over, out] = drawn("/CS0 cs 1 scn 0 0 400 400 re f");
+        for x in [75, 200, 325] {
+            assert_ne!(over.over_white(x, 200), out.over_white(x, 200), "{area}: the spot ink below at {x}");
+        }
+    }
+}
+
 #[test]
 fn an_image_in_a_form_overprints_as_the_form_sets_it() {
     // The page's state, then the form's own.

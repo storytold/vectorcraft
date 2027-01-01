@@ -4313,7 +4313,7 @@ fn outline_text_pieces<E>(
 /// Whether `picture`, a color glyph or an inline graphic of `run`, darkens what is below it: it has paints
 /// of its own, so it does as one picture where the outlines of the characters darken
 /// ([`vectorcraft_doc::CharStyle::outlines_darken`]). One with a blend mode of its own keeps that mode.
-fn darkens_as_picture(run: &vectorcraft_doc::TextRun, picture: &Node) -> bool {
+pub fn darkens_as_picture(run: &vectorcraft_doc::TextRun, picture: &Node) -> bool {
     run.style.outlines_darken && picture.blend == vectorcraft_doc::color::BlendMode::Normal
 }
 
