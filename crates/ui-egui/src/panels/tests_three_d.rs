@@ -1948,14 +1948,17 @@ fn setting(panel: &crate::tests::panel_harness::Panel, key: &str) -> (Value, usi
 }
 
 /// Checks that `picker` refuses an OK with `reason`: `ui.dialog.confirm` says it and leaves the picker open, and the OK
-/// button closes it with the reason in the status bar and no undo step.
+/// button closes it with the reason in the status bar and no undo step. Both give the reason in English, whatever language
+/// the interface has.
 fn refuses(panel: &mut crate::tests::panel_harness::Panel, picker: craft::ui::dialog::DialogId, reason: &str) {
     let history = undo_len(&panel.app());
     let dialogs = panel.app().dialogs().unwrap();
     let params = json!({"dialog": picker.value().to_string()});
-    let refused = dialogs.with(|h| crate::dialogs::color_picker::check_confirm(&panel.app(), h, &params));
-    assert_eq!(refused, Err(reason.to_owned()));
-    close_picker(panel, picker, "#00ff00", true);
+    crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || {
+        let refused = dialogs.with(|h| crate::dialogs::color_picker::check_confirm(&panel.app(), h, &params));
+        assert_eq!(refused, Err(reason.to_owned()));
+        close_picker(panel, picker, "#00ff00", true);
+    });
     let app = panel.app();
     assert_eq!((app.ui.status.as_str(), undo_len(&app)), (reason, history));
 }

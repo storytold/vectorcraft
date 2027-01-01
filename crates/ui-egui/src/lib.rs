@@ -210,7 +210,8 @@ pub use canvas::InvertTriangles;
 #[cfg(test)]
 pub(crate) use services::browsable_url;
 pub use services::{
-    DownloadFn, DragOutFn, ExistsFn, Inbox, OpenedFile, ReadFn, SaveStreamFn, SaveWriteFn, ScreenDensity, ScreenPpi, Services, WriteFn,
+    DownloadFn, DragOutFn, ExistsFn, Inbox, LaunchEnd, Launches, OpenedFile, ReadFn, SaveStreamFn, SaveWriteFn, ScreenDensity, ScreenPpi, Services,
+    WriteFn,
 };
 pub use ui_fonts::{configure_ui_fonts, ui_fonts};
 
@@ -310,6 +311,9 @@ pub struct VectorcraftApp {
     clipboard_publishing: sysclip::Publishing,
     /// A URL to open through egui in the next frame's tick.
     pending_url: Option<String>,
+    /// What to do with the error that the system reports later for a file, by the number of the file
+    /// ([`Self::when_launch_fails`]).
+    launch_failed: HashMap<u64, services::LaunchFailed>,
     /// The environment variable that chose this window's frame, `VECTORCRAFT_TITLEBAR` or
     /// `CRAFT_TITLEBAR`: Preferences › User Interface › Title Bar (System Title Bar on Windows) does
     /// not apply while it is set. `None` unless the host sets it.

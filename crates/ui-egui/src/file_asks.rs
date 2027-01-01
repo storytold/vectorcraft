@@ -161,18 +161,14 @@ impl FileAsks {
     }
 }
 
-// PLAN: callers use the function form of `BUSY` and `CLOSED`; `tl!` is a runtime lookup, so they are not consts.
-/// What the status bar says when a file dialog is open and the app must not go on.
+/// What the status bar says when a file dialog is open and the app must not go on, in English.
 pub(crate) fn busy() -> &'static str {
-    tl!("A file dialog is open: choose there first")
+    tl_later!("A file dialog is open: choose there first")
 }
 
-/// The English text of [`closed`].
-const CLOSED: &str = tl_later!("The document was closed while its file dialog was open");
-
-/// What the status bar says when the document a file dialog was asked for closed before it answered.
+/// What the status bar says when the document a file dialog was asked for closed before it answered, in English.
 pub(crate) fn closed() -> &'static str {
-    tl!(CLOSED)
+    tl_later!("The document was closed while its file dialog was open")
 }
 
 /// Run `f` as the continuation of a dialog automation opened (`automated`), or as a person's.
@@ -392,20 +388,17 @@ pub(crate) fn filter_name(lang: crate::i18n::Lang, name: &str) -> &str {
     crate::i18n::tr_ctx(lang, "file-filter", name)
 }
 
-/// The English text of [`reverted`].
-const REVERTED: &str = tl_later!("The drawing was reverted while its file dialog was open");
-
-/// What the status bar says when the drawing a file dialog was asked for was reverted before it answered.
+/// What the status bar says when the drawing a file dialog was asked for was reverted before it answered, in English.
 pub(crate) fn reverted() -> &'static str {
-    tl!(REVERTED)
+    tl_later!("The drawing was reverted while its file dialog was open")
 }
 
 /// Why a request for drawing `uid` at revert count `reverts` can no longer receive its answer, in English: the
 /// drawing is closed or was reverted since. `None` while it is still open at that revert count.
 fn retired(app: &VectorcraftApp, uid: u64, reverts: u64) -> Option<&'static str> {
     match app.session.documents().iter().find(|d| d.uid == uid) {
-        None => Some(CLOSED),
-        Some(d) if d.reverts != reverts => Some(REVERTED),
+        None => Some(closed()),
+        Some(d) if d.reverts != reverts => Some(reverted()),
         Some(_) => None,
     }
 }
@@ -438,8 +431,8 @@ fn on_document(app: &mut VectorcraftApp, uid: u64, generation: Option<u64>) -> b
 }
 
 /// Makes drawing `uid` active again, at its revert count `generation` when one is given. When the
-/// drawing is closed, or was reverted since, the status bar shows `closed` or `reverted` and the
-/// answer is false.
+/// drawing is closed, or was reverted since, the status bar shows the English `closed` or `reverted`
+/// in the interface language and the answer is false.
 pub(crate) fn back_to(app: &mut VectorcraftApp, uid: u64, generation: Option<u64>, closed: &str, reverted: &str) -> bool {
     let Some(state) = app.session.documents().iter().find(|d| d.uid == uid) else {
         app.status(closed);

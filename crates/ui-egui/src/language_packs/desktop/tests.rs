@@ -335,6 +335,29 @@ fn a_packs_message_keeps_the_warning_to_select_again() {
     assert!(a.ui.status.ends_with("is installed."), "no warning: {}", a.ui.status);
 }
 
+/// The status bar keeps a message about a pack in English. It shows the message and the name of the language in the
+/// interface language.
+#[test]
+fn a_packs_message_is_kept_in_english() {
+    use crate::i18n::{Lang, LangExt as _, fmt, in_language};
+
+    let mut a = app();
+    in_language(Lang::from_code("sv").expect("Swedish is bundled"), || {
+        let german = tl!("German");
+        assert_ne!(german, "German", "Swedish has a name for it");
+        announce_end(&mut a, "de", None, None);
+        assert_eq!(a.ui.status, "The German Language pack is installed.");
+        let shown = fmt(tl!("The {language} Language pack is installed."), &[("language", german)]);
+        assert_eq!(crate::chrome::status_message(&a), shown);
+
+        announce_end(&mut a, "de", Some("no network"), None);
+        assert_eq!(a.ui.status, "Couldn't install the German Language pack: no network");
+        a.language_packs.wanted = Some("de".into());
+        tick(&mut a, &egui::Context::default());
+        assert_eq!(a.ui.status, "There is no Language pack for German yet.");
+    });
+}
+
 #[test]
 fn a_deferred_install_schedules_its_completion_frame() {
     if !crate::testing::in_own_process("language_packs::desktop::tests::a_deferred_install_schedules_its_completion_frame") {

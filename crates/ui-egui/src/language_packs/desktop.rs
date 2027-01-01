@@ -26,6 +26,9 @@ const MAX_NAME: usize = 40;
 /// How long the bar keeps what it worked out while the document is being edited.
 const MISSING_REFRESH_SECS: f64 = 1.0;
 
+/// What the page and the status bar say when the list of packs can't be fetched, in English.
+const NO_LIST: &str = tl_later!("Couldn't get the list of Language packs: {error}");
+
 /// The window's pack state.
 #[derive(Default)]
 pub struct Runtime {
@@ -81,6 +84,17 @@ type IndexKey = (bool, u64, u64);
 /// name after it when that differs (`Hindi (हिन्दी)`); the pack's own name alone for a language the documents'
 /// list doesn't have; the tag when there is neither.
 pub(crate) fn language_name(tag: &str, own: Option<&str>) -> String {
+    named(tag, own, |name| tl!(name))
+}
+
+/// [`language_name`] with the English name of the document language, for a status message. The status bar translates
+/// the name when it draws the message.
+fn english_language_name(tag: &str, own: Option<&str>) -> String {
+    named(tag, own, |name| name)
+}
+
+/// [`language_name`] with the document language called what `label` gives for its English name.
+fn named(tag: &str, own: Option<&str>, label: impl FnOnce(&'static str) -> &'static str) -> String {
     let own = own.map(|o| shown(o, MAX_NAME)).filter(|o| !o.is_empty());
     let subtags = |t: &str| t.split(['-', '_']).map(str::to_ascii_lowercase).collect::<Vec<_>>();
     let wanted = subtags(tag);
@@ -92,7 +106,7 @@ pub(crate) fn language_name(tag: &str, own: Option<&str>) -> String {
         .filter(|(_, t, _)| wanted.starts_with(&subtags(t)))
         .max_by_key(|(_, t, _)| t.len())
         .or_else(|| languages.iter().find(|(_, t, _)| subtags(t).first() == wanted.first()))
-        .map(|(name, _, _)| tl!(name).to_string());
+        .map(|(name, _, _)| label(name).to_string());
     match (known, own) {
         (Some(k), Some(o)) if k != o => format!("{k} ({o})"),
         (Some(k), _) => k,
@@ -138,17 +152,17 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
     app.language_packs.index = None;
     app.language_packs.missing = None;
     if let Some(e) = status.errors.get("") {
-        let message = crate::i18n::fmt(tl!("Couldn't get the list of Language packs: {error}"), &[("error", &shown_error(e))]);
-        app.language_packs.fail(tag, message.clone());
-        announce(app, &message, None);
+        let error = shown_error(e);
+        app.language_packs.fail(tag, crate::i18n::fmt(tl!(NO_LIST), &[("error", &error)]));
+        announce(app, &crate::i18n::fmt(NO_LIST, &[("error", &error)]), None);
     } else if let Some(pack) = packs::pack_for_tag(&tag, &packs::available()).cloned() {
         // The person's click asked for it, and turned downloading on.
         install(app, &pack.locale);
         // The session already checked for work this frame. Wake it even if the install ends before the next check.
         ctx.request_repaint();
     } else {
-        let name = language_name(&tag, None);
-        announce(app, &crate::i18n::fmt(tl!("There is no Language pack for {language} yet."), &[("language", &name)]), None);
+        let name = english_language_name(&tag, None);
+        announce(app, &crate::i18n::fmt(tl_later!("There is no Language pack for {language} yet."), &[("language", &name)]), None);
     }
 }
 
@@ -183,7 +197,7 @@ fn install(app: &mut VectorcraftApp, locale: &str) {
     app.language_packs.missing = None;
 }
 
-/// Shows `message` about a pack in the status bar with the `warning` of the command's reply. An install in the
+/// Shows the English `message` about a pack in the status bar with the `warning` of the command's reply. An install in the
 /// background has no such reply: a warning that the bar shows about type its pack laid out again stays beside `message`.
 fn announce(app: &mut VectorcraftApp, message: &str, warning: Option<&str>) {
     let shown = app.ui.status.ends_with(FONT_REFLOW_SELECTION_WARNING).then_some(FONT_REFLOW_SELECTION_WARNING);
@@ -196,12 +210,12 @@ fn announce(app: &mut VectorcraftApp, message: &str, warning: Option<&str>) {
 /// Says in the status bar, a live region, that the install of `locale` ended: installed, or its `error`.
 fn announce_end(app: &mut VectorcraftApp, locale: &str, error: Option<&str>, warning: Option<&str>) {
     let own = packs::installed().into_iter().find(|i| i.locale == locale).map(|i| i.name);
-    let name = language_name(locale, own.as_deref());
+    let name = english_language_name(locale, own.as_deref());
     let message = match error {
         Some(e) => {
-            crate::i18n::fmt(tl!("Couldn't install the {language} Language pack: {error}"), &[("language", &name), ("error", &shown_error(e))])
+            crate::i18n::fmt(tl_later!("Couldn't install the {language} Language pack: {error}"), &[("language", &name), ("error", &shown_error(e))])
         }
-        None => crate::i18n::fmt(tl!("The {language} Language pack is installed."), &[("language", &name)]),
+        None => crate::i18n::fmt(tl_later!("The {language} Language pack is installed."), &[("language", &name)]),
     };
     announce(app, &message, warning);
 }
@@ -210,14 +224,14 @@ fn announce_end(app: &mut VectorcraftApp, locale: &str, error: Option<&str>, war
 fn remove(app: &mut VectorcraftApp, locale: &str) {
     app.language_packs.clear(locale);
     let own = packs::installed().into_iter().find(|p| p.locale == locale).map(|p| p.name);
-    let name = language_name(locale, own.as_deref());
+    let name = english_language_name(locale, own.as_deref());
     let removed = app.run("proof.removePack", json!({ "locale": locale }));
     let message = match &removed {
-        Ok(_) => crate::i18n::fmt(tl!("The {language} Language pack is removed."), &[("language", &name)]),
+        Ok(_) => crate::i18n::fmt(tl_later!("The {language} Language pack is removed."), &[("language", &name)]),
         Err(e) => {
             let error = shown_error(e);
             app.language_packs.fail(locale.to_string(), error.clone());
-            crate::i18n::fmt(tl!("Couldn't remove the {language} Language pack: {error}"), &[("language", &name), ("error", &error)])
+            crate::i18n::fmt(tl_later!("Couldn't remove the {language} Language pack: {error}"), &[("language", &name), ("error", &error)])
         }
     };
     announce(app, &message, removed.as_ref().ok().and_then(|r| r["warning"].as_str()));
@@ -290,7 +304,7 @@ pub(super) fn page(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     });
     if let Some(e) = error_of(app, &status.errors, "") {
-        let message = crate::i18n::fmt(tl!("Couldn't get the list of Language packs: {error}"), &[("error", &e)]);
+        let message = crate::i18n::fmt(tl!(NO_LIST), &[("error", &e)]);
         Notice::new(Tone::Bad, message).announce(Politeness::Assertive).show(ui);
     }
 

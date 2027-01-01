@@ -489,7 +489,7 @@ pub(super) fn finish(app: &mut VectorcraftApp) {
 /// which the status bar already shows.
 fn status(installed: u64, errors: &[(Font, String)], stopped: bool, warning: Option<&str>, retype_style_missing: bool) -> Option<String> {
     let status = match (errors.first(), stopped) {
-        _ if retype_style_missing => translated(STYLE_NOT_FOUND),
+        _ if retype_style_missing => STYLE_NOT_FOUND.to_owned(),
         (None, false) if warning.is_some() => return None,
         (None, false) => crate::i18n::msg_n(installed, "{n} font was downloaded", "{n} fonts were downloaded", &[]),
         (None, true) => crate::i18n::msg_n(

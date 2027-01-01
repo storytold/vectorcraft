@@ -1631,18 +1631,18 @@ fn save_as_action(app: &mut VectorcraftApp, id: u64) {
     }
 }
 
-/// Check whether `hotkey` is already used by an Action's function key or the live keymap.
+/// What an Action's function key or the live keymap already uses `hotkey` for, in English.
 fn hotkey_conflict(app: &VectorcraftApp, hotkey: &str) -> Option<String> {
     let chord = craft::keymap::Chord::parse(hotkey).ok()?;
     for (name, action_chord) in crate::panels::actions::function_keys(&app.ui.actions) {
         if action_chord == chord {
-            return Some(crate::i18n::fmt(tl!("{key} is already assigned to action {name}"), &[("key", hotkey), ("name", &name)]));
+            return Some(crate::i18n::fmt(tl_later!("{key} is already assigned to action {name}"), &[("key", hotkey), ("name", &name)]));
         }
     }
     if let Some(keymap) = app.ui_ctx.as_ref().and_then(craft::ui::runtime::commands::keymap) {
         for def in keymap.catalog() {
             if keymap.bindings(&def.command).iter().any(|b| b.trigger.single_chord() == Some(chord)) {
-                return Some(crate::i18n::fmt(tl!("{key} is already assigned to {name}"), &[("key", hotkey), ("name", &def.label)]));
+                return Some(crate::i18n::fmt(tl_later!("{key} is already assigned to {name}"), &[("key", hotkey), ("name", &def.label)]));
             }
         }
     }
@@ -2330,7 +2330,9 @@ mod tests {
         action.set = Some("Test".into());
         crate::panels::actions::model::set_function_key(&mut action, Some(crate::panels::actions::FunctionKey { key: 9, cmd: false, shift: false }));
         app.ui.actions.push(action).unwrap();
-        assert!(hotkey_conflict(&app, "F9").is_some(), "F9 held by an Action must be refused");
+        // In English, as the status bar keeps it, whatever language the interface has.
+        let conflict = crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || hotkey_conflict(&app, "F9"));
+        assert_eq!(conflict.as_deref(), Some("F9 is already assigned to action Hold F9"), "F9 held by an Action must be refused");
         assert!(hotkey_conflict(&app, "F10").is_none(), "free F10 is allowed");
     }
 

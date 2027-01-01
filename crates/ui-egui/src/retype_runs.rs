@@ -22,8 +22,20 @@ use vectorcraft_engine::cmd::{RetypeFound, RetypeRun};
 
 use crate::{VectorcraftApp, export_progress};
 
-/// What the status bar and the progress window say.
-const LABEL: &str = "Finding matching fonts";
+/// What the status bar and the progress window say, in English and without the ellipsis.
+const LABEL: &str = tl_later!("Finding matching fonts");
+
+/// The status bar's line while a search runs, in English.
+fn running_status() -> String {
+    format!("{LABEL}…")
+}
+
+/// Takes the line of a search off the status bar.
+fn clear_running_status(app: &mut VectorcraftApp) {
+    if app.ui.status == running_status() {
+        app.ui.status.clear();
+    }
+}
 
 /// A search running.
 pub struct Running {
@@ -116,7 +128,7 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
     if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();
     }
-    let status = format!("{}…", crate::i18n::msg(LABEL));
+    let status = running_status();
     app.status(status.clone());
     Ok(json!({ "background": true, "status": status }))
 }
@@ -169,9 +181,7 @@ pub(crate) fn left_out(r: &Value) -> Vec<String> {
 fn stop(app: &mut VectorcraftApp) {
     if let Some(r) = app.retype_runs.running.take() {
         r.token.cancel();
-        if app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
-            app.ui.status.clear();
-        }
+        clear_running_status(app);
     }
 }
 
@@ -188,9 +198,7 @@ pub fn poll(app: &mut VectorcraftApp) {
         Err(TryRecvError::Disconnected) => None,
     };
     let Some(r) = app.retype_runs.running.take() else { return };
-    if app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
-        app.ui.status.clear();
-    }
+    clear_running_status(app);
     finish(app, r, done);
 }
 
@@ -200,9 +208,7 @@ pub fn poll(app: &mut VectorcraftApp) {
 pub(crate) fn wait(app: &mut VectorcraftApp) {
     while let Some(r) = app.retype_runs.running.take() {
         let done = r.done.recv().ok();
-        if app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
-            app.ui.status.clear();
-        }
+        clear_running_status(app);
         finish(app, r, done);
     }
 }
@@ -283,9 +289,7 @@ pub fn drop_panel_search(app: &mut VectorcraftApp) {
         && let Some(r) = app.retype_runs.running.take()
     {
         r.token.cancel();
-        if app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
-            app.ui.status.clear();
-        }
+        clear_running_status(app);
     }
 }
 

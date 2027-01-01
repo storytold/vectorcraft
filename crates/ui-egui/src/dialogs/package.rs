@@ -79,7 +79,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             .ok_label(Label::from(tl!("Package")))
             .footer_note(Label::from(tl!("Fonts whose licence doesn't allow embedding are not copied.")))
     });
-    crate::dialogs::host::open_held(app, dialog, |app, answer| confirm(app, &answer.fields).map(|_| ())).ok_or("no window")?;
+    crate::dialogs::host::open_held(app, dialog, |app, answer| confirm(app, &answer.fields).map(|_| ()).map_err(|e| crate::i18n::msg(&e)))
+        .ok_or("no window")?;
     app.package_document = Some(document);
     Ok(Value::Null)
 }
@@ -115,10 +116,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 
 fn require_package_document(app: &VectorcraftApp, (document, reverts): (u64, u64)) -> Result<(), String> {
     let Some(active) = app.session.active().filter(|st| st.uid == document) else {
-        return Err(tl!("Package can only save and collect the document where it was opened.").to_owned());
+        return Err(tl_later!("Package can only save and collect the document where it was opened.").to_owned());
     };
     if active.reverts != reverts {
-        return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
     }
     Ok(())
 }

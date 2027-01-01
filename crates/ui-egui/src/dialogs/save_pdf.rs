@@ -407,11 +407,10 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         if let Err(e) = saved
             && e != "cancelled"
         {
-            let message = crate::i18n::message(crate::i18n::current(), &e);
             if unannounced {
-                announce(ctx, &message, Politeness::Polite);
+                announce(ctx, crate::i18n::msg(&e), Politeness::Polite);
             }
-            app.status(message);
+            app.status(e);
         }
     }
     if let Some(answer) = filed.ok {

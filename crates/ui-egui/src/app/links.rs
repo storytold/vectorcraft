@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 #[cfg(not(target_arch = "wasm32"))]
 use super::dialogs;
 use craft::ui::runtime::windows::WindowHost;
@@ -7,26 +9,64 @@ use super::{VectorcraftApp, browsable_url};
 impl VectorcraftApp {
     /// Open a link in the browser (Help → Discord, website, GitHub…).
     pub fn open_url(&mut self, url: &str) {
-        self.pending_url = Some(url.to_string());
         self.status(format!("Opened {url}"));
+        self.queue_url(url);
+    }
+
+    /// Opens `url` in the browser at the next frame and leaves the message of the status bar as it is.
+    pub(crate) fn queue_url(&mut self, url: &str) {
+        self.pending_url = Some(url.to_string());
         // The next frame's tick opens it: one asked for in a frame needs another.
         if let Some(ctx) = &self.ui_ctx {
             ctx.request_repaint();
         }
     }
 
-    /// Open the URL [`Self::open_url`] asked for: a `file:` URL with the host's
+    /// Open the URL [`Self::open_url`] or [`Self::queue_url`] asked for: a `file:` URL with the host's
     /// [`Services::open_file_url`](crate::Services::open_file_url) when it has one, any other URL
-    /// (and a `file:` URL without that service) as egui's `OpenUrl` in a new tab.
+    /// (and a `file:` URL without that service) as egui's `OpenUrl` in a new tab. The status bar
+    /// shows the error of that service, and its hover keeps the notes of the message shown until now.
     pub(crate) fn open_pending_url(&mut self, ctx: &egui::Context, url: String) {
         let file = url.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"));
-        if file && let Some(open) = self.services.open_file_url.as_mut() {
-            if let Err(error) = open(&url) {
+        if file && let Some(result) = self.open_written_url(&url) {
+            if let Err(error) = result {
                 log::warn!("could not open {url:?}: {error}");
+                self.show_background_warnings(vec![error], true);
             }
             return;
         }
         ctx.open_url(egui::OpenUrl::new_tab(url));
+    }
+
+    /// Opens `url`, the `file:` URL of a file that the app wrote, in the browser at once and returns the answer of the
+    /// host ([`Services::open_file_url`](crate::Services::open_file_url)). Returns `None` when the host has no such service.
+    pub(crate) fn open_written_url(&mut self, url: &str) -> Option<Result<(), String>> {
+        self.services.open_file_url.as_mut().map(|open| open(url))
+    }
+
+    /// Runs `failed` when the system reports an error for the file that the host has just handed to it
+    /// ([`Services::launches`](crate::Services::launches)). The status bar shows the error that `failed` returns.
+    pub(crate) fn when_launch_fails(&mut self, failed: impl FnOnce(&mut Self, String) -> Option<String> + 'static) {
+        if let Some(launches) = &self.services.launches {
+            self.launch_failed.insert(launches.count.load(Ordering::Relaxed), Box::new(failed));
+        }
+    }
+
+    /// Takes what the system has reported since the last frame about the files and links that the host handed to it
+    /// ([`Services::launches`](crate::Services::launches)). An error goes to what [`Self::when_launch_fails`] kept for
+    /// that file, and the status bar shows all errors together ([`Self::show_background_warnings`]).
+    pub(crate) fn report_launches(&mut self) {
+        let mut errors = Vec::new();
+        while let Some(end) = self.services.launches.as_ref().and_then(|launches| launches.ended.try_recv().ok()) {
+            let failed = self.launch_failed.remove(&end.launch);
+            let Some(error) = end.error else { continue };
+            log::warn!("{error}");
+            match failed {
+                Some(failed) => errors.extend(failed(self, error)),
+                None => errors.push(error),
+            }
+        }
+        self.show_background_warnings(errors, true);
     }
 
     /// Open `url`, which came from a document (an object's URL attribute), in the browser:
@@ -159,7 +199,6 @@ impl VectorcraftApp {
     /// " (+N)" for the others, and every one in its hover. The notes of the message shown until now
     /// follow them with `keep_shown`. Otherwise they replace the earlier notes, except the print
     /// failures that pending print batches still track, which follow them.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn show_background_warnings(&mut self, mut notes: Vec<String>, keep_shown: bool) {
         use crate::io::save::show_with_notes;
         if let Some(first) = notes.first() {

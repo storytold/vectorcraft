@@ -88,28 +88,53 @@ fn sources(
 /// [`with_status_rows`] adds one with the plain row's translation. A text can leave this list when
 /// each catalog with its plain row also has its `@msg` row.
 const STATUS_ROWS: &[&str] = &[
+    "A file dialog is open: choose there first",
     "A linked color swatch can only be applied in its own document.",
+    "Choose the command again after Undo, Redo or a canceled edit.",
     "Copied finding",
+    "Couldn't get the list of Language packs: {error}",
+    "Couldn't install the {language} Language pack: {error}",
+    "Couldn't remove the {language} Language pack: {error}",
     "Finish the active edit first.",
     "Inserted {base} (U+{code}) instead of a presentation form: the font joins it to its neighbors by position.",
     "Invalid panel layout; restored the default dock",
+    "Making the Concept to Vector styles",
     "Material added to the drawing and User Library.",
     "Material added to the drawing. Use Add to Library to keep it for other drawings.",
     "No unused symbols",
     "No window to show the dialog in.",
     "Open a document before drawing a shape",
     "Open a drawing to convert its images",
+    "Package can only save and collect the document where it was opened.",
     "Plug-ins loaded on retry: {loaded} of {count}",
+    "Relink can only change links in the document where it was opened.",
     "Return to the original drawing to edit its brush",
     "Some affected artwork could not be selected. Unlock it or its artboard, or leave isolation mode, then try again.",
+    "The 3D effect changed while the Color Picker was open. Open it again to continue.",
+    "The Recolor Artwork rows changed while the Color Picker was open",
     "The active document changed while the screen color sampler was open",
+    "The document was closed while its file dialog was open",
+    "The document was reverted. Reopen this dialog to continue.",
     "The drawing changed while downloading the material. Please add it again to the current drawing.",
+    "The drawing was closed while its export options were open",
+    "The drawing was reverted while its export options were open",
+    "The drawing was reverted while its file dialog was open",
+    "The effect layer changed while the Color Picker was open",
+    "The gradient changed while the Color Picker was open. Reopen this dialog to continue.",
+    "The lights changed while the Color Picker was open. Open it again to continue.",
+    "The material changed while the Color Picker was open. Open it again to continue.",
+    "The selection changed. Run Export Selection again.",
     "The swatch could not be kept because another swatch has its name and color.",
+    "The {language} Language pack is installed.",
+    "The {language} Language pack is removed.",
+    "There is no Language pack for {language} yet.",
     "There is no window to show New Document in.",
     "There is no window to show Proof Setup in.",
     "There is no window to show the dialog in",
     "This artboard was removed.",
     "This dialog was opened in a different document.",
+    "This light can't take a color.",
+    "Updating the centerline preview…",
     "no data set to edit",
     "no data set to rename",
     "no variable to rename",
@@ -747,6 +772,7 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
         "e" | "error" | "why" => script_file_message(lang, value),
         "file" | "folder" | "font" | "fonts" | "glyph" | "ident" | "name" | "names" | "path" | "script" | "specifier" | "text_font" | "title"
         | "workspace" => Some(value.to_string()),
+        "language" if m.english.contains(" Language pack") => Some(pack_language(catalog, lang, value)),
         "from" if m.english == "no preset named {from}" => Some(value.to_string()),
         "new" if m.english == "{what} named {new} already exists" => Some(value.to_string()),
         "paths" if m.english == "{e} (these files stay written: {paths})" => Some(value.to_string()),
@@ -759,6 +785,22 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
         "to" => Some(i18n().message_exact(lang, value).unwrap_or_else(|| value.to_string())),
         _ => None,
     })
+}
+
+/// The language that a message about a Language pack names, `Hindi` or `Hindi (हिन्दी)`, with the name of the document
+/// language translated. The pack's own name between the parentheses stays as it is, and it is left out when the
+/// translation says the same. A name that the list of document languages doesn't have stays as it is.
+fn pack_language(catalog: &I18n, lang: Lang, value: &str) -> String {
+    let named = vectorcraft_doc::setup::LANGUAGES.iter().find_map(|&(name, ..)| {
+        let rest = value.strip_prefix(name)?;
+        let own = rest.strip_prefix(" (").and_then(|own| own.strip_suffix(')'));
+        (rest.is_empty() || own.is_some()).then_some((catalog.t(lang, name), own))
+    });
+    match named {
+        Some((shown, Some(own))) if shown != own => format!("{shown} ({own})"),
+        Some((shown, _)) => shown.to_string(),
+        None => value.to_string(),
+    }
 }
 
 /// The text a queued message shows in `lang`: VectorCraft's own is a [`message`], and the text of `app.toast` shows

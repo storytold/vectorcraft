@@ -548,7 +548,7 @@ fn ask(app: &mut VectorcraftApp, request: PickRequest, then: impl FnOnce(&mut Ve
         }
         if let Some(path) = picked.first_path() {
             if app.session.active().map(|document| document.history_restores) != history_restores {
-                return Err(tl!("Choose the command again after Undo, Redo or a canceled edit.").to_owned());
+                return Err(tl_later!("Choose the command again after Undo, Redo or a canceled edit.").to_owned());
             }
             then(app, path.to_string_lossy().into_owned());
         }
@@ -714,10 +714,10 @@ fn ask_unembed(app: &mut VectorcraftApp, id: u64, request: PickRequest) -> Resul
         let r = crate::io::save::replaces_unasked(app, &path.clone(), &written, move |app, confirmed| {
             let write = move |app: &mut VectorcraftApp, confirmed: &str| {
                 if let Some((uid, reverts, _)) = asked_in {
-                    file_asks::return_to(app, (uid, reverts)).map_err(|why| tl!(&why).to_owned())?;
+                    file_asks::return_to(app, (uid, reverts))?;
                 }
                 if document(app) != asked_in {
-                    return Err(tl!("Choose the command again after Undo, Redo or a canceled edit.").to_owned());
+                    return Err(tl_later!("Choose the command again after Undo, Redo or a canceled edit.").to_owned());
                 }
                 // An image replaced by one of another format meanwhile would write another file.
                 if vectorcraft_engine::cmd::links::unembed_path(&app.session, id, &path).is_some_and(|now| now != confirmed) {

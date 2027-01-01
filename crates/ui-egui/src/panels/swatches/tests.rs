@@ -544,7 +544,8 @@ fn delete_confirmation_keeps_matching_swatches_in_another_drawing() {
     let undo = app.session.active().unwrap().history.undo.len();
     assert!(doc(&app).swatch("Red").is_some());
 
-    confirm(&mut app, key);
+    // The status bar keeps the line in English, whatever language the interface has.
+    crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || confirm(&mut app, key));
     assert!(doc(&app).swatch("Red").is_some(), "the other tab keeps its identically named swatch");
     assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
     assert_eq!(app.ui.status, "This dialog was opened in a different document.");
@@ -574,7 +575,8 @@ fn delete_confirmation_keeps_the_swatch_restored_by_revert() {
     assert_eq!(doc(&app).swatch("Red").unwrap().paint.color(), saved_color);
     let undo = st.history.undo.len();
 
-    confirm(&mut app, key);
+    // The status bar keeps the line in English, whatever language the interface has.
+    crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || confirm(&mut app, key));
     assert_eq!(doc(&app).swatch("Red").expect("the restored swatch stays").paint.color(), saved_color);
     assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
     assert_eq!(app.ui.status, "The document was reverted. Reopen this dialog to continue.");

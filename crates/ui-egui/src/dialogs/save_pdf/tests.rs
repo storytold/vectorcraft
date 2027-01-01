@@ -248,6 +248,142 @@ fn a_failed_system_pdf_viewer_falls_back_to_the_file_url() {
     assert!(url.starts_with("file:///") && url.ends_with("/tmp/a%20proof%20%28100%25%29.pdf"), "{url}");
 }
 
+/// The browser opens a PDF that no viewer takes. The status bar keeps the warnings of the save, and shows the URL when there
+/// are none.
+#[test]
+fn a_pdf_that_opens_in_the_browser_keeps_the_warnings_of_its_save() {
+    let warning = "Some artwork was rasterized".to_owned();
+    for warnings in [vec![warning], vec![]] {
+        let (mut app, _) = app();
+        app.services.open_file = Some(Box::new(|_| Err("no system viewer available".into())));
+        let saved = json!({"path": "/tmp/proof.pdf", "format": "pdf", "warnings": warnings});
+        crate::io::save::report_saved(&mut app, "/tmp/proof.pdf", &saved);
+        let message = app.ui.status.clone();
+        crate::io::save::view_written(&mut app, &saved);
+        let url = app.pending_url.clone().expect("the browser opens the PDF");
+        assert!(url.ends_with("/tmp/proof.pdf"), "{url}");
+        if warnings.is_empty() {
+            assert_eq!(app.ui.status, format!("Opened {url}"));
+        } else {
+            assert_eq!(app.ui.status, message);
+            assert_eq!(app.ui.status_notes, Some((message, warnings)));
+        }
+    }
+}
+
+/// A system viewer that takes every file. Returns the files it got, which are numbered from 1, and the sender of what
+/// becomes of them.
+fn viewer_that_reports(app: &mut VectorcraftApp) -> (Rc<RefCell<Vec<String>>>, std::sync::mpsc::Sender<crate::LaunchEnd>) {
+    let (end, ended) = std::sync::mpsc::channel();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    app.services.launches = Some(crate::Launches { count: count.clone(), ended });
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    app.services.open_file = Some(Box::new(move |path| {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        seen.borrow_mut().push(path.to_owned());
+        Ok(())
+    }));
+    (opened, end)
+}
+
+/// Saves the PDF `/tmp/<name>.pdf` with View PDF after Saving.
+fn save_to_view(app: &mut VectorcraftApp, name: &str) {
+    app.run("ui.savePdfDialog", json!({"path": format!("/tmp/{name}.pdf")})).unwrap();
+    set_field(app, "viewAfterSaving", json!(true));
+    confirm(app);
+}
+
+/// A PDF that the system's viewer took and then could not open goes to the browser. An error belongs to the file it is
+/// reported for, also when the same file was handed to the system again since.
+#[test]
+fn a_pdf_whose_viewer_fails_later_goes_to_the_browser() {
+    let (mut app, _) = app();
+    let (opened, end) = viewer_that_reports(&mut app);
+    let browsed = Rc::new(RefCell::new(Vec::new()));
+    let seen = browsed.clone();
+    app.services.open_file_url = Some(Box::new(move |url| {
+        seen.borrow_mut().push(url.to_owned());
+        Ok(())
+    }));
+    for name in ["one", "two", "one"] {
+        save_to_view(&mut app, name);
+    }
+    let one = opened.borrow()[0].clone();
+    crate::io::open_original(&mut app, "links.editOriginal", &one).unwrap();
+    assert_eq!(opened.borrow().len(), 4, "three PDFs to view, and Edit Original for the first of them");
+    let error = |name: &str| format!("can't open {name}.pdf: the system could not open it");
+    let report = |app: &mut VectorcraftApp, ends: [(u64, Option<String>); 2]| {
+        for (launch, error) in ends {
+            end.send(crate::LaunchEnd { launch, error }).unwrap();
+        }
+        app.report_launches();
+        browsed.take()
+    };
+    assert!(report(&mut app, [(4, Some(error("one"))), (3, None)]).is_empty());
+    assert_eq!(app.ui.status, error("one"));
+
+    let path = "/tmp/one.pdf";
+    let warnings = ["Some artwork was rasterized", "Some fonts were left out"];
+    crate::io::save::report_saved(&mut app, path, &json!({"warnings": warnings}));
+    let status = app.ui.status.clone();
+    let urls = report(&mut app, [(2, Some(error("two"))), (1, Some(error("one")))]);
+    assert_eq!(urls.len(), 2, "{urls:?}");
+    for (url, name) in urls.iter().zip(["two", "one"]) {
+        assert!(url.starts_with("file:///") && url.ends_with(&format!("/tmp/{name}.pdf")), "{url}");
+    }
+    assert_eq!(app.ui.status, status);
+    assert_eq!(app.ui.status_notes, Some((status, warnings.map(str::to_owned).to_vec())));
+    assert_eq!(app.launch_failed.len(), 0, "nothing waits for a file that the system is done with");
+}
+
+/// The status bar shows all errors that come before the same frame. For a PDF whose viewer failed it shows the error of the
+/// browser that failed too, and the error of the viewer when the host has no browser.
+#[test]
+fn a_browser_that_fails_after_the_viewer_is_shown_with_the_other_errors() {
+    for browser in [true, false] {
+        let (mut app, _) = app();
+        let (_, end) = viewer_that_reports(&mut app);
+        if browser {
+            app.services.open_file_url = Some(Box::new(|url| Err(format!("can't open {url}: no browser"))));
+        }
+        save_to_view(&mut app, "late");
+        app.status("Ready");
+        let viewer = "can't open late.pdf: the system could not open it";
+        let other = "can't show /tmp/Poster.psd: it was not found";
+        for (launch, error) in [(1, viewer), (2, other)] {
+            end.send(crate::LaunchEnd { launch, error: Some(error.to_owned()) }).unwrap();
+        }
+        app.report_launches();
+        assert!(app.pending_url.is_none());
+        let (status, errors) = app.ui.status_notes.as_ref().expect("the status bar lists the errors");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        if browser {
+            assert!(errors[0].starts_with("can't open file:///") && errors[0].ends_with("/tmp/late.pdf: no browser"), "{errors:?}");
+        } else {
+            assert_eq!(errors[0], viewer);
+        }
+        assert_eq!(errors[1], other);
+        assert_eq!(*status, format!("{} (+1)", errors[0]));
+        assert_eq!(app.ui.status, *status);
+    }
+}
+
+/// A save that goes on after a question opens its file when that is a PDF. The option means nothing for another format.
+#[test]
+fn a_confirmed_save_opens_only_a_pdf() {
+    for (path, viewed) in [("/tmp/proof.pdf", 1), ("/tmp/proof.svg", 0)] {
+        let (mut app, written) = app();
+        let opened = record_pdf_viewer(&mut app);
+        let then = crate::dialogs::confirm::run_again("file.saveCopy", json!({"path": path, "options": {"viewAfterSaving": true}}));
+        then(&mut app).unwrap();
+        crate::background::wait_all(&mut app);
+        assert_eq!(written.borrow().first().map(|(path, _)| path.as_str()), Some(path));
+        assert_eq!(opened.borrow().len(), viewed, "{path}");
+        assert_eq!(app.pending_url, None, "{path}");
+    }
+}
+
 /// Opened for a page of the art's bounds (Export As with Use Artboards off), the dialog has no
 /// artboard choice, and OK writes one page of the art's bounds with its options, a saved preset
 /// and View PDF after Saving included.

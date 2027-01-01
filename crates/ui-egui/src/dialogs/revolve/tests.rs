@@ -509,7 +509,9 @@ fn the_light_color_swatch_opens_the_color_picker_for_the_selected_light() {
     let refuses = |h: &mut ThreeD, picker: craft::ui::dialog::DialogId, reason: &str| {
         let params = json!({"dialog": picker.value().to_string()});
         let dialogs = h.app().dialogs().unwrap();
-        let refused = dialogs.with(|host| crate::dialogs::color_picker::check_confirm(&h.app(), host, &params));
+        // The reason is in English, whatever language the interface has.
+        let check = || dialogs.with(|host| crate::dialogs::color_picker::check_confirm(&h.app(), host, &params));
+        let refused = crate::i18n::in_language(crate::i18n::Lang::PSEUDO, check);
         assert_eq!(refused, Err(reason.to_owned()));
         answer_light_color(h, picker, "#00ff00");
         assert_eq!(h.app().ui.status.as_str(), reason);

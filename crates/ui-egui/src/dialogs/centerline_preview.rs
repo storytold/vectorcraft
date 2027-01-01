@@ -49,10 +49,8 @@ impl Drop for Running {
 /// Held by the thread that traces. The canceled trace of a closed dialog ends before the next dialog's begins.
 static TURN: Mutex<()> = Mutex::new(());
 
-/// The status bar's line while a trace is in progress.
-fn label() -> &'static str {
-    tl!("Updating the centerline preview…")
-}
+/// The status bar's line while a trace is in progress, in English.
+const LABEL: &str = tl_later!("Updating the centerline preview…");
 
 impl CenterlinePreview {
     /// Whether the preview of `params` can run now: its trace is done, or it has to be traced by the command. Cancels a
@@ -74,7 +72,7 @@ impl CenterlinePreview {
             self.stop(app);
             // One trace at a time: the canceled one ends first, and its thread asks for the frame that starts this one.
             if self.stopping.as_ref().is_some_and(|stopping| matches!(stopping.done.try_recv(), Err(TryRecvError::Empty))) {
-                app.status(label());
+                app.status(LABEL);
                 return false;
             }
             self.stopping = None;
@@ -127,7 +125,7 @@ impl CenterlinePreview {
             self.started += 1;
         }
         self.running = Some(Running { run, token, done });
-        app.status(label());
+        app.status(LABEL);
         true
     }
 
@@ -137,7 +135,7 @@ impl CenterlinePreview {
             running.token.cancel();
             self.stopping = Some(running);
         }
-        if app.ui.status == label() {
+        if app.ui.status == LABEL {
             app.ui.status.clear();
         }
     }
@@ -150,7 +148,7 @@ impl CenterlinePreview {
     /// [`CenterlinePreview::stop`] when the dialog is back on the values of its last preview, which the command refused:
     /// the reason takes the place of the canceled trace's line.
     pub(super) fn stop_on_refusal(&mut self, app: &mut VectorcraftApp) {
-        let tracing = app.ui.status == label();
+        let tracing = app.ui.status == LABEL;
         self.stop(app);
         if tracing && let Some(refusal) = &self.refusal {
             app.status(refusal.clone());

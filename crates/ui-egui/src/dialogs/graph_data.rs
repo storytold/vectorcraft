@@ -50,8 +50,8 @@ use crate::file_asks::{self, Owner};
 
 /// The dialog kind of Graph Data, the key of its dialog on the host.
 pub const KIND: &str = "graphData";
-const WRONG_DOCUMENT: &str = "Graph Data belongs to the document that opened this sheet.";
-const REVERTED_DOCUMENT: &str = "Reopen Graph Data after reverting the drawing.";
+const WRONG_DOCUMENT: &str = tl_later!("Graph Data belongs to the document that opened this sheet.");
+const REVERTED_DOCUMENT: &str = tl_later!("Reopen Graph Data after reverting the drawing.");
 
 /// The sheet's size: a row of labels over a graph's categories, a column of labels before its
 /// series; the least rows it shows.
@@ -469,13 +469,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         })
     });
     let Some(Asks { document, reverts, graph, import_owner, apply: filed, actions }) = asked else { return };
+    // In English, as the status bar keeps it.
     let refusal = match active {
-        Some((uid, current_reverts)) if uid == document => (current_reverts != reverts).then_some(tl!(REVERTED_DOCUMENT)),
-        _ => Some(tl!(WRONG_DOCUMENT)),
+        Some((uid, current_reverts)) if uid == document => (current_reverts != reverts).then_some(REVERTED_DOCUMENT),
+        _ => Some(WRONG_DOCUMENT),
     };
     if let Some(sheet) = filed {
         let answer = if let Some(reason) = refusal {
-            Err(Label::from(reason))
+            Err(Label::from(tl!(reason)))
         } else {
             if let Err(e) = apply(app, &sheet, graph) {
                 app.status(e);
@@ -1050,7 +1051,9 @@ mod tests {
         let (mut app, id, saved) = stale_sheet_after_file_revert("worksheet");
         let draft = read(&app, |dialog| dialog.sheet.grid.clone());
         edit(&app, |dialog| dialog.actions.push(Action::Revert));
-        pump(&mut app, &crate::testing::ui_context());
+        // The status bar keeps the line in English, whatever language the interface has.
+        crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || pump(&mut app, &crate::testing::ui_context()));
+        assert_eq!(app.ui.status, REVERTED_DOCUMENT);
         assert_eq!(read(&app, |dialog| dialog.sheet.grid.clone()), draft);
         assert_eq!(data(&mut app, id), saved);
     }

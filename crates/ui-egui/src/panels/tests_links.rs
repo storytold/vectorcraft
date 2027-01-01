@@ -1131,9 +1131,27 @@ fn unembed_writes_nothing_when_the_image_changes_under_its_replace_question() {
             app.session.execute("links.relink", &json!({"ids": [embedded], "path": jpeg})).unwrap();
             app.session.execute("links.embed", &json!({"ids": [embedded]})).unwrap();
         }
-        answer_replace(&mut app, true);
+        // The status bar keeps the reason in English, whatever language the interface has.
+        crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || answer_replace(&mut app, true));
         assert_eq!(app.ui.status, says, "{name}");
         assert_eq!(std::fs::read(&there).unwrap(), b"another file", "{name}");
         assert!(!dir.0.join("photo.jpg").exists(), "{name}");
     }
+}
+
+/// A path picked after an undo writes nothing, and the status bar keeps the reason in English, whatever language the
+/// interface has.
+#[test]
+fn unembed_keeps_its_refusal_after_undo_in_english() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("unembed-undo-english");
+    let (mut app, _, embedded) = app(&dir);
+    let picker = scripted(&mut app);
+    super::links::unembed(&mut app, embedded, "embedded.png").unwrap();
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    let output = dir.0.join("unembedded.png");
+    picker.answer_saved(output.to_str().unwrap(), None);
+    crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || poll(&mut app, &crate::testing::ui_context()));
+    assert_eq!(app.ui.status, "Choose the command again after Undo, Redo or a canceled edit.");
+    assert!(!output.exists());
 }

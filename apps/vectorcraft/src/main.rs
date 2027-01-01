@@ -1223,10 +1223,16 @@ fn main() -> std::process::ExitCode {
                     let ctx = ctx.clone();
                     SystemReader::start(move || ctx.request_repaint())
                 };
-                let spec = main_window_spec(shell_info, windows, system, host_services::open_link)
+                let wake = {
+                    let ctx = ctx.clone();
+                    Wake::new(move || ctx.request_repaint())
+                };
+                let (opener, launches) = host_services::SystemOpener::new(wake.clone());
+                let links = opener.clone();
+                let spec = main_window_spec(shell_info, windows, system, move |url: &str| host_services::open_link(url, &links))
                     .placement(Arc::new(Mutex::new(placement)))
                     .frame(decision);
-                let mut services = services(winit_window.clone());
+                let mut services = services(winit_window.clone(), opener, launches);
                 let (pen, wayland_reader) = start_pen(&winit_window);
                 #[cfg(all(windows, not(target_vendor = "win7")))]
                 windows_tablet::start(&winit_window, ctx);
@@ -1234,10 +1240,6 @@ fn main() -> std::process::ExitCode {
                 let caps_lock = caps_lock::watch(winit_window.as_ref());
                 let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, pen);
                 let folders = settings.lock().get().ui.last_folders.clone();
-                let wake = {
-                    let ctx = ctx.clone();
-                    Wake::new(move || ctx.request_repaint())
-                };
                 let (files, file_panels) = file_service(wake, folders);
                 let files = Arc::new(files);
                 let host = craft::host::Host::builder(AppInfo {

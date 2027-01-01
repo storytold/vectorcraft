@@ -326,6 +326,36 @@ fn a_pdf_is_viewed_once_the_replace_question_is_answered() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A PDF saved with View PDF after Saving under the name of another open document opens once it is written under the
+/// name picked instead.
+#[test]
+fn a_pdf_given_another_name_is_viewed_once_it_is_written() {
+    let (mut app, picker, dir) = on_disk("open-elsewhere-view");
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    app.services.open_file = Some(Box::new(move |path| {
+        seen.borrow_mut().push(path.to_owned());
+        Ok(())
+    }));
+    let taken = in_dir(&dir, "proof.pdf");
+    app.run("file.saveAs", json!({"path": taken})).unwrap();
+    app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    let params = json!({"path": taken, "viewAfterSaving": true});
+    io::save_pdf(&mut app, vectorcraft_engine::cmd::fileio::SaveMode::SaveAs, params).unwrap();
+    let (message, _, _) = crate::dialogs::confirm::open_question(&app).expect("the question is open");
+    assert!(message.contains("proof.pdf"), "{message}");
+    answer_top(&mut app, &[], true);
+    poll(&mut app);
+    assert_eq!(*opened.borrow(), [""; 0], "nothing is written yet");
+    let named = in_dir(&dir, "proof two.pdf");
+    picker.answer_saved(&named, None);
+    poll(&mut app);
+    crate::background::wait_all(&mut app);
+    assert!(std::fs::read(&named).unwrap().starts_with(b"%PDF"));
+    assert_eq!(*opened.borrow(), [std::path::absolute(&named).unwrap().to_string_lossy().into_owned()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The OK of the question about a file there saves the document that asked, also when another one was made active while
 /// the question was open.
 #[test]
@@ -817,7 +847,8 @@ fn a_late_selection_export_checks_the_selection_in_its_drawing() {
             let other = app.session.add_document(vectorcraft_doc::Document::new(100., 100.), None);
             assert_eq!(app.session.active_index(), Some(other));
         }
-        answer_replace(&mut app, true);
+        // The status bar keeps a refusal in English, whatever language the interface has.
+        crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || answer_replace(&mut app, true));
         let contents = std::fs::read(&path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(app.session.active_index(), opening);
@@ -1120,7 +1151,7 @@ fn every_write_through_a_save_panel_asks_before_replacing() {
 }
 
 /// The OK of the question about a file there exports nothing once the document that asked was closed or reverted, and
-/// the status bar says why.
+/// the status bar says why. It keeps the reason in English whatever language the interface has.
 #[test]
 fn the_replace_question_exports_nothing_without_the_document_that_asked() {
     for close in [true, false] {
@@ -1130,8 +1161,10 @@ fn the_replace_question_exports_nothing_without_the_document_that_asked() {
         } else {
             app.session.active_mut().unwrap().reverts += 1;
         }
-        answer_replace(&mut app, true);
-        crate::background::wait_all(&mut app);
+        crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || {
+            answer_replace(&mut app, true);
+            crate::background::wait_all(&mut app);
+        });
         let kept = std::fs::read(&art).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(kept, b"the old art", "closed: {close}");
@@ -1166,12 +1199,13 @@ fn proof_asking(tag: &str) -> (VectorcraftApp, PathBuf, Written) {
     (app, dir, told)
 }
 
-/// The part of the app that asked for the file hears in English why the replace question's OK does not go on.
+/// The part of the app that asked for the file and the status bar get the reason that the replace question's OK does not
+/// go on in English, whatever language the interface has.
 #[test]
 fn the_replace_question_tells_the_requester_that_its_document_closed() {
     let (mut app, dir, told) = proof_asking("told");
     assert!(app.session.close_document(0));
-    answer_replace(&mut app, true);
+    crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || answer_replace(&mut app, true));
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(*told.borrow(), ["The document was closed while its file dialog was open"]);
     assert_eq!(app.ui.status, crate::file_asks::closed());

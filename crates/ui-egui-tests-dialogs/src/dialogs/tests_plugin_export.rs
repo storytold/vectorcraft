@@ -177,7 +177,8 @@ fn an_exporter_writes_the_drawing_its_dialog_opened_on() {
 }
 
 /// A drawing reverted or closed while its exporter's dialog was open is not exported, and the
-/// status bar says why; the drawing active then is not exported either.
+/// status bar says why, in English whatever language the interface has; the drawing active then is not
+/// exported either.
 #[test]
 fn an_exporter_writes_nothing_once_its_drawing_is_reverted_or_closed() {
     for close in [false, true] {
@@ -195,11 +196,14 @@ fn an_exporter_writes_nothing_once_its_drawing_is_reverted_or_closed() {
             app.run("file.revert", json!({"confirmed": true})).unwrap();
         }
         frame(&mut app);
-        try_confirm(&mut app).unwrap();
+        app.session.prefs.interface_language = "sv".into();
+        let confirmed = try_confirm(&mut app);
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        confirmed.unwrap();
         assert!(kind(&app).is_none());
         assert!(exported(&written).is_empty(), "nothing exported");
         let said = if close { "closed" } else { "reverted" };
-        assert!(app.ui.status.contains(said), "{}", app.ui.status);
+        assert_eq!(app.ui.status, format!("The drawing was {said} while its export options were open"));
         app.run("plugin.remove", json!({"id": id})).unwrap();
     }
 }
